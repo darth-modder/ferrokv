@@ -39,27 +39,54 @@ jobs:
           path: artifacts/p0-3/memurai-legal/
           if-no-files-found: error
 
+  plan:
+    name: Plan selected Windows alternatives
+    needs: [memurai-legal-review]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Build selected matrix
+        id: plan
+        env:
+          TARGET: ${{ inputs.target }}
+          MEMURAI_LEGAL_REVIEWED: ${{ inputs.memurai_legal_reviewed }}
+          MEMURAI_LEGAL_RESULT: ${{ needs.memurai-legal-review.result }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          target = os.environ["TARGET"]
+          selected = [
+              {"target": "valkey-windows", "profile": "E-nodebug"},
+              {"target": "valkey-windows", "profile": "E-debug"},
+              {"target": "memurai", "profile": "E-nodebug"},
+              {"target": "garnet", "profile": "E-nodebug"},
+          ]
+          legal_ok = (
+              os.environ["MEMURAI_LEGAL_RESULT"] == "success"
+              and os.environ["MEMURAI_LEGAL_REVIEWED"].lower() == "true"
+          )
+          matrix = [
+              item for item in selected
+              if (target == "all" or target == item["target"])
+              and (item["target"] != "memurai" or legal_ok)
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"matrix={json.dumps({'include': matrix}, separators=(',', ':'))}\n")
+          PY
+
   alternatives:
     name: ${{ matrix.target }} / ${{ matrix.profile }}
-    needs: [memurai-legal-review]
-    if: >-
-      always() &&
-      (inputs.target == 'all' || inputs.target == matrix.target) &&
-      (matrix.target != 'memurai' || (needs.memurai-legal-review.result == 'success' && inputs.memurai_legal_reviewed))
+    needs: [plan]
     runs-on: windows-2025
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: valkey-windows
-            profile: E-nodebug
-          - target: valkey-windows
-            profile: E-debug
-          - target: memurai
-            profile: E-nodebug
-          - target: garnet
-            profile: E-nodebug
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     defaults:
       run:
         shell: pwsh

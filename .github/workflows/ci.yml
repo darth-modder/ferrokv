@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
     paths:
       - "**"
       - ".github/workflows/ci.yml"
@@ -38,6 +39,6 @@ jobs:
       - name: Clippy (default features)
         run: cargo clippy -- -D warnings
       - name: Clippy (mimalloc)
-        run: cargo clippy --features mimalloc -- -D warnings
+        run: cargo clippy -p keyspace --features mimalloc -- -D warnings
       - name: Workspace tests
         run: cargo nextest run --workspace --release
