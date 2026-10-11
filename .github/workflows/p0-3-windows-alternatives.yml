@@ -86,7 +86,7 @@ jobs:
         uses: Vampire/setup-wsl@v3
         with:
           distribution: Ubuntu-22.04
-          additional-packages: tcl8.6 git python3 coreutils
+          additional-packages: tcl8.6 git python3 coreutils build-essential pkg-config
       - name: Verify WSL1 distribution
         shell: pwsh
         run: |
