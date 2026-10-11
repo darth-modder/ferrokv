@@ -88,13 +88,28 @@ server_alive() {
 }
 
 crash_signature() {
-  local sig=""
-  sig=$(grep -h 'crashed by signal' "$outdir/server.stdout.log" 2>/dev/null | tail -n1)
-  if [[ -z "$sig" ]]; then
-    sig=$(grep -h 'crashed by signal' "$outdir/server.stderr.log" 2>/dev/null | tail -n1)
-  fi
-  sig=${sig%$'\r'}
-  printf '%s' "$sig"
+  # Prefer the most specific crash line. Patterns are ordered most specific
+  # first: a signal/assertion is a definite crash, "Guru Meditation" names the
+  # failing source location, and "Child failed reporting" is a fork-emulation
+  # symptom that can appear without the server itself dying.
+  # Search the live log first, then any rotated logs from earlier restarts.
+  local pattern sig="" scope logs=()
+  for scope in live rotated; do
+    if [[ "$scope" == live ]]; then
+      logs=("$outdir/server.stdout.log" "$outdir/server.stderr.log")
+    else
+      logs=("$outdir"/server.stdout.*.log "$outdir"/server.stderr.*.log)
+    fi
+    for pattern in 'crashed by signal' 'ASSERTION FAILED' 'Guru Meditation' 'Child failed reporting'; do
+      sig=$(grep -h "$pattern" "${logs[@]}" 2>/dev/null | tail -n1)
+      if [[ -n "$sig" ]]; then
+        sig=${sig%$'\r'}
+        printf '%s' "$sig"
+        return 0
+      fi
+    done
+  done
+  printf '%s' ""
 }
 
 last_test_before_crash() {
@@ -129,7 +144,7 @@ run_one_unit() {
   local unit_status=$?
   cat "$unit_out/raw.log" >> "$raw_log"
   local exception_line
-  exception_line=$(grep -m1 '\[exception\]' "$unit_out/raw.log" || true)
+  exception_line=$(strip_ansi < "$unit_out/raw.log" | grep -m1 '\[exception\]' || true)
   local aborted=no
   if [[ -n "$exception_line" || "$unit_status" == 124 ]]; then
     aborted=yes
