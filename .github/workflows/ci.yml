@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    paths:
+      - "**"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    paths:
+      - "**"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.0"
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+      - name: Build release
+        run: cargo build --release
+      - name: Clippy (default features)
+        run: cargo clippy -- -D warnings
+      - name: Clippy (mimalloc)
+        run: cargo clippy --features mimalloc -- -D warnings
+      - name: Workspace tests
+        run: cargo nextest run --workspace --release

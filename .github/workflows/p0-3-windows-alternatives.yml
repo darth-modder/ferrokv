@@ -1,0 +1,87 @@
+name: P0-3 Windows alternatives
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Alternative server(s) to measure
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - valkey-windows
+          - memurai
+          - garnet
+      memurai_legal_reviewed:
+        description: Set true only after reviewing the EULA and license report from a prior dispatch
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  memurai-legal-review:
+    name: Memurai EULA and license preflight
+    if: inputs.target == 'all' || inputs.target == 'memurai'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Retrieve and report Memurai legal pages
+        run: python3 testkit/ci/memurai-legal-report.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p0-3-memurai-legal-pages
+          path: artifacts/p0-3/memurai-legal/
+          if-no-files-found: error
+
+  alternatives:
+    name: ${{ matrix.target }} / ${{ matrix.profile }}
+    needs: [memurai-legal-review]
+    if: >-
+      always() &&
+      (inputs.target == 'all' || inputs.target == matrix.target) &&
+      (matrix.target != 'memurai' || (needs.memurai-legal-review.result == 'success' && inputs.memurai_legal_reviewed))
+    runs-on: windows-2025
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: valkey-windows
+            profile: E-nodebug
+          - target: valkey-windows
+            profile: E-debug
+          - target: memurai
+            profile: E-nodebug
+          - target: garnet
+            profile: E-nodebug
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up WSL1 with Ubuntu
+        uses: Vampire/setup-wsl@v3
+        with:
+          distribution: Ubuntu-22.04
+          wsl-version: 1
+      - name: Prepare native server and run Tcl suite
+        env:
+          TARGET: ${{ matrix.target }}
+          PROFILE: ${{ matrix.profile }}
+          MEMURAI_LEGAL_REVIEWED: ${{ inputs.memurai_legal_reviewed }}
+          SERVER_PORT: 16400
+        run: ./testkit/ci/run-windows-alternative.ps1
+      - name: Upload raw logs, failures, and score
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p0-3-${{ matrix.target }}-${{ matrix.profile }}
+          path: |
+            artifacts/p0-3/${{ matrix.target }}/${{ matrix.profile }}/
+          if-no-files-found: error
