@@ -44,7 +44,7 @@ function Get-GitHubReleaseAsset($Repository, $Tags, $DestinationDirectory, $Asse
             }
             Write-Host "Release $Repository tag $tag has no asset matching '$AssetPattern'."
         } catch {
-            Write-Host "Could not use release $Repository tag $tag: $($_.Exception.Message)"
+            Write-Host "Could not use release $Repository tag ${tag}: $($_.Exception.Message)"
         }
     }
     return $null
