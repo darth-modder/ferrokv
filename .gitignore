@@ -1,0 +1,7 @@
+/target/
+# test/benchmark data and logs: never /tmp (RAM tmpfs)
+/artifacts/
+/data/
+*.rdb
+*.aof
+appendonlydir/
