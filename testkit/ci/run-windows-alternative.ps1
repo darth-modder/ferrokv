@@ -152,7 +152,7 @@ try {
     $linuxOut = ((& wsl.exe -d Ubuntu --exec wslpath -u $outDir) -join "`n") -replace "`0", ''
     $linuxOut = $linuxOut.Trim()
     if ($LASTEXITCODE -ne 0) { throw 'Could not translate the results path into WSL.' }
-    wsl.exe -d Ubuntu --exec bash "$wslProject/testkit/ci/run-suite-wsl.sh" $wslProject "$port" $profile $linuxOut
+    wsl.exe -d Ubuntu --exec bash "$wslProject/testkit/ci/run-suite-wsl.sh" $wslProject "$port" $profile $linuxOut $target
     if ($LASTEXITCODE -ne 0) { throw "Tcl suite or applicability score failed with exit code $LASTEXITCODE." }
 } finally {
     if ($process -and -not $process.HasExited) {
