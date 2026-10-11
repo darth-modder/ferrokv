@@ -64,6 +64,44 @@ function Find-Executable($Root, $Name) {
     return $found.FullName
 }
 
+function Test-ServerPing {
+    param([int]$ServerPort, [int]$TimeoutMs = 2000)
+    $client = [Net.Sockets.TcpClient]::new()
+    try {
+        $connect = $client.BeginConnect('127.0.0.1', $ServerPort, $null, $null)
+        if (-not $connect.AsyncWaitHandle.WaitOne(1000) -or -not $client.Connected) { return $false }
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = $TimeoutMs
+        $stream.WriteTimeout = $TimeoutMs
+        $payload = [Text.Encoding]::ASCII.GetBytes("*1`r`n`$4`r`nPING`r`n")
+        $stream.Write($payload, 0, $payload.Length)
+        $stream.Flush()
+        $buffer = New-Object byte[] 64
+        $read = $stream.Read($buffer, 0, $buffer.Length)
+        if ($read -le 0) { return $false }
+        return ([Text.Encoding]::ASCII.GetString($buffer, 0, $read)).Contains('+PONG')
+    } catch {
+        return $false
+    } finally {
+        $client.Dispose()
+    }
+}
+
+function Wait-ServerPing {
+    param([int]$ServerPort, [int]$Seconds, $ServerProcess)
+    for ($attempt = 0; $attempt -lt $Seconds; $attempt++) {
+        if ($ServerProcess -and $ServerProcess.HasExited) { return $false }
+        if (Test-ServerPing -ServerPort $ServerPort) { return $true }
+        Start-Sleep -Seconds 1
+    }
+    return $false
+}
+
+function Start-NativeServer {
+    param([string]$Exe, [string[]]$Arguments, [string]$StdoutPath, [string]$StderrPath)
+    return Start-Process -FilePath $Exe -ArgumentList $Arguments -PassThru -RedirectStandardOutput $StdoutPath -RedirectStandardError $StderrPath
+}
+
 $process = $null
 try {
     $serverRoot = Join-Path $env:RUNNER_TEMP "p0-3-$target"
@@ -132,19 +170,11 @@ try {
 
     $stdout = Join-Path $outDir 'server.stdout.log'
     $stderr = Join-Path $outDir 'server.stderr.log'
-    $process = Start-Process -FilePath $exe -ArgumentList $serverArgs -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-    $ready = $false
-    for ($attempt = 0; $attempt -lt 90; $attempt++) {
+    $process = Start-NativeServer -Exe $exe -Arguments $serverArgs -StdoutPath $stdout -StderrPath $stderr
+    if (-not (Wait-ServerPing -ServerPort $port -Seconds 90 -ServerProcess $process)) {
         if ($process.HasExited) { throw "Server exited during startup with code $($process.ExitCode)." }
-        $client = [Net.Sockets.TcpClient]::new()
-        try {
-            $connect = $client.BeginConnect('127.0.0.1', $port, $null, $null)
-            if ($connect.AsyncWaitHandle.WaitOne(1000) -and $client.Connected) { $ready = $true; break }
-        } catch { }
-        finally { $client.Dispose() }
-        Start-Sleep -Seconds 1
+        throw "Server did not answer PING on 127.0.0.1:${port} within 90 seconds."
     }
-    if (-not $ready) { throw "Server did not listen on 127.0.0.1:$port within 90 seconds." }
 
     $wslProject = ((& wsl.exe -d Ubuntu --exec wslpath -u $repo) -join "`n") -replace "`0", ''
     $wslProject = $wslProject.Trim()
@@ -152,7 +182,43 @@ try {
     $linuxOut = ((& wsl.exe -d Ubuntu --exec wslpath -u $outDir) -join "`n") -replace "`0", ''
     $linuxOut = $linuxOut.Trim()
     if ($LASTEXITCODE -ne 0) { throw 'Could not translate the results path into WSL.' }
-    wsl.exe -d Ubuntu --exec bash "$wslProject/testkit/ci/run-suite-wsl.sh" $wslProject "$port" $profile $linuxOut $target
+
+    $unitsListPath = Join-Path $repo 'testkit/valkey-suite/valkey-9.1.2/unit-files.txt'
+    if (-not (Test-Path $unitsListPath)) { throw "Unit list not found at $unitsListPath." }
+    $units = @(Get-Content -Path $unitsListPath | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+    if ($units.Count -eq 0) { throw "Unit list $unitsListPath is empty." }
+
+    $restartCount = 0
+    foreach ($unit in $units) {
+        $restarted = 'no'
+        $served = $false
+        if ($process -and -not $process.HasExited) { $served = Test-ServerPing -ServerPort $port }
+        if (-not $served) {
+            if ($process -and -not $process.HasExited) {
+                Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+                $process.WaitForExit()
+            }
+            $restartCount++
+            foreach ($stream in @('stdout', 'stderr')) {
+                $current = Join-Path $outDir "server.$stream.log"
+                if (Test-Path $current) {
+                    Move-Item -Path $current -Destination (Join-Path $outDir "server.$stream.$restartCount.log") -Force
+                }
+            }
+            $process = Start-NativeServer -Exe $exe -Arguments $serverArgs -StdoutPath $stdout -StderrPath $stderr
+            if (-not (Wait-ServerPing -ServerPort $port -Seconds 90 -ServerProcess $process)) {
+                if ($process.HasExited) { throw "Server exited after restart $restartCount with code $($process.ExitCode)." }
+                throw "Server did not answer PING on 127.0.0.1:${port} after restart $restartCount."
+            }
+            $restarted = 'yes'
+        }
+        wsl.exe -d Ubuntu --exec bash "$wslProject/testkit/ci/run-suite-wsl.sh" $wslProject "$port" $profile $linuxOut $target unit "$unit" "$restarted"
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "Unit $unit reported exit code $LASTEXITCODE; continuing with the remaining units."
+        }
+    }
+
+    wsl.exe -d Ubuntu --exec bash "$wslProject/testkit/ci/run-suite-wsl.sh" $wslProject "$port" $profile $linuxOut $target score
     if ($LASTEXITCODE -ne 0) { throw "Tcl suite or applicability score failed with exit code $LASTEXITCODE." }
 } finally {
     if ($process -and -not $process.HasExited) {
