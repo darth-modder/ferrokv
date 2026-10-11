@@ -1,4 +1,5 @@
 mod entry;
+pub mod snapshot_stream;
 mod table;
 pub use entry::Encoding;
 use entry::{EntryPtr, normalize_expire};
@@ -15,6 +16,10 @@ pub struct Record {
 
 pub trait SnapshotSink {
     fn record(&mut self, record: Record);
+    fn backpressured(&self) -> bool {
+        false
+    }
+    fn finish(&mut self, _success: bool) {}
 }
 
 pub struct VecSink(pub Vec<Record>);
@@ -218,15 +223,41 @@ impl Db {
         s.finished = next == 0;
         !s.finished
     }
+    /// Advance scan batches until the time budget expires or queued output reaches its limit.
+    /// One bucket batch or one value can exceed the budget, as required by scheme C.
+    pub fn snapshot_step_budget(&mut self, budget: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            let Some(s) = &self.snapshot else {
+                return false;
+            };
+            if s.finished {
+                return false;
+            }
+            if s.sink.backpressured() || std::time::Instant::now() >= deadline {
+                return true;
+            }
+            if !self.snapshot_step() {
+                return false;
+            }
+        }
+    }
+    pub fn snapshot_backpressured(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|s| s.sink.backpressured())
+    }
     pub fn finish_snapshot(&mut self) -> Box<dyn SnapshotSink> {
         while self.snapshot_step() {}
-        let s = self.snapshot.take().expect("active snapshot");
+        let mut s = self.snapshot.take().expect("active snapshot");
         self.set_policy(s.prior_policy);
+        s.sink.finish(true);
         s.sink
     }
     pub fn abort_snapshot(&mut self) -> Option<Box<dyn SnapshotSink>> {
-        let s = self.snapshot.take()?;
+        let mut s = self.snapshot.take()?;
         self.set_policy(s.prior_policy);
+        s.sink.finish(false);
         Some(s.sink)
     }
     pub fn flush(&mut self) {

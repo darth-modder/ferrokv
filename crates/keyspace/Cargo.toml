@@ -18,6 +18,7 @@ mimalloc = ["alloc-acct/mimalloc"]
 alloc-acct = { path = "../alloc-acct" }
 hashbrown = "0.17"
 libc = "0.2"
+hdrhistogram = "7.5"
 
 [dev-dependencies]
 proptest = "1.7"
@@ -29,3 +30,7 @@ path = "benches/p0_4_mem.rs"
 [[bin]]
 name = "p0_4_latency"
 path = "benches/p0_4_latency.rs"
+
+[[bin]]
+name = "p0_5_snapshot"
+path = "benches/p0_5_snapshot.rs"
