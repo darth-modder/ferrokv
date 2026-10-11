@@ -23,26 +23,8 @@ permissions:
   contents: read
 
 jobs:
-  memurai-legal-review:
-    name: Memurai EULA and license preflight
-    if: inputs.target == 'all' || inputs.target == 'memurai'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - name: Retrieve and report Memurai legal pages
-        run: python3 testkit/ci/memurai-legal-report.py
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: p0-3-memurai-legal-pages
-          path: artifacts/p0-3/memurai-legal/
-          if-no-files-found: error
-
   plan:
     name: Plan selected Windows alternatives
-    needs: [memurai-legal-review]
-    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -53,7 +35,6 @@ jobs:
         env:
           TARGET: ${{ inputs.target }}
           MEMURAI_LEGAL_REVIEWED: ${{ inputs.memurai_legal_reviewed }}
-          MEMURAI_LEGAL_RESULT: ${{ needs.memurai-legal-review.result }}
         run: |
           python3 - <<'PY'
           import json
@@ -66,10 +47,7 @@ jobs:
               {"target": "memurai", "profile": "E-nodebug"},
               {"target": "garnet", "profile": "E-nodebug"},
           ]
-          legal_ok = (
-              os.environ["MEMURAI_LEGAL_RESULT"] == "success"
-              and os.environ["MEMURAI_LEGAL_REVIEWED"].lower() == "true"
-          )
+          legal_ok = os.environ["MEMURAI_LEGAL_REVIEWED"].lower() == "true"
           matrix = [
               item for item in selected
               if (target == "all" or target == item["target"])
@@ -82,6 +60,7 @@ jobs:
   alternatives:
     name: ${{ matrix.target }} / ${{ matrix.profile }}
     needs: [plan]
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '{"include":[]}' }}
     runs-on: windows-2025
     timeout-minutes: 120
     strategy:

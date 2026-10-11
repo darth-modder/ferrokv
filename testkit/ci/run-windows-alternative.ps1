@@ -77,11 +77,19 @@ try {
             if ($env:MEMURAI_LEGAL_REVIEWED -ne 'true') {
                 throw 'Memurai is gated. Review the p0-3-memurai-legal-pages artifact, then dispatch again with memurai_legal_reviewed=true only if the terms permit this use.'
             }
-            $page = Invoke-WebRequest -Uri 'https://www.memurai.com/get-memurai' -Headers @{ 'User-Agent' = 'FerroKV-P0-3' }
+            try {
+                $page = Invoke-WebRequest -Uri 'https://www.memurai.com/get-memurai' -Headers @{ 'User-Agent' = 'FerroKV-P0-3' }
+            } catch {
+                throw "Memurai download requires manual step: could not retrieve the installer page ($($_.Exception.Message))."
+            }
             $download = [regex]::Match($page.Content, 'https?[^"''<> ]+\.exe(?:\?[^"''<> ]*)?', 'IgnoreCase').Value
-            if (-not $download) { throw 'Could not find the Memurai Developer installer link on its official download page.' }
+            if (-not $download) { throw 'Memurai download requires manual step: the installer URL is unavailable or the download page requires a form.' }
             $installer = Join-Path $serverRoot 'memurai-installer.exe'
-            Save-Asset $download $installer
+            try {
+                Save-Asset $download $installer
+            } catch {
+                throw "Memurai download requires manual step: could not download the installer ($($_.Exception.Message))."
+            }
             $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$serverRoot\installed" -Wait -PassThru
             if ($install.ExitCode -ne 0) { throw "Memurai installer failed with exit code $($install.ExitCode)." }
             $exe = Find-Executable $serverRoot 'memurai.exe'
