@@ -1,0 +1,2591 @@
+unit/hashexpire	1	HGETEX EX with mix of existing and non-existing fields
+unit/hashexpire	1	HGETEX EX -> PERSIST
+unit/hashexpire	1	HGETEX EX on non-exist field
+unit/hashexpire	1	HGETEX EX on non-exist key
+unit/hashexpire	1	HGETEX EX with duplicate field names
+unit/hashexpire	1	HGETEX EX overwrites existing field TTL with bigger value
+unit/hashexpire	1	HGETEX EX overwrites existing field TTL with smaller value
+unit/hashexpire	1	HGETEX PX with mix of existing and non-existing fields
+unit/hashexpire	1	HGETEX PX -> PERSIST
+unit/hashexpire	1	HGETEX PX on non-exist field
+unit/hashexpire	1	HGETEX PX on non-exist key
+unit/hashexpire	1	HGETEX PX with duplicate field names
+unit/hashexpire	1	HGETEX PX overwrites existing field TTL with bigger value
+unit/hashexpire	1	HGETEX PX overwrites existing field TTL with smaller value
+unit/hashexpire	1	HGETEX EXAT with mix of existing and non-existing fields
+unit/hashexpire	1	HGETEX EXAT -> PERSIST
+unit/hashexpire	1	HGETEX EXAT on non-exist field
+unit/hashexpire	1	HGETEX EXAT on non-exist key
+unit/hashexpire	1	HGETEX EXAT with duplicate field names
+unit/hashexpire	1	HGETEX EXAT overwrites existing field TTL with bigger value
+unit/hashexpire	1	HGETEX EXAT overwrites existing field TTL with smaller value
+unit/hashexpire	1	HGETEX PXAT with mix of existing and non-existing fields
+unit/hashexpire	1	HGETEX PXAT -> PERSIST
+unit/hashexpire	1	HGETEX PXAT on non-exist field
+unit/hashexpire	1	HGETEX PXAT on non-exist key
+unit/hashexpire	1	HGETEX PXAT with duplicate field names
+unit/hashexpire	1	HGETEX PXAT overwrites existing field TTL with bigger value
+unit/hashexpire	1	HGETEX PXAT overwrites existing field TTL with smaller value
+unit/hashexpire	2	HGETEX EX overwrites existing field TTL with bigger value
+unit/hashexpire	2	HGETEX EX overwrites existing field TTL with smaller value
+unit/hashexpire	2	HGETEX PX overwrites existing field TTL with bigger value
+unit/hashexpire	2	HGETEX PX overwrites existing field TTL with smaller value
+unit/hashexpire	2	HGETEX EXAT overwrites existing field TTL with bigger value
+unit/hashexpire	2	HGETEX EXAT overwrites existing field TTL with smaller value
+unit/hashexpire	2	HGETEX PXAT overwrites existing field TTL with bigger value
+unit/hashexpire	2	HGETEX PXAT overwrites existing field TTL with smaller value
+unit/hashexpire	1	HGETEX - verify no change when field does not exist
+unit/hashexpire	1	HGETEX EX- multiple options used (EX + PX)
+unit/hashexpire	1	HGETEX EXAT- multiple options used (EXAT + PXAT)
+unit/hashexpire	1	HGETEX EX- missing TTL value
+unit/hashexpire	1	HGETEX EX- negative TTL
+unit/hashexpire	1	HGETEX EX- non-integer TTL
+unit/hashexpire	1	HGETEX EX- missing FIELDS keyword
+unit/hashexpire	1	HGETEX EX- wrong numfields count (too few fields)
+unit/hashexpire	1	HGETEX EX- wrong numfields count (too many fields)
+unit/hashexpire	1	HGETEX EX- key is wrong type (string instead of hash)
+unit/hashexpire	1	HGETEX EX with FIELDS 0
+unit/hashexpire	1	HGETEX EX with negative numfields
+unit/hashexpire	1	HGETEX EX with missing key
+unit/hashexpire	1	HGETEX PX- missing TTL value
+unit/hashexpire	1	HGETEX PX- negative TTL
+unit/hashexpire	1	HGETEX PX- non-integer TTL
+unit/hashexpire	1	HGETEX PX- missing FIELDS keyword
+unit/hashexpire	1	HGETEX PX- wrong numfields count (too few fields)
+unit/hashexpire	1	HGETEX PX- wrong numfields count (too many fields)
+unit/hashexpire	1	HGETEX PX- key is wrong type (string instead of hash)
+unit/hashexpire	1	HGETEX PX with FIELDS 0
+unit/hashexpire	1	HGETEX PX with negative numfields
+unit/hashexpire	1	HGETEX PX with missing key
+unit/hashexpire	1	HGETEX EXAT- missing TTL value
+unit/hashexpire	1	HGETEX EXAT- negative TTL
+unit/hashexpire	1	HGETEX EXAT- non-integer TTL
+unit/hashexpire	1	HGETEX EXAT- missing FIELDS keyword
+unit/hashexpire	1	HGETEX EXAT- wrong numfields count (too few fields)
+unit/hashexpire	1	HGETEX EXAT- wrong numfields count (too many fields)
+unit/hashexpire	1	HGETEX EXAT- key is wrong type (string instead of hash)
+unit/hashexpire	1	HGETEX EXAT with FIELDS 0
+unit/hashexpire	1	HGETEX EXAT with negative numfields
+unit/hashexpire	1	HGETEX EXAT with missing key
+unit/hashexpire	1	HGETEX PXAT- missing TTL value
+unit/hashexpire	1	HGETEX PXAT- negative TTL
+unit/hashexpire	1	HGETEX PXAT- non-integer TTL
+unit/hashexpire	1	HGETEX PXAT- missing FIELDS keyword
+unit/hashexpire	1	HGETEX PXAT- wrong numfields count (too few fields)
+unit/hashexpire	1	HGETEX PXAT- wrong numfields count (too many fields)
+unit/hashexpire	1	HGETEX PXAT- key is wrong type (string instead of hash)
+unit/hashexpire	1	HGETEX PXAT with FIELDS 0
+unit/hashexpire	1	HGETEX PXAT with negative numfields
+unit/hashexpire	1	HGETEX PXAT with missing key
+unit/hashexpire	1	HGETEX EX generates hexpire keyspace notification
+unit/hashexpire	1	HGETEX EX with multiple fields generates single notification
+unit/hashexpire	1	HGETEX EX on non-existent field generates no notification
+unit/hashexpire	1	HGETEX PX generates hexpire keyspace notification
+unit/hashexpire	1	HGETEX PX with multiple fields generates single notification
+unit/hashexpire	1	HGETEX PX on non-existent field generates no notification
+unit/hashexpire	1	HGETEX EXAT generates hexpire keyspace notification
+unit/hashexpire	1	HGETEX EXAT with multiple fields generates single notification
+unit/hashexpire	1	HGETEX EXAT on non-existent field generates no notification
+unit/hashexpire	1	HGETEX PXAT generates hexpire keyspace notification
+unit/hashexpire	1	HGETEX PXAT with multiple fields generates single notification
+unit/hashexpire	1	HGETEX PXAT on non-existent field generates no notification
+unit/hashexpire	1	HGETEX PERSIST generates hpersist keyspace notification
+unit/hashexpire	1	HGETEX EX 0/past time works correctly with 1 field
+unit/hashexpire	1	HGETEX PX 0/past time works correctly with 1 field
+unit/hashexpire	1	HGETEX EXAT 0/past time works correctly with 1 field
+unit/hashexpire	1	HGETEX PXAT 0/past time works correctly with 1 field
+unit/hashexpire	1	HSETEX KEEPTTL - preserves existing TTL of field
+unit/hashexpire	1	HSETEX EX - FIELDS 0 returns error
+unit/hashexpire	1	HSETEX EX - test negative ttl
+unit/hashexpire	1	HSETEX EX - test non-numeric ttl
+unit/hashexpire	1	HSETEX EX - overwrite field resets TTL
+unit/hashexpire	1	HSETEX EX - test mix of expiring and persistent fields
+unit/hashexpire	1	HSETEX EX - test missing TTL
+unit/hashexpire	1	HSETEX EX - mismatched field/value count
+unit/hashexpire	1	HSETEX EX 0/past time works correctly with 2 fields
+unit/hashexpire	1	HSETEX PX 0/past time works correctly with 2 fields
+unit/hashexpire	1	HSETEX EXAT 0/past time works correctly with 2 fields
+unit/hashexpire	1	HSETEX PXAT 0/past time works correctly with 2 fields
+unit/hashexpire	1	HSETEX PX - test negative ttl
+unit/hashexpire	1	HSETEX PX - test non-numeric ttl
+unit/hashexpire	1	HSETEX PX - overwrite field resets TTL
+unit/hashexpire	1	HSETEX PX - test zero ttl expires immediately
+unit/hashexpire	1	HSETEX PX - test mix of expiring and persistent fields
+unit/hashexpire	1	HSETEX PX - test missing TTL
+unit/hashexpire	1	HSETEX PX - mismatched field/value count
+unit/hashexpire	1	HSETEX NX - non-existing key creates the key
+unit/hashexpire	1	HSETEX NX - existing key blocked
+unit/hashexpire	1	HSETEX XX - existing key updates fields
+unit/hashexpire	1	HSETEX XX - non-existing key blocked
+unit/hashexpire	1	HSETEX EX FNX - set only if none of the fields exist
+unit/hashexpire	1	HSETEX EX FXX - set only if all fields exist
+unit/hashexpire	1	HSETEX PX FNX - partial conflict returns 0
+unit/hashexpire	1	HSETEX PX FXX - one field missing returns 0
+unit/hashexpire	1	HSETEX EX - FNX and FXX conflict error
+unit/hashexpire	1	HSETEX EX - FXX does not create object in case key does not exist
+unit/hashexpire	1	HSETEX EX NX FNX - set only if key missing and fields missing
+unit/hashexpire	1	HSETEX EX NX FXX - key missing blocks all
+unit/hashexpire	1	HSETEX EX XX FNX - set only if key exists and fields missing
+unit/hashexpire	1	HSETEX EX XX FXX - set only if key exists and all fields exist
+unit/hashexpire	1	HSETEX is not replicating validation arguments
+unit/hashexpire	1	HEXPIRE - set TTL on existing field
+unit/hashexpire	1	HEXPIRE - TTL 0 deletes field
+unit/hashexpire	1	HEXPIRE - negative TTL returns error
+unit/hashexpire	1	HEXPIRE - wrong type key returns error
+unit/hashexpire	1	HEXPIRE NX - only set when field has no TTL
+unit/hashexpire	1	HEXPIRE XX - only set when field has TTL
+unit/hashexpire	1	HEXPIRE GT - only set if new TTL > existing TTL
+unit/hashexpire	1	HEXPIRE GT - Do not expire items when expiration in the past
+unit/hashexpire	1	HEXPIRE LT - only set if new TTL < existing TTL
+unit/hashexpire	1	HEXPIRE - refresh TTL with new value
+unit/hashexpire	1	HEXPIRE on a non-existent field (should not create field)
+unit/hashexpire	1	HEXPIRE on a non-existent field (should not issue notifications)
+unit/hashexpire	1	HEXPIRE - conflicting conditions error
+unit/hashexpire	1	HEXPIRE - missing FIELDS error
+unit/hashexpire	1	HEXPIRE - no fields after FIELDS keyword
+unit/hashexpire	1	HEXPIRE - non-integer TTL error
+unit/hashexpire	1	HEXPIRE - non-existing key returns -2
+unit/hashexpire	1	HEXPIRE EX - set TTL on multiple fields
+unit/hashexpire	1	HEXPIRE returns -2 on non-existing key
+unit/hashexpire	1	HEXPIRE - GT condition fails when field has no TTL
+unit/hashexpire	1	HEXPIRE - LT condition succeeds when field has no TTL
+unit/hashexpire	1	HSETEX HEXPIRE 0/past time works correctly with 1 field
+unit/hashexpire	1	HSETEX HPEXPIRE 0/past time works correctly with 1 field
+unit/hashexpire	1	HSETEX HEXPIREAT 0/past time works correctly with 1 field
+unit/hashexpire	1	HSETEX HPEXPIREAT 0/past time works correctly with 1 field
+unit/hashexpire	1	HTTL - persistent field returns -1
+unit/hashexpire	1	HTTL - non-existent field returns -2
+unit/hashexpire	1	HTTL - non-existent key returns -2
+unit/hashexpire	1	HTTL/HPTTL/HEXPIRETIME/HPEXPIRETIME - check for syntax and type errors
+unit/hashexpire	1	HEXPIREAT - set absolute expiry on field
+unit/hashexpire	1	HEXPIREAT - timestamp in past deletes field immediately
+unit/hashexpire	1	HEXPIREAT - set TTL on multiple fields (existing + non-existing)
+unit/hashexpire	1	HEXPIREAT NX - only set when field has no TTL
+unit/hashexpire	1	HEXPIREAT XX - only set when field has TTL
+unit/hashexpire	1	HEXPIREAT GT - only set if new expiry > existing
+unit/hashexpire	1	HEXPIREAT LT - only set if new expiry < existing
+unit/hashexpire	1	HEXPIREAT - refresh TTL with new future timestamp
+unit/hashexpire	1	HEXPIREAT - TTL is accurate via HEXPIRETIME
+unit/hashexpire	1	HEXPIREAT - conflicting options error
+unit/hashexpire	1	HEXPIREAT - missing FIELDS keyword
+unit/hashexpire	1	HEXPIREAT - no fields after FIELDS
+unit/hashexpire	1	HEXPIREAT - non-integer timestamp
+unit/hashexpire	1	HEXPIREAT - non-existing key returns -2
+unit/hashexpire	1	HEXPIRETIME - returns expiry timestamp for single field with TTL
+unit/hashexpire	1	HEXPIRETIME - field has no TTL returns -1
+unit/hashexpire	1	HEXPIRETIME - field does not exist returns -2
+unit/hashexpire	1	HEXPIRETIME - key does not exist returns -2
+unit/hashexpire	1	HEXPIRETIME - multiple fields mixed cases
+unit/hashexpire	1	HEXPIRETIME - no FIELDS keyword
+unit/hashexpire	1	HEXPIRETIME - FIELDS 0
+unit/hashexpire	1	HEXPIRETIME - wrong FIELDS count
+unit/hashexpire	1	HEXPIRETIME - wrong type key
+unit/hashexpire	1	HPEXPIREAT - set absolute expiry with ms precision
+unit/hashexpire	1	HPEXPIREAT - past timestamp deletes field immediately
+unit/hashexpire	1	HPEXPIREAT - non-existent key returns -2
+unit/hashexpire	1	HPEXPIREAT - mixed fields
+unit/hashexpire	1	HPEXPIREAT - GT and LT options with success and failure cases
+unit/hashexpire	1	HPEXPIREAT - invalid inputs
+unit/hashexpire	1	HPEXPIRETIME - check with multiple fields
+unit/hashexpire	1	HPERSIST - wrong type key returns error
+unit/hashexpire	1	HPERSIST - check for syntax and type errors
+unit/hashexpire	1	HPERSIST - field does not exist
+unit/hashexpire	1	HPERSIST - key does not exist
+unit/hashexpire	1	HPERSIST - field exists but no expiration
+unit/hashexpire	1	HPERSIST - field exists with expiration
+unit/hashexpire	1	HPERSIST - multiple fields with mixed state
+unit/hashexpire	1	HPERSIST, then HEXPIRE, check new TTL is set
+unit/hashexpire	1	HRANDFIELD - CASE 1: negative count
+unit/hashexpire	1	HRANDFIELD - CASE 2: The number of requested elements is greater than the number of elements inside the hash
+unit/hashexpire	1	HRANDFIELD - CASE 3: The number of elements inside the hash is not greater than 3 times the number of requested elements
+unit/hashexpire	1	HRANDFIELD - CASE 4: The number of elements inside the hash is greater than 3 times the number of requested elements
+unit/hashexpire	1	COPY Preserves TTLs
+unit/hashexpire	1	HDEL on field with TTL, then re-add and check TTL is gone
+unit/hashexpire	1	expired_fields metric increments by one when single hash field expires
+unit/hashexpire	1	expired_fields metric tracks multiple field expirations with keyspace notifications
+unit/hashexpire	1	Ensure that key-level PERSIST on the key don't affect field TTL
+unit/hashexpire	1	Verify error when hash expire commands num fields is not provided
+unit/hashexpire	1	RESTORE REPLACE clears keys_with_volatile_items tracking
+unit/hashexpire	1	Zero is a valid ttl in HFE
+unit/hashexpire	1	HPEXPIREAT near-2^63 timestamp does not crash on vector->rax split
+unit/hashexpire	1	HPEXPIREAT at LLONG_MAX keeps fields consistent and does not crash
+unit/bitops	1	BITCOUNT against wrong type
+unit/bitops	1	BITCOUNT returns 0 against non existing key
+unit/bitops	1	BITCOUNT returns 0 with out of range indexes
+unit/bitops	1	BITCOUNT returns 0 with negative indexes where start > end
+unit/bitops	1	BITCOUNT against test vector #1
+unit/bitops	1	BITCOUNT against test vector #2
+unit/bitops	1	BITCOUNT against test vector #3
+unit/bitops	1	BITCOUNT against test vector #4
+unit/bitops	1	BITCOUNT against test vector #5
+unit/bitops	1	BITCOUNT fuzzing without start/end
+unit/bitops	1	BITCOUNT fuzzing with start/end
+unit/bitops	1	BITCOUNT with just start
+unit/bitops	1	BITCOUNT with start, end
+unit/bitops	1	BITCOUNT with illegal arguments
+unit/bitops	1	BITCOUNT against non-integer value
+unit/bitops	1	BITCOUNT regression test for github issue #582
+unit/bitops	1	BITCOUNT misaligned prefix
+unit/bitops	1	BITCOUNT misaligned prefix + full words + remainder
+unit/bitops	1	BITOP NOT (empty string)
+unit/bitops	1	BITOP NOT (known string)
+unit/bitops	1	BITOP where dest and target are the same key
+unit/bitops	1	BITOP AND|OR|XOR don't change the string with single input key
+unit/bitops	1	BITOP missing key is considered a stream of zero
+unit/bitops	1	BITOP shorter keys are zero-padded to the key with max length
+unit/bitops	1	BITOP and fuzzing
+unit/bitops	1	BITOP or fuzzing
+unit/bitops	1	BITOP xor fuzzing
+unit/bitops	1	BITOP NOT fuzzing
+unit/bitops	1	BITOP with integer encoded source objects
+unit/bitops	1	BITOP with non string source key
+unit/bitops	1	BITOP with empty string after non empty string (issue #529)
+unit/bitops	1	BITPOS against wrong type
+unit/bitops	1	BITPOS will illegal arguments
+unit/bitops	1	BITPOS against non-integer value
+unit/bitops	1	BITPOS bit=0 with empty key returns 0
+unit/bitops	1	BITPOS bit=1 with empty key returns -1
+unit/bitops	1	BITPOS bit=0 with string less than 1 word works
+unit/bitops	1	BITPOS bit=1 with string less than 1 word works
+unit/bitops	1	BITPOS bit=0 starting at unaligned address
+unit/bitops	1	BITPOS bit=1 starting at unaligned address
+unit/bitops	1	BITPOS bit=0 unaligned+full word+reminder
+unit/bitops	1	BITPOS bit=1 unaligned+full word+reminder
+unit/bitops	1	BITPOS bit=1 returns -1 if string is all 0 bits
+unit/bitops	1	BITPOS bit=0 works with intervals
+unit/bitops	1	BITPOS bit=1 works with intervals
+unit/bitops	1	BITPOS bit=0 changes behavior if end is given
+unit/bitops	1	SETBIT/BITFIELD only increase dirty when the value changed
+unit/bitops	1	BITPOS bit=1 fuzzy testing using SETBIT
+unit/bitops	1	BITPOS bit=0 fuzzy testing using SETBIT
+unit/bitops	1	BITPOS/BITCOUNT fuzzy testing using SETBIT
+unit/other	1	Coverage: HELP commands
+unit/other	1	Coverage: MEMORY MALLOC-STATS
+unit/other	1	Coverage: MEMORY PURGE
+unit/other	1	Coverage: ECHO
+unit/other	1	SAVE - make sure there are all the types as values
+unit/other	1	FUZZ stresser with data model binary
+unit/other	1	FUZZ stresser with data model alpha
+unit/other	1	FUZZ stresser with data model compr
+unit/other	1	SELECT an out of range DB
+unit/other	1	PIPELINING stresser (also a regression for the old epoll bug)
+unit/other	1	APPEND basics
+unit/other	1	APPEND basics, integer encoded values
+unit/other	1	APPEND fuzzing
+unit/other	1	FLUSHDB
+unit/other	1	Perform a final SAVE to leave a clean DB on disk
+unit/other	1	RESET clears client state
+unit/other	1	RESET clears MONITOR state
+unit/other	1	RESET clears and discards MULTI state
+unit/other	1	RESET clears Pub/Sub state
+unit/other	1	RESET clears authenticated state
+unit/other	1	Subcommand syntax error crash (issue #10070)
+unit/other	1	Extended Redis Compatibility config
+unit/keyspace	1	DEL against a single item
+unit/keyspace	1	Vararg DEL
+unit/keyspace	1	Untagged multi-key commands
+unit/keyspace	1	KEYS with pattern
+unit/keyspace	1	KEYS to get all keys
+unit/keyspace	1	DBSIZE
+unit/keyspace	1	KEYS with hashtag
+unit/keyspace	1	DEL all keys
+unit/keyspace	1	KEYS with empty DB
+unit/keyspace	1	EXISTS
+unit/keyspace	1	Zero length value in key. SET/GET/EXISTS
+unit/keyspace	1	Commands pipelining
+unit/keyspace	1	Non existing command
+unit/keyspace	1	RENAME basic usage
+unit/keyspace	1	RENAME source key should no longer exist
+unit/keyspace	1	RENAME against already existing key
+unit/keyspace	1	RENAMENX basic usage
+unit/keyspace	1	RENAMENX against already existing key
+unit/keyspace	1	RENAMENX against already existing key (2)
+unit/keyspace	1	RENAME against non existing source key
+unit/keyspace	1	RENAME where source and dest key are the same (existing)
+unit/keyspace	1	RENAMENX where source and dest key are the same (existing)
+unit/keyspace	1	RENAME where source and dest key are the same (non existing)
+unit/keyspace	1	RENAME with volatile key, should move the TTL as well
+unit/keyspace	1	RENAME with volatile key, should not inherit TTL of target key
+unit/keyspace	1	DEL all keys again (DB 0)
+unit/keyspace	1	DEL all keys again (DB 1)
+unit/keyspace	1	COPY basic usage for string
+unit/keyspace	1	COPY for string does not replace an existing key without REPLACE option
+unit/keyspace	1	COPY for string can replace an existing key with REPLACE option
+unit/keyspace	1	COPY for string ensures that copied data is independent of copying data
+unit/keyspace	1	COPY for string does not copy data to no-integer DB
+unit/keyspace	1	COPY can copy key expire metadata as well
+unit/keyspace	1	COPY does not create an expire if it does not exist
+unit/keyspace	1	COPY basic usage for list - quicklist
+unit/keyspace	1	COPY basic usage for list - listpack
+unit/keyspace	1	COPY basic usage for $type set
+unit/keyspace	2	COPY basic usage for $type set
+unit/keyspace	3	COPY basic usage for $type set
+unit/keyspace	1	COPY basic usage for listpack sorted set
+unit/keyspace	1	COPY basic usage for skiplist sorted set
+unit/keyspace	1	COPY basic usage for listpack hash
+unit/keyspace	1	COPY basic usage for hashtable hash
+unit/keyspace	1	COPY basic usage for stream
+unit/keyspace	1	COPY basic usage for stream-cgroups
+unit/keyspace	1	MOVE basic usage
+unit/keyspace	1	MOVE against key existing in the target DB
+unit/keyspace	1	MOVE against non-integer DB (#1428)
+unit/keyspace	1	MOVE can move key expire metadata as well
+unit/keyspace	1	MOVE does not create an expire if it does not exist
+unit/keyspace	1	SET/GET keys in different DBs
+unit/keyspace	1	RANDOMKEY
+unit/keyspace	1	RANDOMKEY against empty DB
+unit/keyspace	1	RANDOMKEY regression 1
+unit/keyspace	1	KEYS * two times with long key, Github issue #1208
+unit/keyspace	1	Regression for pattern matching long nested loops
+unit/keyspace	1	Coverage: basic SWAPDB test and unhappy path
+unit/keyspace	1	Coverage: SWAPDB and FLUSHDB
+unit/keyspace	1	Regression for pattern matching very long nested loops
+unit/pause	1	Test check paused info in info clients
+unit/pause	1	Test read commands are not blocked by client pause
+unit/pause	1	Test old pause-all takes precedence over new pause-write (less restrictive)
+unit/pause	1	Test new pause time is smaller than old one, then old time preserved
+unit/pause	1	Test write commands are paused by RO
+unit/pause	1	Test special commands are paused by RO
+unit/pause	1	Test read/admin multi-execs are not blocked by pause RO
+unit/pause	1	Test write multi-execs are blocked by pause RO
+unit/pause	1	Test scripts are blocked by pause RO
+unit/pause	1	Test RO scripts are not blocked by pause RO
+unit/pause	1	Test read-only scripts in multi-exec are not blocked by pause RO
+unit/pause	1	Test write scripts in multi-exec are blocked by pause RO
+unit/pause	1	Test may-replicate commands are rejected in RO scripts
+unit/pause	1	Test multiple clients can be queued up and unblocked
+unit/pause	1	Test clients with syntax errors will get responses immediately
+unit/pause	1	Test eviction is skipped during client pause
+unit/pause	1	Test both active and passive expires are skipped during client pause
+unit/pause	1	Test that client pause starts at the end of a transaction
+unit/pause	1	Test the randomkey command will not cause the server to get into an infinite loop during the client pause write
+unit/pause	1	CLIENT UNBLOCK is not allow to unblock client blocked by CLIENT PAUSE
+unit/sort	1	Listpack: SORT BY key
+unit/sort	1	Listpack: SORT BY key with limit
+unit/sort	1	Listpack: SORT BY hash field
+unit/sort	1	Quicklist: SORT BY key
+unit/sort	1	Quicklist: SORT BY key with limit
+unit/sort	1	Quicklist: SORT BY hash field
+unit/sort	1	Big Quicklist: SORT BY key
+unit/sort	1	Big Quicklist: SORT BY key with limit
+unit/sort	1	Big Quicklist: SORT BY hash field
+unit/sort	1	Intset: SORT BY key
+unit/sort	1	Intset: SORT BY key with limit
+unit/sort	1	Intset: SORT BY hash field
+unit/sort	1	Hash table: SORT BY key
+unit/sort	1	Hash table: SORT BY key with limit
+unit/sort	1	Hash table: SORT BY hash field
+unit/sort	1	Big Hash table: SORT BY key
+unit/sort	1	Big Hash table: SORT BY key with limit
+unit/sort	1	Big Hash table: SORT BY hash field
+unit/sort	1	SORT GET #
+unit/sort	1	SORT GET <const>
+unit/sort	1	SORT_RO GET <const>
+unit/sort	1	SORT GET (key and hash) with sanity check
+unit/sort	1	SORT BY key STORE
+unit/sort	1	SORT BY hash field STORE
+unit/sort	1	SORT extracts STORE correctly
+unit/sort	1	SORT_RO get keys
+unit/sort	1	SORT extracts multiple STORE correctly
+unit/sort	1	SORT DESC
+unit/sort	1	SORT ALPHA against integer encoded strings
+unit/sort	1	SORT sorted set
+unit/sort	1	SORT sorted set BY nosort should retain ordering
+unit/sort	1	SORT sorted set BY nosort + LIMIT
+unit/sort	1	SORT sorted set BY nosort works as expected from scripts
+unit/sort	1	SORT sorted set: +inf and -inf handling
+unit/sort	1	SORT regression for issue #19, sorting floats
+unit/sort	1	SORT returns an empty array if the list is empty
+unit/sort	1	SORT with STORE returns zero if result is empty (github issue 224)
+unit/sort	1	SORT with STORE does not create empty lists (github issue 224)
+unit/sort	1	SORT with STORE removes key if result is empty (github issue 227)
+unit/sort	1	SORT with BY <constant> and STORE should still order output
+unit/sort	1	SORT will complain with numerical sorting and bad doubles (1)
+unit/sort	1	SORT will complain with numerical sorting and bad doubles (2)
+unit/sort	1	SORT BY sub-sorts lexicographically if score is the same
+unit/sort	1	SORT GET with pattern ending with just -> does not get hash field
+unit/sort	1	SORT by nosort retains native order for lists
+unit/sort	1	SORT by nosort plus store retains native order for lists
+unit/sort	1	SORT by nosort with limit returns based on original list order
+unit/sort	1	SORT_RO - Successful case
+unit/sort	1	SORT_RO - Cannot run with STORE arg
+unit/sort	1	SORT speed, 100 element list BY key, 100 times
+unit/sort	1	SORT speed, 100 element list BY hash field, 100 times
+unit/sort	1	SORT speed, 100 element list directly, 100 times
+unit/sort	1	SORT speed, 100 element list BY <const>, 100 times
+unit/sort	1	SETRANGE with huge offset
+unit/hyperloglog	1	HyperLogLog self test passes
+unit/hyperloglog	1	PFADD without arguments creates an HLL value
+unit/hyperloglog	1	Approximated cardinality after creation is zero
+unit/hyperloglog	1	PFADD returns 1 when at least 1 reg was modified
+unit/hyperloglog	1	PFADD returns 0 when no reg was modified
+unit/hyperloglog	1	PFADD works with empty string (regression)
+unit/hyperloglog	1	PFCOUNT returns approximated cardinality of set
+unit/hyperloglog	1	HyperLogLogs are promote from sparse to dense
+unit/hyperloglog	1	Change hll-sparse-max-bytes
+unit/hyperloglog	1	Hyperloglog promote to dense well in different hll-sparse-max-bytes
+unit/hyperloglog	1	HyperLogLog sparse encoding stress test
+unit/hyperloglog	1	Corrupted sparse HyperLogLogs are detected: Additional at tail
+unit/hyperloglog	1	Corrupted sparse HyperLogLogs are detected: Broken magic
+unit/hyperloglog	1	Corrupted sparse HyperLogLogs are detected: Invalid encoding
+unit/hyperloglog	1	Corrupted dense HyperLogLogs are detected: Wrong length
+unit/hyperloglog	1	Fuzzing dense/sparse encoding: Server should always detect errors
+unit/hyperloglog	1	PFADD, PFCOUNT, PFMERGE type checking works
+unit/hyperloglog	1	PFMERGE results on the cardinality of union of sets
+unit/hyperloglog	1	PFMERGE on missing source keys will create an empty destkey
+unit/hyperloglog	1	PFMERGE with one empty input key, create an empty destkey
+unit/hyperloglog	1	PFMERGE with one non-empty input key, dest key is actually one of the source keys
+unit/hyperloglog	1	PFMERGE results with simd
+unit/hyperloglog	1	PFCOUNT multiple-keys merge returns cardinality of union #1
+unit/hyperloglog	1	PFCOUNT multiple-keys merge returns cardinality of union #2
+unit/hyperloglog	1	PFDEBUG GETREG returns the HyperLogLog raw registers
+unit/hyperloglog	1	PFADD / PFCOUNT cache invalidation works
+unit/protocol	1	Handle an empty query
+unit/protocol	1	Handle an empty query in pipeline
+unit/protocol	1	Negative multibulk length
+unit/protocol	1	Negative multibulk length in pipeline
+unit/protocol	1	Out of range multibulk length
+unit/protocol	1	Wrong multibulk payload header
+unit/protocol	1	Negative multibulk payload length
+unit/protocol	1	Out of range multibulk payload length
+unit/protocol	1	Non-number multibulk payload length
+unit/protocol	1	Multi bulk request not followed by bulk arguments
+unit/protocol	1	Generic wrong number of args
+unit/protocol	1	Mixing quoted and unquoted strings
+unit/protocol	1	Unbalanced single quotes
+unit/protocol	1	Unbalanced double quotes
+unit/protocol	1	Check CRLF when parsing the querybuf
+unit/protocol	1	Protocol desync regression test #1
+unit/protocol	1	Protocol desync regression test #2
+unit/protocol	1	Protocol desync regression test #3
+unit/protocol	1	Protocol desync regression test #4
+unit/protocol	1	raw protocol response
+unit/protocol	1	raw protocol response - deferred
+unit/protocol	1	raw protocol response - multiline
+unit/protocol	1	test large number of args
+unit/protocol	1	test argument rewriting - issue 9598
+unit/protocol	1	Partial command after blocking command is completed on unblock
+unit/protocol	1	HELLO without protover
+unit/protocol	1	HELLO and availability-zone
+unit/protocol	1	Regression for a crash on zero-length multibulk
+unit/protocol	1	Regression for a crash with blocking ops and pipelining
+unit/tracking	1	Client tracking prefixes memory overhead
+unit/tracking	1	Clients are able to enable tracking and redirect it
+unit/tracking	1	The other connection is able to get invalidations
+unit/tracking	1	The client is now able to disable tracking
+unit/tracking	1	Clients can enable the BCAST mode with the empty prefix
+unit/tracking	1	The connection gets invalidation messages about all the keys
+unit/tracking	1	Clients can enable the BCAST mode with prefixes
+unit/tracking	1	Adding prefixes to BCAST mode works
+unit/tracking	1	Tracking NOLOOP mode in standard mode works
+unit/tracking	1	Tracking NOLOOP mode in BCAST mode works
+unit/tracking	1	Tracking gets notification of expired keys
+unit/tracking	1	HELLO 3 reply is correct
+unit/tracking	1	RESP3 based basic invalidation
+unit/tracking	1	RESP3 tracking redirection
+unit/tracking	1	Invalidations of previous keys can be redirected after switching to RESP3
+unit/tracking	1	Invalidations of new keys can be redirected after switching to RESP3
+unit/tracking	1	Invalid keys should not be tracked for scripts in NOLOOP mode
+unit/tracking	1	Tracking only occurs for scripts when a command calls a read-only command
+unit/tracking	1	RESP3 Client gets tracking-redir-broken push message after cached key changed when rediretion client is terminated
+unit/tracking	1	Different clients can redirect to the same connection
+unit/tracking	1	Different clients using different protocols can track the same key
+unit/tracking	1	No invalidation message when using OPTIN option
+unit/tracking	1	Invalidation message sent when using OPTIN option with CLIENT CACHING yes
+unit/tracking	1	Invalidation message sent when using OPTOUT option
+unit/tracking	1	No invalidation message when using OPTOUT option with CLIENT CACHING no
+unit/tracking	1	Able to redirect to a RESP3 client
+unit/tracking	1	After switching from normal tracking to BCAST mode, no invalidation message is produced for pre-BCAST keys
+unit/tracking	1	BCAST with prefix collisions throw errors
+unit/tracking	1	BCAST self-collision at later index is rejected
+unit/tracking	1	BCAST identical prefix at later index is rejected
+unit/tracking	1	BCAST empty prefix collides with any prefix
+unit/tracking	1	hdel deliver invalidate message after response in the same connection
+unit/tracking	1	Tracking invalidation message is not interleaved with transaction response
+unit/tracking	1	Tracking invalidation message of eviction keys should be before response
+unit/tracking	1	Unblocked BLMOVE gets notification after response
+unit/tracking	1	Tracking gets notification on tracking table key eviction
+unit/tracking	1	Invalidation message received for flushall
+unit/tracking	1	Invalidation message received for flushdb
+unit/tracking	1	Test ASYNC flushall
+unit/tracking	1	flushdb tracking invalidation message is not interleaved with transaction response
+unit/tracking	1	Server is able to evacuate enough keys when num of keys surpasses limit by more than defined initial effort
+unit/tracking	1	Tracking info is correct
+unit/tracking	1	CLIENT GETREDIR provides correct client id
+unit/tracking	1	CLIENT TRACKINGINFO provides reasonable results when tracking off
+unit/tracking	1	CLIENT TRACKINGINFO provides reasonable results when tracking on
+unit/tracking	1	CLIENT TRACKINGINFO provides reasonable results when tracking on with options
+unit/tracking	1	CLIENT TRACKINGINFO provides reasonable results when tracking optin
+unit/tracking	1	CLIENT TRACKINGINFO provides reasonable results when tracking optout
+unit/tracking	1	CLIENT TRACKINGINFO provides reasonable results when tracking bcast mode
+unit/tracking	1	CLIENT TRACKINGINFO provides reasonable results when tracking redir broken
+unit/tracking	1	RESP3 based basic invalidation with client reply off
+unit/tracking	1	RESP2 based basic invalidation with client reply off
+unit/tracking	1	RESP3 based basic redirect invalidation with client reply off
+unit/tracking	1	RESP3 based basic tracking-redir-broken with client reply off
+unit/tracking	1	CLIENT TRACKINGINFO when start
+unit/tracking	1	Coverage: Basic CLIENT CACHING
+unit/tracking	1	Coverage: Basic CLIENT REPLY
+unit/tracking	1	Coverage: Basic CLIENT TRACKINGINFO
+unit/tracking	1	Coverage: Basic CLIENT GETREDIR
+unit/functions	1	FUNCTION - Basic usage
+unit/functions	1	FUNCTION - Load with unknown argument
+unit/functions	1	FUNCTION - Create an already exiting library raise error
+unit/functions	1	FUNCTION - Create an already exiting library raise error (case insensitive)
+unit/functions	1	FUNCTION - Create a library with wrong name format
+unit/functions	1	FUNCTION - Create library with unexisting engine
+unit/functions	1	FUNCTION - Test uncompiled script
+unit/functions	1	FUNCTION - test replace argument
+unit/functions	1	FUNCTION - test function case insensitive
+unit/functions	1	FUNCTION - test replace argument with failure keeps old libraries
+unit/functions	1	FUNCTION - test function delete
+unit/functions	1	FUNCTION - test fcall bad arguments
+unit/functions	1	FUNCTION - test fcall bad number of keys arguments
+unit/functions	1	FUNCTION - test fcall negative number of keys
+unit/functions	1	FUNCTION - test delete on not exiting library
+unit/functions	1	FUNCTION - test function kill when function is not running
+unit/functions	1	FUNCTION - test wrong subcommand
+unit/functions	1	FUNCTION - test flushall and flushdb do not clean functions
+unit/functions	1	FUNCTION - test function dump and restore
+unit/functions	1	FUNCTION - test function dump and restore with flush argument
+unit/functions	1	FUNCTION - test function dump and restore with append argument
+unit/functions	1	FUNCTION - test function dump and restore with replace argument
+unit/functions	1	FUNCTION - test function restore with bad payload do not drop existing functions
+unit/functions	1	FUNCTION - test function restore with wrong number of arguments
+unit/functions	1	FUNCTION - test fcall_ro with write command
+unit/functions	1	FUNCTION - test fcall_ro with read only commands
+unit/functions	1	FUNCTION - test keys and argv
+unit/functions	1	FUNCTION - test command get keys on fcall
+unit/functions	1	FUNCTION - test command get keys on fcall_ro
+unit/functions	1	FUNCTION - test function kill
+unit/functions	1	FUNCTION - test script kill not working on function
+unit/functions	1	FUNCTION - test function kill not working on eval
+unit/functions	1	FUNCTION - test function flush
+unit/functions	1	FUNCTION - test function flush will re-create the lua engine
+unit/functions	1	FUNCTION - test loading function during the flush async
+unit/functions	1	FUNCTION - test function wrong argument
+unit/functions	1	LIBRARIES - test shared function can access default globals
+unit/functions	1	LIBRARIES - usage and code sharing
+unit/functions	1	LIBRARIES - test registration failure revert the entire load
+unit/functions	1	LIBRARIES - test registration function name collision
+unit/functions	1	LIBRARIES - test registration function name collision on same library
+unit/functions	1	LIBRARIES - test registration with no argument
+unit/functions	1	LIBRARIES - test registration with only name
+unit/functions	1	LIBRARIES - test registration with to many arguments
+unit/functions	1	LIBRARIES - test registration with no string name
+unit/functions	1	LIBRARIES - test registration with wrong name format
+unit/functions	1	LIBRARIES - test registration with empty name
+unit/functions	1	LIBRARIES - math.random from function load
+unit/functions	1	LIBRARIES - redis.call from function load
+unit/functions	1	LIBRARIES - redis.setresp from function load
+unit/functions	1	LIBRARIES - redis.set_repl from function load
+unit/functions	1	LIBRARIES - redis.acl_check_cmd from function load
+unit/functions	1	LIBRARIES - malicious access test
+unit/functions	1	LIBRARIES - delete removed all functions on library
+unit/functions	1	LIBRARIES - register function inside a function
+unit/functions	1	LIBRARIES - register library with no functions
+unit/functions	1	LIBRARIES - load timeout
+unit/functions	1	LIBRARIES - verify global protection on the load run
+unit/functions	1	LIBRARIES - named arguments
+unit/functions	1	LIBRARIES - named arguments, bad function name
+unit/functions	1	LIBRARIES - named arguments, bad callback type
+unit/functions	1	LIBRARIES - named arguments, bad description
+unit/functions	1	LIBRARIES - named arguments, unknown argument
+unit/functions	1	LIBRARIES - named arguments, missing function name
+unit/functions	1	LIBRARIES - named arguments, missing callback
+unit/functions	1	FUNCTION - test function restore with function name collision
+unit/functions	1	FUNCTION - test function list with code
+unit/functions	1	FUNCTION - test function list with pattern
+unit/functions	1	FUNCTION - test function list wrong argument
+unit/functions	1	FUNCTION - test function list with bad argument to library name
+unit/functions	1	FUNCTION - test function list withcode multiple times
+unit/functions	1	FUNCTION - test function list libraryname multiple times
+unit/functions	1	FUNCTION - verify OOM on function load and function restore
+unit/functions	1	FUNCTION - verify allow-omm allows running any command
+unit/functions	1	FUNCTION - wrong flags type named arguments
+unit/functions	1	FUNCTION - wrong flag type
+unit/functions	1	FUNCTION - unknown flag
+unit/functions	1	FUNCTION - write script on fcall_ro
+unit/functions	1	FUNCTION - write script with no-writes flag
+unit/functions	1	FUNCTION - deny oom
+unit/functions	1	FUNCTION - deny oom on no-writes function
+unit/functions	1	FUNCTION - valkey version api
+unit/functions	1	FUNCTION - function stats
+unit/functions	1	FUNCTION - function stats delete library
+unit/functions	1	FUNCTION - test function stats on loading failure
+unit/functions	1	FUNCTION - function stats cleaned after flush
+unit/functions	1	FUNCTION - function test empty engine
+unit/functions	1	FUNCTION - function test unknown metadata value
+unit/functions	1	FUNCTION - function test no name
+unit/functions	1	FUNCTION - function test multiple names
+unit/functions	1	FUNCTION - function test name with quotes
+unit/functions	1	FUNCTION - trick global protection 1
+unit/functions	1	FUNCTION - test getmetatable on script load
+unit/violations	1	SORT adds integer field to list
+unit/bitfield	1	BITFIELD signed SET and GET basics
+unit/bitfield	1	BITFIELD unsigned SET and GET basics
+unit/bitfield	1	BITFIELD signed SET and GET together
+unit/bitfield	1	BITFIELD unsigned with SET, GET and INCRBY arguments
+unit/bitfield	1	BITFIELD with only key as argument
+unit/bitfield	1	BITFIELD #<idx> form
+unit/bitfield	1	BITFIELD basic INCRBY form
+unit/bitfield	1	BITFIELD chaining of multiple commands
+unit/bitfield	1	BITFIELD unsigned overflow wrap
+unit/bitfield	1	BITFIELD unsigned overflow sat
+unit/bitfield	1	BITFIELD signed overflow wrap
+unit/bitfield	1	BITFIELD signed overflow sat
+unit/bitfield	1	BITFIELD overflow detection fuzzing
+unit/bitfield	1	BITFIELD overflow wrap fuzzing
+unit/bitfield	1	BITFIELD regression for #3221
+unit/bitfield	1	BITFIELD regression for #3564
+unit/bitfield	1	BITFIELD_RO with only key as argument
+unit/bitfield	1	BITFIELD_RO fails when write option is used
+unit/slowlog	1	SLOWLOG - check that it starts with an empty log
+unit/slowlog	1	SLOWLOG - zero max length is correctly handled
+unit/slowlog	1	SLOWLOG - max entries is correctly handled
+unit/slowlog	1	SLOWLOG - GET optional argument to limit output len works
+unit/slowlog	1	SLOWLOG - RESET subcommand works
+unit/slowlog	1	SLOWLOG - Certain commands are omitted that contain sensitive information
+unit/slowlog	1	SLOWLOG - Some commands can redact sensitive fields
+unit/slowlog	1	SLOWLOG - Rewritten commands are logged as their original command
+unit/slowlog	1	SLOWLOG - commands with too many arguments are trimmed
+unit/slowlog	1	SLOWLOG - too long arguments are trimmed
+unit/slowlog	1	SLOWLOG - count must be >= -1
+unit/slowlog	1	SLOWLOG - get all slow logs
+unit/slowlog	1	SLOWLOG - blocking command is reported only after unblocked
+unit/slowlog	1	SLOWLOG - the commands in script are recorded normally - is_eval: 0
+unit/slowlog	1	SLOWLOG - the commands in script are recorded normally - is_eval: 1
+unit/pubsub	1	Pub/Sub PING on RESP2
+unit/pubsub	1	Pub/Sub PING on RESP3
+unit/pubsub	1	PUBLISH/SUBSCRIBE basics
+unit/pubsub	1	PUBLISH/SUBSCRIBE with two clients
+unit/pubsub	1	PUBLISH/SUBSCRIBE after UNSUBSCRIBE without arguments
+unit/pubsub	1	SUBSCRIBE to one channel more than once
+unit/pubsub	1	UNSUBSCRIBE from non-subscribed channels
+unit/pubsub	1	PUBLISH/PSUBSCRIBE basics
+unit/pubsub	1	PUBLISH/PSUBSCRIBE with two clients
+unit/pubsub	1	PUBLISH/PSUBSCRIBE after PUNSUBSCRIBE without arguments
+unit/pubsub	1	PubSub messages with CLIENT REPLY OFF
+unit/pubsub	1	PUNSUBSCRIBE from non-subscribed channels
+unit/pubsub	1	NUMSUB returns numbers, not strings (#1561)
+unit/pubsub	1	NUMPATs returns the number of unique patterns
+unit/pubsub	1	Mix SUBSCRIBE and PSUBSCRIBE
+unit/pubsub	1	PUNSUBSCRIBE and UNSUBSCRIBE should always reply
+unit/pubsub	1	Keyspace notifications: we receive keyspace notifications
+unit/pubsub	1	Keyspace notifications: we receive keyevent notifications
+unit/pubsub	1	Keyspace notifications: we can receive both kind of events
+unit/pubsub	1	Keyspace notifications: we are able to mask events
+unit/pubsub	1	Keyspace notifications: general events test
+unit/pubsub	1	Keyspace notifications: list events test
+unit/pubsub	1	Keyspace notifications: set events test
+unit/pubsub	1	Keyspace notifications: zset events test
+unit/pubsub	1	Keyspace notifications: hash events test
+unit/pubsub	1	Keyspace notifications: stream events test
+unit/pubsub	1	Keyspace notifications: expired events (triggered expire)
+unit/pubsub	1	Keyspace notifications: expired events (background expire)
+unit/pubsub	1	Keyspace notification: expired event (Expiration time is already expired)
+unit/pubsub	1	Keyspace notifications: evicted events
+unit/pubsub	1	Keyspace notifications: test CONFIG GET/SET of event flags
+unit/pubsub	1	Keyspace notifications: new key test
+unit/pubsub	1	publish to self inside multi
+unit/pubsub	1	publish to self inside script
+unit/pubsub	1	unsubscribe inside multi, and publish to self
+unit/pubsub	1	RESP3 publish to self keeps push frame contiguous under copy avoidance
+unit/quit	1	QUIT returns OK
+unit/quit	1	Pipelined commands after QUIT must not be executed
+unit/quit	1	Pipelined commands after QUIT that exceed read buffer size
+unit/scripting	1	EVAL - Does Lua interpreter replies to our requests?
+unit/scripting	1	EVAL - Return _G
+unit/scripting	1	EVAL - Return table with a metatable that raise error
+unit/scripting	1	EVAL - Return table with a metatable that call server
+unit/scripting	1	EVAL - Lua integer -> Redis protocol type conversion
+unit/scripting	1	EVAL - Lua string -> Redis protocol type conversion
+unit/scripting	1	EVAL - Lua true boolean -> Redis protocol type conversion
+unit/scripting	1	EVAL - Lua false boolean -> Redis protocol type conversion
+unit/scripting	1	EVAL - Lua status code reply -> Redis protocol type conversion
+unit/scripting	1	EVAL - Lua error reply -> Redis protocol type conversion
+unit/scripting	1	EVAL - Lua table -> Redis protocol type conversion
+unit/scripting	1	EVAL - Are the KEYS and ARGV arrays populated correctly?
+unit/scripting	1	EVAL - is Lua able to call Redis API?
+unit/scripting	1	EVAL - Redis integer -> Lua type conversion
+unit/scripting	1	EVAL - Lua number -> Redis integer conversion
+unit/scripting	1	EVAL - Redis bulk -> Lua type conversion
+unit/scripting	1	EVAL - Redis multi bulk -> Lua type conversion
+unit/scripting	1	EVAL - Redis status reply -> Lua type conversion
+unit/scripting	1	EVAL - Redis error reply -> Lua type conversion
+unit/scripting	1	EVAL - Redis nil bulk reply -> Lua type conversion
+unit/scripting	1	EVAL - Is the Lua client using the currently selected DB?
+unit/scripting	1	EVAL - SELECT inside Lua should not affect the caller
+unit/scripting	1	EVAL - Scripts do not block on blpop command
+unit/scripting	1	EVAL - Scripts do not block on brpop command
+unit/scripting	1	EVAL - Scripts do not block on brpoplpush command
+unit/scripting	1	EVAL - Scripts do not block on blmove command
+unit/scripting	1	EVAL - Scripts do not block on bzpopmin command
+unit/scripting	1	EVAL - Scripts do not block on bzpopmax command
+unit/scripting	1	EVAL - Scripts do not block on wait
+unit/scripting	1	EVAL - Scripts do not block on waitaof
+unit/scripting	1	EVAL - Scripts do not block on XREAD with BLOCK option
+unit/scripting	1	EVAL - Scripts do not block on XREADGROUP with BLOCK option
+unit/scripting	1	EVAL - Scripts do not block on XREAD with BLOCK option -- non empty stream
+unit/scripting	1	EVAL - Scripts do not block on XREADGROUP with BLOCK option -- non empty stream
+unit/scripting	1	EVAL - Scripts can run non-deterministic commands
+unit/scripting	1	EVAL - No arguments to redis.call/pcall is considered an error
+unit/scripting	1	EVAL - redis.call variant raises a Lua error on Redis cmd error (1)
+unit/scripting	2	EVAL - redis.call variant raises a Lua error on Redis cmd error (1)
+unit/scripting	3	EVAL - redis.call variant raises a Lua error on Redis cmd error (1)
+unit/scripting	1	EVAL - JSON numeric decoding
+unit/scripting	1	EVAL - JSON string decoding
+unit/scripting	1	EVAL - JSON smoke test
+unit/scripting	1	EVAL - cmsgpack can pack double?
+unit/scripting	1	EVAL - cmsgpack can pack negative int64?
+unit/scripting	1	EVAL - cmsgpack pack/unpack smoke test
+unit/scripting	1	EVAL - cmsgpack can pack and unpack circular references?
+unit/scripting	1	EVAL - Numerical sanity check from bitop
+unit/scripting	1	EVAL - Verify minimal bitop functionality
+unit/scripting	1	EVAL - Able to parse trailing comments
+unit/scripting	1	EVAL_RO - Successful case
+unit/scripting	1	EVAL_RO - Cannot run write commands
+unit/scripting	1	redis.sha1hex() implementation
+unit/scripting	1	Measures elapsed time os.clock()
+unit/scripting	1	Prohibit dangerous lua methods in sandbox
+unit/scripting	1	Verify execution of prohibit dangerous Lua methods will fail
+unit/scripting	1	Globals protection reading an undeclared global variable
+unit/scripting	1	Globals protection setting an undeclared global*
+unit/scripting	1	lua bit.tohex bug
+unit/scripting	1	Test an example script DECR_IF_GT
+unit/scripting	1	EVAL does not leak in the Lua stack
+unit/scripting	1	Call Redis command with many args from Lua (issue #1764)
+unit/scripting	1	Number conversion precision test (issue #1118)
+unit/scripting	1	String containing number precision test (regression of issue #1118)
+unit/scripting	1	Verify negative arg count is error instead of crash (issue #1842)
+unit/scripting	1	Scripts can handle commands with incorrect arity
+unit/scripting	1	Lua-emitted errors carry the ERR prefix (issue #3663)
+unit/scripting	1	Correct handling of reused argv (issue #1939)
+unit/scripting	1	Functions in the Redis namespace are able to report errors
+unit/scripting	1	CLUSTER RESET can not be invoke from within a script
+unit/scripting	1	Script with RESP3 map
+unit/scripting	1	Script return recursive object
+unit/scripting	1	Script check unpack with massive arguments
+unit/scripting	1	Script read key with expiration set
+unit/scripting	1	Script del key with expiration set
+unit/scripting	1	Script ACL check
+unit/scripting	1	Binary code loading failed
+unit/scripting	1	Try trick global protection 1
+unit/scripting	1	Try trick global protection 2
+unit/scripting	1	Try trick global protection 3
+unit/scripting	1	Try trick global protection 4
+unit/scripting	1	Try trick readonly table on valkey table
+unit/scripting	1	Try trick readonly table on json table
+unit/scripting	1	Try trick readonly table on cmsgpack table
+unit/scripting	1	Try trick readonly table on bit table
+unit/scripting	1	Test loadfile are not available
+unit/scripting	1	Test dofile are not available
+unit/scripting	1	Test print are not available
+unit/scripting	1	Timedout read-only scripts can be killed by SCRIPT KILL
+unit/scripting	1	Timedout read-only scripts can be killed by SCRIPT KILL even when use pcall
+unit/scripting	1	Timedout script does not cause a false dead client
+unit/scripting	1	Timedout script link is still usable after Lua returns
+unit/scripting	2	EVAL - Does Lua interpreter replies to our requests?
+unit/scripting	2	EVAL - Return _G
+unit/scripting	2	EVAL - Return table with a metatable that raise error
+unit/scripting	2	EVAL - Return table with a metatable that call server
+unit/scripting	2	EVAL - Lua integer -> Redis protocol type conversion
+unit/scripting	2	EVAL - Lua string -> Redis protocol type conversion
+unit/scripting	2	EVAL - Lua true boolean -> Redis protocol type conversion
+unit/scripting	2	EVAL - Lua false boolean -> Redis protocol type conversion
+unit/scripting	2	EVAL - Lua status code reply -> Redis protocol type conversion
+unit/scripting	2	EVAL - Lua error reply -> Redis protocol type conversion
+unit/scripting	2	EVAL - Lua table -> Redis protocol type conversion
+unit/scripting	2	EVAL - Are the KEYS and ARGV arrays populated correctly?
+unit/scripting	2	EVAL - is Lua able to call Redis API?
+unit/scripting	2	EVAL - Redis integer -> Lua type conversion
+unit/scripting	2	EVAL - Lua number -> Redis integer conversion
+unit/scripting	2	EVAL - Redis bulk -> Lua type conversion
+unit/scripting	2	EVAL - Redis multi bulk -> Lua type conversion
+unit/scripting	2	EVAL - Redis status reply -> Lua type conversion
+unit/scripting	2	EVAL - Redis error reply -> Lua type conversion
+unit/scripting	2	EVAL - Redis nil bulk reply -> Lua type conversion
+unit/scripting	2	EVAL - Is the Lua client using the currently selected DB?
+unit/scripting	2	EVAL - SELECT inside Lua should not affect the caller
+unit/scripting	2	EVAL - Scripts do not block on blpop command
+unit/scripting	2	EVAL - Scripts do not block on brpop command
+unit/scripting	2	EVAL - Scripts do not block on brpoplpush command
+unit/scripting	2	EVAL - Scripts do not block on blmove command
+unit/scripting	2	EVAL - Scripts do not block on bzpopmin command
+unit/scripting	2	EVAL - Scripts do not block on bzpopmax command
+unit/scripting	2	EVAL - Scripts do not block on wait
+unit/scripting	2	EVAL - Scripts do not block on waitaof
+unit/scripting	2	EVAL - Scripts do not block on XREAD with BLOCK option
+unit/scripting	2	EVAL - Scripts do not block on XREADGROUP with BLOCK option
+unit/scripting	2	EVAL - Scripts do not block on XREAD with BLOCK option -- non empty stream
+unit/scripting	2	EVAL - Scripts do not block on XREADGROUP with BLOCK option -- non empty stream
+unit/scripting	2	EVAL - Scripts can run non-deterministic commands
+unit/scripting	2	EVAL - No arguments to redis.call/pcall is considered an error
+unit/scripting	4	EVAL - redis.call variant raises a Lua error on Redis cmd error (1)
+unit/scripting	5	EVAL - redis.call variant raises a Lua error on Redis cmd error (1)
+unit/scripting	6	EVAL - redis.call variant raises a Lua error on Redis cmd error (1)
+unit/scripting	2	EVAL - JSON numeric decoding
+unit/scripting	2	EVAL - JSON string decoding
+unit/scripting	2	EVAL - JSON smoke test
+unit/scripting	2	EVAL - cmsgpack can pack double?
+unit/scripting	2	EVAL - cmsgpack can pack negative int64?
+unit/scripting	2	EVAL - cmsgpack pack/unpack smoke test
+unit/scripting	2	EVAL - cmsgpack can pack and unpack circular references?
+unit/scripting	2	EVAL - Numerical sanity check from bitop
+unit/scripting	2	EVAL - Verify minimal bitop functionality
+unit/scripting	2	EVAL - Able to parse trailing comments
+unit/scripting	2	EVAL_RO - Successful case
+unit/scripting	2	EVAL_RO - Cannot run write commands
+unit/scripting	2	redis.sha1hex() implementation
+unit/scripting	2	Measures elapsed time os.clock()
+unit/scripting	2	Prohibit dangerous lua methods in sandbox
+unit/scripting	2	Verify execution of prohibit dangerous Lua methods will fail
+unit/scripting	2	Globals protection reading an undeclared global variable
+unit/scripting	2	Globals protection setting an undeclared global*
+unit/scripting	2	lua bit.tohex bug
+unit/scripting	2	Test an example script DECR_IF_GT
+unit/scripting	2	EVAL does not leak in the Lua stack
+unit/scripting	2	Call Redis command with many args from Lua (issue #1764)
+unit/scripting	2	Number conversion precision test (issue #1118)
+unit/scripting	2	String containing number precision test (regression of issue #1118)
+unit/scripting	2	Verify negative arg count is error instead of crash (issue #1842)
+unit/scripting	2	Scripts can handle commands with incorrect arity
+unit/scripting	2	Lua-emitted errors carry the ERR prefix (issue #3663)
+unit/scripting	2	Correct handling of reused argv (issue #1939)
+unit/scripting	2	Functions in the Redis namespace are able to report errors
+unit/scripting	2	CLUSTER RESET can not be invoke from within a script
+unit/scripting	2	Script with RESP3 map
+unit/scripting	2	Script return recursive object
+unit/scripting	2	Script check unpack with massive arguments
+unit/scripting	2	Script read key with expiration set
+unit/scripting	2	Script del key with expiration set
+unit/scripting	2	Script ACL check
+unit/scripting	2	Binary code loading failed
+unit/scripting	2	Try trick global protection 1
+unit/scripting	2	Try trick global protection 2
+unit/scripting	2	Try trick global protection 3
+unit/scripting	2	Try trick global protection 4
+unit/scripting	2	Try trick readonly table on valkey table
+unit/scripting	2	Try trick readonly table on json table
+unit/scripting	2	Try trick readonly table on cmsgpack table
+unit/scripting	2	Try trick readonly table on bit table
+unit/scripting	2	Test loadfile are not available
+unit/scripting	2	Test dofile are not available
+unit/scripting	2	Test print are not available
+unit/scripting	2	Timedout read-only scripts can be killed by SCRIPT KILL
+unit/scripting	2	Timedout read-only scripts can be killed by SCRIPT KILL even when use pcall
+unit/scripting	2	Timedout script does not cause a false dead client
+unit/scripting	2	Timedout script link is still usable after Lua returns
+unit/scripting	3	EVAL - Does Lua interpreter replies to our requests?
+unit/scripting	3	EVAL - Return _G
+unit/scripting	3	EVAL - Return table with a metatable that raise error
+unit/scripting	3	EVAL - Return table with a metatable that call server
+unit/scripting	3	EVAL - Lua integer -> Redis protocol type conversion
+unit/scripting	3	EVAL - Lua string -> Redis protocol type conversion
+unit/scripting	3	EVAL - Lua true boolean -> Redis protocol type conversion
+unit/scripting	3	EVAL - Lua false boolean -> Redis protocol type conversion
+unit/scripting	3	EVAL - Lua status code reply -> Redis protocol type conversion
+unit/scripting	3	EVAL - Lua error reply -> Redis protocol type conversion
+unit/scripting	3	EVAL - Lua table -> Redis protocol type conversion
+unit/scripting	3	EVAL - Are the KEYS and ARGV arrays populated correctly?
+unit/scripting	3	EVAL - is Lua able to call Redis API?
+unit/scripting	3	EVAL - Redis integer -> Lua type conversion
+unit/scripting	3	EVAL - Lua number -> Redis integer conversion
+unit/scripting	3	EVAL - Redis bulk -> Lua type conversion
+unit/scripting	3	EVAL - Redis multi bulk -> Lua type conversion
+unit/scripting	3	EVAL - Redis status reply -> Lua type conversion
+unit/scripting	3	EVAL - Redis error reply -> Lua type conversion
+unit/scripting	3	EVAL - Redis nil bulk reply -> Lua type conversion
+unit/scripting	3	EVAL - Is the Lua client using the currently selected DB?
+unit/scripting	3	EVAL - SELECT inside Lua should not affect the caller
+unit/scripting	3	EVAL - Scripts do not block on blpop command
+unit/scripting	3	EVAL - Scripts do not block on brpop command
+unit/scripting	3	EVAL - Scripts do not block on brpoplpush command
+unit/scripting	3	EVAL - Scripts do not block on blmove command
+unit/scripting	3	EVAL - Scripts do not block on bzpopmin command
+unit/scripting	3	EVAL - Scripts do not block on bzpopmax command
+unit/scripting	3	EVAL - Scripts do not block on wait
+unit/scripting	3	EVAL - Scripts do not block on waitaof
+unit/scripting	3	EVAL - Scripts do not block on XREAD with BLOCK option
+unit/scripting	3	EVAL - Scripts do not block on XREADGROUP with BLOCK option
+unit/scripting	3	EVAL - Scripts do not block on XREAD with BLOCK option -- non empty stream
+unit/scripting	3	EVAL - Scripts do not block on XREADGROUP with BLOCK option -- non empty stream
+unit/scripting	3	EVAL - Scripts can run non-deterministic commands
+unit/scripting	3	EVAL - No arguments to redis.call/pcall is considered an error
+unit/scripting	7	EVAL - redis.call variant raises a Lua error on Redis cmd error (1)
+unit/scripting	8	EVAL - redis.call variant raises a Lua error on Redis cmd error (1)
+unit/scripting	9	EVAL - redis.call variant raises a Lua error on Redis cmd error (1)
+unit/scripting	3	EVAL - JSON numeric decoding
+unit/scripting	3	EVAL - JSON string decoding
+unit/scripting	3	EVAL - JSON smoke test
+unit/scripting	3	EVAL - cmsgpack can pack double?
+unit/scripting	3	EVAL - cmsgpack can pack negative int64?
+unit/scripting	3	EVAL - cmsgpack pack/unpack smoke test
+unit/scripting	3	EVAL - cmsgpack can pack and unpack circular references?
+unit/scripting	3	EVAL - Numerical sanity check from bitop
+unit/scripting	3	EVAL - Verify minimal bitop functionality
+unit/scripting	3	EVAL - Able to parse trailing comments
+unit/scripting	3	EVAL_RO - Successful case
+unit/scripting	3	EVAL_RO - Cannot run write commands
+unit/scripting	3	redis.sha1hex() implementation
+unit/scripting	3	Measures elapsed time os.clock()
+unit/scripting	3	Prohibit dangerous lua methods in sandbox
+unit/scripting	3	Verify execution of prohibit dangerous Lua methods will fail
+unit/scripting	3	Globals protection reading an undeclared global variable
+unit/scripting	3	Globals protection setting an undeclared global*
+unit/scripting	3	lua bit.tohex bug
+unit/scripting	3	Test an example script DECR_IF_GT
+unit/scripting	3	EVAL does not leak in the Lua stack
+unit/scripting	3	Call Redis command with many args from Lua (issue #1764)
+unit/scripting	3	Number conversion precision test (issue #1118)
+unit/scripting	3	String containing number precision test (regression of issue #1118)
+unit/scripting	3	Verify negative arg count is error instead of crash (issue #1842)
+unit/scripting	3	Scripts can handle commands with incorrect arity
+unit/scripting	3	Lua-emitted errors carry the ERR prefix (issue #3663)
+unit/scripting	3	Correct handling of reused argv (issue #1939)
+unit/scripting	3	Functions in the Redis namespace are able to report errors
+unit/scripting	3	CLUSTER RESET can not be invoke from within a script
+unit/scripting	3	Script with RESP3 map
+unit/scripting	3	Script return recursive object
+unit/scripting	3	Script check unpack with massive arguments
+unit/scripting	3	Script read key with expiration set
+unit/scripting	3	Script del key with expiration set
+unit/scripting	3	Script ACL check
+unit/scripting	3	Binary code loading failed
+unit/scripting	3	Try trick global protection 1
+unit/scripting	3	Try trick global protection 2
+unit/scripting	3	Try trick global protection 3
+unit/scripting	3	Try trick global protection 4
+unit/scripting	3	Try trick readonly table on valkey table
+unit/scripting	3	Try trick readonly table on json table
+unit/scripting	3	Try trick readonly table on cmsgpack table
+unit/scripting	3	Try trick readonly table on bit table
+unit/scripting	3	Test loadfile are not available
+unit/scripting	3	Test dofile are not available
+unit/scripting	3	Test print are not available
+unit/scripting	3	Timedout read-only scripts can be killed by SCRIPT KILL
+unit/scripting	3	Timedout read-only scripts can be killed by SCRIPT KILL even when use pcall
+unit/scripting	3	Timedout script does not cause a false dead client
+unit/scripting	3	Timedout script link is still usable after Lua returns
+unit/scripting	1	Script - disallow write on OOM
+unit/scripting	4	EVAL - Does Lua interpreter replies to our requests?
+unit/scripting	4	EVAL - Return _G
+unit/scripting	4	EVAL - Return table with a metatable that raise error
+unit/scripting	4	EVAL - Return table with a metatable that call server
+unit/scripting	4	EVAL - Lua integer -> Redis protocol type conversion
+unit/scripting	4	EVAL - Lua string -> Redis protocol type conversion
+unit/scripting	4	EVAL - Lua true boolean -> Redis protocol type conversion
+unit/scripting	4	EVAL - Lua false boolean -> Redis protocol type conversion
+unit/scripting	4	EVAL - Lua status code reply -> Redis protocol type conversion
+unit/scripting	4	EVAL - Lua error reply -> Redis protocol type conversion
+unit/scripting	4	EVAL - Lua table -> Redis protocol type conversion
+unit/scripting	4	EVAL - Are the KEYS and ARGV arrays populated correctly?
+unit/scripting	4	EVAL - is Lua able to call Redis API?
+unit/scripting	1	EVALSHA - Can we call a SHA1 if already defined?
+unit/scripting	1	EVALSHA_RO - Can we call a SHA1 if already defined?
+unit/scripting	1	EVALSHA - Can we call a SHA1 in uppercase?
+unit/scripting	1	EVALSHA - Do we get an error on invalid SHA1?
+unit/scripting	1	EVALSHA - Do we get an error on non defined SHA1?
+unit/scripting	4	EVAL - Redis integer -> Lua type conversion
+unit/scripting	4	EVAL - Lua number -> Redis integer conversion
+unit/scripting	4	EVAL - Redis bulk -> Lua type conversion
+unit/scripting	4	EVAL - Redis multi bulk -> Lua type conversion
+unit/scripting	4	EVAL - Redis status reply -> Lua type conversion
+unit/scripting	4	EVAL - Redis error reply -> Lua type conversion
+unit/scripting	4	EVAL - Redis nil bulk reply -> Lua type conversion
+unit/scripting	4	EVAL - Is the Lua client using the currently selected DB?
+unit/scripting	4	EVAL - SELECT inside Lua should not affect the caller
+unit/scripting	4	EVAL - Scripts do not block on blpop command
+unit/scripting	4	EVAL - Scripts do not block on brpop command
+unit/scripting	4	EVAL - Scripts do not block on brpoplpush command
+unit/scripting	4	EVAL - Scripts do not block on blmove command
+unit/scripting	4	EVAL - Scripts do not block on bzpopmin command
+unit/scripting	4	EVAL - Scripts do not block on bzpopmax command
+unit/scripting	4	EVAL - Scripts do not block on wait
+unit/scripting	4	EVAL - Scripts do not block on waitaof
+unit/scripting	4	EVAL - Scripts do not block on XREAD with BLOCK option
+unit/scripting	4	EVAL - Scripts do not block on XREADGROUP with BLOCK option
+unit/scripting	4	EVAL - Scripts do not block on XREAD with BLOCK option -- non empty stream
+unit/scripting	4	EVAL - Scripts do not block on XREADGROUP with BLOCK option -- non empty stream
+unit/scripting	4	EVAL - Scripts can run non-deterministic commands
+unit/scripting	4	EVAL - No arguments to redis.call/pcall is considered an error
+unit/scripting	10	EVAL - redis.call variant raises a Lua error on Redis cmd error (1)
+unit/scripting	11	EVAL - redis.call variant raises a Lua error on Redis cmd error (1)
+unit/scripting	12	EVAL - redis.call variant raises a Lua error on Redis cmd error (1)
+unit/scripting	4	EVAL - JSON numeric decoding
+unit/scripting	4	EVAL - JSON string decoding
+unit/scripting	4	EVAL - JSON smoke test
+unit/scripting	4	EVAL - cmsgpack can pack double?
+unit/scripting	4	EVAL - cmsgpack can pack negative int64?
+unit/scripting	4	EVAL - cmsgpack pack/unpack smoke test
+unit/scripting	4	EVAL - cmsgpack can pack and unpack circular references?
+unit/scripting	4	EVAL - Numerical sanity check from bitop
+unit/scripting	4	EVAL - Verify minimal bitop functionality
+unit/scripting	4	EVAL - Able to parse trailing comments
+unit/scripting	4	EVAL_RO - Successful case
+unit/scripting	4	EVAL_RO - Cannot run write commands
+unit/scripting	1	SCRIPTING FLUSH - is able to clear the scripts cache?
+unit/scripting	1	EVAL - Test table unpack with invalid indexes
+unit/scripting	1	Try trick readonly table on basic types metatable
+unit/scripting	1	SCRIPTING FLUSH ASYNC
+unit/scripting	1	SCRIPT EXISTS - can detect already defined scripts?
+unit/scripting	1	SCRIPT LOAD - is able to register scripts in the scripting cache
+unit/scripting	1	SCRIPT SHOW - is able to dump scripts from the scripting cache
+unit/scripting	1	SCRIPT SHOW - wrong sha1 length or invalid sha1 char return noscript error
+unit/scripting	1	SCRIPT SHOW - script not exist return noscript error
+unit/scripting	1	SORT is normally not alpha re-ordered for the scripting engine
+unit/scripting	1	SORT BY <constant> output gets ordered for scripting
+unit/scripting	1	SORT BY <constant> with GET gets ordered for scripting
+unit/scripting	4	redis.sha1hex() implementation
+unit/scripting	4	Measures elapsed time os.clock()
+unit/scripting	4	Prohibit dangerous lua methods in sandbox
+unit/scripting	4	Verify execution of prohibit dangerous Lua methods will fail
+unit/scripting	4	Globals protection reading an undeclared global variable
+unit/scripting	4	Globals protection setting an undeclared global*
+unit/scripting	4	lua bit.tohex bug
+unit/scripting	4	Test an example script DECR_IF_GT
+unit/scripting	1	random numbers are random now
+unit/scripting	1	Scripting engine PRNG can be seeded correctly
+unit/scripting	4	EVAL does not leak in the Lua stack
+unit/scripting	1	SPOP: We can call scripts rewriting client->argv from Lua
+unit/scripting	1	MGET: mget shouldn't be propagated in Lua
+unit/scripting	1	EXPIRE: We can call scripts rewriting client->argv from Lua
+unit/scripting	1	INCRBYFLOAT: We can call scripts expanding client->argv from Lua
+unit/scripting	4	Call Redis command with many args from Lua (issue #1764)
+unit/scripting	4	Number conversion precision test (issue #1118)
+unit/scripting	4	String containing number precision test (regression of issue #1118)
+unit/scripting	4	Verify negative arg count is error instead of crash (issue #1842)
+unit/scripting	4	Scripts can handle commands with incorrect arity
+unit/scripting	4	Lua-emitted errors carry the ERR prefix (issue #3663)
+unit/scripting	4	Correct handling of reused argv (issue #1939)
+unit/scripting	4	Functions in the Redis namespace are able to report errors
+unit/scripting	4	CLUSTER RESET can not be invoke from within a script
+unit/scripting	4	Script with RESP3 map
+unit/scripting	4	Script return recursive object
+unit/scripting	4	Script check unpack with massive arguments
+unit/scripting	4	Script read key with expiration set
+unit/scripting	4	Script del key with expiration set
+unit/scripting	4	Script ACL check
+unit/scripting	4	Binary code loading failed
+unit/scripting	4	Try trick global protection 1
+unit/scripting	4	Try trick global protection 2
+unit/scripting	4	Try trick global protection 3
+unit/scripting	4	Try trick global protection 4
+unit/scripting	4	Try trick readonly table on valkey table
+unit/scripting	4	Try trick readonly table on json table
+unit/scripting	4	Try trick readonly table on cmsgpack table
+unit/scripting	4	Try trick readonly table on bit table
+unit/scripting	4	Test loadfile are not available
+unit/scripting	4	Test dofile are not available
+unit/scripting	4	Test print are not available
+unit/scripting	4	Timedout read-only scripts can be killed by SCRIPT KILL
+unit/scripting	4	Timedout read-only scripts can be killed by SCRIPT KILL even when use pcall
+unit/scripting	4	Timedout script does not cause a false dead client
+unit/scripting	4	Timedout script link is still usable after Lua returns
+unit/scripting	1	Shebang support for lua engine
+unit/scripting	1	Unknown shebang option
+unit/scripting	1	Unknown shebang flag
+unit/scripting	1	allow-oom shebang flag
+unit/scripting	1	no-writes shebang flag
+unit/scripting	1	not enough good replicas
+unit/scripting	1	reject script do not cause a Lua stack leak
+unit/scripting	1	Consistent eval error reporting
+unit/scripting	1	LUA redis.error_reply API
+unit/scripting	1	LUA redis.error_reply API with empty string
+unit/scripting	1	LUA redis.status_reply API
+unit/scripting	1	LUA redis.error_reply API sanitation
+unit/scripting	1	LUA error function API sanitation
+unit/scripting	1	LUA test pcall
+unit/scripting	1	LUA test pcall with error
+unit/scripting	1	LUA test pcall with non string/integer arg
+unit/scripting	1	LUA test trim string as expected
+unit/scripting	1	EVAL - Scripts support NULL byte
+unit/scripting	1	EVAL - explicit error() call handling
+unit/scripting	1	EVAL - SELECT inside script affects subsequent commands in same script
+unit/scripting	1	Don't stop the dirty scripts when an OOM occurs midway through execution
+unit/scripting	1	Stop the non-dirty scripts when an OOM occurs midway through execution
+unit/scan	1	{standalone} SCAN basic
+unit/scan	1	{standalone} SCAN COUNT
+unit/scan	1	{standalone} SCAN MATCH
+unit/scan	1	{standalone} SCAN TYPE
+unit/scan	1	{standalone} SSCAN with encoding intset
+unit/scan	1	{standalone} SSCAN with encoding listpack
+unit/scan	1	{standalone} SSCAN with encoding hashtable
+unit/scan	1	{standalone} HSCAN with encoding listpack
+unit/scan	1	{standalone} HSCAN with encoding hashtable
+unit/scan	1	{standalone} ZSCAN with encoding listpack
+unit/scan	1	{standalone} ZSCAN with encoding skiplist
+unit/scan	1	{standalone} SCAN guarantees check under write load
+unit/scan	1	{standalone} SSCAN with integer encoded object (issue #1345)
+unit/scan	1	{standalone} SSCAN with PATTERN
+unit/scan	1	{standalone} HSCAN with PATTERN
+unit/scan	1	{standalone} HSCAN with NOVALUES
+unit/scan	1	{standalone} ZSCAN with PATTERN
+unit/scan	1	{standalone} ZSCAN with NOSCORES
+unit/scan	1	{standalone} ZSCAN scores: regression test for issue #2175
+unit/scan	1	{standalone} SCAN regression test for issue #4906
+unit/scan	1	{standalone} SCAN MATCH pattern implies cluster slot
+unit/commandlog	1	COMMANDLOG - check that it starts with an empty log
+unit/commandlog	1	COMMANDLOG - zero max length is correctly handled
+unit/commandlog	1	COMMANDLOG - max entries is correctly handled
+unit/commandlog	1	COMMANDLOG - GET optional argument to limit output len works
+unit/commandlog	1	COMMANDLOG - RESET subcommand works
+unit/commandlog	1	COMMANDLOG slow - Certain commands are omitted that contain sensitive information
+unit/commandlog	1	COMMANDLOG slow - Some commands can redact sensitive fields
+unit/commandlog	1	COMMANDLOG slow - Redaction does not leak to later commands in a MULTI
+unit/commandlog	1	COMMANDLOG slow - Redaction is applied to commands executed from scripts
+unit/commandlog	1	COMMANDLOG slow - Rewritten commands are logged as their original command
+unit/commandlog	1	COMMANDLOG slow - commands with too many arguments are trimmed
+unit/commandlog	1	COMMANDLOG slow - too long arguments are trimmed
+unit/commandlog	1	COMMANDLOG slow - count must be >= -1
+unit/commandlog	1	COMMANDLOG slow - get all slow logs
+unit/commandlog	1	COMMANDLOG slow - blocking command is reported only after unblocked
+unit/commandlog	1	COMMANDLOG slow - the commands in script are recorded normally - is_eval: 0
+unit/commandlog	1	COMMANDLOG slow - the commands in script are recorded normally - is_eval: 1
+unit/commandlog	1	COMMANDLOG large-reply - byte tracking with copy avoidance
+unit/fuzzer	1	FUZZ stresser with valkey-benchmark
+unit/querybuf	1	query buffer resized correctly
+unit/querybuf	1	query buffer resized correctly with fat argv
+unit/latency-monitor	1	LATENCY HISTOGRAM with empty histogram
+unit/latency-monitor	1	LATENCY HISTOGRAM all commands
+unit/latency-monitor	1	LATENCY HISTOGRAM sub commands
+unit/latency-monitor	1	LATENCY HISTOGRAM with a subset of commands
+unit/latency-monitor	1	LATENCY HISTOGRAM command
+unit/latency-monitor	1	LATENCY HISTOGRAM with wrong command name skips the invalid one
+unit/latency-monitor	1	LATENCY GRAPH can output the expire event graph
+unit/latency-monitor	1	LATENCY of expire events are correctly collected
+unit/latency-monitor	1	LATENCY HISTORY / RESET with wrong event name is fine
+unit/latency-monitor	1	LATENCY DOCTOR produces some output
+unit/latency-monitor	1	LATENCY RESET is able to reset events
+unit/latency-monitor	1	LATENCY HELP should not have unexpected options
+unit/geo	1	GEO with wrong type src key
+unit/geo	1	GEO with non existing src key
+unit/geo	1	GEO BYLONLAT with empty search
+unit/geo	1	GEO BYMEMBER with non existing member
+unit/geo	1	GEOADD create
+unit/geo	1	GEOADD update
+unit/geo	1	GEOADD update with CH option
+unit/geo	1	GEOADD update with NX option
+unit/geo	1	GEOADD update with XX option
+unit/geo	1	GEOADD update with CH NX option
+unit/geo	1	GEOADD update with CH XX option
+unit/geo	1	GEOADD update with XX NX option will return syntax error
+unit/geo	1	GEOADD update with invalid option
+unit/geo	1	GEOADD invalid coordinates
+unit/geo	1	GEOADD multi add
+unit/geo	1	Check geoset values
+unit/geo	1	GEORADIUS simple (sorted)
+unit/geo	1	GEORADIUS_RO simple (sorted)
+unit/geo	1	GEOSEARCH simple (sorted)
+unit/geo	1	GEOSEARCH FROMLONLAT and FROMMEMBER cannot exist at the same time
+unit/geo	1	GEOSEARCH FROMLONLAT and FROMMEMBER one must exist
+unit/geo	1	GEOSEARCH BYRADIUS and BYBOX cannot exist at the same time
+unit/geo	1	GEOSEARCH BYRADIUS and BYBOX one must exist
+unit/geo	1	GEOSEARCH with STOREDIST option
+unit/geo	1	GEORADIUS withdist (sorted)
+unit/geo	1	GEOSEARCH withdist (sorted)
+unit/geo	1	GEORADIUS with COUNT
+unit/geo	1	GEORADIUS with multiple WITH* tokens
+unit/geo	1	GEORADIUS with ANY not sorted by default
+unit/geo	1	GEORADIUS with ANY sorted by ASC
+unit/geo	1	GEORADIUS with ANY but no COUNT
+unit/geo	1	GEORADIUS with COUNT but missing integer argument
+unit/geo	1	GEORADIUS with COUNT DESC
+unit/geo	1	GEORADIUS HUGE, issue #2767
+unit/geo	1	GEORADIUSBYMEMBER simple (sorted)
+unit/geo	1	GEORADIUSBYMEMBER_RO simple (sorted)
+unit/geo	1	GEORADIUSBYMEMBER member does not exist
+unit/geo	1	GEORADIUSBYMEMBER search areas contain satisfied points in oblique direction
+unit/geo	1	GEORADIUSBYMEMBER crossing pole search
+unit/geo	1	GEOSEARCH FROMMEMBER member does not exist
+unit/geo	1	GEOSEARCH FROMMEMBER simple (sorted)
+unit/geo	1	GEOSEARCH vs GEORADIUS
+unit/geo	1	GEOSEARCH non square, long and narrow
+unit/geo	1	GEOSEARCH corner point test
+unit/geo	1	GEORADIUSBYMEMBER withdist (sorted)
+unit/geo	1	GEOHASH is able to return geohash strings
+unit/geo	1	GEOHASH with only key as argument
+unit/geo	1	GEOPOS simple
+unit/geo	1	GEOPOS missing element
+unit/geo	1	GEOPOS with only key as argument
+unit/geo	1	GEODIST simple & unit
+unit/geo	1	GEODIST missing elements
+unit/geo	1	GEORADIUS STORE option: syntax error
+unit/geo	1	GEOSEARCHSTORE STORE option: syntax error
+unit/geo	1	GEORANGE STORE option: incompatible options
+unit/geo	1	GEORANGE STORE option: plain usage
+unit/geo	1	GEORADIUSBYMEMBER STORE/STOREDIST option: plain usage
+unit/geo	1	GEORADIUS COMMAND GETKEYS extracts the last STORE destination
+unit/geo	1	GEORADIUSBYMEMBER COMMAND GETKEYS extracts the last STORE destination
+unit/geo	1	GEOSEARCHSTORE STORE option: plain usage
+unit/geo	1	GEORANGE STOREDIST option: plain usage
+unit/geo	1	GEOSEARCHSTORE STOREDIST option: plain usage
+unit/geo	1	GEORANGE STOREDIST option: COUNT ASC and DESC
+unit/geo	1	GEOSEARCH the box spans -180° or 180°
+unit/geo	1	GEOSEARCH with small distance
+unit/geo	1	GEOSEARCH BYPOLYGON with invalid COUNT
+unit/geo	1	GEOSEARCH BYPOLYGON standard operations
+unit/geo	1	GEOSEARCH BYPOLYGON across hemispheres
+unit/geo	1	GEOSEARCH BYPOLYGON overlapping edges
+unit/geo	1	GEOSEARCH with exact zero distances
+unit/geo	1	GEOSEARCH fuzzy test - byradius
+unit/geo	1	GEOSEARCH fuzzy test - bybox
+unit/geo	1	GEOSEARCH box edges fuzzy test
+unit/expire	1	EXPIRE - set timeouts multiple times
+unit/expire	1	EXPIRE - It should be still possible to read 'x'
+unit/expire	1	EXPIRE - After 2.1 seconds the key should no longer be here
+unit/expire	1	EXPIRE - write on expire should work
+unit/expire	1	EXPIREAT - Check for EXPIRE alike behavior
+unit/expire	1	SETEX - Set + Expire combo operation. Check for TTL
+unit/expire	1	SETEX - Check value
+unit/expire	1	SETEX - Overwrite old key
+unit/expire	1	SETEX - Wait for the key to expire
+unit/expire	1	SETEX - Wrong time parameter
+unit/expire	1	PERSIST can undo an EXPIRE
+unit/expire	1	PERSIST returns 0 against non existing or non volatile keys
+unit/expire	1	EXPIRE precision is now the millisecond
+unit/expire	1	PSETEX can set sub-second expires
+unit/expire	1	PEXPIRE can set sub-second expires
+unit/expire	1	PEXPIREAT can set sub-second expires
+unit/expire	1	EXPIRE / EXPIREAT / PEXPIRE / PEXPIREAT Expiration time is already expired
+unit/expire	1	TTL returns time to live in seconds
+unit/expire	1	PTTL returns time to live in milliseconds
+unit/expire	1	TTL / PTTL / EXPIRETIME / PEXPIRETIME return -1 if key has no expire
+unit/expire	1	TTL / PTTL / EXPIRETIME / PEXPIRETIME return -2 if key does not exit
+unit/expire	1	EXPIRETIME returns absolute expiration time in seconds
+unit/expire	1	PEXPIRETIME returns absolute expiration time in milliseconds
+unit/expire	1	Server should actively expire keys incrementally
+unit/expire	1	5 keys in, 5 keys out
+unit/expire	1	EXPIRE with empty string as TTL should report an error
+unit/expire	1	SET with EX with big integer should report an error
+unit/expire	1	SET with EX with smallest integer should report an error
+unit/expire	1	GETEX with big integer should report an error
+unit/expire	1	GETEX with smallest integer should report an error
+unit/expire	1	GETEX with error expiration time
+unit/expire	1	EXPIRE with big integer overflows when converted to milliseconds
+unit/expire	1	PEXPIRE with big integer overflow when basetime is added
+unit/expire	1	EXPIRE with big negative integer
+unit/expire	1	PEXPIREAT with big integer works
+unit/expire	1	PEXPIREAT with big negative integer works
+unit/expire	1	All TTL in commands are propagated as absolute timestamp in replication stream
+unit/expire	1	SET command will remove expire
+unit/expire	1	SET - use KEEPTTL option, TTL should not be removed
+unit/expire	1	GETEX use of PERSIST option should remove TTL
+unit/expire	1	GETEX propagate as to replica as PERSIST, UNLINK, or nothing
+unit/expire	1	EXPIRE with NX option on a key with ttl
+unit/expire	1	EXPIRE with NX option on a key without ttl
+unit/expire	1	EXPIRE with XX option on a key with ttl
+unit/expire	1	EXPIRE with XX option on a key without ttl
+unit/expire	1	EXPIRE with GT option on a key with lower ttl
+unit/expire	1	EXPIRE with GT option on a key with higher ttl
+unit/expire	1	EXPIRE with GT option on a key without ttl
+unit/expire	1	EXPIRE with LT option on a key with higher ttl
+unit/expire	1	EXPIRE with LT option on a key with lower ttl
+unit/expire	1	EXPIRE with LT option on a key without ttl
+unit/expire	1	EXPIRE with LT and XX option on a key with ttl
+unit/expire	1	EXPIRE with LT and XX option on a key without ttl
+unit/expire	1	EXPIRE with conflicting options: LT GT
+unit/expire	1	EXPIRE with conflicting options: NX GT
+unit/expire	1	EXPIRE with conflicting options: NX LT
+unit/expire	1	EXPIRE with conflicting options: NX XX
+unit/expire	1	EXPIRE with unsupported options
+unit/expire	2	EXPIRE with unsupported options
+unit/expire	1	EXPIRE with negative expiry
+unit/expire	1	EXPIRE with negative expiry on a non-valitale key
+unit/expire	1	EXPIRE with non-existed key
+unit/expire	1	import-source can be closed when import-mode is off
+unit/expire	1	Import mode should forbid active expiration
+unit/expire	1	Client can visit expired key in import-source state
+unit/expire	1	Negative ttl will not cause server to crash when import mode is on
+unit/expire	1	RESET clears the import-source flag
+unit/expire	1	RESET drops import-source expiration semantics
+unit/expire	1	replicaKeysWithExpire memory leak verification and cleanup
+unit/acl	1	Deprecated ACL flags skip-sanitize-payload and sanitize-payload are accepted as no-ops
+unit/tls	1	INFO tls reports empty values when TLS disabled
+unit/dump	1	DUMP / RESTORE are able to serialize / unserialize a simple key
+unit/dump	1	RESTORE can set an arbitrary expire to the materialized key
+unit/dump	1	RESTORE can set an expire that overflows a 32 bit integer
+unit/dump	1	RESTORE can set an absolute expire
+unit/dump	1	RESTORE can set LRU
+unit/dump	1	RESTORE can set LFU
+unit/dump	1	RESTORE returns an error of the key already exists
+unit/dump	1	RESTORE can overwrite an existing key with REPLACE
+unit/dump	1	RESTORE can detect a syntax error for unrecognized options
+unit/dump	1	RESTORE should not store key that are already expired, with REPLACE will propagate it as DEL or UNLINK
+unit/dump	1	RESTORE key with future RDB version, strict version check
+unit/dump	1	RESTORE key with future RDB version, relaxed version check
+unit/dump	1	DUMP of non existing key returns nil
+unit/dump	1	MIGRATE cached connections are released after some time
+unit/introspection-2	1	The microsecond part of the TIME command will not overflow
+unit/introspection-2	1	TTL, TYPE and EXISTS do not alter the last access time of a key
+unit/introspection-2	1	TOUCH alters the last access time of a key
+unit/introspection-2	1	TOUCH alters the last access time of a key in no-touch mode
+unit/introspection-2	1	TOUCH returns the number of existing keys specified
+unit/introspection-2	1	command stats for GEOADD
+unit/introspection-2	1	errors stats for GEOADD
+unit/introspection-2	1	command stats for EXPIRE
+unit/introspection-2	1	command stats for BRPOP
+unit/introspection-2	1	command stats for MULTI
+unit/introspection-2	1	command stats for scripts
+unit/introspection-2	1	COMMAND COUNT get total number of commands
+unit/introspection-2	1	COMMAND GETKEYS GET
+unit/introspection-2	1	COMMAND GETKEYSANDFLAGS
+unit/introspection-2	1	COMMAND GETKEYS MEMORY USAGE
+unit/introspection-2	1	COMMAND GETKEYS XGROUP
+unit/introspection-2	1	COMMAND GETKEYS EVAL with keys
+unit/introspection-2	1	COMMAND GETKEYS EVAL without keys
+unit/introspection-2	1	COMMAND GETKEYS EVAL with huge numkeys
+unit/introspection-2	1	COMMAND GETKEYS LCS
+unit/introspection-2	1	COMMAND GETKEYS MORE THAN 256 KEYS
+unit/introspection-2	1	COMMAND GETKEYS MSETEX
+unit/introspection-2	1	COMMAND GETKEYSANDFLAGS MSETEX
+unit/introspection-2	1	COMMAND LIST syntax error
+unit/introspection-2	1	COMMAND LIST WITHOUT FILTERBY
+unit/introspection-2	1	COMMAND LIST FILTERBY ACLCAT against non existing category
+unit/introspection-2	1	COMMAND LIST FILTERBY ACLCAT - list all commands/subcommands
+unit/introspection-2	1	COMMAND LIST FILTERBY PATTERN - list all commands/subcommands
+unit/introspection-2	1	COMMAND LIST FILTERBY MODULE against non existing module
+unit/introspection-2	1	COMMAND INFO of invalid subcommands
+unit/introspection-2	1	COMMAND INFO subcommands field uses array not set type in RESP3 for commands with no subcommands
+unit/introspection-2	1	SET command will not be marked with movablekeys
+unit/introspection-2	1	GET command will not be marked with movablekeys
+unit/introspection-2	1	MSET command will not be marked with movablekeys
+unit/introspection-2	1	BITFIELD command will not be marked with movablekeys
+unit/introspection-2	1	LMOVE command will not be marked with movablekeys
+unit/introspection-2	1	LPOP command will not be marked with movablekeys
+unit/introspection-2	1	BLPOP command will not be marked with movablekeys
+unit/introspection-2	1	PING command will not be marked with movablekeys
+unit/introspection-2	1	MEMORY command will not be marked with movablekeys
+unit/introspection-2	1	MEMORY|USAGE command will not be marked with movablekeys
+unit/introspection-2	1	RENAME command will not be marked with movablekeys
+unit/introspection-2	1	GEORADIUS_RO command will not be marked with movablekeys
+unit/introspection-2	1	ZUNIONSTORE command is marked with movablekeys
+unit/introspection-2	1	XREAD command is marked with movablekeys
+unit/introspection-2	1	EVAL command is marked with movablekeys
+unit/introspection-2	1	SORT command is marked with movablekeys
+unit/introspection-2	1	SORT_RO command is marked with movablekeys
+unit/introspection-2	1	MIGRATE command is marked with movablekeys
+unit/introspection-2	1	GEORADIUS command is marked with movablekeys
+unit/lazyfree	1	UNLINK can reclaim memory in background
+unit/lazyfree	1	FLUSHDB ASYNC can reclaim memory in background
+unit/lazyfree	1	lazy free a stream with all types of metadata
+unit/lazyfree	1	lazy free a stream with deleted cgroup
+unit/info-command	1	Extract version and sha1 details from info command and print
+unit/info-command	1	info command with at most one sub command
+unit/info-command	1	info command with one sub-section
+unit/info-command	1	info command with multiple sub-sections
+unit/info-command	1	info command includes used_active_time_main_thread field
+unit/multi	1	MULTI / EXEC basics
+unit/multi	1	DISCARD
+unit/multi	1	Nested MULTI are not allowed
+unit/multi	1	MULTI where commands alter argc/argv
+unit/multi	1	WATCH inside MULTI is not allowed
+unit/multi	1	EXEC fails if there are errors while queueing commands #1
+unit/multi	1	EXEC fails if there are errors while queueing commands #2
+unit/multi	1	If EXEC aborts, the client MULTI state is cleared
+unit/multi	1	EXEC works on WATCHed key not modified
+unit/multi	1	EXEC fail on WATCHed key modified (1 key of 1 watched)
+unit/multi	1	EXEC fail on WATCHed key modified (1 key of 5 watched)
+unit/multi	1	EXEC fail on WATCHed key modified by SORT with STORE even if the result is empty
+unit/multi	1	After successful EXEC key is no longer watched
+unit/multi	1	After failed EXEC key is no longer watched
+unit/multi	1	It is possible to UNWATCH
+unit/multi	1	UNWATCH when there is nothing watched works as expected
+unit/multi	1	FLUSHALL is able to touch the watched keys
+unit/multi	1	FLUSHALL does not touch non affected keys
+unit/multi	1	FLUSHDB is able to touch the watched keys
+unit/multi	1	FLUSHDB does not touch non affected keys
+unit/multi	1	SWAPDB is able to touch the watched keys that exist
+unit/multi	1	SWAPDB is able to touch the watched keys that do not exist
+unit/multi	1	WATCH is able to remember the DB a key belongs to
+unit/multi	1	WATCH will consider touched keys target of EXPIRE
+unit/multi	1	WATCH will consider touched expired keys
+unit/multi	1	WATCH same key multiple times should be fine
+unit/multi	1	WATCH same key name in different DBs
+unit/multi	1	WATCH with large number of keys
+unit/multi	1	DISCARD should clear the WATCH dirty flag on the client
+unit/multi	1	DISCARD should UNWATCH all the keys
+unit/multi	1	MULTI / EXEC is not propagated (single write command)
+unit/multi	1	MULTI / EXEC is propagated correctly (multiple commands)
+unit/multi	1	MULTI / EXEC is propagated correctly (multiple commands with SELECT)
+unit/multi	1	MULTI / EXEC is propagated correctly (empty transaction)
+unit/multi	1	MULTI / EXEC is propagated correctly (read-only commands)
+unit/multi	1	MULTI / EXEC is propagated correctly (write command, no effect)
+unit/multi	1	MULTI / EXEC with REPLICAOF
+unit/multi	1	DISCARD should not fail during OOM
+unit/multi	1	MULTI and script timeout
+unit/multi	1	EXEC and script timeout
+unit/multi	1	MULTI-EXEC body and script timeout
+unit/multi	1	just EXEC and script timeout
+unit/multi	1	exec with write commands and state change
+unit/multi	1	exec with read commands and stale replica state change
+unit/multi	1	EXEC with only read commands should not be rejected when OOM
+unit/multi	1	EXEC with at least one use-memory command should fail
+unit/multi	1	Blocking commands ignores the timeout
+unit/multi	1	MULTI propagation of PUBLISH
+unit/multi	1	MULTI propagation of SCRIPT LOAD
+unit/multi	1	MULTI propagation of EVAL
+unit/multi	1	MULTI propagation of SCRIPT FLUSH
+unit/multi	1	MULTI propagation of XREADGROUP
+unit/multi	1	MULTI with SAVE
+unit/multi	1	MULTI with SHUTDOWN
+unit/multi	1	MULTI with config error
+unit/multi	1	Flushall while watching several keys by one client
+unit/multi	1	MULTI is rejected when CLIENT REPLY is ON/OFF/SKIP
+unit/multi	1	CLIENT REPLY OFF/SKIP: multi command
+unit/multi	1	AUTH errored inside MULTI will add the reply
+unit/introspection	1	PING
+unit/introspection	1	CLIENT LIST
+unit/introspection	1	CLIENT LIST with IDs
+unit/introspection	1	CLIENT INFO
+unit/introspection	1	CLIENT LIST with ADDR filter
+unit/introspection	1	CLIENT LIST with LADDR filter
+unit/introspection	1	CLIENT LIST with MAXAGE filter
+unit/introspection	1	CLIENT LIST with TYPE filter
+unit/introspection	1	CLIENT LIST with USER filter
+unit/introspection	1	CLIENT LIST with SKIPME filter
+unit/introspection	1	CLIENT LIST with multiple IDs and TYPE filter
+unit/introspection	1	CLIENT LIST with filters matching no clients
+unit/introspection	1	CLIENT LIST with NAME filter
+unit/introspection	1	CLIENT LIST with FLAGS filter
+unit/introspection	2	CLIENT LIST with TYPE filter
+unit/introspection	1	CLIENT LIST with multiple filters
+unit/introspection	2	CLIENT LIST with multiple filters
+unit/introspection	1	CLIENT LIST with IP filter
+unit/introspection	1	CLIENT LIST with IPv6 filter
+unit/introspection	1	CLIENT LIST with CAPA filter
+unit/introspection	1	CLIENT KILL with IP filter
+unit/introspection	1	CLIENT KILL with IPv6 filter
+unit/introspection	1	CLIENT KILL with CAPA filter
+unit/introspection	1	CLIENT KILL with NAME filter
+unit/introspection	1	CLIENT KILL with FLAGS filter
+unit/introspection	1	CLIENT KILL with TYPE filter
+unit/introspection	1	CLIENT KILL with multiple filters
+unit/introspection	1	CLIENT KILL with multiple filters including idle time
+unit/introspection	1	CLIENT LIST with NOT-NAME filter
+unit/introspection	1	CLIENT LIST with NOT-FLAGS filter
+unit/introspection	1	CLIENT LIST with NOT-TYPE filter
+unit/introspection	1	CLIENT LIST with multiple negative filters
+unit/introspection	1	CLIENT LIST with multiple id filters
+unit/introspection	1	CLIENT KILL with multiple id filters
+unit/introspection	2	CLIENT LIST with multiple negative filters
+unit/introspection	1	CLIENT LIST with NOT-IP filter
+unit/introspection	1	CLIENT LIST with IPv6 negative filter
+unit/introspection	1	CLIENT LIST with NOT-CAPA filter
+unit/introspection	1	CLIENT KILL with NOT-IP filter
+unit/introspection	1	CLIENT KILL with NOT-CAPA filter
+unit/introspection	1	CLIENT KILL with NOT-NAME filter
+unit/introspection	1	CLIENT KILL with NOT-FLAGS filter
+unit/introspection	1	CLIENT KILL with NOT-TYPE filter
+unit/introspection	1	CLIENT KILL with multiple negative filters
+unit/introspection	1	CLIENT KILL with both positive and negative filters including idle time
+unit/introspection	1	CLIENT LIST with illegal arguments
+unit/introspection	1	client input output and command process statistics
+unit/introspection	1	CLIENT KILL with illegal arguments
+unit/introspection	1	CLIENT KILL SKIPME YES/NO will kill all clients
+unit/introspection	1	CLIENT command unhappy path coverage
+unit/introspection	1	CLIENT KILL close the client connection during bgsave
+unit/introspection	1	CLIENT REPLY OFF/ON: disable all commands reply
+unit/introspection	1	CLIENT REPLY SKIP: skip the next command reply
+unit/introspection	1	CLIENT REPLY ON: unset SKIP flag
+unit/introspection	1	MONITOR can log executed commands
+unit/introspection	1	MONITOR properly escapes special characters through sdscatrepr
+unit/introspection	1	MONITOR can log commands issued by the scripting engine
+unit/introspection	1	MONITOR can log commands issued by functions
+unit/introspection	1	MONITOR supports redacting command arguments
+unit/introspection	1	MONITOR correctly handles multi-exec cases
+unit/introspection	1	MONITOR correctly records SET EX in MULTI-EXEC
+unit/introspection	1	MONITOR log blocked command only once
+unit/introspection	1	CLIENT GETNAME should return NIL if name is not assigned
+unit/introspection	1	CLIENT GETNAME check if name set correctly
+unit/introspection	1	CLIENT LIST shows empty fields for unassigned names
+unit/introspection	1	CLIENT SETNAME does not accept spaces
+unit/introspection	1	CLIENT SETNAME can assign a name to this connection
+unit/introspection	1	CLIENT SETNAME can change the name of an existing connection
+unit/introspection	1	After CLIENT SETNAME, connection can still be closed
+unit/introspection	1	CLIENT SETINFO can set a library name to this connection
+unit/introspection	1	CLIENT SETINFO invalid args
+unit/introspection	1	RESET does NOT clean library name
+unit/introspection	1	CLIENT SETINFO can clear library name
+unit/introspection	1	CONFIG GET should return sorted output
+unit/introspection	1	CONFIG sanity
+unit/introspection	1	CONFIG SET with multiple args
+unit/introspection	1	CONFIG SET rollback on set error
+unit/introspection	1	CONFIG SET rollback on apply error
+unit/introspection	1	CONFIG SET duplicate configs
+unit/introspection	1	CONFIG SET set immutable
+unit/introspection	1	CONFIG GET hidden configs
+unit/introspection	1	CONFIG GET multiple args
+unit/introspection	1	CLIENT LIST can filter by LIB-NAME
+unit/introspection	1	CLIENT LIST can filter by LIB-VER
+unit/introspection	1	CLIENT LIST can filter by DB number
+unit/introspection	1	CLIENT KILL can filter by DB
+unit/introspection	1	CLIENT KILL can filter by LIB-NAME
+unit/introspection	1	CLIENT KILL can filter by LIB-VER
+unit/introspection	1	CLIENT LIST can filter by NOT-LIB-NAME
+unit/introspection	1	CLIENT LIST can filter by NOT-LIB-VER
+unit/introspection	1	CLIENT LIST can filter by NOT-DB number
+unit/introspection	1	CLIENT KILL can filter by NOT-DB
+unit/introspection	1	CLIENT KILL can filter by NOT-LIB-NAME
+unit/introspection	1	CLIENT KILL can filter by NOT-LIB-VER
+unit/type/incr	1	INCR against non existing key
+unit/type/incr	1	INCR against key created by incr itself
+unit/type/incr	1	DECR against key created by incr
+unit/type/incr	1	DECR against key is not exist and incr
+unit/type/incr	1	INCR against key originally set with SET
+unit/type/incr	1	INCR over 32bit value
+unit/type/incr	1	INCRBY over 32bit value with over 32bit increment
+unit/type/incr	1	INCR fails against key with spaces (left)
+unit/type/incr	1	INCR fails against key with spaces (right)
+unit/type/incr	1	INCR fails against key with spaces (both)
+unit/type/incr	1	DECRBY negation overflow
+unit/type/incr	1	INCR fails against a key holding a list
+unit/type/incr	1	DECRBY over 32bit value with over 32bit increment, negative res
+unit/type/incr	1	DECRBY against key is not exist
+unit/type/incr	1	INCRBYFLOAT against non existing key
+unit/type/incr	1	INCRBYFLOAT against key originally set with SET
+unit/type/incr	1	INCRBYFLOAT over 32bit value
+unit/type/incr	1	INCRBYFLOAT over 32bit value with over 32bit increment
+unit/type/incr	1	INCRBYFLOAT fails against key with spaces (left)
+unit/type/incr	1	INCRBYFLOAT fails against key with spaces (right)
+unit/type/incr	1	INCRBYFLOAT fails against key with spaces (both)
+unit/type/incr	1	INCRBYFLOAT fails against a key holding a list
+unit/type/incr	1	INCRBYFLOAT does not allow NaN or Infinity
+unit/type/incr	1	INCRBYFLOAT decrement
+unit/type/incr	1	string to double with null terminator
+unit/type/incr	1	No negative zero
+unit/type/incr	1	INCRBY INCRBYFLOAT DECRBY against unhappy path
+unit/type/incr	1	incr operation should update encoding from raw to int
+unit/type/incr	1	decr operation should update encoding from raw to int
+unit/type/incr	1	incrby operation should update encoding from raw to int
+unit/type/incr	1	decrby operation should update encoding from raw to int
+unit/type/set	1	SADD, SCARD, SISMEMBER, SMISMEMBER, SMEMBERS basics - listpack
+unit/type/set	1	SADD, SCARD, SISMEMBER, SMISMEMBER, SMEMBERS basics - hashtable
+unit/type/set	1	SADD, SCARD, SISMEMBER, SMISMEMBER, SMEMBERS basics - intset
+unit/type/set	1	SMISMEMBER SMEMBERS SCARD against non set
+unit/type/set	1	SMISMEMBER SMEMBERS SCARD against non existing key
+unit/type/set	1	SMISMEMBER requires one or more members
+unit/type/set	1	SADD against non set
+unit/type/set	1	SADD a non-integer against a small intset
+unit/type/set	1	SADD a non-integer against a large intset
+unit/type/set	1	SADD an integer larger than 64 bits
+unit/type/set	1	SADD an integer larger than 64 bits to a large intset
+unit/type/set	1	SADD overflows the maximum allowed integers in an intset - single
+unit/type/set	1	SADD overflows the maximum allowed elements in a listpack - single
+unit/type/set	1	SADD overflows the maximum allowed integers in an intset - multiple
+unit/type/set	1	SADD overflows the maximum allowed elements in a listpack - multiple
+unit/type/set	1	SADD overflows the maximum allowed integers in an intset - single_multiple
+unit/type/set	1	SADD overflows the maximum allowed elements in a listpack - single_multiple
+unit/type/set	1	Variadic SADD
+unit/type/set	1	SREM basics - $type
+unit/type/set	2	SREM basics - $type
+unit/type/set	1	SREM basics - intset
+unit/type/set	1	SREM with multiple arguments
+unit/type/set	1	SREM variadic version with more args needed to destroy the key
+unit/type/set	1	SINTERCARD with illegal arguments
+unit/type/set	1	SINTERCARD against non-set should throw error
+unit/type/set	1	SINTERCARD against non-existing key
+unit/type/set	1	Generated sets must be encoded correctly - regular
+unit/type/set	1	SINTER with two sets - regular
+unit/type/set	1	SINTERCARD with two sets - regular
+unit/type/set	1	SINTERSTORE with two sets - regular
+unit/type/set	1	SUNION with two sets - regular
+unit/type/set	1	SUNIONSTORE with two sets - regular
+unit/type/set	1	SINTER against three sets - regular
+unit/type/set	1	SINTERCARD against three sets - regular
+unit/type/set	1	SINTERSTORE with three sets - regular
+unit/type/set	1	SUNION with non existing keys - regular
+unit/type/set	1	SDIFF with two sets - regular
+unit/type/set	1	SDIFF with three sets - regular
+unit/type/set	1	SDIFFSTORE with three sets - regular
+unit/type/set	1	SINTER/SUNION/SDIFF with three same sets - regular
+unit/type/set	1	Generated sets must be encoded correctly - intset
+unit/type/set	1	SINTER with two sets - intset
+unit/type/set	1	SINTERCARD with two sets - intset
+unit/type/set	1	SINTERSTORE with two sets - intset
+unit/type/set	1	SUNION with two sets - intset
+unit/type/set	1	SUNIONSTORE with two sets - intset
+unit/type/set	1	SINTER against three sets - intset
+unit/type/set	1	SINTERCARD against three sets - intset
+unit/type/set	1	SINTERSTORE with three sets - intset
+unit/type/set	1	SUNION with non existing keys - intset
+unit/type/set	1	SDIFF with two sets - intset
+unit/type/set	1	SDIFF with three sets - intset
+unit/type/set	1	SDIFFSTORE with three sets - intset
+unit/type/set	1	SINTER/SUNION/SDIFF with three same sets - intset
+unit/type/set	1	SINTERSTORE with two listpack sets where result is intset
+unit/type/set	1	SINTERSTORE with two hashtable sets where result is intset
+unit/type/set	1	SUNION hashtable and listpack
+unit/type/set	1	SDIFF with first set empty
+unit/type/set	1	SDIFF with same set two times
+unit/type/set	1	SDIFF fuzzing
+unit/type/set	1	SDIFF against non-set should throw error
+unit/type/set	1	SDIFF should handle non existing key as empty
+unit/type/set	1	SDIFFSTORE against non-set should throw error
+unit/type/set	1	SDIFFSTORE should handle non existing key as empty
+unit/type/set	1	SINTER against non-set should throw error
+unit/type/set	1	SINTER should handle non existing key as empty
+unit/type/set	1	SINTER with same integer elements but different encoding
+unit/type/set	1	SINTERSTORE against non-set should throw error
+unit/type/set	1	SINTERSTORE against non existing keys should delete dstkey
+unit/type/set	1	SUNION against non-set should throw error
+unit/type/set	1	SUNION should handle non existing key as empty
+unit/type/set	1	SUNIONSTORE against non-set should throw error
+unit/type/set	1	SUNIONSTORE should handle non existing key as empty
+unit/type/set	1	SUNIONSTORE against non existing keys should delete dstkey
+unit/type/set	1	SPOP basics - listpack
+unit/type/set	1	SPOP with <count>=1 - listpack
+unit/type/set	1	SRANDMEMBER - listpack
+unit/type/set	1	SPOP basics - intset
+unit/type/set	1	SPOP with <count>=1 - intset
+unit/type/set	1	SRANDMEMBER - intset
+unit/type/set	1	SPOP integer from listpack set
+unit/type/set	1	SPOP with <count> - listpack
+unit/type/set	1	SPOP with <count> - intset
+unit/type/set	1	SPOP with <count> - hashtable
+unit/type/set	1	SPOP using integers, testing Knuth's and Floyd's algorithm
+unit/type/set	1	SPOP using integers with Knuth's algorithm
+unit/type/set	1	SPOP new implementation: code path #1 intset
+unit/type/set	1	SPOP new implementation: code path #2 intset
+unit/type/set	1	SPOP new implementation: code path #3 intset
+unit/type/set	1	SPOP new implementation: code path #1 listpack
+unit/type/set	1	SPOP new implementation: code path #2 listpack
+unit/type/set	1	SPOP new implementation: code path #3 listpack
+unit/type/set	1	SPOP new implementation: code path #1 propagate as DEL or UNLINK
+unit/type/set	1	SRANDMEMBER count of 0 is handled correctly
+unit/type/set	1	SRANDMEMBER with <count> against non existing key
+unit/type/set	1	SRANDMEMBER count overflow
+unit/type/set	1	SRANDMEMBER count of 0 is handled correctly - emptyarray
+unit/type/set	1	SRANDMEMBER with <count> against non existing key - emptyarray
+unit/type/set	1	SRANDMEMBER with <count> - listpack
+unit/type/set	1	SRANDMEMBER with <count> - intset
+unit/type/set	1	SRANDMEMBER with <count> - hashtable
+unit/type/set	1	SRANDMEMBER histogram distribution - listpack
+unit/type/set	1	SRANDMEMBER histogram distribution - intset
+unit/type/set	1	SRANDMEMBER histogram distribution - hashtable
+unit/type/set	1	SMOVE basics - from regular set to intset
+unit/type/set	1	SMOVE basics - from intset to regular set
+unit/type/set	1	SMOVE non existing key
+unit/type/set	1	SMOVE non existing src set
+unit/type/set	1	SMOVE from regular set to non existing destination set
+unit/type/set	1	SMOVE from intset to non existing destination set
+unit/type/set	1	SMOVE wrong src key type
+unit/type/set	1	SMOVE wrong dst key type
+unit/type/set	1	SMOVE with identical source and destination
+unit/type/set	1	SMOVE only notify dstset when the addition is successful
+unit/type/set	1	intsets implementation stress testing
+unit/type/zset	1	Check encoding - listpack
+unit/type/zset	1	ZSET basic ZADD and score update - listpack
+unit/type/zset	1	ZSET element can't be set to NaN with ZADD - listpack
+unit/type/zset	1	ZSET element can't be set to NaN with ZINCRBY - listpack
+unit/type/zset	1	ZADD with options syntax error with incomplete pair - listpack
+unit/type/zset	1	ZADD XX option without key - listpack
+unit/type/zset	1	ZADD XX existing key - listpack
+unit/type/zset	1	ZADD XX returns the number of elements actually added - listpack
+unit/type/zset	1	ZADD XX updates existing elements score - listpack
+unit/type/zset	1	ZADD GT updates existing elements when new scores are greater - listpack
+unit/type/zset	1	ZADD LT updates existing elements when new scores are lower - listpack
+unit/type/zset	1	ZADD GT XX updates existing elements when new scores are greater and skips new elements - listpack
+unit/type/zset	1	ZADD LT XX updates existing elements when new scores are lower and skips new elements - listpack
+unit/type/zset	1	ZADD XX and NX are not compatible - listpack
+unit/type/zset	1	ZADD NX with non existing key - listpack
+unit/type/zset	1	ZADD NX only add new elements without updating old ones - listpack
+unit/type/zset	1	ZADD GT and NX are not compatible - listpack
+unit/type/zset	1	ZADD LT and NX are not compatible - listpack
+unit/type/zset	1	ZADD LT and GT are not compatible - listpack
+unit/type/zset	1	ZADD INCR LT/GT replies with nill if score not updated - listpack
+unit/type/zset	1	ZADD INCR LT/GT with inf - listpack
+unit/type/zset	1	ZADD INCR works like ZINCRBY - listpack
+unit/type/zset	1	ZADD INCR works with a single score-element pair - listpack
+unit/type/zset	1	ZADD CH option changes return value to all changed elements - listpack
+unit/type/zset	1	ZINCRBY calls leading to NaN result in error - listpack
+unit/type/zset	1	ZINCRBY against invalid incr value - listpack
+unit/type/zset	1	ZADD - Variadic version base case - listpack
+unit/type/zset	1	ZADD - Return value is the number of actually added items - listpack
+unit/type/zset	1	ZADD - Variadic version does not add nothing on single parsing err - listpack
+unit/type/zset	1	ZADD - Variadic version will raise error on missing arg - listpack
+unit/type/zset	1	ZINCRBY does not work variadic even if shares ZADD implementation - listpack
+unit/type/zset	1	ZCARD basics - listpack
+unit/type/zset	1	ZREM removes key after last element is removed - listpack
+unit/type/zset	1	ZREM variadic version - listpack
+unit/type/zset	1	ZREM variadic version -- remove elements after key deletion - listpack
+unit/type/zset	1	ZRANGE basics - listpack
+unit/type/zset	1	ZREVRANGE basics - listpack
+unit/type/zset	1	ZRANK/ZREVRANK basics - listpack
+unit/type/zset	1	ZRANK - after deletion - listpack
+unit/type/zset	1	ZINCRBY - can create a new sorted set - listpack
+unit/type/zset	1	ZINCRBY - increment and decrement - listpack
+unit/type/zset	1	ZINCRBY return value - listpack
+unit/type/zset	1	ZRANGEBYSCORE/ZREVRANGEBYSCORE/ZCOUNT basics - listpack
+unit/type/zset	1	ZRANGEBYSCORE with WITHSCORES - listpack
+unit/type/zset	1	ZRANGEBYSCORE with LIMIT - listpack
+unit/type/zset	1	ZRANGEBYSCORE with LIMIT and WITHSCORES - listpack
+unit/type/zset	1	ZRANGEBYSCORE with non-value min or max - listpack
+unit/type/zset	1	ZRANGEBYLEX/ZREVRANGEBYLEX/ZLEXCOUNT basics - listpack
+unit/type/zset	1	ZLEXCOUNT advanced - listpack
+unit/type/zset	1	ZRANGEBYLEX with LIMIT - listpack
+unit/type/zset	1	ZRANGEBYLEX with invalid lex range specifiers - listpack
+unit/type/zset	1	ZREMRANGEBYSCORE basics - listpack
+unit/type/zset	1	ZREMRANGEBYSCORE with non-value min or max - listpack
+unit/type/zset	1	ZREMRANGEBYRANK basics - listpack
+unit/type/zset	1	ZREMRANGEBYLEX basics - listpack
+unit/type/zset	1	ZUNIONSTORE against non-existing key doesn't set destination - listpack
+unit/type/zset	1	ZUNION/ZINTER/ZINTERCARD/ZDIFF against non-existing key - listpack
+unit/type/zset	1	ZUNIONSTORE with empty set - listpack
+unit/type/zset	1	ZUNION/ZINTER/ZINTERCARD/ZDIFF with empty set - listpack
+unit/type/zset	1	ZUNIONSTORE basics - listpack
+unit/type/zset	1	ZUNION/ZINTER/ZINTERCARD/ZDIFF with integer members - listpack
+unit/type/zset	1	ZUNIONSTORE with weights - listpack
+unit/type/zset	1	ZUNION with weights - listpack
+unit/type/zset	1	ZUNIONSTORE with a regular set and weights - listpack
+unit/type/zset	1	ZUNIONSTORE with AGGREGATE MIN - listpack
+unit/type/zset	1	ZUNION/ZINTER with AGGREGATE MIN - listpack
+unit/type/zset	1	ZUNIONSTORE with AGGREGATE MAX - listpack
+unit/type/zset	1	ZUNION/ZINTER with AGGREGATE MAX - listpack
+unit/type/zset	1	ZINTERSTORE basics - listpack
+unit/type/zset	1	ZINTER basics - listpack
+unit/type/zset	1	ZINTERCARD with illegal arguments
+unit/type/zset	1	ZINTERCARD basics - listpack
+unit/type/zset	1	ZINTER RESP3 - listpack
+unit/type/zset	1	ZINTERSTORE with weights - listpack
+unit/type/zset	1	ZINTER with weights - listpack
+unit/type/zset	1	ZINTERSTORE with a regular set and weights - listpack
+unit/type/zset	1	ZINTERSTORE with AGGREGATE MIN - listpack
+unit/type/zset	1	ZINTERSTORE with AGGREGATE MAX - listpack
+unit/type/zset	1	ZUNIONSTORE with +inf/-inf scores - listpack
+unit/type/zset	1	ZUNIONSTORE with NaN weights - listpack
+unit/type/zset	1	ZINTERSTORE with +inf/-inf scores - listpack
+unit/type/zset	1	ZINTERSTORE with NaN weights - listpack
+unit/type/zset	1	ZDIFFSTORE basics - listpack
+unit/type/zset	1	ZDIFF basics - listpack
+unit/type/zset	1	ZDIFFSTORE with a regular set - listpack
+unit/type/zset	1	ZDIFF subtracting set from itself - listpack
+unit/type/zset	1	ZDIFF algorithm 1 - listpack
+unit/type/zset	1	ZDIFF algorithm 2 - listpack
+unit/type/zset	1	ZDIFF algorithm 2 empty result early - listpack
+unit/type/zset	1	ZDIFF fuzzing - listpack
+unit/type/zset	1	ZPOPMIN with the count 0 returns an empty array
+unit/type/zset	1	ZPOPMIN with negative count
+unit/type/zset	1	ZPOPMAX with the count 0 returns an empty array
+unit/type/zset	1	ZPOPMAX with negative count
+unit/type/zset	1	Basic ZPOPMIN/ZPOPMAX with a single key - listpack
+unit/type/zset	1	ZPOPMIN/ZPOPMAX with count - listpack
+unit/type/zset	1	Basic ZMPOP_MIN/ZMPOP_MAX with a single key - listpack
+unit/type/zset	1	ZMPOP_MIN/ZMPOP_MAX with count - listpack
+unit/type/zset	1	BZPOPMIN/BZPOPMAX with a single existing sorted set - listpack
+unit/type/zset	1	BZPOPMIN/BZPOPMAX with multiple existing sorted sets - listpack
+unit/type/zset	1	BZPOPMIN/BZPOPMAX second sorted set has members - listpack
+unit/type/zset	1	BZMPOP_MIN/BZMPOP_MAX with a single existing sorted set - listpack
+unit/type/zset	1	BZMPOP_MIN/BZMPOP_MAX with multiple existing sorted sets - listpack
+unit/type/zset	1	BZMPOP_MIN/BZMPOP_MAX second sorted set has members - listpack
+unit/type/zset	1	Basic ZPOPMIN/ZPOPMAX - listpack RESP3
+unit/type/zset	1	ZPOPMIN/ZPOPMAX with count - listpack RESP3
+unit/type/zset	1	Basic ZMPOP_MIN/ZMPOP_MAX - listpack RESP3
+unit/type/zset	1	ZMPOP_MIN/ZMPOP_MAX with count - listpack RESP3
+unit/type/zset	1	BZPOPMIN/BZPOPMAX - listpack RESP3
+unit/type/zset	1	BZMPOP_MIN/BZMPOP_MAX - listpack RESP3
+unit/type/zset	1	Check encoding - skiplist
+unit/type/zset	1	ZSET basic ZADD and score update - skiplist
+unit/type/zset	1	ZSET element can't be set to NaN with ZADD - skiplist
+unit/type/zset	1	ZSET element can't be set to NaN with ZINCRBY - skiplist
+unit/type/zset	1	ZADD with options syntax error with incomplete pair - skiplist
+unit/type/zset	1	ZADD XX option without key - skiplist
+unit/type/zset	1	ZADD XX existing key - skiplist
+unit/type/zset	1	ZADD XX returns the number of elements actually added - skiplist
+unit/type/zset	1	ZADD XX updates existing elements score - skiplist
+unit/type/zset	1	ZADD GT updates existing elements when new scores are greater - skiplist
+unit/type/zset	1	ZADD LT updates existing elements when new scores are lower - skiplist
+unit/type/zset	1	ZADD GT XX updates existing elements when new scores are greater and skips new elements - skiplist
+unit/type/zset	1	ZADD LT XX updates existing elements when new scores are lower and skips new elements - skiplist
+unit/type/zset	1	ZADD XX and NX are not compatible - skiplist
+unit/type/zset	1	ZADD NX with non existing key - skiplist
+unit/type/zset	1	ZADD NX only add new elements without updating old ones - skiplist
+unit/type/zset	1	ZADD GT and NX are not compatible - skiplist
+unit/type/zset	1	ZADD LT and NX are not compatible - skiplist
+unit/type/zset	1	ZADD LT and GT are not compatible - skiplist
+unit/type/zset	1	ZADD INCR LT/GT replies with nill if score not updated - skiplist
+unit/type/zset	1	ZADD INCR LT/GT with inf - skiplist
+unit/type/zset	1	ZADD INCR works like ZINCRBY - skiplist
+unit/type/zset	1	ZADD INCR works with a single score-element pair - skiplist
+unit/type/zset	1	ZADD CH option changes return value to all changed elements - skiplist
+unit/type/zset	1	ZINCRBY calls leading to NaN result in error - skiplist
+unit/type/zset	1	ZINCRBY against invalid incr value - skiplist
+unit/type/zset	1	ZADD - Variadic version base case - skiplist
+unit/type/zset	1	ZADD - Return value is the number of actually added items - skiplist
+unit/type/zset	1	ZADD - Variadic version does not add nothing on single parsing err - skiplist
+unit/type/zset	1	ZADD - Variadic version will raise error on missing arg - skiplist
+unit/type/zset	1	ZINCRBY does not work variadic even if shares ZADD implementation - skiplist
+unit/type/zset	1	ZCARD basics - skiplist
+unit/type/zset	1	ZREM removes key after last element is removed - skiplist
+unit/type/zset	1	ZREM variadic version - skiplist
+unit/type/zset	1	ZREM variadic version -- remove elements after key deletion - skiplist
+unit/type/zset	1	ZRANGE basics - skiplist
+unit/type/zset	1	ZREVRANGE basics - skiplist
+unit/type/zset	1	ZRANK/ZREVRANK basics - skiplist
+unit/type/zset	1	ZRANK - after deletion - skiplist
+unit/type/zset	1	ZINCRBY - can create a new sorted set - skiplist
+unit/type/zset	1	ZINCRBY - increment and decrement - skiplist
+unit/type/zset	1	ZINCRBY return value - skiplist
+unit/type/zset	1	ZRANGEBYSCORE/ZREVRANGEBYSCORE/ZCOUNT basics - skiplist
+unit/type/zset	1	ZRANGEBYSCORE with WITHSCORES - skiplist
+unit/type/zset	1	ZRANGEBYSCORE with LIMIT - skiplist
+unit/type/zset	1	ZRANGEBYSCORE with LIMIT and WITHSCORES - skiplist
+unit/type/zset	1	ZRANGEBYSCORE with non-value min or max - skiplist
+unit/type/zset	1	ZRANGEBYLEX/ZREVRANGEBYLEX/ZLEXCOUNT basics - skiplist
+unit/type/zset	1	ZLEXCOUNT advanced - skiplist
+unit/type/zset	1	ZRANGEBYLEX with LIMIT - skiplist
+unit/type/zset	1	ZRANGEBYLEX with invalid lex range specifiers - skiplist
+unit/type/zset	1	ZREMRANGEBYSCORE basics - skiplist
+unit/type/zset	1	ZREMRANGEBYSCORE with non-value min or max - skiplist
+unit/type/zset	1	ZREMRANGEBYRANK basics - skiplist
+unit/type/zset	1	ZREMRANGEBYLEX basics - skiplist
+unit/type/zset	1	ZUNIONSTORE against non-existing key doesn't set destination - skiplist
+unit/type/zset	1	ZUNION/ZINTER/ZINTERCARD/ZDIFF against non-existing key - skiplist
+unit/type/zset	1	ZUNIONSTORE with empty set - skiplist
+unit/type/zset	1	ZUNION/ZINTER/ZINTERCARD/ZDIFF with empty set - skiplist
+unit/type/zset	1	ZUNIONSTORE basics - skiplist
+unit/type/zset	1	ZUNION/ZINTER/ZINTERCARD/ZDIFF with integer members - skiplist
+unit/type/zset	1	ZUNIONSTORE with weights - skiplist
+unit/type/zset	1	ZUNION with weights - skiplist
+unit/type/zset	1	ZUNIONSTORE with a regular set and weights - skiplist
+unit/type/zset	1	ZUNIONSTORE with AGGREGATE MIN - skiplist
+unit/type/zset	1	ZUNION/ZINTER with AGGREGATE MIN - skiplist
+unit/type/zset	1	ZUNIONSTORE with AGGREGATE MAX - skiplist
+unit/type/zset	1	ZUNION/ZINTER with AGGREGATE MAX - skiplist
+unit/type/zset	1	ZINTERSTORE basics - skiplist
+unit/type/zset	1	ZINTER basics - skiplist
+unit/type/zset	2	ZINTERCARD with illegal arguments
+unit/type/zset	1	ZINTERCARD basics - skiplist
+unit/type/zset	1	ZINTER RESP3 - skiplist
+unit/type/zset	1	ZINTERSTORE with weights - skiplist
+unit/type/zset	1	ZINTER with weights - skiplist
+unit/type/zset	1	ZINTERSTORE with a regular set and weights - skiplist
+unit/type/zset	1	ZINTERSTORE with AGGREGATE MIN - skiplist
+unit/type/zset	1	ZINTERSTORE with AGGREGATE MAX - skiplist
+unit/type/zset	1	ZUNIONSTORE with +inf/-inf scores - skiplist
+unit/type/zset	1	ZUNIONSTORE with NaN weights - skiplist
+unit/type/zset	1	ZINTERSTORE with +inf/-inf scores - skiplist
+unit/type/zset	1	ZINTERSTORE with NaN weights - skiplist
+unit/type/zset	1	ZDIFFSTORE basics - skiplist
+unit/type/zset	1	ZDIFF basics - skiplist
+unit/type/zset	1	ZDIFFSTORE with a regular set - skiplist
+unit/type/zset	1	ZDIFF subtracting set from itself - skiplist
+unit/type/zset	1	ZDIFF algorithm 1 - skiplist
+unit/type/zset	1	ZDIFF algorithm 2 - skiplist
+unit/type/zset	1	ZDIFF algorithm 2 empty result early - skiplist
+unit/type/zset	1	ZDIFF fuzzing - skiplist
+unit/type/zset	2	ZPOPMIN with the count 0 returns an empty array
+unit/type/zset	2	ZPOPMIN with negative count
+unit/type/zset	2	ZPOPMAX with the count 0 returns an empty array
+unit/type/zset	2	ZPOPMAX with negative count
+unit/type/zset	1	Basic ZPOPMIN/ZPOPMAX with a single key - skiplist
+unit/type/zset	1	ZPOPMIN/ZPOPMAX with count - skiplist
+unit/type/zset	1	Basic ZMPOP_MIN/ZMPOP_MAX with a single key - skiplist
+unit/type/zset	1	ZMPOP_MIN/ZMPOP_MAX with count - skiplist
+unit/type/zset	1	BZPOPMIN/BZPOPMAX with a single existing sorted set - skiplist
+unit/type/zset	1	BZPOPMIN/BZPOPMAX with multiple existing sorted sets - skiplist
+unit/type/zset	1	BZPOPMIN/BZPOPMAX second sorted set has members - skiplist
+unit/type/zset	1	BZMPOP_MIN/BZMPOP_MAX with a single existing sorted set - skiplist
+unit/type/zset	1	BZMPOP_MIN/BZMPOP_MAX with multiple existing sorted sets - skiplist
+unit/type/zset	1	BZMPOP_MIN/BZMPOP_MAX second sorted set has members - skiplist
+unit/type/zset	1	Basic ZPOPMIN/ZPOPMAX - skiplist RESP3
+unit/type/zset	1	ZPOPMIN/ZPOPMAX with count - skiplist RESP3
+unit/type/zset	1	Basic ZMPOP_MIN/ZMPOP_MAX - skiplist RESP3
+unit/type/zset	1	ZMPOP_MIN/ZMPOP_MAX with count - skiplist RESP3
+unit/type/zset	1	BZPOPMIN/BZPOPMAX - skiplist RESP3
+unit/type/zset	1	BZMPOP_MIN/BZMPOP_MAX - skiplist RESP3
+unit/type/zset	1	ZPOP/ZMPOP against wrong type
+unit/type/zset	1	ZMPOP with illegal argument
+unit/type/zset	1	ZMPOP propagate as pop with count command to replica
+unit/type/zset	1	ZPOPMIN/ZPOPMAX readraw in RESP3
+unit/type/zset	1	BZPOPMIN/BZPOPMAX readraw in RESP3
+unit/type/zset	1	ZMPOP readraw in RESP3
+unit/type/zset	1	BZMPOP readraw in RESP3
+unit/type/zset	1	ZPOPMIN/ZPOPMAX readraw in RESP2
+unit/type/zset	1	BZPOPMIN/BZPOPMAX readraw in RESP2
+unit/type/zset	1	ZMPOP readraw in RESP2
+unit/type/zset	1	BZMPOP readraw in RESP2
+unit/type/zset	1	ZINTERSTORE regression with two sets, intset+hashtable
+unit/type/zset	1	ZUNIONSTORE regression, should not create NaN in scores
+unit/type/zset	1	ZINTERSTORE #516 regression, mixed sets and ziplist zsets
+unit/type/zset	1	ZUNIONSTORE result is sorted
+unit/type/zset	1	ZUNIONSTORE/ZINTERSTORE/ZDIFFSTORE error if using WITHSCORES
+unit/type/zset	1	ZMSCORE retrieve
+unit/type/zset	1	ZMSCORE retrieve from empty set
+unit/type/zset	1	ZMSCORE retrieve with missing member
+unit/type/zset	1	ZMSCORE retrieve single member
+unit/type/zset	1	ZMSCORE retrieve requires one or more members
+unit/type/zset	1	ZSET commands don't accept the empty strings as valid score
+unit/type/zset	1	zunionInterDiffGenericCommand at least 1 input key
+unit/type/zset	1	ZSCORE - listpack
+unit/type/zset	1	ZMSCORE - listpack
+unit/type/zset	1	ZSET sorting stresser - listpack
+unit/type/zset	1	ZRANGEBYSCORE fuzzy test, 100 ranges in 128 element sorted set - listpack
+unit/type/zset	1	ZRANGEBYLEX fuzzy test, 100 ranges in 128 element sorted set - listpack
+unit/type/zset	1	ZREMRANGEBYLEX fuzzy test, 100 ranges in 128 element sorted set - listpack
+unit/type/zset	1	ZSETs skiplist implementation backlink consistency test - listpack
+unit/type/zset	1	ZSETs ZRANK augmented skip list stress testing - listpack
+unit/type/zset	1	BZPOPMIN, ZADD + DEL should not awake blocked client
+unit/type/zset	1	BZPOPMIN, ZADD + DEL + SET should not awake blocked client
+unit/type/zset	1	BZMPOP_MIN, ZADD + DEL should not awake blocked client
+unit/type/zset	1	BZMPOP_MIN, ZADD + DEL + SET should not awake blocked client
+unit/type/zset	1	BZPOPMIN with same key multiple times should work
+unit/type/zset	1	MULTI/EXEC is isolated from the point of view of BZPOPMIN
+unit/type/zset	1	BZPOPMIN with variadic ZADD
+unit/type/zset	1	BZPOPMIN with zero timeout should block indefinitely
+unit/type/zset	1	MULTI/EXEC is isolated from the point of view of BZMPOP_MIN
+unit/type/zset	1	BZMPOP_MIN with variadic ZADD
+unit/type/zset	1	BZMPOP_MIN with zero timeout should block indefinitely
+unit/type/zset	1	ZSCORE - skiplist
+unit/type/zset	1	ZMSCORE - skiplist
+unit/type/zset	1	ZSET sorting stresser - skiplist
+unit/type/zset	1	ZRANGEBYSCORE fuzzy test, 100 ranges in 100 element sorted set - skiplist
+unit/type/zset	1	ZRANGEBYLEX fuzzy test, 100 ranges in 100 element sorted set - skiplist
+unit/type/zset	1	ZREMRANGEBYLEX fuzzy test, 100 ranges in 100 element sorted set - skiplist
+unit/type/zset	1	ZSETs skiplist implementation backlink consistency test - skiplist
+unit/type/zset	1	ZSETs ZRANK augmented skip list stress testing - skiplist
+unit/type/zset	2	BZPOPMIN, ZADD + DEL should not awake blocked client
+unit/type/zset	2	BZPOPMIN, ZADD + DEL + SET should not awake blocked client
+unit/type/zset	2	BZMPOP_MIN, ZADD + DEL should not awake blocked client
+unit/type/zset	2	BZMPOP_MIN, ZADD + DEL + SET should not awake blocked client
+unit/type/zset	2	BZPOPMIN with same key multiple times should work
+unit/type/zset	2	MULTI/EXEC is isolated from the point of view of BZPOPMIN
+unit/type/zset	2	BZPOPMIN with variadic ZADD
+unit/type/zset	2	BZPOPMIN with zero timeout should block indefinitely
+unit/type/zset	2	MULTI/EXEC is isolated from the point of view of BZMPOP_MIN
+unit/type/zset	2	BZMPOP_MIN with variadic ZADD
+unit/type/zset	2	BZMPOP_MIN with zero timeout should block indefinitely
+unit/type/zset	1	BZPOP/BZMPOP against wrong type
+unit/type/zset	1	BZMPOP with illegal argument
+unit/type/zset	1	BZMPOP with multiple blocked clients
+unit/type/zset	1	BZMPOP propagate as pop with count command to replica
+unit/type/zset	1	BZMPOP should not blocks on non key arguments - #10762
+unit/type/zset	1	ZSET skiplist order consistency when elements are moved
+unit/type/zset	1	ZRANGESTORE basic
+unit/type/zset	1	ZRANGESTORE RESP3
+unit/type/zset	1	ZRANGESTORE range
+unit/type/zset	1	ZRANGESTORE BYLEX
+unit/type/zset	1	ZRANGESTORE BYSCORE
+unit/type/zset	1	ZRANGESTORE BYSCORE LIMIT
+unit/type/zset	1	ZRANGESTORE BYSCORE REV LIMIT
+unit/type/zset	1	ZRANGE BYSCORE REV LIMIT
+unit/type/zset	1	ZRANGESTORE - src key missing
+unit/type/zset	1	ZRANGESTORE - src key wrong type
+unit/type/zset	1	ZRANGESTORE - empty range
+unit/type/zset	1	ZRANGESTORE BYLEX - empty range
+unit/type/zset	1	ZRANGESTORE BYSCORE - empty range
+unit/type/zset	1	ZRANGE BYLEX
+unit/type/zset	1	ZRANGESTORE invalid syntax
+unit/type/zset	1	ZRANGESTORE with zset-max-listpack-entries 0 #10767 case
+unit/type/zset	1	ZRANGESTORE with zset-max-listpack-entries 1 dst key should use skiplist encoding
+unit/type/zset	1	ZRANGE invalid syntax
+unit/type/zset	1	ZRANDMEMBER - listpack
+unit/type/zset	1	ZRANDMEMBER - skiplist
+unit/type/zset	1	ZRANDMEMBER with RESP3
+unit/type/zset	1	ZRANDMEMBER count of 0 is handled correctly
+unit/type/zset	1	ZRANDMEMBER with <count> against non existing key
+unit/type/zset	1	ZRANDMEMBER count overflow
+unit/type/zset	1	ZRANDMEMBER count of 0 is handled correctly - emptyarray
+unit/type/zset	1	ZRANDMEMBER with <count> against non existing key - emptyarray
+unit/type/zset	1	ZRANDMEMBER with <count> - skiplist
+unit/type/zset	1	ZRANDMEMBER with <count> - listpack
+unit/type/zset	1	zset score double range
+unit/type/zset	1	zunionInterDiffGenericCommand acts on SET and ZSET
+unit/type/zset	1	ZADD overflows the maximum allowed elements in a listpack - single
+unit/type/zset	1	ZADD overflows the maximum allowed elements in a listpack - multiple
+unit/type/zset	1	ZADD overflows the maximum allowed elements in a listpack - single_multiple
+unit/type/list	1	packed node check compression with insert and pop
+unit/type/list	1	packed node check compression combined with trim
+unit/type/list	1	packed node check compression with lset
+unit/type/list	1	plain node check compression with insert and pop
+unit/type/list	1	plain node check compression combined with trim
+unit/type/list	1	plain node check compression with lset
+unit/type/list	1	LPOS basic usage - quicklist
+unit/type/list	1	LPOS RANK (positive, negative and zero rank) option
+unit/type/list	1	LPOS COUNT option
+unit/type/list	1	LPOS COUNT + RANK option
+unit/type/list	1	LPOS non existing key
+unit/type/list	1	LPOS no match
+unit/type/list	1	LPOS MAXLEN
+unit/type/list	1	LPOS when RANK is greater than matches
+unit/type/list	1	LPUSH, RPUSH, LLENGTH, LINDEX, LPOP - quicklist
+unit/type/list	1	LPOP/RPOP with wrong number of arguments
+unit/type/list	1	RPOP/LPOP with the optional count argument - quicklist
+unit/type/list	1	LPOS basic usage - listpack
+unit/type/list	2	LPOS RANK (positive, negative and zero rank) option
+unit/type/list	2	LPOS COUNT option
+unit/type/list	2	LPOS COUNT + RANK option
+unit/type/list	2	LPOS non existing key
+unit/type/list	2	LPOS no match
+unit/type/list	2	LPOS MAXLEN
+unit/type/list	2	LPOS when RANK is greater than matches
+unit/type/list	1	LPUSH, RPUSH, LLENGTH, LINDEX, LPOP - listpack
+unit/type/list	2	LPOP/RPOP with wrong number of arguments
+unit/type/list	1	RPOP/LPOP with the optional count argument - listpack
+unit/type/list	1	LPOP/RPOP with the count 0 returns an empty array in RESP3
+unit/type/list	1	LPOP/RPOP against non existing key in RESP3
+unit/type/list	1	LPOP/RPOP with <count> against non existing key in RESP3
+unit/type/list	1	LPOP/RPOP with the count 0 returns an empty array in RESP2
+unit/type/list	1	LPOP/RPOP against non existing key in RESP2
+unit/type/list	1	LPOP/RPOP with <count> against non existing key in RESP2
+unit/type/list	1	Variadic RPUSH/LPUSH
+unit/type/list	1	DEL a list
+unit/type/list	1	BLPOP: single existing list - quicklist
+unit/type/list	1	BLPOP: multiple existing lists - quicklist
+unit/type/list	1	BLPOP: second list has an entry - quicklist
+unit/type/list	1	BLMPOP_LEFT: single existing list - quicklist
+unit/type/list	1	BLMPOP_LEFT: multiple existing lists - quicklist
+unit/type/list	1	BLMPOP_LEFT: second list has an entry - quicklist
+unit/type/list	1	BRPOPLPUSH - quicklist
+unit/type/list	1	BLMOVE left left - quicklist
+unit/type/list	1	BLMOVE left right - quicklist
+unit/type/list	1	BLMOVE right left - quicklist
+unit/type/list	1	BLMOVE right right - quicklist
+unit/type/list	1	BLPOP: single existing list - listpack
+unit/type/list	1	BLPOP: multiple existing lists - listpack
+unit/type/list	1	BLPOP: second list has an entry - listpack
+unit/type/list	1	BLMPOP_LEFT: single existing list - listpack
+unit/type/list	1	BLMPOP_LEFT: multiple existing lists - listpack
+unit/type/list	1	BLMPOP_LEFT: second list has an entry - listpack
+unit/type/list	1	BRPOPLPUSH - listpack
+unit/type/list	1	BLMOVE left left - listpack
+unit/type/list	1	BLMOVE left right - listpack
+unit/type/list	1	BLMOVE right left - listpack
+unit/type/list	1	BLMOVE right right - listpack
+unit/type/list	1	BLPOP, LPUSH + DEL should not awake blocked client
+unit/type/list	1	BLPOP, LPUSH + DEL + SET should not awake blocked client
+unit/type/list	1	BLMPOP_LEFT, LPUSH + DEL should not awake blocked client
+unit/type/list	1	BLMPOP_LEFT, LPUSH + DEL + SET should not awake blocked client
+unit/type/list	1	BLPOP with same key multiple times should work (issue #801)
+unit/type/list	1	MULTI/EXEC is isolated from the point of view of BLPOP
+unit/type/list	1	BLPOP with variadic LPUSH
+unit/type/list	1	MULTI/EXEC is isolated from the point of view of BLMPOP_LEFT
+unit/type/list	1	BLMPOP_LEFT with variadic LPUSH
+unit/type/list	1	BRPOPLPUSH with zero timeout should block indefinitely
+unit/type/list	1	BLMOVE left left with zero timeout should block indefinitely
+unit/type/list	1	BLMOVE left right with zero timeout should block indefinitely
+unit/type/list	1	BLMOVE right left with zero timeout should block indefinitely
+unit/type/list	1	BLMOVE right right with zero timeout should block indefinitely
+unit/type/list	1	BLMOVE (left, left) with a client BLPOPing the target list
+unit/type/list	1	BLMOVE (left, right) with a client BLPOPing the target list
+unit/type/list	1	BLMOVE (right, left) with a client BLPOPing the target list
+unit/type/list	1	BLMOVE (right, right) with a client BLPOPing the target list
+unit/type/list	1	BRPOPLPUSH with wrong source type
+unit/type/list	1	BRPOPLPUSH with wrong destination type
+unit/type/list	1	BRPOPLPUSH maintains order of elements after failure
+unit/type/list	1	BRPOPLPUSH with multiple blocked clients
+unit/type/list	1	BLMPOP with multiple blocked clients
+unit/type/list	1	Linked LMOVEs
+unit/type/list	1	Circular BRPOPLPUSH
+unit/type/list	1	Self-referential BRPOPLPUSH
+unit/type/list	1	BRPOPLPUSH inside a transaction
+unit/type/list	1	PUSH resulting from BRPOPLPUSH affect WATCH
+unit/type/list	1	BRPOPLPUSH does not affect WATCH while still blocked
+unit/type/list	1	BRPOPLPUSH timeout
+unit/type/list	1	SWAPDB awakes blocked client
+unit/type/list	1	BLPOP when new key is moved into place
+unit/type/list	1	BLPOP when result key is created by SORT..STORE
+unit/type/list	1	BLMPOP_LEFT when new key is moved into place
+unit/type/list	1	BLMPOP_LEFT when result key is created by SORT..STORE
+unit/type/list	1	BLPOP: timeout value out of range
+unit/type/list	1	BLPOP: with single empty list argument
+unit/type/list	1	BLPOP: with negative timeout
+unit/type/list	1	BLPOP: with non-integer timeout
+unit/type/list	1	BLPOP: with zero timeout should block indefinitely
+unit/type/list	1	BLPOP: with 0.001 timeout should not block indefinitely
+unit/type/list	1	BLPOP: second argument is not a list
+unit/type/list	1	BLPOP: timeout
+unit/type/list	1	BLPOP: arguments are empty
+unit/type/list	1	BRPOP: with single empty list argument
+unit/type/list	1	BRPOP: with negative timeout
+unit/type/list	1	BRPOP: with non-integer timeout
+unit/type/list	1	BRPOP: with zero timeout should block indefinitely
+unit/type/list	1	BRPOP: with 0.001 timeout should not block indefinitely
+unit/type/list	1	BRPOP: second argument is not a list
+unit/type/list	1	BRPOP: timeout
+unit/type/list	1	BRPOP: arguments are empty
+unit/type/list	1	BLMPOP_LEFT: with single empty list argument
+unit/type/list	1	BLMPOP_LEFT: with negative timeout
+unit/type/list	1	BLMPOP_LEFT: with non-integer timeout
+unit/type/list	1	BLMPOP_LEFT: with zero timeout should block indefinitely
+unit/type/list	1	BLMPOP_LEFT: with 0.001 timeout should not block indefinitely
+unit/type/list	1	BLMPOP_LEFT: second argument is not a list
+unit/type/list	1	BLMPOP_LEFT: timeout
+unit/type/list	1	BLMPOP_LEFT: arguments are empty
+unit/type/list	1	BLMPOP_RIGHT: with single empty list argument
+unit/type/list	1	BLMPOP_RIGHT: with negative timeout
+unit/type/list	1	BLMPOP_RIGHT: with non-integer timeout
+unit/type/list	1	BLMPOP_RIGHT: with zero timeout should block indefinitely
+unit/type/list	1	BLMPOP_RIGHT: with 0.001 timeout should not block indefinitely
+unit/type/list	1	BLMPOP_RIGHT: second argument is not a list
+unit/type/list	1	BLMPOP_RIGHT: timeout
+unit/type/list	1	BLMPOP_RIGHT: arguments are empty
+unit/type/list	1	BLPOP inside a transaction
+unit/type/list	1	BLMPOP_LEFT inside a transaction
+unit/type/list	1	BLMPOP propagate as pop with count command to replica
+unit/type/list	1	LPUSHX, RPUSHX - generic
+unit/type/list	1	LPUSHX, RPUSHX - quicklist
+unit/type/list	1	LINSERT - quicklist
+unit/type/list	1	LPUSHX, RPUSHX - listpack
+unit/type/list	1	LINSERT - listpack
+unit/type/list	1	LINSERT raise error on bad syntax
+unit/type/list	1	LINSERT against non-list value error
+unit/type/list	1	LINSERT against non existing key
+unit/type/list	1	LINDEX consistency test - listpack
+unit/type/list	1	LINDEX random access - listpack
+unit/type/list	2	LINDEX consistency test - listpack
+unit/type/list	2	LINDEX random access - listpack
+unit/type/list	1	LINDEX consistency test - quicklist
+unit/type/list	1	LINDEX random access - quicklist
+unit/type/list	2	LINDEX consistency test - quicklist
+unit/type/list	2	LINDEX random access - quicklist
+unit/type/list	1	LLEN against non-list value error
+unit/type/list	1	LLEN against non existing key
+unit/type/list	1	LINDEX against non-list value error
+unit/type/list	1	LINDEX against non existing key
+unit/type/list	1	LPUSH against non-list value error
+unit/type/list	1	RPUSH against non-list value error
+unit/type/list	1	RPOPLPUSH base case - quicklist
+unit/type/list	1	LMOVE left left base case - quicklist
+unit/type/list	1	LMOVE left right base case - quicklist
+unit/type/list	1	LMOVE right left base case - quicklist
+unit/type/list	1	LMOVE right right base case - quicklist
+unit/type/list	1	RPOPLPUSH with the same list as src and dst - quicklist
+unit/type/list	1	LMOVE left left with the same list as src and dst - quicklist
+unit/type/list	1	LMOVE left right with the same list as src and dst - quicklist
+unit/type/list	1	LMOVE right left with the same list as src and dst - quicklist
+unit/type/list	1	LMOVE right right with the same list as src and dst - quicklist
+unit/type/list	1	RPOPLPUSH with quicklist source and existing target quicklist
+unit/type/list	1	LMOVE left left with quicklist source and existing target quicklist
+unit/type/list	1	LMOVE left right with quicklist source and existing target quicklist
+unit/type/list	1	LMOVE right left with quicklist source and existing target quicklist
+unit/type/list	1	LMOVE right right with quicklist source and existing target quicklist
+unit/type/list	1	RPOPLPUSH with quicklist source and existing target listpack
+unit/type/list	1	LMOVE left left with quicklist source and existing target listpack
+unit/type/list	1	LMOVE left right with quicklist source and existing target listpack
+unit/type/list	1	LMOVE right left with quicklist source and existing target listpack
+unit/type/list	1	LMOVE right right with quicklist source and existing target listpack
+unit/type/list	1	RPOPLPUSH base case - listpack
+unit/type/list	1	LMOVE left left base case - listpack
+unit/type/list	1	LMOVE left right base case - listpack
+unit/type/list	1	LMOVE right left base case - listpack
+unit/type/list	1	LMOVE right right base case - listpack
+unit/type/list	1	RPOPLPUSH with the same list as src and dst - listpack
+unit/type/list	1	LMOVE left left with the same list as src and dst - listpack
+unit/type/list	1	LMOVE left right with the same list as src and dst - listpack
+unit/type/list	1	LMOVE right left with the same list as src and dst - listpack
+unit/type/list	1	LMOVE right right with the same list as src and dst - listpack
+unit/type/list	1	RPOPLPUSH with listpack source and existing target quicklist
+unit/type/list	1	LMOVE left left with listpack source and existing target quicklist
+unit/type/list	1	LMOVE left right with listpack source and existing target quicklist
+unit/type/list	1	LMOVE right left with listpack source and existing target quicklist
+unit/type/list	1	LMOVE right right with listpack source and existing target quicklist
+unit/type/list	1	RPOPLPUSH with listpack source and existing target listpack
+unit/type/list	1	LMOVE left left with listpack source and existing target listpack
+unit/type/list	1	LMOVE left right with listpack source and existing target listpack
+unit/type/list	1	LMOVE right left with listpack source and existing target listpack
+unit/type/list	1	LMOVE right right with listpack source and existing target listpack
+unit/type/list	1	RPOPLPUSH against non existing key
+unit/type/list	1	RPOPLPUSH against non list src key
+unit/type/list	1	RPOPLPUSH against non list dst key - quicklist
+unit/type/list	1	RPOPLPUSH against non list dst key - listpack
+unit/type/list	1	RPOPLPUSH against non existing src key
+unit/type/list	1	Basic LPOP/RPOP/LMPOP - quicklist
+unit/type/list	1	Basic LPOP/RPOP/LMPOP - listpack
+unit/type/list	1	LPOP/RPOP/LMPOP against empty list
+unit/type/list	1	LPOP/RPOP/LMPOP NON-BLOCK or BLOCK against non list value
+unit/type/list	1	Mass RPOP/LPOP - listpack
+unit/type/list	2	Mass RPOP/LPOP - listpack
+unit/type/list	1	LMPOP with illegal argument
+unit/type/list	1	LMPOP single existing list - quicklist
+unit/type/list	1	LMPOP multiple existing lists - quicklist
+unit/type/list	1	LMPOP single existing list - listpack
+unit/type/list	1	LMPOP multiple existing lists - listpack
+unit/type/list	1	LMPOP propagate as pop with count command to replica
+unit/type/list	1	LRANGE basics - quicklist
+unit/type/list	1	LRANGE inverted indexes - quicklist
+unit/type/list	1	LRANGE out of range indexes including the full list - quicklist
+unit/type/list	1	LRANGE out of range negative end index - quicklist
+unit/type/list	1	LRANGE basics - listpack
+unit/type/list	1	LRANGE inverted indexes - listpack
+unit/type/list	1	LRANGE out of range indexes including the full list - listpack
+unit/type/list	1	LRANGE out of range negative end index - listpack
+unit/type/list	1	LRANGE against non existing key
+unit/type/list	1	LRANGE with start > end yields an empty array for backward compatibility
+unit/type/list	1	LTRIM basics - quicklist
+unit/type/list	1	LTRIM out of range negative end index - quicklist
+unit/type/list	1	LSET - quicklist
+unit/type/list	1	LSET out of range index - quicklist
+unit/type/list	1	LTRIM basics - listpack
+unit/type/list	1	LTRIM out of range negative end index - listpack
+unit/type/list	1	LSET - listpack
+unit/type/list	1	LSET out of range index - listpack
+unit/type/list	1	LSET against non existing key
+unit/type/list	1	LSET against non list value
+unit/type/list	1	LREM remove all the occurrences - quicklist
+unit/type/list	1	LREM remove the first occurrence - quicklist
+unit/type/list	1	LREM remove non existing element - quicklist
+unit/type/list	1	LREM starting from tail with negative count - quicklist
+unit/type/list	1	LREM starting from tail with negative count (2) - quicklist
+unit/type/list	1	LREM deleting objects that may be int encoded - quicklist
+unit/type/list	1	LREM remove all the occurrences - listpack
+unit/type/list	1	LREM remove the first occurrence - listpack
+unit/type/list	1	LREM remove non existing element - listpack
+unit/type/list	1	LREM starting from tail with negative count - listpack
+unit/type/list	1	LREM starting from tail with negative count (2) - listpack
+unit/type/list	1	LREM deleting objects that may be int encoded - listpack
+unit/type/list	1	Regression for bug 593 - chaining BRPOPLPUSH with other blocking cmds
+unit/type/list	1	BLPOP/BLMOVE should increase dirty
+unit/type/list	1	client unblock tests
+unit/type/list	2	client unblock tests
+unit/type/list	1	List listpack -> quicklist encoding conversion
+unit/type/list	2	List listpack -> quicklist encoding conversion
+unit/type/list	1	List quicklist -> listpack encoding conversion
+unit/type/list	1	List invalid list-max-listpack-size config
+unit/type/list	1	List of various encodings
+unit/type/list	1	List of various encodings - sanitize dump
+unit/type/list	1	Unblock fairness is kept while pipelining
+unit/type/list	1	Unblock fairness is kept during nested unblock
+unit/type/list	1	Blocking command accounted only once in commandstats
+unit/type/list	1	Blocking command accounted only once in commandstats after timeout
+unit/type/list	1	Command being unblocked cause another command to get unblocked execution order test
+unit/type/list	1	Blocking timeout following PAUSE should honor the timeout
+unit/type/list	1	CLIENT NO-TOUCH with BRPOP and RPUSH regression test
+unit/type/stream-cgroups	1	XGROUP CREATE: creation and duplicate group name detection
+unit/type/stream-cgroups	1	XGROUP CREATE: with ENTRIESREAD parameter
+unit/type/stream-cgroups	1	XGROUP CREATE: automatic stream creation fails without MKSTREAM
+unit/type/stream-cgroups	1	XGROUP CREATE: automatic stream creation works with MKSTREAM
+unit/type/stream-cgroups	1	XREADGROUP will return only new elements
+unit/type/stream-cgroups	1	XREADGROUP can read the history of the elements we own
+unit/type/stream-cgroups	1	XPENDING is able to return pending items
+unit/type/stream-cgroups	1	XPENDING can return single consumer items
+unit/type/stream-cgroups	1	XPENDING only group
+unit/type/stream-cgroups	1	XPENDING with IDLE
+unit/type/stream-cgroups	1	XPENDING with exclusive range intervals works as expected
+unit/type/stream-cgroups	1	XACK is able to remove items from the consumer/group PEL
+unit/type/stream-cgroups	1	XACK can't remove the same item multiple times
+unit/type/stream-cgroups	1	XACK is able to accept multiple arguments
+unit/type/stream-cgroups	1	XACK should fail if got at least one invalid ID
+unit/type/stream-cgroups	1	PEL NACK reassignment after XGROUP SETID event
+unit/type/stream-cgroups	1	XREADGROUP will not report data on empty history. Bug #5577
+unit/type/stream-cgroups	1	XREADGROUP history reporting of deleted entries. Bug #5570
+unit/type/stream-cgroups	1	Blocking XREADGROUP will not reply with an empty array
+unit/type/stream-cgroups	1	Blocking XREADGROUP: key deleted
+unit/type/stream-cgroups	1	Blocking XREADGROUP: key type changed with SET
+unit/type/stream-cgroups	1	Blocking XREADGROUP: key type changed with transaction
+unit/type/stream-cgroups	1	Blocking XREADGROUP: flushed DB
+unit/type/stream-cgroups	1	Blocking XREADGROUP: swapped DB, key doesn't exist
+unit/type/stream-cgroups	1	Blocking XREADGROUP: swapped DB, key is not a stream
+unit/type/stream-cgroups	1	XREAD and XREADGROUP against wrong parameter
+unit/type/stream-cgroups	1	Blocking XREAD: key deleted
+unit/type/stream-cgroups	1	Blocking XREAD: key type changed with SET
+unit/type/stream-cgroups	1	Blocking XREADGROUP for stream that ran dry (issue #5299)
+unit/type/stream-cgroups	1	Blocking XREADGROUP will ignore BLOCK if ID is not >
+unit/type/stream-cgroups	1	Blocking XREADGROUP for stream key that has clients blocked on list
+unit/type/stream-cgroups	1	Blocking XREADGROUP for stream key that has clients blocked on stream - avoid endless loop
+unit/type/stream-cgroups	1	Blocking XREADGROUP for stream key that has clients blocked on stream - reprocessing command
+unit/type/stream-cgroups	1	XGROUP DESTROY should unblock XREADGROUP with -NOGROUP
+unit/type/stream-cgroups	1	RENAME can unblock XREADGROUP with data
+unit/type/stream-cgroups	1	RENAME can unblock XREADGROUP with -NOGROUP
+unit/type/stream-cgroups	1	XCLAIM can claim PEL items from another consumer
+unit/type/stream-cgroups	1	XCLAIM without JUSTID increments delivery count
+unit/type/stream-cgroups	1	XCLAIM same consumer
+unit/type/stream-cgroups	1	XAUTOCLAIM can claim PEL items from another consumer
+unit/type/stream-cgroups	1	XAUTOCLAIM as an iterator
+unit/type/stream-cgroups	1	XAUTOCLAIM COUNT must be > 0
+unit/type/stream-cgroups	1	XCLAIM with XDEL
+unit/type/stream-cgroups	1	XCLAIM with trimming
+unit/type/stream-cgroups	1	XAUTOCLAIM with XDEL
+unit/type/stream-cgroups	1	XAUTOCLAIM with XDEL and count
+unit/type/stream-cgroups	1	XAUTOCLAIM with out of range count
+unit/type/stream-cgroups	2	XCLAIM with trimming
+unit/type/stream-cgroups	1	XINFO FULL output
+unit/type/stream-cgroups	1	Consumer seen-time and active-time
+unit/type/stream-cgroups	1	XGROUP CREATECONSUMER: create consumer if does not exist
+unit/type/stream-cgroups	1	XGROUP CREATECONSUMER: group must exist
+unit/type/stream-cgroups	1	Consumer group read counter and lag in empty streams
+unit/type/stream-cgroups	1	Consumer group read counter and lag sanity
+unit/type/stream-cgroups	1	Consumer group lag with XDELs
+unit/type/stream-cgroups	1	Consumer group lag with XTRIM
+unit/type/stream-cgroups	1	Consumer group lag with XADD trimming
+unit/type/stream-cgroups	1	Loading from legacy (Redis <= v6.2.x, rdb_ver < 10) persistence
+unit/type/stream-cgroups	1	Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence
+unit/type/stream	1	XADD wrong number of args
+unit/type/stream	1	XADD can add entries into a stream that XRANGE can fetch
+unit/type/stream	1	XADD IDs are incremental
+unit/type/stream	1	XADD IDs are incremental when ms is the same as well
+unit/type/stream	1	XADD IDs correctly report an error when overflowing
+unit/type/stream	1	XADD auto-generated sequence is incremented for last ID
+unit/type/stream	1	XADD auto-generated sequence is zero for future timestamp ID
+unit/type/stream	1	XADD auto-generated sequence can't be smaller than last ID
+unit/type/stream	1	XADD auto-generated sequence can't overflow
+unit/type/stream	1	XADD 0-* should succeed
+unit/type/stream	1	XADD with MAXLEN option
+unit/type/stream	1	XADD with MAXLEN option and the '=' argument
+unit/type/stream	1	XADD with MAXLEN option and the '~' argument
+unit/type/stream	1	XADD with NOMKSTREAM option
+unit/type/stream	1	XADD with MINID option
+unit/type/stream	1	XTRIM with MINID option
+unit/type/stream	1	XTRIM with MINID option, big delta from master record
+unit/type/stream	1	XADD mass insertion and XLEN
+unit/type/stream	1	XADD with ID 0-0
+unit/type/stream	1	XADD with LIMIT delete entries no more than limit
+unit/type/stream	1	XRANGE COUNT works as expected
+unit/type/stream	1	XREVRANGE COUNT works as expected
+unit/type/stream	1	XRANGE can be used to iterate the whole stream
+unit/type/stream	1	XREVRANGE returns the reverse of XRANGE
+unit/type/stream	1	XRANGE exclusive ranges
+unit/type/stream	1	XREAD with non empty stream
+unit/type/stream	1	Non blocking XREAD with empty streams
+unit/type/stream	1	XREAD with non empty second stream
+unit/type/stream	1	Blocking XREAD waiting new data
+unit/type/stream	1	Blocking XREAD waiting old data
+unit/type/stream	1	Blocking XREAD will not reply with an empty array
+unit/type/stream	1	Blocking XREAD for stream that ran dry (issue #5299)
+unit/type/stream	1	XREAD last element from non-empty stream
+unit/type/stream	1	XREAD last element from empty stream
+unit/type/stream	1	XREAD last element blocking from empty stream
+unit/type/stream	1	XREAD last element blocking from non-empty stream
+unit/type/stream	1	XREAD last element from multiple streams
+unit/type/stream	1	XREAD last element with count > 1
+unit/type/stream	1	XREAD: XADD + DEL should not awake client
+unit/type/stream	1	XREAD: XADD + DEL + LPUSH should not awake client
+unit/type/stream	1	XREAD with same stream name multiple times should work
+unit/type/stream	1	XREAD + multiple XADD inside transaction
+unit/type/stream	1	XDEL basic test
+unit/type/stream	1	XDEL multiply id test
+unit/type/stream	1	XDEL fuzz test
+unit/type/stream	1	XRANGE fuzzing
+unit/type/stream	1	XREVRANGE regression test for issue #5006
+unit/type/stream	1	XREAD streamID edge (no-blocking)
+unit/type/stream	1	XREAD streamID edge (blocking)
+unit/type/stream	1	XADD streamID edge
+unit/type/stream	1	XTRIM with MAXLEN option basic test
+unit/type/stream	1	XADD with LIMIT consecutive calls
+unit/type/stream	1	XTRIM with ~ is limited
+unit/type/stream	1	XTRIM without ~ is not limited
+unit/type/stream	1	XTRIM without ~ and with LIMIT
+unit/type/stream	1	XTRIM with LIMIT delete entries no more than limit
+unit/type/stream	1	XTRIM MINID marking last entry in listpack as deleted
+unit/type/stream	1	XADD can CREATE an empty stream
+unit/type/stream	1	XSETID can set a specific ID
+unit/type/stream	1	XSETID cannot SETID with smaller ID
+unit/type/stream	1	XSETID cannot SETID on non-existent key
+unit/type/stream	1	XSETID cannot run with an offset but without a maximal tombstone
+unit/type/stream	1	XSETID cannot run with a maximal tombstone but without an offset
+unit/type/stream	1	XSETID errors on negative offset
+unit/type/stream	1	XSETID cannot set the maximal tombstone with larger ID
+unit/type/stream	1	XSETID cannot set the offset to less than the length
+unit/type/stream	1	XSETID cannot set smaller ID than current MAXDELETEDID
+unit/type/stream	1	XADD advances the entries-added counter and sets the recorded-first-entry-id
+unit/type/stream	1	XDEL/TRIM are reflected by recorded first entry
+unit/type/stream	1	Maximum XDEL ID behaves correctly
+unit/type/stream	1	XADD with artial ID with maximal seq
+unit/type/stream	1	XGROUP HELP should not have unexpected options
+unit/type/stream	1	XINFO HELP should not have unexpected options
+unit/type/list-3	1	Explicit regression for a list bug
+unit/type/list-3	1	Regression for quicklist #3343 bug
+unit/type/list-3	1	Check compression with recompress
+unit/type/list-3	1	Crash due to wrongly recompress after lrem
+unit/type/list-3	1	LINSERT correctly recompress full quicklistNode after inserting a element before it
+unit/type/list-3	1	LINSERT correctly recompress full quicklistNode after inserting a element after it
+unit/type/list-3	1	Stress tester for #3343-alike bugs comp: 2
+unit/type/list-3	1	Stress tester for #3343-alike bugs comp: 1
+unit/type/list-3	1	Stress tester for #3343-alike bugs comp: 0
+unit/type/list-3	1	ziplist implementation: value encoding and backlink
+unit/type/list-3	1	ziplist implementation: encoding stress testing
+unit/type/list-2	1	LTRIM stress testing - quicklist
+unit/type/list-2	1	LTRIM stress testing - listpack
+unit/type/string	1	SET and GET an item
+unit/type/string	1	SET and GET an empty item
+unit/type/string	1	Very big payload in GET/SET
+unit/type/string	1	Very big payload random access
+unit/type/string	1	SET 10000 numeric keys and access all them in reverse order
+unit/type/string	1	DBSIZE should be 10000 now
+unit/type/string	1	memoryusage of string
+unit/type/string	1	SETNX target key missing
+unit/type/string	1	SETNX target key exists
+unit/type/string	1	SETNX against not-expired volatile key
+unit/type/string	1	SETNX against expired volatile key
+unit/type/string	1	GETEX EX option
+unit/type/string	1	GETEX PX option
+unit/type/string	1	GETEX EXAT option
+unit/type/string	1	GETEX PXAT option
+unit/type/string	1	GETEX PERSIST option
+unit/type/string	1	GETEX no option
+unit/type/string	1	GETEX syntax errors
+unit/type/string	1	GETEX and GET expired key or not exist
+unit/type/string	1	GETEX no arguments
+unit/type/string	1	GETDEL command
+unit/type/string	1	GETDEL propagate as DEL command to replica
+unit/type/string	1	GETEX without argument does not propagate to replica
+unit/type/string	1	MGET
+unit/type/string	1	MGET against non existing key
+unit/type/string	1	MGET against non-string key
+unit/type/string	1	GETSET (set new value)
+unit/type/string	1	GETSET (replace old value)
+unit/type/string	1	MSET base case
+unit/type/string	1	MSET/MSETNX wrong number of args
+unit/type/string	1	MSET with already existing - same key twice
+unit/type/string	1	MSETNX with already existent key
+unit/type/string	1	MSETNX with not existing keys
+unit/type/string	1	MSETNX with not existing keys - same key twice
+unit/type/string	1	MSETNX with already existing keys - same key twice
+unit/type/string	1	MSETEX with illegal arguments
+unit/type/string	1	MSETEX with EX option - set the specified expire time, in seconds
+unit/type/string	1	MSETEX with PX option - set the specified expire time, in milliseconds
+unit/type/string	1	MSETEX with EXAT option- Set the specified Unix time at which the keys will expire, in seconds
+unit/type/string	1	MSETEX with PXAT option - set the specified Unix time at which the keys will expire, in milliseconds
+unit/type/string	1	MSETEX with KEEPTTL option - retain the time to live associated with the keys
+unit/type/string	1	MSETEX with NX option - only set the keys if all keys do not already exist
+unit/type/string	1	MSETEX with XX option - only set the keys if all keys already exist
+unit/type/string	1	MSETEX with NX and EX options combined
+unit/type/string	1	MSETEX with XX and PX options combined
+unit/type/string	1	MSETEX with same key twice - last value wins
+unit/type/string	1	MSETEX overwrites existing keys without options
+unit/type/string	1	MSETEX removes TTL when setting without expiration options
+unit/type/string	1	MSETEX propagate as MSETEX with PXAT to replica
+unit/type/string	1	MSETEX keyspace notifications
+unit/type/string	1	STRLEN against non-existing key
+unit/type/string	1	STRLEN against integer-encoded value
+unit/type/string	1	STRLEN against plain string
+unit/type/string	1	SETBIT against non-existing key
+unit/type/string	1	SETBIT against string-encoded key
+unit/type/string	1	SETBIT against integer-encoded key
+unit/type/string	1	SETBIT against key with wrong type
+unit/type/string	1	SETBIT with out of range bit offset
+unit/type/string	1	SETBIT with non-bit argument
+unit/type/string	1	SETBIT fuzzing
+unit/type/string	1	GETBIT against non-existing key
+unit/type/string	1	GETBIT against string-encoded key
+unit/type/string	1	GETBIT against integer-encoded key
+unit/type/string	1	SETRANGE against non-existing key
+unit/type/string	1	SETRANGE against string-encoded key
+unit/type/string	1	SETRANGE against integer-encoded key
+unit/type/string	1	SETRANGE against key with wrong type
+unit/type/string	1	SETRANGE with out of range offset
+unit/type/string	1	GETRANGE against non-existing key
+unit/type/string	1	GETRANGE against wrong key type
+unit/type/string	1	GETRANGE against string value
+unit/type/string	1	GETRANGE against integer-encoded value
+unit/type/string	1	GETRANGE fuzzing
+unit/type/string	1	Coverage: SUBSTR
+unit/type/string	1	trim on SET with big value
+unit/type/string	1	Extended SET can detect syntax errors
+unit/type/string	1	Extended SET NX option
+unit/type/string	1	Extended SET XX option
+unit/type/string	1	Extended SET GET option
+unit/type/string	1	Extended SET GET option with no previous value
+unit/type/string	1	Extended SET GET option with XX
+unit/type/string	1	Extended SET GET option with XX and no previous value
+unit/type/string	1	Extended SET GET option with NX
+unit/type/string	1	Extended SET GET option with NX and previous value
+unit/type/string	1	Extended SET GET with incorrect type should result in wrong type error
+unit/type/string	1	SET with IFEQ conditional
+unit/type/string	1	SET with IFEQ conditional - non-string current value
+unit/type/string	1	SET with IFEQ conditional - with get
+unit/type/string	1	SET with IFEQ conditional - non string current value with get
+unit/type/string	1	SET with IFEQ conditional - with xx
+unit/type/string	1	SET with IFEQ conditional - with nx
+unit/type/string	1	Extended SET EX option
+unit/type/string	1	Extended SET PX option
+unit/type/string	1	Extended SET EXAT option
+unit/type/string	1	Extended SET PXAT option
+unit/type/string	1	Extended SET using multiple options at once
+unit/type/string	1	GETRANGE with huge ranges, Github issue #1844
+unit/type/string	1	LCS basic
+unit/type/string	1	LCS len
+unit/type/string	1	LCS indexes
+unit/type/string	1	LCS indexes with match len
+unit/type/string	1	LCS indexes with match len and minimum match len
+unit/type/string	1	SETRANGE with huge offset
+unit/type/string	1	APPEND modifies the encoding from int to raw
+unit/type/string	1	DELIFEQ non-existing key
+unit/type/string	1	DELIFEQ existing key, matching value
+unit/type/string	1	DELIFEQ existing key, non-matching value
+unit/type/string	1	DELIFEQ existing key, non-string value
+unit/type/string	1	DELIFEQ propagate as DEL command to replica
+unit/type/hash	1	HSET/HLEN - Small hash creation
+unit/type/hash	1	Is the small hash encoded with a listpack?
+unit/type/hash	1	HRANDFIELD - listpack
+unit/type/hash	1	HRANDFIELD - hashtable
+unit/type/hash	1	HRANDFIELD with RESP3
+unit/type/hash	1	HRANDFIELD count of 0 is handled correctly
+unit/type/hash	1	HRANDFIELD count overflow
+unit/type/hash	1	HRANDFIELD with <count> against non existing key
+unit/type/hash	1	HRANDFIELD count of 0 is handled correctly - emptyarray
+unit/type/hash	1	HRANDFIELD with <count> against non existing key - emptyarray
+unit/type/hash	1	HRANDFIELD with <count> - hashtable
+unit/type/hash	1	HRANDFIELD with <count> - listpack
+unit/type/hash	1	HSET/HLEN - Big hash creation
+unit/type/hash	1	Is the big hash encoded with an hash table?
+unit/type/hash	1	HGET against the small hash
+unit/type/hash	1	HGET against the big hash
+unit/type/hash	1	HGET against non existing key
+unit/type/hash	1	HSET in update and insert mode
+unit/type/hash	1	HSETNX target key missing - small hash
+unit/type/hash	1	HSETNX target key exists - small hash
+unit/type/hash	1	HSETNX target key missing - big hash
+unit/type/hash	1	HSETNX target key exists - big hash
+unit/type/hash	1	HSET/HMSET wrong number of args
+unit/type/hash	1	HMSET - small hash
+unit/type/hash	1	HMSET - big hash
+unit/type/hash	1	HMGET against non existing key and fields
+unit/type/hash	1	Hash commands against wrong type
+unit/type/hash	1	HMGET - small hash
+unit/type/hash	1	HMGET - big hash
+unit/type/hash	1	HKEYS - small hash
+unit/type/hash	1	HKEYS - big hash
+unit/type/hash	1	HVALS - small hash
+unit/type/hash	1	HVALS - big hash
+unit/type/hash	1	HGETALL - small hash
+unit/type/hash	1	HGETALL - big hash
+unit/type/hash	1	HGETALL against non-existing key
+unit/type/hash	1	HGETDEL - single field
+unit/type/hash	1	HGETDEL - multiple fields
+unit/type/hash	1	HGETDEL - non-existing field
+unit/type/hash	1	HGETDEL - non-existing key and hash after the key is deleted
+unit/type/hash	1	HGETDEL - non-existing key
+unit/type/hash	1	HGETDEL - mix of existing and non-existing fields
+unit/type/hash	1	HGETDEL - hash becomes empty after deletion
+unit/type/hash	1	HGETDEL - wrong type
+unit/type/hash	1	HGETDEL - wrong number of arguments
+unit/type/hash	1	HGETDEL - check for syntax and type errors
+unit/type/hash	1	HDEL and return value
+unit/type/hash	1	HDEL - more than a single value
+unit/type/hash	1	HDEL - hash becomes empty before deleting all specified fields
+unit/type/hash	1	HEXISTS
+unit/type/hash	1	HINCRBY against non existing database key
+unit/type/hash	1	HINCRBY HINCRBYFLOAT against non-integer increment value
+unit/type/hash	1	HINCRBY against non existing hash key
+unit/type/hash	1	HINCRBY against hash key created by hincrby itself
+unit/type/hash	1	HINCRBY against hash key originally set with HSET
+unit/type/hash	1	HINCRBY over 32bit value
+unit/type/hash	1	HINCRBY over 32bit value with over 32bit increment
+unit/type/hash	1	HINCRBY fails against hash value with spaces (left)
+unit/type/hash	1	HINCRBY fails against hash value with spaces (right)
+unit/type/hash	1	HINCRBY can detect overflows
+unit/type/hash	1	HINCRBYFLOAT against non existing database key
+unit/type/hash	1	HINCRBYFLOAT against non existing hash key
+unit/type/hash	1	HINCRBYFLOAT against hash key created by hincrby itself
+unit/type/hash	1	HINCRBYFLOAT against hash key originally set with HSET
+unit/type/hash	1	HINCRBYFLOAT over 32bit value
+unit/type/hash	1	HINCRBYFLOAT over 32bit value with over 32bit increment
+unit/type/hash	1	HINCRBYFLOAT fails against hash value with spaces (left)
+unit/type/hash	1	HINCRBYFLOAT fails against hash value with spaces (right)
+unit/type/hash	1	HINCRBYFLOAT fails against hash value that contains a null-terminator in the middle
+unit/type/hash	1	HSTRLEN against the small hash
+unit/type/hash	1	HSTRLEN against the big hash
+unit/type/hash	1	HSTRLEN against non existing field
+unit/type/hash	1	HSTRLEN corner cases
+unit/type/hash	1	HINCRBYFLOAT over hash-max-listpack-value encoded with a listpack
+unit/type/hash	1	Hash ziplist regression test for large keys
+unit/type/hash	1	Hash fuzzing #1 - 10 fields
+unit/type/hash	1	Hash fuzzing #2 - 10 fields
+unit/type/hash	1	Hash fuzzing #1 - 512 fields
+unit/type/hash	1	Hash fuzzing #2 - 512 fields
+unit/type/hash	1	Stress test the hash ziplist -> hashtable encoding conversion
+unit/type/hash	1	Test HINCRBYFLOAT for correct float representation (issue #2846)
+unit/type/hash	1	Hash ziplist of various encodings
+unit/type/hash	1	Hash ziplist of various encodings - sanitize dump
+unit/type/hash	1	HINCRBYFLOAT does not allow NaN or Infinity

@@ -5,3 +5,5 @@
 *.rdb
 *.aof
 appendonlydir/
+__pycache__/
+*.pyc
