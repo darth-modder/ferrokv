@@ -73,6 +73,15 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
+      - name: Set WSL default version to 1
+        shell: pwsh
+        run: |
+          $output = (wsl.exe --set-default-version 1 2>&1 | Out-String)
+          $exitCode = $LASTEXITCODE
+          Write-Host $output
+          if ($exitCode -ne 0 -and $output -notmatch '(?i)already\s+set') {
+            throw "Could not set the default WSL version to 1 (exit $exitCode).`n$output"
+          }
       - name: Set up WSL1 with Ubuntu
         uses: Vampire/setup-wsl@v3
         with:
@@ -86,6 +95,14 @@ jobs:
           $details = $details -replace "`0", ''
           Write-Host $details
           if ($LASTEXITCODE -ne 0) { throw 'Could not list WSL distributions.' }
+          if ($details -match '(?m)\bUbuntu\s+\S+\s+2\s*$') {
+            wsl.exe --set-version Ubuntu 1
+            if ($LASTEXITCODE -ne 0) { throw 'Could not convert Ubuntu to WSL1.' }
+            $details = (wsl.exe --list --verbose | Out-String)
+            $details = $details -replace "`0", ''
+            Write-Host $details
+            if ($LASTEXITCODE -ne 0) { throw 'Could not re-list WSL distributions after conversion.' }
+          }
           if ($details -notmatch '(?m)\bUbuntu\s+\S+\s+1\s*$') {
             throw "Expected Ubuntu to run as WSL1; distribution list was:`n$details"
           }
