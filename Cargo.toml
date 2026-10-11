@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = []
+members = ["crates/alloc-acct", "crates/keyspace"]
 
 [workspace.package]
 edition = "2024"

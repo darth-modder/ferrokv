@@ -1,0 +1,171 @@
+//! Allocation accounting using requested layouts and allocator size classes.
+#![cfg_attr(all(feature = "jemalloc", feature = "mimalloc"), allow(dead_code))]
+
+#[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
+use std::alloc::System;
+use std::alloc::{GlobalAlloc, Layout};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+
+#[cfg(all(feature = "jemalloc", feature = "mimalloc"))]
+compile_error!("select exactly one allocator");
+
+#[repr(align(64))]
+struct UsedSlot(AtomicIsize);
+#[repr(align(64))]
+struct CategorySlot(AtomicUsize);
+static USED: [UsedSlot; 16] = [const { UsedSlot(AtomicIsize::new(0)) }; 16];
+static CATEGORIES: [CategorySlot; 4] = [const { CategorySlot(AtomicUsize::new(0)) }; 4];
+
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub enum Category {
+    SnapshotBuffer = 0,
+    ClientBuffers = 1,
+    AofBuffer = 2,
+    ReplicationBacklog = 3,
+}
+
+pub fn charge(category: Category, bytes: usize) {
+    CATEGORIES[category as usize]
+        .0
+        .fetch_add(bytes, Ordering::Relaxed);
+}
+pub fn discharge(category: Category, bytes: usize) {
+    CATEGORIES[category as usize]
+        .0
+        .fetch_sub(bytes, Ordering::Relaxed);
+}
+pub fn category_bytes(category: Category) -> usize {
+    CATEGORIES[category as usize].0.load(Ordering::Relaxed)
+}
+pub fn used_bytes() -> usize {
+    let total: i128 = USED
+        .iter()
+        .map(|s| s.0.load(Ordering::Relaxed) as i128)
+        .sum();
+    total.max(0) as usize
+}
+pub fn slot_bytes(slot: usize) -> isize {
+    USED[slot].0.load(Ordering::Relaxed)
+}
+
+thread_local! { static SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// Set a fixed accounting slot for the current executor or I/O thread.
+pub fn set_thread_slot(slot: usize) {
+    assert!(slot < USED.len());
+    SLOT.with(|s| s.set(slot));
+}
+fn slot() -> usize {
+    SLOT.try_with(std::cell::Cell::get).unwrap_or(0)
+}
+
+pub fn usable_size(layout: Layout) -> usize {
+    #[cfg(feature = "jemalloc")]
+    {
+        let flags = if layout.align() > 8 {
+            tikv_jemalloc_sys::MALLOCX_ALIGN(layout.align())
+        } else {
+            0
+        };
+        // SAFETY: nallocx only inspects size and alignment flags.
+        unsafe { tikv_jemalloc_sys::nallocx(layout.size().max(1), flags) }
+    }
+    #[cfg(all(not(feature = "jemalloc"), feature = "mimalloc"))]
+    {
+        // SAFETY: mi_good_size only inspects the requested size.
+        unsafe { libmimalloc_sys::mi_good_size(layout.size().max(layout.align())) }
+    }
+    #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
+    {
+        layout.size()
+    }
+}
+
+pub struct AccountedAllocator;
+
+#[cfg(feature = "jemalloc")]
+const INNER: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+#[cfg(all(not(feature = "jemalloc"), feature = "mimalloc"))]
+const INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
+const INNER: System = System;
+
+// SAFETY: forwarding preserves GlobalAlloc's pointer and layout contract.
+unsafe impl GlobalAlloc for AccountedAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: delegated to the selected allocator with the same layout.
+        let ptr = unsafe { INNER.alloc(layout) };
+        if !ptr.is_null() {
+            USED[slot()]
+                .0
+                .fetch_add(usable_size(layout) as isize, Ordering::Relaxed);
+        }
+        ptr
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: delegated to the selected allocator with the same layout.
+        let ptr = unsafe { INNER.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            USED[slot()]
+                .0
+                .fetch_add(usable_size(layout) as isize, Ordering::Relaxed);
+        }
+        ptr
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        USED[slot()]
+            .0
+            .fetch_sub(usable_size(layout) as isize, Ordering::Relaxed);
+        // SAFETY: caller guarantees this pointer was allocated with layout.
+        unsafe { INNER.dealloc(ptr, layout) };
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: caller guarantees the old allocation's pointer and layout.
+        let next = unsafe { INNER.realloc(ptr, old, new_size) };
+        if !next.is_null() {
+            let new = Layout::from_size_align(new_size, old.align()).expect("valid realloc layout");
+            let counter = &USED[slot()].0;
+            counter.fetch_sub(usable_size(old) as isize, Ordering::Relaxed);
+            counter.fetch_add(usable_size(new) as isize, Ordering::Relaxed);
+        }
+        next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cross_thread_free_keeps_total() {
+        let before = used_bytes();
+        let layout = Layout::from_size_align(48, 8).expect("layout");
+        // SAFETY: the layout is valid and the returned pointer is checked.
+        let ptr = unsafe { AccountedAllocator.alloc(layout) };
+        assert!(!ptr.is_null());
+        let addr = ptr as usize;
+        std::thread::spawn(move || {
+            set_thread_slot(1);
+            // SAFETY: this allocation came from AccountedAllocator with the same layout.
+            unsafe {
+                AccountedAllocator.dealloc(addr as *mut u8, layout);
+            }
+        })
+        .join()
+        .expect("thread joined");
+        assert_eq!(used_bytes(), before);
+    }
+    #[test]
+    fn roundtrip() {
+        let before = used_bytes();
+        let layout = Layout::from_size_align(48, 8).expect("layout");
+        // SAFETY: the same allocator and layout are used for allocation and deallocation.
+        let p = unsafe { AccountedAllocator.alloc(layout) };
+        assert!(!p.is_null());
+        assert!(used_bytes() >= before + 48);
+        // SAFETY: p came from the call above with this layout.
+        unsafe {
+            AccountedAllocator.dealloc(p, layout);
+        }
+        assert_eq!(used_bytes(), before);
+    }
+}

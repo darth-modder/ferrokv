@@ -1,0 +1,26 @@
+[package]
+name = "keyspace"
+autobenches = false
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+jemalloc = ["alloc-acct/jemalloc"]
+mimalloc = ["alloc-acct/mimalloc"]
+
+[dependencies]
+alloc-acct = { path = "../alloc-acct" }
+hashbrown = "0.17"
+
+[dev-dependencies]
+proptest = "1.7"
+
+[[bin]]
+name = "p0_4_mem"
+path = "benches/p0_4_mem.rs"
+
+[[bin]]
+name = "p0_4_latency"
+path = "benches/p0_4_latency.rs"
