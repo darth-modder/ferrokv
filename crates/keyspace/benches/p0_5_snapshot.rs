@@ -5,6 +5,8 @@ use keyspace::snapshot_stream::{StreamHandle, visit, writer};
 use std::hint::black_box;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[global_allocator]
@@ -12,6 +14,13 @@ static ALLOC: AccountedAllocator = AccountedAllocator;
 
 const BASELINE_SECS: u64 = 3;
 const BUFFER_LIMIT: usize = 8 * 1024 * 1024;
+const MEM_FLOOR_BYTES: u64 = 1_000_000_000;
+
+/// Set by the 1 Hz memory watcher thread when `MemAvailable` falls below the floor. Checked
+/// by the pacing loop and the preload, so `/proc/meminfo` is never read on the hot path.
+static MEM_LOW: AtomicBool = AtomicBool::new(false);
+/// CPU to pin snapshot writer threads to, or -1 for none (`--pin`).
+static WRITER_CPU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 fn key(i: usize) -> [u8; 16] {
     let mut out = [b'0'; 16];
@@ -49,6 +58,115 @@ fn available() -> io::Result<u64> {
         .ok_or_else(|| io::Error::other("MemAvailable missing"))?;
     Ok(kb * 1024)
 }
+
+/// Average CPU MHz across online CPUs, from `/proc/cpuinfo`.
+fn cpu_mhz() -> Option<f64> {
+    let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    let mut sum = 0.0;
+    let mut n = 0u32;
+    for line in info.lines() {
+        if let Some(rest) = line.strip_prefix("cpu MHz")
+            && let Some(v) = rest.split(':').nth(1)
+            && let Ok(mhz) = v.trim().parse::<f64>()
+        {
+            sum += mhz;
+            n += 1;
+        }
+    }
+    (n > 0).then_some(sum / f64::from(n))
+}
+
+/// One-minute load average, first field of `/proc/loadavg`.
+fn load1() -> Option<f64> {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Background hygiene threads: a 1 Hz memory watcher that flips [`MEM_LOW`], and a 5 s
+/// MHz/load sampler that writes to the run log (stderr). Stops when `stop` is set.
+fn start_watchers(stop: Arc<AtomicBool>) -> Vec<std::thread::JoinHandle<()>> {
+    let mem_stop = stop.clone();
+    let mem = std::thread::Builder::new()
+        .name("mem-watch".into())
+        .spawn(move || {
+            while !mem_stop.load(Ordering::Relaxed) {
+                match available() {
+                    Ok(bytes) if bytes < MEM_FLOOR_BYTES => {
+                        MEM_LOW.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        })
+        .expect("spawn mem watcher");
+    let sample_stop = stop;
+    let sampler = std::thread::Builder::new()
+        .name("sample-log".into())
+        .spawn(move || {
+            let start = Instant::now();
+            while !sample_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(5));
+                eprintln!(
+                    "sample,t_s={:.0},mhz={:.0},load1={:.2},mem_available_bytes={}",
+                    start.elapsed().as_secs_f64(),
+                    cpu_mhz().unwrap_or(f64::NAN),
+                    load1().unwrap_or(f64::NAN),
+                    available().unwrap_or(0),
+                );
+            }
+        })
+        .expect("spawn sampler");
+    vec![mem, sampler]
+}
+
+#[cfg(target_os = "linux")]
+fn pin_current_thread(cpu: usize) {
+    // SAFETY: cpu_set_t is plain data; CPU_ZERO/CPU_SET write within it and
+    // sched_setaffinity(0, ..) refers to the calling thread with a size that matches.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(cpu, &mut set);
+        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
+/// Pin the snapshot writer thread by finding its TID under `/proc/self/task`.
+#[cfg(target_os = "linux")]
+fn pin_writer(cpu: usize) {
+    if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+        for entry in entries.flatten() {
+            let comm = entry.path().join("comm");
+            if std::fs::read_to_string(comm).is_ok_and(|s| s.trim() == "snapshot-writer") {
+                if let Ok(tid) = entry.file_name().to_string_lossy().parse::<i32>() {
+                    // SAFETY: as in pin_current_thread, but for an explicit thread id.
+                    unsafe {
+                        let mut set: libc::cpu_set_t = std::mem::zeroed();
+                        libc::CPU_ZERO(&mut set);
+                        libc::CPU_SET(cpu, &mut set);
+                        let _ = libc::sched_setaffinity(
+                            tid,
+                            std::mem::size_of::<libc::cpu_set_t>(),
+                            &set,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_current_thread(_cpu: usize) {}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_writer(_cpu: usize) {}
 struct Stats {
     hist: Histogram<u64>,
     ops: u64,
@@ -73,6 +191,10 @@ fn run(
     let mut budget = 0;
     if let Some((p, b)) = snapshot {
         let (sink, h) = writer(&p, BUFFER_LIMIT)?;
+        let cpu = WRITER_CPU.load(Ordering::Relaxed);
+        if cpu >= 0 {
+            pin_writer(cpu as usize);
+        }
         expected = Some(versions.to_vec());
         path = Some(p);
         db.start_snapshot(sink);
@@ -123,12 +245,12 @@ fn run(
         ops += 1;
         if ops.is_multiple_of(4096) {
             peak = peak.max(category_bytes(Category::SnapshotBuffer));
-            if handle.is_some() && available()? < 1_000_000_000 {
-                db.abort_snapshot();
-                return Err(io::Error::other(
-                    "MemAvailable fell below 1 GB; cell aborted",
-                ));
-            }
+        }
+        if handle.is_some() && MEM_LOW.load(Ordering::Relaxed) {
+            db.abort_snapshot();
+            return Err(io::Error::other(
+                "MemAvailable fell below 1 GB; cell aborted",
+            ));
         }
         if let Some(h) = &handle {
             if !traversing && h.is_finished() {
@@ -194,15 +316,48 @@ fn emit(dataset: &str, mode: &str, rep: u32, budget: u64, phase: &str, s: &Stats
         s.duration
     );
 }
+/// Remove `--pin <executor_cpu>[,<writer_cpu>]` from `args` and return the parsed CPUs.
+fn take_pin(args: &mut Vec<String>) -> Option<(usize, Option<usize>)> {
+    let pos = args.iter().position(|a| a == "--pin")?;
+    if pos + 1 >= args.len() {
+        return None;
+    }
+    let spec = args[pos + 1].clone();
+    args.drain(pos..=pos + 1);
+    let mut it = spec.split(',');
+    let exec = it.next()?.trim().parse::<usize>().ok()?;
+    let writer = it.next().and_then(|s| s.trim().parse::<usize>().ok());
+    Some((exec, writer))
+}
+
 fn main() -> io::Result<()> {
     set_thread_slot(0);
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).is_some_and(|arg| arg == "--stall") {
-        return stall(&args);
+    let mut args: Vec<String> = std::env::args().collect();
+    if let Some((exec, writer)) = take_pin(&mut args) {
+        pin_current_thread(exec);
+        if let Some(w) = writer {
+            WRITER_CPU.store(w as i32, Ordering::Relaxed);
+        }
+        eprintln!("pinned executor_cpu={exec} writer_cpu={writer:?}");
     }
+    let stop = Arc::new(AtomicBool::new(false));
+    let watchers = start_watchers(stop.clone());
+    let result = if args.get(1).is_some_and(|arg| arg == "--stall") {
+        stall(&args)
+    } else {
+        run_bench(&args)
+    };
+    stop.store(true, Ordering::Relaxed);
+    for watcher in watchers {
+        let _ = watcher.join();
+    }
+    result
+}
+
+fn run_bench(args: &[String]) -> io::Result<()> {
     if args.len() != 6 {
         return Err(io::Error::other(
-            "usage: p0_5_snapshot KEYS REPS BUDGET_US OUTPUT_DIR DATASET",
+            "usage: p0_5_snapshot KEYS REPS BUDGET_US OUTPUT_DIR DATASET [--pin E[,W]]",
         ));
     }
     let n: usize = args[1].parse().map_err(io::Error::other)?;
@@ -215,7 +370,7 @@ fn main() -> io::Result<()> {
     let mut versions = vec![0u32; n];
     for i in 0..n {
         db.set(&key(i), &value(i, 0), None);
-        if i % 100_000 == 0 && available()? < 1_000_000_000 {
+        if i % 100_000 == 0 && MEM_LOW.load(Ordering::Relaxed) {
             return Err(io::Error::other("preload aborted: MemAvailable below 1 GB"));
         }
     }
@@ -279,7 +434,7 @@ fn stall(args: &[String]) -> io::Result<()> {
     let mut db = Db::new();
     for i in 0..n {
         db.set(&key(i), &value(i, 0), None);
-        if i % 100_000 == 0 && available()? < 1_000_000_000 {
+        if i % 100_000 == 0 && MEM_LOW.load(Ordering::Relaxed) {
             return Err(io::Error::other("preload aborted: MemAvailable below 1 GB"));
         }
     }
@@ -290,13 +445,17 @@ fn stall(args: &[String]) -> io::Result<()> {
     println!("rep,size_mib,set_stall_ms,effective_serialize_mib_s,peak_buffer_bytes");
     for rep in 1..=reps {
         for mb in [16, 64, 128, 256] {
-            if available()? < 1_000_000_000 {
+            if MEM_LOW.load(Ordering::Relaxed) {
                 return Err(io::Error::other(
                     "stall cell aborted: MemAvailable below 1 GB",
                 ));
             }
             let path = out.join(format!("stall-{mb}-rep{rep}.kss"));
             let (sink, handle) = writer(&path, BUFFER_LIMIT)?;
+            let cpu = WRITER_CPU.load(Ordering::Relaxed);
+            if cpu >= 0 {
+                pin_writer(cpu as usize);
+            }
             db.start_snapshot(sink);
             let name = format!("large-{mb}");
             let replacement = vec![b'b'; mb * 1024 * 1024];

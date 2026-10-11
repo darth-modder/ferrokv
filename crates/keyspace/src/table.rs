@@ -196,6 +196,12 @@ impl HashTable {
             + self.children[1])
             * 64
     }
+    pub(crate) fn active_capacity(&self) -> usize {
+        self.tables[0].len().max(self.tables[1].len())
+    }
+    pub(crate) fn child_buckets(&self) -> usize {
+        self.children[0] + self.children[1]
+    }
     pub fn hash(&self, key: &[u8]) -> u64 {
         self.seed.hash_one(key)
     }

@@ -16,8 +16,12 @@ const POLY: u64 = 0x95ac_9329_ac4b_c9b5; // reverse_bits(Valkey crc64.c POLY)
 const CHUNK: usize = 64 * 1024;
 const MAX_RECORD: u64 = 1 << 32;
 
-const fn crc_table() -> [u64; 256] {
-    let mut table = [0u64; 256];
+/// Slicing-by-8 tables, generated exactly like Valkey's `crcspeed64little_init`
+/// (`crcspeed.c`): `table[0]` is the byte-wise byte table and each higher table is
+/// derived one byte further (`crc = table[0][crc & 0xff] ^ (crc >> 8)`). This is the
+/// reflected (little-endian) form matching the byte-wise `crc64` below.
+const fn crc_tables() -> [[u64; 256]; 8] {
+    let mut tables = [[0u64; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = i as u64;
@@ -26,16 +30,52 @@ const fn crc_table() -> [u64; 256] {
             crc = (crc >> 1) ^ (if crc & 1 != 0 { POLY } else { 0 });
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut n = 0;
+    while n < 256 {
+        let mut crc = tables[0][n];
+        let mut k = 1;
+        while k < 8 {
+            crc = tables[0][(crc & 0xff) as usize] ^ (crc >> 8);
+            tables[k][n] = crc;
+            k += 1;
+        }
+        n += 1;
+    }
+    tables
 }
-const CRC_TABLE: [u64; 256] = crc_table();
+const CRC_TABLES: [[u64; 256]; 8] = crc_tables();
 
-pub fn crc64(mut crc: u64, bytes: &[u8]) -> u64 {
+/// Byte-wise reference implementation (one byte per iteration); the fast path must be
+/// bit-for-bit identical to this. Kept public for the differential test.
+pub fn crc64_bytewise(mut crc: u64, bytes: &[u8]) -> u64 {
     for &byte in bytes {
-        crc = CRC_TABLE[((crc as u8) ^ byte) as usize] ^ (crc >> 8);
+        crc = CRC_TABLES[0][((crc as u8) ^ byte) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+/// Port of Valkey's `crcspeed64little` (`crcspeed.c`) slicing-by-8 loop for
+/// CRC64/Jones. Processes eight bytes per iteration with the nested tables, then a
+/// byte-wise tail. Equivalent to [`crc64_bytewise`].
+pub fn crc64(mut crc: u64, bytes: &[u8]) -> u64 {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        crc ^= word;
+        crc = CRC_TABLES[7][(crc & 0xff) as usize]
+            ^ CRC_TABLES[6][((crc >> 8) & 0xff) as usize]
+            ^ CRC_TABLES[5][((crc >> 16) & 0xff) as usize]
+            ^ CRC_TABLES[4][((crc >> 24) & 0xff) as usize]
+            ^ CRC_TABLES[3][((crc >> 32) & 0xff) as usize]
+            ^ CRC_TABLES[2][((crc >> 40) & 0xff) as usize]
+            ^ CRC_TABLES[1][((crc >> 48) & 0xff) as usize]
+            ^ CRC_TABLES[0][(crc >> 56) as usize];
+    }
+    for &byte in remainder {
+        crc = CRC_TABLES[0][((crc as u8) ^ byte) as usize] ^ (crc >> 8);
     }
     crc
 }
@@ -50,22 +90,43 @@ struct Shared {
     bytes: AtomicUsize,
     peak: AtomicUsize,
     error: Mutex<Option<String>>,
+    failed: std::sync::atomic::AtomicBool,
 }
 impl Shared {
+    /// Lock the queue, treating a poisoned mutex (a writer panic while holding it) as a
+    /// snapshot failure rather than panicking the executor. The guard is still recovered so
+    /// the caller can drain and clean up.
+    fn lock_queue(&self) -> std::sync::MutexGuard<'_, Queue> {
+        let failed = &self.failed;
+        self.queue.lock().unwrap_or_else(|e| {
+            failed.store(true, Ordering::Release);
+            e.into_inner()
+        })
+    }
+    fn fail(&self, msg: impl Into<String>) {
+        self.failed.store(true, Ordering::Release);
+        let msg = msg.into();
+        let mut slot = self.error.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(msg);
+        }
+    }
+    fn take_error(&self) -> Option<String> {
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+    pub fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
     fn enqueue(&self, bytes: Vec<u8>) {
         let len = bytes.len();
         charge(Category::SnapshotBuffer, len);
         let now = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
         self.peak.fetch_max(now, Ordering::Relaxed);
-        self.queue
-            .lock()
-            .expect("snapshot queue")
-            .chunks
-            .push_back(bytes);
+        self.lock_queue().chunks.push_back(bytes);
         self.wake.notify_one();
     }
     fn complete(&self, success: bool) {
-        let mut queue = self.queue.lock().expect("snapshot queue");
+        let mut queue = self.lock_queue();
         if !success {
             for chunk in queue.chunks.drain(..) {
                 self.bytes.fetch_sub(chunk.len(), Ordering::Relaxed);
@@ -94,7 +155,13 @@ impl StreamSink {
         self.pending
             .extend_from_slice(&(payload.len() as u64).to_le_bytes());
         self.pending.extend_from_slice(payload);
-        if self.pending.len() >= CHUNK {
+        // Flush at the chunk boundary, and also once the buffer alone reaches the
+        // backpressure limit. Otherwise `backpressured()` (queued + pending >= limit) can
+        // stay true forever when `limit < CHUNK` and the whole snapshot is smaller than
+        // CHUNK: the executor would stop stepping and never flush `pending`, so the writer
+        // would wait on the condition variable with an empty queue. Flushing makes room and
+        // lets the writer signal progress.
+        if self.pending.len() >= CHUNK || self.pending.len() >= self.limit.max(1) {
             self.flush_pending();
         }
     }
@@ -119,6 +186,9 @@ impl SnapshotSink for StreamSink {
     }
     fn backpressured(&self) -> bool {
         self.shared.bytes.load(Ordering::Relaxed) + self.pending.len() >= self.limit
+    }
+    fn failed(&self) -> bool {
+        self.shared.is_failed()
     }
     fn finish(&mut self, success: bool) {
         if self.completed {
@@ -151,16 +221,51 @@ impl StreamHandle {
     pub fn peak_bytes(&self) -> usize {
         self.shared.peak.load(Ordering::Relaxed)
     }
+    /// Cheap flag the executor polls during traversal; true once the writer has recorded any
+    /// write error or panicked.
+    pub fn failed(&self) -> bool {
+        self.shared.is_failed()
+    }
     pub fn wait(mut self) -> io::Result<()> {
         self.thread
             .take()
             .expect("writer thread")
             .join()
             .map_err(|_| io::Error::other("snapshot writer panicked"))??;
-        if let Some(error) = self.shared.error.lock().expect("writer error").take() {
+        if let Some(error) = self.shared.take_error() {
             return Err(io::Error::other(error));
         }
         Ok(())
+    }
+}
+
+/// Accounting slot for the writer thread, so its frees of queued chunks do not land in the
+/// executor's slot 0.
+const WRITER_SLOT: usize = 1;
+
+/// Valkey writes `temp-<pid>.rdb` then renames it over the destination (rdb.c:1634-1654).
+/// Here the temporary sibling is `<path>.tmp-<pid>`.
+fn temp_path_for(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".tmp-{}", std::process::id()));
+    PathBuf::from(name)
+}
+
+fn fsync_dir(file: &Path) -> io::Result<()> {
+    // Miri does not model fsync on a directory (only on file-backed descriptors); the
+    // durability barrier is a real-filesystem concern, so skip it there.
+    #[cfg(miri)]
+    {
+        let _ = file;
+        Ok(())
+    }
+    #[cfg(not(miri))]
+    {
+        let dir = file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        File::open(dir)?.sync_all()
     }
 }
 
@@ -168,8 +273,9 @@ pub fn writer(
     path: impl AsRef<Path>,
     limit: usize,
 ) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
-    let path = path.as_ref().to_path_buf();
-    let file = File::create(&path)?;
+    let final_path = path.as_ref().to_path_buf();
+    let temp = temp_path_for(&final_path);
+    let file = File::create(&temp)?;
     let shared = Arc::new(Shared {
         queue: Mutex::new(Queue {
             chunks: VecDeque::new(),
@@ -179,11 +285,26 @@ pub fn writer(
         bytes: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
         error: Mutex::new(None),
+        failed: std::sync::atomic::AtomicBool::new(false),
     });
     let writer_shared = shared.clone();
     let thread = std::thread::Builder::new()
         .name("snapshot-writer".into())
-        .spawn(move || write_loop(file, &path, &writer_shared))?;
+        .spawn(move || {
+            alloc_acct::set_thread_slot(WRITER_SLOT);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_loop(file, &temp, &final_path, &writer_shared)
+            }))
+            .unwrap_or_else(|_| {
+                writer_shared.fail("snapshot writer panicked");
+                Err(io::Error::other("snapshot writer panicked"))
+            });
+            if result.is_err() {
+                // Never touch an existing complete dump at `final_path` on failure.
+                let _ = remove_file(&temp);
+            }
+            result
+        })?;
     Ok((
         Box::new(StreamSink {
             shared: shared.clone(),
@@ -198,15 +319,24 @@ pub fn writer(
         },
     ))
 }
-fn write_loop(file: File, path: &PathBuf, shared: &Shared) -> io::Result<()> {
+
+fn write_loop(file: File, temp: &Path, final_path: &Path, shared: &Shared) -> io::Result<()> {
+    let result = write_loop_inner(file, temp, final_path, shared);
+    if let Err(e) = &result {
+        shared.fail(e.to_string());
+    }
+    result
+}
+
+fn write_loop_inner(file: File, temp: &Path, final_path: &Path, shared: &Shared) -> io::Result<()> {
     let mut output = BufWriter::new(file);
     let mut crc = crc64(0, MAGIC);
     output.write_all(MAGIC)?;
     loop {
         let (chunk, done) = {
-            let mut queue = shared.queue.lock().expect("snapshot queue");
+            let mut queue = shared.lock_queue();
             while queue.chunks.is_empty() && queue.done.is_none() {
-                queue = shared.wake.wait(queue).expect("snapshot queue");
+                queue = shared.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
             }
             (queue.chunks.pop_front(), queue.done)
         };
@@ -217,21 +347,27 @@ fn write_loop(file: File, path: &PathBuf, shared: &Shared) -> io::Result<()> {
             }
             shared.bytes.fetch_sub(chunk.len(), Ordering::Relaxed);
             discharge(Category::SnapshotBuffer, chunk.len());
-            if let Err(e) = result {
-                *shared.error.lock().expect("writer error") = Some(e.to_string());
-            }
+            // Stop immediately on a write error; the executor sees `failed()` and aborts,
+            // freeing anything still queued.
+            result?;
             continue;
         }
         if let Some(success) = done {
-            if success && shared.error.lock().expect("writer error").is_none() {
-                output.write_all(&0u64.to_le_bytes())?;
-                output.write_all(&crc64(crc, &0u64.to_le_bytes()).to_le_bytes())?;
-                output.flush()?;
-                return Ok(());
+            if !success {
+                drop(output);
+                remove_file(temp)?;
+                return Err(io::Error::other("snapshot aborted"));
             }
+            output.write_all(&0u64.to_le_bytes())?;
+            output.write_all(&crc64(crc, &0u64.to_le_bytes()).to_le_bytes())?;
+            output.flush()?;
+            // fsync the temporary file before the atomic rename; a failure here keeps the
+            // previous dump intact.
+            output.get_ref().sync_all()?;
             drop(output);
-            remove_file(path)?;
-            return Err(io::Error::other("snapshot aborted or write failed"));
+            std::fs::rename(temp, final_path)?;
+            fsync_dir(final_path)?;
+            return Ok(());
         }
     }
 }

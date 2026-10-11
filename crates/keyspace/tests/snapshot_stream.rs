@@ -1,8 +1,13 @@
 #![forbid(unsafe_code)]
-use keyspace::Db;
-use keyspace::snapshot_stream::{crc64, load, verify_exact, writer};
+use alloc_acct::{Category, category_bytes};
+use keyspace::snapshot_stream::{ExpectedState, crc64, crc64_bytewise, load, verify_exact, writer};
+use keyspace::{Db, Record, ResizePolicy, SnapshotSink};
+use proptest::prelude::*;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 #[cfg(miri)]
@@ -10,14 +15,50 @@ const N: u32 = 128;
 #[cfg(not(miri))]
 const N: u32 = 10_000;
 
+#[cfg(miri)]
+const CHAIN: u32 = 24;
+#[cfg(not(miri))]
+const CHAIN: u32 = 96;
+
+#[cfg(miri)]
+const PROPTEST_CASES: u32 = 8;
+#[cfg(not(miri))]
+const PROPTEST_CASES: u32 = 1000;
+
+#[cfg(miri)]
+const RANDOM_OPS: u32 = 48;
+#[cfg(not(miri))]
+const RANDOM_OPS: u32 = 400;
+
+static SERIAL: Mutex<()> = Mutex::new(());
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn key(i: u32) -> Vec<u8> {
     format!("{i:016x}").into_bytes()
 }
 
 fn artifact_path(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p0-5/test-files");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p0-5b/test-files");
     std::fs::create_dir_all(&dir).expect("create test artifact directory");
     dir.join(format!("{name}-{}.bin", std::process::id()))
+}
+
+fn next_rand(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+struct Collector(Rc<RefCell<Vec<Record>>>);
+impl SnapshotSink for Collector {
+    fn record(&mut self, record: Record) {
+        self.0.borrow_mut().push(record);
+    }
 }
 
 #[test]
@@ -26,7 +67,37 @@ fn crc_jones_check() {
 }
 
 #[test]
+fn crc_slicing8_matches_bytewise() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    for len in 0..=200usize {
+        let buf: Vec<u8> = (0..len)
+            .map(|_| {
+                next_rand(&mut seed);
+                seed as u8
+            })
+            .collect();
+        assert_eq!(crc64(0, &buf), crc64_bytewise(0, &buf), "len {len}");
+        let crc = next_rand(&mut seed);
+        assert_eq!(crc64(crc, &buf), crc64_bytewise(crc, &buf), "crc len {len}");
+    }
+    for _ in 0..64 {
+        let len = (next_rand(&mut seed) % 4096) as usize;
+        let buf: Vec<u8> = (0..len)
+            .map(|_| {
+                next_rand(&mut seed);
+                seed as u8
+            })
+            .collect();
+        let crc = next_rand(&mut seed);
+        assert_eq!(crc64(crc, &buf), crc64_bytewise(crc, &buf));
+        let first = crc64(crc, &buf[..len / 2]);
+        assert_eq!(crc64(first, &buf[len / 2..]), crc64_bytewise(crc, &buf));
+    }
+}
+
+#[test]
 fn three_interleaved_snapshots_exactly_once() {
+    let _guard = serial();
     let mut db = Db::new();
     let mut state = BTreeMap::new();
     for i in 0..N {
@@ -44,7 +115,7 @@ fn three_interleaved_snapshots_exactly_once() {
             let replacement = format!("round-{round}-write-{i}").into_bytes();
             db.set(&key(victim), &replacement, None);
             state.insert((0, key(victim)), (replacement, None));
-            if i % 7 == 0 {
+            if i.is_multiple_of(7) {
                 db.snapshot_step_budget(Duration::from_micros(50));
             }
         }
@@ -58,6 +129,7 @@ fn three_interleaved_snapshots_exactly_once() {
 
 #[test]
 fn flush_aborts_and_removes_partial_file() {
+    let _guard = serial();
     let mut db = Db::new();
     db.set(b"key", b"value", None);
     let path = artifact_path("abort");
@@ -66,5 +138,350 @@ fn flush_aborts_and_removes_partial_file() {
     db.snapshot_step();
     db.flush();
     assert!(handle.wait().is_err());
+    assert!(!path.exists(), "no complete dump left at the destination");
+    assert!(!temp_leftovers(&path), "temporary file removed on abort");
+}
+
+fn temp_leftovers(path: &Path) -> bool {
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    let stem = name.strip_suffix(".bin").unwrap_or(&name).to_owned();
+    std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(&stem) && n.contains(".tmp-")
+        })
+}
+
+#[test]
+fn structural_change_exactly_once() {
+    let _guard = serial();
+    let mut db = Db::new();
+    db.set_policy(ResizePolicy::Forbid);
+    db.set(b"seed", b"v", Some(1));
+    let mut state = BTreeMap::new();
+    state.insert((0u32, b"seed".to_vec()), (b"v".to_vec(), Some(1)));
+    for i in 0..CHAIN {
+        let k = format!("c{i:04}").into_bytes();
+        let v = format!("v{i}").into_bytes();
+        let e = if i.is_multiple_of(3) {
+            Some(i as i64 + 1)
+        } else {
+            None
+        };
+        db.set(&k, &v, e);
+        state.insert((0, k), (v, e));
+    }
+    let initial_children = db.child_buckets();
+    assert!(initial_children > 0, "chained buckets expected");
+
+    let expected = state.clone();
+    let path = artifact_path("structural");
+    let (sink, handle) = writer(&path, 64 * 1024).expect("writer");
+    db.start_snapshot(sink);
+
+    db.set_policy(ResizePolicy::Allow);
+    let mut deleted: u32 = 0;
+    for i in (0..CHAIN).step_by(2) {
+        assert!(db.delete(&format!("c{i:04}").into_bytes()));
+        deleted += 1;
+        if deleted.is_multiple_of(3) {
+            db.snapshot_step();
+        }
+    }
+    assert!(
+        db.child_buckets() < initial_children,
+        "child-bucket compaction reduced the chain ({} -> {})",
+        initial_children,
+        db.child_buckets()
+    );
+
+    let cap_before_expand = db.table_capacity();
+    let mut added = 0u32;
+    while !db.rehashing() {
+        db.set(&format!("new{added:04}").into_bytes(), b"nv", None);
+        added += 1;
+        assert!(added < 10_000, "expansion should trigger");
+    }
+    assert!(
+        db.table_capacity() > cap_before_expand,
+        "table expanded during the snapshot"
+    );
+    let mut step = 0u64;
+    while db.rehashing() {
+        db.force_rehash_step();
+        db.snapshot_step();
+        if step.is_multiple_of(5) {
+            db.set(
+                &format!("c{:04}", (step * 2) % CHAIN as u64).into_bytes(),
+                b"ov",
+                Some(42),
+            );
+            db.set(
+                &format!("c{:04}", (step * 2 + 1) % CHAIN as u64).into_bytes(),
+                b"ov2",
+                None,
+            );
+            db.delete(&format!("new{:04}", step % added.max(1) as u64).into_bytes());
+        }
+        step += 1;
+    }
+
+    let cap_before_shrink = db.table_capacity();
+    for i in (1..CHAIN).step_by(2) {
+        db.delete(&format!("c{i:04}").into_bytes());
+        if i.is_multiple_of(6) {
+            db.snapshot_step();
+        }
+        while db.rehashing() {
+            db.force_rehash_step();
+        }
+    }
+    for i in 0..added {
+        db.delete(&format!("new{i:04}").into_bytes());
+        while db.rehashing() {
+            db.force_rehash_step();
+        }
+    }
+    assert!(
+        db.table_capacity() < cap_before_shrink,
+        "table shrank during the snapshot ({} -> {})",
+        cap_before_shrink,
+        db.table_capacity()
+    );
+
+    db.finish_snapshot();
+    handle.wait().expect("write complete");
+    let records = load(&path).expect("load and check CRC");
+    verify_exact(&records, &expected).expect("state at T, exactly once");
+    std::fs::remove_file(path).expect("remove test snapshot");
+}
+
+fn run_random_case(seed: u64) -> Result<(), TestCaseError> {
+    let mut rng = seed | 1;
+    let mut db = Db::new();
+    db.set_policy(ResizePolicy::Forbid);
+    db.set(b"seed", b"v", Some(1));
+    let mut t_state: ExpectedState = BTreeMap::new();
+    t_state.insert((0u32, b"seed".to_vec()), (b"v".to_vec(), Some(1)));
+    for i in 0..CHAIN {
+        let k = format!("c{i:04}").into_bytes();
+        let v = format!("v{i}").into_bytes();
+        let e = if i.is_multiple_of(3) {
+            Some(i as i64 + 1)
+        } else {
+            None
+        };
+        db.set(&k, &v, e);
+        t_state.insert((0, k), (v, e));
+    }
+    prop_assert!(db.child_buckets() > 0, "chained buckets expected");
+
+    let collected = Rc::new(RefCell::new(Vec::new()));
+    db.start_snapshot(Box::new(Collector(collected.clone())));
+    db.set_policy(ResizePolicy::Allow);
+
+    let cap_start = db.table_capacity();
+    let mut max_cap = cap_start;
+    let mut saw_expand = false;
+    let mut saw_shrink = false;
+    let mut new_keys: Vec<Vec<u8>> = Vec::new();
+    let mut idx = 0u32;
+    for op in 0..RANDOM_OPS {
+        let pick = (next_rand(&mut rng) % CHAIN.max(1) as u64) as u32;
+        match next_rand(&mut rng) % 8 {
+            0 => {
+                let k = format!("n{idx:04}").into_bytes();
+                idx += 1;
+                db.set(&k, b"nv", None);
+                new_keys.push(k);
+            }
+            1 => {
+                db.set(&format!("c{pick:04}").into_bytes(), b"ov", Some(7));
+            }
+            2 => {
+                db.delete(&format!("c{pick:04}").into_bytes());
+            }
+            3 => {
+                db.set_expire(&format!("c{pick:04}").into_bytes(), Some(9));
+            }
+            4 => {
+                db.set_expire(&format!("c{pick:04}").into_bytes(), None);
+            }
+            5 => {
+                let _ = db.get(&format!("c{pick:04}").into_bytes());
+            }
+            6 => {
+                db.force_rehash_step();
+            }
+            _ => {
+                db.snapshot_step();
+            }
+        }
+        if op.is_multiple_of(3) {
+            db.snapshot_step();
+        }
+        if op.is_multiple_of(5) {
+            db.force_rehash_step();
+        }
+        let cap = db.table_capacity();
+        if cap > max_cap {
+            max_cap = cap;
+            saw_expand = true;
+        }
+    }
+
+    for i in 0..CHAIN {
+        db.delete(&format!("c{i:04}").into_bytes());
+        if i.is_multiple_of(4) {
+            db.snapshot_step();
+        }
+        while db.rehashing() {
+            db.force_rehash_step();
+        }
+        if db.table_capacity() < max_cap {
+            saw_shrink = true;
+        }
+    }
+    for k in &new_keys {
+        db.delete(k);
+        while db.rehashing() {
+            db.force_rehash_step();
+        }
+        if db.table_capacity() < max_cap {
+            saw_shrink = true;
+        }
+    }
+    let final_cap = db.table_capacity();
+    db.finish_snapshot();
+    verify_exact(&collected.borrow(), &t_state).map_err(TestCaseError::fail)?;
+    prop_assert!(
+        saw_expand && max_cap > cap_start,
+        "expected an expansion during the snapshot ({} -> {})",
+        cap_start,
+        max_cap
+    );
+    prop_assert!(
+        saw_shrink && final_cap < max_cap,
+        "expected a shrink after deleting the T keys ({} -> {})",
+        max_cap,
+        final_cap
+    );
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(PROPTEST_CASES))]
+    #[test]
+    fn proptest_exactly_once_structural(seed in any::<u64>()) {
+        run_random_case(seed).unwrap();
+    }
+}
+
+struct FailingSink {
+    records: Rc<Cell<usize>>,
+    finished: Rc<Cell<Option<bool>>>,
+}
+impl SnapshotSink for FailingSink {
+    fn record(&mut self, _record: Record) {
+        self.records.set(self.records.get() + 1);
+    }
+    fn failed(&self) -> bool {
+        true
+    }
+    fn finish(&mut self, success: bool) {
+        self.finished.set(Some(success));
+    }
+}
+
+#[test]
+fn executor_aborts_when_sink_failed() {
+    let mut db = Db::new();
+    for i in 0..64 {
+        db.set(&key(i), b"v", None);
+    }
+    let records = Rc::new(Cell::new(0));
+    let finished = Rc::new(Cell::new(None));
+    db.start_snapshot(Box::new(FailingSink {
+        records: records.clone(),
+        finished: finished.clone(),
+    }));
+    assert!(!db.snapshot_step_budget(Duration::from_millis(1)));
+    assert_eq!(finished.get(), Some(false), "snapshot aborted");
+    assert_eq!(records.get(), 0, "no records after failure");
+
+    let mut db = Db::new();
+    for i in 0..64 {
+        db.set(&key(i), b"v", None);
+    }
+    let finished = Rc::new(Cell::new(None));
+    db.start_snapshot(Box::new(FailingSink {
+        records: Rc::new(Cell::new(0)),
+        finished: finished.clone(),
+    }));
+    let _ = db.finish_snapshot();
+    assert_eq!(
+        finished.get(),
+        Some(false),
+        "finish_snapshot aborts on failure"
+    );
+}
+
+#[test]
+fn rename_failure_keeps_existing_dump_and_removes_temp() {
+    let _guard = serial();
+    let mut db = Db::new();
+    for i in 0..256 {
+        db.set(&key(i), b"v", None);
+    }
+    let path = artifact_path("rename-target");
+    if path.exists() {
+        std::fs::remove_file(&path).ok();
+    }
+    std::fs::create_dir_all(&path).expect("existing dump directory");
+    let (sink, handle) = writer(&path, 4096).expect("writer");
+    db.start_snapshot(sink);
+    while db.snapshot_step_budget(Duration::from_millis(20)) {}
+    db.finish_snapshot();
+    assert!(handle.wait().is_err(), "rename onto a directory fails");
+    assert!(path.is_dir(), "existing dump path left untouched");
+    assert!(
+        !temp_leftovers(&path),
+        "temporary file removed after failure"
+    );
+    std::fs::remove_dir(&path).expect("remove test directory");
+}
+
+#[test]
+fn snapshot_buffer_accounting_returns_to_baseline() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+
+    let mut db = Db::new();
+    for i in 0..1000 {
+        db.set(&key(i), &[b'x'; 64], None);
+    }
+    let path = artifact_path("acct-complete");
+    let (sink, handle) = writer(&path, 16 * 1024).expect("writer");
+    db.start_snapshot(sink);
+    while db.snapshot_step_budget(Duration::from_millis(20)) {}
+    db.finish_snapshot();
+    assert!(!handle.failed());
+    handle.wait().expect("complete");
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    std::fs::remove_file(&path).expect("remove snapshot");
+
+    let mut db = Db::new();
+    for i in 0..1000 {
+        db.set(&key(i), &[b'y'; 64], None);
+    }
+    let path = artifact_path("acct-abort");
+    let (sink, handle) = writer(&path, 4 * 1024).expect("writer");
+    db.start_snapshot(sink);
+    db.snapshot_step();
+    db.flush();
+    assert!(handle.wait().is_err());
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
     assert!(!path.exists());
 }

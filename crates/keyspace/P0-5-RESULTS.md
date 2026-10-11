@@ -114,3 +114,57 @@ The first attempt at 2 GB / 1000 µs was interrupted before its first snapshot c
 ## Gate verdict
 
 Pending benchmark measurements. No pass is claimed.
+
+## P0-5b-1: correctness and robustness
+
+Tests and writer hardening only; scheme C, the traversal budget and the `set()` value path are
+unchanged. Gate: `engine/scripts/check.sh` ends `ALL PASSED` (fmt; clippy default/jemalloc/
+mimalloc; nextest 29/29 workspace and 28/28 jemalloc; Miri 9/9 snapshot tests plus the two
+property tests). Log: `artifacts/p0-5b/check.log`.
+
+### Changes per item
+1. **Exactly-once under structural change.** New `tests/snapshot_stream.rs::structural_change_exactly_once`
+   (file writer → `load` → `verify_exact`) and `proptest_exactly_once_structural` (1,000 seeded
+   cases; 8 under Miri; in-memory sink). Both build a chained single-bucket table, then force
+   expand, shrink and child-bucket compaction while the snapshot is live and interleave
+   traversal, forced rehash, overwrite, delete and expire changes. They assert
+   `db.table_capacity()` grew and later shrank and that `db.child_buckets()` fell. Test-only
+   hooks added: `Db::table_capacity/child_buckets/rehash_cursor/force_rehash_step`
+   (`lib.rs`; `force_rehash_step` advances both `keys` and `expires`) and
+   `HashTable::active_capacity/child_buckets` (`table.rs`).
+2. **Writer error propagation.** `SnapshotSink::failed` (`lib.rs`), implemented by
+   `StreamSink::failed` and exposed as `StreamHandle::failed` (`snapshot_stream.rs`). The
+   writer sets `Shared::failed` on any write/fsync/rename error or panic; the executor checks
+   it in `record_before_write`, `snapshot_step_budget` and `finish_snapshot` and aborts,
+   freeing queued chunks. All mutex locks tolerate poisoning (`Shared::lock_queue/fail/take_error`);
+   a writer panic is caught (`catch_unwind`) and never panics the executor.
+3. **Temp file + rename.** `writer` writes `<path>.tmp-<pid>`, `write_loop_inner` fsyncs the
+   temp, then `rename`s and fsyncs the directory (`temp_path_for`, `fsync_dir`). A failure
+   removes only the temp file; an existing dump at `<path>` is untouched. Directory fsync is
+   skipped under Miri (unsupported).
+4. **CRC64 slicing-by-8.** `crc64` is now the Valkey `crcspeed64little` slice-by-8 loop over
+   the nested 8×256 tables (`crc_tables`); `crc64_bytewise` is the reference.
+   `crc_slicing8_matches_bytewise` compares them on random buffers up to 4 KiB with nonzero
+   incoming CRCs and chained updates. The `123456789 → e9c6d914c4b8d9ca` vector is kept.
+5. **Writer accounting.** The writer thread calls `set_thread_slot(WRITER_SLOT)` before any
+   work; `snapshot_buffer_accounting_returns_to_baseline` checks `SnapshotBuffer` returns to
+   its baseline after a complete snapshot and after an abort.
+6. **Harness hygiene** (`benches/p0_5_snapshot.rs`). `/proc/meminfo` moved to a 1 Hz
+   `mem-watch` thread that sets `MEM_LOW`; the pacing loop and preload check that flag only. A
+   `sample-log` thread prints MHz/load/MemAvailable every 5 s. `--pin <executor>[,<writer>]`
+   pins the executor and (by TID lookup) the `snapshot-writer` with `sched_setaffinity`
+   (Linux only). Pacing logic is unchanged.
+7. **Backpressure deadlock fix.** `StreamSink::append` now flushes `pending` when it reaches
+   the backpressure `limit`, not only at the 64 KiB `CHUNK`. Previously, with `limit < CHUNK`
+   and a total output smaller than `CHUNK`, `backpressured()` (queued + pending ≥ limit) was
+   true forever while `pending` was never flushed, so `snapshot_step_budget` stopped advancing
+   and the writer waited on an empty queue — a hang on the abort/error path (found by
+   `rename_failure_keeps_existing_dump_and_removes_temp`).
+
+### Results
+All nine `tests/snapshot_stream.rs` tests pass under nextest (default and jemalloc) and under
+Miri. No exactly-once case failed, so there is no seed/op-sequence finding: scheme C held its
+T-state exactly once under forced expand, shrink, compaction and table swap. One design note
+for the architect: the item-7 flush is technically a sink-buffer change, adjacent to the P0-5b-2
+pacing work; it was required to make any failure path terminate. The `--pin` writer pinning uses
+a `/proc` TID lookup because the library does not expose per-writer affinity.

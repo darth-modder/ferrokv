@@ -19,6 +19,11 @@ pub trait SnapshotSink {
     fn backpressured(&self) -> bool {
         false
     }
+    /// True once the sink can no longer make progress (writer I/O error or panic). The
+    /// executor polls this during traversal and in the write hook, then aborts the snapshot.
+    fn failed(&self) -> bool {
+        false
+    }
     fn finish(&mut self, _success: bool) {}
 }
 
@@ -78,6 +83,10 @@ impl Db {
         self.keys.get(key).map(EntryPtr::encoding)
     }
     fn record_before_write(&mut self, entry: EntryPtr) {
+        if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
+            self.abort_snapshot();
+            return;
+        }
         if let Some(s) = &mut self.snapshot
             && entry.version() < s.epoch
         {
@@ -228,13 +237,20 @@ impl Db {
     pub fn snapshot_step_budget(&mut self, budget: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + budget;
         loop {
-            let Some(s) = &self.snapshot else {
-                return false;
+            let (failed, backpressured, finished) = {
+                let Some(s) = &self.snapshot else {
+                    return false;
+                };
+                (s.sink.failed(), s.sink.backpressured(), s.finished)
             };
-            if s.finished {
+            if finished {
                 return false;
             }
-            if s.sink.backpressured() || std::time::Instant::now() >= deadline {
+            if failed {
+                self.abort_snapshot();
+                return false;
+            }
+            if backpressured || std::time::Instant::now() >= deadline {
                 return true;
             }
             if !self.snapshot_step() {
@@ -248,6 +264,9 @@ impl Db {
             .is_some_and(|s| s.sink.backpressured())
     }
     pub fn finish_snapshot(&mut self) -> Box<dyn SnapshotSink> {
+        if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
+            return self.abort_snapshot().expect("active snapshot");
+        }
         while self.snapshot_step() {}
         let mut s = self.snapshot.take().expect("active snapshot");
         self.set_policy(s.prior_policy);
@@ -287,6 +306,33 @@ impl Db {
     }
     pub fn rehashing(&self) -> bool {
         self.keys.rehashing() || self.expires.rehashing()
+    }
+    /// Number of buckets in the larger of the two tables. Test-only observability for
+    /// structural changes (expand and shrink) during a snapshot.
+    #[doc(hidden)]
+    pub fn table_capacity(&self) -> usize {
+        self.keys
+            .active_capacity()
+            .max(self.expires.active_capacity())
+    }
+    /// Number of chained child buckets across both tables. Test-only.
+    #[doc(hidden)]
+    pub fn child_buckets(&self) -> usize {
+        self.keys.child_buckets() + self.expires.child_buckets()
+    }
+    /// Position of the rehash cursor, or `None` when not rehashing. Test-only.
+    #[doc(hidden)]
+    pub fn rehash_cursor(&self) -> Option<usize> {
+        self.keys.rehash_idx
+    }
+    /// Advance both tables' incremental rehash by one bucket regardless of resize policy.
+    /// Test-only hook so a snapshot test can force rehash under `Avoid`; mirrors the two
+    /// tables that [`Db::rehashing`] reports on.
+    #[doc(hidden)]
+    pub fn force_rehash_step(&mut self) -> bool {
+        let keys = self.keys.rehash_step();
+        let expires = self.expires.rehash_step();
+        keys || expires
     }
     pub fn memory(&self) -> Memory {
         Memory {
