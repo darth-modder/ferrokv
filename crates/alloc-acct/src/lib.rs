@@ -81,6 +81,29 @@ pub fn usable_size(layout: Layout) -> usize {
     }
 }
 
+/// Runtime state of jemalloc's background purge thread (`mallctl("background_thread")`).
+/// `None` when jemalloc is not the allocator or the query failed.
+#[cfg(feature = "jemalloc")]
+pub fn jemalloc_background_thread() -> Option<bool> {
+    let mut v = false;
+    let mut len = std::mem::size_of::<bool>();
+    // SAFETY: name is NUL-terminated; oldp/oldlenp point to a bool and its size.
+    let rc = unsafe {
+        tikv_jemalloc_sys::mallctl(
+            c"background_thread".as_ptr(),
+            (&mut v as *mut bool).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some(v)
+}
+#[cfg(not(feature = "jemalloc"))]
+pub fn jemalloc_background_thread() -> Option<bool> {
+    None
+}
+
 pub struct AccountedAllocator;
 
 #[cfg(feature = "jemalloc")]

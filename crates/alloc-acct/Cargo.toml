@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [features]
 default = []
+jemalloc-bg = ["jemalloc", "tikv-jemalloc-sys/background_threads"]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-sys", "tikv-jemalloc-sys/disable_cache_oblivious"]
 mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 

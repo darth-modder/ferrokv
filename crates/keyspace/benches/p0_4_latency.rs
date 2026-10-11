@@ -203,6 +203,11 @@ fn main() {
             "system"
         }
     );
+    println!(
+        "jemalloc_background_thread={:?} dismiss={}",
+        alloc_acct::jemalloc_background_thread(),
+        cfg!(all(target_os = "linux", not(feature = "no-dismiss")))
+    );
     match args[1].as_str() {
         "growth" => run_db(n, false),
         "snapshot" => run_db(n, true),

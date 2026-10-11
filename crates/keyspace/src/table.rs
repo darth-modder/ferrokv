@@ -56,6 +56,44 @@ impl BucketArray {
     fn as_mut_ptr(&mut self) -> *mut Bucket {
         self.ptr.as_ptr()
     }
+    /// Port of Valkey's `dismissRehashedBucketsIfNeeded` (hashtable.c): once `done` buckets
+    /// (a multiple of 1024 = 16 pages) have been rehashed, give the pages of the latest
+    /// 1024 buckets back to the OS with `MADV_DONTNEED`, so the final dealloc of the old
+    /// table does not release everything in one stall. Released pages read back as zero,
+    /// which is a valid empty `Bucket` (see `zero_bucket_is_empty` test); the caller has
+    /// already reset every bucket below `done` and no lookup reads them.
+    #[cfg(all(target_os = "linux", not(miri), not(feature = "no-dismiss")))]
+    fn dismiss_rehashed(&mut self, done: usize) {
+        const PAGES_PER_DISMISS: usize = 16;
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page <= 0 {
+            return;
+        }
+        let page = page as usize;
+        let per_dismiss = page / std::mem::size_of::<Bucket>() * PAGES_PER_DISMISS;
+        if per_dismiss == 0 || !done.is_multiple_of(per_dismiss) || done > self.len {
+            return;
+        }
+        let base = self.ptr.as_ptr() as usize;
+        let from = base + (done - per_dismiss) * std::mem::size_of::<Bucket>();
+        let to = base + done * std::mem::size_of::<Bucket>();
+        // Only whole pages lying entirely inside the table (never touch neighbours).
+        let start = from.next_multiple_of(page);
+        let end = to & !(page - 1);
+        if end <= start {
+            return;
+        }
+        // SAFETY: [start, end) is page aligned and lies inside this live anonymous
+        // allocation; all buckets in it were already migrated and reset to the empty
+        // (all-zero) state, and nothing reads them again before the table is freed.
+        unsafe {
+            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTNEED);
+        }
+    }
+    // TODO(windows): no incremental page release on other OSes (and under Miri).
+    #[cfg(not(all(target_os = "linux", not(miri), not(feature = "no-dismiss"))))]
+    fn dismiss_rehashed(&mut self, _done: usize) {}
 }
 impl Default for BucketArray {
     fn default() -> Self {
@@ -440,6 +478,7 @@ impl HashTable {
             self.insert_hashed(e, self.hash(e.key()));
         }
         self.rehash_idx = Some(idx + 1);
+        self.tables[0].dismiss_rehashed(idx + 1);
         if idx + 1 == self.tables[0].len() {
             self.finish_rehash();
         }
@@ -584,6 +623,60 @@ impl Drop for FindRef<'_> {
     fn drop(&mut self) {
         if self.active {
             self.table.pause -= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod dismiss_tests {
+    use super::*;
+    #[test]
+    fn zero_bucket_is_empty() {
+        // SAFETY: all-zero is a valid Bucket (integers and null raw pointers).
+        let zero: Bucket = unsafe { std::mem::zeroed() };
+        let d = Bucket::default();
+        // SAFETY: Bucket is plain old data (u8s and raw pointers), 64 bytes.
+        let (a, b) = unsafe {
+            (
+                std::mem::transmute::<Bucket, [u8; 64]>(zero),
+                std::mem::transmute::<Bucket, [u8; 64]>(d),
+            )
+        };
+        assert_eq!(a, [0u8; 64]);
+        assert_eq!(b, [0u8; 64]);
+        assert_eq!(zero.flags, 0);
+        assert!(child(&zero as *const Bucket as *mut Bucket).is_null());
+        assert!(!filled(&zero, 0));
+    }
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn dismiss_during_rehash_keeps_data() {
+        use crate::Db;
+        let mut db = Db::new();
+        let n = 200_000usize;
+        let key = |i: usize| format!("{i:016x}").into_bytes();
+        let mut saw_rehash = false;
+        for i in 0..n {
+            db.set(&key(i), b"v", None);
+            if db.rehashing() {
+                saw_rehash = true;
+                db.rehash_microseconds(50);
+                // Keys below and above the rehash cursor stay reachable.
+                assert_eq!(db.get(&key(i / 2)), Some(b"v".to_vec()));
+            }
+        }
+        assert!(saw_rehash);
+        while db.rehashing() {
+            db.rehash_microseconds(1_000);
+        }
+        for i in 0..n {
+            assert_eq!(db.get(&key(i)), Some(b"v".to_vec()), "key {i}");
+        }
+        for i in 0..n {
+            assert!(db.delete(&key(i)));
+            if db.rehashing() {
+                db.rehash_microseconds(50);
+            }
         }
     }
 }

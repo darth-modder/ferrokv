@@ -7,12 +7,17 @@ rust-version.workspace = true
 
 [features]
 default = []
-jemalloc = ["alloc-acct/jemalloc"]
+# jemalloc with background purge thread (Valkey default); jemalloc-nobg is for ablation.
+jemalloc = ["alloc-acct/jemalloc-bg"]
+jemalloc-nobg = ["alloc-acct/jemalloc"]
+# Ablation only: disable the incremental MADV_DONTNEED of rehashed old-table pages.
+no-dismiss = []
 mimalloc = ["alloc-acct/mimalloc"]
 
 [dependencies]
 alloc-acct = { path = "../alloc-acct" }
 hashbrown = "0.17"
+libc = "0.2"
 
 [dev-dependencies]
 proptest = "1.7"
