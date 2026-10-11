@@ -14,8 +14,6 @@ suite="$project/testkit/valkey-suite"
 source_tree="${RUNNER_TEMP:-/tmp}/p0-3-valkey-9.1.2"
 
 mkdir -p "$outdir" "$(dirname "$source_tree")"
-sudo apt-get update -qq
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git tcl8.6 python3 coreutils
 rm -rf "$source_tree"
 git clone --quiet --depth 1 --branch 9.1.2 https://github.com/valkey-io/valkey.git "$source_tree"
 

@@ -13,19 +13,38 @@ function Save-Asset($Uri, $Destination) {
     Invoke-WebRequest -Uri $Uri -OutFile $Destination -Headers @{ 'User-Agent' = 'FerroKV-P0-3' } | Out-Null
 }
 
-function Get-GitHubReleaseAsset($Repository, $Tags, $DestinationDirectory) {
-    $headers = @{ 'User-Agent' = 'FerroKV-P0-3'; 'Accept' = 'application/vnd.github+json' }
+function Get-GitHubApi($Uri) {
+    if (-not $env:GH_TOKEN) { throw 'GH_TOKEN is required for authenticated GitHub API requests.' }
+    $headers = @{
+        'User-Agent' = 'FerroKV-P0-3'
+        'Accept' = 'application/vnd.github+json'
+        'Authorization' = "Bearer $env:GH_TOKEN"
+    }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            return Invoke-RestMethod -Headers $headers -Uri $Uri
+        } catch {
+            if ($attempt -eq 3) { throw "GitHub API request failed after 3 attempts: $Uri ($($_.Exception.Message))" }
+            $delay = 2 * $attempt
+            Write-Host "GitHub API request failed (attempt $attempt/3); retrying in $delay seconds."
+            Start-Sleep -Seconds $delay
+        }
+    }
+}
+
+function Get-GitHubReleaseAsset($Repository, $Tags, $DestinationDirectory, $AssetPattern = '\.zip$') {
     foreach ($tag in $Tags) {
         try {
-            $release = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$Repository/releases/tags/$tag"
-            $asset = $release.assets | Where-Object { $_.name -match '\.zip$' } | Select-Object -First 1
+            $release = Get-GitHubApi "https://api.github.com/repos/$Repository/releases/tags/$tag"
+            $asset = $release.assets | Where-Object { $_.name -match $AssetPattern } | Select-Object -First 1
             if ($asset) {
                 $file = Join-Path $DestinationDirectory $asset.name
                 Save-Asset $asset.browser_download_url $file
                 return $file
             }
+            Write-Host "Release $Repository tag $tag has no asset matching '$AssetPattern'."
         } catch {
-            Write-Host "No usable release asset for $Repository tag $tag; trying next option."
+            Write-Host "Could not use release $Repository tag $tag: $($_.Exception.Message)"
         }
     }
     return $null
@@ -60,16 +79,7 @@ try {
                 $exe = Find-Executable (Join-Path $serverRoot 'release') 'valkey-server.exe'
                 "Server source: GitHub release asset $archive" | Set-Content (Join-Path $outDir 'server-source.txt')
             } else {
-                $source = Join-Path $serverRoot 'source'
-                git clone --quiet --depth 1 --branch 9.1.2 https://github.com/SamuelMarks/valkey-windows.git $source
-                if ($LASTEXITCODE -ne 0) { throw 'Could not fetch valkey-windows tag 9.1.2.' }
-                $build = Join-Path $serverRoot 'build'
-                cmake -S $source -B $build -A x64
-                if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed for valkey-windows.' }
-                cmake --build $build --config Release --parallel
-                if ($LASTEXITCODE -ne 0) { throw 'MSVC build failed for valkey-windows tag 9.1.2.' }
-                $exe = Find-Executable $build 'valkey-server.exe'
-                "Server source: built valkey-windows tag 9.1.2 with MSVC" | Set-Content (Join-Path $outDir 'server-source.txt')
+                throw 'No usable release ZIP for SamuelMarks/valkey-windows tag 9.1.2 (or v9.1.2); CMake fallback is disabled because the tagged source is not a CMake project.'
             }
             $serverArgs = @('--bind', '127.0.0.1', '--port', "$port", '--save', '""', '--appendonly', 'no', '--enable-debug-command', 'yes', '--dir', $stateDir)
         }
@@ -77,29 +87,29 @@ try {
             if ($env:MEMURAI_LEGAL_REVIEWED -ne 'true') {
                 throw 'Memurai is gated. Review the p0-3-memurai-legal-pages artifact, then dispatch again with memurai_legal_reviewed=true only if the terms permit this use.'
             }
-            try {
-                $page = Invoke-WebRequest -Uri 'https://www.memurai.com/get-memurai' -Headers @{ 'User-Agent' = 'FerroKV-P0-3' }
-            } catch {
-                throw "Memurai download requires manual step: could not retrieve the installer page ($($_.Exception.Message))."
+            $installOutput = @(& choco install memurai-developer.install --version 4.1.8 -y --no-progress 2>&1)
+            $chocoExitCode = $LASTEXITCODE
+            $installOutput | ForEach-Object { Write-Host $_ }
+            if ($chocoExitCode -ne 0) {
+                $installText = $installOutput -join "`n"
+                if ($installText -match '(?i)EULA|licen[cs]e key|interactive|accept.*terms') {
+                    throw 'Memurai needs manual licence step'
+                }
+                throw "Chocolatey Memurai installation failed with exit code $chocoExitCode."
             }
-            $download = [regex]::Match($page.Content, 'https?[^"''<> ]+\.exe(?:\?[^"''<> ]*)?', 'IgnoreCase').Value
-            if (-not $download) { throw 'Memurai download requires manual step: the installer URL is unavailable or the download page requires a form.' }
-            $installer = Join-Path $serverRoot 'memurai-installer.exe'
-            try {
-                Save-Asset $download $installer
-            } catch {
-                throw "Memurai download requires manual step: could not download the installer ($($_.Exception.Message))."
+            $exe = Find-Executable (Join-Path $env:ProgramFiles 'Memurai') 'memurai.exe'
+            $service = Get-Service -Name 'Memurai' -ErrorAction SilentlyContinue
+            if ($service -and $service.Status -ne 'Stopped') {
+                Stop-Service -Name 'Memurai' -Force
+                $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
             }
-            $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$serverRoot\installed" -Wait -PassThru
-            if ($install.ExitCode -ne 0) { throw "Memurai installer failed with exit code $($install.ExitCode)." }
-            $exe = Find-Executable $serverRoot 'memurai.exe'
             $serverArgs = @('--bind', '127.0.0.1', '--port', "$port", '--save', '""', '--appendonly', 'no', '--dir', $stateDir)
-            "Server source: Memurai Developer installer from $download" | Set-Content (Join-Path $outDir 'server-source.txt')
+            "Server source: Chocolatey memurai-developer.install 4.1.8" | Set-Content (Join-Path $outDir 'server-source.txt')
         }
         'garnet' {
-            $release = Invoke-RestMethod -Headers @{ 'User-Agent' = 'FerroKV-P0-3'; 'Accept' = 'application/vnd.github+json' } -Uri 'https://api.github.com/repos/microsoft/garnet/releases/latest'
-            $asset = $release.assets | Where-Object { $_.name -match 'win.*\.zip$|\.zip$' } | Select-Object -First 1
-            if (-not $asset) { throw 'Garnet latest release has no Windows zip asset.' }
+            $release = Get-GitHubApi 'https://api.github.com/repos/microsoft/garnet/releases/latest'
+            $asset = $release.assets | Where-Object { $_.name -match '(?i)win-x64.*\.zip$' } | Select-Object -First 1
+            if (-not $asset) { throw "Garnet release $($release.tag_name) has no win-x64 ZIP asset; refusing to select another architecture." }
             $archive = Join-Path $serverRoot $asset.name
             Save-Asset $asset.browser_download_url $archive
             $releaseDir = Join-Path $serverRoot 'release'
@@ -136,11 +146,11 @@ try {
     }
     if (-not $ready) { throw "Server did not listen on 127.0.0.1:$port within 90 seconds." }
 
-    $wslProject = (& wsl.exe -d Ubuntu-22.04 --exec wslpath -u $repo).Trim()
+    $wslProject = (& wsl.exe -d Ubuntu --exec wslpath -u $repo).Trim()
     if ($LASTEXITCODE -ne 0) { throw 'Could not translate the workspace path into WSL.' }
-    $linuxOut = (& wsl.exe -d Ubuntu-22.04 --exec wslpath -u $outDir).Trim()
+    $linuxOut = (& wsl.exe -d Ubuntu --exec wslpath -u $outDir).Trim()
     if ($LASTEXITCODE -ne 0) { throw 'Could not translate the results path into WSL.' }
-    wsl.exe -d Ubuntu-22.04 --exec bash "$wslProject/testkit/ci/run-suite-wsl.sh" $wslProject "$port" $profile $linuxOut
+    wsl.exe -d Ubuntu --exec bash "$wslProject/testkit/ci/run-suite-wsl.sh" $wslProject "$port" $profile $linuxOut
     if ($LASTEXITCODE -ne 0) { throw "Tcl suite or applicability score failed with exit code $LASTEXITCODE." }
 } finally {
     if ($process -and -not $process.HasExited) {

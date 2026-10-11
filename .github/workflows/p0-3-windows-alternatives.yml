@@ -75,13 +75,23 @@ jobs:
         uses: Vampire/setup-wsl@v3
         with:
           distribution: Ubuntu-22.04
-          wsl-version: 1
+          additional-packages: tcl8.6 git python3 coreutils
+      - name: Verify WSL1 distribution
+        shell: pwsh
+        run: |
+          $details = (wsl.exe --list --verbose | Out-String)
+          Write-Host $details
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list WSL distributions.' }
+          if ($details -notmatch '(?m)\bUbuntu\s+\S+\s+1\s*$') {
+            throw "Expected Ubuntu to run as WSL1; distribution list was:`n$details"
+          }
       - name: Prepare native server and run Tcl suite
         env:
           TARGET: ${{ matrix.target }}
           PROFILE: ${{ matrix.profile }}
           MEMURAI_LEGAL_REVIEWED: ${{ inputs.memurai_legal_reviewed }}
           SERVER_PORT: 16400
+          GH_TOKEN: ${{ github.token }}
         run: ./testkit/ci/run-windows-alternative.ps1
       - name: Upload raw logs, failures, and score
         if: always()
