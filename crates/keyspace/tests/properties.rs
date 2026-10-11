@@ -14,8 +14,14 @@ fn key(i: u8) -> Vec<u8> {
     format!("key-{i:03}").into_bytes()
 }
 
+// Miri is ~1000x slower, so it runs a small number of cases (still every code path).
+#[cfg(miri)]
+const CASES: u32 = 12;
+#[cfg(not(miri))]
+const CASES: u32 = 10_000;
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 10_000, max_shrink_iters: 0, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: CASES, max_shrink_iters: 0, failure_persistence: None, ..ProptestConfig::default() })]
     #[test]
     fn scan_guarantee(actions in prop::collection::vec(any::<u8>(), 24..48)) {
         let mut db = Db::new();

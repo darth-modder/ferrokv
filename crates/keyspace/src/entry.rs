@@ -18,8 +18,10 @@ pub enum Encoding {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EntryPtr(NonNull<u8>);
+pub(crate) struct EntryPtr(NonNull<u8>);
 
+/// SDS header size for a string of `len` bytes (Valkey sds.h): sdshdr5-like 1 byte (keys
+/// under 32 bytes), sdshdr8 = 3, sdshdr16 = 5, sdshdr32 = 9, sdshdr64 = 17.
 fn sds_hdr(len: usize, key: bool) -> usize {
     if key && len < 32 {
         1
@@ -27,51 +29,85 @@ fn sds_hdr(len: usize, key: bool) -> usize {
         3
     } else if len <= 65535 {
         5
-    } else {
+    } else if len as u64 <= u64::from(u32::MAX) {
         9
+    } else {
+        17
     }
 }
 fn sds_size(len: usize, key: bool) -> usize {
     sds_hdr(len, key) + len + 1
 }
-fn write_sds(dst: *mut u8, value: &[u8], key: bool) {
-    let hdr = sds_hdr(value.len(), key);
-    // SAFETY: caller reserves sds_size(value.len(), key) writable bytes.
+/// Writes the SDS header for `len` into `dst` and returns the header size.
+///
+/// # Safety
+/// `dst` must have `sds_hdr(len, key)` writable bytes.
+unsafe fn write_hdr(dst: *mut u8, len: usize, key: bool) -> usize {
+    let hdr = sds_hdr(len, key);
+    // SAFETY: the caller reserves `hdr` writable bytes; each branch writes within them.
     unsafe {
         match hdr {
-            1 => *dst = (value.len() as u8) << 3,
+            1 => *dst = (len as u8) << 3,
             3 => {
                 *dst = 1;
-                *dst.add(1) = value.len() as u8;
-                *dst.add(2) = value.len() as u8;
+                *dst.add(1) = len as u8;
+                *dst.add(2) = len as u8;
             }
             5 => {
                 *dst = 2;
-                ptr::write_unaligned(dst.add(1).cast::<u16>(), value.len() as u16);
-                ptr::write_unaligned(dst.add(3).cast::<u16>(), value.len() as u16);
+                ptr::write_unaligned(dst.add(1).cast::<u16>(), len as u16);
+                ptr::write_unaligned(dst.add(3).cast::<u16>(), len as u16);
+            }
+            9 => {
+                *dst = 3;
+                ptr::write_unaligned(dst.add(1).cast::<u32>(), len as u32);
+                ptr::write_unaligned(dst.add(5).cast::<u32>(), len as u32);
             }
             _ => {
-                *dst = 3;
-                ptr::write_unaligned(dst.add(1).cast::<u32>(), value.len() as u32);
-                ptr::write_unaligned(dst.add(5).cast::<u32>(), value.len() as u32);
+                *dst = 4;
+                ptr::write_unaligned(dst.add(1).cast::<u64>(), len as u64);
+                ptr::write_unaligned(dst.add(9).cast::<u64>(), len as u64);
             }
         }
+    }
+    hdr
+}
+fn write_sds(dst: *mut u8, value: &[u8], key: bool) {
+    // SAFETY: caller reserves sds_size(value.len(), key) writable bytes.
+    unsafe {
+        let hdr = write_hdr(dst, value.len(), key);
         ptr::copy_nonoverlapping(value.as_ptr(), dst.add(hdr), value.len());
         *dst.add(hdr + value.len()) = 0;
+    }
+}
+/// Reads an SDS header, returning (header size, length).
+///
+/// # Safety
+/// `dst` must point to a valid SDS header.
+unsafe fn read_hdr(dst: *const u8) -> (usize, usize) {
+    // SAFETY: the caller guarantees a valid header of the size implied by its type byte.
+    unsafe {
+        match *dst & 7 {
+            0 => (1, (*dst >> 3) as usize),
+            1 => (3, *dst.add(1) as usize),
+            2 => (5, ptr::read_unaligned(dst.add(1).cast::<u16>()) as usize),
+            3 => (9, ptr::read_unaligned(dst.add(1).cast::<u32>()) as usize),
+            _ => (17, ptr::read_unaligned(dst.add(1).cast::<u64>()) as usize),
+        }
     }
 }
 unsafe fn read_sds<'a>(dst: *const u8) -> (&'a [u8], usize) {
     // SAFETY: dst points into a live entry allocation holding a valid SDS header and bytes.
     unsafe {
-        let ty = *dst & 7;
-        let (hdr, len) = match ty {
-            0 => (1, (*dst >> 3) as usize),
-            1 => (3, *dst.add(1) as usize),
-            2 => (5, ptr::read_unaligned(dst.add(1).cast::<u16>()) as usize),
-            _ => (9, ptr::read_unaligned(dst.add(1).cast::<u32>()) as usize),
-        };
+        let (hdr, len) = read_hdr(dst);
         (std::slice::from_raw_parts(dst.add(hdr), len), hdr + len + 1)
     }
+}
+/// Valkey never stores a negative expire and -1 means "none", which is also this
+/// module's `NO_EXPIRE` sentinel. Map every negative value to `None` so that
+/// `expire().is_some()` is the single definition of "has an expire".
+pub(crate) fn normalize_expire(expire: Option<i64>) -> Option<i64> {
+    expire.filter(|&t| t >= 0)
 }
 fn int_value(bytes: &[u8]) -> Option<i64> {
     let s = std::str::from_utf8(bytes).ok()?;
@@ -85,6 +121,7 @@ fn int_value(bytes: &[u8]) -> Option<i64> {
 
 impl EntryPtr {
     pub fn new(key: &[u8], value: &[u8], expire: Option<i64>, version: u32) -> Self {
+        let expire = normalize_expire(expire);
         let integer = int_value(value);
         let enc = if integer.is_some() {
             Encoding::Int
@@ -268,6 +305,7 @@ impl EntryPtr {
         bytes
     }
     pub fn set_expire_in_place(self, expire: Option<i64>) -> bool {
+        let expire = normalize_expire(expire);
         if !self.has_expire_slot() {
             return false;
         }
@@ -312,5 +350,65 @@ impl EntryPtr {
     pub unsafe fn from_raw(raw: *mut u8) -> Self {
         // SAFETY: caller guarantees non-null live pointer.
         Self(unsafe { NonNull::new_unchecked(raw) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr_class_boundaries() {
+        for (len, key, hdr) in [
+            (0, true, 1),
+            (31, true, 1),
+            (32, true, 3),
+            (31, false, 3),
+            (252, false, 3),
+            (253, false, 5),
+            (65535, false, 5),
+            (65536, false, 9),
+            (u32::MAX as usize, false, 9),
+            (u32::MAX as usize + 1, false, 17),
+            (u32::MAX as usize + 1, true, 17),
+        ] {
+            assert_eq!(sds_hdr(len, key), hdr, "len {len} key {key}");
+        }
+    }
+
+    #[test]
+    fn hdr_roundtrip_all_classes() {
+        // Header-only round trip, so the 64-bit class is tested without allocating 4 GiB.
+        for len in [
+            0usize,
+            31,
+            32,
+            252,
+            253,
+            65535,
+            65536,
+            u32::MAX as usize,
+            u32::MAX as usize + 1,
+            5_000_000_000,
+        ] {
+            for key in [true, false] {
+                let mut buf = [0u8; 32];
+                // SAFETY: buf holds the largest (17-byte) header.
+                let hdr = unsafe { write_hdr(buf.as_mut_ptr(), len, key) };
+                assert_eq!(hdr, sds_hdr(len, key));
+                // SAFETY: the header was just written.
+                assert_eq!(unsafe { read_hdr(buf.as_ptr()) }, (hdr, len));
+            }
+        }
+    }
+
+    #[test]
+    fn negative_expire_is_none() {
+        for t in [-1, -2, i64::MIN] {
+            let e = EntryPtr::new(b"k", b"v", Some(t), 0);
+            assert_eq!(e.expire(), None);
+            // SAFETY: e is not referenced elsewhere.
+            unsafe { e.destroy() };
+        }
     }
 }

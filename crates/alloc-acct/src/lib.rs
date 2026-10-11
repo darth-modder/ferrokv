@@ -146,7 +146,10 @@ unsafe impl GlobalAlloc for AccountedAllocator {
         // SAFETY: caller guarantees the old allocation's pointer and layout.
         let next = unsafe { INNER.realloc(ptr, old, new_size) };
         if !next.is_null() {
-            let new = Layout::from_size_align(new_size, old.align()).expect("valid realloc layout");
+            // SAFETY: GlobalAlloc::realloc's contract requires new_size, rounded up to a
+            // multiple of old.align(), to not overflow isize, and old.align() is already a
+            // valid power-of-two alignment, so this layout is valid. No panic in the allocator.
+            let new = unsafe { Layout::from_size_align_unchecked(new_size, old.align()) };
             let counter = &USED[slot()].0;
             counter.fetch_sub(usable_size(old) as isize, Ordering::Relaxed);
             counter.fetch_add(usable_size(new) as isize, Ordering::Relaxed);
@@ -158,16 +161,22 @@ unsafe impl GlobalAlloc for AccountedAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Each test uses its own accounting slots (tests run on their own threads), so the
+    // assertions do not depend on what other tests allocate concurrently.
     #[test]
     fn cross_thread_free_keeps_total() {
-        let before = used_bytes();
+        const A: usize = 12;
+        const B: usize = 13;
+        set_thread_slot(A);
+        let before = slot_bytes(A) + slot_bytes(B);
         let layout = Layout::from_size_align(48, 8).expect("layout");
         // SAFETY: the layout is valid and the returned pointer is checked.
         let ptr = unsafe { AccountedAllocator.alloc(layout) };
         assert!(!ptr.is_null());
+        assert!(slot_bytes(A) > slot_bytes(B));
         let addr = ptr as usize;
         std::thread::spawn(move || {
-            set_thread_slot(1);
+            set_thread_slot(B);
             // SAFETY: this allocation came from AccountedAllocator with the same layout.
             unsafe {
                 AccountedAllocator.dealloc(addr as *mut u8, layout);
@@ -175,20 +184,31 @@ mod tests {
         })
         .join()
         .expect("thread joined");
-        assert_eq!(used_bytes(), before);
+        assert_eq!(slot_bytes(A) + slot_bytes(B), before);
+        assert!(
+            slot_bytes(B) < 0,
+            "free was charged to the freeing thread's slot"
+        );
     }
     #[test]
     fn roundtrip() {
-        let before = used_bytes();
+        const S: usize = 14;
+        set_thread_slot(S);
+        let before = slot_bytes(S);
         let layout = Layout::from_size_align(48, 8).expect("layout");
         // SAFETY: the same allocator and layout are used for allocation and deallocation.
         let p = unsafe { AccountedAllocator.alloc(layout) };
         assert!(!p.is_null());
-        assert!(used_bytes() >= before + 48);
-        // SAFETY: p came from the call above with this layout.
+        assert!(slot_bytes(S) >= before + 48);
+        // SAFETY: p came from the call above with this layout; the new size is valid.
+        let p = unsafe { AccountedAllocator.realloc(p, layout, 200) };
+        assert!(!p.is_null());
+        assert!(slot_bytes(S) >= before + 200);
+        let layout = Layout::from_size_align(200, 8).expect("layout");
+        // SAFETY: p is the live reallocation of size 200.
         unsafe {
             AccountedAllocator.dealloc(p, layout);
         }
-        assert_eq!(used_bytes(), before);
+        assert_eq!(slot_bytes(S), before);
     }
 }

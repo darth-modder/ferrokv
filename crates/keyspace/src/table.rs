@@ -123,14 +123,14 @@ pub enum ResizePolicy {
     Forbid,
 }
 
-pub struct HashTable {
+pub(crate) struct HashTable {
     tables: [BucketArray; 2],
-    used: [usize; 2],
-    rehash_idx: Option<usize>,
-    children: [usize; 2],
+    pub(crate) used: [usize; 2],
+    pub(crate) rehash_idx: Option<usize>,
+    pub(crate) children: [usize; 2],
     seed: RandomState,
     policy: ResizePolicy,
-    pause: usize,
+    pub(crate) pause: usize,
 }
 
 fn buckets_for(capacity: usize) -> usize {
@@ -219,12 +219,39 @@ impl HashTable {
         if self.rehash_idx.is_none() {
             return;
         }
+        // Chains left in the old table (removals while paused skip compaction, and an empty
+        // old table is replaced without migrating) would leak when the table is dropped.
+        if self.children[0] > 0 {
+            self.free_chains(0);
+        }
         self.tables[0] = std::mem::take(&mut self.tables[1]);
         self.used[0] = self.used[1];
         self.used[1] = 0;
         self.children[0] = self.children[1];
         self.children[1] = 0;
         self.rehash_idx = None;
+    }
+    /// Frees every child bucket chained to the root buckets of table `t`, resetting the
+    /// root's chain link. Only called when no entry pointer in those children is live.
+    fn free_chains(&mut self, t: usize) {
+        for i in 0..self.tables[t].len() {
+            // SAFETY: i is within the table; child links belong exclusively to this table.
+            let root = unsafe { self.tables[t].as_mut_ptr().add(i) };
+            let mut b = child(root);
+            while !b.is_null() {
+                let next = child(b);
+                // SAFETY: b was allocated with Box::into_raw and next was read before freeing b.
+                unsafe {
+                    drop(Box::from_raw(b));
+                }
+                b = next;
+            }
+            // SAFETY: root is a live bucket; clearing the chain flag drops the dangling link.
+            unsafe {
+                (*root).flags &= !CHAINED;
+            }
+        }
+        self.children[t] = 0;
     }
     fn expand_if_needed(&mut self) {
         if self.rehashing() {
@@ -516,7 +543,9 @@ impl HashTable {
             b = child(b);
         }
     }
-    pub fn scan<F: FnMut(&mut Self, EntryPtr)>(&mut self, mut cursor: usize, mut f: F) -> usize {
+    /// The callback receives `&Self` so it cannot mutate the table (and free entries) while
+    /// this scan still holds pointers from the same bucket batch.
+    pub fn scan<F: FnMut(&Self, EntryPtr)>(&mut self, mut cursor: usize, mut f: F) -> usize {
         if self.is_empty() {
             return 0;
         }
@@ -526,7 +555,7 @@ impl HashTable {
             let mut entries = Vec::new();
             self.collect_bucket(0, cursor & mask, &mut entries);
             for e in entries {
-                f(self, e);
+                f(&*self, e);
             }
             cursor = next_cursor(cursor, mask);
         } else {
@@ -543,7 +572,7 @@ impl HashTable {
                 self.collect_bucket(small, i, &mut entries);
             }
             for e in entries.drain(..) {
-                f(self, e);
+                f(&*self, e);
             }
             loop {
                 let i = cursor & lg;
@@ -551,7 +580,7 @@ impl HashTable {
                     self.collect_bucket(large, i, &mut entries);
                 }
                 for e in entries.drain(..) {
-                    f(self, e);
+                    f(&*self, e);
                 }
                 cursor = next_cursor(cursor, lg);
                 if cursor & (sm ^ lg) == 0 {
@@ -586,25 +615,12 @@ impl Default for HashTable {
 }
 impl Drop for HashTable {
     fn drop(&mut self) {
-        for t in 0..2 {
-            for i in 0..self.tables[t].len() {
-                // SAFETY: child links belong exclusively to this table.
-                let root = unsafe { self.tables[t].as_mut_ptr().add(i) };
-                let mut b = child(root);
-                while !b.is_null() {
-                    let next = child(b);
-                    // SAFETY: b was allocated with Box::into_raw and next was read before freeing b.
-                    unsafe {
-                        drop(Box::from_raw(b));
-                    }
-                    b = next;
-                }
-            }
-        }
+        self.free_chains(0);
+        self.free_chains(1);
     }
 }
 
-pub struct FindRef<'a> {
+pub(crate) struct FindRef<'a> {
     table: &'a mut HashTable,
     slot: *mut *mut u8,
     active: bool,
@@ -677,6 +693,68 @@ mod dismiss_tests {
             if db.rehashing() {
                 db.rehash_microseconds(50);
             }
+        }
+    }
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn dismiss_keeps_every_entry_for_each() {
+        use crate::Db;
+        let mut db = Db::new();
+        let mut n = 0usize;
+        // Insert until an expansion is in flight with many buckets still to migrate.
+        while !(db.rehashing() && db.keys.tables[0].len() >= 8192) {
+            db.set(format!("{n:016x}").as_bytes(), b"v", None);
+            n += 1;
+            assert!(n < 2_000_000);
+        }
+        let count = |db: &Db| {
+            let mut c = 0;
+            db.keys.for_each(|_| c += 1);
+            c
+        };
+        // Mid-rehash: some old buckets are dismissed, others not yet migrated.
+        let mut mid = false;
+        while db.rehashing() {
+            for _ in 0..512 {
+                db.keys.rehash_step();
+            }
+            if db.rehashing() && db.keys.rehash_idx.is_some_and(|i| i >= 2048) {
+                mid = true;
+                assert_eq!(count(&db), n);
+            }
+        }
+        assert!(mid, "expected to observe a dismissed prefix mid-rehash");
+        assert_eq!(count(&db), n);
+    }
+    #[test]
+    fn finish_rehash_of_empty_paused_table_frees_chains() {
+        let mut t = HashTable::new();
+        let ents: Vec<_> = (0..40)
+            .map(|i| EntryPtr::new(format!("k{i}").as_bytes(), b"v", None, 0))
+            .collect();
+        t.insert(ents[0]);
+        t.set_policy(ResizePolicy::Forbid);
+        for e in &ents[1..] {
+            t.insert(*e);
+        }
+        assert!(t.children[0] > 0);
+        // Removal while paused leaves the chains in place (no compaction).
+        t.pause += 1;
+        for i in 0..40 {
+            assert!(t.remove(format!("k{i}").as_bytes()).is_some());
+        }
+        t.pause -= 1;
+        assert_eq!(t.used[0], 0);
+        assert!(t.children[0] > 0, "chains remain after paused removals");
+        t.set_policy(ResizePolicy::Allow);
+        // used[0] == 0, so this finishes immediately and must free the old chains
+        // (Miri reports the leak otherwise).
+        assert!(t.begin_resize(1000));
+        assert_eq!(t.children[0], 0);
+        assert!(!t.rehashing());
+        for e in ents {
+            // SAFETY: every entry was removed from the table above.
+            unsafe { e.destroy() };
         }
     }
 }

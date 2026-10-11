@@ -1,7 +1,7 @@
 mod entry;
 mod table;
 pub use entry::Encoding;
-use entry::EntryPtr;
+use entry::{EntryPtr, normalize_expire};
 use table::HashTable;
 pub use table::ResizePolicy;
 
@@ -93,7 +93,20 @@ impl Db {
         self.entry_bytes -= old.allocation_bytes();
         Some(old)
     }
+    /// Debug-only invariant: an entry is in `expires` iff `expire().is_some()`. Counting
+    /// walks the whole keyspace, so it only runs on small databases.
+    fn debug_check_expires(&self) {
+        if cfg!(debug_assertions) && self.keys.len() <= 256 {
+            let mut with_expire = 0;
+            self.keys
+                .for_each(|e| with_expire += usize::from(e.expire().is_some()));
+            debug_assert_eq!(self.expires.len(), with_expire, "expires index out of sync");
+        }
+    }
     pub fn set(&mut self, key: &[u8], value: &[u8], expire: Option<i64>) {
+        // Valkey never stores a negative expire; -1 means none. One rule everywhere:
+        // membership in `expires` is `expire().is_some()` on the normalised value.
+        let expire = normalize_expire(expire);
         if let Some(old) = self.keys.get(key) {
             self.record_before_write(old);
             let removed = self.remove_entry(key).expect("entry still present");
@@ -113,6 +126,7 @@ impl Db {
         if expire.is_some() {
             self.expires.insert(e);
         }
+        self.debug_check_expires();
     }
     pub fn delete(&mut self, key: &[u8]) -> bool {
         let Some(old) = self.keys.get(key) else {
@@ -124,9 +138,11 @@ impl Db {
         unsafe {
             removed.destroy();
         }
+        self.debug_check_expires();
         true
     }
     pub fn set_expire(&mut self, key: &[u8], expire: Option<i64>) -> bool {
+        let expire = normalize_expire(expire);
         let Some(old) = self.keys.get(key) else {
             return false;
         };
@@ -135,13 +151,14 @@ impl Db {
         }
         self.record_before_write(old);
         if old.set_expire_in_place(expire) {
-            if expire.is_some() && old.expire().is_some() {
+            if old.expire().is_some() {
                 if self.expires.get(key).is_none() {
                     self.expires.insert(old);
                 }
             } else {
                 self.expires.remove(key);
             }
+            self.debug_check_expires();
             return true;
         }
         let value = old.value();
@@ -152,10 +169,12 @@ impl Db {
         if expire.is_some() {
             self.expires.insert(new);
         }
-        // SAFETY: the keys slot now points to new; old never had an expire-index reference.
+        // SAFETY: the keys slot now points to new; old had no expire slot (that is why
+        // in-place failed), so it was never in `expires`.
         unsafe {
             old.destroy();
         }
+        self.debug_check_expires();
         true
     }
     pub fn start_snapshot(&mut self, sink: Box<dyn SnapshotSink>) {
@@ -215,16 +234,18 @@ impl Db {
         let mut old = Self::new();
         std::mem::swap(self, &mut old);
     }
-    pub(crate) fn scan<F: FnMut(&mut Self, EntryPtr)>(&mut self, cursor: usize, mut f: F) -> usize {
+    /// The callback gets no access to the database, so the batch of entry pointers cannot
+    /// be invalidated while it is being visited.
+    pub(crate) fn scan<F: FnMut(EntryPtr)>(&mut self, cursor: usize, mut f: F) -> usize {
         let (next, entries) = self.keys.scan_collect(cursor);
         for e in entries {
-            f(self, e);
+            f(e);
         }
         next
     }
     pub fn scan_keys<F: FnMut(&mut Self, &[u8])>(&mut self, cursor: usize, mut f: F) -> usize {
         let mut keys = Vec::new();
-        let next = self.scan(cursor, |_, e| keys.push(e.key().to_vec()));
+        let next = self.scan(cursor, |e| keys.push(e.key().to_vec()));
         for key in keys {
             f(self, &key);
         }
@@ -334,7 +355,7 @@ mod tests {
         let mut cursor = 0;
         let mut seen = std::collections::HashSet::new();
         loop {
-            cursor = db.scan(cursor, |_, e| {
+            cursor = db.scan(cursor, |e| {
                 seen.insert(e.key().to_vec());
             });
             if cursor == 0 {
@@ -347,4 +368,189 @@ mod tests {
         }
         assert!(db.is_empty());
     }
+    fn force_rehashing(db: &mut Db, n: usize) {
+        // Policy Forbid keeps the single initial bucket so entries chain; Allow then starts
+        // an expansion, leaving both indexes mid-rehash.
+        db.set(b"seed", b"v", Some(1));
+        db.set_policy(ResizePolicy::Forbid);
+        for i in 0..n {
+            db.set(format!("c{i}").as_bytes(), b"payload", None);
+        }
+        assert!(db.keys.children[0] > 0, "chained child buckets expected");
+        db.set_policy(ResizePolicy::Allow);
+        db.set(b"trigger", b"v", Some(2));
+        assert!(db.keys.rehashing());
+    }
+    #[test]
+    fn negative_expire_regression() {
+        for neg in [-1i64, -2, -1000, i64::MIN] {
+            let mut db = Db::new();
+            db.set(b"a", b"v", Some(neg));
+            assert_eq!(db.expire(b"a"), None);
+            assert!(db.expires.is_empty());
+            assert!(db.delete(b"a"));
+            db.set(b"a", b"w", Some(5));
+            assert_eq!(db.expire(b"a"), Some(5));
+            assert!(db.delete(b"a"));
+            assert!(db.expires.is_empty());
+            db.set(b"a", b"w", Some(5));
+            assert!(db.set_expire(b"a", Some(neg)));
+            assert_eq!(db.expire(b"a"), None);
+            assert!(db.expires.is_empty());
+            db.set(b"b", b"x", None);
+            assert!(db.set_expire(b"b", Some(neg)));
+            assert!(db.expires.is_empty());
+            assert!(db.delete(b"b"));
+            assert!(db.delete(b"a"));
+        }
+    }
+    #[test]
+    fn drop_while_rehashing_with_chains() {
+        let mut db = Db::new();
+        force_rehashing(&mut db, 60);
+        drop(db);
+    }
+    #[test]
+    fn set_expire_realloc_while_rehashing() {
+        let mut db = Db::new();
+        force_rehashing(&mut db, 60);
+        for i in 0..60 {
+            assert!(db.set_expire(format!("c{i}").as_bytes(), Some(100 + i)));
+        }
+        for i in 0..60 {
+            assert_eq!(db.expire(format!("c{i}").as_bytes()), Some(100 + i));
+        }
+        assert_eq!(db.expires.len(), 60 + 2);
+        for i in 0..60 {
+            assert!(db.set_expire(format!("c{i}").as_bytes(), None));
+        }
+        assert_eq!(db.expires.len(), 2);
+        while db.rehashing() {
+            db.rehash_microseconds(1000);
+        }
+        assert_eq!(db.get(b"c7"), Some(b"payload".to_vec()));
+    }
+    #[test]
+    fn set_expire_realloc_during_snapshot() {
+        let mut db = Db::new();
+        for i in 0..80 {
+            db.set(format!("s{i}").as_bytes(), b"payload", None);
+        }
+        let sink = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        struct Shared(std::rc::Rc<std::cell::RefCell<Vec<Record>>>);
+        impl SnapshotSink for Shared {
+            fn record(&mut self, r: Record) {
+                self.0.borrow_mut().push(r);
+            }
+        }
+        db.start_snapshot(Box::new(Shared(sink.clone())));
+        db.snapshot_step();
+        for i in 0..80 {
+            assert!(db.set_expire(format!("s{i}").as_bytes(), Some(7)));
+            if i % 9 == 0 {
+                db.snapshot_step();
+            }
+            if i % 4 == 0 {
+                db.rehash_microseconds(1);
+            }
+        }
+        db.finish_snapshot();
+        let recs = sink.borrow();
+        assert_eq!(recs.len(), 80);
+        assert!(
+            recs.iter()
+                .all(|r| r.expire.is_none() && r.value == b"payload")
+        );
+        let keys: std::collections::HashSet<_> = recs.iter().map(|r| r.key.clone()).collect();
+        assert_eq!(keys.len(), 80);
+        assert_eq!(db.expires.len(), 80);
+    }
+    #[test]
+    fn snapshot_epoch_wraparound() {
+        let mut db = Db::new();
+        for i in 0..50 {
+            db.set(format!("w{i}").as_bytes(), b"v", None);
+        }
+        db.epoch = (1 << 29) - 1;
+        db.keys.for_each(|e| e.set_version((1 << 29) - 1));
+        let rec = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        struct Count(std::rc::Rc<std::cell::Cell<usize>>);
+        impl SnapshotSink for Count {
+            fn record(&mut self, _: Record) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        db.start_snapshot(Box::new(Count(rec.clone())));
+        assert_eq!(db.epoch, 1);
+        db.keys.for_each(|e| assert_eq!(e.version(), 0));
+        db.finish_snapshot();
+        assert_eq!(rec.get(), 50);
+        db.keys.for_each(|e| assert_eq!(e.version(), 1));
+    }
+    #[test]
+    fn key_and_value_length_boundaries() {
+        let lens = [
+            0usize, 1, 31, 32, 127, 128, 252, 253, 255, 256, 65535, 65536,
+        ];
+        let mut db = Db::new();
+        // Every key length with a small and a Raw value, then every value length with a short
+        // key (the full cross product is needlessly slow under Miri).
+        let pairs = lens
+            .iter()
+            .flat_map(|&kl| [(kl, 5), (kl, 300)])
+            .chain(lens.iter().map(|&vl| (1, vl)));
+        for (kl, vl) in pairs {
+            let key = vec![b'k'; kl.max(1)];
+            let value = vec![b'x'; vl];
+            db.set(&key, &value, None);
+            assert_eq!(db.get(&key), Some(value.clone()), "key {kl} value {vl}");
+            assert!(db.set_expire(&key, Some(9)));
+            assert_eq!(db.get(&key), Some(value), "key {kl} value {vl} expire");
+            assert_eq!(db.expire(&key), Some(9));
+            assert!(db.delete(&key));
+        }
+        assert!(db.is_empty() && db.expires.is_empty());
+        let big = vec![b'x'; 300];
+        assert_eq!(
+            {
+                db.set(b"raw", &big, None);
+                db.encoding(b"raw")
+            },
+            Some(Encoding::Raw)
+        );
+    }
+    #[test]
+    fn raw_value_roundtrip() {
+        let mut db = Db::new();
+        let v = vec![b'r'; 1000];
+        for i in 0..100 {
+            db.set(format!("raw{i}").as_bytes(), &v, None);
+            assert_eq!(
+                db.encoding(format!("raw{i}").as_bytes()),
+                Some(Encoding::Raw)
+            );
+        }
+        assert!(db.memory().entry > 100 * 1000);
+        for i in 0..100 {
+            assert!(db.delete(format!("raw{i}").as_bytes()));
+        }
+        assert_eq!(db.memory().entry, 0);
+    }
+    /// With the jemalloc feature the accounted allocator is the global one, so the per-thread
+    /// slot must return to its starting value after a create/destroy round trip.
+    #[cfg(all(feature = "jemalloc", not(miri)))]
+    #[test]
+    fn raw_value_roundtrip_jemalloc_accounting() {
+        alloc_acct::set_thread_slot(9);
+        let before = alloc_acct::slot_bytes(9);
+        let e = EntryPtr::new(b"key", &[b'z'; 500], None, 0);
+        assert!(alloc_acct::slot_bytes(9) >= before + 500);
+        assert_eq!(e.encoding(), Encoding::Raw);
+        // SAFETY: e is not referenced by any table.
+        unsafe { e.destroy() };
+        assert_eq!(alloc_acct::slot_bytes(9), before);
+    }
+    #[cfg(all(feature = "jemalloc", not(miri)))]
+    #[global_allocator]
+    static ALLOC: alloc_acct::AccountedAllocator = alloc_acct::AccountedAllocator;
 }
