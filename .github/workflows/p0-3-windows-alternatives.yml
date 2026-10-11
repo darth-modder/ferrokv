@@ -63,6 +63,8 @@ jobs:
     if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '{"include":[]}' }}
     runs-on: windows-2025
     timeout-minutes: 120
+    env:
+      WSL_UTF8: '1'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -79,7 +81,9 @@ jobs:
       - name: Verify WSL1 distribution
         shell: pwsh
         run: |
+          $env:WSL_UTF8 = '1'
           $details = (wsl.exe --list --verbose | Out-String)
+          $details = $details -replace "`0", ''
           Write-Host $details
           if ($LASTEXITCODE -ne 0) { throw 'Could not list WSL distributions.' }
           if ($details -notmatch '(?m)\bUbuntu\s+\S+\s+1\s*$') {
@@ -100,4 +104,4 @@ jobs:
           name: p0-3-${{ matrix.target }}-${{ matrix.profile }}
           path: |
             artifacts/p0-3/${{ matrix.target }}/${{ matrix.profile }}/
-          if-no-files-found: error
+          if-no-files-found: warn

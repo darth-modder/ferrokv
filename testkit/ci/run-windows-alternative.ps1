@@ -146,9 +146,11 @@ try {
     }
     if (-not $ready) { throw "Server did not listen on 127.0.0.1:$port within 90 seconds." }
 
-    $wslProject = (& wsl.exe -d Ubuntu --exec wslpath -u $repo).Trim()
+    $wslProject = ((& wsl.exe -d Ubuntu --exec wslpath -u $repo) -join "`n") -replace "`0", ''
+    $wslProject = $wslProject.Trim()
     if ($LASTEXITCODE -ne 0) { throw 'Could not translate the workspace path into WSL.' }
-    $linuxOut = (& wsl.exe -d Ubuntu --exec wslpath -u $outDir).Trim()
+    $linuxOut = ((& wsl.exe -d Ubuntu --exec wslpath -u $outDir) -join "`n") -replace "`0", ''
+    $linuxOut = $linuxOut.Trim()
     if ($LASTEXITCODE -ne 0) { throw 'Could not translate the results path into WSL.' }
     wsl.exe -d Ubuntu --exec bash "$wslProject/testkit/ci/run-suite-wsl.sh" $wslProject "$port" $profile $linuxOut
     if ($LASTEXITCODE -ne 0) { throw "Tcl suite or applicability score failed with exit code $LASTEXITCODE." }
