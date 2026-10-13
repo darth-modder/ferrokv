@@ -809,13 +809,12 @@ fn moved_record_follows_selectdb_and_pending_records_in_order() {
 }
 
 #[test]
-fn only_db_zero_is_addressable() {
+fn sixteen_databases_are_addressable() {
     let mut store = keyspace::KvStore::new();
-    assert!(store.db(0).is_some());
-    assert!(
-        store.db(1).is_none(),
-        "the store is single-database; a multi-DB moved-record test is not possible"
-    );
+    for index in 0..16 {
+        assert!(store.db(index).is_some());
+    }
+    assert!(store.db(16).is_none());
 }
 
 #[test]

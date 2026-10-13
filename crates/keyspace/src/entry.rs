@@ -155,9 +155,23 @@ fn int_value(bytes: &[u8]) -> Option<i64> {
 
 impl EntryPtr {
     pub fn new(key: &[u8], value: &[u8], expire: Option<i64>, version: u32) -> Self {
+        Self::new_with_encoding(key, value, expire, version, false)
+    }
+    pub fn new_raw(key: &[u8], value: &[u8], expire: Option<i64>, version: u32) -> Self {
+        Self::new_with_encoding(key, value, expire, version, true)
+    }
+    fn new_with_encoding(
+        key: &[u8],
+        value: &[u8],
+        expire: Option<i64>,
+        version: u32,
+        force_raw: bool,
+    ) -> Self {
         let expire = normalize_expire(expire);
-        let integer = int_value(value);
-        let enc = if integer.is_some() {
+        let integer = if force_raw { None } else { int_value(value) };
+        let enc = if force_raw {
+            Encoding::Raw
+        } else if integer.is_some() {
             Encoding::Int
         } else if 8
             + 1

@@ -66,6 +66,7 @@ struct Snapshot {
 }
 
 pub struct Db {
+    db_index: u32,
     keys: HashTable,
     expires: HashTable,
     epoch: u32,
@@ -75,7 +76,11 @@ pub struct Db {
 
 impl Db {
     pub fn new() -> Self {
+        Self::new_for_index(0)
+    }
+    fn new_for_index(db_index: u32) -> Self {
         Self {
+            db_index,
             keys: HashTable::new(),
             expires: HashTable::new(),
             epoch: 0,
@@ -132,7 +137,8 @@ impl Db {
                 // handed to the sink on the next line.
                 unsafe { entry.value_ref() }
             });
-            s.sink.record_raw(0, entry.key(), value, entry.expire());
+            s.sink
+                .record_raw(self.db_index, entry.key(), value, entry.expire());
             entry.set_version(s.epoch);
         }
     }
@@ -155,6 +161,19 @@ impl Db {
         }
     }
     pub fn set(&mut self, key: &[u8], value: &[u8], expire: Option<i64>) {
+        self.set_with_encoding(key, value, expire, false);
+    }
+    /// Store a string in raw encoding even when its bytes are a canonical integer.
+    pub fn set_raw(&mut self, key: &[u8], value: &[u8], expire: Option<i64>) {
+        self.set_with_encoding(key, value, expire, true);
+    }
+    fn set_with_encoding(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        expire: Option<i64>,
+        force_raw: bool,
+    ) {
         // Valkey never stores a negative expire; -1 means none. One rule everywhere:
         // membership in `expires` is `expire().is_some()` on the normalised value.
         let expire = normalize_expire(expire);
@@ -166,12 +185,12 @@ impl Db {
                 removed.destroy();
             }
         }
-        let e = EntryPtr::new(
-            key,
-            value,
-            expire,
-            self.snapshot.as_ref().map_or(0, |s| s.epoch),
-        );
+        let version = self.snapshot.as_ref().map_or(0, |s| s.epoch);
+        let e = if force_raw {
+            EntryPtr::new_raw(key, value, expire, version)
+        } else {
+            EntryPtr::new(key, value, expire, version)
+        };
         self.entry_bytes += e.allocation_bytes();
         self.keys.insert(e);
         if expire.is_some() {
@@ -379,7 +398,7 @@ impl Db {
     }
     pub fn flush(&mut self) {
         self.abort_snapshot();
-        let mut old = Self::new();
+        let mut old = Self::new_for_index(self.db_index);
         std::mem::swap(self, &mut old);
     }
     /// The callback gets no access to the database, so the batch of entry pointers cannot
@@ -458,14 +477,27 @@ impl Drop for Db {
 }
 
 pub struct KvStore {
-    db: Db,
+    dbs: [Db; 16],
 }
 impl KvStore {
     pub fn new() -> Self {
-        Self { db: Db::new() }
+        Self {
+            dbs: std::array::from_fn(|index| Db::new_for_index(index as u32)),
+        }
     }
     pub fn db(&mut self, index: u32) -> Option<&mut Db> {
-        if index == 0 { Some(&mut self.db) } else { None }
+        self.dbs.get_mut(index as usize)
+    }
+    pub fn swap_dbs(&mut self, first: u32, second: u32) -> bool {
+        let (Some(_), Some(_)) = (self.dbs.get(first as usize), self.dbs.get(second as usize))
+        else {
+            return false;
+        };
+        self.dbs.swap(first as usize, second as usize);
+        for (index, db) in self.dbs.iter_mut().enumerate() {
+            db.db_index = index as u32;
+        }
+        true
     }
 }
 impl Default for KvStore {
