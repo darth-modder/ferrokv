@@ -348,3 +348,141 @@ the new value on the executor.
 | 64 | 0.009 | 69.781 | 69.790 | 64.00 |
 | 128 | 0.010 | 140.859 | 140.870 | 128.00 |
 | 256 | 0.010 | 276.313 | 276.327 | 256.00 |
+
+### Fair Valkey reference
+
+**Informational only: the gate is against our own in-process baseline, not against
+Valkey.** Collected with `artifacts/p0-5b/run_valkey_fair.sh` on
+`reference/valkey-9.1.2/src/valkey-server`, 9 GET + 1 capped-SET client, 90 s windows,
+BGSAVE started 0.2 s in, three paired repetitions. For the first three cells the
+server is pinned to CPU 0, BGSAVE (`--bgsave-cpulist`) to CPU 2 — the executor's SMT
+sibling — and the benchmark to CPUs 1 and 3; the fourth (`-w1`) puts BGSAVE on CPU 1
+and the benchmark on CPU 3 only, the other-core ablation that matches the Rust writer
+on CPU 1. Medians of three reps; numbers were re-checked against the raw
+`*-bgsave-start/end.txt`, `*-stats.txt`, `*-persistence.txt` and `*-rss-kb.tsv`.
+`valkey-dataset1-default` is discarded: rep 1 tripped the MHz/swap discard and its
+snapshot window ended before BGSAVE finished; `valkey-dataset1-default2` aborted
+during its first snapshot (no `bgsave-end`, a server process briefly left behind) —
+both excluded.
+
+| Cell (keys, compression) | Reps | GET p99 base→BGSAVE ms (ratio) | SET p99 ratio | Throughput base→BGSAVE ops/s (ratio) | BGSAVE s | latest_fork_usec | rdb_last_cow_size MiB | Peak RSS parent / parent+child MiB |
+|---|---:|---|---:|---|---:|---:|---:|---:|
+| dataset1-default3 (8,620,690, yes) | 3 | 0.439→0.623 (1.42×) | 1.30× | 39,210→29,779 (0.76×) | 43.5 | 53,106 | 746.7 | 1,422 / 2,842 |
+| dataset1-nocompress (8,620,690, no) | 3 | 0.447→0.575 (1.25×) | 1.16× | 39,119→32,250 (0.82×) | 24.0 | 52,355 | 516.7 | 1,422 / 2,841 |
+| dataset2-default (17,241,379, yes) | 3 | 0.455→0.615 (1.33×) | 1.20× | 37,320→29,575 (0.79×) | 87.3 | 119,333 | 1,497.8 | 2,836 / 5,669 |
+| dataset1-w1 (8,620,690, yes; bgsave CPU 1) | 3 | 0.415→0.679 (1.64×) | 1.25× | 44,313→32,008 (0.72×) | 48.3 | 57,832 | 898.3 | 1,422 / 2,842 |
+
+Two differences must be stated with any comparison. (1) **Valkey fsyncs the dump every
+4 MB** (`REDIS_AUTOSYNC_BYTES = 1024*1024*4`, `server.h:218`, applied by
+`rioSetAutoSync` in `rdb.c`), so its BGSAVE pays periodic disk flushes; our Rust stream
+writes to the `/tmp` RAM disk. (2) **Write rates and servers differ**: the Valkey SET
+client is capped at 3,500 rps (observed 8–11% of ops) while the Rust fixed-rate cells
+offer 10% SET as Poisson batches, and Valkey serves network clients. The parent+child
+RSS sums process RSS and double-counts shared pages, so it is a footprint upper bound,
+not unique physical memory. The `-w1` benchmark runs on one logical CPU, so its absolute
+throughput is not comparable to the two-CPU cells; only ratios carry across. All four
+snapshot windows ran at a lower CPU 0 clock than their baselines (1,763–1,806 vs
+1,895–2,021 MHz sampled), each within the script's 15% discard. Valkey's own BGSAVE
+halved throughput and raised p99 several-fold in these windows; **that is not a
+justification for our gate failures** — the Rust gate is our own baseline.
+
+## P0-5b-2 verdict
+
+The pre-registered **original gate** is p99 ≤ 2× baseline **and** throughput ≥ 0.6×.
+The proposed **restatement** is p99 ≤ max(2× baseline, baseline + 100 µs) **and**
+throughput ≥ 0.6×. Both readings are given below, side by side, with no choice made
+between them. All Rust cells are 20 µs slices unless noted, writer on CPU 1, from the
+corrected reduced matrices (1 GB `dataset1-s20-w1`, 2 GB `dataset2-s20-w1`).
+
+| Rust cell | Baseline p99 µs | Snapshot p99 µs | p99 ratio | Throughput ratio | Original gate | Restated gate |
+|---|---:|---:|---:|---:|---|---|
+| 1 GB, 50% | 468.479 | 673.279 | 1.38× | 1.00× | PASS | PASS |
+| 1 GB, 70% | 785.407 | 3,446.783 | 3.13× | 1.00× | **FAIL (p99)** | **FAIL (p99)** |
+| 1 GB, 90% | 12,984.319 | 262,668.287 | 5.60× | 1.00× | **FAIL (p99)** | **FAIL (p99)** |
+| 1 GB, max | 1.504 | 5.551 | 3.69× | 0.92× | **FAIL (p99)** | PASS |
+| 1 GB, 70%, 10 µs | 696.831 | 1,577.983 | 2.26× | 1.00× | **FAIL (p99)** | **FAIL (p99)** |
+| 1 GB, 70%, 50 µs | 685.055 | 5,476.351 | 7.99× | 1.00× | **FAIL (p99)** | **FAIL (p99)** |
+| 2 GB, 50% | 491.007 | 994.815 | 1.57× | 1.00× | PASS | PASS |
+| 2 GB, 70% | 751.615 | 2,275.327 | 3.03× | 1.00× | **FAIL (p99)** | **FAIL (p99)** |
+| 2 GB, max | 1.586 | 5.919 | 3.73× | 0.90× | **FAIL (p99)** | PASS |
+
+The restatement only changes the **max-rate** cells, because `baseline + 100 µs` exceeds
+`2× baseline` only when the baseline p99 is sub-100 µs (1.5 µs → bound 101.5 µs vs 3 µs).
+The fixed-load cells have baseline p99 of hundreds of µs to ms, so the two readings
+agree: **50% passes at both sizes; 70% and 90% fail both.** Throughput passes everywhere
+(the open-loop source targets a fixed rate; its ~1.00× is by construction — see caveats).
+
+### Fable's CONDITIONAL conditions
+
+1. **Pass at 50% and 70% load with slices ≤ 20 µs — NOT met.** 50% passes at 1 GB
+   (1.38×) and 2 GB (1.57×), but 70% fails both (3.13× and 3.03×), as does 90% (5.60×).
+2. **Duration ≤ 3× the max-rate duration and ≤ ~2× Valkey's fair BGSAVE — met at 70%.**
+   1 GB 70% ran 31.10 s vs max-rate 89.54 s = 0.35× (≤ 3×) and vs Valkey 1 GB fair
+   BGSAVE 43.5 s = 0.71× (≤ 2×). 2 GB 70% ran 52.69 s vs max-rate 186.37 s = 0.28× and
+   vs Valkey 2 GB 87.3 s = 0.60×. (At max rate itself, 1 GB takes 89.54 s, 1.03× the
+   2×Valkey bound — marginally over.)
+3. **Hook ≤ 10 ms at 256 MiB — met.** `stall-w1` median hook = **0.010 ms** at 256 MiB
+   (16/64/128/256 MiB: 0.007/0.009/0.010/0.010 ms).
+4. **Cap + abort in place — implemented, with an open review defect.** The hard buffer
+   cap fails the sink and the executor aborts (`SnapshotSink::failed`; `snapshot_step_budget`
+   / `finish_snapshot` check it). But the Opus review CRITICAL 1 (architect-verified) found
+   that a cap trip does not stop `finish_snapshot → finish(true)` from committing the
+   incomplete dump with a valid trailer. The mechanism exists; the commit path is wrong.
+
+### Capacity arithmetic at 70%
+
+From the max-rate snapshot cell (1 GB, writer CPU 1): snapshot-mode throughput
+**1,062,355 ops/s at 4.91% duty**; the long no-snapshot baseline (D1) is 1,467,422 ops/s.
+The 70% source offers **778,209 ops/s** (= 73% of the max-rate snapshot capacity) and
+runs at **15.29% duty**. Reserving nothing else, the capacity available at that duty is
+about `1,062,355 × (1−0.1529)/(1−0.0491) = 946,300 ops/s`, so the offered load is only
+**~82%** of snapshot-mode capacity. Even subtracting the 5% progress floor, offered load
+fits. **The 70% gate failure is therefore a tail-latency effect, not aggregate
+saturation**: the closed-loop rate is met on average (~1.00×) while p99 accumulates
+slice and writer-induced stalls (one 1 GB / 70% rep reached 78 ms).
+
+### D2 finding: a writer on another core still costs throughput at max rate
+
+Moving the writer off the executor's SMT sibling onto CPU 1 (another physical core)
+helped (D2: 1,180,113 ops/s on CPU 1 vs 915,421 on CPU 2, +29%) but did **not** restore
+full throughput. Against the same traversal into a **discarding in-memory sink with no
+writer** (D3: 1,395,652 ops/s), the CPU 1 writer still costs **15.4%**; against the D1
+no-snapshot baseline (1,467,422 ops/s) it costs **19.6%**. So "another core" removes the
+SMT penalty but leaves a real snapshot-mode throughput cost, consistent with the 0.90–0.92×
+max-rate throughput ratios in the matrix.
+
+### 16 GB duration projection
+
+Max-rate snapshot durations scale near-linearly with dataset size: 1 GB = 89.54 s,
+2 GB = 186.37 s (2.08× for 2× data). Projecting 16 GB: `16 × 89.54 s = 1,433 s ≈ 23.9 min`
+or `8 × 186.37 s = 1,491 s ≈ 24.9 min`, i.e. **~24–25 min at max rate**, the binding case
+because duty is lowest there. Effective rate is `1000 MB / 89.54 s = 11.2 MB/s`, or
+**2.27 MB/s per executor-%** at the 4.91% max-rate duty. At 70% duty is higher, so
+`8 × 52.69 s ≈ 422 s ≈ 7.0 min` — not binding. The projection assumes linearity and no
+thermal decline (D1 saw none over 110 s, but 25 min is untested).
+
+### Measurement caveats (Opus review MEDIUM/LOW; fixed in P0-5b-3 for future runs)
+
+- **Open-loop windows end at writer completion (MEDIUM 3).** Due-but-unserved ops are
+  never recorded, so the snapshot p99 is **understated** and open-loop throughput is
+  **≈1.00× by construction**. The 50/70/90% p99 ratios are lower bounds on the true delay.
+- **Baseline always ran after the snapshot (MEDIUM 4).** No quiet check precedes the
+  baseline, and the MHz discard is one-sided: the `quiet_before` MHz is ignored and only
+  a baseline→snapshot fall is rejected, so a systematically warmer baseline cannot be
+  caught. Possible bias toward passing.
+- **Slices bound batches, not bytes (MEDIUM 5).** A 256 MiB value visited by the traversal
+  makes one nominal "20 µs" slice cost ~100 ms+; the matrix never exercises this.
+- **max_rate calibrated from a 3 s burst (LOW 6).** It understates sustained capacity by
+  ~10.5% (D1), so the "70%" cells really offer ~63% of sustained max.
+
+### Risks
+
+- **16 GB duration**: ~25 min at max rate on this 4.5 W, 2-core machine; linear
+  extrapolation, untested at that size.
+- **Container-size stalls**: `HSET` on a large, not-yet-visited hash must copy the whole
+  hash, so a single write can stall the executor well beyond the slice/J hook budget.
+- **Slow replica → unbounded hook output**: the record hook can outrun the writer; the
+  hard cap must trip and the snapshot abort (the commit-path defect above makes that
+  abort unsafe today).
+- **Replace time at 256 MiB = 276 ms** on the executor (`stall-w1`): the hook is 0.010 ms,
+  but allocation + copy of the new value is on the client write path.
