@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bigdecimal = "0.4"
 keyspace = { path = "../keyspace" }
 resp = { path = "../resp" }
 mio = { version = "1", features = ["os-poll", "net"] }

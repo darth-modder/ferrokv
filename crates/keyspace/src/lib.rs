@@ -418,6 +418,22 @@ impl Db {
         }
         next
     }
+    /// Scan the expiry index, returning only keys with an expiration deadline.
+    pub fn scan_expiring<F: FnMut(&mut Self, &[u8], i64)>(
+        &mut self,
+        cursor: usize,
+        mut f: F,
+    ) -> usize {
+        let (next, entries) = self.expires.scan_collect(cursor);
+        let items = entries
+            .into_iter()
+            .map(|entry| (entry.key().to_vec(), entry.expire().unwrap_or_default()))
+            .collect::<Vec<_>>();
+        for (key, deadline) in items {
+            f(self, &key, deadline);
+        }
+        next
+    }
     pub fn rehash_microseconds(&mut self, budget: u64) -> usize {
         self.keys.rehash_microseconds(budget) + self.expires.rehash_microseconds(budget)
     }
@@ -517,6 +533,24 @@ pub struct Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scan_expiring_skips_persistent_keys_and_returns_deadlines() {
+        let mut db = Db::new();
+        db.set(b"persistent", b"v", None);
+        db.set(b"volatile", b"v", Some(10_000));
+        let mut found = Vec::new();
+        let mut cursor = 0;
+        loop {
+            cursor = db.scan_expiring(cursor, |_, key, deadline| {
+                found.push((key.to_vec(), deadline));
+            });
+            if cursor == 0 {
+                break;
+            }
+        }
+        assert_eq!(found, vec![(b"volatile".to_vec(), 10_000)]);
+    }
+
     #[test]
     fn string_encodings_and_expire() {
         let mut db = Db::new();
