@@ -6,6 +6,13 @@ use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 
 pub(super) const READ_BUFFER_SIZE: usize = 16 * 1024;
+pub(super) const OUTPUT_BUFFER_LIMIT: usize = 1024 * 1024 * 1024;
+
+pub(super) fn can_buffer_reply(queued: usize, incoming: usize, limit: usize) -> bool {
+    queued
+        .checked_add(incoming)
+        .is_some_and(|total| total <= limit)
+}
 
 pub(super) fn read_once<R: Read>(reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {
     reader.read(buffer)
@@ -90,6 +97,14 @@ pub(super) fn run() -> io::Result<()> {
                                 match c.decoder.next_command() {
                                     Ok(Some(cmd)) => {
                                         let r = server.execute(&mut c, cmd);
+                                        if !can_buffer_reply(
+                                            c.output.len(),
+                                            r.len(),
+                                            OUTPUT_BUFFER_LIMIT,
+                                        ) {
+                                            close = true;
+                                            break;
+                                        }
                                         let end = c.output.len() + r.len();
                                         c.output.extend(r);
                                         c.held.push((end, server.current_offset));
@@ -188,5 +203,12 @@ mod tests {
         let mut buffer = [0; 4];
         assert_eq!(read_once(&mut input, &mut buffer).unwrap(), 4);
         assert_eq!(&buffer, b"one ");
+    }
+
+    #[test]
+    fn output_buffer_limit_rejects_growth_beyond_configured_cap() {
+        assert!(can_buffer_reply(4, 4, 8));
+        assert!(!can_buffer_reply(4, 5, 8));
+        assert!(!can_buffer_reply(usize::MAX, 1, usize::MAX));
     }
 }

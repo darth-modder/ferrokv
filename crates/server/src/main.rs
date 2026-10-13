@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use bigdecimal::{BigDecimal, RoundingMode};
 mod command_table;
 mod commands;
 mod expiry;
@@ -7,7 +8,6 @@ mod network;
 mod propagation;
 mod protocol;
 
-use bigdecimal::{BigDecimal, RoundingMode};
 use command_table::COMMAND_NAMES;
 use keyspace::Encoding;
 use keyspace::KvStore;
@@ -18,9 +18,10 @@ use protocol::{
     unknown_command, wrong,
 };
 use resp::{Command, Decoder};
+use rustc_apfloat::ieee::X87DoubleExtended;
+use rustc_apfloat::{Category, Float, Round};
 use std::collections::HashMap;
 use std::io;
-use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DB_COUNT: usize = 16;
@@ -74,6 +75,22 @@ fn eq(a: &[u8], b: &[u8]) -> bool {
 fn i64v(x: &[u8]) -> Option<i64> {
     std::str::from_utf8(x).ok()?.parse().ok()
 }
+fn string2ll(x: &[u8]) -> Option<i64> {
+    if x.is_empty() || x.len() >= 21 {
+        return None;
+    }
+    if x.len() == 1 && x[0].is_ascii_digit() {
+        return Some(i64::from(x[0] - b'0'));
+    }
+    let digits = if x[0] == b'-' { &x[1..] } else { x };
+    if digits.is_empty()
+        || !(b'1'..=b'9').contains(&digits[0])
+        || !digits.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    std::str::from_utf8(x).ok()?.parse().ok()
+}
 fn u64v(x: &[u8]) -> Option<u64> {
     std::str::from_utf8(x).ok()?.parse().ok()
 }
@@ -85,7 +102,7 @@ fn unix_ms() -> i64 {
         .min(i64::MAX as u128) as i64
 }
 
-fn canonical_decimal(mut value: String) -> String {
+fn trim_float_zeros(mut value: String) -> String {
     if let Some(decimal) = value.find('.') {
         while value.ends_with('0') {
             value.pop();
@@ -100,77 +117,298 @@ fn canonical_decimal(mut value: String) -> String {
         value
     }
 }
-fn shortest_long_double(value: BigDecimal) -> String {
-    if value == 0 {
+
+fn format_long_double(value: X87DoubleExtended) -> String {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 64) & 0x7fff) as i32;
+    let significand = bits as u64;
+    let binary_scale = (if exponent == 0 {
+        -16382
+    } else {
+        exponent - 16383
+    }) - 63;
+    if significand == 0 || binary_scale < -127 {
         return "0".to_string();
     }
-    let magnitude = if value < 0 {
-        -value.clone()
+    let exact = if binary_scale >= 0 {
+        BigDecimal::from(num_bigint::BigInt::from(significand) << binary_scale as usize)
     } else {
-        value.clone()
+        let scale = -binary_scale;
+        let coefficient =
+            num_bigint::BigInt::from(significand) * num_bigint::BigInt::from(5u8).pow(scale as u32);
+        BigDecimal::new(coefficient, i64::from(scale))
     };
-    let exponent10 = magnitude
-        .to_scientific_notation()
-        .rsplit_once('e')
-        .and_then(|(_, exponent)| exponent.parse::<i32>().ok())
-        .unwrap_or(0);
-    for precision in 1..=21 {
-        let scale = i64::from(precision - 1 - exponent10);
-        let candidate = value
-            .with_scale_round(scale, RoundingMode::HalfEven)
-            .normalized();
-        if quantize_long_double(candidate.clone()).0 == value {
-            return canonical_decimal(candidate.to_plain_string());
-        }
-    }
-    canonical_decimal(value.normalized().to_plain_string())
-}
-fn quantize_long_double(value: BigDecimal) -> (BigDecimal, i32) {
-    if value == 0 {
-        return (value, 0);
-    }
-    let magnitude = if value < 0 {
-        -value.clone()
-    } else {
-        value.clone()
-    };
-    let exponent10 = magnitude
-        .to_scientific_notation()
-        .rsplit_once('e')
-        .and_then(|(_, exponent)| exponent.parse::<i32>().ok())
-        .unwrap_or(0);
-    let mut exponent2 = (exponent10 * 3322) / 1000;
-    while exponent2 > -5000 && magnitude < power_of_two(exponent2) {
-        exponent2 -= 1;
-    }
-    while exponent2 < 5000 && magnitude >= power_of_two(exponent2 + 1) {
-        exponent2 += 1;
-    }
-    let rounded = if exponent2 < 63 {
-        let denominator = power_of_two(63 - exponent2);
-        (value * denominator.clone()).with_scale_round(0, RoundingMode::HalfEven) / denominator
-    } else {
-        let step = power_of_two(exponent2 - 63);
-        (value / step.clone()).with_scale_round(0, RoundingMode::HalfEven) * step
-    };
-    (rounded, exponent2)
+    let exact = if bits & (1 << 79) != 0 { -exact } else { exact };
+    let rounded = exact
+        .with_scale_round(17, RoundingMode::HalfEven)
+        .normalized();
+    trim_float_zeros(rounded.to_plain_string())
 }
 
-fn power_of_two(exponent: i32) -> BigDecimal {
-    if exponent >= 0 {
-        let mut value = BigDecimal::from(1);
-        for _ in 0..exponent {
-            value *= 2;
-        }
-        value
+fn rdb_length(out: &mut Vec<u8>, length: usize) {
+    if length < 1 << 6 {
+        out.push(length as u8);
+    } else if length < 1 << 14 {
+        out.push(0x40 | ((length >> 8) as u8 & 0x3f));
+        out.push(length as u8);
+    } else if length <= u32::MAX as usize {
+        out.push(0x80);
+        out.extend_from_slice(&(length as u32).to_be_bytes());
     } else {
-        let mut denominator = BigDecimal::from(1);
-        for _ in 0..-exponent {
-            denominator *= 2;
-        }
-        BigDecimal::from(1) / denominator
+        out.push(0x81);
+        out.extend_from_slice(&(length as u64).to_be_bytes());
     }
 }
+
+fn lzf_compress(input: &[u8]) -> Vec<u8> {
+    if input.len() < 3 {
+        return Vec::new();
+    }
+    const HLOG: u32 = 16;
+    const MAX_OFF: usize = 1 << 13;
+    const MAX_REF: usize = (1 << 8) + (1 << 3);
+    let mut table = vec![None; 1 << HLOG];
+    let mut output = vec![0];
+    let mut literals = 0usize;
+    let mut pos = 0usize;
+    let mut hash = (u32::from(input[0]) << 8) | u32::from(input[1]);
+    while pos < input.len() - 2 {
+        hash = hash.wrapping_shl(8) | u32::from(input[pos + 2]);
+        let slot =
+            ((hash >> (24 - HLOG)).wrapping_sub(hash.wrapping_mul(5)) & ((1 << HLOG) - 1)) as usize;
+        let reference = table[slot].replace(pos);
+        if let Some(reference) = reference.filter(|reference| {
+            *reference > 0
+                && pos - *reference - 1 < MAX_OFF
+                && input[*reference..*reference + 3] == input[pos..pos + 3]
+        }) {
+            let offset = pos - reference - 1;
+            let mut match_len = 3;
+            let max_len = (input.len() - pos - 2).min(MAX_REF);
+            while match_len < max_len && input[reference + match_len] == input[pos + match_len] {
+                match_len += 1;
+            }
+            if literals != 0 {
+                let literal_control = output.len() - literals - 1;
+                output[literal_control] = (literals - 1) as u8;
+            } else {
+                output.pop();
+            }
+            let encoded_len = match_len - 2;
+            if encoded_len < 7 {
+                output.push(((offset >> 8) as u8) + ((encoded_len as u8) << 5));
+            } else {
+                output.push(((offset >> 8) as u8) + (7 << 5));
+                output.push((encoded_len - 7) as u8);
+            }
+            output.push(offset as u8);
+            literals = 0;
+            output.push(0);
+            pos += match_len;
+            if pos < input.len() - 2 {
+                // Valkey builds LZF with VERY_FAST enabled: seed the two
+                // overlapping hash positions before resuming at the next byte.
+                let first_seed = pos - 2;
+                hash = (u32::from(input[first_seed]) << 8) | u32::from(input[first_seed + 1]);
+                hash = hash.wrapping_shl(8) | u32::from(input[first_seed + 2]);
+                let first_slot = (((hash >> (24 - HLOG)).wrapping_sub(hash.wrapping_mul(5)))
+                    & ((1 << HLOG) - 1)) as usize;
+                table[first_slot] = Some(first_seed);
+
+                let second_seed = pos - 1;
+                hash = hash.wrapping_shl(8) | u32::from(input[second_seed + 2]);
+                let second_slot = (((hash >> (24 - HLOG)).wrapping_sub(hash.wrapping_mul(5)))
+                    & ((1 << HLOG) - 1)) as usize;
+                table[second_slot] = Some(second_seed);
+            }
+        } else {
+            output.push(input[pos]);
+            literals += 1;
+            pos += 1;
+            if literals == 32 {
+                let literal_control = output.len() - literals - 1;
+                output[literal_control] = 31;
+                literals = 0;
+                output.push(0);
+            }
+        }
+    }
+    while pos < input.len() {
+        output.push(input[pos]);
+        literals += 1;
+        pos += 1;
+        if literals == 32 && pos < input.len() {
+            let literal_control = output.len() - literals - 1;
+            output[literal_control] = 31;
+            literals = 0;
+            output.push(0);
+        }
+    }
+    if literals != 0 {
+        let literal_control = output.len() - literals - 1;
+        output[literal_control] = (literals - 1) as u8;
+    } else if output.last() == Some(&0) {
+        output.pop();
+    }
+    output
+}
+
+fn lzf_decompress(input: &[u8], expected: usize) -> Option<Vec<u8>> {
+    let mut output = Vec::with_capacity(expected);
+    let mut pos = 0;
+    while pos < input.len() {
+        let control = usize::from(*input.get(pos)?);
+        pos += 1;
+        if control < 32 {
+            let length = control + 1;
+            output.extend_from_slice(input.get(pos..pos.checked_add(length)?)?);
+            pos += length;
+        } else {
+            let mut length = control >> 5;
+            let offset_high = (control & 0x1f) << 8;
+            if length == 7 {
+                length += usize::from(*input.get(pos)?);
+                pos += 1;
+            }
+            let offset = offset_high + usize::from(*input.get(pos)?) + 1;
+            pos += 1;
+            let reference = output.len().checked_sub(offset)?;
+            for index in 0..length + 2 {
+                let byte = *output.get(reference + index)?;
+                output.push(byte);
+            }
+        }
+        if output.len() > expected {
+            return None;
+        }
+    }
+    (output.len() == expected).then_some(output)
+}
+
+fn rdb_string_payload(value: &[u8]) -> Vec<u8> {
+    let mut payload = vec![0]; // RDB_TYPE_STRING.
+    if value.len() <= 11 {
+        if let Some(integer) = string2ll(value) {
+            if let Ok(integer) = i8::try_from(integer) {
+                payload.extend_from_slice(&[0xc0, integer as u8]);
+            } else if let Ok(integer) = i16::try_from(integer) {
+                payload.push(0xc1);
+                payload.extend_from_slice(&integer.to_le_bytes());
+            } else if let Ok(integer) = i32::try_from(integer) {
+                payload.push(0xc2);
+                payload.extend_from_slice(&integer.to_le_bytes());
+            } else {
+                rdb_length(&mut payload, value.len());
+                payload.extend_from_slice(value);
+            }
+        } else {
+            rdb_length(&mut payload, value.len());
+            payload.extend_from_slice(value);
+        }
+    } else if value.len() > 20 {
+        let compressed = lzf_compress(value);
+        if !compressed.is_empty() && compressed.len() <= value.len() - 4 {
+            payload.push(0xc3); // RDB_ENCVAL | RDB_ENC_LZF.
+            rdb_length(&mut payload, compressed.len());
+            rdb_length(&mut payload, value.len());
+            payload.extend_from_slice(&compressed);
+        } else {
+            rdb_length(&mut payload, value.len());
+            payload.extend_from_slice(value);
+        }
+    } else {
+        rdb_length(&mut payload, value.len());
+        payload.extend_from_slice(value);
+    }
+    payload.extend_from_slice(&80u16.to_le_bytes());
+    let checksum = keyspace::snapshot_stream::crc64(0, &payload);
+    payload.extend_from_slice(&checksum.to_le_bytes());
+    payload
+}
+
+fn rdb_load_string(data: &[u8]) -> Option<Vec<u8>> {
+    if data.first().copied()? != 0 {
+        return None;
+    }
+    let first = *data.get(1)?;
+    let encoding = first >> 6;
+    let mut pos = 2;
+    if encoding == 3 && first & 0x3f == 3 {
+        let compressed_len = rdb_read_length(data, &mut pos)?;
+        let original_len = rdb_read_length(data, &mut pos)?;
+        let end = pos.checked_add(compressed_len)?;
+        if end != data.len() {
+            return None;
+        }
+        return lzf_decompress(&data[pos..end], original_len);
+    }
+    if encoding == 3 {
+        let kind = first & 0x3f;
+        let value = match kind {
+            0 => i64::from(*data.get(pos)? as i8),
+            1 => {
+                let bytes: [u8; 2] = data.get(pos..pos + 2)?.try_into().ok()?;
+                pos += 2;
+                i64::from(i16::from_le_bytes(bytes))
+            }
+            2 => {
+                let bytes: [u8; 4] = data.get(pos..pos + 4)?.try_into().ok()?;
+                pos += 4;
+                i64::from(i32::from_le_bytes(bytes))
+            }
+            _ => return None,
+        };
+        if kind == 0 {
+            pos += 1;
+        }
+        return (pos == data.len()).then(|| value.to_string().into_bytes());
+    }
+    let length = match encoding {
+        0 => usize::from(first & 0x3f),
+        1 => {
+            let next = *data.get(pos)?;
+            pos += 1;
+            (usize::from(first & 0x3f) << 8) | usize::from(next)
+        }
+        2 if first == 0x80 => {
+            let bytes: [u8; 4] = data.get(pos..pos + 4)?.try_into().ok()?;
+            pos += 4;
+            usize::try_from(u32::from_be_bytes(bytes)).ok()?
+        }
+        2 if first == 0x81 => {
+            let bytes: [u8; 8] = data.get(pos..pos + 8)?.try_into().ok()?;
+            pos += 8;
+            usize::try_from(u64::from_be_bytes(bytes)).ok()?
+        }
+        _ => return None,
+    };
+    (pos.checked_add(length)? == data.len()).then(|| data[pos..].to_vec())
+}
+
+fn rdb_read_length(data: &[u8], pos: &mut usize) -> Option<usize> {
+    let first = *data.get(*pos)?;
+    *pos += 1;
+    match first >> 6 {
+        0 => Some(usize::from(first & 0x3f)),
+        1 => {
+            let next = *data.get(*pos)?;
+            *pos += 1;
+            Some((usize::from(first & 0x3f) << 8) | usize::from(next))
+        }
+        2 if first == 0x80 => {
+            let bytes: [u8; 4] = data.get(*pos..*pos + 4)?.try_into().ok()?;
+            *pos += 4;
+            usize::try_from(u32::from_be_bytes(bytes)).ok()
+        }
+        2 if first == 0x81 => {
+            let bytes: [u8; 8] = data.get(*pos..*pos + 8)?.try_into().ok()?;
+            *pos += 8;
+            usize::try_from(u64::from_be_bytes(bytes)).ok()
+        }
+        _ => None,
+    }
+}
+
 fn glob(p: &[u8], v: &[u8]) -> bool {
     fn class_matches(pattern: &[u8], value: u8) -> Option<(usize, bool)> {
         let close = pattern.iter().position(|byte| *byte == b']')?;
@@ -289,6 +527,139 @@ mod tests {
     }
 
     #[test]
+    fn incrby_uses_valkey_strict_integer_string_parsing() {
+        let mut server = Server::new();
+        server.now_ms = unix_ms();
+        server.store.db(0).unwrap().set(b"counter", b"01", None);
+
+        assert_eq!(
+            server.incr(0, &args(&[b"INCRBY", b"counter", b"1"]), "incrby"),
+            err(b"ERR value is not an integer or out of range")
+        );
+    }
+
+    #[test]
+    fn expire_gt_and_lt_treat_persistent_ttl_as_infinite() {
+        let mut server = Server::new();
+        server.now_ms = unix_ms();
+        server.store.db(0).unwrap().set(b"gt", b"v", None);
+        server.store.db(0).unwrap().set(b"lt", b"v", None);
+        let deadline = (server.now_ms / 1000 + 60).to_string();
+
+        assert_eq!(
+            server.expire(
+                0,
+                &args(&[b"EXPIRE", b"gt", deadline.as_bytes(), b"GT"]),
+                "expire"
+            ),
+            integer(0)
+        );
+        assert_eq!(
+            server.expire(
+                0,
+                &args(&[b"EXPIRE", b"lt", deadline.as_bytes(), b"LT"]),
+                "expire"
+            ),
+            integer(1)
+        );
+    }
+
+    #[test]
+    fn dump_emits_rdb_string_with_version_and_crc64_trailer() {
+        let mut server = Server::new();
+        server.store.db(0).unwrap().set(b"key", b"v", None);
+        let mut payload = vec![0, 1, b'v', 80, 0];
+        let checksum = keyspace::snapshot_stream::crc64(0, &payload);
+        payload.extend_from_slice(&checksum.to_le_bytes());
+
+        assert_eq!(server.dump(0, &args(&[b"DUMP", b"key"])), bulk(&payload));
+    }
+
+    #[test]
+    fn dump_compresses_repetitive_rdb_strings_and_restore_decodes_them() {
+        let mut s = Server::new();
+        let value = vec![b'x'; 512];
+        s.store.db(0).unwrap().set_raw(b"k", &value, None);
+        let response = s.dump(0, &args(&[b"DUMP", b"k"]));
+        let len_end = response.iter().position(|byte| *byte == b'\r').unwrap();
+        let len: usize = std::str::from_utf8(&response[1..len_end])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let dump = response[len_end + 2..len_end + 2 + len].to_vec();
+        assert_eq!(dump[1], 0xc3, "RDB LZF encoding marker");
+        let mut pos = 2;
+        let compressed_len = rdb_read_length(&dump, &mut pos).unwrap();
+        let original_len = rdb_read_length(&dump, &mut pos).unwrap();
+        assert_eq!(
+            lzf_decompress(&dump[pos..pos + compressed_len], original_len),
+            Some(value.clone()),
+            "LZF compressed bytes should round-trip: {dump:02x?}"
+        );
+        assert_eq!(
+            s.restore(0, &args(&[b"RESTORE", b"copy", b"0", &dump])),
+            b"+OK\r\n"
+        );
+        assert_eq!(s.store.db(0).unwrap().get(b"copy"), Some(value));
+    }
+
+    #[test]
+    fn memory_doctor_reports_empty_instance_text() {
+        let mut s = Server::new();
+        assert_eq!(
+            s.memory(0, &args(&[b"MEMORY", b"DOCTOR"])),
+            bulk(b"Hi Sam, this instance is empty or is using very little memory, my issues detector can't be used in these conditions. Please, leave for your mission on Earth and fill it with some data. The new Sam and I will be back to our programming as soon as I finished rebooting.\n")
+        );
+    }
+
+    #[test]
+    fn restore_rejects_bad_dump_checksum_with_valkey_error() {
+        let mut server = Server::new();
+        assert_eq!(
+            server.restore(0, &args(&[b"RESTORE", b"key", b"0", b"garbage"])),
+            err(b"ERR DUMP payload version or checksum are wrong")
+        );
+    }
+
+    #[test]
+    fn restore_loads_its_dump_payload_as_a_string() {
+        let mut server = Server::new();
+        server.now_ms = unix_ms();
+        server
+            .store
+            .db(0)
+            .unwrap()
+            .set(b"source", b"restored", None);
+        let payload = match server.dump(0, &args(&[b"DUMP", b"source"])) {
+            frame if frame.starts_with(b"$") => {
+                let line_end = frame.windows(2).position(|w| w == b"\r\n").unwrap();
+                frame[line_end + 2..frame.len() - 2].to_vec()
+            }
+            _ => panic!("DUMP returned an unexpected frame"),
+        };
+
+        assert_eq!(
+            server.restore(0, &args(&[b"RESTORE", b"destination", b"0", &payload])),
+            simple(b"OK")
+        );
+        assert_eq!(
+            server.get(0, &args(&[b"GET", b"destination"])),
+            bulk(b"restored")
+        );
+    }
+
+    #[test]
+    fn restore_preserves_absttl_option_case_in_replication() {
+        let mut server = Server::new();
+        let payload = rdb_string_payload(b"value");
+        server.restore(
+            0,
+            &args(&[b"RESTORE", b"key", b"1000", &payload, b"absttl"]),
+        );
+        assert_eq!(server.propagated.last().unwrap()[4], b"absttl");
+    }
+
+    #[test]
     fn copy_same_key_reports_error_even_when_source_is_missing() {
         let mut server = Server::new();
 
@@ -313,6 +684,46 @@ mod tests {
                 "hset"
             ),
             integer(2)
+        );
+        assert_eq!(
+            server.opaque(0, &args(&[b"SADD", b"members", b"a"]), "sadd"),
+            integer(0)
+        );
+        assert_eq!(
+            server.opaque(0, &args(&[b"HSET", b"fields", b"a", b"updated"]), "hset"),
+            integer(0)
+        );
+    }
+
+    #[test]
+    fn fixtures_preserve_wrongtype_and_list_pop_counts() {
+        let mut server = Server::new();
+        assert_eq!(
+            server.opaque(0, &args(&[b"LPUSH", b"items", b"a", b"b"]), "lpush"),
+            integer(2)
+        );
+        assert_eq!(
+            server.opaque(0, &args(&[b"RPOP", b"items"]), "rpop"),
+            bulk(b"a")
+        );
+        assert_eq!(
+            server.opaque(0, &args(&[b"RPOP", b"items"]), "rpop"),
+            bulk(b"b")
+        );
+        assert_eq!(
+            server.opaque(0, &args(&[b"RPOP", b"items"]), "rpop"),
+            null()
+        );
+
+        server.opaque(0, &args(&[b"SADD", b"members", b"a"]), "sadd");
+        assert_eq!(
+            server.opaque(0, &args(&[b"LPUSH", b"members", b"x"]), "lpush"),
+            wrong()
+        );
+        server.opaque(0, &args(&[b"HSET", b"fields", b"a", b"1"]), "hset");
+        assert_eq!(
+            server.opaque(0, &args(&[b"SADD", b"fields", b"x"]), "sadd"),
+            wrong()
         );
     }
 
@@ -424,6 +835,22 @@ mod tests {
     }
 
     #[test]
+    fn incrbyfloat_uses_valkey_17_significant_digit_format() {
+        let mut server = Server::new();
+        server.now_ms = unix_ms();
+        server
+            .store
+            .db(0)
+            .unwrap()
+            .set(b"counter", b"1.4223372036854775807", None);
+
+        assert_eq!(
+            server.incrfloat(0, &args(&[b"INCRBYFLOAT", b"counter", b"0"])),
+            bulk(b"1.42233720368547758")
+        );
+    }
+
+    #[test]
     fn incrbyfloat_preserves_extended_precision_for_large_integral_results() {
         let mut server = Server::new();
         server.now_ms = unix_ms();
@@ -432,7 +859,10 @@ mod tests {
         let reply = server.incrfloat(0, &args(&[b"INCRBYFLOAT", b"counter", b"1e400"]));
 
         assert_eq!(reply.len(), 409);
-        assert!(reply.starts_with(b"$401\r\n100000000000000000002818806839"));
+        assert!(
+            reply.starts_with(b"$401\r\n100000000000000000002818806839"),
+            "{reply:?}"
+        );
     }
 
     #[test]

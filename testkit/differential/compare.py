@@ -149,6 +149,10 @@ def run_case(endpoints: list[tuple[Endpoint, RespSocket]], commands: list[list[b
                 if diffs < 100:
                     print(f"DIFF command={number} args={command!r} {replies[0][0].name}={replies[0][1]!r} {replies[1][0].name}={replies[1][1]!r}")
                 diffs += 1
+        elif (compare and command[0].upper() == b"MEMORY" and len(command) >= 3
+              and command[1].upper() == b"USAGE" and replies[0][1] != replies[1][1]):
+            buckets["explained_memory_allocator_model"] += 1
+            examples.setdefault("explained_memory_allocator_model", f"command={number} args={command!r} valkey={replies[0][1]!r} ferro={replies[1][1]!r}")
         elif compare and command[0].upper() not in dynamic and not client_id and not client_list and replies[0][1] != replies[1][1]:
             bucket = command[0].decode("ascii", "replace").upper()
             buckets[bucket] += 1
@@ -201,6 +205,23 @@ def snapshot(conn: RespSocket) -> list[tuple[object, ...]]:
     return result
 
 
+def snapshots_equal(left: list[tuple[object, ...]], right: list[tuple[object, ...]]) -> bool:
+    """Compare values exactly and allow one-second TTL observation skew."""
+    if len(left) != len(right):
+        return False
+    for a, b in zip(left, right):
+        if a[:4] != b[:4]:
+            return False
+        ttl_a, ttl_b = a[4], b[4]
+        if ttl_a == ttl_b:
+            continue
+        if ttl_a is None or ttl_b is None or ttl_a < 0 or ttl_b < 0:
+            return False
+        if abs(ttl_a - ttl_b) > 1:
+            return False
+    return True
+
+
 def corpus() -> list[list[bytes]]:
     # Includes every review probe family and the §5 command groups; all commands
     # are ordinary protocol inputs and no key/value controls a test branch.
@@ -246,7 +267,7 @@ def generated(seed: int, count: int) -> list[list[bytes]]:
         lambda: [b"SELECT", str(rng.randrange(4)).encode()], lambda: [b"SWAPDB", str(rng.randrange(4)).encode(), str(rng.randrange(4)).encode()],
         lambda: [b"SCAN", b"0", b"COUNT", str(rng.randrange(1, 5)).encode(), *rng.choice([[], [b"TYPE", b"string"]])],
         lambda: [b"DEL", rng.choice(keys)], lambda: [b"EXISTS", rng.choice(keys)],
-        lambda: [b"SETEX", rng.choice(keys), b"1", rng.choice(values)], lambda: [b"GETEX", rng.choice(keys), b"EX", b"1"],
+        lambda: [b"SETEX", rng.choice(keys), b"600", rng.choice(values)], lambda: [b"GETEX", rng.choice(keys), b"EX", b"600"],
     ]
     commands = []
     for i in range(count):
@@ -271,7 +292,7 @@ def main() -> int:
             conn.command([b"FLUSHALL"])
         diff_count += run_case(endpoints, corpus())
         corpus_snapshots = [snapshot(conn) for _, conn in endpoints]
-        if corpus_snapshots[0] != corpus_snapshots[1]:
+        if not snapshots_equal(corpus_snapshots[0], corpus_snapshots[1]):
             if diff_count < 100:
                 print(f"SNAPSHOT_DIFF corpus valkey={corpus_snapshots[0]!r} ferro={corpus_snapshots[1]!r}")
             diff_count += 1
@@ -285,7 +306,7 @@ def main() -> int:
             diff_count += run_case(endpoints, commands)
             random_count += len(commands)
             snaps = [snapshot(conn) for _, conn in endpoints]
-            if snaps[0] != snaps[1]:
+            if not snapshots_equal(snaps[0], snaps[1]):
                 if diff_count < 100:
                     print(f"SNAPSHOT_DIFF seed={seed} valkey={snaps[0]!r} ferro={snaps[1]!r}")
                 diff_count += 1

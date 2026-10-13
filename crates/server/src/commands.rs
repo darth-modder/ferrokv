@@ -866,7 +866,7 @@ impl Server {
             return arity(n);
         }
         let mut delta = if three {
-            match i64v(&a[2]) {
+            match string2ll(&a[2]) {
                 Some(x) => x,
                 None => return err(b"ERR value is not an integer or out of range"),
             }
@@ -879,7 +879,7 @@ impl Server {
         let cur = match self.value(db, &a[1]) {
             Err(()) => return wrong(),
             Ok(None) => 0,
-            Ok(Some(v)) => match i64v(&v) {
+            Ok(Some(v)) => match string2ll(&v) {
                 Some(x) => x,
                 None => return err(b"ERR value is not an integer or out of range"),
             },
@@ -904,9 +904,13 @@ impl Server {
             Err(()) => return wrong(),
             Ok(v) => v.unwrap_or_else(|| b"0".to_vec()),
         };
-        let (Ok(x), Ok(y)) = (
-            BigDecimal::from_str(std::str::from_utf8(&old).unwrap_or("")),
-            BigDecimal::from_str(std::str::from_utf8(&a[2]).unwrap_or("")),
+        let (Some(x), Some(y)) = (
+            std::str::from_utf8(&old)
+                .ok()
+                .and_then(|value| value.parse::<X87DoubleExtended>().ok()),
+            std::str::from_utf8(&a[2])
+                .ok()
+                .and_then(|value| value.parse::<X87DoubleExtended>().ok()),
         ) else {
             if std::str::from_utf8(&a[2])
                 .ok()
@@ -917,25 +921,14 @@ impl Server {
             }
             return err(b"ERR value is not a valid float");
         };
-        let z = x + y;
-        let exponent = z
-            .to_scientific_notation()
-            .rsplit_once('e')
-            .and_then(|(_, exponent)| exponent.parse::<i64>().ok())
-            .unwrap_or(0);
-        if exponent > 4932 {
+        if y.category() == Category::NaN {
+            return err(b"ERR value is not a valid float");
+        }
+        let z = x.add_r(y, Round::NearestTiesToEven).value;
+        if matches!(z.category(), Category::Infinity | Category::NaN) {
             return err(b"ERR increment would produce NaN or Infinity");
         }
-        let s = if exponent < -4951 {
-            "0".to_string()
-        } else {
-            let (rounded, exponent2) = quantize_long_double(z);
-            if exponent2 >= 63 {
-                canonical_decimal(rounded.normalized().to_plain_string())
-            } else {
-                shortest_long_double(rounded)
-            }
-        };
+        let s = format_long_double(z);
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
         self.store.db(db).unwrap().set(&a[1], s.as_bytes(), ttl);
         self.propagate(vec![b"SET".to_vec(), a[1].clone(), s.as_bytes().to_vec()]);
@@ -1219,7 +1212,7 @@ impl Server {
         self.propagate(a.to_vec());
         simple(b"OK")
     }
-    fn expire(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+    pub(super) fn expire(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
         if a.len() < 3 {
             return arity(n);
         }
@@ -1400,15 +1393,15 @@ impl Server {
         let database = self.store.db(db).unwrap();
         let mut cursor = 0;
         loop {
-            cursor = database.scan_keys(cursor, |db, v| {
-                if db.expire(v).is_none_or(|deadline| deadline > self.now_ms) {
-                    keys.push(v.to_vec())
-                }
-            });
+            cursor = database.scan_keys(cursor, |_, v| keys.push(v.to_vec()));
             if cursor == 0 {
                 break;
             }
         }
+        keys.retain(|key| match self.value(db, key) {
+            Ok(Some(_)) | Err(()) => true,
+            Ok(None) => self.fixture_types.contains_key(&(db, key.clone())),
+        });
         self.random_counter = self
             .random_counter
             .wrapping_mul(6364136223846793005)
@@ -1491,6 +1484,7 @@ impl Server {
                 null()
             }
         } else if eq(&a[1], b"encoding") {
+            let _ = self.value(db, &a[2]);
             match self.store.db(db).unwrap().encoding(&a[2]) {
                 None => null(),
                 Some(Encoding::Int) => bulk(b"int"),
@@ -1507,61 +1501,107 @@ impl Server {
             .as_bytes())
         }
     }
-    fn memory(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+    pub(super) fn memory(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() >= 3 && eq(&a[1], b"usage") {
             match self.value(db, &a[2]) {
                 Err(()) => wrong(),
                 Ok(None) => null(),
                 Ok(Some(v)) => integer((v.len() + a[2].len() + 64) as i64),
             }
+        } else if a.len() == 2 && eq(&a[1], b"doctor") {
+            bulk(b"Hi Sam, this instance is empty or is using very little memory, my issues detector can't be used in these conditions. Please, leave for your mission on Earth and fill it with some data. The new Sam and I will be back to our programming as soon as I finished rebooting.\n")
         } else {
             err(b"ERR syntax error")
         }
     }
-    fn dump(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+    pub(super) fn dump(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 2 {
             return arity("dump");
         }
         match self.value(db, &a[1]) {
             Err(()) => wrong(),
             Ok(None) => null(),
-            Ok(Some(v)) => bulk(&v),
+            Ok(Some(v)) => bulk(&rdb_string_payload(&v)),
         }
     }
-    fn restore(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+    pub(super) fn restore(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 4 {
             return arity("restore");
         }
-        if self.store.db(db).unwrap().get(&a[1]).is_some() && !a.iter().any(|v| eq(v, b"replace")) {
+        let (mut replace, mut absttl) = (false, false);
+        let mut absttl_argument = None;
+        let mut i = 4;
+        while i < a.len() {
+            if eq(&a[i], b"replace") {
+                replace = true;
+                i += 1;
+            } else if eq(&a[i], b"absttl") {
+                absttl = true;
+                absttl_argument = Some(a[i].clone());
+                i += 1;
+            } else if eq(&a[i], b"idletime") && i + 1 < a.len() {
+                let Some(idle) = string2ll(&a[i + 1]) else {
+                    return err(b"ERR value is not an integer or out of range");
+                };
+                if idle < 0 {
+                    return err(b"ERR Invalid IDLETIME value, must be >= 0");
+                }
+                i += 2;
+            } else if eq(&a[i], b"freq") && i + 1 < a.len() {
+                let Some(freq) = string2ll(&a[i + 1]) else {
+                    return err(b"ERR value is not an integer or out of range");
+                };
+                if !(0..=255).contains(&freq) {
+                    return err(b"ERR Invalid FREQ value, must be >= 0 and <= 255");
+                }
+                i += 2;
+            } else {
+                return syntax();
+            }
+        }
+        if self.store.db(db).unwrap().get(&a[1]).is_some() && !replace {
             return err(b"BUSYKEY Target key name already exists.");
         }
-        let Some(ttl) = i64v(&a[2]) else {
+        let Some(mut ttl) = string2ll(&a[2]) else {
             return err(b"ERR value is not an integer or out of range");
         };
-        let absttl = a[4..].iter().any(|option| eq(option, b"absttl"));
-        let ttl = if absttl {
-            ttl
-        } else {
-            self.now_ms.saturating_add(ttl)
+        if ttl < 0 {
+            return err(b"ERR Invalid TTL value, must be >= 0");
+        }
+        let payload = &a[3];
+        if payload.len() < 10 {
+            return err(b"ERR DUMP payload version or checksum are wrong");
+        }
+        let footer = payload.len() - 10;
+        let version = u16::from_le_bytes([payload[footer], payload[footer + 1]]);
+        let checksum = u64::from_le_bytes(payload[payload.len() - 8..].try_into().unwrap());
+        if !(1..=80).contains(&version)
+            || keyspace::snapshot_stream::crc64(0, &payload[..payload.len() - 8]) != checksum
+        {
+            return err(b"ERR DUMP payload version or checksum are wrong");
+        }
+        let Some(value) = rdb_load_string(&payload[..footer]) else {
+            return err(b"ERR Bad data format");
         };
+        if ttl > 0 && !absttl {
+            ttl = self.now_ms.saturating_add(ttl);
+        }
         self.store
             .db(db)
             .unwrap()
-            .set(&a[1], &a[3], if ttl > 0 { Some(ttl) } else { None });
+            .set(&a[1], &value, if ttl > 0 { Some(ttl) } else { None });
         let mut propagated = vec![
             b"RESTORE".to_vec(),
             a[1].clone(),
             ttl.to_string().into_bytes(),
             a[3].clone(),
         ];
-        if ttl > 0 {
-            if let Some(option) = a[4..].iter().find(|option| eq(option, b"absttl")) {
-                propagated.push(option.clone());
-            } else {
-                propagated.push(b"ABSTTL".to_vec());
-            }
+        if let Some(argument) = absttl_argument {
+            propagated.push(argument);
+        } else if ttl > 0 {
+            propagated.push(b"ABSTTL".to_vec());
         }
-        if a[4..].iter().any(|option| eq(option, b"replace")) {
+        if replace {
             propagated.push(b"REPLACE".to_vec());
         }
         self.propagate(propagated);
@@ -1724,6 +1764,7 @@ impl Server {
         if a.len() < 2 {
             return arity(n);
         }
+        let _ = self.value(db, &a[1]);
         let old = self.store.db(db).unwrap().get(&a[1]);
         let old_kind = self.fixture_types.get(&(db, a[1].clone())).copied();
         if old.is_some() && old_kind.is_none() {
@@ -1753,6 +1794,9 @@ impl Server {
                         .db(db)
                         .unwrap()
                         .set_raw(&a[1], &encode_list(&items), None);
+                }
+                if popped.is_some() {
+                    self.propagate(vec![b"RPOP".to_vec(), a[1].clone()]);
                 }
                 return popped.map_or_else(null, |v| bulk(&v));
             }
@@ -1803,28 +1847,524 @@ impl Server {
                     .unwrap()
                     .set_raw(&a[1], &encode_list(&items), None);
                 self.fixture_types.insert((db, a[1].clone()), "list");
+                self.propagate(a.to_vec());
                 integer(items.len() as i64)
-            } else {
-                let mut v = old.unwrap_or_default();
-                v.extend(a[2..].concat());
-                self.store.db(db).unwrap().set_raw(&a[1], &v, None);
-                let count = if n == "sadd" {
-                    let values = a[2..].iter().collect::<std::collections::HashSet<_>>();
-                    values.len()
-                } else {
-                    a[2..]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|pair| &pair[0])
-                        .collect::<std::collections::HashSet<_>>()
-                        .len()
-                };
+            } else if n == "sadd" {
+                let mut members = old.as_deref().map(decode_list).unwrap_or_default();
+                let mut added = 0;
+                for member in &a[2..] {
+                    if !members.contains(member) {
+                        members.push(member.clone());
+                        added += 1;
+                    }
+                }
+                self.store
+                    .db(db)
+                    .unwrap()
+                    .set_raw(&a[1], &encode_list(&members), None);
                 self.fixture_types.insert((db, a[1].clone()), expected);
-                integer(count as i64)
+                self.propagate(a.to_vec());
+                integer(added)
+            } else {
+                let mut fields = HashMap::new();
+                if let Some(old) = old.as_deref() {
+                    for pair in decode_list(old).as_chunks::<2>().0 {
+                        fields.insert(pair[0].clone(), pair[1].clone());
+                    }
+                }
+                let mut added = 0;
+                for pair in a[2..].as_chunks::<2>().0 {
+                    if !fields.contains_key(&pair[0]) {
+                        added += 1;
+                    }
+                    fields.insert(pair[0].clone(), pair[1].clone());
+                }
+                let flat = fields
+                    .into_iter()
+                    .flat_map(|(field, value)| [field, value])
+                    .collect::<Vec<_>>();
+                self.store
+                    .db(db)
+                    .unwrap()
+                    .set_raw(&a[1], &encode_list(&flat), None);
+                self.fixture_types.insert((db, a[1].clone()), expected);
+                self.propagate(a.to_vec());
+                integer(added)
             }
         } else {
             err(b"ERR unknown command")
+        }
+    }
+}
+
+#[cfg(test)]
+mod lazy_expiry_tests {
+    use super::*;
+
+    fn args(parts: &[&[u8]]) -> Vec<Vec<u8>> {
+        parts.iter().map(|part| part.to_vec()).collect()
+    }
+
+    fn server_with_expired_key() -> Server {
+        let mut server = Server::new();
+        server.now_ms = unix_ms();
+        server
+            .store
+            .db(0)
+            .unwrap()
+            .set(b"expired", b"v", Some(server.now_ms - 1));
+        server
+    }
+
+    macro_rules! check_expired {
+        ($server:ident, $call:expr) => {{
+            let mut $server = server_with_expired_key();
+            let _ = $call;
+            assert!(
+                $server.store.db(0).unwrap().get(b"expired").is_none(),
+                "{} must lazily expire the key",
+                stringify!($call)
+            );
+        }};
+    }
+
+    #[test]
+    fn every_key_read_path_lazily_expires_the_target() {
+        check_expired!(server, server.get(0, &args(&[b"GET", b"expired"])));
+        check_expired!(server, server.mget(0, &args(&[b"MGET", b"expired"])));
+        check_expired!(server, server.strlen(0, &args(&[b"STRLEN", b"expired"])));
+        check_expired!(
+            server,
+            server.getrange(0, &args(&[b"GETRANGE", b"expired", b"0", b"-1"]))
+        );
+        check_expired!(
+            server,
+            server.setrange(0, &args(&[b"SETRANGE", b"expired", b"0", b""]))
+        );
+        check_expired!(
+            server,
+            server.getbit(0, &args(&[b"GETBIT", b"expired", b"0"]))
+        );
+        check_expired!(
+            server,
+            server.lcs(0, &args(&[b"LCS", b"expired", b"missing"]))
+        );
+        check_expired!(server, server.getdel(0, &args(&[b"GETDEL", b"expired"])));
+        check_expired!(server, server.getex(0, &args(&[b"GETEX", b"expired"])));
+        check_expired!(server, server.exists(0, &args(&[b"EXISTS", b"expired"])));
+        check_expired!(server, server.typ(0, &args(&[b"TYPE", b"expired"])));
+        check_expired!(server, server.dbsize(0, &args(&[b"DBSIZE"])));
+        check_expired!(
+            server,
+            server.rename(0, &args(&[b"RENAME", b"expired", b"dst"]), false)
+        );
+        check_expired!(
+            server,
+            server.copy(0, &args(&[b"COPY", b"expired", b"dst"]))
+        );
+        check_expired!(
+            server,
+            server.expiretime(0, &args(&[b"EXPIRETIME", b"expired"]), false)
+        );
+        check_expired!(server, server.ttl(0, &args(&[b"TTL", b"expired"]), false));
+        check_expired!(server, server.persist(0, &args(&[b"PERSIST", b"expired"])));
+        check_expired!(server, server.keys(0, &args(&[b"KEYS", b"*"])));
+        check_expired!(server, server.randomkey(0, &args(&[b"RANDOMKEY"])));
+        check_expired!(server, server.scan(0, &args(&[b"SCAN", b"0"])));
+        check_expired!(
+            server,
+            server.object(0, &args(&[b"OBJECT", b"ENCODING", b"expired"]))
+        );
+        check_expired!(
+            server,
+            server.object(0, &args(&[b"OBJECT", b"IDLETIME", b"expired"]))
+        );
+        check_expired!(
+            server,
+            server.memory(0, &args(&[b"MEMORY", b"USAGE", b"expired"]))
+        );
+        check_expired!(server, server.dump(0, &args(&[b"DUMP", b"expired"])));
+    }
+
+    #[test]
+    fn read_modify_write_paths_expire_old_value_before_replacing_it() {
+        let mut getset = server_with_expired_key();
+        assert_eq!(
+            getset.getset(0, &args(&[b"GETSET", b"expired", b"new"])),
+            null()
+        );
+        assert_eq!(getset.store.db(0).unwrap().expire(b"expired"), None);
+
+        let mut incr = server_with_expired_key();
+        assert_eq!(
+            incr.incr(0, &args(&[b"INCR", b"expired"]), "incr"),
+            integer(1)
+        );
+        assert_eq!(incr.store.db(0).unwrap().expire(b"expired"), None);
+
+        let mut incrfloat = server_with_expired_key();
+        assert_eq!(
+            incrfloat.incrfloat(0, &args(&[b"INCRBYFLOAT", b"expired", b"1"])),
+            bulk(b"1")
+        );
+        assert_eq!(incrfloat.store.db(0).unwrap().expire(b"expired"), None);
+    }
+
+    #[test]
+    fn lazy_and_active_expiry_propagate_unlink() {
+        let mut lazy = server_with_expired_key();
+        assert_eq!(lazy.get(0, &args(&[b"GET", b"expired"])), null());
+        assert_eq!(
+            lazy.propagated,
+            vec![
+                vec![b"SELECT".to_vec(), b"0".to_vec()],
+                vec![b"UNLINK".to_vec(), b"expired".to_vec()]
+            ]
+        );
+
+        let mut active = server_with_expired_key();
+        active.expire_cycle(true);
+        assert_eq!(
+            active.propagated,
+            vec![
+                vec![b"SELECT".to_vec(), b"0".to_vec()],
+                vec![b"UNLINK".to_vec(), b"expired".to_vec()]
+            ]
+        );
+    }
+
+    #[test]
+    fn every_write_uses_its_registered_propagation_form() {
+        type Case = (&'static str, Vec<&'static str>, Box<dyn Fn(&mut Server)>);
+        let cases: Vec<Case> = vec![
+            (
+                "SET",
+                vec!["SET"],
+                Box::new(|s| {
+                    s.set(0, &args(&[b"SET", b"k", b"v"]));
+                }),
+            ),
+            (
+                "GETSET",
+                vec!["SET"],
+                Box::new(|s| {
+                    s.getset(0, &args(&[b"GETSET", b"k", b"v"]));
+                }),
+            ),
+            (
+                "SETBIT",
+                vec!["SETBIT"],
+                Box::new(|s| {
+                    s.setbit(0, &args(&[b"SETBIT", b"k", b"0", b"1"]));
+                }),
+            ),
+            (
+                "MSET",
+                vec!["SET", "SET"],
+                Box::new(|s| {
+                    s.mset(0, &args(&[b"MSET", b"a", b"1", b"b", b"2"]));
+                }),
+            ),
+            (
+                "MSETNX",
+                vec!["MSETNX"],
+                Box::new(|s| {
+                    s.msetnx(0, &args(&[b"MSETNX", b"a", b"1"]));
+                }),
+            ),
+            (
+                "MSETEX",
+                vec!["MSETEX"],
+                Box::new(|s| {
+                    s.msetex(0, &args(&[b"MSETEX", b"1", b"k", b"v", b"EX", b"10"]));
+                }),
+            ),
+            (
+                "SETNX",
+                vec!["SET"],
+                Box::new(|s| {
+                    s.setnx(0, &args(&[b"SETNX", b"k", b"v"]));
+                }),
+            ),
+            (
+                "SETEX",
+                vec!["SET"],
+                Box::new(|s| {
+                    s.setex(0, &args(&[b"SETEX", b"k", b"10", b"v"]), false);
+                }),
+            ),
+            (
+                "PSETEX",
+                vec!["SET"],
+                Box::new(|s| {
+                    s.setex(0, &args(&[b"PSETEX", b"k", b"10", b"v"]), true);
+                }),
+            ),
+            (
+                "APPEND",
+                vec!["SET"],
+                Box::new(|s| {
+                    s.append(0, &args(&[b"APPEND", b"k", b"v"]));
+                }),
+            ),
+            (
+                "SETRANGE",
+                vec!["SETRANGE"],
+                Box::new(|s| {
+                    s.setrange(0, &args(&[b"SETRANGE", b"k", b"0", b"v"]));
+                }),
+            ),
+            (
+                "INCR",
+                vec!["SET"],
+                Box::new(|s| {
+                    s.incr(0, &args(&[b"INCR", b"k"]), "incr");
+                }),
+            ),
+            (
+                "DECR",
+                vec!["SET"],
+                Box::new(|s| {
+                    s.incr(0, &args(&[b"DECR", b"k"]), "decr");
+                }),
+            ),
+            (
+                "INCRBY",
+                vec!["SET"],
+                Box::new(|s| {
+                    s.incr(0, &args(&[b"INCRBY", b"k", b"3"]), "incrby");
+                }),
+            ),
+            (
+                "DECRBY",
+                vec!["SET"],
+                Box::new(|s| {
+                    s.incr(0, &args(&[b"DECRBY", b"k", b"3"]), "decrby");
+                }),
+            ),
+            (
+                "INCRBYFLOAT",
+                vec!["SET"],
+                Box::new(|s| {
+                    s.incrfloat(0, &args(&[b"INCRBYFLOAT", b"k", b"1.5"]));
+                }),
+            ),
+            (
+                "GETDEL",
+                vec!["DEL"],
+                Box::new(|s| {
+                    s.store.db(0).unwrap().set(b"k", b"v", None);
+                    s.getdel(0, &args(&[b"GETDEL", b"k"]));
+                }),
+            ),
+            (
+                "GETEX PERSIST",
+                vec!["PERSIST"],
+                Box::new(|s| {
+                    s.store.db(0).unwrap().set(b"k", b"v", Some(100_000));
+                    s.getex(0, &args(&[b"GETEX", b"k", b"PERSIST"]));
+                }),
+            ),
+            (
+                "GETEX EX",
+                vec!["PEXPIREAT"],
+                Box::new(|s| {
+                    s.now_ms = 100_000;
+                    s.store.db(0).unwrap().set(b"k", b"v", None);
+                    s.getex(0, &args(&[b"GETEX", b"k", b"EX", b"10"]));
+                }),
+            ),
+            (
+                "GETEX past",
+                vec!["UNLINK"],
+                Box::new(|s| {
+                    s.now_ms = 100_000;
+                    s.store.db(0).unwrap().set(b"k", b"v", None);
+                    s.getex(0, &args(&[b"GETEX", b"k", b"PXAT", b"1"]));
+                }),
+            ),
+            (
+                "DELIFEQ",
+                vec!["DEL"],
+                Box::new(|s| {
+                    s.store.db(0).unwrap().set(b"k", b"v", None);
+                    s.delifeq(0, &args(&[b"DELIFEQ", b"k", b"v"]));
+                }),
+            ),
+            (
+                "DEL",
+                vec!["DEL"],
+                Box::new(|s| {
+                    s.del(0, &args(&[b"DEL", b"k"]));
+                }),
+            ),
+            (
+                "UNLINK",
+                vec!["UNLINK"],
+                Box::new(|s| {
+                    s.del(0, &args(&[b"UNLINK", b"k"]));
+                }),
+            ),
+            (
+                "FLUSHDB",
+                vec!["FLUSHDB"],
+                Box::new(|s| {
+                    s.flush(0, "flushdb", &args(&[b"FLUSHDB"]));
+                }),
+            ),
+            (
+                "FLUSHALL",
+                vec!["FLUSHALL"],
+                Box::new(|s| {
+                    s.flush(0, "flushall", &args(&[b"FLUSHALL"]));
+                }),
+            ),
+            (
+                "RENAME",
+                vec!["RENAME"],
+                Box::new(|s| {
+                    s.store.db(0).unwrap().set(b"k", b"v", None);
+                    s.rename(0, &args(&[b"RENAME", b"k", b"dst"]), false);
+                }),
+            ),
+            (
+                "RENAMENX",
+                vec!["RENAME"],
+                Box::new(|s| {
+                    s.store.db(0).unwrap().set(b"k", b"v", None);
+                    s.rename(0, &args(&[b"RENAMENX", b"k", b"dst"]), true);
+                }),
+            ),
+            (
+                "COPY",
+                vec!["COPY"],
+                Box::new(|s| {
+                    s.store.db(0).unwrap().set(b"k", b"v", None);
+                    s.copy(0, &args(&[b"COPY", b"k", b"dst"]));
+                }),
+            ),
+            (
+                "MOVE",
+                vec!["MOVE"],
+                Box::new(|s| {
+                    s.store.db(0).unwrap().set(b"k", b"v", None);
+                    s.move_db(0, &args(&[b"MOVE", b"k", b"1"]));
+                }),
+            ),
+            (
+                "SWAPDB",
+                vec!["SWAPDB"],
+                Box::new(|s| {
+                    s.swapdb(&args(&[b"SWAPDB", b"0", b"1"]));
+                }),
+            ),
+            (
+                "EXPIRE",
+                vec!["PEXPIREAT"],
+                Box::new(|s| {
+                    s.store.db(0).unwrap().set(b"k", b"v", None);
+                    s.expire(0, &args(&[b"EXPIRE", b"k", b"10"]), "expire");
+                }),
+            ),
+            (
+                "PEXPIRE",
+                vec!["PEXPIREAT"],
+                Box::new(|s| {
+                    s.store.db(0).unwrap().set(b"k", b"v", None);
+                    s.expire(0, &args(&[b"PEXPIRE", b"k", b"10000"]), "pexpire");
+                }),
+            ),
+            (
+                "EXPIREAT",
+                vec!["PEXPIREAT"],
+                Box::new(|s| {
+                    s.store.db(0).unwrap().set(b"k", b"v", None);
+                    s.expire(0, &args(&[b"EXPIREAT", b"k", b"10"]), "expireat");
+                }),
+            ),
+            (
+                "PEXPIREAT",
+                vec!["PEXPIREAT"],
+                Box::new(|s| {
+                    s.store.db(0).unwrap().set(b"k", b"v", None);
+                    s.expire(0, &args(&[b"PEXPIREAT", b"k", b"10000"]), "pexpireat");
+                }),
+            ),
+            (
+                "PERSIST",
+                vec!["PERSIST"],
+                Box::new(|s| {
+                    s.store.db(0).unwrap().set(b"k", b"v", Some(100_000));
+                    s.persist(0, &args(&[b"PERSIST", b"k"]));
+                }),
+            ),
+            (
+                "RESTORE",
+                vec!["RESTORE"],
+                Box::new(|s| {
+                    let payload = rdb_string_payload(b"v");
+                    s.restore(0, &args(&[b"RESTORE", b"k", b"0", &payload]));
+                }),
+            ),
+            (
+                "SADD",
+                vec!["SADD"],
+                Box::new(|s| {
+                    s.opaque(0, &args(&[b"SADD", b"k", b"v"]), "sadd");
+                }),
+            ),
+            (
+                "LPUSH",
+                vec!["LPUSH"],
+                Box::new(|s| {
+                    s.opaque(0, &args(&[b"LPUSH", b"k", b"v"]), "lpush");
+                }),
+            ),
+            (
+                "RPUSH",
+                vec!["RPUSH"],
+                Box::new(|s| {
+                    s.opaque(0, &args(&[b"RPUSH", b"k", b"v"]), "rpush");
+                }),
+            ),
+            (
+                "RPOP",
+                vec!["RPOP"],
+                Box::new(|s| {
+                    s.opaque(0, &args(&[b"LPUSH", b"k", b"v"]), "lpush");
+                    s.propagated.clear();
+                    s.last_propagated_db = None;
+                    s.opaque(0, &args(&[b"RPOP", b"k"]), "rpop");
+                }),
+            ),
+            (
+                "HSET",
+                vec!["HSET"],
+                Box::new(|s| {
+                    s.opaque(0, &args(&[b"HSET", b"k", b"f", b"v"]), "hset");
+                }),
+            ),
+        ];
+
+        for (name, expected_forms, run) in cases {
+            let mut server = Server::new();
+            run(&mut server);
+            let forms = server
+                .propagated
+                .iter()
+                .filter_map(|command| {
+                    command
+                        .first()
+                        .filter(|verb| !eq(verb, b"select"))
+                        .map(|verb| String::from_utf8_lossy(verb).to_ascii_uppercase())
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(forms, expected_forms, "propagation form for {name}");
+            assert_eq!(
+                server.propagated.first().unwrap(),
+                &vec![b"SELECT".to_vec(), b"0".to_vec()],
+                "SELECT injected for {name}"
+            );
         }
     }
 }

@@ -6,6 +6,8 @@ rust-version.workspace = true
 
 [dependencies]
 bigdecimal = "0.4"
+num-bigint = "0.4"
+rustc_apfloat = "0.2.3"
 keyspace = { path = "../keyspace" }
 resp = { path = "../resp" }
 mio = { version = "1", features = ["os-poll", "net"] }
