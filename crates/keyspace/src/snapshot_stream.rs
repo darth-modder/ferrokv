@@ -95,6 +95,9 @@ impl Chunk {
 struct Queue {
     chunks: VecDeque<Chunk>,
     done: Option<bool>,
+    /// Test-only gate: while true the writer does not consume queued chunks, so a test can
+    /// deterministically fill the queue and then inject a writer failure.
+    hold: bool,
 }
 struct Shared {
     queue: Mutex<Queue>,
@@ -153,6 +156,17 @@ impl Shared {
         }
         queue.done = Some(success);
         self.wake.notify_one();
+    }
+    /// Discharge every chunk still queued once the writer has stopped (write error or
+    /// panic) or once a failure is observed in `wait()`/`Drop`. Draining empties the queue
+    /// under the lock, so the writer, `wait()` and `Drop` cannot double-discharge a chunk.
+    fn drain_remaining(&self) {
+        let mut queue = self.lock_queue();
+        for chunk in queue.chunks.drain(..) {
+            let len = chunk.bytes();
+            self.bytes.fetch_sub(len, Ordering::Relaxed);
+            discharge(Category::SnapshotBuffer, len);
+        }
     }
 }
 
@@ -304,15 +318,52 @@ impl StreamHandle {
         self.shared.is_failed()
     }
     pub fn wait(mut self) -> io::Result<()> {
-        self.thread
-            .take()
-            .expect("writer thread")
+        let thread = self.thread.take().expect("writer thread");
+        let mut outcome = thread
             .join()
-            .map_err(|_| io::Error::other("snapshot writer panicked"))??;
-        if let Some(error) = self.shared.take_error() {
-            return Err(io::Error::other(error));
+            .map_err(|_| io::Error::other("snapshot writer panicked"))?;
+        // If the writer exited on an error with chunks still queued, discharge them now so
+        // the SnapshotBuffer account returns to baseline.
+        if self.shared.is_failed() {
+            self.shared.drain_remaining();
         }
-        Ok(())
+        if let Some(error) = self.shared.take_error() {
+            outcome = Err(io::Error::other(error));
+        }
+        outcome
+    }
+    /// Test-only: pause/resume the writer before it consumes queued chunks, so a test can
+    /// deterministically build a non-empty queue.
+    #[doc(hidden)]
+    pub fn test_hold_writer(&self, hold: bool) {
+        self.shared.lock_queue().hold = hold;
+        self.shared.wake.notify_all();
+    }
+    /// Test-only: inject a writer failure while chunks are queued (a failing-I/O hook).
+    #[doc(hidden)]
+    pub fn test_fail_writer(&self) {
+        {
+            let mut queue = self.shared.lock_queue();
+            queue.hold = false;
+        }
+        self.shared.fail("injected writer failure");
+        self.shared.wake.notify_all();
+    }
+}
+impl Drop for StreamHandle {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            if thread.is_finished() {
+                let _ = thread.join();
+            } else {
+                // Do not block: the sink owner will finish/abort, which wakes the writer.
+                // If the writer never resumes it is detached rather than deadlocking Drop.
+                drop(thread);
+            }
+        }
+        if self.shared.is_failed() {
+            self.shared.drain_remaining();
+        }
     }
 }
 
@@ -365,6 +416,7 @@ pub fn writer_with_cap(
         queue: Mutex::new(Queue {
             chunks: VecDeque::new(),
             done: None,
+            hold: false,
         }),
         wake: Condvar::new(),
         bytes: AtomicUsize::new(0),
@@ -410,6 +462,10 @@ fn write_loop(file: File, temp: &Path, final_path: &Path, shared: &Shared) -> io
     let result = write_loop_inner(file, temp, final_path, shared);
     if let Err(e) = &result {
         shared.fail(e.to_string());
+        // The writer has stopped with an error; free every chunk it never popped so the
+        // SnapshotBuffer account returns to baseline (exactly once; the drain empties the
+        // queue under the lock).
+        shared.drain_remaining();
     }
     result
 }
@@ -421,7 +477,13 @@ fn write_loop_inner(file: File, temp: &Path, final_path: &Path, shared: &Shared)
     loop {
         let (chunk, done) = {
             let mut queue = shared.lock_queue();
-            while queue.chunks.is_empty() && queue.done.is_none() {
+            loop {
+                if shared.is_failed() {
+                    return Err(io::Error::other("snapshot writer failed"));
+                }
+                if !queue.hold && (!queue.chunks.is_empty() || queue.done.is_some()) {
+                    break;
+                }
                 queue = shared.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
             }
             (queue.chunks.pop_front(), queue.done)
@@ -448,7 +510,11 @@ fn write_loop_inner(file: File, temp: &Path, final_path: &Path, shared: &Shared)
             continue;
         }
         if let Some(success) = done {
-            if !success {
+            // A failure can be recorded after `done = Some(true)` was set: the hard cap can
+            // trip while `StreamSink::finish(true)` flushes its last pending bytes, or the
+            // writer can fail earlier while chunks were still queued. Never write the trailer
+            // or rename over a good dump when failed.
+            if !success || shared.is_failed() {
                 drop(output);
                 remove_file(temp)?;
                 return Err(io::Error::other("snapshot aborted"));

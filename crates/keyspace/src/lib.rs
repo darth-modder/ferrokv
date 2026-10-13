@@ -100,7 +100,10 @@ impl Db {
         self.keys.get(key).map(EntryPtr::value)
     }
     pub fn get_ref(&mut self, key: &[u8]) -> Option<&[u8]> {
-        self.keys.get(key).and_then(EntryPtr::value_bytes)
+        let entry = self.keys.get(key)?;
+        // SAFETY: `entry` points into `self.keys`, which is uniquely borrowed for this call;
+        // nothing frees entries before the returned slice is done with.
+        unsafe { entry.value_bytes() }
     }
     pub fn expire(&mut self, key: &[u8]) -> Option<i64> {
         self.keys.get(key).and_then(EntryPtr::expire)
@@ -124,7 +127,11 @@ impl Db {
             } else {
                 None
             };
-            let value = value.unwrap_or_else(|| entry.value_ref());
+            let value = value.unwrap_or_else(|| {
+                // SAFETY: `entry` is live in the table and is not mutated before `value` is
+                // handed to the sink on the next line.
+                unsafe { entry.value_ref() }
+            });
             s.sink.record_raw(0, entry.key(), value, entry.expire());
             entry.set_version(s.epoch);
         }
@@ -283,7 +290,10 @@ impl Db {
         let s = self.snapshot.as_mut().expect("active snapshot");
         for e in to_record {
             if e.version() < s.epoch {
-                s.sink.record_raw(0, e.key(), e.value_ref(), e.expire());
+                // SAFETY: `e` is live in the table and `scan_collect` handed back a batch of
+                // pointers with no mutation possible until this batch is recorded.
+                s.sink
+                    .record_raw(0, e.key(), unsafe { e.value_ref() }, e.expire());
                 e.set_version(s.epoch);
             }
         }
@@ -350,6 +360,12 @@ impl Db {
             return self.abort_snapshot().expect("active snapshot");
         }
         while self.snapshot_step() {}
+        // The final drain can trip the hard cap (or the writer can fail) partway through.
+        // Re-check after the drain so a failed snapshot is aborted, never committed over a
+        // good dump.
+        if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
+            return self.abort_snapshot().expect("active snapshot");
+        }
         let mut s = self.snapshot.take().expect("active snapshot");
         self.set_policy(s.prior_policy);
         s.sink.finish(true);

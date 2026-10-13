@@ -298,33 +298,66 @@ impl EntryPtr {
             }
         }
     }
-    pub fn value_bytes<'a>(self) -> Option<&'a [u8]> {
+    /// Borrow the value bytes directly from the owning allocation, avoiding a copy.
+    ///
+    /// # Safety
+    /// The entry must stay live for the whole of `'a`: the caller must guarantee that the
+    /// table owning this entry is not mutated (freeing the entry) while the returned slice
+    /// is used. A Raw entry whose pointer was nulled by [`EntryPtr::detach_raw`] returns
+    /// `None`; an integer entry has no byte slice.
+    pub unsafe fn value_bytes<'a>(self) -> Option<&'a [u8]> {
         match self.encoding() {
             Encoding::Int => None,
             Encoding::Raw => {
-                // SAFETY: the raw SDS remains owned by the live entry during the borrow.
+                // SAFETY: the entry is live; the pointer word holds either a live SDS
+                // allocation or null after `detach_raw`.
                 let p = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) };
                 if p.is_null() {
                     None
                 } else {
+                    // SAFETY: p is a live SDS owned by this entry for the caller-chosen `'a`.
                     Some(unsafe { read_sds(p).0 })
                 }
             }
             Encoding::Embstr => {
-                // SAFETY: the embedded SDS remains inside the live entry during the borrow.
+                // SAFETY: the embedded SDS lives inside the live entry allocation for `'a`.
                 let sds = unsafe { self.tail().add(1 + sds_size(self.key().len(), true)) };
                 Some(unsafe { read_sds(sds).0 })
             }
         }
     }
-    pub fn value_ref<'a>(self) -> ValueRef<'a> {
-        if let Some(bytes) = self.value_bytes() {
-            return ValueRef::Bytes(bytes);
+    /// Reference the value as an integer, bytes, or (during a snapshot) a moved Raw SDS.
+    ///
+    /// # Safety
+    /// As [`EntryPtr::value_bytes`]: the owning entry must stay live for `'a`. Calling this
+    /// on a detached Raw entry (pointer nulled by `detach_raw`) is a programming error and
+    /// panics, rather than silently reading the null word as `Integer(0)`.
+    pub unsafe fn value_ref<'a>(self) -> ValueRef<'a> {
+        match self.encoding() {
+            Encoding::Int => {
+                // SAFETY: integer encoding stores an i64 in the pointer word of the live entry.
+                let n = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<i64>()) };
+                ValueRef::Integer(n)
+            }
+            Encoding::Raw => {
+                // SAFETY: the entry is live; the pointer word is a live SDS or null.
+                let p = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) };
+                if p.is_null() {
+                    // A detached Raw entry has no value. Reading the null pointer word as an
+                    // integer would silently yield 0, and every caller here expects a live
+                    // entry, so make the invariant violation impossible to misread.
+                    debug_assert!(false, "value_ref on a detached Raw entry");
+                    panic!("value_ref on a detached Raw entry");
+                }
+                // SAFETY: p is a live SDS owned by this entry for the caller-chosen `'a`.
+                ValueRef::Bytes(unsafe { read_sds(p).0 })
+            }
+            Encoding::Embstr => {
+                // SAFETY: the embedded SDS lives inside the live entry allocation for `'a`.
+                let sds = unsafe { self.tail().add(1 + sds_size(self.key().len(), true)) };
+                ValueRef::Bytes(unsafe { read_sds(sds).0 })
+            }
         }
-        // SAFETY: only integer encodings lack a borrowed byte slice at this call site;
-        // the integer word is inside the live entry allocation.
-        let n = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<i64>()) };
-        ValueRef::Integer(n)
     }
     pub fn detach_raw(self) -> Option<RawValue> {
         if self.encoding() != Encoding::Raw {
@@ -381,7 +414,9 @@ impl EntryPtr {
         let mut bytes =
             alloc_acct::usable_size(Layout::from_size_align(self.size(), 8).expect("entry layout"));
         if self.encoding() == Encoding::Raw
-            && let Some(value) = self.value_bytes()
+            // SAFETY: `self` is a live entry during this call, so the borrowed value bytes
+            // are valid for the (immediately consumed) length computation.
+            && let Some(value) = unsafe { self.value_bytes() }
         {
             let n = sds_size(value.len(), false);
             bytes += alloc_acct::usable_size(Layout::from_size_align(n, 8).expect("value layout"));
@@ -495,5 +530,35 @@ mod tests {
             // SAFETY: e is not referenced elsewhere.
             unsafe { e.destroy() };
         }
+    }
+
+    #[test]
+    fn value_bytes_none_on_detached_raw() {
+        let e = EntryPtr::new(b"k", &[b'x'; 300], None, 0);
+        assert_eq!(e.encoding(), Encoding::Raw);
+        let raw = e.detach_raw().expect("raw value");
+        // SAFETY: e is live; its Raw pointer is null after detach.
+        assert!(unsafe { e.value_bytes() }.is_none());
+        drop(raw);
+        // SAFETY: e is not referenced elsewhere and its value was already detached.
+        unsafe { e.destroy() };
+    }
+
+    #[test]
+    fn value_ref_panics_on_detached_raw() {
+        let e = EntryPtr::new(b"k", &[b'x'; 300], None, 0);
+        let raw = e.detach_raw().expect("raw value");
+        let result = std::panic::catch_unwind(|| {
+            // SAFETY: e is live; the guard is the thing under test (it must panic, not read
+            // the null pointer word as Integer(0)).
+            let _ = unsafe { e.value_ref() };
+        });
+        assert!(
+            result.is_err(),
+            "value_ref must reject a detached Raw entry"
+        );
+        drop(raw);
+        // SAFETY: e is not referenced elsewhere and its value was already detached.
+        unsafe { e.destroy() };
     }
 }

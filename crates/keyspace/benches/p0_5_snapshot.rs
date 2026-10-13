@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 static ALLOC: AccountedAllocator = AccountedAllocator;
 
 const BASELINE_SECS: u64 = 3;
+/// Calibration run length. A short burst understates sustained capacity (D1: ~10.5%), so
+/// "70%" would really be ~63%. 30 s is long enough that `max_rate` means sustained capacity.
+const CALIBRATION_SECS: u64 = 30;
 const BUFFER_LIMIT: usize = 8 * 1024 * 1024;
 const MEM_FLOOR_BYTES: u64 = 1_000_000_000;
 
@@ -132,6 +135,13 @@ fn quiet_before(rep: u32, mode: &str) -> io::Result<(f64, u64)> {
         }
         std::thread::sleep(Duration::from_secs(10));
     }
+}
+
+/// Two-sided throttle check: reject a pair when either run's pre-run MHz is more than 15%
+/// below the other's. Uses the MHz that `quiet_before` actually read, not a run median.
+fn mhz_skewed(a: f64, b: f64) -> bool {
+    let ok = |x: f64| x.is_finite() && x > 0.0;
+    ok(a) && ok(b) && (a < b * 0.85 || b < a * 0.85)
 }
 
 /// Background hygiene threads: a 1 Hz memory watcher that flips [`MEM_LOW`], and a 5 s
@@ -299,13 +309,25 @@ fn run(
     let mut last_sample_secs = 0.0;
     let mut first3_ops = None;
     let mut mhz_samples = Vec::new();
+    // Set once the measurement window closes (writer finished, or the fixed baseline time
+    // elapsed). The open-loop loop then keeps serving until every op due before this instant
+    // has been recorded, so the tail is not silently dropped.
+    let mut window_end: Option<Instant> = None;
     loop {
+        if window_end.is_some() && rate.is_none() {
+            break;
+        }
         if let Some(r) = rate {
             if batch_left == 0 {
                 batch_left = 64 + (random(seed) % 193) as usize;
                 if ops != 0 {
                     let u = ((random(seed) >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
                     next_due += Duration::from_secs_f64((-u.ln()) * batch_left as f64 / r);
+                }
+                if let Some(end) = window_end
+                    && next_due > end
+                {
+                    break;
                 }
             }
             while Instant::now() < next_due {
@@ -390,14 +412,15 @@ fn run(
                 "MemAvailable fell below 1 GB; cell aborted",
             ));
         }
-        if let Some(h) = &handle {
-            if !traversing && h.is_finished() {
-                break;
-            }
-        } else if (discard_sink && !traversing)
-            || (!discard_sink && start.elapsed().as_secs_f64() >= baseline_seconds)
-        {
-            break;
+        let window_closed = if let Some(h) = &handle {
+            !traversing && h.is_finished()
+        } else if discard_sink {
+            !traversing
+        } else {
+            start.elapsed().as_secs_f64() >= baseline_seconds
+        };
+        if window_closed && window_end.is_none() {
+            window_end = Some(Instant::now());
         }
     }
     let secs = start.elapsed().as_secs_f64();
@@ -560,7 +583,7 @@ fn run_bench(args: &[String]) -> io::Result<()> {
         if attempts > reps * 5 {
             return Err(io::Error::other("too many discarded repetitions"));
         }
-        let _ = quiet_before(rep, "calibration")?;
+        let (cal_mhz, _) = quiet_before(rep, "calibration")?;
         let (cal, _) = run(
             &mut db,
             &mut versions,
@@ -568,9 +591,13 @@ fn run_bench(args: &[String]) -> io::Result<()> {
             None,
             None,
             false,
-            BASELINE_SECS as f64,
+            CALIBRATION_SECS as f64,
         )?;
         let max_rate = cal.ops as f64 / cal.secs;
+        eprintln!(
+            "calibration,rep={rep},seconds={:.3},ops={},ops_per_s={:.1},mhz={cal_mhz:.0}",
+            cal.secs, cal.ops, max_rate
+        );
         let mut rows = Vec::new();
         let mut discard = false;
         for (mode, rate) in [
@@ -585,45 +612,83 @@ fn run_bench(args: &[String]) -> io::Result<()> {
             {
                 continue;
             }
-            let (_, swap_before) = quiet_before(rep, mode)?;
+            // Alternate which run goes first, and check quietness before each run.
+            let snapshot_first = rep % 2 == 1;
             let paired_seed = seed;
             let path = out.join(format!("{dataset}-{mode}-rep{rep}-b{budget}.kss"));
-            let (snap, output) = run(
-                &mut db,
-                &mut versions,
-                &mut seed,
-                rate,
-                Some((path.clone(), budget, floor)),
-                false,
-                BASELINE_SECS as f64,
-            )?;
-            let (handle, expected, _) = output.expect("snapshot");
-            handle.wait()?;
-            verify(&path, &expected)?;
-            std::fs::remove_file(path)?;
-            seed = paired_seed;
-            let baseline = run(
-                &mut db,
-                &mut versions,
-                &mut seed,
-                rate,
-                None,
-                false,
-                snap.secs,
-            )?
-            .0;
+            let (snap, baseline, pre_snap_mhz, pre_base_mhz, swap_before) = if snapshot_first {
+                let (pre_snap_mhz, swap) = quiet_before(rep, &format!("{mode}:snapshot"))?;
+                let (snap, output) = run(
+                    &mut db,
+                    &mut versions,
+                    &mut seed,
+                    rate,
+                    Some((path.clone(), budget, floor)),
+                    false,
+                    BASELINE_SECS as f64,
+                )?;
+                let (handle, expected, _) = output.expect("snapshot");
+                handle.wait()?;
+                verify(&path, &expected)?;
+                std::fs::remove_file(&path)?;
+                seed = paired_seed;
+                let (pre_base_mhz, _) = quiet_before(rep, &format!("{mode}:baseline"))?;
+                let baseline = run(
+                    &mut db,
+                    &mut versions,
+                    &mut seed,
+                    rate,
+                    None,
+                    false,
+                    snap.secs,
+                )?
+                .0;
+                (snap, baseline, pre_snap_mhz, pre_base_mhz, swap)
+            } else {
+                let (pre_base_mhz, swap) = quiet_before(rep, &format!("{mode}:baseline"))?;
+                let baseline = run(
+                    &mut db,
+                    &mut versions,
+                    &mut seed,
+                    rate,
+                    None,
+                    false,
+                    BASELINE_SECS as f64,
+                )?
+                .0;
+                seed = paired_seed;
+                let (pre_snap_mhz, _) = quiet_before(rep, &format!("{mode}:snapshot"))?;
+                let (snap, output) = run(
+                    &mut db,
+                    &mut versions,
+                    &mut seed,
+                    rate,
+                    Some((path.clone(), budget, floor)),
+                    false,
+                    BASELINE_SECS as f64,
+                )?;
+                let (handle, expected, _) = output.expect("snapshot");
+                handle.wait()?;
+                verify(&path, &expected)?;
+                std::fs::remove_file(&path)?;
+                (snap, baseline, pre_snap_mhz, pre_base_mhz, swap)
+            };
             let mhz_after = cpu_mhz().unwrap_or(0.0);
             let load_after = load1().unwrap_or(f64::NAN);
             let swap_after = swap_used().unwrap_or(u64::MAX);
             eprintln!(
                 "post_rep,rep={rep},mode={mode},load1={load_after:.2},swap_bytes={swap_after},mhz={mhz_after:.0}"
             );
-            let throttled = snap.cpu0_mhz_median.is_finite()
-                && baseline.cpu0_mhz_median.is_finite()
-                && snap.cpu0_mhz_median < baseline.cpu0_mhz_median * 0.85;
+            // Two-sided: reject if either run's pre-run MHz is >15% below the other's.
+            let throttled = mhz_skewed(pre_snap_mhz, pre_base_mhz);
+            let order = if snapshot_first {
+                "snap_first"
+            } else {
+                "base_first"
+            };
             eprintln!(
-                "paired,rep={rep},mode={mode},snap_s={:.3},baseline_s={:.3},snap_cpu0_mhz={:.0},baseline_cpu0_mhz={:.0},throttled={throttled}",
-                snap.secs, baseline.secs, snap.cpu0_mhz_median, baseline.cpu0_mhz_median
+                "paired,rep={rep},mode={mode},order={order},snap_s={:.3},baseline_s={:.3},snap_pre_mhz={pre_snap_mhz:.0},baseline_pre_mhz={pre_base_mhz:.0},throttled={throttled}",
+                snap.secs, baseline.secs
             );
             if throttled || swap_after > swap_before.saturating_add(64 * 1024 * 1024) {
                 eprintln!("discard,rep={rep},mode={mode},reason=throttling_or_swap_growth");

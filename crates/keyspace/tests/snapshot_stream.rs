@@ -269,7 +269,13 @@ fn run_random_case(seed: u64) -> Result<(), TestCaseError> {
     t_state.insert((0u32, b"seed".to_vec()), (b"v".to_vec(), Some(1)));
     for i in 0..CHAIN {
         let k = format!("c{i:04}").into_bytes();
-        let v = format!("v{i}").into_bytes();
+        // Some values are Raw (> 252 B) so overwrite/delete during the snapshot exercises
+        // the zero-copy moved-SDS hand-off.
+        let v = if i.is_multiple_of(4) {
+            vec![b'R'; 300]
+        } else {
+            format!("v{i}").into_bytes()
+        };
         let e = if i.is_multiple_of(3) {
             Some(i as i64 + 1)
         } else {
@@ -546,6 +552,218 @@ fn hard_cap_aborts_and_frees_moved_value() {
     assert!(handle.wait().is_err());
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
     assert!(!path.exists());
+}
+
+#[test]
+fn failed_snapshot_never_replaces_good_dump() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+
+    let mut db = Db::new();
+    for i in 0..64 {
+        db.set(&key(i), b"v", None);
+    }
+    let path = artifact_path("never-commit");
+    let (sink, handle) = writer_with_cap(&path, 1 << 20, 64 << 10).expect("writer");
+    db.start_snapshot(sink);
+    db.finish_snapshot();
+    handle.wait().expect("first dump completes");
+    let good = std::fs::read(&path).expect("good dump bytes");
+
+    // A 256 KiB Raw value exceeds the 64 KiB hard cap during the final drain: the
+    // finished snapshot must not be committed over the existing good dump.
+    db.set(b"big", &vec![b'a'; 256 * 1024], None);
+    let (sink, handle) = writer_with_cap(&path, 1 << 20, 64 << 10).expect("writer");
+    db.start_snapshot(sink);
+    db.finish_snapshot();
+    assert!(handle.wait().is_err(), "failed snapshot must not commit");
+    assert_eq!(
+        std::fs::read(&path).expect("old dump still present"),
+        good,
+        "existing good dump must be byte-identical"
+    );
+    assert!(!temp_leftovers(&path), "temporary file removed on failure");
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    std::fs::remove_file(path).expect("remove snapshot");
+}
+
+#[test]
+fn writer_failure_leaves_no_queued_accounting() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let mut db = Db::new();
+    let big = vec![b'z'; 1024];
+    for i in 0..4 {
+        db.set(&key(i), &big, None);
+    }
+    let path = artifact_path("writer-fail");
+    let (sink, handle) = writer_with_cap(&path, 1 << 20, 1 << 30).expect("writer");
+    // Hold the writer so the moved chunks accumulate instead of draining as they arrive.
+    handle.test_hold_writer(true);
+    db.start_snapshot(sink);
+    for i in 0..4 {
+        db.set(&key(i), b"small", None);
+    }
+    assert!(
+        handle.queued_bytes() > 0,
+        "moved chunks queued behind the hold"
+    );
+    assert!(category_bytes(Category::SnapshotBuffer) > before);
+
+    // Fail the writer with the queue non-empty (a failing-I/O hook). It must discharge
+    // every queued chunk exactly once.
+    handle.test_fail_writer();
+    assert!(handle.wait().is_err(), "injected writer failure");
+    assert_eq!(
+        category_bytes(Category::SnapshotBuffer),
+        before,
+        "queued chunks discharged after writer failure"
+    );
+    drop(db.abort_snapshot());
+    assert!(!path.exists());
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Item {
+    SelectDb(u32),
+    Record {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        expire: Option<i64>,
+    },
+}
+
+/// Parse the stream file record by record, preserving order (unlike `load`, which drops
+/// SELECTDB and returns only records).
+fn parse_items(path: &Path) -> Vec<Item> {
+    let data = std::fs::read(path).expect("read snapshot");
+    assert_eq!(&data[..8], b"KSSNAP01", "magic");
+    let mut at = 8usize;
+    let mut items = Vec::new();
+    loop {
+        let len = u64::from_le_bytes(data[at..at + 8].try_into().expect("len")) as usize;
+        at += 8;
+        if len == 0 {
+            break; // trailer length; CRC + trailing check not needed for ordering
+        }
+        let payload = &data[at..at + len];
+        at += len;
+        match payload[0] {
+            1 => items.push(Item::SelectDb(u32::from_le_bytes(
+                payload[1..5].try_into().expect("db"),
+            ))),
+            2 => {
+                let expire = i64::from_le_bytes(payload[2..10].try_into().expect("expire"));
+                let klen = u64::from_le_bytes(payload[10..18].try_into().expect("klen")) as usize;
+                items.push(Item::Record {
+                    key: payload[26..26 + klen].to_vec(),
+                    value: payload[26 + klen..].to_vec(),
+                    expire: (payload[1] != 0).then_some(expire),
+                });
+            }
+            other => panic!("unexpected record type {other}"),
+        }
+    }
+    items
+}
+
+#[test]
+fn moved_record_follows_selectdb_and_pending_records_in_order() {
+    let _guard = serial();
+    let mut db = Db::new();
+    db.set(b"small", b"first", None);
+    let old = vec![b'a'; 4096];
+    db.set(b"raw", &old, Some(77));
+    let path = artifact_path("order");
+    let (sink, handle) = writer(&path, 1 << 20).expect("writer");
+    db.start_snapshot(sink);
+    // Build a pending record (SELECTDB + the old `small`), then move the old Raw value: the
+    // moved SDS must be queued *after* everything already pending.
+    db.set(b"small", b"second", None);
+    db.set(b"raw", b"replacement", None);
+    db.finish_snapshot();
+    handle.wait().expect("write complete");
+
+    let items = parse_items(&path);
+    assert_eq!(
+        items,
+        vec![
+            Item::SelectDb(0),
+            Item::Record {
+                key: b"small".to_vec(),
+                value: b"first".to_vec(),
+                expire: None,
+            },
+            Item::Record {
+                key: b"raw".to_vec(),
+                value: old,
+                expire: Some(77),
+            },
+        ]
+    );
+    std::fs::remove_file(path).expect("remove snapshot");
+}
+
+#[test]
+fn only_db_zero_is_addressable() {
+    let mut store = keyspace::KvStore::new();
+    assert!(store.db(0).is_some());
+    assert!(
+        store.db(1).is_none(),
+        "the store is single-database; a multi-DB moved-record test is not possible"
+    );
+}
+
+#[test]
+fn drop_without_finish_or_abort_is_clean() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let mut db = Db::new();
+    for i in 0..1000 {
+        db.set(&key(i), &[b'x'; 64], None);
+    }
+    let path = artifact_path("drop-no-finish");
+    let (sink, handle) = writer(&path, 4096).expect("writer");
+    db.start_snapshot(sink);
+    db.snapshot_step();
+    // Drop the handle first: it must neither hang trying to join a blocked writer nor leak
+    // the queued chunks. Dropping the db then drops the sink, which aborts and wakes the
+    // (detached) writer to remove its temporary file.
+    drop(handle);
+    drop(db);
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    for _ in 0..200 {
+        if !path.exists() && !temp_leftovers(&path) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!path.exists(), "no complete dump");
+    assert!(!temp_leftovers(&path), "temporary file cleaned up");
+}
+
+#[test]
+fn entry_bytes_returns_exactly_to_baseline() {
+    let _guard = serial();
+    let mut db = Db::new();
+    let baseline = db.memory().entry;
+    for i in 0..8 {
+        db.set(&key(i), &vec![b'r'; 4096], None);
+    }
+    let path = artifact_path("entry-exact");
+    let (sink, handle) = writer(&path, 1 << 20).expect("writer");
+    db.start_snapshot(sink);
+    for i in 0..8 {
+        db.delete(&key(i));
+    }
+    db.finish_snapshot();
+    handle.wait().expect("write complete");
+    assert_eq!(
+        db.memory().entry,
+        baseline,
+        "moved Raw values must not leave entry_bytes above baseline"
+    );
+    std::fs::remove_file(path).expect("remove snapshot");
 }
 
 #[test]

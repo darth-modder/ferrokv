@@ -486,3 +486,43 @@ thermal decline (D1 saw none over 110 s, but 25 min is untested).
   abort unsafe today).
 - **Replace time at 256 MiB = 276 ms** on the executor (`stall-w1`): the hook is 0.010 ms,
   but allocation + copy of the new value is on the client write path.
+
+## P0-5b-3: review fixes
+
+Fixes for the Opus/DeepSeek reviews of the P0-5b-2 diff. Gate: `engine/scripts/check.sh`
+ends `ALL PASSED` including Miri (`artifacts/p0-5b3/check.log`).
+
+| # | Finding | Change (file:function) | Test |
+|---|---------|------------------------|------|
+| 1 | CRITICAL: a hard-cap trip during the final drain still reaches `finish(true)` → the writer writes the trailer and renames over a good dump | `src/lib.rs:Db::finish_snapshot` re-checks `failed()` after the drain and aborts; `src/snapshot_stream.rs:write_loop_inner` refuses to write the trailer/rename when `!success \|\| shared.is_failed()` and removes the temp file | `tests/snapshot_stream.rs:failed_snapshot_never_replaces_good_dump` |
+| 2 | HIGH: writer failure leaves queued chunks charged (incl. moved SDS) forever | `src/snapshot_stream.rs:Shared::drain_remaining` (idempotent, under the queue lock), called from `write_loop` on error, `StreamHandle::wait` and `StreamHandle::drop`; test hook `test_hold_writer`/`test_fail_writer` | `tests/snapshot_stream.rs:writer_failure_leaves_no_queued_accounting` |
+| 3 | LOW: `value_ref`'s SAFETY comment is false for a detached Raw entry (null word read as `Integer(0)`); missing SAFETY at the raw read; unbounded output lifetimes | `src/entry.rs:EntryPtr::value_ref` now matches on encoding and on a detached Raw entry does `debug_assert!` + `panic!` (never misread); SAFETY comment added on the `read_sds` call; `value_bytes`/`value_ref` are now `unsafe fn` with a `# Safety` contract and callers carry SAFETY comments (`lib.rs:get_ref`, `record_before_write`, `snapshot_step`; `entry.rs:allocation_bytes`) | `src/entry.rs:value_bytes_none_on_detached_raw`, `value_ref_panics_on_detached_raw` |
+| 4a | Test gap: no on-disk order check | `tests/snapshot_stream.rs` parses the stream and asserts `SELECTDB → pending records → moved record` | `moved_record_follows_selectdb_and_pending_records_in_order` |
+| 4b | Test gap: multi-DB moved record | db 0 is hard-coded (`KvStore::db` returns `None` for 1+) — skipped and documented | `only_db_zero_is_addressable` |
+| 4c | Test gap: moved path not exercised under structural change | `run_random_case` values are >252 B Raw for 1 in 4 keys, so overwrite/delete take the moved path during expand/shrink | `proptest_exactly_once_structural` |
+| 4d | Test gap: sink/handle dropped without finish/abort | `StreamHandle::drop` never joins a blocked writer (detaches) and drains queued chunks when failed | `drop_without_finish_or_abort_is_clean` |
+| 4e | Test gap: `entry_bytes` not checked exactly | deletes all Raw values during a snapshot and asserts `memory().entry == baseline` exactly | `entry_bytes_returns_exactly_to_baseline` |
+| 5a | MEDIUM: open-loop windows end when the writer finishes, dropping due-but-unserved ops | `benches/p0_5_snapshot.rs:run` records `window_end` and keeps serving until the batch due past it; baseline symmetric | smoke run (`artifacts/p0-5b3/smoke.log`) |
+| 5b | MEDIUM: baseline always second, no quiet check before it, one-sided MHz discard, `quiet_before` MHz ignored | `run_bench` alternates pair order by rep, calls `quiet_before` before *each* run, and discards two-sided via `mhz_skewed` on the pre-run MHz | smoke run log (`paired,...,throttled=true` → `discard`) |
+| 5c | LOW: `max_rate` calibrated from a 3 s burst | `CALIBRATION_SECS = 30`, logged as `calibration,...` | smoke run log (`calibration,seconds=30.000`) |
+
+### Known limitations
+
+- **Slice overrun on huge values or long chains (Opus MEDIUM 5, out of scope).** A slice
+  bounds the number of scan batches, not bytes: a 256 MiB value visited by the traversal
+  makes one nominal "20 µs" slice cost ~100 ms+, and one `collect_bucket` walks the whole
+  child-bucket chain. Not measured in the matrix; not fixed here.
+- **Multi-DB moved records are untested** because the store is single-database (`Db`
+  hard-codes db 0 in `record_raw`).
+- **Detached writer on `StreamHandle::drop`.** `Drop` deliberately does not join a writer
+  that is still waiting for the sink to finish (avoiding a hang); the sink owner is
+  expected to finish/abort. The smoke harness shows the temp file is removed once the
+  (detached) writer wakes.
+
+### P0-5b-3 smoke run
+
+One short smoke run only (per the brief): 1,000,000 keys (~139 MB entry), 1 rep, mode
+`max`, 20 µs slice, floor 0.05. It shows the harness works end-to-end: 30 s calibration,
+alternating pair order, two-sided MHz discard (fired once on a skewed pair and was
+retried), open-loop tail counted. Log: `artifacts/p0-5b3/smoke.log`.
+
