@@ -12,3 +12,4 @@ Cargo.lock text eol=lf
 
 # Wire-protocol golden fixtures are raw bytes (CRLF matters): never convert.
 crates/*/tests/fixtures/** binary
+*.resp binary
