@@ -147,7 +147,10 @@ impl Shared {
     }
     fn complete(&self, success: bool) {
         let mut queue = self.lock_queue();
-        if !success {
+        // Discharge queued chunks whenever this snapshot is not a success *or* the writer
+        // has already failed: a chunk enqueued by the final `flush_pending` after a writer
+        // error must not be stranded.
+        if !success || self.is_failed() {
             for chunk in queue.chunks.drain(..) {
                 let len = chunk.bytes();
                 self.bytes.fetch_sub(len, Ordering::Relaxed);
@@ -209,7 +212,9 @@ impl SnapshotSink for StreamSink {
         );
     }
     fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
-        if self.failed() {
+        // Once `finish` has run the sink is returned to the caller; a late `record_raw`
+        // must not enqueue a chunk after `done` was set.
+        if self.completed || self.failed() {
             return;
         }
         if self.db != Some(db) {
@@ -334,12 +339,14 @@ impl StreamHandle {
     }
     /// Test-only: pause/resume the writer before it consumes queued chunks, so a test can
     /// deterministically build a non-empty queue.
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn test_hold_writer(&self, hold: bool) {
         self.shared.lock_queue().hold = hold;
         self.shared.wake.notify_all();
     }
     /// Test-only: inject a writer failure while chunks are queued (a failing-I/O hook).
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn test_fail_writer(&self) {
         {
@@ -372,10 +379,15 @@ impl Drop for StreamHandle {
 const WRITER_SLOT: usize = 1;
 
 /// Valkey writes `temp-<pid>.rdb` then renames it over the destination (rdb.c:1634-1654).
-/// Here the temporary sibling is `<path>.tmp-<pid>`.
+/// Here the temporary sibling is `<path>.tmp-<pid>-<counter>`. The counter makes it unique
+/// per snapshot in this process, so a writer that is still finishing (e.g. after its handle
+/// was dropped and detached) cannot share a temp file with the next snapshot on the same
+/// path and corrupt it.
 fn temp_path_for(path: &Path) -> PathBuf {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut name = path.as_os_str().to_os_string();
-    name.push(format!(".tmp-{}", std::process::id()));
+    name.push(format!(".tmp-{}-{}", std::process::id(), n));
     PathBuf::from(name)
 }
 
@@ -411,7 +423,9 @@ pub fn writer_with_cap(
 ) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
     let final_path = path.as_ref().to_path_buf();
     let temp = temp_path_for(&final_path);
-    let file = File::create(&temp)?;
+    // `create_new` refuses to reuse an existing path, so two snapshots never share a temp
+    // file even if the counter were somehow to collide.
+    let file = File::options().write(true).create_new(true).open(&temp)?;
     let shared = Arc::new(Shared {
         queue: Mutex::new(Queue {
             chunks: VecDeque::new(),

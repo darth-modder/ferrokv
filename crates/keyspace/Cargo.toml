@@ -13,6 +13,9 @@ jemalloc-nobg = ["alloc-acct/jemalloc"]
 # Ablation only: disable the incremental MADV_DONTNEED of rehashed old-table pages.
 no-dismiss = []
 mimalloc = ["alloc-acct/mimalloc"]
+# Test-only fault-injection hooks on StreamHandle; enabled for this crate's own tests via
+# the self dev-dependency below, never in a normal build.
+test-hooks = []
 
 [dependencies]
 alloc-acct = { path = "../alloc-acct" }
@@ -22,6 +25,9 @@ hdrhistogram = "7.5"
 
 [dev-dependencies]
 proptest = "1.7"
+# Enable the test-only hooks when building this crate's tests/benches, without exposing
+# them in production builds.
+keyspace = { path = ".", features = ["test-hooks"] }
 
 [[bin]]
 name = "p0_4_mem"

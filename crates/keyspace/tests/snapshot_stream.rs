@@ -3,7 +3,7 @@ use alloc_acct::{Category, category_bytes};
 use keyspace::snapshot_stream::{
     ExpectedState, crc64, crc64_bytewise, load, verify_exact, writer, writer_with_cap,
 };
-use keyspace::{Db, Record, ResizePolicy, SnapshotSink};
+use keyspace::{Db, Record, ResizePolicy, SnapshotSink, ValueRef};
 use proptest::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -56,10 +56,24 @@ fn next_rand(state: &mut u64) -> u64 {
     x
 }
 
-struct Collector(Rc<RefCell<Vec<Record>>>);
+struct Collector {
+    records: Rc<RefCell<Vec<Record>>>,
+    moved: Rc<Cell<usize>>,
+}
 impl SnapshotSink for Collector {
     fn record(&mut self, record: Record) {
-        self.0.borrow_mut().push(record);
+        self.records.borrow_mut().push(record);
+    }
+    fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
+        if matches!(&value, ValueRef::Moved(_)) {
+            self.moved.set(self.moved.get() + 1);
+        }
+        self.record(Record {
+            db,
+            key: key.to_vec(),
+            value: value.into_bytes(),
+            expire,
+        });
     }
 }
 
@@ -287,10 +301,19 @@ fn run_random_case(seed: u64) -> Result<(), TestCaseError> {
     prop_assert!(db.child_buckets() > 0, "chained buckets expected");
 
     let collected = Rc::new(RefCell::new(Vec::new()));
-    db.start_snapshot(Box::new(Collector(collected.clone())));
+    let moved = Rc::new(Cell::new(0usize));
+    db.start_snapshot(Box::new(Collector {
+        records: collected.clone(),
+        moved: moved.clone(),
+    }));
     db.set_policy(ResizePolicy::Allow);
 
     let cap_start = db.table_capacity();
+    // The Forbid policy leaves a single bucket, so the first `snapshot_step` would visit
+    // and mark every entry before any random op runs. Overwrite one known Raw chain value
+    // here, before the first step and after `cap_start`, so the moved Raw path is
+    // exercised at least once without perturbing the expansion baseline.
+    db.set(b"c0000", b"moved-before-visit", None);
     let mut max_cap = cap_start;
     let mut saw_expand = false;
     let mut saw_shrink = false;
@@ -364,6 +387,11 @@ fn run_random_case(seed: u64) -> Result<(), TestCaseError> {
     let final_cap = db.table_capacity();
     db.finish_snapshot();
     verify_exact(&collected.borrow(), &t_state).map_err(TestCaseError::fail)?;
+    prop_assert!(
+        moved.get() > 0,
+        "the structural run must actually exercise the moved Raw path (got {} moves)",
+        moved.get()
+    );
     prop_assert!(
         saw_expand && max_cap > cap_start,
         "expected an expansion during the snapshot ({} -> {})",
@@ -588,6 +616,46 @@ fn failed_snapshot_never_replaces_good_dump() {
 }
 
 #[test]
+fn cap_trip_in_finish_flush_keeps_good_dump() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+
+    // Existing good dump.
+    let mut db = Db::new();
+    db.set(b"seed", b"v", None);
+    let path = artifact_path("finish-flush-cap");
+    let (sink, handle) = writer_with_cap(&path, 1 << 20, 64 << 10).expect("writer");
+    db.start_snapshot(sink);
+    db.finish_snapshot();
+    handle.wait().expect("good dump");
+    let good = std::fs::read(&path).expect("good dump bytes");
+
+    // ~27 KiB of small records stays below CHUNK and below `limit`, so nothing is enqueued
+    // during the drain; the 16 KiB hard cap can only trip in `finish(true)`'s final
+    // `flush_pending`, which runs *after* the Db-level failure re-check. This exercises the
+    // writer-side commit guard on its own.
+    let mut db = Db::new();
+    for i in 0..400 {
+        db.set(&key(i), &[b'x'; 20], None);
+    }
+    let (sink, handle) = writer_with_cap(&path, 1 << 20, 16 << 10).expect("writer");
+    db.start_snapshot(sink);
+    db.finish_snapshot();
+    assert!(
+        handle.wait().is_err(),
+        "cap trip during the final flush must not commit"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("old dump still present"),
+        good,
+        "existing good dump must be byte-identical"
+    );
+    assert!(!temp_leftovers(&path), "temporary file removed on failure");
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    std::fs::remove_file(path).expect("remove snapshot");
+}
+
+#[test]
 fn writer_failure_leaves_no_queued_accounting() {
     let _guard = serial();
     let before = category_bytes(Category::SnapshotBuffer);
@@ -621,6 +689,42 @@ fn writer_failure_leaves_no_queued_accounting() {
     );
     drop(db.abort_snapshot());
     assert!(!path.exists());
+}
+
+#[test]
+fn concurrent_snapshots_same_path_do_not_interfere() {
+    let _guard = serial();
+    let path = artifact_path("same-path");
+
+    // Writer A is held with a queued Moved chunk, so its writer thread is still live (and
+    // still holds its temp file) while writer B runs on the same destination path.
+    let mut db_a = Db::new();
+    db_a.set(b"raw", &vec![b'a'; 1024], None);
+    let (sink_a, handle_a) = writer_with_cap(&path, 1 << 20, 1 << 30).expect("writer A");
+    handle_a.test_hold_writer(true);
+    db_a.start_snapshot(sink_a);
+    db_a.set(b"raw", b"replacement", None);
+    assert!(handle_a.queued_bytes() > 0, "A has queued work");
+
+    // Writer B completes a good dump at `path` while A is still live.
+    let mut db_b = Db::new();
+    db_b.set(b"b", b"value-b", None);
+    let (sink_b, handle_b) = writer(&path, 1 << 20).expect("writer B");
+    db_b.start_snapshot(sink_b);
+    db_b.finish_snapshot();
+    handle_b.wait().expect("B commits its dump");
+
+    // Let A finish too. With a unique temp name A renames its own complete file over the
+    // destination; with a shared temp name it would append into B's inode and corrupt it.
+    handle_a.test_hold_writer(false);
+    db_a.finish_snapshot();
+    assert!(handle_a.wait().is_ok(), "A commits its own complete dump");
+
+    // Whatever writer won, the destination must be one complete, valid snapshot.
+    let records = load(&path).expect("destination is a complete, valid dump, not a mix");
+    assert_eq!(records.len(), 1, "exactly one record in the winning dump");
+    assert!(!temp_leftovers(&path), "no temporary files left behind");
+    std::fs::remove_file(path).expect("remove snapshot");
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -719,24 +823,45 @@ fn drop_without_finish_or_abort_is_clean() {
     let _guard = serial();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
-    for i in 0..1000 {
-        db.set(&key(i), &[b'x'; 64], None);
+    let big = vec![b'z'; 1024];
+    for i in 0..8 {
+        db.set(&key(i), &big, None);
     }
     let path = artifact_path("drop-no-finish");
-    let (sink, handle) = writer(&path, 4096).expect("writer");
+    let (sink, handle) = writer_with_cap(&path, 1 << 20, 1 << 30).expect("writer");
+    // Hold the writer so the moved chunks actually queue.
+    handle.test_hold_writer(true);
     db.start_snapshot(sink);
-    db.snapshot_step();
-    // Drop the handle first: it must neither hang trying to join a blocked writer nor leak
-    // the queued chunks. Dropping the db then drops the sink, which aborts and wakes the
-    // (detached) writer to remove its temporary file.
+    for i in 0..8 {
+        db.set(&key(i), b"small", None);
+    }
+    assert!(
+        handle.queued_bytes() > 0,
+        "moved chunks must be queued, otherwise this test proves nothing"
+    );
+    assert!(category_bytes(Category::SnapshotBuffer) > before);
+
+    // Release the test gate, then drop the handle and the db without finish/abort. The
+    // sink Drop aborts, which wakes the (detached) writer to remove its temp.
+    handle.test_hold_writer(false);
     drop(handle);
     drop(db);
-    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
-    for _ in 0..200 {
-        if !path.exists() && !temp_leftovers(&path) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+
+    // Bounded poll: accounting must come back to baseline (no leak), and the test must not
+    // hang (the writer was detached, not joined).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while category_bytes(Category::SnapshotBuffer) != before && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        category_bytes(Category::SnapshotBuffer),
+        before,
+        "queued chunks must be discharged after dropping without finish/abort"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while (path.exists() || temp_leftovers(&path)) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!path.exists(), "no complete dump");
     assert!(!temp_leftovers(&path), "temporary file cleaned up");

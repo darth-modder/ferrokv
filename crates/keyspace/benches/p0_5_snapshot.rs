@@ -2,6 +2,7 @@ use alloc_acct::{AccountedAllocator, Category, category_bytes, set_thread_slot};
 use hdrhistogram::Histogram;
 use keyspace::snapshot_stream::{StreamHandle, visit, writer};
 use keyspace::{Db, Record, SnapshotSink};
+use std::collections::HashMap;
 use std::hint::black_box;
 use std::io;
 use std::path::PathBuf;
@@ -578,6 +579,9 @@ fn run_bench(args: &[String]) -> io::Result<()> {
     );
     let mut rep = 1;
     let mut attempts = 0;
+    // Snapshot window length per mode from the last valid pair, so a baseline that runs
+    // first can be given the same window length.
+    let mut prev_snap_secs: HashMap<String, f64> = HashMap::new();
     while rep <= reps {
         attempts += 1;
         if attempts > reps * 5 {
@@ -612,7 +616,8 @@ fn run_bench(args: &[String]) -> io::Result<()> {
             {
                 continue;
             }
-            // Alternate which run goes first, and check quietness before each run.
+            // Alternate which run goes first, and check quietness before each run. Both
+            // orders run the baseline for the same wall-clock window as the snapshot.
             let snapshot_first = rep % 2 == 1;
             let paired_seed = seed;
             let path = out.join(format!("{dataset}-{mode}-rep{rep}-b{budget}.kss"));
@@ -633,6 +638,7 @@ fn run_bench(args: &[String]) -> io::Result<()> {
                 std::fs::remove_file(&path)?;
                 seed = paired_seed;
                 let (pre_base_mhz, _) = quiet_before(rep, &format!("{mode}:baseline"))?;
+                // Baseline gets the snapshot's window length.
                 let baseline = run(
                     &mut db,
                     &mut versions,
@@ -646,6 +652,28 @@ fn run_bench(args: &[String]) -> io::Result<()> {
                 (snap, baseline, pre_snap_mhz, pre_base_mhz, swap)
             } else {
                 let (pre_base_mhz, swap) = quiet_before(rep, &format!("{mode}:baseline"))?;
+                // Give the baseline this mode's previous snapshot duration; for the first
+                // pair, measure a throwaway snapshot so the windows still match.
+                let target_secs = match prev_snap_secs.get(mode) {
+                    Some(&d) if d > 0.0 => d,
+                    _ => {
+                        let throw_path = out.join(format!(".throwaway-{dataset}-{mode}.kss"));
+                        let (throw, output) = run(
+                            &mut db,
+                            &mut versions,
+                            &mut seed,
+                            rate,
+                            Some((throw_path.clone(), budget, floor)),
+                            false,
+                            BASELINE_SECS as f64,
+                        )?;
+                        let (handle, expected, _) = output.expect("throwaway snapshot");
+                        handle.wait()?;
+                        verify(&throw_path, &expected)?;
+                        std::fs::remove_file(&throw_path)?;
+                        throw.secs
+                    }
+                };
                 let baseline = run(
                     &mut db,
                     &mut versions,
@@ -653,7 +681,7 @@ fn run_bench(args: &[String]) -> io::Result<()> {
                     rate,
                     None,
                     false,
-                    BASELINE_SECS as f64,
+                    target_secs,
                 )?
                 .0;
                 seed = paired_seed;
@@ -679,22 +707,37 @@ fn run_bench(args: &[String]) -> io::Result<()> {
             eprintln!(
                 "post_rep,rep={rep},mode={mode},load1={load_after:.2},swap_bytes={swap_after},mhz={mhz_after:.0}"
             );
-            // Two-sided: reject if either run's pre-run MHz is >15% below the other's.
-            let throttled = mhz_skewed(pre_snap_mhz, pre_base_mhz);
+            // Two-sided: reject if either run's pre-run idle MHz or in-run median MHz is
+            // more than 15% below the other's.
+            let throttled = mhz_skewed(pre_snap_mhz, pre_base_mhz)
+                || mhz_skewed(snap.cpu0_mhz_median, baseline.cpu0_mhz_median);
             let order = if snapshot_first {
                 "snap_first"
             } else {
                 "base_first"
             };
+            let window_ratio =
+                (snap.secs - baseline.secs).abs() / snap.secs.max(baseline.secs).max(1e-9);
             eprintln!(
-                "paired,rep={rep},mode={mode},order={order},snap_s={:.3},baseline_s={:.3},snap_pre_mhz={pre_snap_mhz:.0},baseline_pre_mhz={pre_base_mhz:.0},throttled={throttled}",
-                snap.secs, baseline.secs
+                "paired,rep={rep},mode={mode},order={order},snap_window_s={:.3},baseline_window_s={:.3},window_ratio={window_ratio:.3},snap_pre_mhz={pre_snap_mhz:.0},baseline_pre_mhz={pre_base_mhz:.0},snap_med_mhz={:.0},baseline_med_mhz={:.0},throttled={throttled}",
+                snap.secs, baseline.secs, snap.cpu0_mhz_median, baseline.cpu0_mhz_median
             );
-            if throttled || swap_after > swap_before.saturating_add(64 * 1024 * 1024) {
-                eprintln!("discard,rep={rep},mode={mode},reason=throttling_or_swap_growth");
+            if throttled {
+                eprintln!("discard,rep={rep},mode={mode},reason=throttling");
                 discard = true;
                 break;
             }
+            if window_ratio > 0.05 {
+                eprintln!("discard,rep={rep},mode={mode},reason=window_mismatch");
+                discard = true;
+                break;
+            }
+            if swap_after > swap_before.saturating_add(64 * 1024 * 1024) {
+                eprintln!("discard,rep={rep},mode={mode},reason=swap_growth");
+                discard = true;
+                break;
+            }
+            prev_snap_secs.insert(mode.to_string(), snap.secs);
             rows.push((mode, baseline, snap));
         }
         if discard {

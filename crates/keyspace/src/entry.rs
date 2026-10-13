@@ -289,6 +289,12 @@ impl EntryPtr {
             Encoding::Raw => {
                 // SAFETY: raw encoding stores a live SDS allocation pointer.
                 let p = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) };
+                if p.is_null() {
+                    // A detached Raw entry has no value; reading through the null pointer
+                    // would be undefined behaviour, so refuse rather than return garbage.
+                    panic!("value() on a detached Raw entry");
+                }
+                // SAFETY: p is the live SDS owned by this entry.
                 unsafe { read_sds(p).0.to_vec() }
             }
             Encoding::Embstr => {
@@ -302,9 +308,9 @@ impl EntryPtr {
     ///
     /// # Safety
     /// The entry must stay live for the whole of `'a`: the caller must guarantee that the
-    /// table owning this entry is not mutated (freeing the entry) while the returned slice
-    /// is used. A Raw entry whose pointer was nulled by [`EntryPtr::detach_raw`] returns
-    /// `None`; an integer entry has no byte slice.
+    /// table owning this entry is not mutated while the returned slice is used, and that a
+    /// Raw value is neither detached ([`EntryPtr::detach_raw`]) nor freed for all of `'a`.
+    /// A Raw entry already detached returns `None`; an integer entry has no byte slice.
     pub unsafe fn value_bytes<'a>(self) -> Option<&'a [u8]> {
         match self.encoding() {
             Encoding::Int => None,
@@ -329,7 +335,8 @@ impl EntryPtr {
     /// Reference the value as an integer, bytes, or (during a snapshot) a moved Raw SDS.
     ///
     /// # Safety
-    /// As [`EntryPtr::value_bytes`]: the owning entry must stay live for `'a`. Calling this
+    /// As [`EntryPtr::value_bytes`]: the owning entry must stay live for `'a`, and a Raw
+    /// value must not be detached or freed while the returned reference lives. Calling this
     /// on a detached Raw entry (pointer nulled by `detach_raw`) is a programming error and
     /// panics, rather than silently reading the null word as `Integer(0)`.
     pub unsafe fn value_ref<'a>(self) -> ValueRef<'a> {
@@ -346,7 +353,6 @@ impl EntryPtr {
                     // A detached Raw entry has no value. Reading the null pointer word as an
                     // integer would silently yield 0, and every caller here expects a live
                     // entry, so make the invariant violation impossible to misread.
-                    debug_assert!(false, "value_ref on a detached Raw entry");
                     panic!("value_ref on a detached Raw entry");
                 }
                 // SAFETY: p is a live SDS owned by this entry for the caller-chosen `'a`.
@@ -557,6 +563,20 @@ mod tests {
             result.is_err(),
             "value_ref must reject a detached Raw entry"
         );
+        drop(raw);
+        // SAFETY: e is not referenced elsewhere and its value was already detached.
+        unsafe { e.destroy() };
+    }
+
+    #[test]
+    fn value_panics_on_detached_raw() {
+        let e = EntryPtr::new(b"k", &[b'x'; 300], None, 0);
+        let raw = e.detach_raw().expect("raw value");
+        let result = std::panic::catch_unwind(|| {
+            // e is live but its Raw pointer is null; value() must not read through it.
+            let _ = e.value();
+        });
+        assert!(result.is_err(), "value must reject a detached Raw entry");
         drop(raw);
         // SAFETY: e is not referenced elsewhere and its value was already detached.
         unsafe { e.destroy() };

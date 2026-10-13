@@ -489,8 +489,10 @@ thermal decline (D1 saw none over 110 s, but 25 min is untested).
 
 ## P0-5b-3: review fixes
 
-Fixes for the Opus/DeepSeek reviews of the P0-5b-2 diff. Gate: `engine/scripts/check.sh`
-ends `ALL PASSED` including Miri (`artifacts/p0-5b3/check.log`).
+Fixes for the Opus/DeepSeek reviews of the P0-5b-2 diff. Gate (round 1):
+`engine/scripts/check.sh` ends `ALL PASSED` including Miri
+(`artifacts/p0-5b3/check.log`). Round 2 (Opus re-review): gate re-run at
+`artifacts/p0-5b3/check-round2.log`.
 
 | # | Finding | Change (file:function) | Test |
 |---|---------|------------------------|------|
@@ -506,6 +508,21 @@ ends `ALL PASSED` including Miri (`artifacts/p0-5b3/check.log`).
 | 5b | MEDIUM: baseline always second, no quiet check before it, one-sided MHz discard, `quiet_before` MHz ignored | `run_bench` alternates pair order by rep, calls `quiet_before` before *each* run, and discards two-sided via `mhz_skewed` on the pre-run MHz | smoke run log (`paired,...,throttled=true` → `discard`) |
 | 5c | LOW: `max_rate` calibrated from a 3 s burst | `CALIBRATION_SECS = 30`, logged as `calibration,...` | smoke run log (`calibration,seconds=30.000`) |
 
+### Round 2 (Opus re-review of the P0-5b-3 change)
+
+| # | Finding | Change (file:function) | Test |
+|---|---------|------------------------|------|
+| 1 | HIGH: base-first pairs compared a fixed 3 s baseline with an N-second snapshot | `benches/p0_5_snapshot.rs:run_bench` now gives the baseline the same window: the snapshot's own duration in snap-first order, and this mode's previous valid snapshot duration (or a throwaway snapshot) in base-first order; logs `snap_window_s`/`baseline_window_s`/`window_ratio` and discards the pair at `window_ratio > 5%` | 2-rep smoke, `smoke-r2p.log`: `rep=1 order=snap_first window_ratio=0.000`, `rep=2 order=base_first window_ratio=0.005` |
+| 2 | MEDIUM: in-run throttling no longer detected | `run_bench` applies `mhz_skewed` to `snap.cpu0_mhz_median` vs `baseline.cpu0_mhz_median` as well as the pre-run idle readings | smoke log shows the two-sided rule firing then a valid pair |
+| 3 | MEDIUM: `drop_without_finish_or_abort_is_clean` was vacuous (nothing queued) | test now holds the writer, queues moved chunks, asserts `queued_bytes() > 0`, drops the handle and db, and polls a bounded timeout back to baseline | `tests/snapshot_stream.rs:drop_without_finish_or_abort_is_clean` |
+| 4 | MEDIUM: writer-side commit guard untested | cap trips inside `finish(true)`'s final `flush_pending` (~27 KiB pending, limit 1 MiB, hard cap 16 KiB), after the Db re-check | `cap_trip_in_finish_flush_keeps_good_dump` (RED with the writer failure checks disabled: the truncated dump replaced the good one) |
+| 5 | MEDIUM: constant temp name → a detached writer could corrupt the next dump | `snapshot_stream.rs:temp_path_for` appends a process-wide counter; `writer_with_cap` opens with `create_new` | `concurrent_snapshots_same_path_do_not_interfere` |
+| 6 | LOW: residual leak after a writer failure | `Shared::complete` drains when `!success \|\| is_failed()`; `StreamSink::record_raw` returns early once `completed` | covered by the cap-trip and writer-failure tests |
+| 7 | LOW: incomplete `# Safety` contracts; safe `value()` on a detached Raw was UB | `entry.rs` docs now state the Raw value must not be detached/freed while the slice lives; `value()` panics on a detached Raw like `value_ref`; redundant `debug_assert!` removed | `entry.rs:value_panics_on_detached_raw` (RED without the check: SIGSEGV) |
+| 8 | LOW: test hooks were `pub` (harmful in production) | `test_hold_writer`/`test_fail_writer` gated behind the `test-hooks` cargo feature, enabled only via the crate's self dev-dependency | hook-using tests still compile/pass; production build has no hooks |
+| 9 | LOW: structural proptest never proved a move happened | `run_random_case` counts `ValueRef::Moved` via the sink's `record_raw` and asserts `> 0`; a deterministic Raw overwrite before the first scan makes it happen | `proptest_exactly_once_structural` (RED with the assertion: "got 0 moves", revealing the gap) |
+
+
 ### Known limitations
 
 - **Slice overrun on huge values or long chains (Opus MEDIUM 5, out of scope).** A slice
@@ -519,10 +536,14 @@ ends `ALL PASSED` including Miri (`artifacts/p0-5b3/check.log`).
   expected to finish/abort. The smoke harness shows the temp file is removed once the
   (detached) writer wakes.
 
-### P0-5b-3 smoke run
+### P0-5b-3 smoke runs
 
-One short smoke run only (per the brief): 1,000,000 keys (~139 MB entry), 1 rep, mode
-`max`, 20 µs slice, floor 0.05. It shows the harness works end-to-end: 30 s calibration,
-alternating pair order, two-sided MHz discard (fired once on a skewed pair and was
-retried), open-loop tail counted. Log: `artifacts/p0-5b3/smoke.log`.
+Round 1 (one short smoke, per the brief): 1,000,000 keys (~139 MB entry), 1 rep, mode
+`max`, 20 µs slice, floor 0.05. Log: `artifacts/p0-5b3/smoke.log`.
+
+Round 2 (2 reps, both pair orders): same dataset, `--pin 0,1` so `cpu0_mhz` reflects the
+pinned executor. rep 1 (snap-first) matched windows exactly (`window_ratio=0.000`); rep 2
+(base-first) first drifted past the 5% window guard (discarded) and then passed with
+`window_ratio=0.005`. Log: `artifacts/p0-5b3/smoke-r2p.log`.
+
 
