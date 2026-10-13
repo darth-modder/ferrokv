@@ -1,0 +1,2 @@
+SET p0-6a-k "foo"bar
+GET p0-6a-k

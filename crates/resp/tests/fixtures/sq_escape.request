@@ -1,0 +1,3 @@
+SET p0-6a-k 'a\nb'
+STRLEN p0-6a-k
+GET p0-6a-k

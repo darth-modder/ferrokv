@@ -88,36 +88,71 @@ impl Command {
     }
 }
 
-/// A protocol error. `wire_message` is the exact Valkey error text for the
-/// corresponding RESP command-parser failure.
+/// Errors produced while decoding RESP reply frames. These are not client
+/// command errors and deliberately have no RESP error-body conversion.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Error {
+pub enum FrameError {
     Protocol(&'static str),
-    UnexpectedBulkType(u8),
     QueryBufferLimit,
-    InvalidInlineEscape,
 }
 
-impl Error {
-    /// Error body suitable for a RESP error reply, without the leading `-`.
-    pub fn wire_message(&self) -> Option<Vec<u8>> {
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Protocol(message) => Some(message.as_bytes().to_vec()),
-            Self::UnexpectedBulkType(byte) => {
-                let mut message = b"Protocol error: expected '$', got '".to_vec();
-                message.push(*byte);
-                message.extend_from_slice(b"'");
-                Some(message)
-            }
-            Self::QueryBufferLimit => None,
-            Self::InvalidInlineEscape => {
-                Some(b"Protocol error: unbalanced quotes in request".to_vec())
-            }
+            Self::Protocol(message) => f.write_str(message),
+            Self::QueryBufferLimit => f.write_str("client query buffer limit reached"),
         }
     }
 }
 
-impl fmt::Display for Error {
+impl std::error::Error for FrameError {}
+
+/// Valkey client command parsing failure. `wire_message` includes the `ERR `
+/// body prefix; the reply encoder must add only the RESP `-` marker.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProtocolError {
+    TooBigInlineRequest,
+    TooBigMultibulkCountString,
+    InvalidMultibulkLength,
+    UnauthenticatedMultibulkLength,
+    TooBigBulkCountString,
+    UnexpectedBulkMarker(u8),
+    InvalidBulkLength,
+    UnauthenticatedBulkLength,
+    UnbalancedQuotes,
+    InvalidCrlf,
+    QueryBufferLimit,
+}
+
+impl ProtocolError {
+    /// Full error body sent by Valkey, including its `ERR ` prefix. The server
+    /// or caller adds the RESP `-` marker when encoding the reply.
+    pub fn wire_message(&self) -> Option<Vec<u8>> {
+        let message: &[u8] = match self {
+            Self::TooBigInlineRequest => b"ERR Protocol error: too big inline request",
+            Self::TooBigMultibulkCountString => b"ERR Protocol error: too big mbulk count string",
+            Self::InvalidMultibulkLength => b"ERR Protocol error: invalid multibulk length",
+            Self::UnauthenticatedMultibulkLength => {
+                b"ERR Protocol error: unauthenticated multibulk length"
+            }
+            Self::TooBigBulkCountString => b"ERR Protocol error: too big bulk count string",
+            Self::UnexpectedBulkMarker(byte) => {
+                let mut result = b"ERR Protocol error: expected '$', got '".to_vec();
+                result.push(*byte);
+                result.extend_from_slice(b"'");
+                return Some(result);
+            }
+            Self::InvalidBulkLength => b"ERR Protocol error: invalid bulk length",
+            Self::UnauthenticatedBulkLength => b"ERR Protocol error: unauthenticated bulk length",
+            Self::UnbalancedQuotes => b"ERR Protocol error: unbalanced quotes in request",
+            Self::InvalidCrlf => b"ERR Protocol error: invalid CRLF in request",
+            Self::QueryBufferLimit => return None,
+        };
+        Some(message.to_vec())
+    }
+}
+
+impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.wire_message() {
             Some(message) => f.write_str(&String::from_utf8_lossy(&message)),
@@ -126,13 +161,40 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for ProtocolError {}
 
 /// Incremental decoder for RESP frames and inline commands.
 #[derive(Debug)]
 pub struct Decoder {
     buffer: Vec<u8>,
+    command_base: usize,
     limits: Limits,
+    command_state: CommandState,
+    multibulklen: usize,
+    bulklen: Option<usize>,
+    command_args: Vec<Vec<u8>>,
+    bytes_scanned: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum CommandState {
+    #[default]
+    Start,
+    Inline {
+        scanned_to: usize,
+    },
+    MultibulkCount {
+        scanned_to: usize,
+    },
+    BulkLength {
+        scanned_to: usize,
+    },
+    BulkData,
+}
+
+enum CommandParse {
+    Incomplete,
+    Complete(Command),
 }
 
 impl Default for Decoder {
@@ -146,13 +208,19 @@ impl Decoder {
     pub fn new(limits: Limits) -> Self {
         Self {
             buffer: Vec::new(),
+            command_base: 0,
             limits,
+            command_state: CommandState::Start,
+            multibulklen: 0,
+            bulklen: None,
+            command_args: Vec::new(),
+            bytes_scanned: 0,
         }
     }
 
-    /// Number of bytes currently retained for an incomplete frame.
+    /// Number of unconsumed bytes currently retained by the decoder.
     pub fn buffered_len(&self) -> usize {
-        self.buffer.len()
+        self.buffer.len().saturating_sub(self.command_base)
     }
 
     /// Change the unauthenticated parser caps after AUTH succeeds or the
@@ -163,7 +231,7 @@ impl Decoder {
 
     /// Add a network chunk and return every complete RESP2/RESP3 frame it contains.
     /// Incomplete trailing bytes remain buffered for the next call.
-    pub fn feed(&mut self, input: &[u8]) -> Result<Vec<Frame>, Error> {
+    pub fn feed(&mut self, input: &[u8]) -> Result<Vec<Frame>, FrameError> {
         self.append(input)?;
         let mut frames = Vec::new();
         let mut consumed = 0;
@@ -188,150 +256,291 @@ impl Decoder {
         Ok(frames)
     }
 
-    /// Add a network chunk and parse complete commands. RESP commands are arrays of
-    /// bulk strings; a non-RESP line is split using Valkey inline quoting rules.
-    pub fn feed_commands(&mut self, input: &[u8]) -> Result<Vec<Command>, Error> {
-        self.append(input)?;
-        let mut commands = Vec::new();
-        let mut consumed = 0;
-        loop {
-            let remaining = &self.buffer[consumed..];
-            if remaining.is_empty() {
-                break;
-            }
-            let parsed = if remaining[0] == b'*' {
-                parse_command_array(remaining, self.limits)
-            } else {
-                parse_inline(remaining)
-            };
-            match parsed {
-                Ok((command, size)) => {
-                    if !command.0.is_empty() {
-                        commands.push(command);
-                    }
-                    consumed += size;
-                }
-                Err(ParseFailure::Incomplete) => break,
-                Err(ParseFailure::Invalid(error)) => {
-                    if consumed > 0 {
-                        self.buffer.drain(..consumed);
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        if consumed > 0 {
-            self.buffer.drain(..consumed);
-        }
-        Ok(commands)
+    /// Append bytes for the client-command parser. Call [`Decoder::next_command`]
+    /// repeatedly; it returns one command at a time so limits may change after AUTH.
+    /// Like Valkey's C-string inline path, a NUL before the newline keeps that line
+    /// pending because line discovery stops at the NUL.
+    pub fn push_commands(&mut self, input: &[u8]) -> Result<(), ProtocolError> {
+        self.buffer.extend_from_slice(input);
+        Ok(())
     }
 
-    fn append(&mut self, input: &[u8]) -> Result<(), Error> {
-        let maximum = if self.limits.unauthenticated {
+    /// Return the next complete client command, retaining partial parser state.
+    /// Earlier commands are always returned before an error in later input.
+    pub fn next_command(&mut self) -> Result<Option<Command>, ProtocolError> {
+        match self.parse_next_command()? {
+            CommandParse::Complete(command) => Ok(Some(command)),
+            CommandParse::Incomplete => Ok(None),
+        }
+    }
+
+    /// Number of input bytes examined by the command parser, used for linearity
+    /// regression checks.
+    pub fn command_bytes_scanned(&self) -> usize {
+        self.bytes_scanned
+    }
+
+    fn parse_next_command(&mut self) -> Result<CommandParse, ProtocolError> {
+        let mut cursor = self.command_base;
+        loop {
+            match self.command_state {
+                CommandState::Start => {
+                    if cursor == self.buffer.len() {
+                        self.compact_commands(cursor);
+                        return Ok(CommandParse::Incomplete);
+                    }
+                    if self.buffer[cursor] == b'*' {
+                        self.command_state = CommandState::MultibulkCount {
+                            scanned_to: cursor + 1,
+                        };
+                    } else {
+                        self.command_state = CommandState::Inline { scanned_to: cursor };
+                    }
+                }
+                CommandState::Inline { scanned_to } => {
+                    let Some(end) = self.scan_inline_line(scanned_to) else {
+                        if self.buffer.len().saturating_sub(cursor) > INLINE_LIMIT {
+                            self.compact_commands(cursor);
+                            return Err(ProtocolError::TooBigInlineRequest);
+                        }
+                        self.command_state = CommandState::Inline {
+                            scanned_to: self.buffer.len(),
+                        };
+                        self.compact_commands(cursor);
+                        if self.buffered_len() > self.query_limit() {
+                            return Err(ProtocolError::QueryBufferLimit);
+                        }
+                        return Ok(CommandParse::Incomplete);
+                    };
+                    let line_end = if end > cursor && self.buffer[end - 1] == b'\r' {
+                        end - 1
+                    } else {
+                        end
+                    };
+                    self.bytes_scanned += line_end.saturating_sub(cursor);
+                    let args = split_inline_valkey(&self.buffer[cursor..line_end])?;
+                    cursor = end + 1;
+                    self.reset_command();
+                    if args.is_empty() {
+                        continue;
+                    }
+                    self.compact_commands(cursor);
+                    return Ok(CommandParse::Complete(Command(args)));
+                }
+                CommandState::MultibulkCount { scanned_to } => {
+                    let Some(cr) = self.scan_cr(scanned_to) else {
+                        if self.buffer.len().saturating_sub(cursor) > INLINE_LIMIT {
+                            self.compact_commands(cursor);
+                            return Err(ProtocolError::TooBigMultibulkCountString);
+                        }
+                        self.command_state = CommandState::MultibulkCount {
+                            scanned_to: self.buffer.len(),
+                        };
+                        self.compact_commands(cursor);
+                        if self.buffered_len() > self.query_limit() {
+                            return Err(ProtocolError::QueryBufferLimit);
+                        }
+                        return Ok(CommandParse::Incomplete);
+                    };
+                    if cr + 1 >= self.buffer.len() {
+                        self.command_state = CommandState::MultibulkCount { scanned_to: cr };
+                        self.compact_commands(cursor);
+                        return Ok(CommandParse::Incomplete);
+                    }
+                    if self.buffer[cr + 1] != b'\n' {
+                        self.compact_commands(cursor);
+                        return Err(ProtocolError::InvalidCrlf);
+                    }
+                    let count = string2ll(&self.buffer[cursor + 1..cr])
+                        .ok_or(ProtocolError::InvalidMultibulkLength)?;
+                    if count > i32::MAX as i64 {
+                        self.compact_commands(cursor);
+                        return Err(ProtocolError::InvalidMultibulkLength);
+                    }
+                    if self.limits.unauthenticated && count > UNAUTHENTICATED_ARGC_LIMIT as i64 {
+                        self.compact_commands(cursor);
+                        return Err(ProtocolError::UnauthenticatedMultibulkLength);
+                    }
+                    cursor = cr + 2;
+                    if count <= 0 {
+                        self.reset_command();
+                        continue;
+                    }
+                    self.multibulklen = count as usize;
+                    self.bulklen = None;
+                    self.command_args.clear();
+                    self.command_args.reserve((count as usize).min(1024));
+                    self.command_state = CommandState::BulkLength { scanned_to: cursor };
+                }
+                CommandState::BulkLength { scanned_to } => {
+                    let Some(cr) = self.scan_cr(scanned_to) else {
+                        if self.buffer.len().saturating_sub(cursor) > INLINE_LIMIT {
+                            self.compact_commands(cursor);
+                            return Err(ProtocolError::TooBigBulkCountString);
+                        }
+                        self.command_state = CommandState::BulkLength {
+                            scanned_to: self.buffer.len(),
+                        };
+                        self.compact_commands(cursor);
+                        if self.buffered_len() > self.query_limit() {
+                            return Err(ProtocolError::QueryBufferLimit);
+                        }
+                        return Ok(CommandParse::Incomplete);
+                    };
+                    if cr + 1 >= self.buffer.len() {
+                        self.command_state = CommandState::BulkLength { scanned_to: cr };
+                        self.compact_commands(cursor);
+                        return Ok(CommandParse::Incomplete);
+                    }
+                    if self.buffer.get(cursor) != Some(&b'$') {
+                        let byte = self.buffer[cursor];
+                        self.compact_commands(cursor);
+                        return Err(ProtocolError::UnexpectedBulkMarker(byte));
+                    }
+                    if self.buffer[cr + 1] != b'\n' {
+                        self.compact_commands(cursor);
+                        return Err(ProtocolError::InvalidCrlf);
+                    }
+                    let length = string2ll(&self.buffer[cursor + 1..cr])
+                        .ok_or(ProtocolError::InvalidBulkLength)?;
+                    if length < 0 || length as u128 > self.limits.max_bulk_len as u128 {
+                        self.compact_commands(cursor);
+                        return Err(ProtocolError::InvalidBulkLength);
+                    }
+                    if self.limits.unauthenticated && length as usize > UNAUTHENTICATED_BULK_LIMIT {
+                        self.compact_commands(cursor);
+                        return Err(ProtocolError::UnauthenticatedBulkLength);
+                    }
+                    self.bulklen = Some(length as usize);
+                    cursor = cr + 2;
+                    self.command_state = CommandState::BulkData;
+                }
+                CommandState::BulkData => {
+                    let length = self.bulklen.expect("bulk state always has a length");
+                    let Some(end) = cursor.checked_add(length) else {
+                        return Err(ProtocolError::InvalidBulkLength);
+                    };
+                    if end.saturating_add(2) > self.buffer.len() {
+                        self.compact_commands(cursor);
+                        if self.buffered_len() > self.query_limit() {
+                            return Err(ProtocolError::QueryBufferLimit);
+                        }
+                        return Ok(CommandParse::Incomplete);
+                    }
+                    if self.buffer[end..end + 2] != *b"\r\n" {
+                        self.compact_commands(cursor);
+                        return Err(ProtocolError::InvalidCrlf);
+                    }
+                    self.bytes_scanned += length;
+                    self.command_args.push(self.buffer[cursor..end].to_vec());
+                    cursor = end + 2;
+                    self.multibulklen -= 1;
+                    self.bulklen = None;
+                    if self.multibulklen == 0 {
+                        let args = std::mem::take(&mut self.command_args);
+                        self.reset_command();
+                        self.compact_commands(cursor);
+                        return Ok(CommandParse::Complete(Command(args)));
+                    }
+                    self.command_state = CommandState::BulkLength { scanned_to: cursor };
+                }
+            }
+        }
+    }
+
+    fn scan_cr(&mut self, start: usize) -> Option<usize> {
+        let from = start.min(self.buffer.len());
+        let offset = self
+            .buffer
+            .get(from..)?
+            .iter()
+            .position(|byte| *byte == b'\r');
+        self.bytes_scanned += offset.map_or(self.buffer.len() - from, |i| i + 1);
+        offset.map(|i| from + i)
+    }
+
+    fn scan_inline_line(&mut self, start: usize) -> Option<usize> {
+        let from = start.min(self.buffer.len());
+        let bytes = self.buffer.get(from..)?;
+        let nul = bytes.iter().position(|byte| *byte == 0);
+        let newline = bytes.iter().position(|byte| *byte == b'\n');
+        self.bytes_scanned += newline.map_or(bytes.len(), |i| i + 1);
+        if nul.is_some_and(|n| newline.is_none_or(|nl| n < nl)) {
+            return None;
+        }
+        newline.map(|i| from + i)
+    }
+
+    fn query_limit(&self) -> usize {
+        if self.limits.unauthenticated {
             self.limits
                 .max_query_buffer_len
                 .min(UNAUTHENTICATED_QUERY_LIMIT)
         } else {
             self.limits.max_query_buffer_len
-        };
+        }
+    }
+
+    fn compact_commands(&mut self, consumed: usize) {
+        if consumed >= 16 * 1024 || consumed.saturating_mul(2) >= self.buffer.len() {
+            self.buffer.drain(..consumed);
+            self.command_base = 0;
+            self.command_state = match self.command_state {
+                CommandState::Inline { scanned_to } => CommandState::Inline {
+                    scanned_to: scanned_to.saturating_sub(consumed),
+                },
+                CommandState::MultibulkCount { scanned_to } => CommandState::MultibulkCount {
+                    scanned_to: scanned_to.saturating_sub(consumed),
+                },
+                CommandState::BulkLength { scanned_to } => CommandState::BulkLength {
+                    scanned_to: scanned_to.saturating_sub(consumed),
+                },
+                state => state,
+            };
+        } else {
+            self.command_base = consumed;
+        }
+    }
+
+    fn reset_command(&mut self) {
+        self.command_state = CommandState::Start;
+        self.multibulklen = 0;
+        self.bulklen = None;
+        self.command_args.clear();
+    }
+
+    fn append(&mut self, input: &[u8]) -> Result<(), FrameError> {
+        let maximum = self.query_limit();
         if self.buffer.len().saturating_add(input.len()) > maximum {
-            return Err(Error::QueryBufferLimit);
+            return Err(FrameError::QueryBufferLimit);
         }
         self.buffer.extend_from_slice(input);
         Ok(())
     }
 }
 
+/// Format a floating point value using Valkey's shortest round-trip RESP representation.
+/// Use the returned bytes when constructing [`Frame::Double`].
+pub fn format_double(value: f64) -> Vec<u8> {
+    if value.is_nan() {
+        return b"nan".to_vec();
+    }
+    if value == f64::INFINITY {
+        return b"inf".to_vec();
+    }
+    if value == f64::NEG_INFINITY {
+        return b"-inf".to_vec();
+    }
+    value.to_string().into_bytes()
+}
+
 #[derive(Debug)]
 enum ParseFailure {
     Incomplete,
-    Invalid(Error),
+    Invalid(FrameError),
 }
 
-fn parse_command_array(input: &[u8], limits: Limits) -> Result<(Command, usize), ParseFailure> {
-    let (count_line, line_size) =
-        read_line(&input[1..], "Protocol error: too big mbulk count string")?;
-    let count = parse_decimal(count_line).ok_or({
-        ParseFailure::Invalid(Error::Protocol("Protocol error: invalid multibulk length"))
-    })?;
-    if count <= 0 || count > i32::MAX as i64 {
-        return Err(ParseFailure::Invalid(Error::Protocol(
-            "Protocol error: invalid multibulk length",
-        )));
-    }
-    let count = count as usize;
-    if limits.unauthenticated && count > UNAUTHENTICATED_ARGC_LIMIT {
-        return Err(ParseFailure::Invalid(Error::Protocol(
-            "Protocol error: unauthenticated multibulk length",
-        )));
-    }
-    let mut cursor = line_size + 1;
-    let mut args = Vec::with_capacity(count.min(1024));
-    for _ in 0..count {
-        if input.len().saturating_sub(cursor) > INLINE_LIMIT && find_cr(input, cursor).is_none() {
-            return Err(ParseFailure::Invalid(Error::Protocol(
-                "Protocol error: too big bulk count string",
-            )));
-        }
-        let (length_line, length_size) = read_line(
-            &input[cursor..],
-            "Protocol error: too big bulk count string",
-        )?;
-        if length_line.first() != Some(&b'$') {
-            return Err(ParseFailure::Invalid(Error::UnexpectedBulkType(
-                input[cursor],
-            )));
-        }
-        let length = parse_decimal(&length_line[1..]).ok_or({
-            ParseFailure::Invalid(Error::Protocol("Protocol error: invalid bulk length"))
-        })?;
-        if length < 0 || length as u128 > limits.max_bulk_len as u128 {
-            return Err(ParseFailure::Invalid(Error::Protocol(
-                "Protocol error: invalid bulk length",
-            )));
-        }
-        if limits.unauthenticated && length as usize > UNAUTHENTICATED_BULK_LIMIT {
-            return Err(ParseFailure::Invalid(Error::Protocol(
-                "Protocol error: unauthenticated bulk length",
-            )));
-        }
-        cursor += length_size;
-        let length = length as usize;
-        let end = cursor.checked_add(length).ok_or({
-            ParseFailure::Invalid(Error::Protocol("Protocol error: invalid bulk length"))
-        })?;
-        if end + 2 > input.len() {
-            return Err(ParseFailure::Incomplete);
-        }
-        if &input[end..end + 2] != b"\r\n" {
-            return Err(ParseFailure::Invalid(Error::Protocol(
-                "Protocol error: invalid CRLF in request",
-            )));
-        }
-        args.push(input[cursor..end].to_vec());
-        cursor = end + 2;
-    }
-    Ok((Command(args), cursor))
-}
-
-fn parse_inline(input: &[u8]) -> Result<(Command, usize), ParseFailure> {
-    let Some(newline) = input.iter().position(|byte| *byte == b'\n') else {
-        if input.len() > INLINE_LIMIT {
-            return Err(ParseFailure::Invalid(Error::Protocol(
-                "Protocol error: too big inline request",
-            )));
-        }
-        return Err(ParseFailure::Incomplete);
-    };
-    let mut line_end = newline;
-    if line_end > 0 && input[line_end - 1] == b'\r' {
-        line_end -= 1;
-    }
-    let args = split_inline(&input[..line_end])?;
-    Ok((Command(args), newline + 1))
-}
-
-fn split_inline(input: &[u8]) -> Result<Vec<Vec<u8>>, ParseFailure> {
+fn split_inline_valkey(input: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
     let mut args = Vec::new();
     let mut i = 0;
     while i < input.len() {
@@ -341,78 +550,72 @@ fn split_inline(input: &[u8]) -> Result<Vec<Vec<u8>>, ParseFailure> {
         if i == input.len() {
             break;
         }
-        let quote = match input[i] {
-            b'\'' | b'"' => {
-                let quote = input[i];
-                i += 1;
-                Some(quote)
-            }
-            _ => None,
-        };
         let mut arg = Vec::new();
-        let mut closed = quote.is_none();
+        let mut in_double = false;
+        let mut in_single = false;
         while i < input.len() {
-            if let Some(quote) = quote {
-                if input[i] == quote {
+            let byte = input[i];
+            if in_double {
+                if byte == b'\\'
+                    && i + 3 < input.len()
+                    && input[i + 1] == b'x'
+                    && hex(input[i + 2]).is_some()
+                    && hex(input[i + 3]).is_some()
+                {
+                    arg.push((hex(input[i + 2]).unwrap() << 4) | hex(input[i + 3]).unwrap());
+                    i += 4;
+                } else if byte == b'\\' && i + 2 < input.len() {
                     i += 1;
-                    closed = true;
-                    break;
+                    arg.push(match input[i] {
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'b' => 8,
+                        b'a' => 7,
+                        other => other,
+                    });
+                    i += 1;
+                } else if byte == b'"' {
+                    in_double = false;
+                    i += 1;
+                } else {
+                    arg.push(byte);
+                    i += 1;
                 }
-            } else if input[i].is_ascii_whitespace() {
-                break;
-            }
-            if input[i] == b'\\' {
-                i += 1;
-                if i == input.len() {
-                    return Err(ParseFailure::Invalid(Error::InvalidInlineEscape));
+            } else if in_single {
+                if byte == b'\\' && input.get(i + 1) == Some(&b'\'') {
+                    arg.push(b'\'');
+                    i += 2;
+                } else if byte == b'\'' {
+                    in_single = false;
+                    i += 1;
+                } else {
+                    arg.push(byte);
+                    i += 1;
                 }
-                match input[i] {
-                    b'x' if i + 2 < input.len() => {
-                        let high = hex(input[i + 1]);
-                        let low = hex(input[i + 2]);
-                        if let (Some(high), Some(low)) = (high, low) {
-                            arg.push((high << 4) | low);
-                            i += 3;
-                        } else {
-                            arg.push(b'x');
-                            i += 1;
-                        }
-                    }
-                    b'n' => {
-                        arg.push(b'\n');
+            } else {
+                match byte {
+                    b' ' | b'\r' | b'\t' | 0 => break,
+                    b'"' => {
+                        in_double = true;
                         i += 1;
                     }
-                    b'r' => {
-                        arg.push(b'\r');
+                    b'\'' => {
+                        in_single = true;
                         i += 1;
                     }
-                    b't' => {
-                        arg.push(b'\t');
-                        i += 1;
-                    }
-                    b'b' => {
-                        arg.push(8);
-                        i += 1;
-                    }
-                    b'a' => {
-                        arg.push(7);
-                        i += 1;
-                    }
-                    byte => {
+                    _ => {
                         arg.push(byte);
                         i += 1;
                     }
                 }
-            } else {
-                arg.push(input[i]);
-                i += 1;
             }
         }
-        if !closed {
-            return Err(ParseFailure::Invalid(Error::InvalidInlineEscape));
+        if in_double || in_single {
+            return Err(ProtocolError::UnbalancedQuotes);
         }
         args.push(arg);
-        while i < input.len() && input[i].is_ascii_whitespace() {
+        while i < input.len() && matches!(input[i], b' ' | b'\r' | b'\t' | 0) {
             i += 1;
         }
     }
@@ -428,9 +631,46 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
+fn string2ll(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() || bytes.len() >= 21 {
+        return None;
+    }
+    if bytes.len() == 1 && bytes[0].is_ascii_digit() {
+        return Some(i64::from(bytes[0] - b'0'));
+    }
+    let (negative, digits) = if bytes[0] == b'-' {
+        (true, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    if digits.is_empty() || !(b'1'..=b'9').contains(&digits[0]) {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for digit in digits {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        value = value
+            .checked_mul(10)?
+            .checked_add(u64::from(digit - b'0'))?;
+    }
+    if negative {
+        if value > (i64::MAX as u64) + 1 {
+            None
+        } else if value == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else {
+            Some(-(value as i64))
+        }
+    } else {
+        i64::try_from(value).ok()
+    }
+}
+
 fn parse_frame(input: &[u8], limits: Limits, depth: usize) -> Result<(Frame, usize), ParseFailure> {
     if depth > 128 {
-        return Err(ParseFailure::Invalid(Error::Protocol(
+        return Err(ParseFailure::Invalid(FrameError::Protocol(
             "Protocol error: nesting limit exceeded",
         )));
     }
@@ -463,7 +703,7 @@ fn parse_frame(input: &[u8], limits: Limits, depth: usize) -> Result<(Frame, usi
         b'$' | b'!' | b'=' => parse_blob(input, kind, limits),
         b'*' | b'~' | b'>' => parse_sequence(input, kind, limits, depth),
         b'%' | b'|' => parse_pairs(input, kind, limits, depth),
-        _ => Err(ParseFailure::Invalid(Error::Protocol(
+        _ => Err(ParseFailure::Invalid(FrameError::Protocol(
             "Protocol error: invalid type byte",
         ))),
     }
@@ -479,12 +719,12 @@ fn parse_blob(input: &[u8], kind: u8, limits: Limits) -> Result<(Frame, usize), 
         return Ok((Frame::BulkString(None), head + 1));
     }
     if len < 0 || len as u128 > limits.max_bulk_len as u128 {
-        return Err(ParseFailure::Invalid(Error::Protocol(
+        return Err(ParseFailure::Invalid(FrameError::Protocol(
             "Protocol error: invalid bulk length",
         )));
     }
     if limits.unauthenticated && len as usize > UNAUTHENTICATED_BULK_LIMIT {
-        return Err(ParseFailure::Invalid(Error::Protocol(
+        return Err(ParseFailure::Invalid(FrameError::Protocol(
             "Protocol error: unauthenticated bulk length",
         )));
     }
@@ -529,7 +769,7 @@ fn parse_streamed_blob(
         )?;
         let chunk_len = parse_decimal(line).ok_or_else(invalid_number)?;
         if chunk_len < 0 || chunk_len as u128 > limits.max_bulk_len as u128 {
-            return Err(ParseFailure::Invalid(Error::Protocol(
+            return Err(ParseFailure::Invalid(FrameError::Protocol(
                 "Protocol error: invalid bulk length",
             )));
         }
@@ -546,7 +786,7 @@ fn parse_streamed_blob(
             return Err(invalid_crlf());
         }
         if data.len().saturating_add(chunk_len) > limits.max_query_buffer_len {
-            return Err(ParseFailure::Invalid(Error::QueryBufferLimit));
+            return Err(ParseFailure::Invalid(FrameError::QueryBufferLimit));
         }
         data.extend_from_slice(&input[cursor..end]);
         cursor = end + 2;
@@ -571,7 +811,7 @@ fn parse_sequence(
         return Err(invalid_number());
     }
     if limits.unauthenticated && count > UNAUTHENTICATED_ARGC_LIMIT as i64 {
-        return Err(ParseFailure::Invalid(Error::Protocol(
+        return Err(ParseFailure::Invalid(FrameError::Protocol(
             "Protocol error: unauthenticated multibulk length",
         )));
     }
@@ -636,7 +876,7 @@ fn parse_pairs(
         return Err(invalid_number());
     }
     if limits.unauthenticated && count > UNAUTHENTICATED_ARGC_LIMIT as i64 {
-        return Err(ParseFailure::Invalid(Error::Protocol(
+        return Err(ParseFailure::Invalid(FrameError::Protocol(
             "Protocol error: unauthenticated multibulk length",
         )));
     }
@@ -694,7 +934,7 @@ fn read_line<'a>(
 ) -> Result<(&'a [u8], usize), ParseFailure> {
     let Some(cr) = input.iter().position(|byte| *byte == b'\r') else {
         if input.len() > INLINE_LIMIT {
-            return Err(ParseFailure::Invalid(Error::Protocol(too_big_error)));
+            return Err(ParseFailure::Invalid(FrameError::Protocol(too_big_error)));
         }
         return Err(ParseFailure::Incomplete);
     };
@@ -710,20 +950,20 @@ fn read_line<'a>(
     Ok((&input[..cr], cr + 2))
 }
 
-fn find_cr(input: &[u8], start: usize) -> Option<usize> {
-    input.get(start..)?.iter().position(|byte| *byte == b'\r')
-}
-
 fn parse_decimal(bytes: &[u8]) -> Option<i64> {
-    std::str::from_utf8(bytes).ok()?.parse().ok()
+    string2ll(bytes)
 }
 
 fn invalid_number() -> ParseFailure {
-    ParseFailure::Invalid(Error::Protocol("Protocol error: invalid multibulk length"))
+    ParseFailure::Invalid(FrameError::Protocol(
+        "Protocol error: invalid multibulk length",
+    ))
 }
 
 fn invalid_crlf() -> ParseFailure {
-    ParseFailure::Invalid(Error::Protocol("Protocol error: invalid CRLF in request"))
+    ParseFailure::Invalid(FrameError::Protocol(
+        "Protocol error: invalid CRLF in request",
+    ))
 }
 
 /// Encode a RESP2/RESP3 frame.
@@ -754,7 +994,7 @@ fn encode_into(frame: &Frame, protocol: Protocol, output: &mut Vec<u8>) {
         }
         Frame::Integer(value) => {
             output.push(b':');
-            output.extend_from_slice(value.to_string().as_bytes());
+            integer(*value, output);
             output.extend_from_slice(b"\r\n");
         }
         Frame::BulkString(Some(bytes)) => encode_blob(b'$', bytes, output),
@@ -835,8 +1075,38 @@ fn encode_blob(marker: u8, bytes: &[u8], output: &mut Vec<u8>) {
 }
 
 fn decimal_line(value: usize, output: &mut Vec<u8>) {
-    output.extend_from_slice(value.to_string().as_bytes());
+    let mut digits = [0u8; 20];
+    let mut value = value;
+    let mut cursor = digits.len();
+    loop {
+        cursor -= 1;
+        digits[cursor] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    output.extend_from_slice(&digits[cursor..]);
     output.extend_from_slice(b"\r\n");
+}
+
+fn integer(value: i64, output: &mut Vec<u8>) {
+    let negative = value < 0;
+    let mut magnitude = value.unsigned_abs();
+    let mut digits = [0u8; 20];
+    let mut cursor = digits.len();
+    loop {
+        cursor -= 1;
+        digits[cursor] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if negative {
+        output.push(b'-');
+    }
+    output.extend_from_slice(&digits[cursor..]);
 }
 
 fn encode_sequence(marker: u8, values: &[Frame], protocol: Protocol, output: &mut Vec<u8>) {
@@ -863,6 +1133,15 @@ fn encode_pairs(marker: u8, values: &[(Frame, Frame)], protocol: Protocol, outpu
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn feed_commands(decoder: &mut Decoder, input: &[u8]) -> Result<Vec<Command>, ProtocolError> {
+        decoder.push_commands(input)?;
+        let mut commands = Vec::new();
+        while let Some(command) = decoder.next_command()? {
+            commands.push(command);
+        }
+        Ok(commands)
+    }
 
     #[test]
     fn decodes_resp2_and_resp3_frames() {
@@ -902,20 +1181,19 @@ mod tests {
     fn resumes_bulk_and_inline_commands() {
         let mut decoder = Decoder::default();
         assert!(
-            decoder
-                .feed_commands(b"*2\r\n$3\r\nSET\r\n$5\r\nva")
+            feed_commands(&mut decoder, b"*2\r\n$3\r\nSET\r\n$5\r\nva")
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            decoder.feed_commands(b"lue\r\nPING\r\n").unwrap(),
+            feed_commands(&mut decoder, b"lue\r\nPING\r\n").unwrap(),
             vec![
                 Command(vec![b"SET".to_vec(), b"value".to_vec()]),
                 Command(vec![b"PING".to_vec()])
             ]
         );
         assert_eq!(
-            decoder.feed_commands(b"SET \"a b\" c\\x21\r\n").unwrap(),
+            feed_commands(&mut decoder, b"SET \"a b\" \"c\\x21\"\r\n").unwrap(),
             vec![Command(vec![
                 b"SET".to_vec(),
                 b"a b".to_vec(),
@@ -928,32 +1206,353 @@ mod tests {
     fn emits_valkey_protocol_error_bodies() {
         let mut decoder = Decoder::default();
         assert_eq!(
-            decoder
-                .feed_commands(b"*1\r\n+X\r\n")
+            feed_commands(&mut decoder, b"*1\r\n+X\r\n")
                 .unwrap_err()
                 .wire_message()
                 .as_deref(),
-            Some(&b"Protocol error: expected '$', got '+'"[..])
+            Some(&b"ERR Protocol error: expected '$', got '+'"[..])
         );
         let mut decoder = Decoder::default();
         assert_eq!(
-            decoder
-                .feed_commands(b"*x\r\n")
+            feed_commands(&mut decoder, b"*x\r\n")
                 .unwrap_err()
                 .wire_message()
                 .as_deref(),
-            Some(&b"Protocol error: invalid multibulk length"[..])
+            Some(&b"ERR Protocol error: invalid multibulk length"[..])
         );
+        let mut line = vec![b'-'];
+        line.extend_from_slice(
+            &ProtocolError::InvalidMultibulkLength
+                .wire_message()
+                .unwrap(),
+        );
+        line.extend_from_slice(b"\r\n");
+        assert_eq!(line, b"-ERR Protocol error: invalid multibulk length\r\n");
     }
 
     #[test]
     fn preserves_unexpected_marker_bytes_in_error_reply() {
         let mut decoder = Decoder::default();
-        let error = decoder.feed_commands(b"*1\r\n\xff\r\n").unwrap_err();
+        let error = feed_commands(&mut decoder, b"*1\r\n\xff\r\n").unwrap_err();
         assert_eq!(
             error.wire_message().as_deref(),
-            Some(&b"Protocol error: expected '$', got '\xff'"[..])
+            Some(&b"ERR Protocol error: expected '$', got '\xff'"[..])
         );
+    }
+
+    #[test]
+    fn returns_commands_before_a_later_protocol_error() {
+        let mut decoder = Decoder::default();
+        decoder.push_commands(b"SET pk 1\r\n*x\r\n").unwrap();
+        assert_eq!(
+            decoder.next_command().unwrap(),
+            Some(Command(vec![
+                b"SET".to_vec(),
+                b"pk".to_vec(),
+                b"1".to_vec()
+            ]))
+        );
+        assert_eq!(
+            decoder
+                .next_command()
+                .unwrap_err()
+                .wire_message()
+                .as_deref(),
+            Some(&b"ERR Protocol error: invalid multibulk length"[..])
+        );
+    }
+
+    #[test]
+    fn skips_non_positive_multibulk_counts_before_next_command() {
+        let mut decoder = Decoder::default();
+        decoder
+            .push_commands(b"*0\r\n*-1\r\n*-5\r\nPING\r\n")
+            .unwrap();
+        assert_eq!(
+            decoder.next_command().unwrap(),
+            Some(Command(vec![b"PING".to_vec()]))
+        );
+        assert_eq!(decoder.next_command().unwrap(), None);
+    }
+
+    #[test]
+    fn counts_scanned_command_bytes_without_rescanning_finished_arguments() {
+        let mut wire = b"*256\r\n".to_vec();
+        for _ in 0..256 {
+            wire.extend_from_slice(b"$1024\r\n");
+            wire.extend(std::iter::repeat_n(b'x', 1024));
+            wire.extend_from_slice(b"\r\n");
+        }
+        let mut decoder = Decoder::default();
+        for piece in wire.chunks(16 * 1024) {
+            decoder.push_commands(piece).unwrap();
+            while decoder.next_command().unwrap().is_some() {}
+        }
+        assert_eq!(decoder.command_bytes_scanned(), 263_684);
+        assert!(decoder.command_bytes_scanned() <= wire.len() * 3);
+    }
+
+    #[test]
+    fn changes_authentication_limits_between_commands() {
+        let mut decoder = Decoder::new(Limits::unauthenticated());
+        decoder
+            .push_commands(b"*2\r\n$4\r\nAUTH\r\n$2\r\npw\r\n")
+            .unwrap();
+        let mut request = b"*2\r\n$3\r\nGET\r\n$20000\r\n".to_vec();
+        request.extend(std::iter::repeat_n(b'x', 20_000));
+        request.extend_from_slice(b"\r\n");
+        decoder.push_commands(&request).unwrap();
+        assert_eq!(decoder.next_command().unwrap().unwrap().args()[0], b"AUTH");
+        decoder.set_authenticated(true);
+        assert_eq!(decoder.next_command().unwrap().unwrap().args()[0], b"GET");
+    }
+
+    #[test]
+    fn enforces_unauthenticated_limits_and_their_order() {
+        let mut decoder = Decoder::new(Limits::unauthenticated());
+        decoder.push_commands(b"*-1\r\n*11\r\n").unwrap();
+        assert_eq!(
+            decoder.next_command().unwrap_err(),
+            ProtocolError::UnauthenticatedMultibulkLength
+        );
+
+        let mut decoder = Decoder::new(Limits::unauthenticated());
+        let mut wire = b"*1\r\n$16385\r\n".to_vec();
+        wire.extend(std::iter::repeat_n(b'x', 16_385));
+        wire.extend_from_slice(b"\r\n");
+        decoder.push_commands(&wire).unwrap();
+        assert_eq!(
+            decoder.next_command().unwrap_err(),
+            ProtocolError::UnauthenticatedBulkLength
+        );
+
+        let mut decoder = Decoder::new(Limits::unauthenticated());
+        decoder.push_commands(b"*10\r\n").unwrap();
+        assert_eq!(decoder.next_command().unwrap(), None);
+
+        let mut decoder = Decoder::new(Limits::unauthenticated());
+        let mut wire = b"*1\r\n$16384\r\n".to_vec();
+        wire.extend(std::iter::repeat_n(b'x', 16_384));
+        wire.extend_from_slice(b"\r\n");
+        decoder.push_commands(&wire).unwrap();
+        assert_eq!(
+            decoder.next_command().unwrap(),
+            Some(Command(vec![vec![b'x'; 16_384]]))
+        );
+    }
+
+    #[test]
+    fn accepts_bulk_length_limit_and_rejects_one_byte_above_it() {
+        let mut decoder = Decoder::default();
+        decoder.push_commands(b"*1\r\n$536870912\r\n").unwrap();
+        assert_eq!(decoder.next_command().unwrap(), None);
+        let mut decoder = Decoder::default();
+        decoder.push_commands(b"*1\r\n$536870913\r\n").unwrap();
+        assert_eq!(
+            decoder.next_command().unwrap_err(),
+            ProtocolError::InvalidBulkLength
+        );
+    }
+
+    #[test]
+    fn query_buffer_limit_counts_only_unconsumed_command_bytes() {
+        let limits = Limits {
+            max_query_buffer_len: 1024,
+            ..Limits::default()
+        };
+        let mut decoder = Decoder::new(limits);
+        let mut wire = b"*4\r\n".to_vec();
+        for _ in 0..3 {
+            wire.extend_from_slice(b"$400\r\n");
+            wire.extend(std::iter::repeat_n(b'x', 400));
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"$400\r\n");
+        decoder.push_commands(&wire).unwrap();
+        assert_eq!(decoder.next_command().unwrap(), None);
+        assert!(decoder.buffered_len() < 1024);
+
+        let mut decoder = Decoder::new(limits);
+        decoder
+            .push_commands(&[b"PING ".as_slice(), &vec![b'x'; 1024]].concat())
+            .unwrap();
+        assert_eq!(
+            decoder.next_command().unwrap_err(),
+            ProtocolError::QueryBufferLimit
+        );
+        assert_eq!(ProtocolError::QueryBufferLimit.wire_message(), None);
+    }
+
+    #[test]
+    fn supports_mixed_inline_resp_and_empty_lines() {
+        let mut decoder = Decoder::default();
+        assert_eq!(
+            feed_commands(&mut decoder, b"\n   \r\nPING\r\n*1\r\n$4\r\nPONG\r\n").unwrap(),
+            vec![
+                Command(vec![b"PING".to_vec()]),
+                Command(vec![b"PONG".to_vec()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_parser_matches_valkey_quote_and_escape_rules() {
+        let mut decoder = Decoder::default();
+        assert_eq!(
+            feed_commands(&mut decoder, b"SET k a\\nb\r\n").unwrap()[0].args()[2],
+            b"a\\nb"
+        );
+        assert_eq!(
+            feed_commands(&mut decoder, b"SET k 'a\\nb'\r\n").unwrap()[0].args()[2],
+            b"a\\nb"
+        );
+        assert_eq!(
+            feed_commands(&mut decoder, b"SET k '\\x41'\r\n").unwrap()[0].args()[2],
+            b"\\x41"
+        );
+        assert_eq!(
+            feed_commands(&mut decoder, b"SET k \"foo\"bar\r\n").unwrap()[0].args()[2],
+            b"foobar"
+        );
+        assert_eq!(
+            feed_commands(&mut decoder, b"SET k a\"b c\"d\r\n").unwrap()[0].args()[2],
+            b"ab cd"
+        );
+        assert_eq!(
+            feed_commands(&mut decoder, b"SET k a\"b\r\n").unwrap_err(),
+            ProtocolError::UnbalancedQuotes
+        );
+        decoder = Decoder::default();
+        assert_eq!(
+            feed_commands(&mut decoder, b"SET k a\x0cb\r\n").unwrap()[0].args()[2],
+            b"a\x0cb"
+        );
+    }
+
+    #[test]
+    fn inline_and_bulk_count_strings_use_valkey_limits() {
+        let mut decoder = Decoder::default();
+        decoder.push_commands(&vec![b'x'; INLINE_LIMIT]).unwrap();
+        assert_eq!(decoder.next_command().unwrap(), None);
+        let mut decoder = Decoder::default();
+        decoder
+            .push_commands(&vec![b'x'; INLINE_LIMIT + 1])
+            .unwrap();
+        assert_eq!(
+            decoder.next_command().unwrap_err(),
+            ProtocolError::TooBigInlineRequest
+        );
+
+        let mut decoder = Decoder::default();
+        let mut exact = vec![b'*'];
+        exact.extend(std::iter::repeat_n(b'1', INLINE_LIMIT - 1));
+        decoder.push_commands(&exact).unwrap();
+        assert_eq!(decoder.next_command().unwrap(), None);
+        let mut decoder = Decoder::default();
+        let mut over = vec![b'*'];
+        over.extend(std::iter::repeat_n(b'1', INLINE_LIMIT));
+        decoder.push_commands(&over).unwrap();
+        assert_eq!(
+            decoder.next_command().unwrap_err(),
+            ProtocolError::TooBigMultibulkCountString
+        );
+    }
+
+    #[test]
+    fn double_formatting_matches_valkey_special_values_and_numeric_shape() {
+        assert_eq!(format_double(f64::INFINITY), b"inf");
+        assert_eq!(format_double(f64::NEG_INFINITY), b"-inf");
+        assert_eq!(format_double(f64::NAN), b"nan");
+        assert_eq!(format_double(1.0), b"1");
+        assert_eq!(format_double(0.00001), b"0.00001");
+        let directory = format!("{}/tests/fixtures", env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(
+            encode(
+                &Frame::Double(format_double("3.141".parse().unwrap())),
+                Protocol::Resp2
+            ),
+            std::fs::read(format!("{directory}/debug-double-resp2.reply")).unwrap()
+        );
+        assert_eq!(
+            encode(
+                &Frame::Double(format_double("3.141".parse().unwrap())),
+                Protocol::Resp3
+            ),
+            std::fs::read(format!("{directory}/debug-double-resp3.reply")).unwrap()
+        );
+    }
+
+    #[test]
+    fn frame_errors_have_no_client_wire_message() {
+        let mut decoder = Decoder::default();
+        assert!(matches!(
+            decoder.feed(b"?\r\n"),
+            Err(FrameError::Protocol(_))
+        ));
+        assert!(!format!("{}", ProtocolError::InvalidMultibulkLength).is_empty());
+    }
+
+    #[test]
+    fn captured_valkey_client_cases_match_replies_and_stored_values() {
+        let directory = format!("{}/tests/fixtures", env!("CARGO_MANIFEST_DIR"));
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "request") {
+                continue;
+            }
+            let name = path.file_stem().unwrap().to_string_lossy();
+            let request = std::fs::read(&path).unwrap();
+            let expected_reply = std::fs::read(path.with_extension("reply")).unwrap();
+            let expected_get = std::fs::read(path.with_extension("get")).unwrap();
+            let mut decoder = if name.starts_with("unauth_") {
+                Decoder::new(Limits::unauthenticated())
+            } else {
+                Decoder::default()
+            };
+            decoder.push_commands(&request).unwrap();
+            let mut output = Vec::new();
+            let mut store = None;
+            loop {
+                match decoder.next_command() {
+                    Ok(Some(command)) => match command.args().first().map(Vec::as_slice) {
+                        Some(b"SET") if command.args().len() == 3 => {
+                            store = Some(command.args()[2].clone());
+                            output.extend_from_slice(b"+OK\r\n");
+                        }
+                        Some(b"GET") => output.extend_from_slice(&encode(
+                            &Frame::BulkString(store.clone()),
+                            Protocol::Resp2,
+                        )),
+                        Some(b"STRLEN") => output.extend_from_slice(&encode(
+                            &Frame::Integer(store.as_ref().map_or(0, |value| value.len()) as i64),
+                            Protocol::Resp2,
+                        )),
+                        Some(b"PING") => output.extend_from_slice(b"+PONG\r\n"),
+                        Some(b"ECHO") if command.args().len() == 2 => {
+                            output.extend_from_slice(&encode(
+                                &Frame::BulkString(Some(command.args()[1].clone())),
+                                Protocol::Resp2,
+                            ))
+                        }
+                        _ => panic!("unsupported captured command in {name}"),
+                    },
+                    Ok(None) => break,
+                    Err(ProtocolError::QueryBufferLimit) => break,
+                    Err(error) => {
+                        if let Some(body) = error.wire_message() {
+                            output.push(b'-');
+                            output.extend_from_slice(&body);
+                            output.extend_from_slice(b"\r\n");
+                        }
+                        break;
+                    }
+                }
+            }
+            assert_eq!(output, expected_reply, "captured Valkey reply for {name}");
+            let get = encode(&Frame::BulkString(store), Protocol::Resp2);
+            assert_eq!(get, expected_get, "captured Valkey stored value for {name}");
+        }
     }
 
     #[test]
@@ -966,22 +1565,130 @@ mod tests {
         assert_eq!(encode(&value, Protocol::Resp3), b"*2\r\n$2\r\nok\r\n#t\r\n");
     }
 
+    #[test]
+    fn encoder_emits_goldens_for_each_frame_variant_and_protocol() {
+        let values = vec![
+            Frame::SimpleString(b"OK".to_vec()),
+            Frame::SimpleError(b"ERR".to_vec()),
+            Frame::Integer(-2),
+            Frame::BulkString(Some(b"x".to_vec())),
+            Frame::BulkString(None),
+            Frame::Array(Some(vec![Frame::Integer(1)])),
+            Frame::Array(None),
+            Frame::Boolean(false),
+            Frame::Double(b"inf".to_vec()),
+            Frame::BigNumber(b"12345678901234567890".to_vec()),
+            Frame::BlobError(b"bad".to_vec()),
+            Frame::Verbatim {
+                format: *b"txt",
+                data: b"x".to_vec(),
+            },
+            Frame::Map(vec![(
+                Frame::BulkString(Some(b"k".to_vec())),
+                Frame::Integer(1),
+            )]),
+            Frame::Set(vec![Frame::Integer(1)]),
+            Frame::Push(vec![Frame::BulkString(Some(b"x".to_vec()))]),
+            Frame::Attribute {
+                pairs: vec![(Frame::BulkString(Some(b"k".to_vec())), Frame::Integer(1))],
+                data: Box::new(Frame::BulkString(Some(b"x".to_vec()))),
+            },
+            Frame::Null,
+        ];
+        let resp2 = [
+            b"+OK\r\n".as_slice(),
+            b"-ERR\r\n",
+            b":-2\r\n",
+            b"$1\r\nx\r\n",
+            b"$-1\r\n",
+            b"*1\r\n:1\r\n",
+            b"*-1\r\n",
+            b":0\r\n",
+            b"$3\r\ninf\r\n",
+            b"$20\r\n12345678901234567890\r\n",
+            b"-bad\r\n",
+            b"$1\r\nx\r\n",
+            b"*2\r\n$1\r\nk\r\n:1\r\n",
+            b"*1\r\n:1\r\n",
+            b"*1\r\n$1\r\nx\r\n",
+            b"$1\r\nx\r\n",
+            b"$-1\r\n",
+        ];
+        let resp3 = [
+            b"+OK\r\n".as_slice(),
+            b"-ERR\r\n",
+            b":-2\r\n",
+            b"$1\r\nx\r\n",
+            b"_\r\n",
+            b"*1\r\n:1\r\n",
+            b"_\r\n",
+            b"#f\r\n",
+            b",inf\r\n",
+            b"(12345678901234567890\r\n",
+            b"!3\r\nbad\r\n",
+            b"=5\r\ntxt:x\r\n",
+            b"%1\r\n$1\r\nk\r\n:1\r\n",
+            b"~1\r\n:1\r\n",
+            b">1\r\n$1\r\nx\r\n",
+            b"|1\r\n$1\r\nk\r\n:1\r\n$1\r\nx\r\n",
+            b"_\r\n",
+        ];
+        for ((value, expected2), expected3) in values.iter().zip(resp2).zip(resp3) {
+            assert_eq!(encode(value, Protocol::Resp2), expected2);
+            assert_eq!(encode(value, Protocol::Resp3), expected3);
+        }
+    }
+
     proptest! {
         #[test]
-        fn every_single_split_resumes_to_same_command(args in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..48), 1..8)) {
-            let mut wire = format!("*{}\r\n", args.len()).into_bytes();
-            for arg in &args {
-                wire.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
-                wire.extend_from_slice(arg);
-                wire.extend_from_slice(b"\r\n");
+        fn every_single_split_resumes_to_same_pipeline(commands in prop::collection::vec(prop::collection::vec(prop::collection::vec(any::<u8>(), 0..48), 1..8), 1..5)) {
+            let mut wire = Vec::new();
+            let expected = commands.iter().map(|args| Command(args.clone())).collect::<Vec<_>>();
+            for args in &commands {
+                wire.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
+                for arg in args {
+                    wire.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+                    wire.extend_from_slice(arg);
+                    wire.extend_from_slice(b"\r\n");
+                }
             }
-            let expected = Command(args.clone());
             for split in 0..=wire.len() {
                 let mut decoder = Decoder::default();
-                let first = decoder.feed_commands(&wire[..split]).unwrap();
-                let second = decoder.feed_commands(&wire[split..]).unwrap();
-                prop_assert_eq!(first.into_iter().chain(second).collect::<Vec<_>>(), vec![expected.clone()]);
+                let first = feed_commands(&mut decoder, &wire[..split]).unwrap();
+                let second = feed_commands(&mut decoder, &wire[split..]).unwrap();
+                prop_assert_eq!(first.into_iter().chain(second).collect::<Vec<_>>(), expected.clone());
             }
         }
+
+        #[test]
+        fn valkey_sdscatrepr_quoted_inline_arguments_round_trip(value in prop::collection::vec(any::<u8>(), 0..256)) {
+            let mut wire = b"ECHO ".to_vec();
+            wire.extend_from_slice(&sdscatrepr(&value));
+            wire.extend_from_slice(b"\r\n");
+            let mut decoder = Decoder::default();
+            let commands = feed_commands(&mut decoder, &wire).unwrap();
+            prop_assert_eq!(commands, vec![Command(vec![b"ECHO".to_vec(), value])]);
+        }
+    }
+
+    fn sdscatrepr(value: &[u8]) -> Vec<u8> {
+        let mut output = vec![b'"'];
+        for byte in value {
+            match byte {
+                b'\\' | b'"' => {
+                    output.push(b'\\');
+                    output.push(*byte);
+                }
+                b'\n' => output.extend_from_slice(b"\\n"),
+                b'\r' => output.extend_from_slice(b"\\r"),
+                b'\t' => output.extend_from_slice(b"\\t"),
+                7 => output.extend_from_slice(b"\\a"),
+                8 => output.extend_from_slice(b"\\b"),
+                32..=126 => output.push(*byte),
+                other => output.extend_from_slice(format!("\\x{other:02x}").as_bytes()),
+            }
+        }
+        output.push(b'"');
+        output
     }
 }
