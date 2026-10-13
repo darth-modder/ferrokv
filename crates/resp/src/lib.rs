@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Incremental RESP2/RESP3 decoding, Valkey inline command parsing, and reply encoding.
+//! Incremental RESP2/RESP3 reply decoding, Valkey client command parsing, and encoding.
 //!
 //! [`Decoder`] retains incomplete input across calls. Its default wire limits follow
 //! Valkey 9.1.2: 64 KiB line/count strings, 512 MiB bulk strings, a 1 GiB query
@@ -127,35 +127,84 @@ pub enum ProtocolError {
 impl ProtocolError {
     /// Full error body sent by Valkey, including its `ERR ` prefix. The server
     /// or caller adds the RESP `-` marker when encoding the reply.
-    pub fn wire_message(&self) -> Option<Vec<u8>> {
-        let message: &[u8] = match self {
-            Self::TooBigInlineRequest => b"ERR Protocol error: too big inline request",
-            Self::TooBigMultibulkCountString => b"ERR Protocol error: too big mbulk count string",
-            Self::InvalidMultibulkLength => b"ERR Protocol error: invalid multibulk length",
-            Self::UnauthenticatedMultibulkLength => {
-                b"ERR Protocol error: unauthenticated multibulk length"
+    pub fn wire_message(&self) -> Option<WireMessage> {
+        let (body, marker, suffix): (&'static [u8], Option<u8>, &'static [u8]) = match self {
+            Self::TooBigInlineRequest => (
+                b"ERR Protocol error: too big inline request".as_slice(),
+                None,
+                b"".as_slice(),
+            ),
+            Self::TooBigMultibulkCountString => {
+                (b"ERR Protocol error: too big mbulk count string", None, b"")
             }
-            Self::TooBigBulkCountString => b"ERR Protocol error: too big bulk count string",
-            Self::UnexpectedBulkMarker(byte) => {
-                let mut result = b"ERR Protocol error: expected '$', got '".to_vec();
-                result.push(*byte);
-                result.extend_from_slice(b"'");
-                return Some(result);
+            Self::InvalidMultibulkLength => {
+                (b"ERR Protocol error: invalid multibulk length", None, b"")
             }
-            Self::InvalidBulkLength => b"ERR Protocol error: invalid bulk length",
-            Self::UnauthenticatedBulkLength => b"ERR Protocol error: unauthenticated bulk length",
-            Self::UnbalancedQuotes => b"ERR Protocol error: unbalanced quotes in request",
-            Self::InvalidCrlf => b"ERR Protocol error: invalid CRLF in request",
+            Self::UnauthenticatedMultibulkLength => (
+                b"ERR Protocol error: unauthenticated multibulk length",
+                None,
+                b"",
+            ),
+            Self::TooBigBulkCountString => {
+                (b"ERR Protocol error: too big bulk count string", None, b"")
+            }
+            Self::UnexpectedBulkMarker(byte) => (
+                b"ERR Protocol error: expected '$', got '",
+                Some(*byte),
+                b"'",
+            ),
+            Self::InvalidBulkLength => (b"ERR Protocol error: invalid bulk length", None, b""),
+            Self::UnauthenticatedBulkLength => (
+                b"ERR Protocol error: unauthenticated bulk length",
+                None,
+                b"",
+            ),
+            Self::UnbalancedQuotes => (
+                b"ERR Protocol error: unbalanced quotes in request",
+                None,
+                b"",
+            ),
+            Self::InvalidCrlf => (b"ERR Protocol error: invalid CRLF in request", None, b""),
             Self::QueryBufferLimit => return None,
         };
-        Some(message.to_vec())
+        Some(WireMessage {
+            body,
+            marker,
+            suffix,
+        })
+    }
+}
+
+/// Allocation-free protocol error body parts. `marker` is present only when
+/// the offending bulk marker must be inserted between the static body parts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WireMessage {
+    pub body: &'static [u8],
+    pub marker: Option<u8>,
+    pub suffix: &'static [u8],
+}
+
+impl WireMessage {
+    /// Append the error body to an existing output buffer.
+    pub fn write_to(self, output: &mut Vec<u8>) {
+        output.extend_from_slice(self.body);
+        if let Some(marker) = self.marker {
+            output.push(marker);
+        }
+        output.extend_from_slice(self.suffix);
     }
 }
 
 impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.wire_message() {
-            Some(message) => f.write_str(&String::from_utf8_lossy(&message)),
+            Some(message) => {
+                f.write_str(&String::from_utf8_lossy(message.body))?;
+                if let Some(marker) = message.marker {
+                    write!(f, "{}", char::from(marker))?;
+                }
+                f.write_str(&String::from_utf8_lossy(message.suffix))
+            }
             None => f.write_str("client query buffer limit reached"),
         }
     }
@@ -173,7 +222,24 @@ pub struct Decoder {
     multibulklen: usize,
     bulklen: Option<usize>,
     command_args: Vec<Vec<u8>>,
-    bytes_scanned: usize,
+    #[cfg(test)]
+    work_bytes: usize,
+}
+
+/// Incremental RESP2/RESP3 reply decoder, separate from client command parsing.
+#[derive(Debug)]
+pub struct FrameDecoder {
+    buffer: Vec<u8>,
+    limits: Limits,
+    pending_error: Option<FrameError>,
+    array_progress: Option<ArrayProgress>,
+}
+
+#[derive(Debug)]
+struct ArrayProgress {
+    cursor: usize,
+    expected: usize,
+    values: Vec<Frame>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -182,6 +248,7 @@ enum CommandState {
     Start,
     Inline {
         scanned_to: usize,
+        nul_at: Option<usize>,
     },
     MultibulkCount {
         scanned_to: usize,
@@ -214,7 +281,8 @@ impl Decoder {
             multibulklen: 0,
             bulklen: None,
             command_args: Vec::new(),
-            bytes_scanned: 0,
+            #[cfg(test)]
+            work_bytes: 0,
         }
     }
 
@@ -229,39 +297,19 @@ impl Decoder {
         self.limits.unauthenticated = !authenticated;
     }
 
-    /// Add a network chunk and return every complete RESP2/RESP3 frame it contains.
-    /// Incomplete trailing bytes remain buffered for the next call.
-    pub fn feed(&mut self, input: &[u8]) -> Result<Vec<Frame>, FrameError> {
-        self.append(input)?;
-        let mut frames = Vec::new();
-        let mut consumed = 0;
-        loop {
-            match parse_frame(&self.buffer[consumed..], self.limits, 0) {
-                Ok((frame, size)) => {
-                    frames.push(frame);
-                    consumed += size;
-                }
-                Err(ParseFailure::Incomplete) => break,
-                Err(ParseFailure::Invalid(error)) => {
-                    if consumed > 0 {
-                        self.buffer.drain(..consumed);
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        if consumed > 0 {
-            self.buffer.drain(..consumed);
-        }
-        Ok(frames)
-    }
-
     /// Append bytes for the client-command parser. Call [`Decoder::next_command`]
     /// repeatedly; it returns one command at a time so limits may change after AUTH.
     /// Like Valkey's C-string inline path, a NUL before the newline keeps that line
     /// pending because line discovery stops at the NUL.
     pub fn push_commands(&mut self, input: &[u8]) -> Result<(), ProtocolError> {
         self.buffer.extend_from_slice(input);
+        #[cfg(test)]
+        {
+            self.work_bytes += input.len();
+        }
+        if self.buffered_len() > self.query_limit() {
+            return Err(ProtocolError::QueryBufferLimit);
+        }
         Ok(())
     }
 
@@ -274,10 +322,10 @@ impl Decoder {
         }
     }
 
-    /// Number of input bytes examined by the command parser, used for linearity
-    /// regression checks.
-    pub fn command_bytes_scanned(&self) -> usize {
-        self.bytes_scanned
+    /// Test-only work counter, including bytes scanned, copied, and compacted.
+    #[cfg(test)]
+    pub fn command_work_bytes(&self) -> usize {
+        self.work_bytes
     }
 
     fn parse_next_command(&mut self) -> Result<CommandParse, ProtocolError> {
@@ -294,17 +342,22 @@ impl Decoder {
                             scanned_to: cursor + 1,
                         };
                     } else {
-                        self.command_state = CommandState::Inline { scanned_to: cursor };
+                        self.command_state = CommandState::Inline {
+                            scanned_to: cursor,
+                            nul_at: None,
+                        };
                     }
                 }
-                CommandState::Inline { scanned_to } => {
-                    let Some(end) = self.scan_inline_line(scanned_to) else {
+                CommandState::Inline { scanned_to, nul_at } => {
+                    let (end, next_scan, found_nul) = self.scan_inline_line(scanned_to, nul_at);
+                    let Some(end) = end else {
                         if self.buffer.len().saturating_sub(cursor) > INLINE_LIMIT {
                             self.compact_commands(cursor);
                             return Err(ProtocolError::TooBigInlineRequest);
                         }
                         self.command_state = CommandState::Inline {
-                            scanned_to: self.buffer.len(),
+                            scanned_to: next_scan,
+                            nul_at: found_nul,
                         };
                         self.compact_commands(cursor);
                         if self.buffered_len() > self.query_limit() {
@@ -317,8 +370,15 @@ impl Decoder {
                     } else {
                         end
                     };
-                    self.bytes_scanned += line_end.saturating_sub(cursor);
+                    #[cfg(test)]
+                    {
+                        self.work_bytes += line_end.saturating_sub(cursor) * 2;
+                    }
                     let args = split_inline_valkey(&self.buffer[cursor..line_end])?;
+                    #[cfg(test)]
+                    {
+                        self.work_bytes += args.iter().map(Vec::len).sum::<usize>();
+                    }
                     cursor = end + 1;
                     self.reset_command();
                     if args.is_empty() {
@@ -350,6 +410,10 @@ impl Decoder {
                     if self.buffer[cr + 1] != b'\n' {
                         self.compact_commands(cursor);
                         return Err(ProtocolError::InvalidCrlf);
+                    }
+                    #[cfg(test)]
+                    {
+                        self.work_bytes += cr.saturating_sub(cursor + 1) + 1;
                     }
                     let count = string2ll(&self.buffer[cursor + 1..cr])
                         .ok_or(ProtocolError::InvalidMultibulkLength)?;
@@ -401,6 +465,10 @@ impl Decoder {
                         self.compact_commands(cursor);
                         return Err(ProtocolError::InvalidCrlf);
                     }
+                    #[cfg(test)]
+                    {
+                        self.work_bytes += cr.saturating_sub(cursor + 1) + 2;
+                    }
                     let length = string2ll(&self.buffer[cursor + 1..cr])
                         .ok_or(ProtocolError::InvalidBulkLength)?;
                     if length < 0 || length as u128 > self.limits.max_bulk_len as u128 {
@@ -431,9 +499,14 @@ impl Decoder {
                         self.compact_commands(cursor);
                         return Err(ProtocolError::InvalidCrlf);
                     }
-                    self.bytes_scanned += length;
-                    self.command_args.push(self.buffer[cursor..end].to_vec());
-                    cursor = end + 2;
+                    #[cfg(test)]
+                    {
+                        self.work_bytes += 2;
+                    }
+                    let (argument, handed_off_buffer) =
+                        self.take_bulk_argument(cursor, end, length);
+                    self.command_args.push(argument);
+                    cursor = if handed_off_buffer { 0 } else { end + 2 };
                     self.multibulklen -= 1;
                     self.bulklen = None;
                     if self.multibulklen == 0 {
@@ -455,20 +528,45 @@ impl Decoder {
             .get(from..)?
             .iter()
             .position(|byte| *byte == b'\r');
-        self.bytes_scanned += offset.map_or(self.buffer.len() - from, |i| i + 1);
+        #[cfg(test)]
+        {
+            self.work_bytes += offset.map_or(self.buffer.len() - from, |i| i + 1);
+        }
         offset.map(|i| from + i)
     }
 
-    fn scan_inline_line(&mut self, start: usize) -> Option<usize> {
-        let from = start.min(self.buffer.len());
-        let bytes = self.buffer.get(from..)?;
-        let nul = bytes.iter().position(|byte| *byte == 0);
-        let newline = bytes.iter().position(|byte| *byte == b'\n');
-        self.bytes_scanned += newline.map_or(bytes.len(), |i| i + 1);
-        if nul.is_some_and(|n| newline.is_none_or(|nl| n < nl)) {
-            return None;
+    fn scan_inline_line(
+        &mut self,
+        start: usize,
+        nul_at: Option<usize>,
+    ) -> (Option<usize>, usize, Option<usize>) {
+        if let Some(nul) = nul_at {
+            return (None, nul, Some(nul));
         }
-        newline.map(|i| from + i)
+        let from = start.min(self.buffer.len());
+        let bytes = &self.buffer[from..];
+        let line_len = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap_or(bytes.len());
+        #[cfg(test)]
+        {
+            self.work_bytes += line_len + usize::from(line_len < bytes.len());
+        }
+        let line = &bytes[..line_len];
+        if let Some(nul) = line.iter().position(|byte| *byte == 0) {
+            #[cfg(test)]
+            {
+                self.work_bytes += nul + 1;
+            }
+            let at = from + nul;
+            return (None, at, Some(at));
+        }
+        if line_len < bytes.len() {
+            (Some(from + line_len), from + line_len + 1, None)
+        } else {
+            (None, from + line_len, None)
+        }
     }
 
     fn query_limit(&self) -> usize {
@@ -481,13 +579,46 @@ impl Decoder {
         }
     }
 
+    fn take_bulk_argument(&mut self, start: usize, end: usize, length: usize) -> (Vec<u8>, bool) {
+        const BIG_ARG: usize = 32 * 1024;
+        let tail_start = end + 2;
+        let tail_len = self.buffer.len().saturating_sub(tail_start);
+        if length >= BIG_ARG && tail_len <= length {
+            let mut argument = std::mem::take(&mut self.buffer);
+            #[cfg(test)]
+            let prefix_shift = argument.len() - start;
+            argument.drain(..start);
+            let mut tail = argument.split_off(length);
+            argument.truncate(length);
+            tail.drain(..2);
+            self.buffer = tail;
+            self.command_base = 0;
+            self.command_state = CommandState::Start;
+            #[cfg(test)]
+            {
+                self.work_bytes += prefix_shift + tail_len * 2 + 2;
+            }
+            return (argument, true);
+        }
+        #[cfg(test)]
+        {
+            self.work_bytes += length;
+        }
+        (self.buffer[start..end].to_vec(), false)
+    }
+
     fn compact_commands(&mut self, consumed: usize) {
-        if consumed >= 16 * 1024 || consumed.saturating_mul(2) >= self.buffer.len() {
+        if consumed > 0 && consumed.saturating_mul(2) >= self.buffer.len() {
+            #[cfg(test)]
+            {
+                self.work_bytes += self.buffer.len() - consumed;
+            }
             self.buffer.drain(..consumed);
             self.command_base = 0;
             self.command_state = match self.command_state {
-                CommandState::Inline { scanned_to } => CommandState::Inline {
+                CommandState::Inline { scanned_to, nul_at } => CommandState::Inline {
                     scanned_to: scanned_to.saturating_sub(consumed),
+                    nul_at: nul_at.map(|at| at.saturating_sub(consumed)),
                 },
                 CommandState::MultibulkCount { scanned_to } => CommandState::MultibulkCount {
                     scanned_to: scanned_to.saturating_sub(consumed),
@@ -500,6 +631,9 @@ impl Decoder {
         } else {
             self.command_base = consumed;
         }
+        if self.buffer.is_empty() && self.buffer.capacity() >= 64 * 1024 {
+            self.buffer.shrink_to_fit();
+        }
     }
 
     fn reset_command(&mut self) {
@@ -508,15 +642,134 @@ impl Decoder {
         self.bulklen = None;
         self.command_args.clear();
     }
+}
 
-    fn append(&mut self, input: &[u8]) -> Result<(), FrameError> {
-        let maximum = self.query_limit();
-        if self.buffer.len().saturating_add(input.len()) > maximum {
+impl Default for FrameDecoder {
+    fn default() -> Self {
+        Self::new(Limits::default())
+    }
+}
+
+impl FrameDecoder {
+    /// Create a reply decoder with the given wire limits.
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            buffer: Vec::new(),
+            limits,
+            pending_error: None,
+            array_progress: None,
+        }
+    }
+
+    /// Add bytes and return every complete frame. If a later frame is malformed,
+    /// completed frames are returned first and the error is reported on the next call.
+    pub fn feed(&mut self, input: &[u8]) -> Result<Vec<Frame>, FrameError> {
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
+        if self.buffer.len().saturating_add(input.len()) > self.limits.max_query_buffer_len {
             return Err(FrameError::QueryBufferLimit);
         }
         self.buffer.extend_from_slice(input);
-        Ok(())
+        let mut frames = Vec::new();
+        let mut consumed = 0;
+        loop {
+            let parsed = if let Some(progress) = self.array_progress.as_mut() {
+                while progress.values.len() < progress.expected {
+                    match parse_frame(&self.buffer[progress.cursor..], self.limits, 1) {
+                        Ok((frame, size)) => {
+                            progress.values.push(frame);
+                            progress.cursor += size;
+                        }
+                        Err(ParseFailure::Incomplete) => break,
+                        Err(ParseFailure::Invalid(error)) => {
+                            self.pending_error = Some(error);
+                            break;
+                        }
+                    }
+                }
+                if progress.values.len() == progress.expected {
+                    let progress = self.array_progress.take().expect("progress exists");
+                    Some((
+                        Frame::Array(Some(progress.values)),
+                        progress.cursor - consumed,
+                    ))
+                } else {
+                    None
+                }
+            } else if self.buffer.get(consumed) == Some(&b'*')
+                && !self.buffer[consumed..].starts_with(b"*-1\r\n")
+                && !self.buffer[consumed..].starts_with(b"*?\r\n")
+            {
+                match parse_array_header(&self.buffer[consumed..], self.limits) {
+                    Ok(Some((expected, head))) => {
+                        self.array_progress = Some(ArrayProgress {
+                            cursor: consumed + head,
+                            expected,
+                            values: Vec::with_capacity(expected.min(1024)),
+                        });
+                        continue;
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        self.pending_error = Some(error);
+                        None
+                    }
+                }
+            } else {
+                match parse_frame(&self.buffer[consumed..], self.limits, 0) {
+                    Ok((frame, size)) => Some((frame, size)),
+                    Err(ParseFailure::Incomplete) => break,
+                    Err(ParseFailure::Invalid(error)) => {
+                        self.pending_error = Some(error);
+                        None
+                    }
+                }
+            };
+            match parsed {
+                Some((frame, size)) => {
+                    frames.push(frame);
+                    consumed += size;
+                }
+                None => break,
+            }
+        }
+        if consumed > 0 {
+            self.buffer.drain(..consumed);
+            if let Some(progress) = self.array_progress.as_mut() {
+                progress.cursor -= consumed;
+            }
+        }
+        if frames.is_empty()
+            && let Some(error) = self.pending_error.take()
+        {
+            return Err(error);
+        }
+        Ok(frames)
     }
+}
+
+fn parse_array_header(input: &[u8], limits: Limits) -> Result<Option<(usize, usize)>, FrameError> {
+    let line = match read_line(&input[1..], "Protocol error: too big mbulk count string") {
+        Ok(result) => result,
+        Err(ParseFailure::Incomplete) => return Ok(None),
+        Err(ParseFailure::Invalid(error)) => return Err(error),
+    };
+    let (line, head) = line;
+    let count = parse_decimal(line).ok_or(FrameError::Protocol(
+        "Protocol error: invalid multibulk length",
+    ))?;
+    if count < 0 || count > i32::MAX as i64 {
+        return Err(FrameError::Protocol(
+            "Protocol error: invalid multibulk length",
+        ));
+    }
+    if limits.unauthenticated && count > UNAUTHENTICATED_ARGC_LIMIT as i64 {
+        return Err(FrameError::Protocol(
+            "Protocol error: unauthenticated multibulk length",
+        ));
+    }
+    Ok(Some((count as usize, head + 1)))
 }
 
 /// Format a floating point value using Valkey's shortest round-trip RESP representation.
@@ -531,7 +784,37 @@ pub fn format_double(value: f64) -> Vec<u8> {
     if value == f64::NEG_INFINITY {
         return b"-inf".to_vec();
     }
-    value.to_string().into_bytes()
+    let mut decimal = value.to_string();
+    let negative = decimal.starts_with('-');
+    if negative {
+        decimal.remove(0);
+    }
+    let point = decimal.find('.').unwrap_or(decimal.len());
+    let mut digits: String = decimal.chars().filter(|byte| *byte != '.').collect();
+    let leading_zeroes = digits.bytes().take_while(|byte| *byte == b'0').count();
+    let mut exponent = point as isize - leading_zeroes as isize - 1;
+    digits.drain(..leading_zeroes);
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+    if !(-5..17).contains(&exponent) {
+        let mut output = Vec::with_capacity(digits.len() + 10);
+        if negative {
+            output.push(b'-');
+        }
+        output.push(digits.as_bytes()[0]);
+        if digits.len() > 1 {
+            output.push(b'.');
+            output.extend_from_slice(&digits.as_bytes()[1..]);
+        }
+        output.push(b'e');
+        output.push(if exponent < 0 { b'-' } else { b'+' });
+        exponent = exponent.abs();
+        output.extend_from_slice(exponent.to_string().as_bytes());
+        output
+    } else {
+        value.to_string().into_bytes()
+    }
 }
 
 #[derive(Debug)]
@@ -544,7 +827,7 @@ fn split_inline_valkey(input: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
     let mut args = Vec::new();
     let mut i = 0;
     while i < input.len() {
-        while i < input.len() && input[i].is_ascii_whitespace() {
+        while i < input.len() && (input[i].is_ascii_whitespace() || input[i] == 0x0b) {
             i += 1;
         }
         if i == input.len() {
@@ -583,7 +866,7 @@ fn split_inline_valkey(input: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
                     i += 1;
                 }
             } else if in_single {
-                if byte == b'\\' && input.get(i + 1) == Some(&b'\'') {
+                if byte == b'\\' && i + 2 < input.len() && input.get(i + 1) == Some(&b'\'') {
                     arg.push(b'\'');
                     i += 2;
                 } else if byte == b'\'' {
@@ -980,7 +1263,8 @@ pub enum Protocol {
     Resp3,
 }
 
-fn encode_into(frame: &Frame, protocol: Protocol, output: &mut Vec<u8>) {
+/// Append a RESP2/RESP3 frame to an existing output buffer.
+pub fn encode_into(frame: &Frame, protocol: Protocol, output: &mut Vec<u8>) {
     match frame {
         Frame::SimpleString(bytes) => {
             output.push(b'+');
@@ -1143,9 +1427,17 @@ mod tests {
         Ok(commands)
     }
 
+    fn error_body(error: &ProtocolError) -> Option<Vec<u8>> {
+        error.wire_message().map(|message| {
+            let mut body = Vec::new();
+            message.write_to(&mut body);
+            body
+        })
+    }
+
     #[test]
     fn decodes_resp2_and_resp3_frames() {
-        let mut decoder = Decoder::default();
+        let mut decoder = FrameDecoder::default();
         let frames = decoder
             .feed(b"+OK\r\n:42\r\n$3\r\nhey\r\n*2\r\n#t\r\n_\r\n%1\r\n+a\r\n:1\r\n")
             .unwrap();
@@ -1166,7 +1458,7 @@ mod tests {
 
     #[test]
     fn decodes_resumable_resp3_streams() {
-        let mut decoder = Decoder::default();
+        let mut decoder = FrameDecoder::default();
         assert!(decoder.feed(b"$?\r\n;5\r\nhe").unwrap().is_empty());
         assert_eq!(
             decoder.feed(b"llo\r\n;0\r\n*?\r\n:7\r\n.\r\n").unwrap(),
@@ -1174,6 +1466,38 @@ mod tests {
                 Frame::BulkString(Some(b"hello".to_vec())),
                 Frame::Array(Some(vec![Frame::Integer(7)])),
             ]
+        );
+    }
+
+    #[test]
+    fn frame_decoder_preserves_complete_frames_before_an_error() {
+        let mut decoder = FrameDecoder::default();
+        assert_eq!(
+            decoder.feed(b"+OK\r\n?\r\n").unwrap(),
+            vec![Frame::SimpleString(b"OK".to_vec())]
+        );
+        assert!(matches!(
+            decoder.feed(b""),
+            Err(FrameError::Protocol("Protocol error: invalid type byte"))
+        ));
+    }
+
+    #[test]
+    fn frame_decoder_caches_completed_array_elements_across_feeds() {
+        let count = 20_000;
+        let mut wire = format!("*{count}\r\n").into_bytes();
+        for _ in 0..count {
+            wire.extend_from_slice(b"$1\r\nx\r\n");
+        }
+        let mut decoder = FrameDecoder::default();
+        let mut frames = Vec::new();
+        for piece in wire.chunks(16 * 1024) {
+            frames.extend(decoder.feed(piece).unwrap());
+        }
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0],
+            Frame::Array(Some(vec![Frame::BulkString(Some(b"x".to_vec())); count]))
         );
     }
 
@@ -1209,6 +1533,11 @@ mod tests {
             feed_commands(&mut decoder, b"*1\r\n+X\r\n")
                 .unwrap_err()
                 .wire_message()
+                .map(|m| {
+                    let mut out = Vec::new();
+                    m.write_to(&mut out);
+                    out
+                })
                 .as_deref(),
             Some(&b"ERR Protocol error: expected '$', got '+'"[..])
         );
@@ -1217,15 +1546,19 @@ mod tests {
             feed_commands(&mut decoder, b"*x\r\n")
                 .unwrap_err()
                 .wire_message()
+                .map(|m| {
+                    let mut out = Vec::new();
+                    m.write_to(&mut out);
+                    out
+                })
                 .as_deref(),
             Some(&b"ERR Protocol error: invalid multibulk length"[..])
         );
         let mut line = vec![b'-'];
-        line.extend_from_slice(
-            &ProtocolError::InvalidMultibulkLength
-                .wire_message()
-                .unwrap(),
-        );
+        ProtocolError::InvalidMultibulkLength
+            .wire_message()
+            .unwrap()
+            .write_to(&mut line);
         line.extend_from_slice(b"\r\n");
         assert_eq!(line, b"-ERR Protocol error: invalid multibulk length\r\n");
     }
@@ -1235,7 +1568,7 @@ mod tests {
         let mut decoder = Decoder::default();
         let error = feed_commands(&mut decoder, b"*1\r\n\xff\r\n").unwrap_err();
         assert_eq!(
-            error.wire_message().as_deref(),
+            error_body(&error).as_deref(),
             Some(&b"ERR Protocol error: expected '$', got '\xff'"[..])
         );
     }
@@ -1257,6 +1590,11 @@ mod tests {
                 .next_command()
                 .unwrap_err()
                 .wire_message()
+                .map(|m| {
+                    let mut out = Vec::new();
+                    m.write_to(&mut out);
+                    out
+                })
                 .as_deref(),
             Some(&b"ERR Protocol error: invalid multibulk length"[..])
         );
@@ -1288,8 +1626,8 @@ mod tests {
             decoder.push_commands(piece).unwrap();
             while decoder.next_command().unwrap().is_some() {}
         }
-        assert_eq!(decoder.command_bytes_scanned(), 263_684);
-        assert!(decoder.command_bytes_scanned() <= wire.len() * 3);
+        assert!(decoder.command_work_bytes() >= wire.len());
+        assert!(decoder.command_work_bytes() <= wire.len() * 4);
     }
 
     #[test]
@@ -1368,17 +1706,16 @@ mod tests {
             wire.extend_from_slice(b"\r\n");
         }
         wire.extend_from_slice(b"$400\r\n");
-        decoder.push_commands(&wire).unwrap();
-        assert_eq!(decoder.next_command().unwrap(), None);
+        for part in wire.chunks(256) {
+            decoder.push_commands(part).unwrap();
+            while decoder.next_command().unwrap().is_some() {}
+        }
         assert!(decoder.buffered_len() < 1024);
 
         let mut decoder = Decoder::new(limits);
-        decoder
-            .push_commands(&[b"PING ".as_slice(), &vec![b'x'; 1024]].concat())
-            .unwrap();
         assert_eq!(
-            decoder.next_command().unwrap_err(),
-            ProtocolError::QueryBufferLimit
+            decoder.push_commands(&[b"PING ".as_slice(), &vec![b'x'; 1024]].concat()),
+            Err(ProtocolError::QueryBufferLimit)
         );
         assert_eq!(ProtocolError::QueryBufferLimit.wire_message(), None);
     }
@@ -1430,6 +1767,75 @@ mod tests {
     }
 
     #[test]
+    fn inline_vt_is_whitespace_and_trailing_single_quote_backslash_is_literal() {
+        let mut decoder = Decoder::default();
+        assert_eq!(
+            feed_commands(&mut decoder, b"SET k \x0bv\r\n").unwrap()[0].args()[2],
+            b"v"
+        );
+        assert_eq!(
+            feed_commands(&mut decoder, b"SET k 'abc\\'\r\n").unwrap()[0].args()[2],
+            b"abc\\"
+        );
+    }
+
+    #[test]
+    fn inline_nul_stays_stalled_after_following_packet() {
+        let mut decoder = Decoder::default();
+        decoder.push_commands(b"PING\0\n").unwrap();
+        assert_eq!(decoder.next_command().unwrap(), None);
+        decoder.push_commands(b"PING\r\n").unwrap();
+        assert_eq!(decoder.next_command().unwrap(), None);
+    }
+
+    #[test]
+    fn large_final_bulk_hands_off_buffer_and_idle_decoder_releases_capacity() {
+        let body = vec![b'x'; 64 * 1024];
+        let mut wire = b"*1\r\n$65536\r\n".to_vec();
+        wire.extend_from_slice(&body);
+        wire.extend_from_slice(b"\r\n");
+        let mut decoder = Decoder::default();
+        decoder.push_commands(&wire).unwrap();
+        let command = decoder.next_command().unwrap().unwrap();
+        assert_eq!(command.args()[0], body);
+        assert!(decoder.buffer.is_empty());
+        assert!(decoder.buffer.capacity() < body.len());
+
+        let mut wire = b"*1\r\n$65536\r\n".to_vec();
+        wire.extend_from_slice(&body);
+        wire.extend_from_slice(b"\r\nPING\r\n");
+        decoder.push_commands(&wire).unwrap();
+        assert!(decoder.next_command().unwrap().is_some());
+        assert!(decoder.next_command().unwrap().is_some());
+        assert!(decoder.buffer.capacity() < body.len());
+    }
+
+    #[test]
+    fn inline_and_pipeline_work_scale_linearly_at_two_and_four_times_size() {
+        let sizes = [64 * 1024, 128 * 1024, 256 * 1024];
+        let mut inline_work = Vec::new();
+        let mut pipeline_work = Vec::new();
+        for size in sizes {
+            let mut blank_lines = vec![b'\n'; size];
+            blank_lines.extend_from_slice(b"PING\r\n");
+            let mut inline = Decoder::new(Limits::unauthenticated());
+            inline.push_commands(&blank_lines).unwrap();
+            assert_eq!(inline.next_command().unwrap().unwrap().args()[0], b"PING");
+            inline_work.push(inline.command_work_bytes());
+
+            let wire = b"*1\r\n$4\r\nPING\r\n".repeat(size / 14);
+            let mut pipeline = Decoder::default();
+            pipeline.push_commands(&wire).unwrap();
+            while pipeline.next_command().unwrap().is_some() {}
+            pipeline_work.push(pipeline.command_work_bytes());
+        }
+        assert!(inline_work[1] <= inline_work[0] * 3);
+        assert!(inline_work[2] <= inline_work[0] * 5);
+        assert!(pipeline_work[1] <= pipeline_work[0] * 3);
+        assert!(pipeline_work[2] <= pipeline_work[0] * 5);
+    }
+
+    #[test]
     fn inline_and_bulk_count_strings_use_valkey_limits() {
         let mut decoder = Decoder::default();
         decoder.push_commands(&vec![b'x'; INLINE_LIMIT]).unwrap();
@@ -1465,6 +1871,20 @@ mod tests {
         assert_eq!(format_double(f64::NAN), b"nan");
         assert_eq!(format_double(1.0), b"1");
         assert_eq!(format_double(0.00001), b"0.00001");
+        for (value, expected) in [
+            (1e300, &b"1e+300"[..]),
+            (1e21, b"1e+21"),
+            (1.5e-7, b"1.5e-7"),
+            (f64::INFINITY, b"inf"),
+            (f64::NEG_INFINITY, b"-inf"),
+            (0.1, b"0.1"),
+            ("3.141".parse::<f64>().unwrap(), b"3.141"),
+            (1e16, b"10000000000000000"),
+            (1e-5, b"0.00001"),
+            (2.5e-320, b"2.5e-320"),
+        ] {
+            assert_eq!(format_double(value), expected, "value {value:?}");
+        }
         let directory = format!("{}/tests/fixtures", env!("CARGO_MANIFEST_DIR"));
         assert_eq!(
             encode(
@@ -1484,7 +1904,7 @@ mod tests {
 
     #[test]
     fn frame_errors_have_no_client_wire_message() {
-        let mut decoder = Decoder::default();
+        let mut decoder = FrameDecoder::default();
         assert!(matches!(
             decoder.feed(b"?\r\n"),
             Err(FrameError::Protocol(_))
@@ -1542,7 +1962,7 @@ mod tests {
                     Err(error) => {
                         if let Some(body) = error.wire_message() {
                             output.push(b'-');
-                            output.extend_from_slice(&body);
+                            body.write_to(&mut output);
                             output.extend_from_slice(b"\r\n");
                         }
                         break;
