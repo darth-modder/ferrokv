@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use bigdecimal::{BigDecimal, RoundingMode};
+use num_bigint::BigInt;
 mod command_table;
 mod commands;
 mod expiry;
@@ -25,6 +26,7 @@ use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DB_COUNT: usize = 16;
+const PROTO_MAX_BULK_LEN: usize = 512 * 1024 * 1024;
 struct Client {
     socket: TcpStream,
     decoder: Decoder,
@@ -52,6 +54,7 @@ struct Server {
     misses: u64,
     expired_keys: u64,
     stats: HashMap<String, CommandStats>,
+    #[cfg(test)]
     propagated: Vec<Vec<Vec<u8>>>,
     propagation_db: u32,
     last_propagated_db: Option<u32>,
@@ -61,7 +64,11 @@ struct Server {
     shutdown: bool,
     random_counter: u64,
     last_slow_expire: Instant,
+    last_fast_expire: Instant,
+    expire_db_cursor: usize,
     expire_cursors: [usize; DB_COUNT],
+    expire_stale_ratio: f64,
+    expire_time_limit_exit: bool,
     config: HashMap<Vec<u8>, Vec<u8>>,
     fixture_types: HashMap<(u32, Vec<u8>), &'static str>,
 }
@@ -93,6 +100,116 @@ fn string2ll(x: &[u8]) -> Option<i64> {
 }
 fn u64v(x: &[u8]) -> Option<u64> {
     std::str::from_utf8(x).ok()?.parse().ok()
+}
+fn jemalloc_size_class(size: usize) -> usize {
+    if size <= 8 {
+        return 8;
+    }
+    let base = 1usize << (usize::BITS - 1 - size.leading_zeros());
+    let step = (base / 4).max(8);
+    size.saturating_add(step - 1) / step * step
+}
+fn parse_valkey_long_double(input: &[u8]) -> Option<X87DoubleExtended> {
+    if input.is_empty() || input.len() >= 5 * 1024 || input[0].is_ascii_whitespace() {
+        return None;
+    }
+    let text = std::str::from_utf8(input).ok()?;
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if unsigned.eq_ignore_ascii_case("inf") || unsigned.eq_ignore_ascii_case("infinity") {
+        let literal = if text.starts_with('-') { "-inf" } else { "inf" };
+        return literal.parse().ok();
+    }
+    if unsigned.eq_ignore_ascii_case("nan") {
+        return None;
+    }
+    if unsigned.starts_with("0x") || unsigned.starts_with("0X") {
+        let sign = if text.starts_with('-') { "-" } else { "" };
+        let hex = &unsigned[2..];
+        let (mantissa, exponent) = hex.split_once(['p', 'P']).map_or((hex, 0i32), |(m, e)| {
+            (m, e.parse::<i32>().unwrap_or(i32::MAX))
+        });
+        if exponent == i32::MAX {
+            return None;
+        }
+        let mut pieces = mantissa.split('.');
+        let integer = pieces.next()?;
+        let fraction = pieces.next().unwrap_or("");
+        if pieces.next().is_some()
+            || (integer.is_empty() && fraction.is_empty())
+            || !integer
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let digits = format!("{integer}{fraction}");
+        let mut significand = BigInt::parse_bytes(digits.as_bytes(), 16)?;
+        let nonzero_hex = significand != BigInt::from(0);
+        let power2 = exponent.checked_sub(i32::try_from(fraction.len()).ok()?.checked_mul(4)?)?;
+        if !(-20_000..=20_000).contains(&power2) {
+            return None;
+        }
+        let decimal = if power2 >= 0 {
+            significand <<= power2 as usize;
+            significand.to_string()
+        } else {
+            let scale = (-power2) as u32;
+            significand *= BigInt::from(5u8).pow(scale);
+            BigDecimal::new(significand, i64::from(scale)).to_string()
+        };
+        let value = format!("{sign}{decimal}")
+            .parse::<X87DoubleExtended>()
+            .ok()?;
+        if matches!(value.category(), Category::Infinity | Category::NaN)
+            || (nonzero_hex && value.category() == Category::Zero)
+        {
+            return None;
+        }
+        return Some(value);
+    }
+    let bytes = unsigned.as_bytes();
+    let mut index = 0;
+    let mut digits = 0usize;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+        digits += 1;
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let exponent_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == exponent_start {
+            return None;
+        }
+    }
+    if index != bytes.len() {
+        return None;
+    }
+    let value = text.parse::<X87DoubleExtended>().ok()?;
+    if value.category() == Category::Infinity {
+        return None;
+    }
+    let nonzero = bytes.iter().any(|b| matches!(b, b'1'..=b'9'));
+    if nonzero && value.category() == Category::Zero {
+        return None;
+    }
+    Some(value)
 }
 fn unix_ms() -> i64 {
     SystemTime::now()
@@ -183,10 +300,31 @@ fn lzf_compress(input: &[u8]) -> Vec<u8> {
                 && input[*reference..*reference + 3] == input[pos..pos + 3]
         }) {
             let offset = pos - reference - 1;
-            let mut match_len = 3;
             let max_len = (input.len() - pos - 2).min(MAX_REF);
-            while match_len < max_len && input[reference + match_len] == input[pos + match_len] {
+            let mut match_len = 2;
+            if max_len > 16 {
+                let mut mismatch = false;
+                for _ in 0..16 {
+                    match_len += 1;
+                    if input[reference + match_len] != input[pos + match_len] {
+                        mismatch = true;
+                        break;
+                    }
+                }
+                if !mismatch {
+                    match_len += 1;
+                    while match_len < max_len
+                        && input[reference + match_len] == input[pos + match_len]
+                    {
+                        match_len += 1;
+                    }
+                }
+            } else {
                 match_len += 1;
+                while match_len < max_len && input[reference + match_len] == input[pos + match_len]
+                {
+                    match_len += 1;
+                }
             }
             if literals != 0 {
                 let literal_control = output.len() - literals - 1;
@@ -254,14 +392,27 @@ fn lzf_compress(input: &[u8]) -> Vec<u8> {
 }
 
 fn lzf_decompress(input: &[u8], expected: usize) -> Option<Vec<u8>> {
-    let mut output = Vec::with_capacity(expected);
+    // LZF backreferences can expand at most 88:1 (264 output bytes for
+    // three encoded bytes). Keep a little room for the initial literal.
+    if expected > PROTO_MAX_BULK_LEN || expected > input.len().checked_mul(90)?.saturating_add(1) {
+        return None;
+    }
+    if expected == 0 {
+        return Some(Vec::new());
+    }
+    let mut output = Vec::new();
+    output.try_reserve_exact(expected).ok()?;
     let mut pos = 0;
     while pos < input.len() {
         let control = usize::from(*input.get(pos)?);
         pos += 1;
         if control < 32 {
             let length = control + 1;
-            output.extend_from_slice(input.get(pos..pos.checked_add(length)?)?);
+            let end = pos.checked_add(length)?;
+            if output.len().checked_add(length)? > expected {
+                return None;
+            }
+            output.extend_from_slice(input.get(pos..end)?);
             pos += length;
         } else {
             let mut length = control >> 5;
@@ -273,13 +424,14 @@ fn lzf_decompress(input: &[u8], expected: usize) -> Option<Vec<u8>> {
             let offset = offset_high + usize::from(*input.get(pos)?) + 1;
             pos += 1;
             let reference = output.len().checked_sub(offset)?;
-            for index in 0..length + 2 {
+            let length = length.checked_add(2)?;
+            if output.len().checked_add(length)? > expected {
+                return None;
+            }
+            for index in 0..length {
                 let byte = *output.get(reference + index)?;
                 output.push(byte);
             }
-        }
-        if output.len() > expected {
-            return None;
         }
     }
     (output.len() == expected).then_some(output)
@@ -307,7 +459,7 @@ fn rdb_string_payload(value: &[u8]) -> Vec<u8> {
         }
     } else if value.len() > 20 {
         let compressed = lzf_compress(value);
-        if !compressed.is_empty() && compressed.len() <= value.len() - 4 {
+        if !compressed.is_empty() && compressed.len() < value.len() - 4 {
             payload.push(0xc3); // RDB_ENCVAL | RDB_ENC_LZF.
             rdb_length(&mut payload, compressed.len());
             rdb_length(&mut payload, value.len());
@@ -337,7 +489,7 @@ fn rdb_load_string(data: &[u8]) -> Option<Vec<u8>> {
         let compressed_len = rdb_read_length(data, &mut pos)?;
         let original_len = rdb_read_length(data, &mut pos)?;
         let end = pos.checked_add(compressed_len)?;
-        if end != data.len() {
+        if end > data.len() {
             return None;
         }
         return lzf_decompress(&data[pos..end], original_len);
@@ -361,7 +513,7 @@ fn rdb_load_string(data: &[u8]) -> Option<Vec<u8>> {
         if kind == 0 {
             pos += 1;
         }
-        return (pos == data.len()).then(|| value.to_string().into_bytes());
+        return (pos <= data.len()).then(|| value.to_string().into_bytes());
     }
     let length = match encoding {
         0 => usize::from(first & 0x3f),
@@ -382,7 +534,8 @@ fn rdb_load_string(data: &[u8]) -> Option<Vec<u8>> {
         }
         _ => return None,
     };
-    (pos.checked_add(length)? == data.len()).then(|| data[pos..].to_vec())
+    let end = pos.checked_add(length)?;
+    (end <= data.len()).then(|| data[pos..end].to_vec())
 }
 
 fn rdb_read_length(data: &[u8], pos: &mut usize) -> Option<usize> {
@@ -480,10 +633,8 @@ fn glob(p: &[u8], v: &[u8]) -> bool {
 }
 fn encode_list(items: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"\0FKTYPE:list\0".to_vec();
-    for (index, item) in items.iter().enumerate() {
-        if index > 0 {
-            out.push(0)
-        }
+    for item in items {
+        out.extend_from_slice(&(item.len() as u64).to_le_bytes());
         out.extend_from_slice(item)
     }
     out
@@ -492,11 +643,26 @@ fn decode_list(value: &[u8]) -> Vec<Vec<u8>> {
     let Some(payload) = value.strip_prefix(b"\0FKTYPE:list\0") else {
         return Vec::new();
     };
-    if payload.is_empty() {
-        Vec::new()
-    } else {
-        payload.split(|b| *b == 0).map(<[u8]>::to_vec).collect()
+    let mut items = Vec::new();
+    let mut pos = 0;
+    while pos < payload.len() {
+        let Some(length_bytes) = payload.get(pos..pos.saturating_add(8)) else {
+            return Vec::new();
+        };
+        let Ok(length_bytes) = <[u8; 8]>::try_from(length_bytes) else {
+            return Vec::new();
+        };
+        let Ok(length) = usize::try_from(u64::from_le_bytes(length_bytes)) else {
+            return Vec::new();
+        };
+        pos += 8;
+        let Some(end) = pos.checked_add(length).filter(|end| *end <= payload.len()) else {
+            return Vec::new();
+        };
+        items.push(payload[pos..end].to_vec());
+        pos = end;
     }
+    items
 }
 
 #[cfg(test)]
@@ -601,6 +767,11 @@ mod tests {
             b"+OK\r\n"
         );
         assert_eq!(s.store.db(0).unwrap().get(b"copy"), Some(value));
+    }
+
+    #[test]
+    fn lzf_rejects_declared_output_above_protocol_bulk_limit() {
+        assert_eq!(lzf_decompress(&[0, b'a'], 1usize << 62), None);
     }
 
     #[test]
@@ -878,5 +1049,22 @@ mod tests {
             server.incrfloat(0, &args(&[b"INCRBYFLOAT", b"counter", b"nan"])),
             err(b"ERR value is not a valid float")
         );
+    }
+
+    #[test]
+    fn incrbyfloat_uses_strtold_argument_grammar() {
+        let mut server = Server::new();
+        server.now_ms = unix_ms();
+        assert_eq!(
+            server.incrfloat(0, &args(&[b"INCRBYFLOAT", b"hex", b"0x1p3"])),
+            bulk(b"8")
+        );
+        for bad in [b"1e".as_slice(), b"1e+", b"1e-50000", &[b'1'; 5120]] {
+            assert_eq!(
+                server.incrfloat(0, &args(&[b"INCRBYFLOAT", b"bad", bad])),
+                err(b"ERR value is not a valid float"),
+                "{bad:?}"
+            );
+        }
     }
 }

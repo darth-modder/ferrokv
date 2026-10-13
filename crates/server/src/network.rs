@@ -43,12 +43,11 @@ pub(super) fn run() -> io::Result<()> {
     let mut server = Server::new();
     loop {
         poll.poll(&mut events, Some(Duration::from_millis(100)))?;
-        server.durability();
         let ready: Vec<_> = events
             .iter()
             .map(|e| (e.token(), e.is_readable(), e.is_writable()))
             .collect();
-        for (token, rd, wr) in ready {
+        for (token, rd, _) in ready {
             if token == Token(0) {
                 loop {
                     match listener.accept() {
@@ -85,7 +84,7 @@ pub(super) fn run() -> io::Result<()> {
                 continue;
             };
             let mut close = false;
-            if rd {
+            if rd && !c.close_after_reply {
                 let mut buf = [0; READ_BUFFER_SIZE];
                 match read_once(&mut c.socket, &mut buf) {
                     Ok(0) => close = true,
@@ -109,7 +108,6 @@ pub(super) fn run() -> io::Result<()> {
                                         c.output.extend(r);
                                         c.held.push((end, server.current_offset));
                                         if c.close_after_reply {
-                                            close = true;
                                             break;
                                         }
                                     }
@@ -123,7 +121,8 @@ pub(super) fn run() -> io::Result<()> {
                                         }
                                         r.extend(b"\r\n");
                                         c.output.extend(r);
-                                        close = true;
+                                        c.held.push((c.output.len(), server.current_offset));
+                                        c.close_after_reply = true;
                                         break;
                                     }
                                 }
@@ -135,7 +134,23 @@ pub(super) fn run() -> io::Result<()> {
                     Err(_) => close = true,
                 }
             }
-            if wr || !c.output.is_empty() {
+            if close {
+                continue;
+            }
+            server.clients.insert(token.0, c);
+        }
+
+        // Phase 3 ordering: consume every ready client, cross one durability
+        // barrier, then release queued replies to all clients.
+        server.durability();
+        let client_tokens: Vec<_> = server.clients.keys().copied().collect();
+        for id in client_tokens {
+            let Some(mut c) = server.clients.remove(&id) else {
+                continue;
+            };
+            let token = Token(id);
+            let mut close = false;
+            if !c.output.is_empty() {
                 let release_end =
                     propagation::releasable_end(&c.held, server.fsynced_offset, c.written);
                 while c.written < release_end {
@@ -161,30 +176,28 @@ pub(super) fn run() -> io::Result<()> {
                 c.written = 0;
                 c.held.clear()
             }
-            if close {
+            if close || (c.close_after_reply && c.output.is_empty()) {
                 continue;
             }
-            let interest = if c.output.is_empty() {
+            let interest = if c.close_after_reply {
+                Interest::WRITABLE
+            } else if c.output.is_empty() {
                 Interest::READABLE
             } else {
                 Interest::READABLE | Interest::WRITABLE
             };
             poll.registry().reregister(&mut c.socket, token, interest)?;
             server.clients.insert(token.0, c);
-            if server.shutdown {
-                return Ok(());
-            }
         }
-        for (id, client) in &mut server.clients {
-            if client.written < client.output.len() {
-                poll.registry().reregister(
-                    &mut client.socket,
-                    Token(*id),
-                    Interest::READABLE | Interest::WRITABLE,
-                )?;
-            }
+        if server.shutdown {
+            return Ok(());
         }
-        server.expire_cycle(false);
+        if (server.expire_time_limit_exit || server.expire_stale_ratio >= 0.25)
+            && server.last_fast_expire.elapsed() >= Duration::from_millis(2)
+        {
+            server.expire_cycle(false);
+            server.last_fast_expire = Instant::now();
+        }
         if server.last_slow_expire.elapsed() >= Duration::from_millis(100) {
             server.expire_cycle(true);
             server.last_slow_expire = Instant::now()

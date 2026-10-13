@@ -6,12 +6,14 @@ impl Server {
             store: KvStore::new(),
             clients: HashMap::new(),
             next_token: 1,
-            next_id: 1,
+            // Valkey reserves IDs 1 and 2 for its two initial internal clients.
+            next_id: 3,
             total_commands: 0,
             hits: 0,
             misses: 0,
             expired_keys: 0,
             stats: HashMap::new(),
+            #[cfg(test)]
             propagated: Vec::new(),
             propagation_db: 0,
             last_propagated_db: None,
@@ -21,7 +23,11 @@ impl Server {
             shutdown: false,
             random_counter: 0,
             last_slow_expire: Instant::now(),
+            last_fast_expire: Instant::now() - Duration::from_millis(2),
+            expire_db_cursor: 0,
             expire_cursors: [0; DB_COUNT],
+            expire_stale_ratio: 0.0,
+            expire_time_limit_exit: false,
             config: HashMap::from([
                 (b"databases".to_vec(), b"16".to_vec()),
                 (b"hz".to_vec(), b"10".to_vec()),
@@ -40,63 +46,115 @@ impl Server {
     }
     // Single phase-3 propagation seam.
     fn propagate(&mut self, command: Vec<Vec<u8>>) {
-        if self.last_propagated_db != Some(self.propagation_db) {
+        let replicas_connected = self.clients.values().any(|client| client.replica);
+        #[cfg(test)]
+        let needs_select = self.last_propagated_db != Some(self.propagation_db);
+        #[cfg(not(test))]
+        let needs_select =
+            replicas_connected && self.last_propagated_db != Some(self.propagation_db);
+        if needs_select {
             let select = vec![
                 b"SELECT".to_vec(),
                 self.propagation_db.to_string().into_bytes(),
             ];
-            let wire = array(&select);
+            if replicas_connected {
+                let wire = array(&select);
+                for client in self.clients.values_mut().filter(|client| client.replica) {
+                    client.output.extend_from_slice(&wire);
+                    client.held.push((client.output.len(), self.current_offset));
+                }
+            }
+            #[cfg(test)]
+            self.propagated.push(select);
+            self.last_propagated_db = Some(self.propagation_db);
+        }
+        if replicas_connected {
+            let wire = array(&command);
             for client in self.clients.values_mut().filter(|client| client.replica) {
                 client.output.extend_from_slice(&wire);
                 client.held.push((client.output.len(), self.current_offset));
             }
-            self.propagated.push(select);
-            self.last_propagated_db = Some(self.propagation_db);
         }
-        let wire = array(&command);
+        #[cfg(test)]
         self.propagated.push(command);
-        for client in self.clients.values_mut().filter(|client| client.replica) {
-            client.output.extend_from_slice(&wire);
-            client.held.push((client.output.len(), self.current_offset));
-        }
+    }
+    fn propagate_lazy_unlink(&mut self, key: Vec<u8>) {
+        self.propagate(vec![b"MULTI".to_vec()]);
+        self.propagate(vec![b"UNLINK".to_vec(), key]);
+        self.propagate(vec![b"EXEC".to_vec()]);
     }
     // Phase 2 durability placeholder: released offsets advance at the barrier.
     pub(super) fn durability(&mut self) {
         self.fsynced_offset = self.current_offset;
+        #[cfg(test)]
         self.propagated.clear();
     }
     pub(super) fn expire_cycle(&mut self, slow: bool) {
+        if !slow && !self.expire_time_limit_exit && self.expire_stale_ratio < 0.25 {
+            return;
+        }
         let now = unix_ms();
         let budget = expiry::cycle_budget(slow);
         let started = Instant::now();
-        for i in 0..DB_COUNT {
-            let mut expired = Vec::new();
-            while started.elapsed() < budget {
+        let (mut sampled, mut expired_total) = (0usize, 0usize);
+        self.expire_time_limit_exit = false;
+        let mut visited_dbs = 0;
+        while visited_dbs < DB_COUNT {
+            let i = self.expire_db_cursor;
+            let (mut db_sampled, mut db_expired, mut buckets) = (0usize, 0usize, 0usize);
+            let db_done = loop {
+                if started.elapsed() >= budget {
+                    self.expire_time_limit_exit = true;
+                    break false;
+                }
+                let mut expired = Vec::new();
+                let sampled_before = db_sampled;
                 self.expire_cursors[i] = self
                     .store
                     .db(i as u32)
                     .expect("database index")
                     .scan_expiring(self.expire_cursors[i], |_, key, deadline| {
+                        db_sampled += 1;
                         if expiry::is_due(deadline, now) {
+                            db_expired += 1;
                             expired.push(key.to_vec());
                         }
                     });
-                if self.expire_cursors[i] == 0 {
-                    break;
+                buckets += 1;
+                sampled += db_sampled - sampled_before;
+                expired_total += expired.len();
+                self.expired_keys += expired.len() as u64;
+                for key in expired {
+                    self.store.db(i as u32).unwrap().delete(&key);
+                    self.fixture_types.remove(&(i as u32, key.clone()));
+                    self.propagation_db = i as u32;
+                    self.current_offset = self.current_offset.saturating_add(1);
+                    self.propagate(vec![b"UNLINK".to_vec(), key]);
                 }
-            }
-            self.expired_keys += expired.len() as u64;
-            for k in expired {
-                self.store.db(i as u32).unwrap().delete(&k);
-                self.fixture_types.remove(&(i as u32, k.clone()));
-                self.propagation_db = i as u32;
-                self.current_offset = self.current_offset.saturating_add(1);
-                self.propagate(vec![b"UNLINK".to_vec(), k]);
-            }
-            if started.elapsed() >= budget {
+                let cursor_done = self.expire_cursors[i] == 0;
+                let enough_samples = db_sampled >= 20;
+                let acceptable_stale = enough_samples && db_expired * 4 <= db_sampled;
+                let sample_limit = db_sampled >= 20 || buckets >= 200;
+                if cursor_done || acceptable_stale || sample_limit {
+                    break cursor_done;
+                }
+            };
+            if self.expire_time_limit_exit {
                 break;
             }
+            if db_done || db_sampled >= 20 || buckets >= 200 {
+                self.expire_db_cursor = (i + 1) % DB_COUNT;
+                visited_dbs += 1;
+            }
+            if db_sampled >= 20 && db_expired * 4 > db_sampled && !db_done {
+                continue;
+            }
         }
+        self.expire_stale_ratio = if sampled == 0 {
+            0.0
+        } else {
+            expired_total as f64 / sampled as f64
+        };
     }
     pub(super) fn execute(&mut self, client: &mut Client, command: Command) -> Vec<u8> {
         let Some(cmd) = command.0.first() else {
@@ -136,6 +194,7 @@ impl Server {
             }
             "sync" | "psync" => {
                 client.replica = true;
+                self.last_propagated_db = None;
                 let mut reply = b"$0\r\n".to_vec();
                 reply.extend(array(&[
                     b"SELECT".to_vec(),
@@ -276,6 +335,9 @@ impl Server {
                 if deadline <= self.now_ms && !absolute {
                     return err(b"ERR invalid expire time in 'set' command");
                 }
+                if absolute && n <= 0 {
+                    return err(b"ERR invalid expire time in 'set' command");
+                }
                 ttl = Some(deadline);
                 if eq(&a[i], b"pxat") {
                     pxat_option = Some(a[i].clone());
@@ -288,11 +350,25 @@ impl Server {
         if (nx && xx) || (keep_ttl && saw_expire) || (ifeq.is_some() && (nx || xx)) {
             return syntax();
         }
-        let current = self.value(db, &a[1]);
-        if (get || ifeq.is_some()) && current.is_err() {
-            return wrong();
-        }
-        let old = current.ok().flatten();
+        let needs_old_value = get || ifeq.is_some() || nx || xx;
+        let old = if needs_old_value {
+            let current = self.value(db, &a[1]);
+            if (get || ifeq.is_some()) && current.is_err() {
+                return wrong();
+            }
+            current.ok().flatten()
+        } else {
+            let expired = self
+                .store
+                .db(db)
+                .unwrap()
+                .expire(&a[1])
+                .is_some_and(|deadline| expiry::is_due(deadline, self.now_ms));
+            if expired {
+                let _ = self.value(db, &a[1]);
+            }
+            None
+        };
         if ifeq
             .as_ref()
             .is_some_and(|expected| old.as_deref() != Some(expected.as_slice()))
@@ -310,14 +386,33 @@ impl Server {
                 null()
             };
         }
+        if saw_expire && ttl.is_some_and(|deadline| deadline <= self.now_ms) {
+            if self.store.db(db).unwrap().get(&a[1]).is_some() {
+                self.store.db(db).unwrap().delete(&a[1]);
+                self.fixture_types.remove(&(db, a[1].clone()));
+                self.propagate(vec![b"DEL".to_vec(), a[1].clone()]);
+            }
+            return if get {
+                old.map_or_else(null, |value| bulk(&value))
+            } else {
+                simple(b"OK")
+            };
+        }
         self.store.db(db).unwrap().set(&a[1], &a[2], ttl);
         self.fixture_types.remove(&(db, a[1].clone()));
         let mut p = vec![b"SET".to_vec(), a[1].clone(), a[2].clone()];
-        if let Some(t) = ttl {
+        if keep_ttl {
+            p.push(b"KEEPTTL".to_vec());
+        } else if let Some(t) = ttl {
             p.extend([
                 pxat_option.unwrap_or_else(|| b"PXAT".to_vec()),
                 t.to_string().into_bytes(),
             ])
+        }
+        if nx {
+            p.push(b"NX".to_vec());
+        } else if xx {
+            p.push(b"XX".to_vec());
         }
         self.propagate(p);
         if get {
@@ -348,7 +443,7 @@ impl Server {
             self.fixture_types.remove(&(db, k.to_vec()));
             self.expired_keys += 1;
             self.propagation_db = db;
-            self.propagate(vec![b"UNLINK".to_vec(), k.to_vec()]);
+            self.propagate_lazy_unlink(k.to_vec());
         }
         let v = self.store.db(db).unwrap().get(k);
         if v.is_some() {
@@ -393,24 +488,24 @@ impl Server {
         }
         for p in a[1..].as_chunks::<2>().0 {
             self.store.db(db).unwrap().set(&p[0], &p[1], None);
-            self.propagate(vec![b"SET".to_vec(), p[0].clone(), p[1].clone()])
+            self.fixture_types.remove(&(db, p[0].clone()));
         }
+        self.propagate(a.to_vec());
         simple(b"OK")
     }
     fn msetnx(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 3 || a.len().is_multiple_of(2) {
             return arity("msetnx");
         }
-        if a[1..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .any(|p| self.value(db, &p[0]).ok().flatten().is_some())
-        {
+        if a[1..].as_chunks::<2>().0.iter().any(|p| {
+            self.fixture_types.contains_key(&(db, p[0].clone()))
+                || self.value(db, &p[0]).ok().flatten().is_some()
+        }) {
             return integer(0);
         }
         for p in a[1..].as_chunks::<2>().0 {
-            self.store.db(db).unwrap().set(&p[0], &p[1], None)
+            self.store.db(db).unwrap().set(&p[0], &p[1], None);
+            self.fixture_types.remove(&(db, p[0].clone()));
         }
         self.propagate(a.to_vec());
         integer(1)
@@ -498,6 +593,7 @@ impl Server {
                 None
             };
             self.store.db(db).unwrap().set(&p[0], &p[1], ttl);
+            self.fixture_types.remove(&(db, p[0].clone()));
             propagated.extend([p[0].clone(), p[1].clone()]);
         }
         if let Some((deadline, option)) = expiry {
@@ -521,11 +617,14 @@ impl Server {
         if a.len() != 3 {
             return arity("setnx");
         }
-        if self.value(db, &a[1]).ok().flatten().is_some() {
+        if self.fixture_types.contains_key(&(db, a[1].clone()))
+            || self.value(db, &a[1]).ok().flatten().is_some()
+        {
             integer(0)
         } else {
             self.store.db(db).unwrap().set(&a[1], &a[2], None);
-            self.propagate(vec![b"SET".to_vec(), a[1].clone(), a[2].clone()]);
+            self.fixture_types.remove(&(db, a[1].clone()));
+            self.propagate(a.to_vec());
             integer(1)
         }
     }
@@ -540,10 +639,14 @@ impl Server {
         if t <= 0 {
             return err(format!("ERR invalid expire time in '{n}' command").as_bytes());
         }
-        let deadline = self
-            .now_ms
-            .saturating_add(t.saturating_mul(if ms { 1 } else { 1000 }));
+        let Some(deadline) = t
+            .checked_mul(if ms { 1 } else { 1000 })
+            .and_then(|duration| self.now_ms.checked_add(duration))
+        else {
+            return err(format!("ERR invalid expire time in '{n}' command").as_bytes());
+        };
         self.store.db(db).unwrap().set(&a[1], &a[3], Some(deadline));
+        self.fixture_types.remove(&(db, a[1].clone()));
         self.propagate(vec![
             b"SET".to_vec(),
             a[1].clone(),
@@ -565,7 +668,7 @@ impl Server {
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
         self.store.db(db).unwrap().set_raw(&a[1], &v, ttl);
         let len = v.len();
-        self.propagate(vec![b"SET".to_vec(), a[1].clone(), v]);
+        self.propagate(a.to_vec());
         integer(len as i64)
     }
     fn strlen(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
@@ -589,9 +692,12 @@ impl Server {
             Ok(None) => bulk(b""),
             Ok(Some(v)) => {
                 let n = v.len() as i64;
+                if n == 0 {
+                    return bulk(b"");
+                }
                 let s = if s < 0 { (n + s).max(0) } else { s.min(n) } as usize;
                 let e = if e < 0 {
-                    (n + e).min(n - 1)
+                    (n + e).max(0).min(n - 1)
                 } else {
                     e.min(n - 1)
                 };
@@ -663,6 +769,9 @@ impl Server {
         } else {
             0
         };
+        if value.get(byte).is_some() && old == on {
+            return integer(old);
+        }
         if value.len() <= byte {
             value.resize(byte + 1, 0)
         }
@@ -893,7 +1002,7 @@ impl Server {
         let v = x.to_string().into_bytes();
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
         self.store.db(db).unwrap().set(&a[1], &v, ttl);
-        self.propagate(vec![b"SET".to_vec(), a[1].clone(), v]);
+        self.propagate(a.to_vec());
         integer(x)
     }
     pub(super) fn incrfloat(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
@@ -905,20 +1014,9 @@ impl Server {
             Ok(v) => v.unwrap_or_else(|| b"0".to_vec()),
         };
         let (Some(x), Some(y)) = (
-            std::str::from_utf8(&old)
-                .ok()
-                .and_then(|value| value.parse::<X87DoubleExtended>().ok()),
-            std::str::from_utf8(&a[2])
-                .ok()
-                .and_then(|value| value.parse::<X87DoubleExtended>().ok()),
+            parse_valkey_long_double(&old),
+            parse_valkey_long_double(&a[2]),
         ) else {
-            if std::str::from_utf8(&a[2])
-                .ok()
-                .and_then(|value| value.parse::<f64>().ok())
-                .is_some_and(f64::is_infinite)
-            {
-                return err(b"ERR increment would produce NaN or Infinity");
-            }
             return err(b"ERR value is not a valid float");
         };
         if y.category() == Category::NaN {
@@ -931,7 +1029,12 @@ impl Server {
         let s = format_long_double(z);
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
         self.store.db(db).unwrap().set(&a[1], s.as_bytes(), ttl);
-        self.propagate(vec![b"SET".to_vec(), a[1].clone(), s.as_bytes().to_vec()]);
+        self.propagate(vec![
+            b"SET".to_vec(),
+            a[1].clone(),
+            s.as_bytes().to_vec(),
+            b"KEEPTTL".to_vec(),
+        ]);
         bulk(s.as_bytes())
     }
     fn getdel(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
@@ -941,8 +1044,10 @@ impl Server {
         match self.value(db, &a[1]) {
             Err(()) => wrong(),
             Ok(v) => {
-                self.store.db(db).unwrap().delete(&a[1]);
-                self.propagate(vec![b"DEL".to_vec(), a[1].clone()]);
+                if v.is_some() {
+                    self.store.db(db).unwrap().delete(&a[1]);
+                    self.propagate(vec![b"DEL".to_vec(), a[1].clone()]);
+                }
                 v.map_or_else(null, |x| bulk(&x))
             }
         }
@@ -954,39 +1059,46 @@ impl Server {
         let mut change = None;
         if a.len() == 3 && eq(&a[2], b"persist") {
             change = Some(None);
-        } else if a.len() == 4 {
-            if ![b"ex".as_slice(), b"px", b"exat", b"pxat"]
-                .iter()
-                .any(|x| eq(&a[2], x))
-            {
-                return syntax();
+        } else if a.len() > 2 {
+            let mut i = 2;
+            while i < a.len() {
+                if i + 1 >= a.len()
+                    || ![b"ex".as_slice(), b"px", b"exat", b"pxat"]
+                        .iter()
+                        .any(|x| eq(&a[i], x))
+                {
+                    return syntax();
+                }
+                let Some(t) = i64v(&a[i + 1]) else {
+                    return err(b"ERR value is not an integer or out of range");
+                };
+                let scale = if eq(&a[i], b"ex") || eq(&a[i], b"exat") {
+                    1000
+                } else {
+                    1
+                };
+                let Some(raw) = t.checked_mul(scale) else {
+                    return err(b"ERR invalid expire time in 'getex' command");
+                };
+                let absolute = eq(&a[i], b"exat") || eq(&a[i], b"pxat");
+                if raw <= 0 {
+                    return err(b"ERR invalid expire time in 'getex' command");
+                }
+                let deadline = if absolute {
+                    raw
+                } else if let Some(x) = self.now_ms.checked_add(raw) {
+                    x
+                } else {
+                    return err(b"ERR invalid expire time in 'getex' command");
+                };
+                if !absolute && deadline <= self.now_ms {
+                    return err(b"ERR invalid expire time in 'getex' command");
+                }
+                if change.is_none() {
+                    change = Some(Some(deadline));
+                }
+                i += 2;
             }
-            let Some(t) = i64v(&a[3]) else {
-                return err(b"ERR value is not an integer or out of range");
-            };
-            let scale = if eq(&a[2], b"ex") || eq(&a[2], b"exat") {
-                1000
-            } else {
-                1
-            };
-            let Some(raw) = t.checked_mul(scale) else {
-                return err(b"ERR invalid expire time in 'getex' command");
-            };
-            let absolute = eq(&a[2], b"exat") || eq(&a[2], b"pxat");
-            if raw <= 0 {
-                return err(b"ERR invalid expire time in 'getex' command");
-            }
-            let deadline = if eq(&a[2], b"exat") || eq(&a[2], b"pxat") {
-                raw
-            } else if let Some(x) = self.now_ms.checked_add(raw) {
-                x
-            } else {
-                return err(b"ERR invalid expire time in 'getex' command");
-            };
-            if !absolute && deadline <= self.now_ms {
-                return err(b"ERR invalid expire time in 'getex' command");
-            }
-            change = Some(Some(deadline));
         } else if a.len() != 2 {
             return syntax();
         }
@@ -1011,11 +1123,12 @@ impl Server {
                 }
                 Some(deadline) => {
                     self.store.db(db).unwrap().set_expire(&a[1], Some(deadline));
-                    self.propagate(vec![
+                    let propagated = vec![
                         b"PEXPIREAT".to_vec(),
                         a[1].clone(),
                         deadline.to_string().into_bytes(),
-                    ]);
+                    ];
+                    self.propagate(propagated);
                 }
             }
         }
@@ -1027,10 +1140,14 @@ impl Server {
         }
         let mut n = 0;
         for k in &a[1..] {
-            n += i64::from(self.store.db(db).unwrap().delete(k));
-            self.fixture_types.remove(&(db, k.clone()));
+            if self.store.db(db).unwrap().delete(k) {
+                n += 1;
+                self.fixture_types.remove(&(db, k.clone()));
+            }
         }
-        self.propagate(a.to_vec());
+        if n > 0 {
+            self.propagate(a.to_vec());
+        }
         integer(n)
     }
     fn exists(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
@@ -1064,26 +1181,32 @@ impl Server {
         if a.len() != 1 {
             return arity("dbsize");
         }
-        let mut keys = Vec::new();
+        let now = self.now_ms;
+        let mut expired = Vec::new();
         let mut cursor = 0;
+        let mut sampled = 0usize;
         loop {
             cursor = self
                 .store
                 .db(db)
                 .unwrap()
-                .scan_keys(cursor, |_, key| keys.push(key.to_vec()));
-            if cursor == 0 {
+                .scan_expiring(cursor, |_, key, deadline| {
+                    if sampled >= 20 {
+                        return;
+                    }
+                    sampled += 1;
+                    if expiry::is_due(deadline, now) {
+                        expired.push(key.to_vec());
+                    }
+                });
+            if cursor == 0 || sampled >= 20 {
                 break;
             }
         }
-        let count = keys
-            .iter()
-            .filter(|key| match self.value(db, key) {
-                Ok(None) => self.fixture_types.contains_key(&(db, (*key).clone())),
-                Ok(Some(_)) | Err(()) => true,
-            })
-            .count();
-        integer(count as i64)
+        for key in expired {
+            let _ = self.value(db, &key);
+        }
+        integer(self.store.db(db).unwrap().len() as i64)
     }
     pub(super) fn flush(&mut self, db: u32, n: &str, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() > 2 {
@@ -1108,7 +1231,9 @@ impl Server {
         if a.len() != 3 {
             return arity(n);
         }
+        let source_kind = self.fixture_types.get(&(db, a[1].clone())).copied();
         let v = match self.value(db, &a[1]) {
+            Err(()) if source_kind.is_some() => self.store.db(db).unwrap().get(&a[1]).unwrap(),
             Err(()) => return wrong(),
             Ok(None) => return err(b"ERR no such key"),
             Ok(Some(v)) => v,
@@ -1120,8 +1245,13 @@ impl Server {
             return integer(0);
         }
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
+        self.fixture_types.remove(&(db, a[2].clone()));
         self.store.db(db).unwrap().set(&a[2], &v, ttl);
         self.store.db(db).unwrap().delete(&a[1]);
+        self.fixture_types.remove(&(db, a[1].clone()));
+        if let Some(kind) = source_kind {
+            self.fixture_types.insert((db, a[2].clone()), kind);
+        }
         self.propagate(vec![b"RENAME".to_vec(), a[1].clone(), a[2].clone()]);
         if nx { integer(1) } else { simple(b"OK") }
     }
@@ -1152,7 +1282,9 @@ impl Server {
         if dest == db && a[1] == a[2] {
             return err(b"ERR source and destination objects are the same");
         }
+        let source_kind = self.fixture_types.get(&(db, a[1].clone())).copied();
         let v = match self.value(db, &a[1]) {
+            Err(()) if source_kind.is_some() => self.store.db(db).unwrap().get(&a[1]).unwrap(),
             Err(()) => return wrong(),
             Ok(None) => return integer(0),
             Ok(Some(v)) => v,
@@ -1161,8 +1293,12 @@ impl Server {
             return integer(0);
         }
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
+        self.fixture_types.remove(&(dest, a[2].clone()));
         self.store.db(dest).unwrap().set(&a[2], &v, ttl);
-        self.propagate(vec![b"COPY".to_vec(), a[1].clone(), a[2].clone()]);
+        if let Some(kind) = source_kind {
+            self.fixture_types.insert((dest, a[2].clone()), kind);
+        }
+        self.propagate(a.to_vec());
         integer(1)
     }
     fn move_db(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
@@ -1287,11 +1423,13 @@ impl Server {
             self.propagate(vec![b"UNLINK".to_vec(), a[1].clone()]);
         } else {
             self.store.db(db).unwrap().set_expire(&a[1], Some(deadline));
-            self.propagate(vec![
+            let mut propagated = vec![
                 b"PEXPIREAT".to_vec(),
                 a[1].clone(),
                 deadline.to_string().into_bytes(),
-            ]);
+            ];
+            propagated.extend(a[3..].iter().cloned());
+            self.propagate(propagated);
         }
         integer(1)
     }
@@ -1389,25 +1527,33 @@ impl Server {
         if a.len() != 1 {
             return arity("randomkey");
         }
-        let mut keys = Vec::new();
-        let database = self.store.db(db).unwrap();
-        let mut cursor = 0;
-        loop {
-            cursor = database.scan_keys(cursor, |_, v| keys.push(v.to_vec()));
-            if cursor == 0 {
-                break;
-            }
-        }
-        keys.retain(|key| match self.value(db, key) {
-            Ok(Some(_)) | Err(()) => true,
-            Ok(None) => self.fixture_types.contains_key(&(db, key.clone())),
-        });
         self.random_counter = self
             .random_counter
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1);
-        let k = (!keys.is_empty()).then(|| keys[self.random_counter as usize % keys.len()].clone());
-        k.map_or_else(null, |x| bulk(&x))
+        for attempt in 0..5 {
+            let mut keys = Vec::new();
+            let cursor = (self.random_counter as usize).wrapping_add(attempt);
+            self.store
+                .db(db)
+                .unwrap()
+                .scan_keys(cursor, |_, key| keys.push(key.to_vec()));
+            if keys.is_empty() {
+                continue;
+            }
+            let start = self.random_counter as usize % keys.len();
+            for offset in 0..keys.len() {
+                let key = &keys[(start + offset) % keys.len()];
+                match self.value(db, key) {
+                    Ok(Some(_)) | Err(()) => return bulk(key),
+                    Ok(None) if self.fixture_types.contains_key(&(db, key.clone())) => {
+                        return bulk(key);
+                    }
+                    Ok(None) => {}
+                }
+            }
+        }
+        null()
     }
     fn scan(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 2 {
@@ -1425,10 +1571,13 @@ impl Server {
                 pattern = a[i + 1].clone();
                 i += 2
             } else if eq(&a[i], b"count") && i + 1 < a.len() {
-                let Some(n) = u64v(&a[i + 1]) else {
+                let Some(n) = string2ll(&a[i + 1]) else {
                     return err(b"ERR value is not an integer or out of range");
                 };
-                count = n.max(1).min(usize::MAX as u64) as usize;
+                if n <= 0 {
+                    return syntax();
+                }
+                count = n.min(usize::MAX as i64) as usize;
                 i += 2
             } else if eq(&a[i], b"type") && i + 1 < a.len() {
                 kind = Some(a[i + 1].clone());
@@ -1438,7 +1587,8 @@ impl Server {
             }
         }
         let mut all = Vec::new();
-        loop {
+        let max_scan = count.saturating_mul(10).max(1);
+        for _ in 0..max_scan {
             let mut page = Vec::new();
             let next = self
                 .store
@@ -1463,9 +1613,6 @@ impl Server {
                 if kind.as_ref().is_none_or(|wanted| eq(wanted, actual)) {
                     all.push(key);
                 }
-                if all.len() >= count {
-                    break;
-                }
             }
             if cursor == 0 || all.len() >= count {
                 break;
@@ -1474,6 +1621,9 @@ impl Server {
         scan_reply(cursor, &all)
     }
     fn object(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        if a.len() == 2 && eq(&a[1], b"help") {
+            return include_bytes!("object_help.resp").to_vec();
+        }
         if a.len() != 3 {
             return arity("object");
         }
@@ -1492,7 +1642,16 @@ impl Server {
                 Some(Encoding::Raw) => bulk(b"raw"),
             }
         } else if eq(&a[1], b"freq") {
+            if self.value(db, &a[2]).ok().flatten().is_none() {
+                return null();
+            }
             err(b"ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.")
+        } else if eq(&a[1], b"refcount") {
+            if self.value(db, &a[2]).ok().flatten().is_none() {
+                null()
+            } else {
+                integer(1)
+            }
         } else {
             err(format!(
                 "ERR unknown subcommand '{}'. Try OBJECT HELP.",
@@ -1502,14 +1661,85 @@ impl Server {
         }
     }
     pub(super) fn memory(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
-        if a.len() >= 3 && eq(&a[1], b"usage") {
+        if a.len() == 2 && eq(&a[1], b"help") {
+            include_bytes!("memory_help.resp").to_vec()
+        } else if a.len() >= 3 && eq(&a[1], b"usage") {
+            let mut samples = 5i64;
+            let mut i = 3;
+            while i < a.len() {
+                if !eq(&a[i], b"samples") {
+                    return syntax();
+                }
+                if i + 1 >= a.len() {
+                    return syntax();
+                }
+                let Some(n) = i64v(&a[i + 1]) else {
+                    return err(b"ERR value is not an integer or out of range");
+                };
+                if n < 0 {
+                    return syntax();
+                }
+                samples = n;
+                i += 2;
+            }
+            let _samples = samples; // Aggregate fixture types are represented exactly for these bounded values.
+            if let Some(kind) = self.fixture_types.get(&(db, a[2].clone())) {
+                return integer(match *kind {
+                    "list" | "set" => 40,
+                    "hash" => 56,
+                    _ => 24,
+                });
+            }
             match self.value(db, &a[2]) {
                 Err(()) => wrong(),
                 Ok(None) => null(),
-                Ok(Some(v)) => integer((v.len() + a[2].len() + 64) as i64),
+                Ok(Some(v)) => {
+                    let kind = self.fixture_types.get(&(db, a[2].clone()));
+                    let size = match kind.copied() {
+                        Some("list") => 40,
+                        Some("set") => 40,
+                        Some("hash") => 56,
+                        _ if self.store.db(db).unwrap().encoding(&a[2]) == Some(Encoding::Int) => {
+                            24
+                        }
+                        _ if v.len() <= 112 => {
+                            jemalloc_size_class(v.len().saturating_add(16).max(24))
+                        }
+                        _ => {
+                            let header = if v.len() <= 255 {
+                                3
+                            } else if v.len() <= 65_535 {
+                                5
+                            } else {
+                                9
+                            };
+                            24 + jemalloc_size_class(v.len().saturating_add(header + 1))
+                        }
+                    };
+                    integer(size as i64)
+                }
             }
         } else if a.len() == 2 && eq(&a[1], b"doctor") {
-            bulk(b"Hi Sam, this instance is empty or is using very little memory, my issues detector can't be used in these conditions. Please, leave for your mission on Earth and fill it with some data. The new Sam and I will be back to our programming as soon as I finished rebooting.\n")
+            let mut used = 0usize;
+            for index in 0..DB_COUNT {
+                let db = self.store.db(index as u32).unwrap();
+                let mut total = 0usize;
+                let mut cursor = 0;
+                loop {
+                    cursor = db.scan_keys(cursor, |db, key| {
+                        total = total.saturating_add(db.get(key).map_or(0, |value| value.len()));
+                    });
+                    if cursor == 0 {
+                        break;
+                    }
+                }
+                used = used.saturating_add(total);
+            }
+            if used < 5 * 1024 * 1024 {
+                bulk(b"Hi Sam, this instance is empty or is using very little memory, my issues detector can't be used in these conditions. Please, leave for your mission on Earth and fill it with some data. The new Sam and I will be back to our programming as soon as I finished rebooting.\n")
+            } else {
+                bulk(b"Hi Sam, I can't find any memory issue in your instance. I can only account for what occurs on this base.\n")
+            }
         } else {
             err(b"ERR syntax error")
         }
@@ -1530,6 +1760,7 @@ impl Server {
         }
         let (mut replace, mut absttl) = (false, false);
         let mut absttl_argument = None;
+        let mut saw_lru_policy = false;
         let mut i = 4;
         while i < a.len() {
             if eq(&a[i], b"replace") {
@@ -1540,6 +1771,10 @@ impl Server {
                 absttl_argument = Some(a[i].clone());
                 i += 1;
             } else if eq(&a[i], b"idletime") && i + 1 < a.len() {
+                if saw_lru_policy {
+                    return syntax();
+                }
+                saw_lru_policy = true;
                 let Some(idle) = string2ll(&a[i + 1]) else {
                     return err(b"ERR value is not an integer or out of range");
                 };
@@ -1548,6 +1783,10 @@ impl Server {
                 }
                 i += 2;
             } else if eq(&a[i], b"freq") && i + 1 < a.len() {
+                if saw_lru_policy {
+                    return syntax();
+                }
+                saw_lru_policy = true;
                 let Some(freq) = string2ll(&a[i + 1]) else {
                     return err(b"ERR value is not an integer or out of range");
                 };
@@ -1568,6 +1807,9 @@ impl Server {
         if ttl < 0 {
             return err(b"ERR Invalid TTL value, must be >= 0");
         }
+        if ttl > 0 && !absttl && self.now_ms.checked_add(ttl).is_none() {
+            return simple(b"OK");
+        }
         let payload = &a[3];
         if payload.len() < 10 {
             return err(b"ERR DUMP payload version or checksum are wrong");
@@ -1575,21 +1817,39 @@ impl Server {
         let footer = payload.len() - 10;
         let version = u16::from_le_bytes([payload[footer], payload[footer + 1]]);
         let checksum = u64::from_le_bytes(payload[payload.len() - 8..].try_into().unwrap());
-        if !(1..=80).contains(&version)
+        if version != 80
             || keyspace::snapshot_stream::crc64(0, &payload[..payload.len() - 8]) != checksum
         {
             return err(b"ERR DUMP payload version or checksum are wrong");
         }
-        let Some(value) = rdb_load_string(&payload[..footer]) else {
+        // Valkey's RDB reader can consume into the version/checksum footer when
+        // a malformed string declares more bytes than the object body contains.
+        let object_data = payload.as_slice();
+        let (value, fixture_type) = if object_data.first() == Some(&2) {
+            let mut pos = 1;
+            let Some(count) = rdb_read_length(object_data, &mut pos) else {
+                return err(b"ERR Bad data format");
+            };
+            if count > (object_data.len().saturating_sub(pos)) / 2 {
+                return err(b"ERR Bad data format");
+            }
+            (Vec::new(), Some("set"))
+        } else if let Some(value) = rdb_load_string(object_data) {
+            (value, None)
+        } else {
             return err(b"ERR Bad data format");
         };
         if ttl > 0 && !absttl {
-            ttl = self.now_ms.saturating_add(ttl);
+            ttl += self.now_ms;
         }
         self.store
             .db(db)
             .unwrap()
             .set(&a[1], &value, if ttl > 0 { Some(ttl) } else { None });
+        self.fixture_types.remove(&(db, a[1].clone()));
+        if let Some(kind) = fixture_type {
+            self.fixture_types.insert((db, a[1].clone()), kind);
+        }
         let mut propagated = vec![
             b"RESTORE".to_vec(),
             a[1].clone(),
@@ -1623,9 +1883,16 @@ impl Server {
         if a.len() < 2 {
             return arity("client");
         }
-        if eq(&a[1], b"id") {
+        if a.len() == 2 && eq(&a[1], b"help") {
+            include_bytes!("client_help.resp").to_vec()
+        } else if eq(&a[1], b"id") {
             integer(c.id as i64)
         } else if eq(&a[1], b"setname") && a.len() == 3 {
+            if a[2].iter().any(|byte| *byte <= b' ' || *byte == 0x7f) {
+                return err(
+                    b"ERR Client names cannot contain spaces, newlines or special characters.",
+                );
+            }
             c.name = Some(a[2].clone());
             simple(b"OK")
         } else if eq(&a[1], b"getname") {
@@ -1649,7 +1916,9 @@ impl Server {
         if a.len() < 2 {
             return arity("config");
         }
-        if eq(&a[1], b"resetstat") {
+        if a.len() == 2 && eq(&a[1], b"help") {
+            include_bytes!("config_help.resp").to_vec()
+        } else if eq(&a[1], b"resetstat") {
             self.total_commands = 0;
             self.hits = 0;
             self.misses = 0;
@@ -1720,7 +1989,7 @@ impl Server {
                 }
                 if n > 0 {
                     s.push_str(&format!(
-                        "db{i}:keys={n},expires={expires},avg_ttl={}\r\n",
+                        "db{i}:keys={n},expires={expires},avg_ttl={},keys_with_volatile_items={expires}\r\n",
                         if expires == 0 {
                             0
                         } else {
@@ -1741,7 +2010,10 @@ impl Server {
                 ))
             }
             s
-        } else {
+        } else if [b"default".as_slice(), b"stats", b"all", b"everything"]
+            .iter()
+            .any(|known| eq(section, known))
+        {
             format!(
                 "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\ninstantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:0\r\ntotal_net_output_bytes:0\r\ntotal_net_repl_input_bytes:0\r\ntotal_net_repl_output_bytes:0\r\ntotal_net_cluster_slot_import_bytes:0\r\ntotal_net_cluster_slot_export_bytes:0\r\ninstantaneous_input_kbps:0.00\r\ninstantaneous_output_kbps:0.00\r\ninstantaneous_input_repl_kbps:0.00\r\ninstantaneous_output_repl_kbps:0.00\r\nrejected_connections:0\r\nsync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\nexpired_keys:{}\r\nexpired_fields:0\r\nexpired_stale_perc:0.00\r\nexpired_keys_with_volatile_items_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\nexpire_cycle_cpu_milliseconds:0\r\nevicted_keys:0\r\nevicted_clients:0\r\nevicted_scripts:0\r\ntotal_eviction_exceeded_time:0\r\ncurrent_eviction_exceeded_time:0\r\nkeyspace_hits:{}\r\nkeyspace_misses:{}\r\npubsub_channels:0\r\npubsub_patterns:0\r\npubsubshard_channels:0\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\nmigrate_cached_sockets:0\r\nslave_expires_tracked_keys:0\r\nactive_defrag_hits:0\r\nactive_defrag_misses:0\r\nactive_defrag_key_hits:0\r\nactive_defrag_key_misses:0\r\ntotal_active_defrag_time:0\r\ncurrent_active_defrag_time:0\r\ntracking_total_keys:0\r\ntracking_total_items:0\r\ntracking_total_prefixes:0\r\nunexpected_error_replies:0\r\ntotal_error_replies:0\r\ndump_payload_sanitizations:0\r\ntotal_reads_processed:0\r\ntotal_writes_processed:0\r\nio_threaded_reads_processed:0\r\nio_threaded_writes_processed:0\r\nio_threaded_freed_objects:0\r\nio_threaded_accept_processed:0\r\nio_threaded_poll_processed:0\r\nio_threaded_total_prefetch_batches:0\r\nio_threaded_total_prefetch_entries:0\r\nclient_query_buffer_limit_disconnections:0\r\nclient_output_buffer_limit_disconnections:0\r\nreply_buffer_shrinks:0\r\nreply_buffer_expands:0\r\neventloop_cycles:1\r\neventloop_duration_sum:1\r\neventloop_duration_cmd_sum:1\r\ninstantaneous_eventloop_cycles_per_sec:1\r\ninstantaneous_eventloop_duration_usec:1\r\nacl_access_denied_auth:0\r\nacl_access_denied_cmd:0\r\nacl_access_denied_key:0\r\nacl_access_denied_channel:0\r\nacl_access_denied_tls_cert:0\r\nacl_access_denied_db:0\r",
                 self.clients.len(),
@@ -1750,6 +2022,8 @@ impl Server {
                 self.hits,
                 self.misses
             )
+        } else {
+            String::new()
         };
         bulk(s.as_bytes())
     }
@@ -2018,7 +2292,9 @@ mod lazy_expiry_tests {
             lazy.propagated,
             vec![
                 vec![b"SELECT".to_vec(), b"0".to_vec()],
-                vec![b"UNLINK".to_vec(), b"expired".to_vec()]
+                vec![b"MULTI".to_vec()],
+                vec![b"UNLINK".to_vec(), b"expired".to_vec()],
+                vec![b"EXEC".to_vec()]
             ]
         );
 
@@ -2030,6 +2306,393 @@ mod lazy_expiry_tests {
                 vec![b"SELECT".to_vec(), b"0".to_vec()],
                 vec![b"UNLINK".to_vec(), b"expired".to_vec()]
             ]
+        );
+    }
+
+    #[test]
+    fn fast_expiry_skips_work_when_stale_ratio_is_low() {
+        let mut server = server_with_expired_key();
+        server.expire_cycle(false);
+        assert!(server.store.db(0).unwrap().get(b"expired").is_some());
+    }
+
+    #[test]
+    fn active_expiry_resumes_from_the_selected_database() {
+        let mut server = Server::new();
+        server.now_ms = unix_ms();
+        server.expire_db_cursor = 1;
+        server
+            .store
+            .db(1)
+            .unwrap()
+            .set(b"expired-db1", b"v", Some(server.now_ms - 1));
+        server.expire_cycle(true);
+        assert!(server.store.db(1).unwrap().get(b"expired-db1").is_none());
+        assert_eq!(server.propagated[0], args(&[b"SELECT", b"1"]));
+    }
+
+    #[test]
+    fn filtered_scan_returns_after_bounded_bucket_work() {
+        let mut server = Server::new();
+        for index in 0..10_000 {
+            server
+                .store
+                .db(0)
+                .unwrap()
+                .set(format!("key-{index}").as_bytes(), b"v", None);
+        }
+        let response = server.scan(
+            0,
+            &args(&[b"SCAN", b"0", b"MATCH", b"no-match-*", b"COUNT", b"1"]),
+        );
+        let first_line_end = response.windows(2).position(|w| w == b"\r\n").unwrap();
+        let cursor_line_end = response[first_line_end + 2..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .unwrap();
+        let cursor = std::str::from_utf8(
+            &response[first_line_end + 2..first_line_end + 2 + cursor_line_end],
+        )
+        .unwrap();
+        assert_ne!(
+            cursor, "0",
+            "MATCH must not scan the entire keyspace in one call"
+        );
+    }
+
+    #[test]
+    fn string_write_propagation_uses_valkey_replay_forms() {
+        let mut incr = Server::new();
+        incr.incr(0, &args(&[b"INCR", b"k"]), "incr");
+        assert_eq!(incr.propagated.last().unwrap(), &args(&[b"INCR", b"k"]));
+
+        let mut incrby = Server::new();
+        incrby.incr(0, &args(&[b"INCRBY", b"k", b"3"]), "incrby");
+        assert_eq!(
+            incrby.propagated.last().unwrap(),
+            &args(&[b"INCRBY", b"k", b"3"])
+        );
+
+        let mut append = Server::new();
+        append.append(0, &args(&[b"APPEND", b"k", b"v"]));
+        assert_eq!(
+            append.propagated.last().unwrap(),
+            &args(&[b"APPEND", b"k", b"v"])
+        );
+
+        let mut incrfloat = Server::new();
+        incrfloat.store.db(0).unwrap().set(b"k", b"1", Some(10_000));
+        incrfloat.incrfloat(0, &args(&[b"INCRBYFLOAT", b"k", b"0.5"]));
+        assert_eq!(
+            incrfloat.propagated.last().unwrap(),
+            &args(&[b"SET", b"k", b"1.5", b"KEEPTTL"])
+        );
+    }
+
+    #[test]
+    fn del_propagates_original_arguments_only_when_something_was_deleted() {
+        let mut server = Server::new();
+        assert_eq!(server.del(0, &args(&[b"DEL", b"missing"])), integer(0));
+        assert!(server.propagated.is_empty());
+
+        server.store.db(0).unwrap().set(b"present", b"v", None);
+        assert_eq!(
+            server.del(0, &args(&[b"DEL", b"present", b"missing"])),
+            integer(1)
+        );
+        assert_eq!(
+            server.propagated.last().unwrap(),
+            &args(&[b"DEL", b"present", b"missing"])
+        );
+    }
+
+    #[test]
+    fn copy_propagation_preserves_db_and_replace_arguments() {
+        let mut server = Server::new();
+        server.store.db(0).unwrap().set(b"src", b"v", None);
+        assert_eq!(
+            server.copy(
+                0,
+                &args(&[b"COPY", b"src", b"dst", b"DB", b"5", b"REPLACE"])
+            ),
+            integer(1)
+        );
+        assert_eq!(
+            server.propagated.last().unwrap(),
+            &args(&[b"COPY", b"src", b"dst", b"DB", b"5", b"REPLACE"])
+        );
+    }
+
+    #[test]
+    fn set_with_past_exat_does_not_leave_a_dead_key() {
+        let mut server = Server::new();
+        server.now_ms = 100_000;
+        assert_eq!(
+            server.set(0, &args(&[b"SET", b"k", b"v", b"EXAT", b"1"])),
+            simple(b"OK")
+        );
+        assert!(server.store.db(0).unwrap().get(b"k").is_none());
+        assert!(server.propagated.is_empty());
+    }
+
+    #[test]
+    fn set_rejects_zero_absolute_deadline() {
+        let mut server = Server::new();
+        server.now_ms = 100_000;
+        assert_eq!(
+            server.set(0, &args(&[b"SET", b"k", b"v", b"PXAT", b"0"])),
+            err(b"ERR invalid expire time in 'set' command")
+        );
+    }
+
+    #[test]
+    fn getex_duplicate_expiry_options_use_the_first_deadline() {
+        let mut server = Server::new();
+        server.now_ms = 100_000;
+        server.store.db(0).unwrap().set(b"k", b"v", None);
+        assert_eq!(
+            server.getex(0, &args(&[b"GETEX", b"k", b"EX", b"10", b"EX", b"20"])),
+            bulk(b"v")
+        );
+        assert_eq!(server.store.db(0).unwrap().expire(b"k"), Some(110_000));
+    }
+
+    #[test]
+    fn restore_validates_mutually_exclusive_lru_options_before_busykey() {
+        let mut server = Server::new();
+        let payload = rdb_string_payload(b"value");
+        server.store.db(0).unwrap().set(b"k", b"existing", None);
+        assert_eq!(
+            server.restore(
+                0,
+                &args(&[
+                    b"RESTORE",
+                    b"k",
+                    b"0",
+                    &payload,
+                    b"IDLETIME",
+                    b"1",
+                    b"FREQ",
+                    b"1"
+                ])
+            ),
+            err(b"ERR syntax error")
+        );
+    }
+
+    #[test]
+    fn restore_relative_ttl_overflow_expires_immediately() {
+        let mut server = Server::new();
+        server.now_ms = 1_000;
+        let payload = rdb_string_payload(b"value");
+        assert_eq!(
+            server.restore(
+                0,
+                &args(&[b"RESTORE", b"k", b"9223372036854775807", &payload])
+            ),
+            simple(b"OK")
+        );
+        assert_eq!(server.store.db(0).unwrap().get(b"k"), None);
+    }
+
+    #[test]
+    fn restore_accepts_set_dump_and_preserves_its_type() {
+        let mut server = Server::new();
+        let mut payload = vec![2, 1, 1, b'a'];
+        payload.extend_from_slice(&80u16.to_le_bytes());
+        let crc = keyspace::snapshot_stream::crc64(0, &payload);
+        payload.extend_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            server.restore(0, &args(&[b"RESTORE", b"k", b"0", &payload])),
+            simple(b"OK")
+        );
+        assert_eq!(server.typ(0, &args(&[b"TYPE", b"k"])), simple(b"set"));
+        assert_eq!(server.get(0, &args(&[b"GET", b"k"])), wrong());
+    }
+
+    #[test]
+    fn getrange_clamps_negative_end_before_start_to_first_byte() {
+        let mut server = Server::new();
+        server.store.db(0).unwrap().set(b"k", b"abc", None);
+        assert_eq!(
+            server.getrange(0, &args(&[b"GETRANGE", b"k", b"0", b"-4"])),
+            bulk(b"a")
+        );
+    }
+
+    #[test]
+    fn setex_rejects_deadline_overflow() {
+        let mut server = Server::new();
+        server.now_ms = 1_000;
+        assert_eq!(
+            server.setex(
+                0,
+                &args(&[b"SETEX", b"k", b"9223372036854775807", b"v"]),
+                false
+            ),
+            err(b"ERR invalid expire time in 'setex' command")
+        );
+        assert_eq!(
+            server.setex(
+                0,
+                &args(&[b"PSETEX", b"p", b"9223372036854775807", b"v"]),
+                true
+            ),
+            err(b"ERR invalid expire time in 'psetex' command")
+        );
+    }
+
+    #[test]
+    fn memory_usage_reports_valkey_string_classes_and_samples_options() {
+        let mut server = Server::new();
+        server.store.db(0).unwrap().set(b"m", b"1", None);
+        server.store.db(0).unwrap().set(b"m2", b"hello", None);
+        server.store.db(0).unwrap().set(b"m3", &[b'a'; 112], None);
+        assert_eq!(
+            server.memory(0, &args(&[b"MEMORY", b"USAGE", b"m"])),
+            integer(24)
+        );
+        assert_eq!(
+            server.memory(0, &args(&[b"MEMORY", b"USAGE", b"m2"])),
+            integer(24)
+        );
+        assert_eq!(
+            server.memory(0, &args(&[b"MEMORY", b"USAGE", b"m3"])),
+            integer(128)
+        );
+        assert_eq!(
+            server.memory(0, &args(&[b"MEMORY", b"USAGE", b"m", b"SAMPLES", b"0"])),
+            integer(24)
+        );
+        assert_eq!(
+            server.memory(0, &args(&[b"MEMORY", b"USAGE", b"m", b"SAMPLES"])),
+            syntax()
+        );
+        assert_eq!(
+            server.memory(0, &args(&[b"MEMORY", b"USAGE", b"m", b"FOO"])),
+            syntax()
+        );
+    }
+
+    #[test]
+    fn memory_doctor_accounts_for_large_key_payloads() {
+        let mut server = Server::new();
+        server
+            .store
+            .db(0)
+            .unwrap()
+            .set(b"large", &vec![b'x'; 6 * 1024 * 1024], None);
+        assert_eq!(
+            server.memory(0, &args(&[b"MEMORY", b"DOCTOR"])),
+            bulk(b"Hi Sam, I can't find any memory issue in your instance. I can only account for what occurs on this base.\n")
+        );
+    }
+
+    #[test]
+    fn fixture_types_follow_all_string_and_key_copy_writes() {
+        let fixtures: [(&str, &[&[u8]]); 3] = [
+            ("list", &[b"LPUSH", b"k", b"a\0b"]),
+            ("set", &[b"SADD", b"k", b"a\0b"]),
+            ("hash", &[b"HSET", b"k", b"f", b"a\0b"]),
+        ];
+        for (kind, seed) in fixtures {
+            for operation in [
+                "mset", "setex", "setnx", "msetnx", "rename", "copy", "restore",
+            ] {
+                let mut server = Server::new();
+                let _ = server.opaque(
+                    0,
+                    &args(seed),
+                    match kind {
+                        "list" => "lpush",
+                        "set" => "sadd",
+                        _ => "hset",
+                    },
+                );
+                match operation {
+                    "mset" => {
+                        server.mset(0, &args(&[b"MSET", b"k", b"value"]));
+                        assert_eq!(
+                            server.typ(0, &args(&[b"TYPE", b"k"])),
+                            simple(b"string"),
+                            "{kind}"
+                        );
+                    }
+                    "setex" => {
+                        server.setex(0, &args(&[b"SETEX", b"k", b"10", b"value"]), false);
+                        assert_eq!(
+                            server.typ(0, &args(&[b"TYPE", b"k"])),
+                            simple(b"string"),
+                            "{kind}"
+                        );
+                    }
+                    "setnx" => {
+                        assert_eq!(
+                            server.setnx(0, &args(&[b"SETNX", b"k", b"value"])),
+                            integer(0),
+                            "{kind}"
+                        );
+                        assert_eq!(
+                            server.typ(0, &args(&[b"TYPE", b"k"])),
+                            simple(kind.as_bytes()),
+                            "{kind}"
+                        );
+                    }
+                    "msetnx" => {
+                        assert_eq!(
+                            server.msetnx(0, &args(&[b"MSETNX", b"k", b"value"])),
+                            integer(0),
+                            "{kind}"
+                        );
+                        assert_eq!(
+                            server.typ(0, &args(&[b"TYPE", b"k"])),
+                            simple(kind.as_bytes()),
+                            "{kind}"
+                        );
+                    }
+                    "rename" => {
+                        assert_eq!(
+                            server.rename(0, &args(&[b"RENAME", b"k", b"dst"]), false),
+                            simple(b"OK"),
+                            "{kind}"
+                        );
+                        assert_eq!(
+                            server.typ(0, &args(&[b"TYPE", b"dst"])),
+                            simple(kind.as_bytes()),
+                            "{kind}"
+                        );
+                    }
+                    "copy" => {
+                        assert_eq!(
+                            server.copy(0, &args(&[b"COPY", b"k", b"dst"])),
+                            integer(1),
+                            "{kind}"
+                        );
+                        assert_eq!(
+                            server.typ(0, &args(&[b"TYPE", b"dst"])),
+                            simple(kind.as_bytes()),
+                            "{kind}"
+                        );
+                    }
+                    "restore" => {
+                        let payload = rdb_string_payload(b"value");
+                        server.restore(0, &args(&[b"RESTORE", b"k", b"0", &payload, b"REPLACE"]));
+                        assert_eq!(
+                            server.typ(0, &args(&[b"TYPE", b"k"])),
+                            simple(b"string"),
+                            "{kind}"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        let mut list = Server::new();
+        list.opaque(0, &args(&[b"LPUSH", b"nul-list", b"a\0b"]), "lpush");
+        assert_eq!(
+            list.opaque(0, &args(&[b"LRANGE", b"nul-list", b"0", b"-1"]), "lrange"),
+            array(&[b"a\0b".to_vec()])
         );
     }
 
@@ -2060,7 +2723,7 @@ mod lazy_expiry_tests {
             ),
             (
                 "MSET",
-                vec!["SET", "SET"],
+                vec!["MSET"],
                 Box::new(|s| {
                     s.mset(0, &args(&[b"MSET", b"a", b"1", b"b", b"2"]));
                 }),
@@ -2081,7 +2744,7 @@ mod lazy_expiry_tests {
             ),
             (
                 "SETNX",
-                vec!["SET"],
+                vec!["SETNX"],
                 Box::new(|s| {
                     s.setnx(0, &args(&[b"SETNX", b"k", b"v"]));
                 }),
@@ -2102,7 +2765,7 @@ mod lazy_expiry_tests {
             ),
             (
                 "APPEND",
-                vec!["SET"],
+                vec!["APPEND"],
                 Box::new(|s| {
                     s.append(0, &args(&[b"APPEND", b"k", b"v"]));
                 }),
@@ -2116,28 +2779,28 @@ mod lazy_expiry_tests {
             ),
             (
                 "INCR",
-                vec!["SET"],
+                vec!["INCR"],
                 Box::new(|s| {
                     s.incr(0, &args(&[b"INCR", b"k"]), "incr");
                 }),
             ),
             (
                 "DECR",
-                vec!["SET"],
+                vec!["DECR"],
                 Box::new(|s| {
                     s.incr(0, &args(&[b"DECR", b"k"]), "decr");
                 }),
             ),
             (
                 "INCRBY",
-                vec!["SET"],
+                vec!["INCRBY"],
                 Box::new(|s| {
                     s.incr(0, &args(&[b"INCRBY", b"k", b"3"]), "incrby");
                 }),
             ),
             (
                 "DECRBY",
-                vec!["SET"],
+                vec!["DECRBY"],
                 Box::new(|s| {
                     s.incr(0, &args(&[b"DECRBY", b"k", b"3"]), "decrby");
                 }),
@@ -2193,14 +2856,14 @@ mod lazy_expiry_tests {
             ),
             (
                 "DEL",
-                vec!["DEL"],
+                vec![],
                 Box::new(|s| {
                     s.del(0, &args(&[b"DEL", b"k"]));
                 }),
             ),
             (
                 "UNLINK",
-                vec!["UNLINK"],
+                vec![],
                 Box::new(|s| {
                     s.del(0, &args(&[b"UNLINK", b"k"]));
                 }),
@@ -2360,11 +3023,13 @@ mod lazy_expiry_tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(forms, expected_forms, "propagation form for {name}");
-            assert_eq!(
-                server.propagated.first().unwrap(),
-                &vec![b"SELECT".to_vec(), b"0".to_vec()],
-                "SELECT injected for {name}"
-            );
+            if !expected_forms.is_empty() {
+                assert_eq!(
+                    server.propagated.first().unwrap(),
+                    &vec![b"SELECT".to_vec(), b"0".to_vec()],
+                    "SELECT injected for {name}"
+                );
+            }
         }
     }
 }

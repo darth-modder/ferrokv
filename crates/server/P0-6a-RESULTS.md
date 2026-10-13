@@ -26,3 +26,41 @@ The strict score uses all 250 rows in `p0-6-scope.txt`; every one of the 18 pre-
 - `git diff --check`: pass.
 
 No commit was made.
+
+## Phase 2c follow-up (2026-10-13)
+
+The phase 2c worktree includes additional fixes for hostile RESTORE allocation,
+active expiry scheduling, propagation forms, close-path reply flushing, fixture
+type metadata, INCRBYFLOAT parsing, DUMP LZF parity, MEMORY command handling,
+and read-all / durability / write-all network ordering. Evidence and logs are
+under `artifacts/p0-6a/phase2c/`.
+
+- Reviewer probes p1, p2, p3, p4, and p7: 0 exact reply differences on the
+  rerun. p5: 2 differences (INFO server and CLIENT LIST). p6: 2 differences
+  (MEMORY DOCTOR and unimplemented MEMORY STATS). DUMP/RESTORE hostile-length
+  probe, QUIT/protocol-error close probe, and 100k-command/50 MB pipeline probe
+  passed. `exp_probe.py` timed out because it sends 300k requests before
+  reading replies; it does not exercise a concurrent reader.
+- INCRBYFLOAT golden corpus: 10,000 random and mutated strings, 0 reply
+  differences. RESTORE fuzz: 85,124 random/mutated payloads over 65 seconds,
+  peak RSS 4,404 KiB, with no panic or abort.
+- Workspace clippy and nextest pass on phase 2c after the final DEL propagation fix (124 tests); server tests pass
+  50/50. `cargo fmt --all` was run.
+- Current benchmark results are in the phase 2c report. FerroKV meets the
+  0.8× target on all rows except SET with pipeline 1 (0.774×). `perf` sampling
+  is blocked by `perf_event_paranoid=4`; a successful profile and root cause
+  are still outstanding.
+- Not accepted: the new 300k / 60-seed differential and replication-stream
+  replay differential have not been completed. The old 300,060-command phase
+  2b run is not valid for this gate because its exclusions were too broad.
+  Current strict score was not rerun; phase 2b scores are historical only.
+  Exact full MEMORY USAGE parity, MEMORY DOCTOR/STATS parity, full reviewer
+  probe pass, and all other open items are listed in the phase 2c report.
+
+- Live H1 probe follow-up: fixed mixed `DEL existing missing` to propagate its
+  original arguments when at least one key is removed; all-missing DEL still
+  emits no stream operation. The targeted regression passes. A deterministic
+  29-command stream probe showed only heartbeat PING window differences after
+  this fix; the randomized replay differential remains open.
+
+No phase 2c acceptance claim is made.
