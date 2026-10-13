@@ -168,3 +168,183 @@ T-state exactly once under forced expand, shrink, compaction and table swap. One
 for the architect: the item-7 flush is technically a sink-buffer change, adjacent to the P0-5b-2
 pacing work; it was required to make any failure path terminate. The `--pin` writer pinning uses
 a `/proc` TID lookup because the library does not expose per-writer affinity.
+
+## P0-5b-2: pacing and measurements
+
+Protocol: `vault/02 Architecture/Benchmark Protocol.md` v1. Base engine commit `a9c3c1e`.
+Stage 1 started: adding a bounded bucket-step API and replacing the harness's 1 ms cadence
+with idle-first slices and a parameterized progress floor. All data for this stage will be
+written under `artifacts/p0-5b/`; no benchmark result is claimed yet.
+
+Stage 2 implementation in progress: `ValueRef` sends borrowed bytes directly to stream
+framing; an overwritten or deleted Raw SDS is detached and handed to the writer. A moved
+record flushes earlier pending bytes before its own header and SDS. Its allocation size is
+charged to `SnapshotBuffer` until the writer frees it; abort drains the queue. A separate
+hard cap fails the sink and makes the executor abort. Focused tests and Miri remain pending.
+
+The first focused release suite passed 11/11, including moved-SDS abort accounting and cap
+abort cleanup. A later small integer-framing test and the burst-arrival hygiene changes
+require the final full rerun. The first `check.sh` pass reached Miri property tests after fmt,
+Clippy and nextest passed; its final result is still pending at this stage.
+
+Stage 3 harness implementation: Poisson batch arrivals of 64–256 operations replace the
+constant-gap source. `snapshot_step_slice` visits at most three bucket batches within a
+parameterized slice (10/20/50 µs); idle slack is used first and a parameterized floor (at
+least 5%) provides progress under saturation. Pre-repetition logs include load, swap, MHz,
+and MemAvailable; the harness waits for load <0.5, and discards a frequency-drop or
+swap-growth-disturbed repetition. CSV now includes traversal duty and full
+snapshot duration. Measurements remain pending.
+
+`check-pre-final.log` ended `check.sh: ALL PASSED`: Miri's two property tests and all
+12 snapshot-stream tests passed (including hard cap, moved abort, and integer framing).
+The harness received further quiet-machine and paired-baseline edits during that run, so a
+final full rerun is required before benchmark measurements.
+
+Machine note (01:02 UTC): `free -h` showed 7.2 GiB RAM, 5.4 GiB available, and 962 MiB
+swap already used before any benchmark. The brief permits recording nonzero swap when it
+cannot be cleared. The harness now records starting swap and rejects a rep if it grows by
+more than 64 MiB; it still requires load <0.5 and at least 1 GB available. This change
+landed during the second check and requires one more final `check.sh` run.
+The harness now also treats a failed executor or writer affinity call as an error and waits
+briefly for the writer TID to appear, so a requested pinned cell cannot silently run unpinned.
+
+The final `engine/scripts/check.sh` rerun ended `check.sh: ALL PASSED` in
+`artifacts/p0-5b/check-final.log` before any long measurement. It included 13/13 snapshot
+stream tests under Miri and all release nextest suites. No code changed afterward.
+
+### Stage 4: 1 GB, 20 µs slices (completed)
+
+`artifacts/p0-5b/dataset1-s20-w2/` contains the CSV, machine observations, run log and
+summary. Command: `timeout 7500 bash artifacts/p0-5b/run_rust_group.sh dataset1 8620690 20`.
+All 12 streams passed the T-state exactly-once verifier; no repetition was discarded. The
+executor was pinned to CPU 0, writer to its SMT sibling CPU 2. The configured progress floor
+was 5%; reported duty is traversal time divided by the full snapshot window, including writer
+completion. The dataset is 1,000,000,040 logical bytes. Values below are medians of three
+paired repetitions; latencies are p50/p99/p99.9/max in µs and peak buffer uses decimal MB.
+
+| Load | Baseline p50/p99/p99.9/max | Snapshot p50/p99/p99.9/max | Paired p99 ratio | Throughput ratio | Baseline/snapshot ops/s | Duty % | Snapshot s | Peak buffer MB | Original gate | Restated gate |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|---|
+| 50% | 102.911/3901.439/8429.567/9150.463 | 148.991/1323.007/2715.647/5685.247 | 0.34× | 1.01× | 522,699/519,912 | 18.73 | 28.21 | 9.11 | PASS | PASS |
+| 70% | 124.031/635.903/1329.151/1907.711 | 1055916.031/1788870.655/1795162.111/1798307.839 | 2831.36× | 0.99× | 727,777/720,426 | 6.83 | 76.02 | 5.03 | FAIL | FAIL |
+| 90% | 413.183/15081.471/17432.575/18022.399 | 13295943.679/15216934.911/15225323.519/15225323.519 | 958.92× | 0.89× | 926,713/826,061 | 4.82 | 113.90 | 3.98 | FAIL | FAIL |
+| Max | 0.676/1.803/8.879/240.511 | 0.801/6.335/18.719/563.711 | 3.52× | 0.76× | 1,102,803/824,853 | 4.94 | 110.05 | 2.31 | FAIL | PASS |
+
+The 70% and 90% open-loop sources accumulated seconds of backlog, while 50% stayed below
+its own baseline p99. The max-rate original gate fails p99, but the +100 µs restatement
+passes. The machine began this group with 894 MiB swap already in use; it rose by about
+22 MiB during the group, below the 64 MiB per-repetition discard threshold. Available
+memory remained above 4.2 GB in the sampled run log. No Valkey comparison or 16 GB
+projection is inferred from this single group.
+
+The stopped `artifacts/p0-5b/dataset1-s10-w2/` run has **rep 1 only** and is
+partial. Its 3 s baselines and CPU 2 writer placement share the confounds
+diagnosed below; it is retained as raw data and excluded from final medians.
+
+### Addendum diagnostics (2026-10-12)
+
+**D1, long max-rate baseline.** With 8,620,690 keys on CPU 0, the first 3.001 s
+delivered 1,312,963 ops/s; the full 110.000 s delivered 1,467,422 ops/s
+(161,416,411 operations). CPU 0's `scaling_cur_freq`, sampled every 5 s,
+stayed at about 2.0–2.1 GHz, and successive 5 s rates after warmup were
+1.44–1.50 million ops/s. This run shows no sustained thermal decline; the
+short baseline actually understated the long-run rate by 10.5%. The earlier
+3 s baselines are still incomparable to full snapshot windows. Raw timeline:
+`artifacts/p0-5b/diagnostics/d1/run.log`.
+
+**D2, writer placement (one max-rate snapshot each, 1 GB, 20 µs).** Every
+on-disk stream passed exactly-once verification. CPU 0 was pinned for all runs;
+"unpinned" below refers to the writer. The 5 s rates and CPU 0 frequencies are
+in each run's `run.log` under `artifacts/p0-5b/diagnostics/`.
+
+| Writer | Ops/s | Snapshot s | p99 µs | Duty % | Median 5 s CPU 0 MHz | Peak buffer MB |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU 1 (other core) | 1,180,113 | 83.44 | 4.295 | 4.65 | 2,350 | 0.22 |
+| CPU 2 (SMT sibling) | 915,421 | 105.78 | 6.419 | 4.84 | 2,400 | 8.37 |
+| Unpinned | 891,853 | 81.52 | 12.015 | 4.76 | 2,400 | 1.51 |
+
+CPU 1 improved snapshot-mode throughput by 29% over CPU 2 despite a slightly
+lower sampled CPU 0 clock. Select CPU 1 for the corrected matrix. The duration
+of the unpinned run was shorter despite its lower ops/s, so duration alone does
+not identify capacity in these independently mutated datasets.
+
+**D3, discarding in-memory sink.** With no writer thread or stream I/O, the
+same max-rate traversal finished in 44.45 s at 1,395,652 ops/s, p99 3.095 µs,
+5.00% traversal duty, and median 5 s CPU 0 frequency 2,100 MHz. This is 95%
+of D1's long baseline capacity and 18% faster than D2's CPU 1 writer run;
+the executor-side hook, version checks and traversal alone do not explain the
+CPU 2 loss. This sink drops moved values on the executor, so it is a diagnostic
+ablation, not a durability measurement. Raw timeline:
+`artifacts/p0-5b/diagnostics/d3/run.log`.
+
+### Corrected reduced matrix: 1 GB, 20 µs
+
+`check-final2.log` ended `check.sh: ALL PASSED` after the diagnostic and
+paired-window harness edits. The writer was pinned to CPU 1. Each of these
+12 on-disk snapshots passed the T-state exactly-once verifier. Baseline and
+snapshot windows were matched within 1 µs for each pair; no repetition was
+discarded. Numbers are medians of three paired repetitions, with latency in
+µs, peak `SnapshotBuffer` in decimal MB, and ratios computed pairwise.
+Five-second CPU 0 MHz and ops/s timelines, pre-run hygiene, and throttle flags
+are in `artifacts/p0-5b/dataset1-s20-w1/run.log` and the CSV.
+
+| Load | Baseline p50/p99/p99.9/max | Snapshot p50/p99/p99.9/max | p99 ratio | Throughput ratio | Base/snap ops/s | Duty % | Snapshot s | Peak MB | Original | Restated |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|---|
+| 50% | 100.991/468.479/790.527/2791.423 | 115.711/673.279/1184.767/2648.063 | 1.38× | 1.00× | 553,762/553,761 | 18.17 | 27.36 | 8.44 | PASS | PASS |
+| 70% | 127.743/785.407/8052.735/13418.495 | 179.455/3446.783/19726.335/24264.703 | 3.13× | 1.00× | 778,209/778,209 | 15.29 | 31.10 | 9.59 | FAIL | FAIL |
+| 90% | 229.887/12984.319/25477.119/27639.807 | 1129.471/262668.287/272105.471/275513.343 | 5.60× | 1.00× | 989,841/989,841 | 8.02 | 53.76 | 8.44 | FAIL | FAIL |
+| Max | 0.658/1.504/8.119/439.039 | 0.677/5.551/11.463/357.631 | 3.69× | 0.92× | 1,158,241/1,062,355 | 4.91 | 89.54 | 2.24 | FAIL | PASS |
+
+The 70% p99 was variable: one repetition reached 78 ms despite a matched
+baseline, while the other two were much lower. The 90% source built backlog
+in two repetitions; in the third its p99 was 263 ms. The paired windows and
+CPU 1 writer remove the diagnosed confounds but do not make the 70% gate pass.
+
+At 1 GB / 70% / 10 µs, the three valid pairs (including a separately retried
+third pair) had median baseline p99 696.831 µs, snapshot p99 1577.983 µs,
+pairwise p99 ratio 2.26×, throughput ratio 1.00×, duty 13.03%, duration
+28.47 s, and peak buffer 8.65 MB: both gate readings FAIL. The original
+third repetition stopped after ten minutes without load <0.5; a first retry
+was discarded when swap grew >64 MiB. The retained combined CSV is
+`artifacts/p0-5b/dataset1-s10-w1/measurements-combined.csv`; the stopped and
+discarded logs remain in their original directories.
+
+At 1 GB / 70% / 50 µs, three verified pairs gave median baseline p99
+685.055 µs, snapshot p99 5476.351 µs, pairwise p99 ratio 7.99×,
+throughput ratio 1.00×, duty 12.48%, duration 28.63 s and peak buffer
+8.69 MB: both gate readings FAIL. Raw data is in
+`artifacts/p0-5b/dataset1-s50-w1/`.
+
+### Corrected reduced matrix: 2 GB, 20 µs
+
+All nine retained on-disk snapshots passed the T-state exactly-once verifier.
+The first max-rate attempt was discarded for >64 MiB swap growth; the next
+three cells of repetition 1 were valid. The initial group then timed out
+waiting for load <0.5 before repetition 2. Two valid repetitions were run in
+`dataset2-s20-w1-retry/` and renumbered into
+`artifacts/p0-5b/dataset2-s20-w1/measurements-combined.csv`. Every retained
+baseline matched its snapshot window. Latencies below are µs, buffer peaks
+are decimal MB, and figures are medians of three paired repetitions.
+
+| Load | Baseline p50/p99/p99.9/max | Snapshot p50/p99/p99.9/max | p99 ratio | Throughput ratio | Base/snap ops/s | Duty % | Snapshot s | Peak MB | Original | Restated |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|---|
+| 50% | 102.655/491.007/839.679/2738.175 | 137.087/994.815/167116.799/179306.495 | 1.57× | 1.00× | 531,355/531,354 | 25.60 | 49.04 | 9.26 | PASS | PASS |
+| 70% | 136.575/751.615/1857.535/6123.519 | 243.711/2275.327/22298.623/40075.263 | 3.03× | 1.00× | 745,553/745,552 | 17.57 | 52.69 | 9.22 | FAIL | FAIL |
+| Max | 0.682/1.586/8.255/458.239 | 0.717/5.919/12.031/447.231 | 3.73× | 0.90× | 1,120,045/1,011,419 | 4.94 | 186.37 | 5.24 | FAIL | PASS |
+
+The first valid 50% baseline had a 5.29 s p99 and the first valid 70%
+snapshot had a 2.69 s p99; the medians reflect the other two repetitions.
+These tails are retained in raw data as evidence of run-to-run variability.
+
+### Large-value SET stall (1 GB base, writer CPU 1)
+
+Three repetitions per size in `artifacts/p0-5b/stall-w1/`; medians below.
+The hook moved the old Raw SDS to the writer and was far below the 10 ms
+required limit at 256 MiB. `replace_ms` still includes allocation and copying
+the new value on the executor.
+
+| Value MiB | Hook ms | Replace ms | Whole SET ms | Peak buffer MiB |
+|---:|---:|---:|---:|---:|
+| 16 | 0.007 | 16.821 | 16.828 | 16.00 |
+| 64 | 0.009 | 69.781 | 69.790 | 64.00 |
+| 128 | 0.010 | 140.859 | 140.870 | 128.00 |
+| 256 | 0.010 | 276.313 | 276.327 | 256.00 |

@@ -1,7 +1,7 @@
 mod entry;
 pub mod snapshot_stream;
 mod table;
-pub use entry::Encoding;
+pub use entry::{Encoding, RawValue};
 use entry::{EntryPtr, normalize_expire};
 use table::HashTable;
 pub use table::ResizePolicy;
@@ -14,8 +14,31 @@ pub struct Record {
     pub expire: Option<i64>,
 }
 
+pub enum ValueRef<'a> {
+    Bytes(&'a [u8]),
+    Integer(i64),
+    Moved(RawValue),
+}
+impl ValueRef<'_> {
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Bytes(v) => v.to_vec(),
+            Self::Integer(v) => v.to_string().into_bytes(),
+            Self::Moved(v) => v.bytes().to_vec(),
+        }
+    }
+}
+
 pub trait SnapshotSink {
     fn record(&mut self, record: Record);
+    fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
+        self.record(Record {
+            db,
+            key: key.to_vec(),
+            value: value.into_bytes(),
+            expire,
+        });
+    }
     fn backpressured(&self) -> bool {
         false
     }
@@ -76,13 +99,16 @@ impl Db {
     pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         self.keys.get(key).map(EntryPtr::value)
     }
+    pub fn get_ref(&mut self, key: &[u8]) -> Option<&[u8]> {
+        self.keys.get(key).and_then(EntryPtr::value_bytes)
+    }
     pub fn expire(&mut self, key: &[u8]) -> Option<i64> {
         self.keys.get(key).and_then(EntryPtr::expire)
     }
     pub fn encoding(&mut self, key: &[u8]) -> Option<Encoding> {
         self.keys.get(key).map(EntryPtr::encoding)
     }
-    fn record_before_write(&mut self, entry: EntryPtr) {
+    fn record_before_write(&mut self, entry: EntryPtr, move_value: bool) {
         if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
             self.abort_snapshot();
             return;
@@ -90,12 +116,16 @@ impl Db {
         if let Some(s) = &mut self.snapshot
             && entry.version() < s.epoch
         {
-            s.sink.record(Record {
-                db: 0,
-                key: entry.key().to_vec(),
-                value: entry.value(),
-                expire: entry.expire(),
-            });
+            let value = if move_value {
+                entry.detach_raw().map(|raw| {
+                    self.entry_bytes -= raw.allocation_bytes();
+                    ValueRef::Moved(raw)
+                })
+            } else {
+                None
+            };
+            let value = value.unwrap_or_else(|| entry.value_ref());
+            s.sink.record_raw(0, entry.key(), value, entry.expire());
             entry.set_version(s.epoch);
         }
     }
@@ -122,7 +152,7 @@ impl Db {
         // membership in `expires` is `expire().is_some()` on the normalised value.
         let expire = normalize_expire(expire);
         if let Some(old) = self.keys.get(key) {
-            self.record_before_write(old);
+            self.record_before_write(old, true);
             let removed = self.remove_entry(key).expect("entry still present");
             // SAFETY: both indexes no longer contain the old pointer.
             unsafe {
@@ -142,11 +172,45 @@ impl Db {
         }
         self.debug_check_expires();
     }
+    /// Benchmark hook/replace split for SET of an existing entry.
+    pub fn set_timed(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        expire: Option<i64>,
+    ) -> (std::time::Duration, std::time::Duration) {
+        let expire = normalize_expire(expire);
+        let hook_start = std::time::Instant::now();
+        let old = self.keys.get(key);
+        if let Some(old) = old {
+            self.record_before_write(old, true);
+        }
+        let hook = hook_start.elapsed();
+        let replace_start = std::time::Instant::now();
+        if old.is_some() {
+            let removed = self.remove_entry(key).expect("entry still present");
+            // SAFETY: both table indexes no longer hold this entry pointer.
+            unsafe { removed.destroy() };
+        }
+        let e = EntryPtr::new(
+            key,
+            value,
+            expire,
+            self.snapshot.as_ref().map_or(0, |s| s.epoch),
+        );
+        self.entry_bytes += e.allocation_bytes();
+        self.keys.insert(e);
+        if expire.is_some() {
+            self.expires.insert(e);
+        }
+        self.debug_check_expires();
+        (hook, replace_start.elapsed())
+    }
     pub fn delete(&mut self, key: &[u8]) -> bool {
         let Some(old) = self.keys.get(key) else {
             return false;
         };
-        self.record_before_write(old);
+        self.record_before_write(old, true);
         let removed = self.remove_entry(key).expect("entry still present");
         // SAFETY: both indexes no longer contain this pointer.
         unsafe {
@@ -163,7 +227,7 @@ impl Db {
         if old.expire() == expire {
             return true;
         }
-        self.record_before_write(old);
+        self.record_before_write(old, false);
         if old.set_expire_in_place(expire) {
             if old.expire().is_some() {
                 if self.expires.get(key).is_none() {
@@ -219,12 +283,7 @@ impl Db {
         let s = self.snapshot.as_mut().expect("active snapshot");
         for e in to_record {
             if e.version() < s.epoch {
-                s.sink.record(Record {
-                    db: 0,
-                    key: e.key().to_vec(),
-                    value: e.value(),
-                    expire: e.expire(),
-                });
+                s.sink.record_raw(0, e.key(), e.value_ref(), e.expire());
                 e.set_version(s.epoch);
             }
         }
@@ -257,6 +316,29 @@ impl Db {
                 return false;
             }
         }
+    }
+    /// Advance at most `buckets` scan batches, stopping at the supplied deadline.
+    /// Each batch is atomic because scheme C must mark its entries as visited together.
+    pub fn snapshot_step_slice(&mut self, deadline: std::time::Instant, buckets: usize) -> bool {
+        for _ in 0..buckets.max(1) {
+            let Some(s) = &self.snapshot else {
+                return false;
+            };
+            if s.sink.failed() {
+                self.abort_snapshot();
+                return false;
+            }
+            if s.finished {
+                return false;
+            }
+            if s.sink.backpressured() || std::time::Instant::now() >= deadline {
+                return true;
+            }
+            if !self.snapshot_step() {
+                return false;
+            }
+        }
+        true
     }
     pub fn snapshot_backpressured(&self) -> bool {
         self.snapshot

@@ -1,5 +1,39 @@
+use crate::ValueRef;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::ptr::{self, NonNull};
+
+/// An SDS allocation detached from an entry. Its layout is retained for a writer-thread free.
+pub struct RawValue {
+    ptr: NonNull<u8>,
+    len: usize,
+    alloc: usize,
+}
+// SAFETY: RawValue exclusively owns its detached allocation; after detachment the entry
+// holds a null pointer and the writer is the only thread that reads or frees these bytes.
+unsafe impl Send for RawValue {}
+impl RawValue {
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: ptr is a live SDS allocation owned by self, with len bytes after its header.
+        unsafe { read_sds(self.ptr.as_ptr()).0 }
+    }
+    pub fn allocation_bytes(&self) -> usize {
+        self.alloc
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+impl Drop for RawValue {
+    fn drop(&mut self) {
+        let layout = Layout::from_size_align(sds_size(self.len, false), 8).expect("value layout");
+        // SAFETY: ptr came from EntryPtr::new with precisely this SDS layout, and self is
+        // its sole owner after EntryPtr::detach_raw replaced the entry pointer with null.
+        unsafe { dealloc(self.ptr.as_ptr(), layout) };
+    }
+}
 
 const EXPIRE: u64 = 1 << 32;
 const EMBED: u64 = 1 << 34;
@@ -264,6 +298,54 @@ impl EntryPtr {
             }
         }
     }
+    pub fn value_bytes<'a>(self) -> Option<&'a [u8]> {
+        match self.encoding() {
+            Encoding::Int => None,
+            Encoding::Raw => {
+                // SAFETY: the raw SDS remains owned by the live entry during the borrow.
+                let p = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) };
+                if p.is_null() {
+                    None
+                } else {
+                    Some(unsafe { read_sds(p).0 })
+                }
+            }
+            Encoding::Embstr => {
+                // SAFETY: the embedded SDS remains inside the live entry during the borrow.
+                let sds = unsafe { self.tail().add(1 + sds_size(self.key().len(), true)) };
+                Some(unsafe { read_sds(sds).0 })
+            }
+        }
+    }
+    pub fn value_ref<'a>(self) -> ValueRef<'a> {
+        if let Some(bytes) = self.value_bytes() {
+            return ValueRef::Bytes(bytes);
+        }
+        // SAFETY: only integer encodings lack a borrowed byte slice at this call site;
+        // the integer word is inside the live entry allocation.
+        let n = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<i64>()) };
+        ValueRef::Integer(n)
+    }
+    pub fn detach_raw(self) -> Option<RawValue> {
+        if self.encoding() != Encoding::Raw {
+            return None;
+        }
+        // SAFETY: the entry is live and the executor has exclusive mutation access.
+        let p = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) };
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: p points to the raw SDS and its header gives its exact allocation layout.
+        let len = unsafe { read_hdr(p).1 };
+        let layout = Layout::from_size_align(sds_size(len, false), 8).expect("value layout");
+        // SAFETY: nulling the entry's pointer transfers sole ownership to RawValue.
+        unsafe { ptr::write_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>(), ptr::null_mut()) };
+        Some(RawValue {
+            ptr: NonNull::new(p).expect("live raw SDS"),
+            len,
+            alloc: alloc_acct::usable_size(layout),
+        })
+    }
     pub fn expire(self) -> Option<i64> {
         if self.bits() & EXPIRE == 0 {
             return None;
@@ -298,8 +380,10 @@ impl EntryPtr {
     pub fn allocation_bytes(self) -> usize {
         let mut bytes =
             alloc_acct::usable_size(Layout::from_size_align(self.size(), 8).expect("entry layout"));
-        if self.encoding() == Encoding::Raw {
-            let n = sds_size(self.value().len(), false);
+        if self.encoding() == Encoding::Raw
+            && let Some(value) = self.value_bytes()
+        {
+            let n = sds_size(value.len(), false);
             bytes += alloc_acct::usable_size(Layout::from_size_align(n, 8).expect("value layout"));
         }
         bytes
@@ -333,11 +417,12 @@ impl EntryPtr {
         if self.encoding() == Encoding::Raw {
             // SAFETY: raw encoding owns this SDS allocation.
             let p = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) };
-            let vl = Layout::from_size_align(sds_size(self.value().len(), false), 8)
-                .expect("value layout");
-            // SAFETY: pointer and layout match the raw-value allocation.
-            unsafe {
-                dealloc(p, vl);
+            if !p.is_null() {
+                // SAFETY: p is the live raw SDS held by this entry.
+                let len = unsafe { read_hdr(p).1 };
+                let vl = Layout::from_size_align(sds_size(len, false), 8).expect("value layout");
+                // SAFETY: pointer and layout match the raw-value allocation.
+                unsafe { dealloc(p, vl) };
             }
         }
         // SAFETY: pointer and layout match the entry allocation.

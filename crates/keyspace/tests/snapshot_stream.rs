@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 use alloc_acct::{Category, category_bytes};
-use keyspace::snapshot_stream::{ExpectedState, crc64, crc64_bytewise, load, verify_exact, writer};
+use keyspace::snapshot_stream::{
+    ExpectedState, crc64, crc64_bytewise, load, verify_exact, writer, writer_with_cap,
+};
 use keyspace::{Db, Record, ResizePolicy, SnapshotSink};
 use proptest::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -484,4 +486,86 @@ fn snapshot_buffer_accounting_returns_to_baseline() {
     assert!(handle.wait().is_err());
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
     assert!(!path.exists());
+}
+
+#[test]
+fn moved_raw_value_is_freed_on_abort() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let mut db = Db::new();
+    let large = vec![b'a'; 256 * 1024];
+    db.set(b"raw", &large, None);
+    let entry_before = db.memory().entry;
+    let path = artifact_path("moved-abort");
+    let (sink, handle) = writer(&path, 4096).expect("writer");
+    db.start_snapshot(sink);
+    db.set(b"raw", b"new", None);
+    assert!(db.memory().entry < entry_before);
+    assert!(handle.peak_bytes() >= large.len());
+    db.abort_snapshot();
+    assert!(handle.wait().is_err());
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    assert!(!path.exists());
+}
+
+#[test]
+fn moved_raw_value_completes_after_selectdb() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let mut db = Db::new();
+    db.set(b"small", b"first", None);
+    let old = vec![b'a'; 4096];
+    db.set(b"raw", &old, Some(77));
+    let expected = ExpectedState::from([
+        ((0, b"small".to_vec()), (b"first".to_vec(), None)),
+        ((0, b"raw".to_vec()), (old, Some(77))),
+    ]);
+    let path = artifact_path("moved-complete");
+    let (sink, handle) = writer(&path, 1024).expect("writer");
+    db.start_snapshot(sink);
+    db.set(b"raw", b"replacement", None);
+    db.finish_snapshot();
+    handle.wait().expect("write complete");
+    verify_exact(&load(&path).expect("load"), &expected).expect("moved record order");
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    std::fs::remove_file(path).expect("remove snapshot");
+}
+
+#[test]
+fn hard_cap_aborts_and_frees_moved_value() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let mut db = Db::new();
+    db.set(b"raw", &vec![b'a'; 256 * 1024], None);
+    let path = artifact_path("cap-abort");
+    let (sink, handle) = writer_with_cap(&path, 4096, 64 * 1024).expect("writer");
+    db.start_snapshot(sink);
+    db.set(b"raw", b"new", None);
+    assert!(handle.failed(), "moved value exceeds hard cap");
+    assert!(!db.snapshot_step_budget(Duration::from_millis(1)));
+    assert!(handle.wait().is_err());
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    assert!(!path.exists());
+}
+
+#[test]
+fn integer_records_roundtrip_without_heap_framing() {
+    let _guard = serial();
+    let mut db = Db::new();
+    let mut expected = ExpectedState::new();
+    for (key, value) in [
+        (b"min".as_slice(), i64::MIN.to_string()),
+        (b"max".as_slice(), i64::MAX.to_string()),
+        (b"zero".as_slice(), "0".to_owned()),
+    ] {
+        db.set(key, value.as_bytes(), None);
+        expected.insert((0, key.to_vec()), (value.into_bytes(), None));
+    }
+    let path = artifact_path("integer-records");
+    let (sink, handle) = writer(&path, 4096).expect("writer");
+    db.start_snapshot(sink);
+    db.finish_snapshot();
+    handle.wait().expect("write complete");
+    verify_exact(&load(&path).expect("load"), &expected).expect("integer values");
+    std::fs::remove_file(path).expect("remove snapshot");
 }

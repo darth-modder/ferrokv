@@ -1,7 +1,7 @@
 //! Fork-free scheme-C snapshot stream. Records are length-prefixed and checksummed
 //! with the CRC64/Jones variant used by Valkey. The format is deliberately small;
 //! it is not an RDB file.
-use crate::{Record, SnapshotSink};
+use crate::{RawValue, Record, SnapshotSink, ValueRef};
 use alloc_acct::{Category, charge, discharge};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, remove_file};
@@ -80,8 +80,20 @@ pub fn crc64(mut crc: u64, bytes: &[u8]) -> u64 {
     crc
 }
 
+enum Chunk {
+    Bytes(Vec<u8>),
+    Moved { header: Vec<u8>, value: RawValue },
+}
+impl Chunk {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Bytes(v) => v.len(),
+            Self::Moved { header, value } => header.len() + value.allocation_bytes(),
+        }
+    }
+}
 struct Queue {
-    chunks: VecDeque<Vec<u8>>,
+    chunks: VecDeque<Chunk>,
     done: Option<bool>,
 }
 struct Shared {
@@ -91,6 +103,7 @@ struct Shared {
     peak: AtomicUsize,
     error: Mutex<Option<String>>,
     failed: std::sync::atomic::AtomicBool,
+    hard_cap: usize,
 }
 impl Shared {
     /// Lock the queue, treating a poisoned mutex (a writer panic while holding it) as a
@@ -117,20 +130,25 @@ impl Shared {
     pub fn is_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
-    fn enqueue(&self, bytes: Vec<u8>) {
-        let len = bytes.len();
+    fn enqueue(&self, chunk: Chunk) {
+        let len = chunk.bytes();
+        if self.bytes.load(Ordering::Acquire).saturating_add(len) > self.hard_cap {
+            self.fail("snapshot hard buffer cap exceeded");
+            return;
+        }
         charge(Category::SnapshotBuffer, len);
         let now = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
         self.peak.fetch_max(now, Ordering::Relaxed);
-        self.lock_queue().chunks.push_back(bytes);
+        self.lock_queue().chunks.push_back(chunk);
         self.wake.notify_one();
     }
     fn complete(&self, success: bool) {
         let mut queue = self.lock_queue();
         if !success {
             for chunk in queue.chunks.drain(..) {
-                self.bytes.fetch_sub(chunk.len(), Ordering::Relaxed);
-                discharge(Category::SnapshotBuffer, chunk.len());
+                let len = chunk.bytes();
+                self.bytes.fetch_sub(len, Ordering::Relaxed);
+                discharge(Category::SnapshotBuffer, len);
             }
         }
         queue.done = Some(success);
@@ -148,7 +166,8 @@ pub struct StreamSink {
 impl StreamSink {
     fn flush_pending(&mut self) {
         if !self.pending.is_empty() {
-            self.shared.enqueue(std::mem::take(&mut self.pending));
+            self.shared
+                .enqueue(Chunk::Bytes(std::mem::take(&mut self.pending)));
         }
     }
     fn append(&mut self, payload: &[u8]) {
@@ -168,21 +187,79 @@ impl StreamSink {
 }
 impl SnapshotSink for StreamSink {
     fn record(&mut self, record: Record) {
-        if self.db != Some(record.db) {
-            let mut select = vec![1];
-            select.extend_from_slice(&record.db.to_le_bytes());
-            self.append(&select);
-            self.db = Some(record.db);
+        self.record_raw(
+            record.db,
+            &record.key,
+            ValueRef::Bytes(&record.value),
+            record.expire,
+        );
+    }
+    fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
+        if self.failed() {
+            return;
         }
-        let mut payload = Vec::with_capacity(1 + 1 + 8 + 8 + record.key.len() + record.value.len());
-        payload.push(2); // string record
-        payload.push(u8::from(record.expire.is_some()));
-        payload.extend_from_slice(&record.expire.unwrap_or_default().to_le_bytes());
-        payload.extend_from_slice(&(record.key.len() as u64).to_le_bytes());
-        payload.extend_from_slice(&(record.value.len() as u64).to_le_bytes());
-        payload.extend_from_slice(&record.key);
-        payload.extend_from_slice(&record.value);
-        self.append(&payload);
+        if self.db != Some(db) {
+            let mut select = [0u8; 5];
+            select[0] = 1;
+            select[1..].copy_from_slice(&db.to_le_bytes());
+            self.append(&select);
+            self.db = Some(db);
+        }
+        let mut integer = [0u8; 20];
+        let bytes = match &value {
+            ValueRef::Bytes(v) => *v,
+            ValueRef::Integer(n) => {
+                let mut unsigned = n.unsigned_abs();
+                let mut at = integer.len();
+                loop {
+                    at -= 1;
+                    integer[at] = b'0' + (unsigned % 10) as u8;
+                    unsigned /= 10;
+                    if unsigned == 0 {
+                        break;
+                    }
+                }
+                if *n < 0 {
+                    at -= 1;
+                    integer[at] = b'-';
+                }
+                &integer[at..]
+            }
+            ValueRef::Moved(_) => &[],
+        };
+        let value_len = match &value {
+            ValueRef::Moved(v) => v.len(),
+            _ => bytes.len(),
+        };
+        let payload_len = 26usize + key.len() + value_len;
+        let mut header = [0u8; 34];
+        header[..8].copy_from_slice(&(payload_len as u64).to_le_bytes());
+        header[8] = 2;
+        header[9] = u8::from(expire.is_some());
+        header[10..18].copy_from_slice(&expire.unwrap_or_default().to_le_bytes());
+        header[18..26].copy_from_slice(&(key.len() as u64).to_le_bytes());
+        header[26..34].copy_from_slice(&(value_len as u64).to_le_bytes());
+        match value {
+            ValueRef::Moved(raw) => {
+                // Earlier records (including SELECTDB) must precede this separately queued SDS.
+                self.flush_pending();
+                let mut own_header = Vec::with_capacity(header.len() + key.len());
+                own_header.extend_from_slice(&header);
+                own_header.extend_from_slice(key);
+                self.shared.enqueue(Chunk::Moved {
+                    header: own_header,
+                    value: raw,
+                });
+            }
+            _ => {
+                self.pending.extend_from_slice(&header);
+                self.pending.extend_from_slice(key);
+                self.pending.extend_from_slice(bytes);
+                if self.pending.len() >= CHUNK || self.pending.len() >= self.limit.max(1) {
+                    self.flush_pending();
+                }
+            }
+        }
     }
     fn backpressured(&self) -> bool {
         self.shared.bytes.load(Ordering::Relaxed) + self.pending.len() >= self.limit
@@ -273,6 +350,14 @@ pub fn writer(
     path: impl AsRef<Path>,
     limit: usize,
 ) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
+    writer_with_cap(path, limit, 512 * 1024 * 1024)
+}
+
+pub fn writer_with_cap(
+    path: impl AsRef<Path>,
+    limit: usize,
+    hard_cap: usize,
+) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
     let final_path = path.as_ref().to_path_buf();
     let temp = temp_path_for(&final_path);
     let file = File::create(&temp)?;
@@ -286,6 +371,7 @@ pub fn writer(
         peak: AtomicUsize::new(0),
         error: Mutex::new(None),
         failed: std::sync::atomic::AtomicBool::new(false),
+        hard_cap,
     });
     let writer_shared = shared.clone();
     let thread = std::thread::Builder::new()
@@ -341,12 +427,21 @@ fn write_loop_inner(file: File, temp: &Path, final_path: &Path, shared: &Shared)
             (queue.chunks.pop_front(), queue.done)
         };
         if let Some(chunk) = chunk {
-            let result = output.write_all(&chunk);
-            if result.is_ok() {
-                crc = crc64(crc, &chunk);
-            }
-            shared.bytes.fetch_sub(chunk.len(), Ordering::Relaxed);
-            discharge(Category::SnapshotBuffer, chunk.len());
+            let result = match &chunk {
+                Chunk::Bytes(bytes) => output.write_all(bytes).map(|_| {
+                    crc = crc64(crc, bytes);
+                }),
+                Chunk::Moved { header, value } => output
+                    .write_all(header)
+                    .and_then(|_| output.write_all(value.bytes()))
+                    .map(|_| {
+                        crc = crc64(crc, header);
+                        crc = crc64(crc, value.bytes());
+                    }),
+            };
+            let len = chunk.bytes();
+            shared.bytes.fetch_sub(len, Ordering::Relaxed);
+            discharge(Category::SnapshotBuffer, len);
             // Stop immediately on a write error; the executor sees `failed()` and aborts,
             // freeing anything still queued.
             result?;
