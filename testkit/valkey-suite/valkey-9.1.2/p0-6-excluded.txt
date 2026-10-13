@@ -1,0 +1,18 @@
+unit/keyspace	1	COPY basic usage for list - quicklist
+unit/keyspace	1	COPY basic usage for list - listpack
+unit/keyspace	1	COPY basic usage for $type set
+unit/keyspace	2	COPY basic usage for $type set
+unit/keyspace	3	COPY basic usage for $type set
+unit/keyspace	1	COPY basic usage for listpack sorted set
+unit/keyspace	1	COPY basic usage for skiplist sorted set
+unit/keyspace	1	COPY basic usage for listpack hash
+unit/keyspace	1	COPY basic usage for hashtable hash
+unit/keyspace	1	COPY basic usage for stream
+unit/keyspace	1	COPY basic usage for stream-cgroups
+unit/expire	1	import-source can be closed when import-mode is off
+unit/expire	1	Import mode should forbid active expiration
+unit/expire	1	Client can visit expired key in import-source state
+unit/expire	1	Negative ttl will not cause server to crash when import mode is on
+unit/expire	1	RESET clears the import-source flag
+unit/expire	1	RESET drops import-source expiration semantics
+unit/type/string	1	MSETEX keyspace notifications
