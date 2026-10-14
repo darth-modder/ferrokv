@@ -66,6 +66,7 @@ struct Server {
     last_slow_expire: Instant,
     last_fast_expire: Instant,
     expire_db_cursor: usize,
+    rehash_db_cursor: usize,
     expire_cursors: [usize; DB_COUNT],
     expire_stale_ratio: f64,
     expire_time_limit_exit: bool,

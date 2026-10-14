@@ -25,6 +25,7 @@ impl Server {
             last_slow_expire: Instant::now(),
             last_fast_expire: Instant::now() - Duration::from_millis(2),
             expire_db_cursor: 0,
+            rehash_db_cursor: 0,
             expire_cursors: [0; DB_COUNT],
             expire_stale_ratio: 0.0,
             expire_time_limit_exit: false,

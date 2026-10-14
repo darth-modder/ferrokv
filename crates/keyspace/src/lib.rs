@@ -609,6 +609,35 @@ mod tests {
         }
         assert!(db.is_empty());
     }
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn ttl_insert_time_scales_near_linearly() {
+        use std::time::Instant;
+
+        let mut db = Db::new();
+        let started = Instant::now();
+        let mut elapsed = Vec::new();
+        for i in 0..200_000 {
+            let key = format!("ttl:{i}");
+            db.set(key.as_bytes(), b"v", Some(4_000_000_000_000));
+            if [50_000, 100_000, 200_000].contains(&(i + 1)) {
+                let duration = started.elapsed();
+                eprintln!(
+                    "ttl_insert keys={} seconds={:.6} expires_rehash={:?} expires_children={:?}",
+                    i + 1,
+                    duration.as_secs_f64(),
+                    db.expires.rehash_idx,
+                    db.expires.children
+                );
+                elapsed.push(duration);
+            }
+        }
+        assert_eq!(db.expires.len(), 200_000);
+        assert!(
+            elapsed[1] <= elapsed[0] * 3 && elapsed[2] <= elapsed[1] * 3,
+            "TTL insert totals at 50k/100k/200k: {elapsed:?}"
+        );
+    }
     fn force_rehashing(db: &mut Db, n: usize) {
         // Policy Forbid keeps the single initial bucket so entries chain; Allow then starts
         // an expansion, leaving both indexes mid-rehash.

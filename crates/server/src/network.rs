@@ -195,12 +195,30 @@ pub(super) fn run() -> io::Result<()> {
         if (server.expire_time_limit_exit || server.expire_stale_ratio >= 0.25)
             && server.last_fast_expire.elapsed() >= Duration::from_millis(2)
         {
+            // Valkey 9.1.2 server.c:beforeSleep runs the bounded fast
+            // expire.c:activeExpireCycle between event-loop iterations.
             server.expire_cycle(false);
             server.last_fast_expire = Instant::now();
         }
         if server.last_slow_expire.elapsed() >= Duration::from_millis(100) {
+            // Valkey 9.1.2 server.c:databasesCron runs slow expiry and
+            // incrementally rehashes both key and expires indexes.
             server.expire_cycle(true);
-            server.last_slow_expire = Instant::now()
+            server.last_slow_expire = Instant::now();
+            let started = Instant::now();
+            for _ in 0..super::DB_COUNT {
+                let remaining = 1_000u64.saturating_sub(started.elapsed().as_micros() as u64);
+                if remaining == 0 {
+                    break;
+                }
+                let i = server.rehash_db_cursor;
+                server.rehash_db_cursor = (i + 1) % super::DB_COUNT;
+                server
+                    .store
+                    .db(i as u32)
+                    .expect("database index")
+                    .rehash_microseconds(remaining);
+            }
         }
     }
 }

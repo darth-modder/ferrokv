@@ -382,6 +382,10 @@ impl HashTable {
         }
     }
     pub fn insert(&mut self, e: EntryPtr) {
+        // Valkey 9.1.2 hashtable.c:hashtableAddOrFind calls findBucket, which runs
+        // rehashStepOnReadIfNeeded before insert. db.c:setExpire adds to the
+        // expires index even when no command reads that index.
+        self.step_on_read();
         self.step_on_write();
         self.expand_if_needed();
         self.insert_hashed(e, self.hash(e.key()));
