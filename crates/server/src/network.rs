@@ -76,6 +76,7 @@ pub(super) fn run() -> io::Result<()> {
                                     lib_name: None,
                                     lib_ver: None,
                                     commands_processed: 0,
+                                    last_command: Vec::new(),
                                     replica: false,
                                     close_after_reply: false,
                                 },

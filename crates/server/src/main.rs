@@ -42,6 +42,7 @@ struct Client {
     lib_name: Option<Vec<u8>>,
     lib_ver: Option<Vec<u8>>,
     commands_processed: u64,
+    last_command: Vec<u8>,
     replica: bool,
     close_after_reply: bool,
 }
@@ -62,6 +63,7 @@ struct Server {
     misses: u64,
     expired_keys: u64,
     stats: HashMap<String, CommandStats>,
+    error_stats: HashMap<Vec<u8>, u64>,
     propagated: Vec<Vec<Vec<u8>>>,
     capture_propagation: bool,
     propagation_db: u32,
@@ -112,8 +114,11 @@ fn u64v(x: &[u8]) -> Option<u64> {
     std::str::from_utf8(x).ok()?.parse().ok()
 }
 fn jemalloc_size_class(size: usize) -> usize {
-    if size <= 8 {
-        return 8;
+    if size <= 16 {
+        return size.next_power_of_two().max(8);
+    }
+    if size <= 64 {
+        return size.saturating_add(15) / 16 * 16;
     }
     let base = 1usize << (usize::BITS - 1 - size.leading_zeros());
     let step = (base / 4).max(8);
@@ -877,6 +882,53 @@ mod tests {
     }
 
     #[test]
+    fn collection_writes_preserve_ttl_and_validate_argument_counts() {
+        let mut server = Server::new();
+        server.now_ms = 10_000;
+        server.opaque(0, &args(&[b"RPUSH", b"items", b"a"]), "rpush");
+        server
+            .store
+            .db(0)
+            .unwrap()
+            .set_expire(b"items", Some(20_000));
+
+        assert_eq!(
+            server.opaque(0, &args(&[b"RPUSH", b"items", b"b"]), "rpush"),
+            integer(2)
+        );
+        assert_eq!(server.store.db(0).unwrap().expire(b"items"), Some(20_000));
+        assert_eq!(server.typ(0, &args(&[b"TYPE", b"items"])), simple(b"list"));
+
+        assert_eq!(
+            server.opaque(0, &args(&[b"LPUSH", b"items"]), "lpush"),
+            arity("lpush")
+        );
+        assert_eq!(
+            server.opaque(0, &args(&[b"HSET", b"hash", b"field"]), "hset"),
+            arity("hset")
+        );
+        assert_eq!(
+            server.opaque(0, &args(&[b"SADD", b"set"]), "sadd"),
+            arity("sadd")
+        );
+    }
+
+    #[test]
+    fn rpop_zero_count_does_not_delete_an_existing_list() {
+        let mut server = Server::new();
+        server.opaque(0, &args(&[b"RPUSH", b"items", b"a"]), "rpush");
+        assert_eq!(
+            server.opaque(0, &args(&[b"RPOP", b"items", b"0"]), "rpop"),
+            array(&[])
+        );
+        assert_eq!(server.typ(0, &args(&[b"TYPE", b"items"])), simple(b"list"));
+        assert_eq!(
+            server.opaque(0, &args(&[b"LRANGE", b"items", b"0", b"-1"]), "lrange"),
+            array(&[b"a".to_vec()])
+        );
+    }
+
+    #[test]
     fn fixtures_preserve_wrongtype_and_list_pop_counts() {
         let mut server = Server::new();
         assert_eq!(
@@ -936,6 +988,21 @@ mod tests {
             server.setbit(0, &args(&[b"SETBIT", b"items", b"0", b"1"])),
             integer(0)
         );
+    }
+
+    #[test]
+    fn jemalloc_size_class_uses_valkey_default_boundaries() {
+        for (requested, class) in [
+            (8, 8),
+            (9, 16),
+            (17, 32),
+            (33, 48),
+            (49, 64),
+            (65, 80),
+            (129, 160),
+        ] {
+            assert_eq!(jemalloc_size_class(requested), class, "request {requested}");
+        }
     }
 
     #[test]

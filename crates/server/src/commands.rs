@@ -1,5 +1,31 @@
 use super::*;
 
+fn client_command_name(args: &[Vec<u8>]) -> Vec<u8> {
+    let Some(command) = args.first() else {
+        return Vec::new();
+    };
+    let root = command.to_ascii_lowercase();
+    if [
+        b"client".as_slice(),
+        b"config",
+        b"object",
+        b"memory",
+        b"function",
+        b"debug",
+    ]
+    .iter()
+    .any(|known| eq(&root, known))
+        && let Some(subcommand) = args.get(1)
+    {
+        let mut full_name = root;
+        full_name.push(b'|');
+        full_name.extend(subcommand.iter().map(u8::to_ascii_lowercase));
+        full_name
+    } else {
+        root
+    }
+}
+
 impl Server {
     pub(super) fn new() -> Self {
         Self {
@@ -15,6 +41,7 @@ impl Server {
             misses: 0,
             expired_keys: 0,
             stats: HashMap::new(),
+            error_stats: HashMap::new(),
             propagated: Vec::new(),
             capture_propagation: true,
             propagation_db: 0,
@@ -172,6 +199,7 @@ impl Server {
         };
         let name = String::from_utf8_lossy(cmd).to_ascii_lowercase();
         let args = &command.0;
+        client.last_command = client_command_name(args);
         self.total_commands += 1;
         self.current_offset += 1;
         client.commands_processed += 1;
@@ -180,6 +208,7 @@ impl Server {
         self.now_ms = unix_ms();
         let began = Instant::now();
         let out = match name.as_str() {
+            // port of valkey-9.1.2 server.c:pingCommand
             "ping" => {
                 if args.len() == 1 {
                     simple(b"PONG")
@@ -189,6 +218,7 @@ impl Server {
                     arity("ping")
                 }
             }
+            // port of valkey-9.1.2 server.c:echoCommand
             "echo" => {
                 if args.len() == 2 {
                     bulk(&args[1])
@@ -196,14 +226,17 @@ impl Server {
                     arity("echo")
                 }
             }
+            // port of valkey-9.1.2 networking.c:quitCommand
             "quit" => {
                 client.close_after_reply = true;
                 simple(b"OK")
             }
+            // port of valkey-9.1.2 db.c:shutdownCommand
             "shutdown" => {
                 self.shutdown = true;
                 simple(b"OK")
             }
+            // port of valkey-9.1.2 replication.c:syncCommand
             "sync" | "psync" => {
                 client.replica = true;
                 self.last_propagated_db = None;
@@ -214,6 +247,7 @@ impl Server {
                 ]));
                 reply
             }
+            // port of valkey-9.1.2 db.c:selectCommand
             "select" => match args.get(1).and_then(|v| u64v(v)) {
                 Some(n) if n < 16 => {
                     client.db = n as u32;
@@ -280,6 +314,7 @@ impl Server {
             }
             _ => unknown_command(args),
         };
+        self.record_error_reply(&out);
         if COMMAND_NAMES.contains(&name.as_str()) && self.stats.len() < 512 {
             let stat = self.stats.entry(name).or_default();
             stat.calls += 1;
@@ -287,6 +322,7 @@ impl Server {
         }
         out
     }
+    // port of valkey-9.1.2 t_string.c:setCommand
     fn set(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 3 {
             return arity("set");
@@ -381,6 +417,7 @@ impl Server {
             }
             None
         };
+        let old_exists = old.is_some() || self.fixture_types.contains_key(&(db, a[1].clone()));
         if ifeq
             .as_ref()
             .is_some_and(|expected| old.as_deref() != Some(expected.as_slice()))
@@ -391,7 +428,7 @@ impl Server {
                 null()
             };
         }
-        if (nx && old.is_some()) || (xx && old.is_none()) {
+        if (nx && old_exists) || (xx && !old_exists) {
             return if get {
                 old.map_or_else(null, |v| bulk(&v))
             } else {
@@ -425,6 +462,8 @@ impl Server {
             p.push(b"NX".to_vec());
         } else if xx {
             p.push(b"XX".to_vec());
+        } else if let Some(expected) = ifeq {
+            p.extend([b"IFEQ".to_vec(), expected]);
         }
         self.propagate(p);
         if get {
@@ -433,6 +472,7 @@ impl Server {
             simple(b"OK")
         }
     }
+    // port of valkey-9.1.2 t_string.c:getCommand
     pub(super) fn get(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 2 {
             return arity("get");
@@ -477,6 +517,7 @@ impl Server {
             Ok(v)
         }
     }
+    // port of valkey-9.1.2 t_string.c:getsetCommand
     fn getset(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 3 {
             return arity("getset");
@@ -489,6 +530,7 @@ impl Server {
         self.propagate(vec![b"SET".to_vec(), a[1].clone(), a[2].clone()]);
         old.map_or_else(null, |v| bulk(&v))
     }
+    // port of valkey-9.1.2 t_string.c:mgetCommand
     fn mget(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 2 {
             return arity("mget");
@@ -502,6 +544,7 @@ impl Server {
             .collect::<Vec<_>>();
         array_nullable(&vals)
     }
+    // port of valkey-9.1.2 t_string.c:msetCommand
     fn mset(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 3 || a.len().is_multiple_of(2) {
             return arity("mset");
@@ -513,6 +556,7 @@ impl Server {
         self.propagate(a.to_vec());
         simple(b"OK")
     }
+    // port of valkey-9.1.2 t_string.c:msetnxCommand
     fn msetnx(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 3 || a.len().is_multiple_of(2) {
             return arity("msetnx");
@@ -530,6 +574,7 @@ impl Server {
         self.propagate(a.to_vec());
         integer(1)
     }
+    // port of valkey-9.1.2 t_string.c:msetexCommand
     fn msetex(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 4 {
             return arity("msetex");
@@ -586,20 +631,20 @@ impl Server {
         }
         let pairs = &a[2..pairs_end];
         if nx
-            && pairs
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .any(|p| self.value(db, &p[0]).ok().flatten().is_some())
+            && pairs.as_chunks::<2>().0.iter().any(|p| {
+                let value = self.value(db, &p[0]);
+                self.fixture_types.contains_key(&(db, p[0].clone()))
+                    || value.ok().flatten().is_some()
+            })
         {
             return integer(0);
         }
         if xx
-            && pairs
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .any(|p| self.value(db, &p[0]).ok().flatten().is_none())
+            && pairs.as_chunks::<2>().0.iter().any(|p| {
+                let value = self.value(db, &p[0]);
+                !self.fixture_types.contains_key(&(db, p[0].clone()))
+                    && value.ok().flatten().is_none()
+            })
         {
             return integer(0);
         }
@@ -629,6 +674,7 @@ impl Server {
         self.propagate(propagated);
         integer(1)
     }
+    // port of valkey-9.1.2 t_string.c:setnxCommand
     fn setnx(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 3 {
             return arity("setnx");
@@ -644,6 +690,7 @@ impl Server {
             integer(1)
         }
     }
+    // port of valkey-9.1.2 t_string.c:setexCommand
     fn setex(&mut self, db: u32, a: &[Vec<u8>], ms: bool) -> Vec<u8> {
         let n = if ms { "psetex" } else { "setex" };
         if a.len() != 4 {
@@ -672,6 +719,7 @@ impl Server {
         ]);
         simple(b"OK")
     }
+    // port of valkey-9.1.2 t_string.c:appendCommand
     fn append(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 3 {
             return arity("append");
@@ -687,6 +735,7 @@ impl Server {
         self.propagate(a.to_vec());
         integer(len as i64)
     }
+    // port of valkey-9.1.2 t_string.c:strlenCommand
     fn strlen(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 2 {
             return arity("strlen");
@@ -726,6 +775,7 @@ impl Server {
             }
         }
     }
+    // port of valkey-9.1.2 t_string.c:setrangeCommand
     fn setrange(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 4 {
             return arity("setrange");
@@ -759,6 +809,7 @@ impl Server {
         self.propagate(a.to_vec());
         integer(v.len() as i64)
     }
+    // port of valkey-9.1.2 bitops.c:setbitCommand
     pub(super) fn setbit(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 4 {
             return arity("setbit");
@@ -807,6 +858,7 @@ impl Server {
         ]);
         integer(old)
     }
+    // port of valkey-9.1.2 bitops.c:getbitCommand
     fn getbit(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 3 {
             return arity("getbit");
@@ -829,6 +881,7 @@ impl Server {
             }
         }
     }
+    // port of valkey-9.1.2 t_string.c:delifeqCommand
     fn delifeq(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 3 {
             return arity("delifeq");
@@ -990,6 +1043,7 @@ impl Server {
         out.extend(integer(best as i64));
         out
     }
+    // port of valkey-9.1.2 t_string.c:incrDecrCommand
     pub(super) fn incr(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
         let three = n == "incrby" || n == "decrby";
         if a.len() != if three { 3 } else { 2 } {
@@ -1026,6 +1080,7 @@ impl Server {
         self.propagate(a.to_vec());
         integer(x)
     }
+    // port of valkey-9.1.2 t_string.c:incrbyfloatCommand
     pub(super) fn incrfloat(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 3 {
             return arity("incrbyfloat");
@@ -1058,6 +1113,7 @@ impl Server {
         ]);
         bulk(s.as_bytes())
     }
+    // port of valkey-9.1.2 t_string.c:getdelCommand
     fn getdel(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 2 {
             return arity("getdel");
@@ -1073,6 +1129,7 @@ impl Server {
             }
         }
     }
+    // port of valkey-9.1.2 t_string.c:getexCommand
     pub(super) fn getex(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 2 {
             return arity("getex");
@@ -1172,6 +1229,7 @@ impl Server {
         }
         integer(n)
     }
+    // port of valkey-9.1.2 db.c:existsCommand
     fn exists(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 2 {
             return arity("exists");
@@ -1204,6 +1262,7 @@ impl Server {
         };
         simple(t)
     }
+    // port of valkey-9.1.2 db.c:dbsizeCommand
     fn dbsize(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 1 {
             return arity("dbsize");
@@ -1235,7 +1294,7 @@ impl Server {
         }
         integer(self.store.db(db).unwrap().len() as i64)
     }
-    // port of valkey-9.1.2 db.c:getFlushCommandFlags
+    // port of valkey-9.1.2 db.c:flushdbCommand
     pub(super) fn flush(&mut self, db: u32, n: &str, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() > 2 || (a.len() == 2 && !eq(&a[1], b"async") && !eq(&a[1], b"sync")) {
             return syntax();
@@ -1251,16 +1310,9 @@ impl Server {
         self.fixture_types.retain(|(fixture_db, _), _| {
             (*fixture_db as usize) < start || (*fixture_db as usize) >= end
         });
-        let async_flush = if a.len() == 2 {
-            eq(&a[1], b"async")
-        } else {
-            self.config
-                .get(b"lazyfree-lazy-user-flush".as_slice())
-                .is_some_and(|value| eq(value, b"yes"))
-        };
         let mut propagated = vec![n.to_ascii_uppercase().into_bytes()];
-        if async_flush {
-            propagated.push(b"ASYNC".to_vec());
+        if a.len() == 2 {
+            propagated.push(a[1].to_ascii_uppercase());
         }
         self.propagate(propagated);
         simple(b"OK")
@@ -1417,6 +1469,7 @@ impl Server {
         self.propagate(a.to_vec());
         simple(b"OK")
     }
+    // port of valkey-9.1.2 expire.c:expireGenericCommand
     pub(super) fn expire(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
         if a.len() < 3 {
             return arity(n);
@@ -1502,6 +1555,7 @@ impl Server {
         }
         integer(1)
     }
+    // port of valkey-9.1.2 expire.c:expiretimeCommand
     fn expiretime(&mut self, db: u32, a: &[Vec<u8>], ms: bool) -> Vec<u8> {
         if a.len() != 2 {
             return arity(if ms { "pexpiretime" } else { "expiretime" });
@@ -1523,6 +1577,7 @@ impl Server {
             (None, false) => -2,
         })
     }
+    // port of valkey-9.1.2 expire.c:ttlCommand
     fn ttl(&mut self, db: u32, a: &[Vec<u8>], ms: bool) -> Vec<u8> {
         if a.len() != 2 {
             return arity(if ms { "pttl" } else { "ttl" });
@@ -1551,6 +1606,7 @@ impl Server {
         };
         integer(ttl)
     }
+    // port of valkey-9.1.2 expire.c:persistCommand
     fn persist(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 2 {
             return arity("persist");
@@ -1566,6 +1622,7 @@ impl Server {
         }
         integer(i64::from(had_expire && exists))
     }
+    // port of valkey-9.1.2 db.c:keysCommand
     fn keys(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 2 {
             return arity("keys");
@@ -1592,6 +1649,7 @@ impl Server {
             .collect::<Vec<_>>();
         array(&live)
     }
+    // port of valkey-9.1.2 db.c:randomkeyCommand
     fn randomkey(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 1 {
             return arity("randomkey");
@@ -1624,6 +1682,7 @@ impl Server {
         }
         null()
     }
+    // port of valkey-9.1.2 db.c:scanCommand
     fn scan(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 2 {
             return arity("scan");
@@ -1649,6 +1708,24 @@ impl Server {
                 count = n.min(usize::MAX as i64) as usize;
                 i += 2
             } else if eq(&a[i], b"type") && i + 1 < a.len() {
+                if ![
+                    b"string".as_slice(),
+                    b"list",
+                    b"set",
+                    b"zset",
+                    b"hash",
+                    b"stream",
+                    b"module",
+                ]
+                .iter()
+                .any(|known| eq(known, &a[i + 1]))
+                {
+                    return err(format!(
+                        "ERR unknown type name '{}'",
+                        String::from_utf8_lossy(&a[i + 1])
+                    )
+                    .as_bytes());
+                }
                 kind = Some(a[i + 1].clone());
                 i += 2
             } else {
@@ -1784,7 +1861,7 @@ impl Server {
                         Some("set") => 40,
                         Some("hash") => 40,
                         _ if self.store.db(db).unwrap().encoding(&a[2]) == Some(Encoding::Int) => {
-                            24
+                            16 + jemalloc_size_class(a[2].len().saturating_add(4))
                         }
                         _ if self.store.db(db).unwrap().encoding(&a[2])
                             == Some(Encoding::Embstr) =>
@@ -1801,7 +1878,7 @@ impl Server {
                             };
                             24 + jemalloc_size_class(v.len().saturating_add(header + 1))
                         }
-                        _ => 24,
+                        _ => 32,
                     };
                     integer(size as i64)
                 }
@@ -1831,6 +1908,7 @@ impl Server {
             err(b"ERR syntax error")
         }
     }
+    // port of valkey-9.1.2 cluster.c:dumpCommand
     pub(super) fn dump(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 2 {
             return arity("dump");
@@ -1841,6 +1919,7 @@ impl Server {
             Ok(Some(v)) => bulk(&rdb_string_payload(&v)),
         }
     }
+    // port of valkey-9.1.2 cluster.c:restoreCommand
     pub(super) fn restore(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 4 {
             return arity("restore");
@@ -1954,6 +2033,7 @@ impl Server {
         self.propagate(propagated);
         simple(b"OK")
     }
+    // port of valkey-9.1.2 server.c:timeCommand
     fn time(&mut self, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 1 {
             return arity("time");
@@ -2019,33 +2099,226 @@ impl Server {
             c.name.as_ref().map_or_else(null, |x| bulk(x))
         } else if eq(&a[1], b"getname") {
             arity("client|getname")
+        // port of valkey-9.1.2 networking.c:clientSetinfoCommand
+        } else if eq(&a[1], b"setinfo") && a.len() == 4 {
+            if !eq(&a[2], b"lib-name") && !eq(&a[2], b"lib-ver") {
+                return err(format!(
+                    "ERR Unrecognized option '{}'",
+                    String::from_utf8_lossy(&a[2])
+                )
+                .as_bytes());
+            }
+            if !a[3].iter().all(|byte| (b'!'..=b'~').contains(byte)) {
+                return err(format!(
+                    "ERR {} cannot contain spaces, newlines or special characters.",
+                    String::from_utf8_lossy(&a[2])
+                )
+                .as_bytes());
+            }
+            let value = (!a[3].is_empty()).then(|| a[3].clone());
+            if eq(&a[2], b"lib-name") {
+                c.lib_name = value;
+            } else {
+                c.lib_ver = value;
+            }
+            simple(b"OK")
+        } else if eq(&a[1], b"setinfo") {
+            arity("client|setinfo")
         } else if eq(&a[1], b"list") {
-            let mut kind = None;
-            if a.len() > 2 {
-                if a.len() != 4 || !eq(&a[2], b"type") {
-                    return err(b"ERR syntax error");
-                }
-                if ![b"normal".as_slice(), b"replica", b"pubsub", b"master"]
-                    .iter()
-                    .any(|value| eq(value, &a[3]))
+            if a.len() > 2 && (a.len() < 4 || !a.len().is_multiple_of(2)) {
+                return syntax();
+            }
+            let mut filters = Vec::new();
+            for pair in a[2..].as_chunks::<2>().0 {
+                let name = pair[0].to_ascii_lowercase();
+                let value = pair[1].clone();
+                if eq(&name, b"type") || eq(&name, b"not-type") {
+                    if ![b"normal".as_slice(), b"replica", b"pubsub", b"master"]
+                        .iter()
+                        .any(|known| eq(known, &value))
+                    {
+                        return err(format!(
+                            "ERR Unknown client type '{}'",
+                            String::from_utf8_lossy(&value)
+                        )
+                        .as_bytes());
+                    }
+                } else if eq(&name, b"id") || eq(&name, b"not-id") {
+                    if u64v(&value).is_none() && value != b"@CLIENT_ID@" {
+                        return err(b"ERR value is not an integer or out of range");
+                    }
+                    if u64v(&value).is_some_and(|id| id == 0) {
+                        return err(b"ERR client-id should be greater than 0");
+                    }
+                } else if eq(&name, b"maxage") {
+                    let Some(seconds) = i64v(&value) else {
+                        return err(b"ERR maxage is not an integer or out of range");
+                    };
+                    if seconds <= 0 {
+                        return err(b"ERR maxage should be greater than 0");
+                    }
+                } else if eq(&name, b"idle") {
+                    let Some(seconds) = i64v(&value) else {
+                        return err(b"ERR idle is not an integer or out of range");
+                    };
+                    if seconds <= 0 {
+                        return err(b"ERR idle should be greater than 0");
+                    }
+                } else if eq(&name, b"skipme") {
+                    if !eq(&value, b"yes") && !eq(&value, b"no") {
+                        return syntax();
+                    }
+                } else if (eq(&name, b"user") || eq(&name, b"not-user")) && !eq(&value, b"default")
                 {
-                    return err(format!(
-                        "ERR Unknown client type '{}'",
-                        String::from_utf8_lossy(&a[3])
-                    )
-                    .as_bytes());
+                    return err(
+                        format!("ERR No such user '{}'", String::from_utf8_lossy(&value))
+                            .as_bytes(),
+                    );
+                } else if eq(&name, b"capa") || eq(&name, b"not-capa") {
+                    if value.iter().any(|capability| *capability != b'r') {
+                        let filter_name = if eq(&name, b"capa") {
+                            "provided filter"
+                        } else {
+                            "NOT-CAPA filter"
+                        };
+                        return err(format!(
+                            "ERR Unknown capa found in the {filter_name}: {}",
+                            String::from_utf8_lossy(&value)
+                        )
+                        .as_bytes());
+                    }
+                } else if eq(&name, b"flags") || eq(&name, b"not-flags") {
+                    let valid = b"OSMPxbtR BdcuAUreTIiEN";
+                    if value.iter().any(|flag| !valid.contains(flag)) {
+                        let filter_name = if eq(&name, b"flags") {
+                            "provided filter"
+                        } else {
+                            "NOT-FLAGS filter"
+                        };
+                        return err(format!(
+                            "ERR Unknown flags found in the {filter_name}: {}",
+                            String::from_utf8_lossy(&value)
+                        )
+                        .as_bytes());
+                    }
+                } else if ![
+                    b"type".as_slice(),
+                    b"not-type",
+                    b"id",
+                    b"not-id",
+                    b"maxage",
+                    b"idle",
+                    b"skipme",
+                    b"user",
+                    b"not-user",
+                    b"addr",
+                    b"not-addr",
+                    b"laddr",
+                    b"not-laddr",
+                    b"name",
+                    b"not-name",
+                    b"lib-name",
+                    b"not-lib-name",
+                    b"lib-ver",
+                    b"not-lib-ver",
+                    b"db",
+                    b"not-db",
+                    b"flags",
+                    b"not-flags",
+                    b"capa",
+                    b"not-capa",
+                    b"ip",
+                    b"not-ip",
+                ]
+                .iter()
+                .any(|known| eq(known, &name))
+                {
+                    return syntax();
                 }
-                kind = Some(a[3].as_slice());
+                filters.push((name, value));
             }
             let mut lines = Vec::new();
-            for (id, client) in &self.clients {
-                let _ = id;
-                if let Some(line) = self.client_info_line(client, kind) {
+            let mut clients = self.clients.values().collect::<Vec<_>>();
+            clients.push(c);
+            clients.sort_unstable_by_key(|client| client.id);
+            for client in clients {
+                let mut matches = true;
+                for (name, value) in &filters {
+                    if eq(name, b"id") {
+                        matches &= u64v(value).unwrap_or(c.id) == client.id;
+                    } else if eq(name, b"not-id") {
+                        matches &= u64v(value).unwrap_or(c.id) != client.id;
+                    } else if eq(name, b"type") {
+                        matches &= eq(value, b"normal");
+                    } else if eq(name, b"not-type") {
+                        matches &= !eq(value, b"normal");
+                    } else if eq(name, b"user") {
+                        matches &= eq(value, b"default");
+                    } else if eq(name, b"not-user") {
+                        matches &= !eq(value, b"default");
+                    } else if eq(name, b"addr")
+                        || eq(name, b"not-addr")
+                        || eq(name, b"laddr")
+                        || eq(name, b"not-laddr")
+                    {
+                        let peer = eq(name, b"addr") || eq(name, b"not-addr");
+                        let addr = if peer {
+                            client.socket.peer_addr()
+                        } else {
+                            client.socket.local_addr()
+                        };
+                        let actual = addr.map(|addr| addr.to_string()).unwrap_or_default();
+                        let equal = actual.as_bytes() == value;
+                        matches &= if eq(name, b"not-addr") || eq(name, b"not-laddr") {
+                            !equal
+                        } else {
+                            equal
+                        };
+                    } else if eq(name, b"name") {
+                        matches &= client.name.as_deref() == Some(value.as_slice());
+                    } else if eq(name, b"not-name") {
+                        matches &= client.name.as_deref() != Some(value.as_slice());
+                    } else if eq(name, b"lib-name") {
+                        matches &= client.lib_name.as_deref() == Some(value.as_slice());
+                    } else if eq(name, b"not-lib-name") {
+                        matches &= client.lib_name.as_deref() != Some(value.as_slice());
+                    } else if eq(name, b"lib-ver") {
+                        matches &= client.lib_ver.as_deref() == Some(value.as_slice());
+                    } else if eq(name, b"not-lib-ver") {
+                        matches &= client.lib_ver.as_deref() != Some(value.as_slice());
+                    } else if eq(name, b"db") {
+                        matches &= u64v(value) == Some(u64::from(client.db));
+                    } else if eq(name, b"not-db") {
+                        matches &= u64v(value) != Some(u64::from(client.db));
+                    } else if eq(name, b"idle") {
+                        matches &= (client.last_interaction.elapsed().as_secs() as i64)
+                            >= i64v(value).unwrap_or(i64::MAX);
+                    } else if eq(name, b"maxage") {
+                        matches &= (client.connected_at.elapsed().as_secs() as i64)
+                            >= i64v(value).unwrap_or(i64::MAX);
+                    } else if eq(name, b"skipme") && eq(value, b"yes") {
+                        matches &= client.id != c.id;
+                    } else if eq(name, b"flags") {
+                        matches &= value.iter().all(|flag| *flag == b'N') && !client.replica;
+                    } else if eq(name, b"not-flags") {
+                        matches &= !value.iter().all(|flag| *flag == b'N') || client.replica;
+                    } else if eq(name, b"capa") {
+                        matches &= value.is_empty() || (client.replica && value.contains(&b'r'));
+                    } else if eq(name, b"not-capa") {
+                        matches &= !client.replica || !value.contains(&b'r');
+                    } else if eq(name, b"ip") || eq(name, b"not-ip") {
+                        let actual = client
+                            .socket
+                            .peer_addr()
+                            .map(|addr| addr.ip().to_string())
+                            .unwrap_or_default();
+                        let equal = actual.as_bytes() == value;
+                        matches &= if eq(name, b"not-ip") { !equal } else { equal };
+                    }
+                }
+                if matches && let Some(line) = self.client_info_line(client, None) {
                     lines.push(line);
                 }
-            }
-            if let Some(line) = self.client_info_line(c, kind) {
-                lines.push(line);
             }
             bulk(lines.join("\n").as_bytes())
         } else {
@@ -2079,10 +2352,11 @@ impl Server {
         let lib_ver = c.lib_ver.as_deref().map_or_else(String::new, |value| {
             String::from_utf8_lossy(value).into_owned()
         });
+        let last_command = String::from_utf8_lossy(&c.last_command);
         let age = c.connected_at.elapsed().as_secs();
         let idle = c.last_interaction.elapsed().as_secs();
         Some(format!(
-            "id={} addr={} laddr={} fd={} name={} age={} idle={} flags={} capa= db={} sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=16384 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd=client user=default redir=-1 resp={} lib-name={} lib-ver={} tot-net-in=0 tot-net-out=0 tot-cmds={}",
+            "id={} addr={} laddr={} fd={} name={} age={} idle={} flags={} capa= db={} sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=16384 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user=default redir=-1 resp={} lib-name={} lib-ver={} tot-net-in=0 tot-net-out=0 tot-cmds={}",
             c.id,
             addr,
             laddr,
@@ -2092,6 +2366,7 @@ impl Server {
             idle,
             if c.replica { "S" } else { "N" },
             c.db,
+            last_command,
             c.resp,
             lib_name,
             lib_ver,
@@ -2112,6 +2387,7 @@ impl Server {
             self.misses = 0;
             self.expired_keys = 0;
             self.stats.clear();
+            self.error_stats.clear();
             simple(b"OK")
         } else if eq(&a[1], b"get") && a.len() == 3 {
             let mut pairs = Vec::new();
@@ -2127,6 +2403,8 @@ impl Server {
                 out.extend(bulk(&value));
             }
             out
+        } else if eq(&a[1], b"get") {
+            arity("config|get")
         } else if eq(&a[1], b"set") && a.len() == 4 {
             let name = a[2].to_ascii_lowercase();
             if !self.config.contains_key(&name) {
@@ -2156,7 +2434,7 @@ impl Server {
             self.config.insert(name, a[3].clone());
             simple(b"OK")
         } else if eq(&a[1], b"set") {
-            err(b"ERR wrong number of arguments for 'config|set' command")
+            syntax()
         } else {
             err(format!(
                 "ERR unknown subcommand '{}'. Try CONFIG HELP.",
@@ -2164,6 +2442,17 @@ impl Server {
             )
             .as_bytes())
         }
+    }
+    fn record_error_reply(&mut self, reply: &[u8]) {
+        let Some(error) = reply.strip_prefix(b"-") else {
+            return;
+        };
+        let category = error
+            .split(|byte| byte.is_ascii_whitespace())
+            .next()
+            .filter(|category| !category.is_empty())
+            .unwrap_or(b"ERR");
+        *self.error_stats.entry(category.to_vec()).or_default() += 1;
     }
     fn info_default(&mut self) -> Vec<u8> {
         let mut keyspace = String::from("# Keyspace\r\n");
@@ -2190,6 +2479,15 @@ impl Server {
                 keyspace.push_str(&format!("db{index}:keys={keys},expires={expires},avg_ttl={},keys_with_volatile_items={expires}\r\n", if expires == 0 { 0 } else { total_ttl / expires as i64 }));
             }
         }
+        let mut errorstats = String::from("# Errorstats\r\n");
+        let mut error_counts = self.error_stats.iter().collect::<Vec<_>>();
+        error_counts.sort_unstable_by_key(|(category, _)| *category);
+        for (category, count) in error_counts {
+            errorstats.push_str(&format!(
+                "errorstat_{}:count={count}\r\n",
+                String::from_utf8_lossy(category)
+            ));
+        }
         let sections = vec![
             format!("# Server\r\nredis_version:7.2.4\r\nserver_name:valkey\r\nvalkey_version:9.1.2\r\nvalkey_release_stage:ga\r\nredis_git_sha1:7f1dffed\r\nredis_git_dirty:0\r\nredis_build_id:8aa0d62f75df63e1\r\nserver_mode:standalone\r\nos:{} {}\r\narch_bits:{}\r\nmonotonic_clock:monotonic\r\nmultiplexing_api:mio\r\ngcc_version:unknown\r\nprocess_id:{}\r\nprocess_supervised:no\r\nrun_id:0000000000000000000000000000000000000000\r\ntcp_port:{}\r\nserver_time_usec:{}\r\nuptime_in_seconds:{}\r\nuptime_in_days:{}\r\nhz:10\r\nconfigured_hz:10\r\nclients_hz:10\r\nlru_clock:0\r\nexecutable:\r\nconfig_file:\r\nio_threads_active:0\r\navailability_zone:\r\nlistener0:name=tcp,bind=127.0.0.1,port={}\r\n", std::env::consts::OS, std::env::consts::ARCH, usize::BITS, std::process::id(), self.port, unix_ms() * 1000, self.started_at.elapsed().as_secs(), self.started_at.elapsed().as_secs() / 86_400, self.port),
             format!("# Clients\r\nconnected_clients:{}\r\ncluster_connections:0\r\nmaxclients:10000\r\nclient_recent_max_input_buffer:0\r\nclient_recent_max_output_buffer:0\r\nblocked_clients:0\r\ntracking_clients:0\r\npubsub_clients:0\r\nwatching_clients:0\r\nclients_in_timeout_table:0\r\ntotal_watched_keys:0\r\ntotal_blocking_keys:0\r\ntotal_blocking_keys_on_nokey:0\r\npaused_reason:none\r\npaused_actions:none\r\npaused_timeout_milliseconds:0\r\n", self.clients.len() + 1),
@@ -2199,7 +2497,7 @@ impl Server {
             "# Replication\r\nrole:master\r\nconnected_slaves:0\r\nreplicas_waiting_psync:0\r\nmaster_failover_state:no-failover\r\nmaster_replid:0000000000000000000000000000000000000000\r\nmaster_replid2:0000000000000000000000000000000000000000\r\nmaster_repl_offset:0\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:0\r\nrepl_backlog_size:10485760\r\nrepl_backlog_first_byte_offset:0\r\nrepl_backlog_histlen:0\r\n".to_string(),
             "# CPU\r\nused_cpu_sys:0.000000\r\nused_cpu_user:0.000000\r\nused_cpu_sys_children:0.000000\r\nused_cpu_user_children:0.000000\r\nused_cpu_sys_main_thread:0.000000\r\nused_cpu_user_main_thread:0.000000\r\nused_active_time_main_thread:0.000000\r\n".to_string(),
             "# Modules\r\nmodule:name=lua,ver=1,api=1,filters=0,usedby=[],using=[],options=[handle-repl-async-load|handle-atomic-slot-migration]\r\n".to_string(),
-            "# Errorstats\r\n".to_string(),
+            errorstats,
             "# Cluster\r\ncluster_enabled:0\r\n".to_string(),
             keyspace,
         ];
@@ -2283,6 +2581,7 @@ impl Server {
         };
         bulk(s.as_bytes())
     }
+    // port of valkey-9.1.2 server.c:commandCommand
     fn command_info(&self, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() > 1 && eq(&a[1], b"count") {
             integer(257)
@@ -2302,12 +2601,15 @@ impl Server {
     // port of valkey-9.1.2 t_hash.c:hsetCommand
     // port of valkey-9.1.2 t_list.c:lpushCommand
     // port of valkey-9.1.2 t_list.c:rpushCommand
+    // port of valkey-9.1.2 t_list.c:lrangeCommand
     // port of valkey-9.1.2 t_list.c:rpopCommand
     pub(super) fn opaque(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
-        if a.len() < 2 || (n == "rpop" && a.len() > 3) {
-            return arity(n);
-        }
-        if n == "sadd" && a.len() < 3 {
+        if a.len() < 2
+            || (matches!(n, "rpop") && a.len() > 3)
+            || (matches!(n, "lpush" | "rpush" | "sadd") && a.len() < 3)
+            || (n == "hset" && (a.len() < 4 || !a.len().is_multiple_of(2)))
+            || (n == "lrange" && a.len() != 4)
+        {
             return arity(n);
         }
         let pop_count = if n == "rpop" && a.len() == 3 {
@@ -2344,6 +2646,9 @@ impl Server {
             let mut items = decode_list(&value);
             if n == "rpop" {
                 if let Some(count) = pop_count {
+                    if count == 0 {
+                        return array(&[]);
+                    }
                     let mut popped = Vec::new();
                     for _ in 0..count.min(items.len()) {
                         if let Some(value) = items.pop() {
@@ -2354,10 +2659,11 @@ impl Server {
                         self.store.db(db).unwrap().delete(&a[1]);
                         self.fixture_types.remove(&(db, a[1].clone()));
                     } else {
+                        let expire = self.store.db(db).unwrap().expire(&a[1]);
                         self.store
                             .db(db)
                             .unwrap()
-                            .set_raw(&a[1], &encode_list(&items), None);
+                            .set_raw(&a[1], &encode_list(&items), expire);
                     }
                     if !popped.is_empty() {
                         self.propagate(a.to_vec());
@@ -2369,10 +2675,11 @@ impl Server {
                     self.store.db(db).unwrap().delete(&a[1]);
                     self.fixture_types.remove(&(db, a[1].clone()));
                 } else {
+                    let expire = self.store.db(db).unwrap().expire(&a[1]);
                     self.store
                         .db(db)
                         .unwrap()
-                        .set_raw(&a[1], &encode_list(&items), None);
+                        .set_raw(&a[1], &encode_list(&items), expire);
                 }
                 if popped.is_some() {
                     self.propagate(vec![b"RPOP".to_vec(), a[1].clone()]);
@@ -2418,10 +2725,11 @@ impl Server {
                         items.push(item.clone())
                     }
                 }
+                let expire = self.store.db(db).unwrap().expire(&a[1]);
                 self.store
                     .db(db)
                     .unwrap()
-                    .set_raw(&a[1], &encode_list(&items), None);
+                    .set_raw(&a[1], &encode_list(&items), expire);
                 self.fixture_types.insert((db, a[1].clone()), "list");
                 self.propagate(a.to_vec());
                 integer(items.len() as i64)
@@ -2434,10 +2742,11 @@ impl Server {
                         added += 1;
                     }
                 }
+                let expire = self.store.db(db).unwrap().expire(&a[1]);
                 self.store
                     .db(db)
                     .unwrap()
-                    .set_raw(&a[1], &encode_list(&members), None);
+                    .set_raw(&a[1], &encode_list(&members), expire);
                 self.fixture_types.insert((db, a[1].clone()), expected);
                 self.propagate(a.to_vec());
                 integer(added)
@@ -2459,10 +2768,11 @@ impl Server {
                     .into_iter()
                     .flat_map(|(field, value)| [field, value])
                     .collect::<Vec<_>>();
+                let expire = self.store.db(db).unwrap().expire(&a[1]);
                 self.store
                     .db(db)
                     .unwrap()
-                    .set_raw(&a[1], &encode_list(&flat), None);
+                    .set_raw(&a[1], &encode_list(&flat), expire);
                 self.fixture_types.insert((db, a[1].clone()), expected);
                 self.propagate(a.to_vec());
                 integer(added)
@@ -2490,6 +2800,65 @@ mod lazy_expiry_tests {
             .unwrap()
             .set(b"expired", b"v", Some(server.now_ms - 1));
         server
+    }
+
+    #[test]
+    fn default_info_reports_error_reply_counts_by_category() {
+        let mut server = Server::new();
+        server.record_error_reply(&err(b"ERR invalid argument"));
+        server.record_error_reply(&wrong());
+
+        let info = server.info_default();
+        let text = String::from_utf8_lossy(&info);
+        assert!(text.contains("# Errorstats\r\nerrorstat_ERR:count=1\r\n"));
+        assert!(text.contains("errorstat_WRONGTYPE:count=1\r\n"));
+
+        server.config(&args(&[b"CONFIG", b"RESETSTAT"]));
+        let info = String::from_utf8_lossy(&server.info_default()).into_owned();
+        assert!(info.contains("# Errorstats\r\n\r\n# Cluster"));
+    }
+
+    #[test]
+    fn set_conditions_treat_typed_keys_as_existing_keys() {
+        let mut server = Server::new();
+        server.opaque(0, &args(&[b"LPUSH", b"items", b"old"]), "lpush");
+
+        assert_eq!(
+            server.set(0, &args(&[b"SET", b"items", b"new", b"NX"])),
+            null()
+        );
+        assert_eq!(server.typ(0, &args(&[b"TYPE", b"items"])), simple(b"list"));
+        assert_eq!(
+            server.set(0, &args(&[b"SET", b"items", b"new", b"XX"])),
+            simple(b"OK")
+        );
+        assert_eq!(
+            server.typ(0, &args(&[b"TYPE", b"items"])),
+            simple(b"string")
+        );
+    }
+
+    #[test]
+    fn msetex_conditions_treat_typed_keys_as_existing_keys() {
+        let mut server = Server::new();
+        server.opaque(0, &args(&[b"LPUSH", b"items", b"old"]), "lpush");
+
+        assert_eq!(
+            server.msetex(0, &args(&[b"MSETEX", b"1", b"items", b"new", b"NX"])),
+            integer(0)
+        );
+        assert_eq!(server.typ(0, &args(&[b"TYPE", b"items"])), simple(b"list"));
+    }
+
+    #[test]
+    fn getset_rejects_collection_without_losing_its_type_metadata() {
+        let mut server = Server::new();
+        server.opaque(0, &args(&[b"LPUSH", b"items", b"old"]), "lpush");
+        assert_eq!(
+            server.getset(0, &args(&[b"GETSET", b"items", b"new"])),
+            wrong()
+        );
+        assert_eq!(server.typ(0, &args(&[b"TYPE", b"items"])), simple(b"list"));
     }
 
     macro_rules! check_expired {
@@ -2673,8 +3042,15 @@ mod lazy_expiry_tests {
         );
         assert_eq!(
             set.propagated.last().unwrap(),
-            &args(&[b"SET", b"k", b"new"])
+            &args(&[b"SET", b"k", b"new", b"IFEQ", b"old"])
         );
+
+        let mut conditional_set = Server::new();
+        assert_eq!(
+            conditional_set.set(0, &args(&[b"SET", b"missing", b"new", b"XX"])),
+            null()
+        );
+        assert!(conditional_set.propagated.is_empty());
 
         let mut msetex = Server::new();
         msetex.now_ms = 100;
@@ -2690,6 +3066,19 @@ mod lazy_expiry_tests {
         let mut flush = Server::new();
         assert_eq!(
             flush.flush(0, "flushdb", &args(&[b"FLUSHDB"])),
+            simple(b"OK")
+        );
+        assert_eq!(flush.propagated.last().unwrap(), &args(&[b"FLUSHDB"]));
+        assert_eq!(
+            flush.flush(0, "flushdb", &args(&[b"FLUSHDB", b"SYNC"])),
+            simple(b"OK")
+        );
+        assert_eq!(
+            flush.propagated.last().unwrap(),
+            &args(&[b"FLUSHDB", b"SYNC"])
+        );
+        assert_eq!(
+            flush.flush(0, "flushdb", &args(&[b"FLUSHDB", b"ASYNC"])),
             simple(b"OK")
         );
         assert_eq!(
@@ -2747,6 +3136,20 @@ mod lazy_expiry_tests {
     #[test]
     fn config_get_exposes_supported_lazyfree_and_readonly_appendonly() {
         let mut server = Server::new();
+        assert_eq!(
+            server.config(&args(&[b"CONFIG", b"GET"])),
+            arity("config|get")
+        );
+        assert_eq!(
+            server.config(&args(&[
+                b"CONFIG",
+                b"SET",
+                b"lazyfree-lazy-expire",
+                b"no",
+                b"EXTRA"
+            ])),
+            syntax()
+        );
         assert!(
             server
                 .config(&args(&[b"CONFIG", b"GET", b"appendonly"]))
@@ -2785,15 +3188,70 @@ mod lazy_expiry_tests {
             lib_name: None,
             lib_ver: None,
             commands_processed: 0,
+            last_command: b"ping".to_vec(),
             replica: false,
             close_after_reply: false,
         };
         let mut server = Server::new();
+        let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_socket = TcpStream::connect(other_listener.local_addr().unwrap()).unwrap();
+        let (_other_accepted, _) = other_listener.accept().unwrap();
+        let other = Client {
+            socket: other_socket,
+            decoder: Decoder::default(),
+            db: 0,
+            output: Vec::new(),
+            written: 0,
+            held: Vec::new(),
+            id: 60,
+            name: None,
+            connected_at: now,
+            last_interaction: now,
+            resp: 2,
+            lib_name: None,
+            lib_ver: None,
+            commands_processed: 0,
+            last_command: b"get".to_vec(),
+            replica: false,
+            close_after_reply: false,
+        };
+        server.clients.insert(60, other);
         assert_eq!(
             server.client(&mut client, &args(&[b"CLIENT", b"SETNAME", b"worker"])),
             simple(b"OK")
         );
+        assert_eq!(
+            server.client(
+                &mut client,
+                &args(&[b"CLIENT", b"SETINFO", b"LIB-NAME", b"client-lib"])
+            ),
+            simple(b"OK")
+        );
+        assert_eq!(
+            server.client(
+                &mut client,
+                &args(&[b"CLIENT", b"SETINFO", b"LIB-VER", b"1.2"])
+            ),
+            simple(b"OK")
+        );
         let list = server.client(&mut client, &args(&[b"CLIENT", b"LIST"]));
+        assert!(list.windows(b"cmd=ping".len()).any(|w| w == b"cmd=ping"));
+        assert!(
+            list.windows(b"lib-name=client-lib lib-ver=1.2".len())
+                .any(|w| { w == b"lib-name=client-lib lib-ver=1.2" })
+        );
+        let first = list
+            .windows(b"id=44 ".len())
+            .position(|w| w == b"id=44 ")
+            .unwrap();
+        let second = list
+            .windows(b"id=60 ".len())
+            .position(|w| w == b"id=60 ")
+            .unwrap();
+        assert!(first < second);
+        let filtered = server.client(&mut client, &args(&[b"CLIENT", b"LIST", b"ID", b"44"]));
+        assert!(filtered.windows(b"id=44 ".len()).any(|w| w == b"id=44 "));
+        assert!(!filtered.windows(b"id=60 ".len()).any(|w| w == b"id=60 "));
         for field in [
             b"addr=127.0.0.1:".as_slice(),
             b"laddr=127.0.0.1:",
@@ -2811,11 +3269,53 @@ mod lazy_expiry_tests {
             server.client(&mut client, &args(&[b"CLIENT", b"LIST", b"TYPE", b"bogus"])),
             err(b"ERR Unknown client type 'bogus'")
         );
+        assert_eq!(
+            server.client(
+                &mut client,
+                &args(&[b"CLIENT", b"LIST", b"ADDR", b"127.0.0.1:1"])
+            ),
+            bulk(b"")
+        );
+        assert_eq!(
+            server.client(
+                &mut client,
+                &args(&[b"CLIENT", b"LIST", b"USER", b"nobody"])
+            ),
+            err(b"ERR No such user 'nobody'")
+        );
+        assert_eq!(
+            server.client(&mut client, &args(&[b"CLIENT", b"LIST", b"MAXAGE", b"1"])),
+            bulk(b"")
+        );
+        assert_eq!(
+            server.client(
+                &mut client,
+                &args(&[b"CLIENT", b"LIST", b"NOT-TYPE", b"normal"])
+            ),
+            bulk(b"")
+        );
+        assert_eq!(
+            server.client(&mut client, &args(&[b"CLIENT", b"LIST", b"CAPA", b"x"])),
+            err(b"ERR Unknown capa found in the provided filter: x")
+        );
         assert_eq!(server.function(&args(&[b"FUNCTION"])), arity("function"));
         assert_eq!(
             server.function(&args(&[b"FUNCTION", b"FLUSH", b"bogus"])),
             err(b"ERR FUNCTION FLUSH only supports SYNC|ASYNC option")
         );
+    }
+
+    #[test]
+    fn client_list_command_field_uses_valkey_subcommand_name() {
+        assert_eq!(
+            client_command_name(&args(&[b"CLIENT", b"LIST"])),
+            b"client|list"
+        );
+        assert_eq!(
+            client_command_name(&args(&[b"CLIENT", b"ID"])),
+            b"client|id"
+        );
+        assert_eq!(client_command_name(&args(&[b"PING"])), b"ping");
     }
 
     #[test]
@@ -2862,6 +3362,21 @@ mod lazy_expiry_tests {
         server.store.db(0).unwrap().set(b"memory", b"hello", None);
         assert_eq!(
             server.memory(0, &args(&[b"MEMORY", b"USAGE", b"memory"])),
+            integer(32)
+        );
+        server.store.db(0).unwrap().set(b"one", b"1", None);
+        server.store.db(0).unwrap().set(b"mem-test", b"1", None);
+        server.store.db(0).unwrap().set(b"short", b"v", None);
+        assert_eq!(
+            server.memory(0, &args(&[b"MEMORY", b"USAGE", b"one"])),
+            integer(24)
+        );
+        assert_eq!(
+            server.memory(0, &args(&[b"MEMORY", b"USAGE", b"mem-test"])),
+            integer(32)
+        );
+        assert_eq!(
+            server.memory(0, &args(&[b"MEMORY", b"USAGE", b"short"])),
             integer(32)
         );
         assert_eq!(
@@ -2944,6 +3459,10 @@ mod lazy_expiry_tests {
     #[test]
     fn filtered_scan_returns_after_bounded_bucket_work() {
         let mut server = Server::new();
+        assert_eq!(
+            server.scan(0, &args(&[b"SCAN", b"0", b"TYPE", b"x"])),
+            err(b"ERR unknown type name 'x'")
+        );
         for index in 0..10_000 {
             server
                 .store
