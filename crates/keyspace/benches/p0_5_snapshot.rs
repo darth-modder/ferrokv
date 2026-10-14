@@ -19,12 +19,20 @@ const BASELINE_SECS: u64 = 3;
 const CALIBRATION_SECS: u64 = 30;
 const BUFFER_LIMIT: usize = 8 * 1024 * 1024;
 const MEM_FLOOR_BYTES: u64 = 1_000_000_000;
+/// Width of each recorded histogram interval. Base-first baseline runs are merged down to
+/// the snapshot's window at this granularity, so matching does not depend on pair order.
+const INTERVAL_SECS: f64 = 0.25;
+/// Two-sided in-run scaling-frequency skew threshold (about 5%).
+const MHZ_SKEW: f64 = 0.95;
 
 /// Set by the 1 Hz memory watcher thread when `MemAvailable` falls below the floor. Checked
 /// by the pacing loop and the preload, so `/proc/meminfo` is never read on the hot path.
 static MEM_LOW: AtomicBool = AtomicBool::new(false);
 /// CPU to pin snapshot writer threads to, or -1 for none (`--pin`).
 static WRITER_CPU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+/// Pinned executor CPU (`--pin`), or -1 when unpinned. `scaling_cur_freq` is read for this
+/// CPU so the MHz check reflects the core the benchmark actually runs on.
+static EXEC_CPU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 fn key(i: usize) -> [u8; 16] {
     let mut out = [b'0'; 16];
@@ -63,25 +71,17 @@ fn available() -> io::Result<u64> {
     Ok(kb * 1024)
 }
 
-/// Average CPU MHz across online CPUs, from `/proc/cpuinfo`.
-fn cpu_mhz() -> Option<f64> {
-    let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
-    let mut sum = 0.0;
-    let mut n = 0u32;
-    for line in info.lines() {
-        if let Some(rest) = line.strip_prefix("cpu MHz")
-            && let Some(v) = rest.split(':').nth(1)
-            && let Ok(mhz) = v.trim().parse::<f64>()
-        {
-            sum += mhz;
-            n += 1;
-        }
-    }
-    (n > 0).then_some(sum / f64::from(n))
-}
-
-fn cpu0_mhz() -> Option<f64> {
-    std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
+/// Instantaneous scaling frequency (MHz) of the pinned executor CPU, read from its
+/// `scaling_cur_freq`. Falls back to cpu0 when the benchmark is not pinned.
+fn cpu_scaling_mhz() -> Option<f64> {
+    let cpu = EXEC_CPU.load(Ordering::Relaxed).max(0);
+    let read = |n: i32| {
+        std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq"
+        ))
+    };
+    read(cpu)
+        .or_else(|_| read(0))
         .ok()?
         .trim()
         .parse::<f64>()
@@ -118,7 +118,7 @@ fn quiet_before(rep: u32, mode: &str) -> io::Result<(f64, u64)> {
     loop {
         let load = load1().ok_or_else(|| io::Error::other("load average unavailable"))?;
         let swap = swap_used().ok_or_else(|| io::Error::other("swap usage unavailable"))?;
-        let mhz = cpu_mhz().ok_or_else(|| io::Error::other("CPU MHz unavailable"))?;
+        let mhz = cpu_scaling_mhz().ok_or_else(|| io::Error::other("CPU MHz unavailable"))?;
         let mem = available()?;
         eprintln!(
             "pre_rep,rep={rep},mode={mode},load1={load:.2},swap_bytes={swap},mhz={mhz:.0},mem_available_bytes={mem}"
@@ -138,11 +138,12 @@ fn quiet_before(rep: u32, mode: &str) -> io::Result<(f64, u64)> {
     }
 }
 
-/// Two-sided throttle check: reject a pair when either run's pre-run MHz is more than 15%
-/// below the other's. Uses the MHz that `quiet_before` actually read, not a run median.
+/// Two-sided throttle check: reject a pair when either run's in-run median MHz is more than
+/// ~5% below the other's, on the pinned executor CPU. The idle pre-run rule is gone: idle
+/// frequency is noise.
 fn mhz_skewed(a: f64, b: f64) -> bool {
     let ok = |x: f64| x.is_finite() && x > 0.0;
-    ok(a) && ok(b) && (a < b * 0.85 || b < a * 0.85)
+    ok(a) && ok(b) && (a < b * MHZ_SKEW || b < a * MHZ_SKEW)
 }
 
 /// Background hygiene threads: a 1 Hz memory watcher that flips [`MEM_LOW`], and a 5 s
@@ -173,7 +174,7 @@ fn start_watchers(stop: Arc<AtomicBool>) -> Vec<std::thread::JoinHandle<()>> {
                 eprintln!(
                     "sample,t_s={:.0},mhz={:.0},load1={:.2},mem_available_bytes={}",
                     start.elapsed().as_secs_f64(),
-                    cpu_mhz().unwrap_or(f64::NAN),
+                    cpu_scaling_mhz().unwrap_or(f64::NAN),
                     load1().unwrap_or(f64::NAN),
                     available().unwrap_or(0),
                 );
@@ -241,6 +242,17 @@ fn pin_current_thread(_cpu: usize) {}
 
 #[cfg(not(target_os = "linux"))]
 fn pin_writer(_cpu: usize) {}
+fn new_hist() -> Histogram<u64> {
+    Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).expect("histogram bounds")
+}
+
+/// One completed recording interval (nominally [`INTERVAL_SECS`] long) of a run.
+struct Interval {
+    hist: Histogram<u64>,
+    ops: u64,
+    secs: f64,
+}
+
 struct Stats {
     hist: Histogram<u64>,
     ops: u64,
@@ -248,8 +260,37 @@ struct Stats {
     peak: usize,
     duration: f64,
     duty: f64,
-    cpu0_mhz_median: f64,
-    cpu0_mhz_min: f64,
+    cpu_mhz_median: f64,
+    cpu_mhz_min: f64,
+    intervals: Vec<Interval>,
+}
+
+impl Stats {
+    /// Merge the first `k` intervals into a view covering a common window. Snapshot and
+    /// baseline are truncated to the same interval count, so pair matching is independent
+    /// of which run happened first.
+    fn windowed(&self, k: usize) -> Stats {
+        let k = k.min(self.intervals.len());
+        let mut hist = new_hist();
+        let mut ops = 0u64;
+        let mut secs = 0.0;
+        for interval in &self.intervals[..k] {
+            hist += &interval.hist;
+            ops += interval.ops;
+            secs += interval.secs;
+        }
+        Stats {
+            hist,
+            ops,
+            secs,
+            peak: self.peak,
+            duration: secs,
+            duty: self.duty,
+            cpu_mhz_median: self.cpu_mhz_median,
+            cpu_mhz_min: self.cpu_mhz_min,
+            intervals: Vec::new(),
+        }
+    }
 }
 struct DiscardSink;
 impl SnapshotSink for DiscardSink {
@@ -273,8 +314,6 @@ fn run(
     discard_sink: bool,
     baseline_seconds: f64,
 ) -> io::Result<(Stats, Option<SnapshotOutput>)> {
-    let mut hist =
-        Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).map_err(io::Error::other)?;
     let mut handle = None;
     let mut expected = None;
     let mut path = None;
@@ -300,12 +339,19 @@ fn run(
         floor = f;
     }
     let start = Instant::now();
+    let mut intervals: Vec<Interval> = Vec::new();
+    let mut cur = new_hist();
+    let mut cur_ops = 0u64;
+    let mut next_interval = INTERVAL_SECS;
+    // False once the measurement window closes. The open-loop tail is still served (so no
+    // due op is dropped) but is not recorded, so its latency and time are not double-counted.
+    let mut measuring = true;
     let mut next_due = start;
     let mut batch_left = 0usize;
     let mut traversal_ns = 0u128;
     let mut ops = 0u64;
     let mut peak = 0usize;
-    let mut next_sample = Duration::from_secs(5);
+    let mut next_sample = Duration::from_secs(1);
     let mut last_sample_ops = 0u64;
     let mut last_sample_secs = 0.0;
     let mut first3_ops = None;
@@ -377,8 +423,21 @@ fn run(
             .duration_since(op_start)
             .as_nanos()
             .min(60_000_000_000) as u64;
-        hist.record(latency.max(1)).map_err(io::Error::other)?;
-        ops += 1;
+        if measuring {
+            cur.record(latency.max(1)).map_err(io::Error::other)?;
+            cur_ops += 1;
+            ops += 1;
+            let elapsed = start.elapsed().as_secs_f64();
+            while elapsed >= next_interval {
+                intervals.push(Interval {
+                    hist: std::mem::replace(&mut cur, new_hist()),
+                    ops: cur_ops,
+                    secs: INTERVAL_SECS,
+                });
+                cur_ops = 0;
+                next_interval += INTERVAL_SECS;
+            }
+        }
         if rate.is_some() {
             batch_left -= 1;
         }
@@ -393,9 +452,9 @@ fn run(
                 );
             }
             if start.elapsed() >= next_sample {
-                let mhz = cpu0_mhz().unwrap_or(f64::NAN);
+                let mhz = cpu_scaling_mhz().unwrap_or(f64::NAN);
                 eprintln!(
-                    "timeline,t_s={elapsed:.3},ops_per_s={:.1},cpu0_mhz={:.0},ops={ops}",
+                    "timeline,t_s={elapsed:.3},ops_per_s={:.1},cpu_mhz={:.0},ops={ops}",
                     (ops - last_sample_ops) as f64 / (elapsed - last_sample_secs),
                     mhz,
                 );
@@ -404,7 +463,7 @@ fn run(
                 }
                 last_sample_ops = ops;
                 last_sample_secs = elapsed;
-                next_sample += Duration::from_secs(5);
+                next_sample += Duration::from_secs(1);
             }
         }
         if (handle.is_some() || discard_sink) && MEM_LOW.load(Ordering::Relaxed) {
@@ -422,9 +481,27 @@ fn run(
         };
         if window_closed && window_end.is_none() {
             window_end = Some(Instant::now());
+            // From here the fixed-rate loop may still serve the open-loop tail; that time and
+            // those ops are outside the measured window.
+            measuring = false;
         }
     }
-    let secs = start.elapsed().as_secs_f64();
+    let secs = window_end.map_or_else(
+        || start.elapsed().as_secs_f64(),
+        |end| (end - start).as_secs_f64(),
+    );
+    if cur_ops > 0 {
+        let covered = intervals.len() as f64 * INTERVAL_SECS;
+        intervals.push(Interval {
+            hist: cur,
+            ops: cur_ops,
+            secs: (secs - covered).max(0.0),
+        });
+    }
+    let mut hist = new_hist();
+    for interval in &intervals {
+        hist += &interval.hist;
+    }
     let peak = peak.max(handle.as_ref().map_or(0, StreamHandle::peak_bytes));
     mhz_samples.sort_by(f64::total_cmp);
     let median_mhz = mhz_samples
@@ -440,8 +517,9 @@ fn run(
             peak,
             duration: secs,
             duty: traversal_ns as f64 / (secs * 1e9),
-            cpu0_mhz_median: median_mhz,
-            cpu0_mhz_min: min_mhz,
+            cpu_mhz_median: median_mhz,
+            cpu_mhz_min: min_mhz,
+            intervals,
         },
         handle.map(|h| (h, expected.expect("expected"), path.expect("path"))),
     ))
@@ -498,8 +576,8 @@ fn emit(
         s.peak,
         s.duration,
         s.duty * 100.0,
-        s.cpu0_mhz_median,
-        s.cpu0_mhz_min,
+        s.cpu_mhz_median,
+        s.cpu_mhz_min,
     );
 }
 /// Remove `--pin <executor_cpu>[,<writer_cpu>]` from `args` and return the parsed CPUs.
@@ -521,6 +599,7 @@ fn main() -> io::Result<()> {
     let mut args: Vec<String> = std::env::args().collect();
     if let Some((exec, writer)) = take_pin(&mut args) {
         pin_current_thread(exec);
+        EXEC_CPU.store(exec as i32, Ordering::Relaxed);
         if let Some(w) = writer {
             WRITER_CPU.store(w as i32, Ordering::Relaxed);
         }
@@ -575,7 +654,7 @@ fn run_bench(args: &[String]) -> io::Result<()> {
     );
     let mut seed = 0x2314_8765_abcd_ef01;
     println!(
-        "dataset,mode,rep,slice_us,floor,phase,ops,seconds,ops_per_s,p50_ns,p99_ns,p999_ns,max_ns,peak_buffer_bytes,snapshot_seconds,duty_pct,cpu0_mhz_median,cpu0_mhz_min,verified"
+        "dataset,mode,rep,slice_us,floor,phase,ops,seconds,ops_per_s,p50_ns,p99_ns,p999_ns,max_ns,peak_buffer_bytes,snapshot_seconds,duty_pct,cpu_mhz_median,cpu_mhz_min,verified"
     );
     let mut rep = 1;
     let mut attempts = 0;
@@ -616,8 +695,9 @@ fn run_bench(args: &[String]) -> io::Result<()> {
             {
                 continue;
             }
-            // Alternate which run goes first, and check quietness before each run. Both
-            // orders run the baseline for the same wall-clock window as the snapshot.
+            // Alternate which run goes first. The baseline always runs for ~1.5x the expected
+            // snapshot window and the pair is then merged down to a common interval count, so
+            // matching does not depend on order.
             let snapshot_first = rep % 2 == 1;
             let paired_seed = seed;
             let path = out.join(format!("{dataset}-{mode}-rep{rep}-b{budget}.kss"));
@@ -638,7 +718,6 @@ fn run_bench(args: &[String]) -> io::Result<()> {
                 std::fs::remove_file(&path)?;
                 seed = paired_seed;
                 let (pre_base_mhz, _) = quiet_before(rep, &format!("{mode}:baseline"))?;
-                // Baseline gets the snapshot's window length.
                 let baseline = run(
                     &mut db,
                     &mut versions,
@@ -646,34 +725,20 @@ fn run_bench(args: &[String]) -> io::Result<()> {
                     rate,
                     None,
                     false,
-                    snap.secs,
+                    (snap.secs * 1.5).max(BASELINE_SECS as f64),
                 )?
                 .0;
                 (snap, baseline, pre_snap_mhz, pre_base_mhz, swap)
             } else {
                 let (pre_base_mhz, swap) = quiet_before(rep, &format!("{mode}:baseline"))?;
-                // Give the baseline this mode's previous snapshot duration; for the first
-                // pair, measure a throwaway snapshot so the windows still match.
-                let target_secs = match prev_snap_secs.get(mode) {
-                    Some(&d) if d > 0.0 => d,
-                    _ => {
-                        let throw_path = out.join(format!(".throwaway-{dataset}-{mode}.kss"));
-                        let (throw, output) = run(
-                            &mut db,
-                            &mut versions,
-                            &mut seed,
-                            rate,
-                            Some((throw_path.clone(), budget, floor)),
-                            false,
-                            BASELINE_SECS as f64,
-                        )?;
-                        let (handle, expected, _) = output.expect("throwaway snapshot");
-                        handle.wait()?;
-                        verify(&throw_path, &expected)?;
-                        std::fs::remove_file(&throw_path)?;
-                        throw.secs
-                    }
-                };
+                // Size the baseline from this mode's previous snapshot window. With the
+                // alternating order, rep 2 base-first always has rep 1's snapshot to go on;
+                // the throwaway-snapshot path (buggy seed/quiet) is gone.
+                let target = prev_snap_secs
+                    .get(mode)
+                    .copied()
+                    .filter(|d| *d > 0.0)
+                    .unwrap_or(BASELINE_SECS as f64);
                 let baseline = run(
                     &mut db,
                     &mut versions,
@@ -681,7 +746,7 @@ fn run_bench(args: &[String]) -> io::Result<()> {
                     rate,
                     None,
                     false,
-                    target_secs,
+                    (target * 1.5).max(BASELINE_SECS as f64),
                 )?
                 .0;
                 seed = paired_seed;
@@ -701,34 +766,58 @@ fn run_bench(args: &[String]) -> io::Result<()> {
                 std::fs::remove_file(&path)?;
                 (snap, baseline, pre_snap_mhz, pre_base_mhz, swap)
             };
-            let mhz_after = cpu_mhz().unwrap_or(0.0);
+            let mhz_after = cpu_scaling_mhz().unwrap_or(0.0);
             let load_after = load1().unwrap_or(f64::NAN);
             let swap_after = swap_used().unwrap_or(u64::MAX);
             eprintln!(
                 "post_rep,rep={rep},mode={mode},load1={load_after:.2},swap_bytes={swap_after},mhz={mhz_after:.0}"
             );
-            // Two-sided: reject if either run's pre-run idle MHz or in-run median MHz is
-            // more than 15% below the other's.
-            let throttled = mhz_skewed(pre_snap_mhz, pre_base_mhz)
-                || mhz_skewed(snap.cpu0_mhz_median, baseline.cpu0_mhz_median);
+            // Merge only the intervals inside the snapshot's actual duration. The idle
+            // pre-run rule is dropped; throttle detection is the two-sided in-run median at
+            // ~5%, logged as a ratio.
+            let matched = snap.secs.min(baseline.secs);
+            let k = (matched / INTERVAL_SECS).floor() as usize;
+            let baseline_w = baseline.windowed(k);
+            let snap_w = snap.windowed(k);
+            let throttled = mhz_skewed(snap.cpu_mhz_median, baseline.cpu_mhz_median);
+            let mhz_ratio = if baseline.cpu_mhz_median > 0.0 {
+                snap.cpu_mhz_median / baseline.cpu_mhz_median
+            } else {
+                f64::NAN
+            };
             let order = if snapshot_first {
                 "snap_first"
             } else {
                 "base_first"
             };
-            let window_ratio =
-                (snap.secs - baseline.secs).abs() / snap.secs.max(baseline.secs).max(1e-9);
             eprintln!(
-                "paired,rep={rep},mode={mode},order={order},snap_window_s={:.3},baseline_window_s={:.3},window_ratio={window_ratio:.3},snap_pre_mhz={pre_snap_mhz:.0},baseline_pre_mhz={pre_base_mhz:.0},snap_med_mhz={:.0},baseline_med_mhz={:.0},throttled={throttled}",
-                snap.secs, baseline.secs, snap.cpu0_mhz_median, baseline.cpu0_mhz_median
+                "paired,rep={rep},mode={mode},order={order},snap_window_s={:.3},baseline_window_s={:.3},matched_intervals={k},matched_seconds={:.3},snap_pre_mhz={pre_snap_mhz:.0},baseline_pre_mhz={pre_base_mhz:.0},snap_med_mhz={:.0},baseline_med_mhz={:.0},mhz_ratio={mhz_ratio:.3},throttled={throttled}",
+                snap.secs,
+                baseline.secs,
+                k as f64 * INTERVAL_SECS,
+                snap.cpu_mhz_median,
+                baseline.cpu_mhz_median,
             );
             if throttled {
-                eprintln!("discard,rep={rep},mode={mode},reason=throttling");
+                eprintln!(
+                    "discard,rep={rep},mode={mode},reason=throttling,mhz_ratio={mhz_ratio:.3}"
+                );
                 discard = true;
                 break;
             }
-            if window_ratio > 0.05 {
-                eprintln!("discard,rep={rep},mode={mode},reason=window_mismatch");
+            if k == 0 {
+                eprintln!(
+                    "discard,rep={rep},mode={mode},reason=window_too_short,snap_window_s={:.3}",
+                    snap.secs
+                );
+                discard = true;
+                break;
+            }
+            if snap.secs > baseline.secs {
+                eprintln!(
+                    "discard,rep={rep},mode={mode},reason=window_mismatch,snap_window_s={:.3},baseline_window_s={:.3}",
+                    snap.secs, baseline.secs
+                );
                 discard = true;
                 break;
             }
@@ -738,7 +827,7 @@ fn run_bench(args: &[String]) -> io::Result<()> {
                 break;
             }
             prev_snap_secs.insert(mode.to_string(), snap.secs);
-            rows.push((mode, baseline, snap));
+            rows.push((mode, baseline_w, snap_w));
         }
         if discard {
             continue;

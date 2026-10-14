@@ -19,5 +19,8 @@ timeout 2400 cargo nextest run --workspace --release
 step "nextest (release, jemalloc)"
 timeout 2400 cargo nextest run -p keyspace --release --features jemalloc
 step "miri (keyspace)"
-MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}" timeout 3600 cargo +nightly miri test -p keyspace
+# Miri is ~1000x slower and can exceed the default budget on a shared/contended host;
+# allow an override without weakening the checks.
+MIRI_TIMEOUT="${MIRI_TIMEOUT:-3600}"
+MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace
 echo; echo "check.sh: ALL PASSED"

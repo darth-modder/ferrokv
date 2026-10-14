@@ -383,12 +383,59 @@ const WRITER_SLOT: usize = 1;
 /// per snapshot in this process, so a writer that is still finishing (e.g. after its handle
 /// was dropped and detached) cannot share a temp file with the next snapshot on the same
 /// path and corrupt it.
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Temp files of writers that are alive in this process. The start-up sweep must not delete
+/// a live writer's temp (two writers on one path stay isolated; the server enforces at most
+/// one live snapshot per path, which is P0-6's job).
+static LIVE_TEMPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 fn temp_path_for(path: &Path) -> PathBuf {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(".tmp-{}-{}", std::process::id(), n));
     PathBuf::from(name)
+}
+
+/// The temp path the next [`writer`] call on `path` will use, without consuming the counter.
+/// Test-only, so a test can plant a stale file exactly where the writer will look.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_next_temp_path(path: impl AsRef<Path>) -> PathBuf {
+    let n = TEMP_COUNTER.load(Ordering::Relaxed);
+    let mut name = path.as_ref().as_os_str().to_os_string();
+    name.push(format!(".tmp-{}-{}", std::process::id(), n));
+    PathBuf::from(name)
+}
+
+fn sweep_impl(path: &Path, live: &[PathBuf]) {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Some(stem) = path.file_name() else {
+        return;
+    };
+    let prefix = format!("{}.tmp-", stem.to_string_lossy());
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // A crash (or a restarted container reusing pid 1) leaves `<path>.tmp-*` files
+            // that no live writer owns, so they are safe to remove.
+            if name.starts_with(&prefix) && !live.contains(&candidate) {
+                let _ = remove_file(&candidate);
+            }
+        }
+    }
+}
+
+/// Remove stale `<path>.tmp-*` siblings left behind by a crashed writer. The server layer
+/// calls this at start-up; temps owned by a live writer in this process are left alone.
+pub fn sweep_stale_temp_files(path: impl AsRef<Path>) -> io::Result<()> {
+    let live = LIVE_TEMPS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sweep_impl(path.as_ref(), &live);
+    Ok(())
 }
 
 fn fsync_dir(file: &Path) -> io::Result<()> {
@@ -422,10 +469,26 @@ pub fn writer_with_cap(
     hard_cap: usize,
 ) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
     let final_path = path.as_ref().to_path_buf();
-    let temp = temp_path_for(&final_path);
-    // `create_new` refuses to reuse an existing path, so two snapshots never share a temp
-    // file even if the counter were somehow to collide.
-    let file = File::options().write(true).create_new(true).open(&temp)?;
+    let (temp, file) = {
+        let mut live = LIVE_TEMPS.lock().unwrap_or_else(|e| e.into_inner());
+        // Sweep temps from a crashed/previous run, then create this writer's temp. The sweep
+        // and the create happen under the live-set lock, so a concurrent writer cannot be
+        // swept between its create and its registration.
+        sweep_impl(&final_path, &live);
+        let temp = temp_path_for(&final_path);
+        let file = match File::options().write(true).create_new(true).open(&temp) {
+            Ok(file) => file,
+            // A stale file with the same pid+counter (constant container pid): remove it and
+            // retry once, like Valkey truncating `temp-<pid>.rdb`.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                remove_file(&temp)?;
+                File::options().write(true).create_new(true).open(&temp)?
+            }
+            Err(e) => return Err(e),
+        };
+        live.push(temp.clone());
+        (temp, file)
+    };
     let shared = Arc::new(Shared {
         queue: Mutex::new(Queue {
             chunks: VecDeque::new(),
@@ -455,6 +518,11 @@ pub fn writer_with_cap(
                 // Never touch an existing complete dump at `final_path` on failure.
                 let _ = remove_file(&temp);
             }
+            // This temp is no longer a live writer's, so the start-up sweep may reclaim it.
+            LIVE_TEMPS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|p| p != &temp);
             result
         })?;
     Ok((

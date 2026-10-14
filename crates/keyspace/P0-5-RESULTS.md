@@ -547,3 +547,27 @@ pinned executor. rep 1 (snap-first) matched windows exactly (`window_ratio=0.000
 `window_ratio=0.005`. Log: `artifacts/p0-5b3/smoke-r2p.log`.
 
 
+
+## P0-5b-4: bench harness v2 and snapshot loose ends
+
+Fixes for the Opus round-2 review (`artifacts/p0-5b3/opus-review-round2.md`). Gate:
+`engine/scripts/check.sh` ends `ALL PASSED` including Miri (`artifacts/p0-5b4/check.log`;
+nextest 46/46 + 45/45, Miri 17 + 2 + 23). The shared host was saturated by a concurrent
+worker, so the Miri step was run with its budget overridden via the new
+`MIRI_TIMEOUT` env knob (`MIRI_TIMEOUT=7200 bash scripts/check.sh`; the default stays
+3600 and the checks themselves are unchanged).
+
+| # | Finding | Change (file:function) | Test / evidence |
+|---|---------|------------------------|-----------------|
+| 1 | Base-first window guard filtered pairs by snapshot duration (selection bias) | `benches/p0_5_snapshot.rs` records per-interval histograms (250 ms, `Stats::windowed`); both orders run the baseline ~1.5x and merge only the intervals inside `snap.secs`, logging `matched_intervals`/`matched_seconds`; discard only if the snapshot outruns the baseline | smoke: rep1 snap_first 41 intervals/10.250 s, rep2 base_first 42/10.500 s (`artifacts/p0-5b4/smoke.log`) |
+| 2 | MHz rules unreliable | dropped the idle pre-run rule; read `scaling_cur_freq` of the pinned executor CPU (`EXEC_CPU`), sample 1 Hz, two-sided ~5% threshold (`MHZ_SKEW=0.95`), log `mhz_ratio` | smoke: `mhz_ratio=1.043`, `throttled=false` |
+| 3 | Throwaway-snapshot path (no quiet check, stale seed) | deleted; base-first uses this mode's previous snapshot window | smoke rep2 base_first |
+| 4 | Open-loop tails double-counted | `run` stops recording at `window_end` and reports the measured window as `secs`, so tails are served but not counted | smoke rows: `seconds == snapshot_seconds` |
+| 5 | Stale `<path>.tmp-*` / EEXIST on a constant container pid | start-up sweep `sweep_stale_temp_files`; `create_new` removes a stale temp and retries once on `AlreadyExists` | `stale_temp_at_the_exact_name_is_removed_and_retried`, `stale_temps_are_swept_when_a_writer_starts` |
+| 6 | Structural proptest had no real move after a resize | starts on a multi-bucket table, forces an expansion then moves unvisited Raw values, asserts moves after `saw_expand`; normal runs use the real `StreamSink`/writer cross-checked against alloc-acct (Miri uses the in-memory collector) | `proptest_exactly_once_structural` |
+| 7 | Drop-test accounting assert could not fail | drop `db` while the writer is held, assert baseline immediately, then release | `drop_without_finish_or_abort_is_clean` |
+
+### P0-5b-4 smoke run
+
+2 reps, 1,000,000 keys, mode `max`, 20 µs slice, floor 0.05, `--pin 0,1`; both pair
+orders ran and both snapshots verified. Log: `artifacts/p0-5b4/smoke.log`.

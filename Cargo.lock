@@ -280,6 +280,7 @@ dependencies = [
  "alloc-acct",
  "hashbrown",
  "hdrhistogram",
+ "keyspace",
  "libc",
  "proptest",
 ]
