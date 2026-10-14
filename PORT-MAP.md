@@ -1,0 +1,69 @@
+# FerroKV Port Map
+
+This map records, per Valkey 9.1.2 source file, what FerroKV ports, adapts or
+redesigns, where the Rust lives, and whether the required citation is present.
+It is decided **before** a porting brief, per
+`vault/03 Decisions/ADR-0005 Port the semantics, own the engine.md`.
+
+**Citation convention (ADR-0005):** every ported Rust `fn` starts with
+
+```
+// port of valkey-9.1.2 <file>.c:<function>
+```
+
+citing the function, never line numbers. `scripts/check-citations.py` verifies
+that every command handler has a citation and that the cited symbol exists in
+`reference/valkey-9.1.2/src`.
+
+**Status key:** `port` = translated closely from Valkey; `adapt` = ported with a
+deliberate structural change; `redesign` = Rust-native, Valkey is a behavioural
+reference only.
+
+**"Currently cited?"** — `yes` = the formal `// port of valkey-9.1.2 …`
+citation exists; `partly` = an informal reference to the file/function exists
+but not in the required form; `no` = no reference. (Baseline: no formal
+citations exist yet, so no row is `yes`.)
+
+## P0 — server, commands, expiry, AOF/RDB, codecs
+
+| Valkey file | Functions in scope | Status | Our Rust module | Currently cited? |
+|---|---|---|---|---|
+| `t_string.c` | `setCommand`, `getCommand`, `getsetCommand`, `mgetCommand`, `msetGenericCommand`, `msetnxCommand`, `setnxCommand`, `setexCommand`, `psetexCommand`, `appendCommand`, `strlenCommand`, `getrangeCommand`, `setrangeCommand`, `incrDecrCommand`, `incrbyfloatCommand`, `getdelCommand`, `getexCommand`, `delifeqCommand`, `lcsCommand`, `msetexCommand` | port | `crates/server/src/commands.rs` | no |
+| `db.c` | `lookupKeyRead`/`lookupKeyWrite`, `dbAdd`, `dbDelete`, `setKey`, `genericDelete`, `emptyDb`, `moveCommand`, `copyCommand`, `renameGenericCommand`, `selectCommand`, `swapdbCommand`, `dbsizeCommand`, `flushdb`/`flushallCommand`, `scanCommand`, `randomkeyCommand`, `keysCommand`, `existsCommand`, `typeCommand` | port | `crates/server/src/commands.rs`, `crates/keyspace/src/lib.rs` | no |
+| `expire.c` | `expireGenericCommand`, `expire`/`pexpire`/`expireat`/`pexpireatCommand`, `ttl`/`pttlCommand`, `expiretime`/`pexpiretimeCommand`, `persistCommand`, `getExpire`, `setExpire`, `removeExpire`, `keyIsExpired`, `activeExpireCycle` | port | `crates/server/src/commands.rs`, `crates/server/src/expiry.rs`, `crates/keyspace/src/lib.rs` | no |
+| `object.c` | `tryObjectEncoding`, `getObjectLength`, `objectCommand`, `objectComputeSize`, `memoryCommand`, `getSharedObject` | port | `crates/server/src/commands.rs` | no |
+| `util.c` | `string2ll`, `string2ull`, `string2ld`, `ll2string`, `ull2string`, `d2string`, `ld2string`, `stringmatchlen` | port | `crates/server/src/main.rs`, `crates/resp/src/lib.rs` | no |
+| `networking.c` | inline/multibulk parsing rules, `processInlineBuffer`, `processMultibulkBuffer`, `addReply*`, client input/output buffer limits, `CLIENT`, `AE_BARRIER`/client flags | port rules + redesign loop | `crates/resp/src/lib.rs`, `crates/server/src/network.rs`, `crates/server/src/commands.rs` | partly |
+| `server.c` | `serverCron`, `databasesCron`, `beforeSleep`, `processCommand`, `call`, `initServer` (cron/beforeSleep pieces) | port pieces + redesign loop | `crates/server/src/network.rs`, `crates/server/src/commands.rs` | partly |
+| `aof.c` | `feedAppendOnlyFile`, `flushAppendOnlyFile`, `loadAppendOnlyFiles`, `rewriteAppendOnlyFile`, propagated forms | adapt (port forms, redesign background rewrite/fsync) | `crates/server/src/commands.rs`, `crates/server/src/propagation.rs` | no |
+| `rdb.c` | string `DUMP`/`RESTORE` encodings, `rdbSaveLen`/`rdbLoadLen`, integer/LZF encodings, CRC64 trailer, `verifyDumpPayload` | adapt (port format, redesign background save) | `crates/server/src/main.rs`, `crates/server/src/commands.rs`, `crates/keyspace/src/snapshot_stream.rs` | partly |
+| `lzf_c.c` | `lzf_compress`, `lzf_compress_core` | port (byte-exact) | `crates/server/src/main.rs` | partly |
+| `lzf_d.c` | `lzf_decompress` | port (byte-exact) | `crates/server/src/main.rs` | no |
+| `crc64.c` | `crc64`, `_crc64`, `crc64_init` | port | `crates/keyspace/src/snapshot_stream.rs` | partly |
+| `crcspeed.c` | `crcspeed64little`, `crcspeed64little_init` | port | `crates/keyspace/src/snapshot_stream.rs` | partly |
+| `hashtable.c` | `hashtableAddOrFind` (find-before-insert), `hashtableScan`, incremental rehash, `dismissRehashedBucketsIfNeeded` | port/adapt | `crates/keyspace/src/table.rs`, `crates/keyspace/src/lib.rs` | partly |
+| `evict.c` | `performEvictions`, `evictionPoolPopulate`, `freeMemoryIfNeeded` | port | (not yet) | no |
+| `lazyfree.c` | `lazyfreeFreeObject`, `lazyfreeFreeDatabase`, `lazyfreeGetFreeEffort`, `lazyfreeLazyExpire` | port/adapt | `crates/server/src/commands.rs` (lazy-expiry seam) | no |
+| `multi.c` | `multiCommand`, `execCommand`, `discardCommand`, `queueMultiCommand` | port (P1) | (not yet) | no |
+
+## P1 — data structures and type commands
+
+| Valkey file | Functions in scope | Status | Our Rust module | Currently cited? |
+|---|---|---|---|---|
+| `t_list.c` | `lpush`/`rpush`/`rpop`/`lrange` family, list type commands | port (P1) | `crates/server/src/commands.rs` (opaque fixtures now) | no |
+| `t_hash.c` | `hset` family, hash type commands | port (P1) | `crates/server/src/commands.rs` (opaque fixtures now) | no |
+| `t_set.c` | `sadd` family, set type commands | port (P1) | `crates/server/src/commands.rs` (opaque fixtures now) | no |
+| `t_zset.c` | `zadd` family, zskiplist, zset type commands | port (P1) | (not yet) | no |
+| `listpack.c` | `lpAppend`, `lpGet`, `lpNext`, `lpFirst` | port (P1) | (not yet) | no |
+| `quicklist.c` | `quicklistPush`, `quicklistPop`, iteration | port (P1) | (not yet) | no |
+| `intset.c` | `intsetAdd`, `intsetFind`, `intsetRemove` | port (P1) | (not yet) | no |
+
+## Notes
+
+- `networking.c`, `server.c`, `aof.c` and `rdb.c` mix ported semantics with
+  redesigned machinery (event loop, background save/rewrite, fsync pipeline,
+  keyspace ownership) exactly as ADR-0005 splits them.
+- `hashtable.c` is a port of the bucket layout, find-before-insert and
+  incremental rehash, on a redesigned (scheme C) ownership/versioning layer.
+- The P1 rows are listed so the map doubles as the upgrade checklist for new
+  Valkey releases.

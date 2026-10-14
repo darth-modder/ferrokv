@@ -1,0 +1,287 @@
+FerroKV
+Copyright (c) 2026, FerroKV contributors
+SPDX-License-Identifier: BSD-3-Clause
+
+FerroKV is distributed under the BSD 3-Clause License; the full text is in
+LICENSE.
+
+FerroKV contains portions ported from Valkey 9.1.2 (https://valkey.io/),
+which is itself distributed under the BSD 3-Clause License. The two notices
+below are reproduced verbatim from reference/valkey-9.1.2/COPYING.
+
+================================================================================
+Valkey 9.1.2 notices
+================================================================================
+
+# License 1
+
+SPDX-License-Identifier: BSD-3-Clause
+
+BSD 3-Clause License
+
+Copyright (c) 2024-present, Valkey contributors
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+    * Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+    * Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+# License 2
+
+BSD 3-Clause License
+
+Copyright (c) 2006-2020, Redis Ltd.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+    * Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+    * Neither the name of Redis nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+Additional notices for files ported into FerroKV
+================================================================================
+
+The following files under reference/valkey-9.1.2/src carry their own copyright
+holders in addition to, or instead of, the two notices above. Their notices are
+reproduced here as required by their terms.
+
+--------------------------------------------------------------------------------
+src/lzf_c.c and src/lzf_d.c (ported into crates/server/src/main.rs as
+lzf_compress / lzf_decompress)
+--------------------------------------------------------------------------------
+
+/*
+ * Copyright (c) 2000-2010 Marc Alexander Lehmann <schmorp@schmorp.de>
+ *
+ * Redistribution and use in source and binary forms, with or without modifica-
+ * tion, are permitted provided that the following conditions are met:
+ *
+ *   1.  Redistributions of source code must retain the above copyright notice,
+ *       this list of conditions and the following disclaimer.
+ *
+ *   2.  Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions and the following disclaimer in the
+ *       documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR IMPLIED
+ * WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MER-
+ * CHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO
+ * EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPE-
+ * CIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
+ * OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+ * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTH-
+ * ERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ * Alternatively, the contents of this file may be used under the terms of
+ * the GNU General Public License ("GPL") version 2 or any later version,
+ * in which case the provisions of the GPL are applicable instead of
+ * the above. If you wish to allow the use of your version of this file
+ * only under the terms of the GPL and not to allow others to use your
+ * version of this file under the BSD license, indicate your decision
+ * by deleting the provisions above and replace them with the notice
+ * and other provisions required by the GPL. If you do not delete the
+ * provisions above, a recipient may use your version of this file under
+ * either the BSD or the GPL.
+ */
+
+--------------------------------------------------------------------------------
+src/crc64.c (ported into crates/keyspace/src/snapshot_stream.rs as the CRC64
+polynomial and tables)
+--------------------------------------------------------------------------------
+
+/* Copyright (c) 2014, Matt Stancliff <matt@genges.com>
+ * Copyright (c) 2020, Amazon Web Services
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ *   * Redistributions of source code must retain the above copyright notice,
+ *     this list of conditions and the following disclaimer.
+ *   * Redistributions in binary form must reproduce the above copyright
+ *     notice, this list of conditions and the following disclaimer in the
+ *     documentation and/or other materials provided with the distribution.
+ *   * Neither the name of Redis nor the names of its contributors may be used
+ *     to endorse or promote products derived from this software without
+ *     specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE. */
+
+--------------------------------------------------------------------------------
+src/crcspeed.c (ported into crates/keyspace/src/snapshot_stream.rs as the
+slicing-by-8 crc64 loop, crcspeed64little)
+--------------------------------------------------------------------------------
+
+/*
+ * Copyright (C) 2013 Mark Adler
+ * Copyright (C) 2019-2024 Josiah Carlson
+ * Originally by: crc64.c Version 1.4  16 Dec 2013  Mark Adler
+ * Modifications by Matt Stancliff <matt@genges.com>:
+ *   - removed CRC64-specific behavior
+ *   - added generation of lookup tables by parameters
+ *   - removed inversion of CRC input/result
+ *   - removed automatic initialization in favor of explicit initialization
+ * Modifications by Josiah Carlson <josiah.carlson@gmail.com>
+ *   - Added case/vector/AVX/+ versions of crc combine function; see crccombine.c
+ *     - added optional static cache
+ *   - Modified to use 1 thread to:
+ *     - Partition large crc blobs into 2-3 segments
+ *     - Process the 2-3 segments in parallel
+ *     - Merge the resulting crcs
+ *     -> Resulting in 10-90% performance boost for data > 1 meg
+ *     - macro-ized to reduce copy/pasta
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the author be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+
+  Mark Adler
+  madler@alumni.caltech.edu
+ */
+
+--------------------------------------------------------------------------------
+src/util.c (ported into crates/server/src/main.rs and crates/resp/src/lib.rs as
+string2ll and friends)
+--------------------------------------------------------------------------------
+
+/*
+ * Copyright (c) 2009-2012, Redis Ltd.
+ * Copyright (c) 2012, Twitter, Inc.
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ *   * Redistributions of source code must retain the above copyright notice,
+ *     this list of conditions and the following disclaimer.
+ *   * Redistributions in binary form must reproduce the above copyright
+ *     notice, this list of conditions and the following disclaimer in the
+ *     documentation and/or other materials provided with the distribution.
+ *   * Neither the name of Redis nor the names of its contributors may be used
+ *     to endorse or promote products derived from this software without
+ *     specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+Note on src/hashtable.c: its header reads "Copyright Valkey Contributors.
+SPDX-License-Identifier: BSD 3-Clause", which is covered by License 1 above.
+The other Valkey 9.1.2 files ported by FerroKV (t_string.c, db.c, expire.c,
+object.c, networking.c, server.c, aof.c, rdb.c, evict.c, lazyfree.c, multi.c,
+t_list.c, t_hash.c, t_set.c, t_zset.c, listpack.c, quicklist.c, intset.c) carry
+the Redis Ltd. BSD-3 header reproduced in License 2 above; t_zset.c and intset.c
+also name Pieter Noordhuis and quicklist.c also names Matt Stancliff as
+copyright holders under the same BSD-3 terms.
+
+================================================================================
+Dependency licences: `server` and `resp` crates
+================================================================================
+
+Resolved with `cargo tree -p server` and `cargo tree -p resp` on the Linux
+default-feature build (Cargo.lock). Optional allocator crates
+(mimalloc/libmimalloc-sys, tikv-jemallocator/tikv-jemalloc-sys) are not enabled
+by default and are therefore not part of this build; platform-only crates
+(windows-sys, windows-link, wasi, r-efi) are likewise outside the Linux graph.
+
+Direct dependencies of `server`:
+  bigdecimal            0.4.11   MIT OR Apache-2.0
+  num-bigint            0.4.8    MIT OR Apache-2.0
+  rustc_apfloat         0.2.3    Apache-2.0 WITH LLVM-exception
+  mio                   1.2.4    MIT
+  keyspace              0.1.0    BSD-3-Clause (this workspace)
+  resp                  0.1.0    BSD-3-Clause (this workspace)
+
+Transitive dependencies (server build):
+  alloc-acct            0.1.0    BSD-3-Clause (this workspace)
+  allocator-api2        0.2.21   MIT OR Apache-2.0
+  autocfg               1.5.1    Apache-2.0 OR MIT
+  base64                0.22.1   MIT OR Apache-2.0
+  bitflags              2.13.2   MIT OR Apache-2.0
+  byteorder             1.5.0    Unlicense OR MIT
+  cfg-if                1.0.5    MIT OR Apache-2.0
+  crc32fast             1.5.2    MIT OR Apache-2.0
+  crossbeam-channel     0.5.17   MIT OR Apache-2.0
+  crossbeam-utils       0.8.23   MIT OR Apache-2.0
+  equivalent            1.0.2    Apache-2.0 OR MIT
+  flate2                1.1.10   MIT OR Apache-2.0
+  foldhash              0.2.0    Zlib
+  hashbrown             0.17.1   MIT OR Apache-2.0
+  hdrhistogram          7.6.0    MIT/Apache-2.0
+  libc                  0.2.190  MIT OR Apache-2.0
+  libm                  0.2.16   MIT
+  log                   0.4.34   MIT OR Apache-2.0
+  memchr                2.8.3    Unlicense OR MIT
+  miniz_oxide           0.9.1    MIT OR Zlib OR Apache-2.0
+  nom                   8.0.0    MIT
+  num-integer           0.1.47   MIT OR Apache-2.0
+  num-traits            0.2.19   MIT OR Apache-2.0
+  smallvec              1.16.3   MIT OR Apache-2.0
+  adler2                2.0.1    0BSD OR MIT OR Apache-2.0
+  simd-adler32          0.3.10   MIT
+
+Direct (dev) dependency of `resp`:
+  proptest              1.12.0   MIT OR Apache-2.0
+
+Transitive dev dependencies of `resp` (proptest build):
+  bit-set               0.11.1   Apache-2.0 OR MIT
+  bit-vec               0.10.1   Apache-2.0 OR MIT
+  chacha20              0.10.2   MIT OR Apache-2.0
+  core_detect           1.0.0    MIT/Apache-2.0
+  cpufeatures           0.3.1    MIT OR Apache-2.0
+  fastrand              2.5.0    Apache-2.0 OR MIT
+  fnv                   1.0.7    Apache-2.0 / MIT
+  getrandom             0.4.3    MIT OR Apache-2.0
+  linux-raw-sys         0.12.1   Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  once_cell             1.21.4   MIT OR Apache-2.0
+  quick-error           1.2.3    MIT/Apache-2.0
+  rand                  0.10.3   MIT OR Apache-2.0
+  rand_core             0.10.1   MIT OR Apache-2.0
+  rand_xorshift         0.5.0    MIT OR Apache-2.0
+  regex-syntax          0.8.11   MIT OR Apache-2.0
+  rustix                1.1.5    Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+  rusty-fork            0.3.1    MIT/Apache-2.0
+  tempfile              3.27.0   MIT OR Apache-2.0
+  unarray               0.1.4    MIT OR Apache-2.0
+  wait-timeout          0.2.1    MIT/Apache-2.0
