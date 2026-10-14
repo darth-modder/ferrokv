@@ -45,6 +45,7 @@ struct Client {
     last_command: Vec<u8>,
     replica: bool,
     close_after_reply: bool,
+    transaction: Option<Vec<Command>>,
 }
 #[derive(Default)]
 struct CommandStats {
@@ -68,6 +69,9 @@ struct Server {
     capture_propagation: bool,
     propagation_db: u32,
     last_propagated_db: Option<u32>,
+    pending_propagation: Vec<(u32, Vec<Vec<u8>>)>,
+    execution_depth: usize,
+    force_transaction: bool,
     now_ms: i64,
     fsynced_offset: u64,
     current_offset: u64,

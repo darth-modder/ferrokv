@@ -79,6 +79,7 @@ pub(super) fn run() -> io::Result<()> {
                                     last_command: Vec::new(),
                                     replica: false,
                                     close_after_reply: false,
+                                    transaction: None,
                                 },
                             );
                             server.next_id += 1

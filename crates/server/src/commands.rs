@@ -46,6 +46,9 @@ impl Server {
             capture_propagation: true,
             propagation_db: 0,
             last_propagated_db: None,
+            pending_propagation: Vec::new(),
+            execution_depth: 0,
+            force_transaction: false,
             now_ms: 0,
             fsynced_offset: 0,
             current_offset: 0,
@@ -70,7 +73,7 @@ impl Server {
                 (b"maxmemory-policy".to_vec(), b"noeviction".to_vec()),
                 (b"lazyfree-lazy-user-flush".to_vec(), b"yes".to_vec()),
                 (b"lazyfree-lazy-eviction".to_vec(), b"no".to_vec()),
-                (b"lazyfree-lazy-expire".to_vec(), b"no".to_vec()),
+                (b"lazyfree-lazy-expire".to_vec(), b"yes".to_vec()),
                 (b"lazyfree-lazy-server-del".to_vec(), b"no".to_vec()),
                 (b"replica-lazy-flush".to_vec(), b"yes".to_vec()),
                 (b"appendonly".to_vec(), b"no".to_vec()),
@@ -81,15 +84,45 @@ impl Server {
             fixture_types: HashMap::new(),
         }
     }
-    // port of valkey-9.1.2 replication.c:replicationFeedSlaves
+    // port of valkey-9.1.2 server.c:alsoPropagate
     fn propagate(&mut self, command: Vec<Vec<u8>>) {
+        if self.execution_depth > 0 {
+            self.pending_propagation
+                .push((self.propagation_db, command));
+        } else {
+            self.feed_propagation(Some(self.propagation_db), command);
+        }
+    }
+    // port of valkey-9.1.2 server.c:postExecutionUnitOperations
+    // port of valkey-9.1.2 server.c:propagatePendingCommands
+    fn begin_execution_unit(&mut self) {
+        self.execution_depth += 1;
+    }
+    fn finish_execution_unit(&mut self) {
+        self.execution_depth -= 1;
+        if self.execution_depth > 0 {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_propagation);
+        let transaction = pending.len() > 1 || (self.force_transaction && !pending.is_empty());
+        self.force_transaction = false;
+        if transaction {
+            self.feed_propagation(None, vec![b"MULTI".to_vec()]);
+        }
+        for (db, command) in pending {
+            self.feed_propagation(Some(db), command);
+        }
+        if transaction {
+            self.feed_propagation(None, vec![b"EXEC".to_vec()]);
+        }
+    }
+    // port of valkey-9.1.2 replication.c:replicationFeedReplicas
+    fn feed_propagation(&mut self, db: Option<u32>, command: Vec<Vec<u8>>) {
         let replicas_connected = self.clients.values().any(|client| client.replica);
-        let needs_select = self.last_propagated_db != Some(self.propagation_db);
+        let needs_select = db.is_some_and(|db| self.last_propagated_db != Some(db));
         if needs_select {
-            let select = vec![
-                b"SELECT".to_vec(),
-                self.propagation_db.to_string().into_bytes(),
-            ];
+            let db = db.unwrap();
+            let select = vec![b"SELECT".to_vec(), db.to_string().into_bytes()];
             if replicas_connected {
                 let wire = array(&select);
                 for client in self.clients.values_mut().filter(|client| client.replica) {
@@ -100,7 +133,7 @@ impl Server {
             if self.capture_propagation {
                 self.propagated.push(select);
             }
-            self.last_propagated_db = Some(self.propagation_db);
+            self.last_propagated_db = Some(db);
         }
         if replicas_connected {
             let wire = array(&command);
@@ -113,10 +146,18 @@ impl Server {
             self.propagated.push(command);
         }
     }
-    fn propagate_lazy_unlink(&mut self, key: Vec<u8>) {
-        self.propagate(vec![b"MULTI".to_vec()]);
-        self.propagate(vec![b"UNLINK".to_vec(), key]);
-        self.propagate(vec![b"EXEC".to_vec()]);
+    // port of valkey-9.1.2 db.c:propagateDeletion
+    fn propagate_deletion(&mut self, key: Vec<u8>) {
+        let verb = if self
+            .config
+            .get(b"lazyfree-lazy-expire".as_slice())
+            .is_some_and(|v| eq(v, b"yes"))
+        {
+            b"UNLINK".to_vec()
+        } else {
+            b"DEL".to_vec()
+        };
+        self.propagate(vec![verb, key]);
     }
     // Phase 2 durability placeholder: released offsets advance at the barrier.
     pub(super) fn durability(&mut self) {
@@ -166,7 +207,7 @@ impl Server {
                     self.fixture_types.remove(&(i as u32, key.clone()));
                     self.propagation_db = i as u32;
                     self.current_offset = self.current_offset.saturating_add(1);
-                    self.propagate(vec![b"UNLINK".to_vec(), key]);
+                    self.propagate_deletion(key);
                 }
                 let cursor_done = self.expire_cursors[i] == 0;
                 let enough_samples = db_sampled >= 20;
@@ -206,6 +247,14 @@ impl Server {
         client.last_interaction = Instant::now();
         self.propagation_db = client.db;
         self.now_ms = unix_ms();
+        // port of valkey-9.1.2 multi.c:queueMultiCommand
+        if !matches!(name.as_str(), "multi" | "exec" | "discard")
+            && let Some(queued) = client.transaction.as_mut()
+        {
+            queued.push(command);
+            return simple(b"QUEUED");
+        }
+        self.begin_execution_unit();
         let began = Instant::now();
         let out = match name.as_str() {
             // port of valkey-9.1.2 server.c:pingCommand
@@ -240,12 +289,7 @@ impl Server {
             "sync" | "psync" => {
                 client.replica = true;
                 self.last_propagated_db = None;
-                let mut reply = b"$0\r\n".to_vec();
-                reply.extend(array(&[
-                    b"SELECT".to_vec(),
-                    client.db.to_string().into_bytes(),
-                ]));
-                reply
+                b"$0\r\n".to_vec()
             }
             // port of valkey-9.1.2 db.c:selectCommand
             "select" => match args.get(1).and_then(|v| u64v(v)) {
@@ -260,6 +304,9 @@ impl Server {
                 None if args.len() == 2 => err(b"ERR value is not an integer or out of range"),
                 _ => arity("select"),
             },
+            "multi" => self.multi_command(client, args),
+            "exec" => self.exec_command(client, args),
+            "discard" => self.discard_command(client, args),
             "set" => self.set(client.db, args),
             "setbit" => self.setbit(client.db, args),
             "getbit" => self.getbit(client.db, args),
@@ -320,7 +367,45 @@ impl Server {
             stat.calls += 1;
             stat.usec += began.elapsed().as_micros() as u64;
         }
+        self.finish_execution_unit();
         out
+    }
+    // port of valkey-9.1.2 multi.c:multiCommand
+    fn multi_command(&mut self, client: &mut Client, args: &[Vec<u8>]) -> Vec<u8> {
+        if args.len() != 1 {
+            return arity("multi");
+        }
+        if client.transaction.is_some() {
+            return err(b"ERR MULTI calls can not be nested");
+        }
+        client.transaction = Some(Vec::new());
+        simple(b"OK")
+    }
+    // port of valkey-9.1.2 multi.c:execCommand
+    fn exec_command(&mut self, client: &mut Client, args: &[Vec<u8>]) -> Vec<u8> {
+        if args.len() != 1 {
+            return arity("exec");
+        }
+        let Some(queued) = client.transaction.take() else {
+            return err(b"ERR EXEC without MULTI");
+        };
+        self.force_transaction = true;
+        let mut replies = format!("*{}\r\n", queued.len()).into_bytes();
+        for queued_command in queued {
+            replies.extend(self.execute(client, queued_command));
+        }
+        replies
+    }
+    // port of valkey-9.1.2 multi.c:discardCommand
+    fn discard_command(&mut self, client: &mut Client, args: &[Vec<u8>]) -> Vec<u8> {
+        if args.len() != 1 {
+            return arity("discard");
+        }
+        if client.transaction.take().is_some() {
+            simple(b"OK")
+        } else {
+            err(b"ERR DISCARD without MULTI")
+        }
     }
     // port of valkey-9.1.2 t_string.c:setCommand
     fn set(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
@@ -439,7 +524,7 @@ impl Server {
             if self.store.db(db).unwrap().get(&a[1]).is_some() {
                 self.store.db(db).unwrap().delete(&a[1]);
                 self.fixture_types.remove(&(db, a[1].clone()));
-                self.propagate(vec![b"DEL".to_vec(), a[1].clone()]);
+                self.propagate_deletion(a[1].clone());
             }
             return if get {
                 old.map_or_else(null, |value| bulk(&value))
@@ -489,19 +574,7 @@ impl Server {
     // port of valkey-9.1.2 db.c:lookupKeyWrite
     // port of valkey-9.1.2 db.c:expireIfNeeded
     fn value(&mut self, db: u32, k: &[u8]) -> Result<Option<Vec<u8>>, ()> {
-        let expired = self
-            .store
-            .db(db)
-            .unwrap()
-            .expire(k)
-            .is_some_and(|t| expiry::is_due(t, self.now_ms));
-        if expired {
-            self.store.db(db).unwrap().delete(k);
-            self.fixture_types.remove(&(db, k.to_vec()));
-            self.expired_keys += 1;
-            self.propagation_db = db;
-            self.propagate_lazy_unlink(k.to_vec());
-        }
+        self.expire_if_needed(db, k);
         let v = self.store.db(db).unwrap().get(k);
         if v.is_none() {
             self.fixture_types.remove(&(db, k.to_vec()));
@@ -516,6 +589,24 @@ impl Server {
         } else {
             Ok(v)
         }
+    }
+    // port of valkey-9.1.2 db.c:expireIfNeeded
+    // port of valkey-9.1.2 db.c:deleteExpiredKeyAndPropagate
+    fn expire_if_needed(&mut self, db: u32, k: &[u8]) -> bool {
+        let expired = self
+            .store
+            .db(db)
+            .unwrap()
+            .expire(k)
+            .is_some_and(|t| expiry::is_due(t, self.now_ms));
+        if expired {
+            self.store.db(db).unwrap().delete(k);
+            self.fixture_types.remove(&(db, k.to_vec()));
+            self.expired_keys += 1;
+            self.propagation_db = db;
+            self.propagate_deletion(k.to_vec());
+        }
+        expired
     }
     // port of valkey-9.1.2 t_string.c:getsetCommand
     fn getset(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
@@ -591,6 +682,7 @@ impl Server {
         }
         let tail = &a[pairs_end..];
         let (mut nx, mut xx, mut keep, mut expiry) = (false, false, false, None);
+        let mut expiry_index = None;
         let mut i = 0;
         while i < tail.len() {
             if eq(&tail[i], b"nx") && !nx && !xx {
@@ -624,6 +716,7 @@ impl Server {
                     self.now_ms.saturating_add(raw)
                 };
                 expiry = Some((deadline, option));
+                expiry_index = Some(pairs_end + i);
                 i += 2;
             } else {
                 return syntax();
@@ -648,8 +741,9 @@ impl Server {
         {
             return integer(0);
         }
-        let mut propagated = vec![b"MSETEX".to_vec(), a[1].clone()];
         for p in pairs.as_chunks::<2>().0 {
+            // port of valkey-9.1.2 db.c:setKey
+            self.expire_if_needed(db, &p[0]);
             let ttl = if let Some((deadline, _)) = expiry {
                 Some(deadline)
             } else if keep {
@@ -659,17 +753,14 @@ impl Server {
             };
             self.store.db(db).unwrap().set(&p[0], &p[1], ttl);
             self.fixture_types.remove(&(db, p[0].clone()));
-            propagated.extend([p[0].clone(), p[1].clone()]);
         }
-        if let Some((deadline, _)) = expiry {
-            propagated.extend([b"PXAT".to_vec(), deadline.to_string().into_bytes()]);
-        } else if keep {
-            propagated.push(b"KEEPTTL".to_vec());
-        }
-        if nx {
-            propagated.push(b"NX".to_vec());
-        } else if xx {
-            propagated.push(b"XX".to_vec());
+        let mut propagated = a.to_vec();
+        if let (Some((deadline, option)), Some(index)) = (expiry, expiry_index)
+            && option != b"pxat"
+        {
+            // port of valkey-9.1.2 t_string.c:msetexCommand
+            propagated[index] = b"PXAT".to_vec();
+            propagated[index + 1] = deadline.to_string().into_bytes();
         }
         self.propagate(propagated);
         integer(1)
@@ -1172,9 +1263,7 @@ impl Server {
                 if !absolute && deadline <= self.now_ms {
                     return err(b"ERR invalid expire time in 'getex' command");
                 }
-                if change.is_none() {
-                    change = Some(Some(deadline));
-                }
+                change = Some(Some(deadline));
                 i += 2;
             }
         } else if a.len() != 2 {
@@ -1197,7 +1286,7 @@ impl Server {
                 Some(deadline) if deadline <= self.now_ms => {
                     self.store.db(db).unwrap().delete(&a[1]);
                     self.expired_keys += 1;
-                    self.propagate(vec![b"UNLINK".to_vec(), a[1].clone()]);
+                    self.propagate_deletion(a[1].clone());
                 }
                 Some(deadline) => {
                     self.store.db(db).unwrap().set_expire(&a[1], Some(deadline));
@@ -1219,6 +1308,9 @@ impl Server {
         }
         let mut n = 0;
         for k in &a[1..] {
+            if self.expire_if_needed(db, k) {
+                continue;
+            }
             if self.store.db(db).unwrap().delete(k) {
                 n += 1;
                 self.fixture_types.remove(&(db, k.clone()));
@@ -1335,6 +1427,7 @@ impl Server {
         if a[1] == a[2] {
             return if nx { integer(0) } else { simple(b"OK") };
         }
+        self.expire_if_needed(db, &a[2]);
         if nx && self.store.db(db).unwrap().get(&a[2]).is_some() {
             return integer(0);
         }
@@ -1346,7 +1439,7 @@ impl Server {
         if let Some(kind) = source_kind {
             self.fixture_types.insert((db, a[2].clone()), kind);
         }
-        self.propagate(vec![b"RENAME".to_vec(), a[1].clone(), a[2].clone()]);
+        self.propagate(a.to_vec());
         if nx { integer(1) } else { simple(b"OK") }
     }
     // port of valkey-9.1.2 db.c:lookupKeyWrite
@@ -1386,6 +1479,7 @@ impl Server {
             Ok(None) => return integer(0),
             Ok(Some(v)) => v,
         };
+        self.expire_if_needed(dest, &a[2]);
         if !replace && self.store.db(dest).unwrap().get(&a[2]).is_some() {
             return integer(0);
         }
@@ -1395,6 +1489,7 @@ impl Server {
         if let Some(kind) = source_kind {
             self.fixture_types.insert((dest, a[2].clone()), kind);
         }
+        self.propagation_db = db;
         self.propagate(a.to_vec());
         integer(1)
     }
@@ -1424,9 +1519,11 @@ impl Server {
             Ok(None) => return integer(0),
             Ok(Some(v)) => v,
         };
+        self.expire_if_needed(to as u32, &a[1]);
         if self.store.db(to as u32).unwrap().get(&a[1]).is_some() {
             return integer(0);
         }
+        self.propagation_db = db;
         self.propagate(vec![b"MOVE".to_vec(), a[1].clone(), a[2].clone()]);
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
         self.store.db(to as u32).unwrap().set(&a[1], &v, ttl);
@@ -1454,17 +1551,18 @@ impl Server {
             return err(b"ERR DB index is out of range");
         }
         self.store.swap_dbs(x as u32, y as u32);
-        let moved = self
-            .fixture_types
-            .keys()
-            .filter(|(db, _)| *db == x as u32 || *db == y as u32)
-            .cloned()
-            .collect::<Vec<_>>();
-        for (db, key) in moved {
-            if let Some(kind) = self.fixture_types.remove(&(db, key.clone())) {
-                let target = if db == x as u32 { y as u32 } else { x as u32 };
-                self.fixture_types.insert((target, key), kind);
+        let mut moved = Vec::new();
+        self.fixture_types.retain(|(db, key), kind| {
+            if *db == x as u32 || *db == y as u32 {
+                moved.push((*db, key.clone(), *kind));
+                false
+            } else {
+                true
             }
+        });
+        for (db, key, kind) in moved {
+            let target = if db == x as u32 { y as u32 } else { x as u32 };
+            self.fixture_types.insert((target, key), kind);
         }
         self.propagate(a.to_vec());
         simple(b"OK")
@@ -1519,14 +1617,7 @@ impl Server {
         if nx && (xx || gt || lt) {
             return err(b"ERR NX and XX, GT or LT options at the same time are not compatible");
         }
-        let dbref = self.store.db(db).unwrap();
-        if dbref
-            .expire(&a[1])
-            .is_some_and(|deadline| deadline <= self.now_ms)
-        {
-            dbref.delete(&a[1]);
-            self.expired_keys += 1;
-        }
+        self.expire_if_needed(db, &a[1]);
         let Some(_) = self.store.db(db).unwrap().get(&a[1]) else {
             return integer(0);
         };
@@ -1541,8 +1632,9 @@ impl Server {
         }
         if deadline <= self.now_ms {
             self.store.db(db).unwrap().delete(&a[1]);
+            self.fixture_types.remove(&(db, a[1].clone()));
             self.expired_keys += 1;
-            self.propagate(vec![b"UNLINK".to_vec(), a[1].clone()]);
+            self.propagate_deletion(a[1].clone());
         } else {
             self.store.db(db).unwrap().set_expire(&a[1], Some(deadline));
             let mut propagated = vec![
@@ -1925,7 +2017,6 @@ impl Server {
             return arity("restore");
         }
         let (mut replace, mut absttl) = (false, false);
-        let mut absttl_argument = None;
         let mut saw_lru_policy = false;
         let mut i = 4;
         while i < a.len() {
@@ -1934,7 +2025,6 @@ impl Server {
                 i += 1;
             } else if eq(&a[i], b"absttl") {
                 absttl = true;
-                absttl_argument = Some(a[i].clone());
                 i += 1;
             } else if eq(&a[i], b"idletime") && i + 1 < a.len() {
                 if saw_lru_policy {
@@ -2016,19 +2106,11 @@ impl Server {
         if let Some(kind) = fixture_type {
             self.fixture_types.insert((db, a[1].clone()), kind);
         }
-        let mut propagated = vec![
-            b"RESTORE".to_vec(),
-            a[1].clone(),
-            ttl.to_string().into_bytes(),
-            a[3].clone(),
-        ];
-        if let Some(argument) = absttl_argument {
-            propagated.push(argument);
-        } else if ttl > 0 {
+        // port of valkey-9.1.2 cluster.c:restoreCommand
+        let mut propagated = a.to_vec();
+        propagated[2] = ttl.to_string().into_bytes();
+        if ttl > 0 && !absttl {
             propagated.push(b"ABSTTL".to_vec());
-        }
-        if replace {
-            propagated.push(b"REPLACE".to_vec());
         }
         self.propagate(propagated);
         simple(b"OK")
@@ -2065,6 +2147,7 @@ impl Server {
             if a.len() == 3 && !eq(&a[2], b"sync") && !eq(&a[2], b"async") {
                 return err(b"ERR FUNCTION FLUSH only supports SYNC|ASYNC option");
             }
+            self.propagate(a.to_vec());
             return simple(b"OK");
         }
         err(format!(
@@ -2742,13 +2825,16 @@ impl Server {
                         added += 1;
                     }
                 }
-                let expire = self.store.db(db).unwrap().expire(&a[1]);
-                self.store
-                    .db(db)
-                    .unwrap()
-                    .set_raw(&a[1], &encode_list(&members), expire);
-                self.fixture_types.insert((db, a[1].clone()), expected);
-                self.propagate(a.to_vec());
+                if added > 0 {
+                    // port of valkey-9.1.2 t_set.c:saddCommand
+                    let expire = self.store.db(db).unwrap().expire(&a[1]);
+                    self.store
+                        .db(db)
+                        .unwrap()
+                        .set_raw(&a[1], &encode_list(&members), expire);
+                    self.fixture_types.insert((db, a[1].clone()), expected);
+                    self.propagate(a.to_vec());
+                }
                 integer(added)
             } else {
                 let mut fields = HashMap::new();
@@ -2800,6 +2886,62 @@ mod lazy_expiry_tests {
             .unwrap()
             .set(b"expired", b"v", Some(server.now_ms - 1));
         server
+    }
+
+    fn transaction_client() -> Client {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_accepted, _) = listener.accept().unwrap();
+        let now = Instant::now();
+        Client {
+            socket,
+            decoder: Decoder::default(),
+            db: 0,
+            output: Vec::new(),
+            written: 0,
+            held: Vec::new(),
+            id: 1,
+            name: None,
+            connected_at: now,
+            last_interaction: now,
+            resp: 2,
+            lib_name: None,
+            lib_ver: None,
+            commands_processed: 0,
+            last_command: Vec::new(),
+            replica: false,
+            close_after_reply: false,
+            transaction: None,
+        }
+    }
+
+    #[test]
+    fn multi_queues_a_write_until_exec_and_preserves_the_stream_wrapper() {
+        let mut server = Server::new();
+        let mut client = transaction_client();
+        assert_eq!(
+            server.execute(&mut client, Command(args(&[b"MULTI"]))),
+            simple(b"OK")
+        );
+        assert_eq!(
+            server.execute(&mut client, Command(args(&[b"SET", b"k", b"v"]))),
+            simple(b"QUEUED")
+        );
+        assert_eq!(server.store.db(0).unwrap().get(b"k"), None);
+        assert_eq!(
+            server.execute(&mut client, Command(args(&[b"EXEC"]))),
+            b"*1\r\n+OK\r\n"
+        );
+        assert_eq!(server.store.db(0).unwrap().get(b"k"), Some(b"v".to_vec()));
+        assert_eq!(
+            server.propagated,
+            vec![
+                args(&[b"MULTI"]),
+                args(&[b"SELECT", b"0"]),
+                args(&[b"SET", b"k", b"v"]),
+                args(&[b"EXEC"]),
+            ]
+        );
     }
 
     #[test]
@@ -3055,7 +3197,7 @@ mod lazy_expiry_tests {
         let mut msetex = Server::new();
         msetex.now_ms = 100;
         assert_eq!(
-            msetex.msetex(0, &args(&[b"MSETEX", b"1", b"k", b"v", b"pxat", b"200"])),
+            msetex.msetex(0, &args(&[b"MSETEX", b"1", b"k", b"v", b"PXAT", b"200"])),
             integer(1)
         );
         assert_eq!(
@@ -3191,6 +3333,7 @@ mod lazy_expiry_tests {
             last_command: b"ping".to_vec(),
             replica: false,
             close_after_reply: false,
+            transaction: None,
         };
         let mut server = Server::new();
         let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3214,6 +3357,7 @@ mod lazy_expiry_tests {
             last_command: b"get".to_vec(),
             replica: false,
             close_after_reply: false,
+            transaction: None,
         };
         server.clients.insert(60, other);
         assert_eq!(
@@ -3417,9 +3561,7 @@ mod lazy_expiry_tests {
             lazy.propagated,
             vec![
                 vec![b"SELECT".to_vec(), b"0".to_vec()],
-                vec![b"MULTI".to_vec()],
                 vec![b"UNLINK".to_vec(), b"expired".to_vec()],
-                vec![b"EXEC".to_vec()]
             ]
         );
 
@@ -3432,6 +3574,219 @@ mod lazy_expiry_tests {
                 vec![b"UNLINK".to_vec(), b"expired".to_vec()]
             ]
         );
+    }
+
+    #[test]
+    fn execution_unit_wraps_lazy_expiry_followed_by_a_write() {
+        let mut server = server_with_expired_key();
+        server.begin_execution_unit();
+        assert_eq!(
+            server.getset(0, &args(&[b"GETSET", b"expired", b"new"])),
+            null()
+        );
+        server.finish_execution_unit();
+        assert_eq!(
+            server.propagated,
+            vec![
+                args(&[b"MULTI"]),
+                args(&[b"SELECT", b"0"]),
+                args(&[b"UNLINK", b"expired"]),
+                args(&[b"SET", b"expired", b"new"]),
+                args(&[b"EXEC"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn getex_uses_last_expiry_option_in_rewritten_command() {
+        let mut server = Server::new();
+        server.now_ms = 100;
+        server.store.db(0).unwrap().set(b"k", b"v", None);
+        assert_eq!(
+            server.getex(0, &args(&[b"GETEX", b"k", b"EX", b"10", b"EX", b"20"])),
+            bulk(b"v")
+        );
+        assert_eq!(
+            server.propagated.last().unwrap(),
+            &args(&[b"PEXPIREAT", b"k", b"20100"])
+        );
+    }
+
+    #[test]
+    fn msetex_keeps_pxat_option_case() {
+        let mut server = Server::new();
+        server.now_ms = 100;
+        assert_eq!(
+            server.msetex(0, &args(&[b"MSETEX", b"1", b"k", b"v", b"pxat", b"200"])),
+            integer(1)
+        );
+        assert_eq!(
+            server.propagated.last().unwrap(),
+            &args(&[b"MSETEX", b"1", b"k", b"v", b"pxat", b"200"])
+        );
+    }
+
+    #[test]
+    fn msetex_repeated_key_expires_first_write_before_second() {
+        let mut server = Server::new();
+        server.now_ms = 100;
+        server.begin_execution_unit();
+        assert_eq!(
+            server.msetex(
+                0,
+                &args(&[
+                    b"MSETEX", b"2", b"k", b"first", b"k", b"second", b"PXAT", b"50",
+                ]),
+            ),
+            integer(1)
+        );
+        server.finish_execution_unit();
+        assert_eq!(
+            server.propagated,
+            vec![
+                args(&[b"MULTI"]),
+                args(&[b"SELECT", b"0"]),
+                args(&[b"UNLINK", b"k"]),
+                args(&[
+                    b"MSETEX", b"2", b"k", b"first", b"k", b"second", b"PXAT", b"50",
+                ]),
+                args(&[b"EXEC"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn immediate_expire_removes_type_before_msetnx() {
+        let mut server = Server::new();
+        server.now_ms = 100;
+        assert_eq!(
+            server.opaque(0, &args(&[b"SADD", b"k", b"member"]), "sadd"),
+            integer(1)
+        );
+        assert_eq!(
+            server.expire(0, &args(&[b"PEXPIREAT", b"k", b"1"]), "pexpireat"),
+            integer(1)
+        );
+        assert_eq!(
+            server.msetnx(0, &args(&[b"MSETNX", b"other", b"", b"k", b"v"])),
+            integer(1)
+        );
+    }
+
+    #[test]
+    fn restore_appends_absttl_after_original_options() {
+        let mut server = Server::new();
+        server.now_ms = 100;
+        let payload = rdb_string_payload(b"v");
+        let input = vec![
+            b"RESTORE".to_vec(),
+            b"k".to_vec(),
+            b"50".to_vec(),
+            payload.clone(),
+            b"FREQ".to_vec(),
+            b"1".to_vec(),
+            b"REPLACE".to_vec(),
+        ];
+        assert_eq!(server.restore(0, &input), simple(b"OK"));
+        assert_eq!(
+            server.propagated.last().unwrap(),
+            &vec![
+                b"RESTORE".to_vec(),
+                b"k".to_vec(),
+                b"150".to_vec(),
+                payload,
+                b"FREQ".to_vec(),
+                b"1".to_vec(),
+                b"REPLACE".to_vec(),
+                b"ABSTTL".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn function_flush_is_propagated() {
+        let mut server = Server::new();
+        assert_eq!(
+            server.function(&args(&[b"FUNCTION", b"FLUSH"])),
+            simple(b"OK")
+        );
+        assert_eq!(
+            server.propagated.last().unwrap(),
+            &args(&[b"FUNCTION", b"FLUSH"])
+        );
+    }
+
+    #[test]
+    fn duplicate_sadd_does_not_propagate() {
+        let mut server = Server::new();
+        assert_eq!(
+            server.opaque(0, &args(&[b"SADD", b"k", b"member"]), "sadd"),
+            integer(1)
+        );
+        server.propagated.clear();
+        assert_eq!(
+            server.opaque(0, &args(&[b"SADD", b"k", b"member"]), "sadd"),
+            integer(0)
+        );
+        assert!(server.propagated.is_empty());
+    }
+
+    #[test]
+    fn del_of_expired_key_propagates_only_the_expiry_deletion() {
+        let mut server = server_with_expired_key();
+        assert_eq!(server.del(0, &args(&[b"DEL", b"expired"])), integer(0));
+        assert_eq!(
+            server.propagated,
+            vec![args(&[b"SELECT", b"0"]), args(&[b"UNLINK", b"expired"])]
+        );
+    }
+
+    #[test]
+    fn renamenx_expires_destination_before_testing_existence() {
+        let mut server = Server::new();
+        server.now_ms = 100;
+        server.store.db(0).unwrap().set(b"src", b"v", None);
+        server.store.db(0).unwrap().set(b"dst", b"old", Some(99));
+        server.begin_execution_unit();
+        assert_eq!(
+            server.rename(0, &args(&[b"RENAMENX", b"src", b"dst"]), true),
+            integer(1)
+        );
+        server.finish_execution_unit();
+        assert_eq!(server.store.db(0).unwrap().get(b"dst"), Some(b"v".to_vec()));
+        assert_eq!(
+            server.propagated,
+            vec![
+                args(&[b"MULTI"]),
+                args(&[b"SELECT", b"0"]),
+                args(&[b"UNLINK", b"dst"]),
+                args(&[b"RENAMENX", b"src", b"dst"]),
+                args(&[b"EXEC"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn swapdb_preserves_both_types_for_the_same_key() {
+        let mut server = Server::new();
+        server
+            .store
+            .db(0)
+            .unwrap()
+            .set(b"k", &encode_list(&[b"left".to_vec()]), None);
+        server
+            .store
+            .db(1)
+            .unwrap()
+            .set(b"k", &encode_list(&[b"right".to_vec()]), None);
+        server.fixture_types.insert((0, b"k".to_vec()), "list");
+        server.fixture_types.insert((1, b"k".to_vec()), "set");
+        assert_eq!(
+            server.swapdb(&args(&[b"SWAPDB", b"0", b"1"])),
+            simple(b"OK")
+        );
+        assert_eq!(server.fixture_types.get(&(0, b"k".to_vec())), Some(&"set"));
+        assert_eq!(server.fixture_types.get(&(1, b"k".to_vec())), Some(&"list"));
     }
 
     #[test]
@@ -3575,7 +3930,7 @@ mod lazy_expiry_tests {
     }
 
     #[test]
-    fn getex_duplicate_expiry_options_use_the_first_deadline() {
+    fn getex_duplicate_expiry_options_use_the_last_deadline() {
         let mut server = Server::new();
         server.now_ms = 100_000;
         server.store.db(0).unwrap().set(b"k", b"v", None);
@@ -3583,7 +3938,7 @@ mod lazy_expiry_tests {
             server.getex(0, &args(&[b"GETEX", b"k", b"EX", b"10", b"EX", b"20"])),
             bulk(b"v")
         );
-        assert_eq!(server.store.db(0).unwrap().expire(b"k"), Some(110_000));
+        assert_eq!(server.store.db(0).unwrap().expire(b"k"), Some(120_000));
     }
 
     #[test]
@@ -4025,7 +4380,7 @@ mod lazy_expiry_tests {
             ),
             (
                 "RENAMENX",
-                vec!["RENAME"],
+                vec!["RENAMENX"],
                 Box::new(|s| {
                     s.store.db(0).unwrap().set(b"k", b"v", None);
                     s.rename(0, &args(&[b"RENAMENX", b"k", b"dst"]), true);
