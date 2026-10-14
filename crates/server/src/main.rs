@@ -48,6 +48,14 @@ struct Client {
     close_after_reply: bool,
     transaction: Option<Vec<Command>>,
 }
+struct SavedStats {
+    total_commands: u64,
+    hits: u64,
+    misses: u64,
+    expired_keys: u64,
+    stats: HashMap<String, CommandStats>,
+    error_stats: HashMap<Vec<u8>, u64>,
+}
 #[derive(Default)]
 struct CommandStats {
     calls: u64,
@@ -75,7 +83,7 @@ struct Server {
     force_transaction: bool,
     now_ms: i64,
     fsynced_offset: u64,
-    current_offset: u64,
+    dirty_exec: std::collections::HashSet<u64>,
     shutdown: bool,
     random_counter: u64,
     last_slow_expire: Instant,
@@ -89,6 +97,7 @@ struct Server {
     config: HashMap<Vec<u8>, Vec<u8>>,
     fixture_types: HashMap<(u32, Vec<u8>), &'static str>,
     aof: Option<aof::Aof>,
+    loading: bool,
 }
 fn main() -> io::Result<()> {
     network::run()

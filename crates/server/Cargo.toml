@@ -11,3 +11,6 @@ rustc_apfloat = "0.2.3"
 keyspace = { path = "../keyspace" }
 resp = { path = "../resp" }
 mio = { version = "1", features = ["os-poll", "net"] }
+
+[features]
+negctl = []

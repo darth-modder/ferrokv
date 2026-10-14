@@ -63,6 +63,12 @@ pub(super) fn run() -> io::Result<()> {
                     aof_options.filename = value;
                 }
             }
+            #[cfg(feature = "negctl")]
+            "--aof-test-disable-barrier" => {
+                aof_options.barrier_disabled = it
+                    .next()
+                    .is_some_and(|value| value.eq_ignore_ascii_case("yes"));
+            }
             "--aof-load-truncated" => {
                 aof_options.load_truncated = it
                     .next()
@@ -196,7 +202,7 @@ pub(super) fn run() -> io::Result<()> {
                                         }
                                         let end = c.output.len() + r.len();
                                         c.output.extend(r);
-                                        c.held.push((end, server.current_offset));
+                                        c.held.push((end, server.reply_tag()));
                                         if c.close_after_reply {
                                             break;
                                         }
@@ -211,7 +217,7 @@ pub(super) fn run() -> io::Result<()> {
                                         }
                                         r.extend(b"\r\n");
                                         c.output.extend(r);
-                                        c.held.push((c.output.len(), server.current_offset));
+                                        c.held.push((c.output.len(), server.reply_tag()));
                                         c.close_after_reply = true;
                                         break;
                                     }
@@ -280,6 +286,10 @@ pub(super) fn run() -> io::Result<()> {
             server.clients.insert(token.0, c);
         }
         if server.shutdown {
+            // port of valkey-9.1.2 server.c:prepareForShutdown
+            if let Some(aof) = &mut server.aof {
+                aof.shutdown(super::unix_ms());
+            }
             return Ok(());
         }
         if (server.expire_time_limit_exit || server.expire_stale_ratio >= 0.25)
