@@ -136,9 +136,116 @@ def stream_selftests():
                    {(0, b"k"): (b"string", b"w", 1000)})
     assert unequal({(0, b"k"): (b"string", b"v", 1000)},
                    {(0, b"k"): (b"string", b"v", 1001)})
-    return {"byte": "pass", "missing_del": "pass", "multi_group": "pass",
+    # active-expiry probe: all accept -> run; one rejects -> skip with the reason and switch accepted ones back
+    class FakeConn:
+        def __init__(self, ok):
+            self.ok, self.sent = ok, []
+        def call(self, cmd):
+            self.sent.append(cmd[-1])
+            return (b"+", b"OK") if self.ok else (b"-", b"ERR unknown subcommand")
+    good, bad = FakeConn(True), FakeConn(False)
+    assert probe_active_expiry([("a", good), ("b", FakeConn(True))])[0] is True
+    enabled, reason = probe_active_expiry([("a", good), ("b", bad)])
+    assert not enabled and "b:" in reason and good.sent[-1] == b"1"
+    ex = Examples(False, 3)
+    for n in range(5):
+        ex.add("stream_form", n, b"k", 0, [(0, 0, [b"SET", b"k", b"v"], 0, 0)], [[[b"SET", b"k", b"v"]], []], index=0)
+    assert len(ex.rows["stream_form"]) == 3 and ex.counts["stream_form"] == 5
+    assert "Example 3" in ex.markdown("h") and "Example 4" not in ex.markdown("h")
+    assert not Examples(True).rows.get("x") and Examples(True).markdown("h")
+    return {"active_expiry_probe": "pass", "bucket_examples": "pass", "byte": "pass", "missing_del": "pass", "multi_group": "pass",
             "relative_bracket": "pass", "absolute_deadline": "pass", "snapshot_value": "pass",
             "snapshot_ttl": "pass"}
+
+
+def probe_active_expiry(conns):
+    """DEBUG SET-ACTIVE-EXPIRE 0 on every server. Returns (enabled, reason). If any server rejects it the
+    slice is skipped with the reason, and servers that accepted are switched back on."""
+    rejected = []
+    for name, conn in conns:
+        try:
+            reply = conn.call([b"DEBUG", b"SET-ACTIVE-EXPIRE", b"0"])
+        except Exception as exc:  # connection failure counts as a rejection
+            reply = (b"-", repr(exc).encode())
+        if reply[0] != b"+":
+            rejected.append(name + ": " + repr(reply[1])[:80])
+    if rejected:
+        set_active_expiry(conns, b"1")
+        return False, "skipped: DEBUG SET-ACTIVE-EXPIRE rejected by " + "; ".join(rejected)
+    return True, "run: DEBUG SET-ACTIVE-EXPIRE 0 accepted by all servers"
+
+
+def set_active_expiry(conns, flag):
+    for _, conn in conns:
+        try:
+            conn.call([b"DEBUG", b"SET-ACTIVE-EXPIRE", flag])
+        except Exception:
+            pass
+
+
+def flat_units(unit):
+    """(db, argv) pairs inside a canonical unit (a transaction is a tuple of pairs)."""
+    return [unit] if isinstance(unit[1], tuple) else list(unit)
+
+
+def text(x):
+    """Compact printable rendering of bytes / nested argv (for replay-buckets.md)."""
+    if isinstance(x, bytes):
+        return repr(x.decode("latin1")) if len(x) <= 60 else repr(x[:60].decode("latin1")) + "...(%d B)" % len(x)
+    if isinstance(x, (tuple, list)):
+        return "[" + " ".join(text(y) for y in x) + "]"
+    return repr(x)
+
+
+class Examples:
+    """Up to `per_bucket` concrete reproductions per bucket: input command window, both stream fragments,
+    snapshot difference. Suppressed in hidden mode (counts only)."""
+    def __init__(self, hidden, per_bucket=3):
+        self.hidden, self.per_bucket, self.rows, self.counts = hidden, per_bucket, {}, Counter()
+
+    def add(self, bucket, seed, key=None, db=None, workload=None, streams=None, index=None, difference=None, note=None):
+        self.counts[bucket] += 1
+        rows = self.rows.setdefault(bucket, [])
+        if self.hidden or len(rows) >= self.per_bucket:
+            return
+        window = []
+        if workload is not None and key is not None:
+            hits = [w for w in workload if key in w[2][1:] and (db is None or w[1] == db)]
+            window = ["db%d %s" % (w[1], text(w[2])) for w in hits[-8:]]
+        fragments = {}
+        if streams is not None:
+            for name, stream in zip(("valkey_stream", "ferro_stream"), streams):
+                try:
+                    units = canonical_stream(stream)
+                except ValueError as exc:
+                    fragments[name] = ["unparsable: " + str(exc)]
+                    continue
+                if index is not None:
+                    chosen = units[max(0, index - 3):index + 4]
+                else:
+                    chosen = [u for u in units if key is not None and
+                              any(key in x[1][1:] for x in flat_units(u))][-6:]
+                fragments[name] = [text(u) for u in chosen]
+        rows.append({"seed": seed, "key": text(key) if key is not None else None, "db": db,
+                     "command_window": window, "stream_fragments": fragments,
+                     "snapshot_difference": [text(d) for d in difference] if difference is not None else None,
+                     "note": note})
+
+    def markdown(self, generator_hash):
+        lines = ["# Replay buckets", "", f"Generator hash `{generator_hash}`.", ""]
+        if self.hidden:
+            lines += ["Hidden-seed run: key/value bytes and seeds are suppressed; counts only.", ""]
+        for bucket in sorted(self.counts):
+            lines += [f"## {bucket}: {self.counts[bucket]} seed(s)", ""]
+            for n, row in enumerate(self.rows.get(bucket, []), 1):
+                lines += [f"### Example {n} (seed {row['seed']}, db {row['db']}, key {row['key']})", ""]
+                if row["note"]:
+                    lines += ["Note: " + str(row["note"]), ""]
+                lines += ["Command window (input commands naming the key, oldest first):", "```"] + row["command_window"] + ["```"]
+                for name, frag in row["stream_fragments"].items():
+                    lines += [name + " (canonical db/argv units):", "```"] + [str(u) for u in frag] + ["```"]
+                lines += ["Snapshot difference ((db, key) -> (valkey-state, other-state)):", "```"] + (row["snapshot_difference"] or ["(none)"]) + ["```", ""]
+        return "\n".join(lines) + "\n"
 
 
 class Capture:
@@ -367,6 +474,7 @@ def run(args):
     summary = Counter()
     total = 0
     skipped_total = 0
+    expiry_ran_total = 0
     minimized = set()
     plan, _ = planned_coverage(json_grammar())
     sources = [[Conn(port, i if i < 16 else 0) for i in range(17)] for port in (args.valkey_port, args.ferro_port)]
@@ -374,6 +482,15 @@ def run(args):
     replay_v = Conn(args.replay_valkey_port)
     replay_fv = Conn(args.replay_ferro_valkey_port)
     replay_f = Conn(args.replay_ferro_port)
+    examples = Examples(bool(args.hidden_seed or args.hidden_salt))
+    expiry_conns = [("valkey:%d" % args.valkey_port, sources[0][0]), ("ferro:%d" % args.ferro_port, sources[1][0]),
+                    ("replay-valkey:%d" % args.replay_valkey_port, replay_v),
+                    ("replay-ferro-valkey:%d" % args.replay_ferro_valkey_port, replay_fv),
+                    ("replay-ferro:%d" % args.replay_ferro_port, replay_f)]
+    # Probe at start-up: the UNLINK/DEL expiry-stream slice needs active expiry off on both primaries and
+    # on the replay targets (so targets cannot self-expire).
+    expiry_slice, expiry_reason = probe_active_expiry(expiry_conns)
+    print("active_expiry_slice: " + expiry_reason, flush=True)
     try:
         for ix in range(args.seeds):
             seed = base + ix
@@ -399,9 +516,12 @@ def run(args):
                 seed_plan = [case for j, case in enumerate(plan) if j % 60 == ix]
                 generated = list(generate(seed, args.commands_per_seed, now, salt, seed_plan, dump_payload,
                                           lcs_cap=ix == 0))
-                skipped_expiry = [item for item in generated if needs_active_expiry_switch(item[2])]
+                skipped_expiry = ([] if expiry_slice else
+                                  [item for item in generated if needs_active_expiry_switch(item[2])])
                 skipped_total += len(skipped_expiry)
-                workload = [item for item in generated if not needs_active_expiry_switch(item[2])]
+                workload = [item for item in generated if expiry_slice or not needs_active_expiry_switch(item[2])]
+                ran_expiry = sum(1 for item in workload if needs_active_expiry_switch(item[2]))
+                expiry_ran_total += ran_expiry
                 workload = [x for x in workload if x[2][0].upper() != b"SCAN"] + [x for x in workload if x[2][0].upper() == b"SCAN"]
                 for side in sources:
                     for db in range(16):
@@ -474,13 +594,25 @@ def run(args):
                 form = stream_form_diff(*streams, relative_ranges)
                 if form:
                     summary["stream_form"] += 1
+                    idx = form["index"]
+                    left_units = canonical_stream(streams[0])
+                    hint = None
+                    for u in (left_units[idx:idx + 1] + canonical_stream(streams[1])[idx:idx + 1]):
+                        for x in flat_units(u):
+                            if len(x[1]) > 1:
+                                hint, hint_db = x[1][1], x[0]
+                                break
+                        if hint:
+                            break
+                    examples.add("stream_form", seed, hint, hint_db if hint else None, workload, streams, index=idx,
+                                 note="index %d of the canonical (db, argv) units" % idx)
                 event = {"seed": None if hidden else seed, "generator_hash": GENERATOR_HASH,
                          "generated_commands": len(generated), "input_commands": len(workload),
                          "skipped_active_expiry_commands": len(skipped_expiry),
                          "valkey_stream_commands": len(streams[0]), "ferro_stream_commands": len(streams[1]),
                          "rdb_bytes": [capture.rdb_bytes for capture in captures],
                          "stream_form_difference": None if hidden else form,
-                         "active_expiry_slice": "skipped: FerroKV DEBUG SET-ACTIVE-EXPIRE not available"}
+                         "active_expiry_slice": expiry_reason, "active_expiry_commands_run": ran_expiry}
                 try:
                     # tail not yet fed (finish() parsed everything the live polls had not)
                     tail0, tail1 = streams[0][len(fed[0]):], streams[1][len(fed[1]):]
@@ -490,6 +622,10 @@ def run(args):
                     for name, rows in rejections.items():
                         if rows:
                             summary["replay_rejected_" + name] += 1
+                            rcmd = rows[0][0]
+                            examples.add("replay_rejected_" + name, seed, rcmd[1] if len(rcmd) > 1 else None, None,
+                                         workload, streams, note="first rejection %r -> %r (%d total)" % (
+                                             encoded(rcmd[:4]), encoded(rows[0][1]), len(rows)))
                             event["replay_rejected_" + name] = {"count": len(rows), "first": None if hidden else
                                 [encoded(rows[0][0][:4]), encoded(rows[0][1])]}
                     all_conns = [sources[0][16], sources[1][16], replay_v, replay_fv, replay_f]
@@ -505,6 +641,7 @@ def run(args):
                             break
                     else:
                         summary["snapshot_race"] += 1
+                        examples.add("snapshot_race", seed, note="snapshot overlapped a modelled deadline 4 times")
                         event["snapshot_race"] = True
                     event["snapshot_attempts"] = attempt + 1
                     comparisons = {
@@ -516,10 +653,14 @@ def run(args):
                     for name, differences in comparisons.items():
                         if differences:
                             summary[name] += 1
+                            (kdb, kkey), kx, ky = differences[0]
+                            examples.add(name, seed, kkey, kdb, workload, streams, difference=differences[:3],
+                                         note="%d differing keys" % len(differences))
                             event[name] = {"count": len(differences), "sample": None if hidden else encoded(differences[:5])}
                     event["debug_digest_equal"] = da == db if da and db else None
                     if da and db and da != db:
                         summary["digest"] += 1
+                        examples.add("digest", seed, note="DEBUG DIGEST of live Valkey != V(Vstream) target")
                     if comparisons["F(Vstream)_liveV"] and args.minimize and "F(Vstream)_liveV" not in minimized:
                         window = first_cross_window(streams[0], replay_v, replay_f, replay_fv)
                         event["minimal_window"] = None if hidden else window
@@ -527,12 +668,15 @@ def run(args):
                             minimized.add("F(Vstream)_liveV")
                         else:
                             summary["minimization_failure"] += 1
+                            examples.add("minimization_failure", seed, note=json.dumps(window)[:300] if window else None)
                 except Exception as exc:
                     summary["replay_error"] += 1
+                    examples.add("replay_error", seed, note=str(exc)[:300])
                     event["error"] = str(exc)
             except (ConnectionError, EOFError, socket.timeout, OSError) as exc:
                 # FerroKV died (panic/abort) while this seed ran: record it, reconnect, go on.
                 summary["ferro_crash"] += 1
+                examples.add("ferro_crash", seed, note=repr(exc)[:300])
                 log.write(json.dumps({"seed": None if hidden else seed, "generator_hash": GENERATOR_HASH,
                                       "ferro_crash": repr(exc)}) + "\n")
                 log.flush()
@@ -565,12 +709,18 @@ def run(args):
             print(f"seed_index={ix} input={total} replay_differences={sum(summary.values())}", flush=True)
         result = {"generator_hash": GENERATOR_HASH, "input_commands": total, "seeds": args.seeds,
                   "buckets": dict(summary), "hidden_seed": hidden,
-                  "active_expiry_slice": "skipped: server switch required",
-                  "skipped_active_expiry_commands": skipped_total}
+                  "active_expiry_slice": expiry_reason,
+                  "active_expiry_commands_run": expiry_ran_total,
+                  "skipped_active_expiry_commands": skipped_total,
+                  "p1_deferred": "not applicable: replay compares streams and snapshots, never MEMORY USAGE / "
+                                 "OBJECT ENCODING / DUMP replies (see differential-summary.json)"}
+        (out / "replay-buckets.md").write_text(examples.markdown(GENERATOR_HASH))
         (out / "replay-summary.json").write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result, sort_keys=True))
         return 1 if summary else 0
     finally:
+        if expiry_slice:
+            set_active_expiry(expiry_conns, b"1")
         log.close()
         for side in sources:
             for conn in side:

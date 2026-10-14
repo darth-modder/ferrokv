@@ -268,6 +268,9 @@ INFO_VOLATILE = {
     ("server", "pid"), ("server", "tcp_port"), ("server", "listener0"),
     ("server", "server_time_usec"), ("server", "lru_clock"),
     ("server", "monotonic_clock"),
+    # clients_hz follows CONFIG SET hz only at the next serverCron tick (50-100 ms): two Valkeys given the same
+    # `CONFIG SET hz 20; CONFIG SET hz 10` pair disagree for a few ms (seen in A/A, seed 10032). CONFIG GET hz stays exact.
+    ("server", "clients_hz"),
     # per-instance identity / history-dependent fields (a server that once served a SYNC capture
     # has a backlog and an rdb save time; the replid is random per instance)
     ("replication", "master_replid"), ("replication", "master_replid2"), ("replication", "repl_backlog_active"),
@@ -740,6 +743,26 @@ STUBS = {(b"COMMAND",), (b"COMMAND", b"DOCS"), (b"COMMAND", b"INFO"),
          (b"COMMAND", b"COUNT"), (b"FUNCTION", b"LIST")}
 
 
+# ADR-0005: exact data-structure ports are P1 work. Replies to these three commands for NON-STRING keys are
+# counted in a separate, pre-registered `p1_deferred` register (like expected_stubs), never exempted silently.
+P1_DEFERRED_TYPES = {b"list", b"hash", b"set", b"zset", b"stream"}
+
+
+def p1_deferred_label(cmd, valkey_type):
+    """Label when `cmd` is a pre-registered P1-deferred probe of a non-string key, else None.
+    `valkey_type` is TYPE of the key on the VALKEY side; FerroKV's type is never consulted."""
+    name = cmd[0].upper()
+    if name == b"DUMP" and len(cmd) == 2:
+        label = "DUMP"
+    elif name == b"MEMORY" and len(cmd) >= 3 and cmd[1].upper() == b"USAGE":
+        label = "MEMORY USAGE"
+    elif name == b"OBJECT" and len(cmd) == 3 and cmd[1].upper() == b"ENCODING":
+        label = "OBJECT ENCODING"
+    else:
+        return None
+    return label + ":" + valkey_type.decode() if valkey_type in P1_DEFERRED_TYPES else None
+
+
 def command_name(cmd):
     name = cmd[0].decode("ascii", "replace").upper()
     if name in NESTED and len(cmd) > 1:
@@ -847,7 +870,18 @@ def comparator_selftests():
     assert not same_special([b"SCAN", b"0"], bad_page, bad_page, fake, fake)[0]
     assert not same_special([b"RANDOMKEY"], (b"$", b"a"), (b"$", b"b"), fake, fake)[0]
     assert not same_special([b"CLIENT", b"ID"], (b":", 1), (b":", 2), fake, fake)[0]
-    return {"string_byte": "pass", "array_byte": "pass", "deadline_ms": "pass",
+    # p1_deferred classification uses Valkey's type only, covers only the three probes, and nothing else
+    assert p1_deferred_label([b"MEMORY", b"USAGE", b"k"], b"list") == "MEMORY USAGE:list"
+    assert p1_deferred_label([b"memory", b"usage", b"k", b"SAMPLES", b"0"], b"hash") == "MEMORY USAGE:hash"
+    assert p1_deferred_label([b"OBJECT", b"ENCODING", b"k"], b"set") == "OBJECT ENCODING:set"
+    assert p1_deferred_label([b"DUMP", b"k"], b"hash") == "DUMP:hash"
+    assert p1_deferred_label([b"MEMORY", b"USAGE", b"k"], b"string") is None
+    assert p1_deferred_label([b"DUMP", b"k"], b"none") is None
+    for hard in ([b"LPUSH", b"k", b"x"], [b"HSET", b"k", b"f", b"v"], [b"SADD", b"k", b"x"],
+                 [b"LRANGE", b"k", b"0", b"-1"], [b"TYPE", b"k"], [b"OBJECT", b"REFCOUNT", b"k"],
+                 [b"OBJECT", b"IDLETIME", b"k"], [b"EXPIRE", b"k", b"5"], [b"MEMORY", b"DOCTOR"]):
+        assert p1_deferred_label(hard, b"list") is None
+    return {"p1_deferred": "pass", "string_byte": "pass", "array_byte": "pass", "deadline_ms": "pass",
             "error_byte": "pass", "keyset_byte": "pass", "renderer": "pass", "crc64": "pass",
             "info": "pass", "client_list": "pass", "config_get": "pass", "ttl": "pass",
             "time": "pass", "keys": "pass", "scan": "pass", "randomkey": "pass", "client_id": "pass"}
@@ -1243,6 +1277,8 @@ def run(args):
     exemptions = Counter()
     examples = {}
     expected_stubs = Counter()
+    p1_deferred = Counter()
+    p1_examples = {}
     grammar = json_grammar()
     plan, skipped = planned_coverage(grammar)
     coverage = Counter()
@@ -1303,7 +1339,7 @@ def run(args):
                                                               weights=(50, 25, 20, 5))[0])
                     planned_batches[chosen_size] += 1
                     special = {b"SCAN", b"KEYS", b"RANDOMKEY", b"TIME", b"INFO", b"CLIENT", b"CONFIG", b"OBJECT",
-                               b"TTL", b"PTTL", b"EXPIRETIME", b"PEXPIRETIME"}
+                               b"TTL", b"PTTL", b"EXPIRETIME", b"PEXPIRETIME", b"MEMORY", b"DUMP"}
                     if cmd[0].upper() not in special:
                         while end < min(len(work), offset + chosen_size):
                             next_conn, next_db, next_cmd, _ = work[end][:4]
@@ -1338,7 +1374,7 @@ def run(args):
                                 coverage[target] += 1
                         report(seed, offset + j, db, command, a, b, left[connection], right[connection],
                                summary, exemptions, expected_stubs, examples, log, hidden,
-                               deadlines, left_times[j], right_times[j], id_history)
+                               deadlines, left_times[j], right_times[j], id_history, p1_deferred, p1_examples)
                         dl = deadline_from_command(command, left_times[j], right_times[j])
                         if dl:
                             skew = max(skew, dl[1][1] - dl[0][0])
@@ -1407,6 +1443,7 @@ def run(args):
             summary["COVERAGE_FAILURE"] = len(uncovered)
         result = {"generator_hash": GENERATOR_HASH, "commands": total, "seeds": args.seeds,
                   "buckets": dict(summary), "exemptions": dict(exemptions), "expected_stubs": dict(expected_stubs),
+                  "p1_deferred": dict(p1_deferred), "p1_deferred_examples": p1_examples,
                   "planned_batch_sizes": dict(planned_batches), "actual_batch_sizes": dict(actual_batches),
                   "uncovered_nodes": len(uncovered), "examples": examples if not hidden else {}, "hidden_seed": hidden}
         (out / "differential-summary.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -1423,7 +1460,7 @@ def run(args):
 
 
 def report(seed, index, db, cmd, a, b, left, right, summary, exemptions, expected_stubs, examples, log, hidden,
-           deadlines, left_bracket, right_bracket, id_history):
+           deadlines, left_bracket, right_bracket, id_history, p1_deferred, p1_examples):
     name = cmd[0].upper()
     model = deadlines.get((db, cmd[1])) if len(cmd) > 1 else None
     if name in (b"TTL", b"PTTL", b"EXPIRETIME", b"PEXPIRETIME") and model and a != b and a[0] == b[0] == b":":
@@ -1442,6 +1479,21 @@ def report(seed, index, db, cmd, a, b, left, right, summary, exemptions, expecte
             log.write(json.dumps({"generator_hash": GENERATOR_HASH, "seed": None if hidden else seed,
                 "index": index, "expected_stub": label, "command": None if hidden else encoded(cmd),
                 "valkey": None if hidden else encoded(a), "ferro": None if hidden else encoded(b)}) + "\n")
+            return
+        label = None
+        key_at = 1 if cmd[0].upper() == b"DUMP" else 2
+        if cmd[0].upper() in (b"DUMP", b"MEMORY", b"OBJECT") and len(cmd) > key_at:
+            kind = left.call([b"TYPE", cmd[key_at]])  # Valkey-side type, never FerroKV's
+            label = p1_deferred_label(cmd, kind[1]) if kind[0] == b"+" else None
+        if label:
+            p1_deferred[label] += 1
+            entry = {"generator_hash": GENERATOR_HASH, "seed": None if hidden else seed, "index": index, "db": db,
+                     "p1_deferred": label, "command": None if hidden else encoded(cmd),
+                     "valkey": None if hidden else encoded(a), "ferro": None if hidden else encoded(b)}
+            p1_examples.setdefault(label, [])
+            if len(p1_examples[label]) < 3 and not hidden:
+                p1_examples[label].append(entry)
+            log.write(json.dumps(entry) + "\n")
             return
         bucket = command_name(cmd)
         summary[bucket] += 1
