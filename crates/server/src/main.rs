@@ -15,7 +15,7 @@ use keyspace::KvStore;
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token};
 use protocol::{
-    arity, array, array_nullable, bulk, err, integer, null, scan_reply, simple, syntax,
+    arity, array, array_nullable, bulk, err, integer, null, null_array, scan_reply, simple, syntax,
     unknown_command, wrong,
 };
 use resp::{Command, Decoder};
@@ -36,6 +36,12 @@ struct Client {
     held: Vec<(usize, u64)>,
     id: u64,
     name: Option<Vec<u8>>,
+    connected_at: Instant,
+    last_interaction: Instant,
+    resp: u8,
+    lib_name: Option<Vec<u8>>,
+    lib_ver: Option<Vec<u8>>,
+    commands_processed: u64,
     replica: bool,
     close_after_reply: bool,
 }
@@ -49,13 +55,15 @@ struct Server {
     clients: HashMap<usize, Client>,
     next_token: usize,
     next_id: u64,
+    port: u16,
+    started_at: Instant,
     total_commands: u64,
     hits: u64,
     misses: u64,
     expired_keys: u64,
     stats: HashMap<String, CommandStats>,
-    #[cfg(test)]
     propagated: Vec<Vec<Vec<u8>>>,
+    capture_propagation: bool,
     propagation_db: u32,
     last_propagated_db: Option<u32>,
     now_ms: i64,
@@ -70,6 +78,7 @@ struct Server {
     expire_cursors: [usize; DB_COUNT],
     expire_stale_ratio: f64,
     expire_time_limit_exit: bool,
+    active_expire_enabled: bool,
     config: HashMap<Vec<u8>, Vec<u8>>,
     fixture_types: HashMap<(u32, Vec<u8>), &'static str>,
 }

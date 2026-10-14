@@ -15,6 +15,9 @@ pub(super) fn bulk(x: &[u8]) -> Vec<u8> {
 pub(super) fn null() -> Vec<u8> {
     encode(&Frame::BulkString(None), Protocol::Resp2)
 }
+pub(super) fn null_array() -> Vec<u8> {
+    encode(&Frame::Array(None), Protocol::Resp2)
+}
 pub(super) fn arity(x: &str) -> Vec<u8> {
     err(format!("ERR wrong number of arguments for '{x}' command").as_bytes())
 }

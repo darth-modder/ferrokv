@@ -41,6 +41,8 @@ pub(super) fn run() -> io::Result<()> {
         .register(&mut listener, Token(0), Interest::READABLE)?;
     let mut events = Events::with_capacity(1024);
     let mut server = Server::new();
+    server.port = addr.port();
+    server.capture_propagation = false;
     loop {
         poll.poll(&mut events, Some(Duration::from_millis(100)))?;
         let ready: Vec<_> = events
@@ -68,6 +70,12 @@ pub(super) fn run() -> io::Result<()> {
                                     held: Vec::new(),
                                     id: server.next_id,
                                     name: None,
+                                    connected_at: Instant::now(),
+                                    last_interaction: Instant::now(),
+                                    resp: 2,
+                                    lib_name: None,
+                                    lib_ver: None,
+                                    commands_processed: 0,
                                     replica: false,
                                     close_after_reply: false,
                                 },

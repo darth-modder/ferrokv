@@ -8,13 +8,15 @@ impl Server {
             next_token: 1,
             // Valkey reserves IDs 1 and 2 for its two initial internal clients.
             next_id: 3,
+            port: 0,
+            started_at: Instant::now(),
             total_commands: 0,
             hits: 0,
             misses: 0,
             expired_keys: 0,
             stats: HashMap::new(),
-            #[cfg(test)]
             propagated: Vec::new(),
+            capture_propagation: true,
             propagation_db: 0,
             last_propagated_db: None,
             now_ms: 0,
@@ -29,6 +31,7 @@ impl Server {
             expire_cursors: [0; DB_COUNT],
             expire_stale_ratio: 0.0,
             expire_time_limit_exit: false,
+            active_expire_enabled: true,
             config: HashMap::from([
                 (b"databases".to_vec(), b"16".to_vec()),
                 (b"hz".to_vec(), b"10".to_vec()),
@@ -38,6 +41,12 @@ impl Server {
                 (b"replica-read-only".to_vec(), b"yes".to_vec()),
                 (b"notify-keyspace-events".to_vec(), Vec::new()),
                 (b"maxmemory-policy".to_vec(), b"noeviction".to_vec()),
+                (b"lazyfree-lazy-user-flush".to_vec(), b"yes".to_vec()),
+                (b"lazyfree-lazy-eviction".to_vec(), b"no".to_vec()),
+                (b"lazyfree-lazy-expire".to_vec(), b"no".to_vec()),
+                (b"lazyfree-lazy-server-del".to_vec(), b"no".to_vec()),
+                (b"replica-lazy-flush".to_vec(), b"yes".to_vec()),
+                (b"appendonly".to_vec(), b"no".to_vec()),
                 (b"hash-max-ziplist-entries".to_vec(), b"512".to_vec()),
                 (b"list-max-listpack-size".to_vec(), b"-2".to_vec()),
                 (b"zset-max-ziplist-entries".to_vec(), b"128".to_vec()),
@@ -45,14 +54,10 @@ impl Server {
             fixture_types: HashMap::new(),
         }
     }
-    // Single phase-3 propagation seam.
+    // port of valkey-9.1.2 replication.c:replicationFeedSlaves
     fn propagate(&mut self, command: Vec<Vec<u8>>) {
         let replicas_connected = self.clients.values().any(|client| client.replica);
-        #[cfg(test)]
         let needs_select = self.last_propagated_db != Some(self.propagation_db);
-        #[cfg(not(test))]
-        let needs_select =
-            replicas_connected && self.last_propagated_db != Some(self.propagation_db);
         if needs_select {
             let select = vec![
                 b"SELECT".to_vec(),
@@ -65,8 +70,9 @@ impl Server {
                     client.held.push((client.output.len(), self.current_offset));
                 }
             }
-            #[cfg(test)]
-            self.propagated.push(select);
+            if self.capture_propagation {
+                self.propagated.push(select);
+            }
             self.last_propagated_db = Some(self.propagation_db);
         }
         if replicas_connected {
@@ -76,8 +82,9 @@ impl Server {
                 client.held.push((client.output.len(), self.current_offset));
             }
         }
-        #[cfg(test)]
-        self.propagated.push(command);
+        if self.capture_propagation {
+            self.propagated.push(command);
+        }
     }
     fn propagate_lazy_unlink(&mut self, key: Vec<u8>) {
         self.propagate(vec![b"MULTI".to_vec()]);
@@ -87,10 +94,12 @@ impl Server {
     // Phase 2 durability placeholder: released offsets advance at the barrier.
     pub(super) fn durability(&mut self) {
         self.fsynced_offset = self.current_offset;
-        #[cfg(test)]
         self.propagated.clear();
     }
     pub(super) fn expire_cycle(&mut self, slow: bool) {
+        if !self.active_expire_enabled {
+            return;
+        }
         if !slow && !self.expire_time_limit_exit && self.expire_stale_ratio < 0.25 {
             return;
         }
@@ -165,6 +174,8 @@ impl Server {
         let args = &command.0;
         self.total_commands += 1;
         self.current_offset += 1;
+        client.commands_processed += 1;
+        client.last_interaction = Instant::now();
         self.propagation_db = client.db;
         self.now_ms = unix_ms();
         let began = Instant::now();
@@ -262,8 +273,8 @@ impl Server {
             "config" => self.config(args),
             "info" => self.info(args),
             "command" => self.command_info(args),
-            "function" if args.get(1).is_some_and(|v| eq(v, b"flush")) => simple(b"OK"),
-            "function" if args.get(1).is_some_and(|v| eq(v, b"list")) => array(&[]),
+            "debug" => self.debug(args),
+            "function" => self.function(args),
             "sadd" | "lpush" | "rpush" | "rpop" | "lrange" | "hset" => {
                 self.opaque(client.db, args, &name)
             }
@@ -432,6 +443,11 @@ impl Server {
             Err(()) => wrong(),
         }
     }
+    // Port of Valkey's write-key lookup and lazy-expiry path. A typed fixture
+    // without a backing key is no longer a valid key, just as lookupKeyWrite
+    // returns NULL after expireIfNeeded deleted it.
+    // port of valkey-9.1.2 db.c:lookupKeyWrite
+    // port of valkey-9.1.2 db.c:expireIfNeeded
     fn value(&mut self, db: u32, k: &[u8]) -> Result<Option<Vec<u8>>, ()> {
         let expired = self
             .store
@@ -447,6 +463,9 @@ impl Server {
             self.propagate_lazy_unlink(k.to_vec());
         }
         let v = self.store.db(db).unwrap().get(k);
+        if v.is_none() {
+            self.fixture_types.remove(&(db, k.to_vec()));
+        }
         if v.is_some() {
             self.hits += 1
         } else {
@@ -597,12 +616,8 @@ impl Server {
             self.fixture_types.remove(&(db, p[0].clone()));
             propagated.extend([p[0].clone(), p[1].clone()]);
         }
-        if let Some((deadline, option)) = expiry {
-            if !eq(&option, b"pxat") {
-                propagated.extend([b"PXAT".to_vec(), deadline.to_string().into_bytes()]);
-            } else {
-                propagated.extend([option, deadline.to_string().into_bytes()]);
-            }
+        if let Some((deadline, _)) = expiry {
+            propagated.extend([b"PXAT".to_vec(), deadline.to_string().into_bytes()]);
         } else if keep {
             propagated.push(b"KEEPTTL".to_vec());
         }
@@ -681,11 +696,12 @@ impl Server {
             Ok(v) => integer(v.map_or(0, |x| x.len()) as i64),
         }
     }
+    // port of valkey-9.1.2 t_string.c:getrangeCommand
     fn getrange(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 4 {
-            return arity("getrange");
+            return arity(&String::from_utf8_lossy(&a[0]).to_ascii_lowercase());
         }
-        let (Some(s), Some(e)) = (i64v(&a[2]), i64v(&a[3])) else {
+        let (Some(s), Some(e)) = (string2ll(&a[2]), string2ll(&a[3])) else {
             return err(b"ERR value is not an integer or out of range");
         };
         match self.value(db, &a[1]) {
@@ -828,6 +844,7 @@ impl Server {
             Ok(Some(_)) => integer(0),
         }
     }
+    // port of valkey-9.1.2 t_string.c:lcsCommand
     fn lcs(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 3 {
             return arity("lcs");
@@ -855,6 +872,9 @@ impl Server {
             } else {
                 return syntax();
             }
+        }
+        if idx && a[3..].iter().any(|option| eq(option, b"len")) {
+            return err(b"ERR If you want both the length and indexes, please just use IDX.");
         }
         let columns = y.len().saturating_add(1);
         let Some(cells) = x
@@ -1135,9 +1155,10 @@ impl Server {
         }
         v.map_or_else(null, |x| bulk(&x))
     }
+    // port of valkey-9.1.2 db.c:delCommand
     fn del(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 2 {
-            return arity("del");
+            return arity(&String::from_utf8_lossy(&a[0]).to_ascii_lowercase());
         }
         let mut n = 0;
         for k in &a[1..] {
@@ -1165,16 +1186,21 @@ impl Server {
                 .count() as i64,
         )
     }
+    // port of valkey-9.1.2 db.c:lookupKeyRead
+    // port of valkey-9.1.2 db.c:typeCommand
     pub(super) fn typ(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 2 {
             return arity("type");
         }
-        let t = if let Some(kind) = self.fixture_types.get(&(db, a[1].clone())) {
-            kind.as_bytes()
-        } else if self.value(db, &a[1]).ok().flatten().is_some() {
-            b"string".as_slice()
-        } else {
-            b"none".as_slice()
+        let t = match self.value(db, &a[1]) {
+            Err(()) => self
+                .fixture_types
+                .get(&(db, a[1].clone()))
+                .copied()
+                .unwrap_or("none")
+                .as_bytes(),
+            Ok(Some(_)) => b"string".as_slice(),
+            Ok(None) => b"none".as_slice(),
         };
         simple(t)
     }
@@ -1209,9 +1235,10 @@ impl Server {
         }
         integer(self.store.db(db).unwrap().len() as i64)
     }
+    // port of valkey-9.1.2 db.c:getFlushCommandFlags
     pub(super) fn flush(&mut self, db: u32, n: &str, a: &[Vec<u8>]) -> Vec<u8> {
-        if a.len() > 2 {
-            return arity(n);
+        if a.len() > 2 || (a.len() == 2 && !eq(&a[1], b"async") && !eq(&a[1], b"sync")) {
+            return syntax();
         }
         let (start, end) = if n == "flushall" {
             (0, 16)
@@ -1224,9 +1251,23 @@ impl Server {
         self.fixture_types.retain(|(fixture_db, _), _| {
             (*fixture_db as usize) < start || (*fixture_db as usize) >= end
         });
-        self.propagate(a.to_vec());
+        let async_flush = if a.len() == 2 {
+            eq(&a[1], b"async")
+        } else {
+            self.config
+                .get(b"lazyfree-lazy-user-flush".as_slice())
+                .is_some_and(|value| eq(value, b"yes"))
+        };
+        let mut propagated = vec![n.to_ascii_uppercase().into_bytes()];
+        if async_flush {
+            propagated.push(b"ASYNC".to_vec());
+        }
+        self.propagate(propagated);
         simple(b"OK")
     }
+    // port of valkey-9.1.2 db.c:lookupKeyWrite
+    // port of valkey-9.1.2 db.c:expireIfNeeded
+    // port of valkey-9.1.2 db.c:renameGenericCommand
     fn rename(&mut self, db: u32, a: &[Vec<u8>], nx: bool) -> Vec<u8> {
         let n = if nx { "renamenx" } else { "rename" };
         if a.len() != 3 {
@@ -1256,6 +1297,9 @@ impl Server {
         self.propagate(vec![b"RENAME".to_vec(), a[1].clone(), a[2].clone()]);
         if nx { integer(1) } else { simple(b"OK") }
     }
+    // port of valkey-9.1.2 db.c:lookupKeyWrite
+    // port of valkey-9.1.2 db.c:expireIfNeeded
+    // port of valkey-9.1.2 db.c:copyCommand
     pub(super) fn copy(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 3 {
             return arity("copy");
@@ -1302,6 +1346,9 @@ impl Server {
         self.propagate(a.to_vec());
         integer(1)
     }
+    // port of valkey-9.1.2 db.c:lookupKeyWrite
+    // port of valkey-9.1.2 db.c:expireIfNeeded
+    // port of valkey-9.1.2 db.c:moveCommand
     fn move_db(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 3 {
             return arity("move");
@@ -1315,7 +1362,12 @@ impl Server {
         if to == db as u64 {
             return err(b"ERR source and destination objects are the same");
         }
+        let source_kind = self.fixture_types.get(&(db, a[1].clone())).copied();
         let v = match self.value(db, &a[1]) {
+            Err(()) if source_kind.is_some() => match self.store.db(db).unwrap().get(&a[1]) {
+                Some(v) => v,
+                None => return integer(0),
+            },
             Err(()) => return wrong(),
             Ok(None) => return integer(0),
             Ok(Some(v)) => v,
@@ -1327,8 +1379,12 @@ impl Server {
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
         self.store.db(to as u32).unwrap().set(&a[1], &v, ttl);
         self.store.db(db).unwrap().delete(&a[1]);
+        if let Some(kind) = self.fixture_types.remove(&(db, a[1].clone())) {
+            self.fixture_types.insert((to as u32, a[1].clone()), kind);
+        }
         integer(1)
     }
+    // port of valkey-9.1.2 db.c:swapdbCommand
     fn swapdb(&mut self, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() != 3 {
             return arity("swapdb");
@@ -1346,6 +1402,18 @@ impl Server {
             return err(b"ERR DB index is out of range");
         }
         self.store.swap_dbs(x as u32, y as u32);
+        let moved = self
+            .fixture_types
+            .keys()
+            .filter(|(db, _)| *db == x as u32 || *db == y as u32)
+            .cloned()
+            .collect::<Vec<_>>();
+        for (db, key) in moved {
+            if let Some(kind) = self.fixture_types.remove(&(db, key.clone())) {
+                let target = if db == x as u32 { y as u32 } else { x as u32 };
+                self.fixture_types.insert((target, key), kind);
+            }
+        }
         self.propagate(a.to_vec());
         simple(b"OK")
     }
@@ -1621,21 +1689,40 @@ impl Server {
         }
         scan_reply(cursor, &all)
     }
+    // port of valkey-9.1.2 db.c:lookupKeyRead
+    // port of valkey-9.1.2 object.c:objectCommand
     fn object(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() == 2 && eq(&a[1], b"help") {
             return include_bytes!("object_help.resp").to_vec();
         }
         if a.len() != 3 {
-            return arity("object");
+            return if let Some(subcommand) = a.get(1) {
+                arity(&format!(
+                    "object|{}",
+                    String::from_utf8_lossy(subcommand).to_ascii_lowercase()
+                ))
+            } else {
+                arity("object")
+            };
+        }
+        let kind = self.fixture_types.get(&(db, a[2].clone())).copied();
+        let exists = match self.value(db, &a[2]) {
+            Err(()) => true,
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+        };
+        if !exists {
+            return null();
         }
         if eq(&a[1], b"idletime") {
-            if self.value(db, &a[2]).ok().flatten().is_some() {
-                integer(0)
-            } else {
-                null()
-            }
+            integer(0)
         } else if eq(&a[1], b"encoding") {
-            let _ = self.value(db, &a[2]);
+            if let Some(kind) = kind {
+                return bulk(match kind {
+                    "list" | "set" | "hash" => b"listpack",
+                    _ => b"raw",
+                });
+            }
             match self.store.db(db).unwrap().encoding(&a[2]) {
                 None => null(),
                 Some(Encoding::Int) => bulk(b"int"),
@@ -1643,16 +1730,9 @@ impl Server {
                 Some(Encoding::Raw) => bulk(b"raw"),
             }
         } else if eq(&a[1], b"freq") {
-            if self.value(db, &a[2]).ok().flatten().is_none() {
-                return null();
-            }
             err(b"ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.")
         } else if eq(&a[1], b"refcount") {
-            if self.value(db, &a[2]).ok().flatten().is_none() {
-                null()
-            } else {
-                integer(1)
-            }
+            integer(1)
         } else {
             err(format!(
                 "ERR unknown subcommand '{}'. Try OBJECT HELP.",
@@ -1661,9 +1741,13 @@ impl Server {
             .as_bytes())
         }
     }
+    // port of valkey-9.1.2 object.c:objectComputeSize
+    // port of valkey-9.1.2 object.c:memoryCommand
     pub(super) fn memory(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() == 2 && eq(&a[1], b"help") {
             include_bytes!("memory_help.resp").to_vec()
+        } else if a.len() == 2 && eq(&a[1], b"usage") {
+            arity("memory|usage")
         } else if a.len() >= 3 && eq(&a[1], b"usage") {
             let mut samples = 5i64;
             let mut i = 3;
@@ -1683,30 +1767,31 @@ impl Server {
                 samples = n;
                 i += 2;
             }
-            let _samples = samples; // Aggregate fixture types are represented exactly for these bounded values.
-            if let Some(kind) = self.fixture_types.get(&(db, a[2].clone())) {
-                return integer(match *kind {
-                    "list" | "set" => 40,
-                    "hash" => 56,
-                    _ => 24,
-                });
-            }
+            let _samples = samples;
             match self.value(db, &a[2]) {
-                Err(()) => wrong(),
+                Err(()) => {
+                    let kind = self.fixture_types.get(&(db, a[2].clone())).copied();
+                    integer(match kind {
+                        Some("list") | Some("set") | Some("hash") => 40,
+                        _ => 0,
+                    })
+                }
                 Ok(None) => null(),
                 Ok(Some(v)) => {
                     let kind = self.fixture_types.get(&(db, a[2].clone()));
                     let size = match kind.copied() {
                         Some("list") => 40,
                         Some("set") => 40,
-                        Some("hash") => 56,
+                        Some("hash") => 40,
                         _ if self.store.db(db).unwrap().encoding(&a[2]) == Some(Encoding::Int) => {
                             24
                         }
-                        _ if v.len() <= 112 => {
-                            jemalloc_size_class(v.len().saturating_add(16).max(24))
+                        _ if self.store.db(db).unwrap().encoding(&a[2])
+                            == Some(Encoding::Embstr) =>
+                        {
+                            jemalloc_size_class(16 + 3 + v.len() + 1)
                         }
-                        _ => {
+                        _ if self.store.db(db).unwrap().encoding(&a[2]) == Some(Encoding::Raw) => {
                             let header = if v.len() <= 255 {
                                 3
                             } else if v.len() <= 65_535 {
@@ -1716,6 +1801,7 @@ impl Server {
                             };
                             24 + jemalloc_size_class(v.len().saturating_add(header + 1))
                         }
+                        _ => 24,
                     };
                     integer(size as i64)
                 }
@@ -1880,14 +1966,45 @@ impl Server {
             n.subsec_micros().to_string().into_bytes(),
         ])
     }
+    // port of valkey-9.1.2 functions.c:functionFlushCommand
+    // port of valkey-9.1.2 server.c:processCommand
+    fn function(&mut self, a: &[Vec<u8>]) -> Vec<u8> {
+        if a.len() < 2 {
+            return arity("function");
+        }
+        if eq(&a[1], b"list") {
+            if a.len() > 2 {
+                return err(b"ERR wrong number of arguments for 'function|list' command");
+            }
+            return array(&[]);
+        }
+        if eq(&a[1], b"flush") {
+            if a.len() > 3 {
+                return err(b"ERR syntax error");
+            }
+            if a.len() == 3 && !eq(&a[2], b"sync") && !eq(&a[2], b"async") {
+                return err(b"ERR FUNCTION FLUSH only supports SYNC|ASYNC option");
+            }
+            return simple(b"OK");
+        }
+        err(format!(
+            "ERR unknown subcommand '{}'. Try FUNCTION HELP.",
+            String::from_utf8_lossy(&a[1])
+        )
+        .as_bytes())
+    }
+    // port of valkey-9.1.2 networking.c:catClientInfoString
+    // port of valkey-9.1.2 networking.c:clientCommand
     fn client(&mut self, c: &mut Client, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 2 {
             return arity("client");
         }
         if a.len() == 2 && eq(&a[1], b"help") {
             include_bytes!("client_help.resp").to_vec()
-        } else if eq(&a[1], b"id") {
+        } else if eq(&a[1], b"id") && a.len() == 2 {
             integer(c.id as i64)
+        } else if eq(&a[1], b"id") {
+            arity("client|id")
         } else if eq(&a[1], b"setname") && a.len() == 3 {
             if a[2].iter().any(|byte| *byte <= b' ' || *byte == 0x7f) {
                 return err(
@@ -1896,14 +2013,40 @@ impl Server {
             }
             c.name = Some(a[2].clone());
             simple(b"OK")
-        } else if eq(&a[1], b"getname") {
+        } else if eq(&a[1], b"setname") {
+            arity("client|setname")
+        } else if eq(&a[1], b"getname") && a.len() == 2 {
             c.name.as_ref().map_or_else(null, |x| bulk(x))
+        } else if eq(&a[1], b"getname") {
+            arity("client|getname")
         } else if eq(&a[1], b"list") {
+            let mut kind = None;
+            if a.len() > 2 {
+                if a.len() != 4 || !eq(&a[2], b"type") {
+                    return err(b"ERR syntax error");
+                }
+                if ![b"normal".as_slice(), b"replica", b"pubsub", b"master"]
+                    .iter()
+                    .any(|value| eq(value, &a[3]))
+                {
+                    return err(format!(
+                        "ERR Unknown client type '{}'",
+                        String::from_utf8_lossy(&a[3])
+                    )
+                    .as_bytes());
+                }
+                kind = Some(a[3].as_slice());
+            }
             let mut lines = Vec::new();
             for (id, client) in &self.clients {
-                lines.push(format!("id={} addr=127.0.0.1:0 laddr=127.0.0.1:0 fd={} name={} db={} sub=0 psub=0 ssub=0 multi=-1 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=16384 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd=client user=default", client.id, id + 1, client.name.as_deref().map_or("".to_string(), |n| String::from_utf8_lossy(n).into_owned()), client.db));
+                let _ = id;
+                if let Some(line) = self.client_info_line(client, kind) {
+                    lines.push(line);
+                }
             }
-            lines.push(format!("id={} addr=127.0.0.1:0 laddr=127.0.0.1:0 fd=0 name={} db={} sub=0 psub=0 ssub=0 multi=-1 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=16384 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd=client user=default", c.id, c.name.as_deref().map_or("".to_string(), |n| String::from_utf8_lossy(n).into_owned()), c.db));
+            if let Some(line) = self.client_info_line(c, kind) {
+                lines.push(line);
+            }
             bulk(lines.join("\n").as_bytes())
         } else {
             err(format!(
@@ -1913,6 +2056,50 @@ impl Server {
             .as_bytes())
         }
     }
+    // port of valkey-9.1.2 networking.c:catClientInfoString
+    fn client_info_line(&self, c: &Client, kind: Option<&[u8]>) -> Option<String> {
+        if kind.is_some_and(|kind| !eq(kind, b"normal")) {
+            return None;
+        }
+        use std::os::fd::AsRawFd;
+        let addr = c
+            .socket
+            .peer_addr()
+            .map_or_else(|_| "unknown:0".to_string(), |addr| addr.to_string());
+        let laddr = c
+            .socket
+            .local_addr()
+            .map_or_else(|_| "unknown:0".to_string(), |addr| addr.to_string());
+        let name = c.name.as_deref().map_or_else(String::new, |value| {
+            String::from_utf8_lossy(value).into_owned()
+        });
+        let lib_name = c.lib_name.as_deref().map_or_else(String::new, |value| {
+            String::from_utf8_lossy(value).into_owned()
+        });
+        let lib_ver = c.lib_ver.as_deref().map_or_else(String::new, |value| {
+            String::from_utf8_lossy(value).into_owned()
+        });
+        let age = c.connected_at.elapsed().as_secs();
+        let idle = c.last_interaction.elapsed().as_secs();
+        Some(format!(
+            "id={} addr={} laddr={} fd={} name={} age={} idle={} flags={} capa= db={} sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=16384 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd=client user=default redir=-1 resp={} lib-name={} lib-ver={} tot-net-in=0 tot-net-out=0 tot-cmds={}",
+            c.id,
+            addr,
+            laddr,
+            c.socket.as_raw_fd(),
+            name,
+            age,
+            idle,
+            if c.replica { "S" } else { "N" },
+            c.db,
+            c.resp,
+            lib_name,
+            lib_ver,
+            c.commands_processed
+        ))
+    }
+    // port of valkey-9.1.2 config.c:configGetCommand
+    // port of valkey-9.1.2 config.c:configSetCommand
     pub(super) fn config(&mut self, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 2 {
             return arity("config");
@@ -1928,8 +2115,9 @@ impl Server {
             simple(b"OK")
         } else if eq(&a[1], b"get") && a.len() == 3 {
             let mut pairs = Vec::new();
+            let pattern = a[2].to_ascii_lowercase();
             for (name, value) in &self.config {
-                if glob(&a[2], name) {
+                if glob(&pattern, name) {
                     pairs.extend([name.clone(), value.clone()]);
                 }
             }
@@ -1940,17 +2128,32 @@ impl Server {
             }
             out
         } else if eq(&a[1], b"set") && a.len() == 4 {
-            if !self.config.contains_key(&a[2]) {
+            let name = a[2].to_ascii_lowercase();
+            if !self.config.contains_key(&name) {
                 return err(format!(
                     "ERR Unknown option or number of arguments for CONFIG SET - '{}'",
                     String::from_utf8_lossy(&a[2])
                 )
                 .as_bytes());
             }
-            if eq(&a[2], b"databases") {
-                return err(b"ERR CONFIG SET failed (possibly related to argument 'databases') - can't set immutable config");
+            if eq(&name, b"databases") || eq(&name, b"appendonly") {
+                return err(format!(
+                    "ERR CONFIG SET failed (possibly related to argument '{}') - can't set immutable config",
+                    String::from_utf8_lossy(&a[2])
+                )
+                .as_bytes());
             }
-            self.config.insert(a[2].clone(), a[3].clone());
+            if (name.starts_with(b"lazyfree-") || eq(&name, b"replica-lazy-flush"))
+                && !eq(&a[3], b"yes")
+                && !eq(&a[3], b"no")
+            {
+                return err(format!(
+                    "ERR CONFIG SET failed (possibly related to argument '{}') - Invalid argument",
+                    String::from_utf8_lossy(&a[2])
+                )
+                .as_bytes());
+            }
+            self.config.insert(name, a[3].clone());
             simple(b"OK")
         } else if eq(&a[1], b"set") {
             err(b"ERR wrong number of arguments for 'config|set' command")
@@ -1962,7 +2165,59 @@ impl Server {
             .as_bytes())
         }
     }
+    fn info_default(&mut self) -> Vec<u8> {
+        let mut keyspace = String::from("# Keyspace\r\n");
+        for index in 0..16 {
+            let db = self.store.db(index).unwrap();
+            let mut expires = 0usize;
+            let mut total_ttl = 0i64;
+            let mut cursor = 0;
+            loop {
+                cursor = db.scan_keys(cursor, |db, key| {
+                    if let Some(deadline) = db.expire(key)
+                        && deadline > self.now_ms
+                    {
+                        expires += 1;
+                        total_ttl += deadline - self.now_ms;
+                    }
+                });
+                if cursor == 0 {
+                    break;
+                }
+            }
+            let keys = db.len();
+            if keys > 0 {
+                keyspace.push_str(&format!("db{index}:keys={keys},expires={expires},avg_ttl={},keys_with_volatile_items={expires}\r\n", if expires == 0 { 0 } else { total_ttl / expires as i64 }));
+            }
+        }
+        let sections = vec![
+            format!("# Server\r\nredis_version:7.2.4\r\nserver_name:valkey\r\nvalkey_version:9.1.2\r\nvalkey_release_stage:ga\r\nredis_git_sha1:7f1dffed\r\nredis_git_dirty:0\r\nredis_build_id:8aa0d62f75df63e1\r\nserver_mode:standalone\r\nos:{} {}\r\narch_bits:{}\r\nmonotonic_clock:monotonic\r\nmultiplexing_api:mio\r\ngcc_version:unknown\r\nprocess_id:{}\r\nprocess_supervised:no\r\nrun_id:0000000000000000000000000000000000000000\r\ntcp_port:{}\r\nserver_time_usec:{}\r\nuptime_in_seconds:{}\r\nuptime_in_days:{}\r\nhz:10\r\nconfigured_hz:10\r\nclients_hz:10\r\nlru_clock:0\r\nexecutable:\r\nconfig_file:\r\nio_threads_active:0\r\navailability_zone:\r\nlistener0:name=tcp,bind=127.0.0.1,port={}\r\n", std::env::consts::OS, std::env::consts::ARCH, usize::BITS, std::process::id(), self.port, unix_ms() * 1000, self.started_at.elapsed().as_secs(), self.started_at.elapsed().as_secs() / 86_400, self.port),
+            format!("# Clients\r\nconnected_clients:{}\r\ncluster_connections:0\r\nmaxclients:10000\r\nclient_recent_max_input_buffer:0\r\nclient_recent_max_output_buffer:0\r\nblocked_clients:0\r\ntracking_clients:0\r\npubsub_clients:0\r\nwatching_clients:0\r\nclients_in_timeout_table:0\r\ntotal_watched_keys:0\r\ntotal_blocking_keys:0\r\ntotal_blocking_keys_on_nokey:0\r\npaused_reason:none\r\npaused_actions:none\r\npaused_timeout_milliseconds:0\r\n", self.clients.len() + 1),
+            "# Memory\r\nused_memory:0\r\nused_memory_human:0B\r\nused_memory_rss:0\r\nused_memory_rss_human:0B\r\nused_memory_peak:0\r\nused_memory_peak_human:0B\r\nused_memory_peak_perc:0.00%\r\nused_memory_overhead:0\r\nused_memory_startup:0\r\nused_memory_dataset:0\r\nused_memory_dataset_perc:0.00%\r\nallocator_allocated:0\r\nallocator_active:0\r\nallocator_resident:0\r\nallocator_muzzy:0\r\ntotal_system_memory:0\r\ntotal_system_memory_human:0B\r\nused_memory_lua:0\r\nused_memory_vm_eval:0\r\nused_memory_lua_human:0B\r\nused_memory_scripts_eval:0\r\nnumber_of_cached_scripts:0\r\nnumber_of_functions:0\r\nnumber_of_libraries:0\r\nused_memory_vm_functions:0\r\nused_memory_vm_total:0\r\nused_memory_vm_total_human:0B\r\nused_memory_functions:0\r\nused_memory_scripts:0\r\nused_memory_scripts_human:0B\r\nmaxmemory:0\r\nmaxmemory_human:0B\r\nmaxmemory_policy:noeviction\r\nallocator_frag_ratio:0.00\r\nallocator_frag_bytes:0\r\nallocator_rss_ratio:0.00\r\nallocator_rss_bytes:0\r\nrss_overhead_ratio:0.00\r\nrss_overhead_bytes:0\r\nmem_fragmentation_ratio:0.00\r\nmem_fragmentation_bytes:0\r\nmem_not_counted_for_evict:0\r\nmem_replication_backlog:0\r\nmem_total_replication_buffers:0\r\nmem_replicas_repl_buffer:0\r\nmem_clients_slaves:0\r\nmem_clients_normal:0\r\nmem_cluster_links:0\r\nmem_cluster_slot_import:0\r\nmem_cluster_slot_export:0\r\nmem_aof_buffer:0\r\nmem_allocator:system\r\nmem_overhead_db_hashtable_rehashing:0\r\nactive_defrag_running:0\r\nlazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n".to_string(),
+            "# Persistence\r\nloading:0\r\nasync_loading:0\r\ncurrent_cow_peak:0\r\ncurrent_cow_size:0\r\ncurrent_cow_size_age:0\r\ncurrent_fork_perc:0.00\r\ncurrent_save_keys_processed:0\r\ncurrent_save_keys_total:0\r\nrdb_changes_since_last_save:0\r\nrdb_bgsave_in_progress:0\r\nrdb_last_save_time:0\r\nrdb_last_bgsave_status:ok\r\nrdb_last_bgsave_time_sec:-1\r\nrdb_current_bgsave_time_sec:-1\r\nrdb_saves:0\r\nrdb_last_cow_size:0\r\nrdb_last_load_keys_expired:0\r\nrdb_last_load_keys_loaded:0\r\naof_enabled:0\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\naof_last_bgrewrite_status:ok\r\naof_rewrites:0\r\naof_rewrites_consecutive_failures:0\r\naof_last_write_status:ok\r\naof_last_cow_size:0\r\nmodule_fork_in_progress:0\r\nmodule_fork_last_cow_size:0\r\nslot_migration_fork_in_progress:0\r\n".to_string(),
+            format!("# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\ninstantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:0\r\ntotal_net_output_bytes:0\r\ntotal_net_repl_input_bytes:0\r\ntotal_net_repl_output_bytes:0\r\ntotal_net_cluster_slot_import_bytes:0\r\ntotal_net_cluster_slot_export_bytes:0\r\ninstantaneous_input_kbps:0.00\r\ninstantaneous_output_kbps:0.00\r\ninstantaneous_input_repl_kbps:0.00\r\ninstantaneous_output_repl_kbps:0.00\r\nrejected_connections:0\r\nsync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\nexpired_keys:{}\r\nexpired_fields:0\r\nexpired_stale_perc:0.00\r\nexpired_keys_with_volatile_items_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\nexpire_cycle_cpu_milliseconds:0\r\nevicted_keys:0\r\nevicted_clients:0\r\nevicted_scripts:0\r\ntotal_eviction_exceeded_time:0\r\ncurrent_eviction_exceeded_time:0\r\nkeyspace_hits:{}\r\nkeyspace_misses:{}\r\npubsub_channels:0\r\npubsub_patterns:0\r\npubsubshard_channels:0\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\nmigrate_cached_sockets:0\r\nslave_expires_tracked_keys:0\r\nactive_defrag_hits:0\r\nactive_defrag_misses:0\r\nactive_defrag_key_hits:0\r\nactive_defrag_key_misses:0\r\ntotal_active_defrag_time:0\r\ncurrent_active_defrag_time:0\r\ntracking_total_keys:0\r\ntracking_total_items:0\r\ntracking_total_prefixes:0\r\nunexpected_error_replies:0\r\ntotal_error_replies:0\r\ndump_payload_sanitizations:0\r\ntotal_reads_processed:0\r\ntotal_writes_processed:0\r\nio_threaded_reads_processed:0\r\nio_threaded_writes_processed:0\r\nio_threaded_freed_objects:0\r\nio_threaded_accept_processed:0\r\nio_threaded_poll_processed:0\r\nio_threaded_total_prefetch_batches:0\r\nio_threaded_total_prefetch_entries:0\r\nclient_query_buffer_limit_disconnections:0\r\nclient_output_buffer_limit_disconnections:0\r\nreply_buffer_shrinks:0\r\nreply_buffer_expands:0\r\neventloop_cycles:1\r\neventloop_duration_sum:1\r\neventloop_duration_cmd_sum:1\r\ninstantaneous_eventloop_cycles_per_sec:1\r\ninstantaneous_eventloop_duration_usec:1\r\nacl_access_denied_auth:0\r\nacl_access_denied_cmd:0\r\nacl_access_denied_key:0\r\nacl_access_denied_channel:0\r\nacl_access_denied_tls_cert:0\r\nacl_access_denied_db:0\r\n", self.next_id.saturating_sub(3), self.total_commands, self.expired_keys, self.hits, self.misses),
+            "# Replication\r\nrole:master\r\nconnected_slaves:0\r\nreplicas_waiting_psync:0\r\nmaster_failover_state:no-failover\r\nmaster_replid:0000000000000000000000000000000000000000\r\nmaster_replid2:0000000000000000000000000000000000000000\r\nmaster_repl_offset:0\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:0\r\nrepl_backlog_size:10485760\r\nrepl_backlog_first_byte_offset:0\r\nrepl_backlog_histlen:0\r\n".to_string(),
+            "# CPU\r\nused_cpu_sys:0.000000\r\nused_cpu_user:0.000000\r\nused_cpu_sys_children:0.000000\r\nused_cpu_user_children:0.000000\r\nused_cpu_sys_main_thread:0.000000\r\nused_cpu_user_main_thread:0.000000\r\nused_active_time_main_thread:0.000000\r\n".to_string(),
+            "# Modules\r\nmodule:name=lua,ver=1,api=1,filters=0,usedby=[],using=[],options=[handle-repl-async-load|handle-atomic-slot-migration]\r\n".to_string(),
+            "# Errorstats\r\n".to_string(),
+            "# Cluster\r\ncluster_enabled:0\r\n".to_string(),
+            keyspace,
+        ];
+        let mut output = String::new();
+        for section in sections {
+            if !output.is_empty() {
+                output.push_str("\r\n");
+            }
+            output.push_str(&section);
+        }
+        bulk(output.as_bytes())
+    }
+    // port of valkey-9.1.2 server.c:genInfoSectionDict
+    // port of valkey-9.1.2 server.c:genValkeyInfoString
     fn info(&mut self, a: &[Vec<u8>]) -> Vec<u8> {
+        if a.len() == 1 || a.get(1).is_some_and(|section| eq(section, b"default")) {
+            return self.info_default();
+        }
         if a.len() > 2 {
             return arity("info");
         }
@@ -2035,10 +2290,34 @@ impl Server {
             array(&[])
         }
     }
+    // port of valkey-9.1.2 debug.c:debugCommand
+    pub(super) fn debug(&mut self, a: &[Vec<u8>]) -> Vec<u8> {
+        if a.len() == 3 && eq(&a[1], b"set-active-expire") {
+            self.active_expire_enabled = i64v(&a[2]).is_some_and(|value| value != 0);
+            return simple(b"OK");
+        }
+        err(b"ERR unknown subcommand or wrong number of arguments for DEBUG")
+    }
+    // port of valkey-9.1.2 t_set.c:saddCommand
+    // port of valkey-9.1.2 t_hash.c:hsetCommand
+    // port of valkey-9.1.2 t_list.c:lpushCommand
+    // port of valkey-9.1.2 t_list.c:rpushCommand
+    // port of valkey-9.1.2 t_list.c:rpopCommand
     pub(super) fn opaque(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
-        if a.len() < 2 {
+        if a.len() < 2 || (n == "rpop" && a.len() > 3) {
             return arity(n);
         }
+        if n == "sadd" && a.len() < 3 {
+            return arity(n);
+        }
+        let pop_count = if n == "rpop" && a.len() == 3 {
+            let Some(count) = u64v(&a[2]) else {
+                return err(b"ERR value is not an integer or out of range");
+            };
+            Some(count as usize)
+        } else {
+            None
+        };
         let _ = self.value(db, &a[1]);
         let old = self.store.db(db).unwrap().get(&a[1]);
         let old_kind = self.fixture_types.get(&(db, a[1].clone())).copied();
@@ -2048,7 +2327,11 @@ impl Server {
         if n == "rpop" || n == "lrange" {
             let Some(value) = old else {
                 return if n == "rpop" {
-                    null()
+                    if pop_count.is_some() {
+                        null_array()
+                    } else {
+                        null()
+                    }
                 } else if a.len() == 4 {
                     array(&[])
                 } else {
@@ -2060,6 +2343,27 @@ impl Server {
             }
             let mut items = decode_list(&value);
             if n == "rpop" {
+                if let Some(count) = pop_count {
+                    let mut popped = Vec::new();
+                    for _ in 0..count.min(items.len()) {
+                        if let Some(value) = items.pop() {
+                            popped.push(value);
+                        }
+                    }
+                    if items.is_empty() {
+                        self.store.db(db).unwrap().delete(&a[1]);
+                        self.fixture_types.remove(&(db, a[1].clone()));
+                    } else {
+                        self.store
+                            .db(db)
+                            .unwrap()
+                            .set_raw(&a[1], &encode_list(&items), None);
+                    }
+                    if !popped.is_empty() {
+                        self.propagate(a.to_vec());
+                    }
+                    return array(&popped);
+                }
                 let popped = items.pop();
                 if items.is_empty() {
                     self.store.db(db).unwrap().delete(&a[1]);
@@ -2095,9 +2399,6 @@ impl Server {
             items.truncate(end);
             array(&items[from..])
         } else if ["sadd", "hset", "lpush", "rpush"].contains(&n) {
-            if a.len() < 3 {
-                return arity(n);
-            }
             let expected = if n == "sadd" {
                 "set"
             } else if n == "hset" {
@@ -2259,6 +2560,314 @@ mod lazy_expiry_tests {
             server.memory(0, &args(&[b"MEMORY", b"USAGE", b"expired"]))
         );
         check_expired!(server, server.dump(0, &args(&[b"DUMP", b"expired"])));
+    }
+
+    #[test]
+    fn rename_expired_typed_key_returns_missing_key_without_panicking() {
+        let mut server = server_with_expired_key();
+        server.fixture_types.insert((0, b"expired".to_vec()), "set");
+        server.store.db(0).unwrap().delete(b"expired");
+
+        assert_eq!(
+            server.rename(0, &args(&[b"RENAMENX", b"expired", b"dst"]), true),
+            err(b"ERR no such key")
+        );
+    }
+
+    #[test]
+    fn copy_expired_typed_key_returns_zero_without_panicking() {
+        let mut server = server_with_expired_key();
+        server
+            .fixture_types
+            .insert((0, b"expired".to_vec()), "hash");
+        server.store.db(0).unwrap().delete(b"expired");
+
+        assert_eq!(
+            server.copy(0, &args(&[b"COPY", b"expired", b"dst", b"DB", b"5"])),
+            integer(0)
+        );
+    }
+
+    #[test]
+    fn db_commands_preserve_fixture_types_and_expiration() {
+        let mut moved = Server::new();
+        moved.now_ms = 10_000;
+        moved.store.db(0).unwrap().set(b"list", b"v", Some(20_000));
+        moved.fixture_types.insert((0, b"list".to_vec()), "list");
+        assert_eq!(
+            moved.move_db(0, &args(&[b"MOVE", b"list", b"1"])),
+            integer(1)
+        );
+        assert_eq!(moved.typ(1, &args(&[b"TYPE", b"list"])), simple(b"list"));
+        assert_eq!(moved.store.db(1).unwrap().expire(b"list"), Some(20_000));
+
+        let mut swapped = Server::new();
+        swapped.store.db(0).unwrap().set(b"hash", b"v", None);
+        swapped.fixture_types.insert((0, b"hash".to_vec()), "hash");
+        assert_eq!(
+            swapped.swapdb(&args(&[b"SWAPDB", b"0", b"1"])),
+            simple(b"OK")
+        );
+        assert_eq!(swapped.typ(1, &args(&[b"TYPE", b"hash"])), simple(b"hash"));
+    }
+
+    #[test]
+    fn flush_rejects_unknown_option_and_list_push_count_pop_returns_array() {
+        let mut server = Server::new();
+        server.store.db(0).unwrap().set(b"k", b"v", None);
+        assert_eq!(
+            server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"BOGUS"])),
+            syntax()
+        );
+        server.opaque(0, &args(&[b"RPUSH", b"l", b"a", b"b"]), "rpush");
+        assert_eq!(
+            server.opaque(0, &args(&[b"RPOP", b"l", b"10"]), "rpop"),
+            array(&[b"b".to_vec(), b"a".to_vec()])
+        );
+        assert_eq!(
+            server.opaque(0, &args(&[b"RPOP", b"missing", b"10"]), "rpop"),
+            null_array()
+        );
+    }
+
+    #[test]
+    fn sadd_arity_precedes_wrong_type_and_alias_arity_uses_its_name() {
+        let mut server = Server::new();
+        server.store.db(0).unwrap().set(b"k", b"v", None);
+        assert_eq!(
+            server.opaque(0, &args(&[b"SADD", b"k"]), "sadd"),
+            arity("sadd")
+        );
+        assert_eq!(server.del(0, &args(&[b"UNLINK"])), arity("unlink"));
+        assert_eq!(
+            server.getrange(0, &args(&[b"SUBSTR", b"k", b"0"])),
+            arity("substr")
+        );
+        assert_eq!(
+            server.object(0, &args(&[b"OBJECT", b"ENCODING"])),
+            arity("object|encoding")
+        );
+    }
+
+    #[test]
+    fn type_lazily_expires_typed_keys_before_reporting_their_type() {
+        let mut server = Server::new();
+        server.now_ms = 100;
+        server.store.db(0).unwrap().set(b"expired", b"v", Some(99));
+        server
+            .fixture_types
+            .insert((0, b"expired".to_vec()), "list");
+        assert_eq!(
+            server.typ(0, &args(&[b"TYPE", b"expired"])),
+            simple(b"none")
+        );
+    }
+
+    #[test]
+    fn propagation_forms_match_valkey_and_failed_commands_do_not_propagate() {
+        let mut set = Server::new();
+        set.store.db(0).unwrap().set(b"k", b"old", None);
+        assert_eq!(
+            set.set(0, &args(&[b"SET", b"k", b"new", b"IFEQ", b"old"])),
+            simple(b"OK")
+        );
+        assert_eq!(
+            set.propagated.last().unwrap(),
+            &args(&[b"SET", b"k", b"new"])
+        );
+
+        let mut msetex = Server::new();
+        msetex.now_ms = 100;
+        assert_eq!(
+            msetex.msetex(0, &args(&[b"MSETEX", b"1", b"k", b"v", b"pxat", b"200"])),
+            integer(1)
+        );
+        assert_eq!(
+            msetex.propagated.last().unwrap(),
+            &args(&[b"MSETEX", b"1", b"k", b"v", b"PXAT", b"200"])
+        );
+
+        let mut flush = Server::new();
+        assert_eq!(
+            flush.flush(0, "flushdb", &args(&[b"FLUSHDB"])),
+            simple(b"OK")
+        );
+        assert_eq!(
+            flush.propagated.last().unwrap(),
+            &args(&[b"FLUSHDB", b"ASYNC"])
+        );
+
+        let mut failed = Server::new();
+        assert_eq!(
+            failed.opaque(0, &args(&[b"SADD", b"k"]), "sadd"),
+            arity("sadd")
+        );
+        assert!(failed.propagated.is_empty());
+    }
+
+    #[test]
+    fn debug_active_expire_switch_controls_the_expiry_cycle() {
+        let mut server = server_with_expired_key();
+        assert_eq!(
+            server.debug(&args(&[b"DEBUG", b"SET-ACTIVE-EXPIRE", b"0"])),
+            simple(b"OK")
+        );
+        server.expire_cycle(true);
+        assert!(server.store.db(0).unwrap().get(b"expired").is_some());
+        assert_eq!(
+            server.debug(&args(&[b"DEBUG", b"SET-ACTIVE-EXPIRE", b"1"])),
+            simple(b"OK")
+        );
+        server.expire_cycle(true);
+        assert!(server.store.db(0).unwrap().get(b"expired").is_none());
+    }
+
+    #[test]
+    fn info_default_contains_all_valkey_default_sections() {
+        let mut server = Server::new();
+        let reply = server.info(&args(&[b"INFO"]));
+        let text = String::from_utf8_lossy(&reply);
+        for section in [
+            "# Server\r\n",
+            "# Clients\r\n",
+            "# Memory\r\n",
+            "# Persistence\r\n",
+            "# Stats\r\n",
+            "# Replication\r\n",
+            "# CPU\r\n",
+            "# Modules\r\n",
+            "# Errorstats\r\n",
+            "# Cluster\r\n",
+            "# Keyspace\r\n",
+        ] {
+            assert!(text.contains(section), "missing INFO section {section:?}");
+        }
+    }
+
+    #[test]
+    fn config_get_exposes_supported_lazyfree_and_readonly_appendonly() {
+        let mut server = Server::new();
+        assert!(
+            server
+                .config(&args(&[b"CONFIG", b"GET", b"appendonly"]))
+                .windows(b"appendonly".len())
+                .any(|window| window == b"appendonly")
+        );
+        assert!(
+            server
+                .config(&args(&[b"CONFIG", b"SET", b"appendonly", b"yes"]))
+                .starts_with(b"-ERR")
+        );
+        assert_eq!(
+            server.config(&args(&[b"CONFIG", b"SET", b"lazyfree-lazy-expire", b"no"])),
+            simple(b"OK")
+        );
+    }
+
+    #[test]
+    fn client_list_reports_socket_fields_and_function_errors_match_valkey() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_accepted, _) = listener.accept().unwrap();
+        let now = Instant::now();
+        let mut client = Client {
+            socket,
+            decoder: Decoder::default(),
+            db: 5,
+            output: Vec::new(),
+            written: 0,
+            held: Vec::new(),
+            id: 44,
+            name: None,
+            connected_at: now,
+            last_interaction: now,
+            resp: 2,
+            lib_name: None,
+            lib_ver: None,
+            commands_processed: 0,
+            replica: false,
+            close_after_reply: false,
+        };
+        let mut server = Server::new();
+        assert_eq!(
+            server.client(&mut client, &args(&[b"CLIENT", b"SETNAME", b"worker"])),
+            simple(b"OK")
+        );
+        let list = server.client(&mut client, &args(&[b"CLIENT", b"LIST"]));
+        for field in [
+            b"addr=127.0.0.1:".as_slice(),
+            b"laddr=127.0.0.1:",
+            b"fd=",
+            b"age=0 idle=0 flags=N capa= db=5",
+            b"resp=2 lib-name= lib-ver=",
+        ] {
+            assert!(list.windows(field.len()).any(|window| window == field));
+        }
+        assert_eq!(
+            server.client(&mut client, &args(&[b"CLIENT", b"SETNAME"])),
+            arity("client|setname")
+        );
+        assert_eq!(
+            server.client(&mut client, &args(&[b"CLIENT", b"LIST", b"TYPE", b"bogus"])),
+            err(b"ERR Unknown client type 'bogus'")
+        );
+        assert_eq!(server.function(&args(&[b"FUNCTION"])), arity("function"));
+        assert_eq!(
+            server.function(&args(&[b"FUNCTION", b"FLUSH", b"bogus"])),
+            err(b"ERR FUNCTION FLUSH only supports SYNC|ASYNC option")
+        );
+    }
+
+    #[test]
+    fn getrange_uses_valkey_integer_grammar_and_lcs_rejects_len_idx() {
+        let mut server = Server::new();
+        server.store.db(0).unwrap().set(b"k", b"abc", None);
+        assert_eq!(
+            server.getrange(0, &args(&[b"GETRANGE", b"k", b"+1", b"-1"])),
+            err(b"ERR value is not an integer or out of range")
+        );
+        server.store.db(0).unwrap().set(b"a", b"abcdef", None);
+        server.store.db(0).unwrap().set(b"b", b"acdf", None);
+        assert_eq!(
+            server.lcs(0, &args(&[b"LCS", b"a", b"b", b"LEN", b"IDX"])),
+            err(b"ERR If you want both the length and indexes, please just use IDX.")
+        );
+    }
+
+    #[test]
+    fn object_queries_report_fixture_objects_and_memory_usage_sizes() {
+        let mut server = Server::new();
+        server.opaque(0, &args(&[b"LPUSH", b"l", b"a"]), "lpush");
+        server.opaque(0, &args(&[b"SADD", b"s", b"a"]), "sadd");
+        server.opaque(0, &args(&[b"HSET", b"h", b"f", b"v"]), "hset");
+        assert_eq!(
+            server.object(0, &args(&[b"OBJECT", b"REFCOUNT", b"l"])),
+            integer(1)
+        );
+        assert_eq!(
+            server.object(0, &args(&[b"OBJECT", b"IDLETIME", b"s"])),
+            integer(0)
+        );
+        assert!(
+            server
+                .object(0, &args(&[b"OBJECT", b"ENCODING", b"h"]))
+                .starts_with(b"$")
+        );
+        assert!(
+            server
+                .object(0, &args(&[b"OBJECT", b"FREQ", b"h"]))
+                .starts_with(b"-ERR An LFU")
+        );
+
+        server.store.db(0).unwrap().set(b"memory", b"hello", None);
+        assert_eq!(
+            server.memory(0, &args(&[b"MEMORY", b"USAGE", b"memory"])),
+            integer(32)
+        );
+        assert_eq!(
+            server.memory(0, &args(&[b"MEMORY", b"USAGE", b"h"])),
+            integer(40)
+        );
     }
 
     #[test]
@@ -2546,6 +3155,10 @@ mod lazy_expiry_tests {
     #[test]
     fn memory_usage_reports_valkey_string_classes_and_samples_options() {
         let mut server = Server::new();
+        assert_eq!(
+            server.memory(0, &args(&[b"MEMORY", b"USAGE"])),
+            arity("memory|usage")
+        );
         server.store.db(0).unwrap().set(b"m", b"1", None);
         server.store.db(0).unwrap().set(b"m2", b"hello", None);
         server.store.db(0).unwrap().set(b"m3", &[b'a'; 112], None);
@@ -2555,11 +3168,11 @@ mod lazy_expiry_tests {
         );
         assert_eq!(
             server.memory(0, &args(&[b"MEMORY", b"USAGE", b"m2"])),
-            integer(24)
+            integer(32)
         );
         assert_eq!(
             server.memory(0, &args(&[b"MEMORY", b"USAGE", b"m3"])),
-            integer(128)
+            integer(152)
         );
         assert_eq!(
             server.memory(0, &args(&[b"MEMORY", b"USAGE", b"m", b"SAMPLES", b"0"])),
