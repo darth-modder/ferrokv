@@ -2,6 +2,7 @@
 
 use bigdecimal::{BigDecimal, RoundingMode};
 use num_bigint::BigInt;
+mod aof;
 mod command_table;
 mod commands;
 mod expiry;
@@ -87,6 +88,7 @@ struct Server {
     active_expire_enabled: bool,
     config: HashMap<Vec<u8>, Vec<u8>>,
     fixture_types: HashMap<(u32, Vec<u8>), &'static str>,
+    aof: Option<aof::Aof>,
 }
 fn main() -> io::Result<()> {
     network::run()

@@ -1,5 +1,7 @@
 use super::*;
 
+const PERSISTENCE_STUB: &str = "# Persistence\r\nloading:0\r\nasync_loading:0\r\ncurrent_cow_peak:0\r\ncurrent_cow_size:0\r\ncurrent_cow_size_age:0\r\ncurrent_fork_perc:0.00\r\ncurrent_save_keys_processed:0\r\ncurrent_save_keys_total:0\r\nrdb_changes_since_last_save:0\r\nrdb_bgsave_in_progress:0\r\nrdb_last_save_time:0\r\nrdb_last_bgsave_status:ok\r\nrdb_last_bgsave_time_sec:-1\r\nrdb_current_bgsave_time_sec:-1\r\nrdb_saves:0\r\nrdb_last_cow_size:0\r\nrdb_last_load_keys_expired:0\r\nrdb_last_load_keys_loaded:0\r\naof_enabled:0\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\naof_last_bgrewrite_status:ok\r\naof_rewrites:0\r\naof_rewrites_consecutive_failures:0\r\naof_last_write_status:ok\r\naof_last_cow_size:0\r\nmodule_fork_in_progress:0\r\nmodule_fork_last_cow_size:0\r\nslot_migration_fork_in_progress:0\r\n";
+
 fn client_command_name(args: &[Vec<u8>]) -> Vec<u8> {
     let Some(command) = args.first() else {
         return Vec::new();
@@ -77,11 +79,17 @@ impl Server {
                 (b"lazyfree-lazy-server-del".to_vec(), b"no".to_vec()),
                 (b"replica-lazy-flush".to_vec(), b"yes".to_vec()),
                 (b"appendonly".to_vec(), b"no".to_vec()),
+                (b"appendfsync".to_vec(), b"everysec".to_vec()),
+                (b"appenddirname".to_vec(), b"appendonlydir".to_vec()),
+                (b"appendfilename".to_vec(), b"appendonly.aof".to_vec()),
+                (b"aof-load-truncated".to_vec(), b"yes".to_vec()),
+                (b"aof-use-rdb-preamble".to_vec(), b"no".to_vec()),
                 (b"hash-max-ziplist-entries".to_vec(), b"512".to_vec()),
                 (b"list-max-listpack-size".to_vec(), b"-2".to_vec()),
                 (b"zset-max-ziplist-entries".to_vec(), b"128".to_vec()),
             ]),
             fixture_types: HashMap::new(),
+            aof: None,
         }
     }
     // port of valkey-9.1.2 server.c:alsoPropagate
@@ -118,6 +126,9 @@ impl Server {
     }
     // port of valkey-9.1.2 replication.c:replicationFeedReplicas
     fn feed_propagation(&mut self, db: Option<u32>, command: Vec<Vec<u8>>) {
+        if let Some(aof) = &mut self.aof {
+            aof.feed(db, &command);
+        }
         let replicas_connected = self.clients.values().any(|client| client.replica);
         let needs_select = db.is_some_and(|db| self.last_propagated_db != Some(db));
         if needs_select {
@@ -159,8 +170,11 @@ impl Server {
         };
         self.propagate(vec![verb, key]);
     }
-    // Phase 2 durability placeholder: released offsets advance at the barrier.
+    // port of valkey-9.1.2 aof.c:flushAppendOnlyFile
     pub(super) fn durability(&mut self) {
+        if let Some(aof) = &mut self.aof {
+            aof.flush();
+        }
         self.fsynced_offset = self.current_offset;
         self.propagated.clear();
     }
@@ -2497,7 +2511,16 @@ impl Server {
                 )
                 .as_bytes());
             }
-            if eq(&name, b"databases") || eq(&name, b"appendonly") {
+            if [
+                b"databases".as_slice(),
+                b"appendonly",
+                b"appenddirname",
+                b"appendfilename",
+                b"aof-use-rdb-preamble",
+            ]
+            .iter()
+            .any(|immutable| eq(&name, immutable))
+            {
                 return err(format!(
                     "ERR CONFIG SET failed (possibly related to argument '{}') - can't set immutable config",
                     String::from_utf8_lossy(&a[2])
@@ -2513,6 +2536,14 @@ impl Server {
                     String::from_utf8_lossy(&a[2])
                 )
                 .as_bytes());
+            }
+            if eq(&name, b"appendfsync") {
+                let Some(policy) = aof::FsyncPolicy::parse(&a[3]) else {
+                    return err(format!("ERR CONFIG SET failed (possibly related to argument '{}') - Invalid argument", String::from_utf8_lossy(&a[2])).as_bytes());
+                };
+                if let Some(aof) = &mut self.aof {
+                    aof.set_policy(policy);
+                }
             }
             self.config.insert(name, a[3].clone());
             simple(b"OK")
@@ -2571,11 +2602,11 @@ impl Server {
                 String::from_utf8_lossy(category)
             ));
         }
-        let sections = vec![
+        let mut sections = vec![
             format!("# Server\r\nredis_version:7.2.4\r\nserver_name:valkey\r\nvalkey_version:9.1.2\r\nvalkey_release_stage:ga\r\nredis_git_sha1:7f1dffed\r\nredis_git_dirty:0\r\nredis_build_id:8aa0d62f75df63e1\r\nserver_mode:standalone\r\nos:{} {}\r\narch_bits:{}\r\nmonotonic_clock:monotonic\r\nmultiplexing_api:mio\r\ngcc_version:unknown\r\nprocess_id:{}\r\nprocess_supervised:no\r\nrun_id:0000000000000000000000000000000000000000\r\ntcp_port:{}\r\nserver_time_usec:{}\r\nuptime_in_seconds:{}\r\nuptime_in_days:{}\r\nhz:10\r\nconfigured_hz:10\r\nclients_hz:10\r\nlru_clock:0\r\nexecutable:\r\nconfig_file:\r\nio_threads_active:0\r\navailability_zone:\r\nlistener0:name=tcp,bind=127.0.0.1,port={}\r\n", std::env::consts::OS, std::env::consts::ARCH, usize::BITS, std::process::id(), self.port, unix_ms() * 1000, self.started_at.elapsed().as_secs(), self.started_at.elapsed().as_secs() / 86_400, self.port),
             format!("# Clients\r\nconnected_clients:{}\r\ncluster_connections:0\r\nmaxclients:10000\r\nclient_recent_max_input_buffer:0\r\nclient_recent_max_output_buffer:0\r\nblocked_clients:0\r\ntracking_clients:0\r\npubsub_clients:0\r\nwatching_clients:0\r\nclients_in_timeout_table:0\r\ntotal_watched_keys:0\r\ntotal_blocking_keys:0\r\ntotal_blocking_keys_on_nokey:0\r\npaused_reason:none\r\npaused_actions:none\r\npaused_timeout_milliseconds:0\r\n", self.clients.len() + 1),
             "# Memory\r\nused_memory:0\r\nused_memory_human:0B\r\nused_memory_rss:0\r\nused_memory_rss_human:0B\r\nused_memory_peak:0\r\nused_memory_peak_human:0B\r\nused_memory_peak_perc:0.00%\r\nused_memory_overhead:0\r\nused_memory_startup:0\r\nused_memory_dataset:0\r\nused_memory_dataset_perc:0.00%\r\nallocator_allocated:0\r\nallocator_active:0\r\nallocator_resident:0\r\nallocator_muzzy:0\r\ntotal_system_memory:0\r\ntotal_system_memory_human:0B\r\nused_memory_lua:0\r\nused_memory_vm_eval:0\r\nused_memory_lua_human:0B\r\nused_memory_scripts_eval:0\r\nnumber_of_cached_scripts:0\r\nnumber_of_functions:0\r\nnumber_of_libraries:0\r\nused_memory_vm_functions:0\r\nused_memory_vm_total:0\r\nused_memory_vm_total_human:0B\r\nused_memory_functions:0\r\nused_memory_scripts:0\r\nused_memory_scripts_human:0B\r\nmaxmemory:0\r\nmaxmemory_human:0B\r\nmaxmemory_policy:noeviction\r\nallocator_frag_ratio:0.00\r\nallocator_frag_bytes:0\r\nallocator_rss_ratio:0.00\r\nallocator_rss_bytes:0\r\nrss_overhead_ratio:0.00\r\nrss_overhead_bytes:0\r\nmem_fragmentation_ratio:0.00\r\nmem_fragmentation_bytes:0\r\nmem_not_counted_for_evict:0\r\nmem_replication_backlog:0\r\nmem_total_replication_buffers:0\r\nmem_replicas_repl_buffer:0\r\nmem_clients_slaves:0\r\nmem_clients_normal:0\r\nmem_cluster_links:0\r\nmem_cluster_slot_import:0\r\nmem_cluster_slot_export:0\r\nmem_aof_buffer:0\r\nmem_allocator:system\r\nmem_overhead_db_hashtable_rehashing:0\r\nactive_defrag_running:0\r\nlazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n".to_string(),
-            "# Persistence\r\nloading:0\r\nasync_loading:0\r\ncurrent_cow_peak:0\r\ncurrent_cow_size:0\r\ncurrent_cow_size_age:0\r\ncurrent_fork_perc:0.00\r\ncurrent_save_keys_processed:0\r\ncurrent_save_keys_total:0\r\nrdb_changes_since_last_save:0\r\nrdb_bgsave_in_progress:0\r\nrdb_last_save_time:0\r\nrdb_last_bgsave_status:ok\r\nrdb_last_bgsave_time_sec:-1\r\nrdb_current_bgsave_time_sec:-1\r\nrdb_saves:0\r\nrdb_last_cow_size:0\r\nrdb_last_load_keys_expired:0\r\nrdb_last_load_keys_loaded:0\r\naof_enabled:0\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\naof_last_bgrewrite_status:ok\r\naof_rewrites:0\r\naof_rewrites_consecutive_failures:0\r\naof_last_write_status:ok\r\naof_last_cow_size:0\r\nmodule_fork_in_progress:0\r\nmodule_fork_last_cow_size:0\r\nslot_migration_fork_in_progress:0\r\n".to_string(),
+            PERSISTENCE_STUB.to_string(),
             format!("# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\ninstantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:0\r\ntotal_net_output_bytes:0\r\ntotal_net_repl_input_bytes:0\r\ntotal_net_repl_output_bytes:0\r\ntotal_net_cluster_slot_import_bytes:0\r\ntotal_net_cluster_slot_export_bytes:0\r\ninstantaneous_input_kbps:0.00\r\ninstantaneous_output_kbps:0.00\r\ninstantaneous_input_repl_kbps:0.00\r\ninstantaneous_output_repl_kbps:0.00\r\nrejected_connections:0\r\nsync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\nexpired_keys:{}\r\nexpired_fields:0\r\nexpired_stale_perc:0.00\r\nexpired_keys_with_volatile_items_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\nexpire_cycle_cpu_milliseconds:0\r\nevicted_keys:0\r\nevicted_clients:0\r\nevicted_scripts:0\r\ntotal_eviction_exceeded_time:0\r\ncurrent_eviction_exceeded_time:0\r\nkeyspace_hits:{}\r\nkeyspace_misses:{}\r\npubsub_channels:0\r\npubsub_patterns:0\r\npubsubshard_channels:0\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\nmigrate_cached_sockets:0\r\nslave_expires_tracked_keys:0\r\nactive_defrag_hits:0\r\nactive_defrag_misses:0\r\nactive_defrag_key_hits:0\r\nactive_defrag_key_misses:0\r\ntotal_active_defrag_time:0\r\ncurrent_active_defrag_time:0\r\ntracking_total_keys:0\r\ntracking_total_items:0\r\ntracking_total_prefixes:0\r\nunexpected_error_replies:0\r\ntotal_error_replies:0\r\ndump_payload_sanitizations:0\r\ntotal_reads_processed:0\r\ntotal_writes_processed:0\r\nio_threaded_reads_processed:0\r\nio_threaded_writes_processed:0\r\nio_threaded_freed_objects:0\r\nio_threaded_accept_processed:0\r\nio_threaded_poll_processed:0\r\nio_threaded_total_prefetch_batches:0\r\nio_threaded_total_prefetch_entries:0\r\nclient_query_buffer_limit_disconnections:0\r\nclient_output_buffer_limit_disconnections:0\r\nreply_buffer_shrinks:0\r\nreply_buffer_expands:0\r\neventloop_cycles:1\r\neventloop_duration_sum:1\r\neventloop_duration_cmd_sum:1\r\ninstantaneous_eventloop_cycles_per_sec:1\r\ninstantaneous_eventloop_duration_usec:1\r\nacl_access_denied_auth:0\r\nacl_access_denied_cmd:0\r\nacl_access_denied_key:0\r\nacl_access_denied_channel:0\r\nacl_access_denied_tls_cert:0\r\nacl_access_denied_db:0\r\n", self.next_id.saturating_sub(3), self.total_commands, self.expired_keys, self.hits, self.misses),
             "# Replication\r\nrole:master\r\nconnected_slaves:0\r\nreplicas_waiting_psync:0\r\nmaster_failover_state:no-failover\r\nmaster_replid:0000000000000000000000000000000000000000\r\nmaster_replid2:0000000000000000000000000000000000000000\r\nmaster_repl_offset:0\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:0\r\nrepl_backlog_size:10485760\r\nrepl_backlog_first_byte_offset:0\r\nrepl_backlog_histlen:0\r\n".to_string(),
             "# CPU\r\nused_cpu_sys:0.000000\r\nused_cpu_user:0.000000\r\nused_cpu_sys_children:0.000000\r\nused_cpu_user_children:0.000000\r\nused_cpu_sys_main_thread:0.000000\r\nused_cpu_user_main_thread:0.000000\r\nused_active_time_main_thread:0.000000\r\n".to_string(),
@@ -2584,6 +2615,7 @@ impl Server {
             "# Cluster\r\ncluster_enabled:0\r\n".to_string(),
             keyspace,
         ];
+        sections[3] = self.info_persistence();
         let mut output = String::new();
         for section in sections {
             if !output.is_empty() {
@@ -2592,6 +2624,28 @@ impl Server {
             output.push_str(&section);
         }
         bulk(output.as_bytes())
+    }
+    // port of valkey-9.1.2 server.c:genValkeyInfoString
+    fn info_persistence(&self) -> String {
+        let enabled = self.aof.is_some() as u8;
+        let size = self.aof.as_ref().map_or(0, aof::Aof::current_size);
+        let base = self.aof.as_ref().map_or(0, aof::Aof::base_size);
+        let pending = self.aof.as_ref().map_or(0, aof::Aof::pending_len);
+        let write_status = if self.aof.as_ref().is_none_or(|a| a.last_write_ok) {
+            "ok"
+        } else {
+            "err"
+        };
+        let mut info = PERSISTENCE_STUB
+            .replace("aof_enabled:0\r\n", &format!("aof_enabled:{enabled}\r\n"))
+            .replace(
+                "aof_last_write_status:ok\r\n",
+                &format!("aof_last_write_status:{write_status}\r\n"),
+            );
+        if enabled != 0 {
+            info.push_str(&format!("aof_current_size:{size}\r\naof_base_size:{base}\r\naof_pending_rewrite:0\r\naof_buffer_length:{pending}\r\naof_pending_bio_fsync:0\r\naof_delayed_fsync:0\r\n"));
+        }
+        info
     }
     // port of valkey-9.1.2 server.c:genInfoSectionDict
     // port of valkey-9.1.2 server.c:genValkeyInfoString
@@ -2603,7 +2657,9 @@ impl Server {
             return arity("info");
         }
         let section = a.get(1).map_or(b"default".as_slice(), Vec::as_slice);
-        let s = if eq(section, b"keyspace") {
+        let s = if eq(section, b"persistence") {
+            self.info_persistence()
+        } else if eq(section, b"keyspace") {
             let mut s = String::from("# Keyspace\r\n");
             for i in 0..16 {
                 let db = self.store.db(i).unwrap();
