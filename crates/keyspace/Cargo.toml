@@ -23,6 +23,9 @@ hashbrown = "0.17"
 libc = "0.2"
 hdrhistogram = "7.5"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 proptest = "1.7"
 # Enable the test-only hooks when building this crate's tests/benches, without exposing

@@ -13,5 +13,8 @@ keyspace = { path = "../keyspace" }
 resp = { path = "../resp" }
 mio = { version = "1", features = ["os-poll", "net"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [features]
 negctl = []

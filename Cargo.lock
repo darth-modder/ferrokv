@@ -296,6 +296,7 @@ dependencies = [
  "keyspace",
  "libc",
  "proptest",
+ "windows-sys",
 ]
 
 [[package]]
@@ -584,6 +585,7 @@ dependencies = [
  "num-bigint",
  "resp",
  "rustc_apfloat",
+ "windows-sys",
 ]
 
 [[package]]

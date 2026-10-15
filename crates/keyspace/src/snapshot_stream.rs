@@ -501,13 +501,52 @@ fn fsync_dir(file: &Path) -> io::Result<()> {
         let _ = file;
         Ok(())
     }
-    #[cfg(not(miri))]
+    #[cfg(all(not(miri), unix))]
     {
         let dir = file
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         File::open(dir)?.sync_all()
+    }
+    #[cfg(all(not(miri), windows))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn replace_snapshot(temp: &Path, final_path: &Path) -> io::Result<()> {
+    std::fs::rename(temp, final_path)
+}
+
+#[cfg(windows)]
+fn replace_snapshot(temp: &Path, final_path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let temp: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let final_path: Vec<u16> = final_path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: both paths are NUL-terminated UTF-16 buffers that remain alive for the call.
+    // MoveFileExW only reads these buffers and atomically replaces the destination.
+    let moved = unsafe {
+        MoveFileExW(
+            temp.as_ptr(),
+            final_path.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -654,7 +693,7 @@ fn write_loop_inner(file: File, temp: &Path, final_path: &Path, shared: &Shared)
             // previous dump intact.
             output.get_ref().sync_all()?;
             drop(output);
-            std::fs::rename(temp, final_path)?;
+            replace_snapshot(temp, final_path)?;
             fsync_dir(final_path)?;
             return Ok(());
         }

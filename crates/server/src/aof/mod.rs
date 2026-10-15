@@ -633,8 +633,56 @@ fn persist_manifest(directory: &Path, filename: &str, manifest: &Manifest) -> io
         .open(&temp)?;
     file.write_all(manifest.encode().as_bytes())?;
     file.sync_all()?;
-    fs::rename(temp, destination)?;
+    drop(file);
+    replace_durable(&temp, &destination)?;
+    sync_directory(directory)
+}
+
+#[cfg(unix)]
+fn replace_durable(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn replace_durable(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: both paths are NUL-terminated UTF-16 buffers that remain alive for the call.
+    // MoveFileExW only reads these buffers and performs the requested durable rename.
+    let moved = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> io::Result<()> {
     File::open(directory)?.sync_all()
+}
+
+#[cfg(windows)]
+fn sync_directory(_directory: &Path) -> io::Result<()> {
+    // MoveFileExW with MOVEFILE_WRITE_THROUGH supplies the Windows rename durability barrier;
+    // opening a directory and calling FlushFileBuffers is not supported by Windows.
+    Ok(())
 }
 
 #[cfg(test)]
@@ -657,6 +705,14 @@ mod tests {
             fsync: FsyncPolicy::Always,
             ..Options::default()
         }
+    }
+
+    fn set_read_only(path: &Path) -> fs::Permissions {
+        let original = fs::metadata(path).unwrap().permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(path, read_only).unwrap();
+        original
     }
 
     #[test]
@@ -1036,11 +1092,10 @@ mod tests {
 
     #[test]
     fn read_only_files_load_and_missing_files_fail() {
-        use std::os::unix::fs::PermissionsExt;
         let options = options();
         write_incr(&options, &[cmd(&["SET", "a", "1"])]);
         let path = incr_path(&options);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let original_permissions = set_read_only(&path);
         // Loading only needs read access (fopen "r"); only the later append-open
         // of the last INCR file would need write permission.
         let manifest = Manifest::parse(
@@ -1062,7 +1117,7 @@ mod tests {
         );
         assert_eq!(status, Load::Ok);
         assert!(restored.store.db(0).unwrap().get(b"a").is_some());
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&path, original_permissions).unwrap();
         fs::remove_file(&path).unwrap();
         let mut again = Server::new();
         assert!(Aof::open(&options, &mut again).is_err());
