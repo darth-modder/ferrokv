@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use super::arity::{COMMANDS, SUBCOMMANDS};
 use super::manifest::Manifest;
-use crate::{Client, Decoder, Server, TcpStream};
+use crate::{Client, Decoder, Server};
 use resp::Command;
 
 /// Mirrors aof.h AOF_OK / AOF_NOT_EXIST / AOF_EMPTY / AOF_OPEN_ERR /
@@ -35,16 +35,12 @@ pub(super) fn strerror(error: &io::Error) -> String {
 }
 
 // port of valkey-9.1.2 aof.c:createAOFClient
-// The Valkey fake client has no connection at all. The Rust Client needs a
-// socket object, so it gets one end of an anonymous socketpair: no TCP port is
-// bound and nothing is ever sent through it.
+// The AOF replay client has no network connection. Socket operations are only
+// performed by the event loop, which never stores this synthetic client.
 pub(super) fn create_aof_client() -> io::Result<Client> {
-    let (fake, _peer) = std::os::unix::net::UnixStream::pair()?;
-    let fake = std::net::TcpStream::from(std::os::fd::OwnedFd::from(fake));
-    fake.set_nonblocking(true)?;
     let now = super::super::unix_ms() / 1000;
     Ok(Client {
-        socket: TcpStream::from_std(fake),
+        socket: None,
         decoder: Decoder::default(),
         db: 0,
         output: Vec::new(),

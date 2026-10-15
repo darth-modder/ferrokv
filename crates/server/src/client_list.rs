@@ -276,15 +276,17 @@ fn string2ll_loose(value: &[u8]) -> Option<i64> {
 fn peer_id(client: &Client) -> String {
     client
         .socket
-        .peer_addr()
-        .map_or_else(|_| "unknown:0".to_string(), |addr| addr.to_string())
+        .as_ref()
+        .and_then(|socket| socket.peer_addr().ok())
+        .map_or_else(|| "unknown:0".to_string(), |addr| addr.to_string())
 }
 
 fn sock_name(client: &Client) -> String {
     client
         .socket
-        .local_addr()
-        .map_or_else(|_| "unknown:0".to_string(), |addr| addr.to_string())
+        .as_ref()
+        .and_then(|socket| socket.local_addr().ok())
+        .map_or_else(|| "unknown:0".to_string(), |addr| addr.to_string())
 }
 
 // port of valkey-9.1.2 networking.c:clientMatchesFlagFilter

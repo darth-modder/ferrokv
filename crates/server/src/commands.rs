@@ -2578,15 +2578,17 @@ impl Server {
     }
     // port of valkey-9.1.2 networking.c:catClientInfoString
     pub(super) fn client_info_line(&self, c: &Client) -> String {
-        use std::os::fd::AsRawFd;
         let addr = c
             .socket
-            .peer_addr()
-            .map_or_else(|_| "unknown:0".to_string(), |addr| addr.to_string());
+            .as_ref()
+            .and_then(|socket| socket.peer_addr().ok())
+            .map_or_else(|| "unknown:0".to_string(), |addr| addr.to_string());
         let laddr = c
             .socket
-            .local_addr()
-            .map_or_else(|_| "unknown:0".to_string(), |addr| addr.to_string());
+            .as_ref()
+            .and_then(|socket| socket.local_addr().ok())
+            .map_or_else(|| "unknown:0".to_string(), |addr| addr.to_string());
+        let fd = client_socket_id(c);
         let name = c.name.as_deref().map_or_else(String::new, |value| {
             String::from_utf8_lossy(value).into_owned()
         });
@@ -2625,7 +2627,7 @@ impl Server {
             c.id,
             addr,
             laddr,
-            c.socket.as_raw_fd(),
+            fd,
             name,
             age,
             idle,
@@ -2892,6 +2894,25 @@ impl Server {
     }
 }
 
+fn client_socket_id(client: &Client) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        client
+            .socket
+            .as_ref()
+            .map_or_else(|| "-1".to_string(), |socket| socket.as_raw_fd().to_string())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        client.socket.as_ref().map_or_else(
+            || "-1".to_string(),
+            |socket| socket.as_raw_socket().to_string(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod lazy_expiry_tests {
     use super::*;
@@ -2916,7 +2937,7 @@ mod lazy_expiry_tests {
         let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_accepted, _) = listener.accept().unwrap();
         Client {
-            socket,
+            socket: Some(socket),
             decoder: Decoder::default(),
             db: 0,
             output: Vec::new(),
@@ -3520,7 +3541,7 @@ mod lazy_expiry_tests {
         let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_accepted, _) = listener.accept().unwrap();
         let mut client = Client {
-            socket,
+            socket: Some(socket),
             decoder: Decoder::default(),
             db: 5,
             output: Vec::new(),
@@ -3546,7 +3567,7 @@ mod lazy_expiry_tests {
         let other_socket = TcpStream::connect(other_listener.local_addr().unwrap()).unwrap();
         let (_other_accepted, _) = other_listener.accept().unwrap();
         let other = Client {
-            socket: other_socket,
+            socket: Some(other_socket),
             decoder: Decoder::default(),
             db: 0,
             output: Vec::new(),

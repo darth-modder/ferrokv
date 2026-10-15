@@ -34,7 +34,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DB_COUNT: usize = 16;
 const PROTO_MAX_BULK_LEN: usize = 512 * 1024 * 1024;
 struct Client {
-    socket: TcpStream,
+    socket: Option<TcpStream>,
     decoder: Decoder,
     db: u32,
     output: Vec<u8>,

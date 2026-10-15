@@ -148,7 +148,7 @@ pub(super) fn run() -> io::Result<()> {
                             server.clients.insert(
                                 id,
                                 Client {
-                                    socket: s,
+                                    socket: Some(s),
                                     decoder: Decoder::default(),
                                     db: 0,
                                     output: Vec::new(),
@@ -185,7 +185,10 @@ pub(super) fn run() -> io::Result<()> {
             let mut close = false;
             if rd && !c.close_after_reply {
                 let mut buf = [0; READ_BUFFER_SIZE];
-                match read_once(&mut c.socket, &mut buf) {
+                match read_once(
+                    c.socket.as_mut().expect("network clients have sockets"),
+                    &mut buf,
+                ) {
                     Ok(0) => close = true,
                     Ok(n) => {
                         if c.decoder.push_commands(&buf[..n]).is_err() {
@@ -253,7 +256,12 @@ pub(super) fn run() -> io::Result<()> {
                 let release_end =
                     propagation::releasable_end(&c.held, server.fsynced_offset, c.written);
                 while c.written < release_end {
-                    match c.socket.write(&c.output[c.written..release_end]) {
+                    match c
+                        .socket
+                        .as_mut()
+                        .expect("network clients have sockets")
+                        .write(&c.output[c.written..release_end])
+                    {
                         Ok(0) => {
                             close = true;
                             break;
@@ -285,7 +293,11 @@ pub(super) fn run() -> io::Result<()> {
             } else {
                 Interest::READABLE | Interest::WRITABLE
             };
-            poll.registry().reregister(&mut c.socket, token, interest)?;
+            poll.registry().reregister(
+                c.socket.as_mut().expect("network clients have sockets"),
+                token,
+                interest,
+            )?;
             server.clients.insert(token.0, c);
         }
         if server.shutdown {
