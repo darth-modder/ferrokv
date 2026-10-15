@@ -27,9 +27,10 @@ pub fn durable_replace(tmp: &Path, dst: &Path) -> io::Result<()> {
 
 /// Flushes directory metadata to stable storage on Unix.
 ///
-/// On Windows this is a documented no-op: Windows does not support opening a directory and
-/// passing its handle to `FlushFileBuffers`. For replacement durability, use [`durable_replace`],
-/// whose `MoveFileExW` call requests write-through.
+/// On Windows this is a documented no-op: `FlushFileBuffers` requires a writable file handle,
+/// and Windows does not document a portable directory-metadata flush equivalent to Unix `fsync`.
+/// For replacement durability, use [`durable_replace`], whose `MoveFileExW` call requests
+/// write-through.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(all(unix, not(miri)))]
     {
