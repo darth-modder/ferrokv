@@ -1,0 +1,446 @@
+//! CONFIG GET / CONFIG SET over a typed parameter table.
+use super::*;
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Bool,
+    Int(i64, i64),
+    /// A memory size (`maxmemory`, `proto-max-bulk-len`) with its lower bound.
+    Memory(u64),
+    Enum(&'static [&'static str]),
+    Notify,
+}
+
+struct Def {
+    name: &'static str,
+    alias: Option<&'static str>,
+    kind: Kind,
+    immutable: bool,
+}
+
+const MAXMEMORY_POLICIES: &[&str] = &[
+    "volatile-lru",
+    "volatile-lfu",
+    "volatile-random",
+    "volatile-ttl",
+    "allkeys-lru",
+    "allkeys-lfu",
+    "allkeys-random",
+    "noeviction",
+];
+
+// The parameters of the pinned Valkey 9.1.2 `config.c` table (standardConfig static_configs)
+// that this server stores, with their types and bounds.
+const DEFS: &[Def] = &[
+    Def {
+        name: "databases",
+        alias: None,
+        kind: Kind::Int(1, i32::MAX as i64),
+        immutable: true,
+    },
+    Def {
+        name: "hz",
+        alias: None,
+        kind: Kind::Int(0, i32::MAX as i64),
+        immutable: false,
+    },
+    Def {
+        name: "proto-max-bulk-len",
+        alias: None,
+        kind: Kind::Memory(1024 * 1024),
+        immutable: false,
+    },
+    Def {
+        name: "maxmemory",
+        alias: None,
+        kind: Kind::Memory(0),
+        immutable: false,
+    },
+    Def {
+        name: "maxmemory-policy",
+        alias: None,
+        kind: Kind::Enum(MAXMEMORY_POLICIES),
+        immutable: false,
+    },
+    Def {
+        name: "repl-ping-replica-period",
+        alias: Some("repl-ping-slave-period"),
+        kind: Kind::Int(1, i32::MAX as i64),
+        immutable: false,
+    },
+    Def {
+        name: "replica-read-only",
+        alias: Some("slave-read-only"),
+        kind: Kind::Bool,
+        immutable: false,
+    },
+    Def {
+        name: "notify-keyspace-events",
+        alias: None,
+        kind: Kind::Notify,
+        immutable: false,
+    },
+    Def {
+        name: "lazyfree-lazy-eviction",
+        alias: None,
+        kind: Kind::Bool,
+        immutable: false,
+    },
+    Def {
+        name: "lazyfree-lazy-expire",
+        alias: None,
+        kind: Kind::Bool,
+        immutable: false,
+    },
+    Def {
+        name: "lazyfree-lazy-server-del",
+        alias: None,
+        kind: Kind::Bool,
+        immutable: false,
+    },
+    Def {
+        name: "lazyfree-lazy-user-del",
+        alias: None,
+        kind: Kind::Bool,
+        immutable: false,
+    },
+    Def {
+        name: "lazyfree-lazy-user-flush",
+        alias: None,
+        kind: Kind::Bool,
+        immutable: false,
+    },
+    Def {
+        name: "replica-lazy-flush",
+        alias: Some("slave-lazy-flush"),
+        kind: Kind::Bool,
+        immutable: false,
+    },
+    // The append-only file is not implemented by this server, so the parameter cannot change.
+    Def {
+        name: "appendonly",
+        alias: None,
+        kind: Kind::Bool,
+        immutable: true,
+    },
+    Def {
+        name: "hash-max-listpack-entries",
+        alias: Some("hash-max-ziplist-entries"),
+        kind: Kind::Int(0, i64::MAX),
+        immutable: false,
+    },
+    Def {
+        name: "list-max-listpack-size",
+        alias: Some("list-max-ziplist-size"),
+        kind: Kind::Int(i32::MIN as i64, i32::MAX as i64),
+        immutable: false,
+    },
+    Def {
+        name: "zset-max-listpack-entries",
+        alias: Some("zset-max-ziplist-entries"),
+        kind: Kind::Int(0, i64::MAX),
+        immutable: false,
+    },
+];
+
+// port of valkey-9.1.2 config.c:lookupConfig
+fn lookup(name: &[u8]) -> Option<&'static Def> {
+    DEFS.iter().find(|def| {
+        eq(name, def.name.as_bytes()) || def.alias.is_some_and(|alias| eq(name, alias.as_bytes()))
+    })
+}
+
+// NOTIFY_* bits of server.h
+const NOTIFY_KEYSPACE: u32 = 1 << 0;
+const NOTIFY_KEYEVENT: u32 = 1 << 1;
+const NOTIFY_GENERIC: u32 = 1 << 2;
+const NOTIFY_STRING: u32 = 1 << 3;
+const NOTIFY_LIST: u32 = 1 << 4;
+const NOTIFY_SET: u32 = 1 << 5;
+const NOTIFY_HASH: u32 = 1 << 6;
+const NOTIFY_ZSET: u32 = 1 << 7;
+const NOTIFY_EXPIRED: u32 = 1 << 8;
+const NOTIFY_EVICTED: u32 = 1 << 9;
+const NOTIFY_STREAM: u32 = 1 << 10;
+const NOTIFY_KEY_MISS: u32 = 1 << 11;
+const NOTIFY_MODULE: u32 = 1 << 13;
+const NOTIFY_NEW: u32 = 1 << 14;
+const NOTIFY_ALL: u32 = NOTIFY_GENERIC
+    | NOTIFY_STRING
+    | NOTIFY_LIST
+    | NOTIFY_SET
+    | NOTIFY_HASH
+    | NOTIFY_ZSET
+    | NOTIFY_EXPIRED
+    | NOTIFY_EVICTED
+    | NOTIFY_STREAM
+    | NOTIFY_MODULE;
+
+// port of valkey-9.1.2 notify.c:keyspaceEventsStringToFlags
+fn keyspace_events_string_to_flags(classes: &[u8]) -> Option<u32> {
+    let mut flags = 0;
+    for class in classes {
+        flags |= match class {
+            b'A' => NOTIFY_ALL,
+            b'g' => NOTIFY_GENERIC,
+            b'$' => NOTIFY_STRING,
+            b'l' => NOTIFY_LIST,
+            b's' => NOTIFY_SET,
+            b'h' => NOTIFY_HASH,
+            b'z' => NOTIFY_ZSET,
+            b'x' => NOTIFY_EXPIRED,
+            b'e' => NOTIFY_EVICTED,
+            b'K' => NOTIFY_KEYSPACE,
+            b'E' => NOTIFY_KEYEVENT,
+            b't' => NOTIFY_STREAM,
+            b'm' => NOTIFY_KEY_MISS,
+            b'd' => NOTIFY_MODULE,
+            b'n' => NOTIFY_NEW,
+            _ => return None,
+        };
+    }
+    Some(flags)
+}
+
+// port of valkey-9.1.2 notify.c:keyspaceEventsFlagsToString
+fn keyspace_events_flags_to_string(flags: u32) -> Vec<u8> {
+    let mut res = Vec::new();
+    if flags & NOTIFY_ALL == NOTIFY_ALL {
+        res.push(b'A');
+    } else {
+        for (bit, ch) in [
+            (NOTIFY_GENERIC, b'g'),
+            (NOTIFY_STRING, b'$'),
+            (NOTIFY_LIST, b'l'),
+            (NOTIFY_SET, b's'),
+            (NOTIFY_HASH, b'h'),
+            (NOTIFY_ZSET, b'z'),
+            (NOTIFY_EXPIRED, b'x'),
+            (NOTIFY_EVICTED, b'e'),
+            (NOTIFY_STREAM, b't'),
+            (NOTIFY_MODULE, b'd'),
+            (NOTIFY_NEW, b'n'),
+        ] {
+            if flags & bit != 0 {
+                res.push(ch);
+            }
+        }
+    }
+    for (bit, ch) in [
+        (NOTIFY_KEYSPACE, b'K'),
+        (NOTIFY_KEYEVENT, b'E'),
+        (NOTIFY_KEY_MISS, b'm'),
+    ] {
+        if flags & bit != 0 {
+            res.push(ch);
+        }
+    }
+    res
+}
+
+// port of valkey-9.1.2 util.c:memtoull (the unit suffixes of memory parameters)
+fn memtoull(value: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(value).ok()?;
+    let digits_end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(digits_end);
+    let multiplier: u64 = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" => 1000,
+        "kb" => 1024,
+        "m" => 1000 * 1000,
+        "mb" => 1024 * 1024,
+        "g" => 1000 * 1000 * 1000,
+        "gb" => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    if number.is_empty() {
+        return None;
+    }
+    number.parse::<u64>().ok()?.checked_mul(multiplier)
+}
+
+impl Server {
+    // port of valkey-9.1.2 config.c:configGetCommand
+    pub(super) fn config_get(&mut self, a: &[Vec<u8>]) -> Vec<u8> {
+        let mut matches: Vec<(Vec<u8>, &'static Def)> = Vec::new();
+        for pattern in &a[2..] {
+            if !pattern.iter().any(|c| matches!(c, b'[' | b'*' | b'?')) {
+                if matches.iter().any(|(name, _)| eq(name, pattern)) {
+                    continue;
+                }
+                if let Some(def) = lookup(pattern) {
+                    matches.push((pattern.clone(), def));
+                }
+                continue;
+            }
+            for def in DEFS {
+                for key in std::iter::once(def.name).chain(def.alias) {
+                    if matches.iter().any(|(name, _)| eq(name, key.as_bytes())) {
+                        continue;
+                    }
+                    if glob(&pattern.to_ascii_lowercase(), key.as_bytes()) {
+                        matches.push((key.as_bytes().to_vec(), def));
+                    }
+                }
+            }
+        }
+        matches.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut out = format!("*{}\r\n", matches.len() * 2).into_bytes();
+        for (name, def) in matches {
+            let value = self
+                .config
+                .get(def.name.as_bytes())
+                .cloned()
+                .unwrap_or_default();
+            out.extend(bulk(&name));
+            out.extend(bulk(&value));
+        }
+        out
+    }
+
+    // port of valkey-9.1.2 config.c:configSetCommand
+    pub(super) fn config_set(&mut self, a: &[Vec<u8>]) -> Vec<u8> {
+        if a.len() & 1 == 1 {
+            return syntax();
+        }
+        let count = (a.len() - 2) / 2;
+        let mut found: Vec<&'static Def> = Vec::with_capacity(count);
+        let mut invalid_arg_name: Option<&[u8]> = None;
+        let mut errstr: Option<String> = None;
+        let mut err_arg_name: Option<Vec<u8>> = None;
+        for i in 0..count {
+            let name = &a[2 + i * 2];
+            let Some(def) = lookup(name) else {
+                invalid_arg_name.get_or_insert(name);
+                continue;
+            };
+            if invalid_arg_name.is_some() || errstr.is_some() {
+                continue;
+            }
+            if def.immutable {
+                errstr = Some("can't set immutable config".to_string());
+                err_arg_name = Some(name.clone());
+                continue;
+            }
+            if found.iter().any(|earlier| std::ptr::eq(*earlier, def)) {
+                errstr = Some("duplicate parameter".to_string());
+                err_arg_name = Some(name.clone());
+                continue;
+            }
+            found.push(def);
+        }
+        if let Some(name) = invalid_arg_name {
+            return err(format!(
+                "ERR Unknown option or number of arguments for CONFIG SET - '{}'",
+                String::from_utf8_lossy(name)
+            )
+            .as_bytes());
+        }
+        if let Some(message) = errstr {
+            return Self::config_set_failed(&err_arg_name.unwrap_or_default(), Some(&message));
+        }
+        // Set all new values; restore the previous ones when one of them is refused.
+        let backup: Vec<(Vec<u8>, Vec<u8>)> = found
+            .iter()
+            .map(|def| {
+                (
+                    def.name.as_bytes().to_vec(),
+                    self.config
+                        .get(def.name.as_bytes())
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        for (i, def) in found.iter().enumerate() {
+            match Self::parse_config_value(def, &a[3 + i * 2]) {
+                Ok(value) => {
+                    self.config.insert(def.name.as_bytes().to_vec(), value);
+                }
+                Err(message) => {
+                    for (name, value) in backup {
+                        self.config.insert(name, value);
+                    }
+                    return Self::config_set_failed(def.name.as_bytes(), Some(&message));
+                }
+            }
+        }
+        // Apply functions: hz is clamped to [1, 500] (config.c:updateHZ).
+        if let Some(hz) = self.config.get(b"hz".as_slice()).and_then(|v| i64v(v)) {
+            self.config
+                .insert(b"hz".to_vec(), hz.clamp(1, 500).to_string().into_bytes());
+        }
+        simple(b"OK")
+    }
+
+    fn config_set_failed(name: &[u8], message: Option<&str>) -> Vec<u8> {
+        let name = String::from_utf8_lossy(name);
+        match message {
+            Some(message) => err(format!(
+                "ERR CONFIG SET failed (possibly related to argument '{name}') - {message}"
+            )
+            .as_bytes()),
+            None => err(
+                format!("ERR CONFIG SET failed (possibly related to argument '{name}')").as_bytes(),
+            ),
+        }
+    }
+
+    // The typed setters of config.c (boolConfigSet, numericConfigSet, enumConfigSet and the
+    // notify-keyspace-events special setter); returns the canonical stored text.
+    fn parse_config_value(def: &Def, value: &[u8]) -> Result<Vec<u8>, String> {
+        match def.kind {
+            Kind::Bool => {
+                if eq(value, b"yes") {
+                    Ok(b"yes".to_vec())
+                } else if eq(value, b"no") {
+                    Ok(b"no".to_vec())
+                } else {
+                    Err("argument must be 'yes' or 'no'".to_string())
+                }
+            }
+            Kind::Int(min, max) => {
+                let Some(parsed) = string2ll(value) else {
+                    return Err("argument couldn't be parsed into an integer".to_string());
+                };
+                if parsed < min || parsed > max {
+                    return Err(format!(
+                        "argument must be between {min} and {max} inclusive"
+                    ));
+                }
+                Ok(parsed.to_string().into_bytes())
+            }
+            Kind::Memory(min) => {
+                let Some(parsed) = memtoull(value) else {
+                    return Err("argument must be a memory value".to_string());
+                };
+                if parsed < min {
+                    return Err(format!(
+                        "argument must be between {min} and {} inclusive",
+                        if def.name == "maxmemory" {
+                            u64::MAX
+                        } else {
+                            i64::MAX as u64
+                        }
+                    ));
+                }
+                Ok(parsed.to_string().into_bytes())
+            }
+            Kind::Enum(names) => names
+                .iter()
+                .find(|name| eq(value, name.as_bytes()))
+                .map(|name| name.as_bytes().to_vec())
+                .ok_or_else(|| {
+                    format!(
+                        "argument(s) must be one of the following: {}",
+                        names.join(", ")
+                    )
+                }),
+            Kind::Notify => keyspace_events_string_to_flags(value)
+                .map(keyspace_events_flags_to_string)
+                .ok_or_else(|| "Invalid event class character. Use 'Ag$lshzxeKEtmdn'.".to_string()),
+        }
+    }
+}

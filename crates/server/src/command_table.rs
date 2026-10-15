@@ -76,3 +76,211 @@ pub(super) const COMMAND_NAMES: &[&str] = &[
     "lrange",
     "hset",
 ];
+
+// Arity of every command and subcommand the server routes, generated from the
+// pinned Valkey 9.1.2 src/commands/*.json (c->cmd->arity in server.c:commandCheckArity).
+pub(super) const COMMAND_ARITY: &[(&str, i32)] = &[
+    ("append", 3),
+    ("client", -2),
+    ("client|caching", 3),
+    ("client|capa", -3),
+    ("client|getname", 2),
+    ("client|getredir", 2),
+    ("client|help", 2),
+    ("client|id", 2),
+    ("client|import-source", 3),
+    ("client|info", 2),
+    ("client|kill", -3),
+    ("client|list", -2),
+    ("client|no-evict", 3),
+    ("client|no-touch", 3),
+    ("client|pause", -3),
+    ("client|reply", 3),
+    ("client|setinfo", 4),
+    ("client|setname", 3),
+    ("client|tracking", -3),
+    ("client|trackinginfo", 2),
+    ("client|unblock", -3),
+    ("client|unpause", 2),
+    ("command", -1),
+    ("command|count", 2),
+    ("command|docs", -2),
+    ("command|getkeys", -3),
+    ("command|getkeysandflags", -3),
+    ("command|help", 2),
+    ("command|info", -2),
+    ("command|list", -2),
+    ("config", -2),
+    ("config|get", -3),
+    ("config|help", 2),
+    ("config|resetstat", 2),
+    ("config|rewrite", 2),
+    ("config|set", -4),
+    ("copy", -3),
+    ("dbsize", 1),
+    ("debug", -2),
+    ("decr", 2),
+    ("decrby", 3),
+    ("del", -2),
+    ("delifeq", 3),
+    ("discard", 1),
+    ("dump", 2),
+    ("echo", 2),
+    ("exec", 1),
+    ("exists", -2),
+    ("expire", -3),
+    ("expireat", -3),
+    ("expiretime", 2),
+    ("flushall", -1),
+    ("flushdb", -1),
+    ("function", -2),
+    ("function|delete", 3),
+    ("function|dump", 2),
+    ("function|flush", -2),
+    ("function|help", 2),
+    ("function|kill", 2),
+    ("function|list", -2),
+    ("function|load", -3),
+    ("function|restore", -3),
+    ("function|stats", 2),
+    ("get", 2),
+    ("getbit", 3),
+    ("getdel", 2),
+    ("getex", -2),
+    ("getrange", 4),
+    ("getset", 3),
+    ("hset", -4),
+    ("incr", 2),
+    ("incrby", 3),
+    ("incrbyfloat", 3),
+    ("info", -1),
+    ("keys", 2),
+    ("lcs", -3),
+    ("lpush", -3),
+    ("lrange", 4),
+    ("memory", -2),
+    ("memory|doctor", 2),
+    ("memory|help", 2),
+    ("memory|malloc-stats", 2),
+    ("memory|purge", 2),
+    ("memory|stats", 2),
+    ("memory|usage", -3),
+    ("mget", -2),
+    ("move", 3),
+    ("mset", -3),
+    ("msetex", -4),
+    ("msetnx", -3),
+    ("multi", 1),
+    ("object", -2),
+    ("object|encoding", 3),
+    ("object|freq", 3),
+    ("object|help", 2),
+    ("object|idletime", 3),
+    ("object|refcount", 3),
+    ("persist", 2),
+    ("pexpire", -3),
+    ("pexpireat", -3),
+    ("pexpiretime", 2),
+    ("ping", -1),
+    ("psetex", 4),
+    ("psync", -3),
+    ("pttl", 2),
+    ("quit", -1),
+    ("randomkey", 1),
+    ("rename", 3),
+    ("renamenx", 3),
+    ("restore", -4),
+    ("rpop", -2),
+    ("rpush", -3),
+    ("sadd", -3),
+    ("scan", -2),
+    ("select", 2),
+    ("set", -3),
+    ("setbit", 4),
+    ("setex", 4),
+    ("setnx", 3),
+    ("setrange", 4),
+    ("shutdown", -1),
+    ("strlen", 2),
+    ("substr", 4),
+    ("swapdb", 3),
+    ("sync", 1),
+    ("time", 1),
+    ("ttl", 2),
+    ("type", 2),
+    ("unlink", -2),
+];
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// A command or subcommand known to the server (server.c `struct serverCommand`).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CommandInfo {
+    /// Full name: `get`, `config|set`.
+    pub(super) full: &'static str,
+    /// The top-level command the dispatcher routes on.
+    pub(super) base: &'static str,
+    pub(super) arity: i32,
+    /// The command has subcommands (client, config, object, memory, function, command).
+    pub(super) container: bool,
+    /// Top-level commands only: the command is routed to a handler.
+    routed: bool,
+}
+
+fn command_map() -> &'static HashMap<&'static [u8], CommandInfo> {
+    static MAP: OnceLock<HashMap<&'static [u8], CommandInfo>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let containers: std::collections::HashSet<&'static str> = COMMAND_ARITY
+            .iter()
+            .filter_map(|(full, _)| full.split_once('|').map(|(base, _)| base))
+            .collect();
+        COMMAND_ARITY
+            .iter()
+            .map(|&(full, arity)| {
+                let base = full.split_once('|').map_or(full, |(base, _)| base);
+                (
+                    full.as_bytes(),
+                    CommandInfo {
+                        full,
+                        base,
+                        arity,
+                        container: !full.contains('|') && containers.contains(full),
+                        // DEBUG is routed although it is not one of the P0 commands in COMMAND_NAMES.
+                        routed: full.contains('|')
+                            || COMMAND_NAMES.contains(&full)
+                            || full == "debug",
+                    },
+                )
+            })
+            .collect()
+    })
+}
+
+/// Look up a command by its lower-case full name; commands that are not routed are not found.
+pub(super) fn lookup_command_info(name: &[u8]) -> Option<&'static CommandInfo> {
+    command_map().get(name).filter(|info| info.routed)
+}
+
+/// The lower-case top-level command name the dispatcher routes on.
+#[derive(Clone, Copy)]
+pub(super) struct CommandName(pub(super) &'static str);
+
+impl CommandName {
+    pub(super) fn as_str(&self) -> &str {
+        self.0
+    }
+}
+
+impl std::ops::Deref for CommandName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0
+    }
+}
+
+impl PartialEq<&str> for CommandName {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}

@@ -1,10 +1,20 @@
 mod entry;
 pub mod snapshot_stream;
 mod table;
-pub use entry::{Encoding, RawValue};
+use entry::StringSpec;
+pub use entry::{Encoding, RawValue, SdsState, StrKind, lru_clock, set_lru_clock, size_class};
 use entry::{EntryPtr, normalize_expire};
 use table::HashTable;
 pub use table::ResizePolicy;
+
+/// Sizes needed to report a string key's memory like Valkey's `objectComputeSize`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObjectLayout {
+    pub encoding: Encoding,
+    pub object_size: usize,
+    pub value_len: usize,
+    pub sds: Option<SdsState>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Record {
@@ -104,6 +114,16 @@ impl Db {
     pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         self.keys.get(key).map(EntryPtr::value)
     }
+    /// Read a value and refresh its LRU word (`lookupKey()` without `LOOKUP_NOTOUCH`).
+    pub fn get_touch(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        let entry = self.keys.get(key)?;
+        entry.set_lru(lru_clock());
+        Some(entry.value())
+    }
+    /// The LRU word of a key (`robj->lru`).
+    pub fn lru(&mut self, key: &[u8]) -> Option<u32> {
+        self.keys.get(key).map(EntryPtr::lru)
+    }
     pub fn get_ref(&mut self, key: &[u8]) -> Option<&[u8]> {
         let entry = self.keys.get(key)?;
         // SAFETY: `entry` points into `self.keys`, which is uniquely borrowed for this call;
@@ -115,6 +135,17 @@ impl Db {
     }
     pub fn encoding(&mut self, key: &[u8]) -> Option<Encoding> {
         self.keys.get(key).map(EntryPtr::encoding)
+    }
+    /// Request size of the key's object allocation (robj, optional expire slot, embedded key and
+    /// embedded value) and the byte length of its value. The allocator size class and the
+    /// separate SDS allocation of a raw value are the caller's concern.
+    pub fn object_layout(&mut self, key: &[u8]) -> Option<ObjectLayout> {
+        self.keys.get(key).map(|e| ObjectLayout {
+            encoding: e.encoding(),
+            object_size: e.size(),
+            value_len: e.value_len(),
+            sds: e.sds_state(),
+        })
     }
     fn record_before_write(&mut self, entry: EntryPtr, move_value: bool) {
         if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
@@ -161,23 +192,48 @@ impl Db {
         }
     }
     pub fn set(&mut self, key: &[u8], value: &[u8], expire: Option<i64>) {
-        self.set_with_encoding(key, value, expire, false);
+        self.set_string(key, value, expire, StrKind::Auto, None);
     }
     /// Store a string in raw encoding even when its bytes are a canonical integer.
     pub fn set_raw(&mut self, key: &[u8], value: &[u8], expire: Option<i64>) {
-        self.set_with_encoding(key, value, expire, true);
+        self.set_string(key, value, expire, StrKind::Raw, None);
     }
-    fn set_with_encoding(
+    /// SDS allocation state of a raw string that was grown after creation.
+    pub fn sds_state(&mut self, key: &[u8]) -> Option<SdsState> {
+        self.keys.get(key).and_then(EntryPtr::sds_state)
+    }
+    /// Replace or add a string value the way `db.c:dbSetValue`/`dbAdd` followed by `setExpire`
+    /// do: the previous object is kept when neither it nor the new value is an embstr, and
+    /// otherwise the new object is created with the previous expire of the key.
+    // port of valkey-9.1.2 db.c:dbSetValue
+    pub fn set_string(
         &mut self,
         key: &[u8],
         value: &[u8],
         expire: Option<i64>,
-        force_raw: bool,
+        kind: StrKind,
+        sds: Option<SdsState>,
     ) {
         // Valkey never stores a negative expire; -1 means none. One rule everywhere:
         // membership in `expires` is `expire().is_some()` on the normalised value.
         let expire = normalize_expire(expire);
+        let mut spec = StringSpec {
+            kind,
+            sds,
+            ..StringSpec::default()
+        };
         if let Some(old) = self.keys.get(key) {
+            // `val->lru = old->lru` (db.c:dbSetValue) after the lookup of the command refreshed
+            // the LRU word of the old object: both are the current clock.
+            // `val->encoding != EMBSTR` for the keyless value object.
+            let value_is_embstr = kind != StrKind::Raw
+                && value.len() <= 116
+                && !(kind == StrKind::Auto && entry::is_canonical_int(value));
+            if old.encoding() != Encoding::Embstr && !value_is_embstr {
+                spec.reserve_slot = old.has_expire_slot();
+            } else {
+                spec.ghost_expire = old.expire().is_some();
+            }
             self.record_before_write(old, true);
             let removed = self.remove_entry(key).expect("entry still present");
             // SAFETY: both indexes no longer contain the old pointer.
@@ -186,11 +242,7 @@ impl Db {
             }
         }
         let version = self.snapshot.as_ref().map_or(0, |s| s.epoch);
-        let e = if force_raw {
-            EntryPtr::new_raw(key, value, expire, version)
-        } else {
-            EntryPtr::new(key, value, expire, version)
-        };
+        let e = EntryPtr::create(key, value, expire, version, spec);
         self.entry_bytes += e.allocation_bytes();
         self.keys.insert(e);
         if expire.is_some() {
@@ -246,6 +298,17 @@ impl Db {
         true
     }
     pub fn set_expire(&mut self, key: &[u8], expire: Option<i64>) -> bool {
+        self.set_expire_shared(key, expire, false)
+    }
+    /// `setExpire()`; `value_shared` says the value object has another reference (a pending
+    /// zero-copy reply), so a raw string is duplicated when the expire slot has to be added.
+    // port of valkey-9.1.2 db.c:setExpire
+    pub fn set_expire_shared(
+        &mut self,
+        key: &[u8],
+        expire: Option<i64>,
+        value_shared: bool,
+    ) -> bool {
         let expire = normalize_expire(expire);
         let Some(old) = self.keys.get(key) else {
             return false;
@@ -266,7 +329,19 @@ impl Db {
             return true;
         }
         let value = old.value();
-        let new = EntryPtr::new(key, &value, expire, old.version());
+        // port of valkey-9.1.2 object.c:objectSetKeyAndExpire (the encoding is preserved)
+        let kind = match old.encoding() {
+            Encoding::Int => StrKind::Auto,
+            Encoding::Embstr => StrKind::NoInt,
+            Encoding::Raw => StrKind::Raw,
+        };
+        let spec = StringSpec {
+            kind,
+            sds: if value_shared { None } else { old.sds_state() },
+            lru: Some(old.lru()),
+            ..StringSpec::default()
+        };
+        let new = EntryPtr::create(key, &value, expire, old.version(), spec);
         let reference = self.keys.find_ref(key).expect("entry still present");
         reference.replace(new);
         self.entry_bytes = self.entry_bytes - old.allocation_bytes() + new.allocation_bytes();
@@ -805,6 +880,65 @@ mod tests {
             assert!(db.delete(format!("raw{i}").as_bytes()));
         }
         assert_eq!(db.memory().entry, 0);
+    }
+    #[test]
+    fn size_classes_follow_the_reference_jemalloc() {
+        for (request, class) in [
+            (1, 8),
+            (20, 24),
+            (64, 64),
+            (65, 80),
+            (113, 128),
+            (129, 160),
+            (4097, 5120),
+            (65_536, 65_536),
+            (65_537, 81_920),
+        ] {
+            assert_eq!(size_class(request), class, "request {request}");
+            let state = SdsState {
+                sds_type: 2,
+                bufsize: class,
+            };
+            let round = SdsState::decode(state.encode()).unwrap();
+            assert_eq!(round.bufsize, class, "class index round trip for {class}");
+        }
+    }
+
+    #[test]
+    fn overwrite_follows_dbsetvalue_object_reuse_rules() {
+        let mut db = Db::new();
+        let layout = |db: &mut Db| db.object_layout(b"k").unwrap();
+        db.set(b"k", b"v", Some(1_000));
+        let with_slot = layout(&mut db).object_size;
+        // Embstr overwritten by an embstr: the new object is created with the old expire.
+        db.set(b"k", b"w", None);
+        assert_eq!(layout(&mut db).object_size, with_slot);
+        // A second overwrite no longer sees an expire.
+        db.set(b"k", b"x", None);
+        assert_eq!(layout(&mut db).object_size, with_slot - 8);
+        // Two non-embstr objects keep the old object and its expire slot.
+        db.set(b"r", &[b'a'; 200], Some(1_000));
+        db.set(b"r", &[b'b'; 300], None);
+        assert!(db.expire(b"r").is_none());
+        let kept = db.object_layout(b"r").unwrap().object_size;
+        let mut fresh = Db::new();
+        fresh.set(b"r", &[b'b'; 300], None);
+        assert_eq!(kept, fresh.object_layout(b"r").unwrap().object_size + 8);
+    }
+
+    #[test]
+    fn lru_word_is_set_on_creation_and_refreshed_by_touch() {
+        let mut db = Db::new();
+        set_lru_clock(500);
+        db.set(b"k", b"v", None);
+        set_lru_clock(507);
+        assert_eq!(db.lru(b"k"), Some(500));
+        db.get_touch(b"k");
+        assert_eq!(db.lru(b"k"), Some(507));
+        // Changing the expire keeps the LRU word.
+        set_lru_clock(520);
+        db.set_expire(b"k", Some(9_000));
+        assert_eq!(db.lru(b"k"), Some(507));
     }
     /// With the jemalloc feature the accounted allocator is the global one, so the per-thread
     /// slot must return to its starting value after a create/destroy round trip.

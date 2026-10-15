@@ -51,6 +51,96 @@ pub enum Encoding {
     Raw,
 }
 
+/// How the value object of a string key was made (object.c creation functions).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StrKind {
+    /// `tryObjectEncoding()`: integer, embstr or raw by value.
+    #[default]
+    Auto,
+    /// `createStringObject()`: embstr or raw, never integer encoded.
+    NoInt,
+    /// `createRawStringObject()`: always raw.
+    Raw,
+}
+
+/// SDS allocation state of a raw string that differs from a fresh `sdsnewlen()`: the header
+/// type and the usable size of the allocation (always a jemalloc size class).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SdsState {
+    pub sds_type: u8,
+    pub bufsize: usize,
+}
+const SDS_STATE_VALID: u64 = 1 << 8;
+const SDS_STATE_TYPE_SHIFT: u32 = 9;
+const SDS_STATE_CLASS_SHIFT: u32 = 12;
+impl SdsState {
+    pub(crate) fn encode(self) -> u64 {
+        SDS_STATE_VALID
+            | (u64::from(self.sds_type) << SDS_STATE_TYPE_SHIFT)
+            | ((size_class_index(self.bufsize) as u64) << SDS_STATE_CLASS_SHIFT)
+    }
+    pub(crate) fn decode(bits: u64) -> Option<Self> {
+        (bits & SDS_STATE_VALID != 0).then(|| Self {
+            sds_type: ((bits >> SDS_STATE_TYPE_SHIFT) & 7) as u8,
+            bufsize: size_class_from_index(((bits >> SDS_STATE_CLASS_SHIFT) & 0xfffff) as usize),
+        })
+    }
+}
+
+/// How a new string entry is built.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StringSpec {
+    pub kind: StrKind,
+    pub sds: Option<SdsState>,
+    /// The object is created with the key's previous expire (later removed again).
+    pub ghost_expire: bool,
+    /// The expire slot of a kept object stays reserved.
+    pub reserve_slot: bool,
+    /// LRU word of the new object; `None` initialises it from the current clock.
+    pub lru: Option<u32>,
+}
+
+/// Bytes of the LRU word stored after every entry (not part of the modelled object size).
+const LRU_BYTES: usize = 4;
+thread_local! { static LRU_CLOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+/// The cached LRU clock (seconds, 24 bits) of the executor thread, used to initialise new
+/// objects.
+pub fn lru_clock() -> u32 {
+    LRU_CLOCK.with(std::cell::Cell::get)
+}
+/// port of valkey-9.1.2 lrulfu.c:lrulfu_updateClockAndPolicy
+pub fn set_lru_clock(clock: u32) {
+    LRU_CLOCK.with(|c| c.set(clock & 0x00ff_ffff));
+}
+
+/// jemalloc size class of a request, with the 8-byte quantum of the reference build.
+pub fn size_class(size: usize) -> usize {
+    if size <= 64 {
+        return size.max(1).div_ceil(8) * 8;
+    }
+    let base = 1usize << (usize::BITS - 1 - (size - 1).leading_zeros());
+    let step = base / 4;
+    size.div_ceil(step) * step
+}
+fn size_class_index(size: usize) -> usize {
+    let class = size_class(size);
+    if class <= 64 {
+        return class / 8;
+    }
+    let base = 1usize << (usize::BITS - 1 - (class - 1).leading_zeros());
+    let step = base / 4;
+    8 + (base.trailing_zeros() as usize - 6) * 4 + (class - base) / step
+}
+fn size_class_from_index(index: usize) -> usize {
+    if index <= 8 {
+        return index.max(1) * 8;
+    }
+    let n = index - 8 - 1;
+    let group = n / 4;
+    let base = 64usize << group;
+    base + (n % 4 + 1) * (base / 4)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EntryPtr(NonNull<u8>);
 
@@ -61,9 +151,9 @@ fn sds_hdr(len: usize, key: bool) -> usize {
         1
     } else if len <= 252 {
         3
-    } else if len <= 65535 {
+    } else if len <= 65530 {
         5
-    } else if len as u64 <= u64::from(u32::MAX) {
+    } else if len as u64 <= u64::from(u32::MAX) - 10 {
         9
     } else {
         17
@@ -143,6 +233,9 @@ unsafe fn read_sds<'a>(dst: *const u8) -> (&'a [u8], usize) {
 pub(crate) fn normalize_expire(expire: Option<i64>) -> Option<i64> {
     expire.filter(|&t| t >= 0)
 }
+pub(crate) fn is_canonical_int(bytes: &[u8]) -> bool {
+    int_value(bytes).is_some()
+}
 fn int_value(bytes: &[u8]) -> Option<i64> {
     let s = std::str::from_utf8(bytes).ok()?;
     let n = s.parse::<i64>().ok()?;
@@ -155,21 +248,27 @@ fn int_value(bytes: &[u8]) -> Option<i64> {
 
 impl EntryPtr {
     pub fn new(key: &[u8], value: &[u8], expire: Option<i64>, version: u32) -> Self {
-        Self::new_with_encoding(key, value, expire, version, false)
+        Self::create(key, value, expire, version, StringSpec::default())
     }
-    pub fn new_raw(key: &[u8], value: &[u8], expire: Option<i64>, version: u32) -> Self {
-        Self::new_with_encoding(key, value, expire, version, true)
-    }
-    fn new_with_encoding(
+    // port of valkey-9.1.2 object.c:createStringObjectWithKeyAndExpire
+    // port of valkey-9.1.2 object.c:createUnembeddedObjectWithKeyAndExpire
+    pub fn create(
         key: &[u8],
         value: &[u8],
         expire: Option<i64>,
         version: u32,
-        force_raw: bool,
+        spec: StringSpec,
     ) -> Self {
         let expire = normalize_expire(expire);
-        let integer = if force_raw { None } else { int_value(value) };
-        let enc = if force_raw {
+        let integer = if spec.kind == StrKind::Auto {
+            int_value(value)
+        } else {
+            None
+        };
+        // `ghost_expire`: the object is created with the previous expire of the key, which is
+        // removed again afterwards (db.c:dbSetValue followed by removeExpire).
+        let embed_expire = expire.is_some() || spec.ghost_expire;
+        let enc = if spec.kind == StrKind::Raw {
             Encoding::Raw
         } else if integer.is_some() {
             Encoding::Int
@@ -177,7 +276,7 @@ impl EntryPtr {
             + 1
             + sds_size(key.len(), true)
             + sds_size(value.len(), false)
-            + usize::from(expire.is_some()) * 8
+            + usize::from(embed_expire) * 8
             <= 128
             && value.len() <= 252
         {
@@ -186,7 +285,8 @@ impl EntryPtr {
             Encoding::Raw
         };
         let base = if enc == Encoding::Embstr { 8 } else { 16 };
-        let mut has_expire = expire.is_some() || key.len() >= 128;
+        let mut has_expire =
+            embed_expire || (enc != Encoding::Embstr && key.len() >= 128) || spec.reserve_slot;
         let min = base
             + usize::from(has_expire) * 8
             + 1
@@ -196,8 +296,8 @@ impl EntryPtr {
             } else {
                 0
             };
-        let layout = Layout::from_size_align(min, 8).expect("entry layout");
-        if !has_expire && alloc_acct::usable_size(layout) >= min + 8 {
+        // The allocator's slack is free space for an expire field (object.c creation functions).
+        if !has_expire && size_class(min) >= min + 8 {
             has_expire = true;
         }
         let size = base
@@ -209,7 +309,7 @@ impl EntryPtr {
             } else {
                 0
             };
-        let layout = Layout::from_size_align(size, 8).expect("entry layout");
+        let layout = Layout::from_size_align(size + LRU_BYTES, 8).expect("entry layout");
         // SAFETY: valid nonzero layout; failure is handled before dereference.
         let raw = unsafe { alloc(layout) };
         if raw.is_null() {
@@ -222,6 +322,11 @@ impl EntryPtr {
             Encoding::Raw => RAW,
         } | if has_expire { EXPIRE } else { 0 }
             | if enc == Encoding::Embstr { EMBED } else { 0 }
+            | if enc == Encoding::Raw {
+                spec.sds.map_or(0, SdsState::encode)
+            } else {
+                0
+            }
             | ((version as u64) << VERSION_SHIFT);
         // SAFETY: all offsets below are within the new allocation.
         unsafe {
@@ -250,8 +355,30 @@ impl EntryPtr {
             if enc == Encoding::Embstr {
                 write_sds(tail.add(sds_size(key.len(), true)), value, false);
             }
+            ptr::write_unaligned(
+                raw.add(size).cast::<u32>(),
+                spec.lru.unwrap_or_else(lru_clock),
+            );
         }
         p
+    }
+    /// The 24-bit LRU timestamp (seconds) kept in a word after the object, like `robj->lru`.
+    pub fn lru(self) -> u32 {
+        // SAFETY: every entry allocation carries a trailing LRU word at `size()`.
+        unsafe { ptr::read_unaligned(self.0.as_ptr().add(self.size()).cast::<u32>()) }
+    }
+    pub fn set_lru(self, lru: u32) {
+        // SAFETY: as in `lru`, and the caller has exclusive access to the entry.
+        unsafe { ptr::write_unaligned(self.0.as_ptr().add(self.size()).cast::<u32>(), lru) };
+    }
+    /// The SDS type and allocation size a raw value was grown to, when it is not the fresh
+    /// `sdsnewlen()` default.
+    pub fn sds_state(self) -> Option<SdsState> {
+        if self.encoding() == Encoding::Raw {
+            SdsState::decode(self.bits())
+        } else {
+            None
+        }
     }
     fn bits(self) -> u64 {
         // SAFETY: entry pointer remains live while accessed through the table.
@@ -425,10 +552,23 @@ impl EntryPtr {
             + 1
             + sds_size(self.key().len(), true)
             + if self.encoding() == Encoding::Embstr {
-                sds_size(self.value().len(), false).max(8)
+                sds_size(self.embedded_value_len(), false).max(8)
             } else {
                 0
             }
+    }
+    /// Length of the embedded value of an embstr entry, read from its SDS header.
+    fn embedded_value_len(self) -> usize {
+        let key_len = self.key().len();
+        // SAFETY: an embstr entry holds its value SDS right after the key SDS.
+        unsafe { read_hdr(self.tail().add(1 + sds_size(key_len, true))).1 }
+    }
+    pub fn value_len(self) -> usize {
+        match self.encoding() {
+            Encoding::Int => self.value().len(),
+            // SAFETY: the entry is live for this call and the borrowed bytes are only measured.
+            _ => unsafe { self.value_bytes() }.map_or(0, <[u8]>::len),
+        }
     }
     pub fn allocation_bytes(self) -> usize {
         let mut bytes =
@@ -468,7 +608,7 @@ impl EntryPtr {
     /// # Safety
     /// Caller must remove every non-owning table reference first.
     pub unsafe fn destroy(self) {
-        let layout = Layout::from_size_align(self.size(), 8).expect("entry layout");
+        let layout = Layout::from_size_align(self.size() + LRU_BYTES, 8).expect("entry layout");
         if self.encoding() == Encoding::Raw {
             // SAFETY: raw encoding owns this SDS allocation.
             let p = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) };
@@ -506,9 +646,11 @@ mod tests {
             (31, false, 3),
             (252, false, 3),
             (253, false, 5),
-            (65535, false, 5),
+            (65530, false, 5),
+            (65531, false, 9),
             (65536, false, 9),
-            (u32::MAX as usize, false, 9),
+            (u32::MAX as usize - 10, false, 9),
+            (u32::MAX as usize - 9, false, 17),
             (u32::MAX as usize + 1, false, 17),
             (u32::MAX as usize + 1, true, 17),
         ] {

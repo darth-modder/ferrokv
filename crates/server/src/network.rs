@@ -70,18 +70,21 @@ pub(super) fn run() -> io::Result<()> {
                                     held: Vec::new(),
                                     id: server.next_id,
                                     name: None,
-                                    connected_at: Instant::now(),
-                                    last_interaction: Instant::now(),
+                                    connected_at: crate::unix_ms() / 1000,
+                                    last_interaction: crate::unix_ms() / 1000,
                                     resp: 2,
                                     lib_name: None,
                                     lib_ver: None,
                                     commands_processed: 0,
-                                    last_command: Vec::new(),
+                                    last_command: "",
                                     replica: false,
                                     close_after_reply: false,
                                     transaction: None,
+                                    transaction_dirty: false,
+                                    multi_state: false,
                                 },
                             );
+                            server.total_connections_received += 1;
                             server.next_id += 1
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,

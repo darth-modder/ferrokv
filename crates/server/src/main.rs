@@ -2,16 +2,20 @@
 
 use bigdecimal::{BigDecimal, RoundingMode};
 use num_bigint::BigInt;
+mod client_list;
 mod command_table;
 mod commands;
+mod config;
 mod expiry;
+mod info;
 mod network;
 mod propagation;
 mod protocol;
+mod sds_model;
 
-use command_table::COMMAND_NAMES;
-use keyspace::Encoding;
+use command_table::{CommandInfo, CommandName, lookup_command_info};
 use keyspace::KvStore;
+use keyspace::{Encoding, SdsState, StrKind};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token};
 use protocol::{
@@ -21,6 +25,7 @@ use protocol::{
 use resp::{Command, Decoder};
 use rustc_apfloat::ieee::X87DoubleExtended;
 use rustc_apfloat::{Category, Float, Round};
+use sds_model::Sds;
 use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -36,34 +41,45 @@ struct Client {
     held: Vec<(usize, u64)>,
     id: u64,
     name: Option<Vec<u8>>,
-    connected_at: Instant,
-    last_interaction: Instant,
+    // Unix seconds, like `c->ctime` and `c->last_interaction`.
+    connected_at: i64,
+    last_interaction: i64,
     resp: u8,
     lib_name: Option<Vec<u8>>,
     lib_ver: Option<Vec<u8>>,
     commands_processed: u64,
-    last_command: Vec<u8>,
+    // Full name of the last command looked up (`c->lastcmd->fullname`), empty for none.
+    last_command: &'static str,
     replica: bool,
     close_after_reply: bool,
     transaction: Option<Vec<Command>>,
+    transaction_dirty: bool,
+    // MULTI allocates the client's multi state once; it then stays (with a zero count).
+    multi_state: bool,
 }
 #[derive(Default)]
 struct CommandStats {
     calls: u64,
     usec: u64,
+    rejected: u64,
+    failed: u64,
 }
 struct Server {
     store: KvStore,
     clients: HashMap<usize, Client>,
     next_token: usize,
     next_id: u64,
+    total_connections_received: u64,
     port: u16,
     started_at: Instant,
     total_commands: u64,
+    total_error_replies: u64,
+    prev_err_count: u64,
+    lazyfreed_objects: u64,
     hits: u64,
     misses: u64,
     expired_keys: u64,
-    stats: HashMap<String, CommandStats>,
+    stats: HashMap<&'static str, CommandStats>,
     error_stats: HashMap<Vec<u8>, u64>,
     propagated: Vec<Vec<Vec<u8>>>,
     capture_propagation: bool,
@@ -114,19 +130,47 @@ fn string2ll(x: &[u8]) -> Option<i64> {
     }
     std::str::from_utf8(x).ok()?.parse().ok()
 }
+// port of valkey-9.1.2 util.c:string2ull
+fn string2ull(x: &[u8]) -> Option<u64> {
+    if let Some(n) = string2ll(x) {
+        return u64::try_from(n).ok();
+    }
+    // strtoull(): leading whitespace, an optional sign, decimal digits, nothing after them.
+    let text = &x[..x.iter().position(|b| *b == 0).unwrap_or(x.len())];
+    if text.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    while i < text.len() && matches!(text[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        i += 1;
+    }
+    let negative = match text.get(i) {
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    let digits = &text[i..];
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let magnitude: u64 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    Some(if negative {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    })
+}
 fn u64v(x: &[u8]) -> Option<u64> {
     std::str::from_utf8(x).ok()?.parse().ok()
 }
 fn jemalloc_size_class(size: usize) -> usize {
-    if size <= 16 {
-        return size.next_power_of_two().max(8);
-    }
-    if size <= 64 {
-        return size.saturating_add(15) / 16 * 16;
-    }
-    let base = 1usize << (usize::BITS - 1 - size.leading_zeros());
-    let step = (base / 4).max(8);
-    size.saturating_add(step - 1) / step * step
+    keyspace::size_class(size)
 }
 fn parse_valkey_long_double(input: &[u8]) -> Option<X87DoubleExtended> {
     if input.is_empty() || input.len() >= 5 * 1024 || input[0].is_ascii_whitespace() {
@@ -997,11 +1041,14 @@ mod tests {
     #[test]
     fn jemalloc_size_class_uses_valkey_default_boundaries() {
         for (requested, class) in [
+            (1, 8),
             (8, 8),
             (9, 16),
-            (17, 32),
-            (33, 48),
-            (49, 64),
+            (17, 24),
+            (20, 24),
+            (33, 40),
+            (49, 56),
+            (57, 64),
             (65, 80),
             (129, 160),
         ] {

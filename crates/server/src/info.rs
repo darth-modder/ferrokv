@@ -1,0 +1,318 @@
+use super::*;
+use std::fmt::Write as _;
+use std::sync::OnceLock;
+
+// Compile-time facts of the pinned Valkey 9.1.2 build that INFO reports verbatim.
+const REDIS_VERSION: &str = "7.2.4";
+const VALKEY_VERSION: &str = "9.1.2";
+const GIT_SHA1: &str = "7f1dffed";
+const BUILD_ID: &str = "8aa0d62f75df63e1";
+const GNUC_VERSION: &str = "15.2.0";
+const ZMALLOC_LIB: &str = "jemalloc-5.3.0";
+const SECTION_JOIN: &str = "\r\n";
+
+// port of valkey-9.1.2 server.c:bytesToHuman
+fn bytes_to_human(n: u64) -> String {
+    const K: u64 = 1024;
+    let d = n as f64;
+    if n < K {
+        format!("{n}B")
+    } else if n < K * K {
+        format!("{:.2}K", d / K as f64)
+    } else if n < K * K * K {
+        format!("{:.2}M", d / (K * K) as f64)
+    } else if n < K * K * K * K {
+        format!("{:.2}G", d / (K * K * K) as f64)
+    } else if n < K * K * K * K * K {
+        format!("{:.2}T", d / (K * K * K * K) as f64)
+    } else if n < K * K * K * K * K * K {
+        format!("{:.2}P", d / (K * K * K * K * K) as f64)
+    } else {
+        format!("{n}B")
+    }
+}
+
+// port of valkey-9.1.2 zmalloc.c:zmalloc_get_memory_size
+fn system_memory_size() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("MemTotal:"))
+                .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+        })
+        .map_or(0, |kb| kb * 1024)
+}
+
+// The `uname` triple Valkey reports as `os:`.
+fn uname_string() -> String {
+    let read = |path: &str, fallback: &str| {
+        std::fs::read_to_string(path)
+            .map(|text| text.trim().to_string())
+            .unwrap_or_else(|_| fallback.to_string())
+    };
+    format!(
+        "{} {} {}",
+        read("/proc/sys/kernel/ostype", "Linux"),
+        read("/proc/sys/kernel/osrelease", "unknown"),
+        std::env::consts::ARCH
+    )
+}
+
+// port of valkey-9.1.2 server.c:getRandomHexChars (run id, fixed per process)
+fn run_id() -> &'static str {
+    static RUN_ID: OnceLock<String> = OnceLock::new();
+    RUN_ID.get_or_init(|| {
+        let mut state =
+            unix_ms() as u64 ^ (u64::from(std::process::id()) << 32) ^ 0x9e37_79b9_7f4a_7c15;
+        let mut out = String::with_capacity(40);
+        while out.len() < 40 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let _ = write!(out, "{:08x}", state as u32);
+        }
+        out.truncate(40);
+        out
+    })
+}
+
+impl Server {
+    fn config_text(&self, name: &str, default: &str) -> String {
+        self.config.get(name.as_bytes()).map_or_else(
+            || default.to_string(),
+            |v| String::from_utf8_lossy(v).into_owned(),
+        )
+    }
+
+    // port of valkey-9.1.2 server.c:genInfoSectionDict
+    fn info_section_names(args: &[Vec<u8>]) -> (Vec<String>, bool, bool) {
+        const DEFAULTS: [&str; 11] = [
+            "server",
+            "clients",
+            "memory",
+            "persistence",
+            "stats",
+            "replication",
+            "cpu",
+            "module_list",
+            "errorstats",
+            "cluster",
+            "keyspace",
+        ];
+        let mut names: Vec<String> = Vec::new();
+        let (mut all, mut everything) = (false, false);
+        if args.is_empty() {
+            names.extend(DEFAULTS.iter().map(|name| name.to_string()));
+            return (names, all, everything);
+        }
+        for arg in args {
+            let lower = String::from_utf8_lossy(arg).to_ascii_lowercase();
+            match lower.as_str() {
+                "default" => names.extend(DEFAULTS.iter().map(|name| name.to_string())),
+                "all" => all = true,
+                "everything" => {
+                    everything = true;
+                    all = true;
+                }
+                _ => names.push(lower),
+            }
+        }
+        (names, all, everything)
+    }
+
+    // port of valkey-9.1.2 server.c:infoCommand
+    // port of valkey-9.1.2 server.c:genValkeyInfoString
+    pub(super) fn info(&mut self, replica: bool, a: &[Vec<u8>]) -> Vec<u8> {
+        let (names, all, everything) = Self::info_section_names(&a[1..]);
+        let wants = |name: &str| all || names.iter().any(|n| n == name);
+        let mut sections: Vec<String> = Vec::new();
+        if wants("server") {
+            sections.push(self.info_server());
+        }
+        if wants("tls") {
+            sections.push(
+                "# TLS\r\ntls_server_cert_serial:none\r\ntls_server_cert_expires_in_seconds:0\r\ntls_client_cert_serial:none\r\ntls_client_cert_expires_in_seconds:0\r\ntls_ca_cert_serial:none\r\ntls_ca_cert_expires_in_seconds:0\r\n".to_string(),
+            );
+        }
+        if wants("clients") {
+            sections.push(self.info_clients(replica));
+        }
+        if wants("memory") {
+            sections.push(self.info_memory());
+        }
+        if wants("persistence") {
+            sections.push(self.info_persistence());
+        }
+        if wants("stats") {
+            sections.push(self.info_stats());
+        }
+        if wants("replication") {
+            sections.push(self.info_replication());
+        }
+        if wants("cpu") {
+            sections.push("# CPU\r\nused_cpu_sys:0.000000\r\nused_cpu_user:0.000000\r\nused_cpu_sys_children:0.000000\r\nused_cpu_user_children:0.000000\r\nused_cpu_sys_main_thread:0.000000\r\nused_cpu_user_main_thread:0.000000\r\nused_active_time_main_thread:0.000000\r\n".to_string());
+        }
+        if wants("module_list") || wants("modules") {
+            sections.push("# Modules\r\nmodule:name=lua,ver=1,api=1,filters=0,usedby=[],using=[],options=[handle-repl-async-load|handle-atomic-slot-migration]\r\n".to_string());
+        }
+        if wants("commandstats") {
+            sections.push(self.info_commandstats());
+        }
+        if wants("errorstats") {
+            sections.push(self.info_errorstats());
+        }
+        if wants("latencystats") {
+            sections.push("# Latencystats\r\n".to_string());
+        }
+        if wants("cluster") {
+            sections.push("# Cluster\r\ncluster_enabled:0\r\n".to_string());
+        }
+        if wants("cluster_info") {
+            sections.push("# Cluster Info\r\n".to_string());
+        }
+        if wants("scriptingengines") || everything {
+            sections.push("# Scripting Engines\r\nengines_count:1\r\nengines_total_used_memory:69632\r\nengines_total_memory_overhead:56\r\nengine_0:name=LUA,module=lua,abi_version=4,used_memory=69632,memory_overhead=56\r\n".to_string());
+        }
+        if wants("keyspace") {
+            sections.push(self.info_keyspace());
+        }
+        bulk(sections.join(SECTION_JOIN).as_bytes())
+    }
+
+    fn info_server(&self) -> String {
+        let uptime = self.started_at.elapsed().as_secs();
+        let executable = std::env::current_exe()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let hz = self.config_text("hz", "10");
+        format!(
+            "# Server\r\nredis_version:{REDIS_VERSION}\r\nserver_name:valkey\r\nvalkey_version:{VALKEY_VERSION}\r\nvalkey_release_stage:ga\r\nredis_git_sha1:{GIT_SHA1}\r\nredis_git_dirty:0\r\nredis_build_id:{BUILD_ID}\r\nserver_mode:standalone\r\nos:{}\r\narch_bits:{}\r\nmonotonic_clock:monotonic\r\nmultiplexing_api:epoll\r\ngcc_version:{GNUC_VERSION}\r\nprocess_id:{}\r\nprocess_supervised:no\r\nrun_id:{}\r\ntcp_port:{}\r\nserver_time_usec:{}\r\nuptime_in_seconds:{uptime}\r\nuptime_in_days:{}\r\nhz:{hz}\r\nconfigured_hz:{hz}\r\nclients_hz:{hz}\r\nlru_clock:{}\r\nexecutable:{executable}\r\nconfig_file:\r\nio_threads_active:0\r\navailability_zone:\r\nlistener0:name=tcp,bind=127.0.0.1,port={}\r\n",
+            uname_string(),
+            usize::BITS,
+            std::process::id(),
+            run_id(),
+            self.port,
+            unix_ms() * 1000,
+            uptime / 86_400,
+            (unix_ms() / 1000) & 0x00ff_ffff,
+            self.port,
+        )
+    }
+
+    fn info_clients(&self, replica: bool) -> String {
+        // The executing client is not in the map while a command runs.
+        let normal = self.clients.values().filter(|c| !c.replica).count() + usize::from(!replica);
+        format!(
+            "# Clients\r\nconnected_clients:{normal}\r\ncluster_connections:0\r\nmaxclients:{}\r\nclient_recent_max_input_buffer:0\r\nclient_recent_max_output_buffer:0\r\nblocked_clients:0\r\ntracking_clients:0\r\npubsub_clients:0\r\nwatching_clients:0\r\nclients_in_timeout_table:0\r\ntotal_watched_keys:0\r\ntotal_blocking_keys:0\r\ntotal_blocking_keys_on_nokey:0\r\npaused_reason:none\r\npaused_actions:none\r\npaused_timeout_milliseconds:0\r\n",
+            self.config_text("maxclients", "10000"),
+        )
+    }
+
+    fn info_memory(&self) -> String {
+        let total = system_memory_size();
+        let maxmemory: u64 = self.config_text("maxmemory", "0").parse().unwrap_or(0);
+        format!(
+            "# Memory\r\nused_memory:0\r\nused_memory_human:0B\r\nused_memory_rss:0\r\nused_memory_rss_human:0B\r\nused_memory_peak:0\r\nused_memory_peak_human:0B\r\nused_memory_peak_perc:0.00%\r\nused_memory_overhead:0\r\nused_memory_startup:0\r\nused_memory_dataset:0\r\nused_memory_dataset_perc:0.00%\r\nallocator_allocated:0\r\nallocator_active:0\r\nallocator_resident:0\r\nallocator_muzzy:0\r\ntotal_system_memory:{total}\r\ntotal_system_memory_human:{}\r\nused_memory_lua:0\r\nused_memory_vm_eval:0\r\nused_memory_lua_human:0B\r\nused_memory_scripts_eval:0\r\nnumber_of_cached_scripts:0\r\nnumber_of_functions:0\r\nnumber_of_libraries:0\r\nused_memory_vm_functions:0\r\nused_memory_vm_total:0\r\nused_memory_vm_total_human:0B\r\nused_memory_functions:0\r\nused_memory_scripts:0\r\nused_memory_scripts_human:0B\r\nmaxmemory:{maxmemory}\r\nmaxmemory_human:{}\r\nmaxmemory_policy:{}\r\nallocator_frag_ratio:0.00\r\nallocator_frag_bytes:0\r\nallocator_rss_ratio:0.00\r\nallocator_rss_bytes:0\r\nrss_overhead_ratio:0.00\r\nrss_overhead_bytes:0\r\nmem_fragmentation_ratio:0.00\r\nmem_fragmentation_bytes:0\r\nmem_not_counted_for_evict:0\r\nmem_replication_backlog:0\r\nmem_total_replication_buffers:0\r\nmem_replicas_repl_buffer:0\r\nmem_clients_slaves:0\r\nmem_clients_normal:0\r\nmem_cluster_links:0\r\nmem_cluster_slot_import:0\r\nmem_cluster_slot_export:0\r\nmem_aof_buffer:0\r\nmem_allocator:{ZMALLOC_LIB}\r\nmem_overhead_db_hashtable_rehashing:0\r\nactive_defrag_running:0\r\nlazyfree_pending_objects:0\r\nlazyfreed_objects:{}\r\n",
+            bytes_to_human(total),
+            bytes_to_human(maxmemory),
+            self.config_text("maxmemory-policy", "noeviction"),
+            self.lazyfreed_objects,
+        )
+    }
+
+    fn info_persistence(&self) -> String {
+        let start_secs = unix_ms() / 1000 - self.started_at.elapsed().as_secs() as i64;
+        format!(
+            "# Persistence\r\nloading:0\r\nasync_loading:0\r\ncurrent_cow_peak:0\r\ncurrent_cow_size:0\r\ncurrent_cow_size_age:0\r\ncurrent_fork_perc:0.00\r\ncurrent_save_keys_processed:0\r\ncurrent_save_keys_total:0\r\nrdb_changes_since_last_save:0\r\nrdb_bgsave_in_progress:0\r\nrdb_last_save_time:{start_secs}\r\nrdb_last_bgsave_status:ok\r\nrdb_last_bgsave_time_sec:-1\r\nrdb_current_bgsave_time_sec:-1\r\nrdb_saves:0\r\nrdb_last_cow_size:0\r\nrdb_last_load_keys_expired:0\r\nrdb_last_load_keys_loaded:0\r\naof_enabled:0\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\naof_last_bgrewrite_status:ok\r\naof_rewrites:0\r\naof_rewrites_consecutive_failures:0\r\naof_last_write_status:ok\r\naof_last_cow_size:0\r\nmodule_fork_in_progress:0\r\nmodule_fork_last_cow_size:0\r\nslot_migration_fork_in_progress:0\r\n"
+        )
+    }
+
+    fn info_stats(&self) -> String {
+        format!(
+            "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\ninstantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:0\r\ntotal_net_output_bytes:0\r\ntotal_net_repl_input_bytes:0\r\ntotal_net_repl_output_bytes:0\r\ntotal_net_cluster_slot_import_bytes:0\r\ntotal_net_cluster_slot_export_bytes:0\r\ninstantaneous_input_kbps:0.00\r\ninstantaneous_output_kbps:0.00\r\ninstantaneous_input_repl_kbps:0.00\r\ninstantaneous_output_repl_kbps:0.00\r\nrejected_connections:0\r\nsync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\nexpired_keys:{}\r\nexpired_fields:0\r\nexpired_stale_perc:0.00\r\nexpired_keys_with_volatile_items_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\nexpire_cycle_cpu_milliseconds:0\r\nevicted_keys:0\r\nevicted_clients:0\r\nevicted_scripts:0\r\ntotal_eviction_exceeded_time:0\r\ncurrent_eviction_exceeded_time:0\r\nkeyspace_hits:{}\r\nkeyspace_misses:{}\r\npubsub_channels:0\r\npubsub_patterns:0\r\npubsubshard_channels:0\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\nmigrate_cached_sockets:0\r\nslave_expires_tracked_keys:0\r\nactive_defrag_hits:0\r\nactive_defrag_misses:0\r\nactive_defrag_key_hits:0\r\nactive_defrag_key_misses:0\r\ntotal_active_defrag_time:0\r\ncurrent_active_defrag_time:0\r\ntracking_total_keys:0\r\ntracking_total_items:0\r\ntracking_total_prefixes:0\r\nunexpected_error_replies:0\r\ntotal_error_replies:{}\r\ndump_payload_sanitizations:0\r\ntotal_reads_processed:0\r\ntotal_writes_processed:0\r\nio_threaded_reads_processed:0\r\nio_threaded_writes_processed:0\r\nio_threaded_freed_objects:0\r\nio_threaded_accept_processed:0\r\nio_threaded_poll_processed:0\r\nio_threaded_total_prefetch_batches:0\r\nio_threaded_total_prefetch_entries:0\r\nclient_query_buffer_limit_disconnections:0\r\nclient_output_buffer_limit_disconnections:0\r\nreply_buffer_shrinks:0\r\nreply_buffer_expands:0\r\neventloop_cycles:1\r\neventloop_duration_sum:1\r\neventloop_duration_cmd_sum:1\r\ninstantaneous_eventloop_cycles_per_sec:1\r\ninstantaneous_eventloop_duration_usec:1\r\nacl_access_denied_auth:0\r\nacl_access_denied_cmd:0\r\nacl_access_denied_key:0\r\nacl_access_denied_channel:0\r\nacl_access_denied_tls_cert:0\r\nacl_access_denied_db:0\r\n",
+            self.total_connections_received,
+            self.total_commands,
+            self.expired_keys,
+            self.hits,
+            self.misses,
+            self.total_error_replies,
+        )
+    }
+
+    fn info_replication(&self) -> String {
+        let replicas = self.clients.values().filter(|c| c.replica).count();
+        format!(
+            "# Replication\r\nrole:master\r\nconnected_slaves:{replicas}\r\nreplicas_waiting_psync:0\r\nmaster_failover_state:no-failover\r\nmaster_replid:0000000000000000000000000000000000000000\r\nmaster_replid2:0000000000000000000000000000000000000000\r\nmaster_repl_offset:0\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:0\r\nrepl_backlog_size:10485760\r\nrepl_backlog_first_byte_offset:0\r\nrepl_backlog_histlen:0\r\n"
+        )
+    }
+
+    // port of valkey-9.1.2 server.c:genValkeyInfoStringCommandStats
+    fn info_commandstats(&self) -> String {
+        let mut out = String::from("# Commandstats\r\n");
+        for (name, stat) in &self.stats {
+            if stat.calls == 0 && stat.failed == 0 && stat.rejected == 0 {
+                continue;
+            }
+            let per_call = if stat.calls == 0 {
+                0.0
+            } else {
+                stat.usec as f64 / stat.calls as f64
+            };
+            let _ = write!(
+                out,
+                "cmdstat_{name}:calls={},usec={},usec_per_call={per_call:.2},rejected_calls={},failed_calls={}\r\n",
+                stat.calls, stat.usec, stat.rejected, stat.failed
+            );
+        }
+        out
+    }
+
+    fn info_errorstats(&self) -> String {
+        let mut out = String::from("# Errorstats\r\n");
+        let mut counts: Vec<_> = self.error_stats.iter().collect();
+        counts.sort_unstable_by_key(|(category, _)| *category);
+        for (category, count) in counts {
+            let _ = write!(
+                out,
+                "errorstat_{}:count={count}\r\n",
+                String::from_utf8_lossy(category)
+            );
+        }
+        out
+    }
+
+    fn info_keyspace(&mut self) -> String {
+        let mut out = String::from("# Keyspace\r\n");
+        let now_ms = self.now_ms;
+        for index in 0..DB_COUNT {
+            let db = self.store.db(index as u32).unwrap();
+            let keys = db.len();
+            let (mut expires, mut total_ttl) = (0usize, 0i64);
+            let mut cursor = 0;
+            loop {
+                cursor = db.scan_keys(cursor, |db, key| {
+                    if let Some(deadline) = db.expire(key) {
+                        expires += 1;
+                        total_ttl += (deadline - now_ms).max(0);
+                    }
+                });
+                if cursor == 0 {
+                    break;
+                }
+            }
+            if keys > 0 || expires > 0 {
+                let avg_ttl = if expires == 0 {
+                    0
+                } else {
+                    total_ttl / expires as i64
+                };
+                let _ = write!(
+                    out,
+                    "db{index}:keys={keys},expires={expires},avg_ttl={avg_ttl},keys_with_volatile_items=0\r\n"
+                );
+            }
+        }
+        out
+    }
+}
