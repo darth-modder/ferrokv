@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 use bigdecimal::{BigDecimal, RoundingMode};
 use num_bigint::BigInt;
