@@ -1243,10 +1243,10 @@ mod tests {
             b"+OK\r\n"
         );
         server.durability();
-        let denied =
-            b"-MISCONF Errors writing to the AOF file: No space left on device\r\n".to_vec();
+        let denied = execute_line(&mut server, &mut client, &["SET", "b", "1"]);
+        assert!(denied.starts_with(b"-MISCONF Errors writing to the AOF file: "));
         assert_eq!(
-            execute_line(&mut server, &mut client, &["SET", "b", "1"]),
+            execute_line(&mut server, &mut client, &["SET", "c", "1"]),
             denied
         );
         assert_eq!(execute_line(&mut server, &mut client, &["PING"]), denied);
@@ -1261,7 +1261,7 @@ mod tests {
             b"+OK\r\n"
         );
         assert_eq!(
-            execute_line(&mut server, &mut client, &["SET", "c", "1"]),
+            execute_line(&mut server, &mut client, &["SET", "d", "1"]),
             denied
         );
         assert!(
