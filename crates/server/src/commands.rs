@@ -41,7 +41,6 @@ impl Server {
             force_transaction: false,
             now_ms: 0,
             fsynced_offset: 0,
-            current_offset: 0,
             shutdown: false,
             random_counter: 0,
             last_slow_expire: Instant::now(),
@@ -68,11 +67,18 @@ impl Server {
                 (b"lazyfree-lazy-user-del".to_vec(), b"yes".to_vec()),
                 (b"replica-lazy-flush".to_vec(), b"yes".to_vec()),
                 (b"appendonly".to_vec(), b"no".to_vec()),
+                (b"appendfsync".to_vec(), b"everysec".to_vec()),
+                (b"appenddirname".to_vec(), b"appendonlydir".to_vec()),
+                (b"appendfilename".to_vec(), b"appendonly.aof".to_vec()),
+                (b"aof-load-truncated".to_vec(), b"yes".to_vec()),
+                (b"aof-use-rdb-preamble".to_vec(), b"no".to_vec()),
                 (b"hash-max-listpack-entries".to_vec(), b"512".to_vec()),
                 (b"list-max-listpack-size".to_vec(), b"-2".to_vec()),
                 (b"zset-max-listpack-entries".to_vec(), b"128".to_vec()),
             ]),
             fixture_types: HashMap::new(),
+            aof: None,
+            loading: false,
         }
     }
     // port of valkey-9.1.2 server.c:alsoPropagate
@@ -109,7 +115,11 @@ impl Server {
     }
     // port of valkey-9.1.2 replication.c:replicationFeedReplicas
     fn feed_propagation(&mut self, db: Option<u32>, command: Vec<Vec<u8>>) {
+        if let Some(aof) = &mut self.aof {
+            aof.feed(db, &command);
+        }
         let replicas_connected = self.clients.values().any(|client| client.replica);
+        let tag = self.reply_tag();
         let needs_select = db.is_some_and(|db| self.last_propagated_db != Some(db));
         if needs_select {
             let db = db.unwrap();
@@ -118,7 +128,7 @@ impl Server {
                 let wire = array(&select);
                 for client in self.clients.values_mut().filter(|client| client.replica) {
                     client.output.extend_from_slice(&wire);
-                    client.held.push((client.output.len(), self.current_offset));
+                    client.held.push((client.output.len(), tag));
                 }
             }
             if self.capture_propagation {
@@ -130,12 +140,17 @@ impl Server {
             let wire = array(&command);
             for client in self.clients.values_mut().filter(|client| client.replica) {
                 client.output.extend_from_slice(&wire);
-                client.held.push((client.output.len(), self.current_offset));
+                client.held.push((client.output.len(), tag));
             }
         }
         if self.capture_propagation {
             self.propagated.push(command);
         }
+    }
+    // port of valkey-9.1.2 expire.c:checkAlreadyExpired (no import mode or
+    // primary_host in FerroKV, so only the loading term applies).
+    fn check_already_expired(&self, when: i64) -> bool {
+        when <= self.now_ms && !self.loading
     }
     // port of valkey-9.1.2 db.c:propagateDeletion
     fn propagate_deletion(&mut self, key: Vec<u8>) {
@@ -150,13 +165,78 @@ impl Server {
         };
         self.propagate(vec![verb, key]);
     }
-    // Phase 2 durability placeholder: released offsets advance at the barrier.
+    // port of valkey-9.1.2 aof.c:flushAppendOnlyFile
     pub(super) fn durability(&mut self) {
-        self.fsynced_offset = self.current_offset;
+        if let Some(aof) = &mut self.aof {
+            aof.flush(false, unix_ms());
+            self.fsynced_offset = aof.release_offset();
+        }
         self.propagated.clear();
     }
+    // Offset-tagged release: a reply produced now depends on every AOF byte
+    // fed so far and is released when the durable offset reaches the tag.
+    pub(super) fn reply_tag(&self) -> u64 {
+        self.aof.as_ref().map_or(0, aof::Aof::reply_tag)
+    }
+    pub(super) fn save_stats(&mut self) -> SavedStats {
+        SavedStats {
+            total_commands: self.total_commands,
+            total_error_replies: self.total_error_replies,
+            prev_err_count: self.prev_err_count,
+            hits: self.hits,
+            misses: self.misses,
+            expired_keys: self.expired_keys,
+            stats: std::mem::take(&mut self.stats),
+            error_stats: std::mem::take(&mut self.error_stats),
+        }
+    }
+    pub(super) fn restore_stats(&mut self, saved: SavedStats) {
+        self.total_commands = saved.total_commands;
+        self.total_error_replies = saved.total_error_replies;
+        self.prev_err_count = saved.prev_err_count;
+        self.hits = saved.hits;
+        self.misses = saved.misses;
+        self.expired_keys = saved.expired_keys;
+        self.stats = saved.stats;
+        self.error_stats = saved.error_stats;
+    }
+    // port of valkey-9.1.2 server.c:processCommand (disk-error rejection)
+    // port of valkey-9.1.2 server.c:writeCommandsDeniedByDiskError
+    // port of valkey-9.1.2 server.c:writeCommandsGetDiskErrorMessage
+    fn reject_if_disk_error(&mut self, client: &mut Client, args: &[Vec<u8>]) -> Option<Vec<u8>> {
+        self.aof.as_ref()?;
+        let is_exec = eq(&args[0], b"exec");
+        let mut is_write = aof::command_flags(args)?;
+        if is_exec && let Some(queued) = &client.transaction {
+            is_write = queued
+                .iter()
+                .any(|c| aof::command_flags(&c.0).unwrap_or(false));
+        }
+        if !(is_write || eq(&args[0], b"ping")) {
+            return None;
+        }
+        let errno = self.aof.as_mut()?.disk_error()?;
+        let message = format!(
+            "MISCONF Errors writing to the AOF file: {}",
+            aof::strerror_code(errno)
+        );
+        // rejectCommandSds: flagTransaction, and EXEC aborts the transaction.
+        if client.transaction.is_some() && !is_exec {
+            client.transaction_dirty = true;
+        }
+        if is_exec {
+            client.transaction = None;
+            client.transaction_dirty = false;
+            return Some(err(format!(
+                "EXECABORT Transaction discarded because of: {message}"
+            )
+            .as_bytes()));
+        }
+        Some(err(message.as_bytes()))
+    }
     pub(super) fn expire_cycle(&mut self, slow: bool) {
-        if !self.active_expire_enabled {
+        // port of valkey-9.1.2 server.c:databasesCron: no active expiry while loading
+        if !self.active_expire_enabled || self.loading {
             return;
         }
         if !slow && !self.expire_time_limit_exit && self.expire_stale_ratio < 0.25 {
@@ -197,7 +277,6 @@ impl Server {
                     self.store.db(i as u32).unwrap().delete(&key);
                     self.fixture_types.remove(&(i as u32, key.clone()));
                     self.propagation_db = i as u32;
-                    self.current_offset = self.current_offset.saturating_add(1);
                     self.propagate_deletion(key);
                 }
                 let cursor_done = self.expire_cursors[i] == 0;
@@ -313,7 +392,12 @@ impl Server {
                 return reply;
             }
         };
-        self.current_offset += 1;
+        if let Some(rejected) = self.reject_if_disk_error(client, args) {
+            self.record_error_reply(&rejected);
+            self.stats.entry(info.full).or_default().rejected += 1;
+            self.total_commands += 1;
+            return rejected;
+        }
         client.commands_processed += 1;
         self.propagation_db = client.db;
         self.now_ms = unix_ms();
@@ -617,7 +701,7 @@ impl Server {
                 null()
             };
         }
-        if saw_expire && ttl.is_some_and(|deadline| deadline <= self.now_ms) {
+        if saw_expire && ttl.is_some_and(|deadline| self.check_already_expired(deadline)) {
             if self.store.db(db).unwrap().get(&a[1]).is_some() {
                 self.store.db(db).unwrap().delete(&a[1]);
                 self.fixture_types.remove(&(db, a[1].clone()));
@@ -718,7 +802,11 @@ impl Server {
     }
     // port of valkey-9.1.2 db.c:expireIfNeeded
     // port of valkey-9.1.2 db.c:deleteExpiredKeyAndPropagate
-    fn expire_if_needed(&mut self, db: u32, k: &[u8]) -> bool {
+    pub(super) fn expire_if_needed(&mut self, db: u32, k: &[u8]) -> bool {
+        // Don't expire anything while loading. It will be done later.
+        if self.loading {
+            return false;
+        }
         let expired = self
             .store
             .db(db)
@@ -1499,7 +1587,7 @@ impl Server {
                         self.propagate(vec![b"PERSIST".to_vec(), a[1].clone()]);
                     }
                 }
-                Some(deadline) if deadline <= self.now_ms => {
+                Some(deadline) if self.check_already_expired(deadline) => {
                     self.store.db(db).unwrap().delete(&a[1]);
                     self.expired_keys += 1;
                     self.propagate_deletion(a[1].clone());
@@ -1875,7 +1963,7 @@ impl Server {
         {
             return integer(0);
         }
-        if deadline <= self.now_ms {
+        if self.check_already_expired(deadline) {
             self.store.db(db).unwrap().delete(&a[1]);
             self.fixture_types.remove(&(db, a[1].clone()));
             self.expired_keys += 1;

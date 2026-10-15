@@ -1,3 +1,4 @@
+use super::aof::{Aof, FsyncPolicy, Options};
 use super::propagation;
 use super::{
     Client, Decoder, Duration, Events, Instant, Interest, Poll, Server, TcpListener, Token,
@@ -20,6 +21,8 @@ pub(super) fn read_once<R: Read>(reader: &mut R, buffer: &mut [u8]) -> io::Resul
 
 pub(super) fn run() -> io::Result<()> {
     let mut addr: SocketAddr = "127.0.0.1:6379".parse().unwrap();
+    let mut aof_options = Options::default();
+    let mut appendonly = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -32,17 +35,100 @@ pub(super) fn run() -> io::Result<()> {
                     addr.set_port(p)
                 }
             }
+            "--dir" => {
+                if let Some(path) = it.next() {
+                    aof_options.dir = path.into();
+                }
+            }
+            "--appendonly" => {
+                appendonly = it
+                    .next()
+                    .is_some_and(|value| value.eq_ignore_ascii_case("yes"));
+            }
+            "--appendfsync" => {
+                let value = it.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "appendfsync needs a value")
+                })?;
+                aof_options.fsync = FsyncPolicy::parse(value.as_bytes()).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid appendfsync")
+                })?;
+            }
+            "--appenddirname" => {
+                if let Some(value) = it.next() {
+                    aof_options.dirname = value;
+                }
+            }
+            "--appendfilename" => {
+                if let Some(value) = it.next() {
+                    aof_options.filename = value;
+                }
+            }
+            #[cfg(feature = "negctl")]
+            "--aof-test-disable-barrier" => {
+                aof_options.barrier_disabled = it
+                    .next()
+                    .is_some_and(|value| value.eq_ignore_ascii_case("yes"));
+            }
+            "--aof-load-truncated" => {
+                aof_options.load_truncated = it
+                    .next()
+                    .is_some_and(|value| value.eq_ignore_ascii_case("yes"));
+            }
+            "--aof-use-rdb-preamble"
+                if !it
+                    .next()
+                    .is_some_and(|value| value.eq_ignore_ascii_case("no")) =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "only AOF-format base files are supported",
+                ));
+            }
+            "--aof-use-rdb-preamble" => {}
             _ => {}
         }
+    }
+    let mut server = Server::new();
+    server.port = addr.port();
+    server.capture_propagation = false;
+    for (name, value) in [
+        (
+            b"appendonly".as_slice(),
+            if appendonly {
+                b"yes".as_slice()
+            } else {
+                b"no".as_slice()
+            },
+        ),
+        (
+            b"appendfsync",
+            match aof_options.fsync {
+                FsyncPolicy::Always => b"always".as_slice(),
+                FsyncPolicy::Everysec => b"everysec".as_slice(),
+                FsyncPolicy::No => b"no".as_slice(),
+            },
+        ),
+        (b"appenddirname", aof_options.dirname.as_bytes()),
+        (b"appendfilename", aof_options.filename.as_bytes()),
+        (
+            b"aof-load-truncated",
+            if aof_options.load_truncated {
+                b"yes".as_slice()
+            } else {
+                b"no".as_slice()
+            },
+        ),
+    ] {
+        server.config.insert(name.to_vec(), value.to_vec());
+    }
+    if appendonly {
+        server.aof = Some(Aof::open(&aof_options, &mut server)?);
     }
     let mut listener = TcpListener::bind(addr)?;
     let mut poll = Poll::new()?;
     poll.registry()
         .register(&mut listener, Token(0), Interest::READABLE)?;
     let mut events = Events::with_capacity(1024);
-    let mut server = Server::new();
-    server.port = addr.port();
-    server.capture_propagation = false;
     loop {
         poll.poll(&mut events, Some(Duration::from_millis(100)))?;
         let ready: Vec<_> = events
@@ -119,7 +205,7 @@ pub(super) fn run() -> io::Result<()> {
                                         }
                                         let end = c.output.len() + r.len();
                                         c.output.extend(r);
-                                        c.held.push((end, server.current_offset));
+                                        c.held.push((end, server.reply_tag()));
                                         if c.close_after_reply {
                                             break;
                                         }
@@ -134,7 +220,7 @@ pub(super) fn run() -> io::Result<()> {
                                         }
                                         r.extend(b"\r\n");
                                         c.output.extend(r);
-                                        c.held.push((c.output.len(), server.current_offset));
+                                        c.held.push((c.output.len(), server.reply_tag()));
                                         c.close_after_reply = true;
                                         break;
                                     }
@@ -203,6 +289,10 @@ pub(super) fn run() -> io::Result<()> {
             server.clients.insert(token.0, c);
         }
         if server.shutdown {
+            // port of valkey-9.1.2 server.c:prepareForShutdown
+            if let Some(aof) = &mut server.aof {
+                aof.shutdown(super::unix_ms());
+            }
             return Ok(());
         }
         if (server.expire_time_limit_exit || server.expire_stale_ratio >= 0.25)

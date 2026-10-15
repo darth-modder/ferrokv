@@ -8,6 +8,7 @@ enum Kind {
     /// A memory size (`maxmemory`, `proto-max-bulk-len`) with its lower bound.
     Memory(u64),
     Enum(&'static [&'static str]),
+    String,
     Notify,
 }
 
@@ -28,6 +29,7 @@ const MAXMEMORY_POLICIES: &[&str] = &[
     "allkeys-random",
     "noeviction",
 ];
+const APPENDFSYNC_POLICIES: &[&str] = &["always", "everysec", "no"];
 
 // The parameters of the pinned Valkey 9.1.2 `config.c` table (standardConfig static_configs)
 // that this server stores, with their types and bounds.
@@ -116,9 +118,39 @@ const DEFS: &[Def] = &[
         kind: Kind::Bool,
         immutable: false,
     },
-    // The append-only file is not implemented by this server, so the parameter cannot change.
+    // port of valkey-9.1.2 config.c:standardConfig (AOF parameters)
     Def {
         name: "appendonly",
+        alias: None,
+        kind: Kind::Bool,
+        immutable: true,
+    },
+    Def {
+        name: "appendfsync",
+        alias: None,
+        kind: Kind::Enum(APPENDFSYNC_POLICIES),
+        immutable: false,
+    },
+    Def {
+        name: "appenddirname",
+        alias: None,
+        kind: Kind::String,
+        immutable: true,
+    },
+    Def {
+        name: "appendfilename",
+        alias: None,
+        kind: Kind::String,
+        immutable: true,
+    },
+    Def {
+        name: "aof-load-truncated",
+        alias: None,
+        kind: Kind::Bool,
+        immutable: false,
+    },
+    Def {
+        name: "aof-use-rdb-preamble",
         alias: None,
         kind: Kind::Bool,
         immutable: true,
@@ -372,6 +404,13 @@ impl Server {
             self.config
                 .insert(b"hz".to_vec(), hz.clamp(1, 500).to_string().into_bytes());
         }
+        // port of valkey-9.1.2 config.c:updateAppendFsync
+        if let Some(aof) = &mut self.aof
+            && let Some(value) = self.config.get(b"appendfsync".as_slice())
+            && let Some(policy) = aof::FsyncPolicy::parse(value)
+        {
+            aof.set_policy(policy);
+        }
         simple(b"OK")
     }
 
@@ -438,6 +477,7 @@ impl Server {
                         names.join(", ")
                     )
                 }),
+            Kind::String => Ok(value.to_vec()),
             Kind::Notify => keyspace_events_string_to_flags(value)
                 .map(keyspace_events_flags_to_string)
                 .ok_or_else(|| "Invalid event class character. Use 'Ag$lshzxeKEtmdn'.".to_string()),
