@@ -2,13 +2,15 @@ use super::*;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-// Compile-time facts of the pinned Valkey 9.1.2 build that INFO reports verbatim.
+// Compatibility-level fields retained because Valkey clients inspect them.
 const REDIS_VERSION: &str = "7.2.4";
 const VALKEY_VERSION: &str = "9.1.2";
-const GIT_SHA1: &str = "7f1dffed";
-const BUILD_ID: &str = "8aa0d62f75df63e1";
-const GNUC_VERSION: &str = "15.2.0";
-const ZMALLOC_LIB: &str = "jemalloc-5.3.0";
+const FERROKV_VERSION: &str = env!("CARGO_PKG_VERSION");
+const GIT_SHA1: &str = env!("FERROKV_GIT_SHA1");
+const GIT_DIRTY: &str = env!("FERROKV_GIT_DIRTY");
+const BUILD_ID: &str = env!("FERROKV_BUILD_ID");
+const RUSTC_VERSION: &str = env!("FERROKV_RUSTC_VERSION");
+const MEM_ALLOCATOR: &str = "libc";
 const SECTION_JOIN: &str = "\r\n";
 
 // port of valkey-9.1.2 server.c:bytesToHuman
@@ -32,6 +34,7 @@ fn bytes_to_human(n: u64) -> String {
     }
 }
 
+// Jemalloc size-class model used to reproduce Valkey MEMORY USAGE values; it is not the allocator.
 // port of valkey-9.1.2 zmalloc.c:zmalloc_get_memory_size
 fn system_memory_size() -> u64 {
     std::fs::read_to_string("/proc/meminfo")
@@ -187,7 +190,7 @@ impl Server {
             .unwrap_or_default();
         let hz = self.config_text("hz", "10");
         format!(
-            "# Server\r\nredis_version:{REDIS_VERSION}\r\nserver_name:valkey\r\nvalkey_version:{VALKEY_VERSION}\r\nvalkey_release_stage:ga\r\nredis_git_sha1:{GIT_SHA1}\r\nredis_git_dirty:0\r\nredis_build_id:{BUILD_ID}\r\nserver_mode:standalone\r\nos:{}\r\narch_bits:{}\r\nmonotonic_clock:monotonic\r\nmultiplexing_api:epoll\r\ngcc_version:{GNUC_VERSION}\r\nprocess_id:{}\r\nprocess_supervised:no\r\nrun_id:{}\r\ntcp_port:{}\r\nserver_time_usec:{}\r\nuptime_in_seconds:{uptime}\r\nuptime_in_days:{}\r\nhz:{hz}\r\nconfigured_hz:{hz}\r\nclients_hz:{hz}\r\nlru_clock:{}\r\nexecutable:{executable}\r\nconfig_file:\r\nio_threads_active:0\r\navailability_zone:\r\nlistener0:name=tcp,bind=127.0.0.1,port={}\r\n",
+            "# Server\r\nredis_version:{REDIS_VERSION}\r\nserver_name:ferrokv\r\nferrokv_version:{FERROKV_VERSION}\r\nvalkey_version:{VALKEY_VERSION}\r\nvalkey_release_stage:ga\r\nredis_git_sha1:{GIT_SHA1}\r\nredis_git_dirty:{GIT_DIRTY}\r\nredis_build_id:{BUILD_ID}\r\nserver_mode:standalone\r\nos:{}\r\narch_bits:{}\r\nmonotonic_clock:monotonic\r\nmultiplexing_api:epoll\r\ngcc_version:{RUSTC_VERSION}\r\nrustc_version:{RUSTC_VERSION}\r\nprocess_id:{}\r\nprocess_supervised:no\r\nrun_id:{}\r\ntcp_port:{}\r\nserver_time_usec:{}\r\nuptime_in_seconds:{uptime}\r\nuptime_in_days:{}\r\nhz:{hz}\r\nconfigured_hz:{hz}\r\nclients_hz:{hz}\r\nlru_clock:{}\r\nexecutable:{executable}\r\nconfig_file:\r\nio_threads_active:0\r\navailability_zone:\r\nlistener0:name=tcp,bind=127.0.0.1,port={}\r\n",
             uname_string(),
             usize::BITS,
             std::process::id(),
@@ -213,7 +216,7 @@ impl Server {
         let total = system_memory_size();
         let maxmemory: u64 = self.config_text("maxmemory", "0").parse().unwrap_or(0);
         format!(
-            "# Memory\r\nused_memory:0\r\nused_memory_human:0B\r\nused_memory_rss:0\r\nused_memory_rss_human:0B\r\nused_memory_peak:0\r\nused_memory_peak_human:0B\r\nused_memory_peak_perc:0.00%\r\nused_memory_overhead:0\r\nused_memory_startup:0\r\nused_memory_dataset:0\r\nused_memory_dataset_perc:0.00%\r\nallocator_allocated:0\r\nallocator_active:0\r\nallocator_resident:0\r\nallocator_muzzy:0\r\ntotal_system_memory:{total}\r\ntotal_system_memory_human:{}\r\nused_memory_lua:0\r\nused_memory_vm_eval:0\r\nused_memory_lua_human:0B\r\nused_memory_scripts_eval:0\r\nnumber_of_cached_scripts:0\r\nnumber_of_functions:0\r\nnumber_of_libraries:0\r\nused_memory_vm_functions:0\r\nused_memory_vm_total:0\r\nused_memory_vm_total_human:0B\r\nused_memory_functions:0\r\nused_memory_scripts:0\r\nused_memory_scripts_human:0B\r\nmaxmemory:{maxmemory}\r\nmaxmemory_human:{}\r\nmaxmemory_policy:{}\r\nallocator_frag_ratio:0.00\r\nallocator_frag_bytes:0\r\nallocator_rss_ratio:0.00\r\nallocator_rss_bytes:0\r\nrss_overhead_ratio:0.00\r\nrss_overhead_bytes:0\r\nmem_fragmentation_ratio:0.00\r\nmem_fragmentation_bytes:0\r\nmem_not_counted_for_evict:0\r\nmem_replication_backlog:0\r\nmem_total_replication_buffers:0\r\nmem_replicas_repl_buffer:0\r\nmem_clients_slaves:0\r\nmem_clients_normal:0\r\nmem_cluster_links:0\r\nmem_cluster_slot_import:0\r\nmem_cluster_slot_export:0\r\nmem_aof_buffer:0\r\nmem_allocator:{ZMALLOC_LIB}\r\nmem_overhead_db_hashtable_rehashing:0\r\nactive_defrag_running:0\r\nlazyfree_pending_objects:0\r\nlazyfreed_objects:{}\r\n",
+            "# Memory\r\nused_memory:0\r\nused_memory_human:0B\r\nused_memory_rss:0\r\nused_memory_rss_human:0B\r\nused_memory_peak:0\r\nused_memory_peak_human:0B\r\nused_memory_peak_perc:0.00%\r\nused_memory_overhead:0\r\nused_memory_startup:0\r\nused_memory_dataset:0\r\nused_memory_dataset_perc:0.00%\r\nallocator_allocated:0\r\nallocator_active:0\r\nallocator_resident:0\r\nallocator_muzzy:0\r\ntotal_system_memory:{total}\r\ntotal_system_memory_human:{}\r\nused_memory_lua:0\r\nused_memory_vm_eval:0\r\nused_memory_lua_human:0B\r\nused_memory_scripts_eval:0\r\nnumber_of_cached_scripts:0\r\nnumber_of_libraries:0\r\nused_memory_vm_functions:0\r\nused_memory_vm_total:0\r\nused_memory_vm_total_human:0B\r\nused_memory_functions:0\r\nused_memory_scripts:0\r\nused_memory_scripts_human:0B\r\nmaxmemory:{maxmemory}\r\nmaxmemory_human:{}\r\nmaxmemory_policy:{}\r\nallocator_frag_ratio:0.00\r\nallocator_frag_bytes:0\r\nallocator_rss_ratio:0.00\r\nallocator_rss_bytes:0\r\nrss_overhead_ratio:0.00\r\nrss_overhead_bytes:0\r\nmem_fragmentation_ratio:0.00\r\nmem_fragmentation_bytes:0\r\nmem_not_counted_for_evict:0\r\nmem_replication_backlog:0\r\nmem_total_replication_buffers:0\r\nmem_replicas_repl_buffer:0\r\nmem_clients_slaves:0\r\nmem_clients_normal:0\r\nmem_cluster_links:0\r\nmem_cluster_slot_import:0\r\nmem_cluster_slot_export:0\r\nmem_aof_buffer:0\r\nmem_allocator:{MEM_ALLOCATOR}\r\nmem_overhead_db_hashtable_rehashing:0\r\nactive_defrag_running:0\r\nlazyfree_pending_objects:0\r\nlazyfreed_objects:{}\r\n",
             bytes_to_human(total),
             bytes_to_human(maxmemory),
             self.config_text("maxmemory-policy", "noeviction"),
