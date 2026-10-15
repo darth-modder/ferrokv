@@ -264,7 +264,7 @@ def info_fields(reply):
 
 INFO_VOLATILE = {
     ("server", "process_id"), ("server", "run_id"), ("server", "uptime_in_seconds"),
-    ("server", "uptime_in_days"), ("server", "executable"), ("server", "config_file"),
+    ("server", "uptime_in_days"), ("server", "config_file"),
     ("server", "pid"), ("server", "tcp_port"), ("server", "listener0"),
     ("server", "server_time_usec"), ("server", "lru_clock"),
     ("server", "monotonic_clock"),
@@ -554,8 +554,36 @@ def minimize_input_window(work, end, bucket, left, right, aa=None):
     return {"start": 0, "end": end, "error": "no stable A/A-clean contiguous reproduction"}
 
 
+# Identity register: build-identity INFO fields that FerroKV reports truthfully and Valkey cannot match.
+# They are never silently ignored: each differing or one-sided field is counted per name in the
+# `identity` section of differential-summary.json. redis_version and valkey_version are NOT here (hard).
+INFO_IDENTITY = {
+    ("server", "server_name"), ("server", "ferrokv_version"), ("server", "rustc_version"),
+    ("server", "redis_git_sha1"), ("server", "redis_git_dirty"), ("server", "redis_build_id"),
+    ("server", "gcc_version"), ("server", "executable"), ("memory", "mem_allocator"),
+}
+INFO_IDENTITY_PREFIXES = ("ferrokv_", "rustc_", "valkey_git_", "valkey_build_")
+
+
+def is_identity(section, key):
+    return (section, key) in INFO_IDENTITY or (section == "server" and key.startswith(INFO_IDENTITY_PREFIXES)
+                                               and key not in ("redis_version", "valkey_version"))
+
+
+def info_identity_diffs(a, b):
+    """Names of identity-register fields whose value differs or that exist on one side only."""
+    left, right = info_fields(a), info_fields(b)
+    return sorted(f"{s}.{k}" for (s, k) in set(left) | set(right)
+                  if is_identity(s, k) and left.get((s, k)) != right.get((s, k)))
+
+
+IDENTITY_DIFFS = Counter()
+
+
 def info_equal(a, b, brackets=None):
     left, right = info_fields(a), info_fields(b)
+    left = {k: v for k, v in left.items() if not is_identity(*k)}
+    right = {k: v for k, v in right.items() if not is_identity(*k)}
     if left.keys() != right.keys():
         return False
     for (section, key), va in left.items():
@@ -866,6 +894,24 @@ def comparator_selftests():
     fake = Fake()
     assert not same_special([b"KEYS", b"*"], (b"*", [(b"$", b"a")]),
                             (b"*", [(b"$", b"b")]), fake, fake)[0]
+    sent = []
+    class Rec:
+        def __init__(self, tag):
+            self.tag = tag
+        def call(self, command):
+            sent.append((self.tag, command))
+            return (b"+", b"string")
+    assert type_probe(Rec("v"), Rec("f"), b"k") == (b"+", b"string")
+    assert sent == [("v", [b"TYPE", b"k"]), ("f", [b"TYPE", b"k"])], sent
+    base = b"# Server\r\nredis_version:7.2.4\r\nvalkey_version:9.1.2\r\nserver_name:valkey\r\nredis_git_sha1:0\r\n"
+    ferro = b"# Server\r\nredis_version:7.2.4\r\nvalkey_version:9.1.2\r\nserver_name:ferrokv\r\nredis_git_sha1:abc\r\nferrokv_version:0.1\r\nrustc_version:1.9\r\n# Memory\r\nmem_allocator:system\r\n"
+    va, fb = (b"$", base + b"# Memory\r\nmem_allocator:jemalloc-5.3.0\r\n"), (b"$", ferro)
+    assert info_equal(va, fb)
+    assert info_identity_diffs(va, fb) == ["memory.mem_allocator", "server.ferrokv_version", "server.redis_git_sha1",
+                                           "server.rustc_version", "server.server_name"]
+    for field in (b"redis_version:7.2.4", b"valkey_version:9.1.2"):
+        assert not info_equal(va, (b"$", ferro.replace(field, field[:-1] + b"0")))
+    assert not info_equal(va, (b"$", ferro + b"# Stats\r\ntotal_commands_processed:5\r\n"))
     bad_page = (b"*", [(b"$", b"0"), (b"*", [(b"$", b"b")])])
     assert not same_special([b"SCAN", b"0"], bad_page, bad_page, fake, fake)[0]
     assert not same_special([b"RANDOMKEY"], (b"$", b"a"), (b"$", b"b"), fake, fake)[0]
@@ -1443,7 +1489,7 @@ def run(args):
             summary["COVERAGE_FAILURE"] = len(uncovered)
         result = {"generator_hash": GENERATOR_HASH, "commands": total, "seeds": args.seeds,
                   "buckets": dict(summary), "exemptions": dict(exemptions), "expected_stubs": dict(expected_stubs),
-                  "p1_deferred": dict(p1_deferred), "p1_deferred_examples": p1_examples,
+                  "identity": dict(IDENTITY_DIFFS), "p1_deferred": dict(p1_deferred), "p1_deferred_examples": p1_examples,
                   "planned_batch_sizes": dict(planned_batches), "actual_batch_sizes": dict(actual_batches),
                   "uncovered_nodes": len(uncovered), "examples": examples if not hidden else {}, "hidden_seed": hidden}
         (out / "differential-summary.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -1459,6 +1505,13 @@ def run(args):
                 c.close()
 
 
+def type_probe(left, right, key):
+    """Stats-neutral TYPE probe: identical command to both endpoints; returns Valkey's reply only."""
+    kind = left.call([b"TYPE", key])
+    right.call([b"TYPE", key])
+    return kind
+
+
 def report(seed, index, db, cmd, a, b, left, right, summary, exemptions, expected_stubs, examples, log, hidden,
            deadlines, left_bracket, right_bracket, id_history, p1_deferred, p1_examples):
     name = cmd[0].upper()
@@ -1471,6 +1524,9 @@ def report(seed, index, db, cmd, a, b, left, right, summary, exemptions, expecte
         equal, exemption = same_special(cmd, a, b, left, right, (left_bracket, right_bracket), id_history)
     if exemption:
         exemptions[exemption] += 1
+    if cmd[0].upper() == b"INFO" and a[0] == b[0] == b"$" and a[1] is not None and b[1] is not None:
+        for name in info_identity_diffs(a, b):
+            IDENTITY_DIFFS[name] += 1
     if not equal:
         signature = tuple(x.upper() for x in cmd[:2])
         if signature in STUBS or signature[:1] in STUBS:
@@ -1483,7 +1539,9 @@ def report(seed, index, db, cmd, a, b, left, right, summary, exemptions, expecte
         label = None
         key_at = 1 if cmd[0].upper() == b"DUMP" else 2
         if cmd[0].upper() in (b"DUMP", b"MEMORY", b"OBJECT") and len(cmd) > key_at:
-            kind = left.call([b"TYPE", cmd[key_at]])  # Valkey-side type, never FerroKV's
+            # Symmetric probe: the identical TYPE goes to both endpoints on the same connection at the same
+            # point, so INFO counters and CLIENT LIST cmd= stay comparable. Only Valkey's reply is used.
+            kind = type_probe(left, right, cmd[key_at])
             label = p1_deferred_label(cmd, kind[1]) if kind[0] == b"+" else None
         if label:
             p1_deferred[label] += 1
