@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 use alloc_acct::{Category, category_bytes};
 use keyspace::snapshot_stream::{
-    ExpectedState, crc64, crc64_bytewise, load, sweep_stale_temp_files, test_next_temp_path,
-    verify_exact, writer, writer_with_cap,
+    ExpectedState, crc64, crc64_bytewise, load, sweep_stale_temp_files, test_create_temp_exclusive,
+    test_next_temp_path, verify_exact, writer, writer_with_cap,
 };
 use keyspace::{Db, Record, ResizePolicy, SnapshotSink, ValueRef};
 use proptest::prelude::*;
@@ -826,22 +826,34 @@ fn concurrent_snapshots_same_path_do_not_interfere() {
 }
 
 #[test]
-fn stale_temp_at_the_exact_name_is_removed_and_retried() {
+fn eexist_is_removed_and_retried() {
     let _guard = serial();
-    let path = artifact_path("stale-temp");
-    // Plant a stale file exactly where the next writer will look (constant container pid
-    // reusing a counter value), mimicking a crash that left a temp behind.
+    let path = artifact_path("eexist-temp");
+    // A stale file with the same pid+counter (constant container pid). A writer's own-pid
+    // sweep would delete it first, so exercise the retry helper directly: without the
+    // AlreadyExists branch this returns Err and the test fails.
     let stale = test_next_temp_path(&path);
     std::fs::write(&stale, b"stale").expect("plant stale temp");
     assert!(stale.exists());
+    test_create_temp_exclusive(&stale).expect("EEXIST must be removed and retried");
+    assert!(stale.exists(), "a fresh temp exists at the same path");
+    std::fs::remove_file(&stale).expect("cleanup");
+}
+
+#[test]
+fn writer_sweeps_its_own_stale_temp() {
+    let _guard = serial();
+    let path = artifact_path("own-sweep");
+    let stale = test_next_temp_path(&path);
+    std::fs::write(&stale, b"stale").expect("plant stale temp");
 
     let mut db = Db::new();
     db.set(b"k", b"v", None);
-    let (sink, handle) = writer(&path, 4096).expect("EEXIST must be retried, not fatal");
+    let (sink, handle) = writer(&path, 4096).expect("writer after own-pid sweep");
     db.start_snapshot(sink);
     db.finish_snapshot();
     handle.wait().expect("write complete");
-    assert!(!stale.exists(), "stale temp replaced, not reused");
+    assert!(!stale.exists(), "own stale temp reclaimed");
     assert!(!temp_leftovers(&path), "no temp files left behind");
     verify_exact(
         &load(&path).expect("load"),
@@ -852,7 +864,7 @@ fn stale_temp_at_the_exact_name_is_removed_and_retried() {
 }
 
 #[test]
-fn stale_temps_are_swept_when_a_writer_starts() {
+fn full_sweep_removes_only_our_temp_scheme() {
     let _guard = serial();
     let path = artifact_path("sweep-temp");
     let mut stale = Vec::new();
@@ -861,11 +873,16 @@ fn stale_temps_are_swept_when_a_writer_starts() {
         std::fs::write(&p, b"stale").expect("plant stale temp");
         stale.push(p);
     }
-    // The explicit start-up sweep reclaims them all.
+    // A user file that merely resembles a temp name must survive.
+    let keep = PathBuf::from(format!("{}.tmp-keep", path.display()));
+    std::fs::write(&keep, b"user").expect("plant user file");
+    // The explicit start-up sweep reclaims every pid's temps, and nothing else.
     sweep_stale_temp_files(&path).expect("sweep");
     for p in &stale {
         assert!(!p.exists(), "stale temp {p:?} swept at start-up");
     }
+    assert!(keep.exists(), "non-matching name kept");
+    std::fs::remove_file(&keep).expect("cleanup");
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::hint::black_box;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[global_allocator]
@@ -24,6 +24,17 @@ const MEM_FLOOR_BYTES: u64 = 1_000_000_000;
 const INTERVAL_SECS: f64 = 0.25;
 /// Two-sided in-run scaling-frequency skew threshold (about 5%).
 const MHZ_SKEW: f64 = 0.95;
+/// Histogram precision/range for the latency histograms. Two significant figures shrinks
+/// each histogram ~7x versus three (about 30 KiB vs 221 KiB at a 60 s cap) so a long run's
+/// per-interval histograms cannot approach the 1 GB memory floor.
+const HIST_SIGFIG: u8 = 2;
+const HIST_MAX_NS: u64 = 60_000_000_000;
+/// Most histograms kept in the reuse pool. A long run needs ~duration/0.25 of them.
+const MAX_HIST_POOL: usize = 2048;
+/// Below this many in-window MHz samples the throttle check cannot verify a pair.
+const MIN_MHZ_SAMPLES: usize = 3;
+/// Ceiling for the escape hatch: a pair with fewer than this many intervals is too short.
+const MIN_INTERVALS: usize = 1;
 
 /// Set by the 1 Hz memory watcher thread when `MemAvailable` falls below the floor. Checked
 /// by the pacing loop and the preload, so `/proc/meminfo` is never read on the hot path.
@@ -72,21 +83,23 @@ fn available() -> io::Result<u64> {
 }
 
 /// Instantaneous scaling frequency (MHz) of the pinned executor CPU, read from its
-/// `scaling_cur_freq`. Falls back to cpu0 when the benchmark is not pinned.
+/// `scaling_cur_freq`. Returns `None` (no silent cpu0 fallback) when `--pin` named a CPU
+/// whose frequency file cannot be read, so the caller can mark the pair unverified.
+/// Unpinned runs use cpu0.
 fn cpu_scaling_mhz() -> Option<f64> {
-    let cpu = EXEC_CPU.load(Ordering::Relaxed).max(0);
-    let read = |n: i32| {
-        std::fs::read_to_string(format!(
-            "/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq"
-        ))
-    };
-    read(cpu)
-        .or_else(|_| read(0))
-        .ok()?
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .map(|khz| khz / 1000.0)
+    let exec = EXEC_CPU.load(Ordering::Relaxed);
+    let cpu = if exec >= 0 { exec } else { 0 };
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => text.trim().parse::<f64>().ok().map(|khz| khz / 1000.0),
+        Err(err) => {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if exec >= 0 && !WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!("mhz_unavailable,pinned_cpu={cpu},path={path},error={err}");
+            }
+            None
+        }
+    }
 }
 
 /// One-minute load average, first field of `/proc/loadavg`.
@@ -113,12 +126,23 @@ fn swap_used() -> Option<u64> {
     Some((field("SwapTotal:")? - field("SwapFree:")?) * 1024)
 }
 
+/// Max accepted 1-minute load average in [`quiet_before`]. The default (0.5) keeps matrix
+/// runs strict; `P0_5_QUIET_LOAD` is an explicit, logged override for a shared host.
+fn quiet_load_max() -> f64 {
+    std::env::var("P0_5_QUIET_LOAD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.5)
+}
+
 fn quiet_before(rep: u32, mode: &str) -> io::Result<(f64, u64)> {
     let deadline = Instant::now() + Duration::from_secs(600);
     loop {
         let load = load1().ok_or_else(|| io::Error::other("load average unavailable"))?;
         let swap = swap_used().ok_or_else(|| io::Error::other("swap usage unavailable"))?;
-        let mhz = cpu_scaling_mhz().ok_or_else(|| io::Error::other("CPU MHz unavailable"))?;
+        // A missing pinned-CPU frequency logs a warning (once) and yields NaN; it must not
+        // abort the run, and the pair it belongs to is discarded as mhz_unverified later.
+        let mhz = cpu_scaling_mhz().unwrap_or(f64::NAN);
         let mem = available()?;
         eprintln!(
             "pre_rep,rep={rep},mode={mode},load1={load:.2},swap_bytes={swap},mhz={mhz:.0},mem_available_bytes={mem}"
@@ -126,7 +150,7 @@ fn quiet_before(rep: u32, mode: &str) -> io::Result<(f64, u64)> {
         if mem < MEM_FLOOR_BYTES {
             return Err(io::Error::other("MemAvailable below 1 GB"));
         }
-        if load < 0.5 {
+        if load < quiet_load_max() {
             return Ok((mhz, swap));
         }
         if Instant::now() >= deadline {
@@ -243,52 +267,137 @@ fn pin_current_thread(_cpu: usize) {}
 #[cfg(not(target_os = "linux"))]
 fn pin_writer(_cpu: usize) {}
 fn new_hist() -> Histogram<u64> {
-    Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).expect("histogram bounds")
+    Histogram::<u64>::new_with_bounds(1, HIST_MAX_NS, HIST_SIGFIG).expect("histogram bounds")
 }
 
-/// One completed recording interval (nominally [`INTERVAL_SECS`] long) of a run.
+/// Histograms are reused across runs: a fresh zeroed allocation on the executor loop every
+/// 250 ms is wasteful. `take_hist` pops a cleared histogram from the pool; `recycle_hist`
+/// clears and returns one (bounded by `MAX_HIST_POOL`).
+static HIST_POOL: Mutex<Vec<Histogram<u64>>> = Mutex::new(Vec::new());
+
+fn take_hist() -> Histogram<u64> {
+    HIST_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_else(new_hist)
+}
+
+fn recycle_hist(mut hist: Histogram<u64>) {
+    hist.clear();
+    let mut pool = HIST_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < MAX_HIST_POOL {
+        pool.push(hist);
+    }
+}
+
+/// Allocated bytes of one histogram's bucket array, from `buckets()` and the sub-bucket
+/// half count for the given precision (the crate exposes no size method).
+fn hist_alloc_bytes(hist: &Histogram<u64>, sigfig: u8) -> usize {
+    let largest = 2 * 10u64.pow(u32::from(sigfig));
+    let magnitude = (largest as f64).log2().ceil() as u32;
+    let sub_bucket_half = 1usize << (magnitude - 1);
+    (hist.buckets() as usize + 1) * sub_bucket_half * std::mem::size_of::<u64>()
+}
+
+/// One recording interval (nominally [`INTERVAL_SECS`] long). `traversal_ns` is the snapshot
+/// traversal time attributed to the ops due in this interval.
 struct Interval {
     hist: Histogram<u64>,
     ops: u64,
     secs: f64,
+    traversal_ns: u128,
+}
+
+/// Median/min MHz over samples timestamped within `secs`, and the sample count. Fewer than
+/// [`MIN_MHZ_SAMPLES`] returns NaN, so a check can never pass on an unmeasurable window.
+fn mhz_stats(samples: &[(f64, f64)], secs: f64) -> (f64, f64, usize) {
+    let mut values: Vec<f64> = samples
+        .iter()
+        .filter(|(t, _)| *t <= secs)
+        .map(|(_, m)| *m)
+        .collect();
+    values.sort_by(f64::total_cmp);
+    if values.len() < MIN_MHZ_SAMPLES {
+        return (f64::NAN, f64::NAN, values.len());
+    }
+    (values[values.len() / 2], values[0], values.len())
 }
 
 struct Stats {
     hist: Histogram<u64>,
     ops: u64,
+    /// Matched-window seconds, used for ops/s and duty.
     secs: f64,
+    /// Actual run duration (the real snapshot duration, or the full baseline window).
+    real_secs: f64,
     peak: usize,
-    duration: f64,
     duty: f64,
     cpu_mhz_median: f64,
     cpu_mhz_min: f64,
+    /// `(seconds since start, MHz)` samples, so a median can be taken over the matched window.
+    mhz_samples: Vec<(f64, f64)>,
     intervals: Vec<Interval>,
 }
 
 impl Stats {
-    /// Merge the first `k` intervals into a view covering a common window. Snapshot and
-    /// baseline are truncated to the same interval count, so pair matching is independent
-    /// of which run happened first.
-    fn windowed(&self, k: usize) -> Stats {
-        let k = k.min(self.intervals.len());
-        let mut hist = new_hist();
+    fn mhz_window(&self, secs: f64) -> (f64, f64, usize) {
+        mhz_stats(&self.mhz_samples, secs)
+    }
+
+    /// Consume into a view covering the first `k` intervals (the matched window). Prefix
+    /// histograms are merged into `self.hist`; every interval histogram goes back to the
+    /// pool. `secs` and `duty` are recomputed over the matched window, `real_secs` is kept.
+    fn into_windowed(self, k: usize) -> Stats {
+        let Stats {
+            mut hist,
+            real_secs,
+            peak,
+            mhz_samples,
+            intervals,
+            ..
+        } = self;
+        hist.clear();
+        let k = k.min(intervals.len());
         let mut ops = 0u64;
         let mut secs = 0.0;
-        for interval in &self.intervals[..k] {
-            hist += &interval.hist;
-            ops += interval.ops;
-            secs += interval.secs;
+        let mut traversal_ns = 0u128;
+        for (index, interval) in intervals.into_iter().enumerate() {
+            if index < k {
+                hist += &interval.hist;
+                ops += interval.ops;
+                secs += interval.secs;
+                traversal_ns += interval.traversal_ns;
+            }
+            recycle_hist(interval.hist);
         }
+        let (median, min, _) = mhz_stats(&mhz_samples, secs);
         Stats {
             hist,
             ops,
             secs,
-            peak: self.peak,
-            duration: secs,
-            duty: self.duty,
-            cpu_mhz_median: self.cpu_mhz_median,
-            cpu_mhz_min: self.cpu_mhz_min,
+            real_secs,
+            peak,
+            duty: if secs > 0.0 {
+                traversal_ns as f64 / (secs * 1e9)
+            } else {
+                0.0
+            },
+            cpu_mhz_median: median,
+            cpu_mhz_min: min,
+            mhz_samples: Vec::new(),
             intervals: Vec::new(),
+        }
+    }
+
+    /// Return every histogram to the reuse pool once the row has been emitted.
+    fn recycle(self) {
+        let Stats {
+            hist, intervals, ..
+        } = self;
+        recycle_hist(hist);
+        for interval in intervals {
+            recycle_hist(interval.hist);
         }
     }
 }
@@ -340,12 +449,11 @@ fn run(
     }
     let start = Instant::now();
     let mut intervals: Vec<Interval> = Vec::new();
-    let mut cur = new_hist();
+    let mut cur = take_hist();
     let mut cur_ops = 0u64;
-    let mut next_interval = INTERVAL_SECS;
-    // False once the measurement window closes. The open-loop tail is still served (so no
-    // due op is dropped) but is not recorded, so its latency and time are not double-counted.
-    let mut measuring = true;
+    let mut cur_trav = 0u128;
+    // Index of the interval `cur` represents (ops are attributed by their due time).
+    let mut cur_idx = 0usize;
     let mut next_due = start;
     let mut batch_left = 0usize;
     let mut traversal_ns = 0u128;
@@ -355,15 +463,16 @@ fn run(
     let mut last_sample_ops = 0u64;
     let mut last_sample_secs = 0.0;
     let mut first3_ops = None;
-    let mut mhz_samples = Vec::new();
+    let mut mhz_samples: Vec<(f64, f64)> = Vec::new();
     // Set once the measurement window closes (writer finished, or the fixed baseline time
-    // elapsed). The open-loop loop then keeps serving until every op due before this instant
-    // has been recorded, so the tail is not silently dropped.
+    // elapsed). Every op *due* before this instant is still served and recorded; only the
+    // tail's servicing time is dropped from `secs` (see the end of the loop).
     let mut window_end: Option<Instant> = None;
     loop {
         if window_end.is_some() && rate.is_none() {
             break;
         }
+        let trav_before = traversal_ns;
         if let Some(r) = rate {
             if batch_left == 0 {
                 batch_left = 64 + (random(seed) % 193) as usize;
@@ -423,20 +532,28 @@ fn run(
             .duration_since(op_start)
             .as_nanos()
             .min(60_000_000_000) as u64;
-        if measuring {
-            cur.record(latency.max(1)).map_err(io::Error::other)?;
-            cur_ops += 1;
-            ops += 1;
-            let elapsed = start.elapsed().as_secs_f64();
-            while elapsed >= next_interval {
+        // Attribute the op to the interval containing its *due* time, and keep recording every
+        // op due before the window cut even when it is served after it: that backlog is exactly
+        // the extra latency the snapshot causes, so dropping it would bias the snapshot's
+        // favour. Only the tail's servicing time is excluded from `secs`.
+        if window_end.is_none_or(|end| op_start <= end) {
+            let offset = op_start.saturating_duration_since(start).as_secs_f64();
+            let index = (offset / INTERVAL_SECS).floor() as usize;
+            while cur_idx < index {
                 intervals.push(Interval {
-                    hist: std::mem::replace(&mut cur, new_hist()),
+                    hist: std::mem::replace(&mut cur, take_hist()),
                     ops: cur_ops,
                     secs: INTERVAL_SECS,
+                    traversal_ns: cur_trav,
                 });
                 cur_ops = 0;
-                next_interval += INTERVAL_SECS;
+                cur_trav = 0;
+                cur_idx += 1;
             }
+            cur.record(latency.max(1)).map_err(io::Error::other)?;
+            cur_ops += 1;
+            cur_trav += traversal_ns - trav_before;
+            ops += 1;
         }
         if rate.is_some() {
             batch_left -= 1;
@@ -459,7 +576,7 @@ fn run(
                     mhz,
                 );
                 if mhz.is_finite() {
-                    mhz_samples.push(mhz);
+                    mhz_samples.push((elapsed, mhz));
                 }
                 last_sample_ops = ops;
                 last_sample_secs = elapsed;
@@ -481,44 +598,44 @@ fn run(
         };
         if window_closed && window_end.is_none() {
             window_end = Some(Instant::now());
-            // From here the fixed-rate loop may still serve the open-loop tail; that time and
-            // those ops are outside the measured window.
-            measuring = false;
         }
     }
     let secs = window_end.map_or_else(
         || start.elapsed().as_secs_f64(),
         |end| (end - start).as_secs_f64(),
     );
-    if cur_ops > 0 {
-        let covered = intervals.len() as f64 * INTERVAL_SECS;
+    if cur_ops > 0 || !intervals.is_empty() {
+        let covered = cur_idx as f64 * INTERVAL_SECS;
+        let final_hist = std::mem::replace(&mut cur, take_hist());
         intervals.push(Interval {
-            hist: cur,
+            hist: final_hist,
             ops: cur_ops,
-            secs: (secs - covered).max(0.0),
+            secs: (secs - covered).clamp(0.0, INTERVAL_SECS),
+            traversal_ns: cur_trav,
         });
     }
-    let mut hist = new_hist();
+    recycle_hist(cur);
+    let mut hist = take_hist();
     for interval in &intervals {
         hist += &interval.hist;
     }
     let peak = peak.max(handle.as_ref().map_or(0, StreamHandle::peak_bytes));
-    mhz_samples.sort_by(f64::total_cmp);
-    let median_mhz = mhz_samples
-        .get(mhz_samples.len() / 2)
-        .copied()
-        .unwrap_or(f64::NAN);
-    let min_mhz = mhz_samples.first().copied().unwrap_or(f64::NAN);
+    let (median_mhz, min_mhz, _) = mhz_stats(&mhz_samples, secs);
     Ok((
         Stats {
             hist,
             ops,
             secs,
+            real_secs: secs,
             peak,
-            duration: secs,
-            duty: traversal_ns as f64 / (secs * 1e9),
+            duty: if secs > 0.0 {
+                traversal_ns as f64 / (secs * 1e9)
+            } else {
+                0.0
+            },
             cpu_mhz_median: median_mhz,
             cpu_mhz_min: min_mhz,
+            mhz_samples,
             intervals,
         },
         handle.map(|h| (h, expected.expect("expected"), path.expect("path"))),
@@ -561,11 +678,11 @@ fn emit(
     budget: u64,
     floor: f64,
     phase: &str,
-    s: &Stats,
+    s: Stats,
     verified: &str,
 ) {
     println!(
-        "{dataset},{mode},{rep},{budget},{floor:.3},{phase},{},{:.6},{:.1},{},{},{},{},{},{:.6},{:.3},{:.0},{:.0},{verified}",
+        "{dataset},{mode},{rep},{budget},{floor:.3},{phase},{},{:.6},{:.1},{},{},{},{},{},{:.6},{:.6},{:.3},{:.0},{:.0},{verified}",
         s.ops,
         s.secs,
         s.ops as f64 / s.secs,
@@ -574,11 +691,13 @@ fn emit(
         s.hist.value_at_quantile(0.999),
         s.hist.max(),
         s.peak,
-        s.duration,
+        s.real_secs,
+        s.secs,
         s.duty * 100.0,
         s.cpu_mhz_median,
         s.cpu_mhz_min,
     );
+    s.recycle();
 }
 /// Remove `--pin <executor_cpu>[,<writer_cpu>]` from `args` and return the parsed CPUs.
 fn take_pin(args: &mut Vec<String>) -> Option<(usize, Option<usize>)> {
@@ -652,10 +771,24 @@ fn run_bench(args: &[String]) -> io::Result<()> {
         db.memory().entry,
         db.memory().table
     );
+    eprintln!("quiet_gate,load_max={}", quiet_load_max());
     let mut seed = 0x2314_8765_abcd_ef01;
     println!(
-        "dataset,mode,rep,slice_us,floor,phase,ops,seconds,ops_per_s,p50_ns,p99_ns,p999_ns,max_ns,peak_buffer_bytes,snapshot_seconds,duty_pct,cpu_mhz_median,cpu_mhz_min,verified"
+        "dataset,mode,rep,slice_us,floor,phase,ops,seconds,ops_per_s,p50_ns,p99_ns,p999_ns,max_ns,peak_buffer_bytes,snapshot_seconds,window_seconds,duty_pct,cpu_mhz_median,cpu_mhz_min,verified"
     );
+    {
+        // Report the histogram budget before (3 sig figs) and after (2 sig figs) this change.
+        let before = Histogram::<u64>::new_with_bounds(1, HIST_MAX_NS, 3).expect("histogram");
+        let after = new_hist();
+        let per_s = (1.0 / INTERVAL_SECS).round() as usize;
+        eprintln!(
+            "hist_mem,intervals_per_s={per_s},before_sigfig=3,before_bytes={},before_per_s={},after_sigfig={HIST_SIGFIG},after_bytes={},after_per_s={}",
+            hist_alloc_bytes(&before, 3),
+            hist_alloc_bytes(&before, 3) * per_s,
+            hist_alloc_bytes(&after, HIST_SIGFIG),
+            hist_alloc_bytes(&after, HIST_SIGFIG) * per_s,
+        );
+    }
     let mut rep = 1;
     let mut attempts = 0;
     // Snapshot window length per mode from the last valid pair, so a baseline that runs
@@ -681,6 +814,7 @@ fn run_bench(args: &[String]) -> io::Result<()> {
             "calibration,rep={rep},seconds={:.3},ops={},ops_per_s={:.1},mhz={cal_mhz:.0}",
             cal.secs, cal.ops, max_rate
         );
+        cal.recycle();
         let mut rows = Vec::new();
         let mut discard = false;
         for (mode, rate) in [
@@ -766,22 +900,21 @@ fn run_bench(args: &[String]) -> io::Result<()> {
                 std::fs::remove_file(&path)?;
                 (snap, baseline, pre_snap_mhz, pre_base_mhz, swap)
             };
-            let mhz_after = cpu_scaling_mhz().unwrap_or(0.0);
+            let mhz_after = cpu_scaling_mhz().unwrap_or(f64::NAN);
             let load_after = load1().unwrap_or(f64::NAN);
             let swap_after = swap_used().unwrap_or(u64::MAX);
             eprintln!(
                 "post_rep,rep={rep},mode={mode},load1={load_after:.2},swap_bytes={swap_after},mhz={mhz_after:.0}"
             );
-            // Merge only the intervals inside the snapshot's actual duration. The idle
-            // pre-run rule is dropped; throttle detection is the two-sided in-run median at
-            // ~5%, logged as a ratio.
+            // Take the MHz median over the *matched* window for both runs. Fewer than
+            // MIN_MHZ_SAMPLES is unmeasurable, not a silent pass.
             let matched = snap.secs.min(baseline.secs);
             let k = (matched / INTERVAL_SECS).floor() as usize;
-            let baseline_w = baseline.windowed(k);
-            let snap_w = snap.windowed(k);
-            let throttled = mhz_skewed(snap.cpu_mhz_median, baseline.cpu_mhz_median);
-            let mhz_ratio = if baseline.cpu_mhz_median > 0.0 {
-                snap.cpu_mhz_median / baseline.cpu_mhz_median
+            let (snap_mhz, snap_min, snap_n) = snap.mhz_window(matched);
+            let (base_mhz, base_min, base_n) = baseline.mhz_window(matched);
+            let throttled = mhz_skewed(snap_mhz, base_mhz);
+            let mhz_ratio = if base_mhz > 0.0 {
+                snap_mhz / base_mhz
             } else {
                 f64::NAN
             };
@@ -791,13 +924,25 @@ fn run_bench(args: &[String]) -> io::Result<()> {
                 "base_first"
             };
             eprintln!(
-                "paired,rep={rep},mode={mode},order={order},snap_window_s={:.3},baseline_window_s={:.3},matched_intervals={k},matched_seconds={:.3},snap_pre_mhz={pre_snap_mhz:.0},baseline_pre_mhz={pre_base_mhz:.0},snap_med_mhz={:.0},baseline_med_mhz={:.0},mhz_ratio={mhz_ratio:.3},throttled={throttled}",
-                snap.secs,
-                baseline.secs,
+                "paired,rep={rep},mode={mode},order={order},snap_real_s={:.3},baseline_real_s={:.3},matched_intervals={k},matched_seconds={:.3},snap_mhz_samples={snap_n},baseline_mhz_samples={base_n},snap_med_mhz={snap_mhz:.0},baseline_med_mhz={base_mhz:.0},snap_min_mhz={snap_min:.0},baseline_min_mhz={base_min:.0},snap_pre_mhz={pre_snap_mhz:.0},baseline_pre_mhz={pre_base_mhz:.0},mhz_ratio={mhz_ratio:.3},throttled={throttled}",
+                snap.real_secs,
+                baseline.real_secs,
                 k as f64 * INTERVAL_SECS,
-                snap.cpu_mhz_median,
-                baseline.cpu_mhz_median,
             );
+            // Record the snapshot window before any discard, so a snapshot that grows past the
+            // baseline still sizes the next base-first baseline instead of re-discarding.
+            prev_snap_secs.insert(mode.to_string(), snap.secs);
+            let mhz_unverified = snap_n < MIN_MHZ_SAMPLES
+                || base_n < MIN_MHZ_SAMPLES
+                || !snap_mhz.is_finite()
+                || !base_mhz.is_finite();
+            if mhz_unverified {
+                eprintln!(
+                    "discard,rep={rep},mode={mode},reason=mhz_unverified,snap_mhz_samples={snap_n},baseline_mhz_samples={base_n},snap_mhz={snap_mhz:.0},baseline_mhz={base_mhz:.0}"
+                );
+                discard = true;
+                break;
+            }
             if throttled {
                 eprintln!(
                     "discard,rep={rep},mode={mode},reason=throttling,mhz_ratio={mhz_ratio:.3}"
@@ -805,7 +950,7 @@ fn run_bench(args: &[String]) -> io::Result<()> {
                 discard = true;
                 break;
             }
-            if k == 0 {
+            if k < MIN_INTERVALS {
                 eprintln!(
                     "discard,rep={rep},mode={mode},reason=window_too_short,snap_window_s={:.3}",
                     snap.secs
@@ -826,13 +971,14 @@ fn run_bench(args: &[String]) -> io::Result<()> {
                 discard = true;
                 break;
             }
-            prev_snap_secs.insert(mode.to_string(), snap.secs);
+            let baseline_w = baseline.into_windowed(k);
+            let snap_w = snap.into_windowed(k);
             rows.push((mode, baseline_w, snap_w));
         }
         if discard {
             continue;
         }
-        for (mode, baseline, snap) in &rows {
+        for (mode, baseline, snap) in rows {
             emit(
                 dataset, mode, rep, budget, floor, "baseline", baseline, "na",
             );
@@ -901,6 +1047,7 @@ fn diagnose(args: &[String]) -> io::Result<()> {
         stats.duty * 100.0,
         stats.peak,
     );
+    stats.recycle();
     Ok(())
 }
 

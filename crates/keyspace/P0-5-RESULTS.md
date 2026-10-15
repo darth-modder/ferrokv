@@ -550,24 +550,30 @@ pinned executor. rep 1 (snap-first) matched windows exactly (`window_ratio=0.000
 
 ## P0-5b-4: bench harness v2 and snapshot loose ends
 
-Fixes for the Opus round-2 review (`artifacts/p0-5b3/opus-review-round2.md`). Gate:
-`engine/scripts/check.sh` ends `ALL PASSED` including Miri (`artifacts/p0-5b4/check.log`;
-nextest 46/46 + 45/45, Miri 17 + 2 + 23). The shared host was saturated by a concurrent
-worker, so the Miri step was run with its budget overridden via the new
-`MIRI_TIMEOUT` env knob (`MIRI_TIMEOUT=7200 bash scripts/check.sh`; the default stays
-3600 and the checks themselves are unchanged).
+Round 1 (commit `2e16bf7`) fixed the original review
+(`artifacts/p0-5b3/opus-review-round2.md`): per-interval (250 ms) pair matching, pinned-CPU
+MHz, throwaway-path deletion, temp-file sweep/EEXIST retry, the structural proptest and the
+drop test. Round 2 fixes the follow-up review `artifacts/p0-5b4/opus-review.md`.
+
+Gate: `engine/scripts/check.sh` ends `ALL PASSED` including Miri
+(`artifacts/p0-5b4/check-round2.log`; nextest 47/47 + 46/46, Miri 17 + 2 + 24). The host was
+shared with a heavily loaded peer, so Miri ran with `MIRI_TIMEOUT=7200` (default 3600) and
+the smoke with `P0_5_QUIET_LOAD=25` (default 0.5); both are opt-in, logged overrides.
 
 | # | Finding | Change (file:function) | Test / evidence |
 |---|---------|------------------------|-----------------|
-| 1 | Base-first window guard filtered pairs by snapshot duration (selection bias) | `benches/p0_5_snapshot.rs` records per-interval histograms (250 ms, `Stats::windowed`); both orders run the baseline ~1.5x and merge only the intervals inside `snap.secs`, logging `matched_intervals`/`matched_seconds`; discard only if the snapshot outruns the baseline | smoke: rep1 snap_first 41 intervals/10.250 s, rep2 base_first 42/10.500 s (`artifacts/p0-5b4/smoke.log`) |
-| 2 | MHz rules unreliable | dropped the idle pre-run rule; read `scaling_cur_freq` of the pinned executor CPU (`EXEC_CPU`), sample 1 Hz, two-sided ~5% threshold (`MHZ_SKEW=0.95`), log `mhz_ratio` | smoke: `mhz_ratio=1.043`, `throttled=false` |
-| 3 | Throwaway-snapshot path (no quiet check, stale seed) | deleted; base-first uses this mode's previous snapshot window | smoke rep2 base_first |
-| 4 | Open-loop tails double-counted | `run` stops recording at `window_end` and reports the measured window as `secs`, so tails are served but not counted | smoke rows: `seconds == snapshot_seconds` |
-| 5 | Stale `<path>.tmp-*` / EEXIST on a constant container pid | start-up sweep `sweep_stale_temp_files`; `create_new` removes a stale temp and retries once on `AlreadyExists` | `stale_temp_at_the_exact_name_is_removed_and_retried`, `stale_temps_are_swept_when_a_writer_starts` |
-| 6 | Structural proptest had no real move after a resize | starts on a multi-bucket table, forces an expansion then moves unvisited Raw values, asserts moves after `saw_expand`; normal runs use the real `StreamSink`/writer cross-checked against alloc-acct (Miri uses the in-memory collector) | `proptest_exactly_once_structural` |
-| 7 | Drop-test accounting assert could not fail | drop `db` while the writer is held, assert baseline immediately, then release | `drop_without_finish_or_abort_is_clean` |
+| M1 | Ops due before the window cut were dropped, biasing the snapshot | `benches/p0_5_snapshot.rs:run` attributes each op to the interval of its due time (`op_start`) and keeps recording every op due before `window_end`; only tail *time* leaves `secs` | smoke fixed90: baseline and snapshot each serve all 18,597,619 (rep1) / 20,073,005 (rep2) due ops |
+| M2 | MHz compared mismatched windows; NaN passed silently | MHz samples are timestamped; `Stats::mhz_window` medians them over the matched window; fewer than 3 samples or non-finite → `discard,...,reason=mhz_unverified` | smoke paired lines: 14-160 samples/run, e.g. `mhz_ratio=1.000` |
+| M3 | ~221 KiB per 250 ms interval (~0.9 MB/s) | `HIST_SIGFIG=2` and a reset/reuse pool (`take_hist`/`recycle_hist`, `into_windowed`, `Stats::recycle`) | smoke `hist_mem`: 221,184 B/hist (884,736 B/s) → 30,720 B/hist (122,880 B/s) |
+| L4/5 | sweep deleted other processes' temps; EEXIST test never reached the retry | `writer()` sweeps only our pid; `sweep_impl` matches only `<stem>.tmp-<digits>-<digits>`; full sweep kept in `sweep_stale_temp_files`; the retry factor `create_temp_exclusive` is tested directly via `test_create_temp_exclusive` | `eexist_is_removed_and_retried`, `writer_sweeps_its_own_stale_temp`, `full_sweep_removes_only_our_temp_scheme` |
+| L6 | a base-first `window_mismatch` re-discarded forever | `prev_snap_secs` is recorded before any discard | `run_bench` |
+| L7 | CSV reported the matched window as the snapshot duration; duty used a different window | emit `snapshot_seconds` (real) and `window_seconds` (matched); `duty` uses the matched window's traversal | smoke snapshot row: real 15.119 vs window 15.000 |
+| L9 | pinned-CPU read failure fell back to cpu0 silently | `cpu_scaling_mhz` returns `None` and logs once when pinned; the pair is discarded as `mhz_unverified` | smoke `pinned executor_cpu=2`; `cpu2=1700021` |
 
-### P0-5b-4 smoke run
+### P0-5b-4 round-2 smoke
 
-2 reps, 1,000,000 keys, mode `max`, 20 µs slice, floor 0.05, `--pin 0,1`; both pair
-orders ran and both snapshots verified. Log: `artifacts/p0-5b4/smoke.log`.
+`P0_5_QUIET_LOAD=25 P0_5_MODES=max,fixed90`, 1,000,000 keys, 2 reps, 20 µs, floor 0.05,
+`--pin 2,3`: both pair orders and both modes produced a verified pair (fixed90 exercises the
+open-loop backlog). The host was saturated (`pre_rep` load1 5-9, swap pressure), so several
+pairs were discarded (throttling/swap) and the absolute rates are not meaningful; the
+mechanism and matching are what the log shows. Log: `artifacts/p0-5b4/smoke-round2.log`.
