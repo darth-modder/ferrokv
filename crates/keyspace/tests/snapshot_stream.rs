@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 use alloc_acct::{Category, category_bytes};
 use keyspace::snapshot_stream::{
-    ExpectedState, crc64, crc64_bytewise, load, verify_exact, writer, writer_with_cap,
+    ExpectedState, crc64, crc64_bytewise, load, sweep_stale_temp_files, test_create_temp_exclusive,
+    test_next_temp_path, verify_exact, writer, writer_with_cap,
 };
 use keyspace::{Db, Record, ResizePolicy, SnapshotSink, ValueRef};
 use proptest::prelude::*;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+#[cfg(miri)]
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -56,10 +59,14 @@ fn next_rand(state: &mut u64) -> u64 {
     x
 }
 
+/// In-memory sink used under Miri (a writer thread plus a file per case is far too slow for
+/// Miri); normal runs use the real `StreamSink`/writer below.
+#[cfg(miri)]
 struct Collector {
     records: Rc<RefCell<Vec<Record>>>,
     moved: Rc<Cell<usize>>,
 }
+#[cfg(miri)]
 impl SnapshotSink for Collector {
     fn record(&mut self, record: Record) {
         self.records.borrow_mut().push(record);
@@ -74,6 +81,35 @@ impl SnapshotSink for Collector {
             value: value.into_bytes(),
             expire,
         });
+    }
+}
+
+/// Wraps a real `StreamSink`/writer so the proptest can count zero-copy moved-Raw records
+/// while the file-backed writer runs, and still forward every record unchanged.
+#[cfg(not(miri))]
+struct CountingSink {
+    inner: Box<dyn SnapshotSink>,
+    moved: Rc<Cell<usize>>,
+}
+#[cfg(not(miri))]
+impl SnapshotSink for CountingSink {
+    fn record(&mut self, record: Record) {
+        self.inner.record(record);
+    }
+    fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
+        if matches!(&value, ValueRef::Moved(_)) {
+            self.moved.set(self.moved.get() + 1);
+        }
+        self.inner.record_raw(db, key, value, expire);
+    }
+    fn backpressured(&self) -> bool {
+        self.inner.backpressured()
+    }
+    fn failed(&self) -> bool {
+        self.inner.failed()
+    }
+    fn finish(&mut self, success: bool) {
+        self.inner.finish(success);
     }
 }
 
@@ -275,16 +311,17 @@ fn structural_change_exactly_once() {
 }
 
 fn run_random_case(seed: u64) -> Result<(), TestCaseError> {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
     let mut rng = seed | 1;
     let mut db = Db::new();
-    db.set_policy(ResizePolicy::Forbid);
-    db.set(b"seed", b"v", Some(1));
     let mut t_state: ExpectedState = BTreeMap::new();
-    t_state.insert((0u32, b"seed".to_vec()), (b"v".to_vec(), Some(1)));
+    // Build the T state on an expanding table (the default policy allows resize), so the
+    // snapshot starts on a multi-bucket table and a single `snapshot_step` visits only part
+    // of it. Values > 252 B are Raw, so overwrite/delete during the snapshot exercises the
+    // zero-copy moved-SDS hand-off across expansion and shrink.
     for i in 0..CHAIN {
         let k = format!("c{i:04}").into_bytes();
-        // Some values are Raw (> 252 B) so overwrite/delete during the snapshot exercises
-        // the zero-copy moved-SDS hand-off.
         let v = if i.is_multiple_of(4) {
             vec![b'R'; 300]
         } else {
@@ -298,27 +335,68 @@ fn run_random_case(seed: u64) -> Result<(), TestCaseError> {
         db.set(&k, &v, e);
         t_state.insert((0, k), (v, e));
     }
-    prop_assert!(db.child_buckets() > 0, "chained buckets expected");
-
-    let collected = Rc::new(RefCell::new(Vec::new()));
+    prop_assert!(
+        db.table_capacity() > 1,
+        "the snapshot must start on a multi-bucket table (cap {})",
+        db.table_capacity()
+    );
     let moved = Rc::new(Cell::new(0usize));
-    db.start_snapshot(Box::new(Collector {
-        records: collected.clone(),
-        moved: moved.clone(),
-    }));
+    // Normal runs exercise the real StreamSink/writer (and the alloc-acct cross-check);
+    // Miri uses the in-memory collector, because a writer thread plus a file per case makes
+    // the Miri job far too slow.
+    #[cfg(not(miri))]
+    let (mut handle, path) = {
+        let path = artifact_path(&format!("proptest-{seed:016x}"));
+        let (sink, handle) =
+            writer(&path, 1 << 20).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        db.start_snapshot(Box::new(CountingSink {
+            inner: sink,
+            moved: moved.clone(),
+        }));
+        (Some(handle), path)
+    };
+    #[cfg(miri)]
+    let collected = {
+        let collected = Rc::new(RefCell::new(Vec::new()));
+        db.start_snapshot(Box::new(Collector {
+            records: collected.clone(),
+            moved: moved.clone(),
+        }));
+        collected
+    };
     db.set_policy(ResizePolicy::Allow);
 
     let cap_start = db.table_capacity();
-    // The Forbid policy leaves a single bucket, so the first `snapshot_step` would visit
-    // and mark every entry before any random op runs. Overwrite one known Raw chain value
-    // here, before the first step and after `cap_start`, so the moved Raw path is
-    // exercised at least once without perturbing the expansion baseline.
-    db.set(b"c0000", b"moved-before-visit", None);
-    let mut max_cap = cap_start;
-    let mut saw_expand = false;
     let mut saw_shrink = false;
     let mut new_keys: Vec<Vec<u8>> = Vec::new();
     let mut idx = 0u32;
+
+    // The scan is still at its first bucket, so nothing is visited yet. Force a table
+    // expansion with fresh keys (created at the snapshot epoch, so the scan skips them),
+    // then move unvisited Raw chain values. That makes the moved-Raw path provably run
+    // after an expansion, on a scan that has only partially covered a multi-bucket table.
+    while db.table_capacity() == cap_start {
+        let k = format!("n{idx:04}").into_bytes();
+        idx += 1;
+        db.set(&k, b"nv", None);
+        new_keys.push(k);
+        prop_assert!(new_keys.len() < 4096, "an expansion should trigger");
+    }
+    let mut max_cap = db.table_capacity();
+    let moved_at_expand = moved.get();
+    for i in (0..CHAIN).step_by(4) {
+        if i.is_multiple_of(8) {
+            db.delete(&format!("c{i:04}").into_bytes());
+        } else {
+            db.set(
+                &format!("c{i:04}").into_bytes(),
+                b"moved-after-expand",
+                None,
+            );
+        }
+    }
+    let saw_expand = max_cap > cap_start;
+
     for op in 0..RANDOM_OPS {
         let pick = (next_rand(&mut rng) % CHAIN.max(1) as u64) as u32;
         match next_rand(&mut rng) % 8 {
@@ -356,11 +434,7 @@ fn run_random_case(seed: u64) -> Result<(), TestCaseError> {
         if op.is_multiple_of(5) {
             db.force_rehash_step();
         }
-        let cap = db.table_capacity();
-        if cap > max_cap {
-            max_cap = cap;
-            saw_expand = true;
-        }
+        max_cap = max_cap.max(db.table_capacity());
     }
 
     for i in 0..CHAIN {
@@ -386,7 +460,25 @@ fn run_random_case(seed: u64) -> Result<(), TestCaseError> {
     }
     let final_cap = db.table_capacity();
     db.finish_snapshot();
+    #[cfg(not(miri))]
+    {
+        handle
+            .take()
+            .expect("writer handle")
+            .wait()
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let records = load(&path).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        verify_exact(&records, &t_state).map_err(TestCaseError::fail)?;
+        std::fs::remove_file(&path).ok();
+    }
+    #[cfg(miri)]
     verify_exact(&collected.borrow(), &t_state).map_err(TestCaseError::fail)?;
+
+    prop_assert_eq!(
+        category_bytes(Category::SnapshotBuffer),
+        before,
+        "StreamSink/writer must return SnapshotBuffer to baseline"
+    );
     prop_assert!(
         moved.get() > 0,
         "the structural run must actually exercise the moved Raw path (got {} moves)",
@@ -397,6 +489,12 @@ fn run_random_case(seed: u64) -> Result<(), TestCaseError> {
         "expected an expansion during the snapshot ({} -> {})",
         cap_start,
         max_cap
+    );
+    let moves_after_expand = moved.get() - moved_at_expand;
+    prop_assert!(
+        moves_after_expand > 0,
+        "expected a moved Raw after the expansion (saw_expand={saw_expand}, moves={})",
+        moved.get()
     );
     prop_assert!(
         saw_shrink && final_cap < max_cap,
@@ -727,6 +825,66 @@ fn concurrent_snapshots_same_path_do_not_interfere() {
     std::fs::remove_file(path).expect("remove snapshot");
 }
 
+#[test]
+fn eexist_is_removed_and_retried() {
+    let _guard = serial();
+    let path = artifact_path("eexist-temp");
+    // A stale file with the same pid+counter (constant container pid). A writer's own-pid
+    // sweep would delete it first, so exercise the retry helper directly: without the
+    // AlreadyExists branch this returns Err and the test fails.
+    let stale = test_next_temp_path(&path);
+    std::fs::write(&stale, b"stale").expect("plant stale temp");
+    assert!(stale.exists());
+    test_create_temp_exclusive(&stale).expect("EEXIST must be removed and retried");
+    assert!(stale.exists(), "a fresh temp exists at the same path");
+    std::fs::remove_file(&stale).expect("cleanup");
+}
+
+#[test]
+fn writer_sweeps_its_own_stale_temp() {
+    let _guard = serial();
+    let path = artifact_path("own-sweep");
+    let stale = test_next_temp_path(&path);
+    std::fs::write(&stale, b"stale").expect("plant stale temp");
+
+    let mut db = Db::new();
+    db.set(b"k", b"v", None);
+    let (sink, handle) = writer(&path, 4096).expect("writer after own-pid sweep");
+    db.start_snapshot(sink);
+    db.finish_snapshot();
+    handle.wait().expect("write complete");
+    assert!(!stale.exists(), "own stale temp reclaimed");
+    assert!(!temp_leftovers(&path), "no temp files left behind");
+    verify_exact(
+        &load(&path).expect("load"),
+        &ExpectedState::from([((0, b"k".to_vec()), (b"v".to_vec(), None))]),
+    )
+    .expect("complete dump");
+    std::fs::remove_file(path).expect("remove snapshot");
+}
+
+#[test]
+fn full_sweep_removes_only_our_temp_scheme() {
+    let _guard = serial();
+    let path = artifact_path("sweep-temp");
+    let mut stale = Vec::new();
+    for i in 0..3 {
+        let p = PathBuf::from(format!("{}.tmp-999999-{i}", path.display()));
+        std::fs::write(&p, b"stale").expect("plant stale temp");
+        stale.push(p);
+    }
+    // A user file that merely resembles a temp name must survive.
+    let keep = PathBuf::from(format!("{}.tmp-keep", path.display()));
+    std::fs::write(&keep, b"user").expect("plant user file");
+    // The explicit start-up sweep reclaims every pid's temps, and nothing else.
+    sweep_stale_temp_files(&path).expect("sweep");
+    for p in &stale {
+        assert!(!p.exists(), "stale temp {p:?} swept at start-up");
+    }
+    assert!(keep.exists(), "non-matching name kept");
+    std::fs::remove_file(&keep).expect("cleanup");
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Item {
     SelectDb(u32),
@@ -840,24 +998,20 @@ fn drop_without_finish_or_abort_is_clean() {
     );
     assert!(category_bytes(Category::SnapshotBuffer) > before);
 
-    // Release the test gate, then drop the handle and the db without finish/abort. The
-    // sink Drop aborts, which wakes the (detached) writer to remove its temp.
-    handle.test_hold_writer(false);
-    drop(handle);
+    // Release nothing yet: drop the db while the writer is still held, so the sink's Drop
+    // aborts with the queue non-empty. `Shared::complete(false)` must discharge the queued
+    // chunks synchronously (under the queue lock) before we release the writer; asserting
+    // immediately is what makes this test able to fail if that drain is removed.
     drop(db);
-
-    // Bounded poll: accounting must come back to baseline (no leak), and the test must not
-    // hang (the writer was detached, not joined).
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while category_bytes(Category::SnapshotBuffer) != before && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(Duration::from_millis(5));
-    }
     assert_eq!(
         category_bytes(Category::SnapshotBuffer),
         before,
-        "queued chunks must be discharged after dropping without finish/abort"
+        "drop(db) while the writer is held must discharge queued chunks immediately"
     );
+
+    // Now release the held writer; it wakes, sees the abort, and removes its temp file.
+    handle.test_hold_writer(false);
+    assert!(handle.wait().is_err(), "held writer observes the abort");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while (path.exists() || temp_leftovers(&path)) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));

@@ -547,3 +547,33 @@ pinned executor. rep 1 (snap-first) matched windows exactly (`window_ratio=0.000
 `window_ratio=0.005`. Log: `artifacts/p0-5b3/smoke-r2p.log`.
 
 
+
+## P0-5b-4: bench harness v2 and snapshot loose ends
+
+Round 1 (commit `2e16bf7`) fixed the original review
+(`artifacts/p0-5b3/opus-review-round2.md`): per-interval (250 ms) pair matching, pinned-CPU
+MHz, throwaway-path deletion, temp-file sweep/EEXIST retry, the structural proptest and the
+drop test. Round 2 fixes the follow-up review `artifacts/p0-5b4/opus-review.md`.
+
+Gate: `engine/scripts/check.sh` ends `ALL PASSED` including Miri
+(`artifacts/p0-5b4/check-round2.log`; nextest 47/47 + 46/46, Miri 17 + 2 + 24). The host was
+shared with a heavily loaded peer, so Miri ran with `MIRI_TIMEOUT=7200` (default 3600) and
+the smoke with `P0_5_QUIET_LOAD=25` (default 0.5); both are opt-in, logged overrides.
+
+| # | Finding | Change (file:function) | Test / evidence |
+|---|---------|------------------------|-----------------|
+| M1 | Ops due before the window cut were dropped, biasing the snapshot | `benches/p0_5_snapshot.rs:run` attributes each op to the interval of its due time (`op_start`) and keeps recording every op due before `window_end`; only tail *time* leaves `secs` | smoke fixed90: baseline and snapshot each serve all 18,597,619 (rep1) / 20,073,005 (rep2) due ops |
+| M2 | MHz compared mismatched windows; NaN passed silently | MHz samples are timestamped; `Stats::mhz_window` medians them over the matched window; fewer than 3 samples or non-finite → `discard,...,reason=mhz_unverified` | smoke paired lines: 14-160 samples/run, e.g. `mhz_ratio=1.000` |
+| M3 | ~221 KiB per 250 ms interval (~0.9 MB/s) | `HIST_SIGFIG=2` and a reset/reuse pool (`take_hist`/`recycle_hist`, `into_windowed`, `Stats::recycle`) | smoke `hist_mem`: 221,184 B/hist (884,736 B/s) → 30,720 B/hist (122,880 B/s) |
+| L4/5 | sweep deleted other processes' temps; EEXIST test never reached the retry | `writer()` sweeps only our pid; `sweep_impl` matches only `<stem>.tmp-<digits>-<digits>`; full sweep kept in `sweep_stale_temp_files`; the retry factor `create_temp_exclusive` is tested directly via `test_create_temp_exclusive` | `eexist_is_removed_and_retried`, `writer_sweeps_its_own_stale_temp`, `full_sweep_removes_only_our_temp_scheme` |
+| L6 | a base-first `window_mismatch` re-discarded forever | `prev_snap_secs` is recorded before any discard | `run_bench` |
+| L7 | CSV reported the matched window as the snapshot duration; duty used a different window | emit `snapshot_seconds` (real) and `window_seconds` (matched); `duty` uses the matched window's traversal | smoke snapshot row: real 15.119 vs window 15.000 |
+| L9 | pinned-CPU read failure fell back to cpu0 silently | `cpu_scaling_mhz` returns `None` and logs once when pinned; the pair is discarded as `mhz_unverified` | smoke `pinned executor_cpu=2`; `cpu2=1700021` |
+
+### P0-5b-4 round-2 smoke
+
+`P0_5_QUIET_LOAD=25 P0_5_MODES=max,fixed90`, 1,000,000 keys, 2 reps, 20 µs, floor 0.05,
+`--pin 2,3`: both pair orders and both modes produced a verified pair (fixed90 exercises the
+open-loop backlog). The host was saturated (`pre_rep` load1 5-9, swap pressure), so several
+pairs were discarded (throttling/swap) and the absolute rates are not meaningful; the
+mechanism and matching are what the log shows. Log: `artifacts/p0-5b4/smoke-round2.log`.

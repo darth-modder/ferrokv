@@ -383,12 +383,114 @@ const WRITER_SLOT: usize = 1;
 /// per snapshot in this process, so a writer that is still finishing (e.g. after its handle
 /// was dropped and detached) cannot share a temp file with the next snapshot on the same
 /// path and corrupt it.
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Temp files of writers that are alive in this process. The start-up sweep must not delete
+/// a live writer's temp (two writers on one path stay isolated; the server enforces at most
+/// one live snapshot per path, which is P0-6's job).
+static LIVE_TEMPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 fn temp_path_for(path: &Path) -> PathBuf {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(".tmp-{}-{}", std::process::id(), n));
     PathBuf::from(name)
+}
+
+/// The temp path the next [`writer`] call on `path` will use, without consuming the counter.
+/// Test-only, so a test can plant a stale file exactly where the writer will look.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_next_temp_path(path: impl AsRef<Path>) -> PathBuf {
+    let n = TEMP_COUNTER.load(Ordering::Relaxed);
+    let mut name = path.as_ref().as_os_str().to_os_string();
+    name.push(format!(".tmp-{}-{}", std::process::id(), n));
+    PathBuf::from(name)
+}
+
+fn sweep_impl(path: &Path, own_pid_only: bool, live: &[PathBuf]) {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Some(stem) = path.file_name() else {
+        return;
+    };
+    let stem = stem.to_string_lossy().into_owned();
+    let own_prefix = format!("{stem}.tmp-{}-", std::process::id());
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Only our own temp naming scheme (`<stem>.tmp-<digits>-<digits>`): a bare
+            // `.tmp-*` prefix would eat unrelated user files such as `dump.rdb.tmp-keep`.
+            if !is_temp_name(&stem, &name) {
+                continue;
+            }
+            // In `writer()` we only reclaim temps carrying our own pid, so a second process
+            // on the same directory never loses its live temp.
+            if own_pid_only && !name.starts_with(&own_prefix) {
+                continue;
+            }
+            // A crash (or a restarted container reusing pid 1) leaves `<path>.tmp-*` files
+            // that no live writer owns, so they are safe to remove.
+            if !live.contains(&candidate) {
+                let _ = remove_file(&candidate);
+            }
+        }
+    }
+}
+
+/// True if `name` is `<stem>.tmp-<digits>-<digits>` (our temp-file naming scheme).
+fn is_temp_name(stem: &str, name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(stem)
+        .and_then(|r| r.strip_prefix(".tmp-"))
+    else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let (Some(pid), Some(counter), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !pid.is_empty()
+        && !counter.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && counter.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Create the temp file exclusively; on `AlreadyExists` (a stale file with the same
+/// pid+counter, e.g. a constant container pid), remove it and retry once, like Valkey
+/// truncating `temp-<pid>.rdb`.
+fn create_temp_exclusive(temp: &Path) -> io::Result<File> {
+    match File::options().write(true).create_new(true).open(temp) {
+        Ok(file) => Ok(file),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            remove_file(temp)?;
+            File::options().write(true).create_new(true).open(temp)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Test-only: exercise the exclusive create + AlreadyExists retry directly, bypassing the
+/// writer's own-pid sweep (which would otherwise remove the planted file first).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_create_temp_exclusive(path: impl AsRef<Path>) -> io::Result<()> {
+    let temp = path.as_ref().to_path_buf();
+    let file = create_temp_exclusive(&temp)?;
+    drop(file);
+    Ok(())
+}
+
+/// Remove stale `<path>.tmp-<digits>-<digits>` siblings left behind by a crashed writer.
+/// The server layer calls this at start-up; temps owned by a live writer in this process are
+/// left alone.
+pub fn sweep_stale_temp_files(path: impl AsRef<Path>) -> io::Result<()> {
+    let live = LIVE_TEMPS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sweep_impl(path.as_ref(), false, &live);
+    Ok(())
 }
 
 fn fsync_dir(file: &Path) -> io::Result<()> {
@@ -422,10 +524,17 @@ pub fn writer_with_cap(
     hard_cap: usize,
 ) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
     let final_path = path.as_ref().to_path_buf();
-    let temp = temp_path_for(&final_path);
-    // `create_new` refuses to reuse an existing path, so two snapshots never share a temp
-    // file even if the counter were somehow to collide.
-    let file = File::options().write(true).create_new(true).open(&temp)?;
+    let (temp, file) = {
+        let mut live = LIVE_TEMPS.lock().unwrap_or_else(|e| e.into_inner());
+        // Reclaim stale temps from our own crashed runs, then create this writer's temp under
+        // the live-set lock, so a concurrent writer cannot be swept between its create and
+        // its registration. A full sweep over every pid is the explicit start-up call.
+        sweep_impl(&final_path, true, &live);
+        let temp = temp_path_for(&final_path);
+        let file = create_temp_exclusive(&temp)?;
+        live.push(temp.clone());
+        (temp, file)
+    };
     let shared = Arc::new(Shared {
         queue: Mutex::new(Queue {
             chunks: VecDeque::new(),
@@ -455,6 +564,11 @@ pub fn writer_with_cap(
                 // Never touch an existing complete dump at `final_path` on failure.
                 let _ = remove_file(&temp);
             }
+            // This temp is no longer a live writer's, so the start-up sweep may reclaim it.
+            LIVE_TEMPS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|p| p != &temp);
             result
         })?;
     Ok((
