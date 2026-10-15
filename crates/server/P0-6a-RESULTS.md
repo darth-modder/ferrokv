@@ -1,5 +1,32 @@
 # P0-6a Results
 
+## Current state (2026-10-15, branch p0-6a; full acceptance on ad30b31, final tree 7c3a52f)
+
+Method: ADR-0005 (port the semantics, own the engine). All 76 command handlers cite the Valkey 9.1.2 C function they port (`scripts/check-citations.py`, 76/76). The independent oracles (`testkit/oracle/`, generator ba87ba3e) were written by workers other than those measured, and their controls were run: Valkey vs Valkey gives 0 buckets, and the old build aeb4dc8 recalls 7/7 known bugs.
+
+| Gate | Result | Evidence |
+|---|---|---|
+| Strict Tcl, 4 units, pre-registered scope (gate ≥ 245/250) | **248/250**, 3 runs, one with `appendonly yes`. The Valkey control scores 249/250. MOVE is a skip-file harness artifact; the jemalloc-gated trim test is missing because FerroKV truthfully reports `mem_allocator:libc` | `artifacts/p0-6a/merge/tcl-strict-*`, `main-merge/tcl-strict-one` |
+| Differential vs live Valkey (architect run, hidden seed, 300k commands) | **1,160 differences.** 1,157 are INFO `total_error_replies`, a cascade from the P1-deferred non-string DUMP (FerroKV replies WRONGTYPE). DBSIZE 2 and PTTL 1 are **unexplained singles**. 0 uncovered grammar nodes. The identity fields (FerroKV's own name, build and allocator) are counted separately | `artifacts/p0-6a/merge-accept/accept/differential/` |
+| Replay oracle, two-way stream plus replay (architect run, hidden seed, 300k commands) | One seed event across 5 buckets. It includes Valkey replaying its own stream (`V(Vstream)_liveV`), so it is most likely an oracle timing artifact, but it is **unconfirmed**: the hidden seed can't be re-run. Non-hidden runs (60×5000 and 10×5000) show 0 buckets | `merge-accept/accept/replay/`, `merge/replay/`, `main-merge/replay/` |
+| AOF cross-load, both ways (cited port of aof.c) | **8/8 seeds.** Valkey loading the FerroKV AOF gives an equal dump and an identical DEBUG DIGEST; FerroKV loading the Valkey AOF gives an equal dump. This holds immediately and after TTLs expire, and for self-reload | `artifacts/p0-6a/aof/`, `merge/crossload2-result-*.json` |
+| Crash durability (design §4; `testkit/crash/`, 100 trials each) | **ferro-always 0/100 lost.** valkey-always 0/100; negative controls ferro-nobarrier and valkey-everysec both 100/100 | `artifacts/p0-6a/crash2/` |
+| check.sh (fmt, clippy -D warnings ×3 allocators, nextest 208/208, Miri on keyspace) | ALL PASSED on 330893b | `artifacts/p0-6a/main-merge/check.log` |
+| Perf smoke vs Valkey (valkey-benchmark, -r 1M, pinned; host loaded) | 0.83–1.11× on most rows. **GET P1 under appendfsync everysec 0.76×: fails the ≥0.8× phase smoke**, pending a quiet-host rerun (the first P0-6b cell) | `artifacts/p0-6a/merge/perf-smoke.log`, `port3/perf/` |
+
+**Known gaps and deferred items**
+- P1-deferred: exact MEMORY USAGE, OBJECT ENCODING and DUMP for list/hash/set (the oracle's `p1_deferred` register); COMMAND/COMMAND DOCS/INFO and FUNCTION LIST are stubs.
+- **Windows:** the server crate uses Unix-only APIs (`UnixStream::pair` in aof/loader.rs, `AsRawFd` for CLIENT LIST, `PermissionsExt`, directory fsync) and has never been compiled on Windows. Windows CI on main has been red since 2026-10-11 (`tests/snapshot_stream.rs` cap-trip test: "Access is denied"). This is the first P0-6b/P0-7 port item.
+- BGREWRITEAOF and an RDB-preamble AOF base are out of P0. `CONFIG SET appendonly` is immutable.
+- `negctl` is a cargo feature used only for the negative-control build. Perf and gate binaries are built without it.
+
+---
+
+## History (superseded; kept for the record)
+
+The sections below are earlier phase reports. **Some of their claims were later shown false by the independent oracle**, for example "0 unexplained reply or snapshot differences" (phase 2b). The current state above replaces them.
+
+
 ## Scope scores
 
 The strict score uses all 250 rows in `p0-6-scope.txt`; every one of the 18 pre-registered exclusions remains unpassed in that denominator. Runs use the same skipfile and `--tags -needs:debug` on FerroKV and Valkey 9.1.2.
