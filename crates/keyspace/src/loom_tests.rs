@@ -1,7 +1,7 @@
 //! A bounded model of the one-writer, one-reader snapshot hand-off.
 //! IDs stand for allocated entries, so `freed` checks the reader-only retirement rule.
 use loom::model::Builder;
-use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use loom::sync::{Arc, Mutex};
 use loom::thread;
 
@@ -67,23 +67,29 @@ struct Bucket {
 }
 
 impl Bucket {
+    // Same orderings as table.rs: Relaxed words, Release fence after the odd
+    // increment, Release even increment; reader Acquire / Acquire fence / Relaxed.
     fn write(&self, f: impl FnOnce()) {
-        self.seq.fetch_add(1, Ordering::SeqCst);
+        self.seq.fetch_add(1, Ordering::Relaxed);
+        fence(Ordering::Release);
         f();
-        self.seq.fetch_add(1, Ordering::SeqCst);
+        self.seq.fetch_add(1, Ordering::Release);
     }
 
-    fn copy(&self, use_seqlock: bool) -> (usize, usize, usize) {
+    fn copy(&self, use_seqlock: bool, use_fence: bool) -> (usize, usize, usize) {
         loop {
-            let before = self.seq.load(Ordering::SeqCst);
+            let before = self.seq.load(Ordering::Acquire);
             if use_seqlock && before & 1 != 0 {
                 thread::yield_now();
                 continue;
             }
-            let a = self.slots[0].load(Ordering::SeqCst);
-            let b = self.slots[1].load(Ordering::SeqCst);
-            let tag = self.tag.load(Ordering::SeqCst);
-            if !use_seqlock || before == self.seq.load(Ordering::SeqCst) {
+            let a = self.slots[0].load(Ordering::Relaxed);
+            let b = self.slots[1].load(Ordering::Relaxed);
+            let tag = self.tag.load(Ordering::Relaxed);
+            if use_fence {
+                fence(Ordering::Acquire);
+            }
+            if !use_seqlock || before == self.seq.load(Ordering::Relaxed) {
                 return (a, b, tag);
             }
         }
@@ -164,19 +170,19 @@ fn loom_protocol() {
                         // RED: a snapshot-visible value is changed in place.
                         state.entries[1].value.store(11, Ordering::Release);
                     } else {
-                        state.bucket.slots[0].store(3, Ordering::SeqCst);
+                        state.bucket.slots[0].store(3, Ordering::Relaxed);
                         thread::yield_now();
-                        state.bucket.tag.store(3, Ordering::SeqCst);
+                        state.bucket.tag.store(3, Ordering::Relaxed);
                         // Publish retirement before making the sequence even.
                         state.retire(1);
                     }
                 });
                 state.bucket.write(|| {
-                    state.bucket.slots[1].store(0, Ordering::SeqCst);
+                    state.bucket.slots[1].store(0, Ordering::Relaxed);
                     state.retire(2);
                 });
                 state.bucket.write(|| {
-                    state.bucket.slots[1].store(4, Ordering::SeqCst);
+                    state.bucket.slots[1].store(4, Ordering::Relaxed);
                 });
                 state.executor_done.store(true, Ordering::Release);
             })
@@ -185,7 +191,7 @@ fn loom_protocol() {
             let state = Arc::clone(&state);
             let fault = fault.clone();
             thread::spawn(move || {
-                let (a, b, tag) = state.bucket.copy(fault != "seqlock");
+                let (a, b, tag) = state.bucket.copy(fault != "seqlock", fault != "nofence");
                 assert_eq!(tag, a, "torn bucket copy");
                 let mut records = Vec::new();
                 state.serialize(a, &mut records);

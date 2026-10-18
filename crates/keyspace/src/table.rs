@@ -23,11 +23,13 @@ impl Default for Bucket {
 }
 const _: () = assert!(std::mem::size_of::<Bucket>() == 64);
 const CHAINED: u8 = 128;
-const BUCKET_ORDER: Ordering = if cfg!(feature = "snapshot-thread") {
-    Ordering::SeqCst
-} else {
-    Ordering::Relaxed
-};
+// ORDERING: every bucket word is accessed Relaxed. Executor-only paths (locate, GET,
+// insert, remove) therefore compile to plain loads and stores on x86 and AArch64. The
+// snapshot reader gets its consistency from the per-root-bucket seqlock (Boehm's
+// recipe): the writer brackets mutations with `seq += 1; fence(Release); ...; seq += 1
+// (Release)` and the reader validates with `seq (Acquire); ...; fence(Acquire); seq`.
+// The only Release/Acquire pair on a bucket word itself is the chain publish (slot 6,
+// then CHAINED), so the reader never follows a child pointer it cannot yet see.
 
 struct BucketArray {
     ptr: NonNull<Bucket>,
@@ -149,7 +151,9 @@ impl Drop for SeqGuard {
     fn drop(&mut self) {
         // SAFETY: HashTable keeps the side array allocated until the reader joins;
         // this guard is created and destroyed inside one executor table mutation.
-        unsafe { (*self.0).fetch_add(1, Ordering::SeqCst) };
+        // ORDERING: Release makes the Relaxed word stores of this mutation happen
+        // before any reader that Acquire-loads the new even value.
+        unsafe { (*self.0).fetch_add(1, Ordering::Release) };
     }
 }
 
@@ -185,7 +189,9 @@ impl SnapshotView {
         // arrays. Db does not end access until this view's reader thread joins.
         let seq = unsafe { &*self.sequences[table].add(index) };
         loop {
-            let before = seq.load(Ordering::SeqCst);
+            // ORDERING: Acquire pairs with the writer's closing Release increment, so
+            // the words loaded below include every completed mutation.
+            let before = seq.load(Ordering::Acquire);
             if before & 1 != 0 {
                 std::thread::yield_now();
                 continue;
@@ -194,7 +200,11 @@ impl SnapshotView {
             let mut bucket = unsafe { self.buckets[table].add(index) as *mut Bucket };
             let mut raw = Vec::new();
             loop {
-                let word = meta(bucket);
+                // ORDERING: Acquire pairs with the Release store that publishes CHAINED,
+                // so a visible CHAINED flag implies a visible child pointer in slot 6 and
+                // an initialized child bucket. Word values themselves are validated by
+                // the sequence check below.
+                let word = meta_acquire(bucket);
                 let slots: [*mut u8; 7] = std::array::from_fn(|pos| entry_at(bucket, pos));
                 let count = if word as u8 & CHAINED != 0 { 6 } else { 7 };
                 for (pos, &pointer) in slots.iter().enumerate().take(count) {
@@ -207,7 +217,10 @@ impl SnapshotView {
                 }
                 bucket = slots[6].cast();
             }
-            if before == seq.load(Ordering::SeqCst) {
+            // ORDERING: the Acquire fence orders all Relaxed word loads above before the
+            // second sequence read; equal even values prove no writer overlapped them.
+            std::sync::atomic::fence(Ordering::Acquire);
+            if before == seq.load(Ordering::Relaxed) {
                 return raw
                     .into_iter()
                     .map(|pointer| {
@@ -234,7 +247,12 @@ fn child(b: *mut Bucket) -> *mut Bucket {
 }
 fn meta(b: *const Bucket) -> u64 {
     // SAFETY: callers pass a live, 8-byte-aligned bucket.
-    unsafe { (*b).meta.load(BUCKET_ORDER) }
+    unsafe { (*b).meta.load(Ordering::Relaxed) }
+}
+#[cfg(feature = "snapshot-thread")]
+fn meta_acquire(b: *const Bucket) -> u64 {
+    // SAFETY: callers pass a live, 8-byte-aligned bucket.
+    unsafe { (*b).meta.load(Ordering::Acquire) }
 }
 fn flags(b: *const Bucket) -> u8 {
     meta(b) as u8
@@ -244,11 +262,11 @@ fn hash_at(b: *const Bucket, pos: usize) -> u8 {
 }
 fn entry_at(b: *const Bucket, pos: usize) -> *mut u8 {
     // SAFETY: callers pass a live bucket and a position within its seven slots.
-    unsafe { (*b).entries[pos].load(BUCKET_ORDER) }
+    unsafe { (*b).entries[pos].load(Ordering::Relaxed) }
 }
 fn set_meta(b: *mut Bucket, value: u64) {
     // SAFETY: the sole executor owns all writes; concurrent reader loads are atomic.
-    unsafe { (*b).meta.store(value, BUCKET_ORDER) }
+    unsafe { (*b).meta.store(value, Ordering::Relaxed) }
 }
 fn set_flags(b: *mut Bucket, value: u8) {
     set_meta(b, (meta(b) & !0xff) | u64::from(value));
@@ -262,7 +280,20 @@ fn set_hash(b: *mut Bucket, pos: usize, value: u8) {
 }
 fn set_entry(b: *mut Bucket, pos: usize, value: *mut u8) {
     // SAFETY: the sole executor owns writes to this live bucket; the reader loads atomically.
-    unsafe { (*b).entries[pos].store(value, BUCKET_ORDER) }
+    unsafe { (*b).entries[pos].store(value, Ordering::Relaxed) }
+}
+/// Publishes a freshly built child bucket: slot 6 first, then the CHAINED flag.
+fn publish_chain(b: *mut Bucket, child: *mut Bucket) {
+    let flags_now = flags(b);
+    // SAFETY: the sole executor owns writes to this live bucket; the reader loads atomically.
+    // ORDERING: Release on slot 6 and on the meta word (which carries CHAINED) makes the
+    // child's initialization visible to a reader that Acquire-loads the meta word and sees
+    // CHAINED. Plain stores on x86; chain creation is rare so ARM `stlr` cost is irrelevant.
+    unsafe {
+        (*b).entries[6].store(child.cast(), Ordering::Release);
+        let word = (meta(b) & !0xff) | u64::from((flags_now & !(1 << 6)) | CHAINED);
+        (*b).meta.store(word, Ordering::Release);
+    }
 }
 fn filled(b: *const Bucket, pos: usize) -> bool {
     flags(b) & (1 << pos) != 0
@@ -307,7 +338,13 @@ impl HashTable {
     fn seq_guard(&self, table: usize, index: usize) -> Option<SeqGuard> {
         let ptr = self.snapshot_seq.as_ref()?.get(table)?.get(index)? as *const AtomicU64;
         // SAFETY: the side array is live and this is the single executor writer.
-        unsafe { (*ptr).fetch_add(1, Ordering::SeqCst) };
+        // ORDERING: the odd increment is Relaxed; the Release fence after it keeps it
+        // ordered before every following word store, so a reader that sees any of those
+        // stores and then Acquire-fences must observe an odd or changed sequence.
+        unsafe {
+            (*ptr).fetch_add(1, Ordering::Relaxed);
+        }
+        std::sync::atomic::fence(Ordering::Release);
         Some(SeqGuard(ptr))
     }
     #[cfg(not(feature = "snapshot-thread"))]
@@ -538,7 +575,7 @@ impl HashTable {
         self.step_on_read();
         let (p, _, _) = self.locate(key, self.hash(key))?;
         // SAFETY: locate returns an occupied slot holding a live entry.
-        Some(unsafe { EntryPtr::from_raw((*p).load(BUCKET_ORDER)) })
+        Some(unsafe { EntryPtr::from_raw((*p).load(Ordering::Relaxed)) })
     }
     pub fn find_ref(&mut self, key: &[u8]) -> Option<FindRef<'_>> {
         self.step_on_read();
@@ -575,8 +612,7 @@ impl HashTable {
                 set_entry(next, 0, entry_at(b, 6));
                 set_hash(next, 0, hash_at(b, 6));
                 set_flags(next, flags(next) | 1);
-                set_entry(b, 6, next.cast());
-                set_flags(b, (flags(b) & !(1 << 6)) | CHAINED);
+                publish_chain(b, next);
                 self.children[t] += 1;
                 b = next;
             } else {
@@ -863,7 +899,7 @@ impl FindRef<'_> {
         let _guard = self.table.seq_guard(self.table_index, self.root_index);
         // SAFETY: the exclusive table borrow and pause keep this occupied slot stable.
         unsafe {
-            (*self.slot).store(new.as_ptr(), BUCKET_ORDER);
+            (*self.slot).store(new.as_ptr(), Ordering::Relaxed);
         }
         on_replace();
         self.table.pause -= 1;
