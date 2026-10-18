@@ -16,6 +16,9 @@ const RDB_MAGIC: &[u8; 9] = b"VALKEY080";
 const POLY: u64 = 0x95ac_9329_ac4b_c9b5; // reverse_bits(Valkey crc64.c POLY)
 const CHUNK: usize = 64 * 1024;
 const MAX_RECORD: u64 = 1 << 32;
+/// Values below this size are copied into the pending buffer instead of being detached.
+pub const MOVE_MIN_BYTES: usize = 4096;
+const WAKE_BYTES: usize = 1 << 20;
 
 // port of valkey-9.1.2 rdb.c:rdbSaveLen
 pub fn rdb_length(out: &mut Vec<u8>, length: usize) {
@@ -157,6 +160,7 @@ struct Shared {
     bytes: AtomicUsize,
     peak: AtomicUsize,
     records: AtomicUsize,
+    written: AtomicUsize,
     error: Mutex<Option<String>>,
     failed: std::sync::atomic::AtomicBool,
     hard_cap: usize,
@@ -195,8 +199,15 @@ impl Shared {
         charge(Category::SnapshotBuffer, len);
         let now = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
         self.peak.fetch_max(now, Ordering::Relaxed);
-        self.lock_queue().chunks.push_back(chunk);
-        self.wake.notify_one();
+        // Wake the writer only when it may be asleep (the queue was empty) or when a
+        // megabyte is waiting; otherwise it is busy and will find the chunk on its own.
+        let mut queue = self.lock_queue();
+        let was_empty = queue.chunks.is_empty();
+        queue.chunks.push_back(chunk);
+        drop(queue);
+        if was_empty || now >= WAKE_BYTES {
+            self.wake.notify_one();
+        }
     }
     fn complete(&self, success: bool) {
         let mut queue = self.lock_queue();
@@ -313,6 +324,16 @@ impl StreamSink {
                 self.pending
                     .extend_from_slice(&value_len[..value_len_bytes]);
                 self.pending.extend_from_slice(text.as_bytes());
+            }
+            ValueRef::Moved(raw) if raw.len() < MOVE_MIN_BYTES => {
+                let bytes = raw.bytes();
+                let (value_len, value_len_bytes) = rdb_length_bytes(bytes.len());
+                self.pending.extend_from_slice(&header[..header_len]);
+                self.pending.extend_from_slice(&key_len[..key_len_bytes]);
+                self.pending.extend_from_slice(key);
+                self.pending
+                    .extend_from_slice(&value_len[..value_len_bytes]);
+                self.pending.extend_from_slice(bytes);
             }
             ValueRef::Moved(raw) => {
                 let mut own_header = Vec::with_capacity(header_len + key_len_bytes + key.len() + 9);
@@ -452,6 +473,10 @@ impl StreamHandle {
     }
     pub fn peak_bytes(&self) -> usize {
         self.shared.peak.load(Ordering::Relaxed)
+    }
+    /// Bytes the writer has put into the output file so far (prefix, records and trailer).
+    pub fn written_bytes(&self) -> usize {
+        self.shared.written.load(Ordering::Relaxed)
     }
     pub fn recorded_keys(&self) -> usize {
         self.shared.records.load(Ordering::Relaxed)
@@ -694,6 +719,7 @@ fn writer_format(
         bytes: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
         records: AtomicUsize::new(0),
+        written: AtomicUsize::new(0),
         error: Mutex::new(None),
         failed: std::sync::atomic::AtomicBool::new(false),
         hard_cap,
@@ -825,6 +851,7 @@ fn write_loop_inner(
     };
     let mut crc = crc64(0, &prefix);
     output.write_all(&prefix)?;
+    shared.written.store(prefix.len(), Ordering::Relaxed);
     let mut written = prefix.len();
     let mut reclaimed = 0;
     loop {
@@ -862,6 +889,7 @@ fn write_loop_inner(
             // freeing anything still queued.
             result?;
             written += wire_len;
+            shared.written.store(written, Ordering::Relaxed);
             if matches!(format, StreamFormat::Rdb { .. }) && written - reclaimed >= 4 * 1024 * 1024
             {
                 output.flush()?;
@@ -901,6 +929,9 @@ fn write_loop_inner(
             };
             output.write_all(eof)?;
             output.write_all(&crc64(crc, eof).to_le_bytes())?;
+            shared
+                .written
+                .store(written + eof.len() + 8, Ordering::Relaxed);
             output.flush()?;
             // fsync the temporary file before the atomic rename; a failure here keeps the
             // previous dump intact.

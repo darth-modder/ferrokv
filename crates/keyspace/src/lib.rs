@@ -158,7 +158,7 @@ impl Db {
         if let Some(s) = &mut self.snapshot
             && entry.version() < s.epoch
         {
-            let value = if move_value {
+            let value = if move_value && entry.value_len() >= snapshot_stream::MOVE_MIN_BYTES {
                 entry.detach_raw().map(|raw| {
                     self.entry_bytes -= raw.allocation_bytes();
                     ValueRef::Moved(raw)
@@ -427,6 +427,16 @@ impl Db {
     /// Advance at most `buckets` scan batches, stopping at the supplied deadline.
     /// Each batch is atomic because scheme C must mark its entries as visited together.
     pub fn snapshot_step_slice(&mut self, deadline: std::time::Instant, buckets: usize) -> bool {
+        self.snapshot_step_slice_forced(deadline, buckets, false)
+    }
+    /// As [`Db::snapshot_step_slice`]; with `ignore_backpressure` the progress floor can take
+    /// a deadline-bounded slice even while the writer queue is full (the hard cap still binds).
+    pub fn snapshot_step_slice_forced(
+        &mut self,
+        deadline: std::time::Instant,
+        buckets: usize,
+        ignore_backpressure: bool,
+    ) -> bool {
         for _ in 0..buckets.max(1) {
             let Some(s) = &self.snapshot else {
                 return false;
@@ -438,7 +448,9 @@ impl Db {
             if s.finished {
                 return false;
             }
-            if s.sink.backpressured() || std::time::Instant::now() >= deadline {
+            if (!ignore_backpressure && s.sink.backpressured())
+                || std::time::Instant::now() >= deadline
+            {
                 return true;
             }
             if !self.snapshot_step() {

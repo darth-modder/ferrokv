@@ -13,9 +13,21 @@ pub(super) struct SnapshotRun {
     dbs: Vec<u32>,
     next_db: usize,
     started: Instant,
-    traversal_done: bool,
+    pub(super) traversal_done: bool,
     changes_at_start: u64,
     total: usize,
+    /// Wall time spent inside traversal slices, for the progress floor.
+    traversal_ns: u64,
+}
+
+/// More buckets than any table has: the slice deadline, not a bucket count, ends a slice.
+const SLICE_BUCKETS: usize = usize::MAX;
+/// A busy event-loop iteration runs at most this many slices (each at most `snapshot-slice-us`).
+const MAX_SLICES_PER_TICK: usize = 4;
+
+/// The progress floor: true while less than `pct` percent of the elapsed time went to traversal.
+pub(super) fn floor_due(traversal_ns: u64, elapsed_ns: u64, pct: u64) -> bool {
+    u128::from(traversal_ns) * 100 < u128::from(elapsed_ns) * u128::from(pct)
 }
 
 struct DbSink {
@@ -99,6 +111,7 @@ impl Server {
             traversal_done: false,
             changes_at_start: self.rdb_changes_since_last_save,
             total: counts.iter().map(|(keys, _)| keys).sum(),
+            traversal_ns: 0,
         });
         Ok(())
     }
@@ -117,10 +130,24 @@ impl Server {
         if !run.traversal_done && run.next_db < run.dbs.len() {
             let index = run.dbs[run.next_db];
             let db = self.store.db(index).expect("database index");
-            if !db.snapshot_backpressured() {
-                let budget = if idle { 200 } else { self.snapshot_slice_us };
-                let active =
-                    db.snapshot_step_slice(Instant::now() + Duration::from_micros(budget), 3);
+            let slice = Duration::from_micros(if idle { 200 } else { self.snapshot_slice_us });
+            let max_slices = if idle { 1 } else { MAX_SLICES_PER_TICK };
+            for taken in 0..max_slices {
+                let started = Instant::now();
+                let elapsed = started.duration_since(run.started).as_nanos() as u64;
+                let due = floor_due(run.traversal_ns, elapsed, self.snapshot_min_duty_pct);
+                // A busy iteration always gets one slice; further slices only while the
+                // time-based floor is unmet.
+                if taken > 0 && !due {
+                    break;
+                }
+                let backpressured = db.snapshot_backpressured();
+                if backpressured && !due {
+                    self.snapshot_backpressure_skipped_ticks += 1;
+                    break;
+                }
+                let active = db.snapshot_step_slice_forced(started + slice, SLICE_BUCKETS, due);
+                run.traversal_ns += started.elapsed().as_nanos() as u64;
                 if !active {
                     if run.cancelled.get() || run.sink.borrow().failed() {
                         for &db in &run.dbs {
@@ -132,6 +159,7 @@ impl Server {
                         drop(db.finish_snapshot());
                         run.next_db += 1;
                     }
+                    break;
                 }
             }
         }
@@ -141,8 +169,9 @@ impl Server {
         }
         if run.traversal_done && run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
             let mut run = self.snapshot.take().expect("active snapshot");
-            let ok =
-                run.handle.take().expect("writer handle").wait().is_ok() && !run.cancelled.get();
+            let handle = run.handle.take().expect("writer handle");
+            self.snapshot_writer_bytes_done += handle.written_bytes() as u64;
+            let ok = handle.wait().is_ok() && !run.cancelled.get();
             self.rdb_last_bgsave_ok = ok;
             self.rdb_last_bgsave_time_sec = run.started.elapsed().as_secs() as i64;
             if ok {
@@ -179,6 +208,15 @@ impl Server {
             .as_ref()
             .and_then(|r| r.handle.as_ref())
             .map_or(0, StreamHandle::recorded_keys)
+    }
+    /// Bytes the writer has written, summed over finished snapshots and the running one.
+    pub(super) fn snapshot_writer_bytes(&self) -> u64 {
+        self.snapshot_writer_bytes_done
+            + self
+                .snapshot
+                .as_ref()
+                .and_then(|r| r.handle.as_ref())
+                .map_or(0, |h| h.written_bytes() as u64)
     }
     pub(super) fn snapshot_total(&self) -> usize {
         self.snapshot.as_ref().map_or(0, |r| r.total)

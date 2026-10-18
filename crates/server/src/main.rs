@@ -123,6 +123,9 @@ struct Server {
     snapshot_dir: std::path::PathBuf,
     snapshot_writer_cpu: Option<usize>,
     snapshot_slice_us: u64,
+    snapshot_min_duty_pct: u64,
+    snapshot_backpressure_skipped_ticks: u64,
+    snapshot_writer_bytes_done: u64,
     rdb_last_save_time: i64,
     rdb_last_bgsave_ok: bool,
     rdb_last_bgsave_time_sec: i64,
@@ -825,6 +828,68 @@ mod tests {
         assert!(bytes.starts_with(b"VALKEY080"));
         assert!(bytes.windows(5).any(|w| w == [0xfe, 2, 0xfb, 1, 0]));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bgsave_slice_deadline_binds_not_a_bucket_cap() {
+        let mut server = Server::new();
+        let dir = std::env::temp_dir().join(format!("ferrokv-rdb-slice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        server.snapshot_dir = dir.clone();
+        server.snapshot_slice_us = 5_000_000;
+        for i in 0..5000u32 {
+            server
+                .store
+                .db(0)
+                .unwrap()
+                .set(format!("k{i}").as_bytes(), b"v", None);
+        }
+        server.start_bgsave().unwrap();
+        server.snapshot_tick(false);
+        assert!(
+            server
+                .snapshot
+                .as_ref()
+                .is_none_or(|run| run.traversal_done),
+            "one tick with a huge deadline must traverse the whole keyspace"
+        );
+        for _ in 0..1_000_000 {
+            server.snapshot_tick(true);
+            if server.snapshot.is_none() {
+                break;
+            }
+        }
+        assert!(server.snapshot.is_none() && server.rdb_last_bgsave_ok);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_floor_is_time_based_and_defaults_to_five_percent() {
+        assert!(snapshot::floor_due(4, 100, 5));
+        assert!(!snapshot::floor_due(5, 100, 5));
+        assert!(!snapshot::floor_due(0, 100, 0));
+        let mut server = Server::new();
+        assert_eq!(server.snapshot_min_duty_pct, 5);
+        assert_eq!(
+            server.config.get(b"snapshot-min-duty-pct".as_slice()),
+            Some(&b"5".to_vec())
+        );
+        let reply = server.config_set(&[
+            b"CONFIG".to_vec(),
+            b"SET".to_vec(),
+            b"snapshot-min-duty-pct".to_vec(),
+            b"7".to_vec(),
+        ]);
+        assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert_eq!(server.snapshot_min_duty_pct, 7);
+    }
+
+    #[test]
+    fn info_reports_snapshot_scheduler_counters() {
+        let server = Server::new();
+        let info = server.info_persistence();
+        assert!(info.contains("snapshot_backpressure_skipped_ticks:0\r\n"));
+        assert!(info.contains("snapshot_writer_bytes:0\r\n"));
     }
 
     #[test]

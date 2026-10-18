@@ -59,6 +59,7 @@ pub(super) fn run() -> io::Result<()> {
     let mut appendonly = false;
     let mut dbfilename = String::from("dump.rdb");
     let mut snapshot_slice_us = 20;
+    let mut snapshot_min_duty_pct = 5;
     let mut snapshot_writer_cpu = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -110,6 +111,19 @@ pub(super) fn run() -> io::Result<()> {
                     ));
                 };
                 snapshot_slice_us = value;
+            }
+            "--snapshot-min-duty-pct" => {
+                let Some(value) = it
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|v| *v <= 100)
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid snapshot-min-duty-pct",
+                    ));
+                };
+                snapshot_min_duty_pct = value;
             }
             "--snapshot-writer-cpu" => {
                 let Some(value) = it.next().and_then(|v| v.parse::<usize>().ok()) else {
@@ -177,6 +191,11 @@ pub(super) fn run() -> io::Result<()> {
     server.config.insert(
         b"snapshot-slice-us".to_vec(),
         snapshot_slice_us.to_string().into_bytes(),
+    );
+    server.snapshot_min_duty_pct = snapshot_min_duty_pct;
+    server.config.insert(
+        b"snapshot-min-duty-pct".to_vec(),
+        snapshot_min_duty_pct.to_string().into_bytes(),
     );
     server.snapshot_writer_cpu = snapshot_writer_cpu;
     server.port = addr.port();

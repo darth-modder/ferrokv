@@ -413,7 +413,7 @@ fn run_random_case(seed: u64) -> Result<(), TestCaseError> {
     for i in 0..CHAIN {
         let k = format!("c{i:04}").into_bytes();
         let v = if i.is_multiple_of(4) {
-            vec![b'R'; 300]
+            vec![b'R'; 4096]
         } else {
             format!("v{i}").into_bytes()
         };
@@ -848,7 +848,7 @@ fn writer_failure_leaves_no_queued_accounting() {
     let _guard = serial();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
-    let big = vec![b'z'; 1024];
+    let big = vec![b'z'; 4096];
     for i in 0..4 {
         db.set(&key(i), &big, None);
     }
@@ -887,7 +887,7 @@ fn concurrent_snapshots_same_path_do_not_interfere() {
     // Writer A is held with a queued Moved chunk, so its writer thread is still live (and
     // still holds its temp file) while writer B runs on the same destination path.
     let mut db_a = Db::new();
-    db_a.set(b"raw", &vec![b'a'; 1024], None);
+    db_a.set(b"raw", &vec![b'a'; 4096], None);
     let (sink_a, handle_a) = writer_with_cap(&path, 1 << 20, 1 << 30).expect("writer A");
     handle_a.test_hold_writer(true);
     db_a.start_snapshot(sink_a);
@@ -1070,7 +1070,7 @@ fn drop_without_finish_or_abort_is_clean() {
     let _guard = serial();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
-    let big = vec![b'z'; 1024];
+    let big = vec![b'z'; 4096];
     for i in 0..8 {
         db.set(&key(i), &big, None);
     }
@@ -1153,5 +1153,51 @@ fn integer_records_roundtrip_without_heap_framing() {
     db.finish_snapshot();
     handle.wait().expect("write complete");
     verify_exact(&load(&path).expect("load"), &expected).expect("integer values");
+    std::fs::remove_file(path).expect("remove snapshot");
+}
+
+#[test]
+fn small_raw_values_are_copied_and_large_ones_moved() {
+    let _guard = serial();
+    let mut db = Db::new();
+    db.set_raw(b"small", &vec![b'a'; 300], None);
+    db.set_raw(b"large", &vec![b'b'; 8192], None);
+    let path = artifact_path("move-threshold");
+    let (sink, handle) = writer(&path, 1 << 20).expect("writer");
+    handle.test_hold_writer(true);
+    db.start_snapshot(sink);
+    db.set(b"small", b"x", None);
+    assert_eq!(
+        handle.queued_bytes(),
+        0,
+        "small value goes to pending, not a Moved chunk"
+    );
+    db.set(b"large", b"y", None);
+    assert!(handle.queued_bytes() >= 8192, "large value is still moved");
+    handle.test_hold_writer(false);
+    db.finish_snapshot();
+    handle.wait().expect("write complete");
+    std::fs::remove_file(path).expect("remove snapshot");
+}
+
+#[test]
+fn writer_bytes_counter_matches_file_size() {
+    let _guard = serial();
+    let mut db = Db::new();
+    for i in 0..500u32 {
+        db.set(&key(i), &vec![b'v'; 100], None);
+    }
+    let mut counts = [(0, 0); 16];
+    counts[0] = (500, 0);
+    let path = artifact_path("writer-bytes");
+    let (sink, handle) = writer_rdb(&path, 1 << 20, counts, None).expect("writer");
+    db.start_snapshot(sink);
+    db.finish_snapshot();
+    while !handle.is_finished() {
+        std::thread::yield_now();
+    }
+    let written = handle.written_bytes();
+    handle.wait().expect("write complete");
+    assert_eq!(written as u64, std::fs::metadata(&path).unwrap().len());
     std::fs::remove_file(path).expect("remove snapshot");
 }

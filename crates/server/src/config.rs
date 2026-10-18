@@ -63,6 +63,12 @@ const DEFS: &[Def] = &[
         immutable: false,
     },
     Def {
+        name: "snapshot-min-duty-pct",
+        alias: None,
+        kind: Kind::Int(0, 100),
+        immutable: false,
+    },
+    Def {
         name: "databases",
         alias: None,
         kind: Kind::Int(1, i32::MAX as i64),
@@ -438,6 +444,13 @@ impl Server {
             .and_then(|v| i64v(v))
         {
             self.snapshot_slice_us = slice as u64;
+        }
+        if let Some(pct) = self
+            .config
+            .get(b"snapshot-min-duty-pct".as_slice())
+            .and_then(|v| i64v(v))
+        {
+            self.snapshot_min_duty_pct = pct as u64;
         }
         // port of valkey-9.1.2 config.c:updateAppendFsync
         if let Some(aof) = &mut self.aof
