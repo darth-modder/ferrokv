@@ -531,6 +531,10 @@ pub(super) fn command_flags(argv: &[Vec<u8>]) -> Option<bool> {
     loader::lookup(argv).map(|(_, write)| write)
 }
 
+pub(super) fn command_is_write(full_name: &str) -> bool {
+    loader::command_is_write(full_name)
+}
+
 pub(super) fn strerror_code(errno: i32) -> String {
     strerror(&io::Error::from_raw_os_error(errno))
 }

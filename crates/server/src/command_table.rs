@@ -222,6 +222,7 @@ pub(super) struct CommandInfo {
     /// The top-level command the dispatcher routes on.
     pub(super) base: &'static str,
     pub(super) arity: i32,
+    pub(super) is_write: bool,
     /// The command has subcommands (client, config, object, memory, function, command).
     pub(super) container: bool,
     /// Top-level commands only: the command is routed to a handler.
@@ -245,6 +246,7 @@ fn command_map() -> &'static HashMap<&'static [u8], CommandInfo> {
                         full,
                         base,
                         arity,
+                        is_write: crate::aof::command_is_write(full),
                         container: !full.contains('|') && containers.contains(full),
                         // DEBUG is routed although it is not one of the P0 commands in COMMAND_NAMES.
                         routed: full.contains('|')

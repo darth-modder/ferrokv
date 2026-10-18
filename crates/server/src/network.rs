@@ -164,6 +164,7 @@ pub(super) fn run() -> io::Result<()> {
     let mut client_interests = HashMap::new();
     loop {
         poll.poll(&mut events, Some(Duration::from_millis(100)))?;
+        server.update_cached_time();
         let ready: Vec<_> = events
             .iter()
             .map(|e| (e.token(), e.is_readable(), e.is_writable()))
@@ -351,7 +352,7 @@ pub(super) fn run() -> io::Result<()> {
         if server.shutdown {
             // port of valkey-9.1.2 server.c:prepareForShutdown
             if let Some(aof) = &mut server.aof {
-                aof.shutdown(super::unix_ms());
+                aof.shutdown(server.now_ms);
             }
             return Ok(());
         }

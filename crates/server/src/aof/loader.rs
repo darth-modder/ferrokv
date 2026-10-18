@@ -230,6 +230,19 @@ pub(super) fn lookup(argv: &[Vec<u8>]) -> Option<(Verb, bool)> {
     check_command(argv).ok()
 }
 
+pub(super) fn command_is_write(full_name: &str) -> bool {
+    if let Some((command, subcommand)) = full_name.split_once('|') {
+        return SUBCOMMANDS
+            .iter()
+            .find(|(name, sub, _, _)| *name == command && *sub == subcommand)
+            .is_some_and(|(_, _, _, is_write)| *is_write);
+    }
+    if let Some((_, _, is_write)) = COMMANDS.iter().find(|(name, _, _)| *name == full_name) {
+        return *is_write;
+    }
+    false
+}
+
 enum Stop {
     /// `goto readerr`
     ReadErr,
