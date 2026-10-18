@@ -1275,6 +1275,92 @@ mod thread_snapshot_tests {
         assert!(reader.join().is_err());
     }
 
+    struct SlowSink {
+        records: Arc<Mutex<Vec<Record>>>,
+    }
+    impl SnapshotSink for SlowSink {
+        fn record(&mut self, record: Record) {
+            self.records.lock().unwrap().push(record);
+        }
+        fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
+            // 50 MB/s: 20 ms per MiB written.
+            let bytes = value.into_bytes();
+            std::thread::sleep(std::time::Duration::from_millis(
+                20 * bytes.len().div_ceil(1 << 20) as u64,
+            ));
+            self.records.lock().unwrap().push(Record {
+                db,
+                key: key.to_vec(),
+                value: bytes,
+                expire,
+            });
+        }
+    }
+
+    /// HIGH-2 measurement (the design is not changed): a 40 MiB burst of overwrites of
+    /// unvisited keys against a 50 MB/s sink. Prints the longest and p99 executor stall in
+    /// `Db::set` and the longest single `wait_below_limit` block.
+    #[cfg(not(miri))]
+    #[test]
+    fn measure_overwrite_burst_stall_on_slow_sink() {
+        const KEYS: usize = 40;
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let control = snapshot_thread::ThreadControl::new(Box::new(SlowSink {
+            records: records.clone(),
+        }));
+        let mut db = Db::new();
+        for i in 0..KEYS {
+            db.set(format!("big{i:02}").as_bytes(), &vec![b'o'; 1 << 20], None);
+        }
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
+        let mut stalls = Vec::new();
+        let burst = std::time::Instant::now();
+        // Overwrite from the far end so most keys are still unvisited when written.
+        for i in (0..KEYS).rev() {
+            let t = std::time::Instant::now();
+            db.set(format!("big{i:02}").as_bytes(), &vec![b'n'; 1 << 20], None);
+            stalls.push(t.elapsed());
+            if t.elapsed().as_millis() > 20 {
+                eprintln!(
+                    "slow set i={i}: {:?} since burst {:?}",
+                    t.elapsed(),
+                    burst.elapsed()
+                );
+            }
+        }
+        let burst = burst.elapsed();
+        while !reader.is_scan_done() {
+            std::thread::yield_now();
+        }
+        db.end_thread_snapshot();
+        reader.stop();
+        reader.join().unwrap();
+        assert_eq!(records.lock().unwrap().len(), KEYS);
+        assert!(records.lock().unwrap().iter().all(|r| r.value[0] == b'o'));
+        stalls.sort();
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        let p99 = stalls[(stalls.len() * 99).div_ceil(100) - 1];
+        let max_wait = control
+            .max_wait_ns
+            .load(std::sync::atomic::Ordering::Relaxed) as f64
+            / 1e6;
+        let max_sync = control
+            .max_sync_ns
+            .load(std::sync::atomic::Ordering::Relaxed) as f64
+            / 1e6;
+        eprintln!(
+            "HIGH-2: {} MiB burst, sink 50 MB/s: set() stall max {:.1} ms, p99 {:.1} ms, median {:.1} ms; longest wait_below_limit {:.1} ms; longest record_synchronously {:.1} ms; burst took {:.0} ms",
+            KEYS,
+            ms(*stalls.last().unwrap()),
+            ms(p99),
+            ms(stalls[stalls.len() / 2]),
+            max_wait,
+            max_sync,
+            ms(burst)
+        );
+    }
+
     #[test]
     fn hard_expand_aborts_thread_snapshot_before_resizing() {
         let records = Arc::new(Mutex::new(Vec::new()));

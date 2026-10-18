@@ -13,6 +13,16 @@ use std::thread::{self, JoinHandle};
 const RETIRE_LIMIT: usize = 8 * 1024 * 1024;
 const READER_SLOT: usize = 2;
 
+#[cfg(test)]
+struct SyncTimer<'a>(&'a std::sync::atomic::AtomicU64, std::time::Instant);
+#[cfg(test)]
+impl Drop for SyncTimer<'_> {
+    fn drop(&mut self) {
+        self.0
+            .fetch_max(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
 struct Retired {
     entry: EntryPtr,
     bytes: usize,
@@ -35,6 +45,12 @@ pub struct ThreadControl {
     abort: AtomicBool,
     scan_done: AtomicBool,
     reader_exited: AtomicBool,
+    /// Longest single `wait_below_limit` block in nanoseconds (HIGH-2 measurement).
+    #[cfg(test)]
+    pub(crate) max_wait_ns: std::sync::atomic::AtomicU64,
+    /// Longest `record_synchronously` call (sink-lock wait plus the record itself).
+    #[cfg(test)]
+    pub(crate) max_sync_ns: std::sync::atomic::AtomicU64,
     stop: AtomicBool,
     error: Mutex<Option<String>>,
 }
@@ -56,6 +72,10 @@ impl ThreadControl {
             abort: AtomicBool::new(false),
             scan_done: AtomicBool::new(false),
             reader_exited: AtomicBool::new(false),
+            #[cfg(test)]
+            max_wait_ns: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            max_sync_ns: std::sync::atomic::AtomicU64::new(0),
             stop: AtomicBool::new(false),
             error: Mutex::new(None),
         })
@@ -134,6 +154,10 @@ impl ThreadControl {
     /// Reader and executor use the same sink lock around record+mark, so exactly one
     /// of them can serialize an unvisited entry.
     pub(crate) fn record_synchronously(&self, entry: EntryPtr, db: u32, epoch: u32) {
+        #[cfg(test)]
+        let started = std::time::Instant::now();
+        #[cfg(test)]
+        let _timer = SyncTimer(&self.max_sync_ns, started);
         let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         if sink.failed() {
             self.request_abort();
@@ -155,11 +179,16 @@ impl ThreadControl {
     /// The executor waits only after the bucket sequence has become even, so the
     /// reader can finish the bucket and reclaim enough retired memory to proceed.
     pub(crate) fn wait_below_limit(&self) {
+        #[cfg(test)]
+        let started = std::time::Instant::now();
         let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
         while self.over_limit() && !self.is_aborted() && !self.reader_exited.load(Ordering::Acquire)
         {
             queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
+        #[cfg(test)]
+        self.max_wait_ns
+            .fetch_max(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
     fn serialize(&self, entry: EntryPtr, db: u32, epoch: u32) {
