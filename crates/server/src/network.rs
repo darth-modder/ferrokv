@@ -3,6 +3,7 @@ use super::propagation;
 use super::{
     Client, Decoder, Duration, Events, Instant, Interest, Poll, Server, TcpListener, Token,
 };
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 
@@ -17,6 +18,37 @@ pub(super) fn can_buffer_reply(queued: usize, incoming: usize, limit: usize) -> 
 
 pub(super) fn read_once<R: Read>(reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {
     reader.read(buffer)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClientInterest {
+    Readable,
+    ReadableWritable,
+    Writable,
+}
+
+impl ClientInterest {
+    fn mio(self) -> Interest {
+        match self {
+            Self::Readable => Interest::READABLE,
+            Self::ReadableWritable => Interest::READABLE | Interest::WRITABLE,
+            Self::Writable => Interest::WRITABLE,
+        }
+    }
+}
+
+fn client_interest(close_after_reply: bool, pending_output: bool) -> ClientInterest {
+    if close_after_reply {
+        ClientInterest::Writable
+    } else if pending_output {
+        ClientInterest::ReadableWritable
+    } else {
+        ClientInterest::Readable
+    }
+}
+
+fn should_reregister(current: Option<ClientInterest>, desired: ClientInterest) -> bool {
+    current != Some(desired)
 }
 
 pub(super) fn run() -> io::Result<()> {
@@ -129,6 +161,7 @@ pub(super) fn run() -> io::Result<()> {
     poll.registry()
         .register(&mut listener, Token(0), Interest::READABLE)?;
     let mut events = Events::with_capacity(1024);
+    let mut client_interests = HashMap::new();
     loop {
         poll.poll(&mut events, Some(Duration::from_millis(100)))?;
         let ready: Vec<_> = events
@@ -145,6 +178,7 @@ pub(super) fn run() -> io::Result<()> {
                             let t = Token(id);
                             let _ = s.set_nodelay(true);
                             poll.registry().register(&mut s, t, Interest::READABLE)?;
+                            client_interests.insert(id, ClientInterest::Readable);
                             server.clients.insert(
                                 id,
                                 Client {
@@ -185,15 +219,20 @@ pub(super) fn run() -> io::Result<()> {
             let mut close = false;
             if rd && !c.close_after_reply {
                 let mut buf = [0; READ_BUFFER_SIZE];
-                match read_once(
-                    c.socket.as_mut().expect("network clients have sockets"),
-                    &mut buf,
-                ) {
-                    Ok(0) => close = true,
-                    Ok(n) => {
-                        if c.decoder.push_commands(&buf[..n]).is_err() {
+                loop {
+                    match read_once(
+                        c.socket.as_mut().expect("network clients have sockets"),
+                        &mut buf,
+                    ) {
+                        Ok(0) => {
                             close = true;
-                        } else {
+                            break;
+                        }
+                        Ok(n) => {
+                            if c.decoder.push_commands(&buf[..n]).is_err() {
+                                close = true;
+                                break;
+                            }
                             loop {
                                 match c.decoder.next_command() {
                                     Ok(Some(cmd)) => {
@@ -229,14 +268,21 @@ pub(super) fn run() -> io::Result<()> {
                                     }
                                 }
                             }
+                            if close || c.close_after_reply {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            close = true;
+                            break;
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => close = true,
                 }
             }
             if close {
+                client_interests.remove(&token.0);
                 continue;
             }
             server.clients.insert(token.0, c);
@@ -284,20 +330,22 @@ pub(super) fn run() -> io::Result<()> {
                 c.held.clear()
             }
             if close || (c.close_after_reply && c.output.is_empty()) {
+                client_interests.remove(&id);
                 continue;
             }
-            let interest = if c.close_after_reply {
-                Interest::WRITABLE
-            } else if c.output.is_empty() {
-                Interest::READABLE
-            } else {
-                Interest::READABLE | Interest::WRITABLE
-            };
-            poll.registry().reregister(
-                c.socket.as_mut().expect("network clients have sockets"),
-                token,
-                interest,
-            )?;
+            let interest = client_interest(c.close_after_reply, !c.output.is_empty());
+            let current = client_interests.get(&id).copied();
+            if should_reregister(current, interest) {
+                // Valkey 9.1.2 networking.c:3348-3385 installs the write
+                // handler only when direct writes leave replies pending;
+                // networking.c:3100-3107 removes it after the queue drains.
+                poll.registry().reregister(
+                    c.socket.as_mut().expect("network clients have sockets"),
+                    token,
+                    interest.mio(),
+                )?;
+                client_interests.insert(id, interest);
+            }
             server.clients.insert(token.0, c);
         }
         if server.shutdown {
@@ -356,5 +404,28 @@ mod tests {
         assert!(can_buffer_reply(4, 4, 8));
         assert!(!can_buffer_reply(4, 5, 8));
         assert!(!can_buffer_reply(usize::MAX, 1, usize::MAX));
+    }
+
+    #[test]
+    fn client_interest_changes_only_when_pending_write_state_changes() {
+        assert_eq!(client_interest(false, false), ClientInterest::Readable);
+        assert_eq!(
+            client_interest(false, true),
+            ClientInterest::ReadableWritable
+        );
+        assert_eq!(client_interest(true, true), ClientInterest::Writable);
+        assert!(!should_reregister(
+            Some(ClientInterest::ReadableWritable),
+            ClientInterest::ReadableWritable
+        ));
+        assert!(should_reregister(
+            Some(ClientInterest::Readable),
+            ClientInterest::ReadableWritable
+        ));
+        assert!(should_reregister(
+            Some(ClientInterest::ReadableWritable),
+            ClientInterest::Readable
+        ));
+        assert!(should_reregister(None, ClientInterest::Readable));
     }
 }
