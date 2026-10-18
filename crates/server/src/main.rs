@@ -65,7 +65,7 @@ struct SavedStats {
     hits: u64,
     misses: u64,
     expired_keys: u64,
-    stats: HashMap<&'static str, CommandStats>,
+    stats: HashMap<&'static str, CommandStats, command_table::NameBuildHasher>,
     error_stats: HashMap<Vec<u8>, u64>,
 }
 #[derive(Default)]
@@ -96,10 +96,12 @@ struct Server {
     hits: u64,
     misses: u64,
     expired_keys: u64,
-    stats: HashMap<&'static str, CommandStats>,
+    stats: HashMap<&'static str, CommandStats, command_table::NameBuildHasher>,
     error_stats: HashMap<Vec<u8>, u64>,
     propagated: Vec<Vec<Vec<u8>>>,
     capture_propagation: bool,
+    /// Upper bound on clients with `replica` set (decremented when such a client closes).
+    replica_count: usize,
     propagation_db: u32,
     last_propagated_db: Option<u32>,
     pending_propagation: Vec<(u32, Vec<Vec<u8>>)>,

@@ -1,16 +1,16 @@
 use resp::{Frame, Protocol, encode};
 
 pub(super) fn simple(x: &[u8]) -> Vec<u8> {
-    encode(&Frame::SimpleString(x.to_vec()), Protocol::Resp2)
+    resp::encode_simple(x)
 }
 pub(super) fn err(x: &[u8]) -> Vec<u8> {
-    encode(&Frame::SimpleError(x.to_vec()), Protocol::Resp2)
+    resp::encode_error(x)
 }
 pub(super) fn integer(x: i64) -> Vec<u8> {
     encode(&Frame::Integer(x), Protocol::Resp2)
 }
 pub(super) fn bulk(x: &[u8]) -> Vec<u8> {
-    encode(&Frame::BulkString(Some(x.to_vec())), Protocol::Resp2)
+    resp::encode_bulk(x)
 }
 pub(super) fn null() -> Vec<u8> {
     encode(&Frame::BulkString(None), Protocol::Resp2)
