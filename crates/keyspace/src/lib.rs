@@ -554,6 +554,10 @@ impl Db {
     }
     pub fn start_snapshot(&mut self, sink: Box<dyn SnapshotSink>) {
         assert!(self.snapshot.is_none());
+        // A legacy snapshot mutates versions with plain stores and detaches raw values,
+        // which would race a traversal thread.
+        #[cfg(feature = "snapshot-thread")]
+        assert!(self.thread_snapshot.is_none());
         self.epoch = (self.epoch + 1) & ((1 << 29) - 1);
         if self.epoch == 0 {
             self.keys.for_each(|e| e.set_version(0));
@@ -1205,6 +1209,70 @@ mod thread_snapshot_tests {
             let shape = if n % 2 == 0 { Shape::Chained } else { Shape::Rehashing(0) };
             run_exactly_once(shape, n, limit, &ops)?;
         }
+    }
+
+    struct PanicWhenArmed {
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl SnapshotSink for PanicWhenArmed {
+        fn record(&mut self, _record: Record) {}
+        fn backpressured(&self) -> bool {
+            assert!(
+                !self.armed.load(std::sync::atomic::Ordering::SeqCst),
+                "injected reader death"
+            );
+            false
+        }
+    }
+
+    /// A reader that dies in its post-scan drain loop (outside `catch_unwind`) while the
+    /// executor sits in `wait_below_limit` must release the executor and fail the snapshot.
+    #[test]
+    fn reader_death_after_scan_releases_waiting_executor() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let armed = Arc::new(AtomicBool::new(false));
+        let control = snapshot_thread::ThreadControl::with_limit(
+            Box::new(PanicWhenArmed {
+                armed: armed.clone(),
+            }),
+            1,
+        );
+        let mut db = Db::new();
+        db.set(b"a", b"old", None);
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
+        while !reader.is_scan_done() {
+            std::thread::yield_now();
+        }
+        armed.store(true, Ordering::SeqCst);
+        // Watchdog: if the executor is stuck, abort so the test fails instead of hanging.
+        let done = Arc::new(AtomicBool::new(false));
+        let hung = Arc::new(AtomicBool::new(false));
+        let watchdog = {
+            let (control, done, hung) = (control.clone(), done.clone(), hung.clone());
+            std::thread::spawn(move || {
+                let start = std::time::Instant::now();
+                while !done.load(Ordering::SeqCst) {
+                    if start.elapsed() > std::time::Duration::from_secs(20) {
+                        hung.store(true, Ordering::SeqCst);
+                        control.request_abort();
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            })
+        };
+        db.set(b"a", b"new", None); // retires the old entry, then waits below the limit
+        done.store(true, Ordering::SeqCst);
+        watchdog.join().unwrap();
+        assert!(
+            !hung.load(Ordering::SeqCst),
+            "executor hung in wait_below_limit"
+        );
+        assert!(control.is_aborted(), "a dead reader must fail the snapshot");
+        db.abort_thread_snapshot();
+        reader.stop();
+        assert!(reader.join().is_err());
     }
 
     #[test]

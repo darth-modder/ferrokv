@@ -34,6 +34,7 @@ pub struct ThreadControl {
     sink: Mutex<Box<dyn SnapshotSink + Send>>,
     abort: AtomicBool,
     scan_done: AtomicBool,
+    reader_exited: AtomicBool,
     stop: AtomicBool,
     error: Mutex<Option<String>>,
 }
@@ -54,6 +55,7 @@ impl ThreadControl {
             sink: Mutex::new(sink),
             abort: AtomicBool::new(false),
             scan_done: AtomicBool::new(false),
+            reader_exited: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             error: Mutex::new(None),
         })
@@ -154,7 +156,8 @@ impl ThreadControl {
     /// reader can finish the bucket and reclaim enough retired memory to proceed.
     pub(crate) fn wait_below_limit(&self) {
         let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-        while self.over_limit() && !self.is_aborted() {
+        while self.over_limit() && !self.is_aborted() && !self.reader_exited.load(Ordering::Acquire)
+        {
             queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -247,6 +250,27 @@ impl Drop for ThreadControl {
     }
 }
 
+/// Runs when the reader thread ends, normally or by unwinding, including a panic in the
+/// post-scan drain loop that `catch_unwind` around the scan does not cover. It marks the
+/// snapshot failed (so it reports an error), announces scan completion and reader exit,
+/// and wakes every waiter, so an executor blocked in `wait_below_limit` is released.
+struct ReaderExit(Arc<ThreadControl>);
+impl Drop for ReaderExit {
+    fn drop(&mut self) {
+        let control = &self.0;
+        if thread::panicking() {
+            control.fail("snapshot traversal panicked");
+            // Let the writer see an unsuccessful finish instead of waiting for one.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                control.finish_sink();
+            }));
+        }
+        control.scan_done.store(true, Ordering::Release);
+        control.reader_exited.store(true, Ordering::Release);
+        control.wake_all();
+    }
+}
+
 pub struct ThreadDbView {
     pub(crate) db: u32,
     pub(crate) epoch: u32,
@@ -315,6 +339,7 @@ pub fn spawn(
         .name("snapshot-traversal".into())
         .spawn(move || {
             alloc_acct::set_thread_slot(READER_SLOT);
+            let _exit = ReaderExit(Arc::clone(&reader_control));
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Some(cpu) = cpu {
                     snapshot_stream::pin_writer(cpu)?;
