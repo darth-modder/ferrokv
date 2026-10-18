@@ -1,9 +1,15 @@
 mod entry;
+#[cfg(all(test, loom))]
+mod loom_tests;
 pub mod snapshot_stream;
+#[cfg(feature = "snapshot-thread")]
+pub mod snapshot_thread;
 mod table;
 use entry::StringSpec;
 pub use entry::{Encoding, RawValue, SdsState, StrKind, lru_clock, set_lru_clock, size_class};
 use entry::{EntryPtr, normalize_expire};
+#[cfg(feature = "snapshot-thread")]
+use std::sync::Arc;
 use table::HashTable;
 pub use table::ResizePolicy;
 
@@ -75,6 +81,13 @@ struct Snapshot {
     prior_policy: ResizePolicy,
 }
 
+#[cfg(feature = "snapshot-thread")]
+struct ThreadSnapshot {
+    epoch: u32,
+    control: Arc<snapshot_thread::ThreadControl>,
+    prior_policy: ResizePolicy,
+}
+
 /// Result of [`Db::lookup_unless_due`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Lookup {
@@ -89,6 +102,8 @@ pub struct Db {
     expires: HashTable,
     epoch: u32,
     snapshot: Option<Snapshot>,
+    #[cfg(feature = "snapshot-thread")]
+    thread_snapshot: Option<ThreadSnapshot>,
     entry_bytes: usize,
 }
 
@@ -103,6 +118,8 @@ impl Db {
             expires: HashTable::new(),
             epoch: 0,
             snapshot: None,
+            #[cfg(feature = "snapshot-thread")]
+            thread_snapshot: None,
             entry_bytes: 0,
         }
     }
@@ -119,8 +136,74 @@ impl Db {
         self.keys.policy()
     }
     pub fn set_policy(&mut self, policy: ResizePolicy) {
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(snapshot) = &mut self.thread_snapshot {
+            snapshot.prior_policy = policy;
+            return;
+        }
         self.keys.set_policy(policy);
         self.expires.set_policy(policy);
+    }
+    fn active_epoch(&self) -> u32 {
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(snapshot) = &self.thread_snapshot {
+            return snapshot.epoch;
+        }
+        self.snapshot.as_ref().map_or(0, |s| s.epoch)
+    }
+    #[cfg(feature = "snapshot-thread")]
+    pub fn start_thread_snapshot(
+        &mut self,
+        control: Arc<snapshot_thread::ThreadControl>,
+    ) -> snapshot_thread::ThreadDbView {
+        assert!(self.snapshot.is_none() && self.thread_snapshot.is_none());
+        self.epoch = (self.epoch + 1) & ((1 << 29) - 1);
+        if self.epoch == 0 {
+            self.keys.for_each(|e| e.set_version(0));
+            self.epoch = 1;
+        }
+        let prior_policy = self.keys.policy();
+        self.keys.set_policy(ResizePolicy::Forbid);
+        self.expires.set_policy(ResizePolicy::Forbid);
+        let table = self.keys.start_snapshot_access();
+        self.expires.pause += 1;
+        self.thread_snapshot = Some(ThreadSnapshot {
+            epoch: self.epoch,
+            control,
+            prior_policy,
+        });
+        snapshot_thread::ThreadDbView {
+            db: self.db_index,
+            epoch: self.epoch,
+            table,
+        }
+    }
+    #[cfg(feature = "snapshot-thread")]
+    pub fn end_thread_snapshot(&mut self) {
+        if let Some(snapshot) = self.thread_snapshot.take() {
+            self.keys.end_snapshot_access();
+            self.expires.pause -= 1;
+            self.keys.set_policy(snapshot.prior_policy);
+            self.expires.set_policy(snapshot.prior_policy);
+        }
+    }
+    #[cfg(feature = "snapshot-thread")]
+    pub fn abort_thread_snapshot(&mut self) {
+        if let Some(snapshot) = &self.thread_snapshot {
+            snapshot.control.abort_and_wait();
+            self.end_thread_snapshot();
+        }
+    }
+    #[cfg(feature = "snapshot-thread")]
+    fn abort_for_hard_expand(&mut self, key: &[u8], adds_expire: bool) {
+        if self.thread_snapshot.is_some()
+            && ((self.keys.get(key).is_none() && self.keys.hard_expand_needed())
+                || (adds_expire
+                    && self.expires.get(key).is_none()
+                    && self.expires.hard_expand_needed()))
+        {
+            self.abort_thread_snapshot();
+        }
     }
     /// `expireIfNeeded()` probe and read in one table lookup (the two used to be two lookups
     /// of the same key): a missing key, a key whose deadline `is_due` (the caller then runs
@@ -139,7 +222,7 @@ impl Db {
             return Lookup::Due;
         }
         if touch {
-            entry.set_lru(lru_clock());
+            entry.set_lru(lru_clock(), self.snapshot.is_some());
         }
         Lookup::Hit(entry.value())
     }
@@ -157,7 +240,7 @@ impl Db {
     /// Read a value and refresh its LRU word (`lookupKey()` without `LOOKUP_NOTOUCH`).
     pub fn get_touch(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         let entry = self.keys.get(key)?;
-        entry.set_lru(lru_clock());
+        entry.set_lru(lru_clock(), self.snapshot.is_some());
         Some(entry.value())
     }
     /// The LRU word of a key (`robj->lru`).
@@ -188,6 +271,21 @@ impl Db {
         })
     }
     fn record_before_write(&mut self, entry: EntryPtr, move_value: bool) {
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(snapshot) = &self.thread_snapshot {
+            if snapshot.control.is_aborted() {
+                self.abort_thread_snapshot();
+            } else if entry.version() < snapshot.epoch
+                && snapshot
+                    .control
+                    .would_exceed_limit(entry.allocation_bytes())
+            {
+                snapshot
+                    .control
+                    .record_synchronously(entry, self.db_index, snapshot.epoch);
+            }
+            return;
+        }
         if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
             self.abort_snapshot();
             return;
@@ -213,13 +311,36 @@ impl Db {
             entry.set_version(s.epoch);
         }
     }
-    fn remove_entry(&mut self, key: &[u8]) -> Option<EntryPtr> {
-        let old = self.keys.remove(key)?;
+    fn remove_entry(&mut self, key: &[u8]) -> bool {
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(snapshot) = &self.thread_snapshot {
+            let Some(old) = self.keys.get(key) else {
+                return false;
+            };
+            let bytes = old.allocation_bytes();
+            if old.expire().is_some() {
+                self.expires.remove(key);
+            }
+            let control = Arc::clone(&snapshot.control);
+            let db = self.db_index;
+            let epoch = snapshot.epoch;
+            self.keys
+                .remove_with(key, |entry| control.retire(entry, bytes, db, epoch))
+                .expect("entry still present");
+            self.entry_bytes -= bytes;
+            control.wait_below_limit();
+            return true;
+        }
+        let Some(old) = self.keys.remove(key) else {
+            return false;
+        };
         if old.expire().is_some() {
             self.expires.remove(key);
         }
         self.entry_bytes -= old.allocation_bytes();
-        Some(old)
+        // SAFETY: both indexes have been unlinked; no snapshot reader exists on this path.
+        unsafe { old.destroy() };
+        true
     }
     /// Debug-only invariant: an entry is in `expires` iff `expire().is_some()`. Counting
     /// walks the whole keyspace, so it only runs on small databases.
@@ -257,6 +378,8 @@ impl Db {
         // Valkey never stores a negative expire; -1 means none. One rule everywhere:
         // membership in `expires` is `expire().is_some()` on the normalised value.
         let expire = normalize_expire(expire);
+        #[cfg(feature = "snapshot-thread")]
+        self.abort_for_hard_expand(key, expire.is_some());
         let mut spec = StringSpec {
             kind,
             sds,
@@ -275,13 +398,9 @@ impl Db {
                 spec.ghost_expire = old.expire().is_some();
             }
             self.record_before_write(old, true);
-            let removed = self.remove_entry(key).expect("entry still present");
-            // SAFETY: both indexes no longer contain the old pointer.
-            unsafe {
-                removed.destroy();
-            }
+            assert!(self.remove_entry(key));
         }
-        let version = self.snapshot.as_ref().map_or(0, |s| s.epoch);
+        let version = self.active_epoch();
         let e = EntryPtr::create(key, value, expire, version, spec);
         self.entry_bytes += e.allocation_bytes();
         self.keys.insert(e);
@@ -298,6 +417,8 @@ impl Db {
         expire: Option<i64>,
     ) -> (std::time::Duration, std::time::Duration) {
         let expire = normalize_expire(expire);
+        #[cfg(feature = "snapshot-thread")]
+        self.abort_for_hard_expand(key, expire.is_some());
         let hook_start = std::time::Instant::now();
         let old = self.keys.get(key);
         if let Some(old) = old {
@@ -306,16 +427,9 @@ impl Db {
         let hook = hook_start.elapsed();
         let replace_start = std::time::Instant::now();
         if old.is_some() {
-            let removed = self.remove_entry(key).expect("entry still present");
-            // SAFETY: both table indexes no longer hold this entry pointer.
-            unsafe { removed.destroy() };
+            assert!(self.remove_entry(key));
         }
-        let e = EntryPtr::new(
-            key,
-            value,
-            expire,
-            self.snapshot.as_ref().map_or(0, |s| s.epoch),
-        );
+        let e = EntryPtr::new(key, value, expire, self.active_epoch());
         self.entry_bytes += e.allocation_bytes();
         self.keys.insert(e);
         if expire.is_some() {
@@ -329,11 +443,7 @@ impl Db {
             return false;
         };
         self.record_before_write(old, true);
-        let removed = self.remove_entry(key).expect("entry still present");
-        // SAFETY: both indexes no longer contain this pointer.
-        unsafe {
-            removed.destroy();
-        }
+        assert!(self.remove_entry(key));
         self.debug_check_expires();
         true
     }
@@ -350,6 +460,8 @@ impl Db {
         value_shared: bool,
     ) -> bool {
         let expire = normalize_expire(expire);
+        #[cfg(feature = "snapshot-thread")]
+        self.abort_for_hard_expand(key, expire.is_some());
         let Some(old) = self.keys.get(key) else {
             return false;
         };
@@ -357,7 +469,14 @@ impl Db {
             return true;
         }
         self.record_before_write(old, false);
-        if old.set_expire_in_place(expire) {
+        #[cfg(feature = "snapshot-thread")]
+        let unvisited = self
+            .thread_snapshot
+            .as_ref()
+            .is_some_and(|s| old.version() < s.epoch);
+        #[cfg(not(feature = "snapshot-thread"))]
+        let unvisited = false;
+        if !unvisited && old.set_expire_in_place(expire) {
             if old.expire().is_some() {
                 if self.expires.get(key).is_none() {
                     self.expires.insert(old);
@@ -379,12 +498,42 @@ impl Db {
             kind,
             sds: if value_shared { None } else { old.sds_state() },
             lru: Some(old.lru()),
+            reserve_slot: old.has_expire_slot(),
             ..StringSpec::default()
         };
-        let new = EntryPtr::create(key, &value, expire, old.version(), spec);
+        let new = EntryPtr::create(
+            key,
+            &value,
+            expire,
+            if unvisited {
+                self.active_epoch()
+            } else {
+                old.version()
+            },
+            spec,
+        );
+        let old_bytes = old.allocation_bytes();
+        let new_bytes = new.allocation_bytes();
+        if old.expire().is_some() {
+            self.expires.remove(key);
+        }
         let reference = self.keys.find_ref(key).expect("entry still present");
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(snapshot) = &self.thread_snapshot {
+            let control = Arc::clone(&snapshot.control);
+            let db = self.db_index;
+            let epoch = snapshot.epoch;
+            reference.replace_with(new, || control.retire(old, old_bytes, db, epoch));
+            self.entry_bytes = self.entry_bytes - old_bytes + new_bytes;
+            if expire.is_some() {
+                self.expires.insert(new);
+            }
+            control.wait_below_limit();
+            self.debug_check_expires();
+            return true;
+        }
         reference.replace(new);
-        self.entry_bytes = self.entry_bytes - old.allocation_bytes() + new.allocation_bytes();
+        self.entry_bytes = self.entry_bytes - old_bytes + new_bytes;
         if expire.is_some() {
             self.expires.insert(new);
         }
@@ -524,6 +673,8 @@ impl Db {
         Some(s.sink)
     }
     pub fn flush(&mut self) {
+        #[cfg(feature = "snapshot-thread")]
+        self.abort_thread_snapshot();
         self.abort_snapshot();
         let mut old = Self::new_for_index(self.db_index);
         std::mem::swap(self, &mut old);
@@ -599,7 +750,16 @@ impl Db {
             entry: self.entry_bytes,
             table: self.keys.table_bytes(),
             expires_index: self.expires.table_bytes(),
-            version_metadata: 0,
+            version_metadata: {
+                #[cfg(feature = "snapshot-thread")]
+                {
+                    self.keys.snapshot_metadata_bytes()
+                }
+                #[cfg(not(feature = "snapshot-thread"))]
+                {
+                    0
+                }
+            },
         }
     }
 }
@@ -610,6 +770,8 @@ impl Default for Db {
 }
 impl Drop for Db {
     fn drop(&mut self) {
+        #[cfg(feature = "snapshot-thread")]
+        self.abort_thread_snapshot();
         self.keys.for_each(|e| {
             // SAFETY: keys is the sole owner and expires is dropped without dereferencing entries.
             unsafe {
@@ -636,6 +798,10 @@ impl KvStore {
         else {
             return false;
         };
+        #[cfg(feature = "snapshot-thread")]
+        for db in &mut self.dbs {
+            db.abort_thread_snapshot();
+        }
         self.dbs.swap(first as usize, second as usize);
         for (index, db) in self.dbs.iter_mut().enumerate() {
             db.db_index = index as u32;
@@ -646,6 +812,256 @@ impl KvStore {
 impl Default for KvStore {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(all(test, feature = "snapshot-thread"))]
+mod thread_snapshot_tests {
+    use super::*;
+    #[cfg(not(miri))]
+    use proptest::prelude::*;
+    use std::sync::{Arc, Mutex};
+
+    struct Records(Arc<Mutex<Vec<Record>>>);
+    impl SnapshotSink for Records {
+        fn record(&mut self, record: Record) {
+            self.0.lock().unwrap().push(record);
+        }
+    }
+
+    struct BlockingRecord {
+        records: Arc<Mutex<Vec<Record>>>,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl SnapshotSink for BlockingRecord {
+        fn record(&mut self, record: Record) {
+            self.records.lock().unwrap().push(record);
+        }
+        fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
+            self.entered.send(()).unwrap();
+            self.release.recv().unwrap();
+            self.records.lock().unwrap().push(Record {
+                db,
+                key: key.to_vec(),
+                value: value.into_bytes(),
+                expire,
+            });
+        }
+    }
+
+    #[test]
+    fn reader_mid_record_keeps_unvisited_entry_immutable() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let control = snapshot_thread::ThreadControl::new(Box::new(BlockingRecord {
+            records: records.clone(),
+            entered: entered_tx,
+            release: release_rx,
+        }));
+        let mut db = Db::new();
+        db.set(b"k", b"before", None);
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control, None).unwrap();
+        entered_rx.recv().unwrap();
+        db.set(b"k", b"after", None);
+        release_tx.send(()).unwrap();
+        while !reader.is_scan_done() {
+            std::thread::yield_now();
+        }
+        db.end_thread_snapshot();
+        reader.stop();
+        reader.join().unwrap();
+        assert_eq!(records.lock().unwrap()[0].value, b"before");
+        assert_eq!(records.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn thread_snapshot_keeps_prewrite_strings_and_expiry_once() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let control = snapshot_thread::ThreadControl::new(Box::new(Records(records.clone())));
+        let mut db = Db::new();
+        let large = vec![b'a'; 16 * 1024];
+        db.set(b"large", &large, None);
+        db.set(b"expiring", b"old", Some(1000));
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control, None).unwrap();
+
+        db.set(b"large", &vec![b'b'; 16 * 1024], None);
+        db.set_expire(b"expiring", Some(2000));
+        db.delete(b"expiring");
+        db.set(b"inserted", b"new", None);
+        while !reader.is_scan_done() {
+            std::thread::yield_now();
+        }
+        db.end_thread_snapshot();
+        reader.stop();
+        reader.join().unwrap();
+
+        let mut got = records.lock().unwrap().clone();
+        got.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(
+            got,
+            vec![
+                Record {
+                    db: 0,
+                    key: b"expiring".to_vec(),
+                    value: b"old".to_vec(),
+                    expire: Some(1000),
+                },
+                Record {
+                    db: 0,
+                    key: b"large".to_vec(),
+                    value: large,
+                    expire: None,
+                },
+            ]
+        );
+        assert_eq!(db.get(b"inserted"), Some(b"new".to_vec()));
+    }
+
+    #[cfg(not(miri))]
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn thread_snapshot_proptest_exactly_once(
+            ops in proptest::collection::vec((0u8..6, 0u8..5, any::<u8>(), 0u16..8192), 1..40)
+        ) {
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let control = snapshot_thread::ThreadControl::new(Box::new(Records(records.clone())));
+            let mut db = Db::new();
+            let originals: Vec<_> = (0..4u8)
+                .map(|i| {
+                    let key = vec![b'k', b'0' + i];
+                    let value = vec![b'a' + i; if i == 0 { 8192 } else { 8 }];
+                    let expire = (i % 2 == 0).then_some(1000 + i64::from(i));
+                    db.set(&key, &value, expire);
+                    Record { db: 0, key, value, expire }
+                })
+                .collect();
+            let view = db.start_thread_snapshot(control.clone());
+            let reader = snapshot_thread::spawn(vec![view], control, None).unwrap();
+            for (kind, slot, byte, len) in ops {
+                let key = vec![b'k', b'0' + slot];
+                match kind {
+                    0 => db.set(&key, &vec![byte; 4096 + usize::from(len)], None),
+                    1 => { db.delete(&key); },
+                    2 => { db.set_expire(&key, Some(2000 + i64::from(len))); },
+                    3 => { db.set_expire(&key, None); },
+                    4 => { db.get_touch(&key); },
+                    _ => db.set_raw(&key, &vec![byte; usize::from(len)], Some(3000)),
+                }
+            }
+            while !reader.is_scan_done() {
+                std::thread::yield_now();
+            }
+            db.end_thread_snapshot();
+            reader.stop();
+            reader.join().unwrap();
+            let mut got = records.lock().unwrap().clone();
+            got.sort_by(|a, b| a.key.cmp(&b.key));
+            prop_assert_eq!(got, originals);
+            prop_assert_eq!(db.memory().version_metadata, 0);
+        }
+    }
+
+    #[test]
+    fn hard_expand_aborts_thread_snapshot_before_resizing() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let control = snapshot_thread::ThreadControl::new(Box::new(Records(records)));
+        let mut db = Db::new();
+        db.set(b"seed", b"v", None);
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
+        for i in 0..40 {
+            db.set(format!("key{i}").as_bytes(), b"v", None);
+        }
+        assert!(control.is_aborted());
+        assert_eq!(db.len(), 41);
+        reader.stop();
+        assert!(reader.join().is_err());
+    }
+
+    #[test]
+    fn flush_and_swap_abort_before_freeing_table_arrays() {
+        let control = snapshot_thread::ThreadControl::new(Box::new(Records(Arc::new(Mutex::new(
+            Vec::new(),
+        )))));
+        let mut store = KvStore::new();
+        store.db(0).unwrap().set(b"left", b"a", None);
+        store.db(1).unwrap().set(b"right", b"b", None);
+        let views = [0, 1]
+            .into_iter()
+            .map(|index| {
+                store
+                    .db(index)
+                    .unwrap()
+                    .start_thread_snapshot(control.clone())
+            })
+            .collect();
+        let reader = snapshot_thread::spawn(views, control, None).unwrap();
+        assert!(store.swap_dbs(0, 1));
+        store.db(0).unwrap().flush();
+        reader.stop();
+        assert!(reader.join().is_err());
+        assert!(store.db(0).unwrap().is_empty());
+        assert_eq!(store.db(1).unwrap().get(b"left"), Some(b"a".to_vec()));
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn large_retirement_uses_synchronous_hook_once() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let control = snapshot_thread::ThreadControl::new(Box::new(Records(records.clone())));
+        let mut db = Db::new();
+        let old = vec![b'o'; 9 * 1024 * 1024];
+        db.set(b"large", &old, None);
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control, None).unwrap();
+        db.set(b"large", b"new", None);
+        while !reader.is_scan_done() {
+            std::thread::yield_now();
+        }
+        db.end_thread_snapshot();
+        reader.stop();
+        reader.join().unwrap();
+        assert_eq!(
+            records.lock().unwrap().as_slice(),
+            &[Record {
+                db: 0,
+                key: b"large".to_vec(),
+                value: old,
+                expire: None,
+            }]
+        );
+    }
+
+    #[cfg(miri)]
+    #[test]
+    fn miri_two_thread_small_table() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let control = snapshot_thread::ThreadControl::new(Box::new(Records(records.clone())));
+        let mut db = Db::new();
+        db.set(b"a", b"0", None);
+        db.set(b"b", b"1", None);
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control, None).unwrap();
+        db.set(b"a", b"2", None);
+        db.delete(b"b");
+        db.set(b"c", b"3", None);
+        while !reader.is_scan_done() {
+            std::thread::yield_now();
+        }
+        db.end_thread_snapshot();
+        reader.stop();
+        reader.join().unwrap();
+        let mut got = records.lock().unwrap().clone();
+        got.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(
+            got.iter().map(|r| r.value.as_slice()).collect::<Vec<_>>(),
+            [b"0", b"1"]
+        );
     }
 }
 

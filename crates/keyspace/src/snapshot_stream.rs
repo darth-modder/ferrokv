@@ -678,7 +678,8 @@ pub fn writer_with_cap(
     limit: usize,
     hard_cap: usize,
 ) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
-    writer_format(path, limit, hard_cap, StreamFormat::Kss, None)
+    let (sink, handle) = writer_format(path, limit, hard_cap, StreamFormat::Kss, None)?;
+    Ok((sink, handle))
 }
 
 /// One RDB writer for all nonempty databases, with the writer optionally pinned to a CPU.
@@ -688,7 +689,7 @@ pub fn writer_rdb(
     counts: [(usize, usize); 16],
     writer_cpu: Option<usize>,
 ) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
-    writer_format(
+    let (sink, handle) = writer_format(
         path,
         limit,
         512 * 1024 * 1024,
@@ -696,7 +697,29 @@ pub fn writer_rdb(
             counts: Arc::new(counts),
         },
         writer_cpu,
-    )
+    )?;
+    Ok((sink, handle))
+}
+
+/// RDB writer used by the traversal thread. The returned sink is transferable to that
+/// thread; `writer_cpu` is deliberately `None` because the existing CPU option pins the
+/// traversal core when `snapshot-thread` is enabled.
+#[cfg(feature = "snapshot-thread")]
+pub fn writer_rdb_thread(
+    path: impl AsRef<Path>,
+    limit: usize,
+    counts: [(usize, usize); 16],
+) -> io::Result<(Box<dyn SnapshotSink + Send>, StreamHandle)> {
+    let (sink, handle) = writer_format(
+        path,
+        limit,
+        512 * 1024 * 1024,
+        StreamFormat::Rdb {
+            counts: Arc::new(counts),
+        },
+        None,
+    )?;
+    Ok((sink, handle))
 }
 
 fn writer_format(
@@ -705,7 +728,7 @@ fn writer_format(
     hard_cap: usize,
     format: StreamFormat,
     writer_cpu: Option<usize>,
-) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
+) -> io::Result<(Box<StreamSink>, StreamHandle)> {
     let final_path = path.as_ref().to_path_buf();
     let (temp, file) = {
         let mut live = LIVE_TEMPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -778,7 +801,7 @@ fn writer_format(
 }
 
 #[cfg(target_os = "linux")]
-fn pin_writer(cpu: usize) -> io::Result<()> {
+pub(crate) fn pin_writer(cpu: usize) -> io::Result<()> {
     // SAFETY: cpu_set_t is a plain bit mask; all-zero bytes represent an empty set.
     let mut cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     if cpu >= libc::CPU_SETSIZE as usize {
@@ -806,8 +829,27 @@ fn pin_writer(cpu: usize) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-fn pin_writer(_cpu: usize) -> io::Result<()> {
+#[cfg(target_os = "windows")]
+pub(crate) fn pin_writer(cpu: usize) -> io::Result<()> {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+    if cpu >= usize::BITS as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot CPU outside the current Windows processor group",
+        ));
+    }
+    let mask = 1usize << cpu;
+    // SAFETY: GetCurrentThread returns a pseudo handle for this calling thread;
+    // SetThreadAffinityMask consumes that handle and a single-bit mask synchronously.
+    // An unavailable CPU or a process-mask conflict is reported by a zero return.
+    if unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub(crate) fn pin_writer(_cpu: usize) -> io::Result<()> {
     Ok(())
 }
 
