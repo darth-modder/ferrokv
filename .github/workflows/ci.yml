@@ -38,7 +38,11 @@ jobs:
         run: cargo build --release
       - name: Clippy (default features)
         run: cargo clippy -- -D warnings
+      - name: Clippy (snapshot-thread)
+        run: cargo clippy --workspace --all-targets --features snapshot-thread -- -D warnings
       - name: Clippy (mimalloc)
         run: cargo clippy -p keyspace --features mimalloc -- -D warnings
       - name: Workspace tests
         run: cargo nextest run --workspace --release
+      - name: Workspace tests (snapshot-thread)
+        run: cargo nextest run --workspace --release --features snapshot-thread
