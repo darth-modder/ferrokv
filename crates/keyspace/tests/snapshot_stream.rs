@@ -1185,7 +1185,7 @@ fn writer_bytes_counter_matches_file_size() {
     let _guard = serial();
     let mut db = Db::new();
     for i in 0..500u32 {
-        db.set(&key(i), &vec![b'v'; 100], None);
+        db.set(&key(i), &[b'v'; 100], None);
     }
     let mut counts = [(0, 0); 16];
     counts[0] = (500, 0);
