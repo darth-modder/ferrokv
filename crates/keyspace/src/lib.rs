@@ -1050,6 +1050,57 @@ mod thread_snapshot_tests {
         );
     }
 
+    /// A table pinned to a single root bucket (growth forbidden after the first key), so
+    /// `n` keys form a chain of child buckets. Returns the point-in-time records.
+    fn chained_db(n: usize) -> (Db, Vec<Record>) {
+        let mut db = Db::new();
+        let mut originals = Vec::new();
+        for i in 0..n {
+            let key = format!("c{i:03}").into_bytes();
+            let value = format!("v{i:03}").into_bytes();
+            db.set(&key, &value, None);
+            if i == 0 {
+                db.set_policy(ResizePolicy::Forbid);
+            }
+            originals.push(Record {
+                db: 0,
+                key,
+                value,
+                expire: None,
+            });
+        }
+        assert!(db.child_buckets() > 0, "keys must form a chain");
+        originals.sort_by(|a, b| a.key.cmp(&b.key));
+        (db, originals)
+    }
+
+    #[test]
+    fn miri_two_thread_chained_table() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let control = snapshot_thread::ThreadControl::new(Box::new(Records(records.clone())));
+        let (mut db, originals) = chained_db(24);
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control, None).unwrap();
+        for i in (0..24).step_by(3) {
+            db.set(format!("c{i:03}").as_bytes(), b"new", None);
+        }
+        for i in (1..24).step_by(5) {
+            db.delete(format!("c{i:03}").as_bytes());
+        }
+        for i in 0..4 {
+            db.set(format!("post{i}").as_bytes(), b"p", None);
+        }
+        while !reader.is_scan_done() {
+            std::thread::yield_now();
+        }
+        db.end_thread_snapshot();
+        reader.stop();
+        reader.join().unwrap();
+        let mut got = records.lock().unwrap().clone();
+        got.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(got, originals);
+    }
+
     #[cfg(miri)]
     #[test]
     fn miri_two_thread_small_table() {
