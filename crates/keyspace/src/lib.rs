@@ -1027,7 +1027,7 @@ mod thread_snapshot_tests {
 
     #[cfg(not(miri))]
     fn expiry_of(i: usize) -> Option<i64> {
-        (i % 4 == 0).then_some(1000 + i as i64)
+        i.is_multiple_of(4).then_some(1000 + i as i64)
     }
 
     /// Fills `db` shaped per `shape` and returns how many keys it holds, or `None` when the
