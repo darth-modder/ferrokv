@@ -979,6 +979,38 @@ mod thread_snapshot_tests {
         }
     }
 
+    /// Regression: `stop()` used to notify the condvar without taking the queue mutex, so
+    /// a reader between its "stop?" check and its wait missed the wakeup and `join()` hung
+    /// forever. A watchdog turns the hang into a failure.
+    #[test]
+    fn stop_never_loses_the_reader_wakeup() {
+        for round in 0..3000 {
+            let control = snapshot_thread::ThreadControl::new(Box::new(Records(Arc::new(
+                Mutex::new(Vec::new()),
+            ))));
+            let mut db = Db::new();
+            db.set(b"k", b"v", None);
+            let view = db.start_thread_snapshot(control.clone());
+            let reader = snapshot_thread::spawn(vec![view], control, None).unwrap();
+            for _ in 0..(round % 7) {
+                std::thread::yield_now();
+            }
+            while !reader.is_scan_done() {
+                std::thread::yield_now();
+            }
+            db.end_thread_snapshot();
+            reader.stop();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(reader.join());
+            });
+            let joined = rx
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("reader missed the stop wakeup in round {round}"));
+            joined.unwrap();
+        }
+    }
+
     #[test]
     fn hard_expand_aborts_thread_snapshot_before_resizing() {
         let records = Arc::new(Mutex::new(Vec::new()));

@@ -51,6 +51,15 @@ impl ThreadControl {
         })
     }
 
+    /// Wakes every waiter without losing the wakeup. Waiters test their condition while
+    /// holding the queue mutex and then wait atomically; taking the mutex here orders this
+    /// notification after any such test, so it cannot slip into the gap between the
+    /// test and the wait. Must not be called with the queue mutex held.
+    fn wake_all(&self) {
+        drop(self.retired.lock().unwrap_or_else(|e| e.into_inner()));
+        self.wake.notify_all();
+    }
+
     pub fn is_aborted(&self) -> bool {
         self.abort.load(Ordering::Acquire)
     }
@@ -61,7 +70,7 @@ impl ThreadControl {
 
     pub fn request_abort(&self) {
         self.abort.store(true, Ordering::Release);
-        self.wake.notify_all();
+        self.wake_all();
     }
 
     /// Used before a destructive table operation. The reader acknowledges only after
@@ -76,7 +85,7 @@ impl ThreadControl {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
-        self.wake.notify_all();
+        self.wake_all();
     }
 
     /// Close the writer if spawning the reader failed before any view was used.
@@ -196,7 +205,7 @@ impl ThreadControl {
             unsafe { entry.destroy() };
             self.retired_bytes.fetch_sub(item.bytes, Ordering::Release);
             discharge(Category::SnapshotBuffer, item.bytes);
-            self.wake.notify_all();
+            self.wake_all();
         }
     }
 
@@ -337,7 +346,7 @@ pub fn spawn(
                 Err(_) => reader_control.fail("snapshot traversal panicked"),
             }
             reader_control.scan_done.store(true, Ordering::Release);
-            reader_control.wake.notify_all();
+            reader_control.wake_all();
             while !reader_control.stop.load(Ordering::Acquire) {
                 reader_control.drain();
                 let queue = reader_control
