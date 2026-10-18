@@ -1011,6 +1011,202 @@ mod thread_snapshot_tests {
         }
     }
 
+    /// How the pre-snapshot keyspace is shaped.
+    #[cfg(not(miri))]
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        /// Growth forbidden once the table has two root buckets, so every bucket chains.
+        Chained,
+        /// Snapshot starts with an incremental rehash part-way through (keys in table 1).
+        Rehashing(u8),
+    }
+
+    #[cfg(not(miri))]
+    fn expiry_of(i: usize) -> Option<i64> {
+        (i % 4 == 0).then_some(1000 + i as i64)
+    }
+
+    /// Fills `db` shaped per `shape` and returns how many keys it holds, or `None` when the
+    /// shape could not be produced (the proptest then rejects the case). `Chained` inserts
+    /// `n` keys; `Rehashing` inserts until the first growth begins (about 112 keys), so the
+    /// next 16 root buckets are still being migrated and the key that triggered it sits in
+    /// table 1.
+    #[cfg(not(miri))]
+    fn populate(db: &mut Db, n: usize, shape: Shape) -> Option<usize> {
+        let mut forbidden = false;
+        let mut count = 0;
+        for i in 0..n.max(400) {
+            if let Shape::Chained = shape
+                && i == n
+            {
+                break;
+            }
+            if let Shape::Rehashing(_) = shape
+                && db.rehash_cursor().is_some()
+            {
+                break;
+            }
+            let key = format!("k{}-{i:03}", db.db_index).into_bytes();
+            let value = vec![b'a' + (i % 26) as u8; if i % 16 == 0 { 5000 } else { 8 + i % 40 }];
+            db.set(&key, &value, expiry_of(i));
+            count += 1;
+            if let Shape::Chained = shape
+                && !forbidden
+                && db.table_capacity() >= 2
+            {
+                db.set_policy(ResizePolicy::Forbid);
+                forbidden = true;
+            }
+        }
+        match shape {
+            Shape::Chained => (forbidden && db.child_buckets() > 0).then_some(count),
+            Shape::Rehashing(steps) => {
+                for _ in 0..steps {
+                    if db.rehash_cursor().is_none() {
+                        break;
+                    }
+                    db.force_rehash_step();
+                }
+                db.rehash_cursor().is_some().then_some(count)
+            }
+        }
+    }
+
+    /// Runs `ops` against a two-DB store while a reader traverses a snapshot taken after
+    /// `populate`. Invariant: the records are exactly the keys that existed at T, each once,
+    /// with their value and expiry at T.
+    #[cfg(not(miri))]
+    fn run_exactly_once(
+        shape: Shape,
+        n: usize,
+        limit: usize,
+        ops: &[(u8, u8, u8, u8, u16)],
+    ) -> Result<(), TestCaseError> {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let control =
+            snapshot_thread::ThreadControl::with_limit(Box::new(Records(records.clone())), limit);
+        let mut store = KvStore::new();
+        let mut originals = Vec::new();
+        let mut counts = [0usize; 2];
+        for index in 0..2u32 {
+            let db = store.db(index).unwrap();
+            let count = populate(db, n, shape);
+            prop_assume!(count.is_some());
+            counts[index as usize] = count.unwrap();
+            for i in 0..counts[index as usize] {
+                let key = format!("k{index}-{i:03}").into_bytes();
+                let value =
+                    vec![b'a' + (i % 26) as u8; if i % 16 == 0 { 5000 } else { 8 + i % 40 }];
+                originals.push(Record {
+                    db: index,
+                    key,
+                    value,
+                    expire: expiry_of(i),
+                });
+            }
+        }
+        originals.sort_by(|a, b| (a.db, &a.key).cmp(&(b.db, &b.key)));
+        let views = (0..2u32)
+            .map(|index| {
+                store
+                    .db(index)
+                    .unwrap()
+                    .start_thread_snapshot(control.clone())
+            })
+            .collect();
+        let reader = snapshot_thread::spawn(views, control.clone(), None).unwrap();
+        for &(db_sel, kind, slot, byte, len) in ops {
+            let index = u32::from(db_sel % 2);
+            let kind = kind % 8;
+            let i = usize::from(slot) % counts[index as usize];
+            // Few brand-new keys, so the 5x hard-expansion abort stays out of the picture.
+            let key = if kind == 6 {
+                format!("new{index}-{}", slot % 4).into_bytes()
+            } else {
+                format!("k{index}-{i:03}").into_bytes()
+            };
+            let db = store.db(index).unwrap();
+            let may_gain_expire = kind == 6 || expiry_of(i).is_some();
+            match kind {
+                0 => db.set(&key, &vec![byte; usize::from(len) % 2048], None),
+                1 => {
+                    db.delete(&key);
+                }
+                2 if may_gain_expire => {
+                    db.set_expire(&key, Some(2000 + i64::from(len)));
+                }
+                3 => {
+                    db.set_expire(&key, None);
+                }
+                4 => {
+                    db.get_touch(&key);
+                }
+                5 if may_gain_expire => {
+                    db.set_raw(&key, &vec![byte; usize::from(len) % 512], Some(3000))
+                }
+                6 => db.set(&key, &vec![byte; usize::from(len) % 700], None),
+                _ => {
+                    db.lookup_unless_due(&key, true, |_| false);
+                }
+            }
+        }
+        while !reader.is_scan_done() {
+            std::thread::yield_now();
+        }
+        prop_assert!(!control.is_aborted(), "unexpected abort");
+        for index in 0..2u32 {
+            store.db(index).unwrap().end_thread_snapshot();
+        }
+        reader.stop();
+        reader.join().unwrap();
+        let mut got = records.lock().unwrap().clone();
+        got.sort_by(|a, b| (a.db, &a.key).cmp(&(b.db, &b.key)));
+        prop_assert_eq!(got.len(), originals.len());
+        prop_assert!(got == originals, "snapshot differs from the state at T");
+        for index in 0..2u32 {
+            prop_assert_eq!(store.db(index).unwrap().memory().version_metadata, 0);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(miri))]
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 128, max_global_rejects: 100_000, ..ProptestConfig::default() })]
+        // >= 64 keys per DB in forced chains; two DBs interleaved.
+        #[test]
+        fn thread_snapshot_chained_two_dbs_exactly_once(
+            n in 64usize..=66,
+            ops in proptest::collection::vec(
+                (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>(), any::<u16>()), 1..120)
+        ) {
+            run_exactly_once(Shape::Chained, n, usize::MAX / 2, &ops)?;
+        }
+
+        // The snapshot starts while an incremental rehash is part-way through.
+        #[test]
+        fn thread_snapshot_during_rehash_exactly_once(
+            n in 64usize..=100,
+            steps in 0u8..4,
+            ops in proptest::collection::vec(
+                (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>(), any::<u16>()), 1..120)
+        ) {
+            run_exactly_once(Shape::Rehashing(steps), n, usize::MAX / 2, &ops)?;
+        }
+
+        // Tiny retire limit: scheme C (record_synchronously + wait_below_limit) fires
+        // between ordinary retirements. Chained and rehashing shapes alternate by n.
+        #[test]
+        fn thread_snapshot_backpressure_fallback_exactly_once(
+            n in 64usize..=80,
+            limit in 64usize..4096,
+            ops in proptest::collection::vec(
+                (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>(), any::<u16>()), 1..120)
+        ) {
+            let shape = if n % 2 == 0 { Shape::Chained } else { Shape::Rehashing(0) };
+            run_exactly_once(shape, n, limit, &ops)?;
+        }
+    }
+
     #[test]
     fn hard_expand_aborts_thread_snapshot_before_resizing() {
         let records = Arc::new(Mutex::new(Vec::new()));

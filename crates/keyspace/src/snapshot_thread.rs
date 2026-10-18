@@ -30,6 +30,7 @@ pub struct ThreadControl {
     retired: Mutex<VecDeque<Retired>>,
     wake: Condvar,
     retired_bytes: AtomicUsize,
+    limit: usize,
     sink: Mutex<Box<dyn SnapshotSink + Send>>,
     abort: AtomicBool,
     scan_done: AtomicBool,
@@ -39,7 +40,14 @@ pub struct ThreadControl {
 
 impl ThreadControl {
     pub fn new(sink: Box<dyn SnapshotSink + Send>) -> Arc<Self> {
+        Self::with_limit(sink, RETIRE_LIMIT)
+    }
+
+    /// Like [`ThreadControl::new`] with a custom back-pressure limit (tests use a tiny
+    /// one to exercise the scheme-C fallback constantly).
+    pub(crate) fn with_limit(sink: Box<dyn SnapshotSink + Send>, limit: usize) -> Arc<Self> {
         Arc::new(Self {
+            limit,
             retired: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
             retired_bytes: AtomicUsize::new(0),
@@ -97,13 +105,13 @@ impl ThreadControl {
     }
 
     pub(crate) fn over_limit(&self) -> bool {
-        self.retired_bytes.load(Ordering::Acquire) >= RETIRE_LIMIT
+        self.retired_bytes.load(Ordering::Acquire) >= self.limit
     }
     pub(crate) fn would_exceed_limit(&self, bytes: usize) -> bool {
         self.retired_bytes
             .load(Ordering::Acquire)
             .saturating_add(bytes)
-            > RETIRE_LIMIT
+            > self.limit
     }
 
     /// The caller must hold the root bucket's odd sequence until this returns.
