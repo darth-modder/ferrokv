@@ -1,8 +1,16 @@
 // Copyright (c) 2006-2020, Redis Ltd. All rights reserved.
 // Copyright (c) 2024-present, Valkey contributors. All rights reserved.
 use super::*;
-use keyspace::snapshot_stream::{StreamHandle, writer_rdb};
-use keyspace::{Record, SnapshotSink, ValueRef};
+use keyspace::SnapshotSink;
+use keyspace::snapshot_stream::StreamHandle;
+#[cfg(not(feature = "snapshot-thread"))]
+use keyspace::snapshot_stream::writer_rdb;
+#[cfg(feature = "snapshot-thread")]
+use keyspace::snapshot_stream::writer_rdb_thread;
+#[cfg(feature = "snapshot-thread")]
+use keyspace::snapshot_thread::{self, ThreadControl, ThreadHandle};
+#[cfg(not(feature = "snapshot-thread"))]
+use keyspace::{Record, ValueRef};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -18,6 +26,8 @@ pub(super) struct SnapshotRun {
     total: usize,
     /// Wall time spent inside traversal slices, for the progress floor.
     traversal_ns: u64,
+    #[cfg(feature = "snapshot-thread")]
+    thread: Option<ThreadHandle>,
 }
 
 /// More buckets than any table has: the slice deadline, not a bucket count, ends a slice.
@@ -30,10 +40,12 @@ pub(super) fn floor_due(traversal_ns: u64, elapsed_ns: u64, pct: u64) -> bool {
     u128::from(traversal_ns) * 100 < u128::from(elapsed_ns) * u128::from(pct)
 }
 
+#[cfg(not(feature = "snapshot-thread"))]
 struct DbSink {
     shared: Rc<RefCell<Box<dyn SnapshotSink>>>,
     cancelled: Rc<Cell<bool>>,
 }
+#[cfg(not(feature = "snapshot-thread"))]
 impl SnapshotSink for DbSink {
     fn record(&mut self, record: Record) {
         self.shared.borrow_mut().record(record);
@@ -89,37 +101,105 @@ impl Server {
                 dbs.push(index as u32);
             }
         }
-        let (sink, handle) = writer_rdb(path, 8 * 1024 * 1024, counts, self.snapshot_writer_cpu)?;
-        let shared = Rc::new(RefCell::new(sink));
-        let cancelled = Rc::new(Cell::new(false));
-        for &db in &dbs {
-            self.store
-                .db(db)
-                .expect("database index")
-                .start_snapshot(Box::new(DbSink {
-                    shared: shared.clone(),
-                    cancelled: cancelled.clone(),
-                }));
+        #[cfg(feature = "snapshot-thread")]
+        {
+            let (sink, handle) = writer_rdb_thread(path, 8 * 1024 * 1024, counts)?;
+            let control = ThreadControl::new(sink);
+            let views = dbs
+                .iter()
+                .map(|&db| {
+                    self.store
+                        .db(db)
+                        .expect("database index")
+                        .start_thread_snapshot(control.clone())
+                })
+                .collect();
+            let thread =
+                match snapshot_thread::spawn(views, control.clone(), self.snapshot_writer_cpu) {
+                    Ok(thread) => thread,
+                    Err(error) => {
+                        control.abort_without_reader();
+                        for &db in &dbs {
+                            self.store
+                                .db(db)
+                                .expect("database index")
+                                .end_thread_snapshot();
+                        }
+                        drop(handle);
+                        return Err(error);
+                    }
+                };
+            self.snapshot = Some(SnapshotRun {
+                sink: Rc::new(RefCell::new(Box::new(keyspace::VecSink(Vec::new())))),
+                cancelled: Rc::new(Cell::new(false)),
+                handle: Some(handle),
+                dbs,
+                next_db: 0,
+                started: Instant::now(),
+                traversal_done: false,
+                changes_at_start: self.rdb_changes_since_last_save,
+                total: counts.iter().map(|(keys, _)| keys).sum(),
+                traversal_ns: 0,
+                thread: Some(thread),
+            });
+            Ok(())
         }
-        self.snapshot = Some(SnapshotRun {
-            sink: shared,
-            cancelled,
-            handle: Some(handle),
-            dbs,
-            next_db: 0,
-            started: Instant::now(),
-            traversal_done: false,
-            changes_at_start: self.rdb_changes_since_last_save,
-            total: counts.iter().map(|(keys, _)| keys).sum(),
-            traversal_ns: 0,
-        });
-        Ok(())
+        #[cfg(not(feature = "snapshot-thread"))]
+        {
+            let (sink, handle) =
+                writer_rdb(path, 8 * 1024 * 1024, counts, self.snapshot_writer_cpu)?;
+            let shared = Rc::new(RefCell::new(sink));
+            let cancelled = Rc::new(Cell::new(false));
+            for &db in &dbs {
+                self.store
+                    .db(db)
+                    .expect("database index")
+                    .start_snapshot(Box::new(DbSink {
+                        shared: shared.clone(),
+                        cancelled: cancelled.clone(),
+                    }));
+            }
+            self.snapshot = Some(SnapshotRun {
+                sink: shared,
+                cancelled,
+                handle: Some(handle),
+                dbs,
+                next_db: 0,
+                started: Instant::now(),
+                traversal_done: false,
+                changes_at_start: self.rdb_changes_since_last_save,
+                total: counts.iter().map(|(keys, _)| keys).sum(),
+                traversal_ns: 0,
+            });
+            Ok(())
+        }
     }
 
     pub(super) fn snapshot_tick(&mut self, idle: bool) {
         let Some(run) = self.snapshot.as_mut() else {
             return;
         };
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(thread) = run.thread.as_ref() {
+            if thread.is_scan_done() && !run.traversal_done {
+                for &db in &run.dbs {
+                    self.store
+                        .db(db)
+                        .expect("database index")
+                        .end_thread_snapshot();
+                }
+                thread.stop();
+                run.traversal_done = true;
+            }
+            if thread.is_finished() {
+                let thread = run.thread.take().expect("finished traversal thread");
+                if thread.join().is_err() {
+                    run.cancelled.set(true);
+                }
+            } else {
+                return;
+            }
+        }
         if run.cancelled.get() || run.sink.borrow().failed() {
             for &db in &run.dbs {
                 self.store.db(db).expect("database index").abort_snapshot();
@@ -185,7 +265,7 @@ impl Server {
         }
     }
 
-    // port of valkey-9.1.2 rdb.c:saveCommand (synchronous scheme-C traversal)
+    // port of valkey-9.1.2 rdb.c:saveCommand (wait for the active snapshot mode)
     pub(super) fn save_rdb(&mut self) -> io::Result<()> {
         self.start_bgsave()?;
         while self.snapshot.is_some() {

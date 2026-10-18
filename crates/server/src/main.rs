@@ -850,6 +850,36 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(feature = "snapshot-thread")]
+    #[test]
+    fn bgsave_thread_keeps_prewrite_string_in_rdb() {
+        let mut server = Server::new();
+        let dir = std::env::temp_dir().join(format!("ferrokv-rdb-thread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        server.snapshot_dir = dir.clone();
+        let old = b"snapshot-before-write";
+        let new = b"snapshot-after-write";
+        server.store.db(0).unwrap().set(b"key", old, None);
+        server.start_bgsave().unwrap();
+        server.store.db(0).unwrap().set(b"key", new, None);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while server.snapshot.is_some() && Instant::now() < deadline {
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert!(server.snapshot.is_none() && server.rdb_last_bgsave_ok);
+        let bytes = std::fs::read(dir.join("dump.rdb")).unwrap();
+        assert!(bytes.windows(old.len()).any(|part| part == old));
+        assert!(!bytes.windows(new.len()).any(|part| part == new));
+        let checksum = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
+        assert_eq!(
+            keyspace::snapshot_stream::crc64(0, &bytes[..bytes.len() - 8]),
+            checksum
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(feature = "snapshot-thread"))]
     #[test]
     fn bgsave_slice_deadline_binds_not_a_bucket_cap() {
         let mut server = Server::new();

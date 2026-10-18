@@ -15,4 +15,5 @@ resp = { path = "../resp" }
 mio = { version = "1", features = ["os-poll", "net"] }
 
 [features]
+snapshot-thread = ["keyspace/snapshot-thread"]
 negctl = []
