@@ -874,8 +874,8 @@ fn write_loop_inner(
                     let _ = unsafe {
                         libc::posix_fadvise(
                             output.get_ref().as_raw_fd(),
-                            0,
-                            written as i64,
+                            reclaimed as i64,
+                            (written - reclaimed) as i64,
                             libc::POSIX_FADV_DONTNEED,
                         )
                     };
