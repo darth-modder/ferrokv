@@ -1,6 +1,7 @@
 use crate::ValueRef;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// An SDS allocation detached from an entry. Its layout is retained for a writer-thread free.
 pub struct RawValue {
@@ -39,6 +40,8 @@ const EXPIRE: u64 = 1 << 32;
 const EMBED: u64 = 1 << 34;
 const VERSION_SHIFT: u32 = 35;
 const VERSION_MASK: u64 = (1 << 29) - 1;
+const LRU_SHIFT: u32 = 8;
+const LRU_MASK: u64 = (1 << 24) - 1;
 const INT: u64 = 1 << 4;
 const RAW: u64 = 2 << 4;
 const EMBSTR: u64 = 8 << 4;
@@ -100,8 +103,9 @@ pub struct StringSpec {
     pub lru: Option<u32>,
 }
 
-/// Bytes of the LRU word stored after every entry (not part of the modelled object size).
-const LRU_BYTES: usize = 4;
+/// Bytes of the SDS state word after every entry (not part of the modelled object size).
+/// LRU now occupies the header's 24-bit field; the allocation size is unchanged.
+const STATE_BYTES: usize = 4;
 thread_local! { static LRU_CLOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 /// The cached LRU clock (seconds, 24 bits) of the executor thread, used to initialise new
 /// objects.
@@ -309,7 +313,7 @@ impl EntryPtr {
             } else {
                 0
             };
-        let layout = Layout::from_size_align(size + LRU_BYTES, 8).expect("entry layout");
+        let layout = Layout::from_size_align(size + STATE_BYTES, 8).expect("entry layout");
         // SAFETY: valid nonzero layout; failure is handled before dereference.
         let raw = unsafe { alloc(layout) };
         if raw.is_null() {
@@ -322,15 +326,12 @@ impl EntryPtr {
             Encoding::Raw => RAW,
         } | if has_expire { EXPIRE } else { 0 }
             | if enc == Encoding::Embstr { EMBED } else { 0 }
-            | if enc == Encoding::Raw {
-                spec.sds.map_or(0, SdsState::encode)
-            } else {
-                0
-            }
+            | ((u64::from(spec.lru.unwrap_or_else(lru_clock)) & LRU_MASK) << LRU_SHIFT)
             | ((version as u64) << VERSION_SHIFT);
         // SAFETY: all offsets below are within the new allocation.
         unsafe {
-            ptr::write_unaligned(raw.cast::<u64>(), flags);
+            // SAFETY: the allocation is 8-byte aligned and the header has exactly 8 bytes.
+            ptr::write(raw.cast::<AtomicU64>(), AtomicU64::new(flags));
             if enc == Encoding::Int {
                 ptr::write_unaligned(raw.add(8).cast::<i64>(), integer.expect("integer"));
             }
@@ -357,32 +358,55 @@ impl EntryPtr {
             }
             ptr::write_unaligned(
                 raw.add(size).cast::<u32>(),
-                spec.lru.unwrap_or_else(lru_clock),
+                if enc == Encoding::Raw {
+                    spec.sds.map_or(0, SdsState::encode) as u32
+                } else {
+                    0
+                },
             );
         }
         p
     }
-    /// The 24-bit LRU timestamp (seconds) kept in a word after the object, like `robj->lru`.
+    /// The 24-bit LRU timestamp (seconds) in the atomic entry header.
     pub fn lru(self) -> u32 {
-        // SAFETY: every entry allocation carries a trailing LRU word at `size()`.
-        unsafe { ptr::read_unaligned(self.0.as_ptr().add(self.size()).cast::<u32>()) }
+        ((self.bits() >> LRU_SHIFT) & LRU_MASK) as u32
     }
-    pub fn set_lru(self, lru: u32) {
-        // SAFETY: as in `lru`, and the caller has exclusive access to the entry.
-        unsafe { ptr::write_unaligned(self.0.as_ptr().add(self.size()).cast::<u32>(), lru) };
+    pub fn set_lru(self, lru: u32, concurrent_snapshot: bool) {
+        let field = (u64::from(lru) & LRU_MASK) << LRU_SHIFT;
+        let header = self.header();
+        if concurrent_snapshot {
+            let mut old = header.load(Ordering::Acquire);
+            loop {
+                let new = (old & !(LRU_MASK << LRU_SHIFT)) | field;
+                match header.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(now) => old = now,
+                }
+            }
+        } else {
+            let old = header.load(Ordering::Relaxed);
+            header.store((old & !(LRU_MASK << LRU_SHIFT)) | field, Ordering::Relaxed);
+        }
     }
     /// The SDS type and allocation size a raw value was grown to, when it is not the fresh
     /// `sdsnewlen()` default.
     pub fn sds_state(self) -> Option<SdsState> {
         if self.encoding() == Encoding::Raw {
-            SdsState::decode(self.bits())
+            // SAFETY: every entry carries an initialized trailing state word at `size()`.
+            let bits =
+                unsafe { ptr::read_unaligned(self.0.as_ptr().add(self.size()).cast::<u32>()) };
+            SdsState::decode(u64::from(bits))
         } else {
             None
         }
     }
     fn bits(self) -> u64 {
-        // SAFETY: entry pointer remains live while accessed through the table.
-        unsafe { ptr::read_unaligned(self.0.as_ptr().cast::<u64>()) }
+        self.header().load(Ordering::Acquire)
+    }
+    fn header(&self) -> &AtomicU64 {
+        // SAFETY: EntryPtr is only used while the allocation remains live. This reference
+        // is tied to the borrowed pointer; the header was initialized as AtomicU64 at create.
+        unsafe { &*self.0.as_ptr().cast::<AtomicU64>() }
     }
     pub fn encoding(self) -> Encoding {
         match self.bits() & (15 << 4) {
@@ -397,9 +421,23 @@ impl EntryPtr {
     pub fn set_version(self, version: u32) {
         let bits = (self.bits() & !(VERSION_MASK << VERSION_SHIFT))
             | (((version as u64) & VERSION_MASK) << VERSION_SHIFT);
-        // SAFETY: pointer is live and this is the sole executor's mutation.
-        unsafe {
-            ptr::write_unaligned(self.0.as_ptr().cast::<u64>(), bits);
+        self.header().store(bits, Ordering::Relaxed);
+    }
+    /// Mark the entry from the snapshot reader without losing a concurrent LRU CAS.
+    #[cfg(any(test, feature = "snapshot-thread"))]
+    pub fn mark_version(self, version: u32) -> bool {
+        let header = self.header();
+        let mut old = header.load(Ordering::Acquire);
+        loop {
+            if ((old >> VERSION_SHIFT) & VERSION_MASK) as u32 >= version {
+                return false;
+            }
+            let new = (old & !(VERSION_MASK << VERSION_SHIFT))
+                | (((version as u64) & VERSION_MASK) << VERSION_SHIFT);
+            match header.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(now) => old = now,
+            }
         }
     }
     fn tail(self) -> *mut u8 {
@@ -608,7 +646,7 @@ impl EntryPtr {
     /// # Safety
     /// Caller must remove every non-owning table reference first.
     pub unsafe fn destroy(self) {
-        let layout = Layout::from_size_align(self.size() + LRU_BYTES, 8).expect("entry layout");
+        let layout = Layout::from_size_align(self.size() + STATE_BYTES, 8).expect("entry layout");
         if self.encoding() == Encoding::Raw {
             // SAFETY: raw encoding owns this SDS allocation.
             let p = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) };
@@ -636,6 +674,34 @@ impl EntryPtr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_header_keeps_lru_version_and_raw_state() {
+        assert_eq!(std::mem::size_of::<AtomicU64>(), 8);
+        let state = SdsState {
+            sds_type: 2,
+            bufsize: 512,
+        };
+        let e = EntryPtr::create(
+            b"raw",
+            &[b'x'; 300],
+            None,
+            1,
+            StringSpec {
+                kind: StrKind::Raw,
+                sds: Some(state),
+                lru: Some(7),
+                ..StringSpec::default()
+            },
+        );
+        assert_eq!(e.sds_state(), Some(state));
+        e.set_lru(9, true);
+        assert!(e.mark_version(2));
+        assert_eq!((e.lru(), e.version()), (9, 2));
+        assert!(!e.mark_version(2));
+        // SAFETY: the entry has no table owner or outstanding references.
+        unsafe { e.destroy() };
+    }
 
     #[test]
     fn hdr_class_boundaries() {

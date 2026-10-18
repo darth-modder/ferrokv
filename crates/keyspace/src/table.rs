@@ -3,26 +3,31 @@ use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::hash::{BuildHasher, RandomState};
 use std::ptr;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[repr(C)]
-#[derive(Clone, Copy)]
 struct Bucket {
-    flags: u8,
-    hashes: [u8; 7],
-    entries: [*mut u8; 7],
+    /// Flags in the low byte, then seven hash fingerprints. Atomic words make a
+    /// concurrent seqlock copy data-race-free without changing the 64-byte layout.
+    meta: AtomicU64,
+    entries: [AtomicPtr<u8>; 7],
 }
 impl Default for Bucket {
     fn default() -> Self {
         Self {
-            flags: 0,
-            hashes: [0; 7],
-            entries: [ptr::null_mut(); 7],
+            meta: AtomicU64::new(0),
+            entries: std::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
         }
     }
 }
 const _: () = assert!(std::mem::size_of::<Bucket>() == 64);
 const CHAINED: u8 = 128;
+const BUCKET_ORDER: Ordering = if cfg!(feature = "snapshot-thread") {
+    Ordering::SeqCst
+} else {
+    Ordering::Relaxed
+};
 
 struct BucketArray {
     ptr: NonNull<Bucket>,
@@ -131,6 +136,89 @@ pub(crate) struct HashTable {
     seed: RandomState,
     policy: ResizePolicy,
     pub(crate) pause: usize,
+    #[cfg(feature = "snapshot-thread")]
+    snapshot_seq: Option<[Vec<AtomicU64>; 2]>,
+}
+
+#[cfg(feature = "snapshot-thread")]
+struct SeqGuard(*const AtomicU64);
+#[cfg(not(feature = "snapshot-thread"))]
+struct SeqGuard;
+#[cfg(feature = "snapshot-thread")]
+impl Drop for SeqGuard {
+    fn drop(&mut self) {
+        // SAFETY: HashTable keeps the side array allocated until the reader joins;
+        // this guard is created and destroyed inside one executor table mutation.
+        unsafe { (*self.0).fetch_add(1, Ordering::SeqCst) };
+    }
+}
+
+/// Frozen bucket-array addresses plus snapshot-only sequence counters. The executor keeps
+/// both arrays allocated, forbids rehash, and skips child compaction until the reader joins.
+#[cfg(feature = "snapshot-thread")]
+pub(crate) struct SnapshotView {
+    buckets: [*const Bucket; 2],
+    sequences: [*const AtomicU64; 2],
+    lengths: [usize; 2],
+    rehash_idx: Option<usize>,
+}
+// SAFETY: SnapshotView contains only stable addresses. A concurrent executor modifies
+// bucket words atomically under their root sequence, and never frees a child or table
+// while the reader owns this view. Db joins the reader before ending snapshot access.
+#[cfg(feature = "snapshot-thread")]
+unsafe impl Send for SnapshotView {}
+
+#[cfg(feature = "snapshot-thread")]
+impl SnapshotView {
+    pub(crate) fn len(&self, table: usize) -> usize {
+        self.lengths[table]
+    }
+    pub(crate) fn next_cursor(cursor: usize, mask: usize) -> usize {
+        next_cursor(cursor, mask)
+    }
+    pub(crate) fn collect(&self, table: usize, index: usize) -> Vec<EntryPtr> {
+        if self.lengths[table] == 0 || (table == 0 && self.rehash_idx.is_some_and(|i| index < i)) {
+            return Vec::new();
+        }
+        assert!(index < self.lengths[table]);
+        // SAFETY: start_snapshot_access froze both bucket arrays and the side sequence
+        // arrays. Db does not end access until this view's reader thread joins.
+        let seq = unsafe { &*self.sequences[table].add(index) };
+        loop {
+            let before = seq.load(Ordering::SeqCst);
+            if before & 1 != 0 {
+                std::thread::yield_now();
+                continue;
+            }
+            // SAFETY: index is in range and root/children cannot be freed while paused.
+            let mut bucket = unsafe { self.buckets[table].add(index) as *mut Bucket };
+            let mut raw = Vec::new();
+            loop {
+                let word = meta(bucket);
+                let slots: [*mut u8; 7] = std::array::from_fn(|pos| entry_at(bucket, pos));
+                let count = if word as u8 & CHAINED != 0 { 6 } else { 7 };
+                for (pos, &pointer) in slots.iter().enumerate().take(count) {
+                    if word as u8 & (1 << pos) != 0 {
+                        raw.push(pointer);
+                    }
+                }
+                if word as u8 & CHAINED == 0 {
+                    break;
+                }
+                bucket = slots[6].cast();
+            }
+            if before == seq.load(Ordering::SeqCst) {
+                return raw
+                    .into_iter()
+                    .map(|pointer| {
+                        // SAFETY: validation found a stable occupied slot. Entries removed
+                        // afterward remain live in the retire queue until this reader drains.
+                        unsafe { EntryPtr::from_raw(pointer) }
+                    })
+                    .collect();
+            }
+        }
+    }
 }
 
 fn buckets_for(capacity: usize) -> usize {
@@ -138,22 +226,49 @@ fn buckets_for(capacity: usize) -> usize {
     n.next_power_of_two()
 }
 fn child(b: *mut Bucket) -> *mut Bucket {
-    // SAFETY: caller passes a live bucket. A chained bucket stores the child pointer in slot 6.
-    unsafe {
-        if (*b).flags & CHAINED != 0 {
-            (*b).entries[6].cast()
-        } else {
-            ptr::null_mut()
-        }
+    if flags(b) & CHAINED != 0 {
+        entry_at(b, 6).cast()
+    } else {
+        ptr::null_mut()
     }
 }
+fn meta(b: *const Bucket) -> u64 {
+    // SAFETY: callers pass a live, 8-byte-aligned bucket.
+    unsafe { (*b).meta.load(BUCKET_ORDER) }
+}
+fn flags(b: *const Bucket) -> u8 {
+    meta(b) as u8
+}
+fn hash_at(b: *const Bucket, pos: usize) -> u8 {
+    (meta(b) >> (8 + pos * 8)) as u8
+}
+fn entry_at(b: *const Bucket, pos: usize) -> *mut u8 {
+    // SAFETY: callers pass a live bucket and a position within its seven slots.
+    unsafe { (*b).entries[pos].load(BUCKET_ORDER) }
+}
+fn set_meta(b: *mut Bucket, value: u64) {
+    // SAFETY: the sole executor owns all writes; concurrent reader loads are atomic.
+    unsafe { (*b).meta.store(value, BUCKET_ORDER) }
+}
+fn set_flags(b: *mut Bucket, value: u8) {
+    set_meta(b, (meta(b) & !0xff) | u64::from(value));
+}
+fn set_hash(b: *mut Bucket, pos: usize, value: u8) {
+    let shift = 8 + pos * 8;
+    set_meta(
+        b,
+        (meta(b) & !(0xff << shift)) | (u64::from(value) << shift),
+    );
+}
+fn set_entry(b: *mut Bucket, pos: usize, value: *mut u8) {
+    // SAFETY: the sole executor owns writes to this live bucket; the reader loads atomically.
+    unsafe { (*b).entries[pos].store(value, BUCKET_ORDER) }
+}
 fn filled(b: *const Bucket, pos: usize) -> bool {
-    // SAFETY: caller passes a live bucket and pos within 0..7.
-    unsafe { (*b).flags & (1 << pos) != 0 }
+    flags(b) & (1 << pos) != 0
 }
 fn capacity(b: *const Bucket) -> usize {
-    // SAFETY: caller passes a live bucket.
-    unsafe { if (*b).flags & CHAINED != 0 { 6 } else { 7 } }
+    if flags(b) & CHAINED != 0 { 6 } else { 7 }
 }
 /// A cache hint for `p` (`_mm_prefetch`); a no-op on other targets and under Miri. A prefetch
 /// never faults, whatever the address.
@@ -184,7 +299,49 @@ impl HashTable {
             seed: RandomState::new(),
             policy: ResizePolicy::Allow,
             pause: 0,
+            #[cfg(feature = "snapshot-thread")]
+            snapshot_seq: None,
         }
+    }
+    #[cfg(feature = "snapshot-thread")]
+    fn seq_guard(&self, table: usize, index: usize) -> Option<SeqGuard> {
+        let ptr = self.snapshot_seq.as_ref()?.get(table)?.get(index)? as *const AtomicU64;
+        // SAFETY: the side array is live and this is the single executor writer.
+        unsafe { (*ptr).fetch_add(1, Ordering::SeqCst) };
+        Some(SeqGuard(ptr))
+    }
+    #[cfg(not(feature = "snapshot-thread"))]
+    fn seq_guard(&self, _table: usize, _index: usize) -> SeqGuard {
+        SeqGuard
+    }
+    #[cfg(feature = "snapshot-thread")]
+    pub(crate) fn start_snapshot_access(&mut self) -> SnapshotView {
+        assert!(self.snapshot_seq.is_none());
+        self.pause += 1;
+        self.snapshot_seq = Some(std::array::from_fn(|t| {
+            std::iter::repeat_with(|| AtomicU64::new(0))
+                .take(self.tables[t].len())
+                .collect()
+        }));
+        let seq = self.snapshot_seq.as_ref().expect("side array allocated");
+        SnapshotView {
+            buckets: std::array::from_fn(|t| self.tables[t].as_ptr()),
+            sequences: std::array::from_fn(|t| seq[t].as_ptr()),
+            lengths: std::array::from_fn(|t| self.tables[t].len()),
+            rehash_idx: self.rehash_idx,
+        }
+    }
+    #[cfg(feature = "snapshot-thread")]
+    pub(crate) fn end_snapshot_access(&mut self) {
+        assert!(self.snapshot_seq.is_some());
+        self.snapshot_seq = None;
+        self.pause -= 1;
+    }
+    #[cfg(feature = "snapshot-thread")]
+    pub(crate) fn snapshot_metadata_bytes(&self) -> usize {
+        self.snapshot_seq
+            .as_ref()
+            .map_or(0, |arrays| arrays.iter().map(|a| a.len() * 8).sum())
     }
     pub fn len(&self) -> usize {
         self.used[0] + self.used[1]
@@ -264,10 +421,7 @@ impl HashTable {
                 }
                 b = next;
             }
-            // SAFETY: root is a live bucket; clearing the chain flag drops the dangling link.
-            unsafe {
-                (*root).flags &= !CHAINED;
-            }
+            set_flags(root, flags(root) & !CHAINED);
         }
         self.children[t] = 0;
     }
@@ -313,7 +467,7 @@ impl HashTable {
             self.rehash_step();
         }
     }
-    fn locate(&self, key: &[u8], hash: u64) -> Option<*mut *mut u8> {
+    fn locate(&self, key: &[u8], hash: u64) -> Option<(*mut AtomicPtr<u8>, usize, usize)> {
         for t in 0..2 {
             if self.tables[t].is_empty() {
                 continue;
@@ -326,12 +480,12 @@ impl HashTable {
             let mut b = unsafe { self.tables[t].as_ptr().add(idx) as *mut Bucket };
             while !b.is_null() {
                 for pos in 0..capacity(b) {
-                    // SAFETY: pos is valid and presence is checked before entry dereference.
-                    unsafe {
-                        if filled(b, pos) && (*b).hashes[pos] == (hash >> 56) as u8 {
-                            let e = EntryPtr::from_raw((*b).entries[pos]);
+                    if filled(b, pos) && hash_at(b, pos) == (hash >> 56) as u8 {
+                        // SAFETY: the occupied slot contains a live entry.
+                        unsafe {
+                            let e = EntryPtr::from_raw(entry_at(b, pos));
                             if e.key() == key {
-                                return Some(&mut (*b).entries[pos]);
+                                return Some((&raw mut (*b).entries[pos], t, idx));
                             }
                         }
                     }
@@ -371,12 +525,9 @@ impl HashTable {
             let mut b = unsafe { self.tables[t].as_ptr().add(idx) as *mut Bucket };
             while !b.is_null() {
                 for pos in 0..capacity(b) {
-                    // SAFETY: pos is valid; only bucket words are read.
-                    unsafe {
-                        if filled(b, pos) && (*b).hashes[pos] == (hash >> 56) as u8 {
-                            prefetch((*b).entries[pos]);
-                            return;
-                        }
+                    if filled(b, pos) && hash_at(b, pos) == (hash >> 56) as u8 {
+                        prefetch(entry_at(b, pos));
+                        return;
                     }
                 }
                 b = child(b);
@@ -385,34 +536,34 @@ impl HashTable {
     }
     pub fn get(&mut self, key: &[u8]) -> Option<EntryPtr> {
         self.step_on_read();
-        let p = self.locate(key, self.hash(key))?;
+        let (p, _, _) = self.locate(key, self.hash(key))?;
         // SAFETY: locate returns an occupied slot holding a live entry.
-        Some(unsafe { EntryPtr::from_raw(*p) })
+        Some(unsafe { EntryPtr::from_raw((*p).load(BUCKET_ORDER)) })
     }
     pub fn find_ref(&mut self, key: &[u8]) -> Option<FindRef<'_>> {
         self.step_on_read();
-        let p = self.locate(key, self.hash(key))?;
+        let (slot, table_index, root_index) = self.locate(key, self.hash(key))?;
         self.pause += 1;
         Some(FindRef {
             table: self,
-            slot: p,
+            slot,
+            table_index,
+            root_index,
             active: true,
         })
     }
     fn insert_hashed(&mut self, e: EntryPtr, hash: u64) {
         let t = if self.rehashing() { 1 } else { 0 };
         let idx = hash as usize & (self.tables[t].len() - 1);
+        let _guard = self.seq_guard(t, idx);
         // SAFETY: table exists and bucket pointer remains stable until a resize starts.
         let mut b = unsafe { self.tables[t].as_mut_ptr().add(idx) };
         loop {
             for pos in 0..capacity(b) {
                 if !filled(b, pos) {
-                    // SAFETY: vacant slot in a live bucket.
-                    unsafe {
-                        (*b).entries[pos] = e.as_ptr();
-                        (*b).hashes[pos] = (hash >> 56) as u8;
-                        (*b).flags |= 1 << pos;
-                    }
+                    set_entry(b, pos, e.as_ptr());
+                    set_hash(b, pos, (hash >> 56) as u8);
+                    set_flags(b, flags(b) | 1 << pos);
                     self.used[t] += 1;
                     return;
                 }
@@ -420,14 +571,12 @@ impl HashTable {
             let next = child(b);
             if next.is_null() {
                 let next = Box::into_raw(Box::new(Bucket::default()));
-                // SAFETY: a full unchained bucket has slot 6 occupied; move it to child slot 0.
-                unsafe {
-                    (*next).entries[0] = (*b).entries[6];
-                    (*next).hashes[0] = (*b).hashes[6];
-                    (*next).flags |= 1;
-                    (*b).entries[6] = next.cast();
-                    (*b).flags = ((*b).flags & !(1 << 6)) | CHAINED;
-                }
+                // A full unchained bucket has slot 6 occupied; move it to child slot 0.
+                set_entry(next, 0, entry_at(b, 6));
+                set_hash(next, 0, hash_at(b, 6));
+                set_flags(next, flags(next) | 1);
+                set_entry(b, 6, next.cast());
+                set_flags(b, (flags(b) & !(1 << 6)) | CHAINED);
                 self.children[t] += 1;
                 b = next;
             } else {
@@ -444,7 +593,12 @@ impl HashTable {
         self.expand_if_needed();
         self.insert_hashed(e, self.hash(e.key()));
     }
-    fn remove_hashed(&mut self, key: &[u8], hash: u64) -> Option<EntryPtr> {
+    fn remove_hashed<F: FnOnce(EntryPtr)>(
+        &mut self,
+        key: &[u8],
+        hash: u64,
+        on_remove: F,
+    ) -> Option<EntryPtr> {
         for t in 0..2 {
             if self.tables[t].is_empty() {
                 continue;
@@ -453,21 +607,23 @@ impl HashTable {
             if t == 0 && self.rehash_idx.is_some_and(|i| idx < i) {
                 continue;
             }
+            let _guard = self.seq_guard(t, idx);
             // SAFETY: valid bucket in a live table.
             let root = unsafe { self.tables[t].as_mut_ptr().add(idx) };
             let mut b = root;
             while !b.is_null() {
                 for pos in 0..capacity(b) {
-                    // SAFETY: occupied slot points to live entry.
-                    unsafe {
-                        if filled(b, pos) && (*b).hashes[pos] == (hash >> 56) as u8 {
-                            let e = EntryPtr::from_raw((*b).entries[pos]);
+                    if filled(b, pos) && hash_at(b, pos) == (hash >> 56) as u8 {
+                        // SAFETY: the occupied slot contains a live entry.
+                        unsafe {
+                            let e = EntryPtr::from_raw(entry_at(b, pos));
                             if e.key() == key {
-                                (*b).flags &= !(1 << pos);
+                                set_flags(b, flags(b) & !(1 << pos));
                                 self.used[t] -= 1;
                                 if self.pause == 0 {
                                     self.compact(root, b, pos, t);
                                 }
+                                on_remove(e);
                                 return Some(e);
                             }
                         }
@@ -488,40 +644,52 @@ impl HashTable {
         {
             let last_pos = (0..capacity(last)).rev().find(|&i| filled(last, i));
             if let Some(i) = last_pos {
-                // SAFETY: last slot is live, hole is vacant, and both buckets belong to table.
-                unsafe {
-                    (*hole).entries[pos] = (*last).entries[i];
-                    (*hole).hashes[pos] = (*last).hashes[i];
-                    (*hole).flags |= 1 << pos;
-                    (*last).flags &= !(1 << i);
-                }
+                set_entry(hole, pos, entry_at(last, i));
+                set_hash(hole, pos, hash_at(last, i));
+                set_flags(hole, flags(hole) | 1 << pos);
+                set_flags(last, flags(last) & !(1 << i));
             }
         }
         if !before.is_null() {
-            // SAFETY: last is a boxed child with no more than one remaining entry after removal.
-            unsafe {
-                let remaining = (0..7).find(|&i| filled(last, i));
-                if ((*last).flags & 0x7f).count_ones() <= 1 {
-                    (*before).flags &= !CHAINED;
-                    if let Some(i) = remaining {
-                        (*before).entries[6] = (*last).entries[i];
-                        (*before).hashes[6] = (*last).hashes[i];
-                        (*before).flags |= 1 << 6;
-                    }
-                    drop(Box::from_raw(last));
-                    self.children[t] -= 1;
+            let remaining = (0..7).find(|&i| filled(last, i));
+            if (flags(last) & 0x7f).count_ones() <= 1 {
+                set_flags(before, flags(before) & !CHAINED);
+                if let Some(i) = remaining {
+                    set_entry(before, 6, entry_at(last, i));
+                    set_hash(before, 6, hash_at(last, i));
+                    set_flags(before, flags(before) | 1 << 6);
                 }
+                // SAFETY: last is a boxed child no longer linked from its parent.
+                unsafe {
+                    drop(Box::from_raw(last));
+                }
+                self.children[t] -= 1;
             }
         }
     }
     pub fn remove(&mut self, key: &[u8]) -> Option<EntryPtr> {
+        self.remove_with(key, |_| {})
+    }
+    pub(crate) fn remove_with<F: FnOnce(EntryPtr)>(
+        &mut self,
+        key: &[u8],
+        on_remove: F,
+    ) -> Option<EntryPtr> {
         self.step_on_read();
         self.step_on_write();
-        let e = self.remove_hashed(key, self.hash(key));
+        let e = self.remove_hashed(key, self.hash(key), on_remove);
         if e.is_some() {
             self.shrink_if_needed();
         }
         e
+    }
+    #[cfg(feature = "snapshot-thread")]
+    pub(crate) fn hard_expand_needed(&self) -> bool {
+        let cap = self.tables[0].len() * 7;
+        self.policy == ResizePolicy::Forbid
+            && !self.rehashing()
+            && cap > 0
+            && (self.len() + 1) > cap * 5
     }
     pub fn rehash_step(&mut self) -> bool {
         let Some(idx) = self.rehash_idx else {
@@ -539,11 +707,9 @@ impl HashTable {
         let mut b = unsafe { self.tables[0].as_mut_ptr().add(idx) };
         loop {
             for pos in 0..capacity(b) {
-                // SAFETY: occupied slots point to live entries.
-                unsafe {
-                    if filled(b, pos) {
-                        entries.push(EntryPtr::from_raw((*b).entries[pos]));
-                    }
+                if filled(b, pos) {
+                    // SAFETY: occupied slot points to a live entry.
+                    entries.push(unsafe { EntryPtr::from_raw(entry_at(b, pos)) });
                 }
             }
             let next = child(b);
@@ -597,11 +763,9 @@ impl HashTable {
         let mut b = unsafe { self.tables[table].as_ptr().add(idx) as *mut Bucket };
         while !b.is_null() {
             for pos in 0..capacity(b) {
-                // SAFETY: occupied slot contains a live entry.
-                unsafe {
-                    if filled(b, pos) {
-                        out.push(EntryPtr::from_raw((*b).entries[pos]));
-                    }
+                if filled(b, pos) {
+                    // SAFETY: occupied slot contains a live entry.
+                    out.push(unsafe { EntryPtr::from_raw(entry_at(b, pos)) });
                 }
             }
             b = child(b);
@@ -686,15 +850,22 @@ impl Drop for HashTable {
 
 pub(crate) struct FindRef<'a> {
     table: &'a mut HashTable,
-    slot: *mut *mut u8,
+    slot: *mut AtomicPtr<u8>,
+    table_index: usize,
+    root_index: usize,
     active: bool,
 }
 impl FindRef<'_> {
-    pub fn replace(mut self, new: EntryPtr) {
+    pub fn replace(self, new: EntryPtr) {
+        self.replace_with(new, || {});
+    }
+    pub fn replace_with(mut self, new: EntryPtr, on_replace: impl FnOnce()) {
+        let _guard = self.table.seq_guard(self.table_index, self.root_index);
         // SAFETY: the exclusive table borrow and pause keep this occupied slot stable.
         unsafe {
-            *self.slot = new.as_ptr();
+            (*self.slot).store(new.as_ptr(), BUCKET_ORDER);
         }
+        on_replace();
         self.table.pause -= 1;
         self.active = false;
     }
@@ -712,19 +883,13 @@ mod dismiss_tests {
     use super::*;
     #[test]
     fn zero_bucket_is_empty() {
-        // SAFETY: all-zero is a valid Bucket (integers and null raw pointers).
+        // SAFETY: zero is the valid empty representation of both atomic words and pointers.
         let zero: Bucket = unsafe { std::mem::zeroed() };
         let d = Bucket::default();
-        // SAFETY: Bucket is plain old data (u8s and raw pointers), 64 bytes.
-        let (a, b) = unsafe {
-            (
-                std::mem::transmute::<Bucket, [u8; 64]>(zero),
-                std::mem::transmute::<Bucket, [u8; 64]>(d),
-            )
-        };
-        assert_eq!(a, [0u8; 64]);
-        assert_eq!(b, [0u8; 64]);
-        assert_eq!(zero.flags, 0);
+        assert_eq!(flags(&zero), 0);
+        assert_eq!(flags(&d), 0);
+        assert!((0..7).all(|i| entry_at(&zero, i).is_null()));
+        assert!((0..7).all(|i| entry_at(&d, i).is_null()));
         assert!(child(&zero as *const Bucket as *mut Bucket).is_null());
         assert!(!filled(&zero, 0));
     }
