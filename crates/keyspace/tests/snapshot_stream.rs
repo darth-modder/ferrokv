@@ -1193,11 +1193,8 @@ fn writer_bytes_counter_matches_file_size() {
     let (sink, handle) = writer_rdb(&path, 1 << 20, counts, None).expect("writer");
     db.start_snapshot(sink);
     db.finish_snapshot();
-    while !handle.is_finished() {
-        std::thread::yield_now();
-    }
-    let written = handle.written_bytes();
-    handle.wait().expect("write complete");
+    let (result, written) = handle.wait_counted();
+    result.expect("write complete");
     assert_eq!(written as u64, std::fs::metadata(&path).unwrap().len());
     std::fs::remove_file(path).expect("remove snapshot");
 }

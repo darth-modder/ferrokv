@@ -170,8 +170,9 @@ impl Server {
         if run.traversal_done && run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
             let mut run = self.snapshot.take().expect("active snapshot");
             let handle = run.handle.take().expect("writer handle");
-            self.snapshot_writer_bytes_done += handle.written_bytes() as u64;
-            let ok = handle.wait().is_ok() && !run.cancelled.get();
+            let (result, written) = handle.wait_counted();
+            self.snapshot_writer_bytes_done += written as u64;
+            let ok = result.is_ok() && !run.cancelled.get();
             self.rdb_last_bgsave_ok = ok;
             self.rdb_last_bgsave_time_sec = run.started.elapsed().as_secs() as i64;
             if ok {

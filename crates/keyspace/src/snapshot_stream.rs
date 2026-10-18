@@ -486,7 +486,16 @@ impl StreamHandle {
     pub fn failed(&self) -> bool {
         self.shared.is_failed()
     }
-    pub fn wait(mut self) -> io::Result<()> {
+    pub fn wait(self) -> io::Result<()> {
+        self.wait_counted().0
+    }
+    /// Join the writer and return its outcome with the bytes it wrote. Reading the counter
+    /// after the join makes the final value (including the trailer) visible.
+    pub fn wait_counted(mut self) -> (io::Result<()>, usize) {
+        let outcome = self.join_writer();
+        (outcome, self.shared.written.load(Ordering::Relaxed))
+    }
+    fn join_writer(&mut self) -> io::Result<()> {
         let thread = self.thread.take().expect("writer thread");
         let mut outcome = thread
             .join()
