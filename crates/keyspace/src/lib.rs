@@ -75,6 +75,14 @@ struct Snapshot {
     prior_policy: ResizePolicy,
 }
 
+/// Result of [`Db::lookup_unless_due`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lookup {
+    Missing,
+    Due,
+    Hit(Vec<u8>),
+}
+
 pub struct Db {
     db_index: u32,
     keys: HashTable,
@@ -110,6 +118,35 @@ impl Db {
     pub fn set_policy(&mut self, policy: ResizePolicy) {
         self.keys.set_policy(policy);
         self.expires.set_policy(policy);
+    }
+    /// `expireIfNeeded()` probe and read in one table lookup (the two used to be two lookups
+    /// of the same key): a missing key, a key whose deadline `is_due` (the caller then runs
+    /// its own deletion path), or the value, with the LRU word refreshed when `touch`.
+    // port of valkey-9.1.2 db.c:lookupKey (expireIfNeeded after the single dictFind)
+    pub fn lookup_unless_due(
+        &mut self,
+        key: &[u8],
+        touch: bool,
+        is_due: impl FnOnce(i64) -> bool,
+    ) -> Lookup {
+        let Some(entry) = self.keys.get(key) else {
+            return Lookup::Missing;
+        };
+        if entry.expire().is_some_and(is_due) {
+            return Lookup::Due;
+        }
+        if touch {
+            entry.set_lru(lru_clock());
+        }
+        Lookup::Hit(entry.value())
+    }
+    /// Prefetch stage 1 for a key about to be looked up; returns the hash for `prefetch_entry`.
+    pub fn prefetch_bucket(&self, key: &[u8]) -> u64 {
+        self.keys.prefetch_bucket(key)
+    }
+    /// Prefetch stage 2, see `HashTable::prefetch_entry`.
+    pub fn prefetch_entry(&self, hash: u64) {
+        self.keys.prefetch_entry(hash)
     }
     pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         self.keys.get(key).map(EntryPtr::value)
@@ -608,6 +645,53 @@ pub struct Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lookup_unless_due_matches_expire_then_get() {
+        let mut db = Db::new();
+        db.set(b"plain", b"v", None);
+        db.set(b"later", b"w", Some(2_000));
+        db.set(b"gone", b"x", Some(500));
+        let due = |deadline: i64| deadline <= 1_000;
+        assert_eq!(
+            db.lookup_unless_due(b"plain", true, due),
+            Lookup::Hit(b"v".to_vec())
+        );
+        assert_eq!(
+            db.lookup_unless_due(b"later", false, due),
+            Lookup::Hit(b"w".to_vec())
+        );
+        assert_eq!(db.lookup_unless_due(b"gone", true, due), Lookup::Due);
+        assert_eq!(db.lookup_unless_due(b"nope", true, due), Lookup::Missing);
+        // Due is a probe only: the key is still there for the caller's deletion path.
+        assert_eq!(db.get(b"gone"), Some(b"x".to_vec()));
+    }
+
+    #[test]
+    fn prefetch_is_a_pure_hint_on_empty_growing_and_chained_tables() {
+        let mut db = Db::new();
+        // Empty table: no bucket array yet.
+        let hash = db.prefetch_bucket(b"missing");
+        db.prefetch_entry(hash);
+        // Enough keys to grow and to rehash incrementally, with chained buckets.
+        let keys: Vec<Vec<u8>> = (0..3000).map(|i| format!("key:{i}").into_bytes()).collect();
+        for (i, key) in keys.iter().enumerate() {
+            db.set(key, b"v", None);
+            if i % 7 == 0 {
+                let hash = db.prefetch_bucket(key);
+                db.prefetch_entry(hash);
+            }
+        }
+        for key in &keys {
+            let hash = db.prefetch_bucket(key);
+            db.prefetch_entry(hash);
+            assert_eq!(db.get(key), Some(b"v".to_vec()));
+        }
+        let hash = db.prefetch_bucket(b"absent");
+        db.prefetch_entry(hash);
+        assert_eq!(db.get(b"absent"), None);
+        assert_eq!(db.len(), keys.len());
+    }
+
     #[test]
     fn scan_expiring_skips_persistent_keys_and_returns_deadlines() {
         let mut db = Db::new();
