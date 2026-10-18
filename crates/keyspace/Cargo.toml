@@ -16,6 +16,7 @@ mimalloc = ["alloc-acct/mimalloc"]
 # Test-only fault-injection hooks on StreamHandle; enabled for this crate's own tests via
 # the self dev-dependency below, never in a normal build.
 test-hooks = []
+snapshot-thread = []
 
 [dependencies]
 alloc-acct = { path = "../alloc-acct" }
@@ -24,11 +25,18 @@ hashbrown = "0.17"
 libc = "0.2"
 hdrhistogram = "7.5"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
 [dev-dependencies]
 proptest = "1.7"
+loom = "0.7.2"
 # Enable the test-only hooks when building this crate's tests/benches, without exposing
 # them in production builds.
 keyspace = { path = ".", features = ["test-hooks"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [[bin]]
 name = "p0_4_mem"
