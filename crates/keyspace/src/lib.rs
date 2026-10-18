@@ -151,6 +151,13 @@ impl Db {
         }
         self.snapshot.as_ref().map_or(0, |s| s.epoch)
     }
+    fn lru_needs_cas(&self) -> bool {
+        #[cfg(feature = "snapshot-thread")]
+        if self.thread_snapshot.is_some() {
+            return true;
+        }
+        self.snapshot.is_some()
+    }
     #[cfg(feature = "snapshot-thread")]
     pub fn start_thread_snapshot(
         &mut self,
@@ -222,7 +229,7 @@ impl Db {
             return Lookup::Due;
         }
         if touch {
-            entry.set_lru(lru_clock(), self.snapshot.is_some());
+            entry.set_lru(lru_clock(), self.lru_needs_cas());
         }
         Lookup::Hit(entry.value())
     }
@@ -240,7 +247,7 @@ impl Db {
     /// Read a value and refresh its LRU word (`lookupKey()` without `LOOKUP_NOTOUCH`).
     pub fn get_touch(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         let entry = self.keys.get(key)?;
-        entry.set_lru(lru_clock(), self.snapshot.is_some());
+        entry.set_lru(lru_clock(), self.lru_needs_cas());
         Some(entry.value())
     }
     /// The LRU word of a key (`robj->lru`).
@@ -865,6 +872,12 @@ mod thread_snapshot_tests {
         let view = db.start_thread_snapshot(control.clone());
         let reader = snapshot_thread::spawn(vec![view], control, None).unwrap();
         entered_rx.recv().unwrap();
+        assert!(db.lru_needs_cas());
+        assert_eq!(db.get_touch(b"k"), Some(b"before".to_vec()));
+        assert!(matches!(
+            db.lookup_unless_due(b"k", true, |_| false),
+            Lookup::Hit(_)
+        ));
         db.set(b"k", b"after", None);
         release_tx.send(()).unwrap();
         while !reader.is_scan_done() {
