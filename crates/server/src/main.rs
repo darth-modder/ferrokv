@@ -1,3 +1,5 @@
+// Copyright (c) 2006-2020, Redis Ltd. All rights reserved.
+// Copyright (c) 2024-present, Valkey contributors. All rights reserved.
 #![forbid(unsafe_code)]
 
 use bigdecimal::{BigDecimal, RoundingMode};
@@ -13,9 +15,11 @@ mod network;
 mod propagation;
 mod protocol;
 mod sds_model;
+mod snapshot;
 
 use command_table::{CommandInfo, CommandName, lookup_command_info};
 use keyspace::KvStore;
+use keyspace::snapshot_stream::rdb_length;
 use keyspace::{Encoding, SdsState, StrKind};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token};
@@ -115,6 +119,15 @@ struct Server {
     fixture_types: HashMap<(u32, Vec<u8>), &'static str>,
     aof: Option<aof::Aof>,
     loading: bool,
+    snapshot: Option<snapshot::SnapshotRun>,
+    snapshot_dir: std::path::PathBuf,
+    snapshot_writer_cpu: Option<usize>,
+    snapshot_slice_us: u64,
+    rdb_last_save_time: i64,
+    rdb_last_bgsave_ok: bool,
+    rdb_last_bgsave_time_sec: i64,
+    rdb_saves: u64,
+    rdb_changes_since_last_save: u64,
 }
 fn main() -> io::Result<()> {
     network::run()
@@ -335,21 +348,6 @@ fn format_long_double(value: X87DoubleExtended) -> String {
         .with_scale_round(17, RoundingMode::HalfEven)
         .normalized();
     trim_float_zeros(rounded.to_plain_string())
-}
-
-fn rdb_length(out: &mut Vec<u8>, length: usize) {
-    if length < 1 << 6 {
-        out.push(length as u8);
-    } else if length < 1 << 14 {
-        out.push(0x40 | ((length >> 8) as u8 & 0x3f));
-        out.push(length as u8);
-    } else if length <= u32::MAX as usize {
-        out.push(0x80);
-        out.extend_from_slice(&(length as u32).to_be_bytes());
-    } else {
-        out.push(0x81);
-        out.extend_from_slice(&(length as u64).to_be_bytes());
-    }
 }
 
 fn lzf_compress(input: &[u8]) -> Vec<u8> {
@@ -803,6 +801,30 @@ mod tests {
             ),
             integer(1)
         );
+    }
+
+    #[test]
+    fn bgsave_writes_one_rdb_with_multiple_databases() {
+        let mut server = Server::new();
+        let dir = std::env::temp_dir().join(format!("ferrokv-rdb-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        server.snapshot_dir = dir.clone();
+        server.store.db(0).unwrap().set(b"a", b"one", None);
+        server.store.db(2).unwrap().set(b"b", b"two", None);
+        server.start_bgsave().unwrap();
+        for _ in 0..100_000 {
+            server.snapshot_tick(false);
+            if server.snapshot.is_none() {
+                break;
+            }
+        }
+        assert!(server.snapshot.is_none());
+        assert!(server.rdb_last_bgsave_ok);
+        assert_eq!(server.rdb_saves, 1);
+        let bytes = std::fs::read(dir.join("dump.rdb")).unwrap();
+        assert!(bytes.starts_with(b"VALKEY080"));
+        assert!(bytes.windows(5).any(|w| w == [0xfe, 2, 0xfb, 1, 0]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,0 +1,191 @@
+// Copyright (c) 2006-2020, Redis Ltd. All rights reserved.
+// Copyright (c) 2024-present, Valkey contributors. All rights reserved.
+use super::*;
+use keyspace::snapshot_stream::{StreamHandle, writer_rdb};
+use keyspace::{Record, SnapshotSink, ValueRef};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+pub(super) struct SnapshotRun {
+    sink: Rc<RefCell<Box<dyn SnapshotSink>>>,
+    cancelled: Rc<Cell<bool>>,
+    handle: Option<StreamHandle>,
+    dbs: Vec<u32>,
+    next_db: usize,
+    started: Instant,
+    traversal_done: bool,
+    changes_at_start: u64,
+    total: usize,
+}
+
+struct DbSink {
+    shared: Rc<RefCell<Box<dyn SnapshotSink>>>,
+    cancelled: Rc<Cell<bool>>,
+}
+impl SnapshotSink for DbSink {
+    fn record(&mut self, record: Record) {
+        self.shared.borrow_mut().record(record);
+    }
+    fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
+        self.shared.borrow_mut().record_raw(db, key, value, expire);
+    }
+    fn backpressured(&self) -> bool {
+        self.shared.borrow().backpressured()
+    }
+    fn failed(&self) -> bool {
+        self.cancelled.get() || self.shared.borrow().failed()
+    }
+    fn finish(&mut self, success: bool) {
+        if !success {
+            self.cancelled.set(true);
+        }
+    }
+}
+
+impl Server {
+    // port of valkey-9.1.2 rdb.c:bgsaveCommand
+    pub(super) fn bgsave_command(&mut self, args: &[Vec<u8>]) -> Vec<u8> {
+        if args.len() != 1 {
+            return syntax();
+        }
+        if self.snapshot_active() {
+            return err(b"ERR Background save already in progress");
+        }
+        match self.start_bgsave() {
+            Ok(()) => simple(b"Background saving started"),
+            Err(_) => err(b"ERR Background save failed"),
+        }
+    }
+    // port of valkey-9.1.2 rdb.c:bgsaveCommand (scheme-C traversal replaces fork)
+    pub(super) fn start_bgsave(&mut self) -> io::Result<()> {
+        if self.snapshot.is_some() {
+            return Err(io::Error::other("Background save already in progress"));
+        }
+        let filename = self
+            .config
+            .get(b"dbfilename".as_slice())
+            .map_or("dump.rdb".into(), |v| {
+                String::from_utf8_lossy(v).into_owned()
+            });
+        let path = self.snapshot_dir.join(filename);
+        let mut counts = [(0, 0); DB_COUNT];
+        let mut dbs = Vec::new();
+        for (index, count) in counts.iter_mut().enumerate() {
+            let db = self.store.db(index as u32).expect("database index");
+            *count = (db.len(), db.expire_count());
+            if !db.is_empty() {
+                dbs.push(index as u32);
+            }
+        }
+        let (sink, handle) = writer_rdb(path, 8 * 1024 * 1024, counts, self.snapshot_writer_cpu)?;
+        let shared = Rc::new(RefCell::new(sink));
+        let cancelled = Rc::new(Cell::new(false));
+        for &db in &dbs {
+            self.store
+                .db(db)
+                .expect("database index")
+                .start_snapshot(Box::new(DbSink {
+                    shared: shared.clone(),
+                    cancelled: cancelled.clone(),
+                }));
+        }
+        self.snapshot = Some(SnapshotRun {
+            sink: shared,
+            cancelled,
+            handle: Some(handle),
+            dbs,
+            next_db: 0,
+            started: Instant::now(),
+            traversal_done: false,
+            changes_at_start: self.rdb_changes_since_last_save,
+            total: counts.iter().map(|(keys, _)| keys).sum(),
+        });
+        Ok(())
+    }
+
+    pub(super) fn snapshot_tick(&mut self, idle: bool) {
+        let Some(run) = self.snapshot.as_mut() else {
+            return;
+        };
+        if run.cancelled.get() || run.sink.borrow().failed() {
+            for &db in &run.dbs {
+                self.store.db(db).expect("database index").abort_snapshot();
+            }
+            run.sink.borrow_mut().finish(false);
+            run.traversal_done = true;
+        }
+        if !run.traversal_done && run.next_db < run.dbs.len() {
+            let index = run.dbs[run.next_db];
+            let db = self.store.db(index).expect("database index");
+            if !db.snapshot_backpressured() {
+                let budget = if idle { 200 } else { self.snapshot_slice_us };
+                let active =
+                    db.snapshot_step_slice(Instant::now() + Duration::from_micros(budget), 3);
+                if !active {
+                    if run.cancelled.get() || run.sink.borrow().failed() {
+                        for &db in &run.dbs {
+                            self.store.db(db).expect("database index").abort_snapshot();
+                        }
+                        run.sink.borrow_mut().finish(false);
+                        run.traversal_done = true;
+                    } else {
+                        drop(db.finish_snapshot());
+                        run.next_db += 1;
+                    }
+                }
+            }
+        }
+        if !run.traversal_done && run.next_db == run.dbs.len() {
+            run.sink.borrow_mut().finish(true);
+            run.traversal_done = true;
+        }
+        if run.traversal_done && run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
+            let mut run = self.snapshot.take().expect("active snapshot");
+            let ok =
+                run.handle.take().expect("writer handle").wait().is_ok() && !run.cancelled.get();
+            self.rdb_last_bgsave_ok = ok;
+            self.rdb_last_bgsave_time_sec = run.started.elapsed().as_secs() as i64;
+            if ok {
+                self.rdb_last_save_time = unix_ms() / 1000;
+                self.rdb_saves += 1;
+                self.rdb_changes_since_last_save = self
+                    .rdb_changes_since_last_save
+                    .saturating_sub(run.changes_at_start);
+            }
+        }
+    }
+
+    // port of valkey-9.1.2 rdb.c:saveCommand (synchronous scheme-C traversal)
+    pub(super) fn save_rdb(&mut self) -> io::Result<()> {
+        self.start_bgsave()?;
+        while self.snapshot.is_some() {
+            self.snapshot_tick(true);
+            if self.snapshot.as_ref().is_some_and(|run| run.traversal_done) {
+                std::thread::yield_now();
+            }
+        }
+        if self.rdb_last_bgsave_ok {
+            Ok(())
+        } else {
+            Err(io::Error::other("RDB save failed"))
+        }
+    }
+
+    pub(super) fn snapshot_active(&self) -> bool {
+        self.snapshot.is_some()
+    }
+    pub(super) fn snapshot_processed(&self) -> usize {
+        self.snapshot
+            .as_ref()
+            .and_then(|r| r.handle.as_ref())
+            .map_or(0, StreamHandle::recorded_keys)
+    }
+    pub(super) fn snapshot_total(&self) -> usize {
+        self.snapshot.as_ref().map_or(0, |r| r.total)
+    }
+    pub(super) fn snapshot_seconds(&self) -> i64 {
+        self.snapshot
+            .as_ref()
+            .map_or(-1, |r| r.started.elapsed().as_secs() as i64)
+    }
+}

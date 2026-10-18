@@ -1,3 +1,5 @@
+// Copyright (c) 2006-2020, Redis Ltd. All rights reserved.
+// Copyright (c) 2024-present, Valkey contributors. All rights reserved.
 use super::aof::{Aof, FsyncPolicy, Options};
 use super::propagation;
 use super::{
@@ -55,6 +57,9 @@ pub(super) fn run() -> io::Result<()> {
     let mut addr: SocketAddr = "127.0.0.1:6379".parse().unwrap();
     let mut aof_options = Options::default();
     let mut appendonly = false;
+    let mut dbfilename = String::from("dump.rdb");
+    let mut snapshot_slice_us = 20;
+    let mut snapshot_writer_cpu = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -71,6 +76,49 @@ pub(super) fn run() -> io::Result<()> {
                 if let Some(path) = it.next() {
                     aof_options.dir = path.into();
                 }
+            }
+            "--dbfilename" => {
+                dbfilename = it.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "dbfilename needs a value")
+                })?;
+            }
+            "--rdbcompression" => {
+                if !it.next().is_some_and(|v| v.eq_ignore_ascii_case("no")) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "rdbcompression only supports no",
+                    ));
+                }
+            }
+            "--rdbchecksum" => {
+                if !it.next().is_some_and(|v| v.eq_ignore_ascii_case("yes")) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "rdbchecksum must be yes",
+                    ));
+                }
+            }
+            "--snapshot-slice-us" => {
+                let Some(value) = it
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|v| *v > 0)
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid snapshot-slice-us",
+                    ));
+                };
+                snapshot_slice_us = value;
+            }
+            "--snapshot-writer-cpu" => {
+                let Some(value) = it.next().and_then(|v| v.parse::<usize>().ok()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid snapshot-writer-cpu",
+                    ));
+                };
+                snapshot_writer_cpu = Some(value);
             }
             "--appendonly" => {
                 appendonly = it
@@ -121,6 +169,16 @@ pub(super) fn run() -> io::Result<()> {
         }
     }
     let mut server = Server::new();
+    server.snapshot_dir = aof_options.dir.clone();
+    server
+        .config
+        .insert(b"dbfilename".to_vec(), dbfilename.into_bytes());
+    server.snapshot_slice_us = snapshot_slice_us;
+    server.config.insert(
+        b"snapshot-slice-us".to_vec(),
+        snapshot_slice_us.to_string().into_bytes(),
+    );
+    server.snapshot_writer_cpu = snapshot_writer_cpu;
     server.port = addr.port();
     server.capture_propagation = false;
     for (name, value) in [
@@ -163,11 +221,19 @@ pub(super) fn run() -> io::Result<()> {
     let mut events = Events::with_capacity(1024);
     let mut client_interests = HashMap::new();
     loop {
-        poll.poll(&mut events, Some(Duration::from_millis(100)))?;
+        poll.poll(
+            &mut events,
+            Some(if server.snapshot_active() {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(100)
+            }),
+        )?;
         let ready: Vec<_> = events
             .iter()
             .map(|e| (e.token(), e.is_readable(), e.is_writable()))
             .collect();
+        let idle = ready.is_empty();
         for (token, rd, _) in ready {
             if token == Token(0) {
                 loop {
@@ -291,6 +357,7 @@ pub(super) fn run() -> io::Result<()> {
         // Phase 3 ordering: consume every ready client, cross one durability
         // barrier, then release queued replies to all clients.
         server.durability();
+        server.snapshot_tick(idle);
         let client_tokens: Vec<_> = server.clients.keys().copied().collect();
         for id in client_tokens {
             let Some(mut c) = server.clients.remove(&id) else {

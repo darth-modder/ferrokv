@@ -3,6 +3,9 @@ pub(super) const COMMAND_NAMES: &[&str] = &[
     "echo",
     "quit",
     "shutdown",
+    "bgsave",
+    "save",
+    "lastsave",
     "sync",
     "psync",
     "select",
@@ -81,6 +84,7 @@ pub(super) const COMMAND_NAMES: &[&str] = &[
 // pinned Valkey 9.1.2 src/commands/*.json (c->cmd->arity in server.c:commandCheckArity).
 pub(super) const COMMAND_ARITY: &[(&str, i32)] = &[
     ("append", 3),
+    ("bgsave", -1),
     ("client", -2),
     ("client|caching", 3),
     ("client|capa", -3),
@@ -156,6 +160,7 @@ pub(super) const COMMAND_ARITY: &[(&str, i32)] = &[
     ("info", -1),
     ("keys", 2),
     ("lcs", -3),
+    ("lastsave", 1),
     ("lpush", -3),
     ("lrange", 4),
     ("memory", -2),
@@ -192,6 +197,7 @@ pub(super) const COMMAND_ARITY: &[(&str, i32)] = &[
     ("restore", -4),
     ("rpop", -2),
     ("rpush", -3),
+    ("save", 1),
     ("sadd", -3),
     ("scan", -2),
     ("select", 2),

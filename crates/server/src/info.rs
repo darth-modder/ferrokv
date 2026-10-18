@@ -1,3 +1,5 @@
+// Copyright (c) 2006-2020, Redis Ltd. All rights reserved.
+// Copyright (c) 2024-present, Valkey contributors. All rights reserved.
 use super::*;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
@@ -238,6 +240,50 @@ impl Server {
         let mut info = format!(
             "# Persistence\r\nloading:{loading}\r\nasync_loading:0\r\ncurrent_cow_peak:0\r\ncurrent_cow_size:0\r\ncurrent_cow_size_age:0\r\ncurrent_fork_perc:0.00\r\ncurrent_save_keys_processed:0\r\ncurrent_save_keys_total:0\r\nrdb_changes_since_last_save:0\r\nrdb_bgsave_in_progress:0\r\nrdb_last_save_time:{start_secs}\r\nrdb_last_bgsave_status:ok\r\nrdb_last_bgsave_time_sec:-1\r\nrdb_current_bgsave_time_sec:-1\r\nrdb_saves:0\r\nrdb_last_cow_size:0\r\nrdb_last_load_keys_expired:0\r\nrdb_last_load_keys_loaded:0\r\naof_enabled:{enabled}\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\naof_last_bgrewrite_status:ok\r\naof_rewrites:0\r\naof_rewrites_consecutive_failures:0\r\naof_last_write_status:{write_status}\r\naof_last_cow_size:0\r\nmodule_fork_in_progress:0\r\nmodule_fork_last_cow_size:0\r\nslot_migration_fork_in_progress:0\r\n"
         );
+        info = info
+            .replace(
+                "current_save_keys_processed:0",
+                &format!("current_save_keys_processed:{}", self.snapshot_processed()),
+            )
+            .replace(
+                "current_save_keys_total:0",
+                &format!("current_save_keys_total:{}", self.snapshot_total()),
+            )
+            .replace(
+                "rdb_changes_since_last_save:0",
+                &format!(
+                    "rdb_changes_since_last_save:{}",
+                    self.rdb_changes_since_last_save
+                ),
+            )
+            .replace(
+                "rdb_bgsave_in_progress:0",
+                &format!(
+                    "rdb_bgsave_in_progress:{}",
+                    u8::from(self.snapshot_active())
+                ),
+            )
+            .replace(
+                &format!("rdb_last_save_time:{start_secs}"),
+                &format!("rdb_last_save_time:{}", self.rdb_last_save_time),
+            )
+            .replace(
+                "rdb_last_bgsave_status:ok",
+                if self.rdb_last_bgsave_ok {
+                    "rdb_last_bgsave_status:ok"
+                } else {
+                    "rdb_last_bgsave_status:err"
+                },
+            )
+            .replace(
+                "rdb_last_bgsave_time_sec:-1",
+                &format!("rdb_last_bgsave_time_sec:{}", self.rdb_last_bgsave_time_sec),
+            )
+            .replace(
+                "rdb_current_bgsave_time_sec:-1",
+                &format!("rdb_current_bgsave_time_sec:{}", self.snapshot_seconds()),
+            )
+            .replace("rdb_saves:0", &format!("rdb_saves:{}", self.rdb_saves));
         if let Some(aof) = &self.aof {
             let _ = write!(
                 info,

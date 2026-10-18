@@ -1,3 +1,5 @@
+// Copyright (c) 2006-2020, Redis Ltd. All rights reserved.
+// Copyright (c) 2024-present, Valkey contributors. All rights reserved.
 //! CONFIG GET / CONFIG SET over a typed parameter table.
 use super::*;
 
@@ -30,10 +32,36 @@ const MAXMEMORY_POLICIES: &[&str] = &[
     "noeviction",
 ];
 const APPENDFSYNC_POLICIES: &[&str] = &["always", "everysec", "no"];
+const RDB_COMPRESSION: &[&str] = &["no"];
+const RDB_CHECKSUM: &[&str] = &["yes"];
 
 // The parameters of the pinned Valkey 9.1.2 `config.c` table (standardConfig static_configs)
 // that this server stores, with their types and bounds.
 const DEFS: &[Def] = &[
+    Def {
+        name: "dbfilename",
+        alias: None,
+        kind: Kind::String,
+        immutable: false,
+    },
+    Def {
+        name: "rdbcompression",
+        alias: None,
+        kind: Kind::Enum(RDB_COMPRESSION),
+        immutable: false,
+    },
+    Def {
+        name: "rdbchecksum",
+        alias: None,
+        kind: Kind::Enum(RDB_CHECKSUM),
+        immutable: false,
+    },
+    Def {
+        name: "snapshot-slice-us",
+        alias: None,
+        kind: Kind::Int(1, 1_000_000),
+        immutable: false,
+    },
     Def {
         name: "databases",
         alias: None,
@@ -403,6 +431,13 @@ impl Server {
         if let Some(hz) = self.config.get(b"hz".as_slice()).and_then(|v| i64v(v)) {
             self.config
                 .insert(b"hz".to_vec(), hz.clamp(1, 500).to_string().into_bytes());
+        }
+        if let Some(slice) = self
+            .config
+            .get(b"snapshot-slice-us".as_slice())
+            .and_then(|v| i64v(v))
+        {
+            self.snapshot_slice_us = slice as u64;
         }
         // port of valkey-9.1.2 config.c:updateAppendFsync
         if let Some(aof) = &mut self.aof

@@ -1,3 +1,5 @@
+// Copyright (c) 2006-2020, Redis Ltd. All rights reserved.
+// Copyright (c) 2024-present, Valkey contributors. All rights reserved.
 use super::*;
 
 // port of valkey-9.1.2 object.c:objectComputeSize (strings)
@@ -72,6 +74,10 @@ impl Server {
                 (b"appendfilename".to_vec(), b"appendonly.aof".to_vec()),
                 (b"aof-load-truncated".to_vec(), b"yes".to_vec()),
                 (b"aof-use-rdb-preamble".to_vec(), b"no".to_vec()),
+                (b"dbfilename".to_vec(), b"dump.rdb".to_vec()),
+                (b"rdbcompression".to_vec(), b"no".to_vec()),
+                (b"rdbchecksum".to_vec(), b"yes".to_vec()),
+                (b"snapshot-slice-us".to_vec(), b"20".to_vec()),
                 (b"hash-max-listpack-entries".to_vec(), b"512".to_vec()),
                 (b"list-max-listpack-size".to_vec(), b"-2".to_vec()),
                 (b"zset-max-listpack-entries".to_vec(), b"128".to_vec()),
@@ -79,10 +85,20 @@ impl Server {
             fixture_types: HashMap::new(),
             aof: None,
             loading: false,
+            snapshot: None,
+            snapshot_dir: std::env::current_dir().unwrap_or_else(|_| ".".into()),
+            snapshot_writer_cpu: None,
+            snapshot_slice_us: 20,
+            rdb_last_save_time: unix_ms() / 1000,
+            rdb_last_bgsave_ok: true,
+            rdb_last_bgsave_time_sec: -1,
+            rdb_saves: 0,
+            rdb_changes_since_last_save: 0,
         }
     }
     // port of valkey-9.1.2 server.c:alsoPropagate
     fn propagate(&mut self, command: Vec<Vec<u8>>) {
+        self.rdb_changes_since_last_save += 1;
         if self.execution_depth > 0 {
             self.pending_propagation
                 .push((self.propagation_db, command));
@@ -445,6 +461,14 @@ impl Server {
                 self.shutdown = true;
                 simple(b"OK")
             }
+            "bgsave" => self.bgsave_command(args),
+            // port of valkey-9.1.2 rdb.c:saveCommand
+            "save" => match self.save_rdb() {
+                Ok(()) => simple(b"OK"),
+                Err(_) => err(b"ERR Save failed"),
+            },
+            // port of valkey-9.1.2 db.c:lastsaveCommand
+            "lastsave" => integer(self.rdb_last_save_time),
             // port of valkey-9.1.2 replication.c:syncCommand
             "sync" | "psync" => {
                 client.replica = true;
