@@ -31,7 +31,7 @@ use resp::{Command, Decoder};
 use rustc_apfloat::ieee::X87DoubleExtended;
 use rustc_apfloat::{Category, Float, Round};
 use sds_model::Sds;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -69,7 +69,7 @@ struct SavedStats {
     hits: u64,
     misses: u64,
     expired_keys: u64,
-    stats: HashMap<&'static str, CommandStats>,
+    stats: HashMap<&'static str, CommandStats, command_table::NameBuildHasher>,
     error_stats: HashMap<Vec<u8>, u64>,
 }
 #[derive(Default)]
@@ -78,6 +78,12 @@ struct CommandStats {
     usec: u64,
     rejected: u64,
     failed: u64,
+}
+#[derive(Clone)]
+enum NativeCollection {
+    List(VecDeque<Vec<u8>>),
+    Set(HashSet<Vec<u8>>),
+    Hash(HashMap<Vec<u8>, Vec<u8>>),
 }
 struct Server {
     store: KvStore,
@@ -94,16 +100,19 @@ struct Server {
     hits: u64,
     misses: u64,
     expired_keys: u64,
-    stats: HashMap<&'static str, CommandStats>,
+    stats: HashMap<&'static str, CommandStats, command_table::NameBuildHasher>,
     error_stats: HashMap<Vec<u8>, u64>,
     propagated: Vec<Vec<Vec<u8>>>,
     capture_propagation: bool,
+    /// Upper bound on clients with `replica` set (decremented when such a client closes).
+    replica_count: usize,
     propagation_db: u32,
     last_propagated_db: Option<u32>,
     pending_propagation: Vec<(u32, Vec<Vec<u8>>)>,
     execution_depth: usize,
     force_transaction: bool,
     now_ms: i64,
+    now_us: i64,
     fsynced_offset: u64,
     shutdown: bool,
     random_counter: u64,
@@ -117,6 +126,7 @@ struct Server {
     active_expire_enabled: bool,
     config: HashMap<Vec<u8>, Vec<u8>>,
     fixture_types: HashMap<(u32, Vec<u8>), &'static str>,
+    native_collections: HashMap<(u32, Vec<u8>), NativeCollection>,
     aof: Option<aof::Aof>,
     loading: bool,
     snapshot: Option<snapshot::SnapshotRun>,
@@ -307,6 +317,13 @@ fn unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
+        .min(i64::MAX as u128) as i64
+}
+fn unix_us() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
         .min(i64::MAX as u128) as i64
 }
 
@@ -707,6 +724,7 @@ fn glob(p: &[u8], v: &[u8]) -> bool {
     }
     p[pi..].iter().all(|byte| *byte == b'*')
 }
+#[cfg(test)]
 fn encode_list(items: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"\0FKTYPE:list\0".to_vec();
     for item in items {

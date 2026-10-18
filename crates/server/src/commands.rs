@@ -32,16 +32,18 @@ impl Server {
             hits: 0,
             misses: 0,
             expired_keys: 0,
-            stats: HashMap::new(),
+            stats: HashMap::default(),
             error_stats: HashMap::new(),
             propagated: Vec::new(),
             capture_propagation: true,
+            replica_count: 0,
             propagation_db: 0,
             last_propagated_db: None,
             pending_propagation: Vec::new(),
             execution_depth: 0,
             force_transaction: false,
             now_ms: 0,
+            now_us: 0,
             fsynced_offset: 0,
             shutdown: false,
             random_counter: 0,
@@ -84,6 +86,7 @@ impl Server {
                 (b"zset-max-listpack-entries".to_vec(), b"128".to_vec()),
             ]),
             fixture_types: HashMap::new(),
+            native_collections: HashMap::new(),
             aof: None,
             loading: false,
             snapshot: None,
@@ -98,6 +101,65 @@ impl Server {
             rdb_last_bgsave_time_sec: -1,
             rdb_saves: 0,
             rdb_changes_since_last_save: 0,
+        }
+    }
+    // port of valkey-9.1.2 server.c:updateCachedTime (called once per event-loop iteration, beforeSleep/aeMain)
+    pub(super) fn update_cached_time(&mut self) {
+        self.now_us = unix_us();
+        self.now_ms = self.now_us / 1_000;
+        keyspace::set_lru_clock((self.now_ms / 1_000) as u32);
+    }
+
+    // The typed-key side tables are empty unless a non-string fixture or native collection
+    // exists; the per-command key copies for their lookups are skipped while they are.
+    fn forget_fixture(&mut self, db: u32, key: &[u8]) -> Option<&'static str> {
+        if self.fixture_types.is_empty() {
+            return None;
+        }
+        self.fixture_types.remove(&(db, key.to_vec()))
+    }
+    fn forget_native(&mut self, db: u32, key: &[u8]) -> Option<NativeCollection> {
+        if self.native_collections.is_empty() {
+            return None;
+        }
+        self.native_collections.remove(&(db, key.to_vec()))
+    }
+    fn is_fixture(&self, db: u32, key: &[u8]) -> bool {
+        !self.fixture_types.is_empty() && self.fixture_types.contains_key(&(db, key.to_vec()))
+    }
+
+    // True when a propagated command would be seen by the AOF, a connected replica or the
+    // test capture. port of valkey-9.1.2 server.c:shouldPropagate (alsoPropagate returns before
+    // copying argv when the AOF is off and there is no backlog or replica): here the argv
+    // copies are not built when nobody would read them.
+    fn has_propagation_consumer(&self) -> bool {
+        self.aof.is_some() || self.capture_propagation || self.replica_count > 0
+    }
+    fn propagate_with(&mut self, build: impl FnOnce() -> Vec<Vec<u8>>) {
+        if self.has_propagation_consumer() {
+            let command = build();
+            self.propagate(command);
+        }
+    }
+    // Prefetch the buckets, then the entries, of the keys of the next buffered commands of one
+    // client before they run. port of valkey-9.1.2 memory_prefetch.c (prefetchCommands:
+    // the cache misses of a batch of keys overlap). Only
+    // commands whose first argument is their key are looked at; a wrong guess is a harmless hint.
+    pub(super) fn prefetch_pipeline(&mut self, decoder: &Decoder, db: u32) {
+        const BATCH: usize = 16;
+        let Some(database) = self.store.db(db) else {
+            return;
+        };
+        let mut hashes = [0u64; BATCH];
+        let mut count = 0;
+        decoder.peek_commands(BATCH, |name, key| {
+            if count < BATCH && prefetches_first_key(name) {
+                hashes[count] = database.prefetch_bucket(key);
+                count += 1;
+            }
+        });
+        for hash in &hashes[..count] {
+            database.prefetch_entry(*hash);
         }
     }
     // port of valkey-9.1.2 server.c:alsoPropagate
@@ -138,7 +200,8 @@ impl Server {
         if let Some(aof) = &mut self.aof {
             aof.feed(db, &command);
         }
-        let replicas_connected = self.clients.values().any(|client| client.replica);
+        let replicas_connected =
+            self.replica_count > 0 && self.clients.values().any(|client| client.replica);
         let tag = self.reply_tag();
         let needs_select = db.is_some_and(|db| self.last_propagated_db != Some(db));
         if needs_select {
@@ -183,12 +246,12 @@ impl Server {
         } else {
             b"DEL".to_vec()
         };
-        self.propagate(vec![verb, key]);
+        self.propagate_with(|| vec![verb, key]);
     }
     // port of valkey-9.1.2 aof.c:flushAppendOnlyFile
     pub(super) fn durability(&mut self) {
         if let Some(aof) = &mut self.aof {
-            aof.flush(false, unix_ms());
+            aof.flush(false, self.now_ms);
             self.fsynced_offset = aof.release_offset();
         }
         self.propagated.clear();
@@ -223,10 +286,15 @@ impl Server {
     // port of valkey-9.1.2 server.c:processCommand (disk-error rejection)
     // port of valkey-9.1.2 server.c:writeCommandsDeniedByDiskError
     // port of valkey-9.1.2 server.c:writeCommandsGetDiskErrorMessage
-    fn reject_if_disk_error(&mut self, client: &mut Client, args: &[Vec<u8>]) -> Option<Vec<u8>> {
-        self.aof.as_ref()?;
+    fn reject_if_disk_error(
+        &mut self,
+        client: &mut Client,
+        args: &[Vec<u8>],
+        command_is_write: bool,
+    ) -> Option<Vec<u8>> {
+        let errno = self.aof.as_mut()?.disk_error()?;
         let is_exec = eq(&args[0], b"exec");
-        let mut is_write = aof::command_flags(args)?;
+        let mut is_write = command_is_write;
         if is_exec && let Some(queued) = &client.transaction {
             is_write = queued
                 .iter()
@@ -235,7 +303,6 @@ impl Server {
         if !(is_write || eq(&args[0], b"ping")) {
             return None;
         }
-        let errno = self.aof.as_mut()?.disk_error()?;
         let message = format!(
             "MISCONF Errors writing to the AOF file: {}",
             aof::strerror_code(errno)
@@ -262,7 +329,7 @@ impl Server {
         if !slow && !self.expire_time_limit_exit && self.expire_stale_ratio < 0.25 {
             return;
         }
-        let now = unix_ms();
+        let now = self.now_ms;
         let budget = expiry::cycle_budget(slow);
         let started = Instant::now();
         let (mut sampled, mut expired_total) = (0usize, 0usize);
@@ -295,7 +362,7 @@ impl Server {
                 self.expired_keys += expired.len() as u64;
                 for key in expired {
                     self.store.db(i as u32).unwrap().delete(&key);
-                    self.fixture_types.remove(&(i as u32, key.clone()));
+                    self.forget_fixture(i as u32, &key);
                     self.propagation_db = i as u32;
                     self.propagate_deletion(key);
                 }
@@ -412,7 +479,7 @@ impl Server {
                 return reply;
             }
         };
-        if let Some(rejected) = self.reject_if_disk_error(client, args) {
+        if let Some(rejected) = self.reject_if_disk_error(client, args, info.is_write) {
             self.record_error_reply(&rejected);
             self.stats.entry(info.full).or_default().rejected += 1;
             self.total_commands += 1;
@@ -420,10 +487,13 @@ impl Server {
         }
         client.commands_processed += 1;
         self.propagation_db = client.db;
-        self.now_ms = unix_ms();
+        // port of valkey-9.1.2 server.c:call (cmd_time_snapshot = server.mstime, the time cached
+        // by updateCachedTime once per event-loop iteration; no clock read per command)
+        if self.now_ms == 0 {
+            self.update_cached_time();
+        }
         client.last_interaction = self.now_ms / 1000;
         // port of valkey-9.1.2 server.c:enterExecutionUnit (lrulfu_updateClockAndPolicy)
-        keyspace::set_lru_clock((self.now_ms / 1000) as u32);
         // port of valkey-9.1.2 multi.c:queueMultiCommand
         let (name, fullname) = (CommandName(info.base), info.full);
         if !matches!(name.as_str(), "multi" | "exec" | "discard")
@@ -475,6 +545,9 @@ impl Server {
             "lastsave" => integer(self.rdb_last_save_time),
             // port of valkey-9.1.2 replication.c:syncCommand
             "sync" | "psync" => {
+                if !client.replica {
+                    self.replica_count += 1;
+                }
                 client.replica = true;
                 self.last_propagated_db = None;
                 b"$0\r\n".to_vec()
@@ -711,7 +784,7 @@ impl Server {
             }
             None
         };
-        let old_exists = old.is_some() || self.fixture_types.contains_key(&(db, a[1].clone()));
+        let old_exists = old.is_some() || self.is_fixture(db, &a[1]);
         if ifeq
             .as_ref()
             .is_some_and(|expected| old.as_deref() != Some(expected.as_slice()))
@@ -732,7 +805,7 @@ impl Server {
         if saw_expire && ttl.is_some_and(|deadline| self.check_already_expired(deadline)) {
             if self.store.db(db).unwrap().get(&a[1]).is_some() {
                 self.store.db(db).unwrap().delete(&a[1]);
-                self.fixture_types.remove(&(db, a[1].clone()));
+                self.forget_fixture(db, &a[1]);
                 self.propagate_deletion(a[1].clone());
             }
             return if get {
@@ -742,24 +815,26 @@ impl Server {
             };
         }
         self.set_argv_value(db, &a[1], &a[2], ttl, a.len() == 3);
-        self.fixture_types.remove(&(db, a[1].clone()));
-        let mut p = vec![b"SET".to_vec(), a[1].clone(), a[2].clone()];
-        if keep_ttl {
-            p.push(b"KEEPTTL".to_vec());
-        } else if let Some(t) = ttl {
-            p.extend([
-                pxat_option.unwrap_or_else(|| b"PXAT".to_vec()),
-                t.to_string().into_bytes(),
-            ])
+        self.forget_fixture(db, &a[1]);
+        if self.has_propagation_consumer() {
+            let mut p = vec![b"SET".to_vec(), a[1].clone(), a[2].clone()];
+            if keep_ttl {
+                p.push(b"KEEPTTL".to_vec());
+            } else if let Some(t) = ttl {
+                p.extend([
+                    pxat_option.unwrap_or_else(|| b"PXAT".to_vec()),
+                    t.to_string().into_bytes(),
+                ])
+            }
+            if nx {
+                p.push(b"NX".to_vec());
+            } else if xx {
+                p.push(b"XX".to_vec());
+            } else if let Some(expected) = ifeq {
+                p.extend([b"IFEQ".to_vec(), expected]);
+            }
+            self.propagate(p);
         }
-        if nx {
-            p.push(b"NX".to_vec());
-        } else if xx {
-            p.push(b"XX".to_vec());
-        } else if let Some(expected) = ifeq {
-            p.extend([b"IFEQ".to_vec(), expected]);
-        }
-        self.propagate(p);
         if get {
             old.map_or_else(null, |v| bulk(&v))
         } else {
@@ -805,15 +880,29 @@ impl Server {
         write: bool,
         notouch: bool,
     ) -> Result<Option<Vec<u8>>, ()> {
-        self.expire_if_needed(db, k);
+        // port of valkey-9.1.2 db.c:lookupKey: one table lookup finds the key, expireIfNeeded
+        // runs on that result (while loading nothing expires).
+        let now = self.now_ms;
+        let loading = self.loading;
         let database = self.store.db(db).unwrap();
-        let v = if notouch {
-            database.get(k)
+        let found = if loading {
+            None
         } else {
-            database.get_touch(k)
+            Some(database.lookup_unless_due(k, !notouch, |t| expiry::is_due(t, now)))
+        };
+        let v = match found {
+            Some(keyspace::Lookup::Hit(value)) => Some(value),
+            Some(keyspace::Lookup::Missing) => None,
+            Some(keyspace::Lookup::Due) => {
+                self.expire_if_needed(db, k);
+                None
+            }
+            None if notouch => database.get(k),
+            None => database.get_touch(k),
         };
         if v.is_none() {
-            self.fixture_types.remove(&(db, k.to_vec()));
+            self.forget_fixture(db, k);
+            self.forget_native(db, k);
         }
         if !write {
             if v.is_some() {
@@ -822,7 +911,7 @@ impl Server {
                 self.misses += 1
             }
         }
-        if self.fixture_types.contains_key(&(db, k.to_vec())) {
+        if self.is_fixture(db, k) {
             Err(())
         } else {
             Ok(v)
@@ -843,7 +932,8 @@ impl Server {
             .is_some_and(|t| expiry::is_due(t, self.now_ms));
         if expired {
             self.store.db(db).unwrap().delete(k);
-            self.fixture_types.remove(&(db, k.to_vec()));
+            self.forget_fixture(db, k);
+            self.forget_native(db, k);
             self.expired_keys += 1;
             self.propagation_db = db;
             self.propagate_deletion(k.to_vec());
@@ -860,7 +950,7 @@ impl Server {
             Ok(x) => x,
         };
         self.set_argv_value(db, &a[1], &a[2], None, true);
-        self.propagate(vec![b"SET".to_vec(), a[1].clone(), a[2].clone()]);
+        self.propagate_with(|| vec![b"SET".to_vec(), a[1].clone(), a[2].clone()]);
         old.map_or_else(null, |v| bulk(&v))
     }
     // port of valkey-9.1.2 t_string.c:mgetCommand
@@ -884,9 +974,9 @@ impl Server {
         }
         for p in a[1..].as_chunks::<2>().0 {
             self.set_argv_value(db, &p[0], &p[1], None, std::ptr::eq(&p[1], &a[a.len() - 1]));
-            self.fixture_types.remove(&(db, p[0].clone()));
+            self.forget_fixture(db, &p[0]);
         }
-        self.propagate(a.to_vec());
+        self.propagate_with(|| a.to_vec());
         simple(b"OK")
     }
     // port of valkey-9.1.2 t_string.c:msetnxCommand
@@ -895,16 +985,15 @@ impl Server {
             return arity("msetnx");
         }
         if a[1..].as_chunks::<2>().0.iter().any(|p| {
-            self.fixture_types.contains_key(&(db, p[0].clone()))
-                || self.value_write(db, &p[0]).ok().flatten().is_some()
+            self.is_fixture(db, &p[0]) || self.value_write(db, &p[0]).ok().flatten().is_some()
         }) {
             return integer(0);
         }
         for p in a[1..].as_chunks::<2>().0 {
             self.set_argv_value(db, &p[0], &p[1], None, std::ptr::eq(&p[1], &a[a.len() - 1]));
-            self.fixture_types.remove(&(db, p[0].clone()));
+            self.forget_fixture(db, &p[0]);
         }
-        self.propagate(a.to_vec());
+        self.propagate_with(|| a.to_vec());
         integer(1)
     }
     // port of valkey-9.1.2 t_string.c:msetexCommand
@@ -968,8 +1057,7 @@ impl Server {
         if nx
             && pairs.as_chunks::<2>().0.iter().any(|p| {
                 let value = self.value_write(db, &p[0]);
-                self.fixture_types.contains_key(&(db, p[0].clone()))
-                    || value.ok().flatten().is_some()
+                self.is_fixture(db, &p[0]) || value.ok().flatten().is_some()
             })
         {
             return integer(0);
@@ -977,8 +1065,7 @@ impl Server {
         if xx
             && pairs.as_chunks::<2>().0.iter().any(|p| {
                 let value = self.value_write(db, &p[0]);
-                !self.fixture_types.contains_key(&(db, p[0].clone()))
-                    && value.ok().flatten().is_none()
+                !self.is_fixture(db, &p[0]) && value.ok().flatten().is_none()
             })
         {
             return integer(0);
@@ -994,7 +1081,7 @@ impl Server {
                 None
             };
             self.set_argv_value(db, &p[0], &p[1], ttl, false);
-            self.fixture_types.remove(&(db, p[0].clone()));
+            self.forget_fixture(db, &p[0]);
         }
         let mut propagated = a.to_vec();
         if let (Some((deadline, option)), Some(index)) = (expiry, expiry_index)
@@ -1012,14 +1099,12 @@ impl Server {
         if a.len() != 3 {
             return arity("setnx");
         }
-        if self.fixture_types.contains_key(&(db, a[1].clone()))
-            || self.value_write(db, &a[1]).ok().flatten().is_some()
-        {
+        if self.is_fixture(db, &a[1]) || self.value_write(db, &a[1]).ok().flatten().is_some() {
             integer(0)
         } else {
             self.set_argv_value(db, &a[1], &a[2], None, true);
-            self.fixture_types.remove(&(db, a[1].clone()));
-            self.propagate(a.to_vec());
+            self.forget_fixture(db, &a[1]);
+            self.propagate_with(|| a.to_vec());
             integer(1)
         }
     }
@@ -1042,14 +1127,16 @@ impl Server {
             return err(format!("ERR invalid expire time in '{n}' command").as_bytes());
         };
         self.set_argv_value(db, &a[1], &a[3], Some(deadline), true);
-        self.fixture_types.remove(&(db, a[1].clone()));
-        self.propagate(vec![
-            b"SET".to_vec(),
-            a[1].clone(),
-            a[3].clone(),
-            b"PXAT".to_vec(),
-            deadline.to_string().into_bytes(),
-        ]);
+        self.forget_fixture(db, &a[1]);
+        self.propagate_with(|| {
+            vec![
+                b"SET".to_vec(),
+                a[1].clone(),
+                a[3].clone(),
+                b"PXAT".to_vec(),
+                deadline.to_string().into_bytes(),
+            ]
+        });
         simple(b"OK")
     }
     // A value taken from a command argument: `tryObjectEncoding()` of the argv object. Large
@@ -1071,6 +1158,7 @@ impl Server {
             .db(db)
             .unwrap()
             .set_string(key, value, ttl, StrKind::Auto, sds);
+        self.forget_native(db, key);
     }
     // How the object of a string key is rebuilt when it is copied to another key
     // (object.c:objectSetKeyAndExpire, object.c:dupStringObject).
@@ -1092,6 +1180,7 @@ impl Server {
         kind: StrKind,
         sds: Option<SdsState>,
     ) {
+        self.forget_native(db, key);
         let database = self.store.db(db).unwrap();
         database.delete(key);
         database.set_string(key, value, ttl, kind, sds);
@@ -1135,7 +1224,7 @@ impl Server {
                 v.len()
             }
         };
-        self.propagate(a.to_vec());
+        self.propagate_with(|| a.to_vec());
         integer(len as i64)
     }
     // port of valkey-9.1.2 t_string.c:strlenCommand
@@ -1218,7 +1307,7 @@ impl Server {
             .db(db)
             .unwrap()
             .set_string(&a[1], &v, ttl, StrKind::Raw, Some(sds.state()));
-        self.propagate(a.to_vec());
+        self.propagate_with(|| a.to_vec());
         integer(v.len() as i64)
     }
     // port of valkey-9.1.2 bitops.c:setbitCommand
@@ -1269,12 +1358,9 @@ impl Server {
             .unwrap()
             .set_string(&a[1], &value, ttl, StrKind::Raw, Some(sds.state()));
         if dirty || old != on {
-            self.propagate(vec![
-                b"SETBIT".to_vec(),
-                a[1].clone(),
-                a[2].clone(),
-                a[3].clone(),
-            ]);
+            self.propagate_with(|| {
+                vec![b"SETBIT".to_vec(), a[1].clone(), a[2].clone(), a[3].clone()]
+            });
         }
         integer(old)
     }
@@ -1311,7 +1397,7 @@ impl Server {
             Ok(None) => integer(0),
             Ok(Some(v)) if v == a[2] => {
                 self.store.db(db).unwrap().delete(&a[1]);
-                self.propagate(vec![b"DEL".to_vec(), a[1].clone()]);
+                self.propagate_with(|| vec![b"DEL".to_vec(), a[1].clone()]);
                 integer(1)
             }
             Ok(Some(_)) => integer(0),
@@ -1497,7 +1583,7 @@ impl Server {
         let v = x.to_string().into_bytes();
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
         self.store.db(db).unwrap().set(&a[1], &v, ttl);
-        self.propagate(a.to_vec());
+        self.propagate_with(|| a.to_vec());
         integer(x)
     }
     // port of valkey-9.1.2 t_string.c:incrbyfloatCommand
@@ -1528,12 +1614,14 @@ impl Server {
             .db(db)
             .unwrap()
             .set_string(&a[1], s.as_bytes(), ttl, StrKind::NoInt, None);
-        self.propagate(vec![
-            b"SET".to_vec(),
-            a[1].clone(),
-            s.as_bytes().to_vec(),
-            b"KEEPTTL".to_vec(),
-        ]);
+        self.propagate_with(|| {
+            vec![
+                b"SET".to_vec(),
+                a[1].clone(),
+                s.as_bytes().to_vec(),
+                b"KEEPTTL".to_vec(),
+            ]
+        });
         bulk(s.as_bytes())
     }
     // port of valkey-9.1.2 t_string.c:getdelCommand
@@ -1546,7 +1634,7 @@ impl Server {
             Ok(v) => {
                 if v.is_some() {
                     self.store.db(db).unwrap().delete(&a[1]);
-                    self.propagate(vec![b"DEL".to_vec(), a[1].clone()]);
+                    self.propagate_with(|| vec![b"DEL".to_vec(), a[1].clone()]);
                 }
                 v.map_or_else(null, |x| bulk(&x))
             }
@@ -1612,7 +1700,7 @@ impl Server {
                 None => {
                     if self.store.db(db).unwrap().expire(&a[1]).is_some() {
                         self.store.db(db).unwrap().set_expire(&a[1], None);
-                        self.propagate(vec![b"PERSIST".to_vec(), a[1].clone()]);
+                        self.propagate_with(|| vec![b"PERSIST".to_vec(), a[1].clone()]);
                     }
                 }
                 Some(deadline) if self.check_already_expired(deadline) => {
@@ -1650,11 +1738,11 @@ impl Server {
             }
             if self.store.db(db).unwrap().delete(k) {
                 n += 1;
-                self.fixture_types.remove(&(db, k.clone()));
+                self.forget_fixture(db, k);
             }
         }
         if n > 0 {
-            self.propagate(a.to_vec());
+            self.propagate_with(|| a.to_vec());
         }
         integer(n)
     }
@@ -1757,6 +1845,9 @@ impl Server {
         self.fixture_types.retain(|(fixture_db, _), _| {
             (*fixture_db as usize) < start || (*fixture_db as usize) >= end
         });
+        self.native_collections.retain(|(fixture_db, _), _| {
+            (*fixture_db as usize) < start || (*fixture_db as usize) >= end
+        });
         let mut propagated = vec![n.to_ascii_uppercase().into_bytes()];
         if a.len() == 2 {
             propagated.push(a[1].to_ascii_uppercase());
@@ -1791,14 +1882,18 @@ impl Server {
         let kind = self.string_kind(db, &a[1]);
         // The value object itself moves to the new key, so its sds is kept.
         let sds = self.store.db(db).unwrap().sds_state(&a[1]);
-        self.fixture_types.remove(&(db, a[2].clone()));
+        let native = self.forget_native(db, &a[1]);
+        self.forget_fixture(db, &a[2]);
         self.place_string(db, &a[2], &v, ttl, kind, sds);
         self.store.db(db).unwrap().delete(&a[1]);
-        self.fixture_types.remove(&(db, a[1].clone()));
+        self.forget_fixture(db, &a[1]);
         if let Some(kind) = source_kind {
             self.fixture_types.insert((db, a[2].clone()), kind);
         }
-        self.propagate(a.to_vec());
+        if let Some(value) = native {
+            self.native_collections.insert((db, a[2].clone()), value);
+        }
+        self.propagate_with(|| a.to_vec());
         if nx { integer(1) } else { simple(b"OK") }
     }
     // port of valkey-9.1.2 db.c:lookupKeyWrite
@@ -1844,13 +1939,17 @@ impl Server {
         }
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
         let kind = self.string_kind(db, &a[1]);
-        self.fixture_types.remove(&(dest, a[2].clone()));
+        let native = self.native_collections.get(&(db, a[1].clone())).cloned();
+        self.forget_fixture(dest, &a[2]);
         self.place_string(dest, &a[2], &v, ttl, kind, None);
         if let Some(kind) = source_kind {
             self.fixture_types.insert((dest, a[2].clone()), kind);
         }
+        if let Some(value) = native {
+            self.native_collections.insert((dest, a[2].clone()), value);
+        }
         self.propagation_db = db;
-        self.propagate(a.to_vec());
+        self.propagate_with(|| a.to_vec());
         integer(1)
     }
     // port of valkey-9.1.2 db.c:lookupKeyWrite
@@ -1883,14 +1982,19 @@ impl Server {
             return integer(0);
         }
         self.propagation_db = db;
-        self.propagate(vec![b"MOVE".to_vec(), a[1].clone(), a[2].clone()]);
+        self.propagate_with(|| vec![b"MOVE".to_vec(), a[1].clone(), a[2].clone()]);
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
         let kind = self.string_kind(db, &a[1]);
         let sds = self.store.db(db).unwrap().sds_state(&a[1]);
+        let native = self.forget_native(db, &a[1]);
         self.place_string(to as u32, &a[1], &v, ttl, kind, sds);
         self.store.db(db).unwrap().delete(&a[1]);
-        if let Some(kind) = self.fixture_types.remove(&(db, a[1].clone())) {
+        if let Some(kind) = self.forget_fixture(db, &a[1]) {
             self.fixture_types.insert((to as u32, a[1].clone()), kind);
+        }
+        if let Some(value) = native {
+            self.native_collections
+                .insert((to as u32, a[1].clone()), value);
         }
         integer(1)
     }
@@ -1912,6 +2016,17 @@ impl Server {
             return err(b"ERR DB index is out of range");
         }
         self.store.swap_dbs(x as u32, y as u32);
+        let native = self.native_collections.drain().collect::<Vec<_>>();
+        for ((db, key), value) in native {
+            let target = if db == x as u32 {
+                y as u32
+            } else if db == y as u32 {
+                x as u32
+            } else {
+                db
+            };
+            self.native_collections.insert((target, key), value);
+        }
         let mut moved = Vec::new();
         self.fixture_types.retain(|(db, key), kind| {
             if *db == x as u32 || *db == y as u32 {
@@ -1925,7 +2040,7 @@ impl Server {
             let target = if db == x as u32 { y as u32 } else { x as u32 };
             self.fixture_types.insert((target, key), kind);
         }
-        self.propagate(a.to_vec());
+        self.propagate_with(|| a.to_vec());
         simple(b"OK")
     }
     // port of valkey-9.1.2 expire.c:expireGenericCommand
@@ -1993,7 +2108,7 @@ impl Server {
         }
         if self.check_already_expired(deadline) {
             self.store.db(db).unwrap().delete(&a[1]);
-            self.fixture_types.remove(&(db, a[1].clone()));
+            self.forget_fixture(db, &a[1]);
             self.expired_keys += 1;
             self.propagate_deletion(a[1].clone());
         } else {
@@ -2060,7 +2175,7 @@ impl Server {
         let had_expire = exists && self.store.db(db).unwrap().expire(&a[1]).is_some();
         if had_expire {
             self.store.db(db).unwrap().set_expire(&a[1], None);
-            self.propagate(vec![b"PERSIST".to_vec(), a[1].clone()]);
+            self.propagate_with(|| vec![b"PERSIST".to_vec(), a[1].clone()]);
         }
         integer(i64::from(had_expire && exists))
     }
@@ -2119,7 +2234,7 @@ impl Server {
                 let key = &keys[(start + offset) % keys.len()];
                 match self.value_peek(db, key) {
                     Ok(Some(_)) | Err(()) => return bulk(key),
-                    Ok(None) if self.fixture_types.contains_key(&(db, key.clone())) => {
+                    Ok(None) if self.is_fixture(db, key) => {
                         return bulk(key);
                     }
                     Ok(None) => {}
@@ -2460,7 +2575,7 @@ impl Server {
             StrKind::Auto,
             None,
         );
-        self.fixture_types.remove(&(db, a[1].clone()));
+        self.forget_fixture(db, &a[1]);
         if let Some(kind) = fixture_type {
             self.fixture_types.insert((db, a[1].clone()), kind);
         }
@@ -2478,12 +2593,10 @@ impl Server {
         if a.len() != 1 {
             return arity("time");
         }
-        let n = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
+        let n = self.now_us.max(0) as u64;
         array(&[
-            n.as_secs().to_string().into_bytes(),
-            n.subsec_micros().to_string().into_bytes(),
+            (n / 1_000_000).to_string().into_bytes(),
+            (n % 1_000_000).to_string().into_bytes(),
         ])
     }
     // port of valkey-9.1.2 functions.c:functionFlushCommand
@@ -2531,7 +2644,7 @@ impl Server {
                 }
                 return err(b"ERR FUNCTION FLUSH only supports SYNC|ASYNC option");
             }
-            self.propagate(a.to_vec());
+            self.propagate_with(|| a.to_vec());
             return simple(b"OK");
         }
         err(format!(
@@ -2762,6 +2875,9 @@ impl Server {
         if old.is_some() && old_kind.is_none() {
             return wrong();
         }
+        if old.is_none() {
+            self.forget_native(db, &a[1]);
+        }
         if n == "rpop" || n == "lrange" {
             let Some(value) = old else {
                 return if n == "rpop" {
@@ -2779,46 +2895,63 @@ impl Server {
             if old_kind != Some("list") {
                 return wrong();
             }
-            let mut items = decode_list(&value);
             if n == "rpop" {
                 if let Some(count) = pop_count {
                     if count == 0 {
                         return array(&[]);
                     }
                     let mut popped = Vec::new();
+                    let key = (db, a[1].clone());
+                    let NativeCollection::List(items) = self
+                        .native_collections
+                        .entry(key.clone())
+                        .or_insert_with(|| NativeCollection::List(decode_list(&value).into()))
+                    else {
+                        unreachable!("list type metadata matches native collection")
+                    };
                     for _ in 0..count.min(items.len()) {
-                        if let Some(value) = items.pop() {
+                        if let Some(value) = items.pop_back() {
                             popped.push(value);
                         }
                     }
                     if items.is_empty() {
                         self.store.db(db).unwrap().delete(&a[1]);
-                        self.fixture_types.remove(&(db, a[1].clone()));
+                        self.forget_fixture(db, &a[1]);
+                        self.native_collections.remove(&key);
                     } else {
                         let expire = self.store.db(db).unwrap().expire(&a[1]);
                         self.store
                             .db(db)
                             .unwrap()
-                            .set_raw(&a[1], &encode_list(&items), expire);
+                            .set_raw(&a[1], b"\0FKTYPE:native\0", expire);
                     }
                     if !popped.is_empty() {
-                        self.propagate(a.to_vec());
+                        self.propagate_with(|| a.to_vec());
                     }
                     return array(&popped);
                 }
-                let popped = items.pop();
+                let key = (db, a[1].clone());
+                let NativeCollection::List(items) = self
+                    .native_collections
+                    .entry(key.clone())
+                    .or_insert_with(|| NativeCollection::List(decode_list(&value).into()))
+                else {
+                    unreachable!("list type metadata matches native collection")
+                };
+                let popped = items.pop_back();
                 if items.is_empty() {
                     self.store.db(db).unwrap().delete(&a[1]);
-                    self.fixture_types.remove(&(db, a[1].clone()));
+                    self.forget_fixture(db, &a[1]);
+                    self.native_collections.remove(&key);
                 } else {
                     let expire = self.store.db(db).unwrap().expire(&a[1]);
                     self.store
                         .db(db)
                         .unwrap()
-                        .set_raw(&a[1], &encode_list(&items), expire);
+                        .set_raw(&a[1], b"\0FKTYPE:native\0", expire);
                 }
                 if popped.is_some() {
-                    self.propagate(vec![b"RPOP".to_vec(), a[1].clone()]);
+                    self.propagate_with(|| vec![b"RPOP".to_vec(), a[1].clone()]);
                 }
                 return popped.map_or_else(null, |v| bulk(&v));
             }
@@ -2828,6 +2961,16 @@ impl Server {
             let (Some(start), Some(stop)) = (i64v(&a[2]), i64v(&a[3])) else {
                 return err(b"ERR value is not an integer or out of range");
             };
+            let key = (db, a[1].clone());
+            if !self.native_collections.contains_key(&key) {
+                self.native_collections.insert(
+                    key.clone(),
+                    NativeCollection::List(decode_list(&value).into()),
+                );
+            }
+            let NativeCollection::List(items) = &self.native_collections[&key] else {
+                unreachable!("list type metadata matches native collection")
+            };
             let len = items.len() as i64;
             let from = if start < 0 {
                 (len + start).max(0)
@@ -2835,12 +2978,18 @@ impl Server {
                 start.min(len)
             } as usize;
             let to = if stop < 0 { len + stop } else { stop };
-            if to < 0 || from >= items.len() {
+            if to < 0 || from >= items.len() || from as i64 > to {
                 return array(&[]);
             }
             let end = (to.min(len - 1) as usize).saturating_add(1);
-            items.truncate(end);
-            array(&items[from..])
+            array(
+                &items
+                    .iter()
+                    .skip(from)
+                    .take(end - from)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
         } else if ["sadd", "hset", "lpush", "rpush"].contains(&n) {
             let expected = if n == "sadd" {
                 "set"
@@ -2853,28 +3002,51 @@ impl Server {
                 return wrong();
             }
             if n == "lpush" || n == "rpush" {
-                let mut items = old.as_ref().map_or_else(Vec::new, |v| decode_list(v));
+                let key = (db, a[1].clone());
+                let initial = old
+                    .as_ref()
+                    .map_or_else(VecDeque::new, |v| decode_list(v).into());
+                let NativeCollection::List(items) = self
+                    .native_collections
+                    .entry(key)
+                    .or_insert_with(|| NativeCollection::List(initial))
+                else {
+                    unreachable!("list type metadata matches native collection")
+                };
                 for item in &a[2..] {
                     if n == "lpush" {
-                        items.insert(0, item.clone())
+                        items.push_front(item.clone())
                     } else {
-                        items.push(item.clone())
+                        items.push_back(item.clone())
                     }
                 }
                 let expire = self.store.db(db).unwrap().expire(&a[1]);
                 self.store
                     .db(db)
                     .unwrap()
-                    .set_raw(&a[1], &encode_list(&items), expire);
+                    .set_raw(&a[1], b"\0FKTYPE:native\0", expire);
                 self.fixture_types.insert((db, a[1].clone()), "list");
-                self.propagate(a.to_vec());
-                integer(items.len() as i64)
+                let len = items.len();
+                self.propagate_with(|| a.to_vec());
+                integer(len as i64)
             } else if n == "sadd" {
-                let mut members = old.as_deref().map(decode_list).unwrap_or_default();
+                let key = (db, a[1].clone());
+                let initial = old
+                    .as_deref()
+                    .map(decode_list)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                let NativeCollection::Set(members) = self
+                    .native_collections
+                    .entry(key)
+                    .or_insert_with(|| NativeCollection::Set(initial))
+                else {
+                    unreachable!("set type metadata matches native collection")
+                };
                 let mut added = 0;
                 for member in &a[2..] {
-                    if !members.contains(member) {
-                        members.push(member.clone());
+                    if members.insert(member.clone()) {
                         added += 1;
                     }
                 }
@@ -2884,18 +3056,26 @@ impl Server {
                     self.store
                         .db(db)
                         .unwrap()
-                        .set_raw(&a[1], &encode_list(&members), expire);
+                        .set_raw(&a[1], b"\0FKTYPE:native\0", expire);
                     self.fixture_types.insert((db, a[1].clone()), expected);
-                    self.propagate(a.to_vec());
+                    self.propagate_with(|| a.to_vec());
                 }
                 integer(added)
             } else {
-                let mut fields = HashMap::new();
+                let key = (db, a[1].clone());
+                let mut initial = HashMap::new();
                 if let Some(old) = old.as_deref() {
                     for pair in decode_list(old).as_chunks::<2>().0 {
-                        fields.insert(pair[0].clone(), pair[1].clone());
+                        initial.insert(pair[0].clone(), pair[1].clone());
                     }
                 }
+                let NativeCollection::Hash(fields) = self
+                    .native_collections
+                    .entry(key)
+                    .or_insert_with(|| NativeCollection::Hash(initial))
+                else {
+                    unreachable!("hash type metadata matches native collection")
+                };
                 let mut added = 0;
                 for pair in a[2..].as_chunks::<2>().0 {
                     if !fields.contains_key(&pair[0]) {
@@ -2903,17 +3083,13 @@ impl Server {
                     }
                     fields.insert(pair[0].clone(), pair[1].clone());
                 }
-                let flat = fields
-                    .into_iter()
-                    .flat_map(|(field, value)| [field, value])
-                    .collect::<Vec<_>>();
                 let expire = self.store.db(db).unwrap().expire(&a[1]);
                 self.store
                     .db(db)
                     .unwrap()
-                    .set_raw(&a[1], &encode_list(&flat), expire);
+                    .set_raw(&a[1], b"\0FKTYPE:native\0", expire);
                 self.fixture_types.insert((db, a[1].clone()), expected);
-                self.propagate(a.to_vec());
+                self.propagate_with(|| a.to_vec());
                 integer(added)
             }
         } else {
@@ -2939,6 +3115,49 @@ fn client_socket_id(client: &Client) -> String {
             |socket| socket.as_raw_socket().to_string(),
         )
     }
+}
+
+/// Commands whose first argument is a key worth prefetching (the string, generic-key and
+/// first-key collection commands the pipelined benchmarks use).
+fn prefetches_first_key(name: &[u8]) -> bool {
+    let mut lowered = [0u8; 12];
+    let Some(slot) = lowered.get_mut(..name.len()) else {
+        return false;
+    };
+    slot.copy_from_slice(name);
+    slot.make_ascii_lowercase();
+    matches!(
+        &lowered[..name.len()],
+        b"get"
+            | b"set"
+            | b"getset"
+            | b"getdel"
+            | b"getex"
+            | b"setnx"
+            | b"setex"
+            | b"psetex"
+            | b"append"
+            | b"strlen"
+            | b"incr"
+            | b"decr"
+            | b"incrby"
+            | b"decrby"
+            | b"exists"
+            | b"del"
+            | b"unlink"
+            | b"type"
+            | b"expire"
+            | b"pexpire"
+            | b"ttl"
+            | b"pttl"
+            | b"persist"
+            | b"lpush"
+            | b"rpush"
+            | b"rpop"
+            | b"lrange"
+            | b"sadd"
+            | b"hset"
+    )
 }
 
 #[cfg(test)]
@@ -2986,6 +3205,34 @@ mod lazy_expiry_tests {
             transaction_dirty: false,
             multi_state: false,
         }
+    }
+
+    // The argv copies of a propagated command are only built when the AOF, a replica or the
+    // test capture would read them; the data change and the reply are the same either way.
+    #[test]
+    fn writes_skip_propagation_work_without_a_consumer() {
+        let mut quiet = Server::new();
+        quiet.capture_propagation = false;
+        let mut capturing = Server::new();
+        let mut client = transaction_client();
+        for server in [&mut quiet, &mut capturing] {
+            for command in [
+                args(&[b"SET", b"k", b"v"]),
+                args(&[b"SET", b"k", b"w", b"EX", b"100"]),
+                args(&[b"GETSET", b"k", b"x"]),
+                args(&[b"DEL", b"k"]),
+            ] {
+                let reply = server.execute(&mut client, Command(command));
+                assert!(reply == simple(b"OK") || reply == bulk(b"w") || reply == integer(1));
+            }
+        }
+        assert!(quiet.propagated.is_empty());
+        assert!(quiet.pending_propagation.is_empty());
+        assert_eq!(capturing.propagated.len(), 5);
+        assert_eq!(quiet.store.db(0).unwrap().get(b"k"), None);
+        quiet.replica_count = 1;
+        quiet.execute(&mut client, Command(args(&[b"SET", b"k", b"v"])));
+        assert!(quiet.has_propagation_consumer());
     }
 
     #[test]
@@ -4532,10 +4779,58 @@ mod lazy_expiry_tests {
 
         let mut list = Server::new();
         list.opaque(0, &args(&[b"LPUSH", b"nul-list", b"a\0b"]), "lpush");
+        assert!(matches!(
+            list.native_collections.get(&(0, b"nul-list".to_vec())),
+            Some(NativeCollection::List(items)) if items.len() == 1
+        ));
         assert_eq!(
             list.opaque(0, &args(&[b"LRANGE", b"nul-list", b"0", b"-1"]), "lrange"),
             array(&[b"a\0b".to_vec()])
         );
+    }
+
+    #[test]
+    fn collection_writes_are_amortised_o1_and_keep_replies() {
+        let mut s = Server::new();
+        for i in 0..20_000u32 {
+            let v = i.to_string().into_bytes();
+            let n = s.opaque(0, &args(&[b"LPUSH", b"l", &v]), "lpush");
+            assert_eq!(n, integer(i64::from(i) + 1));
+        }
+        assert_eq!(
+            s.opaque(0, &args(&[b"LRANGE", b"l", b"0", b"1"]), "lrange"),
+            array(&[b"19999".to_vec(), b"19998".to_vec()])
+        );
+        assert_eq!(
+            s.opaque(0, &args(&[b"SADD", b"s", b"a", b"a", b"b"]), "sadd"),
+            integer(2)
+        );
+        assert_eq!(
+            s.opaque(0, &args(&[b"HSET", b"h", b"f", b"1"]), "hset"),
+            integer(1)
+        );
+        assert_eq!(
+            s.opaque(0, &args(&[b"HSET", b"h", b"f", b"2"]), "hset"),
+            integer(0)
+        );
+        // port of valkey-9.1.2 t_list.c:pushGenericCommand (reply is the new length)
+        assert_eq!(
+            s.opaque(0, &args(&[b"RPUSH", b"l", b"x"]), "rpush"),
+            integer(20_001)
+        );
+    }
+
+    #[test]
+    fn command_time_is_cached_per_iteration_not_read_per_command() {
+        // port of valkey-9.1.2 server.c:call (cached mstime for the command)
+        let mut s = Server::new();
+        s.now_ms = 5_000;
+        s.now_us = 5_000_123;
+        let mut c = transaction_client();
+        s.execute(&mut c, Command(args(&[b"PING"])));
+        assert_eq!(s.now_ms, 5_000);
+        s.update_cached_time();
+        assert!(s.now_ms > 1_000_000_000_000);
     }
 
     #[test]

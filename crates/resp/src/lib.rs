@@ -322,6 +322,54 @@ impl Decoder {
         }
     }
 
+    /// Look ahead, without consuming anything, over up to `max` complete multibulk commands
+    /// of at most [`PEEK_MAX_ARGS`] arguments that sit between the current position and the
+    /// end of the buffered bytes, and call `visit(name, first_argument)` for those that have a
+    /// first argument. Used to prefetch the keys of a pipelined batch before executing it,
+    /// as valkey-9.1.2 memory_prefetch.c does for the keys of the clients it is about to
+    /// run. Stops at the first inline, partial or oversized command, and does nothing while a
+    /// command is half parsed.
+    pub fn peek_commands(&self, max: usize, mut visit: impl FnMut(&[u8], &[u8])) {
+        if !matches!(self.command_state, CommandState::Start) {
+            return;
+        }
+        let Some(buf) = self.buffer.get(self.command_base..) else {
+            return;
+        };
+        let mut pos = 0;
+        for _ in 0..max {
+            let Some((argc, next)) = peek_header(buf, pos, b'*') else {
+                return;
+            };
+            if argc == 0 || argc > PEEK_MAX_ARGS {
+                return;
+            }
+            pos = next;
+            let mut name: &[u8] = &[];
+            let mut first: Option<&[u8]> = None;
+            for index in 0..argc {
+                let Some((len, start)) = peek_header(buf, pos, b'$') else {
+                    return;
+                };
+                let Some(end) = start.checked_add(len) else {
+                    return;
+                };
+                if end.saturating_add(2) > buf.len() || buf[end..end + 2] != *b"\r\n" {
+                    return;
+                }
+                match index {
+                    0 => name = &buf[start..end],
+                    1 => first = Some(&buf[start..end]),
+                    _ => {}
+                }
+                pos = end + 2;
+            }
+            if let Some(first) = first {
+                visit(name, first);
+            }
+        }
+    }
+
     /// Test-only work counter, including bytes scanned, copied, and compacted.
     #[cfg(test)]
     pub fn command_work_bytes(&self) -> usize {
@@ -747,6 +795,34 @@ impl FrameDecoder {
         }
         Ok(frames)
     }
+}
+
+/// Most arguments of a command that [`Decoder::peek_commands`] looks through.
+pub const PEEK_MAX_ARGS: usize = 8;
+
+/// `<marker><digits>\r\n` at `pos`; the number and the position after the line.
+fn peek_header(buf: &[u8], pos: usize, marker: u8) -> Option<(usize, usize)> {
+    if *buf.get(pos)? != marker {
+        return None;
+    }
+    let mut value = 0usize;
+    let mut cursor = pos + 1;
+    let digits_from = cursor;
+    loop {
+        let byte = *buf.get(cursor)?;
+        if byte == b'\r' {
+            break;
+        }
+        if !byte.is_ascii_digit() || cursor - digits_from >= 9 {
+            return None;
+        }
+        value = value * 10 + usize::from(byte - b'0');
+        cursor += 1;
+    }
+    if cursor == digits_from || *buf.get(cursor + 1)? != b'\n' {
+        return None;
+    }
+    Some((value, cursor + 2))
 }
 
 fn parse_array_header(input: &[u8], limits: Limits) -> Result<Option<(usize, usize)>, FrameError> {
@@ -1256,6 +1332,32 @@ pub fn encode(frame: &Frame, protocol: Protocol) -> Vec<u8> {
     output
 }
 
+/// RESP2 `+bytes\r\n` in one exactly sized allocation (same bytes as [`encode`] of
+/// `Frame::SimpleString`, without building the frame).
+pub fn encode_simple(bytes: &[u8]) -> Vec<u8> {
+    encode_line(b'+', bytes)
+}
+
+/// RESP2 `-bytes\r\n` (same bytes as [`encode`] of `Frame::SimpleError`).
+pub fn encode_error(bytes: &[u8]) -> Vec<u8> {
+    encode_line(b'-', bytes)
+}
+
+/// RESP2 bulk string (same bytes as [`encode`] of `Frame::BulkString(Some(..))`).
+pub fn encode_bulk(bytes: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(bytes.len() + 16);
+    encode_blob(b'$', bytes, &mut output);
+    output
+}
+
+fn encode_line(marker: u8, bytes: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(bytes.len() + 3);
+    output.push(marker);
+    output.extend_from_slice(bytes);
+    output.extend_from_slice(b"\r\n");
+    output
+}
+
 /// Reply protocol used by [`encode`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Protocol {
@@ -1499,6 +1601,37 @@ mod tests {
             frames[0],
             Frame::Array(Some(vec![Frame::BulkString(Some(b"x".to_vec())); count]))
         );
+    }
+
+    #[test]
+    fn peek_commands_is_read_only_and_stops_at_incomplete_or_inline_input() {
+        let mut decoder = Decoder::default();
+        decoder
+            .push_commands(b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r\nv\r\n*1\r\n$4\r\nPING\r\nPING\r\n")
+            .unwrap();
+        let mut seen = Vec::new();
+        decoder.peek_commands(16, |name, key| seen.push((name.to_vec(), key.to_vec())));
+        assert_eq!(
+            seen,
+            vec![
+                (b"GET".to_vec(), b"a".to_vec()),
+                (b"SET".to_vec(), b"b".to_vec())
+            ]
+        );
+        let mut limited = 0;
+        decoder.peek_commands(1, |_, _| limited += 1);
+        assert_eq!(limited, 1);
+        // Nothing was consumed.
+        let commands = feed_commands(&mut decoder, b"").unwrap();
+        assert_eq!(commands.len(), 4);
+        // A partial trailing command and a half-parsed state are ignored.
+        let mut partial = Decoder::default();
+        partial
+            .push_commands(b"*2\r\n$3\r\nGET\r\n$5\r\nab")
+            .unwrap();
+        partial.peek_commands(16, |_, _| panic!("incomplete command"));
+        assert!(partial.next_command().unwrap().is_none());
+        partial.peek_commands(16, |_, _| panic!("half parsed command"));
     }
 
     #[test]
@@ -1972,6 +2105,24 @@ mod tests {
             assert_eq!(output, expected_reply, "captured Valkey reply for {name}");
             let get = encode(&Frame::BulkString(store), Protocol::Resp2);
             assert_eq!(get, expected_get, "captured Valkey stored value for {name}");
+        }
+    }
+
+    #[test]
+    fn direct_reply_encoders_match_the_frame_encoder() {
+        for bytes in [&b""[..], b"OK", b"a\r\nb", &[0u8; 300][..]] {
+            assert_eq!(
+                encode_simple(bytes),
+                encode(&Frame::SimpleString(bytes.to_vec()), Protocol::Resp2)
+            );
+            assert_eq!(
+                encode_error(bytes),
+                encode(&Frame::SimpleError(bytes.to_vec()), Protocol::Resp2)
+            );
+            assert_eq!(
+                encode_bulk(bytes),
+                encode(&Frame::BulkString(Some(bytes.to_vec())), Protocol::Resp2)
+            );
         }
     }
 

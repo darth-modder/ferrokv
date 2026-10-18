@@ -155,6 +155,18 @@ fn capacity(b: *const Bucket) -> usize {
     // SAFETY: caller passes a live bucket.
     unsafe { if (*b).flags & CHAINED != 0 { 6 } else { 7 } }
 }
+/// A cache hint for `p` (`_mm_prefetch`); a no-op on other targets and under Miri. A prefetch
+/// never faults, whatever the address.
+#[inline(always)]
+fn prefetch<T>(p: *const T) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: the instruction only hints the cache and cannot fault or change memory.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p.cast::<i8>());
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    let _ = p;
+}
 fn next_cursor(mut v: usize, mask: usize) -> usize {
     v |= !mask;
     v = v.reverse_bits();
@@ -328,6 +340,48 @@ impl HashTable {
             }
         }
         None
+    }
+    /// Stage 1 of the pipelined-lookup prefetch: hash `key` and hint the cache about the
+    /// bucket(s) `locate` will read. port of valkey-9.1.2 memory_prefetch.c
+    /// (`prefetchEntry` / `prefetchValue`: step each key of a batch through bucket, then entry, so
+    /// the misses of the batch overlap).
+    pub(crate) fn prefetch_bucket(&self, key: &[u8]) -> u64 {
+        let hash = self.hash(key);
+        for table in &self.tables {
+            if !table.is_empty() {
+                let idx = hash as usize & (table.len() - 1);
+                prefetch(table.as_ptr().wrapping_add(idx));
+            }
+        }
+        hash
+    }
+    /// Stage 2: the bucket line is (usually) cached by now; hint the cache about the entry of
+    /// the first slot whose hash byte matches. Mirrors the walk of `locate`, reads only
+    /// bucket words and never dereferences an entry, so a wrong guess costs nothing but a hint.
+    pub(crate) fn prefetch_entry(&self, hash: u64) {
+        for t in 0..2 {
+            if self.tables[t].is_empty() {
+                continue;
+            }
+            let idx = hash as usize & (self.tables[t].len() - 1);
+            if t == 0 && self.rehash_idx.is_some_and(|i| idx < i) {
+                continue;
+            }
+            // SAFETY: same bucket walk as `locate`; `&self` excludes concurrent mutation.
+            let mut b = unsafe { self.tables[t].as_ptr().add(idx) as *mut Bucket };
+            while !b.is_null() {
+                for pos in 0..capacity(b) {
+                    // SAFETY: pos is valid; only bucket words are read.
+                    unsafe {
+                        if filled(b, pos) && (*b).hashes[pos] == (hash >> 56) as u8 {
+                            prefetch((*b).entries[pos]);
+                            return;
+                        }
+                    }
+                }
+                b = child(b);
+            }
+        }
     }
     pub fn get(&mut self, key: &[u8]) -> Option<EntryPtr> {
         self.step_on_read();

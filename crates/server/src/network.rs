@@ -248,6 +248,7 @@ pub(super) fn run() -> io::Result<()> {
                 Duration::from_millis(100)
             }),
         )?;
+        server.update_cached_time();
         let ready: Vec<_> = events
             .iter()
             .map(|e| (e.token(), e.is_readable(), e.is_writable()))
@@ -318,7 +319,12 @@ pub(super) fn run() -> io::Result<()> {
                                 close = true;
                                 break;
                             }
+                            let mut executed = 0usize;
                             loop {
+                                if executed.is_multiple_of(16) {
+                                    server.prefetch_pipeline(&c.decoder, c.db);
+                                }
+                                executed += 1;
                                 match c.decoder.next_command() {
                                     Ok(Some(cmd)) => {
                                         let r = server.execute(&mut c, cmd);
@@ -368,6 +374,9 @@ pub(super) fn run() -> io::Result<()> {
             }
             if close {
                 client_interests.remove(&token.0);
+                if c.replica {
+                    server.replica_count = server.replica_count.saturating_sub(1);
+                }
                 continue;
             }
             server.clients.insert(token.0, c);
@@ -417,6 +426,9 @@ pub(super) fn run() -> io::Result<()> {
             }
             if close || (c.close_after_reply && c.output.is_empty()) {
                 client_interests.remove(&id);
+                if c.replica {
+                    server.replica_count = server.replica_count.saturating_sub(1);
+                }
                 continue;
             }
             let interest = client_interest(c.close_after_reply, !c.output.is_empty());
@@ -437,7 +449,7 @@ pub(super) fn run() -> io::Result<()> {
         if server.shutdown {
             // port of valkey-9.1.2 server.c:prepareForShutdown
             if let Some(aof) = &mut server.aof {
-                aof.shutdown(super::unix_ms());
+                aof.shutdown(server.now_ms);
             }
             return Ok(());
         }

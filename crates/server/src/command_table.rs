@@ -218,7 +218,27 @@ pub(super) const COMMAND_ARITY: &[(&str, i32)] = &[
 ];
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::OnceLock;
+
+/// Multiplicative hasher for the short, fixed, trusted command names (the table and the
+/// per-command statistics). The default SipHash showed up at several percent of a pipelined
+/// SET/GET; the keys are not attacker-chosen, only names from the static command table are
+/// inserted (anything else misses the lookup).
+#[derive(Default, Clone, Copy)]
+pub(super) struct NameHasher(u64);
+
+impl Hasher for NameHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+pub(super) type NameBuildHasher = BuildHasherDefault<NameHasher>;
 
 /// A command or subcommand known to the server (server.c `struct serverCommand`).
 #[derive(Debug, PartialEq, Eq)]
@@ -228,14 +248,15 @@ pub(super) struct CommandInfo {
     /// The top-level command the dispatcher routes on.
     pub(super) base: &'static str,
     pub(super) arity: i32,
+    pub(super) is_write: bool,
     /// The command has subcommands (client, config, object, memory, function, command).
     pub(super) container: bool,
     /// Top-level commands only: the command is routed to a handler.
     routed: bool,
 }
 
-fn command_map() -> &'static HashMap<&'static [u8], CommandInfo> {
-    static MAP: OnceLock<HashMap<&'static [u8], CommandInfo>> = OnceLock::new();
+fn command_map() -> &'static HashMap<&'static [u8], CommandInfo, NameBuildHasher> {
+    static MAP: OnceLock<HashMap<&'static [u8], CommandInfo, NameBuildHasher>> = OnceLock::new();
     MAP.get_or_init(|| {
         let containers: std::collections::HashSet<&'static str> = COMMAND_ARITY
             .iter()
@@ -251,6 +272,7 @@ fn command_map() -> &'static HashMap<&'static [u8], CommandInfo> {
                         full,
                         base,
                         arity,
+                        is_write: crate::aof::command_is_write(full),
                         container: !full.contains('|') && containers.contains(full),
                         // DEBUG is routed although it is not one of the P0 commands in COMMAND_NAMES.
                         routed: full.contains('|')
