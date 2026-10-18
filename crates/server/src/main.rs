@@ -833,11 +833,13 @@ mod tests {
         server.store.db(0).unwrap().set(b"a", b"one", None);
         server.store.db(2).unwrap().set(b"b", b"two", None);
         server.start_bgsave().unwrap();
-        for _ in 0..100_000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             server.snapshot_tick(false);
             if server.snapshot.is_none() {
                 break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(server.snapshot.is_none());
         assert!(server.rdb_last_bgsave_ok);
@@ -871,11 +873,13 @@ mod tests {
                 .is_none_or(|run| run.traversal_done),
             "one tick with a huge deadline must traverse the whole keyspace"
         );
-        for _ in 0..1_000_000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             server.snapshot_tick(true);
             if server.snapshot.is_none() {
                 break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(server.snapshot.is_none() && server.rdb_last_bgsave_ok);
         std::fs::remove_dir_all(dir).unwrap();

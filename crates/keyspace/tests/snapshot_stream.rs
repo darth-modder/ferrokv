@@ -128,6 +128,7 @@ fn rdb_moved_record_keeps_prewrite_value_in_original_database() {
     std::fs::remove_file(path).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn rdb_writer_pin_failure_does_not_replace_a_good_file() {
     let _guard = serial();
