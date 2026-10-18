@@ -101,6 +101,9 @@ impl Db {
     pub fn len(&self) -> usize {
         self.keys.len()
     }
+    pub fn expire_count(&self) -> usize {
+        self.expires.len()
+    }
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
@@ -387,7 +390,7 @@ impl Db {
                 // SAFETY: `e` is live in the table and `scan_collect` handed back a batch of
                 // pointers with no mutation possible until this batch is recorded.
                 s.sink
-                    .record_raw(0, e.key(), unsafe { e.value_ref() }, e.expire());
+                    .record_raw(self.db_index, e.key(), unsafe { e.value_ref() }, e.expire());
                 e.set_version(s.epoch);
             }
         }

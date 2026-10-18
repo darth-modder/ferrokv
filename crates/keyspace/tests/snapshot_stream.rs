@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 use alloc_acct::{Category, category_bytes};
 use keyspace::snapshot_stream::{
-    ExpectedState, crc64, crc64_bytewise, load, sweep_stale_temp_files, test_create_temp_exclusive,
-    test_next_temp_path, verify_exact, writer, writer_with_cap,
+    ExpectedState, crc64, crc64_bytewise, load, rdb_length, sweep_stale_temp_files,
+    test_create_temp_exclusive, test_next_temp_path, verify_exact, writer, writer_rdb,
+    writer_with_cap,
 };
-use keyspace::{Db, Record, ResizePolicy, SnapshotSink, ValueRef};
+use keyspace::{Db, KvStore, Record, ResizePolicy, SnapshotSink, ValueRef};
 use proptest::prelude::*;
 use std::cell::Cell;
 #[cfg(miri)]
@@ -48,6 +49,95 @@ fn artifact_path(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p0-5b/test-files");
     std::fs::create_dir_all(&dir).expect("create test artifact directory");
     dir.join(format!("{name}-{}.bin", std::process::id()))
+}
+
+#[test]
+fn rdb_writer_frames_multiple_databases_and_checksum() {
+    let _guard = serial();
+    let path = artifact_path("rdb-framing");
+    let mut counts = [(0, 0); 16];
+    counts[0] = (1, 1);
+    counts[2] = (1, 0);
+    let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts, None).expect("rdb writer");
+    sink.record(Record {
+        db: 0,
+        key: b"a".to_vec(),
+        value: b"one".to_vec(),
+        expire: Some(123),
+    });
+    sink.record(Record {
+        db: 2,
+        key: b"b".to_vec(),
+        value: b"two".to_vec(),
+        expire: None,
+    });
+    sink.finish(true);
+    handle.wait().expect("committed rdb");
+    let bytes = std::fs::read(&path).expect("rdb bytes");
+    assert!(bytes.starts_with(b"VALKEY080"));
+    assert_eq!(bytes[bytes.len() - 9], 0xff);
+    assert_eq!(
+        u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap()),
+        crc64(0, &bytes[..bytes.len() - 8])
+    );
+    assert!(bytes.windows(5).any(|w| w == [0xfe, 0, 0xfb, 1, 1]));
+    assert!(bytes.windows(5).any(|w| w == [0xfe, 2, 0xfb, 1, 0]));
+    assert!(
+        bytes
+            .windows(11)
+            .any(|w| w == [0xfc, 123, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    );
+    std::fs::remove_file(path).expect("remove rdb");
+}
+
+#[test]
+fn rdb_length_boundaries_follow_valkey_encoding() {
+    for (length, expected) in [
+        (63, vec![63]),
+        (64, vec![0x40, 64]),
+        (16_383, vec![0x7f, 0xff]),
+        (16_384, vec![0x80, 0, 0, 0x40, 0]),
+        (u32::MAX as usize + 1, vec![0x81, 0, 0, 0, 1, 0, 0, 0, 0]),
+    ] {
+        let mut out = Vec::new();
+        rdb_length(&mut out, length);
+        assert_eq!(out, expected, "length {length}");
+    }
+}
+
+#[test]
+fn rdb_moved_record_keeps_prewrite_value_in_original_database() {
+    let _guard = serial();
+    let path = artifact_path("rdb-moved");
+    let mut store = KvStore::new();
+    let db = store.db(2).unwrap();
+    let old = vec![b'a'; 300];
+    let new = vec![b'b'; 300];
+    db.set(b"big", &old, None);
+    let mut counts = [(0, 0); 16];
+    counts[2] = (1, 0);
+    let (sink, handle) = writer_rdb(&path, 1 << 20, counts, None).unwrap();
+    db.start_snapshot(sink);
+    db.set(b"big", &new, None);
+    db.finish_snapshot();
+    handle.wait().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.windows(5).any(|w| w == [0xfe, 2, 0xfb, 1, 0]));
+    assert!(bytes.windows(old.len()).any(|w| w == old));
+    assert!(!bytes.windows(new.len()).any(|w| w == new));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rdb_writer_pin_failure_does_not_replace_a_good_file() {
+    let _guard = serial();
+    let path = artifact_path("rdb-pin-error");
+    std::fs::write(&path, b"good").unwrap();
+    let (mut sink, handle) = writer_rdb(&path, 1 << 20, [(0, 0); 16], Some(usize::MAX)).unwrap();
+    sink.finish(true);
+    assert!(handle.wait().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"good");
+    std::fs::remove_file(path).unwrap();
 }
 
 fn next_rand(state: &mut u64) -> u64 {

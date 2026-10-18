@@ -1,6 +1,6 @@
-//! Fork-free scheme-C snapshot stream. Records are length-prefixed and checksummed
-//! with the CRC64/Jones variant used by Valkey. The format is deliberately small;
-//! it is not an RDB file.
+// Copyright (c) 2006-2020, Redis Ltd. All rights reserved.
+// Copyright (c) 2024-present, Valkey contributors. All rights reserved.
+//! Fork-free scheme-C snapshot stream with internal KSS and Valkey RDB framing.
 use crate::{RawValue, Record, SnapshotSink, ValueRef};
 use alloc_acct::{Category, charge, discharge};
 use std::collections::{BTreeMap, VecDeque};
@@ -12,9 +12,55 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 const MAGIC: &[u8; 8] = b"KSSNAP01";
+const RDB_MAGIC: &[u8; 9] = b"VALKEY080";
 const POLY: u64 = 0x95ac_9329_ac4b_c9b5; // reverse_bits(Valkey crc64.c POLY)
 const CHUNK: usize = 64 * 1024;
 const MAX_RECORD: u64 = 1 << 32;
+
+// port of valkey-9.1.2 rdb.c:rdbSaveLen
+pub fn rdb_length(out: &mut Vec<u8>, length: usize) {
+    let (bytes, n) = rdb_length_bytes(length);
+    out.extend_from_slice(&bytes[..n]);
+}
+
+fn rdb_length_bytes(length: usize) -> ([u8; 9], usize) {
+    let mut out = [0; 9];
+    if length < 1 << 6 {
+        out[0] = length as u8;
+        (out, 1)
+    } else if length < 1 << 14 {
+        out[0] = 0x40 | ((length >> 8) as u8 & 0x3f);
+        out[1] = length as u8;
+        (out, 2)
+    } else if length <= u32::MAX as usize {
+        out[0] = 0x80;
+        out[1..5].copy_from_slice(&(length as u32).to_be_bytes());
+        (out, 5)
+    } else {
+        out[0] = 0x81;
+        out[1..9].copy_from_slice(&(length as u64).to_be_bytes());
+        (out, 9)
+    }
+}
+
+// port of valkey-9.1.2 rdb.c:rdbSaveRawString (compression disabled)
+pub fn rdb_raw_string(out: &mut Vec<u8>, value: &[u8]) {
+    rdb_length(out, value.len());
+    out.extend_from_slice(value);
+}
+
+// port of valkey-9.1.2 rdb.c:rdbSaveAuxField
+fn rdb_aux(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    out.push(0xfa);
+    rdb_raw_string(out, name);
+    rdb_raw_string(out, value);
+}
+
+#[derive(Clone)]
+enum StreamFormat {
+    Kss,
+    Rdb { counts: Arc<[(usize, usize); 16]> },
+}
 
 /// Slicing-by-8 tables, generated exactly like Valkey's `crcspeed64little_init`
 /// (`crcspeed.c`): `table[0]` is the byte-wise byte table and each higher table is
@@ -91,6 +137,12 @@ impl Chunk {
             Self::Moved { header, value } => header.len() + value.allocation_bytes(),
         }
     }
+    fn wire_bytes(&self) -> usize {
+        match self {
+            Self::Bytes(v) => v.len(),
+            Self::Moved { header, value } => header.len() + value.len(),
+        }
+    }
 }
 struct Queue {
     chunks: VecDeque<Chunk>,
@@ -104,6 +156,7 @@ struct Shared {
     wake: Condvar,
     bytes: AtomicUsize,
     peak: AtomicUsize,
+    records: AtomicUsize,
     error: Mutex<Option<String>>,
     failed: std::sync::atomic::AtomicBool,
     hard_cap: usize,
@@ -179,6 +232,7 @@ pub struct StreamSink {
     db: Option<u32>,
     limit: usize,
     completed: bool,
+    format: StreamFormat,
 }
 impl StreamSink {
     fn flush_pending(&mut self) {
@@ -201,6 +255,83 @@ impl StreamSink {
             self.flush_pending();
         }
     }
+    fn append_raw(&mut self, payload: &[u8]) {
+        self.pending.extend_from_slice(payload);
+        if self.pending.len() >= CHUNK || self.pending.len() >= self.limit.max(1) {
+            self.flush_pending();
+        }
+    }
+
+    // port of valkey-9.1.2 rdb.c:rdbSaveKeyValuePair
+    fn record_rdb(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        value: ValueRef<'_>,
+        expire: Option<i64>,
+        count: (usize, usize),
+    ) {
+        if self.db != Some(db) {
+            let mut select = vec![0xfe];
+            rdb_length(&mut select, db as usize);
+            select.push(0xfb);
+            let (keys, expires) = count;
+            rdb_length(&mut select, keys);
+            rdb_length(&mut select, expires);
+            self.append_raw(&select);
+            self.db = Some(db);
+        }
+        let mut header = [0u8; 10];
+        let mut header_len = 0;
+        if let Some(ms) = expire {
+            header[0] = 0xfc;
+            header[1..9].copy_from_slice(&ms.to_le_bytes());
+            header_len = 9;
+        }
+        header[header_len] = 0; // RDB_TYPE_STRING
+        header_len += 1;
+        let (key_len, key_len_bytes) = rdb_length_bytes(key.len());
+        match value {
+            ValueRef::Bytes(bytes) => {
+                let (value_len, value_len_bytes) = rdb_length_bytes(bytes.len());
+                self.pending.reserve(
+                    header_len + key_len_bytes + key.len() + value_len_bytes + bytes.len(),
+                );
+                self.pending.extend_from_slice(&header[..header_len]);
+                self.pending.extend_from_slice(&key_len[..key_len_bytes]);
+                self.pending.extend_from_slice(key);
+                self.pending
+                    .extend_from_slice(&value_len[..value_len_bytes]);
+                self.pending.extend_from_slice(bytes);
+            }
+            ValueRef::Integer(number) => {
+                let text = number.to_string();
+                let (value_len, value_len_bytes) = rdb_length_bytes(text.len());
+                self.pending.extend_from_slice(&header[..header_len]);
+                self.pending.extend_from_slice(&key_len[..key_len_bytes]);
+                self.pending.extend_from_slice(key);
+                self.pending
+                    .extend_from_slice(&value_len[..value_len_bytes]);
+                self.pending.extend_from_slice(text.as_bytes());
+            }
+            ValueRef::Moved(raw) => {
+                let mut own_header = Vec::with_capacity(header_len + key_len_bytes + key.len() + 9);
+                own_header.extend_from_slice(&header[..header_len]);
+                own_header.extend_from_slice(&key_len[..key_len_bytes]);
+                own_header.extend_from_slice(key);
+                rdb_length(&mut own_header, raw.len());
+                self.flush_pending();
+                self.shared.enqueue(Chunk::Moved {
+                    header: own_header,
+                    value: raw,
+                });
+            }
+        }
+        if self.pending.len() >= CHUNK || self.pending.len() >= self.limit.max(1) {
+            self.flush_pending();
+        }
+        self.shared.records.fetch_add(1, Ordering::Relaxed);
+    }
 }
 impl SnapshotSink for StreamSink {
     fn record(&mut self, record: Record) {
@@ -215,6 +346,11 @@ impl SnapshotSink for StreamSink {
         // Once `finish` has run the sink is returned to the caller; a late `record_raw`
         // must not enqueue a chunk after `done` was set.
         if self.completed || self.failed() {
+            return;
+        }
+        if let StreamFormat::Rdb { counts } = &self.format {
+            let count = counts[db as usize];
+            self.record_rdb(db, key, value, expire, count);
             return;
         }
         if self.db != Some(db) {
@@ -316,6 +452,9 @@ impl StreamHandle {
     }
     pub fn peak_bytes(&self) -> usize {
         self.shared.peak.load(Ordering::Relaxed)
+    }
+    pub fn recorded_keys(&self) -> usize {
+        self.shared.records.load(Ordering::Relaxed)
     }
     /// Cheap flag the executor polls during traversal; true once the writer has recorded any
     /// write error or panicked.
@@ -505,6 +644,34 @@ pub fn writer_with_cap(
     limit: usize,
     hard_cap: usize,
 ) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
+    writer_format(path, limit, hard_cap, StreamFormat::Kss, None)
+}
+
+/// One RDB writer for all nonempty databases, with the writer optionally pinned to a CPU.
+pub fn writer_rdb(
+    path: impl AsRef<Path>,
+    limit: usize,
+    counts: [(usize, usize); 16],
+    writer_cpu: Option<usize>,
+) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
+    writer_format(
+        path,
+        limit,
+        512 * 1024 * 1024,
+        StreamFormat::Rdb {
+            counts: Arc::new(counts),
+        },
+        writer_cpu,
+    )
+}
+
+fn writer_format(
+    path: impl AsRef<Path>,
+    limit: usize,
+    hard_cap: usize,
+    format: StreamFormat,
+    writer_cpu: Option<usize>,
+) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
     let final_path = path.as_ref().to_path_buf();
     let (temp, file) = {
         let mut live = LIVE_TEMPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -526,23 +693,29 @@ pub fn writer_with_cap(
         wake: Condvar::new(),
         bytes: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
+        records: AtomicUsize::new(0),
         error: Mutex::new(None),
         failed: std::sync::atomic::AtomicBool::new(false),
         hard_cap,
     });
     let writer_shared = shared.clone();
+    let writer_format = format.clone();
     let thread = std::thread::Builder::new()
         .name("snapshot-writer".into())
         .spawn(move || {
             alloc_acct::set_thread_slot(WRITER_SLOT);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                write_loop(file, &temp, &final_path, &writer_shared)
+                if let Some(cpu) = writer_cpu {
+                    pin_writer(cpu)?;
+                }
+                write_loop(file, &temp, &final_path, &writer_shared, writer_format)
             }))
             .unwrap_or_else(|_| {
                 writer_shared.fail("snapshot writer panicked");
                 Err(io::Error::other("snapshot writer panicked"))
             });
-            if result.is_err() {
+            if let Err(error) = &result {
+                writer_shared.fail(error.to_string());
                 // Never touch an existing complete dump at `final_path` on failure.
                 let _ = remove_file(&temp);
             }
@@ -560,6 +733,7 @@ pub fn writer_with_cap(
             db: None,
             limit,
             completed: false,
+            format,
         }),
         StreamHandle {
             shared,
@@ -568,8 +742,48 @@ pub fn writer_with_cap(
     ))
 }
 
-fn write_loop(file: File, temp: &Path, final_path: &Path, shared: &Shared) -> io::Result<()> {
-    let result = write_loop_inner(file, temp, final_path, shared);
+#[cfg(target_os = "linux")]
+fn pin_writer(cpu: usize) -> io::Result<()> {
+    // SAFETY: cpu_set_t is a plain bit mask; all-zero bytes represent an empty set.
+    let mut cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    if cpu >= libc::CPU_SETSIZE as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot writer CPU out of range",
+        ));
+    }
+    // SAFETY: cpu is checked against CPU_SETSIZE and cpuset is a live, writable mask.
+    unsafe {
+        libc::CPU_SET(cpu, &mut cpuset);
+    }
+    // SAFETY: pthread_self identifies this live writer thread; cpuset remains valid for
+    // the duration of the call, and the exact size of its C representation is passed.
+    let rc = unsafe {
+        libc::pthread_setaffinity_np(
+            libc::pthread_self(),
+            std::mem::size_of_val(&cpuset),
+            &cpuset,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_writer(_cpu: usize) -> io::Result<()> {
+    Ok(())
+}
+
+fn write_loop(
+    file: File,
+    temp: &Path,
+    final_path: &Path,
+    shared: &Shared,
+    format: StreamFormat,
+) -> io::Result<()> {
+    let result = write_loop_inner(file, temp, final_path, shared, format);
     if let Err(e) = &result {
         shared.fail(e.to_string());
         // The writer has stopped with an error; free every chunk it never popped so the
@@ -580,10 +794,39 @@ fn write_loop(file: File, temp: &Path, final_path: &Path, shared: &Shared) -> io
     result
 }
 
-fn write_loop_inner(file: File, temp: &Path, final_path: &Path, shared: &Shared) -> io::Result<()> {
+// port of valkey-9.1.2 rdb.c:rdbSaveRio (RDB framing and checksum path)
+fn write_loop_inner(
+    file: File,
+    temp: &Path,
+    final_path: &Path,
+    shared: &Shared,
+    format: StreamFormat,
+) -> io::Result<()> {
     let mut output = BufWriter::new(file);
-    let mut crc = crc64(0, MAGIC);
-    output.write_all(MAGIC)?;
+    let prefix = match format {
+        StreamFormat::Kss => MAGIC.to_vec(),
+        StreamFormat::Rdb { .. } => {
+            let mut prefix = RDB_MAGIC.to_vec();
+            rdb_aux(&mut prefix, b"redis-bits", b"64");
+            rdb_aux(
+                &mut prefix,
+                b"ctime",
+                (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs())
+                .to_string()
+                .as_bytes(),
+            );
+            rdb_aux(&mut prefix, b"used-mem", b"0");
+            rdb_aux(&mut prefix, b"aof-base", b"0");
+            prefix
+        }
+    };
+    let mut crc = crc64(0, &prefix);
+    output.write_all(&prefix)?;
+    let mut written = prefix.len();
+    let mut reclaimed = 0;
     loop {
         let (chunk, done) = {
             let mut queue = shared.lock_queue();
@@ -599,6 +842,7 @@ fn write_loop_inner(file: File, temp: &Path, final_path: &Path, shared: &Shared)
             (queue.chunks.pop_front(), queue.done)
         };
         if let Some(chunk) = chunk {
+            let wire_len = chunk.wire_bytes();
             let result = match &chunk {
                 Chunk::Bytes(bytes) => output.write_all(bytes).map(|_| {
                     crc = crc64(crc, bytes);
@@ -617,6 +861,27 @@ fn write_loop_inner(file: File, temp: &Path, final_path: &Path, shared: &Shared)
             // Stop immediately on a write error; the executor sees `failed()` and aborts,
             // freeing anything still queued.
             result?;
+            written += wire_len;
+            if matches!(format, StreamFormat::Rdb { .. }) && written - reclaimed >= 4 * 1024 * 1024
+            {
+                output.flush()?;
+                output.get_ref().sync_data()?;
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::fd::AsRawFd;
+                    // SAFETY: BufWriter still owns the open file descriptor. The advised
+                    // range is nonnegative and was fully written and fdatasync'd above.
+                    let _ = unsafe {
+                        libc::posix_fadvise(
+                            output.get_ref().as_raw_fd(),
+                            0,
+                            written as i64,
+                            libc::POSIX_FADV_DONTNEED,
+                        )
+                    };
+                }
+                reclaimed = written;
+            }
             continue;
         }
         if let Some(success) = done {
@@ -629,8 +894,13 @@ fn write_loop_inner(file: File, temp: &Path, final_path: &Path, shared: &Shared)
                 remove_file(temp)?;
                 return Err(io::Error::other("snapshot aborted"));
             }
-            output.write_all(&0u64.to_le_bytes())?;
-            output.write_all(&crc64(crc, &0u64.to_le_bytes()).to_le_bytes())?;
+            let eof: &[u8] = if matches!(format, StreamFormat::Rdb { .. }) {
+                &[0xff]
+            } else {
+                &0u64.to_le_bytes()
+            };
+            output.write_all(eof)?;
+            output.write_all(&crc64(crc, eof).to_le_bytes())?;
             output.flush()?;
             // fsync the temporary file before the atomic rename; a failure here keeps the
             // previous dump intact.
