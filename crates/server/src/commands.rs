@@ -1835,6 +1835,7 @@ impl Server {
                 .get(b"lazyfree-lazy-user-flush".as_slice())
                 .is_some_and(|v| eq(v, b"yes")),
         };
+        let aborted_before = self.snapshot_aborted();
         for i in start..end {
             let db = self.store.db(i as u32).unwrap();
             if asynchronous {
@@ -1843,6 +1844,7 @@ impl Server {
             }
             self.store.db(i as u32).unwrap().flush()
         }
+        self.note_snapshot_killed_by_command(aborted_before);
         self.fixture_types.retain(|(fixture_db, _), _| {
             (*fixture_db as usize) < start || (*fixture_db as usize) >= end
         });
@@ -2016,7 +2018,9 @@ impl Server {
         if y >= 16 {
             return err(b"ERR DB index is out of range");
         }
+        let aborted_before = self.snapshot_aborted();
         self.store.swap_dbs(x as u32, y as u32);
+        self.note_snapshot_killed_by_command(aborted_before);
         let native = self.native_collections.drain().collect::<Vec<_>>();
         for ((db, key), value) in native {
             let target = if db == x as u32 {
@@ -5169,5 +5173,87 @@ mod lazy_expiry_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_kill_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn args(parts: &[&[u8]]) -> Vec<Vec<u8>> {
+        parts.iter().map(|part| part.to_vec()).collect()
+    }
+
+    fn run_bgsave_to_end(server: &mut Server) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while server.snapshot.is_some() && Instant::now() < deadline {
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert!(server.snapshot.is_none(), "BGSAVE did not finish");
+    }
+
+    /// FLUSHALL, FLUSHDB and SWAPDB abort a running snapshot here; Valkey kills the child
+    /// with SIGUSR1, which leaves `rdb_last_bgsave_status` (and the save counters) as they were.
+    #[test]
+    fn flush_or_swapdb_during_bgsave_leaves_last_bgsave_status_unchanged() {
+        for command in [
+            &[b"FLUSHALL".as_slice()][..],
+            &[b"FLUSHDB".as_slice()][..],
+            &[b"SWAPDB".as_slice(), b"0".as_slice(), b"1".as_slice()][..],
+        ] {
+            for previous_ok in [true, false] {
+                let mut server = Server::new();
+                let dir = std::env::temp_dir().join(format!(
+                    "ferrokv-rdb-kill-{}-{}-{previous_ok}",
+                    std::process::id(),
+                    String::from_utf8_lossy(command[0])
+                ));
+                std::fs::create_dir_all(&dir).unwrap();
+                server.snapshot_dir = dir.clone();
+                server.rdb_last_bgsave_ok = previous_ok;
+                server.store.db(0).unwrap().set(b"a", b"one", None);
+                server.start_bgsave().unwrap();
+                let reply = if command[0] == b"SWAPDB".as_slice() {
+                    server.swapdb(&args(command))
+                } else {
+                    let name = String::from_utf8_lossy(command[0]).to_ascii_lowercase();
+                    server.flush(0, &name, &args(command))
+                };
+                assert_eq!(reply, b"+OK\r\n".to_vec());
+                run_bgsave_to_end(&mut server);
+                assert_eq!(
+                    server.rdb_last_bgsave_ok,
+                    previous_ok,
+                    "{} must not change rdb_last_bgsave_status",
+                    String::from_utf8_lossy(command[0])
+                );
+                let status = if previous_ok { "ok" } else { "err" };
+                assert!(
+                    server
+                        .info_persistence()
+                        .contains(&format!("rdb_last_bgsave_status:{status}\r\n"))
+                );
+                assert_eq!(server.rdb_saves, 0, "a killed save is not a completed save");
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    /// Control: an aborted save that no command asked for still reports an error.
+    #[test]
+    fn unrequested_snapshot_failure_still_sets_status_err() {
+        let mut server = Server::new();
+        let dir = std::env::temp_dir().join(format!("ferrokv-rdb-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The target is a directory, so the writer cannot create the RDB file there.
+        std::fs::create_dir_all(dir.join("dump.rdb")).unwrap();
+        server.snapshot_dir = dir.clone();
+        server.store.db(0).unwrap().set(b"a", b"one", None);
+        server.start_bgsave().ok();
+        run_bgsave_to_end(&mut server);
+        assert!(!server.rdb_last_bgsave_ok);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

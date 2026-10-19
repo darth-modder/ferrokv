@@ -22,6 +22,9 @@ pub(super) struct SnapshotRun {
     next_db: usize,
     started: Instant,
     pub(super) traversal_done: bool,
+    /// Set when FLUSHALL, FLUSHDB or SWAPDB aborted this run: the analogue of Valkey killing
+    /// the BGSAVE child with SIGUSR1, which does not change `rdb_last_bgsave_status`.
+    killed: bool,
     changes_at_start: u64,
     total: usize,
     /// Wall time spent inside traversal slices, for the progress floor.
@@ -148,6 +151,7 @@ impl Server {
                 next_db: 0,
                 started: Instant::now(),
                 traversal_done: false,
+                killed: false,
                 changes_at_start: self.rdb_changes_since_last_save,
                 total: counts.iter().map(|(keys, _)| keys).sum(),
                 traversal_ns: 0,
@@ -178,6 +182,7 @@ impl Server {
                 next_db: 0,
                 started: Instant::now(),
                 traversal_done: false,
+                killed: false,
                 changes_at_start: self.rdb_changes_since_last_save,
                 total: counts.iter().map(|(keys, _)| keys).sum(),
                 traversal_ns: 0,
@@ -265,8 +270,15 @@ impl Server {
             let (result, written) = handle.wait_counted();
             self.snapshot_writer_bytes_done += written as u64;
             let ok = result.is_ok() && !run.cancelled.get();
-            self.rdb_last_bgsave_ok = ok;
+            // Valkey sets rdb_save_time_last for every ending child, killed or not.
             self.rdb_last_bgsave_time_sec = run.started.elapsed().as_secs() as i64;
+            // port of valkey-9.1.2 rdb.c:backgroundSaveDoneHandlerDisk (a child killed with
+            // SIGUSR1 by killRDBChild, as flushAllDataAndResetRDB does, leaves
+            // lastbgsave_status, the save time and the dirty count unchanged)
+            if run.killed {
+                return;
+            }
+            self.rdb_last_bgsave_ok = ok;
             if ok {
                 self.rdb_last_save_time = unix_ms() / 1000;
                 self.rdb_saves += 1;
@@ -290,6 +302,29 @@ impl Server {
             Ok(())
         } else {
             Err(io::Error::other("RDB save failed"))
+        }
+    }
+
+    /// True once the running snapshot has been aborted (by a destructive command, a write
+    /// error or a hard table expansion).
+    pub(super) fn snapshot_aborted(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|run| {
+            #[cfg(feature = "snapshot-thread")]
+            if let Some(thread) = &run.thread {
+                return thread.is_aborted();
+            }
+            run.cancelled.get() || run.sink.borrow().failed()
+        })
+    }
+    /// Called after FLUSHALL, FLUSHDB or SWAPDB with `snapshot_aborted()` as it was before:
+    /// a snapshot that this command aborted counts as killed, not as failed.
+    // port of valkey-9.1.2 db.c:flushAllDataAndResetRDB (killRDBChild)
+    pub(super) fn note_snapshot_killed_by_command(&mut self, aborted_before: bool) {
+        if !aborted_before
+            && self.snapshot_aborted()
+            && let Some(run) = self.snapshot.as_mut()
+        {
+            run.killed = true;
         }
     }
 

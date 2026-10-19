@@ -823,9 +823,12 @@ impl KvStore {
         else {
             return false;
         };
-        #[cfg(feature = "snapshot-thread")]
+        // A snapshot follows its Db struct, which is about to change index, so the
+        // snapshot cannot continue; abort it (the server treats this as a kill, not an error).
         for db in &mut self.dbs {
+            #[cfg(feature = "snapshot-thread")]
             db.abort_thread_snapshot();
+            db.abort_snapshot();
         }
         self.dbs.swap(first as usize, second as usize);
         for (index, db) in self.dbs.iter_mut().enumerate() {
