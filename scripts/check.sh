@@ -30,8 +30,12 @@ step "nextest (encodings, jemalloc)"
 # AccountedAllocator as the global allocator. Blobs are compared with the C oracle; request
 # traces are off because in-class growth skips realloc.
 timeout 2400 cargo nextest run -p encodings -p encodings-oracle --release --features jemalloc
+# Same listpack tests plus the large grow/shrink test under the Layout-size-checking allocator.
+timeout 2400 cargo nextest run -p encodings --release --features jemalloc,size-check --lib
 step "nextest (encodings, mimalloc)"
 timeout 2400 cargo nextest run -p encodings -p encodings-oracle --release --features mimalloc
+# Same listpack tests plus the large grow/shrink test under the Layout-size-checking allocator.
+timeout 2400 cargo nextest run -p encodings --release --features mimalloc,size-check --lib
 step "nextest (alloc-acct guard, debug, jemalloc)"
 timeout 1200 cargo nextest run -p alloc-acct --features jemalloc
 step "nextest (debug, snapshot-thread)"

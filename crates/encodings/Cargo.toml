@@ -8,6 +8,9 @@ rust-version.workspace = true
 default = []
 jemalloc = ["alloc-acct/jemalloc-bg"]
 mimalloc = ["alloc-acct/mimalloc"]
+# Test-only: installs a global allocator that checks every dealloc/realloc Layout size against
+# the one the block was allocated with (src/size_check.rs). Needs jemalloc or mimalloc.
+size-check = []
 
 [dependencies]
 alloc-acct = { path = "../alloc-acct" }

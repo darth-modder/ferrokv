@@ -27,6 +27,7 @@ tests=(
   large_entries_at_backlen_thresholds
   fuzz_one_million_ops
   lp_new_with_capacity_append_shrink_free
+  large_listpack_grow_shrink_free_keeps_layouts_and_accounting_exact
   append_rejects_bytes_that_point_into_the_listpack
   replace_rejects_bytes_that_point_into_the_listpack
   merge_with_large_second_list_and_at_the_count_sentinel

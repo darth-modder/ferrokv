@@ -112,6 +112,37 @@ fn request_size(sz: usize) -> usize {
     alloc_acct::usable_size(layout(sz))
 }
 
+/// Makes the block's `Layout` equal its real usable size. A block requested with `n` bytes can
+/// come back bigger than `n` (mimalloc hands out 64 KiB-aligned blocks for large sizes although
+/// `mi_good_size` rounds to 4 KiB). Later `realloc`/`dealloc` calls pass the real usable size
+/// (`block_usable_size`), so the block is first re-declared at that size with
+/// `realloc(p, layout(n), real)`: the allocator keeps the block in place (the new size is
+/// within its capacity), and `AccountedAllocator` swaps `usable_size(n)` for `usable_size(real)`
+/// so the accounting matches the later free. A no-op (one size query) when `real == n`, which is
+/// always the case under jemalloc and the system allocator.
+///
+/// # Safety
+/// `p` is a live, non-null block of this module's allocator whose layout size is `n`.
+unsafe fn adopt_real_size(mut p: *mut u8, mut n: usize) -> *mut u8 {
+    // A move would be a fresh block with its own real size, so loop; in practice once at most.
+    for _ in 0..4 {
+        // SAFETY: `p` is live (function contract / previous iteration).
+        let real = unsafe { alloc_acct::block_usable_size(p, n) };
+        debug_assert!(real >= n);
+        if real == n {
+            return p;
+        }
+        // SAFETY: `p` has layout size `n`; `real` is non-zero and is the block's capacity.
+        let q = unsafe { alloc::realloc(p, layout(n), real) };
+        if q.is_null() {
+            alloc::handle_alloc_error(layout(real));
+        }
+        p = q;
+        n = real;
+    }
+    p
+}
+
 /// `lp_malloc`. Null on out of memory. The trace records `sz` (Valkey's request), not the
 /// class.
 unsafe fn lp_malloc(sz: usize) -> *mut u8 {
@@ -120,11 +151,11 @@ unsafe fn lp_malloc(sz: usize) -> *mut u8 {
     let n = request_size(sz);
     // SAFETY: the layout has non-zero size.
     let lp = unsafe { alloc::alloc(layout(n)) };
-    // SAFETY: a non-null result is a live block from the global allocator.
-    // (A huge mimalloc block can be larger than `mi_good_size` says; every later call passes the
-    // block's real size from `block_usable_size`, which is a size that fits the block.)
-    debug_assert!(lp.is_null() || unsafe { alloc_acct::block_usable_size(lp, n) } >= n);
-    lp
+    if lp.is_null() {
+        return lp;
+    }
+    // SAFETY: a non-null result is a live block with layout size `n`.
+    unsafe { adopt_real_size(lp, n) }
 }
 
 /// `lp_malloc_size`: usable size of the block; `hint_total` is the block's current total bytes.
@@ -135,7 +166,8 @@ unsafe fn lp_malloc_size_hint(lp: *mut u8, hint_total: usize) -> usize {
 
 /// `lp_realloc`: `old_size` is the block's current usable size (its layout size). Null on OOM
 /// (the old block is then still live, as with C realloc). Requests the size class of `sz`
-/// (see [`request_size`]); the trace records `sz`.
+/// (see [`request_size`]); the trace records `sz`. The result's layout size is its real usable
+/// size (see [`adopt_real_size`]).
 unsafe fn lp_realloc(lp: *mut u8, old_size: usize, sz: usize) -> *mut u8 {
     trace_request(sz);
     let n = request_size(sz);
@@ -144,31 +176,32 @@ unsafe fn lp_realloc(lp: *mut u8, old_size: usize, sz: usize) -> *mut u8 {
     if nlp.is_null() {
         return nlp;
     }
-    // SAFETY: a non-null result is a live block from the global allocator.
+    // SAFETY: a non-null result is a live block whose layout size is `n`.
+    let nlp = unsafe { adopt_real_size(nlp, n) };
+    // SAFETY: `nlp` is live.
     let real = unsafe { alloc_acct::block_usable_size(nlp, n) };
-    debug_assert!(real >= n);
     if n >= old_size || real < old_size {
         return nlp;
     }
     // A shrink that left the block as big as before: mimalloc keeps the old block when it
-    // shrinks by less than half, although `realloc` (and the accounting in AccountedAllocator)
-    // treated it as a block of the smaller size class `n`. Move the data into a fresh block when
-    // that really is smaller, so the memory is released and the Layout, the accounting and the
-    // block agree. (For very large mimalloc blocks a fresh block is no smaller, since
-    // `mi_good_size` under-reports their rounding; then the realloc result stands.)
-    // SAFETY: `nlp` is live and holds `min(sz, old_size)` valid bytes (`realloc` made it a
-    // layout-`n` block); `fresh`, when non-null, has `n >= sz` bytes and is a distinct block.
+    // shrinks by less than half. Move the data into a fresh block when that really is smaller,
+    // so the memory is released and the Layout, the accounting and the block agree. (When a
+    // fresh block is no smaller, the realloc result stands.)
+    // SAFETY: `nlp` is live with layout size `real` and holds `min(sz, old_size)` valid bytes;
+    // `fresh`, when non-null, has at least `n >= sz` bytes and is a distinct block.
     unsafe {
         let fresh = alloc::alloc(layout(n));
         if fresh.is_null() {
             return nlp;
         }
-        if alloc_acct::block_usable_size(fresh, n) >= real {
-            alloc::dealloc(fresh, layout(n));
+        let fresh = adopt_real_size(fresh, n);
+        let fresh_real = alloc_acct::block_usable_size(fresh, n);
+        if fresh_real >= real {
+            alloc::dealloc(fresh, layout(fresh_real));
             return nlp;
         }
         ptr::copy_nonoverlapping(nlp, fresh, sz.min(old_size));
-        alloc::dealloc(nlp, layout(n));
+        alloc::dealloc(nlp, layout(real));
         fresh
     }
 }
