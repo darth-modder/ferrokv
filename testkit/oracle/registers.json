@@ -1,0 +1,25 @@
+{
+  "_doc": "Versioned oracle registers for the CI gate (scripts/oracle_check.py). A run FAILS when a bucket in buckets/ is not listed in known_open, or exceeds its ceiling. exemptions, identity, expected_stubs and p1_deferred are the pre-registered classes (SPEC.md): any NAME in them is accepted, but a class that is not listed here is rejected. When a P1 type lands, LOWER the ceilings (and delete p1_deferred labels the type now matches exactly) in the same commit; never raise one without an architect-approved reason in the commit message.",
+  "gate_config": {
+    "differential": {"seeds": 20, "commands_per_seed": 5000, "seed_base": 50000},
+    "replay": {"seeds": 10, "commands_per_seed": 5000, "seed_base": 10000},
+    "generator_hash": "ba87ba3e407b6dc30a54b07c434787f6c93ec843b021e33d844df713e280fa04"
+  },
+  "known_open": {
+    "differential": {
+      "_why": "p0-7-complete (2354670) measured twice with this exact config (artifacts/p1-0/oracle-main*): INFO 418 and COVERAGE_FAILURE 323 both times. (The pre-P0-7 p0-6b run showed INFO 399.) Both are the P1-deferred cascade (no real list/hash/set).",
+      "INFO": 418, "COVERAGE_FAILURE": 323
+    },
+    "replay": {}
+  },
+  "timing_flaky": {
+    "_why": "Second-granularity clock races (an idle or expire time that crosses a second between the two servers) show up as single hits, and each leaves a MINIMIZATION_FAILURE because the diff does not reproduce. Seen at 2354670: OBJECT IDLETIME 1, EXPIRETIME 1, CLIENT LIST 1, PEXPIRETIME 1, MINIMIZATION_FAILURE 2-3. Tolerated only for these names, per-bucket and in total.",
+    "names": ["PEXPIRETIME", "EXPIRETIME", "OBJECT IDLETIME", "CLIENT LIST", "TTL", "PTTL", "MINIMIZATION_FAILURE"],
+    "per_bucket_max": 3,
+    "total_max": 8
+  },
+  "exemptions": ["CLIENT_LIST_volatile", "TIME_clock", "INFO_volatile", "RANDOMKEY_choice", "KEYS_order", "SCAN_page"],
+  "identity": ["server.executable", "server.ferrokv_version", "server.gcc_version", "server.redis_build_id", "server.redis_git_sha1", "server.rustc_version", "server.server_name", "server.redis_git_dirty", "memory.mem_allocator"],
+  "expected_stubs": ["COMMAND DOCS", "COMMAND INFO", "COMMAND", "COMMAND COUNT", "FUNCTION LIST"],
+  "p1_deferred": ["MEMORY USAGE:set", "MEMORY USAGE:list", "MEMORY USAGE:hash", "MEMORY USAGE:zset", "MEMORY USAGE:stream", "DUMP:set", "DUMP:list", "DUMP:hash", "DUMP:zset", "DUMP:stream", "OBJECT ENCODING:set", "OBJECT ENCODING:list", "OBJECT ENCODING:hash", "OBJECT ENCODING:zset", "OBJECT ENCODING:stream"]
+}

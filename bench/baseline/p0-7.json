@@ -1,0 +1,40 @@
+{
+  "_doc": "Verified P0 and P0-7 numbers at tag p0-7-complete (2354670; measured binary 243ef62). Every entry names its source under the project root (artifacts/ and vault/ live beside engine/, not in this repo). 'ratio' is FerroKV / Valkey 9.1.2, median of interleaved reps.",
+  "code": {"tag": "p0-7-complete", "commit": "2354670", "valkey": "9.1.2 (jemalloc 5.3.0, sha 7f1dffed)", "host": "Ryzen 5 5600, WSL2 Ubuntu 26.04"},
+  "perf": {
+    "set-off-p16":      {"ratio": 0.964, "valkey_ops": 658500, "ferro_ops": 634500, "per_rep": "0.92-1.07", "n": 5, "src": "artifacts/p0-6b/perf3/ryzen/matrix1b-summary.txt"},
+    "set-everysec-p16": {"ratio": 1.337, "valkey_ops": 391100, "ferro_ops": 522900, "per_rep": "1.19-1.52", "n": 5, "src": "artifacts/p0-6b/perf3/ryzen/matrix1b-summary.txt", "note": "everysec semantics still to be checked (P0 Gate Report risk 4)"},
+    "get-off-p16":      {"ratio": 1.028, "valkey_ops": 762000, "ferro_ops": 783200, "per_rep": "1.01-1.03", "n": 5, "src": "artifacts/p0-6b/perf3/ryzen/matrix1b-summary.txt"},
+    "get-everysec-p16": {"ratio": 1.002, "valkey_ops": 773800, "ferro_ops": 775600, "per_rep": "0.94-1.05", "n": 4, "src": "artifacts/p0-6b/perf3/ryzen/matrix1b-summary.txt"},
+    "set-off-p1":       {"ratio": null, "approx": 1.0, "src": "vault/01 Project/P0 Gate Report.md gate row 5 ('P1: about 1.0x on every cell'); no per-cell file"},
+    "set-everysec-p1":  {"ratio": null, "approx": 1.0, "src": "same"},
+    "get-off-p1":       {"ratio": null, "approx": 1.0, "src": "same"},
+    "get-everysec-p1":  {"ratio": null, "approx": 1.0, "src": "same"},
+    "lpush":            {"ratio": 0.76, "valkey_ops": 709000, "ferro_ops": 539000, "src": "artifacts/p0-6b/perf3/ryzen/lpush1.out", "note": "P0 stand-in list; the real list type (P1-T2) must reach >= 0.95 CI"}
+  },
+  "no_snapshot_overhead_p0_7": {"p1_set": 1.011, "p1_get": 1.000, "p16_set": 0.978, "p16_get": 0.974, "src": "artifacts/p0-7/gate-final/report.md (b), thru/, bthru.log"},
+  "memory": {
+    "bytes_per_key_10M_16B_values": {"ferro_jemalloc": 62.91, "valkey": 62.92, "ratio": 1.000},
+    "bytes_per_key_10M_half_ttl": {"ferro_jemalloc": 74.36, "valkey": 74.38},
+    "bytes_per_key_10M_integer": {"ferro_jemalloc": 54.90, "valkey": 54.92},
+    "bytes_per_key_2M_100B": {"ferro_jemalloc": 169.47, "valkey": 169.52},
+    "gate": "<= 1.25x Valkey (kill > 1.5x)",
+    "src": "vault/06 Research/P0-4 Results.md; engine/crates/keyspace/P0-4-RESULTS.md; artifacts/p0-4/"
+  },
+  "tcl": {"scope": 250, "passed": 248, "failed": ["unit/keyspace 1 MOVE basic usage"], "missing": ["unit/type/string 1 trim on SET with big value"], "valkey_control": 249,
+          "src": "artifacts/p0-6b/perf3/tcl-run.log; engine/testkit/valkey-suite/valkey-9.1.2/p0-6-scope.txt; engine/crates/server/P0-6a-RESULTS.md",
+          "must_pass_file": "testkit/valkey-suite/valkey-9.1.2/must-pass.txt"},
+  "oracle": {
+    "differential_20x5000_seed_base_50000": {"buckets": {"INFO": 399, "PEXPIRETIME": 1, "MINIMIZATION_FAILURE": 1, "COVERAGE_FAILURE": 323}, "src": "artifacts/p0-6b/perf3/diff/result/differential-summary.json", "note": "INFO diffs are the P1-deferred cascade (real list/hash/set encodings, keyspace INFO)"},
+    "replay_10x5000_seed_base_10000": {"buckets": {}, "src": "artifacts/p0-6b/perf3/replay/result/replay-summary.json"},
+    "register_file": "testkit/oracle/registers.json"
+  },
+  "snapshot_gate_p0_7_final": {
+    "src": "artifacts/p0-7/gate-final/report.md (10 reps, run_gate2.py, WSL)",
+    "max":  {"D_s_ferro": 10.12, "D_s_valkey": 9.57, "get_p99_ms": [1.231, 1.300], "throughput_ratio": 1.061, "throughput_ci": [1.010, 1.086], "get_p99_ratio_ci": [0.919, 0.974]},
+    "70pct": {"D_s_ferro": 9.93, "D_s_valkey": 9.56, "get_p99_ms": [0.864, 1.111], "D_ratio_ci": [0.99, 1.19], "verdict": "PASS (at offered load)"},
+    "50pct": {"D_s_ferro": 9.61, "D_s_valkey": 8.09, "get_p99_ms": [0.581, 0.605], "get_p99_ratio_ci": [0.926, 0.971], "D_ratio_ci": [1.09, 1.28], "verdict": "PASS (at offered load)"},
+    "rss_delta_mb_loaded": [32.3, 32.5, 32.8],
+    "valkey_cow_mb": [558, 426, 295]
+  }
+}
