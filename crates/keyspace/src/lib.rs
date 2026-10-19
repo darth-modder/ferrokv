@@ -1826,6 +1826,71 @@ mod thread_snapshot_tests {
         assert_eq!(got, originals);
     }
 
+    /// Backpressured for the first `budget` polls, then free-flowing.
+    struct BudgetSink {
+        records: Arc<Mutex<Vec<Record>>>,
+        budget: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl SnapshotSink for BudgetSink {
+        fn record(&mut self, record: Record) {
+            self.records.lock().unwrap().push(record);
+        }
+        fn backpressured(&self) -> bool {
+            use std::sync::atomic::Ordering;
+            self.budget
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |b| b.checked_sub(1))
+                .is_ok()
+        }
+    }
+
+    /// Review 3 M2: `free_recorded` and the removal of freed entries from the reader's
+    /// held batch under Miri. A tiny limit makes every write take the synchronous-record
+    /// path while the output is backpressured and the reader holds a 24-entry chained
+    /// bucket, so the executor's overwrites and deletes put recorded entries of that bucket
+    /// on the `done` queue for the reader to free while it still holds them.
+    #[test]
+    fn miri_two_thread_free_recorded_with_held_batch() {
+        use std::sync::atomic::Ordering;
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let budget = Arc::new(std::sync::atomic::AtomicUsize::new(if cfg!(miri) {
+            400
+        } else {
+            100_000
+        }));
+        let control = snapshot_thread::ThreadControl::with_limit(
+            Box::new(BudgetSink {
+                records: records.clone(),
+                budget,
+            }),
+            1,
+        );
+        let (mut db, originals) = chained_db(24);
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
+        for i in (0..24).rev().step_by(2) {
+            db.set(format!("c{i:03}").as_bytes(), b"new", None);
+        }
+        for i in (1..24).step_by(4) {
+            db.delete(format!("c{i:03}").as_bytes());
+        }
+        for i in (0..24).step_by(3) {
+            db.set(format!("c{i:03}").as_bytes(), b"again", None);
+        }
+        while !reader.is_scan_done() {
+            std::thread::yield_now();
+        }
+        db.end_thread_snapshot();
+        reader.stop();
+        reader.join().unwrap();
+        let mut got = records.lock().unwrap().clone();
+        got.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(got, originals);
+        assert!(
+            control.freed_recorded.load(Ordering::SeqCst) > 0,
+            "the reader must have freed recorded entries during the output stall"
+        );
+    }
+
     #[cfg(miri)]
     #[test]
     fn miri_two_thread_small_table() {

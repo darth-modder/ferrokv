@@ -101,6 +101,10 @@ pub struct ThreadControl {
     /// Test hook for review 3 M1: when armed, the drain sleeps `drain_gap_ms` once, at the
     /// point between choosing an entry and freeing it, and raises `drain_gap_entered`.
     #[cfg(test)]
+    pub(crate) freed_recorded: AtomicUsize,
+    #[cfg(test)]
+    pub(crate) held_removed: AtomicUsize,
+    #[cfg(test)]
     pub(crate) drain_gap_armed: AtomicBool,
     #[cfg(test)]
     pub(crate) drain_gap_entered: AtomicBool,
@@ -136,6 +140,10 @@ impl ThreadControl {
             reader_exited: AtomicBool::new(false),
             #[cfg(test)]
             inject_drain_panic: AtomicBool::new(false),
+            #[cfg(test)]
+            freed_recorded: AtomicUsize::new(0),
+            #[cfg(test)]
+            held_removed: AtomicUsize::new(0),
             #[cfg(test)]
             drain_gap_armed: AtomicBool::new(false),
             #[cfg(test)]
@@ -339,10 +347,18 @@ impl ThreadControl {
             // skip them; nothing needs to read them again. (d) The reader remains the
             // sole freer; the executor never touches retired entries. The exactly-once
             // argument (record + mark under the sink lock) is unchanged.
+            #[cfg(test)]
+            let held_before = held.len();
             if !held.is_empty() {
                 for item in &freed {
                     held.retain(|e| *e != item.entry);
                 }
+            }
+            #[cfg(test)]
+            {
+                self.freed_recorded.fetch_add(freed.len(), Ordering::SeqCst);
+                self.held_removed
+                    .fetch_add(held_before - held.len(), Ordering::SeqCst);
             }
             freed
         };
