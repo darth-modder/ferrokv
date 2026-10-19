@@ -145,7 +145,7 @@ fn size_class_from_index(index: usize) -> usize {
     base + (n % 4 + 1) * (base / 4)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct EntryPtr(NonNull<u8>);
 
 /// SDS header size for a string of `len` bytes (Valkey sds.h): sdshdr5-like 1 byte (keys

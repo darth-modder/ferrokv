@@ -350,9 +350,10 @@ impl ThreadControl {
             #[cfg(test)]
             let held_before = held.len();
             if !held.is_empty() {
-                for item in &freed {
-                    held.retain(|e| *e != item.entry);
-                }
+                // One pass over `held` however many entries were freed.
+                let freed_set: std::collections::HashSet<EntryPtr> =
+                    freed.iter().map(|item| item.entry).collect();
+                held.retain(|e| !freed_set.contains(e));
             }
             #[cfg(test)]
             {
