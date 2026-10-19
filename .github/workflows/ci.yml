@@ -79,7 +79,7 @@ jobs:
           curl -fsSL -o valkey.tgz "https://github.com/valkey-io/valkey/archive/refs/tags/${VALKEY_VERSION}.tar.gz"
           echo "${VALKEY_SHA256}  valkey.tgz" | sha256sum -c -
           tar -xzf valkey.tgz
-          make -C "valkey-${VALKEY_VERSION}" -j"$(nproc)" valkey-server valkey-cli
+          make -C "valkey-${VALKEY_VERSION}" -j"$(nproc)"
       - name: Build FerroKV
         run: cargo build --release -p server
       - name: Tcl regression gate
