@@ -1562,6 +1562,74 @@ mod thread_snapshot_tests {
         }
     }
 
+    /// Review 3 M1: the drain must wake the executor when its free crosses the limit even
+    /// if a retire pushed the total over the limit while the reader was busy destroying the
+    /// entry. The hook widens that window to `GAP_MS`; the executor, waiting on the limit
+    /// during it, must be released when the free completes and not held until the stalled
+    /// output recovers (1 s here).
+    #[cfg(not(miri))]
+    #[test]
+    fn drain_wakes_executor_that_crossed_the_limit_during_a_free() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const GAP_MS: u64 = 100;
+        let mut probe = Db::new();
+        probe.set(b"k00000", &vec![b'o'; 1024], None);
+        let a = probe.memory().entry;
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let stalled = Arc::new(AtomicBool::new(true));
+        let control = snapshot_thread::ThreadControl::with_limit(
+            Box::new(MemcpySink {
+                records: records.clone(),
+                stalled: stalled.clone(),
+            }),
+            10 * a + a / 2,
+        );
+        let mut db = Db::new();
+        let old = vec![b'o'; 1024];
+        let n = 2000;
+        for i in 0..n {
+            db.set(format!("k{i:05}").as_bytes(), &old, None);
+        }
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Ten pending preimages: under the limit, so no synchronous record.
+        for i in 0..10 {
+            db.set(format!("k{:05}", n - 1 - i).as_bytes(), b"new", None);
+        }
+        assert_eq!(control.sync_records(), 0);
+        control.drain_gap_ms.store(GAP_MS, Ordering::SeqCst);
+        control.drain_gap_armed.store(true, Ordering::SeqCst);
+        stalled.store(false, Ordering::Release);
+        while !control.drain_gap_entered.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        // The reader is now inside the gap; stall the output again, as the disk would.
+        stalled.store(true, Ordering::Release);
+        let releaser = {
+            let stalled = stalled.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                stalled.store(false, Ordering::Release);
+            })
+        };
+        let t = std::time::Instant::now();
+        db.set(format!("k{:05}", n - 20).as_bytes(), b"new", None);
+        let took = t.elapsed();
+        releaser.join().unwrap();
+        while !reader.is_scan_done() {
+            std::thread::yield_now();
+        }
+        db.end_thread_snapshot();
+        reader.stop();
+        reader.join().unwrap();
+        assert_eq!(records.lock().unwrap().len(), n);
+        assert!(
+            took < std::time::Duration::from_millis(GAP_MS + 250),
+            "set() blocked {took:?}; the hook alone is {GAP_MS} ms"
+        );
+    }
+
     /// Ending access under a live reader would free its memory: it must refuse, leave the
     /// snapshot intact, and work once the scan is done.
     #[test]

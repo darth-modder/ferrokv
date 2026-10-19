@@ -32,16 +32,21 @@ struct PendingDrain<'a> {
     batch: VecDeque<Retired>,
 }
 impl PendingDrain<'_> {
-    fn release_front(&mut self) {
-        if let Some(item) = self.batch.pop_front() {
+    /// Frees the front entry and returns `(retired bytes before, bytes freed)`, taken
+    /// from the same read-modify-write that lowers the counter, so the caller can tell
+    /// exactly whether this free crossed the limit.
+    fn release_front(&mut self) -> Option<(usize, usize)> {
+        self.batch.pop_front().map(|item| {
             // SAFETY: the entry is no longer in either table, this reader has finished
             // any serialization, and no other thread is allowed to free retired entries.
             unsafe { item.entry.destroy() };
-            self.control
+            let prev = self
+                .control
                 .retired_bytes
-                .fetch_sub(item.bytes, Ordering::Release);
+                .fetch_sub(item.bytes, Ordering::AcqRel);
             discharge(Category::SnapshotBuffer, item.bytes);
-        }
+            (prev, item.bytes)
+        })
     }
 }
 impl Drop for PendingDrain<'_> {
@@ -93,6 +98,14 @@ pub struct ThreadControl {
     /// Test hook: makes the next `drain` panic (reader death outside `catch_unwind`).
     #[cfg(test)]
     pub(crate) inject_drain_panic: AtomicBool,
+    /// Test hook for review 3 M1: when armed, the drain sleeps `drain_gap_ms` once, at the
+    /// point between choosing an entry and freeing it, and raises `drain_gap_entered`.
+    #[cfg(test)]
+    pub(crate) drain_gap_armed: AtomicBool,
+    #[cfg(test)]
+    pub(crate) drain_gap_entered: AtomicBool,
+    #[cfg(test)]
+    pub(crate) drain_gap_ms: AtomicU64,
     sync_records: AtomicU64,
     limit_waits: AtomicU64,
     limit_wait_max_us: AtomicU64,
@@ -123,6 +136,12 @@ impl ThreadControl {
             reader_exited: AtomicBool::new(false),
             #[cfg(test)]
             inject_drain_panic: AtomicBool::new(false),
+            #[cfg(test)]
+            drain_gap_armed: AtomicBool::new(false),
+            #[cfg(test)]
+            drain_gap_entered: AtomicBool::new(false),
+            #[cfg(test)]
+            drain_gap_ms: AtomicU64::new(0),
             sync_records: AtomicU64::new(0),
             limit_waits: AtomicU64::new(0),
             limit_wait_max_us: AtomicU64::new(0),
@@ -359,6 +378,16 @@ impl ThreadControl {
         }
     }
 
+    #[cfg(test)]
+    fn run_drain_gap_hook(&self) {
+        if self.drain_gap_armed.swap(false, Ordering::SeqCst) {
+            self.drain_gap_entered.store(true, Ordering::SeqCst);
+            thread::sleep(std::time::Duration::from_millis(
+                self.drain_gap_ms.load(Ordering::SeqCst),
+            ));
+        }
+    }
+
     fn drain(&self) {
         #[cfg(test)]
         assert!(
@@ -387,10 +416,16 @@ impl ThreadControl {
                     self.serialize(entry, db, epoch);
                 }
             }
-            let was_over = self.over_limit();
-            pending.release_front();
+            #[cfg(test)]
+            self.run_drain_gap_hook();
             // Wake the executor only when this free brought retired bytes under the limit.
-            if was_over && !self.over_limit() {
+            // The decision comes from the counter's own read-modify-write: it sees every
+            // earlier retire, so a retire that pushed the total over the limit while the
+            // reader was busy destroying the entry cannot be missed (review 3, M1).
+            if let Some((prev, bytes)) = pending.release_front()
+                && prev >= self.limit
+                && prev - bytes < self.limit
+            {
                 self.wake_all();
             }
         }
