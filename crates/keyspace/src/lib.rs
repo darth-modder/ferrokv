@@ -1837,9 +1837,19 @@ mod thread_snapshot_tests {
         }
         fn backpressured(&self) -> bool {
             use std::sync::atomic::Ordering;
-            self.budget
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |b| b.checked_sub(1))
-                .is_ok()
+            loop {
+                let b = self.budget.load(Ordering::SeqCst);
+                if b == 0 {
+                    return false;
+                }
+                if self
+                    .budget
+                    .compare_exchange(b, b - 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
         }
     }
 
