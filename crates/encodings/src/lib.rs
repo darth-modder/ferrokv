@@ -1,0 +1,6 @@
+//! Exact ports of Valkey 9.1.2's compact encodings (ADR-0007). Currently: [`listpack`].
+//!
+//! This crate is audited like `keyspace`: it uses `unsafe` on purpose, because the encodings
+//! are raw byte blobs addressed by a bare pointer (no Box/Vec wrapper) that grow by exact
+//! `realloc`, exactly as Valkey does. Every `unsafe` block carries a `// SAFETY:` comment.
+pub mod listpack;

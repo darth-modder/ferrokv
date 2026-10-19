@@ -81,6 +81,34 @@ pub fn usable_size(layout: Layout) -> usize {
     }
 }
 
+/// Usable size of the live block at `ptr`: the size class when the selected allocator can
+/// report it (jemalloc `sallocx`, mimalloc `mi_usable_size`), otherwise `requested`, the size
+/// the caller knows it asked for. Used by objects that grow in place by exact realloc and
+/// hold no allocation size of their own (listpack).
+///
+/// # Safety
+/// `ptr` must be a live block obtained from the selected allocator (that is, through
+/// `AccountedAllocator` as the global allocator when `jemalloc` or `mimalloc` is on).
+pub unsafe fn block_usable_size(ptr: *const u8, requested: usize) -> usize {
+    #[cfg(feature = "jemalloc")]
+    {
+        let _ = requested;
+        // SAFETY: the caller guarantees `ptr` is a live jemalloc block.
+        unsafe { tikv_jemalloc_sys::sallocx(ptr.cast(), 0) }
+    }
+    #[cfg(all(not(feature = "jemalloc"), feature = "mimalloc"))]
+    {
+        let _ = requested;
+        // SAFETY: the caller guarantees `ptr` is a live mimalloc block.
+        unsafe { libmimalloc_sys::mi_usable_size(ptr.cast()) }
+    }
+    #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
+    {
+        let _ = ptr;
+        requested
+    }
+}
+
 /// Runtime state of jemalloc's background purge thread (`mallctl("background_thread")`).
 /// `None` when jemalloc is not the allocator or the query failed.
 #[cfg(feature = "jemalloc")]
