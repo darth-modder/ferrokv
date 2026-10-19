@@ -14,18 +14,21 @@ if [[ -z "${PERF_GATE_INNER:-}" ]]; then
 fi
 # Inner: we are a process group leader (setsid) holding the lock.
 cleanup() {
-  trap '' TERM INT
-  pkill -TERM -g $$ -x valkey-server 2>/dev/null; pkill -TERM -g $$ -x valkey-benchmark 2>/dev/null
-  pkill -TERM -g $$ -f 'release/server|/server --port' 2>/dev/null
-  sleep 1
-  pkill -KILL -g $$ -x valkey-server 2>/dev/null; pkill -KILL -g $$ -x valkey-benchmark 2>/dev/null
-  pkill -KILL -g $$ -f 'release/server|/server --port' 2>/dev/null
+  trap '' TERM INT HUP
+  local pids
+  pids=$(pgrep -g $$ | grep -vx $$ || true)
+  [[ -n "$pids" ]] && kill -TERM $pids 2>/dev/null
+  sleep 2
+  pids=$(pgrep -g $$ | grep -vx $$ || true)
+  [[ -n "$pids" ]] && kill -KILL $pids 2>/dev/null
   true
 }
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP
 echo "perf-gate start $(date -Is) load=$(cut -d' ' -f1 /proc/loadavg) host=$(hostname)"
-timeout --signal=TERM --kill-after=30s "${PERF_GATE_TIMEOUT:-14400}" python3 -I "$here/perf_gate.py" "$@"
+# background + wait so a TERM reaches the trap at once instead of after the child ends
+timeout --signal=TERM --kill-after=30s "${PERF_GATE_TIMEOUT:-14400}" python3 -I "$here/perf_gate.py" "$@" &
+wait $!
 rc=$?
 echo "perf-gate exit $rc"
 exit $rc
