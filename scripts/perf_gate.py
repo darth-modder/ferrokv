@@ -242,7 +242,7 @@ def main():
         sys.exit("no cells selected")
     baseline = {}
     if os.path.exists(a.baseline):
-        baseline = {k: v["ratio"] for k, v in json.load(open(a.baseline)).get("perf", {}).items()}
+        baseline = {k: v["ratio"] for k, v in json.load(open(a.baseline)).get("perf", {}).items() if v.get("ratio") is not None}
     ncpu = os.cpu_count() or 4
     a.server_cpus = a.server_cpus or ("0" if ncpu >= 8 else "0,2")
     a.client_cpus = a.client_cpus or ("4,6" if ncpu >= 8 else "1,3")
