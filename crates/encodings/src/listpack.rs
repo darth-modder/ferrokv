@@ -343,24 +343,34 @@ pub fn ll2string(dst: &mut [u8], v: i64) -> usize {
         value /= 10;
         n += 1;
     }
-    let len = n + negative as usize;
-    if len >= dst.len() {
-        if !dst.is_empty() {
-            dst[0] = 0;
-        }
-        return 0;
-    }
+    // As util.c: a negative value needs room for '-' plus a digit (else NUL at dst[0]); the
+    // digits are then written after the '-', and when they do not fit the NUL goes at the
+    // first digit position (dst[1]), leaving the '-' in place.
     let mut o = 0;
+    let mut room = dst.len();
     if negative {
+        if room < 2 {
+            if room > 0 {
+                dst[0] = 0;
+            }
+            return 0;
+        }
         dst[0] = b'-';
         o = 1;
+        room -= 1;
+    }
+    if n >= room {
+        if room > 0 {
+            dst[o] = 0;
+        }
+        return 0;
     }
     for k in (0..n).rev() {
         dst[o] = tmp[k];
         o += 1;
     }
     dst[o] = 0;
-    len
+    n + negative as usize
 }
 
 // ---------------------------------------------------------------------------------------

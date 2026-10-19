@@ -87,6 +87,7 @@ unsafe extern "C" {
     fn oracle_trace_reset();
     fn oracle_trace_len() -> usize;
     fn oracle_trace_get(i: usize) -> usize;
+    fn ll2string(dst: *mut u8, dstlen: usize, v: c_longlong) -> c_int;
     fn srand(seed: c_uint);
     fn rand() -> c_int;
 }
@@ -1206,6 +1207,43 @@ fn rejecting_validation_callback_matches_c() {
             }
             rs::lp_free(r);
             lpFree(c);
+        }
+    }
+}
+
+/// `ll2string` (util.c) against the Rust port: return value and every byte of a 0xAA-filled
+/// buffer (so the NUL position is compared too) for all buffer lengths around the text length.
+#[test]
+fn ll2string_matches_util_c_for_every_buffer_length() {
+    let values = [
+        0i64,
+        1,
+        -1,
+        9,
+        -9,
+        10,
+        -10,
+        99,
+        100,
+        -100,
+        12345,
+        -12345,
+        999_999_999,
+        i64::MAX,
+        i64::MIN,
+        i64::MIN + 1,
+        1 << 40,
+        -(1 << 40),
+    ];
+    for v in values {
+        for len in 0..=24usize {
+            let mut a = [0xAAu8; 32];
+            let mut b = [0xAAu8; 32];
+            let r = rs::ll2string(&mut a[..len], v);
+            // SAFETY: `b[..len]` is writable for `len` bytes.
+            let c = unsafe { ll2string(b.as_mut_ptr(), len, v) };
+            assert_eq!(r as i32, c, "return, v={v} len={len}");
+            assert_eq!(a, b, "buffer bytes, v={v} len={len}");
         }
     }
 }

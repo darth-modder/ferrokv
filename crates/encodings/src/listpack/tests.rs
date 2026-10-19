@@ -212,6 +212,28 @@ fn ll2string_cases() {
 }
 
 #[test]
+fn ll2string_nul_position_when_the_buffer_is_too_small_matches_util_c() {
+    // Positive: NUL at dst[0]. Negative: '-' stays and the NUL is at dst[1] (util.c writes the
+    // sign, then fails inside ull2string); with room for only the sign, NUL at dst[0].
+    let mut b = [0xAAu8; 8];
+    assert_eq!(ll2string(&mut b[..3], 1234), 0);
+    assert_eq!(&b[..4], &[0, 0xAA, 0xAA, 0xAA]);
+    let mut b = [0xAAu8; 8];
+    assert_eq!(ll2string(&mut b[..3], -123), 0);
+    assert_eq!(&b[..4], &[b'-', 0, 0xAA, 0xAA]);
+    let mut b = [0xAAu8; 8];
+    assert_eq!(ll2string(&mut b[..1], -5), 0);
+    assert_eq!(&b[..2], &[0, 0xAA]);
+    let mut b = [0xAAu8; 8];
+    assert_eq!(ll2string(&mut b[..0], 5), 0);
+    assert_eq!(b[0], 0xAA);
+    // Exact fit: digits plus NUL.
+    let mut b = [0xAAu8; 8];
+    assert_eq!(ll2string(&mut b[..4], -12), 3);
+    assert_eq!(&b[..4], b"-12\0");
+}
+
+#[test]
 fn random_ops_match_model() {
     let iters = if cfg!(miri) { 2 } else { 300 };
     let ops = if cfg!(miri) { 40 } else { 120 };

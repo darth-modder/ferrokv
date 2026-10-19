@@ -35,6 +35,8 @@ tests=(
   rejecting_validation_callback_fails_validation
   rejecting_validation_callback_matches_c
   block_usable_size_without_accounted_global_allocator_panics
+  ll2string_nul_position_when_the_buffer_is_too_small_matches_util_c
+  ll2string_matches_util_c_for_every_buffer_length
 )
 rc=0
 : > "$out"
