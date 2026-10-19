@@ -22,6 +22,10 @@ step "nextest (release, snapshot-thread)"
 timeout 2400 cargo nextest run --workspace --release --features snapshot-thread
 step "nextest (release, jemalloc)"
 timeout 2400 cargo nextest run -p keyspace --release --features jemalloc
+step "nextest (debug, snapshot-thread)"
+# The release runs compile out debug_assert!, so run the thread snapshot tests once in the
+# debug profile to execute the debug-only invariants natively.
+timeout 2400 cargo nextest run -p keyspace --features snapshot-thread thread_snapshot
 step "miri (keyspace)"
 # Miri is ~1000x slower and can exceed the default budget on a shared/contended host;
 # allow an override without weakening the checks.
