@@ -23,6 +23,33 @@ impl Drop for SyncTimer<'_> {
     }
 }
 
+/// Retired entries taken from the queue but not yet freed. `release_front` frees one;
+/// dropping the guard (normally empty, or while unwinding) frees the rest.
+struct PendingDrain<'a> {
+    control: &'a ThreadControl,
+    batch: VecDeque<Retired>,
+}
+impl PendingDrain<'_> {
+    fn release_front(&mut self) {
+        if let Some(item) = self.batch.pop_front() {
+            // SAFETY: the entry is no longer in either table, this reader has finished
+            // any serialization, and no other thread is allowed to free retired entries.
+            unsafe { item.entry.destroy() };
+            self.control
+                .retired_bytes
+                .fetch_sub(item.bytes, Ordering::Release);
+            discharge(Category::SnapshotBuffer, item.bytes);
+        }
+    }
+}
+impl Drop for PendingDrain<'_> {
+    fn drop(&mut self) {
+        while !self.batch.is_empty() {
+            self.release_front();
+        }
+    }
+}
+
 struct Retired {
     entry: EntryPtr,
     bytes: usize,
@@ -232,19 +259,21 @@ impl ThreadControl {
             let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *queue)
         };
-        for item in batch {
-            let entry = item.entry;
+        // If serialization panics, the guard still owns the unprocessed entries and frees
+        // them while unwinding (the reader is dying, so nothing reads them again).
+        let mut pending = PendingDrain {
+            control: self,
+            batch,
+        };
+        while let Some(item) = pending.batch.front() {
+            let (entry, db, epoch) = (item.entry, item.db, item.epoch);
             if !self.is_aborted() {
                 self.wait_output();
                 if !self.is_aborted() {
-                    self.serialize(entry, item.db, item.epoch);
+                    self.serialize(entry, db, epoch);
                 }
             }
-            // SAFETY: the entry is no longer in either table, this reader has finished
-            // any serialization, and no other thread is allowed to free retired entries.
-            unsafe { entry.destroy() };
-            self.retired_bytes.fetch_sub(item.bytes, Ordering::Release);
-            discharge(Category::SnapshotBuffer, item.bytes);
+            pending.release_front();
             self.wake_all();
         }
     }

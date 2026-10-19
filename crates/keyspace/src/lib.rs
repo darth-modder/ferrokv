@@ -988,7 +988,8 @@ mod thread_snapshot_tests {
     /// forever. A watchdog turns the hang into a failure.
     #[test]
     fn stop_never_loses_the_reader_wakeup() {
-        for round in 0..3000 {
+        let rounds = if cfg!(miri) { 8 } else { 3000 };
+        for round in 0..rounds {
             let control = snapshot_thread::ThreadControl::new(Box::new(Records(Arc::new(
                 Mutex::new(Vec::new()),
             ))));
@@ -1009,7 +1010,11 @@ mod thread_snapshot_tests {
                 let _ = tx.send(reader.join());
             });
             let joined = rx
-                .recv_timeout(std::time::Duration::from_secs(20))
+                .recv_timeout(std::time::Duration::from_secs(if cfg!(miri) {
+                    600
+                } else {
+                    20
+                }))
                 .unwrap_or_else(|_| panic!("reader missed the stop wakeup in round {round}"));
             joined.unwrap();
         }
@@ -1253,7 +1258,9 @@ mod thread_snapshot_tests {
             std::thread::spawn(move || {
                 let start = std::time::Instant::now();
                 while !done.load(Ordering::SeqCst) {
-                    if start.elapsed() > std::time::Duration::from_secs(20) {
+                    if start.elapsed()
+                        > std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 20 })
+                    {
                         hung.store(true, Ordering::SeqCst);
                         control.request_abort();
                         return;
@@ -1275,9 +1282,11 @@ mod thread_snapshot_tests {
         assert!(reader.join().is_err());
     }
 
+    #[cfg(not(miri))]
     struct SlowSink {
         records: Arc<Mutex<Vec<Record>>>,
     }
+    #[cfg(not(miri))]
     impl SnapshotSink for SlowSink {
         fn record(&mut self, record: Record) {
             self.records.lock().unwrap().push(record);
