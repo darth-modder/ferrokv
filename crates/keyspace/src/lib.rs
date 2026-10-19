@@ -742,6 +742,11 @@ impl Db {
     pub fn child_buckets(&self) -> usize {
         self.keys.child_buckets() + self.expires.child_buckets()
     }
+    /// Chains the key table published while a snapshot's access was active. Test-only.
+    #[cfg(all(test, feature = "snapshot-thread"))]
+    pub(crate) fn snapshot_chain_publishes(&self) -> usize {
+        self.keys.snapshot_chain_publishes
+    }
     /// Position of the rehash cursor, or `None` when not rehashing. Test-only.
     #[doc(hidden)]
     pub fn rehash_cursor(&self) -> Option<usize> {
@@ -1501,6 +1506,55 @@ mod thread_snapshot_tests {
         for i in 0..4 {
             db.set(format!("post{i}").as_bytes(), b"p", None);
         }
+        while !reader.is_scan_done() {
+            std::thread::yield_now();
+        }
+        db.end_thread_snapshot();
+        reader.stop();
+        reader.join().unwrap();
+        let mut got = records.lock().unwrap().clone();
+        got.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(got, originals);
+    }
+
+    /// The chain is created while the reader scans: five keys in one root bucket, then ten
+    /// new keys during the snapshot publish a child bucket (Release store the reader must
+    /// Acquire). Asserts the publish happened in the window, so the case cannot silently
+    /// stop covering it.
+    #[test]
+    fn miri_two_thread_chain_created_during_scan() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let control = snapshot_thread::ThreadControl::new(Box::new(Records(records.clone())));
+        let mut db = Db::new();
+        let mut originals = Vec::new();
+        for i in 0..5 {
+            let key = format!("c{i:03}").into_bytes();
+            let value = format!("v{i:03}").into_bytes();
+            db.set(&key, &value, None);
+            if i == 0 {
+                db.set_policy(ResizePolicy::Forbid);
+            }
+            originals.push(Record {
+                db: 0,
+                key,
+                value,
+                expire: None,
+            });
+        }
+        assert_eq!(db.child_buckets(), 0, "no chain before the snapshot");
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control, None).unwrap();
+        for i in 0..10 {
+            db.set(format!("new{i}").as_bytes(), b"p", None);
+        }
+        assert!(
+            db.snapshot_chain_publishes() > 0 && db.child_buckets() > 0,
+            "a chain must be published while the snapshot is active"
+        );
+        for i in (0..5).step_by(2) {
+            db.set(format!("c{i:03}").as_bytes(), b"overwritten", None);
+        }
+        db.delete(b"c001");
         while !reader.is_scan_done() {
             std::thread::yield_now();
         }

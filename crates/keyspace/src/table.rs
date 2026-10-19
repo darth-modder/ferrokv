@@ -140,6 +140,9 @@ pub(crate) struct HashTable {
     pub(crate) pause: usize,
     #[cfg(feature = "snapshot-thread")]
     snapshot_seq: Option<[Vec<AtomicU64>; 2]>,
+    /// Test-only: chains published while snapshot access was active.
+    #[cfg(all(test, feature = "snapshot-thread"))]
+    pub(crate) snapshot_chain_publishes: usize,
 }
 
 /// Debug-only bookkeeping for the invariant "every meta store to a snapshot-visible root
@@ -383,6 +386,8 @@ impl HashTable {
             pause: 0,
             #[cfg(feature = "snapshot-thread")]
             snapshot_seq: None,
+            #[cfg(all(test, feature = "snapshot-thread"))]
+            snapshot_chain_publishes: 0,
         }
     }
     /// Opens the odd window of a root bucket's sequence counter. INVARIANT (relied on by
@@ -691,6 +696,10 @@ impl HashTable {
                 set_hash(next, 0, hash_at(b, 6));
                 set_flags(next, flags(next) | 1);
                 publish_chain(b, next);
+                #[cfg(all(test, feature = "snapshot-thread"))]
+                if self.snapshot_seq.is_some() {
+                    self.snapshot_chain_publishes += 1;
+                }
                 self.children[t] += 1;
                 b = next;
             } else {

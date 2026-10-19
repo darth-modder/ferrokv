@@ -31,7 +31,7 @@ MIRIFLAGS="$MIRIFLAGS" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keysp
 step "miri (keyspace, snapshot-thread)"
 MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread
 step "miri (keyspace, snapshot-thread two-thread tests, 64 seeds)"
-# The two-thread tests (small and chained table) race a real reader against the executor.
+# The two-thread tests (small table, chained table, chain created during the scan) race a real reader against the executor.
 # Many seeds with a high preemption rate explore far more schedules than the default one.
 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" \
   timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread
