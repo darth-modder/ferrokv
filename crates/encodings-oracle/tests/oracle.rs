@@ -1081,6 +1081,135 @@ proptest! {
     }
 }
 
+// ------------------------------------------------------------------ coverage gaps
+
+/// Entry `i` of the lists below: a mix of integers of every width and short strings.
+fn merge_val(i: usize, salt: usize) -> Val {
+    match (i + salt) % 7 {
+        0 => Val::Str(format!("s{}-{}", salt, i % 977).into_bytes()),
+        1 => Val::Int((i as i64) * 4_000_003 - 1_000_000_000_000),
+        2 => Val::Int((i % 100_000) as i64 - 50_000),
+        _ => Val::Int((i % 300) as i64),
+    }
+}
+
+/// Builds the same listpack with the Rust port and with the C code.
+unsafe fn build_pair(n: usize, salt: usize) -> (*mut u8, *mut u8) {
+    // SAFETY: each side only uses its own allocator and the pointers returned by it.
+    unsafe {
+        let (mut r, mut c) = (rs::lp_new(0), lpNew(0));
+        for i in 0..n {
+            match merge_val(i, salt) {
+                Val::Int(v) => {
+                    r = rs::lp_append_integer(r, v);
+                    c = lpAppendInteger(c, v);
+                }
+                Val::Str(b) => {
+                    r = rs::lp_append(r, &b);
+                    c = lpAppend(c, b.as_ptr(), b.len() as u32);
+                }
+            }
+        }
+        (r, c)
+    }
+}
+
+/// Merges where the second list is large, and where the combined count reaches or passes the
+/// 65535 "count unknown" sentinel (so the merged header holds the sentinel and `lpLength`
+/// recounts). Both merge directions (the larger list is the target), byte-compared with C.
+#[test]
+fn merges_with_large_second_list_and_at_the_count_sentinel() {
+    let cases: &[(usize, usize)] = &[
+        (3, 70_000),
+        (70_000, 3),
+        (0, 70_000),
+        (1, 65_534),
+        (65_534, 1),
+        (65_535, 1),
+        (65_534, 2),
+        (65_535, 0),
+        (40_000, 30_000),
+        (65_535, 65_535),
+    ];
+    for &(n1, n2) in cases {
+        // SAFETY: lists built just above; merge consumes both and returns the survivor.
+        unsafe {
+            let (mut r1, mut c1) = build_pair(n1, 1);
+            let (mut r2, mut c2) = build_pair(n2, 2);
+            let rm = rs::lp_merge(&mut r1, &mut r2);
+            let cm = lpMerge(&mut c1, &mut c2);
+            assert!(!rm.is_null() && !cm.is_null(), "merge {n1}+{n2}");
+            assert_eq!(r1.is_null(), c1.is_null(), "first consumed, {n1}+{n2}");
+            assert_eq!(r2.is_null(), c2.is_null(), "second consumed, {n1}+{n2}");
+            assert_eq!(
+                rs::lp_as_slice(rm),
+                std::slice::from_raw_parts(cm, lpBytes(cm)),
+                "merged blob {n1}+{n2}"
+            );
+            assert_eq!(rs::lp_length(rm), n1 + n2, "merged length {n1}+{n2}");
+            assert_eq!(lpLength(cm) as usize, n1 + n2);
+            // The stored count saturates at the sentinel.
+            let stored = u16::from_le_bytes([*rm.add(4), *rm.add(5)]) as usize;
+            assert_eq!(stored, (n1 + n2).min(65_535), "stored count {n1}+{n2}");
+            assert!(rs::lp_validate_integrity(rm, rs::lp_bytes(rm), None));
+            rs::lp_free(rm);
+            lpFree(cm);
+        }
+    }
+}
+
+/// State of [`reject_cb`]: entries seen so far, the entry index to reject, last header count.
+struct RejectState {
+    seen: u32,
+    reject_at: u32,
+}
+unsafe extern "C" fn reject_cb(_p: *mut u8, _head: c_uint, ud: *mut c_void) -> c_int {
+    // SAFETY: `ud` is the `RejectState` the test passes.
+    let st = unsafe { &mut *(ud as *mut RejectState) };
+    let reject = st.seen == st.reject_at;
+    st.seen += 1;
+    (!reject) as c_int
+}
+
+/// A deep-validation callback that rejects entry `k`: both implementations must fail the
+/// validation, after calling the callback exactly `k + 1` times.
+#[test]
+fn rejecting_validation_callback_matches_c() {
+    for n in [0usize, 1, 2, 7, 40] {
+        // SAFETY: lists built just above and freed at the end of the iteration.
+        unsafe {
+            let (r, c) = build_pair(n, 3);
+            let size = rs::lp_bytes(r);
+            assert_eq!(size, lpBytes(c));
+            for k in 0..=(n as u32 + 1) {
+                let mut seen = 0u32;
+                let mut cb = |_p: *mut u8, _h: u32| {
+                    let reject = seen == k;
+                    seen += 1;
+                    !reject
+                };
+                let rv = rs::lp_validate_integrity(r, size, Some(&mut cb));
+                let mut st = RejectState {
+                    seen: 0,
+                    reject_at: k,
+                };
+                let cv =
+                    lpValidateIntegrity(c, size, Some(reject_cb), &mut st as *mut _ as *mut c_void)
+                        != 0;
+                assert_eq!(rv, cv, "n={n} reject_at={k}");
+                assert_eq!(
+                    rv,
+                    k as usize >= n,
+                    "n={n} reject_at={k}: pass iff nobody rejects"
+                );
+                assert_eq!(seen, st.seen, "callback counts, n={n} reject_at={k}");
+            }
+            rs::lp_free(r);
+            lpFree(c);
+        }
+    }
+}
+
 // Size-class allocators (jemalloc/mimalloc features): the listpack queries the block's size
 // class, so AccountedAllocator must be this binary's global allocator.
 #[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]

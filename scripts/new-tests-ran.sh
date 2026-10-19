@@ -26,6 +26,15 @@ tests=(
   random_selection_matches_with_same_seed
   large_entries_at_backlen_thresholds
   fuzz_one_million_ops
+  lp_new_with_capacity_append_shrink_free
+  append_rejects_bytes_that_point_into_the_listpack
+  replace_rejects_bytes_that_point_into_the_listpack
+  merge_with_large_second_list_and_at_the_count_sentinel
+  merges_with_large_second_list_and_at_the_count_sentinel
+  insert_past_the_four_gib_limit_returns_null_and_changes_nothing
+  rejecting_validation_callback_fails_validation
+  rejecting_validation_callback_matches_c
+  block_usable_size_without_accounted_global_allocator_panics
 )
 rc=0
 : > "$out"

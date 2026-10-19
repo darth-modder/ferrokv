@@ -760,3 +760,112 @@ fn copying_the_bytes_out_first_is_fine() {
     }
     assert_eq!(lp.items()[0], lp.items()[1]);
 }
+
+// ---- coverage gaps: merge at the count sentinel, the 2^32 limit, a rejecting callback ----
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "70k-entry lists are too slow under Miri; the oracle tests cover them"
+)]
+fn merge_with_large_second_list_and_at_the_count_sentinel() {
+    for (n1, n2) in [
+        (3usize, 70_000usize),
+        (70_000, 3),
+        (65_534, 1),
+        (65_535, 1),
+        (40_000, 30_000),
+    ] {
+        let (mut a, mut b) = (Lp::new(), Lp::new());
+        // SAFETY: a and b are live valid listpacks; merge consumes both.
+        unsafe {
+            for i in 0..n1 {
+                a.0 = lp_append_integer(a.0, (i % 300) as i64);
+            }
+            for i in 0..n2 {
+                b.0 = lp_append(b.0, format!("v{}", i % 500).as_bytes());
+            }
+            let (ba, bb) = (lp_bytes(a.0), lp_bytes(b.0));
+            let merged = lp_merge(&mut a.0, &mut b.0);
+            assert!(!merged.is_null());
+            // The larger list is the target and survives in its own pointer; the other is
+            // consumed (null).
+            assert_eq!(a.0.is_null(), ba < bb, "{n1}+{n2}");
+            assert_eq!(b.0.is_null(), ba >= bb, "{n1}+{n2}");
+            assert_eq!(lp_length(merged), n1 + n2);
+            assert_eq!(get_num_elements(merged) as usize, (n1 + n2).min(65_535));
+            assert!(lp_validate_integrity(merged, lp_bytes(merged), None));
+            // Free the survivor through its handle (the consumed one is null; Drop ignores it).
+            if a.0.is_null() {
+                b.0 = ptr::null_mut();
+            } else {
+                a.0 = ptr::null_mut();
+            }
+            lp_free(merged);
+        }
+    }
+}
+
+#[test]
+fn insert_past_the_four_gib_limit_returns_null_and_changes_nothing() {
+    // A real 4 GiB listpack is too big for CI, so the header is made to claim a size just
+    // under the limit. lp_insert decides before touching any byte past the real block (and
+    // before the realloc), so no memory beyond the small real block is read or written.
+    let mut lp = Lp::new();
+    // SAFETY: lp is a live valid listpack; the header is restored before anything else uses it.
+    unsafe {
+        lp.0 = lp_append(lp.0, b"abc");
+        lp.0 = lp_append(lp.0, b"defghij");
+        let snapshot = lp.bytes().to_vec();
+        let real_total = lp_bytes(lp.0) as u32;
+        let first = lp_first(lp.0);
+        let second = lp_next(lp.0, first);
+        set_total_bytes(lp.0, u32::MAX - 1);
+
+        // Before: a 10-byte string adds 11 bytes.
+        let r = lp_insert_string(lp.0, b"0123456789", first, Where::Before, ptr::null_mut());
+        assert!(r.is_null(), "string insert past 2^32-1 must fail");
+        // An integer adds 2 bytes: still over.
+        let r = lp_insert_integer(lp.0, 5, first, Where::Before, ptr::null_mut());
+        assert!(r.is_null(), "integer insert past 2^32-1 must fail");
+        // Replace "defghij" (8 bytes with backlen) by a long string: growth of 14 bytes.
+        let mut p = second;
+        let r = lp_replace(lp.0, &mut p, b"much longer than the one it replaces");
+        assert!(r.is_null(), "replace growing past 2^32-1 must fail");
+
+        set_total_bytes(lp.0, real_total);
+        assert_eq!(
+            lp.bytes(),
+            &snapshot[..],
+            "a failed insert leaves the block untouched"
+        );
+        assert!(lp_validate_integrity(lp.0, lp.bytes().len(), None));
+        // And the listpack still works.
+        lp.0 = lp_append(lp.0, b"klm");
+        assert_eq!(lp_length(lp.0), 3);
+    }
+}
+
+#[test]
+fn rejecting_validation_callback_fails_validation() {
+    let mut lp = Lp::new();
+    // SAFETY: lp is live and valid.
+    unsafe {
+        for i in 0..6 {
+            lp.0 = lp_append(lp.0, format!("entry-{i}").as_bytes());
+        }
+        let size = lp_bytes(lp.0);
+        for k in 0..8u32 {
+            let mut seen = 0u32;
+            let mut cb = |_p: *mut u8, _h: u32| {
+                let reject = seen == k;
+                seen += 1;
+                !reject
+            };
+            let ok = lp_validate_integrity(lp.0, size, Some(&mut cb));
+            assert_eq!(ok, k >= 6, "reject at {k}");
+            // Stops calling at the rejecting entry.
+            assert_eq!(seen, (k + 1).min(6), "reject at {k}");
+        }
+    }
+}
