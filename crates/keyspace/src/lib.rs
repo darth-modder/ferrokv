@@ -1761,7 +1761,7 @@ mod thread_snapshot_tests {
         }
     }
 
-    /// The longest `wait_below_limit` the stall tests accept. Release builds keep the tight
+    /// The longest `wait_below_limit` the stall tests accept. Release builds keep a tight
     /// wall-clock bound; the debug profile (several times slower, and flaky under host load)
     /// only checks that the scenario completes without an executor wait over 5 s.
     #[cfg(not(miri))]
