@@ -724,3 +724,54 @@ fn accounting_digest_is_the_block_size_class() {
     }
     println!("--- end ---");
 }
+
+// ---- aliasing: input bytes must not point into the listpack ----
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "aliases the listpack")]
+fn append_rejects_bytes_that_point_into_the_listpack() {
+    let mut lp = Lp::new();
+    // SAFETY: lp is live and valid. The slice handed to lp_append deliberately aliases the
+    // block (the misuse the contract forbids); the debug check fires before any byte moves.
+    unsafe {
+        lp.0 = lp_append(lp.0, b"some entry long enough to matter");
+        let first = lp_first(lp.0);
+        let Value::Str(s) = lp_value(first) else {
+            panic!("string entry expected");
+        };
+        lp.0 = lp_append(lp.0, s);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "aliases the listpack")]
+fn replace_rejects_bytes_that_point_into_the_listpack() {
+    let mut lp = Lp::new();
+    // SAFETY: as above.
+    unsafe {
+        lp.0 = lp_append(lp.0, b"first entry that is long enough");
+        lp.0 = lp_append(lp.0, b"second entry that is long enough");
+        let mut p = lp_first(lp.0);
+        let Value::Str(s) = lp_value(lp_next(lp.0, p)) else {
+            panic!("string entry expected");
+        };
+        lp.0 = lp_replace(lp.0, &mut p, s);
+    }
+}
+
+#[test]
+fn copying_the_bytes_out_first_is_fine() {
+    let mut lp = Lp::new();
+    // SAFETY: lp is live and valid.
+    unsafe {
+        lp.0 = lp_append(lp.0, b"some entry long enough to matter");
+        let Value::Str(s) = lp_value(lp_first(lp.0)) else {
+            panic!("string entry expected");
+        };
+        let copy = s.to_vec();
+        lp.0 = lp_append(lp.0, &copy);
+    }
+    assert_eq!(lp.items()[0], lp.items()[1]);
+}

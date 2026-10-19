@@ -237,6 +237,22 @@ fn addr(p: *const u8) -> usize {
     p as usize
 }
 
+/// Debug check for the aliasing rule of the insert functions: `[src, src + len)` must not
+/// overlap the listpack block `lp`.
+#[inline(always)]
+unsafe fn debug_assert_no_alias(lp: *mut u8, src: *const u8, len: usize, what: &str) {
+    if cfg!(debug_assertions) && !src.is_null() && len > 0 {
+        // SAFETY: header readable.
+        let total = unsafe { get_total_bytes(lp) } as usize;
+        let (s, l) = (addr(src), addr(lp));
+        assert!(
+            s + len <= l || s >= l + total,
+            "lp_insert: {what} aliases the listpack being modified (it would be moved or freed \
+             by the realloc); copy the bytes out first"
+        );
+    }
+}
+
 /// ASSERT_INTEGRITY: `p` is inside `[lp + HDR, lp + total)`.
 #[inline(always)]
 unsafe fn assert_integrity(lp: *mut u8, p: *mut u8) {
@@ -983,6 +999,13 @@ pub unsafe fn lp_find(lp: *mut u8, mut p: *mut u8, s: &[u8], skip: u32) -> *mut 
 /// it deletes `p`. Returns the (possibly moved) listpack, or null on OOM or when the listpack
 /// would exceed 2^32-1 bytes (the old block is then untouched and still live). `newp`
 /// (nullable) receives the new entry pointer (the next entry, or null, for a deletion).
+///
+/// # Safety (aliasing)
+/// The input bytes (`elestr`/`eleint`, or the slice `s` of the wrappers) must not point into
+/// `lp` itself. The insert grows (reallocs) and shifts the block, so such an input would be
+/// moved, overwritten or freed while it is still being read, and a `&[u8]` from
+/// [`lp_value`]/[`lp_as_slice`] is also a `noalias` borrow that the realloc invalidates. Copy
+/// the bytes out first. Debug builds panic on the overlap.
 pub unsafe fn lp_insert(
     mut lp: *mut u8,
     elestr: *const u8,
@@ -993,6 +1016,11 @@ pub unsafe fn lp_insert(
     newp: *mut *mut u8,
 ) -> *mut u8 {
     // port of valkey-9.1.2 listpack.c:lpInsert
+    // SAFETY: header readable (module contract); only addresses are compared.
+    unsafe {
+        debug_assert_no_alias(lp, elestr, size as usize, "elestr");
+        debug_assert_no_alias(lp, eleint, size as usize, "eleint");
+    }
     let mut intenc = [0u8; LP_MAX_INT_ENCODING_LEN];
     let mut backlen = [0u8; LP_MAX_BACKLEN_SIZE];
     let enclen: u64;
@@ -1118,6 +1146,13 @@ pub unsafe fn lp_insert(
 }
 
 /// Port of valkey-9.1.2 listpack.c:lpInsertString.
+///
+/// # Safety (aliasing)
+/// The input bytes (`elestr`/`eleint`, or the slice `s` of the wrappers) must not point into
+/// `lp` itself. The insert grows (reallocs) and shifts the block, so such an input would be
+/// moved, overwritten or freed while it is still being read, and a `&[u8]` from
+/// [`lp_value`]/[`lp_as_slice`] is also a `noalias` borrow that the realloc invalidates. Copy
+/// the bytes out first. Debug builds panic on the overlap.
 pub unsafe fn lp_insert_string(
     lp: *mut u8,
     s: &[u8],
@@ -1159,6 +1194,13 @@ pub unsafe fn lp_insert_integer(
 }
 
 /// Port of valkey-9.1.2 listpack.c:lpPrepend.
+///
+/// # Safety (aliasing)
+/// The input bytes (`elestr`/`eleint`, or the slice `s` of the wrappers) must not point into
+/// `lp` itself. The insert grows (reallocs) and shifts the block, so such an input would be
+/// moved, overwritten or freed while it is still being read, and a `&[u8]` from
+/// [`lp_value`]/[`lp_as_slice`] is also a `noalias` borrow that the realloc invalidates. Copy
+/// the bytes out first. Debug builds panic on the overlap.
 pub unsafe fn lp_prepend(lp: *mut u8, s: &[u8]) -> *mut u8 {
     // port of valkey-9.1.2 listpack.c:lpPrepend
     // SAFETY: forwarded contract.
@@ -1185,6 +1227,13 @@ pub unsafe fn lp_prepend_integer(lp: *mut u8, lval: i64) -> *mut u8 {
 }
 
 /// Port of valkey-9.1.2 listpack.c:lpAppend.
+///
+/// # Safety (aliasing)
+/// The input bytes (`elestr`/`eleint`, or the slice `s` of the wrappers) must not point into
+/// `lp` itself. The insert grows (reallocs) and shifts the block, so such an input would be
+/// moved, overwritten or freed while it is still being read, and a `&[u8]` from
+/// [`lp_value`]/[`lp_as_slice`] is also a `noalias` borrow that the realloc invalidates. Copy
+/// the bytes out first. Debug builds panic on the overlap.
 pub unsafe fn lp_append(lp: *mut u8, s: &[u8]) -> *mut u8 {
     // port of valkey-9.1.2 listpack.c:lpAppend
     // SAFETY: the EOF byte is the last byte of the block.
@@ -1205,6 +1254,13 @@ pub unsafe fn lp_append_integer(lp: *mut u8, lval: i64) -> *mut u8 {
 }
 
 /// Port of valkey-9.1.2 listpack.c:lpReplace. `*p` is updated to the replaced entry.
+///
+/// # Safety (aliasing)
+/// The input bytes (`elestr`/`eleint`, or the slice `s` of the wrappers) must not point into
+/// `lp` itself. The insert grows (reallocs) and shifts the block, so such an input would be
+/// moved, overwritten or freed while it is still being read, and a `&[u8]` from
+/// [`lp_value`]/[`lp_as_slice`] is also a `noalias` borrow that the realloc invalidates. Copy
+/// the bytes out first. Debug builds panic on the overlap.
 pub unsafe fn lp_replace(lp: *mut u8, p: &mut *mut u8, s: &[u8]) -> *mut u8 {
     // port of valkey-9.1.2 listpack.c:lpReplace
     let cur = *p;
