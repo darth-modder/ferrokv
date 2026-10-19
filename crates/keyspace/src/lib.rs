@@ -1267,6 +1267,129 @@ mod thread_snapshot_tests {
         assert!(reader.join().is_err());
     }
 
+    /// A sink that copies like the real `StreamSink` (memcpy, never blocks in `record_raw`)
+    /// and reports output backpressure through `backpressured()` while `stalled` is set.
+    #[cfg(not(miri))]
+    struct MemcpySink {
+        records: Arc<Mutex<Vec<Record>>>,
+        stalled: Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[cfg(not(miri))]
+    impl SnapshotSink for MemcpySink {
+        fn record(&mut self, record: Record) {
+            self.records.lock().unwrap().push(record);
+        }
+        fn backpressured(&self) -> bool {
+            self.stalled.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    /// Output-stall regression (HIGH-2 / H1): `keys` values of `value_len` bytes are
+    /// overwritten while the output writer is stalled for `stall`. The reader must keep
+    /// freeing already-recorded retired entries, so the executor never waits long in
+    /// `wait_below_limit`. Returns (longest wait_below_limit us, longest set() ms, waits, syncs).
+    #[cfg(not(miri))]
+    fn overwrite_burst_under_output_stall(
+        keys: usize,
+        value_len: usize,
+        stall: std::time::Duration,
+    ) -> (u64, f64, u64, u64) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let stalled = Arc::new(AtomicBool::new(true));
+        let control = snapshot_thread::ThreadControl::new(Box::new(MemcpySink {
+            records: records.clone(),
+            stalled: stalled.clone(),
+        }));
+        let mut db = Db::new();
+        let old = vec![b'o'; value_len];
+        for i in 0..keys {
+            db.set(format!("big{i:06}").as_bytes(), &old, None);
+        }
+        let view = db.start_thread_snapshot(control.clone());
+        let begin = std::time::Instant::now();
+        let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
+        // The stall lasts until the burst is done and at least `stall`, but never more than
+        // 10 s, so a regression shows up as a long wait instead of a deadlock.
+        let burst_done = Arc::new(AtomicBool::new(false));
+        let releaser = {
+            let (stalled, burst_done) = (stalled.clone(), burst_done.clone());
+            std::thread::spawn(move || {
+                while begin.elapsed() < stall
+                    || (!burst_done.load(Ordering::Acquire)
+                        && begin.elapsed() < std::time::Duration::from_secs(10))
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                stalled.store(false, Ordering::Release);
+            })
+        };
+        let new = vec![b'n'; value_len];
+        let mut max_set = std::time::Duration::ZERO;
+        // Overwrite from the far end so most keys are still unvisited when written.
+        for i in (0..keys).rev() {
+            let t = std::time::Instant::now();
+            db.set(format!("big{i:06}").as_bytes(), &new, None);
+            max_set = max_set.max(t.elapsed());
+        }
+        let burst = begin.elapsed();
+        let still_stalled = stalled.load(Ordering::Acquire);
+        burst_done.store(true, Ordering::Release);
+        assert!(
+            still_stalled,
+            "the burst ({burst:?}) must finish inside the output stall"
+        );
+        releaser.join().unwrap();
+        while !reader.is_scan_done() {
+            std::thread::yield_now();
+        }
+        db.end_thread_snapshot();
+        reader.stop();
+        reader.join().unwrap();
+        let got = records.lock().unwrap();
+        assert_eq!(got.len(), keys, "every key exactly once");
+        assert!(got.iter().all(|r| r.value == old), "point-in-time values");
+        let waits = control.limit_waits();
+        let syncs = control.sync_records();
+        eprintln!(
+            "stall-test {keys} x {value_len} B: burst {burst:?}, longest wait_below_limit {} us ({} waits), longest set() {:.1} ms, sync records {syncs}, retired peak {} B",
+            control.limit_wait_max_us(),
+            waits,
+            max_set.as_secs_f64() * 1000.0,
+            control.retired_peak_bytes()
+        );
+        (
+            control.limit_wait_max_us(),
+            max_set.as_secs_f64() * 1000.0,
+            waits,
+            syncs,
+        )
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn output_stall_does_not_hold_the_executor_large_values() {
+        let (wait_us, _, waits, syncs) =
+            overwrite_burst_under_output_stall(40, 1 << 20, std::time::Duration::from_millis(500));
+        assert!(
+            waits > 0 && syncs > 0,
+            "the burst must hit the limit path ({waits} waits, {syncs} syncs)"
+        );
+        assert!(wait_us < 50_000, "wait_below_limit blocked {wait_us} us");
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn output_stall_does_not_hold_the_executor_many_small_values() {
+        let (wait_us, _, waits, syncs) =
+            overwrite_burst_under_output_stall(200_000, 100, std::time::Duration::from_millis(500));
+        assert!(
+            waits > 0 && syncs > 0,
+            "the burst must hit the limit path ({waits} waits, {syncs} syncs)"
+        );
+        assert!(wait_us < 50_000, "wait_below_limit blocked {wait_us} us");
+    }
+
     #[test]
     fn hard_expand_aborts_thread_snapshot_before_resizing() {
         let records = Arc::new(Mutex::new(Vec::new()));
