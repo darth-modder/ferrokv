@@ -61,6 +61,7 @@ pub(super) fn run() -> io::Result<()> {
     let mut snapshot_slice_us = 20;
     let mut snapshot_min_duty_pct = 5;
     let mut snapshot_writer_cpu = None;
+    let mut snapshot_reader_cpu = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -125,6 +126,10 @@ pub(super) fn run() -> io::Result<()> {
                 };
                 snapshot_min_duty_pct = value;
             }
+            // `--snapshot-writer-cpu N` pins the RDB writer thread (`snapshot-writer`) to CPU N;
+            // in the `snapshot-thread` build it also pins the traversal thread
+            // (`snapshot-traversal`) unless `--snapshot-reader-cpu` names another CPU.
+            // Linux and Windows (processor group 0); a no-op elsewhere.
             "--snapshot-writer-cpu" => {
                 let Some(value) = it.next().and_then(|v| v.parse::<usize>().ok()) else {
                     return Err(io::Error::new(
@@ -133,6 +138,15 @@ pub(super) fn run() -> io::Result<()> {
                     ));
                 };
                 snapshot_writer_cpu = Some(value);
+            }
+            "--snapshot-reader-cpu" => {
+                let Some(value) = it.next().and_then(|v| v.parse::<usize>().ok()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid snapshot-reader-cpu",
+                    ));
+                };
+                snapshot_reader_cpu = Some(value);
             }
             "--appendonly" => {
                 appendonly = it
@@ -198,6 +212,7 @@ pub(super) fn run() -> io::Result<()> {
         snapshot_min_duty_pct.to_string().into_bytes(),
     );
     server.snapshot_writer_cpu = snapshot_writer_cpu;
+    server.snapshot_reader_cpu = snapshot_reader_cpu;
     server.port = addr.port();
     server.capture_propagation = false;
     for (name, value) in [

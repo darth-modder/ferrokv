@@ -131,7 +131,12 @@ struct Server {
     loading: bool,
     snapshot: Option<snapshot::SnapshotRun>,
     snapshot_dir: std::path::PathBuf,
+    /// `--snapshot-writer-cpu`: CPU for the RDB writer thread (`snapshot-writer`).
     snapshot_writer_cpu: Option<usize>,
+    /// `--snapshot-reader-cpu`: CPU for the traversal thread (`snapshot-traversal`, thread
+    /// build only); defaults to the writer CPU.
+    #[cfg_attr(not(feature = "snapshot-thread"), allow(dead_code))]
+    snapshot_reader_cpu: Option<usize>,
     snapshot_slice_us: u64,
     snapshot_min_duty_pct: u64,
     snapshot_backpressure_skipped_ticks: u64,
@@ -955,6 +960,89 @@ mod tests {
                 info.contains(field),
                 "{field} missing from INFO persistence"
             );
+        }
+    }
+
+    /// `Cpus_allowed_list` of every thread of this process whose name starts with `prefix`
+    /// (comm is cut at 15 bytes), read from /proc/self/task. Other tests may run snapshot
+    /// threads in parallel, so callers look for the wanted value among all of them.
+    #[cfg(all(target_os = "linux", feature = "snapshot-thread"))]
+    fn thread_cpus(prefix: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+            let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+            if comm.trim().starts_with(prefix)
+                && let Ok(status) = std::fs::read_to_string(task.path().join("status"))
+                && let Some(list) = status
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
+            {
+                found.push(list.trim().to_string());
+            }
+        }
+        found
+    }
+
+    #[cfg(all(target_os = "linux", feature = "snapshot-thread"))]
+    fn wait_for_thread_cpus(prefix: &str, want: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if thread_cpus(prefix).iter().any(|list| list == want) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// `--snapshot-writer-cpu` pins the writer thread and, alone, the reader too;
+    /// `--snapshot-reader-cpu` pins the reader separately. Checked through /proc.
+    #[cfg(all(target_os = "linux", feature = "snapshot-thread"))]
+    #[test]
+    fn snapshot_cpu_options_pin_writer_and_reader_threads() {
+        let allowed: Vec<usize> = std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
+            .unwrap()
+            .split(',')
+            .flat_map(|part| {
+                let (a, b) = part
+                    .trim()
+                    .split_once('-')
+                    .unwrap_or((part.trim(), part.trim()));
+                a.parse::<usize>().unwrap()..=b.parse::<usize>().unwrap()
+            })
+            .collect();
+        let (writer_cpu, reader_cpu) = (allowed[0], *allowed.last().unwrap());
+        for (writer, reader, want_writer, want_reader) in [
+            (Some(writer_cpu), None, writer_cpu, writer_cpu),
+            (Some(writer_cpu), Some(reader_cpu), writer_cpu, reader_cpu),
+        ] {
+            let mut server = Server::new();
+            let dir = std::env::temp_dir().join(format!(
+                "ferrokv-rdb-pin-{}-{}",
+                std::process::id(),
+                reader.is_some()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            server.snapshot_dir = dir.clone();
+            server.snapshot_writer_cpu = writer;
+            server.snapshot_reader_cpu = reader;
+            server.store.db(0).unwrap().set(b"a", b"one", None);
+            server.start_bgsave().unwrap();
+            // Both threads are alive until the snapshot is ticked to its end.
+            assert!(
+                wait_for_thread_cpus("snapshot-writer", &want_writer.to_string()),
+                "no snapshot-writer thread pinned to CPU {want_writer}"
+            );
+            assert!(
+                wait_for_thread_cpus("snapshot-trav", &want_reader.to_string()),
+                "no snapshot-traversal thread pinned to CPU {want_reader}"
+            );
+            finish_bgsave(&mut server);
+            assert!(server.rdb_last_bgsave_ok);
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 

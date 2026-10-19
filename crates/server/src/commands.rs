@@ -92,6 +92,7 @@ impl Server {
             snapshot: None,
             snapshot_dir: std::env::current_dir().unwrap_or_else(|_| ".".into()),
             snapshot_writer_cpu: None,
+            snapshot_reader_cpu: None,
             snapshot_slice_us: 20,
             snapshot_min_duty_pct: 5,
             snapshot_backpressure_skipped_ticks: 0,

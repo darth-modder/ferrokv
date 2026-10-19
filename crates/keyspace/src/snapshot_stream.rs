@@ -702,13 +702,14 @@ pub fn writer_rdb(
 }
 
 /// RDB writer used by the traversal thread. The returned sink is transferable to that
-/// thread; `writer_cpu` is deliberately `None` because the existing CPU option pins the
-/// traversal core when `snapshot-thread` is enabled.
+/// thread. The writer thread (named `snapshot-writer`) is pinned to `writer_cpu` when
+/// given; without that it would inherit the executor's affinity and share its core.
 #[cfg(feature = "snapshot-thread")]
 pub fn writer_rdb_thread(
     path: impl AsRef<Path>,
     limit: usize,
     counts: [(usize, usize); 16],
+    writer_cpu: Option<usize>,
 ) -> io::Result<(Box<dyn SnapshotSink + Send>, StreamHandle)> {
     let (sink, handle) = writer_format(
         path,
@@ -717,7 +718,7 @@ pub fn writer_rdb_thread(
         StreamFormat::Rdb {
             counts: Arc::new(counts),
         },
-        None,
+        writer_cpu,
     )?;
     Ok((sink, handle))
 }

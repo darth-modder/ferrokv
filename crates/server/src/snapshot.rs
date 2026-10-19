@@ -117,7 +117,8 @@ impl Server {
         self.snapshot_counters = [0; 4];
         #[cfg(feature = "snapshot-thread")]
         {
-            let (sink, handle) = writer_rdb_thread(path, 8 * 1024 * 1024, counts)?;
+            let (sink, handle) =
+                writer_rdb_thread(path, 8 * 1024 * 1024, counts, self.snapshot_writer_cpu)?;
             let control = ThreadControl::new(sink);
             let views = dbs
                 .iter()
@@ -129,7 +130,7 @@ impl Server {
                 })
                 .collect();
             let thread =
-                match snapshot_thread::spawn(views, control.clone(), self.snapshot_writer_cpu) {
+                match snapshot_thread::spawn(views, control.clone(), self.snapshot_reader_cpu()) {
                     Ok(thread) => thread,
                     Err(error) => {
                         control.abort_without_reader();
@@ -326,6 +327,13 @@ impl Server {
         {
             run.killed = true;
         }
+    }
+
+    /// CPU for the traversal thread: `--snapshot-reader-cpu`, else the writer CPU (so the
+    /// single `--snapshot-writer-cpu` option keeps both snapshot threads on one core).
+    #[cfg(feature = "snapshot-thread")]
+    fn snapshot_reader_cpu(&self) -> Option<usize> {
+        self.snapshot_reader_cpu.or(self.snapshot_writer_cpu)
     }
 
     pub(super) fn snapshot_active(&self) -> bool {
