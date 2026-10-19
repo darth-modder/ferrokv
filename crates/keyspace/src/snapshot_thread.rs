@@ -11,6 +11,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 const RETIRE_LIMIT: usize = 8 * 1024 * 1024;
+#[cfg(test)]
+pub(crate) const DEFAULT_RETIRE_LIMIT: usize = RETIRE_LIMIT;
 const READER_SLOT: usize = 2;
 
 #[cfg(test)]
@@ -177,14 +179,23 @@ impl ThreadControl {
         self.finish_sink();
     }
 
+    /// The executor waits (and the reader frees recorded entries) at `retired >= limit`.
     pub(crate) fn over_limit(&self) -> bool {
         self.retired_bytes.load(Ordering::Acquire) >= self.limit
     }
+    /// Scheme C records an unvisited entry synchronously when retiring it would reach the
+    /// limit, i.e. at `retired + bytes >= limit`, deliberately the same comparison as
+    /// [`over_limit`](Self::over_limit). The invariant this buys: an unvisited (`pending`)
+    /// retire only happens while `retired + bytes < limit`, so `pending` alone stays below
+    /// the limit and any state with `retired >= limit` has freeable `done` bytes. With `>`
+    /// here, unvisited entries could fill `pending` to exactly the limit, the executor
+    /// would wait with nothing `free_recorded` may release, and the wait would last as
+    /// long as the disk stall (review 3, H1). `>=` costs at most one extra sync record.
     pub(crate) fn would_exceed_limit(&self, bytes: usize) -> bool {
         self.retired_bytes
             .load(Ordering::Acquire)
             .saturating_add(bytes)
-            > self.limit
+            >= self.limit
     }
 
     /// The caller must hold the root bucket's odd sequence until this returns.

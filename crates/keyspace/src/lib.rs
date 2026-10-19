@@ -1387,13 +1387,34 @@ mod thread_snapshot_tests {
         value_len: usize,
         stall: std::time::Duration,
     ) -> (u64, f64, u64, u64) {
+        let (wait_us, max_set_ms, waits, syncs, _) = overwrite_burst_with_limit(
+            keys,
+            value_len,
+            stall,
+            snapshot_thread::DEFAULT_RETIRE_LIMIT,
+        );
+        (wait_us, max_set_ms, waits, syncs)
+    }
+
+    /// As [`overwrite_burst_under_output_stall`] with a chosen retire limit; also returns
+    /// the retired-bytes peak.
+    #[cfg(not(miri))]
+    fn overwrite_burst_with_limit(
+        keys: usize,
+        value_len: usize,
+        stall: std::time::Duration,
+        limit: usize,
+    ) -> (u64, f64, u64, u64, usize) {
         use std::sync::atomic::{AtomicBool, Ordering};
         let records = Arc::new(Mutex::new(Vec::new()));
         let stalled = Arc::new(AtomicBool::new(true));
-        let control = snapshot_thread::ThreadControl::new(Box::new(MemcpySink {
-            records: records.clone(),
-            stalled: stalled.clone(),
-        }));
+        let control = snapshot_thread::ThreadControl::with_limit(
+            Box::new(MemcpySink {
+                records: records.clone(),
+                stalled: stalled.clone(),
+            }),
+            limit,
+        );
         let mut db = Db::new();
         let old = vec![b'o'; value_len];
         for i in 0..keys {
@@ -1456,6 +1477,7 @@ mod thread_snapshot_tests {
             max_set.as_secs_f64() * 1000.0,
             waits,
             syncs,
+            control.retired_peak_bytes(),
         )
     }
 
@@ -1481,6 +1503,63 @@ mod thread_snapshot_tests {
             "the burst must hit the limit path ({waits} waits, {syncs} syncs)"
         );
         assert!(wait_us < 50_000, "wait_below_limit blocked {wait_us} us");
+    }
+
+    /// Finds a value length whose entry allocation (as the executor accounts it) is as
+    /// close as possible to `target` bytes, with the allocation it really gets, so the
+    /// test respects allocator size classes (jemalloc, mimalloc).
+    #[cfg(not(miri))]
+    fn value_len_for_allocation(target: usize) -> (usize, usize) {
+        let alloc_of = |len: usize| {
+            let mut probe = Db::new();
+            probe.set(b"big000000", &vec![b'o'; len], None);
+            probe.memory().entry
+        };
+        let mut len = target.saturating_sub(100).max(1);
+        let mut best = (len, alloc_of(len));
+        for _ in 0..8 {
+            if best.1 == target {
+                break;
+            }
+            len = (len as isize + (target as isize - best.1 as isize)).max(1) as usize;
+            let a = alloc_of(len);
+            if a.abs_diff(target) < best.1.abs_diff(target) {
+                best = (len, a);
+            }
+        }
+        best
+    }
+
+    /// Review 3 H1: when the unvisited preimages sum to exactly the retire limit, the
+    /// executor must not wait for the disk. The limit is set to a whole number of entry
+    /// allocations (about 8 MiB for 64 B and 128 B, 8 entries for 1 MiB) so the burst lands
+    /// on it for 64 B, 128 B and 1 MiB allocations whatever the allocator's size classes.
+    #[cfg(not(miri))]
+    #[test]
+    fn output_stall_does_not_hold_the_executor_exact_limit() {
+        for target in [64usize, 128, 1 << 20] {
+            let (value_len, a) = value_len_for_allocation(target);
+            let fit = (8 * 1024 * 1024usize).div_ceil(a);
+            let limit = fit * a;
+            let keys = fit + 64;
+            let (wait_us, _, waits, syncs, peak) = overwrite_burst_with_limit(
+                keys,
+                value_len,
+                std::time::Duration::from_millis(500),
+                limit,
+            );
+            eprintln!(
+                "exact-limit target {target}: value_len {value_len}, allocation {a}, keys {keys}, limit {limit}, peak {peak}"
+            );
+            assert!(
+                waits > 0 && syncs > 0 && peak >= limit,
+                "{target} B: the burst must reach the limit ({waits} waits, {syncs} syncs, peak {peak})"
+            );
+            assert!(
+                wait_us < 50_000,
+                "{target} B (allocation {a}): wait_below_limit blocked {wait_us} us"
+            );
+        }
     }
 
     /// Ending access under a live reader would free its memory: it must refuse, leave the
