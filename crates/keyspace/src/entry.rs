@@ -36,22 +36,96 @@ impl Drop for RawValue {
     }
 }
 
+// The entry header bit table (ADR-0007 section 1):
+//   bits 0-3   object type (`OBJ_*`; string = 0)
+//   bits 4-7   Valkey `OBJ_ENCODING_*` (RAW = 0)
+//   bits 8-31  LRU
+//   bit  32    has_expire
+//   bit  33    SNAP_CLAIM
+//   bit  34    embedded value
+//   bits 35-63 snapshot version
+const TYPE_MASK: u64 = 15;
+const ENC_SHIFT: u32 = 4;
+const ENC_MASK: u64 = 15;
 const EXPIRE: u64 = 1 << 32;
+#[cfg(any(test, feature = "snapshot-thread"))]
+const SNAP_CLAIM: u64 = 1 << 33;
 const EMBED: u64 = 1 << 34;
 const VERSION_SHIFT: u32 = 35;
 const VERSION_MASK: u64 = (1 << 29) - 1;
 const LRU_SHIFT: u32 = 8;
 const LRU_MASK: u64 = (1 << 24) - 1;
-const INT: u64 = 1 << 4;
-const RAW: u64 = 2 << 4;
-const EMBSTR: u64 = 8 << 4;
 const NO_EXPIRE: i64 = -1;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The Valkey `OBJ_*` object type kept in header bits 0-3.
+// port of valkey-9.1.2 server.h:OBJ_STRING
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum ObjType {
+    String = 0,
+    List = 1,
+    Set = 2,
+    Zset = 3,
+    Hash = 4,
+}
+impl ObjType {
+    fn from_bits(bits: u64) -> Self {
+        match bits & TYPE_MASK {
+            0 => Self::String,
+            1 => Self::List,
+            2 => Self::Set,
+            3 => Self::Zset,
+            4 => Self::Hash,
+            other => panic!("unknown object type {other} in an entry header"),
+        }
+    }
+}
+
+/// The Valkey `OBJ_ENCODING_*` numbering in header bits 4-7.
+// port of valkey-9.1.2 server.h:OBJ_ENCODING_RAW
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[repr(u8)]
 pub enum Encoding {
-    Int,
-    Embstr,
-    Raw,
+    Raw = 0,
+    Int = 1,
+    Hashtable = 2,
+    Intset = 6,
+    Skiplist = 7,
+    Embstr = 8,
+    Quicklist = 9,
+    Listpack = 11,
+}
+impl Encoding {
+    fn from_bits(bits: u64) -> Self {
+        match (bits >> ENC_SHIFT) & ENC_MASK {
+            0 => Self::Raw,
+            1 => Self::Int,
+            2 => Self::Hashtable,
+            6 => Self::Intset,
+            7 => Self::Skiplist,
+            8 => Self::Embstr,
+            9 => Self::Quicklist,
+            11 => Self::Listpack,
+            other => panic!("unknown object encoding {other} in an entry header"),
+        }
+    }
+    /// The name `OBJECT ENCODING` reports.
+    // port of valkey-9.1.2 object.c:strEncoding
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Int => "int",
+            Self::Hashtable => "hashtable",
+            Self::Intset => "intset",
+            Self::Skiplist => "skiplist",
+            Self::Embstr => "embstr",
+            Self::Quicklist => "quicklist",
+            Self::Listpack => "listpack",
+        }
+    }
+    fn bits(self) -> u64 {
+        (self as u64) << ENC_SHIFT
+    }
 }
 
 /// How the value object of a string key was made (object.c creation functions).
@@ -143,6 +217,18 @@ fn size_class_from_index(index: usize) -> usize {
     let group = n / 4;
     let base = 64usize << group;
     base + (n % 4 + 1) * (base / 4)
+}
+
+/// Outcome of [`EntryPtr::try_claim`].
+#[cfg(any(test, feature = "snapshot-thread"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Claim {
+    /// This thread now owns serialisation of the value.
+    Won,
+    /// Another thread owns it; its version mark is still to come.
+    Busy,
+    /// The value is already in the snapshot.
+    Visited,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -320,11 +406,8 @@ impl EntryPtr {
             handle_alloc_error(layout);
         }
         let p = Self(NonNull::new(raw).expect("allocator returned non-null"));
-        let flags = match enc {
-            Encoding::Int => INT,
-            Encoding::Embstr => EMBSTR,
-            Encoding::Raw => RAW,
-        } | if has_expire { EXPIRE } else { 0 }
+        let flags = enc.bits()
+            | if has_expire { EXPIRE } else { 0 }
             | if enc == Encoding::Embstr { EMBED } else { 0 }
             | ((u64::from(spec.lru.unwrap_or_else(lru_clock)) & LRU_MASK) << LRU_SHIFT)
             | ((version as u64) << VERSION_SHIFT);
@@ -367,6 +450,161 @@ impl EntryPtr {
         }
         p
     }
+    /// Builds the entry of a non-string value: the header, the value pointer at offset 8
+    /// (the raw type object, no wrapper), an optional expire slot and the embedded key.
+    /// The entry owns `value` from here on.
+    // port of valkey-9.1.2 object.c:createObject (the kvobj layout of the other types)
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_object(
+        key: &[u8],
+        ty: ObjType,
+        enc: Encoding,
+        value: NonNull<u8>,
+        expire: Option<i64>,
+        version: u32,
+        lru: Option<u32>,
+        reserve_slot: bool,
+    ) -> Self {
+        assert!(
+            ty != ObjType::String,
+            "create_object builds non-string entries"
+        );
+        // The encoding must be one the type's ops know, or the entry could not be freed.
+        let _ = crate::value::ops_for(ty, enc);
+        let expire = normalize_expire(expire);
+        let mut has_expire = expire.is_some() || key.len() >= 128 || reserve_slot;
+        let min = 16 + usize::from(has_expire) * 8 + 1 + sds_size(key.len(), true);
+        // The allocator's slack is free space for an expire field (object.c creation functions).
+        if !has_expire && size_class(min + STATE_BYTES) >= min + STATE_BYTES + 8 {
+            has_expire = true;
+        }
+        let size = 16 + usize::from(has_expire) * 8 + 1 + sds_size(key.len(), true);
+        let layout = Layout::from_size_align(size + STATE_BYTES, 8).expect("entry layout");
+        // SAFETY: valid nonzero layout; failure is handled before dereference.
+        let raw = unsafe { alloc(layout) };
+        if raw.is_null() {
+            handle_alloc_error(layout);
+        }
+        let flags = (ty as u64)
+            | enc.bits()
+            | if has_expire { EXPIRE } else { 0 }
+            | ((u64::from(lru.unwrap_or_else(lru_clock)) & LRU_MASK) << LRU_SHIFT)
+            | ((u64::from(version) & VERSION_MASK) << VERSION_SHIFT);
+        // SAFETY: all offsets below are within the new allocation of `size + STATE_BYTES`.
+        unsafe {
+            ptr::write(raw.cast::<AtomicU64>(), AtomicU64::new(flags));
+            ptr::write_unaligned(raw.add(8).cast::<*mut u8>(), value.as_ptr());
+            let mut tail = raw.add(16);
+            if has_expire {
+                ptr::write_unaligned(tail.cast::<i64>(), expire.unwrap_or(NO_EXPIRE));
+                tail = tail.add(8);
+            }
+            *tail = sds_hdr(key.len(), true) as u8;
+            write_sds(tail.add(1), key, true);
+            ptr::write_unaligned(raw.add(size).cast::<u32>(), 0);
+        }
+        Self(NonNull::new(raw).expect("allocator returned non-null"))
+    }
+    /// The raw type object of a non-string entry.
+    pub fn value_ptr(self) -> NonNull<u8> {
+        debug_assert!(!self.is_string());
+        // SAFETY: a non-string entry stores its value pointer in the word at offset 8.
+        let p = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) };
+        NonNull::new(p).expect("non-string entry with a null value pointer")
+    }
+    /// Takes the value object out of a non-string entry, leaving a null pointer, so that the
+    /// entry shell can be rebuilt around it (adding an expire slot) and the old shell freed or
+    /// retired without freeing the value. The detached shell must not be read as an object.
+    pub fn detach_value(self) -> NonNull<u8> {
+        let value = self.value_ptr();
+        // SAFETY: the word at offset 8 belongs to this live entry; the caller is the executor
+        // and the value is writable (not frozen), so no reader looks at it.
+        unsafe {
+            ptr::write_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>(), ptr::null_mut());
+        }
+        value
+    }
+    /// Replaces the value pointer (a type's exact realloc moved the object). The caller must
+    /// be the executor and the value must not be frozen: nothing else reads offset 8 of an
+    /// entry whose version is at least the snapshot epoch.
+    pub fn set_value_ptr(self, value: NonNull<u8>) {
+        debug_assert!(!self.is_string());
+        // SAFETY: the word at offset 8 belongs to this live entry.
+        unsafe {
+            ptr::write_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>(), value.as_ptr());
+        }
+    }
+    /// A read handle on the value object.
+    ///
+    /// # Safety
+    /// The entry must stay live and its value must not be written or freed for all of `'a`.
+    pub unsafe fn object<'a>(self) -> crate::value::ObjRef<'a> {
+        // SAFETY: forwarded from the caller; the registered ops match the header's
+        // (type, encoding).
+        unsafe { crate::value::ObjRef::new(self.obj_type(), self.encoding(), self.value_ptr()) }
+    }
+    /// Changes the encoding bits of a non-string entry whose value is writable (the executor
+    /// owns it; the snapshot reader never touches a visited entry's value).
+    pub fn set_encoding(self, enc: Encoding) {
+        let header = self.header();
+        let mut old = header.load(Ordering::Acquire);
+        loop {
+            let new = (old & !(ENC_MASK << ENC_SHIFT)) | enc.bits();
+            match header.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(now) => old = now,
+            }
+        }
+    }
+    /// Claims the right to serialise an unvisited value (ADR-0007 section 3): one CAS of
+    /// SNAP_CLAIM while `version < epoch`.
+    #[cfg(any(test, feature = "snapshot-thread"))]
+    pub fn try_claim(self, epoch: u32) -> Claim {
+        let header = self.header();
+        let mut old = header.load(Ordering::Acquire);
+        loop {
+            if ((old >> VERSION_SHIFT) & VERSION_MASK) as u32 >= epoch {
+                return Claim::Visited;
+            }
+            if old & SNAP_CLAIM != 0 {
+                return Claim::Busy;
+            }
+            match header.compare_exchange_weak(
+                old,
+                old | SNAP_CLAIM,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Claim::Won,
+                Err(now) => old = now,
+            }
+        }
+    }
+    /// Marks the claimed value serialised: version := epoch and the claim cleared in one
+    /// release CAS, so whoever observes the version also observes the finished serialisation.
+    #[cfg(any(test, feature = "snapshot-thread"))]
+    pub fn finish_claim(self, epoch: u32) {
+        let header = self.header();
+        let mut old = header.load(Ordering::Acquire);
+        loop {
+            debug_assert!(old & SNAP_CLAIM != 0, "finish_claim without a claim");
+            let new = (old & !(SNAP_CLAIM | (VERSION_MASK << VERSION_SHIFT)))
+                | ((u64::from(epoch) & VERSION_MASK) << VERSION_SHIFT);
+            match header.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(now) => old = now,
+            }
+        }
+    }
+    /// Drops a claim without marking the value (the sink failed, or the claimant unwound).
+    #[cfg(any(test, feature = "snapshot-thread"))]
+    pub fn release_claim(self) {
+        self.header().fetch_and(!SNAP_CLAIM, Ordering::AcqRel);
+    }
+    #[cfg(any(test, feature = "snapshot-thread"))]
+    pub fn is_claimed(self) -> bool {
+        self.bits() & SNAP_CLAIM != 0
+    }
     /// The 24-bit LRU timestamp (seconds) in the atomic entry header.
     pub fn lru(self) -> u32 {
         ((self.bits() >> LRU_SHIFT) & LRU_MASK) as u32
@@ -408,12 +646,17 @@ impl EntryPtr {
         // is tied to the borrowed pointer; the header was initialized as AtomicU64 at create.
         unsafe { &*self.0.as_ptr().cast::<AtomicU64>() }
     }
+    /// The Valkey encoding in header bits 4-7; an unknown value is a corrupt header and
+    /// panics rather than defaulting to Raw.
     pub fn encoding(self) -> Encoding {
-        match self.bits() & (15 << 4) {
-            INT => Encoding::Int,
-            EMBSTR => Encoding::Embstr,
-            _ => Encoding::Raw,
-        }
+        Encoding::from_bits(self.bits())
+    }
+    /// The object type in header bits 0-3 (strings are 0).
+    pub fn obj_type(self) -> ObjType {
+        ObjType::from_bits(self.bits())
+    }
+    pub fn is_string(self) -> bool {
+        self.bits() & TYPE_MASK == 0
     }
     pub fn version(self) -> u32 {
         ((self.bits() >> VERSION_SHIFT) & VERSION_MASK) as u32
@@ -423,8 +666,9 @@ impl EntryPtr {
             | (((version as u64) & VERSION_MASK) << VERSION_SHIFT);
         self.header().store(bits, Ordering::Relaxed);
     }
-    /// Mark the entry from the snapshot reader without losing a concurrent LRU CAS.
-    #[cfg(any(test, feature = "snapshot-thread"))]
+    /// Test-only: mark the entry the way the old in-lock reader did, without losing a
+    /// concurrent LRU CAS. The reader now marks through [`EntryPtr::finish_claim`].
+    #[cfg(test)]
     pub fn mark_version(self, version: u32) -> bool {
         let header = self.header();
         let mut old = header.load(Ordering::Acquire);
@@ -481,6 +725,7 @@ impl EntryPtr {
                 let sds = unsafe { self.tail().add(1 + sds_size(self.key().len(), true)) };
                 unsafe { read_sds(sds).0.to_vec() }
             }
+            enc => panic!("string value read of a {enc:?} entry"),
         }
     }
     /// Borrow the value bytes directly from the owning allocation, avoiding a copy.
@@ -509,6 +754,7 @@ impl EntryPtr {
                 let sds = unsafe { self.tail().add(1 + sds_size(self.key().len(), true)) };
                 Some(unsafe { read_sds(sds).0 })
             }
+            enc => panic!("string value read of a {enc:?} entry"),
         }
     }
     /// Reference the value as an integer, bytes, or (during a snapshot) a moved Raw SDS.
@@ -541,6 +787,11 @@ impl EntryPtr {
                 // SAFETY: the embedded SDS lives inside the live entry allocation for `'a`.
                 let sds = unsafe { self.tail().add(1 + sds_size(self.key().len(), true)) };
                 ValueRef::Bytes(unsafe { read_sds(sds).0 })
+            }
+            _ => {
+                // SAFETY: the caller guarantees the entry stays live and its value is
+                // neither written nor freed for `'a`.
+                ValueRef::Object(unsafe { self.object() })
             }
         }
     }
@@ -604,14 +855,27 @@ impl EntryPtr {
     pub fn value_len(self) -> usize {
         match self.encoding() {
             Encoding::Int => self.value().len(),
+            // SAFETY: the entry is live for this call; the byte counter is only read.
+            _ if !self.is_string() => unsafe { self.object() }.alloc_bytes(),
             // SAFETY: the entry is live for this call and the borrowed bytes are only measured.
             _ => unsafe { self.value_bytes() }.map_or(0, <[u8]>::len),
         }
     }
+    /// Bytes of every allocation of the entry, in O(1): the entry itself with its trailing
+    /// state word, the separate SDS of a raw string, or the byte counter of a value object.
     pub fn allocation_bytes(self) -> usize {
-        let mut bytes =
-            alloc_acct::usable_size(Layout::from_size_align(self.size(), 8).expect("entry layout"));
-        if self.encoding() == Encoding::Raw
+        let mut bytes = alloc_acct::usable_size(
+            Layout::from_size_align(self.size() + STATE_BYTES, 8).expect("entry layout"),
+        );
+        if !self.is_string() {
+            // A detached shell (see `detach_value`) has no value left to count.
+            // SAFETY: the word at offset 8 belongs to this live entry.
+            let p = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) };
+            if !p.is_null() {
+                // SAFETY: `self` is live during this call and only the byte counter is read.
+                bytes += unsafe { self.object() }.alloc_bytes();
+            }
+        } else if self.encoding() == Encoding::Raw
             // SAFETY: `self` is a live entry during this call, so the borrowed value bytes
             // are valid for the (immediately consumed) length computation.
             && let Some(value) = unsafe { self.value_bytes() }
@@ -647,7 +911,15 @@ impl EntryPtr {
     /// Caller must remove every non-owning table reference first.
     pub unsafe fn destroy(self) {
         let layout = Layout::from_size_align(self.size() + STATE_BYTES, 8).expect("entry layout");
-        if self.encoding() == Encoding::Raw {
+        if !self.is_string() {
+            let (ty, enc) = (self.obj_type(), self.encoding());
+            // SAFETY: the word at offset 8 belongs to this entry.
+            let p = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) };
+            if let Some(value) = NonNull::new(p) {
+                // SAFETY: the entry owns its value object, which the registered ops free once.
+                unsafe { crate::value::ops_for(ty, enc).free(value) };
+            }
+        } else if self.encoding() == Encoding::Raw {
             // SAFETY: raw encoding owns this SDS allocation.
             let p = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) };
             if !p.is_null() {

@@ -1,7 +1,7 @@
 // Copyright (c) 2006-2020, Redis Ltd. All rights reserved.
 // Copyright (c) 2024-present, Valkey contributors. All rights reserved.
 //! Fork-free scheme-C snapshot stream with internal KSS and Valkey RDB framing.
-use crate::{RawValue, Record, SnapshotSink, ValueRef};
+use crate::{BlobFormat, RawValue, Record, SnapshotSink, ValueRef};
 use alloc_acct::{Category, charge, discharge};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, remove_file};
@@ -57,6 +57,75 @@ fn rdb_aux(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     out.push(0xfa);
     rdb_raw_string(out, name);
     rdb_raw_string(out, value);
+}
+
+/// The value bytes of a record that is not a value object.
+fn plain_bytes(value: &ValueRef<'_>) -> Vec<u8> {
+    match value {
+        ValueRef::Bytes(v) => v.to_vec(),
+        ValueRef::Integer(n) => n.to_string().into_bytes(),
+        ValueRef::Moved(raw) => raw.bytes().to_vec(),
+        ValueRef::Object(_) => unreachable!("objects are serialised by their ops"),
+    }
+}
+
+/// Serialises one key-value record into a private buffer, outside any lock. The sink
+/// appends the finished buffer with `record_encoded` (the SNAP_CLAIM path).
+// port of valkey-9.1.2 rdb.c:rdbSaveKeyValuePair
+pub fn encode_record(
+    format: BlobFormat,
+    key: &[u8],
+    value: &ValueRef<'_>,
+    expire: Option<i64>,
+) -> Vec<u8> {
+    match format {
+        BlobFormat::Plain => match value {
+            ValueRef::Object(o) => {
+                let mut body = Vec::new();
+                o.rdb_save(&mut body);
+                body
+            }
+            other => plain_bytes(other),
+        },
+        BlobFormat::Rdb => {
+            let mut out = Vec::new();
+            if let Some(ms) = expire {
+                out.push(0xfc);
+                out.extend_from_slice(&ms.to_le_bytes());
+            }
+            let type_at = out.len();
+            out.push(0); // RDB_TYPE_STRING unless the object says otherwise
+            rdb_length(&mut out, key.len());
+            out.extend_from_slice(key);
+            if let ValueRef::Object(o) = value {
+                out[type_at] = o.rdb_save(&mut out);
+            } else {
+                rdb_raw_string(&mut out, &plain_bytes(value));
+            }
+            out
+        }
+        BlobFormat::Kss => {
+            let bytes = match value {
+                ValueRef::Object(o) => {
+                    let mut body = Vec::new();
+                    o.rdb_save(&mut body);
+                    body
+                }
+                other => plain_bytes(other),
+            };
+            let payload_len = 26usize + key.len() + bytes.len();
+            let mut out = Vec::with_capacity(8 + payload_len);
+            out.extend_from_slice(&(payload_len as u64).to_le_bytes());
+            out.push(2);
+            out.push(u8::from(expire.is_some()));
+            out.extend_from_slice(&expire.unwrap_or_default().to_le_bytes());
+            out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(key);
+            out.extend_from_slice(&bytes);
+            out
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -325,6 +394,7 @@ impl StreamSink {
                     .extend_from_slice(&value_len[..value_len_bytes]);
                 self.pending.extend_from_slice(text.as_bytes());
             }
+            ValueRef::Object(_) => unreachable!("objects are encoded by record_raw"),
             ValueRef::Moved(raw) if raw.len() < MOVE_MIN_BYTES => {
                 let bytes = raw.bytes();
                 let (value_len, value_len_bytes) = rdb_length_bytes(bytes.len());
@@ -363,10 +433,50 @@ impl SnapshotSink for StreamSink {
             record.expire,
         );
     }
+    fn blob_format(&self) -> BlobFormat {
+        match self.format {
+            StreamFormat::Kss => BlobFormat::Kss,
+            StreamFormat::Rdb { .. } => BlobFormat::Rdb,
+        }
+    }
+    fn record_encoded(&mut self, db: u32, _key: &[u8], _expire: Option<i64>, encoded: Vec<u8>) {
+        if self.completed || self.failed() {
+            return;
+        }
+        if self.db != Some(db) {
+            match &self.format {
+                StreamFormat::Rdb { counts } => {
+                    let (keys, expires) = counts[db as usize];
+                    let mut select = vec![0xfe];
+                    rdb_length(&mut select, db as usize);
+                    select.push(0xfb);
+                    rdb_length(&mut select, keys);
+                    rdb_length(&mut select, expires);
+                    self.append_raw(&select);
+                }
+                StreamFormat::Kss => {
+                    let mut select = [0u8; 5];
+                    select[0] = 1;
+                    select[1..].copy_from_slice(&db.to_le_bytes());
+                    self.append(&select);
+                }
+            }
+            self.db = Some(db);
+        }
+        // The finished buffer moves into the queue: no copy of the value.
+        self.flush_pending();
+        self.shared.enqueue(Chunk::Bytes(encoded));
+        self.shared.records.fetch_add(1, Ordering::Relaxed);
+    }
     fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
         // Once `finish` has run the sink is returned to the caller; a late `record_raw`
         // must not enqueue a chunk after `done` was set.
         if self.completed || self.failed() {
+            return;
+        }
+        if let ValueRef::Object(_) = value {
+            let encoded = encode_record(self.blob_format(), key, &value, expire);
+            self.record_encoded(db, key, expire, encoded);
             return;
         }
         if let StreamFormat::Rdb { counts } = &self.format {
@@ -401,7 +511,7 @@ impl SnapshotSink for StreamSink {
                 }
                 &integer[at..]
             }
-            ValueRef::Moved(_) => &[],
+            ValueRef::Moved(_) | ValueRef::Object(_) => &[],
         };
         let value_len = match &value {
             ValueRef::Moved(v) => v.len(),
@@ -416,6 +526,7 @@ impl SnapshotSink for StreamSink {
         header[18..26].copy_from_slice(&(key.len() as u64).to_le_bytes());
         header[26..34].copy_from_slice(&(value_len as u64).to_le_bytes());
         match value {
+            ValueRef::Object(_) => unreachable!("objects are encoded by record_raw"),
             ValueRef::Moved(raw) => {
                 // Earlier records (including SELECTDB) must precede this separately queued SDS.
                 self.flush_pending();

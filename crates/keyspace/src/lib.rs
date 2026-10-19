@@ -1,17 +1,25 @@
 mod entry;
 #[cfg(all(test, loom))]
 mod loom_tests;
+#[cfg(test)]
+mod object_tests;
 pub mod snapshot_stream;
 #[cfg(feature = "snapshot-thread")]
 pub mod snapshot_thread;
 mod table;
+#[cfg(test)]
+mod test_value;
+mod value;
 use entry::StringSpec;
-pub use entry::{Encoding, RawValue, SdsState, StrKind, lru_clock, set_lru_clock, size_class};
+pub use entry::{
+    Encoding, ObjType, RawValue, SdsState, StrKind, lru_clock, set_lru_clock, size_class,
+};
 use entry::{EntryPtr, normalize_expire};
 #[cfg(feature = "snapshot-thread")]
 use std::sync::Arc;
 use table::HashTable;
 pub use table::ResizePolicy;
+pub use value::{ObjRef, ValueOps, register_value_ops};
 
 /// Sizes needed to report a string key's memory like Valkey's `objectComputeSize`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,19 +42,55 @@ pub enum ValueRef<'a> {
     Bytes(&'a [u8]),
     Integer(i64),
     Moved(RawValue),
+    /// A non-string value object, serialised through its [`ValueOps`].
+    Object(ObjRef<'a>),
 }
 impl ValueRef<'_> {
+    /// The value as bytes: the string itself, or the RDB body of an object.
     pub fn into_bytes(self) -> Vec<u8> {
         match self {
             Self::Bytes(v) => v.to_vec(),
             Self::Integer(v) => v.to_string().into_bytes(),
             Self::Moved(v) => v.bytes().to_vec(),
+            Self::Object(o) => {
+                let mut body = Vec::new();
+                o.rdb_save(&mut body);
+                body
+            }
         }
     }
 }
 
+/// How a sink wants a record that was serialised outside the sink lock (the SNAP_CLAIM path
+/// of ADR-0007 section 3). The finished buffer is appended in one O(1) step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlobFormat {
+    /// The value bytes alone (strings; the RDB body of an object): for sinks that build
+    /// their own record, such as test sinks.
+    Plain,
+    /// The internal `KSSNAP01` record, length prefix included.
+    Kss,
+    /// One RDB key-value record: optional expire, type, key and value.
+    Rdb,
+}
+
 pub trait SnapshotSink {
     fn record(&mut self, record: Record);
+    /// The format of buffers this sink accepts in [`SnapshotSink::record_encoded`].
+    fn blob_format(&self) -> BlobFormat {
+        BlobFormat::Plain
+    }
+    /// Appends a record that was serialised outside the sink lock, as `blob_format` says.
+    /// Must be O(1) in the record size (a move of the buffer). The default suits
+    /// [`BlobFormat::Plain`].
+    fn record_encoded(&mut self, db: u32, key: &[u8], expire: Option<i64>, encoded: Vec<u8>) {
+        self.record(Record {
+            db,
+            key: key.to_vec(),
+            value: encoded,
+            expire,
+        });
+    }
     fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
         self.record(Record {
             db,
@@ -259,6 +303,13 @@ impl Db {
         entry.set_lru(lru_clock(), self.lru_needs_cas());
         Some(entry.value())
     }
+    /// Test-only: refresh the LRU word of a string key, as a read does.
+    #[cfg(all(test, feature = "snapshot-thread"))]
+    pub(crate) fn get_touch_if_string(&mut self, key: &[u8]) {
+        if self.keys.get(key).is_some_and(EntryPtr::is_string) {
+            self.get_touch(key);
+        }
+    }
     /// The LRU word of a key (`robj->lru`).
     pub fn lru(&mut self, key: &[u8]) -> Option<u32> {
         self.keys.get(key).map(EntryPtr::lru)
@@ -286,12 +337,19 @@ impl Db {
             sds: e.sds_state(),
         })
     }
-    fn record_before_write(&mut self, entry: EntryPtr, move_value: bool) {
+    /// Record-before-write for a write that replaces `entry`. `charged` says the write adds
+    /// memory (a replacement), so under a thread snapshot it may have to record the pre-image
+    /// synchronously when the retire queue is full. A deletion or an overwrite passes `false`:
+    /// the whole object is retired and the reader still has it queued (ADR-0007 section 3),
+    /// so there is no synchronous record and nothing is charged against the limit. A legacy
+    /// (executor-driven) snapshot has no reader and always records here.
+    fn record_before_write(&mut self, entry: EntryPtr, move_value: bool, charged: bool) {
         #[cfg(feature = "snapshot-thread")]
         if let Some(snapshot) = &self.thread_snapshot {
             if snapshot.control.is_aborted() {
                 self.abort_thread_snapshot();
-            } else if entry.version() < snapshot.epoch
+            } else if charged
+                && entry.version() < snapshot.epoch
                 && snapshot
                     .control
                     .would_exceed_limit(entry.allocation_bytes())
@@ -302,6 +360,7 @@ impl Db {
             }
             return;
         }
+        let _ = charged;
         if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
             self.abort_snapshot();
             return;
@@ -340,11 +399,16 @@ impl Db {
             let control = Arc::clone(&snapshot.control);
             let db = self.db_index;
             let epoch = snapshot.epoch;
+            // A deletion or overwrite: the pre-image is not charged against the limit while
+            // it is unvisited, so this never waits behind a large value.
+            let recorded = old.version() >= epoch;
             self.keys
-                .remove_with(key, |entry| control.retire(entry, bytes, db, epoch))
+                .remove_with(key, |entry| control.retire(entry, bytes, false, db, epoch))
                 .expect("entry still present");
             self.entry_bytes -= bytes;
-            control.wait_below_limit();
+            if recorded {
+                control.wait_below_limit();
+            }
             return true;
         }
         let Some(old) = self.keys.remove(key) else {
@@ -413,7 +477,7 @@ impl Db {
             } else {
                 spec.ghost_expire = old.expire().is_some();
             }
-            self.record_before_write(old, true);
+            self.record_before_write(old, true, false);
             assert!(self.remove_entry(key));
         }
         let version = self.active_epoch();
@@ -438,7 +502,7 @@ impl Db {
         let hook_start = std::time::Instant::now();
         let old = self.keys.get(key);
         if let Some(old) = old {
-            self.record_before_write(old, true);
+            self.record_before_write(old, true, false);
         }
         let hook = hook_start.elapsed();
         let replace_start = std::time::Instant::now();
@@ -458,7 +522,7 @@ impl Db {
         let Some(old) = self.keys.get(key) else {
             return false;
         };
-        self.record_before_write(old, true);
+        self.record_before_write(old, true, false);
         assert!(self.remove_entry(key));
         self.debug_check_expires();
         true
@@ -484,7 +548,10 @@ impl Db {
         if old.expire() == expire {
             return true;
         }
-        self.record_before_write(old, false);
+        if !old.is_string() {
+            return self.set_object_expire(key, old, expire);
+        }
+        self.record_before_write(old, false, true);
         #[cfg(feature = "snapshot-thread")]
         let unvisited = self
             .thread_snapshot
@@ -509,6 +576,7 @@ impl Db {
             Encoding::Int => StrKind::Auto,
             Encoding::Embstr => StrKind::NoInt,
             Encoding::Raw => StrKind::Raw,
+            enc => unreachable!("set_expire_shared on a {enc:?} value"),
         };
         let spec = StringSpec {
             kind,
@@ -539,7 +607,7 @@ impl Db {
             let control = Arc::clone(&snapshot.control);
             let db = self.db_index;
             let epoch = snapshot.epoch;
-            reference.replace_with(new, || control.retire(old, old_bytes, db, epoch));
+            reference.replace_with(new, || control.retire(old, old_bytes, true, db, epoch));
             self.entry_bytes = self.entry_bytes - old_bytes + new_bytes;
             if expire.is_some() {
                 self.expires.insert(new);
@@ -558,6 +626,262 @@ impl Db {
         unsafe {
             old.destroy();
         }
+        self.debug_check_expires();
+        true
+    }
+    /// The object type of a key (strings are `ObjType::String`).
+    pub fn key_type(&mut self, key: &[u8]) -> Option<ObjType> {
+        self.keys.get(key).map(EntryPtr::obj_type)
+    }
+
+    /// The snapshot epoch a write must respect: values with a lower version are frozen.
+    /// Zero when no thread snapshot is active.
+    fn frozen_epoch(&self) -> u32 {
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(snapshot) = &self.thread_snapshot {
+            return snapshot.epoch;
+        }
+        0
+    }
+
+    /// Reads a value object without writing it. Under a snapshot an unvisited value is
+    /// frozen, so the type must read it without mutating (no in-place decompression, no
+    /// rehash step: ADR-0007 section 3).
+    pub fn object(&mut self, key: &[u8]) -> Option<ObjRef<'_>> {
+        let entry = self.keys.get(key)?;
+        if entry.is_string() {
+            return None;
+        }
+        // SAFETY: `&mut self` keeps the table, and so the entry, untouched while the handle
+        // lives; the entry is live because it was just found.
+        Some(unsafe { entry.object() })
+    }
+
+    /// Installs a value object at `key`, replacing a value of any type, with the optional
+    /// absolute expire. The Db takes ownership of `value`.
+    ///
+    /// # Safety
+    /// `value` must be a live object of exactly the layout the [`ValueOps`] registered for
+    /// (`ty`, `enc`) expect, not owned by anything else.
+    pub unsafe fn set_object(
+        &mut self,
+        key: &[u8],
+        ty: ObjType,
+        enc: Encoding,
+        value: std::ptr::NonNull<u8>,
+        expire: Option<i64>,
+    ) {
+        let expire = normalize_expire(expire);
+        #[cfg(feature = "snapshot-thread")]
+        self.abort_for_hard_expand(key, expire.is_some());
+        let mut reserve_slot = false;
+        if let Some(old) = self.keys.get(key) {
+            reserve_slot = old.has_expire_slot();
+            self.record_before_write(old, false, false);
+            assert!(self.remove_entry(key));
+        }
+        let e = EntryPtr::create_object(
+            key,
+            ty,
+            enc,
+            value,
+            expire,
+            self.active_epoch(),
+            None,
+            reserve_slot,
+        );
+        self.entry_bytes += e.allocation_bytes();
+        self.keys.insert(e);
+        if expire.is_some() {
+            self.expires.insert(e);
+        }
+        self.debug_check_expires();
+    }
+
+    /// Prepares a value object for mutation and returns the write handle (ADR-0007 section 3).
+    ///
+    /// While a snapshot is active and the value is unvisited, its internals are frozen:
+    /// * a small value (up to `snapshot-clone-max-bytes`) is **cloned into a new entry** that
+    ///   replaces the old one in its slot (the old entry is retired for the reader), so the
+    ///   handle writes the clone and no pointer is swapped inside a live entry;
+    /// * a large value is **recorded before the write** under its SNAP_CLAIM: the pre-image is
+    ///   serialised and appended, the version marked, and only then is it mutated in place. If
+    ///   the reader is serialising it right now, this waits for that one value only.
+    pub fn write_object(&mut self, key: &[u8]) -> Option<ObjWrite<'_>> {
+        let entry = self.keys.get(key)?;
+        if entry.is_string() {
+            return None;
+        }
+        let entry = self.make_value_writable(key, entry);
+        let before = entry.allocation_bytes();
+        let epoch = self.frozen_epoch();
+        Some(ObjWrite {
+            db: self,
+            entry,
+            before,
+            epoch,
+        })
+    }
+
+    /// Test-only: a write handle with no snapshot preparation, to show that the frozen-value
+    /// assertion fires for a mutator that skipped [`Db::write_object`].
+    #[cfg(all(test, feature = "snapshot-thread"))]
+    pub(crate) fn write_object_unprepared(&mut self, key: &[u8]) -> Option<ObjWrite<'_>> {
+        let entry = self.keys.get(key)?;
+        let before = entry.allocation_bytes();
+        let epoch = self.frozen_epoch();
+        Some(ObjWrite {
+            db: self,
+            entry,
+            before,
+            epoch,
+        })
+    }
+
+    /// Returns the entry whose value may now be mutated: `entry` itself, or its clone.
+    fn make_value_writable(&mut self, key: &[u8], entry: EntryPtr) -> EntryPtr {
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(snapshot) = &self.thread_snapshot {
+            let (control, epoch) = (Arc::clone(&snapshot.control), snapshot.epoch);
+            if control.is_aborted() {
+                self.abort_thread_snapshot();
+                return entry;
+            }
+            if entry.version() >= epoch {
+                return entry;
+            }
+            if entry.allocation_bytes() <= control.clone_max() {
+                return self.clone_into_new_entry(key, entry, &control, epoch);
+            }
+            if !control.record_for_write(entry, self.db_index, epoch) {
+                self.abort_thread_snapshot();
+            }
+            return entry;
+        }
+        let _ = key;
+        // A legacy snapshot records the pre-image synchronously; with none active this
+        // does nothing.
+        self.record_before_write(entry, false, true);
+        entry
+    }
+
+    /// Clone-then-mutate for a small unvisited value: a deep copy goes into a new entry with
+    /// version `epoch`, which takes the old entry's slot; `expires` is re-pointed and the old
+    /// entry retired. A hash's volatile-field index would be re-pointed here too.
+    #[cfg(feature = "snapshot-thread")]
+    fn clone_into_new_entry(
+        &mut self,
+        key: &[u8],
+        old: EntryPtr,
+        control: &Arc<snapshot_thread::ThreadControl>,
+        epoch: u32,
+    ) -> EntryPtr {
+        // A replacement adds memory, so it is charged against the limit like the other
+        // replacements and may record the pre-image synchronously when the queue is full.
+        self.record_before_write(old, false, true);
+        if old.version() >= epoch || self.thread_snapshot.is_none() {
+            return old; // recorded synchronously: writable in place, or the snapshot ended
+        }
+        let (ty, enc) = (old.obj_type(), old.encoding());
+        // SAFETY: `old` is a live unvisited entry; unvisited values are frozen, so reading
+        // and cloning it is race-free.
+        let copy = unsafe { value::ops_for(ty, enc).clone_value(old.value_ptr()) };
+        let new = EntryPtr::create_object(
+            key,
+            ty,
+            enc,
+            copy,
+            old.expire(),
+            epoch,
+            Some(old.lru()),
+            old.has_expire_slot(),
+        );
+        self.swap_entry(key, old, new, control, epoch);
+        new
+    }
+
+    /// Puts `new` in `old`'s slot of `keys`, re-points `expires`, retires `old` and fixes the
+    /// byte count. `old` stays readable for the reader until it frees it.
+    #[cfg(feature = "snapshot-thread")]
+    fn swap_entry(
+        &mut self,
+        key: &[u8],
+        old: EntryPtr,
+        new: EntryPtr,
+        control: &Arc<snapshot_thread::ThreadControl>,
+        epoch: u32,
+    ) {
+        let (old_bytes, new_bytes) = (old.allocation_bytes(), new.allocation_bytes());
+        if old.expire().is_some() {
+            self.expires.remove(key);
+        }
+        let reference = self.keys.find_ref(key).expect("entry still present");
+        let db = self.db_index;
+        reference.replace_with(new, || control.retire(old, old_bytes, true, db, epoch));
+        self.entry_bytes = self.entry_bytes - old_bytes + new_bytes;
+        if new.expire().is_some() {
+            self.expires.insert(new);
+        }
+        control.wait_below_limit();
+        self.debug_check_expires();
+    }
+
+    /// `setExpire()` on a value object. The value is first made writable under the snapshot
+    /// rule (cloned or recorded); the expire then goes in place when the entry has a slot, and
+    /// otherwise a new entry shell is built around the same value object.
+    // port of valkey-9.1.2 db.c:setExpire
+    fn set_object_expire(&mut self, key: &[u8], old: EntryPtr, expire: Option<i64>) -> bool {
+        let entry = self.make_value_writable(key, old);
+        if entry.set_expire_in_place(expire) {
+            if entry.expire().is_some() {
+                if self.expires.get(key).is_none() {
+                    self.expires.insert(entry);
+                }
+            } else {
+                self.expires.remove(key);
+            }
+            self.debug_check_expires();
+            return true;
+        }
+        // No slot: rebuild the shell around the same value. The old shell keeps no value.
+        let total = entry.allocation_bytes();
+        let (ty, enc) = (entry.obj_type(), entry.encoding());
+        let value = entry.detach_value();
+        let shell = entry.allocation_bytes();
+        let new = EntryPtr::create_object(
+            key,
+            ty,
+            enc,
+            value,
+            expire,
+            entry.version(),
+            Some(entry.lru()),
+            false,
+        );
+        // (An entry that had no expire slot was never in `expires`.)
+        let reference = self.keys.find_ref(key).expect("entry still present");
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(snapshot) = &self.thread_snapshot {
+            let control = Arc::clone(&snapshot.control);
+            let (db, epoch) = (self.db_index, snapshot.epoch);
+            reference.replace_with(new, || control.retire(entry, shell, true, db, epoch));
+            self.entry_bytes = self.entry_bytes - total + new.allocation_bytes();
+            if expire.is_some() {
+                self.expires.insert(new);
+            }
+            control.wait_below_limit();
+            self.debug_check_expires();
+            return true;
+        }
+        let _ = shell;
+        reference.replace(new);
+        self.entry_bytes = self.entry_bytes - total + new.allocation_bytes();
+        if expire.is_some() {
+            self.expires.insert(new);
+        }
+        // SAFETY: the slot now points to `new`; the old shell had no expire slot, so it was
+        // never in `expires`, and its value pointer is null.
+        unsafe { entry.destroy() };
         self.debug_check_expires();
         true
     }
@@ -803,6 +1127,65 @@ impl Drop for Db {
                 e.destroy();
             }
         });
+    }
+}
+
+/// Write access to a value object, returned by [`Db::write_object`]. The value is writable
+/// (not frozen by a snapshot) for the life of the handle. Dropping it settles the Db's byte
+/// count with whatever the mutation allocated or freed.
+pub struct ObjWrite<'a> {
+    db: &'a mut Db,
+    entry: EntryPtr,
+    before: usize,
+    epoch: u32,
+}
+impl ObjWrite<'_> {
+    pub fn ty(&self) -> ObjType {
+        self.entry.obj_type()
+    }
+    pub fn enc(&self) -> Encoding {
+        self.entry.encoding()
+    }
+    /// The raw type object. Valid until `set_value` or `convert` replaces it.
+    pub fn value(&self) -> std::ptr::NonNull<u8> {
+        self.entry.value_ptr()
+    }
+    /// The frozen-value hook: every mutator calls this before it writes. While a snapshot is
+    /// active the internals of an unvisited value (version below the epoch) must not be
+    /// written, so a mutator that skipped [`Db::write_object`] trips this in debug builds.
+    #[inline]
+    pub fn assert_writable(&self) {
+        debug_assert!(
+            self.epoch == 0 || self.entry.version() >= self.epoch,
+            "write to a value frozen by an active snapshot (version below the epoch)"
+        );
+    }
+    /// Records that the type object moved (an exact realloc) or was rebuilt in place.
+    pub fn set_value(&mut self, value: std::ptr::NonNull<u8>) {
+        self.assert_writable();
+        self.entry.set_value_ptr(value);
+    }
+    /// Replaces the object by one of another encoding (a listpack to quicklist conversion),
+    /// freeing the old object through its ops.
+    ///
+    /// # Safety
+    /// `value` is a live object of the layout registered for (this type, `enc`), owned by
+    /// nothing else.
+    pub unsafe fn convert(&mut self, enc: Encoding, value: std::ptr::NonNull<u8>) {
+        self.assert_writable();
+        let _ = value::ops_for(self.entry.obj_type(), enc);
+        let old_enc = self.entry.encoding();
+        let old = self.entry.value_ptr();
+        self.entry.set_encoding(enc);
+        self.entry.set_value_ptr(value);
+        // SAFETY: the entry owned `old`, which the registered ops of the old encoding free.
+        unsafe { value::ops_for(self.entry.obj_type(), old_enc).free(old) };
+    }
+}
+impl Drop for ObjWrite<'_> {
+    fn drop(&mut self) {
+        let after = self.entry.allocation_bytes();
+        self.db.entry_bytes = self.db.entry_bytes - self.before + after;
     }
 }
 
@@ -1347,7 +1730,8 @@ mod thread_snapshot_tests {
                 }
             })
         };
-        db.set(b"a", b"new", None); // retires the old entry, then waits below the limit
+        db.set_expire(b"a", Some(5000)); // records the pre-image synchronously
+        db.set(b"a", b"new", None); // retires the recorded entry, then waits below the limit
         done.store(true, Ordering::SeqCst);
         watchdog.join().unwrap();
         assert!(
@@ -1417,8 +1801,10 @@ mod thread_snapshot_tests {
         );
         let mut db = Db::new();
         let old = vec![b'o'; value_len];
+        // Every key already has an expire, so replacing an entry (EXPIRE with a new deadline)
+        // does not add to the expires index, which would trigger a hard-expansion abort.
         for i in 0..keys {
-            db.set(format!("big{i:06}").as_bytes(), &old, None);
+            db.set(format!("big{i:06}").as_bytes(), &old, Some(900));
         }
         let view = db.start_thread_snapshot(control.clone());
         let begin = std::time::Instant::now();
@@ -1440,10 +1826,17 @@ mod thread_snapshot_tests {
         };
         let new = vec![b'n'; value_len];
         let mut max_set = std::time::Duration::ZERO;
-        // Overwrite from the far end so most keys are still unvisited when written.
+        // Write from the far end so most keys are still unvisited when written. An overwrite
+        // of an unvisited value by SET is no longer charged against the retire limit
+        // (ADR-0007 section 3), so each key first goes through EXPIRE, a replacement whose
+        // retired pre-image is charged and which records synchronously at the limit, and is
+        // then overwritten by SET, which retires the already recorded entry to the `done`
+        // queue the reader frees without waiting for the output.
         for i in (0..keys).rev() {
             let t = std::time::Instant::now();
-            db.set(format!("big{i:06}").as_bytes(), &new, None);
+            let key = format!("big{i:06}");
+            db.set_expire(key.as_bytes(), Some(1000 + i as i64));
+            db.set(key.as_bytes(), &new, Some(900));
             max_set = max_set.max(t.elapsed());
         }
         let burst = begin.elapsed();
@@ -1459,7 +1852,7 @@ mod thread_snapshot_tests {
         }
         db.end_thread_snapshot();
         reader.stop();
-        reader.join().unwrap();
+        reader.join().expect("snapshot reader");
         let got = records.lock().unwrap();
         assert_eq!(got.len(), keys, "every key exactly once");
         assert!(got.iter().all(|r| r.value == old), "point-in-time values");
@@ -1497,7 +1890,7 @@ mod thread_snapshot_tests {
     #[test]
     fn output_stall_does_not_hold_the_executor_many_small_values() {
         let (wait_us, _, waits, syncs) =
-            overwrite_burst_under_output_stall(200_000, 100, std::time::Duration::from_millis(500));
+            overwrite_burst_under_output_stall(60_000, 100, std::time::Duration::from_millis(500));
         assert!(
             waits > 0 && syncs > 0,
             "the burst must hit the limit path ({waits} waits, {syncs} syncs)"
@@ -1512,7 +1905,7 @@ mod thread_snapshot_tests {
     fn value_len_for_allocation(target: usize) -> (usize, usize) {
         let alloc_of = |len: usize| {
             let mut probe = Db::new();
-            probe.set(b"big000000", &vec![b'o'; len], None);
+            probe.set(b"big000000", &vec![b'o'; len], Some(900));
             probe.memory().entry
         };
         let mut len = target.saturating_sub(100).max(1);
@@ -1573,7 +1966,7 @@ mod thread_snapshot_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         const GAP_MS: u64 = 100;
         let mut probe = Db::new();
-        probe.set(b"k00000", &vec![b'o'; 1024], None);
+        probe.set(b"k00000", &vec![b'o'; 1024], Some(900));
         let a = probe.memory().entry;
         let records = Arc::new(Mutex::new(Vec::new()));
         let stalled = Arc::new(AtomicBool::new(true));
@@ -1588,14 +1981,17 @@ mod thread_snapshot_tests {
         let old = vec![b'o'; 1024];
         let n = 2000;
         for i in 0..n {
-            db.set(format!("k{i:05}").as_bytes(), &old, None);
+            db.set(format!("k{i:05}").as_bytes(), &old, Some(900));
         }
         let view = db.start_thread_snapshot(control.clone());
         let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
         // Ten pending preimages: under the limit, so no synchronous record.
         for i in 0..10 {
-            db.set(format!("k{:05}", n - 1 - i).as_bytes(), b"new", None);
+            db.set_expire(
+                format!("k{:05}", n - 1 - i).as_bytes(),
+                Some(5000 + i as i64),
+            );
         }
         assert_eq!(control.sync_records(), 0);
         control.drain_gap_ms.store(GAP_MS, Ordering::SeqCst);
@@ -1614,7 +2010,8 @@ mod thread_snapshot_tests {
             })
         };
         let t = std::time::Instant::now();
-        db.set(format!("k{:05}", n - 20).as_bytes(), b"new", None);
+        db.set_expire(format!("k{:05}", n - 20).as_bytes(), Some(6000));
+        db.set(format!("k{:05}", n - 20).as_bytes(), b"new", Some(900));
         let took = t.elapsed();
         releaser.join().unwrap();
         while !reader.is_scan_done() {
@@ -1640,7 +2037,7 @@ mod thread_snapshot_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         const HOOK_MS: u64 = 300;
         let mut probe = Db::new();
-        probe.set(b"k00000", &vec![b'o'; 1024], None);
+        probe.set(b"k00000", &vec![b'o'; 1024], Some(900));
         let a = probe.memory().entry;
         let records = Arc::new(Mutex::new(Vec::new()));
         let stalled = Arc::new(AtomicBool::new(true));
@@ -1655,14 +2052,17 @@ mod thread_snapshot_tests {
         let old = vec![b'o'; 1024];
         let n = 2000;
         for i in 0..n {
-            db.set(format!("k{i:05}").as_bytes(), &old, None);
+            db.set(format!("k{i:05}").as_bytes(), &old, Some(900));
         }
         let view = db.start_thread_snapshot(control.clone());
         let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
         // Ten pending preimages: under the limit, so no synchronous record.
         for i in 0..10 {
-            db.set(format!("k{:05}", n - 1 - i).as_bytes(), b"new", None);
+            db.set_expire(
+                format!("k{:05}", n - 1 - i).as_bytes(),
+                Some(5000 + i as i64),
+            );
         }
         assert_eq!(control.sync_records(), 0);
         control.drain_take_ms.store(HOOK_MS, Ordering::SeqCst);
@@ -1682,7 +2082,8 @@ mod thread_snapshot_tests {
         // The eleventh retire reaches the limit: recorded synchronously, queued as `done`,
         // and the executor then waits for retired bytes to fall below the limit.
         let t = std::time::Instant::now();
-        db.set(format!("k{:05}", n - 11).as_bytes(), b"new", None);
+        db.set_expire(format!("k{:05}", n - 11).as_bytes(), Some(6000));
+        db.set(format!("k{:05}", n - 11).as_bytes(), b"new", Some(900));
         let took = t.elapsed();
         assert_eq!(control.sync_records(), 1);
         releaser.join().unwrap();
@@ -1777,7 +2178,7 @@ mod thread_snapshot_tests {
         db.set(b"large", &old, None);
         let view = db.start_thread_snapshot(control.clone());
         let reader = snapshot_thread::spawn(vec![view], control, None).unwrap();
-        db.set(b"large", b"new", None);
+        db.set_expire(b"large", Some(5000));
         while !reader.is_scan_done() {
             std::thread::yield_now();
         }
@@ -1798,12 +2199,17 @@ mod thread_snapshot_tests {
     /// A table pinned to a single root bucket (growth forbidden after the first key), so
     /// `n` keys form a chain of child buckets. Returns the point-in-time records.
     fn chained_db(n: usize) -> (Db, Vec<Record>) {
+        chained_db_with(n, None)
+    }
+
+    /// As [`chained_db`], every key with the given expire.
+    fn chained_db_with(n: usize, expire: Option<i64>) -> (Db, Vec<Record>) {
         let mut db = Db::new();
         let mut originals = Vec::new();
         for i in 0..n {
             let key = format!("c{i:03}").into_bytes();
             let value = format!("v{i:03}").into_bytes();
-            db.set(&key, &value, None);
+            db.set(&key, &value, expire);
             if i == 0 {
                 db.set_policy(ResizePolicy::Forbid);
             }
@@ -1811,7 +2217,7 @@ mod thread_snapshot_tests {
                 db: 0,
                 key,
                 value,
-                expire: None,
+                expire,
             });
         }
         assert!(db.child_buckets() > 0, "keys must form a chain");
@@ -1943,17 +2349,20 @@ mod thread_snapshot_tests {
             }),
             1,
         );
-        let (mut db, originals) = chained_db(24);
+        let (mut db, originals) = chained_db_with(24, Some(900));
         let view = db.start_thread_snapshot(control.clone());
         let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
         for i in (0..24).rev().step_by(2) {
-            db.set(format!("c{i:03}").as_bytes(), b"new", None);
+            db.set_expire(format!("c{i:03}").as_bytes(), Some(7000 + i as i64));
+            db.set(format!("c{i:03}").as_bytes(), b"new", Some(900));
         }
         for i in (1..24).step_by(4) {
+            db.set_expire(format!("c{i:03}").as_bytes(), Some(7500 + i as i64));
             db.delete(format!("c{i:03}").as_bytes());
         }
         for i in (0..24).step_by(3) {
-            db.set(format!("c{i:03}").as_bytes(), b"again", None);
+            db.set_expire(format!("c{i:03}").as_bytes(), Some(8000 + i as i64));
+            db.set(format!("c{i:03}").as_bytes(), b"again", Some(900));
         }
         while !reader.is_scan_done() {
             std::thread::yield_now();

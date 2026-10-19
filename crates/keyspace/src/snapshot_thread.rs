@@ -1,8 +1,8 @@
 //! Concurrent string snapshot traversal. All raw-pointer ownership stays in keyspace.
-use crate::SnapshotSink;
-use crate::entry::EntryPtr;
+use crate::entry::{Claim, EntryPtr};
 use crate::snapshot_stream;
 use crate::table::SnapshotView;
+use crate::{BlobFormat, SnapshotSink};
 use alloc_acct::{Category, charge, discharge};
 use std::collections::VecDeque;
 use std::io;
@@ -11,6 +11,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 const RETIRE_LIMIT: usize = 8 * 1024 * 1024;
+/// `snapshot-clone-max-bytes`: values up to this many bytes are recorded under the sink lock
+/// (strings) or cloned before a write (objects); larger ones go through the SNAP_CLAIM path.
+pub const DEFAULT_CLONE_MAX_BYTES: usize = 64 * 1024;
 #[cfg(test)]
 pub(crate) const DEFAULT_RETIRE_LIMIT: usize = RETIRE_LIMIT;
 const READER_SLOT: usize = 2;
@@ -22,6 +25,43 @@ impl Drop for SyncTimer<'_> {
     fn drop(&mut self) {
         self.0
             .fetch_max(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// What [`ThreadControl::record_entry`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Recorded {
+    /// This call serialised the value.
+    ByCaller,
+    /// The value was already in the stream, or another thread owns finishing it.
+    Visited,
+    /// The sink failed or the snapshot was aborted.
+    Failed,
+}
+
+/// Owns a won SNAP_CLAIM. Finishing marks the value; dropping while armed (a failed sink,
+/// or unwinding) clears the claim without marking, so no executor write waits forever.
+struct ClaimGuard<'a> {
+    control: &'a ThreadControl,
+    entry: EntryPtr,
+    armed: bool,
+}
+impl ClaimGuard<'_> {
+    /// Marks the value `version := epoch` and clears the claim while the caller still holds
+    /// the sink lock, then wakes an executor waiting on this value.
+    fn finish(mut self, epoch: u32, sink: std::sync::MutexGuard<'_, Box<dyn SnapshotSink + Send>>) {
+        self.entry.finish_claim(epoch);
+        self.armed = false;
+        drop(sink);
+        self.control.wake_all();
+    }
+}
+impl Drop for ClaimGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.entry.release_claim();
+            self.control.wake_all();
+        }
     }
 }
 
@@ -43,9 +83,9 @@ impl PendingDrain<'_> {
             let prev = self
                 .control
                 .retired_bytes
-                .fetch_sub(item.bytes, Ordering::AcqRel);
+                .fetch_sub(item.limit_bytes, Ordering::AcqRel);
             discharge(Category::SnapshotBuffer, item.bytes);
-            (prev, item.bytes)
+            (prev, item.limit_bytes)
         })
     }
 }
@@ -74,7 +114,11 @@ impl RetireQueue {
 
 struct Retired {
     entry: EntryPtr,
+    /// Bytes held by the entry (the snapshot-buffer account).
     bytes: usize,
+    /// Bytes counted against the retire limit: all of `bytes` for a replacement or an entry
+    /// that is already recorded, 0 for the pre-image of a deletion (ADR-0007 section 3).
+    limit_bytes: usize,
     db: u32,
     epoch: u32,
 }
@@ -90,6 +134,8 @@ pub struct ThreadControl {
     wake: Condvar,
     retired_bytes: AtomicUsize,
     limit: usize,
+    clone_max: usize,
+    format: BlobFormat,
     sink: Mutex<Box<dyn SnapshotSink + Send>>,
     abort: AtomicBool,
     scan_done: AtomicBool,
@@ -131,14 +177,31 @@ pub struct ThreadControl {
 
 impl ThreadControl {
     pub fn new(sink: Box<dyn SnapshotSink + Send>) -> Arc<Self> {
-        Self::with_limit(sink, RETIRE_LIMIT)
+        Self::with_options(sink, RETIRE_LIMIT, DEFAULT_CLONE_MAX_BYTES)
+    }
+
+    /// Like [`ThreadControl::new`] with the `snapshot-clone-max-bytes` threshold.
+    pub fn with_clone_max(sink: Box<dyn SnapshotSink + Send>, clone_max: usize) -> Arc<Self> {
+        Self::with_options(sink, RETIRE_LIMIT, clone_max)
     }
 
     /// Like [`ThreadControl::new`] with a custom back-pressure limit (tests use a tiny
     /// one to exercise the scheme-C fallback constantly).
+    #[cfg(test)]
     pub(crate) fn with_limit(sink: Box<dyn SnapshotSink + Send>, limit: usize) -> Arc<Self> {
+        Self::with_options(sink, limit, DEFAULT_CLONE_MAX_BYTES)
+    }
+
+    pub(crate) fn with_options(
+        sink: Box<dyn SnapshotSink + Send>,
+        limit: usize,
+        clone_max: usize,
+    ) -> Arc<Self> {
+        let format = sink.blob_format();
         Arc::new(Self {
             limit,
+            clone_max,
+            format,
             retired: Mutex::new(RetireQueue::default()),
             wake: Condvar::new(),
             retired_bytes: AtomicUsize::new(0),
@@ -241,53 +304,143 @@ impl ThreadControl {
             >= self.limit
     }
 
+    /// The value size above which a value is serialised outside the sink lock under a
+    /// SNAP_CLAIM, and above which an object is recorded before a write instead of cloned.
+    pub(crate) fn clone_max(&self) -> usize {
+        self.clone_max
+    }
+
     /// The caller must hold the root bucket's odd sequence until this returns.
-    pub(crate) fn retire(&self, entry: EntryPtr, bytes: usize, db: u32, epoch: u32) {
+    ///
+    /// `charged` says whether the entry counts against the retire limit while it is still
+    /// unvisited. A replacement is charged; the pre-image of a deletion is not, because
+    /// deleting adds no memory and the reader still has it queued (ADR-0007 section 3).
+    /// An entry that is already recorded is always charged: it is freed in O(1) by the
+    /// reader and the charge keeps that queue bounded.
+    pub(crate) fn retire(&self, entry: EntryPtr, bytes: usize, charged: bool, db: u32, epoch: u32) {
         let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        // The executor owns the entry until this call returns, so the version it reads
+        // here is final for a recorded entry: only the reader's drain records later.
+        let recorded = entry.version() >= epoch;
+        let limit_bytes = if recorded || charged { bytes } else { 0 };
         let item = Retired {
             entry,
             bytes,
+            limit_bytes,
             db,
             epoch,
         };
-        // The executor owns the entry until this call returns, so the version it reads
-        // here is final for a recorded entry: only the reader's drain records later.
-        if entry.version() >= epoch {
+        if recorded {
             queue.done.push_back(item);
         } else {
             queue.pending.push_back(item);
         }
         charge(Category::SnapshotBuffer, bytes);
-        let now = self.retired_bytes.fetch_add(bytes, Ordering::Release) + bytes;
+        let now = self.retired_bytes.fetch_add(limit_bytes, Ordering::Release) + limit_bytes;
         self.retired_peak_bytes.fetch_max(now, Ordering::Relaxed);
         self.wake.notify_all();
     }
 
     /// Scheme C's synchronous hook on a write that sees retire back-pressure.
-    /// Reader and executor use the same sink lock around record+mark, so exactly one
-    /// of them can serialize an unvisited entry.
+    /// Reader and executor share one rule for each unvisited value, see
+    /// [`ThreadControl::record_entry`], so exactly one of them serialises it.
     pub(crate) fn record_synchronously(&self, entry: EntryPtr, db: u32, epoch: u32) {
         #[cfg(test)]
         let started = std::time::Instant::now();
         #[cfg(test)]
         let _timer = SyncTimer(&self.max_sync_ns, started);
-        let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
-        if sink.failed() {
-            self.request_abort();
-            return;
+        if self.record_entry(entry, db, epoch, true) == Recorded::ByCaller {
+            self.sync_records.fetch_add(1, Ordering::Relaxed);
         }
-        if entry.version() < epoch {
-            // SAFETY: the executor still owns the table entry and has not mutated or
-            // removed it. The sink consumes this borrow before the lock is released.
+    }
+
+    /// Record-before-write for an in-place mutation of an object: when this returns `true`
+    /// the pre-image of the value is in the stream (or the value was already visited), so
+    /// the caller may mutate it. `false` means the snapshot failed and is being aborted.
+    /// Waits only for this one value if the reader is serialising it.
+    pub(crate) fn record_for_write(&self, entry: EntryPtr, db: u32, epoch: u32) -> bool {
+        self.record_entry(entry, db, epoch, true) != Recorded::Failed
+    }
+
+    /// Serialises an unvisited value into the sink exactly once (ADR-0007 section 3).
+    ///
+    /// Whoever gets to an unvisited value first, reader or executor, claims it by a CAS of
+    /// SNAP_CLAIM and is then the only thread that may read or serialise its payload. A
+    /// thread dereferences a payload (even to size it) only after winning the claim, because
+    /// without one the executor could finish the value and mutate it under the reader.
+    ///
+    /// * Up to `clone_max` bytes the value is copied under the sink lock.
+    /// * Above it the claimant serialises into a private buffer outside the lock (so no
+    ///   other key waits behind a large value), then appends the finished buffer under the
+    ///   lock in one O(1) step.
+    ///
+    /// Either way the claimant then marks `version := epoch` and clears the claim in one
+    /// release CAS. A loser that is the reader skips the value, which its claimant will
+    /// finish; a loser that is the executor (`wait_busy`) waits for that one value.
+    fn record_entry(&self, entry: EntryPtr, db: u32, epoch: u32, wait_busy: bool) -> Recorded {
+        loop {
+            match entry.try_claim(epoch) {
+                Claim::Won => break,
+                Claim::Visited => return Recorded::Visited,
+                Claim::Busy if !wait_busy => return Recorded::Visited,
+                Claim::Busy => {
+                    if !self.wait_claim(entry, epoch) {
+                        return Recorded::Failed;
+                    }
+                }
+            }
+        }
+        let guard = ClaimGuard {
+            control: self,
+            entry,
+            armed: true,
+        };
+        // SAFETY (both branches): the claim is ours and the version is below the epoch, so
+        // nobody mutates or finishes the value until we do: an executor write waits on the
+        // claim (objects) or replaces the entry (strings, small objects), and only the
+        // reader frees retired entries.
+        if entry.allocation_bytes() <= self.clone_max {
+            let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+            if sink.failed() {
+                drop(sink);
+                self.request_abort();
+                return Recorded::Failed; // the guard releases the claim
+            }
             sink.record_raw(
                 db,
                 entry.key(),
                 unsafe { entry.value_ref() },
                 entry.expire(),
             );
-            entry.mark_version(epoch);
-            self.sync_records.fetch_add(1, Ordering::Relaxed);
+            guard.finish(epoch, sink);
+            return Recorded::ByCaller;
         }
+        let value = unsafe { entry.value_ref() };
+        let encoded =
+            crate::snapshot_stream::encode_record(self.format, entry.key(), &value, entry.expire());
+        drop(value);
+        let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        if sink.failed() {
+            drop(sink);
+            self.request_abort();
+            return Recorded::Failed;
+        }
+        sink.record_encoded(db, entry.key(), entry.expire(), encoded);
+        guard.finish(epoch, sink);
+        Recorded::ByCaller
+    }
+
+    /// Waits until the value another thread claimed is marked or its claim is dropped.
+    /// Returns `false` if the snapshot was aborted or the reader is gone meanwhile.
+    fn wait_claim(&self, entry: EntryPtr, epoch: u32) -> bool {
+        let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        while entry.is_claimed() && entry.version() < epoch {
+            if self.is_aborted() || self.reader_exited.load(Ordering::Acquire) {
+                return false;
+            }
+            queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+        true
     }
 
     /// Records the executor wrote itself (scheme C fallback) since the snapshot began.
@@ -326,22 +479,7 @@ impl ThreadControl {
     }
 
     fn serialize(&self, entry: EntryPtr, db: u32, epoch: u32) {
-        let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
-        if sink.failed() {
-            self.request_abort();
-            return;
-        }
-        if entry.version() < epoch {
-            // SAFETY: an unvisited entry remains immutable while the snapshot is active.
-            // The executor only replaces and retires it; this reader is its sole freer.
-            sink.record_raw(
-                db,
-                entry.key(),
-                unsafe { entry.value_ref() },
-                entry.expire(),
-            );
-            entry.mark_version(epoch);
-        }
+        self.record_entry(entry, db, epoch, false);
     }
 
     /// Frees retired entries whose preimage is already in the stream, without waiting
