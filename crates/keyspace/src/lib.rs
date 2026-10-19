@@ -1968,6 +1968,10 @@ mod thread_snapshot_tests {
             control.freed_recorded.load(Ordering::SeqCst) > 0,
             "the reader must have freed recorded entries during the output stall"
         );
+        assert!(
+            control.held_removed.load(Ordering::SeqCst) > 0,
+            "the held-batch removal path must have been exercised"
+        );
     }
 
     #[cfg(miri)]

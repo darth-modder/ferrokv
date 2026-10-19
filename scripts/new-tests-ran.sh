@@ -10,6 +10,7 @@ tests=(
   output_stall_does_not_hold_the_executor_large_values
   output_stall_does_not_hold_the_executor_many_small_values
   drain_wakes_executor_that_crossed_the_limit_during_a_free
+  drain_frees_done_entries_before_blocking_on_unvisited_ones
   miri_two_thread_free_recorded_with_held_batch
   miri_two_thread_chain_created_during_scan
   flush_or_swapdb_during_bgsave_leaves_last_bgsave_status_unchanged
@@ -19,7 +20,7 @@ tests=(
 rc=0
 : > "$out"
 for t in "${tests[@]}"; do
-  n=$(grep -E "(PASS .*$t)|(test .*$t \.\.\. ok)" "$log" | wc -l)
+  n=$(grep -cE "(PASS .*$t)|(test .*$t \.\.\. ok)" "$log" || true)
   echo "$t: $n" >> "$out"
   [ "$n" -ge 1 ] || rc=1
 done

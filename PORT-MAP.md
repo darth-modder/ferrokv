@@ -77,6 +77,7 @@ citations exist yet, so no row is `yes`.)
   all three abort the save and mark it killed: status, last save time and dirty count stay
   unchanged and `rdb_saves` still counts the start (`rdb.c:rdbSaveBackground`). INFO differs
   from Valkey for FLUSHDB/SWAPDB only (no `ok`, no new `rdb_last_save_time`), because no
-  dump of the old data exists to report.
+  dump of the old data exists to report. Valkey also writes a new `dump.rdb` with the
+  pre-command data in that case; FerroKV keeps the old file on disk.
 - **FLUSHALL with save params** saves synchronously in Valkey (`db.c:814-818`). FerroKV has
   no `save` configuration yet, so this is not ported (P1, with the `save` config).
