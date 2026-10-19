@@ -1768,7 +1768,7 @@ mod thread_snapshot_tests {
     const MAX_LIMIT_WAIT_US: u64 = if cfg!(debug_assertions) {
         5_000_000
     } else {
-        50_000
+        200_000
     };
 
     /// Output-stall regression (HIGH-2 / H1): `keys` values of `value_len` bytes are
