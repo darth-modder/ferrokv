@@ -6,7 +6,7 @@ use crate::table::SnapshotView;
 use alloc_acct::{Category, charge, discharge};
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -50,6 +50,21 @@ impl Drop for PendingDrain<'_> {
     }
 }
 
+/// The retire queue, split at retirement time. An entry already recorded then
+/// (`version >= epoch`) can never need serialising again, so it goes to `done`, which the
+/// reader can free in O(freed) without waiting for output; the rest wait in `pending`
+/// until the reader has visited or serialised them.
+#[derive(Default)]
+struct RetireQueue {
+    pending: VecDeque<Retired>,
+    done: VecDeque<Retired>,
+}
+impl RetireQueue {
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.done.is_empty()
+    }
+}
+
 struct Retired {
     entry: EntryPtr,
     bytes: usize,
@@ -64,7 +79,7 @@ unsafe impl Send for Retired {}
 /// Shared by the single executor and the single traversal reader. The queue holds
 /// ownership of removed entries until the reader serializes and destroys them.
 pub struct ThreadControl {
-    retired: Mutex<VecDeque<Retired>>,
+    retired: Mutex<RetireQueue>,
     wake: Condvar,
     retired_bytes: AtomicUsize,
     limit: usize,
@@ -72,9 +87,14 @@ pub struct ThreadControl {
     abort: AtomicBool,
     scan_done: AtomicBool,
     reader_exited: AtomicBool,
-    /// Longest single `wait_below_limit` block in nanoseconds (HIGH-2 measurement).
+    /// Production counters (reset by creating a fresh control at each BGSAVE start).
+    /// Test hook: makes the next `drain` panic (reader death outside `catch_unwind`).
     #[cfg(test)]
-    pub(crate) max_wait_ns: std::sync::atomic::AtomicU64,
+    pub(crate) inject_drain_panic: AtomicBool,
+    sync_records: AtomicU64,
+    limit_waits: AtomicU64,
+    limit_wait_max_us: AtomicU64,
+    retired_peak_bytes: AtomicUsize,
     /// Longest `record_synchronously` call (sink-lock wait plus the record itself).
     #[cfg(test)]
     pub(crate) max_sync_ns: std::sync::atomic::AtomicU64,
@@ -92,7 +112,7 @@ impl ThreadControl {
     pub(crate) fn with_limit(sink: Box<dyn SnapshotSink + Send>, limit: usize) -> Arc<Self> {
         Arc::new(Self {
             limit,
-            retired: Mutex::new(VecDeque::new()),
+            retired: Mutex::new(RetireQueue::default()),
             wake: Condvar::new(),
             retired_bytes: AtomicUsize::new(0),
             sink: Mutex::new(sink),
@@ -100,7 +120,11 @@ impl ThreadControl {
             scan_done: AtomicBool::new(false),
             reader_exited: AtomicBool::new(false),
             #[cfg(test)]
-            max_wait_ns: std::sync::atomic::AtomicU64::new(0),
+            inject_drain_panic: AtomicBool::new(false),
+            sync_records: AtomicU64::new(0),
+            limit_waits: AtomicU64::new(0),
+            limit_wait_max_us: AtomicU64::new(0),
+            retired_peak_bytes: AtomicUsize::new(0),
             #[cfg(test)]
             max_sync_ns: std::sync::atomic::AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -166,14 +190,22 @@ impl ThreadControl {
     /// The caller must hold the root bucket's odd sequence until this returns.
     pub(crate) fn retire(&self, entry: EntryPtr, bytes: usize, db: u32, epoch: u32) {
         let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-        queue.push_back(Retired {
+        let item = Retired {
             entry,
             bytes,
             db,
             epoch,
-        });
+        };
+        // The executor owns the entry until this call returns, so the version it reads
+        // here is final for a recorded entry: only the reader's drain records later.
+        if entry.version() >= epoch {
+            queue.done.push_back(item);
+        } else {
+            queue.pending.push_back(item);
+        }
         charge(Category::SnapshotBuffer, bytes);
-        self.retired_bytes.fetch_add(bytes, Ordering::Release);
+        let now = self.retired_bytes.fetch_add(bytes, Ordering::Release) + bytes;
+        self.retired_peak_bytes.fetch_max(now, Ordering::Relaxed);
         self.wake.notify_all();
     }
 
@@ -200,22 +232,43 @@ impl ThreadControl {
                 entry.expire(),
             );
             entry.mark_version(epoch);
+            self.sync_records.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Records the executor wrote itself (scheme C fallback) since the snapshot began.
+    pub fn sync_records(&self) -> u64 {
+        self.sync_records.load(Ordering::Relaxed)
+    }
+    /// Times the executor had to block because retired memory was over the limit.
+    pub fn limit_waits(&self) -> u64 {
+        self.limit_waits.load(Ordering::Relaxed)
+    }
+    /// Longest single such block, in microseconds.
+    pub fn limit_wait_max_us(&self) -> u64 {
+        self.limit_wait_max_us.load(Ordering::Relaxed)
+    }
+    /// High-water mark of retired (not yet freed) entry bytes.
+    pub fn retired_peak_bytes(&self) -> usize {
+        self.retired_peak_bytes.load(Ordering::Relaxed)
     }
 
     /// The executor waits only after the bucket sequence has become even, so the
     /// reader can finish the bucket and reclaim enough retired memory to proceed.
     pub(crate) fn wait_below_limit(&self) {
-        #[cfg(test)]
+        if !self.over_limit() || self.is_aborted() || self.reader_exited.load(Ordering::Acquire) {
+            return;
+        }
         let started = std::time::Instant::now();
+        self.limit_waits.fetch_add(1, Ordering::Relaxed);
         let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
         while self.over_limit() && !self.is_aborted() && !self.reader_exited.load(Ordering::Acquire)
         {
             queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
-        #[cfg(test)]
-        self.max_wait_ns
-            .fetch_max(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        drop(queue);
+        self.limit_wait_max_us
+            .fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     fn serialize(&self, entry: EntryPtr, db: u32, epoch: u32) {
@@ -237,7 +290,43 @@ impl ThreadControl {
         }
     }
 
-    fn wait_output(&self) {
+    /// Frees retired entries whose preimage is already in the stream, without waiting
+    /// for the output. `held` is the reader's own not-yet-processed batch; a freed entry
+    /// that is in it is removed from it first, so the reader never touches it again.
+    /// Unvisited entries stay queued.
+    fn free_recorded(&self, held: &mut VecDeque<EntryPtr>) {
+        let freed = {
+            let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            let freed = std::mem::take(&mut queue.done);
+            // SAFETY (for the destroy that follows in `PendingDrain`): (a) a retired
+            // entry was unlinked from both tables inside the odd sequence window of its
+            // removal or replacement, so no later validated `collect` can return it.
+            // (b) The only pointers the reader still holds are those in `held`; a freed
+            // entry is removed from `held` below, on the reader thread, before it is
+            // destroyed, and only the reader frees, so no held address is freed and
+            // reused (no ABA). (c) `done` holds only entries with `version >= epoch` at
+            // retirement, so the preimage is already in the stream and `serialize` would
+            // skip them; nothing needs to read them again. (d) The reader remains the
+            // sole freer; the executor never touches retired entries. The exactly-once
+            // argument (record + mark under the sink lock) is unchanged.
+            if !held.is_empty() {
+                for item in &freed {
+                    held.retain(|e| *e != item.entry);
+                }
+            }
+            freed
+        };
+        if freed.is_empty() {
+            return;
+        }
+        drop(PendingDrain {
+            control: self,
+            batch: freed,
+        });
+        self.wake_all();
+    }
+
+    fn wait_output(&self, held: &mut VecDeque<EntryPtr>) {
         loop {
             let (failed, backpressured) = {
                 let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
@@ -250,14 +339,26 @@ impl ThreadControl {
             if !backpressured || self.is_aborted() {
                 return;
             }
+            // The executor may be blocked in `wait_below_limit` until retired bytes fall;
+            // free what needs no output so the disk speed cannot hold it up.
+            if self.over_limit() {
+                self.free_recorded(held);
+            }
             thread::yield_now();
         }
     }
 
     fn drain(&self) {
+        #[cfg(test)]
+        assert!(
+            !self.inject_drain_panic.load(Ordering::SeqCst),
+            "injected reader death"
+        );
         let batch = {
             let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *queue)
+            let mut batch = std::mem::take(&mut queue.pending);
+            batch.append(&mut queue.done);
+            batch
         };
         // If serialization panics, the guard still owns the unprocessed entries and frees
         // them while unwinding (the reader is dying, so nothing reads them again).
@@ -267,15 +368,22 @@ impl ThreadControl {
         };
         while let Some(item) = pending.batch.front() {
             let (entry, db, epoch) = (item.entry, item.db, item.epoch);
-            if !self.is_aborted() {
-                self.wait_output();
+            // Entries that were already recorded need no serialisation, so they must not
+            // wait for the output either.
+            if entry.version() < epoch && !self.is_aborted() {
+                self.wait_output(&mut VecDeque::new());
                 if !self.is_aborted() {
                     self.serialize(entry, db, epoch);
                 }
             }
+            let was_over = self.over_limit();
             pending.release_front();
-            self.wake_all();
+            // Wake the executor only when this free brought retired bytes under the limit.
+            if was_over && !self.over_limit() {
+                self.wake_all();
+            }
         }
+        self.wake_all();
     }
 
     fn fail(&self, error: impl Into<String>) {
@@ -299,7 +407,7 @@ impl Drop for ThreadControl {
         // here; the last Arc drops only after the reader has exited and every Db has
         // ended access, so this is the final owner cleanup path.
         let queue = self.retired.get_mut().unwrap_or_else(|e| e.into_inner());
-        for item in queue.drain(..) {
+        for item in queue.pending.drain(..).chain(queue.done.drain(..)) {
             // SAFETY: retired entries are absent from both indexes, and the reader
             // thread no longer exists when the final ThreadControl Arc is dropped.
             unsafe { item.entry.destroy() };
@@ -414,12 +522,22 @@ pub fn spawn(
                                 return Ok(());
                             }
                             let entries = view.table.collect(table, cursor & (len - 1));
-                            for entry in entries {
-                                reader_control.wait_output();
+                            let mut held: VecDeque<EntryPtr> = entries.into();
+                            while let Some(&entry) = held.front() {
+                                if entry.version() >= view.epoch {
+                                    held.pop_front();
+                                    continue;
+                                }
+                                reader_control.wait_output(&mut held);
                                 if reader_control.is_aborted() {
                                     break;
                                 }
-                                reader_control.serialize(entry, view.db, view.epoch);
+                                // The wait may have freed recorded entries from `held`; the
+                                // front is still unrecorded work only if it is unchanged.
+                                if held.front() == Some(&entry) {
+                                    reader_control.serialize(entry, view.db, view.epoch);
+                                    held.pop_front();
+                                }
                             }
                             reader_control.drain();
                             cursor = SnapshotView::next_cursor(cursor, len - 1);

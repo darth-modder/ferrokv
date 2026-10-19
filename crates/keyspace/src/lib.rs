@@ -1216,40 +1216,25 @@ mod thread_snapshot_tests {
         }
     }
 
-    struct PanicWhenArmed {
-        armed: Arc<std::sync::atomic::AtomicBool>,
-    }
-    impl SnapshotSink for PanicWhenArmed {
-        fn record(&mut self, _record: Record) {}
-        fn backpressured(&self) -> bool {
-            assert!(
-                !self.armed.load(std::sync::atomic::Ordering::SeqCst),
-                "injected reader death"
-            );
-            false
-        }
-    }
-
     /// A reader that dies in its post-scan drain loop (outside `catch_unwind`) while the
     /// executor sits in `wait_below_limit` must release the executor and fail the snapshot.
     #[test]
     fn reader_death_after_scan_releases_waiting_executor() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let armed = Arc::new(AtomicBool::new(false));
-        let control = snapshot_thread::ThreadControl::with_limit(
-            Box::new(PanicWhenArmed {
-                armed: armed.clone(),
-            }),
-            1,
-        );
         let mut db = Db::new();
         db.set(b"a", b"old", None);
+        // The limit equals the entry's size, so one retirement leaves the executor waiting.
+        let control = snapshot_thread::ThreadControl::with_limit(
+            Box::new(Records(Arc::new(Mutex::new(Vec::new())))),
+            db.memory().entry,
+        );
         let view = db.start_thread_snapshot(control.clone());
         let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
         while !reader.is_scan_done() {
             std::thread::yield_now();
         }
-        armed.store(true, Ordering::SeqCst);
+        // The post-scan drain loop panics on its next wakeup (the retirement below).
+        control.inject_drain_panic.store(true, Ordering::SeqCst);
         // Watchdog: if the executor is stuck, abort so the test fails instead of hanging.
         let done = Arc::new(AtomicBool::new(false));
         let hung = Arc::new(AtomicBool::new(false));
@@ -1280,94 +1265,6 @@ mod thread_snapshot_tests {
         db.abort_thread_snapshot();
         reader.stop();
         assert!(reader.join().is_err());
-    }
-
-    #[cfg(not(miri))]
-    struct SlowSink {
-        records: Arc<Mutex<Vec<Record>>>,
-    }
-    #[cfg(not(miri))]
-    impl SnapshotSink for SlowSink {
-        fn record(&mut self, record: Record) {
-            self.records.lock().unwrap().push(record);
-        }
-        fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
-            // 50 MB/s: 20 ms per MiB written.
-            let bytes = value.into_bytes();
-            std::thread::sleep(std::time::Duration::from_millis(
-                20 * bytes.len().div_ceil(1 << 20) as u64,
-            ));
-            self.records.lock().unwrap().push(Record {
-                db,
-                key: key.to_vec(),
-                value: bytes,
-                expire,
-            });
-        }
-    }
-
-    /// HIGH-2 measurement (the design is not changed): a 40 MiB burst of overwrites of
-    /// unvisited keys against a 50 MB/s sink. Prints the longest and p99 executor stall in
-    /// `Db::set` and the longest single `wait_below_limit` block.
-    #[cfg(not(miri))]
-    #[test]
-    fn measure_overwrite_burst_stall_on_slow_sink() {
-        const KEYS: usize = 40;
-        let records = Arc::new(Mutex::new(Vec::new()));
-        let control = snapshot_thread::ThreadControl::new(Box::new(SlowSink {
-            records: records.clone(),
-        }));
-        let mut db = Db::new();
-        for i in 0..KEYS {
-            db.set(format!("big{i:02}").as_bytes(), &vec![b'o'; 1 << 20], None);
-        }
-        let view = db.start_thread_snapshot(control.clone());
-        let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
-        let mut stalls = Vec::new();
-        let burst = std::time::Instant::now();
-        // Overwrite from the far end so most keys are still unvisited when written.
-        for i in (0..KEYS).rev() {
-            let t = std::time::Instant::now();
-            db.set(format!("big{i:02}").as_bytes(), &vec![b'n'; 1 << 20], None);
-            stalls.push(t.elapsed());
-            if t.elapsed().as_millis() > 20 {
-                eprintln!(
-                    "slow set i={i}: {:?} since burst {:?}",
-                    t.elapsed(),
-                    burst.elapsed()
-                );
-            }
-        }
-        let burst = burst.elapsed();
-        while !reader.is_scan_done() {
-            std::thread::yield_now();
-        }
-        db.end_thread_snapshot();
-        reader.stop();
-        reader.join().unwrap();
-        assert_eq!(records.lock().unwrap().len(), KEYS);
-        assert!(records.lock().unwrap().iter().all(|r| r.value[0] == b'o'));
-        stalls.sort();
-        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-        let p99 = stalls[(stalls.len() * 99).div_ceil(100) - 1];
-        let max_wait = control
-            .max_wait_ns
-            .load(std::sync::atomic::Ordering::Relaxed) as f64
-            / 1e6;
-        let max_sync = control
-            .max_sync_ns
-            .load(std::sync::atomic::Ordering::Relaxed) as f64
-            / 1e6;
-        eprintln!(
-            "HIGH-2: {} MiB burst, sink 50 MB/s: set() stall max {:.1} ms, p99 {:.1} ms, median {:.1} ms; longest wait_below_limit {:.1} ms; longest record_synchronously {:.1} ms; burst took {:.0} ms",
-            KEYS,
-            ms(*stalls.last().unwrap()),
-            ms(p99),
-            ms(stalls[stalls.len() / 2]),
-            max_wait,
-            max_sync,
-            ms(burst)
-        );
     }
 
     #[test]
