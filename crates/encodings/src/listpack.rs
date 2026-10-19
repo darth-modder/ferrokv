@@ -100,13 +100,28 @@ fn layout(n: usize) -> Layout {
     }
 }
 
-/// `lp_malloc`. Null on out of memory.
+/// The size actually requested from the allocator for an `sz`-byte listpack: the allocator's
+/// full size class under jemalloc/mimalloc (what Valkey's `extend_to_usable` does), `sz`
+/// itself with the system allocator. Requesting the whole class makes the Rust `Layout` of the
+/// block equal to the real allocation, so growing inside the class without a realloc never
+/// writes past the layout, and `dealloc`/`realloc` get the layout the block was made with.
+/// `nallocx` and `mi_good_size` are idempotent, so the allocator's accounting is unchanged.
+fn request_size(sz: usize) -> usize {
+    alloc_acct::usable_size(layout(sz))
+}
+
+/// `lp_malloc`. Null on out of memory. The trace records `sz` (Valkey's request), not the
+/// class.
 unsafe fn lp_malloc(sz: usize) -> *mut u8 {
     alloc_acct::require_accounted_global_allocator();
     #[cfg(feature = "c-oracle")]
     trace::push(sz);
+    let n = request_size(sz);
     // SAFETY: the layout has non-zero size.
-    unsafe { alloc::alloc(layout(sz)) }
+    let lp = unsafe { alloc::alloc(layout(n)) };
+    // SAFETY: a non-null result is a live block from the global allocator.
+    debug_assert!(lp.is_null() || unsafe { alloc_acct::block_usable_size(lp, n) } == n);
+    lp
 }
 
 /// `lp_malloc_size`: usable size of the block; `hint_total` is the block's current total bytes.
@@ -116,12 +131,41 @@ unsafe fn lp_malloc_size_hint(lp: *mut u8, hint_total: usize) -> usize {
 }
 
 /// `lp_realloc`: `old_size` is the block's current usable size (its layout size). Null on OOM
-/// (the old block is then still live, as with C realloc).
+/// (the old block is then still live, as with C realloc). Requests the size class of `sz`
+/// (see [`request_size`]); the trace records `sz`.
 unsafe fn lp_realloc(lp: *mut u8, old_size: usize, sz: usize) -> *mut u8 {
     #[cfg(feature = "c-oracle")]
     trace::push(sz);
-    // SAFETY: `lp` is live with a layout fitting `old_size`; `sz` is non-zero.
-    unsafe { alloc::realloc(lp, layout(old_size), sz.max(1)) }
+    let n = request_size(sz);
+    // SAFETY: `lp` is live with a layout of exactly `old_size` bytes; `n` is non-zero.
+    let nlp = unsafe { alloc::realloc(lp, layout(old_size), n) };
+    if nlp.is_null() {
+        return nlp;
+    }
+    // SAFETY: a non-null result is a live block from the global allocator.
+    let real = unsafe { alloc_acct::block_usable_size(nlp, n) };
+    if real == n {
+        return nlp;
+    }
+    // mimalloc keeps the old block when it shrinks by less than half, so the block is bigger
+    // than the `n` the allocator accounted for in `realloc`. Move it into an exact-class block
+    // (what a real shrink does), so the Layout, the accounting and the block all agree.
+    debug_assert!(real > n);
+    // SAFETY: `nlp` is live with `real` usable bytes and holds `min(sz, old_size)` valid bytes, `realloc` having
+    // returned it as a layout-`n` block;
+    // `fresh` has `n >= sz` bytes (when non-null); the blocks are distinct.
+    unsafe {
+        let fresh = alloc::alloc(layout(n));
+        if fresh.is_null() {
+            // Out of memory: the oversized block is still a valid listpack block (later calls
+            // use its real size).
+            return nlp;
+        }
+        ptr::copy_nonoverlapping(nlp, fresh, sz.min(old_size).min(real));
+        // `realloc` made this block a layout-`n` block (its contract), whatever it kept.
+        alloc::dealloc(nlp, layout(n));
+        fresh
+    }
 }
 
 /// `lp_free` (`lpFree`). Null is ignored. Port of valkey-9.1.2 listpack.c:lpFree.
@@ -584,13 +628,20 @@ pub unsafe fn lp_safe_to_add(lp: *mut u8, add: usize) -> bool {
     len + add <= LISTPACK_MAX_SAFETY_SIZE
 }
 
-/// Port of valkey-9.1.2 listpack.c:lpNew. Pre-allocates at least `capacity` bytes. Null on OOM.
+/// Port of valkey-9.1.2 listpack.c:lpNew. Null on OOM.
+///
+/// With jemalloc or mimalloc this pre-allocates at least `capacity` bytes, so later appends
+/// grow inside the block's size class without a realloc, as in Valkey. With the system
+/// allocator the slack is not remembered anywhere (a bare pointer stores no capacity and
+/// `dealloc`/`realloc` need the exact size), so `capacity` is ignored and exactly the empty
+/// listpack (7 bytes) is allocated.
 pub fn lp_new(capacity: usize) -> *mut u8 {
     // port of valkey-9.1.2 listpack.c:lpNew
+    let size_class = cfg!(any(feature = "jemalloc", feature = "mimalloc"));
     // SAFETY: `lp_malloc` returns a block of at least 7 bytes when non-null, so the header and
     // EOF byte are in bounds.
     unsafe {
-        let lp = lp_malloc(if capacity > LP_HDR_SIZE + 1 {
+        let lp = lp_malloc(if size_class && capacity > LP_HDR_SIZE + 1 {
             capacity
         } else {
             LP_HDR_SIZE + 1

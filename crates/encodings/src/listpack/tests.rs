@@ -556,3 +556,171 @@ fn safe_to_add() {
         assert!(lp_safe_to_add(ptr::null_mut(), 1 << 30));
     }
 }
+
+// ---- allocation: lp_new(capacity), size classes, Miri-visible layouts ----
+
+#[test]
+fn lp_new_with_capacity_append_shrink_free() {
+    // Miri checks that every dealloc/realloc layout matches the allocation. With the system
+    // allocator the capacity is ignored; with jemalloc/mimalloc it is a size-class pre-alloc.
+    let mut lp = Lp(lp_new(100));
+    let mut model = Vec::new();
+    // SAFETY: lp is a live valid listpack; every returned pointer replaces it.
+    unsafe {
+        assert_eq!(lp_bytes(lp.0), 7);
+        #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
+        assert_eq!(lp_alloc_bytes(lp.0), 7);
+        #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+        assert!(lp_alloc_bytes(lp.0) >= 100);
+        for i in 0..40u32 {
+            let v = format!("value-{i}-{}", "x".repeat((i % 7) as usize));
+            lp.0 = lp_append(lp.0, v.as_bytes());
+            model.push(v.into_bytes());
+            lp.check(&model);
+        }
+        // Shrink: delete the head half, then shrink to fit and keep working.
+        lp.0 = lp_delete_range(lp.0, 0, 20);
+        model.drain(..20);
+        lp.check(&model);
+        lp.0 = lp_shrink_to_fit(lp.0);
+        lp.check(&model);
+        lp.0 = lp_prepend(lp.0, b"head");
+        model.insert(0, b"head".to_vec());
+        lp.check(&model);
+    }
+    // Drop frees through lp_free (layout must equal the allocation's).
+}
+
+#[test]
+fn lp_new_capacity_zero_one_and_seven_free_cleanly() {
+    for cap in [0usize, 1, 7, 8, 9, 64, 4096] {
+        let lp = Lp(lp_new(cap));
+        lp.check(&[]);
+    }
+}
+
+/// The c-oracle request trace is a growing thread-local Vec; give it room up front so its
+/// growth is not counted in the accounting slot under test.
+#[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
+fn warm_trace() {
+    #[cfg(feature = "c-oracle")]
+    {
+        for _ in 0..4096 {
+            trace::push(0);
+        }
+        trace::reset();
+    }
+}
+
+#[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
+#[test]
+fn growth_inside_a_size_class_does_not_move_and_frees_cleanly() {
+    // lpNew(200) holds a whole size class; appends that fit in it must not realloc (the
+    // pointer stays), they write inside the Layout requested (the full class), and the final
+    // free passes the matching layout. Accounting stays at one class.
+    const SLOT: usize = 11;
+    alloc_acct::set_thread_slot(SLOT);
+    warm_trace();
+    let before = alloc_acct::slot_bytes(SLOT);
+    let mut lp = Lp(lp_new(200));
+    // SAFETY: lp is live and valid.
+    unsafe {
+        let class = lp_alloc_bytes(lp.0);
+        assert!(class >= 200);
+        assert_eq!(alloc_acct::slot_bytes(SLOT) - before, class as isize);
+        let first = lp.0;
+        // No heap use in the loop: it would be charged to the accounting slot under test.
+        let mut n = 0usize;
+        while lp_bytes(lp.0) + 12 <= class {
+            lp.0 = lp_append(lp.0, b"item-0123");
+            n += 1;
+            assert_eq!(
+                lp.0, first,
+                "append inside the class must not move the block"
+            );
+            assert_eq!(lp_alloc_bytes(lp.0), class);
+            assert_eq!(alloc_acct::slot_bytes(SLOT) - before, class as isize);
+        }
+        assert_eq!(lp_length(lp.0), n);
+        assert!(n > 5);
+        // Push it past the class: now it reallocs into a bigger class.
+        for _ in 0..40 {
+            lp.0 = lp_append(lp.0, b"overflow-the-class-now");
+        }
+        assert!(lp_alloc_bytes(lp.0) > class);
+        assert_eq!(
+            alloc_acct::slot_bytes(SLOT) - before,
+            lp_alloc_bytes(lp.0) as isize
+        );
+    }
+    drop(lp);
+    assert_eq!(alloc_acct::slot_bytes(SLOT), before);
+}
+
+/// Prints the allocator accounting after every step of a fixed script. Run before and after the
+/// size-class change and diff the output: the accounted numbers must not change.
+#[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
+#[test]
+fn accounting_digest_is_the_block_size_class() {
+    const SLOT: usize = 10;
+    alloc_acct::set_thread_slot(SLOT);
+    // Reserved up front so recording a step allocates nothing in the measured slot.
+    let mut rows: Vec<(&'static str, usize, i64, isize, usize, usize)> = Vec::with_capacity(512);
+    let caps = [0usize, 100, 1000];
+    warm_trace();
+    let base = alloc_acct::slot_bytes(SLOT);
+    let mut note = |what: &'static str, cap: usize, i: i64, lp: *mut u8, other: usize| {
+        // SAFETY: lp is live.
+        let (a, b) = unsafe { (lp_alloc_bytes(lp), lp_bytes(lp)) };
+        let acct = alloc_acct::slot_bytes(SLOT) - base;
+        // Accounting is exactly the block's usable size.
+        assert_eq!(acct, (a + other) as isize, "{what} {i}");
+        rows.push((what, cap, i, acct, a, b));
+    };
+    // SAFETY: lp is live and valid; each result replaces the pointer.
+    unsafe {
+        for cap in caps {
+            let mut lp = lp_new(cap);
+            note("new", cap, 0, lp, 0);
+            for i in 0..300i64 {
+                lp = if i % 3 == 0 {
+                    lp_append_integer(lp, i * 1_000_003)
+                } else {
+                    lp_append(lp, b"some string value 0123456789")
+                };
+                if i % 25 == 0 {
+                    note("append", cap, i, lp, 0);
+                }
+            }
+            note("full", cap, 0, lp, 0);
+            lp = lp_delete_range(lp, 10, 150);
+            note("delete_range", cap, 0, lp, 0);
+            lp = lp_shrink_to_fit(lp);
+            note("shrink", cap, 0, lp, 0);
+            let d = lp_dup(lp);
+            note("dup", cap, 0, d, lp_alloc_bytes(lp));
+            lp_free(d);
+            lp_free(lp);
+        }
+        // merge (separate: both inputs are consumed)
+        let mut a = lp_new(0);
+        for i in 0..50 {
+            a = lp_append_integer(a, i);
+        }
+        let mut b = lp_new(0);
+        b = lp_append(b, b"tail");
+        let merged = lp_merge(&mut a, &mut b);
+        // a and b are consumed: only `merged` is live.
+        note("merge", 0, 0, merged, 0);
+        lp_free(merged);
+    }
+    assert_eq!(alloc_acct::slot_bytes(SLOT), base);
+    println!("--- accounting digest ---");
+    for r in &rows {
+        println!(
+            "{} cap={} i={} acct={} alloc={} bytes={}",
+            r.0, r.1, r.2, r.3, r.4, r.5
+        );
+    }
+    println!("--- end ---");
+}
