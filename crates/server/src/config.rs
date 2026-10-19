@@ -461,7 +461,7 @@ impl Server {
         {
             self.snapshot_min_duty_pct = pct as u64;
         }
-        // port of valkey-9.1.2 config.c:changeNotifyKeyspaceEvents (the parsed flags are cached
+        // port of valkey-9.1.2 config.c:setConfigNotifyKeyspaceEventsOption (the parsed flags are cached
         // so that a write's `notifyKeyspaceEvent` is one mask test)
         self.notify_flags = self
             .config
