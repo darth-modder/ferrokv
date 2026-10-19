@@ -218,3 +218,189 @@ fn loom_protocol() {
         assert!(state.entries[2].freed.load(Ordering::Acquire));
     });
 }
+
+// ---------------------------------------------------------------------------------------
+// SNAP_CLAIM model (ADR-0007 section 3, P1-1a): one reader and one executor race to
+// serialise a large unvisited value. The winner of a CAS on the claim bit copies the value
+// into a private buffer outside the sink lock, appends the finished buffer under the lock,
+// and only then marks the value visited (clearing the claim). The executor mutates the value
+// in place only once it is visited. `UnsafeCell` makes loom report any unsynchronised
+// access, so a value read while it is written is a failure, not a lucky interleaving.
+// ---------------------------------------------------------------------------------------
+use loom::cell::UnsafeCell;
+
+const CLAIM: usize = 2;
+
+struct Large {
+    header: AtomicUsize, // bit 0: visited (version = epoch), bit 1: SNAP_CLAIM
+    words: [UnsafeCell<usize>; 2],
+    // As ThreadControl::wait_claim: the waiter tests under the mutex, the finisher takes the
+    // mutex before notifying, so a wakeup cannot be lost.
+    wake: Mutex<()>,
+    cv: loom::sync::Condvar,
+}
+
+/// A buffer the sink may read once appended. Atomics, so that a read of a half-filled buffer
+/// is a wrong value (caught by the assertion) rather than a loom data-race panic.
+struct Buf {
+    words: [AtomicUsize; 2],
+}
+
+struct Sink {
+    records: Mutex<Vec<Arc<Buf>>>,
+}
+
+impl Large {
+    fn read_words(&self) -> [usize; 2] {
+        // SAFETY: callers hold the claim (or the value is visited and nobody writes).
+        [
+            self.words[0].with(|p| unsafe { *p }),
+            self.words[1].with(|p| unsafe { *p }),
+        ]
+    }
+
+    /// Claim: one CAS. RED `claim_nocas` replaces it by a separate load and store.
+    fn try_claim(&self, nocas: bool) -> bool {
+        if nocas {
+            let old = self.header.load(Ordering::Acquire);
+            if old & (VISITED | CLAIM) != 0 {
+                return false;
+            }
+            thread::yield_now();
+            self.header.store(old | CLAIM, Ordering::Release);
+            return true;
+        }
+        let mut old = self.header.load(Ordering::Acquire);
+        loop {
+            if old & (VISITED | CLAIM) != 0 {
+                return false;
+            }
+            match self.header.compare_exchange_weak(
+                old,
+                old | CLAIM,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(now) => old = now,
+            }
+        }
+    }
+
+    fn finish(&self) {
+        // version := epoch and claim cleared in one release step.
+        self.header.store(VISITED, Ordering::Release);
+        drop(self.wake.lock().unwrap());
+        self.cv.notify_all();
+    }
+
+    /// Waits for the claimant of this value (and only this value) to finish.
+    fn wait_claim(&self) {
+        let mut guard = self.wake.lock().unwrap();
+        while self.header.load(Ordering::Acquire) & (CLAIM | VISITED) == CLAIM {
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+
+    /// Serialise as the claimant. RED `append_early` makes the buffer visible to the sink
+    /// before it is filled.
+    fn serialise(&self, sink: &Sink, early: bool) {
+        let buf = Arc::new(Buf {
+            words: [AtomicUsize::new(0), AtomicUsize::new(0)],
+        });
+        if early {
+            sink.records.lock().unwrap().push(Arc::clone(&buf));
+        }
+        let [a, b] = self.read_words();
+        buf.words[0].store(a, Ordering::Relaxed);
+        thread::yield_now();
+        buf.words[1].store(b, Ordering::Relaxed);
+        if !early {
+            sink.records.lock().unwrap().push(buf);
+        }
+        self.finish();
+    }
+}
+
+#[test]
+fn loom_claim_protocol() {
+    let fault = std::env::var("LOOM_FAULT").unwrap_or_default();
+    let mut builder = Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.max_permutations = Some(50_000);
+    builder.check(move || {
+        let value = Arc::new(Large {
+            header: AtomicUsize::new(0),
+            words: [UnsafeCell::new(10), UnsafeCell::new(11)],
+            wake: Mutex::new(()),
+            cv: loom::sync::Condvar::new(),
+        });
+        let sink = Arc::new(Sink {
+            records: Mutex::new(Vec::new()),
+        });
+        let nocas = fault == "claim_nocas";
+        let early = fault == "append_early";
+        // The snapshot reader walks to the value and serialises it if it is unvisited.
+        let reader = {
+            let (value, sink) = (Arc::clone(&value), Arc::clone(&sink));
+            thread::spawn(move || {
+                if value.header.load(Ordering::Acquire) & VISITED == 0 && value.try_claim(nocas) {
+                    value.serialise(&sink, early);
+                }
+            })
+        };
+        // The executor wants to mutate the value in place: record-before-write first. A busy
+        // claim means the reader is on it; wait for the visited mark (only for this value).
+        let executor = {
+            let (value, sink) = (Arc::clone(&value), Arc::clone(&sink));
+            thread::spawn(move || {
+                loop {
+                    let h = value.header.load(Ordering::Acquire);
+                    if h & VISITED != 0 {
+                        break;
+                    }
+                    if h & CLAIM != 0 {
+                        value.wait_claim();
+                        continue;
+                    }
+                    if value.try_claim(nocas) {
+                        value.serialise(&sink, early);
+                        break;
+                    }
+                }
+                // Visited: the pre-image is in the sink, so the value is ours to change.
+                value.words[0].with_mut(|p| unsafe { *p = 20 });
+                value.words[1].with_mut(|p| unsafe { *p = 21 });
+            })
+        };
+        // The output writer consumes a record the moment it is appended.
+        let writer = {
+            let sink = Arc::clone(&sink);
+            thread::spawn(move || {
+                let first = sink.records.lock().unwrap().first().cloned();
+                if let Some(buf) = first {
+                    let got = [
+                        buf.words[0].load(Ordering::Relaxed),
+                        buf.words[1].load(Ordering::Relaxed),
+                    ];
+                    assert_eq!(got, [10, 11], "an appended record must be complete");
+                }
+            })
+        };
+        reader.join().unwrap();
+        executor.join().unwrap();
+        writer.join().unwrap();
+        let records = sink.records.lock().unwrap();
+        assert_eq!(
+            records.len(),
+            1,
+            "the pre-image must be recorded exactly once"
+        );
+        let got = [
+            records[0].words[0].load(Ordering::Relaxed),
+            records[0].words[1].load(Ordering::Relaxed),
+        ];
+        assert_eq!(got, [10, 11], "the record must hold the pre-image");
+        assert_eq!(value.header.load(Ordering::Acquire), VISITED);
+    });
+}
