@@ -202,6 +202,14 @@ name = "encodings"
 version = "0.1.0"
 dependencies = [
  "alloc-acct",
+ "proptest",
+]
+
+[[package]]
+name = "encodings-oracle"
+version = "0.1.0"
+dependencies = [
+ "alloc-acct",
  "cc",
  "encodings",
  "proptest",

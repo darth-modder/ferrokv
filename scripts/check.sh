@@ -17,8 +17,9 @@ timeout 1200 cargo clippy -p keyspace --all-targets --features jemalloc -- -D wa
 step "clippy (mimalloc)"
 timeout 1200 cargo clippy -p keyspace --all-targets --features mimalloc -- -D warnings
 step "nextest (release, workspace)"
-# Includes crates/encodings: listpack unit tests, the differential tests against Valkey's C
-# listpack.c (vendored oracle, compiled for tests only; skipped on Windows) and the 1M-op fuzz.
+# Includes crates/encodings (listpack unit tests) and crates/encodings-oracle: the differential
+# tests against Valkey's C listpack.c (vendored, compiled for those tests only; skipped on
+# Windows) and the 1M-op fuzz.
 timeout 2400 cargo nextest run --workspace --release
 step "nextest (release, snapshot-thread)"
 timeout 2400 cargo nextest run --workspace --release --features snapshot-thread
@@ -28,9 +29,9 @@ step "nextest (encodings, jemalloc)"
 # Size-class path: the listpack queries the block's size class, so the test binaries install
 # AccountedAllocator as the global allocator. Blobs are compared with the C oracle; request
 # traces are off because in-class growth skips realloc.
-timeout 2400 cargo nextest run -p encodings --release --features jemalloc
+timeout 2400 cargo nextest run -p encodings -p encodings-oracle --release --features jemalloc
 step "nextest (encodings, mimalloc)"
-timeout 2400 cargo nextest run -p encodings --release --features mimalloc
+timeout 2400 cargo nextest run -p encodings -p encodings-oracle --release --features mimalloc
 step "nextest (alloc-acct guard, debug, jemalloc)"
 timeout 1200 cargo nextest run -p alloc-acct --features jemalloc
 step "nextest (debug, snapshot-thread)"
@@ -50,6 +51,6 @@ step "miri (keyspace, snapshot-thread two-thread tests, 64 seeds)"
 # Many seeds with a high preemption rate explore far more schedules than the default one.
 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" \
   timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread
-step "miri (encodings, unit tests only; the C oracle tests are cfg'd out under Miri)"
+step "miri (encodings unit tests; encodings-oracle is a C-linked test crate, not run under Miri)"
 MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p encodings --lib
 echo; echo "check.sh: ALL PASSED"

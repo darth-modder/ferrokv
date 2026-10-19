@@ -1,9 +1,13 @@
 //! Informational micro-benchmark: Rust listpack port vs Valkey's C listpack (the test oracle).
-//! `cargo run --release -p encodings --example lp_bench`
+//! `cargo run --release -p encodings-oracle --example lp_bench`
 #[cfg(windows)]
 fn main() {
     println!("the C oracle is not built on Windows");
 }
+
+// Link the crate that carries the compiled C oracle even though no item of it is used here.
+#[cfg(not(windows))]
+extern crate encodings_oracle;
 
 #[cfg(not(windows))]
 mod bench {
@@ -164,3 +168,9 @@ mod bench {
 fn main() {
     bench::main();
 }
+
+// Size-class allocators: the listpack queries the block's size class, so AccountedAllocator
+// must be the global allocator.
+#[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+#[global_allocator]
+static ALLOC: alloc_acct::AccountedAllocator = alloc_acct::AccountedAllocator;

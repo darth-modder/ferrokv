@@ -1,10 +1,10 @@
 //! Differential tests: the Rust listpack port against Valkey 9.1.2's own listpack.c, compiled
-//! from `oracle/` by build.rs (feature `c-oracle`, test-only; never in the server binary).
+//! from `oracle/` by build.rs (this crate is test-only and nothing depends on it).
 //!
 //! After EVERY operation the two blobs must be byte-identical, and seek / find / first / last /
 //! iteration / validation results must agree. The allocation request sizes (malloc and exact
 //! realloc growth) are compared too.
-#![cfg(all(feature = "c-oracle", not(windows), not(miri)))]
+#![cfg(all(not(windows), not(miri)))]
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use encodings::listpack as rs;
@@ -590,8 +590,7 @@ impl Pair {
 }
 
 fn reset_traces() {
-    #[cfg(feature = "c-oracle")]
-    rs::trace::reset();
+    encodings_oracle::trace::reset();
     // SAFETY: resets the C shim's thread-local trace.
     unsafe { oracle_trace_reset() };
 }
@@ -599,7 +598,7 @@ fn reset_traces() {
 fn check_trace(p: &Pair, what: &str) {
     if p.trace {
         assert_eq!(
-            rs::trace::take(),
+            encodings_oracle::trace::take(),
             c_trace(),
             "allocation request sizes differ after {what}"
         );

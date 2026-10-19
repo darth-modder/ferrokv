@@ -599,19 +599,6 @@ fn lp_new_capacity_zero_one_and_seven_free_cleanly() {
     }
 }
 
-/// The c-oracle request trace is a growing thread-local Vec; give it room up front so its
-/// growth is not counted in the accounting slot under test.
-#[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
-fn warm_trace() {
-    #[cfg(feature = "c-oracle")]
-    {
-        for _ in 0..4096 {
-            trace::push(0);
-        }
-        trace::reset();
-    }
-}
-
 #[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
 #[test]
 fn growth_inside_a_size_class_does_not_move_and_frees_cleanly() {
@@ -620,7 +607,6 @@ fn growth_inside_a_size_class_does_not_move_and_frees_cleanly() {
     // free passes the matching layout. Accounting stays at one class.
     const SLOT: usize = 11;
     alloc_acct::set_thread_slot(SLOT);
-    warm_trace();
     let before = alloc_acct::slot_bytes(SLOT);
     let mut lp = Lp(lp_new(200));
     // SAFETY: lp is live and valid.
@@ -667,7 +653,6 @@ fn accounting_digest_is_the_block_size_class() {
     // Reserved up front so recording a step allocates nothing in the measured slot.
     let mut rows: Vec<(&'static str, usize, i64, isize, usize, usize)> = Vec::with_capacity(512);
     let caps = [0usize, 100, 1000];
-    warm_trace();
     let base = alloc_acct::slot_bytes(SLOT);
     let mut note = |what: &'static str, cap: usize, i: i64, lp: *mut u8, other: usize| {
         // SAFETY: lp is live.

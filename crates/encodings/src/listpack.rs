@@ -71,20 +71,22 @@ pub enum Value<'a> {
     Str(&'a [u8]),
 }
 
-#[cfg(feature = "c-oracle")]
-pub mod trace {
-    //! Test-only record of every allocation request size (malloc and realloc), compared with
-    //! the C oracle's trace to prove exact growth.
-    use std::cell::RefCell;
-    thread_local! { static T: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) }; }
-    pub fn reset() {
-        T.with(|t| t.borrow_mut().clear());
-    }
-    pub fn take() -> Vec<usize> {
-        T.with(|t| t.borrow().clone())
-    }
-    pub(super) fn push(n: usize) {
-        T.with(|t| t.borrow_mut().push(n));
+thread_local! {
+    static ALLOC_TRACE: std::cell::Cell<Option<fn(usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test hook: call `hook(n)` with the size Valkey would request for every malloc and realloc of
+/// a listpack made by the current thread (`None` turns it off, which is the default). Used by
+/// the C-oracle tests (`crates/encodings-oracle`) to compare allocation request sizes; nothing
+/// is recorded unless a hook is set.
+pub fn set_alloc_trace_hook(hook: Option<fn(usize)>) {
+    ALLOC_TRACE.with(|h| h.set(hook));
+}
+
+#[inline]
+fn trace_request(n: usize) {
+    if let Some(hook) = ALLOC_TRACE.with(std::cell::Cell::get) {
+        hook(n);
     }
 }
 
@@ -114,8 +116,7 @@ fn request_size(sz: usize) -> usize {
 /// class.
 unsafe fn lp_malloc(sz: usize) -> *mut u8 {
     alloc_acct::require_accounted_global_allocator();
-    #[cfg(feature = "c-oracle")]
-    trace::push(sz);
+    trace_request(sz);
     let n = request_size(sz);
     // SAFETY: the layout has non-zero size.
     let lp = unsafe { alloc::alloc(layout(n)) };
@@ -134,8 +135,7 @@ unsafe fn lp_malloc_size_hint(lp: *mut u8, hint_total: usize) -> usize {
 /// (the old block is then still live, as with C realloc). Requests the size class of `sz`
 /// (see [`request_size`]); the trace records `sz`.
 unsafe fn lp_realloc(lp: *mut u8, old_size: usize, sz: usize) -> *mut u8 {
-    #[cfg(feature = "c-oracle")]
-    trace::push(sz);
+    trace_request(sz);
     let n = request_size(sz);
     // SAFETY: `lp` is live with a layout of exactly `old_size` bytes; `n` is non-zero.
     let nlp = unsafe { alloc::realloc(lp, layout(old_size), n) };
