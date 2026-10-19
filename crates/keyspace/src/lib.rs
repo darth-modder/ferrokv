@@ -1761,6 +1761,16 @@ mod thread_snapshot_tests {
         }
     }
 
+    /// The longest `wait_below_limit` the stall tests accept. The output stall they model is
+    /// 500 ms, so either bound still tells "freed by the reader" from "waited for the disk";
+    /// the debug profile runs the burst several times slower.
+    #[cfg(not(miri))]
+    const MAX_LIMIT_WAIT_US: u64 = if cfg!(debug_assertions) {
+        250_000
+    } else {
+        50_000
+    };
+
     /// Output-stall regression (HIGH-2 / H1): `keys` values of `value_len` bytes are
     /// overwritten while the output writer is stalled for `stall`. The reader must keep
     /// freeing already-recorded retired entries, so the executor never waits long in
@@ -1817,7 +1827,12 @@ mod thread_snapshot_tests {
             std::thread::spawn(move || {
                 while begin.elapsed() < stall
                     || (!burst_done.load(Ordering::Acquire)
-                        && begin.elapsed() < std::time::Duration::from_secs(10))
+                        && begin.elapsed()
+                            < std::time::Duration::from_secs(if cfg!(debug_assertions) {
+                                60
+                            } else {
+                                10
+                            }))
                 {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -1883,7 +1898,10 @@ mod thread_snapshot_tests {
             waits > 0 && syncs > 0,
             "the burst must hit the limit path ({waits} waits, {syncs} syncs)"
         );
-        assert!(wait_us < 50_000, "wait_below_limit blocked {wait_us} us");
+        assert!(
+            wait_us < MAX_LIMIT_WAIT_US,
+            "wait_below_limit blocked {wait_us} us"
+        );
     }
 
     #[cfg(not(miri))]
@@ -1895,7 +1913,10 @@ mod thread_snapshot_tests {
             waits > 0 && syncs > 0,
             "the burst must hit the limit path ({waits} waits, {syncs} syncs)"
         );
-        assert!(wait_us < 50_000, "wait_below_limit blocked {wait_us} us");
+        assert!(
+            wait_us < MAX_LIMIT_WAIT_US,
+            "wait_below_limit blocked {wait_us} us"
+        );
     }
 
     /// Finds a value length whose entry allocation (as the executor accounts it) is as
@@ -1949,7 +1970,7 @@ mod thread_snapshot_tests {
                 "{target} B: the burst must reach the limit ({waits} waits, {syncs} syncs, peak {peak})"
             );
             assert!(
-                wait_us < 50_000,
+                wait_us < MAX_LIMIT_WAIT_US,
                 "{target} B (allocation {a}): wait_below_limit blocked {wait_us} us"
             );
         }
