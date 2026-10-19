@@ -26,9 +26,30 @@ unsafe extern "C" {
     fn lpNew(cap: usize) -> *mut u8;
     fn lpFree(lp: *mut u8);
     fn lpShrinkToFit(lp: *mut u8) -> *mut u8;
-    fn lpInsert(lp: *mut u8, s: *const u8, i: *const u8, size: u32, p: *mut u8, w: c_int, newp: *mut *mut u8) -> *mut u8;
-    fn lpInsertString(lp: *mut u8, s: *const u8, slen: u32, p: *mut u8, w: c_int, newp: *mut *mut u8) -> *mut u8;
-    fn lpInsertInteger(lp: *mut u8, v: c_longlong, p: *mut u8, w: c_int, newp: *mut *mut u8) -> *mut u8;
+    fn lpInsert(
+        lp: *mut u8,
+        s: *const u8,
+        i: *const u8,
+        size: u32,
+        p: *mut u8,
+        w: c_int,
+        newp: *mut *mut u8,
+    ) -> *mut u8;
+    fn lpInsertString(
+        lp: *mut u8,
+        s: *const u8,
+        slen: u32,
+        p: *mut u8,
+        w: c_int,
+        newp: *mut *mut u8,
+    ) -> *mut u8;
+    fn lpInsertInteger(
+        lp: *mut u8,
+        v: c_longlong,
+        p: *mut u8,
+        w: c_int,
+        newp: *mut *mut u8,
+    ) -> *mut u8;
     fn lpPrepend(lp: *mut u8, s: *const u8, slen: u32) -> *mut u8;
     fn lpPrependInteger(lp: *mut u8, v: c_longlong) -> *mut u8;
     fn lpAppend(lp: *mut u8, s: *const u8, slen: u32) -> *mut u8;
@@ -51,7 +72,12 @@ unsafe extern "C" {
     fn lpBytes(lp: *mut u8) -> usize;
     fn lpEstimateBytesRepeatedInteger(v: c_longlong, rep: c_ulong) -> usize;
     fn lpSeek(lp: *mut u8, index: c_long) -> *mut u8;
-    fn lpValidateIntegrity(lp: *mut u8, size: usize, cb: Option<unsafe extern "C" fn(*mut u8, c_uint, *mut c_void) -> c_int>, ud: *mut c_void) -> c_int;
+    fn lpValidateIntegrity(
+        lp: *mut u8,
+        size: usize,
+        cb: Option<unsafe extern "C" fn(*mut u8, c_uint, *mut c_void) -> c_int>,
+        ud: *mut c_void,
+    ) -> c_int;
     fn lpCompare(p: *mut u8, s: *const u8, slen: u32) -> c_uint;
     fn lpSafeToAdd(lp: *mut u8, add: usize) -> c_int;
     fn lpRandomPair(lp: *mut u8, total: c_ulong, k: *mut CEntry, v: *mut CEntry);
@@ -67,7 +93,11 @@ unsafe extern "C" {
 
 fn c_trace() -> Vec<usize> {
     // SAFETY: plain reads of the C shim's thread-local trace.
-    unsafe { (0..oracle_trace_len()).map(|i| oracle_trace_get(i)).collect() }
+    unsafe {
+        (0..oracle_trace_len())
+            .map(|i| oracle_trace_get(i))
+            .collect()
+    }
 }
 
 unsafe extern "C" fn count_cb(_p: *mut u8, head: c_uint, ud: *mut c_void) -> c_int {
@@ -97,7 +127,11 @@ impl Drop for Pair {
 }
 
 fn off(lp: *mut u8, p: *mut u8) -> i64 {
-    if p.is_null() { -1 } else { p as i64 - lp as i64 }
+    if p.is_null() {
+        -1
+    } else {
+        p as i64 - lp as i64
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -145,15 +179,27 @@ impl Pair {
                         })
                     });
                     reset_traces();
-                    Pair { r: rs::lp_dup(rb), c: lpDup(cb), trace: true }
+                    Pair {
+                        r: rs::lp_dup(rb),
+                        c: lpDup(cb),
+                        trace: true,
+                    }
                 }
                 2 => {
                     reset_traces();
-                    Pair { r: rs::lp_new(cap), c: lpNew(cap), trace: false }
+                    Pair {
+                        r: rs::lp_new(cap),
+                        c: lpNew(cap),
+                        trace: false,
+                    }
                 }
                 _ => {
                     reset_traces();
-                    Pair { r: rs::lp_new(0), c: lpNew(0), trace: true }
+                    Pair {
+                        r: rs::lp_new(0),
+                        c: lpNew(0),
+                        trace: true,
+                    }
                 }
             }
         }
@@ -210,15 +256,22 @@ impl Pair {
                     self.adopt(r, c, "prepend");
                 }
                 2 => {
-                    let (r, c) = (rs::lp_append_integer(self.r, int), lpAppendInteger(self.c, int));
+                    let (r, c) = (
+                        rs::lp_append_integer(self.r, int),
+                        lpAppendInteger(self.c, int),
+                    );
                     self.adopt(r, c, "append int");
                 }
                 3 => {
-                    let (r, c) = (rs::lp_prepend_integer(self.r, int), lpPrependInteger(self.c, int));
+                    let (r, c) = (
+                        rs::lp_prepend_integer(self.r, int),
+                        lpPrependInteger(self.c, int),
+                    );
                     self.adopt(r, c, "prepend int");
                 }
-                4 | 5 | 6 => {
-                    let w = [Where::Before, Where::After, Where::Before][(op.kind % 22 - 4) as usize];
+                4..=6 => {
+                    let w =
+                        [Where::Before, Where::After, Where::Before][(op.kind % 22 - 4) as usize];
                     let cw = if w == Where::Before { 0 } else { 1 };
                     if let Some((pr, pc)) = self.seek(idx) {
                         let (mut nr, mut nc) = (null_mut(), null_mut());
@@ -229,7 +282,11 @@ impl Pair {
                     }
                 }
                 7 | 8 => {
-                    let w = if op.kind % 22 == 7 { Where::Before } else { Where::After };
+                    let w = if op.kind % 22 == 7 {
+                        Where::Before
+                    } else {
+                        Where::After
+                    };
                     let cw = if w == Where::Before { 0 } else { 1 };
                     if let Some((pr, pc)) = self.seek(idx) {
                         let (mut nr, mut nc) = (null_mut(), null_mut());
@@ -242,9 +299,15 @@ impl Pair {
                 9 | 10 => {
                     if let Some((mut pr, mut pc)) = self.seek(idx) {
                         let (r, c) = if op.kind % 22 == 9 {
-                            (rs::lp_replace(self.r, &mut pr, &vb), lpReplace(self.c, &mut pc, vp, vl))
+                            (
+                                rs::lp_replace(self.r, &mut pr, &vb),
+                                lpReplace(self.c, &mut pc, vp, vl),
+                            )
                         } else {
-                            (rs::lp_replace_integer(self.r, &mut pr, int), lpReplaceInteger(self.c, &mut pc, int))
+                            (
+                                rs::lp_replace_integer(self.r, &mut pr, int),
+                                lpReplaceInteger(self.c, &mut pc, int),
+                            )
                         };
                         self.adopt(r, c, "replace");
                         assert_eq!(off(r, pr), off(c, pc), "replace newp");
@@ -254,15 +317,21 @@ impl Pair {
                     if let Some((pr, pc)) = self.seek(idx) {
                         let (mut nr, mut nc) = (null_mut(), null_mut());
                         let (r, c) = if op.kind % 22 == 11 {
-                            (rs::lp_delete(self.r, pr, &mut nr), lpDelete(self.c, pc, &mut nc))
+                            (
+                                rs::lp_delete(self.r, pr, &mut nr),
+                                lpDelete(self.c, pc, &mut nc),
+                            )
                         } else {
-                            (rs::lp_delete(self.r, pr, null_mut()), lpDelete(self.c, pc, null_mut()))
+                            (
+                                rs::lp_delete(self.r, pr, null_mut()),
+                                lpDelete(self.c, pc, null_mut()),
+                            )
                         };
                         self.adopt(r, c, "delete");
                         assert_eq!(off(self.r, nr), off(self.c, nc), "delete newp");
                     }
                 }
-                13 | 14 | 15 => {
+                13..=15 => {
                     let num = match op.b % 8 {
                         0 => 0,
                         1 => 1,
@@ -270,7 +339,11 @@ impl Pair {
                         3 => (n as u64 + 3).wrapping_mul(1),
                         _ => op.b / 8 % (n as u64 + 3),
                     };
-                    let index = if op.kind % 22 == 15 && op.b % 5 == 0 { op.a as i64 } else { idx };
+                    let index = if op.kind % 22 == 15 && op.b.is_multiple_of(5) {
+                        op.a as i64
+                    } else {
+                        idx
+                    };
                     let (r, c) = (
                         rs::lp_delete_range(self.r, index, num),
                         lpDeleteRange(self.c, index as c_long, num as c_ulong),
@@ -337,7 +410,10 @@ impl Pair {
                 }
                 19 => {
                     let (dr, dc) = (rs::lp_dup(self.r), lpDup(self.c));
-                    assert_eq!(rs::lp_as_slice(dr), std::slice::from_raw_parts(dc, lpBytes(dc)));
+                    assert_eq!(
+                        rs::lp_as_slice(dr),
+                        std::slice::from_raw_parts(dc, lpBytes(dc))
+                    );
                     rs::lp_free(dr);
                     lpFree(dc);
                 }
@@ -352,8 +428,24 @@ impl Pair {
                         let vb2 = int.to_string().into_bytes();
                         let _ = &mut enc;
                         let (r, c) = (
-                            rs::lp_insert(self.r, vb2.as_ptr(), null(), vb2.len() as u32, pr, Where::Replace, null_mut()),
-                            lpInsert(self.c, vb2.as_ptr(), null(), vb2.len() as u32, pc, 2, null_mut()),
+                            rs::lp_insert(
+                                self.r,
+                                vb2.as_ptr(),
+                                null(),
+                                vb2.len() as u32,
+                                pr,
+                                Where::Replace,
+                                null_mut(),
+                            ),
+                            lpInsert(
+                                self.c,
+                                vb2.as_ptr(),
+                                null(),
+                                vb2.len() as u32,
+                                pc,
+                                2,
+                                null_mut(),
+                            ),
                         );
                         self.adopt(r, c, "insert replace");
                     }
@@ -375,12 +467,35 @@ impl Pair {
             }
             let n = self.len();
             assert_eq!(n as c_ulong, lpLength(self.c));
-            assert_eq!(rb, std::slice::from_raw_parts(self.c, lpBytes(self.c)), "lpLength must not change the bytes differently");
+            assert_eq!(
+                rb,
+                std::slice::from_raw_parts(self.c, lpBytes(self.c)),
+                "lpLength must not change the bytes differently"
+            );
             // first / last / seek
-            assert_eq!(off(self.r, rs::lp_first(self.r)), off(self.c, lpFirst(self.c)));
-            assert_eq!(off(self.r, rs::lp_last(self.r)), off(self.c, lpLast(self.c)));
+            assert_eq!(
+                off(self.r, rs::lp_first(self.r)),
+                off(self.c, lpFirst(self.c))
+            );
+            assert_eq!(
+                off(self.r, rs::lp_last(self.r)),
+                off(self.c, lpLast(self.c))
+            );
             let ni = n as i64;
-            for i in [-ni - 2, -ni - 1, -ni, -ni / 2, -2, -1, 0, 1, ni / 2, ni - 1, ni, ni + 1] {
+            for i in [
+                -ni - 2,
+                -ni - 1,
+                -ni,
+                -ni / 2,
+                -2,
+                -1,
+                0,
+                1,
+                ni / 2,
+                ni - 1,
+                ni,
+                ni + 1,
+            ] {
                 let _ = self.seek(i);
             }
             // forward + backward iteration with lpGet (string form and int form)
@@ -394,14 +509,26 @@ impl Pair {
                 assert_eq!(sr.is_null(), sc.is_null());
                 assert_eq!(ir, ic);
                 if !sr.is_null() {
-                    assert_eq!(std::slice::from_raw_parts(sr, ir as usize), std::slice::from_raw_parts(sc, ic as usize));
+                    assert_eq!(
+                        std::slice::from_raw_parts(sr, ir as usize),
+                        std::slice::from_raw_parts(sc, ic as usize)
+                    );
                 }
                 let (mut b1, mut b2) = ([0u8; 21], [0u8; 21]);
-                let (s1, s2) = (rs::lp_get(pr, &mut ir, b1.as_mut_ptr()), lpGet(pc, &mut ic, b2.as_mut_ptr()));
+                let (s1, s2) = (
+                    rs::lp_get(pr, &mut ir, b1.as_mut_ptr()),
+                    lpGet(pc, &mut ic, b2.as_mut_ptr()),
+                );
                 assert_eq!(ir, ic);
-                assert_eq!(std::slice::from_raw_parts(s1, ir as usize), std::slice::from_raw_parts(s2, ic as usize));
+                assert_eq!(
+                    std::slice::from_raw_parts(s1, ir as usize),
+                    std::slice::from_raw_parts(s2, ic as usize)
+                );
                 let vb = probe.bytes();
-                assert_eq!(rs::lp_compare(pr, &vb), lpCompare(pc, vb.as_ptr(), vb.len() as u32) != 0);
+                assert_eq!(
+                    rs::lp_compare(pr, &vb),
+                    lpCompare(pc, vb.as_ptr(), vb.len() as u32) != 0
+                );
                 pr = rs::lp_next(self.r, pr);
                 pc = lpNext(self.c, pc);
                 assert_eq!(pr.is_null(), pc.is_null());
@@ -440,9 +567,19 @@ impl Pair {
             };
             assert!(rs::lp_validate_integrity(self.r, rbytes, Some(&mut cb_r)));
             let mut st = (0u32, 0u32);
-            assert!(lpValidateIntegrity(self.c, cbytes, Some(count_cb), &mut st as *mut _ as *mut c_void) != 0);
+            assert!(
+                lpValidateIntegrity(
+                    self.c,
+                    cbytes,
+                    Some(count_cb),
+                    &mut st as *mut _ as *mut c_void
+                ) != 0
+            );
             assert_eq!(cnt, st.0);
-            assert_eq!(rs::lp_safe_to_add(self.r, 12345), lpSafeToAdd(self.c, 12345) != 0);
+            assert_eq!(
+                rs::lp_safe_to_add(self.r, 12345),
+                lpSafeToAdd(self.c, 12345) != 0
+            );
         }
     }
 }
@@ -456,7 +593,11 @@ fn reset_traces() {
 
 fn check_trace(p: &Pair, what: &str) {
     if p.trace {
-        assert_eq!(rs::trace::take(), c_trace(), "allocation request sizes differ after {what}");
+        assert_eq!(
+            rs::trace::take(),
+            c_trace(),
+            "allocation request sizes differ after {what}"
+        );
     }
 }
 
@@ -471,7 +612,11 @@ fn run_ops(start: u8, cap: usize, ops: &[Op]) {
             reset_traces();
             pair.apply(op);
             // Probe with the op's value, and every 3rd time with the previous one.
-            let probe = if i % 3 == 2 { last.clone() } else { op.val.clone() };
+            let probe = if i % 3 == 2 {
+                last.clone()
+            } else {
+                op.val.clone()
+            };
             pair.verify(&probe, true);
             check_trace(&pair, &format!("op {i} {op:?}"));
             last = op.val.clone();
@@ -482,14 +627,42 @@ fn run_ops(start: u8, cap: usize, ops: &[Op]) {
 // ------------------------------------------------------------------ strategies
 
 const LENS: [usize; 41] = [
-    0, 1, 2, 5, 61, 62, 63, 64, 65, 66, 120, 123, 124, 125, 126, 127, 128, 129, 130, 4088, 4089, 4090,
-    4091, 4092, 4093, 4094, 4095, 4096, 4097, 4098, 16372, 16373, 16374, 16376, 16377, 16378, 16379,
-    16380, 16381, 16384, 20000,
+    0, 1, 2, 5, 61, 62, 63, 64, 65, 66, 120, 123, 124, 125, 126, 127, 128, 129, 130, 4088, 4089,
+    4090, 4091, 4092, 4093, 4094, 4095, 4096, 4097, 4098, 16372, 16373, 16374, 16376, 16377, 16378,
+    16379, 16380, 16381, 16384, 20000,
 ];
 const INTS: [i64; 31] = [
-    0, 1, -1, 126, 127, 128, 129, -127, -128, -4095, -4096, -4097, 4094, 4095, 4096, 32766, 32767, 32768,
-    -32767, -32768, -32769, 8388606, 8388607, 8388608, -8388608, -8388609, 2147483646, 2147483647,
-    2147483648, -2147483648, -2147483649,
+    0,
+    1,
+    -1,
+    126,
+    127,
+    128,
+    129,
+    -127,
+    -128,
+    -4095,
+    -4096,
+    -4097,
+    4094,
+    4095,
+    4096,
+    32766,
+    32767,
+    32768,
+    -32767,
+    -32768,
+    -32769,
+    8388606,
+    8388607,
+    8388608,
+    -8388608,
+    -8388609,
+    2147483646,
+    2147483647,
+    2147483648,
+    -2147483648,
+    -2147483649,
 ];
 
 fn val_strategy() -> impl Strategy<Value = Val> {
@@ -511,11 +684,19 @@ fn val_strategy() -> impl Strategy<Value = Val> {
 }
 
 fn op_strategy() -> impl Strategy<Value = Op> {
-    (0u8..22, any::<u64>(), any::<u64>(), val_strategy()).prop_map(|(kind, a, b, val)| Op { kind, a, b, val })
+    (0u8..22, any::<u64>(), any::<u64>(), val_strategy()).prop_map(|(kind, a, b, val)| Op {
+        kind,
+        a,
+        b,
+        val,
+    })
 }
 
 fn cases() -> u32 {
-    std::env::var("LP_PROPTEST_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000)
+    std::env::var("LP_PROPTEST_CASES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100_000)
 }
 
 proptest! {
@@ -561,7 +742,12 @@ fn validate_both(bytes: &[u8]) {
         let c = lpValidateIntegrity(b.as_mut_ptr(), b.len(), None, null_mut()) != 0;
         assert_eq!(r, c, "shallow validation differs on {bytes:?}");
         let r = rs::lp_validate_integrity(a.as_mut_ptr(), a.len(), Some(&mut cb_r));
-        let c = lpValidateIntegrity(b.as_mut_ptr(), b.len(), Some(count_cb), &mut st as *mut _ as *mut c_void) != 0;
+        let c = lpValidateIntegrity(
+            b.as_mut_ptr(),
+            b.len(),
+            Some(count_cb),
+            &mut st as *mut _ as *mut c_void,
+        ) != 0;
         assert_eq!(r, c, "deep validation differs on {bytes:?}");
         assert_eq!(cnt, st.0, "callback counts differ on {bytes:?}");
     }
@@ -632,7 +818,10 @@ fn fuzz_val(r: &mut Rng) -> Val {
         0 | 1 => Val::Int(INTS[(r.next() % INTS.len() as u64) as usize]),
         2 => Val::Int(r.next() as i64 >> (r.next() % 64)),
         3 => Val::Int((r.next() % 600) as i64 - 300),
-        4 | 5 => Val::Str(vec![b'a' + (r.next() % 26) as u8; LENS[(r.next() % 40) as usize]]),
+        4 | 5 => Val::Str(vec![
+            b'a' + (r.next() % 26) as u8;
+            LENS[(r.next() % 40) as usize]
+        ]),
         6 => Val::Str(vec![b'7'; (r.next() % 24) as usize]),
         _ => Val::Str((0..r.next() % 50).map(|_| r.next() as u8).collect()),
     }
@@ -642,7 +831,14 @@ fn fuzz_val(r: &mut Rng) -> Val {
 /// small lists every time and on larger lists every 16th op.
 #[test]
 fn fuzz_one_million_ops() {
-    let total: u64 = std::env::var("LP_FUZZ_OPS").ok().and_then(|s| s.parse().ok()).unwrap_or(if cfg!(debug_assertions) { 20_000 } else { 1_000_000 });
+    let total: u64 = std::env::var("LP_FUZZ_OPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if cfg!(debug_assertions) {
+            20_000
+        } else {
+            1_000_000
+        });
     let mut r = Rng(0x1234_5678_9ABC_DEF1);
     let mut pair = Pair::new(0, 0);
     let mut target = 200usize;
@@ -653,7 +849,11 @@ fn fuzz_one_million_ops() {
             // Grow towards `target`, then drain towards 0, forever.
             let n = pair.len();
             if i % 5000 == 0 {
-                target = if target > 100 { 0 } else { 100 + (r.next() % 3000) as usize };
+                target = if target > 100 {
+                    0
+                } else {
+                    100 + (r.next() % 3000) as usize
+                };
             }
             let grow = n < target || (n == 0);
             let kind = if grow {
@@ -661,11 +861,20 @@ fn fuzz_one_million_ops() {
             } else {
                 [11u8, 12, 13, 14, 15, 16, 17, 9, 10, 19, 20][(r.next() % 11) as usize]
             };
-            let op = Op { kind, a: r.next(), b: r.next(), val: fuzz_val(&mut r) };
+            let op = Op {
+                kind,
+                a: r.next(),
+                b: r.next(),
+                val: fuzz_val(&mut r),
+            };
             reset_traces();
             pair.apply(&op);
             let deep = pair.len() < 64 || i % 16 == 0;
-            let probe = if i % 3 == 0 { last.clone() } else { op.val.clone() };
+            let probe = if i % 3 == 0 {
+                last.clone()
+            } else {
+                op.val.clone()
+            };
             pair.verify(&probe, deep);
             check_trace(&pair, &format!("fuzz op {i} {op:?}"));
             last = op.val;
@@ -682,21 +891,32 @@ fn large_entries_at_backlen_thresholds() {
     let mut pair = Pair::new(0, 0);
     let probe = Val::Int(0);
     // entry = 5 (32-bit string header) + len, so len = threshold - 5.
-    let lens = [16378usize, 16379, 2_097_145, 2_097_146, 2_097_147, 2_097_148, 70_000];
+    let lens = [
+        16378usize, 16379, 2_097_145, 2_097_146, 2_097_147, 2_097_148, 70_000,
+    ];
     // SAFETY: owned live listpacks.
     unsafe {
         for &n in &lens {
             let s = vec![b'x'; n];
-            let (r, c) = (rs::lp_append(pair.r, &s), lpAppend(pair.c, s.as_ptr(), n as u32));
+            let (r, c) = (
+                rs::lp_append(pair.r, &s),
+                lpAppend(pair.c, s.as_ptr(), n as u32),
+            );
             pair.adopt(r, c, "append big");
             pair.verify(&probe, true);
-            let (r, c) = (rs::lp_prepend(pair.r, &s), lpPrepend(pair.c, s.as_ptr(), n as u32));
+            let (r, c) = (
+                rs::lp_prepend(pair.r, &s),
+                lpPrepend(pair.c, s.as_ptr(), n as u32),
+            );
             pair.adopt(r, c, "prepend big");
             pair.verify(&probe, false);
         }
         while pair.len() > 0 {
             let (pr, pc) = pair.seek((pair.len() / 2) as i64).unwrap();
-            let (r, c) = (rs::lp_delete(pair.r, pr, null_mut()), lpDelete(pair.c, pc, null_mut()));
+            let (r, c) = (
+                rs::lp_delete(pair.r, pr, null_mut()),
+                lpDelete(pair.c, pc, null_mut()),
+            );
             pair.adopt(r, c, "delete big");
             pair.verify(&probe, true);
         }
@@ -714,11 +934,17 @@ fn huge_entry_at_five_byte_backlen_threshold() {
     unsafe {
         for n in [268_435_450usize, 268_435_451] {
             let s = vec![b'h'; n];
-            let (r, c) = (rs::lp_append(pair.r, &s), lpAppend(pair.c, s.as_ptr(), n as u32));
+            let (r, c) = (
+                rs::lp_append(pair.r, &s),
+                lpAppend(pair.c, s.as_ptr(), n as u32),
+            );
             pair.adopt(r, c, "append huge");
             pair.verify(&probe, true);
             let (pr, pc) = pair.seek(-1).unwrap();
-            let (r, c) = (rs::lp_delete(pair.r, pr, null_mut()), lpDelete(pair.c, pc, null_mut()));
+            let (r, c) = (
+                rs::lp_delete(pair.r, pr, null_mut()),
+                lpDelete(pair.c, pc, null_mut()),
+            );
             pair.adopt(r, c, "delete huge");
             pair.verify(&probe, true);
         }
@@ -732,11 +958,29 @@ fn safe_to_add_matches() {
     let pair = Pair::new(0, 0);
     // SAFETY: owned live listpacks.
     unsafe {
-        for add in [0usize, 1, 1 << 29, (1 << 30) - 7, (1 << 30) - 6, 1 << 30, usize::MAX >> 4] {
-            assert_eq!(rs::lp_safe_to_add(pair.r, add), lpSafeToAdd(pair.c, add) != 0, "{add}");
+        for add in [
+            0usize,
+            1,
+            1 << 29,
+            (1 << 30) - 7,
+            (1 << 30) - 6,
+            1 << 30,
+            usize::MAX >> 4,
+        ] {
+            assert_eq!(
+                rs::lp_safe_to_add(pair.r, add),
+                lpSafeToAdd(pair.c, add) != 0,
+                "{add}"
+            );
         }
-        assert_eq!(rs::lp_safe_to_add(null_mut(), 1 << 30), lpSafeToAdd(null_mut(), 1 << 30) != 0);
-        assert_eq!(rs::lp_estimate_bytes_repeated_integer(-300, 77), lpEstimateBytesRepeatedInteger(-300, 77));
+        assert_eq!(
+            rs::lp_safe_to_add(null_mut(), 1 << 30),
+            lpSafeToAdd(null_mut(), 1 << 30) != 0
+        );
+        assert_eq!(
+            rs::lp_estimate_bytes_repeated_integer(-300, 77),
+            lpEstimateBytesRepeatedInteger(-300, 77)
+        );
     }
 }
 
@@ -752,7 +996,10 @@ fn entry_eq(r: &ListpackEntry, c: &CEntry) {
         assert_eq!(r.slen, c.slen);
         // SAFETY: both point at `slen` bytes inside their live listpacks.
         unsafe {
-            assert_eq!(std::slice::from_raw_parts(r.sval, r.slen as usize), std::slice::from_raw_parts(c.sval, c.slen as usize));
+            assert_eq!(
+                std::slice::from_raw_parts(r.sval, r.slen as usize),
+                std::slice::from_raw_parts(c.sval, c.slen as usize)
+            );
         }
     }
 }

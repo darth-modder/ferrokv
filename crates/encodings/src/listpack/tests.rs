@@ -56,7 +56,11 @@ impl Lp {
                 n += 1;
                 true
             };
-            assert!(lp_validate_integrity(self.0, self.bytes().len(), Some(&mut cb)));
+            assert!(lp_validate_integrity(
+                self.0,
+                self.bytes().len(),
+                Some(&mut cb)
+            ));
             assert_eq!(n, model.len());
             // Exact growth: the allocation is exactly the used bytes (system allocator model).
             #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
@@ -85,8 +89,28 @@ impl Rng {
 }
 
 const BOUNDARY_INTS: [i64; 22] = [
-    0, 1, 127, 128, -1, -4096, -4097, 4095, 4096, 32767, 32768, -32768, -32769, 8388607, 8388608,
-    -8388608, -8388609, 2147483647, 2147483648, -2147483648, -2147483649, i64::MAX,
+    0,
+    1,
+    127,
+    128,
+    -1,
+    -4096,
+    -4097,
+    4095,
+    4096,
+    32767,
+    32768,
+    -32768,
+    -32769,
+    8388607,
+    8388608,
+    -8388608,
+    -8388609,
+    2147483647,
+    2147483648,
+    -2147483648,
+    -2147483649,
+    i64::MAX,
 ];
 
 fn gen_value(r: &mut Rng) -> Vec<u8> {
@@ -94,13 +118,23 @@ fn gen_value(r: &mut Rng) -> Vec<u8> {
         0 => BOUNDARY_INTS[r.below(22) as usize].to_string().into_bytes(),
         1 => (r.next() as i64).to_string().into_bytes(),
         2 => {
-            let lens = [0usize, 1, 2, 62, 63, 64, 65, 125, 126, 127, 128, 4094, 4095, 4096, 4097];
+            let lens = [
+                0usize, 1, 2, 62, 63, 64, 65, 125, 126, 127, 128, 4094, 4095, 4096, 4097,
+            ];
             let n = lens[r.below(lens.len() as u64) as usize];
             vec![b'a' + r.below(26) as u8; n]
         }
         3 => {
             // Integer-looking strings that must stay strings.
-            let c = [&b"007"[..], b"-0", b"+5", b" 1", b"9223372036854775808", b"1.5", b""];
+            let c = [
+                &b"007"[..],
+                b"-0",
+                b"+5",
+                b" 1",
+                b"9223372036854775808",
+                b"1.5",
+                b"",
+            ];
             c[r.below(7) as usize].to_vec()
         }
         4 => (i64::MIN).to_string().into_bytes(),
@@ -137,7 +171,9 @@ fn known_vectors() {
     // 7bit(1)+bl(1): 01 01 | 6bit str "ab": 82 61 62 | bl 03 | -1 as 13bit: DF FF | bl 02
     assert_eq!(
         lp.bytes(),
-        &[16, 0, 0, 0, 3, 0, 0x01, 0x01, 0x82, b'a', b'b', 0x03, 0xDF, 0xFF, 0x02, 0xFF]
+        &[
+            16, 0, 0, 0, 3, 0, 0x01, 0x01, 0x82, b'a', b'b', 0x03, 0xDF, 0xFF, 0x02, 0xFF
+        ]
     );
 }
 
@@ -147,8 +183,20 @@ fn string2ll_cases() {
     assert_eq!(string2ll(b"-1"), Some(-1));
     assert_eq!(string2ll(b"9223372036854775807"), Some(i64::MAX));
     assert_eq!(string2ll(b"-9223372036854775808"), Some(i64::MIN));
-    for bad in [&b""[..], b"-", b"-0", b"00", b"01", b"+1", b" 1", b"1 ", b"9223372036854775808",
-        b"-9223372036854775809", b"123456789012345678901", b"1a"] {
+    for bad in [
+        &b""[..],
+        b"-",
+        b"-0",
+        b"00",
+        b"01",
+        b"+1",
+        b" 1",
+        b"1 ",
+        b"9223372036854775808",
+        b"-9223372036854775809",
+        b"123456789012345678901",
+        b"1a",
+    ] {
         assert_eq!(string2ll(bad), None, "{bad:?}");
     }
 }
@@ -291,7 +339,10 @@ fn find_with_skip_and_integers() {
 #[test]
 fn big_entries_and_backlen_boundaries() {
     // Entry sizes around the backlen thresholds 127/128 and 16383/16384.
-    let sizes = [60usize, 61, 62, 63, 64, 125, 126, 4090, 4091, 4092, 4093, 4094, 4095, 4096, 16372, 16373, 16378, 16379, 16380, 16384];
+    let sizes = [
+        60usize, 61, 62, 63, 64, 125, 126, 4090, 4091, 4092, 4093, 4094, 4095, 4096, 16372, 16373,
+        16378, 16379, 16380, 16384,
+    ];
     let mut lp = Lp::new();
     let mut model = Vec::new();
     for &n in &sizes {
@@ -430,7 +481,8 @@ fn validate_rejects_corruption_without_ub() {
                     *b.last_mut().unwrap() = LP_EOF;
                 }
                 _ => {
-                    let i = LP_HDR_SIZE + r.below(b.len() as u64) as usize % (b.len() - LP_HDR_SIZE);
+                    let i =
+                        LP_HDR_SIZE + r.below(b.len() as u64) as usize % (b.len() - LP_HDR_SIZE);
                     b[i] = [0xF0, 0xF4, 0xE0, 0xFF, 0xF5, 0x80][r.below(6) as usize];
                 }
             }
@@ -452,7 +504,9 @@ fn validate_rejects_corruption_without_ub() {
         }
     }
     // Specific traps: a 32-bit string length far beyond the buffer; a backlen chain.
-    let mut t = vec![14, 0, 0, 0, 1, 0, 0xF0, 0xFF, 0xFF, 0xFF, 0xFF, 0x05, 0xFF, 0xFF];
+    let mut t = vec![
+        14, 0, 0, 0, 1, 0, 0xF0, 0xFF, 0xFF, 0xFF, 0xFF, 0x05, 0xFF, 0xFF,
+    ];
     let tl = t.len() as u32;
     t[..4].copy_from_slice(&tl.to_le_bytes());
     assert!(!validate(&mut t));

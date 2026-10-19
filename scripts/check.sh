@@ -17,6 +17,8 @@ timeout 1200 cargo clippy -p keyspace --all-targets --features jemalloc -- -D wa
 step "clippy (mimalloc)"
 timeout 1200 cargo clippy -p keyspace --all-targets --features mimalloc -- -D warnings
 step "nextest (release, workspace)"
+# Includes crates/encodings: listpack unit tests, the differential tests against Valkey's C
+# listpack.c (vendored oracle, compiled for tests only; skipped on Windows) and the 1M-op fuzz.
 timeout 2400 cargo nextest run --workspace --release
 step "nextest (release, snapshot-thread)"
 timeout 2400 cargo nextest run --workspace --release --features snapshot-thread
@@ -39,4 +41,6 @@ step "miri (keyspace, snapshot-thread two-thread tests, 64 seeds)"
 # Many seeds with a high preemption rate explore far more schedules than the default one.
 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" \
   timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread
+step "miri (encodings, unit tests only; the C oracle tests are cfg'd out under Miri)"
+MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p encodings --lib
 echo; echo "check.sh: ALL PASSED"

@@ -865,12 +865,7 @@ pub unsafe fn lp_value<'a>(p: *mut u8) -> Value<'a> {
 }
 
 /// Port of valkey-9.1.2 listpack.c:lpFind. Null when not found.
-pub unsafe fn lp_find(
-    lp: *mut u8,
-    mut p: *mut u8,
-    s: &[u8],
-    skip: u32,
-) -> *mut u8 {
+pub unsafe fn lp_find(lp: *mut u8, mut p: *mut u8, s: &[u8], skip: u32) -> *mut u8 {
     // port of valkey-9.1.2 listpack.c:lpFind
     let slen = s.len() as u32;
     let mut skipcnt: u32 = 0;
@@ -891,9 +886,7 @@ pub unsafe fn lp_find(
                         addr(p) >= addr(lp) + LP_HDR_SIZE
                             && addr(p) + (entry_size as usize) < addr(lp) + lp_bytes
                     );
-                    if slen as i64 == ll
-                        && std::slice::from_raw_parts(value, slen as usize) == s
-                    {
+                    if slen as i64 == ll && std::slice::from_raw_parts(value, slen as usize) == s {
                         return p;
                     }
                 } else {
@@ -1100,7 +1093,17 @@ pub unsafe fn lp_insert_integer(
     let mut intenc = [0u8; LP_MAX_INT_ENCODING_LEN];
     let enclen = lp_encode_integer_get_type(lval, &mut intenc);
     // SAFETY: forwarded contract; `intenc` holds `enclen` bytes.
-    unsafe { lp_insert(lp, ptr::null(), intenc.as_ptr(), enclen as u32, p, where_, newp) }
+    unsafe {
+        lp_insert(
+            lp,
+            ptr::null(),
+            intenc.as_ptr(),
+            enclen as u32,
+            p,
+            where_,
+            newp,
+        )
+    }
 }
 
 /// Port of valkey-9.1.2 listpack.c:lpPrepend.
@@ -1173,11 +1176,7 @@ pub unsafe fn lp_delete(lp: *mut u8, p: *mut u8, newp: *mut *mut u8) -> *mut u8 
 }
 
 /// Port of valkey-9.1.2 listpack.c:lpDeleteRangeWithEntry.
-pub unsafe fn lp_delete_range_with_entry(
-    lp: *mut u8,
-    p: &mut *mut u8,
-    mut num: u64,
-) -> *mut u8 {
+pub unsafe fn lp_delete_range_with_entry(lp: *mut u8, p: &mut *mut u8, mut num: u64) -> *mut u8 {
     // port of valkey-9.1.2 listpack.c:lpDeleteRangeWithEntry
     // SAFETY: `*p` is an entry of `lp`; every skip is bounded by the EOF check, and the memmove
     // stays inside the block.
@@ -1475,7 +1474,9 @@ pub unsafe fn lp_validate_next(lp: *mut u8, pp: &mut *mut u8, lpbytes: usize) ->
         let mut entrylen = lp_current_encoded_size_unsafe(p) as u64;
         let encoded_backlen = lp_encode_backlen(ptr::null_mut(), entrylen) as u64;
         entrylen += encoded_backlen;
-        if out(addr(p).wrapping_add(entrylen as usize)) || (addr(p) as u64).wrapping_add(entrylen) < addr(p) as u64 {
+        if out(addr(p).wrapping_add(entrylen as usize))
+            || (addr(p) as u64).wrapping_add(entrylen) < addr(p) as u64
+        {
             return false;
         }
         let np = p.add(entrylen as usize);
@@ -1646,9 +1647,8 @@ pub unsafe fn lp_random_pairs(
             // Valkey reads picks[0] here (undefined); nothing to pick.
             return;
         }
-        let mut picks: Vec<(u32, u32)> = (0..count)
-            .map(|i| ((rand() % total_size) * 2, i))
-            .collect();
+        let mut picks: Vec<(u32, u32)> =
+            (0..count).map(|i| ((rand() % total_size) * 2, i)).collect();
         picks.sort_by_key(|k| k.0);
         let mut lpindex = picks[0].0;
         let mut pickindex = 0usize;
@@ -1729,7 +1729,7 @@ pub unsafe fn lp_next_random(
     unsafe {
         let total_size = lp_length(lp) as u32;
         while i < total_size && !p.is_null() {
-            if even_only && i % 2 != 0 {
+            if even_only && !i.is_multiple_of(2) {
                 p = lp_next(lp, p);
                 i += 1;
                 continue;

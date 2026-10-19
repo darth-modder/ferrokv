@@ -16,6 +16,16 @@ tests=(
   flush_or_swapdb_during_bgsave_leaves_last_bgsave_status_unchanged
   unrequested_snapshot_failure_still_sets_status_err
   end_thread_snapshot_before_scan_done_refuses_and_keeps_state
+  random_ops_match_model
+  validate_rejects_corruption_without_ub
+  numele_unknown_over_65535
+  sequences_from_empty_are_byte_identical
+  sequences_across_the_count_sentinel
+  sequences_with_preallocated_capacity
+  corrupted_listpacks_validate_identically
+  random_selection_matches_with_same_seed
+  large_entries_at_backlen_thresholds
+  fuzz_one_million_ops
 )
 rc=0
 : > "$out"
