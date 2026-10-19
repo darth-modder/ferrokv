@@ -98,6 +98,10 @@ impl Server {
         if self.snapshot.is_some() {
             return Err(io::Error::other("Background save already in progress"));
         }
+        // port of valkey-9.1.2 rdb.c:rdbSaveBackground (stat_rdb_saves is incremented when
+        // the save starts, after the active-child check and before the fork, so a save that
+        // is later killed or fails still counts)
+        self.rdb_saves += 1;
         let filename = self
             .config
             .get(b"dbfilename".as_slice())
@@ -282,7 +286,6 @@ impl Server {
             self.rdb_last_bgsave_ok = ok;
             if ok {
                 self.rdb_last_save_time = unix_ms() / 1000;
-                self.rdb_saves += 1;
                 self.rdb_changes_since_last_save = self
                     .rdb_changes_since_last_save
                     .saturating_sub(run.changes_at_start);
@@ -320,6 +323,16 @@ impl Server {
     /// Called after FLUSHALL, FLUSHDB or SWAPDB with `snapshot_aborted()` as it was before:
     /// a snapshot that this command aborted counts as killed, not as failed.
     // port of valkey-9.1.2 db.c:flushAllDataAndResetRDB (killRDBChild)
+    //
+    // deviation from valkey-9.1.2 db.c:810-812, db.c:831-850 and db.c:1844: only FLUSHALL
+    // kills a running BGSAVE child in Valkey. FLUSHDB and SWAPDB leave the fork running,
+    // and its save completes with the pre-command data (status ok, lastsave and dirty
+    // updated). Here the traversal cannot survive either command (they free or swap the
+    // tables it walks), so they abort the save too. We mark it killed, not failed, so
+    // INFO keeps the previous status, last save time and dirty count; reporting `ok`
+    // would claim a durable save of data that was never written. Also not ported:
+    // FLUSHALL's synchronous rdbSave when save params are set (db.c:814-818); FerroKV has
+    // no `save` config yet, so that is P1 work (see PORT-MAP.md).
     pub(super) fn note_snapshot_killed_by_command(&mut self, aborted_before: bool) {
         if !aborted_before
             && self.snapshot_aborted()

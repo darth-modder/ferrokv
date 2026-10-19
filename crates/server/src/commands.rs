@@ -5236,7 +5236,9 @@ mod snapshot_kill_tests {
                         .info_persistence()
                         .contains(&format!("rdb_last_bgsave_status:{status}\r\n"))
                 );
-                assert_eq!(server.rdb_saves, 0, "a killed save is not a completed save");
+                // port of valkey-9.1.2 rdb.c:rdbSaveBackground: stat_rdb_saves counts the save
+                // at BGSAVE start, so the killed save is still counted once.
+                assert_eq!(server.rdb_saves, 1, "rdb_saves counts at BGSAVE start");
                 std::fs::remove_dir_all(dir).unwrap();
             }
         }

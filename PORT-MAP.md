@@ -67,3 +67,16 @@ citations exist yet, so no row is `yes`.)
   incremental rehash, on a redesigned (scheme C) ownership/versioning layer.
 - The P1 rows are listed so the map doubles as the upgrade checklist for new
   Valkey releases.
+
+## Known deviations from valkey-9.1.2
+
+- **BGSAVE vs FLUSHDB / SWAPDB / FLUSHALL** (`crates/server/src/snapshot.rs`,
+  `note_snapshot_killed_by_command`). Valkey kills a running RDB child only for FLUSHALL
+  (`db.c:flushAllDataAndResetRDB`); FLUSHDB and SWAPDB let it finish with the old data and
+  report `rdb_last_bgsave_status:ok`. FerroKV's traversal cannot survive either command, so
+  all three abort the save and mark it killed: status, last save time and dirty count stay
+  unchanged and `rdb_saves` still counts the start (`rdb.c:rdbSaveBackground`). INFO differs
+  from Valkey for FLUSHDB/SWAPDB only (no `ok`, no new `rdb_last_save_time`), because no
+  dump of the old data exists to report.
+- **FLUSHALL with save params** saves synchronously in Valkey (`db.c:814-818`). FerroKV has
+  no `save` configuration yet, so this is not ported (P1, with the `save` config).
