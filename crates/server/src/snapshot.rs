@@ -35,6 +35,16 @@ const SLICE_BUCKETS: usize = usize::MAX;
 /// A busy event-loop iteration runs at most this many slices (each at most `snapshot-slice-us`).
 const MAX_SLICES_PER_TICK: usize = 4;
 
+#[cfg(feature = "snapshot-thread")]
+fn counters_of(control: &ThreadControl) -> [u64; 4] {
+    [
+        control.sync_records(),
+        control.limit_waits(),
+        control.limit_wait_max_us(),
+        control.retired_peak_bytes() as u64,
+    ]
+}
+
 /// The progress floor: true while less than `pct` percent of the elapsed time went to traversal.
 pub(super) fn floor_due(traversal_ns: u64, elapsed_ns: u64, pct: u64) -> bool {
     u128::from(traversal_ns) * 100 < u128::from(elapsed_ns) * u128::from(pct)
@@ -101,6 +111,7 @@ impl Server {
                 dbs.push(index as u32);
             }
         }
+        self.snapshot_counters = [0; 4];
         #[cfg(feature = "snapshot-thread")]
         {
             let (sink, handle) = writer_rdb_thread(path, 8 * 1024 * 1024, counts)?;
@@ -193,6 +204,7 @@ impl Server {
             }
             if thread.is_finished() {
                 let thread = run.thread.take().expect("finished traversal thread");
+                self.snapshot_counters = counters_of(thread.control());
                 if thread.join().is_err() {
                     run.cancelled.set(true);
                 }
@@ -298,6 +310,15 @@ impl Server {
                 .as_ref()
                 .and_then(|r| r.handle.as_ref())
                 .map_or(0, |h| h.written_bytes() as u64)
+    }
+    /// Traversal counters of the running BGSAVE (live) or the last one (kept at its end);
+    /// all zero before the first BGSAVE and without the `snapshot-thread` feature.
+    pub(super) fn snapshot_counters(&self) -> [u64; 4] {
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(thread) = self.snapshot.as_ref().and_then(|r| r.thread.as_ref()) {
+            return counters_of(thread.control());
+        }
+        self.snapshot_counters
     }
     pub(super) fn snapshot_total(&self) -> usize {
         self.snapshot.as_ref().map_or(0, |r| r.total)

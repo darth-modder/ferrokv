@@ -136,6 +136,9 @@ struct Server {
     snapshot_min_duty_pct: u64,
     snapshot_backpressure_skipped_ticks: u64,
     snapshot_writer_bytes_done: u64,
+    /// FerroKV-specific counters of the last (or running) BGSAVE traversal, reset when a
+    /// BGSAVE starts: synchronous records, limit waits, longest wait in us, retired peak bytes.
+    snapshot_counters: [u64; 4],
     rdb_last_save_time: i64,
     rdb_last_bgsave_ok: bool,
     rdb_last_bgsave_time_sec: i64,
@@ -942,6 +945,79 @@ mod tests {
         let info = server.info_persistence();
         assert!(info.contains("snapshot_backpressure_skipped_ticks:0\r\n"));
         assert!(info.contains("snapshot_writer_bytes:0\r\n"));
+        for field in [
+            "snapshot_sync_records:0\r\n",
+            "snapshot_limit_waits:0\r\n",
+            "snapshot_limit_wait_max_us:0\r\n",
+            "snapshot_retired_peak_bytes:0\r\n",
+        ] {
+            assert!(
+                info.contains(field),
+                "{field} missing from INFO persistence"
+            );
+        }
+    }
+
+    #[cfg(feature = "snapshot-thread")]
+    fn info_field(server: &Server, name: &str) -> u64 {
+        let info = server.info_persistence();
+        let prefix = format!("{name}:");
+        info.lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
+            .unwrap_or_else(|| panic!("{name} missing"))
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[cfg(feature = "snapshot-thread")]
+    fn finish_bgsave(server: &mut Server) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while server.snapshot.is_some() && Instant::now() < deadline {
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert!(server.snapshot.is_none(), "BGSAVE did not finish");
+    }
+
+    /// A 9 MiB value overwritten right after BGSAVE starts is retired over the 8 MiB limit,
+    /// so the executor records it itself (scheme C) and waits for the reader. The counters
+    /// show that, and the next BGSAVE start resets them.
+    #[cfg(feature = "snapshot-thread")]
+    #[test]
+    fn info_reports_snapshot_traversal_counters_and_resets_them_at_bgsave_start() {
+        let mut server = Server::new();
+        let dir = std::env::temp_dir().join(format!("ferrokv-rdb-counters-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        server.snapshot_dir = dir.clone();
+        let big = vec![b'x'; 9 * 1024 * 1024];
+        let mut seen = false;
+        // The reader may win the race to the key; retry until the executor does once.
+        for _ in 0..50 {
+            server.store.db(0).unwrap().set(b"big", &big, None);
+            server.start_bgsave().unwrap();
+            server.store.db(0).unwrap().set(b"big", b"small", None);
+            finish_bgsave(&mut server);
+            if info_field(&server, "snapshot_sync_records") > 0 {
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "the executor never beat the reader to the 9 MiB key");
+        assert!(info_field(&server, "snapshot_limit_waits") >= 1);
+        assert!(info_field(&server, "snapshot_retired_peak_bytes") >= 9 * 1024 * 1024);
+        // Not reset at the end of the run, but reset when the next BGSAVE starts.
+        server.start_bgsave().unwrap();
+        for field in [
+            "snapshot_sync_records",
+            "snapshot_limit_waits",
+            "snapshot_limit_wait_max_us",
+            "snapshot_retired_peak_bytes",
+        ] {
+            assert_eq!(info_field(&server, field), 0, "{field} not reset");
+        }
+        finish_bgsave(&mut server);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
