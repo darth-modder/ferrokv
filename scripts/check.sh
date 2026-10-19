@@ -24,6 +24,15 @@ step "nextest (release, snapshot-thread)"
 timeout 2400 cargo nextest run --workspace --release --features snapshot-thread
 step "nextest (release, jemalloc)"
 timeout 2400 cargo nextest run -p keyspace --release --features jemalloc
+step "nextest (encodings, jemalloc)"
+# Size-class path: the listpack queries the block's size class, so the test binaries install
+# AccountedAllocator as the global allocator. Blobs are compared with the C oracle; request
+# traces are off because in-class growth skips realloc.
+timeout 2400 cargo nextest run -p encodings --release --features jemalloc
+step "nextest (encodings, mimalloc)"
+timeout 2400 cargo nextest run -p encodings --release --features mimalloc
+step "nextest (alloc-acct guard, debug, jemalloc)"
+timeout 1200 cargo nextest run -p alloc-acct --features jemalloc
 step "nextest (debug, snapshot-thread)"
 # The release runs compile out debug_assert!, so run the thread snapshot tests once in the
 # debug profile to execute the debug-only invariants natively.

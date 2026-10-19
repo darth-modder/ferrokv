@@ -4,3 +4,10 @@
 //! are raw byte blobs addressed by a bare pointer (no Box/Vec wrapper) that grow by exact
 //! `realloc`, exactly as Valkey does. Every `unsafe` block carries a `// SAFETY:` comment.
 pub mod listpack;
+
+// With a size-class allocator the listpack asks the allocator for the size class of its block
+// (`alloc_acct::block_usable_size`), which is only sound when that allocator really is the
+// global one. Test binaries therefore install it (Miri uses the system allocator).
+#[cfg(all(test, any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
+#[global_allocator]
+static TEST_ALLOC: alloc_acct::AccountedAllocator = alloc_acct::AccountedAllocator;

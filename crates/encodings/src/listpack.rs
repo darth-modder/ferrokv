@@ -102,6 +102,7 @@ fn layout(n: usize) -> Layout {
 
 /// `lp_malloc`. Null on out of memory.
 unsafe fn lp_malloc(sz: usize) -> *mut u8 {
+    alloc_acct::require_accounted_global_allocator();
     #[cfg(feature = "c-oracle")]
     trace::push(sz);
     // SAFETY: the layout has non-zero size.

@@ -110,6 +110,11 @@ unsafe extern "C" fn count_cb(_p: *mut u8, head: c_uint, ud: *mut c_void) -> c_i
 
 // ------------------------------------------------------------------ pair under test
 
+/// Request-size traces are comparable only with the system allocator: a size-class allocator
+/// skips the realloc when a block grows inside its class (as Valkey's jemalloc build does),
+/// while the C oracle here always uses plain malloc/realloc. Blobs are still compared.
+const TRACE: bool = cfg!(not(any(feature = "jemalloc", feature = "mimalloc")));
+
 struct Pair {
     r: *mut u8,
     c: *mut u8,
@@ -182,7 +187,7 @@ impl Pair {
                     Pair {
                         r: rs::lp_dup(rb),
                         c: lpDup(cb),
-                        trace: true,
+                        trace: TRACE,
                     }
                 }
                 2 => {
@@ -198,7 +203,7 @@ impl Pair {
                     Pair {
                         r: rs::lp_new(0),
                         c: lpNew(0),
-                        trace: true,
+                        trace: TRACE,
                     }
                 }
             }
@@ -1076,3 +1081,9 @@ proptest! {
         }
     }
 }
+
+// Size-class allocators (jemalloc/mimalloc features): the listpack queries the block's size
+// class, so AccountedAllocator must be this binary's global allocator.
+#[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
+#[global_allocator]
+static TEST_ALLOC: alloc_acct::AccountedAllocator = alloc_acct::AccountedAllocator;
