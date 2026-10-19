@@ -110,6 +110,14 @@ pub struct ThreadControl {
     pub(crate) drain_gap_entered: AtomicBool,
     #[cfg(test)]
     pub(crate) drain_gap_ms: AtomicU64,
+    /// Test hook for review 4: as the drain-gap hook, but it sleeps just before the drain
+    /// takes the queues, so the test can retire entries while the drain is about to start.
+    #[cfg(test)]
+    pub(crate) drain_take_armed: AtomicBool,
+    #[cfg(test)]
+    pub(crate) drain_take_entered: AtomicBool,
+    #[cfg(test)]
+    pub(crate) drain_take_ms: AtomicU64,
     sync_records: AtomicU64,
     limit_waits: AtomicU64,
     limit_wait_max_us: AtomicU64,
@@ -150,6 +158,12 @@ impl ThreadControl {
             drain_gap_entered: AtomicBool::new(false),
             #[cfg(test)]
             drain_gap_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            drain_take_armed: AtomicBool::new(false),
+            #[cfg(test)]
+            drain_take_entered: AtomicBool::new(false),
+            #[cfg(test)]
+            drain_take_ms: AtomicU64::new(0),
             sync_records: AtomicU64::new(0),
             limit_waits: AtomicU64::new(0),
             limit_wait_max_us: AtomicU64::new(0),
@@ -214,7 +228,9 @@ impl ThreadControl {
     /// limit, i.e. at `retired + bytes >= limit`, deliberately the same comparison as
     /// [`over_limit`](Self::over_limit). The invariant this buys: an unvisited (`pending`)
     /// retire only happens while `retired + bytes < limit`, so `pending` alone stays below
-    /// the limit and any state with `retired >= limit` has freeable `done` bytes. With `>`
+    /// the limit and any state with `retired >= limit` has freeable `done` bytes, either in
+    /// `queue.done` (for `free_recorded`) or at the front of the drain's batch (the drain
+    /// takes `done` first, so it frees those before it can block on output). With `>`
     /// here, unvisited entries could fill `pending` to exactly the limit, the executor
     /// would wait with nothing `free_recorded` may release, and the wait would last as
     /// long as the disk stall (review 3, H1). `>=` costs at most one extra sync record.
@@ -346,7 +362,10 @@ impl ThreadControl {
             // retirement, so the preimage is already in the stream and `serialize` would
             // skip them; nothing needs to read them again. (d) The reader remains the
             // sole freer; the executor never touches retired entries. The exactly-once
-            // argument (record + mark under the sink lock) is unchanged.
+            // argument (record + mark under the sink lock) is unchanged, including with the drain
+            // taking `done` before `pending`: an entry is in exactly one of the queues or the
+            // drain's batch, the take is atomic under the retire lock, and this function
+            // only frees what is still in `queue.done`.
             #[cfg(test)]
             let held_before = held.len();
             if !held.is_empty() {
@@ -405,16 +424,32 @@ impl ThreadControl {
         }
     }
 
+    #[cfg(test)]
+    fn run_drain_take_hook(&self) {
+        if self.drain_take_armed.swap(false, Ordering::SeqCst) {
+            self.drain_take_entered.store(true, Ordering::SeqCst);
+            thread::sleep(std::time::Duration::from_millis(
+                self.drain_take_ms.load(Ordering::SeqCst),
+            ));
+        }
+    }
+
     fn drain(&self) {
         #[cfg(test)]
         assert!(
             !self.inject_drain_panic.load(Ordering::SeqCst),
             "injected reader death"
         );
+        #[cfg(test)]
+        self.run_drain_take_hook();
+        // `done` goes first: those entries need no output, so they are freed at the front
+        // of the batch before the reader can block on an unvisited one behind them. Taking
+        // `pending` first would hide `done` bytes from `free_recorded` while the drain
+        // waits on the output (review 4).
         let batch = {
             let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-            let mut batch = std::mem::take(&mut queue.pending);
-            batch.append(&mut queue.done);
+            let mut batch = std::mem::take(&mut queue.done);
+            batch.append(&mut queue.pending);
             batch
         };
         // If serialization panics, the guard still owns the unprocessed entries and frees

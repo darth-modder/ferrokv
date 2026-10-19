@@ -1630,6 +1630,75 @@ mod thread_snapshot_tests {
         );
     }
 
+    /// Review 4: a crossing retire (scheme C, `done`) queued after the unvisited ones must
+    /// not sit behind them in the drain's batch. The hook holds the drain just before it
+    /// takes the queues; the output then stalls for 1.5 s. The drain must free the `done`
+    /// entry first, so the executor waits for the hook only and not for the output.
+    #[cfg(not(miri))]
+    #[test]
+    fn drain_frees_done_entries_before_blocking_on_unvisited_ones() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const HOOK_MS: u64 = 300;
+        let mut probe = Db::new();
+        probe.set(b"k00000", &vec![b'o'; 1024], None);
+        let a = probe.memory().entry;
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let stalled = Arc::new(AtomicBool::new(true));
+        let control = snapshot_thread::ThreadControl::with_limit(
+            Box::new(MemcpySink {
+                records: records.clone(),
+                stalled: stalled.clone(),
+            }),
+            10 * a + a / 2,
+        );
+        let mut db = Db::new();
+        let old = vec![b'o'; 1024];
+        let n = 2000;
+        for i in 0..n {
+            db.set(format!("k{i:05}").as_bytes(), &old, None);
+        }
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Ten pending preimages: under the limit, so no synchronous record.
+        for i in 0..10 {
+            db.set(format!("k{:05}", n - 1 - i).as_bytes(), b"new", None);
+        }
+        assert_eq!(control.sync_records(), 0);
+        control.drain_take_ms.store(HOOK_MS, Ordering::SeqCst);
+        control.drain_take_armed.store(true, Ordering::SeqCst);
+        stalled.store(false, Ordering::Release);
+        while !control.drain_take_entered.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        stalled.store(true, Ordering::Release);
+        let releaser = {
+            let stalled = stalled.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                stalled.store(false, Ordering::Release);
+            })
+        };
+        // The eleventh retire reaches the limit: recorded synchronously, queued as `done`,
+        // and the executor then waits for retired bytes to fall below the limit.
+        let t = std::time::Instant::now();
+        db.set(format!("k{:05}", n - 11).as_bytes(), b"new", None);
+        let took = t.elapsed();
+        assert_eq!(control.sync_records(), 1);
+        releaser.join().unwrap();
+        while !reader.is_scan_done() {
+            std::thread::yield_now();
+        }
+        db.end_thread_snapshot();
+        reader.stop();
+        reader.join().unwrap();
+        assert_eq!(records.lock().unwrap().len(), n);
+        assert!(
+            took < std::time::Duration::from_millis(HOOK_MS + 250),
+            "set() blocked {took:?}; the hook alone is {HOOK_MS} ms"
+        );
+    }
+
     /// Ending access under a live reader would free its memory: it must refuse, leave the
     /// snapshot intact, and work once the scan is done.
     #[test]
