@@ -187,6 +187,15 @@ impl Db {
     }
     #[cfg(feature = "snapshot-thread")]
     pub fn end_thread_snapshot(&mut self) {
+        // Ending access frees the sequence side arrays and unpauses compaction, which a
+        // live reader still uses. Refuse before touching anything, so the reader's memory
+        // stays valid; callers wait for `is_scan_done` (or `abort_thread_snapshot`).
+        if let Some(snapshot) = &self.thread_snapshot {
+            assert!(
+                snapshot.control.is_scan_done(),
+                "end_thread_snapshot called before the snapshot scan is done"
+            );
+        }
         if let Some(snapshot) = self.thread_snapshot.take() {
             self.keys.end_snapshot_access();
             self.expires.pause -= 1;
@@ -1469,6 +1478,31 @@ mod thread_snapshot_tests {
             "the burst must hit the limit path ({waits} waits, {syncs} syncs)"
         );
         assert!(wait_us < 50_000, "wait_below_limit blocked {wait_us} us");
+    }
+
+    /// Ending access under a live reader would free its memory: it must refuse, leave the
+    /// snapshot intact, and work once the scan is done.
+    #[test]
+    fn end_thread_snapshot_before_scan_done_refuses_and_keeps_state() {
+        let control = snapshot_thread::ThreadControl::new(Box::new(Records(Arc::new(Mutex::new(
+            Vec::new(),
+        )))));
+        let mut db = Db::new();
+        db.set(b"k", b"v", None);
+        let _view = db.start_thread_snapshot(control.clone());
+        assert!(!control.is_scan_done());
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            db.end_thread_snapshot();
+        }));
+        assert!(refused.is_err(), "ending before scan_done must panic");
+        assert!(
+            db.thread_snapshot.is_some(),
+            "the snapshot must stay active"
+        );
+        control.abort_without_reader();
+        db.end_thread_snapshot();
+        assert!(db.thread_snapshot.is_none());
+        assert_eq!(db.get(b"k"), Some(b"v".to_vec()));
     }
 
     #[test]
