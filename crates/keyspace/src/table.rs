@@ -142,6 +142,40 @@ pub(crate) struct HashTable {
     snapshot_seq: Option<[Vec<AtomicU64>; 2]>,
 }
 
+/// Debug-only bookkeeping for the invariant "every meta store to a snapshot-visible root
+/// bucket happens inside a seq_guard". Thread-local: the executor is the only writer.
+#[cfg(all(feature = "snapshot-thread", debug_assertions))]
+mod window {
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        /// Live seq guards on this thread.
+        static DEPTH: Cell<usize> = const { Cell::new(0) };
+        /// Address ranges of root bucket arrays whose snapshot access is active.
+        static ACTIVE: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+    pub(super) fn enter() {
+        DEPTH.with(|d| d.set(d.get() + 1));
+    }
+    pub(super) fn leave() {
+        DEPTH.with(|d| d.set(d.get() - 1));
+    }
+    pub(super) fn register(range: (usize, usize)) {
+        if range.0 != range.1 {
+            ACTIVE.with(|a| a.borrow_mut().push(range));
+        }
+    }
+    pub(super) fn unregister(range: (usize, usize)) {
+        ACTIVE.with(|a| a.borrow_mut().retain(|r| *r != range));
+    }
+    pub(super) fn check_store(bucket: usize) {
+        let active = ACTIVE.with(|a| a.borrow().iter().any(|r| (r.0..r.1).contains(&bucket)));
+        assert!(
+            !active || DEPTH.with(Cell::get) > 0,
+            "meta/entry store to a snapshot-visible bucket outside a seq_guard"
+        );
+    }
+}
+
 #[cfg(feature = "snapshot-thread")]
 struct SeqGuard(*const AtomicU64);
 #[cfg(not(feature = "snapshot-thread"))]
@@ -154,6 +188,8 @@ impl Drop for SeqGuard {
         // ORDERING: Release makes the Relaxed word stores of this mutation happen
         // before any reader that Acquire-loads the new even value.
         unsafe { (*self.0).fetch_add(1, Ordering::Release) };
+        #[cfg(debug_assertions)]
+        window::leave();
     }
 }
 
@@ -200,10 +236,18 @@ impl SnapshotView {
             let mut bucket = unsafe { self.buckets[table].add(index) as *mut Bucket };
             let mut raw = Vec::new();
             loop {
-                // ORDERING: Acquire pairs with the Release store that publishes CHAINED,
-                // so a visible CHAINED flag implies a visible child pointer in slot 6 and
-                // an initialized child bucket. Word values themselves are validated by
-                // the sequence check below.
+                // ORDERING: the child deref below is made before validation, so a visible
+                // CHAINED flag must imply a visible slot 6 (the child pointer) and an
+                // initialized child bucket. That holds because EVERY meta store made while
+                // the snapshot is active sits inside a seq_guard: the guard's
+                // fence(Release) comes before the store, and this Acquire load reads it
+                // (or a later store), so everything before that fence, including the
+                // Release slot-6 store of publish_chain, happens-before this reader. A
+                // meta store outside a guard would break it: C++20 release sequences
+                // exclude later Relaxed stores, so the load could pair with a Relaxed
+                // set_flags/set_hash and miss slot 6. `set_meta` debug_asserts the
+                // invariant. Word values themselves are validated by the sequence check
+                // below.
                 let word = meta_acquire(bucket);
                 let slots: [*mut u8; 7] = std::array::from_fn(|pos| entry_at(bucket, pos));
                 let count = if word as u8 & CHAINED != 0 { 6 } else { 7 };
@@ -265,6 +309,8 @@ fn entry_at(b: *const Bucket, pos: usize) -> *mut u8 {
     unsafe { (*b).entries[pos].load(Ordering::Relaxed) }
 }
 fn set_meta(b: *mut Bucket, value: u64) {
+    #[cfg(all(feature = "snapshot-thread", debug_assertions))]
+    window::check_store(b as usize);
     // SAFETY: the sole executor owns all writes; concurrent reader loads are atomic.
     unsafe { (*b).meta.store(value, Ordering::Relaxed) }
 }
@@ -279,11 +325,16 @@ fn set_hash(b: *mut Bucket, pos: usize, value: u8) {
     );
 }
 fn set_entry(b: *mut Bucket, pos: usize, value: *mut u8) {
+    #[cfg(all(feature = "snapshot-thread", debug_assertions))]
+    window::check_store(b as usize);
     // SAFETY: the sole executor owns writes to this live bucket; the reader loads atomically.
     unsafe { (*b).entries[pos].store(value, Ordering::Relaxed) }
 }
-/// Publishes a freshly built child bucket: slot 6 first, then the CHAINED flag.
+/// Publishes a freshly built child bucket: slot 6 first, then the CHAINED flag. Must be
+/// called inside a `seq_guard` while a snapshot is active (see `seq_guard`).
 fn publish_chain(b: *mut Bucket, child: *mut Bucket) {
+    #[cfg(all(feature = "snapshot-thread", debug_assertions))]
+    window::check_store(b as usize);
     let flags_now = flags(b);
     // SAFETY: the sole executor owns writes to this live bucket; the reader loads atomically.
     // ORDERING: Release on slot 6 and on the meta word (which carries CHAINED) makes the
@@ -334,6 +385,12 @@ impl HashTable {
             snapshot_seq: None,
         }
     }
+    /// Opens the odd window of a root bucket's sequence counter. INVARIANT (relied on by
+    /// `SnapshotView::collect`): while a snapshot is active, every store to a root or child
+    /// bucket's meta word or entry slots, including `publish_chain`, happens inside one of
+    /// these guards. The Release fence here precedes those stores, so the reader's Acquire
+    /// load of the meta word sees slot 6 and the child bucket whenever it sees CHAINED.
+    /// Debug builds assert this for root buckets in `set_meta`/`set_entry`/`publish_chain`.
     #[cfg(feature = "snapshot-thread")]
     fn seq_guard(&self, table: usize, index: usize) -> Option<SeqGuard> {
         let ptr = self.snapshot_seq.as_ref()?.get(table)?.get(index)? as *const AtomicU64;
@@ -345,11 +402,24 @@ impl HashTable {
             (*ptr).fetch_add(1, Ordering::Relaxed);
         }
         std::sync::atomic::fence(Ordering::Release);
+        #[cfg(debug_assertions)]
+        window::enter();
         Some(SeqGuard(ptr))
     }
     #[cfg(not(feature = "snapshot-thread"))]
     fn seq_guard(&self, _table: usize, _index: usize) -> SeqGuard {
         SeqGuard
+    }
+    /// Address ranges of the two root bucket arrays (debug bookkeeping for `window`).
+    #[cfg(all(feature = "snapshot-thread", debug_assertions))]
+    fn root_ranges(&self) -> [(usize, usize); 2] {
+        std::array::from_fn(|t| {
+            let start = self.tables[t].as_ptr() as usize;
+            (
+                start,
+                start + self.tables[t].len() * std::mem::size_of::<Bucket>(),
+            )
+        })
     }
     #[cfg(feature = "snapshot-thread")]
     pub(crate) fn start_snapshot_access(&mut self) -> SnapshotView {
@@ -361,6 +431,10 @@ impl HashTable {
                 .collect()
         }));
         let seq = self.snapshot_seq.as_ref().expect("side array allocated");
+        #[cfg(debug_assertions)]
+        for range in self.root_ranges() {
+            window::register(range);
+        }
         SnapshotView {
             buckets: std::array::from_fn(|t| self.tables[t].as_ptr()),
             sequences: std::array::from_fn(|t| seq[t].as_ptr()),
@@ -371,6 +445,10 @@ impl HashTable {
     #[cfg(feature = "snapshot-thread")]
     pub(crate) fn end_snapshot_access(&mut self) {
         assert!(self.snapshot_seq.is_some());
+        #[cfg(debug_assertions)]
+        for range in self.root_ranges() {
+            window::unregister(range);
+        }
         self.snapshot_seq = None;
         self.pause -= 1;
     }
@@ -1021,5 +1099,37 @@ mod dismiss_tests {
             // SAFETY: every entry was removed from the table above.
             unsafe { e.destroy() };
         }
+    }
+}
+
+#[cfg(all(test, feature = "snapshot-thread", debug_assertions))]
+mod window_tests {
+    use super::*;
+
+    /// The M1 invariant: a meta store to a snapshot-visible root bucket outside a
+    /// seq_guard trips the debug assertion; inside a guard (and with no snapshot) it does not.
+    #[test]
+    fn meta_store_during_snapshot_outside_a_guard_panics() {
+        let mut table = HashTable::new();
+        let entry = EntryPtr::new(b"k", b"v", None, 0);
+        table.insert(entry);
+        let root = table.tables[0].as_mut_ptr();
+        set_meta(root, meta(root)); // no snapshot yet: fine
+        let _view = table.start_snapshot_access();
+        {
+            let _guard = table.seq_guard(0, 0);
+            set_meta(root, meta(root)); // inside a guard: fine
+        }
+        let outside = std::panic::catch_unwind(|| set_meta(root, meta(root)));
+        table.end_snapshot_access();
+        let message = *outside
+            .expect_err("a store outside a guard must panic")
+            .downcast::<&str>()
+            .expect("assert message");
+        assert!(message.contains("outside a seq_guard"));
+        set_meta(root, meta(root)); // snapshot over: fine again
+        table.remove(b"k");
+        // SAFETY: removed from the table, never shared with a reader.
+        unsafe { entry.destroy() };
     }
 }
