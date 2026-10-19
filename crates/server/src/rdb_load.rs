@@ -1,0 +1,498 @@
+//! The RDB loader framework: reads a Valkey or FerroKV dump into the keyspace.
+//!
+//! It is a streaming port of `rdbLoadRioWithLoadingCtx`: header and version check, every
+//! opcode, the string encodings and the trailing CRC64. Values are loaded by
+//! [`load_object`], which holds the one `match` on the RDB type code; the collection types
+//! add their arms there as they move into the keyspace (P1-1b/c). Until then a dump holding
+//! any other type fails to load, with a message that names the type.
+use super::*;
+use keyspace::snapshot_stream::crc64;
+use std::io::Read;
+
+const OPCODE_SLOT_IMPORT: u8 = 243;
+const OPCODE_SLOT_INFO: u8 = 244;
+const OPCODE_FUNCTION2: u8 = 245;
+const OPCODE_FUNCTION_PRE_GA: u8 = 246;
+const OPCODE_MODULE_AUX: u8 = 247;
+const OPCODE_IDLE: u8 = 248;
+const OPCODE_FREQ: u8 = 249;
+const OPCODE_AUX: u8 = 250;
+const OPCODE_RESIZEDB: u8 = 251;
+const OPCODE_EXPIRETIME_MS: u8 = 252;
+const OPCODE_EXPIRETIME: u8 = 253;
+const OPCODE_SELECTDB: u8 = 254;
+const OPCODE_EOF: u8 = 255;
+const TYPE_STRING: u8 = 0;
+
+// port of valkey-9.1.2 rdb.h:RDB_VERSION and the foreign range
+const RDB_VERSION: u32 = 80;
+const RDB_FOREIGN_VERSION_MAX: u32 = 79;
+const RDB_FOREIGN_TYPE_MIN: u8 = 22;
+const RDB_FOREIGN_TYPE_MAX: u8 = 243;
+
+/// How a load treats the existing data (the `DEBUG RELOAD` options).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct LoadOptions {
+    /// Empty every database first (`RDBFLAGS_EMPTY_DATA`).
+    pub flush: bool,
+    /// Let a loaded key replace an existing one (`RDBFLAGS_ALLOW_DUP`, `DEBUG RELOAD MERGE`).
+    pub allow_dup: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct LoadStats {
+    pub loaded: u64,
+    pub expired: u64,
+}
+
+#[derive(Debug)]
+pub(super) enum LoadError {
+    /// Wrong signature or version: nothing was changed (`RDB_INCOMPATIBLE`).
+    Incompatible(String),
+    /// Corrupt or truncated input, or a value this build cannot load (`RDB_FAILED`).
+    Failed(String),
+}
+
+/// A loaded value, before it is placed in the keyspace.
+pub(super) enum Loaded {
+    Str(Vec<u8>),
+}
+
+struct Input<R> {
+    inner: R,
+    crc: u64,
+}
+impl<R: Read> Input<R> {
+    fn eof<T>() -> Result<T, LoadError> {
+        Err(LoadError::Failed("Unexpected EOF reading RDB file".into()))
+    }
+    fn exact(&mut self, buf: &mut [u8]) -> Result<(), LoadError> {
+        self.inner.read_exact(buf).or_else(|_| Self::eof())?;
+        self.crc = crc64(self.crc, buf);
+        Ok(())
+    }
+    fn byte(&mut self) -> Result<u8, LoadError> {
+        let mut b = [0u8];
+        self.exact(&mut b)?;
+        Ok(b[0])
+    }
+    /// Reads `len` bytes without trusting `len` for the allocation: a corrupt length hits
+    /// the end of the input instead of reserving memory.
+    fn bytes(&mut self, len: usize) -> Result<Vec<u8>, LoadError> {
+        let mut out = Vec::new();
+        (&mut self.inner)
+            .take(len as u64)
+            .read_to_end(&mut out)
+            .or_else(|_| Self::eof())?;
+        if out.len() != len {
+            return Self::eof();
+        }
+        self.crc = crc64(self.crc, &out);
+        Ok(out)
+    }
+    // port of valkey-9.1.2 rdb.c:rdbLoadLenByRef
+    fn len(&mut self) -> Result<(u64, bool), LoadError> {
+        let first = self.byte()?;
+        match (first & 0xc0) >> 6 {
+            3 => Ok((u64::from(first & 0x3f), true)),
+            0 => Ok((u64::from(first & 0x3f), false)),
+            1 => {
+                let next = self.byte()?;
+                Ok(((u64::from(first & 0x3f) << 8) | u64::from(next), false))
+            }
+            _ if first == 0x80 => {
+                let mut b = [0u8; 4];
+                self.exact(&mut b)?;
+                Ok((u64::from(u32::from_be_bytes(b)), false))
+            }
+            _ if first == 0x81 => {
+                let mut b = [0u8; 8];
+                self.exact(&mut b)?;
+                Ok((u64::from_be_bytes(b), false))
+            }
+            _ => Err(LoadError::Failed(format!(
+                "Unknown length encoding {first} in rdbLoadLen()"
+            ))),
+        }
+    }
+    fn plain_len(&mut self) -> Result<u64, LoadError> {
+        let (len, encoded) = self.len()?;
+        if encoded {
+            return Err(LoadError::Failed("Unexpected encoded length".into()));
+        }
+        Ok(len)
+    }
+    // port of valkey-9.1.2 rdb.c:rdbGenericLoadStringObject
+    // port of valkey-9.1.2 rdb.c:rdbLoadIntegerObject
+    // port of valkey-9.1.2 rdb.c:rdbLoadLzfStringObject
+    fn string(&mut self) -> Result<Vec<u8>, LoadError> {
+        let (len, encoded) = self.len()?;
+        if !encoded {
+            return self.bytes(usize::try_from(len).or_else(|_| Self::eof())?);
+        }
+        match len {
+            0 => Ok((self.byte()? as i8).to_string().into_bytes()),
+            1 => {
+                let mut b = [0u8; 2];
+                self.exact(&mut b)?;
+                Ok(i16::from_le_bytes(b).to_string().into_bytes())
+            }
+            2 => {
+                let mut b = [0u8; 4];
+                self.exact(&mut b)?;
+                Ok(i32::from_le_bytes(b).to_string().into_bytes())
+            }
+            3 => {
+                let clen = self.plain_len()?;
+                let ulen = self.plain_len()?;
+                let compressed = self.bytes(usize::try_from(clen).or_else(|_| Self::eof())?)?;
+                lzf_decompress(&compressed, usize::try_from(ulen).or_else(|_| Self::eof())?)
+                    .ok_or_else(|| LoadError::Failed("Invalid LZF compressed string".into()))
+            }
+            other => Err(LoadError::Failed(format!(
+                "Unknown RDB string encoding type {other}"
+            ))),
+        }
+    }
+}
+
+/// The one place that turns an RDB type code and its body into a value. The collection
+/// types add their arms here (listpack, quicklist, intset, hashtable, skiplist loaders).
+// port of valkey-9.1.2 rdb.c:rdbLoadObject
+fn load_object<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadError> {
+    match code {
+        TYPE_STRING => Ok(Loaded::Str(input.string()?)),
+        other => Err(LoadError::Failed(format!(
+            "RDB type {other} cannot be loaded by this build yet"
+        ))),
+    }
+}
+
+// port of valkey-9.1.2 rdb.c:rdbIsVersionAccepted (the default strict version check)
+fn version_accepted(version: u32, valkey_magic: bool, redis_magic: bool) -> bool {
+    if version < 1 {
+        return false;
+    }
+    if valkey_magic && version <= RDB_FOREIGN_VERSION_MAX {
+        return false;
+    }
+    if redis_magic && version > RDB_FOREIGN_VERSION_MAX {
+        return false;
+    }
+    version <= RDB_VERSION
+}
+
+impl Server {
+    /// Loads `reader` into the store.
+    // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx
+    pub(super) fn load_rdb<R: Read>(
+        &mut self,
+        reader: R,
+        options: LoadOptions,
+    ) -> Result<LoadStats, LoadError> {
+        let mut input = Input {
+            inner: reader,
+            crc: 0,
+        };
+        let mut magic = [0u8; 9];
+        input.exact(&mut magic)?;
+        let valkey_magic = magic.starts_with(b"VALKEY");
+        let redis_magic = magic.starts_with(b"REDIS0");
+        if !valkey_magic && !redis_magic {
+            return Err(LoadError::Incompatible(
+                "Wrong signature trying to load DB from file".into(),
+            ));
+        }
+        let version: u32 = std::str::from_utf8(&magic[6..])
+            .ok()
+            .and_then(|digits| digits.parse().ok())
+            .unwrap_or(0);
+        if !version_accepted(version, valkey_magic, redis_magic) {
+            return Err(LoadError::Incompatible(format!(
+                "Can't handle RDB format version {version}"
+            )));
+        }
+        if options.flush {
+            for index in 0..DB_COUNT {
+                self.store.db(index as u32).expect("database index").flush();
+            }
+        }
+        let was_loading = std::mem::replace(&mut self.loading, true);
+        let result = self.load_rdb_body(&mut input, options, redis_magic, version);
+        self.loading = was_loading;
+        result
+    }
+
+    fn load_rdb_body<R: Read>(
+        &mut self,
+        input: &mut Input<R>,
+        options: LoadOptions,
+        redis_magic: bool,
+        version: u32,
+    ) -> Result<LoadStats, LoadError> {
+        let mut stats = LoadStats::default();
+        let mut dbid = 0u32;
+        // Key-specific attributes, set by opcodes before the key type.
+        let mut expire: Option<i64> = None;
+        let now = unix_ms();
+        loop {
+            let code = input.byte()?;
+            // Safeguard for unknown foreign opcode interpretations.
+            if redis_magic && (RDB_FOREIGN_TYPE_MIN..=RDB_FOREIGN_TYPE_MAX).contains(&code) {
+                return Err(LoadError::Failed(format!(
+                    "Can't handle foreign type or opcode {code} in RDB with version {version}"
+                )));
+            }
+            match code {
+                OPCODE_EXPIRETIME => {
+                    let mut b = [0u8; 4];
+                    input.exact(&mut b)?;
+                    expire = Some(i64::from(i32::from_le_bytes(b)) * 1000);
+                }
+                OPCODE_EXPIRETIME_MS => {
+                    let mut b = [0u8; 8];
+                    input.exact(&mut b)?;
+                    expire = Some(i64::from_le_bytes(b));
+                }
+                OPCODE_FREQ => {
+                    input.byte()?;
+                }
+                OPCODE_IDLE => {
+                    input.len()?;
+                }
+                OPCODE_EOF => break,
+                OPCODE_SELECTDB => {
+                    let id = input.plain_len()?;
+                    if id >= DB_COUNT as u64 {
+                        return Err(LoadError::Failed(format!(
+                            "Data file was created with a server configured to handle more than {DB_COUNT} databases"
+                        )));
+                    }
+                    dbid = id as u32;
+                }
+                OPCODE_RESIZEDB => {
+                    input.len()?;
+                    input.len()?;
+                }
+                OPCODE_SLOT_INFO => {
+                    for _ in 0..3 {
+                        input.len()?;
+                    }
+                }
+                // AUX fields are skipped when not understood, which is the AUX contract.
+                OPCODE_AUX => {
+                    input.string()?;
+                    input.string()?;
+                }
+                // The function libraries of a dump are not restored: FerroKV has no
+                // scripting engine to hand them to.
+                OPCODE_FUNCTION2 => {
+                    input.string()?;
+                }
+                OPCODE_SLOT_IMPORT | OPCODE_MODULE_AUX | OPCODE_FUNCTION_PRE_GA => {
+                    return Err(LoadError::Failed(format!("Unsupported RDB opcode {code}")));
+                }
+                _ => {
+                    let key = input.string()?;
+                    let value = load_object(code, input)?;
+                    if expire.is_some_and(|at| at < now) {
+                        stats.expired += 1;
+                    } else {
+                        let db = self.store.db(dbid).expect("database index");
+                        if db.get(&key).is_some() && !options.allow_dup {
+                            return Err(LoadError::Failed(format!(
+                                "RDB has duplicated key '{}' in DB {dbid}",
+                                String::from_utf8_lossy(&key)
+                            )));
+                        }
+                        match value {
+                            Loaded::Str(bytes) => db.set(&key, &bytes, expire),
+                        }
+                        stats.loaded += 1;
+                    }
+                    // Reset the state that is key-specific.
+                    expire = None;
+                }
+            }
+        }
+        // Verify the checksum when the version has one (>= 5).
+        if version >= 5 {
+            let expected = input.crc;
+            let mut b = [0u8; 8];
+            input.exact(&mut b)?;
+            let stored = u64::from_le_bytes(b);
+            if self.config_is_yes(b"rdbchecksum") && stored != 0 && stored != expected {
+                return Err(LoadError::Failed(format!(
+                    "Wrong RDB checksum expected: ({expected:x}) but got ({stored:x})"
+                )));
+            }
+        }
+        Ok(stats)
+    }
+
+    fn config_is_yes(&self, name: &[u8]) -> bool {
+        self.config.get(name).is_some_and(|v| eq(v, b"yes"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keyspace::snapshot_stream::{rdb_length, rdb_raw_string};
+
+    /// (db, expire, key, value)
+    type Entry<'a> = (u32, Option<i64>, &'a [u8], &'a [u8]);
+
+    fn rdb(entries: &[Entry<'_>]) -> Vec<u8> {
+        let mut out = b"VALKEY080".to_vec();
+        out.push(OPCODE_AUX);
+        rdb_raw_string(&mut out, b"valkey-ver");
+        rdb_raw_string(&mut out, b"9.1.2");
+        let mut db = None;
+        for &(id, expire, key, value) in entries {
+            if db != Some(id) {
+                out.push(OPCODE_SELECTDB);
+                rdb_length(&mut out, id as usize);
+                out.push(OPCODE_RESIZEDB);
+                rdb_length(&mut out, 1);
+                rdb_length(&mut out, 0);
+                db = Some(id);
+            }
+            if let Some(ms) = expire {
+                out.push(OPCODE_EXPIRETIME_MS);
+                out.extend_from_slice(&ms.to_le_bytes());
+            }
+            out.push(TYPE_STRING);
+            rdb_raw_string(&mut out, key);
+            rdb_raw_string(&mut out, value);
+        }
+        out.push(OPCODE_EOF);
+        let crc = crc64(0, &out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn loads_strings_expires_databases_and_checks_the_crc() {
+        let future = unix_ms() + 100_000;
+        let bytes = rdb(&[
+            (0, None, b"a", b"1"),
+            (0, Some(future), b"b", b"hello"),
+            (3, None, b"c", b"x"),
+            (3, Some(1), b"dead", b"gone"),
+        ]);
+        let mut server = Server::new();
+        let stats = server.load_rdb(&bytes[..], LoadOptions::default()).unwrap();
+        assert_eq!(
+            stats,
+            LoadStats {
+                loaded: 3,
+                expired: 1
+            }
+        );
+        assert_eq!(server.store.db(0).unwrap().get(b"a"), Some(b"1".to_vec()));
+        assert_eq!(server.store.db(0).unwrap().expire(b"b"), Some(future));
+        assert_eq!(server.store.db(3).unwrap().get(b"c"), Some(b"x".to_vec()));
+        assert_eq!(server.store.db(3).unwrap().get(b"dead"), None);
+        // One flipped bit anywhere fails the CRC (or the parse).
+        let mut bad = bytes.clone();
+        let at = bytes.len() - 12;
+        bad[at] ^= 1;
+        assert!(
+            Server::new()
+                .load_rdb(&bad[..], LoadOptions::default())
+                .is_err()
+        );
+        // Truncation is an EOF error, never a panic.
+        for cut in [0, 5, 9, 20, bytes.len() - 1] {
+            assert!(
+                Server::new()
+                    .load_rdb(&bytes[..cut], LoadOptions::default())
+                    .is_err(),
+                "{cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn integer_and_lzf_string_encodings_load() {
+        let mut out = b"REDIS0011".to_vec();
+        out.push(OPCODE_SELECTDB);
+        out.push(0);
+        for (key, body) in [
+            (&b"i8"[..], vec![0xc0, 0xfe]),
+            (b"i16", vec![0xc1, 0x2c, 0x01]),
+            (b"i32", vec![0xc2, 0xa0, 0x86, 0x01, 0x00]),
+            // LZF: 5 literal bytes "abcde" then a back reference copying 5 bytes.
+            (
+                b"lzf",
+                vec![
+                    0xc3, 0x08, 0x0a, 4, b'a', b'b', b'c', b'd', b'e', 0x60, 0x04,
+                ],
+            ),
+        ] {
+            out.push(TYPE_STRING);
+            rdb_raw_string(&mut out, key);
+            out.extend_from_slice(&body);
+        }
+        out.push(OPCODE_EOF);
+        out.extend_from_slice(&[0u8; 8]); // checksum disabled: no check performed
+        let mut server = Server::new();
+        server.load_rdb(&out[..], LoadOptions::default()).unwrap();
+        let db = server.store.db(0).unwrap();
+        assert_eq!(db.get(b"i8"), Some(b"-2".to_vec()));
+        assert_eq!(db.get(b"i16"), Some(b"300".to_vec()));
+        assert_eq!(db.get(b"i32"), Some(b"100000".to_vec()));
+        assert_eq!(db.get(b"lzf"), Some(b"abcdeabcde".to_vec()));
+    }
+
+    #[test]
+    fn rejects_wrong_signatures_versions_types_and_duplicates() {
+        let mut server = Server::new();
+        assert!(matches!(
+            server.load_rdb(&b"GARBAGE00"[..], LoadOptions::default()),
+            Err(LoadError::Incompatible(_))
+        ));
+        // A Valkey magic with a Redis-range version, and a version from the future.
+        for header in [&b"VALKEY011"[..], b"VALKEY081", b"REDIS0080"] {
+            assert!(matches!(
+                server.load_rdb(header, LoadOptions::default()),
+                Err(LoadError::Incompatible(_))
+            ));
+        }
+        // A list is not loadable yet.
+        let mut list = b"VALKEY080".to_vec();
+        list.push(18);
+        rdb_raw_string(&mut list, b"l");
+        assert!(matches!(
+            Server::new().load_rdb(&list[..], LoadOptions::default()),
+            Err(LoadError::Failed(m)) if m.contains("type 18")
+        ));
+        let bytes = rdb(&[(0, None, b"a", b"1")]);
+        let mut server = Server::new();
+        server.load_rdb(&bytes[..], LoadOptions::default()).unwrap();
+        assert!(
+            server.load_rdb(&bytes[..], LoadOptions::default()).is_err(),
+            "duplicate key"
+        );
+        server
+            .load_rdb(
+                &bytes[..],
+                LoadOptions {
+                    flush: false,
+                    allow_dup: true,
+                },
+            )
+            .unwrap();
+        server
+            .load_rdb(
+                &bytes[..],
+                LoadOptions {
+                    flush: true,
+                    allow_dup: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(server.store.db(0).unwrap().len(), 1);
+    }
+}

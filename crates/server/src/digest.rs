@@ -1,0 +1,111 @@
+//! `DEBUG DIGEST` and `DEBUG DIGEST-VALUE`: the dataset digests of Valkey's debug.c.
+use super::sha1::{Sha1, sha1};
+use super::*;
+
+// port of valkey-9.1.2 debug.c:xorDigest
+pub(super) fn xor_digest(digest: &mut [u8; 20], data: &[u8]) {
+    let hash = sha1(data);
+    for (d, h) in digest.iter_mut().zip(hash) {
+        *d ^= h;
+    }
+}
+
+// port of valkey-9.1.2 debug.c:mixDigest
+pub(super) fn mix_digest(digest: &mut [u8; 20], data: &[u8]) {
+    xor_digest(digest, data);
+    let mut ctx = Sha1::new();
+    ctx.update(digest);
+    *digest = ctx.finish();
+}
+
+/// The object type numbers `xorObjectDigest` mixes in (`OBJ_STRING` = 0).
+const OBJ_STRING: u32 = 0;
+
+// port of valkey-9.1.2 debug.c:xorObjectDigest
+// Only strings live in the keyspace so far; the collection types add their arms here as they
+// move out of the server fixtures.
+pub(super) fn xor_string_digest(digest: &mut [u8; 20], value: &[u8], has_expire: bool) {
+    mix_digest(digest, &OBJ_STRING.to_be_bytes());
+    mix_digest(digest, value);
+    // If the key has an expire, add it to the mix.
+    if has_expire {
+        xor_digest(digest, b"!!expire!!");
+    }
+}
+
+pub(super) fn hex(digest: &[u8; 20]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Server {
+    /// The digest of one key's value, or all zeros when the key does not exist. A logically
+    /// expired key still counts: debug commands do not use `lookupKey`.
+    // port of valkey-9.1.2 debug.c:debugCommand (digest-value)
+    pub(super) fn digest_value(&mut self, db: u32, key: &[u8]) -> [u8; 20] {
+        let mut digest = [0u8; 20];
+        let database = self.store.db(db).expect("database index");
+        if let Some(value) = database.get(key) {
+            let has_expire = database.expire(key).is_some();
+            xor_string_digest(&mut digest, &value, has_expire);
+        }
+        digest
+    }
+
+    // port of valkey-9.1.2 debug.c:computeDatasetDigest
+    pub(super) fn dataset_digest(&mut self) -> [u8; 20] {
+        let mut fin = [0u8; 20];
+        for j in 0..DB_COUNT {
+            let db = self.store.db(j as u32).expect("database index");
+            if db.is_empty() {
+                continue;
+            }
+            // Hash the DB id, so the same dataset in another DB gives another digest.
+            mix_digest(&mut fin, &(j as u32).to_be_bytes());
+            let mut keys = Vec::with_capacity(db.len());
+            let mut cursor = 0;
+            loop {
+                cursor = db.scan_keys(cursor, |_, key| keys.push(key.to_vec()));
+                if cursor == 0 {
+                    break;
+                }
+            }
+            for key in keys {
+                let mut digest = [0u8; 20];
+                mix_digest(&mut digest, &key);
+                let value = db.get(&key).expect("scanned key exists");
+                let has_expire = db.expire(&key).is_some();
+                xor_string_digest(&mut digest, &value, has_expire);
+                xor_digest(&mut fin, &digest);
+            }
+        }
+        fin
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_is_order_independent_across_keys_and_sensitive_to_expire_and_db() {
+        let mut a = Server::new();
+        let mut b = Server::new();
+        for (k, v) in [(&b"x"[..], &b"1"[..]), (b"y", b"hello world"), (b"z", b"3")] {
+            a.store.db(0).unwrap().set(k, v, None);
+        }
+        for (k, v) in [(&b"z"[..], &b"3"[..]), (b"x", b"1"), (b"y", b"hello world")] {
+            b.store.db(0).unwrap().set(k, v, None);
+        }
+        assert_eq!(a.dataset_digest(), b.dataset_digest());
+        b.store.db(0).unwrap().set_expire(b"x", Some(i64::MAX / 2));
+        assert_ne!(a.dataset_digest(), b.dataset_digest());
+        let mut c = Server::new();
+        c.store.db(1).unwrap().set(b"x", b"1", None);
+        let mut d = Server::new();
+        d.store.db(0).unwrap().set(b"x", b"1", None);
+        assert_ne!(c.dataset_digest(), d.dataset_digest());
+        assert_eq!(Server::new().dataset_digest(), [0u8; 20]);
+        assert_eq!(a.digest_value(0, b"missing"), [0u8; 20]);
+        assert_ne!(a.digest_value(0, b"x"), [0u8; 20]);
+    }
+}

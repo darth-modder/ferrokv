@@ -62,6 +62,15 @@ const DEFS: &[Def] = &[
         kind: Kind::Int(1, 1_000_000),
         immutable: false,
     },
+    // FerroKV-specific (ADR-0007 section 3): values above this many bytes are serialised
+    // outside the sink lock under a per-value claim, and objects above it are recorded
+    // before a write instead of cloned. Valkey has no such option.
+    Def {
+        name: "snapshot-clone-max-bytes",
+        alias: None,
+        kind: Kind::Int(0, i64::MAX),
+        immutable: false,
+    },
     Def {
         name: "snapshot-min-duty-pct",
         alias: None,
@@ -217,21 +226,21 @@ fn lookup(name: &[u8]) -> Option<&'static Def> {
 }
 
 // NOTIFY_* bits of server.h
-const NOTIFY_KEYSPACE: u32 = 1 << 0;
-const NOTIFY_KEYEVENT: u32 = 1 << 1;
-const NOTIFY_GENERIC: u32 = 1 << 2;
-const NOTIFY_STRING: u32 = 1 << 3;
-const NOTIFY_LIST: u32 = 1 << 4;
-const NOTIFY_SET: u32 = 1 << 5;
-const NOTIFY_HASH: u32 = 1 << 6;
-const NOTIFY_ZSET: u32 = 1 << 7;
-const NOTIFY_EXPIRED: u32 = 1 << 8;
-const NOTIFY_EVICTED: u32 = 1 << 9;
-const NOTIFY_STREAM: u32 = 1 << 10;
-const NOTIFY_KEY_MISS: u32 = 1 << 11;
-const NOTIFY_MODULE: u32 = 1 << 13;
-const NOTIFY_NEW: u32 = 1 << 14;
-const NOTIFY_ALL: u32 = NOTIFY_GENERIC
+pub(super) const NOTIFY_KEYSPACE: u32 = 1 << 0;
+pub(super) const NOTIFY_KEYEVENT: u32 = 1 << 1;
+pub(super) const NOTIFY_GENERIC: u32 = 1 << 2;
+pub(super) const NOTIFY_STRING: u32 = 1 << 3;
+pub(super) const NOTIFY_LIST: u32 = 1 << 4;
+pub(super) const NOTIFY_SET: u32 = 1 << 5;
+pub(super) const NOTIFY_HASH: u32 = 1 << 6;
+pub(super) const NOTIFY_ZSET: u32 = 1 << 7;
+pub(super) const NOTIFY_EXPIRED: u32 = 1 << 8;
+pub(super) const NOTIFY_EVICTED: u32 = 1 << 9;
+pub(super) const NOTIFY_STREAM: u32 = 1 << 10;
+pub(super) const NOTIFY_KEY_MISS: u32 = 1 << 11;
+pub(super) const NOTIFY_MODULE: u32 = 1 << 13;
+pub(super) const NOTIFY_NEW: u32 = 1 << 14;
+pub(super) const NOTIFY_ALL: u32 = NOTIFY_GENERIC
     | NOTIFY_STRING
     | NOTIFY_LIST
     | NOTIFY_SET
@@ -243,7 +252,7 @@ const NOTIFY_ALL: u32 = NOTIFY_GENERIC
     | NOTIFY_MODULE;
 
 // port of valkey-9.1.2 notify.c:keyspaceEventsStringToFlags
-fn keyspace_events_string_to_flags(classes: &[u8]) -> Option<u32> {
+pub(super) fn keyspace_events_string_to_flags(classes: &[u8]) -> Option<u32> {
     let mut flags = 0;
     for class in classes {
         flags |= match class {
@@ -452,6 +461,13 @@ impl Server {
         {
             self.snapshot_min_duty_pct = pct as u64;
         }
+        // port of valkey-9.1.2 config.c:changeNotifyKeyspaceEvents (the parsed flags are cached
+        // so that a write's `notifyKeyspaceEvent` is one mask test)
+        self.notify_flags = self
+            .config
+            .get(b"notify-keyspace-events".as_slice())
+            .and_then(|v| keyspace_events_string_to_flags(v))
+            .unwrap_or(0);
         // port of valkey-9.1.2 config.c:updateAppendFsync
         if let Some(aof) = &mut self.aof
             && let Some(value) = self.config.get(b"appendfsync".as_slice())

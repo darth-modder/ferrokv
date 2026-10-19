@@ -285,6 +285,14 @@ impl Server {
             )
             .replace("rdb_saves:0", &format!("rdb_saves:{}", self.rdb_saves))
             .replace(
+                "rdb_last_load_keys_expired:0",
+                &format!("rdb_last_load_keys_expired:{}", self.rdb_last_load.expired),
+            )
+            .replace(
+                "rdb_last_load_keys_loaded:0",
+                &format!("rdb_last_load_keys_loaded:{}", self.rdb_last_load.loaded),
+            )
+            .replace(
                 "snapshot_backpressure_skipped_ticks:0",
                 &format!(
                     "snapshot_backpressure_skipped_ticks:{}",

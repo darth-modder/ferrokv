@@ -80,6 +80,16 @@ impl SnapshotSink for DbSink {
 }
 
 impl Server {
+    /// `server.rdb_filename` inside the working directory.
+    pub(super) fn rdb_path(&self) -> std::path::PathBuf {
+        let filename = self
+            .config
+            .get(b"dbfilename".as_slice())
+            .map_or("dump.rdb".into(), |v| {
+                String::from_utf8_lossy(v).into_owned()
+            });
+        self.snapshot_dir.join(filename)
+    }
     // port of valkey-9.1.2 rdb.c:bgsaveCommand
     pub(super) fn bgsave_command(&mut self, args: &[Vec<u8>]) -> Vec<u8> {
         if args.len() != 1 {
@@ -102,13 +112,7 @@ impl Server {
         // the save starts, after the active-child check and before the fork, so a save that
         // is later killed or fails still counts)
         self.rdb_saves += 1;
-        let filename = self
-            .config
-            .get(b"dbfilename".as_slice())
-            .map_or("dump.rdb".into(), |v| {
-                String::from_utf8_lossy(v).into_owned()
-            });
-        let path = self.snapshot_dir.join(filename);
+        let path = self.rdb_path();
         let mut counts = [(0, 0); DB_COUNT];
         let mut dbs = Vec::new();
         for (index, count) in counts.iter_mut().enumerate() {
@@ -123,7 +127,14 @@ impl Server {
         {
             let (sink, handle) =
                 writer_rdb_thread(path, 8 * 1024 * 1024, counts, self.snapshot_writer_cpu)?;
-            let control = ThreadControl::new(sink);
+            let clone_max = self
+                .config
+                .get(b"snapshot-clone-max-bytes".as_slice())
+                .and_then(|v| i64v(v))
+                .map_or(snapshot_thread::DEFAULT_CLONE_MAX_BYTES, |v| {
+                    v.max(0) as usize
+                });
+            let control = ThreadControl::with_clone_max(sink, clone_max);
             let views = dbs
                 .iter()
                 .map(|&db| {

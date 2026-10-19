@@ -9,12 +9,16 @@ mod client_list;
 mod command_table;
 mod commands;
 mod config;
+mod digest;
 mod expiry;
 mod info;
 mod network;
+mod notify;
 mod propagation;
 mod protocol;
+mod rdb_load;
 mod sds_model;
+mod sha1;
 mod snapshot;
 
 use command_table::{CommandInfo, CommandName, lookup_command_info};
@@ -149,6 +153,17 @@ struct Server {
     rdb_last_bgsave_time_sec: i64,
     rdb_saves: u64,
     rdb_changes_since_last_save: u64,
+    /// Keys loaded and expired by the last RDB load (`rdb_last_load_keys_*`).
+    rdb_last_load: rdb_load::LoadStats,
+    /// `server.notify_keyspace_events`, parsed from `notify-keyspace-events`.
+    notify_flags: u32,
+    /// Messages `pubsubPublishMessage` would deliver, kept only while `capture_published`
+    /// is set (tests): there is no pub/sub subsystem to deliver them to yet.
+    published: Vec<(Vec<u8>, Vec<u8>)>,
+    capture_published: bool,
+    /// `signalModifiedKey` calls. WATCH and client tracking, its two consumers, are not
+    /// implemented yet.
+    modified_key_signals: u64,
 }
 fn main() -> io::Result<()> {
     network::run()
@@ -1068,7 +1083,7 @@ mod tests {
         assert!(server.snapshot.is_none(), "BGSAVE did not finish");
     }
 
-    /// A 9 MiB value overwritten right after BGSAVE starts is retired over the 8 MiB limit,
+    /// A 9 MiB value replaced right after BGSAVE starts is retired over the 8 MiB limit,
     /// so the executor records it itself (scheme C) and waits for the reader. The counters
     /// show that, and the next BGSAVE start resets them.
     #[cfg(feature = "snapshot-thread")]
@@ -1084,6 +1099,14 @@ mod tests {
         for _ in 0..50 {
             server.store.db(0).unwrap().set(b"big", &big, None);
             server.start_bgsave().unwrap();
+            // An EXPIRE replaces the entry, which is charged against the limit, so it records
+            // the pre-image itself; the overwrite then retires the recorded entry. (An
+            // overwrite alone is not charged: ADR-0007 section 3.)
+            server
+                .store
+                .db(0)
+                .unwrap()
+                .set_expire(b"big", Some(9_000_000_000_000));
             server.store.db(0).unwrap().set(b"big", b"small", None);
             finish_bgsave(&mut server);
             if info_field(&server, "snapshot_sync_records") > 0 {

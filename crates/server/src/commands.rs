@@ -1,5 +1,6 @@
 // Copyright (c) 2006-2020, Redis Ltd. All rights reserved.
 // Copyright (c) 2024-present, Valkey contributors. All rights reserved.
+use super::config::{NOTIFY_GENERIC, NOTIFY_STRING};
 use super::*;
 
 // port of valkey-9.1.2 object.c:objectComputeSize (strings)
@@ -80,6 +81,7 @@ impl Server {
                 (b"rdbcompression".to_vec(), b"no".to_vec()),
                 (b"rdbchecksum".to_vec(), b"yes".to_vec()),
                 (b"snapshot-slice-us".to_vec(), b"20".to_vec()),
+                (b"snapshot-clone-max-bytes".to_vec(), b"65536".to_vec()),
                 (b"snapshot-min-duty-pct".to_vec(), b"5".to_vec()),
                 (b"hash-max-listpack-entries".to_vec(), b"512".to_vec()),
                 (b"list-max-listpack-size".to_vec(), b"-2".to_vec()),
@@ -103,6 +105,11 @@ impl Server {
             rdb_last_bgsave_time_sec: -1,
             rdb_saves: 0,
             rdb_changes_since_last_save: 0,
+            rdb_last_load: rdb_load::LoadStats::default(),
+            notify_flags: 0,
+            published: Vec::new(),
+            capture_published: false,
+            modified_key_signals: 0,
         }
     }
     // port of valkey-9.1.2 server.c:updateCachedTime (called once per event-loop iteration, beforeSleep/aeMain)
@@ -137,10 +144,14 @@ impl Server {
     fn has_propagation_consumer(&self) -> bool {
         self.aof.is_some() || self.capture_propagation || self.replica_count > 0
     }
-    fn propagate_with(&mut self, build: impl FnOnce() -> Vec<Vec<u8>>) {
+    // The dirty counter moves for every change; the command is only built and propagated when
+    // something would read it.
+    pub(super) fn propagate_with(&mut self, build: impl FnOnce() -> Vec<Vec<u8>>) {
         if self.has_propagation_consumer() {
             let command = build();
             self.propagate(command);
+        } else {
+            self.rdb_changes_since_last_save += 1;
         }
     }
     // Prefetch the buckets, then the entries, of the keys of the next buffered commands of one
@@ -238,7 +249,7 @@ impl Server {
         when <= self.now_ms && !self.loading
     }
     // port of valkey-9.1.2 db.c:propagateDeletion
-    fn propagate_deletion(&mut self, key: Vec<u8>) {
+    pub(super) fn propagate_deletion(&mut self, key: Vec<u8>) {
         let verb = if self
             .config
             .get(b"lazyfree-lazy-expire".as_slice())
@@ -366,7 +377,7 @@ impl Server {
                     self.store.db(i as u32).unwrap().delete(&key);
                     self.forget_fixture(i as u32, &key);
                     self.propagation_db = i as u32;
-                    self.propagate_deletion(key);
+                    self.key_deleted(i as u32, key, notify::EXPIRED);
                 }
                 let cursor_done = self.expire_cursors[i] == 0;
                 let enough_samples = db_sampled >= 20;
@@ -617,7 +628,7 @@ impl Server {
             "config" => self.config(args),
             "info" => self.info(client.replica, args),
             "command" => self.command_info(args),
-            "debug" => self.debug(args),
+            "debug" => self.debug(client.db, args),
             "function" => self.function(args),
             "sadd" | "lpush" | "rpush" | "rpop" | "lrange" | "hset" => {
                 self.opaque(client.db, args, &name)
@@ -808,7 +819,7 @@ impl Server {
             if self.store.db(db).unwrap().get(&a[1]).is_some() {
                 self.store.db(db).unwrap().delete(&a[1]);
                 self.forget_fixture(db, &a[1]);
-                self.propagate_deletion(a[1].clone());
+                self.key_deleted(db, a[1].clone(), notify::EXPIRED);
             }
             return if get {
                 old.map_or_else(null, |value| bulk(&value))
@@ -818,7 +829,9 @@ impl Server {
         }
         self.set_argv_value(db, &a[1], &a[2], ttl, a.len() == 3);
         self.forget_fixture(db, &a[1]);
-        if self.has_propagation_consumer() {
+        // port of valkey-9.1.2 t_string.c:setGenericCommand (notifications and propagation)
+        let events = [notify::SET, notify::EXPIRE];
+        self.key_changed(db, &a[1], &events[..1 + usize::from(saw_expire)], || {
             let mut p = vec![b"SET".to_vec(), a[1].clone(), a[2].clone()];
             if keep_ttl {
                 p.push(b"KEEPTTL".to_vec());
@@ -835,8 +848,8 @@ impl Server {
             } else if let Some(expected) = ifeq {
                 p.extend([b"IFEQ".to_vec(), expected]);
             }
-            self.propagate(p);
-        }
+            p
+        });
         if get {
             old.map_or_else(null, |v| bulk(&v))
         } else {
@@ -938,7 +951,7 @@ impl Server {
             self.forget_native(db, k);
             self.expired_keys += 1;
             self.propagation_db = db;
-            self.propagate_deletion(k.to_vec());
+            self.key_deleted(db, k.to_vec(), notify::EXPIRED);
         }
         expired
     }
@@ -952,7 +965,10 @@ impl Server {
             Ok(x) => x,
         };
         self.set_argv_value(db, &a[1], &a[2], None, true);
-        self.propagate_with(|| vec![b"SET".to_vec(), a[1].clone(), a[2].clone()]);
+        // port of valkey-9.1.2 t_string.c:getsetCommand
+        self.key_changed(db, &a[1], &[notify::SET], || {
+            vec![b"SET".to_vec(), a[1].clone(), a[2].clone()]
+        });
         old.map_or_else(null, |v| bulk(&v))
     }
     // port of valkey-9.1.2 t_string.c:mgetCommand
@@ -978,7 +994,9 @@ impl Server {
             self.set_argv_value(db, &p[0], &p[1], None, std::ptr::eq(&p[1], &a[a.len() - 1]));
             self.forget_fixture(db, &p[0]);
         }
-        self.propagate_with(|| a.to_vec());
+        // port of valkey-9.1.2 t_string.c:msetGenericCommand
+        let keys = a[1..].as_chunks::<2>().0.iter().map(|p| p[0].as_slice());
+        self.keys_changed(db, keys, &[notify::SET], || a.to_vec());
         simple(b"OK")
     }
     // port of valkey-9.1.2 t_string.c:msetnxCommand
@@ -995,7 +1013,8 @@ impl Server {
             self.set_argv_value(db, &p[0], &p[1], None, std::ptr::eq(&p[1], &a[a.len() - 1]));
             self.forget_fixture(db, &p[0]);
         }
-        self.propagate_with(|| a.to_vec());
+        let keys = a[1..].as_chunks::<2>().0.iter().map(|p| p[0].as_slice());
+        self.keys_changed(db, keys, &[notify::SET], || a.to_vec());
         integer(1)
     }
     // port of valkey-9.1.2 t_string.c:msetexCommand
@@ -1085,6 +1104,7 @@ impl Server {
             self.set_argv_value(db, &p[0], &p[1], ttl, false);
             self.forget_fixture(db, &p[0]);
         }
+        let has_expiry = expiry.is_some();
         let mut propagated = a.to_vec();
         if let (Some((deadline, option)), Some(index)) = (expiry, expiry_index)
             && option != b"pxat"
@@ -1093,7 +1113,11 @@ impl Server {
             propagated[index] = b"PXAT".to_vec();
             propagated[index + 1] = deadline.to_string().into_bytes();
         }
-        self.propagate(propagated);
+        let keys = pairs.as_chunks::<2>().0.iter().map(|p| p[0].as_slice());
+        let events = [notify::SET, notify::EXPIRE];
+        self.keys_changed(db, keys, &events[..1 + usize::from(has_expiry)], || {
+            propagated
+        });
         integer(1)
     }
     // port of valkey-9.1.2 t_string.c:setnxCommand
@@ -1106,7 +1130,7 @@ impl Server {
         } else {
             self.set_argv_value(db, &a[1], &a[2], None, true);
             self.forget_fixture(db, &a[1]);
-            self.propagate_with(|| a.to_vec());
+            self.key_changed(db, &a[1], &[notify::SET], || a.to_vec());
             integer(1)
         }
     }
@@ -1130,7 +1154,7 @@ impl Server {
         };
         self.set_argv_value(db, &a[1], &a[3], Some(deadline), true);
         self.forget_fixture(db, &a[1]);
-        self.propagate_with(|| {
+        self.key_changed(db, &a[1], &[notify::SET, notify::EXPIRE], || {
             vec![
                 b"SET".to_vec(),
                 a[1].clone(),
@@ -1226,7 +1250,7 @@ impl Server {
                 v.len()
             }
         };
-        self.propagate_with(|| a.to_vec());
+        self.key_changed(db, &a[1], &[(NOTIFY_STRING, "append")], || a.to_vec());
         integer(len as i64)
     }
     // port of valkey-9.1.2 t_string.c:strlenCommand
@@ -1309,7 +1333,7 @@ impl Server {
             .db(db)
             .unwrap()
             .set_string(&a[1], &v, ttl, StrKind::Raw, Some(sds.state()));
-        self.propagate_with(|| a.to_vec());
+        self.key_changed(db, &a[1], &[(NOTIFY_STRING, "setrange")], || a.to_vec());
         integer(v.len() as i64)
     }
     // port of valkey-9.1.2 bitops.c:setbitCommand
@@ -1360,7 +1384,7 @@ impl Server {
             .unwrap()
             .set_string(&a[1], &value, ttl, StrKind::Raw, Some(sds.state()));
         if dirty || old != on {
-            self.propagate_with(|| {
+            self.key_changed(db, &a[1], &[(NOTIFY_STRING, "setbit")], || {
                 vec![b"SETBIT".to_vec(), a[1].clone(), a[2].clone(), a[3].clone()]
             });
         }
@@ -1399,7 +1423,9 @@ impl Server {
             Ok(None) => integer(0),
             Ok(Some(v)) if v == a[2] => {
                 self.store.db(db).unwrap().delete(&a[1]);
-                self.propagate_with(|| vec![b"DEL".to_vec(), a[1].clone()]);
+                self.key_changed(db, &a[1], &[notify::DEL], || {
+                    vec![b"DEL".to_vec(), a[1].clone()]
+                });
                 integer(1)
             }
             Ok(Some(_)) => integer(0),
@@ -1585,7 +1611,8 @@ impl Server {
         let v = x.to_string().into_bytes();
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
         self.store.db(db).unwrap().set(&a[1], &v, ttl);
-        self.propagate_with(|| a.to_vec());
+        // port of valkey-9.1.2 t_string.c:incrDecrCommand (the event is "incrby" for all four)
+        self.key_changed(db, &a[1], &[(NOTIFY_STRING, "incrby")], || a.to_vec());
         integer(x)
     }
     // port of valkey-9.1.2 t_string.c:incrbyfloatCommand
@@ -1616,7 +1643,7 @@ impl Server {
             .db(db)
             .unwrap()
             .set_string(&a[1], s.as_bytes(), ttl, StrKind::NoInt, None);
-        self.propagate_with(|| {
+        self.key_changed(db, &a[1], &[(NOTIFY_STRING, "incrbyfloat")], || {
             vec![
                 b"SET".to_vec(),
                 a[1].clone(),
@@ -1636,7 +1663,9 @@ impl Server {
             Ok(v) => {
                 if v.is_some() {
                     self.store.db(db).unwrap().delete(&a[1]);
-                    self.propagate_with(|| vec![b"DEL".to_vec(), a[1].clone()]);
+                    self.key_changed(db, &a[1], &[notify::DEL], || {
+                        vec![b"DEL".to_vec(), a[1].clone()]
+                    });
                 }
                 v.map_or_else(null, |x| bulk(&x))
             }
@@ -1702,13 +1731,15 @@ impl Server {
                 None => {
                     if self.store.db(db).unwrap().expire(&a[1]).is_some() {
                         self.store.db(db).unwrap().set_expire(&a[1], None);
-                        self.propagate_with(|| vec![b"PERSIST".to_vec(), a[1].clone()]);
+                        self.key_changed(db, &a[1], &[notify::PERSIST], || {
+                            vec![b"PERSIST".to_vec(), a[1].clone()]
+                        });
                     }
                 }
                 Some(deadline) if self.check_already_expired(deadline) => {
                     self.store.db(db).unwrap().delete(&a[1]);
                     self.expired_keys += 1;
-                    self.propagate_deletion(a[1].clone());
+                    self.key_deleted(db, a[1].clone(), notify::EXPIRED);
                 }
                 Some(deadline) => {
                     // The bulk reply of a raw string of at least 16 KiB references the object
@@ -1717,12 +1748,13 @@ impl Server {
                     let shared = database.encoding(&a[1]) == Some(Encoding::Raw)
                         && v.as_ref().is_some_and(|value| value.len() >= 16_384);
                     database.set_expire_shared(&a[1], Some(deadline), shared);
-                    let propagated = vec![
-                        b"PEXPIREAT".to_vec(),
-                        a[1].clone(),
-                        deadline.to_string().into_bytes(),
-                    ];
-                    self.propagate(propagated);
+                    self.key_changed(db, &a[1], &[notify::EXPIRE], || {
+                        vec![
+                            b"PEXPIREAT".to_vec(),
+                            a[1].clone(),
+                            deadline.to_string().into_bytes(),
+                        ]
+                    });
                 }
             }
         }
@@ -1734,6 +1766,7 @@ impl Server {
             return arity(&String::from_utf8_lossy(&a[0]).to_ascii_lowercase());
         }
         let mut n = 0;
+        let mut deleted = Vec::new();
         for k in &a[1..] {
             if self.expire_if_needed(db, k) {
                 continue;
@@ -1741,10 +1774,11 @@ impl Server {
             if self.store.db(db).unwrap().delete(k) {
                 n += 1;
                 self.forget_fixture(db, k);
+                deleted.push(k.as_slice());
             }
         }
         if n > 0 {
-            self.propagate_with(|| a.to_vec());
+            self.keys_changed(db, deleted, &[notify::DEL], || a.to_vec());
         }
         integer(n)
     }
@@ -1856,7 +1890,7 @@ impl Server {
         if a.len() == 2 {
             propagated.push(a[1].to_ascii_uppercase());
         }
-        self.propagate(propagated);
+        self.propagate_with(|| propagated);
         simple(b"OK")
     }
     // port of valkey-9.1.2 db.c:lookupKeyWrite
@@ -1897,6 +1931,11 @@ impl Server {
         if let Some(value) = native {
             self.native_collections.insert((db, a[2].clone()), value);
         }
+        // port of valkey-9.1.2 db.c:renameGenericCommand
+        self.signal_modified_key(db, &a[1]);
+        self.signal_modified_key(db, &a[2]);
+        self.notify_keyspace_event((NOTIFY_GENERIC, "rename_from"), &a[1], db);
+        self.notify_keyspace_event((NOTIFY_GENERIC, "rename_to"), &a[2], db);
         self.propagate_with(|| a.to_vec());
         if nx { integer(1) } else { simple(b"OK") }
     }
@@ -1953,6 +1992,9 @@ impl Server {
             self.native_collections.insert((dest, a[2].clone()), value);
         }
         self.propagation_db = db;
+        // port of valkey-9.1.2 db.c:copyCommand
+        self.signal_modified_key(dest, &a[2]);
+        self.notify_keyspace_event((NOTIFY_GENERIC, "copy_to"), &a[2], dest);
         self.propagate_with(|| a.to_vec());
         integer(1)
     }
@@ -1986,6 +2028,11 @@ impl Server {
             return integer(0);
         }
         self.propagation_db = db;
+        // port of valkey-9.1.2 db.c:moveCommand
+        self.signal_modified_key(db, &a[1]);
+        self.signal_modified_key(to as u32, &a[1]);
+        self.notify_keyspace_event((NOTIFY_GENERIC, "move_from"), &a[1], db);
+        self.notify_keyspace_event((NOTIFY_GENERIC, "move_to"), &a[1], to as u32);
         self.propagate_with(|| vec![b"MOVE".to_vec(), a[1].clone(), a[2].clone()]);
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
         let kind = self.string_kind(db, &a[1]);
@@ -2116,16 +2163,18 @@ impl Server {
             self.store.db(db).unwrap().delete(&a[1]);
             self.forget_fixture(db, &a[1]);
             self.expired_keys += 1;
-            self.propagate_deletion(a[1].clone());
+            self.key_deleted(db, a[1].clone(), notify::EXPIRED);
         } else {
             self.store.db(db).unwrap().set_expire(&a[1], Some(deadline));
-            let mut propagated = vec![
-                b"PEXPIREAT".to_vec(),
-                a[1].clone(),
-                deadline.to_string().into_bytes(),
-            ];
-            propagated.extend(a[3..].iter().cloned());
-            self.propagate(propagated);
+            self.key_changed(db, &a[1], &[notify::EXPIRE], || {
+                let mut propagated = vec![
+                    b"PEXPIREAT".to_vec(),
+                    a[1].clone(),
+                    deadline.to_string().into_bytes(),
+                ];
+                propagated.extend(a[3..].iter().cloned());
+                propagated
+            });
         }
         integer(1)
     }
@@ -2181,7 +2230,9 @@ impl Server {
         let had_expire = exists && self.store.db(db).unwrap().expire(&a[1]).is_some();
         if had_expire {
             self.store.db(db).unwrap().set_expire(&a[1], None);
-            self.propagate_with(|| vec![b"PERSIST".to_vec(), a[1].clone()]);
+            self.key_changed(db, &a[1], &[notify::PERSIST], || {
+                vec![b"PERSIST".to_vec(), a[1].clone()]
+            });
         }
         integer(i64::from(had_expire && exists))
     }
@@ -2392,9 +2443,8 @@ impl Server {
             }
             match self.store.db(db).unwrap().encoding(&a[2]) {
                 None => null(),
-                Some(Encoding::Int) => bulk(b"int"),
-                Some(Encoding::Embstr) => bulk(b"embstr"),
-                Some(Encoding::Raw) => bulk(b"raw"),
+                // port of valkey-9.1.2 object.c:strEncoding
+                Some(encoding) => bulk(encoding.name().as_bytes()),
             }
         } else if eq(&a[1], b"freq") {
             err(b"ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.")
@@ -2591,7 +2641,8 @@ impl Server {
         if ttl > 0 && !absttl {
             propagated.push(b"ABSTTL".to_vec());
         }
-        self.propagate(propagated);
+        // port of valkey-9.1.2 cluster.c:restoreCommand
+        self.key_changed(db, &a[1], &[(NOTIFY_GENERIC, "restore")], || propagated);
         simple(b"OK")
     }
     // port of valkey-9.1.2 server.c:timeCommand
@@ -2841,12 +2892,73 @@ impl Server {
         }
     }
     // port of valkey-9.1.2 debug.c:debugCommand
-    pub(super) fn debug(&mut self, a: &[Vec<u8>]) -> Vec<u8> {
+    pub(super) fn debug(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() == 3 && eq(&a[1], b"set-active-expire") {
             self.active_expire_enabled = i64v(&a[2]).is_some_and(|value| value != 0);
             return simple(b"OK");
         }
+        if eq(&a[1], b"reload") {
+            return self.debug_reload(&a[2..]);
+        }
+        if a.len() == 2 && eq(&a[1], b"digest") {
+            return simple(digest::hex(&self.dataset_digest()).as_bytes());
+        }
+        if eq(&a[1], b"digest-value") {
+            let mut out = format!("*{}\r\n", a.len() - 2).into_bytes();
+            for key in &a[2..] {
+                let digest = self.digest_value(db, key);
+                out.extend_from_slice(&simple(digest::hex(&digest).as_bytes()));
+            }
+            return out;
+        }
         err(b"ERR unknown subcommand or wrong number of arguments for DEBUG")
+    }
+    // port of valkey-9.1.2 debug.c:debugCommand (reload)
+    fn debug_reload(&mut self, options: &[Vec<u8>]) -> Vec<u8> {
+        let (mut flush, mut save, mut allow_dup) = (true, true, false);
+        for option in options {
+            if eq(option, b"merge") {
+                allow_dup = true;
+            } else if eq(option, b"noflush") {
+                flush = false;
+            } else if eq(option, b"nosave") {
+                save = false;
+            } else {
+                return err(
+                    b"ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options.",
+                );
+            }
+        }
+        // The default behavior is to save the RDB file before loading it back.
+        if save && self.save_rdb().is_err() {
+            return err(b"ERR");
+        }
+        let path = self.rdb_path();
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(_) => return err(b"ERR Error trying to load the RDB dump, check server logs."),
+        };
+        // Flushing kills a running BGSAVE, as `emptyData` does.
+        let aborted_before = self.snapshot_aborted();
+        let result = self.load_rdb(
+            std::io::BufReader::with_capacity(1 << 20, file),
+            rdb_load::LoadOptions { flush, allow_dup },
+        );
+        if flush {
+            self.note_snapshot_killed_by_command(aborted_before);
+        }
+        match result {
+            Ok(stats) => {
+                self.rdb_last_load = stats;
+                simple(b"OK")
+            }
+            Err(error) => {
+                let (rdb_load::LoadError::Incompatible(message)
+                | rdb_load::LoadError::Failed(message)) = &error;
+                eprintln!("DEBUG RELOAD: {message}");
+                err(b"ERR Error trying to load the RDB dump, check server logs.")
+            }
+        }
     }
     // port of valkey-9.1.2 t_set.c:saddCommand
     // port of valkey-9.1.2 t_hash.c:hsetCommand
@@ -3739,13 +3851,13 @@ mod lazy_expiry_tests {
     fn debug_active_expire_switch_controls_the_expiry_cycle() {
         let mut server = server_with_expired_key();
         assert_eq!(
-            server.debug(&args(&[b"DEBUG", b"SET-ACTIVE-EXPIRE", b"0"])),
+            server.debug(0, &args(&[b"DEBUG", b"SET-ACTIVE-EXPIRE", b"0"])),
             simple(b"OK")
         );
         server.expire_cycle(true);
         assert!(server.store.db(0).unwrap().get(b"expired").is_some());
         assert_eq!(
-            server.debug(&args(&[b"DEBUG", b"SET-ACTIVE-EXPIRE", b"1"])),
+            server.debug(0, &args(&[b"DEBUG", b"SET-ACTIVE-EXPIRE", b"1"])),
             simple(b"OK")
         );
         server.expire_cycle(true);
