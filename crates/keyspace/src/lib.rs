@@ -1086,6 +1086,45 @@ mod thread_snapshot_tests {
         }
     }
 
+    /// Counters that show a case really exercised the path it targets.
+    #[cfg(not(miri))]
+    #[derive(Clone, Copy, Default)]
+    struct PathStats {
+        chain_publishes: usize,
+        rehash_active_at_start: usize,
+        ops_during_scan: usize,
+        sync_records: u64,
+        limit_waits: u64,
+    }
+
+    /// Runs `cases` random cases of `strategy` and sums the path counters, so the caller
+    /// can assert the targeted path was hit (a path-silent proptest would still pass).
+    #[cfg(not(miri))]
+    fn run_cases<S: Strategy>(
+        strategy: S,
+        case: impl Fn(S::Value) -> Result<PathStats, TestCaseError>,
+    ) -> PathStats {
+        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+            cases: 128,
+            max_global_rejects: 100_000,
+            ..ProptestConfig::default()
+        });
+        let total = std::cell::RefCell::new(PathStats::default());
+        runner
+            .run(&strategy, |value| {
+                let s = case(value)?;
+                let mut total = total.borrow_mut();
+                total.chain_publishes += s.chain_publishes;
+                total.rehash_active_at_start += s.rehash_active_at_start;
+                total.ops_during_scan += s.ops_during_scan;
+                total.sync_records += s.sync_records;
+                total.limit_waits += s.limit_waits;
+                Ok(())
+            })
+            .unwrap();
+        total.into_inner()
+    }
+
     /// Runs `ops` against a two-DB store while a reader traverses a snapshot taken after
     /// `populate`. Invariant: the records are exactly the keys that existed at T, each once,
     /// with their value and expiry at T.
@@ -1095,7 +1134,7 @@ mod thread_snapshot_tests {
         n: usize,
         limit: usize,
         ops: &[(u8, u8, u8, u8, u16)],
-    ) -> Result<(), TestCaseError> {
+    ) -> Result<PathStats, TestCaseError> {
         let records = Arc::new(Mutex::new(Vec::new()));
         let control =
             snapshot_thread::ThreadControl::with_limit(Box::new(Records(records.clone())), limit);
@@ -1120,6 +1159,11 @@ mod thread_snapshot_tests {
             }
         }
         originals.sort_by(|a, b| (a.db, &a.key).cmp(&(b.db, &b.key)));
+        let mut stats = PathStats::default();
+        for index in 0..2u32 {
+            stats.rehash_active_at_start +=
+                usize::from(store.db(index).unwrap().rehash_cursor().is_some());
+        }
         let views = (0..2u32)
             .map(|index| {
                 store
@@ -1130,6 +1174,7 @@ mod thread_snapshot_tests {
             .collect();
         let reader = snapshot_thread::spawn(views, control.clone(), None).unwrap();
         for &(db_sel, kind, slot, byte, len) in ops {
+            stats.ops_during_scan += usize::from(!reader.is_scan_done());
             let index = u32::from(db_sel % 2);
             let kind = kind % 8;
             let i = usize::from(slot) % counts[index as usize];
@@ -1179,46 +1224,77 @@ mod thread_snapshot_tests {
         prop_assert!(got == originals, "snapshot differs from the state at T");
         for index in 0..2u32 {
             prop_assert_eq!(store.db(index).unwrap().memory().version_metadata, 0);
+            stats.chain_publishes += store.db(index).unwrap().snapshot_chain_publishes();
         }
-        Ok(())
+        stats.sync_records = control.sync_records();
+        stats.limit_waits = control.limit_waits();
+        Ok(stats)
     }
 
     #[cfg(not(miri))]
-    proptest! {
-        #![proptest_config(ProptestConfig { cases: 128, max_global_rejects: 100_000, ..ProptestConfig::default() })]
-        // >= 64 keys per DB in forced chains; two DBs interleaved.
-        #[test]
-        fn thread_snapshot_chained_two_dbs_exactly_once(
-            n in 64usize..=66,
-            ops in proptest::collection::vec(
-                (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>(), any::<u16>()), 1..120)
-        ) {
-            run_exactly_once(Shape::Chained, n, usize::MAX / 2, &ops)?;
-        }
+    type Ops = Vec<(u8, u8, u8, u8, u16)>;
+    #[cfg(not(miri))]
+    fn ops_strategy() -> impl Strategy<Value = Ops> {
+        proptest::collection::vec(
+            (
+                any::<u8>(),
+                any::<u8>(),
+                any::<u8>(),
+                any::<u8>(),
+                any::<u16>(),
+            ),
+            1..120,
+        )
+    }
 
-        // The snapshot starts while an incremental rehash is part-way through.
-        #[test]
-        fn thread_snapshot_during_rehash_exactly_once(
-            n in 64usize..=100,
-            steps in 0u8..4,
-            ops in proptest::collection::vec(
-                (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>(), any::<u16>()), 1..120)
-        ) {
-            run_exactly_once(Shape::Rehashing(steps), n, usize::MAX / 2, &ops)?;
-        }
+    // >= 64 keys per DB in forced chains; two DBs interleaved.
+    #[cfg(not(miri))]
+    #[test]
+    fn thread_snapshot_chained_two_dbs_exactly_once() {
+        let total = run_cases((64usize..=66, ops_strategy()), |(n, ops)| {
+            run_exactly_once(Shape::Chained, n, usize::MAX / 2, &ops)
+        });
+        assert!(total.chain_publishes > 0, "no chain was published mid-scan");
+        assert!(total.ops_during_scan > 0, "no op ran before the scan ended");
+    }
 
-        // Tiny retire limit: scheme C (record_synchronously + wait_below_limit) fires
-        // between ordinary retirements. Chained and rehashing shapes alternate by n.
-        #[test]
-        fn thread_snapshot_backpressure_fallback_exactly_once(
-            n in 64usize..=80,
-            limit in 64usize..4096,
-            ops in proptest::collection::vec(
-                (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>(), any::<u16>()), 1..120)
-        ) {
-            let shape = if n % 2 == 0 { Shape::Chained } else { Shape::Rehashing(0) };
-            run_exactly_once(shape, n, limit, &ops)?;
-        }
+    // The snapshot starts while an incremental rehash is part-way through.
+    #[cfg(not(miri))]
+    #[test]
+    fn thread_snapshot_during_rehash_exactly_once() {
+        let total = run_cases(
+            (64usize..=100, 0u8..4, ops_strategy()),
+            |(n, steps, ops)| run_exactly_once(Shape::Rehashing(steps), n, usize::MAX / 2, &ops),
+        );
+        assert!(
+            total.rehash_active_at_start > 0,
+            "the rehash cursor was never active at snapshot start"
+        );
+        assert!(total.ops_during_scan > 0, "no op ran before the scan ended");
+    }
+
+    // Tiny retire limit: scheme C (record_synchronously + wait_below_limit) fires
+    // between ordinary retirements. Chained and rehashing shapes alternate by n.
+    #[cfg(not(miri))]
+    #[test]
+    fn thread_snapshot_backpressure_fallback_exactly_once() {
+        let total = run_cases(
+            (64usize..=80, 64usize..4096, ops_strategy()),
+            |(n, limit, ops)| {
+                let shape = if n % 2 == 0 {
+                    Shape::Chained
+                } else {
+                    Shape::Rehashing(0)
+                };
+                run_exactly_once(shape, n, limit, &ops)
+            },
+        );
+        assert!(total.sync_records > 0, "scheme C never recorded");
+        assert!(
+            total.limit_waits > 0,
+            "the executor never waited at the limit"
+        );
+        assert!(total.ops_during_scan > 0, "no op ran before the scan ended");
     }
 
     /// A reader that dies in its post-scan drain loop (outside `catch_unwind`) while the
