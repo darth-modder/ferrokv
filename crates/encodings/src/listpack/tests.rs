@@ -842,6 +842,15 @@ fn insert_past_the_four_gib_limit_returns_null_and_changes_nothing() {
         let real_total = lp_bytes(lp.0) as u32;
         let first = lp_first(lp.0);
         let second = lp_next(lp.0, first);
+        // Puts the real size back even if an assertion below panics (Drop frees by header).
+        struct Restore(*mut u8, u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: the header is inside the live block.
+                unsafe { set_total_bytes(self.0, self.1) }
+            }
+        }
+        let restore = Restore(lp.0, real_total);
         set_total_bytes(lp.0, u32::MAX - 1);
 
         // Before: a 10-byte string adds 11 bytes.
@@ -855,7 +864,7 @@ fn insert_past_the_four_gib_limit_returns_null_and_changes_nothing() {
         let r = lp_replace(lp.0, &mut p, b"much longer than the one it replaces");
         assert!(r.is_null(), "replace growing past 2^32-1 must fail");
 
-        set_total_bytes(lp.0, real_total);
+        drop(restore);
         assert_eq!(
             lp.bytes(),
             &snapshot[..],

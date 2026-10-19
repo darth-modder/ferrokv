@@ -13,9 +13,9 @@ timeout 1200 cargo clippy --workspace --all-targets -- -D warnings
 step "clippy (snapshot-thread)"
 timeout 1200 cargo clippy --workspace --all-targets --features snapshot-thread -- -D warnings
 step "clippy (jemalloc)"
-timeout 1200 cargo clippy -p keyspace --all-targets --features jemalloc -- -D warnings
+timeout 1200 cargo clippy -p keyspace -p encodings -p encodings-oracle --all-targets --features jemalloc -- -D warnings
 step "clippy (mimalloc)"
-timeout 1200 cargo clippy -p keyspace --all-targets --features mimalloc -- -D warnings
+timeout 1200 cargo clippy -p keyspace -p encodings -p encodings-oracle --all-targets --features mimalloc -- -D warnings
 step "nextest (release, workspace)"
 # Includes crates/encodings (listpack unit tests) and crates/encodings-oracle: the differential
 # tests against Valkey's C listpack.c (vendored, compiled for those tests only; skipped on

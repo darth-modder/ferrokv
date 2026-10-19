@@ -121,7 +121,9 @@ unsafe fn lp_malloc(sz: usize) -> *mut u8 {
     // SAFETY: the layout has non-zero size.
     let lp = unsafe { alloc::alloc(layout(n)) };
     // SAFETY: a non-null result is a live block from the global allocator.
-    debug_assert!(lp.is_null() || unsafe { alloc_acct::block_usable_size(lp, n) } == n);
+    // (A huge mimalloc block can be larger than `mi_good_size` says; every later call passes the
+    // block's real size from `block_usable_size`, which is a size that fits the block.)
+    debug_assert!(lp.is_null() || unsafe { alloc_acct::block_usable_size(lp, n) } >= n);
     lp
 }
 
@@ -144,25 +146,28 @@ unsafe fn lp_realloc(lp: *mut u8, old_size: usize, sz: usize) -> *mut u8 {
     }
     // SAFETY: a non-null result is a live block from the global allocator.
     let real = unsafe { alloc_acct::block_usable_size(nlp, n) };
-    if real == n {
+    debug_assert!(real >= n);
+    if n >= old_size || real < old_size {
         return nlp;
     }
-    // mimalloc keeps the old block when it shrinks by less than half, so the block is bigger
-    // than the `n` the allocator accounted for in `realloc`. Move it into an exact-class block
-    // (what a real shrink does), so the Layout, the accounting and the block all agree.
-    debug_assert!(real > n);
-    // SAFETY: `nlp` is live with `real` usable bytes and holds `min(sz, old_size)` valid bytes, `realloc` having
-    // returned it as a layout-`n` block;
-    // `fresh` has `n >= sz` bytes (when non-null); the blocks are distinct.
+    // A shrink that left the block as big as before: mimalloc keeps the old block when it
+    // shrinks by less than half, although `realloc` (and the accounting in AccountedAllocator)
+    // treated it as a block of the smaller size class `n`. Move the data into a fresh block when
+    // that really is smaller, so the memory is released and the Layout, the accounting and the
+    // block agree. (For very large mimalloc blocks a fresh block is no smaller, since
+    // `mi_good_size` under-reports their rounding; then the realloc result stands.)
+    // SAFETY: `nlp` is live and holds `min(sz, old_size)` valid bytes (`realloc` made it a
+    // layout-`n` block); `fresh`, when non-null, has `n >= sz` bytes and is a distinct block.
     unsafe {
         let fresh = alloc::alloc(layout(n));
         if fresh.is_null() {
-            // Out of memory: the oversized block is still a valid listpack block (later calls
-            // use its real size).
             return nlp;
         }
-        ptr::copy_nonoverlapping(nlp, fresh, sz.min(old_size).min(real));
-        // `realloc` made this block a layout-`n` block (its contract), whatever it kept.
+        if alloc_acct::block_usable_size(fresh, n) >= real {
+            alloc::dealloc(fresh, layout(n));
+            return nlp;
+        }
+        ptr::copy_nonoverlapping(nlp, fresh, sz.min(old_size));
         alloc::dealloc(nlp, layout(n));
         fresh
     }
@@ -1026,11 +1031,6 @@ pub unsafe fn lp_insert(
     newp: *mut *mut u8,
 ) -> *mut u8 {
     // port of valkey-9.1.2 listpack.c:lpInsert
-    // SAFETY: header readable (module contract); only addresses are compared.
-    unsafe {
-        debug_assert_no_alias(lp, elestr, size as usize, "elestr");
-        debug_assert_no_alias(lp, eleint, size as usize, "eleint");
-    }
     let mut intenc = [0u8; LP_MAX_INT_ENCODING_LEN];
     let mut backlen = [0u8; LP_MAX_BACKLEN_SIZE];
     let enclen: u64;
@@ -1084,6 +1084,9 @@ pub unsafe fn lp_insert(
         if new_listpack_bytes > u32::MAX as u64 {
             return ptr::null_mut();
         }
+        // Nothing has been modified yet; from here on the block is reallocated and shifted.
+        debug_assert_no_alias(lp, elestr, size as usize, "elestr");
+        debug_assert_no_alias(lp, eleint, size as usize, "eleint");
 
         let mut dst = lp.add(poff);
 
