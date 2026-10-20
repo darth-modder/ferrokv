@@ -37,7 +37,29 @@ const RDB_CHECKSUM: &[&str] = &["yes"];
 
 // The parameters of the pinned Valkey 9.1.2 `config.c` table (standardConfig static_configs)
 // that this server stores, with their types and bounds.
+const PROTECTED_ACTIONS: &[&str] = &["no", "yes", "local"];
+
 const DEFS: &[Def] = &[
+    // port of valkey-9.1.2 config.c:standardConfig (enable-protected-configs, enable-debug-command)
+    Def {
+        name: "enable-protected-configs",
+        alias: None,
+        kind: Kind::Enum(PROTECTED_ACTIONS),
+        immutable: true,
+    },
+    Def {
+        name: "enable-debug-command",
+        alias: None,
+        kind: Kind::Enum(PROTECTED_ACTIONS),
+        immutable: true,
+    },
+    // port of valkey-9.1.2 config.c:standardConfig ("dir" is a PROTECTED_CONFIG special config)
+    Def {
+        name: "dir",
+        alias: None,
+        kind: Kind::String,
+        immutable: false,
+    },
     Def {
         name: "dbfilename",
         alias: None,
@@ -219,6 +241,22 @@ const DEFS: &[Def] = &[
 ];
 
 // port of valkey-9.1.2 config.c:lookupConfig
+/// PROTECTED_CONFIG flag of config.c's table: only `dbfilename` and `dir` carry it here.
+fn is_protected(def: &Def) -> bool {
+    matches!(def.name, "dbfilename" | "dir")
+}
+
+// port of valkey-9.1.2 config.c:isValidDBfilename (with util.c:pathIsBaseName)
+pub(super) fn is_valid_dbfilename(value: &[u8]) -> Result<(), &'static str> {
+    if value.is_empty() {
+        return Err("dbfilename can't be empty");
+    }
+    if value.iter().any(|c| matches!(c, b'/' | b'\\')) {
+        return Err("dbfilename can't be a path, just a filename");
+    }
+    Ok(())
+}
+
 fn lookup(name: &[u8]) -> Option<&'static Def> {
     DEFS.iter().find(|def| {
         eq(name, def.name.as_bytes()) || def.alias.is_some_and(|alias| eq(name, alias.as_bytes()))
@@ -337,6 +375,15 @@ fn memtoull(value: &[u8]) -> Option<u64> {
 }
 
 impl Server {
+    // port of valkey-9.1.2 config.c:allowProtectedAction (`config` is the stored enum text)
+    pub(super) fn allow_protected_action(&self, name: &[u8], client_is_local: bool) -> bool {
+        match self.config.get(name).map(Vec::as_slice) {
+            Some(b"yes") => true,
+            Some(b"local") => client_is_local,
+            _ => false,
+        }
+    }
+
     // port of valkey-9.1.2 config.c:configGetCommand
     pub(super) fn config_get(&mut self, a: &[Vec<u8>]) -> Vec<u8> {
         let mut matches: Vec<(Vec<u8>, &'static Def)> = Vec::new();
@@ -394,8 +441,18 @@ impl Server {
             if invalid_arg_name.is_some() || errstr.is_some() {
                 continue;
             }
-            if def.immutable {
-                errstr = Some("can't set immutable config".to_string());
+            if def.immutable
+                || (is_protected(def)
+                    && !self.allow_protected_action(b"enable-protected-configs", self.caller_local))
+            {
+                errstr = Some(
+                    if def.immutable {
+                        "can't set immutable config"
+                    } else {
+                        "can't set protected config"
+                    }
+                    .to_string(),
+                );
                 err_arg_name = Some(name.clone());
                 continue;
             }
@@ -432,6 +489,23 @@ impl Server {
         for (i, def) in found.iter().enumerate() {
             match Self::parse_config_value(def, &a[3 + i * 2]) {
                 Ok(value) => {
+                    if def.name == "dir" {
+                        // port of valkey-9.1.2 config.c:setConfigDirOption (the working directory
+                        // that holds the RDB file; the process keeps its own directory)
+                        let path =
+                            std::path::PathBuf::from(String::from_utf8_lossy(&value).as_ref());
+                        let target = self.snapshot_dir.join(&path);
+                        if !target.is_dir() {
+                            for (name, value) in backup {
+                                self.config.insert(name, value);
+                            }
+                            return Self::config_set_failed(
+                                def.name.as_bytes(),
+                                Some("No such file or directory"),
+                            );
+                        }
+                        self.snapshot_dir = target;
+                    }
                     self.config.insert(def.name.as_bytes().to_vec(), value);
                 }
                 Err(message) => {
@@ -541,10 +615,83 @@ impl Server {
                         names.join(", ")
                     )
                 }),
-            Kind::String => Ok(value.to_vec()),
+            Kind::String => {
+                if def.name == "dbfilename" {
+                    is_valid_dbfilename(value).map_err(str::to_string)?;
+                }
+                Ok(value.to_vec())
+            }
             Kind::Notify => keyspace_events_string_to_flags(value)
                 .map(keyspace_events_flags_to_string)
                 .ok_or_else(|| "Invalid event class character. Use 'Ag$lshzxeKEtmdn'.".to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod protected_tests {
+    use super::*;
+
+    fn set(server: &mut Server, name: &[u8], value: &[u8]) -> Vec<u8> {
+        server.config_set(&[
+            b"CONFIG".to_vec(),
+            b"SET".to_vec(),
+            name.to_vec(),
+            value.to_vec(),
+        ])
+    }
+
+    #[test]
+    fn dbfilename_must_be_a_plain_file_name() {
+        assert_eq!(is_valid_dbfilename(b""), Err("dbfilename can't be empty"));
+        for bad in [&b"/etc/passwd"[..], b"a/b", b"..\\x"] {
+            assert_eq!(
+                is_valid_dbfilename(bad),
+                Err("dbfilename can't be a path, just a filename")
+            );
+        }
+        assert_eq!(is_valid_dbfilename(b"x.rdb"), Ok(()));
+    }
+
+    #[test]
+    fn protected_configs_need_enable_protected_configs() {
+        let mut server = Server::new();
+        let reply = set(&mut server, b"dbfilename", b"x.rdb");
+        assert!(
+            String::from_utf8_lossy(&reply).contains("can't set protected config"),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+        assert!(String::from_utf8_lossy(&set(&mut server, b"dir", b"/")).contains("protected"));
+        server
+            .config
+            .insert(b"enable-protected-configs".to_vec(), b"yes".to_vec());
+        assert_eq!(set(&mut server, b"dbfilename", b"x.rdb"), b"+OK\r\n");
+        let reply = set(&mut server, b"dbfilename", b"/etc/passwd");
+        assert!(
+            String::from_utf8_lossy(&reply).contains("can't be a path"),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+        assert_eq!(
+            server.config.get(b"dbfilename".as_slice()),
+            Some(&b"x.rdb".to_vec())
+        );
+        // `local` allows only a local caller.
+        server
+            .config
+            .insert(b"enable-protected-configs".to_vec(), b"local".to_vec());
+        server.caller_local = false;
+        assert!(
+            String::from_utf8_lossy(&set(&mut server, b"dbfilename", b"y.rdb"))
+                .contains("protected")
+        );
+        server.caller_local = true;
+        assert_eq!(set(&mut server, b"dbfilename", b"y.rdb"), b"+OK\r\n");
+        // The enable-* options themselves are immutable.
+        assert!(
+            String::from_utf8_lossy(&set(&mut server, b"enable-debug-command", b"yes"))
+                .contains("immutable")
+        );
     }
 }

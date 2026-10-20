@@ -180,6 +180,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn debug_is_gated_by_enable_debug_command() {
+        let mut server = Server::new();
+        let mut c = client();
+        let parts: [&[u8]; 3] = [b"DEBUG", b"SET-ACTIVE-EXPIRE", b"1"];
+        let reply = run(&mut server, &mut c, &parts);
+        assert!(
+            String::from_utf8_lossy(&reply).contains("DEBUG command not allowed"),
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+        // `local` admits the loopback test client.
+        server
+            .config
+            .insert(b"enable-debug-command".to_vec(), b"local".to_vec());
+        assert_eq!(run(&mut server, &mut c, &parts), b"+OK\r\n");
+        server
+            .config
+            .insert(b"enable-debug-command".to_vec(), b"yes".to_vec());
+        assert_eq!(run(&mut server, &mut c, &parts), b"+OK\r\n");
+    }
+
     /// The events a command sequence fires, as `channel=message` for the keyevent channels.
     fn events(server: &Server) -> Vec<String> {
         server

@@ -157,6 +157,8 @@ struct Server {
     rdb_last_load: rdb_load::LoadStats,
     /// `server.notify_keyspace_events`, parsed from `notify-keyspace-events`.
     notify_flags: u32,
+    /// The client now executing is a local connection (`connIsLocal`), for protected actions.
+    caller_local: bool,
     /// Messages `pubsubPublishMessage` would deliver, kept only while `capture_published`
     /// is set (tests): there is no pub/sub subsystem to deliver them to yet.
     published: Vec<(Vec<u8>, Vec<u8>)>,

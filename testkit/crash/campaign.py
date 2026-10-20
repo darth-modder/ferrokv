@@ -32,6 +32,7 @@ def command(config, port, data, shim, shimlog=None):
     else:
         binary = FERRO_NEG if policy == "nobarrier" else FERRO
         cmd = [str(binary), "--port", str(port), "--dir", str(data), "--appendonly", "yes",
+               "--enable-debug-command", "yes",
                "--appendfsync", "always"]
         if policy == "nobarrier":
             cmd += ["--aof-test-disable-barrier", "yes"]

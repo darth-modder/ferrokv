@@ -58,6 +58,7 @@ pub(super) fn run() -> io::Result<()> {
     let mut aof_options = Options::default();
     let mut appendonly = false;
     let mut dbfilename = String::from("dump.rdb");
+    let mut protected_options: Vec<(String, String)> = Vec::new();
     let mut snapshot_slice_us = 20;
     let mut snapshot_min_duty_pct = 5;
     let mut snapshot_writer_cpu = None;
@@ -83,6 +84,21 @@ pub(super) fn run() -> io::Result<()> {
                 dbfilename = it.next().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "dbfilename needs a value")
                 })?;
+                super::config::is_valid_dbfilename(dbfilename.as_bytes())
+                    .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+            }
+            "--enable-debug-command" | "--enable-protected-configs" => {
+                let value = it
+                    .next()
+                    .map(|v| v.to_ascii_lowercase())
+                    .filter(|v| matches!(v.as_str(), "no" | "yes" | "local"));
+                let Some(value) = value else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{a} must be one of no, yes, local"),
+                    ));
+                };
+                protected_options.push((a[2..].to_string(), value));
             }
             "--rdbcompression" => {
                 if !it.next().is_some_and(|v| v.eq_ignore_ascii_case("no")) {
@@ -198,6 +214,17 @@ pub(super) fn run() -> io::Result<()> {
     }
     let mut server = Server::new();
     server.snapshot_dir = aof_options.dir.clone();
+    server.config.insert(
+        b"dir".to_vec(),
+        server
+            .snapshot_dir
+            .to_string_lossy()
+            .into_owned()
+            .into_bytes(),
+    );
+    for (name, value) in protected_options {
+        server.config.insert(name.into_bytes(), value.into_bytes());
+    }
     server
         .config
         .insert(b"dbfilename".to_vec(), dbfilename.into_bytes());

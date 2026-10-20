@@ -78,6 +78,9 @@ impl Server {
                 (b"aof-load-truncated".to_vec(), b"yes".to_vec()),
                 (b"aof-use-rdb-preamble".to_vec(), b"no".to_vec()),
                 (b"dbfilename".to_vec(), b"dump.rdb".to_vec()),
+                (b"dir".to_vec(), Vec::new()),
+                (b"enable-protected-configs".to_vec(), b"no".to_vec()),
+                (b"enable-debug-command".to_vec(), b"no".to_vec()),
                 (b"rdbcompression".to_vec(), b"no".to_vec()),
                 (b"rdbchecksum".to_vec(), b"yes".to_vec()),
                 (b"snapshot-slice-us".to_vec(), b"20".to_vec()),
@@ -107,6 +110,7 @@ impl Server {
             rdb_changes_since_last_save: 0,
             rdb_last_load: rdb_load::LoadStats::default(),
             notify_flags: 0,
+            caller_local: false,
             published: Vec::new(),
             capture_published: false,
             modified_key_signals: 0,
@@ -473,7 +477,25 @@ impl Server {
         };
         let _ = cmd;
         let args = &command.0;
-        let info = match self.lookup_command(args, &mut client.last_command) {
+        self.caller_local = client
+            .socket
+            .as_ref()
+            .and_then(|socket| socket.peer_addr().ok())
+            .is_some_and(|addr| addr.ip().is_loopback());
+        let looked_up = match self.lookup_command(args, &mut client.last_command) {
+            // port of valkey-9.1.2 server.c:processCommand (CMD_PROTECTED: DEBUG needs
+            // enable-debug-command, checked with config.c:allowProtectedAction)
+            Ok(info)
+                if info.base == "debug"
+                    && !self.allow_protected_action(b"enable-debug-command", self.caller_local) =>
+            {
+                Err(err(
+                    b"ERR DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.",
+                ))
+            }
+            other => other,
+        };
+        let info = match looked_up {
             Ok(info) => info,
             Err(reply) => {
                 // port of valkey-9.1.2 server.c:rejectCommand
