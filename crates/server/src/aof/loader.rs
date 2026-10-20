@@ -60,6 +60,7 @@ pub(super) fn create_aof_client() -> io::Result<Client> {
         transaction: None,
         transaction_dirty: false,
         multi_state: false,
+        is_local: false,
     })
 }
 

@@ -300,7 +300,7 @@ pub(super) fn run() -> io::Result<()> {
             if token == Token(0) {
                 loop {
                     match listener.accept() {
-                        Ok((mut s, _)) => {
+                        Ok((mut s, peer)) => {
                             let id = server.next_token;
                             server.next_token += 1;
                             let t = Token(id);
@@ -330,6 +330,7 @@ pub(super) fn run() -> io::Result<()> {
                                     transaction: None,
                                     transaction_dirty: false,
                                     multi_state: false,
+                                    is_local: peer.ip().is_loopback(),
                                 },
                             );
                             server.total_connections_received += 1;

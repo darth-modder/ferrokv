@@ -481,11 +481,7 @@ impl Server {
         };
         let _ = cmd;
         let args = &command.0;
-        self.caller_local = client
-            .socket
-            .as_ref()
-            .and_then(|socket| socket.peer_addr().ok())
-            .is_some_and(|addr| addr.ip().is_loopback());
+        self.caller_local = client.is_local;
         let looked_up = match self.lookup_command(args, &mut client.last_command) {
             // port of valkey-9.1.2 server.c:processCommand (CMD_PROTECTED: DEBUG needs
             // enable-debug-command, checked with config.c:allowProtectedAction)
@@ -3353,6 +3349,7 @@ mod lazy_expiry_tests {
             transaction: None,
             transaction_dirty: false,
             multi_state: false,
+            is_local: false,
         }
     }
 
@@ -3985,6 +3982,7 @@ mod lazy_expiry_tests {
             transaction: None,
             transaction_dirty: false,
             multi_state: false,
+            is_local: false,
         };
         let mut server = Server::new();
         let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4011,6 +4009,7 @@ mod lazy_expiry_tests {
             transaction: None,
             transaction_dirty: false,
             multi_state: false,
+            is_local: false,
         };
         server.clients.insert(60, other);
         assert_eq!(

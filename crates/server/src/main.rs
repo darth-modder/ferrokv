@@ -65,6 +65,8 @@ struct Client {
     transaction_dirty: bool,
     // MULTI allocates the client's multi state once; it then stays (with a zero count).
     multi_state: bool,
+    // The peer is a loopback address, decided once at accept (connIsLocal); false with no socket.
+    is_local: bool,
 }
 struct SavedStats {
     total_commands: u64,
