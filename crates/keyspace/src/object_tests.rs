@@ -56,6 +56,24 @@ fn header_layout_matches_the_adr_bit_table() {
 }
 
 #[test]
+fn db_get_on_an_object_entry_is_a_type_error_in_the_digest() {
+    let mut db = db_with(b"obj", b"abc", None);
+    db.set(b"s", b"v", None);
+    assert_eq!(db.get_string(b"obj"), Err(WrongType));
+    assert_eq!(db.get_string(b"s"), Ok(Some(b"v".to_vec())));
+    assert_eq!(db.get_string(b"missing"), Ok(None));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "live SNAP_CLAIM")]
+fn set_version_with_a_claim_set_asserts() {
+    let e = EntryPtr::new(b"k", b"value", None, 0);
+    assert_eq!(e.try_claim(1), entry::Claim::Won);
+    e.set_version(3);
+}
+
+#[test]
 fn claim_bit_is_33_and_the_claim_protocol_is_exclusive() {
     let e = EntryPtr::new(b"k", b"value", None, 0);
     assert_eq!(e.try_claim(1), entry::Claim::Won);

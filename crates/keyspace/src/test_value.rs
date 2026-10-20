@@ -65,7 +65,9 @@ pub(crate) fn append(v: NonNull<u8>, extra: &[u8]) -> NonNull<u8> {
     }
 }
 
-impl ValueOps for TestOps {
+// SAFETY: the test object is a counted byte buffer: `rdb_save` only reads it, `alloc_bytes`
+// returns its exact capacity header, and clone and free are a matching allocate and release.
+unsafe impl ValueOps for TestOps {
     unsafe fn clone_value(&self, value: NonNull<u8>) -> NonNull<u8> {
         make(bytes(value))
     }

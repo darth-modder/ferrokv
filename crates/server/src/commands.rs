@@ -1792,7 +1792,6 @@ impl Server {
             return arity(&String::from_utf8_lossy(&a[0]).to_ascii_lowercase());
         }
         let mut n = 0;
-        let mut deleted = Vec::new();
         for k in &a[1..] {
             if self.expire_if_needed(db, k) {
                 continue;
@@ -1800,11 +1799,12 @@ impl Server {
             if self.store.db(db).unwrap().delete(k) {
                 n += 1;
                 self.forget_fixture(db, k);
-                deleted.push(k.as_slice());
+                // The event fires inside the loop, so a later key's expiry comes after it.
+                self.key_touched(db, k, &[notify::DEL]);
             }
         }
         if n > 0 {
-            self.keys_changed(db, deleted, &[notify::DEL], || a.to_vec());
+            self.propagate_uncounted(|| a.to_vec());
         }
         integer(n)
     }

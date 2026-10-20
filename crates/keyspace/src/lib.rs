@@ -19,6 +19,10 @@ use entry::{EntryPtr, normalize_expire};
 use std::sync::Arc;
 use table::HashTable;
 pub use table::ResizePolicy;
+/// The key holds a value object where a string was asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WrongType;
+
 pub use value::{ObjRef, ValueOps, register_value_ops};
 
 /// Sizes needed to report a string key's memory like Valkey's `objectComputeSize`.
@@ -296,6 +300,15 @@ impl Db {
     }
     pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         self.keys.get(key).map(EntryPtr::value)
+    }
+    /// The string value of `key`: `Ok(None)` for a missing key, and a [`WrongType`] error
+    /// (not a panic) for a value object, which has no string bytes.
+    pub fn get_string(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, WrongType> {
+        match self.keys.get(key) {
+            None => Ok(None),
+            Some(entry) if entry.is_string() => Ok(Some(entry.value())),
+            Some(_) => Err(WrongType),
+        }
     }
     /// Read a value and refresh its LRU word (`lookupKey()` without `LOOKUP_NOTOUCH`).
     pub fn get_touch(&mut self, key: &[u8]) -> Option<Vec<u8>> {

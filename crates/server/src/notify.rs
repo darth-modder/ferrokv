@@ -70,6 +70,18 @@ impl Server {
         self.propagate_with(build);
     }
 
+    /// One key of a multi-key command changed: signalled, notified, and counted in
+    /// server.dirty (which moves once per key, not once per command), without propagating.
+    // port of valkey-9.1.2 db.c:delGenericCommand (signalModifiedKey, notifyKeyspaceEvent
+    // and server.dirty++ inside the key loop)
+    pub(super) fn key_touched(&mut self, db: u32, key: &[u8], events: &[Event]) {
+        self.signal_modified_key(db, key);
+        for &event in events {
+            self.notify_keyspace_event(event, key, db);
+        }
+        self.rdb_changes_since_last_save += 1;
+    }
+
     /// As [`Server::key_changed`] for a command that changed several keys with one
     /// propagated command (MSET, MSETNX, DEL): every key is signalled and notified.
     pub(super) fn keys_changed<'a>(
@@ -79,14 +91,8 @@ impl Server {
         events: &[Event],
         build: impl FnOnce() -> Vec<Vec<u8>>,
     ) {
-        // server.dirty moves once per key (setKey/dbGenericDelete callers do `server.dirty++`
-        // per key), not once per command.
         for key in keys {
-            self.signal_modified_key(db, key);
-            for &event in events {
-                self.notify_keyspace_event(event, key, db);
-            }
-            self.rdb_changes_since_last_save += 1;
+            self.key_touched(db, key, events);
         }
         self.propagate_uncounted(build);
     }
@@ -339,6 +345,22 @@ pub(super) mod tests {
             server.rdb_changes_since_last_save, 5,
             "the overwrite variant counts"
         );
+    }
+
+    // port of valkey-9.1.2 db.c:delGenericCommand: the del event of `a` fires inside the key
+    // loop, before the expired event of the later key `b`.
+    #[test]
+    fn del_fires_each_key_event_after_its_deletion() {
+        let mut server = Server::new();
+        server.capture_published = true;
+        set(&mut server, b"KEA");
+        let mut c = client();
+        run(&mut server, &mut c, &[b"SET", b"a", b"1"]);
+        run(&mut server, &mut c, &[b"SET", b"b", b"1", b"PX", b"1"]);
+        server.published.clear();
+        server.now_ms += 10;
+        assert_eq!(run(&mut server, &mut c, &[b"DEL", b"a", b"b"]), b":1\r\n");
+        assert_eq!(events(&server), vec!["del:a", "expired:b"]);
     }
 
     #[test]

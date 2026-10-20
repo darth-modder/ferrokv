@@ -12,12 +12,23 @@ use std::sync::OnceLock;
 
 /// What a type must provide so the keyspace can clone, free, size and serialise its objects.
 ///
+/// # Safety
+/// Implementing this trait promises what the keyspace relies on without checking:
+/// * `rdb_save` only reads the object (no interior mutation, no lazy caches), because the
+///   snapshot reader calls it on another thread while the executor may be reading the same
+///   frozen value;
+/// * `alloc_bytes` is exact (the sum of every allocation the object owns, kept current by
+///   every mutation), because the keyspace charges and discharges memory by it;
+/// * `clone_value` returns an independent object that shares nothing mutable with the
+///   original, and `free` releases everything `clone_value` or the constructor allocated;
+/// * the object is `Send`: it is created on the executor and may be freed on the reader.
+///
 /// All methods are `unsafe` because `value` must be a live pointer of exactly the layout the
 /// ops were registered for; the keyspace guarantees that by routing on the header's
 /// (type, encoding). The executor is the only caller except for [`ValueOps::rdb_save`], which the
 /// snapshot reader may also call on a value that is frozen (version below the snapshot epoch,
 /// or claimed), so it must only read.
-pub trait ValueOps: Sync + Send + 'static {
+pub unsafe trait ValueOps: Sync + Send + 'static {
     /// A deep copy used by the clone-then-mutate rule for small unvisited values.
     ///
     /// # Safety

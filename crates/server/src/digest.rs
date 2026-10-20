@@ -44,14 +44,9 @@ impl Server {
     pub(super) fn digest_value(&mut self, db: u32, key: &[u8]) -> Result<[u8; 20], NotString> {
         let mut digest = [0u8; 20];
         let database = self.store.db(db).expect("database index");
-        match database.key_type(key) {
-            None => {}
-            Some(keyspace::ObjType::String) => {
-                let value = database.get(key).expect("string key exists");
-                let has_expire = database.expire(key).is_some();
-                xor_string_digest(&mut digest, &value, has_expire);
-            }
-            Some(_) => return Err(NotString),
+        if let Some(value) = database.get_string(key).map_err(|_| NotString)? {
+            let has_expire = database.expire(key).is_some();
+            xor_string_digest(&mut digest, &value, has_expire);
         }
         Ok(digest)
     }
@@ -77,10 +72,10 @@ impl Server {
             for key in keys {
                 let mut digest = [0u8; 20];
                 mix_digest(&mut digest, &key);
-                if db.key_type(&key) != Some(keyspace::ObjType::String) {
-                    return Err(NotString);
-                }
-                let value = db.get(&key).expect("scanned key exists");
+                let value = db
+                    .get_string(&key)
+                    .map_err(|_| NotString)?
+                    .expect("scanned key exists");
                 let has_expire = db.expire(&key).is_some();
                 xor_string_digest(&mut digest, &value, has_expire);
                 xor_digest(&mut fin, &digest);

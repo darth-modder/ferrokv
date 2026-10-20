@@ -661,7 +661,14 @@ impl EntryPtr {
     pub fn version(self) -> u32 {
         ((self.bits() >> VERSION_SHIFT) & VERSION_MASK) as u32
     }
+    /// Not atomic with respect to a concurrent claim or LRU CAS: the Relaxed load and store
+    /// would erase a claim set between them. Callers run it only between snapshots (no
+    /// reader can hold a claim then).
     pub fn set_version(self, version: u32) {
+        debug_assert!(
+            self.bits() & SNAP_CLAIM == 0,
+            "set_version on an entry with a live SNAP_CLAIM would erase it"
+        );
         let bits = (self.bits() & !(VERSION_MASK << VERSION_SHIFT))
             | (((version as u64) & VERSION_MASK) << VERSION_SHIFT);
         self.header().store(bits, Ordering::Relaxed);
