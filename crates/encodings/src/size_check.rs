@@ -198,7 +198,6 @@ fn big_quicklist_nodes_keep_layouts_and_accounting_exact() {
     const SLOT: usize = 12;
     alloc_acct::set_thread_slot(SLOT);
     let checks0 = CHECKS.load(Ordering::Relaxed);
-    let before = alloc_acct::slot_bytes(SLOT);
     let mk = |len: usize, salt: u8| -> Vec<u8> {
         (0..len)
             .map(|i| b'a' + ((i / 7 + salt as usize) % 5) as u8)
@@ -216,6 +215,7 @@ fn big_quicklist_nodes_keep_layouts_and_accounting_exact() {
     .enumerate()
     .map(|(i, n)| mk(*n, i as u8))
     .collect();
+    let before = alloc_acct::slot_bytes(SLOT); // with the test's own buffers alive
     for depth in [0, 1, 2] {
         let base = alloc_acct::slot_bytes(SLOT);
         let mut ql = Quicklist::new(-2, depth);
