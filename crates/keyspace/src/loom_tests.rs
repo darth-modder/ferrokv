@@ -544,3 +544,184 @@ fn loom_claim_release() {
         assert_eq!(value.header.load(Ordering::Acquire), VISITED);
     });
 }
+
+// ---------------------------------------------------------------------------------------
+// Waiter-count wake skip (snapshot_thread.rs `Waiting` / `wake_all`). A waiter raises
+// `waiters` (SeqCst RMW), fences SeqCst, then tests its predicate under the mutex; a notifier
+// changes the state, fences SeqCst, and only locks and notifies when it reads `waiters != 0`.
+// REDs (LOOM_FAULT=...): wake_nofence_both, wake_no_waiter_fence, wake_no_notifier_fence.
+// Each removes fences and must lose a wakeup (loom reports a deadlock).
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct WakeFault {
+    waiter_fence: bool,
+    notifier_fence: bool,
+}
+
+impl WakeFault {
+    fn from_env() -> Self {
+        let name = std::env::var("LOOM_FAULT").unwrap_or_default();
+        Self {
+            waiter_fence: name != "wake_nofence_both" && name != "wake_no_waiter_fence",
+            notifier_fence: name != "wake_nofence_both" && name != "wake_no_notifier_fence",
+        }
+    }
+}
+
+struct WakeCtl {
+    state: AtomicUsize, // the predicate word: 0 = keep waiting
+    queue: Mutex<usize>,
+    waiters: AtomicUsize,
+    cv: loom::sync::Condvar,
+    fault: WakeFault,
+}
+
+impl WakeCtl {
+    fn new(state: usize, fault: WakeFault) -> Arc<Self> {
+        Arc::new(Self {
+            state: AtomicUsize::new(state),
+            queue: Mutex::new(0),
+            waiters: AtomicUsize::new(0),
+            cv: loom::sync::Condvar::new(),
+            fault,
+        })
+    }
+
+    fn waiting(&self) {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        if self.fault.waiter_fence {
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    fn done_waiting(&self) {
+        self.waiters.fetch_sub(1, Ordering::Release);
+    }
+
+    /// ThreadControl::wake_all: the caller already changed the state.
+    fn wake_all(&self) {
+        if self.fault.notifier_fence {
+            fence(Ordering::SeqCst);
+        }
+        if self.waiters.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        drop(self.queue.lock().unwrap());
+        self.cv.notify_all();
+    }
+
+    /// Claim wait, limit wait: loop while the state is still 0.
+    fn wait_state(&self) {
+        self.waiting();
+        let mut guard = self.queue.lock().unwrap();
+        while self.state.load(Ordering::Acquire) == 0 {
+            guard = self.cv.wait(guard).unwrap();
+        }
+        drop(guard);
+        self.done_waiting();
+    }
+}
+
+fn wake_model(bound: Option<usize>, f: impl Fn(WakeFault) + Sync + Send + 'static) {
+    let fault = WakeFault::from_env();
+    let mut builder = Builder::new();
+    builder.preemption_bound = bound;
+    builder.check(move || f(fault));
+}
+
+/// Claim wait: the claimant stores the finished state, then wakes.
+#[test]
+fn loom_wake_skip_claim_wait() {
+    wake_model(None, |fault| {
+        let ctl = WakeCtl::new(0, fault);
+        let notifier = {
+            let ctl = Arc::clone(&ctl);
+            thread::spawn(move || {
+                ctl.state.store(1, Ordering::Release);
+                ctl.wake_all();
+            })
+        };
+        ctl.wait_state();
+        notifier.join().unwrap();
+    });
+}
+
+/// Reader idle wait versus retire(): the queue is pushed under the mutex, the wake follows
+/// while the mutex is still held, and the waiter sleeps only on an empty queue.
+#[test]
+fn loom_wake_skip_idle_wait() {
+    wake_model(None, |fault| {
+        let ctl = WakeCtl::new(0, fault);
+        let retire = {
+            let ctl = Arc::clone(&ctl);
+            thread::spawn(move || {
+                let mut queue = ctl.queue.lock().unwrap();
+                *queue += 1;
+                if ctl.fault.notifier_fence {
+                    fence(Ordering::SeqCst);
+                }
+                if ctl.waiters.load(Ordering::Relaxed) != 0 {
+                    ctl.cv.notify_all();
+                }
+                drop(queue);
+            })
+        };
+        ctl.waiting();
+        let queue = ctl.queue.lock().unwrap();
+        if *queue == 0 {
+            drop(ctl.cv.wait(queue).unwrap());
+        } else {
+            drop(queue);
+        }
+        ctl.done_waiting();
+        retire.join().unwrap();
+    });
+}
+
+/// Limit wait versus a drain that crosses the limit: retired bytes drop, then wake.
+#[test]
+fn loom_wake_skip_limit_wait() {
+    wake_model(None, |fault| {
+        let ctl = WakeCtl::new(2, fault); // `state` is the retired count; limit is 2
+        let drain = {
+            let ctl = Arc::clone(&ctl);
+            thread::spawn(move || {
+                ctl.state.fetch_sub(1, Ordering::Release);
+                ctl.wake_all();
+            })
+        };
+        if ctl.state.load(Ordering::Acquire) >= 2 {
+            ctl.waiting();
+            let mut guard = ctl.queue.lock().unwrap();
+            while ctl.state.load(Ordering::Acquire) >= 2 {
+                guard = ctl.cv.wait(guard).unwrap();
+            }
+            drop(guard);
+            ctl.done_waiting();
+        }
+        drain.join().unwrap();
+    });
+}
+
+/// Two waiters and one notifier, preemption bound 3.
+#[test]
+fn loom_wake_skip_two_waiters() {
+    wake_model(Some(3), |fault| {
+        let ctl = WakeCtl::new(0, fault);
+        let other = {
+            let ctl = Arc::clone(&ctl);
+            thread::spawn(move || ctl.wait_state())
+        };
+        let notifier = {
+            let ctl = Arc::clone(&ctl);
+            thread::spawn(move || {
+                ctl.state.store(1, Ordering::Release);
+                ctl.wake_all();
+            })
+        };
+        ctl.wait_state();
+        other.join().unwrap();
+        notifier.join().unwrap();
+    });
+}

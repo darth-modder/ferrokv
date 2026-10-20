@@ -39,8 +39,6 @@ enum Recorded {
     Failed,
 }
 
-/// Owns a won SNAP_CLAIM. Finishing marks the value; dropping while armed (a failed sink,
-/// or unwinding) clears the claim without marking, so no executor write waits forever.
 /// Registers the thread as a waiter on `ThreadControl::wake` for as long as it lives. Create
 /// it before the first test of the wait condition.
 struct Waiting<'a>(&'a ThreadControl);
@@ -57,6 +55,8 @@ impl Drop for Waiting<'_> {
     }
 }
 
+/// Owns a won SNAP_CLAIM. Finishing marks the value; dropping while armed (a failed sink,
+/// or unwinding) clears the claim without marking, so no executor write waits forever.
 struct ClaimGuard<'a> {
     control: &'a ThreadControl,
     entry: EntryPtr,
