@@ -112,7 +112,7 @@ impl Server {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn set(server: &mut Server, flags: &[u8]) {
@@ -158,11 +158,11 @@ mod tests {
         );
     }
 
-    fn run(server: &mut Server, client: &mut Client, parts: &[&[u8]]) -> Vec<u8> {
+    pub(crate) fn run(server: &mut Server, client: &mut Client, parts: &[&[u8]]) -> Vec<u8> {
         server.execute(client, Command(parts.iter().map(|p| p.to_vec()).collect()))
     }
 
-    fn client() -> Client {
+    pub(crate) fn client() -> Client {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_accepted, _) = listener.accept().unwrap();

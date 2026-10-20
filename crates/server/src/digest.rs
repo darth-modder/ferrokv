@@ -41,18 +41,23 @@ impl Server {
     /// The digest of one key's value, or all zeros when the key does not exist. A logically
     /// expired key still counts: debug commands do not use `lookupKey`.
     // port of valkey-9.1.2 debug.c:debugCommand (digest-value)
-    pub(super) fn digest_value(&mut self, db: u32, key: &[u8]) -> [u8; 20] {
+    pub(super) fn digest_value(&mut self, db: u32, key: &[u8]) -> Result<[u8; 20], NotString> {
         let mut digest = [0u8; 20];
         let database = self.store.db(db).expect("database index");
-        if let Some(value) = database.get(key) {
-            let has_expire = database.expire(key).is_some();
-            xor_string_digest(&mut digest, &value, has_expire);
+        match database.key_type(key) {
+            None => {}
+            Some(keyspace::ObjType::String) => {
+                let value = database.get(key).expect("string key exists");
+                let has_expire = database.expire(key).is_some();
+                xor_string_digest(&mut digest, &value, has_expire);
+            }
+            Some(_) => return Err(NotString),
         }
-        digest
+        Ok(digest)
     }
 
     // port of valkey-9.1.2 debug.c:computeDatasetDigest
-    pub(super) fn dataset_digest(&mut self) -> [u8; 20] {
+    pub(super) fn dataset_digest(&mut self) -> Result<[u8; 20], NotString> {
         let mut fin = [0u8; 20];
         for j in 0..DB_COUNT {
             let db = self.store.db(j as u32).expect("database index");
@@ -72,15 +77,22 @@ impl Server {
             for key in keys {
                 let mut digest = [0u8; 20];
                 mix_digest(&mut digest, &key);
+                if db.key_type(&key) != Some(keyspace::ObjType::String) {
+                    return Err(NotString);
+                }
                 let value = db.get(&key).expect("scanned key exists");
                 let has_expire = db.expire(&key).is_some();
                 xor_string_digest(&mut digest, &value, has_expire);
                 xor_digest(&mut fin, &digest);
             }
         }
-        fin
+        Ok(fin)
     }
 }
+
+/// A value object has no digest yet (its type is not in the keyspace as a value yet).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct NotString;
 
 #[cfg(test)]
 mod tests {
@@ -96,16 +108,16 @@ mod tests {
         for (k, v) in [(&b"z"[..], &b"3"[..]), (b"x", b"1"), (b"y", b"hello world")] {
             b.store.db(0).unwrap().set(k, v, None);
         }
-        assert_eq!(a.dataset_digest(), b.dataset_digest());
+        assert_eq!(a.dataset_digest().unwrap(), b.dataset_digest().unwrap());
         b.store.db(0).unwrap().set_expire(b"x", Some(i64::MAX / 2));
-        assert_ne!(a.dataset_digest(), b.dataset_digest());
+        assert_ne!(a.dataset_digest().unwrap(), b.dataset_digest().unwrap());
         let mut c = Server::new();
         c.store.db(1).unwrap().set(b"x", b"1", None);
         let mut d = Server::new();
         d.store.db(0).unwrap().set(b"x", b"1", None);
-        assert_ne!(c.dataset_digest(), d.dataset_digest());
-        assert_eq!(Server::new().dataset_digest(), [0u8; 20]);
-        assert_eq!(a.digest_value(0, b"missing"), [0u8; 20]);
-        assert_ne!(a.digest_value(0, b"x"), [0u8; 20]);
+        assert_ne!(c.dataset_digest().unwrap(), d.dataset_digest().unwrap());
+        assert_eq!(Server::new().dataset_digest(), Ok([0u8; 20]));
+        assert_eq!(a.digest_value(0, b"missing"), Ok([0u8; 20]));
+        assert_ne!(a.digest_value(0, b"x"), Ok([0u8; 20]));
     }
 }

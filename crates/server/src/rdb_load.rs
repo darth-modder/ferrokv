@@ -226,6 +226,10 @@ impl Server {
             for index in 0..DB_COUNT {
                 self.store.db(index as u32).expect("database index").flush();
             }
+            // port of valkey-9.1.2 db.c:emptyData: the per-key type metadata of the fixture
+            // collections goes with the keys it described.
+            self.fixture_types.clear();
+            self.native_collections.clear();
         }
         let was_loading = std::mem::replace(&mut self.loading, true);
         let result = self.load_rdb_body(&mut input, options, redis_magic, version);
@@ -262,7 +266,9 @@ impl Server {
                 OPCODE_EXPIRETIME_MS => {
                     let mut b = [0u8; 8];
                     input.exact(&mut b)?;
-                    expire = Some(i64::from_le_bytes(b));
+                    // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx (expiretime -1 means
+                    // no expire)
+                    expire = Some(i64::from_le_bytes(b)).filter(|at| *at != -1);
                 }
                 OPCODE_FREQ => {
                     input.byte()?;
@@ -309,7 +315,8 @@ impl Server {
                         stats.expired += 1;
                     } else {
                         let db = self.store.db(dbid).expect("database index");
-                        if db.get(&key).is_some() && !options.allow_dup {
+                        let exists = db.key_type(&key).is_some();
+                        if exists && !options.allow_dup {
                             return Err(LoadError::Failed(format!(
                                 "RDB has duplicated key '{}' in DB {dbid}",
                                 String::from_utf8_lossy(&key)
@@ -317,6 +324,12 @@ impl Server {
                         }
                         match value {
                             Loaded::Str(bytes) => db.set(&key, &bytes, expire),
+                        }
+                        if exists {
+                            // A MERGE overwrite replaces the key whatever it was: its fixture
+                            // type and native collection no longer describe it.
+                            self.forget_fixture(dbid, &key);
+                            self.forget_native(dbid, &key);
                         }
                         stats.loaded += 1;
                     }
@@ -380,6 +393,55 @@ mod tests {
         let crc = crc64(0, &out);
         out.extend_from_slice(&crc.to_le_bytes());
         out
+    }
+
+    // port of valkey-9.1.2 db.c:emptyData: a flushing load leaves no fixture-list metadata, and
+    // a MERGE overwrite replaces a fixture list by the loaded string.
+    #[test]
+    fn a_reload_forgets_fixture_lists_it_flushes_or_overwrites() {
+        use crate::notify::tests::{client, run};
+        let mut server = Server::new();
+        let mut c = client();
+        let dump = rdb(&[(0, None, b"other", b"1")]);
+        run(&mut server, &mut c, &[b"RPUSH", b"l", b"a", b"b"]);
+        assert_eq!(run(&mut server, &mut c, &[b"TYPE", b"l"]), b"+list\r\n");
+        // DEBUG RELOAD (flush): the dump has no `l`, so it is gone, not a stale list.
+        let flush = LoadOptions {
+            flush: true,
+            allow_dup: false,
+        };
+        server.load_rdb(&dump[..], flush).unwrap();
+        assert_eq!(run(&mut server, &mut c, &[b"TYPE", b"l"]), b"+none\r\n");
+        assert_eq!(run(&mut server, &mut c, &[b"RPOP", b"l"]), b"$-1\r\n");
+        assert_eq!(run(&mut server, &mut c, &[b"EXISTS", b"l"]), b":0\r\n");
+        // MERGE overwrite: the loaded string replaces the list.
+        run(&mut server, &mut c, &[b"RPUSH", b"m", b"a", b"b"]);
+        let merge = rdb(&[(0, None, b"m", b"str")]);
+        let options = LoadOptions {
+            flush: false,
+            allow_dup: true,
+        };
+        server.load_rdb(&merge[..], options).unwrap();
+        assert_eq!(run(&mut server, &mut c, &[b"TYPE", b"m"]), b"+string\r\n");
+        assert_eq!(run(&mut server, &mut c, &[b"GET", b"m"]), b"$3\r\nstr\r\n");
+        assert!(server.fixture_types.is_empty() && server.native_collections.is_empty());
+    }
+
+    // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx (expiretime -1 is "no expire")
+    #[test]
+    fn an_expire_of_minus_one_means_no_expire() {
+        let bytes = rdb(&[(0, Some(-1), b"k", b"v")]);
+        let mut server = Server::new();
+        let stats = server.load_rdb(&bytes[..], LoadOptions::default()).unwrap();
+        assert_eq!(
+            stats,
+            LoadStats {
+                loaded: 1,
+                expired: 0
+            }
+        );
+        assert_eq!(server.store.db(0).unwrap().get(b"k"), Some(b"v".to_vec()));
+        assert_eq!(server.store.db(0).unwrap().expire(b"k"), None);
     }
 
     // port of valkey-9.1.2 rdb.c:rdbIsVersionAccepted (rdbIsForeignVersion in strict mode)

@@ -125,13 +125,13 @@ impl Server {
 
     // The typed-key side tables are empty unless a non-string fixture or native collection
     // exists; the per-command key copies for their lookups are skipped while they are.
-    fn forget_fixture(&mut self, db: u32, key: &[u8]) -> Option<&'static str> {
+    pub(super) fn forget_fixture(&mut self, db: u32, key: &[u8]) -> Option<&'static str> {
         if self.fixture_types.is_empty() {
             return None;
         }
         self.fixture_types.remove(&(db, key.to_vec()))
     }
-    fn forget_native(&mut self, db: u32, key: &[u8]) -> Option<NativeCollection> {
+    pub(super) fn forget_native(&mut self, db: u32, key: &[u8]) -> Option<NativeCollection> {
         if self.native_collections.is_empty() {
             return None;
         }
@@ -2927,13 +2927,18 @@ impl Server {
             return self.debug_reload(&a[2..]);
         }
         if a.len() == 2 && eq(&a[1], b"digest") {
-            return simple(digest::hex(&self.dataset_digest()).as_bytes());
+            return match self.dataset_digest() {
+                Ok(digest) => simple(digest::hex(&digest).as_bytes()),
+                Err(digest::NotString) => wrong(),
+            };
         }
         if eq(&a[1], b"digest-value") {
             let mut out = format!("*{}\r\n", a.len() - 2).into_bytes();
             for key in &a[2..] {
-                let digest = self.digest_value(db, key);
-                out.extend_from_slice(&simple(digest::hex(&digest).as_bytes()));
+                match self.digest_value(db, key) {
+                    Ok(digest) => out.extend_from_slice(&simple(digest::hex(&digest).as_bytes())),
+                    Err(digest::NotString) => return wrong(),
+                }
             }
             return out;
         }
