@@ -2073,68 +2073,79 @@ mod thread_snapshot_tests {
     fn drain_frees_done_entries_before_blocking_on_unvisited_ones() {
         use std::sync::atomic::{AtomicBool, Ordering};
         const HOOK_MS: u64 = 300;
-        let mut probe = Db::new();
-        probe.set(b"k00000", &vec![b'o'; 1024], Some(900));
-        let a = probe.memory().entry;
-        let records = Arc::new(Mutex::new(Vec::new()));
-        let stalled = Arc::new(AtomicBool::new(true));
-        let control = snapshot_thread::ThreadControl::with_limit(
-            Box::new(MemcpySink {
-                records: records.clone(),
-                stalled: stalled.clone(),
-            }),
-            10 * a + a / 2,
-        );
-        let mut db = Db::new();
-        let old = vec![b'o'; 1024];
-        let n = 2000;
-        for i in 0..n {
-            db.set(format!("k{i:05}").as_bytes(), &old, Some(900));
-        }
-        let view = db.start_thread_snapshot(control.clone());
-        let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        // Ten pending preimages: under the limit, so no synchronous record.
-        for i in 0..10 {
-            db.set_expire(
-                format!("k{:05}", n - 1 - i).as_bytes(),
-                Some(5000 + i as i64),
+        // The reader runs concurrently and may visit the eleventh key before the executor
+        // retires it; that run proves nothing, so repeat (as the server counter test does).
+        for _attempt in 0..30 {
+            let mut probe = Db::new();
+            probe.set(b"k00000", &vec![b'o'; 1024], Some(900));
+            let a = probe.memory().entry;
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let stalled = Arc::new(AtomicBool::new(true));
+            let control = snapshot_thread::ThreadControl::with_limit(
+                Box::new(MemcpySink {
+                    records: records.clone(),
+                    stalled: stalled.clone(),
+                }),
+                10 * a + a / 2,
             );
+            let mut db = Db::new();
+            let old = vec![b'o'; 1024];
+            let n = 2000;
+            for i in 0..n {
+                db.set(format!("k{i:05}").as_bytes(), &old, Some(900));
+            }
+            let view = db.start_thread_snapshot(control.clone());
+            let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // Ten pending preimages: under the limit, so no synchronous record.
+            for i in 0..10 {
+                db.set_expire(
+                    format!("k{:05}", n - 1 - i).as_bytes(),
+                    Some(5000 + i as i64),
+                );
+            }
+            assert_eq!(control.sync_records(), 0);
+            control.drain_take_ms.store(HOOK_MS, Ordering::SeqCst);
+            control.drain_take_armed.store(true, Ordering::SeqCst);
+            stalled.store(false, Ordering::Release);
+            while !control.drain_take_entered.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            stalled.store(true, Ordering::Release);
+            let releaser = {
+                let stalled = stalled.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    stalled.store(false, Ordering::Release);
+                })
+            };
+            // The eleventh retire reaches the limit: recorded synchronously, queued as `done`,
+            // and the executor then waits for retired bytes to fall below the limit.
+            let t = std::time::Instant::now();
+            db.set_expire(format!("k{:05}", n - 11).as_bytes(), Some(6000));
+            db.set(format!("k{:05}", n - 11).as_bytes(), b"new", Some(900));
+            let took = t.elapsed();
+            let reached_limit = control.sync_records() == 1;
+            releaser.join().unwrap();
+            while !reader.is_scan_done() {
+                std::thread::yield_now();
+            }
+            db.end_thread_snapshot();
+            reader.stop();
+            reader.join().unwrap();
+            assert_eq!(records.lock().unwrap().len(), n);
+            if !reached_limit {
+                // The reader got to the eleventh key before the executor did, so its retire was
+                // not the crossing one; the scenario needs the executor to be first. Try again.
+                continue;
+            }
+            assert!(
+                took < std::time::Duration::from_millis(HOOK_MS + 250),
+                "set() blocked {took:?}; the hook alone is {HOOK_MS} ms"
+            );
+            return;
         }
-        assert_eq!(control.sync_records(), 0);
-        control.drain_take_ms.store(HOOK_MS, Ordering::SeqCst);
-        control.drain_take_armed.store(true, Ordering::SeqCst);
-        stalled.store(false, Ordering::Release);
-        while !control.drain_take_entered.load(Ordering::SeqCst) {
-            std::thread::yield_now();
-        }
-        stalled.store(true, Ordering::Release);
-        let releaser = {
-            let stalled = stalled.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                stalled.store(false, Ordering::Release);
-            })
-        };
-        // The eleventh retire reaches the limit: recorded synchronously, queued as `done`,
-        // and the executor then waits for retired bytes to fall below the limit.
-        let t = std::time::Instant::now();
-        db.set_expire(format!("k{:05}", n - 11).as_bytes(), Some(6000));
-        db.set(format!("k{:05}", n - 11).as_bytes(), b"new", Some(900));
-        let took = t.elapsed();
-        assert_eq!(control.sync_records(), 1);
-        releaser.join().unwrap();
-        while !reader.is_scan_done() {
-            std::thread::yield_now();
-        }
-        db.end_thread_snapshot();
-        reader.stop();
-        reader.join().unwrap();
-        assert_eq!(records.lock().unwrap().len(), n);
-        assert!(
-            took < std::time::Duration::from_millis(HOOK_MS + 250),
-            "set() blocked {took:?}; the hook alone is {HOOK_MS} ms"
-        );
+        panic!("the executor never reached the eleventh key before the reader");
     }
 
     /// Ending access under a live reader would free its memory: it must refuse, leave the
