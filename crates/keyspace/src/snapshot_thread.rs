@@ -6,7 +6,7 @@ use crate::{BlobFormat, SnapshotSink};
 use alloc_acct::{Category, charge, discharge};
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -41,6 +41,22 @@ enum Recorded {
 
 /// Owns a won SNAP_CLAIM. Finishing marks the value; dropping while armed (a failed sink,
 /// or unwinding) clears the claim without marking, so no executor write waits forever.
+/// Registers the thread as a waiter on `ThreadControl::wake` for as long as it lives. Create
+/// it before the first test of the wait condition.
+struct Waiting<'a>(&'a ThreadControl);
+impl<'a> Waiting<'a> {
+    fn new(control: &'a ThreadControl) -> Self {
+        control.waiters.fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        Self(control)
+    }
+}
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, Ordering::Release);
+    }
+}
+
 struct ClaimGuard<'a> {
     control: &'a ThreadControl,
     entry: EntryPtr,
@@ -135,6 +151,8 @@ unsafe impl Send for Retired {}
 pub struct ThreadControl {
     retired: Mutex<RetireQueue>,
     wake: Condvar,
+    /// Threads that are in, or about to enter, a wait on `wake` (see [`Waiting`]).
+    waiters: AtomicUsize,
     retired_bytes: AtomicUsize,
     /// Retired snapshot bytes that are not charged against the limit (the pre-images of
     /// uncharged overwrites and deletes), now and at their high-water mark. When maxmemory
@@ -213,6 +231,7 @@ impl ThreadControl {
             format,
             retired: Mutex::new(RetireQueue::default()),
             wake: Condvar::new(),
+            waiters: AtomicUsize::new(0),
             retired_bytes: AtomicUsize::new(0),
             uncharged_bytes: AtomicUsize::new(0),
             uncharged_peak_bytes: AtomicUsize::new(0),
@@ -253,7 +272,19 @@ impl ThreadControl {
     /// holding the queue mutex and then wait atomically; taking the mutex here orders this
     /// notification after any such test, so it cannot slip into the gap between the
     /// test and the wait. Must not be called with the queue mutex held.
+    ///
+    /// Nobody is told when nobody waits: a `notify_all` is a futex syscall even with no
+    /// sleeper, and the reader calls this once per serialised value.
+    // ORDERING: a waiter raises `waiters` (SeqCst) before it tests its condition, and the
+    // caller changed the state the condition reads before this call. The SeqCst fence here
+    // and the one in `Waiting::new` make it impossible for both sides to miss each other:
+    // either this load sees the waiter (and then locks and notifies, as before), or the
+    // waiter's later condition test sees the new state and never sleeps.
     fn wake_all(&self) {
+        fence(Ordering::SeqCst);
+        if self.waiters.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         drop(self.retired.lock().unwrap_or_else(|e| e.into_inner()));
         self.wake.notify_all();
     }
@@ -275,6 +306,7 @@ impl ThreadControl {
     /// leaving its current bucket, so the executor can then free the table safely.
     pub fn abort_and_wait(&self) {
         self.request_abort();
+        let _waiting = Waiting::new(self);
         let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
         while !self.is_scan_done() {
             queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -354,7 +386,12 @@ impl ThreadControl {
             let now = self.uncharged_bytes.fetch_add(uncharged, Ordering::Relaxed) + uncharged;
             self.uncharged_peak_bytes.fetch_max(now, Ordering::Relaxed);
         }
-        self.wake.notify_all();
+        // Only the reader's idle wait needs this, and it tests `queue.is_empty()` under the
+        // mutex we hold; skip the syscall when no thread waits (see `wake_all`).
+        fence(Ordering::SeqCst);
+        if self.waiters.load(Ordering::Relaxed) != 0 {
+            self.wake.notify_all();
+        }
     }
 
     /// Scheme C's synchronous hook on a write that sees retire back-pressure.
@@ -449,6 +486,7 @@ impl ThreadControl {
     /// Waits until the value another thread claimed is marked or its claim is dropped.
     /// Returns `false` if the snapshot was aborted or the reader is gone meanwhile.
     fn wait_claim(&self, entry: EntryPtr, epoch: u32) -> bool {
+        let _waiting = Waiting::new(self);
         let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
         while entry.is_claimed() && entry.version() < epoch {
             if self.is_aborted() || self.reader_exited.load(Ordering::Acquire) {
@@ -489,6 +527,7 @@ impl ThreadControl {
         }
         let started = std::time::Instant::now();
         self.limit_waits.fetch_add(1, Ordering::Relaxed);
+        let _waiting = Waiting::new(self);
         let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
         while self.over_limit() && !self.is_aborted() && !self.reader_exited.load(Ordering::Acquire)
         {
@@ -815,6 +854,7 @@ pub fn spawn(
             reader_control.wake_all();
             while !reader_control.stop.load(Ordering::Acquire) {
                 reader_control.drain();
+                let _waiting = Waiting::new(&reader_control);
                 let queue = reader_control
                     .retired
                     .lock()
