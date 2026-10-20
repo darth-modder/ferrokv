@@ -79,13 +79,16 @@ impl Server {
         events: &[Event],
         build: impl FnOnce() -> Vec<Vec<u8>>,
     ) {
+        // server.dirty moves once per key (setKey/dbGenericDelete callers do `server.dirty++`
+        // per key), not once per command.
         for key in keys {
             self.signal_modified_key(db, key);
             for &event in events {
                 self.notify_keyspace_event(event, key, db);
             }
+            self.rdb_changes_since_last_save += 1;
         }
-        self.propagate_with(build);
+        self.propagate_uncounted(build);
     }
 
     /// A key removed by expiry or by a write whose deadline had already passed: the
@@ -94,7 +97,14 @@ impl Server {
     // port of valkey-9.1.2 db.c:deleteExpiredKeyAndPropagate
     // port of valkey-9.1.2 db.c:deleteExpiredKeyFromOverwriteAndPropagate
     // port of valkey-9.1.2 db.c:propagateDeletion
-    pub(super) fn key_deleted(&mut self, db: u32, key: Vec<u8>, event: Event) {
+    ///
+    /// `dirty` is true only where Valkey counts the deletion: the overwrite variant
+    /// (`deleteExpiredKeyFromOverwriteAndPropagate`, `server.dirty++`). Lazy and active expiry
+    /// (`deleteExpiredKeyAndPropagate`) never touch the counter.
+    pub(super) fn key_deleted(&mut self, db: u32, key: Vec<u8>, event: Event, dirty: bool) {
+        if dirty {
+            self.rdb_changes_since_last_save += 1;
+        }
         self.signal_modified_key(db, &key);
         self.notify_keyspace_event(event, &key, db);
         self.propagate_deletion(key);
@@ -297,6 +307,56 @@ mod tests {
         run(&mut loud, &mut c, &[b"SET", b"k", b"v"]);
         assert_eq!(loud.rdb_changes_since_last_save, 1);
         assert_eq!(loud.propagated.last().unwrap()[0], b"SET".to_vec());
+    }
+
+    // port of valkey-9.1.2 db.c:deleteExpiredKeyAndPropagate (no dirty) and
+    // db.c:deleteExpiredKeyFromOverwriteAndPropagate (dirty++)
+    #[test]
+    fn expiry_does_not_count_as_dirty_but_the_overwrite_variant_does() {
+        let mut server = Server::new();
+        let mut c = client();
+        for k in [&b"a"[..], b"b", b"c"] {
+            run(&mut server, &mut c, &[b"SET", k, b"v", b"PX", b"1"]);
+        }
+        assert_eq!(server.rdb_changes_since_last_save, 3);
+        server.now_ms += 10;
+        run(&mut server, &mut c, &[b"GET", b"a"]); // lazy expiry
+        server.expire_cycle(true);
+        assert_eq!(
+            server.rdb_changes_since_last_save, 3,
+            "expiry leaves dirty alone"
+        );
+        assert!(
+            server
+                .propagated
+                .iter()
+                .any(|c| c[0] == b"UNLINK".to_vec() || c[0] == b"DEL".to_vec())
+        );
+        run(&mut server, &mut c, &[b"SET", b"x", b"v"]);
+        assert_eq!(server.rdb_changes_since_last_save, 4);
+        run(&mut server, &mut c, &[b"SET", b"x", b"v", b"PXAT", b"1"]);
+        assert_eq!(
+            server.rdb_changes_since_last_save, 5,
+            "the overwrite variant counts"
+        );
+    }
+
+    #[test]
+    fn multi_key_commands_count_dirty_per_key() {
+        let mut server = Server::new();
+        let mut c = client();
+        run(
+            &mut server,
+            &mut c,
+            &[b"MSET", b"a", b"1", b"b", b"2", b"c", b"3"],
+        );
+        assert_eq!(server.rdb_changes_since_last_save, 3);
+        run(&mut server, &mut c, &[b"MSETNX", b"d", b"1", b"e", b"2"]);
+        assert_eq!(server.rdb_changes_since_last_save, 5);
+        run(&mut server, &mut c, &[b"DEL", b"a", b"b", b"zz"]);
+        assert_eq!(server.rdb_changes_since_last_save, 7);
+        run(&mut server, &mut c, &[b"UNLINK", b"c", b"d"]);
+        assert_eq!(server.rdb_changes_since_last_save, 9);
     }
 
     #[test]

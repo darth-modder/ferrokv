@@ -148,14 +148,19 @@ impl Server {
     fn has_propagation_consumer(&self) -> bool {
         self.aof.is_some() || self.capture_propagation || self.replica_count > 0
     }
-    // The dirty counter moves for every change; the command is only built and propagated when
-    // something would read it.
+    // One change to the dataset: the dirty counter moves by one (server.dirty++); the command is
+    // only built and propagated when something would read it.
     pub(super) fn propagate_with(&mut self, build: impl FnOnce() -> Vec<Vec<u8>>) {
+        self.rdb_changes_since_last_save += 1;
+        self.propagate_uncounted(build);
+    }
+    // Propagation that leaves the dirty counter to the caller: the per-key counts of
+    // multi-key commands and the DEL/UNLINK of an expired key (propagateDeletion does not
+    // touch server.dirty).
+    pub(super) fn propagate_uncounted(&mut self, build: impl FnOnce() -> Vec<Vec<u8>>) {
         if self.has_propagation_consumer() {
             let command = build();
             self.propagate(command);
-        } else {
-            self.rdb_changes_since_last_save += 1;
         }
     }
     // Prefetch the buckets, then the entries, of the keys of the next buffered commands of one
@@ -181,7 +186,6 @@ impl Server {
     }
     // port of valkey-9.1.2 server.c:alsoPropagate
     fn propagate(&mut self, command: Vec<Vec<u8>>) {
-        self.rdb_changes_since_last_save += 1;
         if self.execution_depth > 0 {
             self.pending_propagation
                 .push((self.propagation_db, command));
@@ -263,7 +267,7 @@ impl Server {
         } else {
             b"DEL".to_vec()
         };
-        self.propagate_with(|| vec![verb, key]);
+        self.propagate_uncounted(|| vec![verb, key]);
     }
     // port of valkey-9.1.2 aof.c:flushAppendOnlyFile
     pub(super) fn durability(&mut self) {
@@ -381,7 +385,7 @@ impl Server {
                     self.store.db(i as u32).unwrap().delete(&key);
                     self.forget_fixture(i as u32, &key);
                     self.propagation_db = i as u32;
-                    self.key_deleted(i as u32, key, notify::EXPIRED);
+                    self.key_deleted(i as u32, key, notify::EXPIRED, false);
                 }
                 let cursor_done = self.expire_cursors[i] == 0;
                 let enough_samples = db_sampled >= 20;
@@ -841,7 +845,7 @@ impl Server {
             if self.store.db(db).unwrap().get(&a[1]).is_some() {
                 self.store.db(db).unwrap().delete(&a[1]);
                 self.forget_fixture(db, &a[1]);
-                self.key_deleted(db, a[1].clone(), notify::EXPIRED);
+                self.key_deleted(db, a[1].clone(), notify::EXPIRED, true);
             }
             return if get {
                 old.map_or_else(null, |value| bulk(&value))
@@ -973,7 +977,7 @@ impl Server {
             self.forget_native(db, k);
             self.expired_keys += 1;
             self.propagation_db = db;
-            self.key_deleted(db, k.to_vec(), notify::EXPIRED);
+            self.key_deleted(db, k.to_vec(), notify::EXPIRED, false);
         }
         expired
     }
@@ -1761,7 +1765,7 @@ impl Server {
                 Some(deadline) if self.check_already_expired(deadline) => {
                     self.store.db(db).unwrap().delete(&a[1]);
                     self.expired_keys += 1;
-                    self.key_deleted(db, a[1].clone(), notify::EXPIRED);
+                    self.key_deleted(db, a[1].clone(), notify::EXPIRED, true);
                 }
                 Some(deadline) => {
                     // The bulk reply of a raw string of at least 16 KiB references the object
@@ -2185,7 +2189,7 @@ impl Server {
             self.store.db(db).unwrap().delete(&a[1]);
             self.forget_fixture(db, &a[1]);
             self.expired_keys += 1;
-            self.key_deleted(db, a[1].clone(), notify::EXPIRED);
+            self.key_deleted(db, a[1].clone(), notify::EXPIRED, true);
         } else {
             self.store.db(db).unwrap().set_expire(&a[1], Some(deadline));
             self.key_changed(db, &a[1], &[notify::EXPIRE], || {
