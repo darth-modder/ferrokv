@@ -913,3 +913,100 @@ fn into_raw_and_from_raw_roundtrip() {
     let ql = unsafe { Quicklist::from_raw(p) };
     assert_eq!(ql.count(), 1);
 }
+
+/// The exact limits `_quicklistNodeAllowInsert` and `_quicklistNodeAllowMerge` use, at the byte.
+#[test]
+fn insert_and_merge_limits_are_exact() {
+    let _g = guard();
+    let ql = Quicklist::create();
+    let h = ql.hp();
+    // SAFETY: the nodes are private, unlinked, have no entry, and are freed below.
+    unsafe {
+        let made = std::cell::RefCell::new(Vec::new());
+        let mk = |sz: u32, count: u32, plain: bool| {
+            let n = create_node(h);
+            made.borrow_mut().push(n);
+            (*n).sz = sz;
+            n_set_count(n, count);
+            if plain {
+                n_set_container(n, CONTAINER_PLAIN);
+            }
+            n
+        };
+        // size limits: merged size = a.sz + b.sz - 7 must not exceed the limit
+        for (fill, limit) in [
+            (-1, 4096u32),
+            (-2, 8192),
+            (-3, 16384),
+            (-4, 32768),
+            (-5, 65536),
+        ] {
+            let a = mk(limit / 2 + 3, 5, false);
+            let ok = mk(limit - (limit / 2 + 3) + 7, 5, false); // sum - 7 == limit
+            let over = mk(limit - (limit / 2 + 3) + 8, 5, false); // sum - 7 == limit + 1
+            assert!(node_allow_merge(a, ok, fill), "fill {fill} at the limit");
+            assert!(!node_allow_merge(a, over, fill), "fill {fill} one over");
+            // insert: node.sz + new + 8 must not exceed the limit
+            let n = mk(limit - 100, 5, false);
+            assert!(node_allow_insert(n, fill, 92), "fill {fill}");
+            assert!(!node_allow_insert(n, fill, 93), "fill {fill}");
+        }
+        // count limits: the node size must also stay within 8 KiB
+        let a = mk(4100, 2, false);
+        let b = mk(4099, 2, false); // 8199 - 7 == 8192
+        let c = mk(4100, 2, false); // 8200 - 7 == 8193
+        let d = mk(100, 3, false);
+        assert!(node_allow_merge(a, b, 4));
+        assert!(!node_allow_merge(a, c, 4), "one byte over the safety limit");
+        assert!(!node_allow_merge(a, d, 4), "5 entries > fill 4");
+        assert!(node_allow_merge(mk(100, 2, false), mk(100, 2, false), 4));
+        assert!(!node_allow_merge(mk(100, 2, false), mk(100, 3, false), 4));
+        let n = mk(8192 - 8 - 50, 3, false);
+        assert!(node_allow_insert(n, 4, 50));
+        assert!(!node_allow_insert(n, 4, 51), "8 KiB safety limit");
+        assert!(
+            !node_allow_insert(mk(10, 4, false), 4, 5),
+            "5th entry > fill 4"
+        );
+        assert!(node_allow_insert(mk(10, 3, false), 4, 5));
+        assert!(
+            !node_allow_insert(mk(10, 1, false), 0, 5),
+            "fill 0 means one entry"
+        );
+        // plain and missing nodes never merge or take entries
+        assert!(!node_allow_merge(mk(10, 1, true), mk(10, 1, false), 4));
+        assert!(!node_allow_merge(mk(10, 1, false), mk(10, 1, true), 4));
+        assert!(!node_allow_merge(ptr::null_mut(), mk(10, 1, false), 4));
+        assert!(!node_allow_insert(mk(10, 1, true), 4, 5));
+        assert!(!node_allow_insert(ptr::null_mut(), 4, 5));
+        // a stale merge size wraps like C's unsigned int
+        assert!(!node_allow_merge(mk(2, 1, false), mk(3, 1, false), -2));
+        // the nodes were never linked, so the quicklist does not own them: free them here
+        for n in made.borrow().iter() {
+            free_node_struct(h, *n);
+        }
+        assert_eq!(ql.alloc_bytes(), usable(Layout::new::<Header>()));
+    }
+}
+
+#[test]
+fn large_element_rule_at_the_boundaries() {
+    let _g = guard();
+    assert!(!is_large_element(8192, 4));
+    assert!(is_large_element(8193, 4));
+    assert!(!is_large_element(8192, -2));
+    assert!(is_large_element(8193, -2));
+    assert!(!is_large_element(4096, -1));
+    assert!(is_large_element(4097, -1));
+    assert!(!is_large_element(65536, -5));
+    assert!(is_large_element(65537, -5));
+    assert!(set_packed_threshold(100));
+    assert!(!is_large_element(99, -2));
+    assert!(
+        is_large_element(100, -2),
+        "the threshold itself is large (>=)"
+    );
+    assert!(is_large_element(101, 4));
+    assert!(!is_large_element(99, 4));
+    set_packed_threshold(0);
+}

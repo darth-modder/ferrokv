@@ -863,6 +863,38 @@ fn layout_assumptions_hold() {
 #[test]
 fn packed_threshold_makes_plain_nodes_in_both() {
     let _g = guard();
+    for (fill, depth) in [(-2, 1), (4, 0), (1, 2), (-1, 0)] {
+        for thr in [40usize, 64, 100, 500] {
+            let mut pair = Pair::new(fill, depth);
+            pair.apply(&Op::Threshold(thr));
+            // lengths just under, at and just over the threshold, at both ends, in the middle,
+            // and as replacements
+            for (i, len) in [thr - 1, thr, thr + 1, thr, thr - 1]
+                .into_iter()
+                .enumerate()
+            {
+                let v = compressible(i as u64 + 7, len);
+                pair.apply(&Op::PushTail(v.clone()));
+                pair.verify(true, "threshold push tail");
+                pair.apply(&Op::PushHead(v.clone()));
+                pair.verify(true, "threshold push head");
+                pair.apply(&Op::Insert {
+                    a: i as u64 * 3,
+                    after: i % 2 == 0,
+                    val: v.clone(),
+                });
+                pair.verify(true, "threshold insert");
+                pair.apply(&Op::Replace {
+                    a: i as u64 * 5 + 1,
+                    val: v,
+                });
+                pair.verify(true, "threshold replace");
+            }
+            let plain = rs_nodes(&pair.r).iter().filter(|n| n.plain).count();
+            assert!(plain >= 6, "threshold {thr}: {plain} plain nodes");
+            pair.apply(&Op::Threshold(0));
+        }
+    }
     let mut pair = Pair::new(-2, 1);
     pair.apply(&Op::Threshold(100));
     for i in 0..10 {

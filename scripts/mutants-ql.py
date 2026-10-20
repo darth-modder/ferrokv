@@ -3,7 +3,7 @@
 lzf_d.c or quicklist.c in crates/encodings/src/{lzf,quicklist}.rs, then the encodings + C-oracle
 tests must fail (and the build must succeed: a mutant that does not compile proves nothing).
 
-Usage: scripts/mutants-ql.py [log-file]
+Usage: scripts/mutants-ql.py [log-file [name-substring ...]]   (only mutants whose name contains one)
 Case counts come from QL_PROPTEST_CASES / LZF_PROPTEST_CASES / QL_FUZZ_OPS (defaults below).
 
 Every mutated file is restored afterwards (also on Ctrl-C). A mutant that the tests do not kill
@@ -17,8 +17,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 LZF = "crates/encodings/src/lzf.rs"
 QL = "crates/encodings/src/quicklist.rs"
 CMD = ["cargo", "nextest", "run", "-p", "encodings", "-p", "encodings-oracle", "--release",
-       "--no-fail-fast", "-E",
-       "test(lzf) | test(quicklist) | test(sequences) | test(fuzz_one_million_ops) | test(fuzz_compress) | test(boundary) | test(compress_matches) | test(decompress_matches)"]
+       "-E",
+       "binary(quicklist_oracle) | binary(lzf_oracle) | test(lzf) | test(quicklist) | test(limits) | test(boundaries) | test(random_operations) | test(byte_counter)"]
 
 # (file, name, old text, new text, expected-equivalent)
 MUTANTS = [
@@ -43,7 +43,7 @@ MUTANTS = [
     (QL, "merge size estimate: minus 7 -> minus 6", ".wrapping_sub(7);\n        !node_exceeds_limit", ".wrapping_sub(6);\n        !node_exceeds_limit", False),
     (QL, "packed threshold: >= -> >", "return sz >= th;", "return sz > th;", False),
     (QL, "compress depth: len < 2*depth -> <=", "(*h).len < ((compress * 2) as u32) as usize", "(*h).len <= ((compress * 2) as u32) as usize", False),
-    (QL, "del_range: whole-node delete needs extent > count", "if offset == 0 && extent >= ncount {", "if offset == 0 && extent > ncount {", False),
+    (QL, "del_range: whole-node delete needs extent > count (same result through the listpack path)", "if offset == 0 && extent >= ncount {", "if offset == 0 && extent > ncount {", True),
     (QL, "insert: head test uses -count+1", "entry.offset == -ncount) {", "entry.offset == -ncount + 1) {", False),
     (QL, "split: node keeps one element too many", "let orig_start = if after { offset + 1 } else { 0 };", "let orig_start = if after { offset + 2 } else { 0 };", False),
     (QL, "compress: head/tail not decompressed when leaving the loop early",
@@ -93,7 +93,10 @@ def main():
         if rc != 0:
             say("BASELINE FAILS: stop")
             return 1
+        only = sys.argv[2:]
         for f, name, old, new, equiv in MUTANTS:
+            if only and not any(o in name for o in only):
+                continue
             text = originals[f]
             if text.count(old) != 1:
                 say(f"SKIPPED (pattern occurs {text.count(old)} times): {name}")
