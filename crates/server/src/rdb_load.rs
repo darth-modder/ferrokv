@@ -26,6 +26,7 @@ const TYPE_STRING: u8 = 0;
 
 // port of valkey-9.1.2 rdb.h:RDB_VERSION and the foreign range
 const RDB_VERSION: u32 = 80;
+const RDB_FOREIGN_VERSION_MIN: u32 = 12;
 const RDB_FOREIGN_VERSION_MAX: u32 = 79;
 const RDB_FOREIGN_TYPE_MIN: u8 = 22;
 const RDB_FOREIGN_TYPE_MAX: u8 = 243;
@@ -168,7 +169,13 @@ fn load_object<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadEr
     }
 }
 
-// port of valkey-9.1.2 rdb.c:rdbIsVersionAccepted (the default strict version check)
+// port of valkey-9.1.2 rdb.h:rdbIsForeignVersion
+fn is_foreign_version(version: u32) -> bool {
+    (RDB_FOREIGN_VERSION_MIN..=RDB_FOREIGN_VERSION_MAX).contains(&version)
+}
+
+// port of valkey-9.1.2 rdb.c:rdbIsVersionAccepted (the default strict version check,
+// rdb-version-check strict: a future version and the foreign range are refused)
 fn version_accepted(version: u32, valkey_magic: bool, redis_magic: bool) -> bool {
     if version < 1 {
         return false;
@@ -179,7 +186,10 @@ fn version_accepted(version: u32, valkey_magic: bool, redis_magic: bool) -> bool
     if redis_magic && version > RDB_FOREIGN_VERSION_MAX {
         return false;
     }
-    version <= RDB_VERSION
+    if version > RDB_VERSION {
+        return false;
+    }
+    !is_foreign_version(version)
 }
 
 impl Server {
@@ -370,6 +380,39 @@ mod tests {
         let crc = crc64(0, &out);
         out.extend_from_slice(&crc.to_le_bytes());
         out
+    }
+
+    // port of valkey-9.1.2 rdb.c:rdbIsVersionAccepted (rdbIsForeignVersion in strict mode)
+    #[test]
+    fn foreign_rdb_versions_are_rejected_with_the_valkey_error() {
+        for header in [
+            &b"REDIS0012"[..],
+            b"REDIS0079",
+            b"REDIS0081",
+            b"VALKEY079",
+            b"VALKEY012",
+        ] {
+            let mut bytes = header.to_vec();
+            bytes.push(OPCODE_EOF);
+            bytes.extend_from_slice(&[0; 8]);
+            let error = Server::new()
+                .load_rdb(&bytes[..], LoadOptions::default())
+                .unwrap_err();
+            let LoadError::Incompatible(message) = error else {
+                panic!("{header:?}: expected Incompatible, got {error:?}");
+            };
+            assert!(
+                message.starts_with("Can't handle RDB format version"),
+                "{message}"
+            );
+        }
+        // Real Redis 7.2 (REDIS0011) and the current Valkey version still load.
+        let mut ok = b"REDIS0011".to_vec();
+        ok.push(OPCODE_EOF);
+        ok.extend_from_slice(&crc64(0, &ok).to_le_bytes());
+        Server::new()
+            .load_rdb(&ok[..], LoadOptions::default())
+            .unwrap();
     }
 
     #[test]
