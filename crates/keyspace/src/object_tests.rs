@@ -439,14 +439,21 @@ mod claim_protocol {
         records: Arc<Mutex<Vec<Record>>>,
         entered: std::sync::mpsc::Sender<()>,
         release: std::sync::mpsc::Receiver<()>,
+        /// Panic after the release instead of recording (a reader that dies in the sink).
+        panic: bool,
     }
     impl SnapshotSink for ParkedSink {
         fn record(&mut self, record: Record) {
             self.records.lock().unwrap().push(record);
         }
         fn record_encoded(&mut self, db: u32, key: &[u8], expire: Option<i64>, encoded: Vec<u8>) {
-            self.entered.send(()).unwrap();
-            self.release.recv().unwrap();
+            // A second caller (the executor recording the value after the reader died) finds
+            // the channels closed and goes straight on.
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
+            if std::mem::take(&mut self.panic) {
+                panic!("injected sink panic while the claim is held");
+            }
             self.record(Record {
                 db,
                 key: key.to_vec(),
@@ -469,6 +476,7 @@ mod claim_protocol {
                 records: records.clone(),
                 entered: entered_tx,
                 release: release_rx,
+                panic: false,
             }),
             64,
         );
@@ -509,6 +517,158 @@ mod claim_protocol {
             }]
         );
         assert_eq!(payload_of(&mut db, b"obj").len(), 301);
+    }
+
+    type Parked = (
+        Db,
+        snapshot_thread::ThreadHandle,
+        Arc<Mutex<Vec<Record>>>,
+        std::sync::mpsc::Sender<()>,
+        Vec<u8>,
+    );
+
+    /// One large object `obj`, a snapshot whose reader has claimed it and is parked in the
+    /// sink with its finished buffer. `panic` makes the sink panic once released.
+    fn reader_holding_a_claim(panic: bool) -> Parked {
+        tv::register();
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let control = snapshot_thread::ThreadControl::with_clone_max(
+            Box::new(ParkedSink {
+                records: records.clone(),
+                entered: entered_tx,
+                release: release_rx,
+                panic,
+            }),
+            64,
+        );
+        let mut db = Db::new();
+        let big = vec![b'Q'; 300];
+        // SAFETY: `tv::make` returns a live object of the registered layout.
+        unsafe { db.set_object(b"obj", tv::TY, tv::ENC, tv::make(&big), None) };
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control, None).unwrap();
+        entered_rx.recv().unwrap();
+        assert!(db.keys.get(b"obj").unwrap().is_claimed());
+        (db, reader, records, release_tx, big)
+    }
+
+    /// DEL of a value the reader is serialising does not wait for the reader: the value is
+    /// retired, and the reader (the only freer) frees it after it finishes its own claim.
+    #[test]
+    fn miri_two_thread_del_of_a_claimed_value_does_not_wait_and_keeps_the_pre_image() {
+        let (mut db, reader, records, release, big) = reader_holding_a_claim(false);
+        // The reader is still parked, so this returns only if DEL never waits on it.
+        assert!(db.delete(b"obj"));
+        assert_eq!(db.key_type(b"obj"), None);
+        assert!(
+            records.lock().unwrap().is_empty(),
+            "the reader has not finished"
+        );
+        release.send(()).unwrap();
+        let got = finish(&mut db, reader, &records);
+        assert_eq!(
+            got,
+            vec![Record {
+                db: 0,
+                key: b"obj".to_vec(),
+                value: body(&big),
+                expire: None
+            }]
+        );
+        assert_eq!(db.memory().version_metadata, 0);
+    }
+
+    /// SET over a claimed object: same rule, and the new string is what the key holds.
+    #[test]
+    fn miri_two_thread_set_over_a_claimed_value_does_not_wait_and_keeps_the_pre_image() {
+        let (mut db, reader, records, release, big) = reader_holding_a_claim(false);
+        db.set(b"obj", b"new", None);
+        assert_eq!(db.get(b"obj"), Some(b"new".to_vec()));
+        assert!(
+            records.lock().unwrap().is_empty(),
+            "the reader has not finished"
+        );
+        release.send(()).unwrap();
+        let got = finish(&mut db, reader, &records);
+        assert_eq!(
+            got,
+            vec![Record {
+                db: 0,
+                key: b"obj".to_vec(),
+                value: body(&big),
+                expire: None
+            }]
+        );
+        assert_eq!(db.get(b"obj"), Some(b"new".to_vec()));
+    }
+
+    /// The reader panics in the sink while it holds the claim: ClaimGuard::drop releases it,
+    /// the executor waiting in `wait_claim` is woken, the snapshot is aborted, and the write
+    /// goes ahead without a hang and without a claim left behind.
+    #[test]
+    fn miri_two_thread_reader_panic_with_a_claim_releases_the_waiting_executor() {
+        let (mut db, reader, records, release, big) = reader_holding_a_claim(true);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            release.send(()).unwrap();
+        });
+        {
+            let mut w = db.write_object(b"obj").unwrap();
+            let grown = tv::append(w.value(), b"!");
+            w.set_value(grown);
+        }
+        releaser.join().unwrap();
+        assert!(!db.keys.get(b"obj").unwrap().is_claimed());
+        assert_eq!(payload_of(&mut db, b"obj").len(), big.len() + 1);
+        // Whether the executor or the dead reader's abort got there first, the snapshot is
+        // failed, and anything it recorded is the unmodified pre-image.
+        wait_scan(&reader);
+        assert!(reader.is_aborted(), "a dead reader aborts the snapshot");
+        db.end_thread_snapshot();
+        reader.stop();
+        assert!(reader.join().is_err(), "the join reports the panic");
+        for record in records.lock().unwrap().iter() {
+            assert_eq!(record.value, body(&big));
+        }
+        assert_eq!(db.memory().version_metadata, 0);
+    }
+
+    /// An abort arrives while the executor sits in `wait_claim`: it stops waiting, runs
+    /// abort_and_wait (which returns only once the reader has finished the claimed value),
+    /// and only then writes, so the write never overlaps the reader's reads.
+    #[test]
+    fn miri_two_thread_abort_while_the_executor_waits_runs_abort_and_wait_first() {
+        let (mut db, reader, records, release, big) = reader_holding_a_claim(false);
+        let control = Arc::clone(reader.control());
+        let aborter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            control.request_abort();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            release.send(()).unwrap();
+        });
+        {
+            let mut w = db.write_object(b"obj").unwrap();
+            // abort_and_wait returned, so the reader had finished the claimed value.
+            assert_eq!(
+                records.lock().unwrap().len(),
+                1,
+                "the pre-image was appended first"
+            );
+            let grown = tv::append(w.value(), b"!");
+            w.set_value(grown);
+        }
+        aborter.join().unwrap();
+        assert!(!db.keys.get(b"obj").unwrap().is_claimed());
+        assert_eq!(payload_of(&mut db, b"obj").len(), big.len() + 1);
+        reader.stop();
+        let _ = reader.join();
+        assert_eq!(
+            records.lock().unwrap()[0].value,
+            body(&big),
+            "the appended pre-image is the unmodified value"
+        );
     }
 
     /// The reader skips a value the executor has claimed, and the executor's record is the
