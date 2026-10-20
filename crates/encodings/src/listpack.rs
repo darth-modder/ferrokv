@@ -145,7 +145,7 @@ unsafe fn adopt_real_size(mut p: *mut u8, mut n: usize) -> *mut u8 {
 
 /// `lp_malloc`. Null on out of memory. The trace records `sz` (Valkey's request), not the
 /// class.
-unsafe fn lp_malloc(sz: usize) -> *mut u8 {
+pub(crate) unsafe fn lp_malloc(sz: usize) -> *mut u8 {
     alloc_acct::require_accounted_global_allocator();
     trace_request(sz);
     let n = request_size(sz);
@@ -156,6 +156,19 @@ unsafe fn lp_malloc(sz: usize) -> *mut u8 {
     }
     // SAFETY: a non-null result is a live block with layout size `n`.
     unsafe { adopt_real_size(lp, n) }
+}
+
+/// Frees a block made by [`lp_malloc`] whose contents were never turned into a listpack (so
+/// its header cannot be trusted). `requested` is the size passed to `lp_malloc`.
+///
+/// # Safety
+/// `lp` is a live, non-null block from `lp_malloc(requested)` (not reallocated since).
+pub(crate) unsafe fn lp_free_uninit(lp: *mut u8, requested: usize) {
+    // SAFETY: live block of this module; the hint is the size it was requested with.
+    unsafe {
+        let size = lp_malloc_size_hint(lp, requested);
+        alloc::dealloc(lp, layout(size));
+    }
 }
 
 /// `lp_malloc_size`: usable size of the block; `hint_total` is the block's current total bytes.
