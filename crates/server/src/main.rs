@@ -1121,12 +1121,20 @@ mod tests {
                 .set_expire(b"big", Some(9_000_000_000_000));
             server.store.db(0).unwrap().set(b"big", b"small", None);
             finish_bgsave(&mut server);
-            if info_field(&server, "snapshot_sync_records") > 0 {
+            // Both counters must come from the same run: the reader can free the retired
+            // entry before the executor reaches the limit wait, so a run with a synchronous
+            // record may have no wait.
+            if info_field(&server, "snapshot_sync_records") > 0
+                && info_field(&server, "snapshot_limit_waits") >= 1
+            {
                 seen = true;
                 break;
             }
         }
-        assert!(seen, "the executor never beat the reader to the 9 MiB key");
+        assert!(
+            seen,
+            "no run had both a synchronous record and a limit wait"
+        );
         assert!(info_field(&server, "snapshot_limit_waits") >= 1);
         assert!(info_field(&server, "snapshot_retired_peak_bytes") >= 9 * 1024 * 1024);
         // Not reset at the end of the run, but reset when the next BGSAVE starts.
