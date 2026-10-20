@@ -70,7 +70,7 @@ tests=(
 rc=0
 : > "$out"
 for t in "${tests[@]}"; do
-  n=$(grep -cE "(PASS .*$t)|(test .*$t \.\.\. ok)" "$log" || true)
+  n=$(grep -cE "(PASS .*$t)|(test .*$t( - should panic)? \.\.\. ok)" "$log" || true)
   echo "$t: $n" >> "$out"
   [ "$n" -ge 1 ] || rc=1
 done
