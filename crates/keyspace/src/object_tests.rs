@@ -275,6 +275,13 @@ mod thread_snapshot_objects {
             "nothing is charged against the retire limit"
         );
         assert!(records.lock().unwrap().is_empty());
+        // The three pre-images are retired uncharged, and the INFO high-water mark sees them.
+        assert_eq!(control.retired_peak_bytes(), 0);
+        assert!(
+            control.uncharged_retired_peak_bytes() >= 3 * 4000,
+            "uncharged peak {}",
+            control.uncharged_retired_peak_bytes()
+        );
         end_without_reader(&mut db, &control);
         assert_eq!(db.len(), 1);
     }

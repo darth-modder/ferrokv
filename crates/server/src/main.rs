@@ -147,7 +147,7 @@ struct Server {
     snapshot_writer_bytes_done: u64,
     /// FerroKV-specific counters of the last (or running) BGSAVE traversal, reset when a
     /// BGSAVE starts: synchronous records, limit waits, longest wait in us, retired peak bytes.
-    snapshot_counters: [u64; 4],
+    snapshot_counters: [u64; 5],
     rdb_last_save_time: i64,
     rdb_last_bgsave_ok: bool,
     rdb_last_bgsave_time_sec: i64,
@@ -972,12 +972,22 @@ mod tests {
             "snapshot_limit_waits:0\r\n",
             "snapshot_limit_wait_max_us:0\r\n",
             "snapshot_retired_peak_bytes:0\r\n",
+            "snapshot_uncharged_retired_peak_bytes:0\r\n",
         ] {
             assert!(
                 info.contains(field),
                 "{field} missing from INFO persistence"
             );
         }
+    }
+
+    #[test]
+    fn info_reports_snapshot_uncharged_retired_peak_bytes() {
+        let info = Server::new().info_persistence();
+        assert!(
+            info.contains("snapshot_uncharged_retired_peak_bytes:0\r\n"),
+            "{info}"
+        );
     }
 
     /// `Cpus_allowed_list` of every thread of this process whose name starts with `prefix`
@@ -1126,6 +1136,7 @@ mod tests {
             "snapshot_limit_waits",
             "snapshot_limit_wait_max_us",
             "snapshot_retired_peak_bytes",
+            "snapshot_uncharged_retired_peak_bytes",
         ] {
             assert_eq!(info_field(&server, field), 0, "{field} not reset");
         }

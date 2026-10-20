@@ -39,12 +39,13 @@ const SLICE_BUCKETS: usize = usize::MAX;
 const MAX_SLICES_PER_TICK: usize = 4;
 
 #[cfg(feature = "snapshot-thread")]
-fn counters_of(control: &ThreadControl) -> [u64; 4] {
+fn counters_of(control: &ThreadControl) -> [u64; 5] {
     [
         control.sync_records(),
         control.limit_waits(),
         control.limit_wait_max_us(),
         control.retired_peak_bytes() as u64,
+        control.uncharged_retired_peak_bytes() as u64,
     ]
 }
 
@@ -122,7 +123,7 @@ impl Server {
                 dbs.push(index as u32);
             }
         }
-        self.snapshot_counters = [0; 4];
+        self.snapshot_counters = [0; 5];
         #[cfg(feature = "snapshot-thread")]
         {
             let (sink, handle) =
@@ -380,7 +381,7 @@ impl Server {
     }
     /// Traversal counters of the running BGSAVE (live) or the last one (kept at its end);
     /// all zero before the first BGSAVE and without the `snapshot-thread` feature.
-    pub(super) fn snapshot_counters(&self) -> [u64; 4] {
+    pub(super) fn snapshot_counters(&self) -> [u64; 5] {
         #[cfg(feature = "snapshot-thread")]
         if let Some(thread) = self.snapshot.as_ref().and_then(|r| r.thread.as_ref()) {
             return counters_of(thread.control());

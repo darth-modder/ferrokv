@@ -84,6 +84,9 @@ impl PendingDrain<'_> {
                 .control
                 .retired_bytes
                 .fetch_sub(item.limit_bytes, Ordering::AcqRel);
+            self.control
+                .uncharged_bytes
+                .fetch_sub(item.bytes - item.limit_bytes, Ordering::Relaxed);
             discharge(Category::SnapshotBuffer, item.bytes);
             (prev, item.limit_bytes)
         })
@@ -133,6 +136,12 @@ pub struct ThreadControl {
     retired: Mutex<RetireQueue>,
     wake: Condvar,
     retired_bytes: AtomicUsize,
+    /// Retired snapshot bytes that are not charged against the limit (the pre-images of
+    /// uncharged overwrites and deletes), now and at their high-water mark. When maxmemory
+    /// eviction lands these must be excluded from the eviction measure, as
+    /// `freeMemoryGetNotCountedMemory` excludes the replication buffers.
+    uncharged_bytes: AtomicUsize,
+    uncharged_peak_bytes: AtomicUsize,
     limit: usize,
     clone_max: usize,
     format: BlobFormat,
@@ -205,6 +214,8 @@ impl ThreadControl {
             retired: Mutex::new(RetireQueue::default()),
             wake: Condvar::new(),
             retired_bytes: AtomicUsize::new(0),
+            uncharged_bytes: AtomicUsize::new(0),
+            uncharged_peak_bytes: AtomicUsize::new(0),
             sink: Mutex::new(sink),
             abort: AtomicBool::new(false),
             scan_done: AtomicBool::new(false),
@@ -338,6 +349,11 @@ impl ThreadControl {
         charge(Category::SnapshotBuffer, bytes);
         let now = self.retired_bytes.fetch_add(limit_bytes, Ordering::Release) + limit_bytes;
         self.retired_peak_bytes.fetch_max(now, Ordering::Relaxed);
+        let uncharged = bytes - limit_bytes;
+        if uncharged > 0 {
+            let now = self.uncharged_bytes.fetch_add(uncharged, Ordering::Relaxed) + uncharged;
+            self.uncharged_peak_bytes.fetch_max(now, Ordering::Relaxed);
+        }
         self.wake.notify_all();
     }
 
@@ -454,6 +470,11 @@ impl ThreadControl {
     /// Longest single such block, in microseconds.
     pub fn limit_wait_max_us(&self) -> u64 {
         self.limit_wait_max_us.load(Ordering::Relaxed)
+    }
+    /// High-water mark of retired (not yet freed) entry bytes that are not charged against
+    /// the retire limit (`snapshot_uncharged_retired_peak_bytes`).
+    pub fn uncharged_retired_peak_bytes(&self) -> usize {
+        self.uncharged_peak_bytes.load(Ordering::Relaxed)
     }
     /// High-water mark of retired (not yet freed) entry bytes.
     pub fn retired_peak_bytes(&self) -> usize {
