@@ -48,7 +48,6 @@ const TYPE_MASK: u64 = 15;
 const ENC_SHIFT: u32 = 4;
 const ENC_MASK: u64 = 15;
 const EXPIRE: u64 = 1 << 32;
-#[cfg(any(test, feature = "snapshot-thread"))]
 const SNAP_CLAIM: u64 = 1 << 33;
 const EMBED: u64 = 1 << 34;
 const VERSION_SHIFT: u32 = 35;
