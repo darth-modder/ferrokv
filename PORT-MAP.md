@@ -55,7 +55,8 @@ citations exist yet, so no row is `yes`.)
 | `t_set.c` | `sadd` family, set type commands | port (P1) | `crates/server/src/commands.rs` (opaque fixtures now) | no |
 | `t_zset.c` | `zadd` family, zskiplist, zset type commands | port (P1) | (not yet) | no |
 | `listpack.c` | `lpAppend`, `lpGet`, `lpNext`, `lpFirst` | port (P1) | (not yet) | no |
-| `quicklist.c` | `quicklistPush`, `quicklistPop`, iteration | port (P1) | (not yet) | no |
+| `quicklist.c` | every function except the bookmarks (only `defrag.c` uses them): create, push, pop, insert, replace, `quicklistDelRange`, rotate, dup, iterators, merge/split, compress depth, PLAIN nodes, packed threshold | port (P1-1c-1; frozen read API added) | `crates/encodings/src/quicklist.rs` | yes (`check-citations.py`) |
+| `lzf_c.c`, `lzf_d.c` | `lzf_compress` (zeroed hash table), `lzf_decompress` (hardened) | port (P1-1c-1; byte-exact vs C with `INIT_HTAB 1`) | `crates/encodings/src/lzf.rs` | yes |
 | `intset.c` | `intsetAdd`, `intsetFind`, `intsetRemove` | port (P1) | (not yet) | no |
 
 ## Notes

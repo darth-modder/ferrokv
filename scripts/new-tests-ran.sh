@@ -66,6 +66,25 @@ tests=(
   block_usable_size_without_accounted_global_allocator_panics
   ll2string_nul_position_when_the_buffer_is_too_small_matches_util_c
   ll2string_matches_util_c_for_every_buffer_length
+  compresses_and_roundtrips_repetitive_data
+  decompress_rejects_hostile_input_without_panicking
+  random_garbage_never_panics
+  node_is_32_bytes_and_the_header_48
+  a_frozen_quicklist_panics_on_push
+  every_mutator_panics_when_frozen_and_reads_still_work
+  frozen_reads_never_change_a_node
+  frozen_reads_from_two_threads_are_safe
+  random_operations_match_a_model
+  byte_counter_is_exact_and_matches_the_allocator_slot
+  big_quicklist_nodes_keep_layouts_and_accounting_exact
+  compress_matches_c_on_structured_data
+  decompress_matches_c_on_mutated_streams
+  decompress_matches_c_on_arbitrary_input
+  fuzz_compress_and_decompress
+  sequences_with_compression_match_c
+  sequences_without_compression_match_c
+  ql_fuzz_one_million_ops
+  packed_threshold_makes_plain_nodes_in_both
 )
 rc=0
 : > "$out"

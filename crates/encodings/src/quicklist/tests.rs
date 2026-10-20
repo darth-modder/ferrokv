@@ -51,6 +51,8 @@ fn contents_rev(ql: &Quicklist) -> Vec<Vec<u8>> {
     out
 }
 
+type NodeState = (NodeEncoding, Vec<u8>, (bool, bool, bool));
+
 fn compressible(i: usize, len: usize) -> Vec<u8> {
     let mut v = format!("value-{i:06}-").into_bytes();
     while v.len() < len {
@@ -348,7 +350,7 @@ fn delete_entry_and_range() {
     let mut kept = vec![];
     while let Some(v) = it.next() {
         let b = val_bytes(v);
-        if i % 7 == 0 {
+        if i.is_multiple_of(7) {
             it.del_current();
         } else {
             kept.push(b);
@@ -633,7 +635,7 @@ fn frozen_reads_never_change_a_node() {
     for i in 0..60 {
         ql.push_tail(&compressible(i, 200)).unwrap();
     }
-    let snapshot: Vec<(NodeEncoding, Vec<u8>, (bool, bool, bool))> = ql
+    let snapshot: Vec<NodeState> = ql
         .nodes()
         .map(|n| (n.encoding(), n.stored().to_vec(), n.flags()))
         .collect();
@@ -653,7 +655,7 @@ fn frozen_reads_never_change_a_node() {
     for n in ql.nodes() {
         let _ = n.contents(&mut scratch);
     }
-    let after: Vec<(NodeEncoding, Vec<u8>, (bool, bool, bool))> = ql
+    let after: Vec<NodeState> = ql
         .nodes()
         .map(|n| (n.encoding(), n.stored().to_vec(), n.flags()))
         .collect();

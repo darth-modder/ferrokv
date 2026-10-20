@@ -9,7 +9,8 @@ FerroKV contains portions ported from Valkey 9.1.2 (https://valkey.io/),
 which is itself distributed under the BSD 3-Clause License. The two notices
 below are reproduced verbatim from reference/valkey-9.1.2/COPYING.
 
-Test-only vendored C: crates/encodings-oracle/oracle/{listpack.c,listpack.h,listpack_malloc.h}
+Test-only vendored C: crates/encodings-oracle/oracle/{listpack.c,listpack.h,listpack_malloc.h,
+quicklist.c,quicklist.h,lzf_c.c,lzf_d.c,lzf.h,lzfP.h}
 are verbatim copies of Valkey 9.1.2 src/ files, and oracle_shim.c copies a few functions from
 src/util.c. They are compiled only by the separate, unpublished crates/encodings-oracle (its tests and
 example) as a differential oracle. Nothing depends on that crate, so the C code is never part
@@ -61,7 +62,7 @@ reproduced here as required by their terms.
 
 --------------------------------------------------------------------------------
 src/lzf_c.c and src/lzf_d.c (ported into crates/server/src/main.rs as
-lzf_compress / lzf_decompress)
+lzf_compress / lzf_decompress, and into crates/encodings/src/lzf.rs)
 --------------------------------------------------------------------------------
 
 /*

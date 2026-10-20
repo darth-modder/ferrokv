@@ -187,3 +187,85 @@ fn large_listpack_grow_shrink_free_keeps_layouts_and_accounting_exact() {
     assert_eq!(MISMATCHES.load(Ordering::Relaxed), 0);
     assert_eq!(alloc_acct::slot_bytes(SLOT), before, "accounting drift");
 }
+
+/// A quicklist with plain nodes from 100 KiB to 3 MiB (jemalloc and mimalloc size classes
+/// differ a lot up there), interior LZF nodes, replaces, deletes and a dup, under the
+/// Layout-size-checking allocator: every dealloc/realloc is verified, and the list's own O(1)
+/// byte counter has to track the allocator's accounting slot exactly.
+#[test]
+fn big_quicklist_nodes_keep_layouts_and_accounting_exact() {
+    use crate::quicklist::*;
+    const SLOT: usize = 12;
+    alloc_acct::set_thread_slot(SLOT);
+    let checks0 = CHECKS.load(Ordering::Relaxed);
+    let before = alloc_acct::slot_bytes(SLOT);
+    let mk = |len: usize, salt: u8| -> Vec<u8> {
+        (0..len)
+            .map(|i| b'a' + ((i / 7 + salt as usize) % 5) as u8)
+            .collect()
+    };
+    let big: Vec<Vec<u8>> = [
+        100_000usize,
+        600_000,
+        1_000_000,
+        1_500_000,
+        3_000_000,
+        700_000,
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, n)| mk(*n, i as u8))
+    .collect();
+    for depth in [0, 1, 2] {
+        let base = alloc_acct::slot_bytes(SLOT);
+        let mut ql = Quicklist::new(-2, depth);
+        for round in 0..3 {
+            for (i, v) in big.iter().enumerate() {
+                ql.push_tail(v).unwrap();
+                ql.push_tail(b"small element").unwrap();
+                if i % 2 == 0 {
+                    ql.push_head(v).unwrap();
+                }
+                assert_eq!(
+                    alloc_acct::slot_bytes(SLOT) - base,
+                    ql.alloc_bytes() as isize
+                );
+            }
+            for i in 0..ql.count() as i64 / 3 {
+                let v = &big[(i as usize + round) % big.len()];
+                ql.replace_at_index(i * 2, v).unwrap();
+                assert_eq!(
+                    alloc_acct::slot_bytes(SLOT) - base,
+                    ql.alloc_bytes() as isize
+                );
+            }
+            let copy = ql.dup();
+            assert_eq!(copy.count(), ql.count());
+            assert_eq!(
+                alloc_acct::slot_bytes(SLOT) - base,
+                (ql.alloc_bytes() + copy.alloc_bytes()) as isize
+            );
+            drop(copy);
+            ql.rotate();
+            ql.del_range(1, 7);
+            assert_eq!(
+                alloc_acct::slot_bytes(SLOT) - base,
+                ql.alloc_bytes() as isize
+            );
+            while ql.count() > 5 {
+                ql.pop(End::Head);
+                ql.pop(End::Tail);
+            }
+            assert_eq!(
+                alloc_acct::slot_bytes(SLOT) - base,
+                ql.alloc_bytes() as isize
+            );
+        }
+        ql.check_invariants();
+        drop(ql);
+        assert_eq!(alloc_acct::slot_bytes(SLOT), base);
+    }
+    assert!(CHECKS.load(Ordering::Relaxed) > checks0 + 100);
+    assert_eq!(MISMATCHES.load(Ordering::Relaxed), 0);
+    assert_eq!(alloc_acct::slot_bytes(SLOT), before, "accounting drift");
+}

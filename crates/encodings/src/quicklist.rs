@@ -25,11 +25,13 @@
 //! during a snapshot): while it is set, every mutating call, and creating an [`Iter`], panics.
 //!
 //! # Differences from the C code
-//! * Where `__quicklistCreateNode` stores the element size as `node->sz` of a new *packed*
-//!   node (used by `quicklistReplaceEntry`), the C code leaves `sz` stale until the node is
-//!   next modified. That is kept (it steers merge decisions), but `__quicklistCompressNode`
-//!   and `_quicklistSplitNode` here use the listpack's real size, so a stale `sz` can never
-//!   truncate data (in C, compressing such a node cuts off the listpack's tail).
+//! * `__quicklistCreateNode` stores the element size as `node->sz` of a new *packed* node and
+//!   leaves it stale (`quicklistReplaceEntry` is the only caller, and only when `lpReplace`
+//!   fails, that is on out of memory or a 4 GiB listpack). That is kept, but
+//!   `__quicklistCompressNode`, `_quicklistSplitNode` and `quicklistDup` here use the
+//!   listpack's real size, so a stale `sz` can never truncate data.
+//! * `quicklistRotatePlain` can expose a compressed node as the new tail (C then asserts on
+//!   the next push or pop); here that node is decompressed.
 //! * An iterator is fully reset after `insert`, `replace` and `delete` of the current entry
 //!   in the cases where the C code resets it, and its `zi` is cleared in the others, so it can
 //!   never use a dangling entry pointer.
@@ -1840,6 +1842,7 @@ impl<'a> Iter<'a> {
     /// Port of valkey-9.1.2 quicklist.c:quicklistNext. Returns the next entry's value, or
     /// `None` when iteration is complete. The value borrows the node (which may be
     /// decompressed in place); it is valid until the next call on this iterator.
+    #[allow(clippy::should_implement_trait)] // a lending iterator: the value borrows the iterator
     pub fn next(&mut self) -> Option<Value<'_>> {
         // port of valkey-9.1.2 quicklist.c:quicklistNext
         // SAFETY: `h` is live and exclusively borrowed through `'a`; `current` and `zi` are a
@@ -2333,6 +2336,7 @@ impl<'a> FrozenIter<'a> {
     }
 
     /// The next entry's value, or `None` at the end. Valid until the next call.
+    #[allow(clippy::should_implement_trait)] // a lending iterator: the value borrows the iterator
     pub fn next(&mut self) -> Option<Value<'_>> {
         let _ = self.h;
         // SAFETY: the list is borrowed shared for 'a, so no node changes; `base`/`zi` point

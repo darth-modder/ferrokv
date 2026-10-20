@@ -17,9 +17,9 @@ timeout 1200 cargo clippy -p keyspace -p encodings -p encodings-oracle --all-tar
 step "clippy (mimalloc)"
 timeout 1200 cargo clippy -p keyspace -p encodings -p encodings-oracle --all-targets --features mimalloc -- -D warnings
 step "nextest (release, workspace)"
-# Includes crates/encodings (listpack unit tests) and crates/encodings-oracle: the differential
-# tests against Valkey's C listpack.c (vendored, compiled for those tests only; skipped on
-# Windows) and the 1M-op fuzz.
+# Includes crates/encodings (listpack, LZF and quicklist unit tests) and crates/encodings-oracle: the differential
+# tests against Valkey's C listpack.c, quicklist.c and lzf (vendored, compiled for those tests
+# only; skipped on Windows) and the 1M-op fuzzes.
 timeout 2400 cargo nextest run --workspace --release
 step "nextest (release, snapshot-thread)"
 timeout 2400 cargo nextest run --workspace --release --features snapshot-thread
@@ -36,6 +36,11 @@ step "nextest (encodings, mimalloc)"
 timeout 2400 cargo nextest run -p encodings -p encodings-oracle --release --features mimalloc
 # Same listpack tests plus the large grow/shrink test under the Layout-size-checking allocator.
 timeout 2400 cargo nextest run -p encodings --release --features mimalloc,size-check --lib
+step "nextest (encodings + oracle, debug profile)"
+# Release runs compile out debug_assert!; run the listpack, LZF and quicklist tests (and the
+# C-oracle comparisons, with smaller case counts) once with debug assertions on.
+LP_PROPTEST_CASES=2000 QL_PROPTEST_CASES=1000 LZF_PROPTEST_CASES=2000 \
+  timeout 2400 cargo nextest run -p encodings -p encodings-oracle
 step "nextest (alloc-acct guard, debug, jemalloc)"
 timeout 1200 cargo nextest run -p alloc-acct --features jemalloc
 step "nextest (debug, snapshot-thread)"

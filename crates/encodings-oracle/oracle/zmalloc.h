@@ -6,5 +6,8 @@
 void *zmalloc_usable(size_t size, size_t *usable);
 void *zrealloc_usable(void *ptr, size_t size, size_t *usable);
 void zfree(void *ptr);
+void *zmalloc(size_t size);
+void *zrealloc(void *ptr, size_t size);
+char *zstrdup(const char *s);
 size_t zmalloc_usable_size(void *ptr);
 #endif

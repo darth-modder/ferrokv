@@ -64,6 +64,9 @@ void *zrealloc_usable(void *ptr, size_t size, size_t *usable) {
     if (usable) *usable = size;
     return m + HDR;
 }
+void *zmalloc(size_t size) { return zmalloc_usable(size, NULL); }
+void *zrealloc(void *ptr, size_t size) { return zrealloc_usable(ptr, size, NULL); }
+char *zstrdup(const char *s) { size_t l = strlen(s) + 1; char *p = zmalloc(l); memcpy(p, s, l); return p; }
 void zfree(void *ptr) { if (ptr) free((unsigned char *)ptr - HDR); }
 size_t zmalloc_usable_size(void *ptr) { return *(size_t *)((unsigned char *)ptr - HDR); }
 
