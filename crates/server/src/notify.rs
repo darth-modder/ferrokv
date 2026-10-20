@@ -193,7 +193,7 @@ pub(super) mod tests {
             transaction: None,
             transaction_dirty: false,
             multi_state: false,
-            is_local: false,
+            is_local: true,
         }
     }
 

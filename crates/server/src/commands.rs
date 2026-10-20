@@ -3349,7 +3349,7 @@ mod lazy_expiry_tests {
             transaction: None,
             transaction_dirty: false,
             multi_state: false,
-            is_local: false,
+            is_local: true,
         }
     }
 
@@ -3982,7 +3982,7 @@ mod lazy_expiry_tests {
             transaction: None,
             transaction_dirty: false,
             multi_state: false,
-            is_local: false,
+            is_local: true,
         };
         let mut server = Server::new();
         let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4009,7 +4009,7 @@ mod lazy_expiry_tests {
             transaction: None,
             transaction_dirty: false,
             multi_state: false,
-            is_local: false,
+            is_local: true,
         };
         server.clients.insert(60, other);
         assert_eq!(
