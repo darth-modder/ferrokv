@@ -226,6 +226,15 @@ fn loom_protocol() {
 // and only then marks the value visited (clearing the claim). The executor mutates the value
 // in place only once it is visited. `UnsafeCell` makes loom report any unsynchronised
 // access, so a value read while it is written is a failure, not a lucky interleaving.
+//
+// What the model covers: the claim CAS, the append-then-mark order, the single AcqRel/Release
+// finish that sets the version and clears the claim, the lock-then-notify wakeup, the
+// reader's claim-first rule, and the release of a claim without a mark (ClaimGuard::drop,
+// `loom_claim_release`). What it leaves out: abort_and_wait and the FLUSHALL path, the LRU CAS
+// on the same header word, reader_exited, and the chained-table walk. It is bounded
+// (preemption bound 3, 50k permutations), so a green run is evidence, not a proof.
+// REDs (LOOM_FAULT=...): claim_nocas, append_early, finish_relaxed, size_before_claim,
+// release_no_wake. Each must fail.
 // ---------------------------------------------------------------------------------------
 use loom::cell::UnsafeCell;
 
@@ -246,6 +255,29 @@ struct Buf {
     words: [AtomicUsize; 2],
 }
 
+/// The injected fault of a RED run (`LOOM_FAULT`); none for the green runs.
+#[derive(Default)]
+struct Fault {
+    nocas: bool,
+    early: bool,
+    finish_relaxed: bool,
+    size_before_claim: bool,
+    release_no_wake: bool,
+}
+
+impl Fault {
+    fn from_env() -> Self {
+        let name = std::env::var("LOOM_FAULT").unwrap_or_default();
+        Self {
+            nocas: name == "claim_nocas",
+            early: name == "append_early",
+            finish_relaxed: name == "finish_relaxed",
+            size_before_claim: name == "size_before_claim",
+            release_no_wake: name == "release_no_wake",
+        }
+    }
+}
+
 struct Sink {
     records: Mutex<Vec<Arc<Buf>>>,
 }
@@ -260,8 +292,8 @@ impl Large {
     }
 
     /// Claim: one CAS. RED `claim_nocas` replaces it by a separate load and store.
-    fn try_claim(&self, nocas: bool) -> bool {
-        if nocas {
+    fn try_claim(&self, fault: &Fault) -> bool {
+        if fault.nocas {
             let old = self.header.load(Ordering::Acquire);
             if old & (VISITED | CLAIM) != 0 {
                 return false;
@@ -287,11 +319,31 @@ impl Large {
         }
     }
 
-    fn finish(&self) {
+    /// RED `finish_relaxed` publishes the mark with a Relaxed store, so an executor that sees
+    /// VISITED does not happen-after the reader's reads of the value.
+    fn finish(&self, relaxed: bool) {
         // version := epoch and claim cleared in one release step.
-        self.header.store(VISITED, Ordering::Release);
+        let order = if relaxed {
+            Ordering::Relaxed
+        } else {
+            Ordering::Release
+        };
+        self.header.store(VISITED, order);
+        self.wake_all();
+    }
+
+    fn wake_all(&self) {
         drop(self.wake.lock().unwrap());
         self.cv.notify_all();
+    }
+
+    /// ClaimGuard::drop: clear the claim without marking, then wake a waiting executor. RED
+    /// `release_no_wake` skips the wakeup (a lost wakeup: the waiting executor never runs).
+    fn release_claim(&self, no_wake: bool) {
+        self.header.fetch_and(!CLAIM, Ordering::AcqRel);
+        if !no_wake {
+            self.wake_all();
+        }
     }
 
     /// Waits for the claimant of this value (and only this value) to finish.
@@ -304,7 +356,8 @@ impl Large {
 
     /// Serialise as the claimant. RED `append_early` makes the buffer visible to the sink
     /// before it is filled.
-    fn serialise(&self, sink: &Sink, early: bool) {
+    fn serialise(&self, sink: &Sink, fault: &Fault) {
+        let early = fault.early;
         let buf = Arc::new(Buf {
             words: [AtomicUsize::new(0), AtomicUsize::new(0)],
         });
@@ -318,17 +371,18 @@ impl Large {
         if !early {
             sink.records.lock().unwrap().push(buf);
         }
-        self.finish();
+        self.finish(fault.finish_relaxed);
     }
 }
 
 #[test]
 fn loom_claim_protocol() {
-    let fault = std::env::var("LOOM_FAULT").unwrap_or_default();
+    let fault = std::sync::Arc::new(Fault::from_env());
     let mut builder = Builder::new();
     builder.preemption_bound = Some(3);
     builder.max_permutations = Some(50_000);
     builder.check(move || {
+        let fault = std::sync::Arc::clone(&fault);
         let value = Arc::new(Large {
             header: AtomicUsize::new(0),
             words: [UnsafeCell::new(10), UnsafeCell::new(11)],
@@ -338,21 +392,36 @@ fn loom_claim_protocol() {
         let sink = Arc::new(Sink {
             records: Mutex::new(Vec::new()),
         });
-        let nocas = fault == "claim_nocas";
-        let early = fault == "append_early";
         // The snapshot reader walks to the value and serialises it if it is unvisited.
         let reader = {
-            let (value, sink) = (Arc::clone(&value), Arc::clone(&sink));
+            let (value, sink, fault) = (
+                Arc::clone(&value),
+                Arc::clone(&sink),
+                std::sync::Arc::clone(&fault),
+            );
             thread::spawn(move || {
-                if value.header.load(Ordering::Acquire) & VISITED == 0 && value.try_claim(nocas) {
-                    value.serialise(&sink, early);
+                if value.header.load(Ordering::Acquire) & VISITED != 0 {
+                    return;
+                }
+                if fault.size_before_claim {
+                    // RED: the hole the first worker found. Sizing (dereferencing) the value
+                    // before the claim is won reads it while an executor that claimed,
+                    // finished and then mutated may be writing it.
+                    let _size = value.read_words();
+                }
+                if value.try_claim(&fault) {
+                    value.serialise(&sink, &fault);
                 }
             })
         };
         // The executor wants to mutate the value in place: record-before-write first. A busy
         // claim means the reader is on it; wait for the visited mark (only for this value).
         let executor = {
-            let (value, sink) = (Arc::clone(&value), Arc::clone(&sink));
+            let (value, sink, fault) = (
+                Arc::clone(&value),
+                Arc::clone(&sink),
+                std::sync::Arc::clone(&fault),
+            );
             thread::spawn(move || {
                 loop {
                     let h = value.header.load(Ordering::Acquire);
@@ -363,8 +432,8 @@ fn loom_claim_protocol() {
                         value.wait_claim();
                         continue;
                     }
-                    if value.try_claim(nocas) {
-                        value.serialise(&sink, early);
+                    if value.try_claim(&fault) {
+                        value.serialise(&sink, &fault);
                         break;
                     }
                 }
@@ -401,6 +470,77 @@ fn loom_claim_protocol() {
             records[0].words[1].load(Ordering::Relaxed),
         ];
         assert_eq!(got, [10, 11], "the record must hold the pre-image");
+        assert_eq!(value.header.load(Ordering::Acquire), VISITED);
+    });
+}
+
+/// The reader wins the claim and then drops it without serialising (a failed sink, or an
+/// unwind through `ClaimGuard::drop`): the executor must still get the value, record it
+/// itself exactly once, and never be left waiting.
+#[test]
+fn loom_claim_release() {
+    let fault = std::sync::Arc::new(Fault::from_env());
+    let mut builder = Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.max_permutations = Some(50_000);
+    builder.check(move || {
+        let fault = std::sync::Arc::clone(&fault);
+        let value = Arc::new(Large {
+            header: AtomicUsize::new(0),
+            words: [UnsafeCell::new(10), UnsafeCell::new(11)],
+            wake: Mutex::new(()),
+            cv: loom::sync::Condvar::new(),
+        });
+        let sink = Arc::new(Sink {
+            records: Mutex::new(Vec::new()),
+        });
+        let reader = {
+            let (value, fault) = (Arc::clone(&value), std::sync::Arc::clone(&fault));
+            thread::spawn(move || {
+                if value.try_claim(&fault) {
+                    // The claimant dies: it read nothing and appended nothing.
+                    value.release_claim(fault.release_no_wake);
+                }
+            })
+        };
+        let executor = {
+            let (value, sink, fault) = (
+                Arc::clone(&value),
+                Arc::clone(&sink),
+                std::sync::Arc::clone(&fault),
+            );
+            thread::spawn(move || {
+                loop {
+                    let h = value.header.load(Ordering::Acquire);
+                    if h & VISITED != 0 {
+                        break;
+                    }
+                    if h & CLAIM != 0 {
+                        value.wait_claim();
+                        continue;
+                    }
+                    if value.try_claim(&fault) {
+                        value.serialise(&sink, &fault);
+                        break;
+                    }
+                }
+                value.words[0].with_mut(|p| unsafe { *p = 20 });
+                value.words[1].with_mut(|p| unsafe { *p = 21 });
+            })
+        };
+        reader.join().unwrap();
+        executor.join().unwrap();
+        let records = sink.records.lock().unwrap();
+        assert_eq!(
+            records.len(),
+            1,
+            "the executor records the pre-image itself"
+        );
+        let got = [
+            records[0].words[0].load(Ordering::Relaxed),
+            records[0].words[1].load(Ordering::Relaxed),
+        ];
+        assert_eq!(got, [10, 11]);
         assert_eq!(value.header.load(Ordering::Acquire), VISITED);
     });
 }

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Loom models: the green run must pass and every injected fault (RED) must fail.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_HOME="${CARGO_HOME:-$PWD/../artifacts/p0-4/cargo-home}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}-loom"
+export RUSTFLAGS="--cfg loom"
+run() { LOOM_FAULT="$1" timeout 1700 cargo test -p keyspace --release loom_ >"$2" 2>&1; }
+out="$(mktemp)"
+trap 'rm -f "$out"' EXIT
+run "" "$out" || { cat "$out"; echo "loom: green run FAILED"; exit 1; }
+for fault in nofence mutate seqlock claim_nocas append_early finish_relaxed size_before_claim release_no_wake; do
+  if run "$fault" "$out"; then
+    echo "loom: RED $fault did not fail"
+    exit 1
+  fi
+  echo "loom: RED $fault fails as required"
+done
+echo "loom: ALL PASSED"
