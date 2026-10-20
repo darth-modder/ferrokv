@@ -81,6 +81,81 @@ pub fn usable_size(layout: Layout) -> usize {
     }
 }
 
+/// Usable size of the live block at `ptr`: the size class when the selected allocator can
+/// report it (jemalloc `sallocx`, mimalloc `mi_usable_size`), otherwise `requested`, the size
+/// the caller knows it asked for. Used by objects that grow in place by exact realloc and
+/// hold no allocation size of their own (listpack).
+///
+/// # Safety
+/// `ptr` must be a live block obtained from the selected allocator (that is, through
+/// `AccountedAllocator` as the global allocator when `jemalloc` or `mimalloc` is on).
+pub unsafe fn block_usable_size(ptr: *const u8, requested: usize) -> usize {
+    require_accounted_global_allocator();
+    #[cfg(feature = "jemalloc")]
+    {
+        let _ = requested;
+        // SAFETY: the caller guarantees `ptr` is a live jemalloc block.
+        unsafe { tikv_jemalloc_sys::sallocx(ptr.cast(), 0) }
+    }
+    #[cfg(all(not(feature = "jemalloc"), feature = "mimalloc"))]
+    {
+        let _ = requested;
+        // SAFETY: the caller guarantees `ptr` is a live mimalloc block.
+        unsafe { libmimalloc_sys::mi_usable_size(ptr.cast()) }
+    }
+    #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
+    {
+        let _ = ptr;
+        requested
+    }
+}
+
+/// Set by the first allocation that goes through [`AccountedAllocator`].
+#[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+#[inline(always)]
+fn mark_installed() {
+    // Load first so the hot path stays a shared read once the flag is set.
+    if !INSTALLED.load(Ordering::Relaxed) {
+        INSTALLED.store(true, Ordering::Relaxed);
+    }
+}
+#[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
+#[inline(always)]
+fn mark_installed() {}
+
+/// True when [`AccountedAllocator`] has served an allocation, that is, it is the process's
+/// `#[global_allocator]` (any Rust program allocates before `main`). Without the `jemalloc` or
+/// `mimalloc` feature the selected allocator is `System`, which is always usable, so this is
+/// always true.
+pub fn accounted_allocator_installed() -> bool {
+    #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+    {
+        INSTALLED.load(Ordering::Relaxed)
+    }
+    #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
+    {
+        true
+    }
+}
+
+/// Panics, with an explanation, in a debug build when [`block_usable_size`] would be called in
+/// a process whose global allocator is not [`AccountedAllocator`]. That is undefined behaviour
+/// (jemalloc `sallocx` or `mi_usable_size` on a block from another allocator), so callers that
+/// own such blocks (`encodings::listpack`) also call this when they allocate.
+#[inline(always)]
+pub fn require_accounted_global_allocator() {
+    debug_assert!(
+        accounted_allocator_installed(),
+        "alloc-acct was built with the jemalloc or mimalloc feature, but AccountedAllocator is \
+         not this binary's #[global_allocator]: size-class queries on blocks from another \
+         allocator are undefined behaviour. Add \
+         `#[global_allocator] static A: alloc_acct::AccountedAllocator = alloc_acct::AccountedAllocator;`"
+    );
+}
+
 /// Runtime state of jemalloc's background purge thread (`mallctl("background_thread")`).
 /// `None` when jemalloc is not the allocator or the query failed.
 #[cfg(feature = "jemalloc")]
@@ -118,6 +193,7 @@ unsafe impl GlobalAlloc for AccountedAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: delegated to the selected allocator with the same layout.
         let ptr = unsafe { INNER.alloc(layout) };
+        mark_installed();
         if !ptr.is_null() {
             USED[slot()]
                 .0
@@ -128,6 +204,7 @@ unsafe impl GlobalAlloc for AccountedAllocator {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: delegated to the selected allocator with the same layout.
         let ptr = unsafe { INNER.alloc_zeroed(layout) };
+        mark_installed();
         if !ptr.is_null() {
             USED[slot()]
                 .0
@@ -145,6 +222,7 @@ unsafe impl GlobalAlloc for AccountedAllocator {
     unsafe fn realloc(&self, ptr: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: caller guarantees the old allocation's pointer and layout.
         let next = unsafe { INNER.realloc(ptr, old, new_size) };
+        mark_installed();
         if !next.is_null() {
             // SAFETY: GlobalAlloc::realloc's contract requires new_size, rounded up to a
             // multiple of old.align(), to not overflow isize, and old.align() is already a

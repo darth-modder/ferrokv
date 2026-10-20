@@ -1,0 +1,29 @@
+[package]
+name = "encodings-oracle"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+build = "build.rs"
+description = "Test-only: differential tests of crates/encodings against Valkey 9.1.2's own C code"
+
+# Nothing depends on this crate (keyspace and server must never link it or the C compiler):
+# it exists only to run its own tests and example. Its build script compiles the vendored
+# Valkey listpack.c in oracle/ (skipped on Windows, where the tests are cfg'd out).
+[features]
+default = []
+jemalloc = ["encodings/jemalloc"]
+mimalloc = ["encodings/mimalloc"]
+
+[dependencies]
+encodings = { path = "../encodings" }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+alloc-acct = { path = "../alloc-acct" }
+proptest = "1.7"
+
+[[example]]
+name = "lp_bench"

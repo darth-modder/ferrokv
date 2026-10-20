@@ -1,0 +1,19 @@
+[package]
+name = "encodings"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+jemalloc = ["alloc-acct/jemalloc-bg"]
+mimalloc = ["alloc-acct/mimalloc"]
+# Test-only: installs a global allocator that checks every dealloc/realloc Layout size against
+# the one the block was allocated with (src/size_check.rs). Needs jemalloc or mimalloc.
+size-check = []
+
+[dependencies]
+alloc-acct = { path = "../alloc-acct" }
+
+[dev-dependencies]
+proptest = "1.7"
