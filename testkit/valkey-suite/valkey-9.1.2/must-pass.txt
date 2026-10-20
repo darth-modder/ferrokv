@@ -1,0 +1,248 @@
+unit/keyspace	1	DEL against a single item
+unit/keyspace	1	Vararg DEL
+unit/keyspace	1	Untagged multi-key commands
+unit/keyspace	1	KEYS with pattern
+unit/keyspace	1	KEYS to get all keys
+unit/keyspace	1	DBSIZE
+unit/keyspace	1	KEYS with hashtag
+unit/keyspace	1	DEL all keys
+unit/keyspace	1	KEYS with empty DB
+unit/keyspace	1	EXISTS
+unit/keyspace	1	Zero length value in key. SET/GET/EXISTS
+unit/keyspace	1	Commands pipelining
+unit/keyspace	1	Non existing command
+unit/keyspace	1	RENAME basic usage
+unit/keyspace	1	RENAME source key should no longer exist
+unit/keyspace	1	RENAME against already existing key
+unit/keyspace	1	RENAMENX basic usage
+unit/keyspace	1	RENAMENX against already existing key
+unit/keyspace	1	RENAMENX against already existing key (2)
+unit/keyspace	1	RENAME against non existing source key
+unit/keyspace	1	RENAME where source and dest key are the same (existing)
+unit/keyspace	1	RENAMENX where source and dest key are the same (existing)
+unit/keyspace	1	RENAME where source and dest key are the same (non existing)
+unit/keyspace	1	RENAME with volatile key, should move the TTL as well
+unit/keyspace	1	RENAME with volatile key, should not inherit TTL of target key
+unit/keyspace	1	DEL all keys again (DB 0)
+unit/keyspace	1	DEL all keys again (DB 1)
+unit/keyspace	1	COPY basic usage for string
+unit/keyspace	1	COPY for string does not replace an existing key without REPLACE option
+unit/keyspace	1	COPY for string can replace an existing key with REPLACE option
+unit/keyspace	1	COPY for string ensures that copied data is independent of copying data
+unit/keyspace	1	COPY for string does not copy data to no-integer DB
+unit/keyspace	1	COPY can copy key expire metadata as well
+unit/keyspace	1	COPY does not create an expire if it does not exist
+unit/keyspace	1	MOVE against key existing in the target DB
+unit/keyspace	1	MOVE against non-integer DB (#1428)
+unit/keyspace	1	MOVE can move key expire metadata as well
+unit/keyspace	1	MOVE does not create an expire if it does not exist
+unit/keyspace	1	SET/GET keys in different DBs
+unit/keyspace	1	RANDOMKEY
+unit/keyspace	1	RANDOMKEY against empty DB
+unit/keyspace	1	RANDOMKEY regression 1
+unit/keyspace	1	KEYS * two times with long key, Github issue #1208
+unit/keyspace	1	Regression for pattern matching long nested loops
+unit/keyspace	1	Coverage: basic SWAPDB test and unhappy path
+unit/keyspace	1	Coverage: SWAPDB and FLUSHDB
+unit/keyspace	1	Regression for pattern matching very long nested loops
+unit/expire	1	EXPIRE - set timeouts multiple times
+unit/expire	1	EXPIRE - It should be still possible to read 'x'
+unit/expire	1	EXPIRE - After 2.1 seconds the key should no longer be here
+unit/expire	1	EXPIRE - write on expire should work
+unit/expire	1	EXPIREAT - Check for EXPIRE alike behavior
+unit/expire	1	SETEX - Set + Expire combo operation. Check for TTL
+unit/expire	1	SETEX - Check value
+unit/expire	1	SETEX - Overwrite old key
+unit/expire	1	SETEX - Wait for the key to expire
+unit/expire	1	SETEX - Wrong time parameter
+unit/expire	1	PERSIST can undo an EXPIRE
+unit/expire	1	PERSIST returns 0 against non existing or non volatile keys
+unit/expire	1	EXPIRE precision is now the millisecond
+unit/expire	1	PSETEX can set sub-second expires
+unit/expire	1	PEXPIRE can set sub-second expires
+unit/expire	1	PEXPIREAT can set sub-second expires
+unit/expire	1	EXPIRE / EXPIREAT / PEXPIRE / PEXPIREAT Expiration time is already expired
+unit/expire	1	TTL returns time to live in seconds
+unit/expire	1	PTTL returns time to live in milliseconds
+unit/expire	1	TTL / PTTL / EXPIRETIME / PEXPIRETIME return -1 if key has no expire
+unit/expire	1	TTL / PTTL / EXPIRETIME / PEXPIRETIME return -2 if key does not exit
+unit/expire	1	EXPIRETIME returns absolute expiration time in seconds
+unit/expire	1	PEXPIRETIME returns absolute expiration time in milliseconds
+unit/expire	1	Server should actively expire keys incrementally
+unit/expire	1	5 keys in, 5 keys out
+unit/expire	1	EXPIRE with empty string as TTL should report an error
+unit/expire	1	SET with EX with big integer should report an error
+unit/expire	1	SET with EX with smallest integer should report an error
+unit/expire	1	GETEX with big integer should report an error
+unit/expire	1	GETEX with smallest integer should report an error
+unit/expire	1	GETEX with error expiration time
+unit/expire	1	EXPIRE with big integer overflows when converted to milliseconds
+unit/expire	1	PEXPIRE with big integer overflow when basetime is added
+unit/expire	1	EXPIRE with big negative integer
+unit/expire	1	PEXPIREAT with big integer works
+unit/expire	1	PEXPIREAT with big negative integer works
+unit/expire	1	All TTL in commands are propagated as absolute timestamp in replication stream
+unit/expire	1	SET command will remove expire
+unit/expire	1	SET - use KEEPTTL option, TTL should not be removed
+unit/expire	1	GETEX use of PERSIST option should remove TTL
+unit/expire	1	GETEX propagate as to replica as PERSIST, UNLINK, or nothing
+unit/expire	1	EXPIRE with NX option on a key with ttl
+unit/expire	1	EXPIRE with NX option on a key without ttl
+unit/expire	1	EXPIRE with XX option on a key with ttl
+unit/expire	1	EXPIRE with XX option on a key without ttl
+unit/expire	1	EXPIRE with GT option on a key with lower ttl
+unit/expire	1	EXPIRE with GT option on a key with higher ttl
+unit/expire	1	EXPIRE with GT option on a key without ttl
+unit/expire	1	EXPIRE with LT option on a key with higher ttl
+unit/expire	1	EXPIRE with LT option on a key with lower ttl
+unit/expire	1	EXPIRE with LT option on a key without ttl
+unit/expire	1	EXPIRE with LT and XX option on a key with ttl
+unit/expire	1	EXPIRE with LT and XX option on a key without ttl
+unit/expire	1	EXPIRE with conflicting options: LT GT
+unit/expire	1	EXPIRE with conflicting options: NX GT
+unit/expire	1	EXPIRE with conflicting options: NX LT
+unit/expire	1	EXPIRE with conflicting options: NX XX
+unit/expire	1	EXPIRE with unsupported options
+unit/expire	2	EXPIRE with unsupported options
+unit/expire	1	EXPIRE with negative expiry
+unit/expire	1	EXPIRE with negative expiry on a non-valitale key
+unit/expire	1	EXPIRE with non-existed key
+unit/expire	1	replicaKeysWithExpire memory leak verification and cleanup
+unit/type/incr	1	INCR against non existing key
+unit/type/incr	1	INCR against key created by incr itself
+unit/type/incr	1	DECR against key created by incr
+unit/type/incr	1	DECR against key is not exist and incr
+unit/type/incr	1	INCR against key originally set with SET
+unit/type/incr	1	INCR over 32bit value
+unit/type/incr	1	INCRBY over 32bit value with over 32bit increment
+unit/type/incr	1	INCR fails against key with spaces (left)
+unit/type/incr	1	INCR fails against key with spaces (right)
+unit/type/incr	1	INCR fails against key with spaces (both)
+unit/type/incr	1	DECRBY negation overflow
+unit/type/incr	1	INCR fails against a key holding a list
+unit/type/incr	1	DECRBY over 32bit value with over 32bit increment, negative res
+unit/type/incr	1	DECRBY against key is not exist
+unit/type/incr	1	INCRBYFLOAT against non existing key
+unit/type/incr	1	INCRBYFLOAT against key originally set with SET
+unit/type/incr	1	INCRBYFLOAT over 32bit value
+unit/type/incr	1	INCRBYFLOAT over 32bit value with over 32bit increment
+unit/type/incr	1	INCRBYFLOAT fails against key with spaces (left)
+unit/type/incr	1	INCRBYFLOAT fails against key with spaces (right)
+unit/type/incr	1	INCRBYFLOAT fails against key with spaces (both)
+unit/type/incr	1	INCRBYFLOAT fails against a key holding a list
+unit/type/incr	1	INCRBYFLOAT does not allow NaN or Infinity
+unit/type/incr	1	INCRBYFLOAT decrement
+unit/type/incr	1	string to double with null terminator
+unit/type/incr	1	No negative zero
+unit/type/incr	1	INCRBY INCRBYFLOAT DECRBY against unhappy path
+unit/type/incr	1	incr operation should update encoding from raw to int
+unit/type/incr	1	decr operation should update encoding from raw to int
+unit/type/incr	1	incrby operation should update encoding from raw to int
+unit/type/incr	1	decrby operation should update encoding from raw to int
+unit/type/string	1	SET and GET an item
+unit/type/string	1	SET and GET an empty item
+unit/type/string	1	Very big payload in GET/SET
+unit/type/string	1	Very big payload random access
+unit/type/string	1	SET 10000 numeric keys and access all them in reverse order
+unit/type/string	1	DBSIZE should be 10000 now
+unit/type/string	1	memoryusage of string
+unit/type/string	1	SETNX target key missing
+unit/type/string	1	SETNX target key exists
+unit/type/string	1	SETNX against not-expired volatile key
+unit/type/string	1	SETNX against expired volatile key
+unit/type/string	1	GETEX EX option
+unit/type/string	1	GETEX PX option
+unit/type/string	1	GETEX EXAT option
+unit/type/string	1	GETEX PXAT option
+unit/type/string	1	GETEX PERSIST option
+unit/type/string	1	GETEX no option
+unit/type/string	1	GETEX syntax errors
+unit/type/string	1	GETEX and GET expired key or not exist
+unit/type/string	1	GETEX no arguments
+unit/type/string	1	GETDEL command
+unit/type/string	1	GETDEL propagate as DEL command to replica
+unit/type/string	1	GETEX without argument does not propagate to replica
+unit/type/string	1	MGET
+unit/type/string	1	MGET against non existing key
+unit/type/string	1	MGET against non-string key
+unit/type/string	1	GETSET (set new value)
+unit/type/string	1	GETSET (replace old value)
+unit/type/string	1	MSET base case
+unit/type/string	1	MSET/MSETNX wrong number of args
+unit/type/string	1	MSET with already existing - same key twice
+unit/type/string	1	MSETNX with already existent key
+unit/type/string	1	MSETNX with not existing keys
+unit/type/string	1	MSETNX with not existing keys - same key twice
+unit/type/string	1	MSETNX with already existing keys - same key twice
+unit/type/string	1	MSETEX with illegal arguments
+unit/type/string	1	MSETEX with EX option - set the specified expire time, in seconds
+unit/type/string	1	MSETEX with PX option - set the specified expire time, in milliseconds
+unit/type/string	1	MSETEX with EXAT option- Set the specified Unix time at which the keys will expire, in seconds
+unit/type/string	1	MSETEX with PXAT option - set the specified Unix time at which the keys will expire, in milliseconds
+unit/type/string	1	MSETEX with KEEPTTL option - retain the time to live associated with the keys
+unit/type/string	1	MSETEX with NX option - only set the keys if all keys do not already exist
+unit/type/string	1	MSETEX with XX option - only set the keys if all keys already exist
+unit/type/string	1	MSETEX with NX and EX options combined
+unit/type/string	1	MSETEX with XX and PX options combined
+unit/type/string	1	MSETEX with same key twice - last value wins
+unit/type/string	1	MSETEX overwrites existing keys without options
+unit/type/string	1	MSETEX removes TTL when setting without expiration options
+unit/type/string	1	MSETEX propagate as MSETEX with PXAT to replica
+unit/type/string	1	STRLEN against non-existing key
+unit/type/string	1	STRLEN against integer-encoded value
+unit/type/string	1	STRLEN against plain string
+unit/type/string	1	SETBIT against non-existing key
+unit/type/string	1	SETBIT against string-encoded key
+unit/type/string	1	SETBIT against integer-encoded key
+unit/type/string	1	SETBIT against key with wrong type
+unit/type/string	1	SETBIT with out of range bit offset
+unit/type/string	1	SETBIT with non-bit argument
+unit/type/string	1	SETBIT fuzzing
+unit/type/string	1	GETBIT against non-existing key
+unit/type/string	1	GETBIT against string-encoded key
+unit/type/string	1	GETBIT against integer-encoded key
+unit/type/string	1	SETRANGE against non-existing key
+unit/type/string	1	SETRANGE against string-encoded key
+unit/type/string	1	SETRANGE against integer-encoded key
+unit/type/string	1	SETRANGE against key with wrong type
+unit/type/string	1	SETRANGE with out of range offset
+unit/type/string	1	GETRANGE against non-existing key
+unit/type/string	1	GETRANGE against wrong key type
+unit/type/string	1	GETRANGE against string value
+unit/type/string	1	GETRANGE against integer-encoded value
+unit/type/string	1	GETRANGE fuzzing
+unit/type/string	1	Coverage: SUBSTR
+unit/type/string	1	Extended SET can detect syntax errors
+unit/type/string	1	Extended SET NX option
+unit/type/string	1	Extended SET XX option
+unit/type/string	1	Extended SET GET option
+unit/type/string	1	Extended SET GET option with no previous value
+unit/type/string	1	Extended SET GET option with XX
+unit/type/string	1	Extended SET GET option with XX and no previous value
+unit/type/string	1	Extended SET GET option with NX
+unit/type/string	1	Extended SET GET option with NX and previous value
+unit/type/string	1	Extended SET GET with incorrect type should result in wrong type error
+unit/type/string	1	SET with IFEQ conditional
+unit/type/string	1	SET with IFEQ conditional - non-string current value
+unit/type/string	1	SET with IFEQ conditional - with get
+unit/type/string	1	SET with IFEQ conditional - non string current value with get
+unit/type/string	1	SET with IFEQ conditional - with xx
+unit/type/string	1	SET with IFEQ conditional - with nx
+unit/type/string	1	Extended SET EX option
+unit/type/string	1	Extended SET PX option
+unit/type/string	1	Extended SET EXAT option
+unit/type/string	1	Extended SET PXAT option
+unit/type/string	1	Extended SET using multiple options at once
+unit/type/string	1	GETRANGE with huge ranges, Github issue #1844
+unit/type/string	1	LCS basic
+unit/type/string	1	LCS len
+unit/type/string	1	LCS indexes
+unit/type/string	1	LCS indexes with match len
+unit/type/string	1	LCS indexes with match len and minimum match len
+unit/type/string	1	SETRANGE with huge offset
+unit/type/string	1	APPEND modifies the encoding from int to raw
+unit/type/string	1	DELIFEQ non-existing key
+unit/type/string	1	DELIFEQ existing key, matching value
+unit/type/string	1	DELIFEQ existing key, non-matching value
+unit/type/string	1	DELIFEQ existing key, non-string value
+unit/type/string	1	DELIFEQ propagate as DEL command to replica

@@ -184,7 +184,22 @@ def main():
     print()
     print(f"reference dir: {reference if reference else 'NOT FOUND'}")
     print(f"commands: {len(rows)}  cited+valid: {ok}  failures: {len(rows) - ok}")
-    return 0 if ok == len(rows) and rows else 1
+
+    # Library ports (crates/encodings): every citation must name a real C file and symbol.
+    enc_bad = 0
+    enc_total = 0
+    for path in sorted((worktree / "crates" / "encodings" / "src").rglob("*.rs")):
+        for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            m = CITATION_RE.search(line)
+            if not m:
+                continue
+            enc_total += 1
+            src = reference / Path(m.group(1)).name if reference else None
+            if src is None or not src.is_file() or not defines_symbol(src, m.group(2)):
+                enc_bad += 1
+                print(f"BAD CITATION {path.relative_to(worktree)}:{i}: {m.group(1)}:{m.group(2)}")
+    print(f"encodings citations: {enc_total}  failures: {enc_bad}")
+    return 0 if ok == len(rows) and rows and enc_bad == 0 and enc_total > 0 else 1
 
 
 if __name__ == "__main__":

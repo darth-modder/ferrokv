@@ -13,15 +13,31 @@ timeout 1200 cargo clippy --workspace --all-targets -- -D warnings
 step "clippy (snapshot-thread)"
 timeout 1200 cargo clippy --workspace --all-targets --features snapshot-thread -- -D warnings
 step "clippy (jemalloc)"
-timeout 1200 cargo clippy -p keyspace --all-targets --features jemalloc -- -D warnings
+timeout 1200 cargo clippy -p keyspace -p encodings -p encodings-oracle --all-targets --features jemalloc -- -D warnings
 step "clippy (mimalloc)"
-timeout 1200 cargo clippy -p keyspace --all-targets --features mimalloc -- -D warnings
+timeout 1200 cargo clippy -p keyspace -p encodings -p encodings-oracle --all-targets --features mimalloc -- -D warnings
 step "nextest (release, workspace)"
+# Includes crates/encodings (listpack unit tests) and crates/encodings-oracle: the differential
+# tests against Valkey's C listpack.c (vendored, compiled for those tests only; skipped on
+# Windows) and the 1M-op fuzz.
 timeout 2400 cargo nextest run --workspace --release
 step "nextest (release, snapshot-thread)"
 timeout 2400 cargo nextest run --workspace --release --features snapshot-thread
 step "nextest (release, jemalloc)"
 timeout 2400 cargo nextest run -p keyspace --release --features jemalloc
+step "nextest (encodings, jemalloc)"
+# Size-class path: the listpack queries the block's size class, so the test binaries install
+# AccountedAllocator as the global allocator. Blobs are compared with the C oracle; request
+# traces are off because in-class growth skips realloc.
+timeout 2400 cargo nextest run -p encodings -p encodings-oracle --release --features jemalloc
+# Same listpack tests plus the large grow/shrink test under the Layout-size-checking allocator.
+timeout 2400 cargo nextest run -p encodings --release --features jemalloc,size-check --lib
+step "nextest (encodings, mimalloc)"
+timeout 2400 cargo nextest run -p encodings -p encodings-oracle --release --features mimalloc
+# Same listpack tests plus the large grow/shrink test under the Layout-size-checking allocator.
+timeout 2400 cargo nextest run -p encodings --release --features mimalloc,size-check --lib
+step "nextest (alloc-acct guard, debug, jemalloc)"
+timeout 1200 cargo nextest run -p alloc-acct --features jemalloc
 step "nextest (debug, snapshot-thread)"
 # The release runs compile out debug_assert!, so run the thread snapshot tests once in the
 # debug profile to execute the debug-only invariants natively.
@@ -41,4 +57,6 @@ MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0
   timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread
 step "loom (green run and every RED must fail)"
 scripts/loom.sh
+step "miri (encodings unit tests; encodings-oracle is a C-linked test crate, not run under Miri)"
+MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p encodings --lib
 echo; echo "check.sh: ALL PASSED"

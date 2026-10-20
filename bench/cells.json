@@ -1,0 +1,14 @@
+{
+  "_doc": "Perf-gate cells. A new type adds its cells here (see the commented example in bench/README.md). Fields: name, bench (valkey-benchmark command and args after the options; __rand_int__ and __data__ are the tool's placeholders), preload (optional: same form, run once with --sequential and -n preload_n before the timed run), P (pipeline), policy (off | everysec), n (requests; use enough for >= 10 s per run), tags (selected with --tags).",
+  "defaults": {"clients": 50, "keyspace": 1000000, "datasize": 16, "preload_n": 1000000},
+  "cells": [
+    {"name": "set-off-p1",        "bench": ["SET", "key:__rand_int__", "__data__"], "P": 1,  "policy": "off",      "n": 1500000,  "tags": ["string", "core"]},
+    {"name": "set-everysec-p1",   "bench": ["SET", "key:__rand_int__", "__data__"], "P": 1,  "policy": "everysec", "n": 1500000,  "tags": ["string", "core"]},
+    {"name": "get-off-p1",        "bench": ["GET", "key:__rand_int__"], "preload": ["SET", "key:__rand_int__", "__data__"], "P": 1,  "policy": "off",      "n": 1500000,  "tags": ["string", "core"]},
+    {"name": "get-everysec-p1",   "bench": ["GET", "key:__rand_int__"], "preload": ["SET", "key:__rand_int__", "__data__"], "P": 1,  "policy": "everysec", "n": 1500000,  "tags": ["string", "core"]},
+    {"name": "set-off-p16",       "bench": ["SET", "key:__rand_int__", "__data__"], "P": 16, "policy": "off",      "n": 12000000, "tags": ["string", "core"]},
+    {"name": "set-everysec-p16",  "bench": ["SET", "key:__rand_int__", "__data__"], "P": 16, "policy": "everysec", "n": 12000000, "tags": ["string", "core"]},
+    {"name": "get-off-p16",       "bench": ["GET", "key:__rand_int__"], "preload": ["SET", "key:__rand_int__", "__data__"], "P": 16, "policy": "off",      "n": 12000000, "tags": ["string", "core"]},
+    {"name": "get-everysec-p16",  "bench": ["GET", "key:__rand_int__"], "preload": ["SET", "key:__rand_int__", "__data__"], "P": 16, "policy": "everysec", "n": 12000000, "tags": ["string", "core"]}
+  ]
+}
