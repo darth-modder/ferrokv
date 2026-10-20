@@ -66,11 +66,21 @@ fn db_get_on_an_object_entry_is_a_type_error_in_the_digest() {
 
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "live SNAP_CLAIM")]
 fn set_version_with_a_claim_set_asserts() {
     let e = EntryPtr::new(b"k", b"value", None, 0);
     assert_eq!(e.try_claim(1), entry::Claim::Won);
-    e.set_version(3);
+    let result = std::panic::catch_unwind(|| e.set_version(3));
+    let message = result.expect_err("set_version must assert");
+    let text = message
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| message.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_default();
+    assert!(text.contains("live SNAP_CLAIM"), "{text}");
+    assert!(e.is_claimed(), "the claim is untouched");
+    e.release_claim();
+    // SAFETY: the entry has no table owner or outstanding references.
+    unsafe { e.destroy() };
 }
 
 #[test]
