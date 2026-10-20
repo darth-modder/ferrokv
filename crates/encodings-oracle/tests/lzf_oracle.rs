@@ -104,7 +104,7 @@ fn structured(seed: &[(u8, u16, u8)]) -> Vec<u8> {
                 }
             }
             _ => {
-                let mut x = b as u32 * 2654435761 + n as u32;
+                let mut x = (b as u32).wrapping_mul(2654435761).wrapping_add(n as u32);
                 v.extend((0..n).map(|_| {
                     x = x.wrapping_mul(1664525).wrapping_add(1013904223);
                     (x >> 24) as u8
