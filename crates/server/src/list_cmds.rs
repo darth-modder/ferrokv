@@ -1277,4 +1277,63 @@ mod tests {
         assert!(used >= 8 << 20, "used_memory {used}");
         drop(std::hint::black_box(held));
     }
+
+    /// Per-command CPU cost without the network (run with `--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_commands_in_process() {
+        let mut s = Server::new();
+        s.capture_propagation = false;
+        let mut c = client();
+        let n = 1_000_000;
+        let data = vec![b'x'; 16];
+        let key = b"mylist".to_vec();
+        fn time(
+            s: &mut Server,
+            c: &mut Client,
+            n: usize,
+            name: &str,
+            f: &dyn Fn(usize) -> Vec<Vec<u8>>,
+        ) {
+            let started = std::time::Instant::now();
+            for i in 0..n {
+                s.execute(c, resp::Command(f(i)));
+            }
+            let ns = started.elapsed().as_nanos() as f64 / n as f64;
+            println!("{name}: {ns:.0} ns/op");
+        }
+        time(&mut s, &mut c, n, "SET", &|i| {
+            vec![
+                b"SET".to_vec(),
+                format!("key:{}", i % 100_000).into_bytes(),
+                data.clone(),
+            ]
+        });
+        time(&mut s, &mut c, n, "LPUSH", &|_| {
+            vec![b"LPUSH".to_vec(), key.clone(), data.clone()]
+        });
+        time(&mut s, &mut c, n, "RPUSH", &|_| {
+            vec![b"RPUSH".to_vec(), key.clone(), data.clone()]
+        });
+        time(&mut s, &mut c, n, "LPOP", &|_| {
+            vec![b"LPOP".to_vec(), key.clone()]
+        });
+        time(&mut s, &mut c, n, "RPOP", &|_| {
+            vec![b"RPOP".to_vec(), key.clone()]
+        });
+        for _ in 0..100_000 {
+            s.execute(
+                &mut c,
+                resp::Command(vec![b"LPUSH".to_vec(), b"big".to_vec(), data.clone()]),
+            );
+        }
+        time(&mut s, &mut c, n / 10, "LRANGE 0 99", &|_| {
+            vec![
+                b"LRANGE".to_vec(),
+                b"big".to_vec(),
+                b"0".to_vec(),
+                b"99".to_vec(),
+            ]
+        });
+    }
 }
