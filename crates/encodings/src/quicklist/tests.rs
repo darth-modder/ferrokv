@@ -315,7 +315,7 @@ fn append_listpack_rejects_more_than_65535_entries() {
     ql.check_invariants();
     // 65537 entries: refused, and the list is unchanged. The listpack is ours to free.
     let zl = build(65537);
-    let zp = zl as usize;
+    let zp = zl;
     let p = std::panic::AssertUnwindSafe(&mut ql);
     let r = std::panic::catch_unwind(move || {
         let p = p;
@@ -328,7 +328,7 @@ fn append_listpack_rejects_more_than_65535_entries() {
     ql.check_invariants();
     // SAFETY: the rejected listpack was not taken over (the panic comes before that), so it is
     // still ours to free.
-    unsafe { lp::lp_free(zp as *mut u8) };
+    unsafe { lp::lp_free(zp) };
 }
 
 #[test]
