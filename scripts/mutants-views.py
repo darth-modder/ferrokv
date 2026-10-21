@@ -16,7 +16,8 @@ import os, subprocess, sys, shutil, time, pathlib
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 QL = "crates/encodings/src/quicklist.rs"
 VIEW = "crates/encodings/src/quicklist/view.rs"
-CMD = ["cargo", "nextest", "run", "-p", "encodings", "-p", "encodings-oracle", "--release",
+CAP = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=2500M", "-p", "MemorySwapMax=512M", "timeout", "900"]
+CMD = CAP + ["cargo", "nextest", "run", "-p", "encodings", "-p", "encodings-oracle", "--release",
        "-E", "test(view)"]
 
 # (file, name, old text, new text, expected-equivalent)
@@ -46,8 +47,13 @@ MUTANTS = [
 def run():
     env = dict(os.environ)
     env.setdefault("QL_PROPTEST_CASES", "1500")
-    r = subprocess.run(CMD, cwd=ROOT, env=env, capture_output=True, text=True)
-    out = r.stdout + r.stderr
+    # Stream to a file and keep only the tail: a failing proptest can print a lot.
+    import tempfile
+    with tempfile.TemporaryFile() as f:
+        r = subprocess.run(CMD, cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT)
+        size = f.seek(0, 2)
+        f.seek(max(0, size - 400_000))
+        out = f.read().decode("utf-8", "replace")
     failed = sorted({l.split()[-1] for l in out.splitlines() if l.strip().startswith("FAIL [")})
     built = "could not compile" not in out and "error[E" not in out
     return r.returncode, failed, out, built
