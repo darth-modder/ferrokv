@@ -6,6 +6,9 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_HOME="${CARGO_HOME:-$PWD/../artifacts/p0-4/cargo-home}"
 step() { echo; echo "=== $* ==="; }
 
+step "quicklist unshare/release sites (ADR-0008 CI grep)"
+scripts/check_quicklist_sites.sh --selftest
+scripts/check_quicklist_sites.sh
 step "cargo fmt --check"
 timeout 300 cargo fmt --all --check
 step "clippy (default)"
