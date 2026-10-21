@@ -304,8 +304,9 @@ unsafe fn set_new_entry(h: *mut Header, n: *mut Node, entry: *mut u8) {
 
 /// Runs a listpack operation on `n`'s (raw, packed) entry and keeps the counter exact.
 /// `f` returns the new listpack pointer; null (OOM / too big) leaves the old one in place and
-/// is returned as `false`.
-unsafe fn lp_update(h: *mut Header, n: *mut Node, f: impl FnOnce(*mut u8) -> *mut u8) -> bool {
+/// is returned as `false`. Only `replace_impl` uses this soft form (as C does, it falls back
+/// to a node split); every other caller uses [`lp_update`].
+unsafe fn lp_update_soft(h: *mut Header, n: *mut Node, f: impl FnOnce(*mut u8) -> *mut u8) -> bool {
     // SAFETY: `n` holds a live listpack.
     unsafe {
         let old = (*n).entry;
@@ -318,6 +319,20 @@ unsafe fn lp_update(h: *mut Header, n: *mut Node, f: impl FnOnce(*mut u8) -> *mu
         (*h).alloc = (*h).alloc - before + lp::lp_alloc_bytes(new);
         true
     }
+}
+
+/// Like [`lp_update_soft`] but aborts through `handle_alloc_error` when the listpack operation
+/// fails. Valkey aborts on OOM in `zmalloc`, so a failed update must never be skipped: the
+/// element would be dropped while the node and list counts still went up (a count that
+/// disagrees with the contents is unsound for every later index walk). Aborting keeps the
+/// behaviour of C and needs no error path through the whole mutator API.
+unsafe fn lp_update(h: *mut Header, n: *mut Node, f: impl FnOnce(*mut u8) -> *mut u8) -> bool {
+    // SAFETY: as `lp_update_soft`.
+    let ok = unsafe { lp_update_soft(h, n, f) };
+    if !ok {
+        alloc::handle_alloc_error(Layout::new::<u8>());
+    }
+    ok
 }
 
 #[inline(always)]
@@ -837,9 +852,7 @@ unsafe fn del_index(h: *mut Header, node: *mut Node, p: *mut *mut u8) -> bool {
             return true;
         }
         let target = *p;
-        if !lp_update(h, node, |e| lp::lp_delete(e, target, p)) {
-            panic!("quicklist: listpack delete failed");
-        }
+        lp_update(h, node, |e| lp::lp_delete(e, target, p));
         n_set_count(node, n_count(node) - 1);
         let gone = n_count(node) == 0;
         if gone {
@@ -2267,7 +2280,7 @@ unsafe fn replace_impl(it: &mut Iter<'_>, entry: &mut EntryRef, data: &[u8]) {
         let mut replaced = false;
         if !is_plain(node) && !large {
             let mut zi = entry.zi;
-            let ok = lp_update(h, node, |e| lp::lp_replace(e, &mut zi, data));
+            let ok = lp_update_soft(h, node, |e| lp::lp_replace(e, &mut zi, data));
             entry.zi = zi;
             if ok {
                 replaced = true;
