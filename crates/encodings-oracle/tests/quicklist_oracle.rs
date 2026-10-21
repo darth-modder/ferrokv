@@ -1014,6 +1014,12 @@ proptest! {
         run_ops_with_view(fill, depth, &ops, attach_at, attach_at + finish_after, drop_live_first);
     }
 
+}
+
+proptest! {
+    // Values of 9-20 KB make each case slow: an eighth of the cases.
+    #![proptest_config(ProptestConfig { cases: (cases() / 8).max(8), failure_persistence: None, .. ProptestConfig::default() })]
+
     /// Fills -2 and -5 at depth 0 and 1 with plain-node-sized values and longer sequences.
     #[test]
     fn views_on_fill_minus_2_and_minus_5_with_plain_nodes(
