@@ -63,9 +63,9 @@ fn compressible(i: usize, len: usize) -> Vec<u8> {
 }
 
 #[test]
-fn node_is_32_bytes_and_the_header_48() {
+fn node_is_32_bytes_and_the_header_64() {
     assert_eq!(std::mem::size_of::<Node>(), 32);
-    assert_eq!(std::mem::size_of::<Header>(), 48);
+    assert_eq!(std::mem::size_of::<Header>(), 64);
     assert_eq!(std::mem::size_of::<Quicklist>(), 8);
 }
 

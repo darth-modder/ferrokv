@@ -69,7 +69,7 @@ tests=(
   compresses_and_roundtrips_repetitive_data
   decompress_rejects_hostile_input_without_panicking
   random_garbage_never_panics
-  node_is_32_bytes_and_the_header_48
+  node_is_32_bytes_and_the_header_64
   a_frozen_quicklist_panics_on_push
   every_mutator_panics_when_frozen_and_reads_still_work
   frozen_reads_never_change_a_node

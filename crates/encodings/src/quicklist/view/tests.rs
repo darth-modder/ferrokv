@@ -1,0 +1,532 @@
+//! Unit tests of the spine-view protocol (ADR-0008): unshare, rebase, release and the view
+//! pre-image, all single-threaded (they also run under Miri). The C-oracle differential with
+//! random views is in crates/encodings-oracle/tests/quicklist_oracle.rs.
+use super::*;
+use std::collections::VecDeque;
+
+type Snap = (Container, NodeEncoding, usize, usize, Vec<u8>);
+
+fn snap_live(ql: &Quicklist) -> Vec<Snap> {
+    ql.nodes()
+        .map(|n| {
+            (
+                n.container(),
+                n.encoding(),
+                n.count(),
+                n.sz(),
+                n.stored().to_vec(),
+            )
+        })
+        .collect()
+}
+
+fn snap_spine(v: &ViewSpine) -> Vec<Snap> {
+    // SAFETY: every test finishes the slot only after it has read the spine.
+    unsafe { v.nodes() }
+        .map(|n| {
+            (
+                n.container(),
+                n.encoding(),
+                n.count(),
+                n.sz(),
+                n.stored().to_vec(),
+            )
+        })
+        .collect()
+}
+
+fn vb(v: lp::Value<'_>) -> Vec<u8> {
+    match v {
+        lp::Value::Int(i) => i.to_string().into_bytes(),
+        lp::Value::Str(s) => s.to_vec(),
+    }
+}
+
+fn contents(ql: &Quicklist) -> Vec<Vec<u8>> {
+    let mut scratch = Scratch::new();
+    let mut it = ql.frozen_iter(Direction::StartHead, &mut scratch);
+    let mut out = vec![];
+    while let Some(v) = it.next() {
+        out.push(vb(v));
+    }
+    out
+}
+
+fn compressible(seed: usize, len: usize) -> Vec<u8> {
+    let mut v = format!("value-{seed:06}-").into_bytes();
+    while v.len() < len {
+        v.extend_from_slice(b"abcabcabcabc");
+    }
+    v.truncate(len);
+    v
+}
+
+/// An attached view: the spine, its tag and the pre-image.
+struct Attached {
+    tag: u64,
+    spine: ViewSpine,
+    pre: Vec<Snap>,
+}
+
+fn attach(ql: &mut Quicklist) -> Attached {
+    let sink = CollectingSink::global();
+    let tag = sink.open();
+    let spine = ql.view_spine();
+    ql.set_view_tag(tag);
+    assert!(ql.ensure_marked());
+    let pre = snap_live(ql);
+    assert_eq!(snap_spine(&spine), pre);
+    Attached { tag, spine, pre }
+}
+
+/// Checks the view against its pre-image and the I1/I3 address rule, then finishes the slot and
+/// frees its orphans. `live` is the live list if it still exists.
+fn finish(a: Attached, live: Option<&Quicklist>) -> usize {
+    let sink = CollectingSink::global();
+    assert_eq!(snap_spine(&a.spine), a.pre, "the view is not the pre-image");
+    let orphans = sink.orphan_addrs(a.tag);
+    let live_addrs = live.map(|l| l.entry_addrs()).unwrap_or_default();
+    let spine_addrs = a.spine.entry_addrs();
+    for e in &spine_addrs {
+        assert!(
+            live_addrs.contains(e) || orphans.contains(e),
+            "a view entry is neither live nor an orphan (freed or copied)"
+        );
+    }
+    for o in &orphans {
+        assert!(
+            spine_addrs.contains(o),
+            "an orphan the view does not reference"
+        );
+    }
+    let mut sorted = orphans.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), orphans.len(), "an orphan pushed twice");
+    let done = sink.finish(a.tag);
+    assert_eq!(done.len(), orphans.len());
+    let n = done.len();
+    drop(done);
+    n
+}
+
+fn build(fill: i32, depth: i32, n: usize, len: usize) -> Quicklist {
+    let mut ql = Quicklist::new(fill, depth);
+    for i in 0..n {
+        ql.push_tail(&compressible(i, len)).unwrap();
+    }
+    ql
+}
+
+#[test]
+fn the_tag_packs_an_epoch_and_a_slot() {
+    assert_eq!(view_tag(1, 0), (1 << 32) | 1);
+    let t = view_tag(7, 41);
+    assert_eq!((tag_epoch(t), tag_slot(t)), (7, Some(41)));
+    assert_eq!((tag_epoch(0), tag_slot(0)), (0, None));
+}
+
+#[test]
+fn a_spine_is_the_list_as_copied_and_ensure_marked_walks_once_per_epoch() {
+    let mut ql = build(-2, 0, 100, 300);
+    assert!(ql.node_count() > 3);
+    let sink = CollectingSink::global();
+    let spine = ql.view_spine();
+    assert_eq!(spine.node_count(), ql.node_count());
+    assert_eq!(spine.count(), ql.count());
+    let tag = sink.open();
+    ql.set_view_tag(tag);
+    assert_eq!(ql.view_tag(), tag);
+    assert_eq!(ql.shared_node_count(), 0);
+    assert!(ql.ensure_marked());
+    assert_eq!(ql.shared_node_count(), ql.node_count());
+    assert!(!ql.ensure_marked(), "marked again for the same epoch");
+    let a = Attached {
+        tag,
+        pre: snap_live(&ql),
+        spine,
+    };
+    finish(a, Some(&ql));
+    // a done slot is not live: a new epoch with a stale tag marks nothing
+    let t2 = sink.open();
+    sink.finish(t2);
+    ql.set_view_tag(t2);
+    assert!(!ql.ensure_marked());
+    ql.check_invariants();
+}
+
+#[test]
+fn a_write_to_a_shared_leaf_copies_it_once_and_orphans_the_original() {
+    let mut ql = build(-2, 0, 100, 300);
+    let nodes = ql.node_count();
+    let a = attach(&mut ql);
+    let sink = CollectingSink::global();
+    let before = ql.entry_addrs();
+    ql.push_tail(b"tail").unwrap();
+    let after = ql.entry_addrs();
+    assert_eq!(sink.orphan_addrs(a.tag), vec![before[nodes - 1]]);
+    assert_ne!(after[nodes - 1], before[nodes - 1]);
+    assert_eq!(&after[..nodes - 1], &before[..nodes - 1]);
+    assert_eq!(ql.shared_node_count(), nodes - 1);
+    ql.push_tail(b"tail2").unwrap();
+    assert_eq!(
+        sink.orphan_addrs(a.tag).len(),
+        1,
+        "a private leaf is written in place"
+    );
+    ql.push_head(b"head").unwrap();
+    assert_eq!(sink.orphan_addrs(a.tag).len(), 2);
+    ql.check_invariants();
+    let stats = orphan_stats();
+    assert_eq!(finish(a, Some(&ql)), 2);
+    assert_eq!(orphan_stats().1, stats.1 + 2);
+    assert_eq!(ql.alloc_bytes(), ql.recount_alloc_bytes());
+}
+
+#[test]
+fn pops_and_iterator_edits_rebase_their_interior_pointers() {
+    for depth in [0, 1] {
+        let mut ql = build(-2, depth, 60, 200);
+        let mut model: VecDeque<Vec<u8>> = contents(&ql).into();
+        let a = attach(&mut ql);
+        // pop_with: the value is read from the shared leaf, then deleted from the copy
+        let got = ql.pop_with(End::Head, |v| vb(v)).unwrap();
+        assert_eq!(Some(got), model.pop_front());
+        let got = ql.pop_with(End::Tail, |v| vb(v)).unwrap();
+        assert_eq!(Some(got), model.pop_back());
+        // rotate
+        ql.rotate();
+        let t = model.pop_back().unwrap();
+        model.push_front(t);
+        // iterator delete, insert and replace in shared interior leaves
+        let mut it = ql.iter(Direction::StartHead);
+        let mut i = 0usize;
+        let mut out = VecDeque::new();
+        while let Some(v) = it.next() {
+            let bytes = vb(v);
+            if i % 5 == 2 {
+                it.del_current();
+            } else {
+                out.push_back(bytes);
+            }
+            i += 1;
+        }
+        drop(it);
+        model = out;
+        assert_eq!(contents(&ql), Vec::from(model.clone()));
+        for (idx, op) in [(3i64, 0), (10, 1), (-4, 2), (0, 0)] {
+            let mut it = ql.iter_entry_at_idx(idx).unwrap();
+            let k = if idx < 0 {
+                (model.len() as i64 + idx) as usize
+            } else {
+                idx as usize
+            };
+            match op {
+                0 => {
+                    it.insert_after_current(b"after").unwrap();
+                    model.insert(k + 1, b"after".to_vec());
+                }
+                1 => {
+                    it.insert_before_current(b"before").unwrap();
+                    model.insert(k, b"before".to_vec());
+                }
+                _ => {
+                    it.replace_current(&compressible(9, 900)).unwrap();
+                    model[k] = compressible(9, 900);
+                }
+            }
+        }
+        assert_eq!(contents(&ql), Vec::from(model));
+        ql.check_invariants();
+        finish(a, Some(&ql));
+    }
+}
+
+#[test]
+fn plain_and_lzf_entries_are_released_never_copied() {
+    let mut ql = Quicklist::new(-2, 1);
+    for i in 0..30 {
+        ql.push_tail(&compressible(i, 1500)).unwrap();
+        if i % 7 == 3 {
+            ql.push_tail(&compressible(i, 9000)).unwrap(); // above 8 KiB: a plain node
+        }
+    }
+    let plain = ql
+        .nodes()
+        .filter(|n| n.container() == Container::Plain)
+        .count();
+    let lzf = ql
+        .nodes()
+        .filter(|n| n.encoding() == NodeEncoding::Lzf)
+        .count();
+    assert!(plain >= 3 && lzf >= 3, "plain {plain}, lzf {lzf}");
+    let a = attach(&mut ql);
+    let sink = CollectingSink::global();
+    // decompress every interior node and recompress it (an Iter walk)
+    let mut it = ql.iter(Direction::StartHead);
+    while it.next().is_some() {}
+    drop(it);
+    // replace and delete plain elements
+    let idx = (0..ql.count() as i64)
+        .find(|&i| {
+            let mut s = Scratch::new();
+            ql.frozen_get(i, &mut s)
+                .is_some_and(|v| vb(v).len() == 9000)
+        })
+        .unwrap();
+    ql.replace_at_index(idx, &compressible(1, 9500)).unwrap();
+    ql.del_range(idx, 1);
+    assert!(sink.orphan_addrs(a.tag).len() >= plain.min(2) + lzf.min(2));
+    ql.check_invariants();
+    finish(a, Some(&ql));
+    assert_eq!(ql.alloc_bytes(), ql.recount_alloc_bytes());
+}
+
+#[test]
+fn dropping_a_list_with_a_view_orphans_its_entries_even_if_unmarked() {
+    let ql = build(-2, 1, 50, 400);
+    let sink = CollectingSink::global();
+    let tag = sink.open();
+    let spine = ql.view_spine();
+    let pre = snap_live(&ql);
+    ql.set_view_tag(tag); // not marked: the Drop backstop marks
+    let nodes = ql.node_count();
+    let s0 = orphan_stats();
+    drop(ql);
+    assert_eq!(sink.orphan_addrs(tag).len(), nodes);
+    finish(Attached { tag, spine, pre }, None);
+    let s1 = orphan_stats();
+    assert_eq!((s1.0 - s0.0, s1.1 - s0.1), (nodes, nodes));
+}
+
+#[test]
+fn a_stale_tag_is_ignored_and_writes_happen_in_place() {
+    let mut ql = build(-2, 0, 20, 300);
+    let a = attach(&mut ql);
+    let tag = a.tag;
+    finish(a, Some(&ql));
+    let s0 = orphan_stats();
+    ql.push_tail(b"x").unwrap();
+    ql.push_head(b"y").unwrap();
+    while ql.pop(End::Head).is_some() {}
+    assert_eq!(orphan_stats(), s0, "no orphans for a done slot");
+    assert!(CollectingSink::global().orphan_addrs(tag).is_empty());
+    assert_eq!(ql.alloc_bytes(), ql.recount_alloc_bytes());
+}
+
+#[test]
+fn dup_does_not_copy_the_shared_bit_and_into_single_listpack_copies_a_shared_leaf() {
+    let mut ql = build(-2, 0, 5, 100);
+    assert_eq!(ql.node_count(), 1);
+    let a = attach(&mut ql);
+    assert_eq!(ql.dup().shared_node_count(), 0);
+    let live = ql.entry_addrs();
+    let zl = match ql.into_single_listpack() {
+        Ok(zl) => zl,
+        Err(_) => panic!("one packed node"),
+    };
+    assert_ne!(zl.addr(), live[0], "the caller must get a private copy");
+    // SAFETY: `zl` is a listpack that we own.
+    unsafe {
+        assert_eq!(lp::lp_length(zl), 5);
+        lp::lp_free(zl);
+    }
+    assert_eq!(CollectingSink::global().orphan_addrs(a.tag), live);
+    finish(a, None);
+}
+
+// ----------------------------------------------------------------------- random model
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+fn value(r: &mut Rng) -> Vec<u8> {
+    match r.below(10) {
+        0 => (r.next() as i64 >> (r.below(60))).to_string().into_bytes(),
+        1 | 2 => compressible(r.below(100), 1 + r.below(40)),
+        3..=7 => compressible(r.below(1000), 100 + r.below(1400)),
+        8 => compressible(r.below(1000), 3000 + r.below(2000)),
+        _ => compressible(r.below(1000), 8300 + r.below(1000)), // plain at fill -2
+    }
+}
+
+fn idx(r: &mut Rng, n: usize) -> i64 {
+    r.below(n) as i64
+}
+
+/// One random run: operations against a `VecDeque` model, with up to two views attached at
+/// random steps and finished at random later steps (possibly after the live list is gone).
+fn run_seed(seed: u64, steps: usize) {
+    let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let fill = [-2, -5, 3, -1][r.below(4)];
+    let depth = r.below(2) as i32;
+    let mut ql = Quicklist::new(fill, depth);
+    let mut model: VecDeque<Vec<u8>> = VecDeque::new();
+    let s0 = orphan_stats();
+    let mut views: Vec<(usize, Attached)> = vec![]; // (finish step, view)
+    let attach_at = [r.below(steps), r.below(steps)];
+    for step in 0..steps {
+        // One view at a time per list (a snapshot at a time): a second attach only after the
+        // first is finished, as the keyspace does.
+        if attach_at.contains(&step) && views.is_empty() {
+            let finish_at = step + r.below(steps - step + 1);
+            views.push((finish_at, attach(&mut ql)));
+        }
+        let n = model.len();
+        match r.below(14) {
+            0..=3 => {
+                let v = value(&mut r);
+                ql.push_tail(&v).unwrap();
+                model.push_back(v);
+            }
+            4 | 5 => {
+                let v = value(&mut r);
+                ql.push_head(&v).unwrap();
+                model.push_front(v);
+            }
+            6 => {
+                let end = if r.below(2) == 0 {
+                    End::Head
+                } else {
+                    End::Tail
+                };
+                let got = ql.pop_with(end, |v| vb(v));
+                let want = if end == End::Head {
+                    model.pop_front()
+                } else {
+                    model.pop_back()
+                };
+                assert_eq!(got, want);
+            }
+            7 if n > 0 => {
+                let i = idx(&mut r, n);
+                let v = value(&mut r);
+                let mut it = ql.iter_entry_at_idx(i).unwrap();
+                if r.below(2) == 0 {
+                    it.insert_after_current(&v).unwrap();
+                    model.insert(i as usize + 1, v);
+                } else {
+                    it.insert_before_current(&v).unwrap();
+                    model.insert(i as usize, v);
+                }
+            }
+            8 if n > 0 => {
+                let i = idx(&mut r, n);
+                let v = value(&mut r);
+                assert!(ql.replace_at_index(i, &v).unwrap());
+                model[i as usize] = v;
+            }
+            9 if n > 0 => {
+                let i = idx(&mut r, n);
+                let mut it = ql.iter_entry_at_idx(i).unwrap();
+                it.del_current();
+                model.remove(i as usize);
+            }
+            10 if n > 0 => {
+                let i = idx(&mut r, n);
+                let c = 1 + r.below(6);
+                ql.del_range(i, c as i64);
+                for _ in 0..c.min(n - i as usize) {
+                    model.remove(i as usize);
+                }
+            }
+            11 if n > 1 => {
+                ql.rotate();
+                let t = model.pop_back().unwrap();
+                model.push_front(t);
+            }
+            12 => {
+                // delete every k-th entry through an iterator, from either end
+                let k = 2 + r.below(4);
+                let head = r.below(2) == 0;
+                let mut it = ql.iter(if head {
+                    Direction::StartHead
+                } else {
+                    Direction::StartTail
+                });
+                let (mut i, mut kept) = (0usize, vec![]);
+                while let Some(v) = it.next() {
+                    if i % k == 0 {
+                        it.del_current();
+                    } else {
+                        kept.push(vb(v));
+                    }
+                    i += 1;
+                }
+                drop(it);
+                if head {
+                    model = kept.into();
+                } else {
+                    kept.reverse();
+                    model = kept.into();
+                }
+            }
+            _ => {
+                let v = value(&mut r);
+                ql.push_tail(&v).unwrap();
+                model.push_back(v);
+            }
+        }
+        ql.check_invariants();
+        assert_eq!(
+            contents(&ql),
+            Vec::from(model.clone()),
+            "seed {seed} step {step}"
+        );
+        // finish due views (the live list may be dropped first at the last step)
+        let mut i = 0;
+        while i < views.len() {
+            if views[i].0 <= step {
+                let (_, v) = views.remove(i);
+                finish(v, Some(&ql));
+            } else {
+                i += 1;
+            }
+        }
+        if step + 1 == steps && !views.is_empty() && r.below(2) == 0 {
+            // drop the live list, then finish the views from their pre-image
+            let mut pending = std::mem::take(&mut views);
+            // the Drop of a marked list orphans every shared entry
+            ql.ensure_marked();
+            drop(std::mem::take(&mut ql));
+            for (_, v) in pending.drain(..) {
+                finish(v, None);
+            }
+            let s1 = orphan_stats();
+            assert_eq!(
+                s1.0 - s0.0,
+                s1.1 - s0.1,
+                "orphans created != freed (seed {seed})"
+            );
+            return;
+        }
+    }
+    for (_, v) in views {
+        finish(v, Some(&ql));
+    }
+    drop(ql);
+    let s1 = orphan_stats();
+    assert_eq!(
+        s1.0 - s0.0,
+        s1.1 - s0.1,
+        "orphans created != freed (seed {seed})"
+    );
+}
+
+#[test]
+fn views_attached_at_random_points_keep_their_pre_image_over_64_seeds() {
+    let steps = if cfg!(miri) { 40 } else { 160 };
+    for seed in 0..64 {
+        run_seed(seed, steps);
+    }
+}

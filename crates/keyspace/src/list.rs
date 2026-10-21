@@ -484,7 +484,7 @@ impl<'a> ListRef<'a> {
     /// sampled average over `sample_size` nodes of `sizeof(quicklistNode)` (40) and the size
     /// class of the node's entry, times the node count. The classes are the reference build's
     /// (8-byte quantum), computed from the sizes, not read from this process's allocator, and
-    /// the struct sizes are Valkey's: FerroKV's own nodes are 32 bytes and its header 48, see
+    /// the struct sizes are Valkey's: FerroKV's own nodes are 32 bytes and its header 64, see
     /// [`ListRef::alloc_bytes`] for the real figure.
     pub fn memory_usage(&self, base: usize, sample_size: usize) -> usize {
         // sizeof(quicklist) and sizeof(quicklistNode) of valkey-9.1.2.
