@@ -154,7 +154,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure runner
-        shell: pwsh
+        shell: powershell
         run: |
           if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
             Add-Content $env:GITHUB_ENV 'RUSTUP_HOME=D:\ghrunner\rust\rustup'
