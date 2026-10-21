@@ -45,7 +45,7 @@ jobs:
     name: Build and test (linux)
     needs: gate
     runs-on: ${{ fromJSON(inputs.runner == 'hosted' && '"ubuntu-latest"' || '["self-hosted","linux","wsl"]') }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Configure runner
@@ -53,13 +53,13 @@ jobs:
         run: |
           if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
             {
-              echo "WRAP=nice -n 10 flock -w 7200 $BENCH_LOCK"
-              echo "CARGO_HOME=/home/tarzan/ghrunner/cargo"
-              echo "CARGO_TARGET_DIR=/home/tarzan/ghrunner/target"
+              echo "WRAP=nice -n 10 flock -w 2700 $BENCH_LOCK"
+              echo "CARGO_HOME=/home/ghrunner/cargo"
+              echo "CARGO_TARGET_DIR=/home/ghrunner/target"
               echo "CARGO_BUILD_JOBS=6"
             } >> "$GITHUB_ENV"
-            echo "/home/tarzan/.cargo/bin" >> "$GITHUB_PATH"
-            echo "/home/tarzan/ghrunner/cargo/bin" >> "$GITHUB_PATH"
+            echo "/home/ghrunner/.cargo/bin" >> "$GITHUB_PATH"
+            echo "/home/ghrunner/cargo/bin" >> "$GITHUB_PATH"
           else
             echo "WRAP=" >> "$GITHUB_ENV"
             echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
@@ -86,7 +86,7 @@ jobs:
     name: Tcl and oracle gates (linux)
     needs: gate
     runs-on: ${{ fromJSON(inputs.runner == 'hosted' && '"ubuntu-latest"' || '["self-hosted","linux","wsl"]') }}
-    timeout-minutes: 30
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - name: Configure runner
@@ -94,12 +94,12 @@ jobs:
         run: |
           if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
             {
-              echo "WRAP=nice -n 10 flock -w 7200 $BENCH_LOCK"
-              echo "CARGO_HOME=/home/tarzan/ghrunner/cargo"
-              echo "CARGO_TARGET_DIR=/home/tarzan/ghrunner/target"
+              echo "WRAP=nice -n 10 flock -w 2700 $BENCH_LOCK"
+              echo "CARGO_HOME=/home/ghrunner/cargo"
+              echo "CARGO_TARGET_DIR=/home/ghrunner/target"
               echo "CARGO_BUILD_JOBS=6"
             } >> "$GITHUB_ENV"
-            echo "/home/tarzan/.cargo/bin" >> "$GITHUB_PATH"
+            echo "/home/ghrunner/.cargo/bin" >> "$GITHUB_PATH"
           else
             echo "WRAP=" >> "$GITHUB_ENV"
             echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
@@ -150,7 +150,7 @@ jobs:
     name: Build and test (windows)
     needs: [gate, build-and-test-linux]
     runs-on: ${{ fromJSON(inputs.runner == 'hosted' && '"windows-latest"' || '["self-hosted","windows"]') }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Configure runner
