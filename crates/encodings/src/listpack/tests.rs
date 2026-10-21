@@ -900,3 +900,23 @@ fn rejecting_validation_callback_fails_validation() {
         }
     }
 }
+
+#[test]
+fn lp_from_bytes_makes_an_independent_listpack_from_validated_bytes() {
+    // SAFETY: lp_* on blocks made by this module.
+    unsafe {
+        let mut lp = lp_new(0);
+        for s in [&b"alpha"[..], b"42", b"gamma"] {
+            lp = lp_append(lp, s);
+        }
+        let bytes = lp_as_slice(lp).to_vec();
+        let copy = lp_from_bytes(&bytes);
+        assert!(lp_validate_integrity(copy, bytes.len(), None));
+        assert_eq!(lp_as_slice(copy), &bytes[..]);
+        lp_free(lp);
+        // The copy outlives the original and grows by exact realloc like any listpack.
+        let copy = lp_append(copy, b"delta");
+        assert_eq!(lp_length(copy), 4);
+        lp_free(copy);
+    }
+}

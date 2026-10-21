@@ -16,6 +16,10 @@ step "clippy (jemalloc)"
 timeout 1200 cargo clippy -p keyspace -p encodings -p encodings-oracle --all-targets --features jemalloc -- -D warnings
 step "clippy (mimalloc)"
 timeout 1200 cargo clippy -p keyspace -p encodings -p encodings-oracle --all-targets --features mimalloc -- -D warnings
+step "clippy (server, jemalloc: AccountedAllocator is the global allocator)"
+timeout 1200 cargo clippy -p server --all-targets --features jemalloc -- -D warnings
+step "clippy (server, mimalloc)"
+timeout 1200 cargo clippy -p server --all-targets --features mimalloc -- -D warnings
 step "nextest (release, workspace)"
 # Includes crates/encodings (listpack, LZF and quicklist unit tests) and crates/encodings-oracle: the differential
 # tests against Valkey's C listpack.c, quicklist.c and lzf (vendored, compiled for those tests
@@ -23,6 +27,10 @@ step "nextest (release, workspace)"
 timeout 2400 cargo nextest run --workspace --release
 step "nextest (release, snapshot-thread)"
 timeout 2400 cargo nextest run --workspace --release --features snapshot-thread
+step "nextest (release, server, jemalloc and mimalloc)"
+# The server binary with AccountedAllocator installed by alloc-acct itself (the `global` feature).
+timeout 2400 cargo nextest run -p server --release --features jemalloc
+timeout 2400 cargo nextest run -p server --release --features mimalloc
 step "nextest (release, jemalloc)"
 timeout 2400 cargo nextest run -p keyspace --release --features jemalloc
 step "nextest (encodings, jemalloc)"

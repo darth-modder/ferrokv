@@ -50,7 +50,7 @@ citations exist yet, so no row is `yes`.)
 
 | Valkey file | Functions in scope | Status | Our Rust module | Currently cited? |
 |---|---|---|---|---|
-| `t_list.c` | `lpush`/`rpush`/`rpop`/`lrange` family, list type commands | port (P1) | `crates/server/src/commands.rs` (opaque fixtures now) | no |
+| `t_list.c` | the list API (`listTypeTryConversion*`, push, pop, insert, replace, delete range) and every non-blocking command: LPUSH, RPUSH, LPUSHX, RPUSHX, LINSERT, LLEN, LINDEX, LSET, LPOP, RPOP, LRANGE, LTRIM, LREM, LPOS, LMOVE, RPOPLPUSH, LMPOP | port (P1-1c-2; blocking commands are P1-1c-3) | `crates/keyspace/src/list.rs` (type, conversions, read/write handles), `crates/server/src/list_cmds.rs` (commands) | yes (`check-citations.py`) |
 | `t_hash.c` | `hset` family, hash type commands | port (P1) | `crates/server/src/commands.rs` (opaque fixtures now) | no |
 | `t_set.c` | `sadd` family, set type commands | port (P1) | `crates/server/src/commands.rs` (opaque fixtures now) | no |
 | `t_zset.c` | `zadd` family, zskiplist, zset type commands | port (P1) | (not yet) | no |
@@ -82,3 +82,11 @@ citations exist yet, so no row is `yes`.)
   pre-command data in that case; FerroKV keeps the old file on disk.
 - **FLUSHALL with save params** saves synchronously in Valkey (`db.c:814-818`). FerroKV has
   no `save` configuration yet, so this is not ported (P1, with the `save` config).
+- **Quicklist node and header sizes.** A node is 32 bytes and the header 48 (`sz` is 32 bits), where
+  Valkey's are 40 and 40, so `MEMORY USAGE` of a quicklist list follows `objectComputeSize`
+  with FerroKV's real sizes and is smaller than Valkey's. Elements of 4 GiB - 1 MiB or more are
+  refused (`proto-max-bulk-len` cannot be set that high, and a push of one is an error), so
+  Valkey's `large-memory` list tests skip themselves.
+- **RDB list types.** `RDB_TYPE_LIST` and `RDB_TYPE_LIST_QUICKLIST_2` load; the ziplist-based
+  `RDB_TYPE_LIST_ZIPLIST` and `RDB_TYPE_LIST_QUICKLIST` (Redis 6 and older) do not.
+- **HELLO** answers `HELLO 2` only (RESP3 is refused with NOPROTO).

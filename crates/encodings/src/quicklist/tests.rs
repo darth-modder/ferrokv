@@ -1213,3 +1213,55 @@ fn large_element_rule_at_the_boundaries() {
     assert!(!is_large_element(99, 4));
     set_packed_threshold(0);
 }
+
+#[test]
+fn borrowed_handles_read_and_write_without_ever_freeing_the_list() {
+    let _g = guard();
+    let raw = Quicklist::new(4, 1).into_raw();
+    {
+        // SAFETY: `raw` is a live quicklist header; no other handle exists.
+        let mut m = unsafe { Quicklist::borrow_raw_mut(raw) };
+        for i in 0..40 {
+            m.push_tail(&compressible(i, 100)).unwrap();
+        }
+    }
+    {
+        // SAFETY: as above; the handle only reads.
+        let r = unsafe { Quicklist::borrow_raw(raw) };
+        assert_eq!(r.count(), 40);
+        assert_eq!(r.as_raw(), raw);
+        let r2 = unsafe { Quicklist::borrow_raw(raw) };
+        assert_eq!(contents(&r), contents(&r2));
+    }
+    // Dropping both borrowed handles freed nothing: the owner still sees every element.
+    // SAFETY: `raw` came from `into_raw`; this is the single owner again.
+    let owner = unsafe { Quicklist::from_raw(raw) };
+    assert_eq!(owner.count(), 40);
+    owner.check_invariants();
+}
+
+#[test]
+fn into_single_listpack_takes_the_listpack_out_and_keeps_the_counters_exact() {
+    let _g = guard();
+    let mut ql = Quicklist::new(-2, 0);
+    for i in 0..5 {
+        ql.push_tail(format!("e{i}").as_bytes()).unwrap();
+    }
+    assert_eq!(ql.node_count(), 1);
+    let zl = ql.into_single_listpack().ok().expect("one packed node");
+    // SAFETY: `zl` is the live listpack that was the node's entry.
+    unsafe {
+        assert_eq!(lp::lp_length(zl), 5);
+        lp::lp_free(zl);
+    }
+    // Several nodes or an empty list stay as they are.
+    let mut many = Quicklist::new(2, 0);
+    for i in 0..6 {
+        many.push_tail(format!("e{i}").as_bytes()).unwrap();
+    }
+    let many = many.into_single_listpack().err().expect("three nodes");
+    assert_eq!(many.count(), 6);
+    many.check_invariants();
+    let empty = Quicklist::create();
+    assert!(empty.into_single_listpack().is_err());
+}

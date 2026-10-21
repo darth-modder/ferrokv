@@ -246,3 +246,192 @@ unit/type/string	1	DELIFEQ existing key, matching value
 unit/type/string	1	DELIFEQ existing key, non-matching value
 unit/type/string	1	DELIFEQ existing key, non-string value
 unit/type/string	1	DELIFEQ propagate as DEL command to replica
+unit/type/list	1	packed node check compression with insert and pop
+unit/type/list	1	packed node check compression combined with trim
+unit/type/list	1	packed node check compression with lset
+unit/type/list	1	plain node check compression with insert and pop
+unit/type/list	1	plain node check compression combined with trim
+unit/type/list	1	plain node check compression with lset
+unit/type/list	1	Test LPUSH and LPOP on plain nodes
+unit/type/list	1	Test LINDEX and LINSERT on plain nodes
+unit/type/list	1	Test LTRIM on plain nodes
+unit/type/list	1	Test LREM on plain nodes
+unit/type/list	1	Test LPOS on plain nodes
+unit/type/list	1	Test LMOVE on plain nodes
+unit/type/list	1	Test LSET with packed / plain combinations
+unit/type/list	1	Test LSET with packed is split in the middle
+unit/type/list	1	Test LSET with packed consist only one item
+unit/type/list	1	Crash due to delete entry from a compress quicklist node
+unit/type/list	1	Crash due to split quicklist node wrongly
+unit/type/list	2	Test LPUSH and LPOP on plain nodes
+unit/type/list	2	Test LINDEX and LINSERT on plain nodes
+unit/type/list	2	Test LTRIM on plain nodes
+unit/type/list	2	Test LREM on plain nodes
+unit/type/list	2	Test LPOS on plain nodes
+unit/type/list	2	Test LMOVE on plain nodes
+unit/type/list	2	Test LSET with packed / plain combinations
+unit/type/list	2	Test LSET with packed is split in the middle
+unit/type/list	2	Test LSET with packed consist only one item
+unit/type/list	2	Crash due to delete entry from a compress quicklist node
+unit/type/list	2	Crash due to split quicklist node wrongly
+unit/type/list	1	LPOS basic usage - quicklist
+unit/type/list	1	LPOS RANK (positive, negative and zero rank) option
+unit/type/list	1	LPOS COUNT option
+unit/type/list	1	LPOS COUNT + RANK option
+unit/type/list	1	LPOS non existing key
+unit/type/list	1	LPOS no match
+unit/type/list	1	LPOS MAXLEN
+unit/type/list	1	LPOS when RANK is greater than matches
+unit/type/list	1	LPUSH, RPUSH, LLENGTH, LINDEX, LPOP - quicklist
+unit/type/list	1	LPOP/RPOP with wrong number of arguments
+unit/type/list	1	RPOP/LPOP with the optional count argument - quicklist
+unit/type/list	1	LPOS basic usage - listpack
+unit/type/list	2	LPOS RANK (positive, negative and zero rank) option
+unit/type/list	2	LPOS COUNT option
+unit/type/list	2	LPOS COUNT + RANK option
+unit/type/list	2	LPOS non existing key
+unit/type/list	2	LPOS no match
+unit/type/list	2	LPOS MAXLEN
+unit/type/list	2	LPOS when RANK is greater than matches
+unit/type/list	1	LPUSH, RPUSH, LLENGTH, LINDEX, LPOP - listpack
+unit/type/list	2	LPOP/RPOP with wrong number of arguments
+unit/type/list	1	RPOP/LPOP with the optional count argument - listpack
+unit/type/list	1	LPOP/RPOP with the count 0 returns an empty array in RESP2
+unit/type/list	1	LPOP/RPOP against non existing key in RESP2
+unit/type/list	1	LPOP/RPOP with <count> against non existing key in RESP2
+unit/type/list	1	Variadic RPUSH/LPUSH
+unit/type/list	1	DEL a list
+unit/type/list	1	LPUSHX, RPUSHX - generic
+unit/type/list	1	LPUSHX, RPUSHX - quicklist
+unit/type/list	1	LINSERT - quicklist
+unit/type/list	1	LPUSHX, RPUSHX - listpack
+unit/type/list	1	LINSERT - listpack
+unit/type/list	1	LINSERT raise error on bad syntax
+unit/type/list	1	LINSERT against non-list value error
+unit/type/list	1	LINSERT against non existing key
+unit/type/list	1	LINDEX consistency test - listpack
+unit/type/list	1	LINDEX random access - listpack
+unit/type/list	1	Check if list is still ok after a DEBUG RELOAD - listpack
+unit/type/list	2	LINDEX consistency test - listpack
+unit/type/list	2	LINDEX random access - listpack
+unit/type/list	2	Check if list is still ok after a DEBUG RELOAD - listpack
+unit/type/list	1	LINDEX consistency test - quicklist
+unit/type/list	1	LINDEX random access - quicklist
+unit/type/list	1	Check if list is still ok after a DEBUG RELOAD - quicklist
+unit/type/list	2	LINDEX consistency test - quicklist
+unit/type/list	2	LINDEX random access - quicklist
+unit/type/list	2	Check if list is still ok after a DEBUG RELOAD - quicklist
+unit/type/list	1	LLEN against non-list value error
+unit/type/list	1	LLEN against non existing key
+unit/type/list	1	LINDEX against non-list value error
+unit/type/list	1	LINDEX against non existing key
+unit/type/list	1	LPUSH against non-list value error
+unit/type/list	1	RPUSH against non-list value error
+unit/type/list	1	RPOPLPUSH base case - quicklist
+unit/type/list	1	LMOVE left left base case - quicklist
+unit/type/list	1	LMOVE left right base case - quicklist
+unit/type/list	1	LMOVE right left base case - quicklist
+unit/type/list	1	LMOVE right right base case - quicklist
+unit/type/list	1	RPOPLPUSH with the same list as src and dst - quicklist
+unit/type/list	1	LMOVE left left with the same list as src and dst - quicklist
+unit/type/list	1	LMOVE left right with the same list as src and dst - quicklist
+unit/type/list	1	LMOVE right left with the same list as src and dst - quicklist
+unit/type/list	1	LMOVE right right with the same list as src and dst - quicklist
+unit/type/list	1	RPOPLPUSH with quicklist source and existing target quicklist
+unit/type/list	1	LMOVE left left with quicklist source and existing target quicklist
+unit/type/list	1	LMOVE left right with quicklist source and existing target quicklist
+unit/type/list	1	LMOVE right left with quicklist source and existing target quicklist
+unit/type/list	1	LMOVE right right with quicklist source and existing target quicklist
+unit/type/list	1	RPOPLPUSH with quicklist source and existing target listpack
+unit/type/list	1	LMOVE left left with quicklist source and existing target listpack
+unit/type/list	1	LMOVE left right with quicklist source and existing target listpack
+unit/type/list	1	LMOVE right left with quicklist source and existing target listpack
+unit/type/list	1	LMOVE right right with quicklist source and existing target listpack
+unit/type/list	1	RPOPLPUSH base case - listpack
+unit/type/list	1	LMOVE left left base case - listpack
+unit/type/list	1	LMOVE left right base case - listpack
+unit/type/list	1	LMOVE right left base case - listpack
+unit/type/list	1	LMOVE right right base case - listpack
+unit/type/list	1	RPOPLPUSH with the same list as src and dst - listpack
+unit/type/list	1	LMOVE left left with the same list as src and dst - listpack
+unit/type/list	1	LMOVE left right with the same list as src and dst - listpack
+unit/type/list	1	LMOVE right left with the same list as src and dst - listpack
+unit/type/list	1	LMOVE right right with the same list as src and dst - listpack
+unit/type/list	1	RPOPLPUSH with listpack source and existing target quicklist
+unit/type/list	1	LMOVE left left with listpack source and existing target quicklist
+unit/type/list	1	LMOVE left right with listpack source and existing target quicklist
+unit/type/list	1	LMOVE right left with listpack source and existing target quicklist
+unit/type/list	1	LMOVE right right with listpack source and existing target quicklist
+unit/type/list	1	RPOPLPUSH with listpack source and existing target listpack
+unit/type/list	1	LMOVE left left with listpack source and existing target listpack
+unit/type/list	1	LMOVE left right with listpack source and existing target listpack
+unit/type/list	1	LMOVE right left with listpack source and existing target listpack
+unit/type/list	1	LMOVE right right with listpack source and existing target listpack
+unit/type/list	1	RPOPLPUSH against non existing key
+unit/type/list	1	RPOPLPUSH against non list src key
+unit/type/list	1	RPOPLPUSH against non list dst key - quicklist
+unit/type/list	1	RPOPLPUSH against non list dst key - listpack
+unit/type/list	1	RPOPLPUSH against non existing src key
+unit/type/list	1	Basic LPOP/RPOP/LMPOP - quicklist
+unit/type/list	1	Basic LPOP/RPOP/LMPOP - listpack
+unit/type/list	1	LPOP/RPOP/LMPOP against empty list
+unit/type/list	1	Mass RPOP/LPOP - listpack
+unit/type/list	2	Mass RPOP/LPOP - listpack
+unit/type/list	1	LMPOP with illegal argument
+unit/type/list	1	LMPOP single existing list - quicklist
+unit/type/list	1	LMPOP multiple existing lists - quicklist
+unit/type/list	1	LMPOP single existing list - listpack
+unit/type/list	1	LMPOP multiple existing lists - listpack
+unit/type/list	1	LMPOP propagate as pop with count command to replica
+unit/type/list	1	LRANGE basics - quicklist
+unit/type/list	1	LRANGE inverted indexes - quicklist
+unit/type/list	1	LRANGE out of range indexes including the full list - quicklist
+unit/type/list	1	LRANGE out of range negative end index - quicklist
+unit/type/list	1	LRANGE basics - listpack
+unit/type/list	1	LRANGE inverted indexes - listpack
+unit/type/list	1	LRANGE out of range indexes including the full list - listpack
+unit/type/list	1	LRANGE out of range negative end index - listpack
+unit/type/list	1	LRANGE against non existing key
+unit/type/list	1	LRANGE with start > end yields an empty array for backward compatibility
+unit/type/list	1	LTRIM basics - quicklist
+unit/type/list	1	LTRIM out of range negative end index - quicklist
+unit/type/list	1	LSET - quicklist
+unit/type/list	1	LSET out of range index - quicklist
+unit/type/list	1	LTRIM basics - listpack
+unit/type/list	1	LTRIM out of range negative end index - listpack
+unit/type/list	1	LSET - listpack
+unit/type/list	1	LSET out of range index - listpack
+unit/type/list	1	LSET against non existing key
+unit/type/list	1	LSET against non list value
+unit/type/list	1	LREM remove all the occurrences - quicklist
+unit/type/list	1	LREM remove the first occurrence - quicklist
+unit/type/list	1	LREM remove non existing element - quicklist
+unit/type/list	1	LREM starting from tail with negative count - quicklist
+unit/type/list	1	LREM starting from tail with negative count (2) - quicklist
+unit/type/list	1	LREM deleting objects that may be int encoded - quicklist
+unit/type/list	1	LREM remove all the occurrences - listpack
+unit/type/list	1	LREM remove the first occurrence - listpack
+unit/type/list	1	LREM remove non existing element - listpack
+unit/type/list	1	LREM starting from tail with negative count - listpack
+unit/type/list	1	LREM starting from tail with negative count (2) - listpack
+unit/type/list	1	LREM deleting objects that may be int encoded - listpack
+unit/type/list	1	List listpack -> quicklist encoding conversion
+unit/type/list	2	List listpack -> quicklist encoding conversion
+unit/type/list	1	List quicklist -> listpack encoding conversion
+unit/type/list	1	List encoding conversion when RDB loading
+unit/type/list	1	List invalid list-max-listpack-size config
+unit/type/list	1	List of various encodings
+unit/type/list	1	List of various encodings - sanitize dump
+unit/type/list-3	1	Explicit regression for a list bug
+unit/type/list-3	1	Regression for quicklist #3343 bug
+unit/type/list-3	1	Check compression with recompress
+unit/type/list-3	1	Crash due to wrongly recompress after lrem
+unit/type/list-3	1	LINSERT correctly recompress full quicklistNode after inserting a element before it
+unit/type/list-3	1	LINSERT correctly recompress full quicklistNode after inserting a element after it
+unit/type/list-3	1	Stress tester for #3343-alike bugs comp: 2
+unit/type/list-3	1	Stress tester for #3343-alike bugs comp: 1
+unit/type/list-3	1	Stress tester for #3343-alike bugs comp: 0
+unit/type/list-3	1	ziplist implementation: value encoding and backlink
+unit/type/list-3	1	ziplist implementation: encoding stress testing
+unit/type/list-2	1	LTRIM stress testing - quicklist
+unit/type/list-2	1	LTRIM stress testing - listpack

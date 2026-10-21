@@ -1254,4 +1254,27 @@ mod tests {
             "-ERR syntax error\r\n"
         );
     }
+
+    // Requirement 6: with jemalloc or mimalloc the server's global allocator is alloc-acct's
+    // AccountedAllocator (declared by alloc-acct itself under its `global` feature), so INFO
+    // reports real memory and the listpack's size-class queries are sound.
+    #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+    #[test]
+    fn the_accounted_allocator_is_the_global_allocator() {
+        assert!(alloc_acct::accounted_allocator_installed());
+        let before = alloc_acct::used_bytes();
+        let held = std::hint::black_box(vec![7u8; 8 << 20]);
+        let after = alloc_acct::used_bytes();
+        assert!(after >= before + (8 << 20), "{before} -> {after}");
+        let mut s = Server::new();
+        let mut c = client();
+        let info = exec(&mut s, &mut c, "INFO memory");
+        let used: usize = info
+            .lines()
+            .find_map(|l| l.strip_prefix("used_memory:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap();
+        assert!(used >= 8 << 20, "used_memory {used}");
+        drop(std::hint::black_box(held));
+    }
 }
