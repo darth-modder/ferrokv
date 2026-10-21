@@ -1,16 +1,25 @@
 name: CI
 
+# Runs on the owner's self-hosted runners (WSL Ubuntu and Windows). Pull requests do not trigger
+# it. To use GitHub-hosted runners again (when minutes return), dispatch it with runner=hosted.
+# Kill switch: set the repo variable CI_PAUSED=1 (or stop the runner services).
 on:
   push:
     branches: [main]
     paths:
       - "**"
       - ".github/workflows/ci.yml"
-  pull_request:
-    paths:
-      - "**"
-      - ".github/workflows/ci.yml"
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Where to run: self (the owner's PC) or hosted (GitHub-hosted runners)"
+        type: choice
+        options: [self, hosted]
+        default: self
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -19,76 +28,110 @@ env:
   VALKEY_VERSION: "9.1.2"
   # sha256 of https://github.com/valkey-io/valkey/archive/refs/tags/9.1.2.tar.gz
   VALKEY_SHA256: "19c23908e7d57e8d91ef85b41f5646307582f10f4f0fb999bbf89ed24ec9c983"
+  # Valkey tree already built on the PC (reused if present, else built once and kept in ~/ghrunner/cache)
+  VALKEY_LOCAL: /home/tarzan/valkey-project/reference/valkey-9.1.2
+  BENCH_LOCK: /home/tarzan/valkey-project/BENCH.lock
 
 jobs:
-  build-and-test:
-    name: Build and test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    defaults:
-      run:
-        working-directory: .
+  gate:
+    name: Gate (CI_PAUSED kill switch)
+    if: vars.CI_PAUSED != '1'
+    runs-on: ${{ fromJSON(inputs.runner == 'hosted' && '"ubuntu-latest"' || '["self-hosted","linux","wsl"]') }}
+    timeout-minutes: 5
+    steps:
+      - run: echo "CI is not paused"
+
+  build-and-test-linux:
+    name: Build and test (linux)
+    needs: gate
+    runs-on: ${{ fromJSON(inputs.runner == 'hosted' && '"ubuntu-latest"' || '["self-hosted","linux","wsl"]') }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.99.0"
-          components: clippy
+      - name: Configure runner
+        shell: bash
+        run: |
+          if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
+            {
+              echo "WRAP=nice -n 10 flock -w 7200 $BENCH_LOCK"
+              echo "CARGO_HOME=/home/tarzan/ghrunner/cargo"
+              echo "CARGO_TARGET_DIR=/home/tarzan/ghrunner/target"
+              echo "CARGO_BUILD_JOBS=6"
+            } >> "$GITHUB_ENV"
+            echo "/home/tarzan/.cargo/bin" >> "$GITHUB_PATH"
+            echo "/home/tarzan/ghrunner/cargo/bin" >> "$GITHUB_PATH"
+          else
+            echo "WRAP=" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+          fi
       - uses: taiki-e/install-action@nextest
+        if: runner.environment == 'github-hosted'
       - name: Build release
-        run: cargo build --release
+        run: $WRAP cargo build --release
       - name: Clippy (default features)
-        run: cargo clippy -- -D warnings
+        run: $WRAP cargo clippy -- -D warnings
       - name: Clippy (snapshot-thread)
-        run: cargo clippy --workspace --all-targets --features snapshot-thread -- -D warnings
+        run: $WRAP cargo clippy --workspace --all-targets --features snapshot-thread -- -D warnings
       - name: Clippy (mimalloc)
-        run: cargo clippy -p keyspace --features mimalloc -- -D warnings
+        run: $WRAP cargo clippy -p keyspace --features mimalloc -- -D warnings
       - name: Workspace tests
-        run: cargo nextest run --workspace --release
+        run: $WRAP cargo nextest run --workspace --release --test-threads 4
       - name: Workspace tests (snapshot-thread)
-        run: cargo nextest run --workspace --release --features snapshot-thread
+        run: $WRAP cargo nextest run --workspace --release --features snapshot-thread --test-threads 4
 
   # Tcl regression gate (every test that passed at p0-7-complete must still pass) and the
-  # differential + replay oracle with registered fixed seeds. Perf is NOT checked here: GitHub
-  # runners are too noisy for ratios; see scripts/perf-gate.sh.
+  # differential + replay oracle with registered fixed seeds. Perf is NOT checked here: noisy
+  # runners give noisy ratios; see scripts/perf-gate.sh (run locally on a quiet machine).
   correctness:
-    name: Tcl and oracle gates (ubuntu)
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
+    name: Tcl and oracle gates (linux)
+    needs: gate
+    runs-on: ${{ fromJSON(inputs.runner == 'hosted' && '"ubuntu-latest"' || '["self-hosted","linux","wsl"]') }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.99.0"
-      - uses: Swatinem/rust-cache@v2
-      - name: Install tcl
-        run: sudo apt-get update && sudo apt-get install -y tcl
-      - name: Restore Valkey build
-        id: vcache
-        uses: actions/cache@v4
-        with:
-          path: valkey-${{ env.VALKEY_VERSION }}
-          key: valkey-${{ env.VALKEY_VERSION }}-${{ env.VALKEY_SHA256 }}-${{ runner.os }}
-      - name: Build Valkey from source
-        if: steps.vcache.outputs.cache-hit != 'true'
+      - name: Configure runner
+        shell: bash
         run: |
-          curl -fsSL -o valkey.tgz "https://github.com/valkey-io/valkey/archive/refs/tags/${VALKEY_VERSION}.tar.gz"
-          echo "${VALKEY_SHA256}  valkey.tgz" | sha256sum -c -
-          tar -xzf valkey.tgz
-          make -C "valkey-${VALKEY_VERSION}" -j"$(nproc)"
+          if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
+            {
+              echo "WRAP=nice -n 10 flock -w 7200 $BENCH_LOCK"
+              echo "CARGO_HOME=/home/tarzan/ghrunner/cargo"
+              echo "CARGO_TARGET_DIR=/home/tarzan/ghrunner/target"
+              echo "CARGO_BUILD_JOBS=6"
+            } >> "$GITHUB_ENV"
+            echo "/home/tarzan/.cargo/bin" >> "$GITHUB_PATH"
+          else
+            echo "WRAP=" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+            sudo apt-get update && sudo apt-get install -y tcl
+          fi
+      - name: Prepare Valkey (reuse the existing build, else build once)
+        run: |
+          cache="$HOME/ghrunner/cache"
+          mkdir -p "$cache"
+          if [ -x "$VALKEY_LOCAL/src/valkey-server" ]; then
+            src="$VALKEY_LOCAL"
+          elif [ -x "$cache/valkey-${VALKEY_VERSION}/src/valkey-server" ]; then
+            src="$cache/valkey-${VALKEY_VERSION}"
+          else
+            curl -fsSL -o "$cache/valkey.tgz" "https://github.com/valkey-io/valkey/archive/refs/tags/${VALKEY_VERSION}.tar.gz"
+            echo "${VALKEY_SHA256}  $cache/valkey.tgz" | sha256sum -c -
+            tar -xzf "$cache/valkey.tgz" -C "$cache"
+            nice -n 10 make -C "$cache/valkey-${VALKEY_VERSION}" -j6
+            src="$cache/valkey-${VALKEY_VERSION}"
+          fi
+          # A private copy, so the gates never write into the shared tree.
+          rm -rf "valkey-${VALKEY_VERSION}"
+          cp -a "$src" "valkey-${VALKEY_VERSION}"
       - name: Build FerroKV
-        run: cargo build --release -p server
+        run: $WRAP cargo build --release -p server
       - name: Tcl regression gate
-        run: python3 -I scripts/tcl_gate.py target/release/server "$PWD/valkey-${VALKEY_VERSION}" out/tcl
+        run: $WRAP python3 -I scripts/tcl_gate.py "$CARGO_TARGET_DIR/release/server" "$PWD/valkey-${VALKEY_VERSION}" out/tcl
       - name: Oracle gate (differential and replay)
         # differential.py reads the command JSON grammar from <repo parent>/reference/valkey-9.1.2 (it is hash-pinned, so do not edit it)
         run: |
           mkdir -p ../reference && ln -sfn "$PWD/valkey-${VALKEY_VERSION}" "../reference/valkey-${VALKEY_VERSION}"
-          scripts/oracle-gate.sh target/release/server "valkey-${VALKEY_VERSION}/src" out/oracle
+          $WRAP scripts/oracle-gate.sh "$CARGO_TARGET_DIR/release/server" "valkey-${VALKEY_VERSION}/src" out/oracle
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
@@ -102,3 +145,50 @@ jobs:
             out/oracle/diff/differential-summary.json
             out/oracle/replay/replay-summary.json
           retention-days: 14
+
+  build-and-test-windows:
+    name: Build and test (windows)
+    needs: [gate, build-and-test-linux]
+    runs-on: ${{ fromJSON(inputs.runner == 'hosted' && '"windows-latest"' || '["self-hosted","windows"]') }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure runner
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
+            Add-Content $env:GITHUB_ENV 'RUSTUP_HOME=D:\ghrunner\rust\rustup'
+            Add-Content $env:GITHUB_ENV 'CARGO_HOME=D:\ghrunner\rust\cargo'
+            Add-Content $env:GITHUB_ENV 'CARGO_TARGET_DIR=D:\ghrunner\target'
+            Add-Content $env:GITHUB_ENV 'CARGO_BUILD_JOBS=6'
+            Add-Content $env:GITHUB_ENV 'VCVARS=call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul'
+            Add-Content $env:GITHUB_PATH 'D:\ghrunner\rust\cargo\bin'
+          } else {
+            Add-Content $env:GITHUB_ENV 'VCVARS=ver >nul'
+          }
+      - uses: taiki-e/install-action@nextest
+        if: runner.environment == 'github-hosted'
+      - name: Build release
+        shell: cmd
+        run: |
+          %VCVARS% && cargo build --release
+      - name: Clippy (default features)
+        shell: cmd
+        run: |
+          %VCVARS% && cargo clippy -- -D warnings
+      - name: Clippy (snapshot-thread)
+        shell: cmd
+        run: |
+          %VCVARS% && cargo clippy --workspace --all-targets --features snapshot-thread -- -D warnings
+      - name: Clippy (mimalloc)
+        shell: cmd
+        run: |
+          %VCVARS% && cargo clippy -p keyspace --features mimalloc -- -D warnings
+      - name: Workspace tests
+        shell: cmd
+        run: |
+          %VCVARS% && cargo nextest run --workspace --release --test-threads 4
+      - name: Workspace tests (snapshot-thread)
+        shell: cmd
+        run: |
+          %VCVARS% && cargo nextest run --workspace --release --features snapshot-thread --test-threads 4
