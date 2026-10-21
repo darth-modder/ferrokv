@@ -52,6 +52,57 @@ pub fn rdb_raw_string(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
+// port of valkey-9.1.2 rdb.c:rdbSaveLzfBlob
+/// Writes an LZF-compressed string whose compressed bytes already exist (a compressed
+/// quicklist node is written from its in-memory form).
+pub fn rdb_lzf_blob(out: &mut Vec<u8>, compressed: &[u8], original_len: usize) {
+    out.push(0xc3); // RDB_ENCVAL | RDB_ENC_LZF
+    rdb_length(out, compressed.len());
+    rdb_length(out, original_len);
+    out.extend_from_slice(compressed);
+}
+
+// port of valkey-9.1.2 rdb.c:rdbTryIntegerEncoding
+fn rdb_try_integer_encoding(out: &mut Vec<u8>, value: &[u8]) -> bool {
+    let Some(n) = encodings::listpack::string2ll(value) else {
+        return false;
+    };
+    if let Ok(v) = i8::try_from(n) {
+        out.extend_from_slice(&[0xc0, v as u8]);
+    } else if let Ok(v) = i16::try_from(n) {
+        out.push(0xc1);
+        out.extend_from_slice(&v.to_le_bytes());
+    } else if let Ok(v) = i32::try_from(n) {
+        out.push(0xc2);
+        out.extend_from_slice(&v.to_le_bytes());
+    } else {
+        return false;
+    }
+    true
+}
+
+// port of valkey-9.1.2 rdb.c:rdbSaveRawString
+// port of valkey-9.1.2 rdb.c:rdbSaveLzfStringObject
+/// `rdbSaveRawString` with its encodings: an integer encoding up to 11 bytes, and LZF above 20
+/// bytes when `compress` is set and the compressed form is at least 5 bytes shorter.
+pub fn rdb_raw_string_dump(out: &mut Vec<u8>, value: &[u8], compress: bool) {
+    // Try integer encoding.
+    if value.len() <= 11 && rdb_try_integer_encoding(out, value) {
+        return;
+    }
+    // Try LZF compression (the default when rdbcompression is on).
+    if compress && value.len() > 20 && value.len() > 4 {
+        let mut buf = vec![0u8; value.len() - 4];
+        let n = encodings::lzf::compress(value, &mut buf);
+        if n != 0 {
+            rdb_lzf_blob(out, &buf[..n], value.len());
+            return;
+        }
+    }
+    // Store the string as is.
+    rdb_raw_string(out, value);
+}
+
 // port of valkey-9.1.2 rdb.c:rdbSaveAuxField
 fn rdb_aux(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     out.push(0xfa);

@@ -257,6 +257,16 @@ unsafe fn lzf_len(entry: *const u8) -> usize {
     unsafe { (entry as *const usize).read() }
 }
 
+/// Usable bytes of one node struct (32, a size class of every supported allocator).
+pub fn node_alloc_bytes() -> usize {
+    usable(Layout::new::<Node>())
+}
+
+/// Usable bytes of the list header (48).
+pub fn header_alloc_bytes() -> usize {
+    usable(Layout::new::<Header>())
+}
+
 /// Bytes charged for `n`'s entry (0 when it has none).
 unsafe fn entry_bytes(n: *mut Node) -> usize {
     // SAFETY: `n` is a live node whose `entry`, when non-null, matches its encoding/container.
@@ -998,8 +1008,45 @@ unsafe fn merge_nodes(h: *mut Header, mut center: *mut Node) -> *mut Node {
 
 /// A quicklist: a bare pointer to the header (see the module docs). Dropping it frees every
 /// node (`quicklistRelease`).
+#[repr(transparent)]
 pub struct Quicklist {
     h: NonNull<Header>,
+}
+
+/// A shared, non-owning handle on a quicklist that lives behind a raw pointer (a keyspace
+/// entry's value pointer). Dereferences to `&Quicklist`, and dropping it frees nothing: unlike
+/// [`Quicklist::from_raw`], whose `Drop` releases the whole list, this is what the snapshot
+/// thread and the read commands use (ADR-0007 section 3, P1-1c-2 requirement 2).
+pub struct QuicklistRef<'a> {
+    ql: std::mem::ManuallyDrop<Quicklist>,
+    _m: PhantomData<&'a Quicklist>,
+}
+impl std::ops::Deref for QuicklistRef<'_> {
+    type Target = Quicklist;
+    #[inline(always)]
+    fn deref(&self) -> &Quicklist {
+        &self.ql
+    }
+}
+
+/// An exclusive, non-owning handle on a quicklist behind a raw pointer: mutating calls are
+/// allowed, dropping it frees nothing (the entry keeps owning the list).
+pub struct QuicklistMut<'a> {
+    ql: std::mem::ManuallyDrop<Quicklist>,
+    _m: PhantomData<&'a mut Quicklist>,
+}
+impl std::ops::Deref for QuicklistMut<'_> {
+    type Target = Quicklist;
+    #[inline(always)]
+    fn deref(&self) -> &Quicklist {
+        &self.ql
+    }
+}
+impl std::ops::DerefMut for QuicklistMut<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Quicklist {
+        &mut self.ql
+    }
 }
 
 // SAFETY: a Quicklist owns its nodes exclusively and has no shared state, so moving it to
@@ -1082,6 +1129,58 @@ impl Quicklist {
         // SAFETY: by the contract.
         Quicklist {
             h: unsafe { NonNull::new_unchecked(p as *mut Header) },
+        }
+    }
+
+    /// A shared, non-owning handle on the list behind `p`.
+    ///
+    /// # Safety
+    /// `p` came from [`Quicklist::into_raw`], the list stays alive for `'a`, and nothing
+    /// mutates it for `'a` (the handle only allows `&self` calls, which never write).
+    pub unsafe fn borrow_raw<'a>(p: *mut u8) -> QuicklistRef<'a> {
+        QuicklistRef {
+            // SAFETY: by the contract; the ManuallyDrop never runs `Drop`.
+            ql: std::mem::ManuallyDrop::new(unsafe { Quicklist::from_raw(p) }),
+            _m: PhantomData,
+        }
+    }
+
+    /// An exclusive, non-owning handle on the list behind `p`.
+    ///
+    /// # Safety
+    /// As [`Quicklist::borrow_raw`], and nothing else reads or writes the list for `'a`.
+    pub unsafe fn borrow_raw_mut<'a>(p: *mut u8) -> QuicklistMut<'a> {
+        QuicklistMut {
+            // SAFETY: by the contract; the ManuallyDrop never runs `Drop`.
+            ql: std::mem::ManuallyDrop::new(unsafe { Quicklist::from_raw(p) }),
+            _m: PhantomData,
+        }
+    }
+
+    /// The raw header pointer, without giving up ownership.
+    pub fn as_raw(&self) -> *mut u8 {
+        // INVARIANT: &self method; read-only.
+        self.h.as_ptr() as *mut u8
+    }
+
+    /// The listpack of a list that holds exactly one packed, uncompressed node, taken out of
+    /// the node (the list is released). `Err(self)` for any other list. This is the
+    /// extraction of `listTypeTryConvertQuicklist` (`objectSetVal(o, ql->head->entry);
+    /// ql->head->entry = NULL; quicklistRelease(ql)`).
+    pub fn into_single_listpack(self) -> Result<*mut u8, Quicklist> {
+        // SAFETY: `h` is live and owned by `self`; the node's entry is detached from the
+        // byte counter and the node before `self` is dropped, so the drop frees only the
+        // node struct and the header.
+        unsafe {
+            let h = self.hp();
+            let n = (*h).head;
+            if (*h).len != 1 || n.is_null() || is_plain(n) || is_lzf(n) || (*n).entry.is_null() {
+                return Err(self);
+            }
+            let zl = (*n).entry;
+            acct_sub(h, lp::lp_alloc_bytes(zl));
+            (*n).entry = ptr::null_mut();
+            Ok(zl)
         }
     }
 
@@ -2546,6 +2645,13 @@ impl NodeView<'_> {
         // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: as above.
         unsafe { (*self.node).sz as usize }
+    }
+    /// Bytes the node's entry holds at the allocator's usable size (what the list's byte
+    /// counter charges for it); 0 for a node without an entry.
+    pub fn entry_alloc_bytes(&self) -> usize {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
+        // SAFETY: as above.
+        unsafe { entry_bytes(self.node) }
     }
     /// `recompress` / `attempted_compress` / `dont_compress` flags (for tests and DEBUG).
     pub fn flags(&self) -> (bool, bool, bool) {

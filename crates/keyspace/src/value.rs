@@ -52,6 +52,17 @@ pub unsafe trait ValueOps: Sync + Send + 'static {
     /// # Safety
     /// `value` is a live object of this type and encoding that nothing mutates meanwhile.
     unsafe fn rdb_save(&self, value: NonNull<u8>, out: &mut Vec<u8>) -> u8;
+    /// As [`ValueOps::rdb_save`], for a DUMP payload: `compress` says that blobs above 20 bytes
+    /// that LZF shrinks are written compressed (`rdbSaveRawString` with `rdbcompression yes`).
+    /// The default ignores `compress`.
+    ///
+    /// # Safety
+    /// As [`ValueOps::rdb_save`].
+    unsafe fn rdb_dump(&self, value: NonNull<u8>, out: &mut Vec<u8>, compress: bool) -> u8 {
+        let _ = compress;
+        // SAFETY: forwarded contract.
+        unsafe { self.rdb_save(value, out) }
+    }
 }
 
 const SLOTS: usize = 5 * 16;
@@ -115,5 +126,52 @@ impl ObjRef<'_> {
     pub fn rdb_save(&self, out: &mut Vec<u8>) -> u8 {
         // SAFETY: `new` guarantees a live object that nothing mutates during the call.
         unsafe { self.ops.rdb_save(self.ptr, out) }
+    }
+    /// The RDB body and type code of a DUMP payload, see [`ValueOps::rdb_dump`].
+    pub fn rdb_dump(&self, out: &mut Vec<u8>, compress: bool) -> u8 {
+        // SAFETY: as `rdb_save`.
+        unsafe { self.ops.rdb_dump(self.ptr, out, compress) }
+    }
+}
+
+/// A value object that belongs to no key: built by a loader, cloned for COPY, or taken out of
+/// a key by RENAME and MOVE. Dropping it frees the object through its ops.
+pub struct OwnedObject {
+    ty: ObjType,
+    enc: Encoding,
+    ptr: NonNull<u8>,
+}
+// SAFETY: `ValueOps` requires the object to be `Send` (it may be freed on another thread), and
+// an `OwnedObject` is its only owner.
+unsafe impl Send for OwnedObject {}
+impl OwnedObject {
+    /// # Safety
+    /// `ptr` is a live object of exactly the layout registered for (`ty`, `enc`), owned by
+    /// nothing else.
+    pub unsafe fn from_raw(ty: ObjType, enc: Encoding, ptr: NonNull<u8>) -> Self {
+        let _ = ops_for(ty, enc);
+        Self { ty, enc, ptr }
+    }
+    pub fn ty(&self) -> ObjType {
+        self.ty
+    }
+    pub fn enc(&self) -> Encoding {
+        self.enc
+    }
+    /// The raw object, still owned by `self`.
+    pub fn as_ptr(&self) -> NonNull<u8> {
+        self.ptr
+    }
+    /// Gives up ownership: the caller now owns the raw object.
+    pub(crate) fn into_parts(self) -> (ObjType, Encoding, NonNull<u8>) {
+        let parts = (self.ty, self.enc, self.ptr);
+        std::mem::forget(self);
+        parts
+    }
+}
+impl Drop for OwnedObject {
+    fn drop(&mut self) {
+        // SAFETY: the object is live and owned by `self`; the registered ops free it once.
+        unsafe { ops_for(self.ty, self.enc).free(self.ptr) }
     }
 }

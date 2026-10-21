@@ -1,14 +1,14 @@
 //! A minimal value object used by this crate's tests: a byte string behind a bare
 //! allocation `[bytes: usize][len: usize][payload...]`, with an exact-size realloc on growth
-//! like a listpack. It is registered as a list in listpack encoding and serialises as an RDB
+//! like a listpack. It is registered as a sorted set in skiplist encoding and serialises as an RDB
 //! string, so the snapshot tests can read its pre-images back as plain bytes.
 use crate::snapshot_stream::rdb_raw_string;
 use crate::{Encoding, ObjType, ValueOps, register_value_ops};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
 use std::ptr::NonNull;
 
-pub(crate) const TY: ObjType = ObjType::List;
-pub(crate) const ENC: Encoding = Encoding::Listpack;
+pub(crate) const TY: ObjType = ObjType::Zset;
+pub(crate) const ENC: Encoding = Encoding::Skiplist;
 const HDR: usize = 16;
 
 struct TestOps;

@@ -1,0 +1,482 @@
+//! The list type in the keyspace: encodings and conversions, every mutator against a model,
+//! the byte counter, RDB bodies, moving and copying objects.
+use super::*;
+use crate::list::*;
+use proptest::prelude::*;
+use std::collections::VecDeque;
+use std::sync::{Mutex, MutexGuard};
+
+/// `list-max-listpack-size` and `list-compress-depth` are process-wide, like Valkey's server
+/// globals, so tests that change them run one at a time and restore them.
+static CONFIG: Mutex<()> = Mutex::new(());
+struct Config<'a> {
+    _guard: MutexGuard<'a, ()>,
+    saved: (i32, i32, bool),
+}
+impl Config<'_> {
+    fn set(fill: i32, compress: i32) -> Self {
+        let guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = (max_listpack_size(), list::compress_depth(), true);
+        set_max_listpack_size(fill);
+        list::set_compress_depth(compress);
+        Self {
+            _guard: guard,
+            saved,
+        }
+    }
+}
+impl Drop for Config<'_> {
+    fn drop(&mut self) {
+        set_max_listpack_size(self.saved.0);
+        list::set_compress_depth(self.saved.1);
+        let _ = set_packed_threshold(0);
+    }
+}
+
+fn contents(db: &mut Db, key: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    db.list_ref(key)
+        .unwrap()
+        .unwrap()
+        .iterate(0, false, |v| {
+            out.push(value_to_vec(v));
+            true
+        });
+    out
+}
+
+fn entry_bytes_sum(db: &Db) -> usize {
+    let mut total = 0;
+    db.keys.for_each(|e| total += e.allocation_bytes());
+    total
+}
+
+fn check_counter(db: &Db) {
+    assert_eq!(
+        db.memory().entry,
+        entry_bytes_sum(db),
+        "Db byte counter disagrees with the entries"
+    );
+}
+
+fn push_all(db: &mut Db, key: &[u8], elements: &[Vec<u8>], end: End) {
+    let add: usize = elements.iter().map(Vec::len).sum();
+    if !db.contains(key) {
+        drop(db.list_create(key));
+    }
+    let mut w = db.list_write(key).unwrap().unwrap();
+    w.try_convert_growing(add, elements.len());
+    for e in elements {
+        w.push(end, e).unwrap();
+    }
+}
+
+#[test]
+fn a_new_list_is_a_listpack_and_grows_into_a_quicklist_at_the_node_limit() {
+    let _cfg = Config::set(-2, 0);
+    let mut db = Db::new();
+    push_all(&mut db, b"l", &[b"a".to_vec(), b"b".to_vec()], End::Tail);
+    assert_eq!(db.key_type(b"l"), Some(ObjType::List));
+    assert_eq!(db.encoding(b"l"), Some(Encoding::Listpack));
+    assert_eq!(contents(&mut db, b"l"), vec![b"a".to_vec(), b"b".to_vec()]);
+    // Fill -2 allows 8 KiB per node: one 9000 byte element converts the list.
+    push_all(&mut db, b"l", &[vec![b'x'; 9000]], End::Tail);
+    assert_eq!(db.encoding(b"l"), Some(Encoding::Quicklist));
+    assert_eq!(db.list_ref(b"l").unwrap().unwrap().len(), 3);
+    check_counter(&db);
+    // Pop the big element and the list shrinks back to a listpack.
+    {
+        let mut w = db.list_write(b"l").unwrap().unwrap();
+        assert_eq!(w.pop(End::Tail).unwrap().len(), 9000);
+        w.try_convert_shrinking();
+        assert_eq!(w.encoding(), Encoding::Listpack);
+    }
+    assert_eq!(db.encoding(b"l"), Some(Encoding::Listpack));
+    assert_eq!(contents(&mut db, b"l"), vec![b"a".to_vec(), b"b".to_vec()]);
+    check_counter(&db);
+}
+
+#[test]
+fn shrinking_uses_half_the_limit_so_the_encoding_does_not_flap() {
+    let _cfg = Config::set(4, 0);
+    let mut db = Db::new();
+    let items: Vec<Vec<u8>> = (0..5).map(|i| vec![b'a' + i; 3]).collect();
+    push_all(&mut db, b"l", &items, End::Tail);
+    assert_eq!(db.encoding(b"l"), Some(Encoding::Quicklist));
+    for expected in [Encoding::Quicklist, Encoding::Quicklist, Encoding::Listpack] {
+        // 5 -> 4 -> 3 -> 2 entries: converts only once at most 2 (= 4 / 2) remain.
+        let mut w = db.list_write(b"l").unwrap().unwrap();
+        w.pop(End::Tail).unwrap();
+        w.try_convert_shrinking();
+        assert_eq!(w.encoding(), expected);
+    }
+    check_counter(&db);
+}
+
+#[test]
+fn a_config_change_applies_to_new_lists_only() {
+    let _cfg = Config::set(4, 0);
+    let mut db = Db::new();
+    let items: Vec<Vec<u8>> = (0..9).map(|i| vec![b'a' + i; 3]).collect();
+    push_all(&mut db, b"old", &items, End::Tail);
+    let before = db.list_ref(b"old").unwrap().unwrap().quicklist_info().unwrap();
+    assert_eq!((before.fill, before.nodes), (4, 3));
+    set_max_listpack_size(2);
+    list::set_compress_depth(1);
+    push_all(&mut db, b"old", &[b"zzz".to_vec()], End::Tail);
+    push_all(&mut db, b"new", &items, End::Tail);
+    let old = db.list_ref(b"old").unwrap().unwrap().quicklist_info().unwrap();
+    let new = db.list_ref(b"new").unwrap().unwrap().quicklist_info().unwrap();
+    assert_eq!((old.fill, old.compressed), (4, false), "a live list keeps its fill");
+    assert_eq!((new.fill, new.compressed), (2, true), "a new list takes the config");
+    check_counter(&db);
+}
+
+#[test]
+fn rdb_body_of_a_listpack_is_a_one_node_quicklist() {
+    let _cfg = Config::set(-2, 0);
+    let mut db = Db::new();
+    push_all(&mut db, b"l", &[b"one".to_vec(), b"2".to_vec()], End::Tail);
+    let obj = db.object(b"l").unwrap();
+    let mut body = Vec::new();
+    assert_eq!(obj.rdb_save(&mut body), RDB_TYPE_LIST_QUICKLIST_2);
+    // 1 node, container PACKED, then the listpack as a raw string.
+    assert_eq!(&body[..3], &[1, 2, body[2]]);
+    let lp_len = usize::from(body[2]);
+    assert_eq!(body.len(), 3 + lp_len);
+    // SAFETY: the bytes are a listpack made by lp_*; validate and read them back.
+    unsafe {
+        let copy = encodings::listpack::lp_from_bytes(&body[3..]);
+        assert!(encodings::listpack::lp_validate_integrity(
+            copy,
+            lp_len,
+            None
+        ));
+        assert_eq!(encodings::listpack::lp_length(copy), 2);
+        encodings::listpack::lp_free(copy);
+    }
+}
+
+#[test]
+fn rdb_body_of_a_quicklist_writes_compressed_nodes_from_their_lzf_form() {
+    let _cfg = Config::set(-2, 1);
+    let mut db = Db::new();
+    let items: Vec<Vec<u8>> = (0..9).map(|_| vec![b'q'; 4000]).collect();
+    push_all(&mut db, b"l", &items, End::Tail);
+    let info = db.list_ref(b"l").unwrap().unwrap().quicklist_info().unwrap();
+    assert!(info.nodes >= 4 && info.compressed);
+    let obj = db.object(b"l").unwrap();
+    let mut body = Vec::new();
+    assert_eq!(obj.rdb_save(&mut body), RDB_TYPE_LIST_QUICKLIST_2);
+    // The interior nodes were saved as LZF blobs (0xC3), much smaller than the raw nodes.
+    assert!(body.len() < 9 * 4000 / 2, "body {} bytes", body.len());
+    assert!(body.contains(&0xc3));
+    // The dump form with compression on also shrinks the raw end nodes.
+    let mut dump = Vec::new();
+    obj.rdb_dump(&mut dump, true);
+    assert!(dump.len() < body.len());
+}
+
+#[test]
+fn take_and_dup_move_a_list_between_keys_and_keep_the_byte_counter() {
+    let _cfg = Config::set(4, 0);
+    let mut db = Db::new();
+    let items: Vec<Vec<u8>> = (0..9).map(|i| vec![b'a' + i; 5]).collect();
+    push_all(&mut db, b"a", &items, End::Tail);
+    db.set_expire(b"a", Some(123_456));
+    let copy = db.dup_object(b"a").unwrap();
+    db.set_owned_object(b"copy", copy, Some(1));
+    assert_eq!(contents(&mut db, b"copy"), items);
+    check_counter(&db);
+    let moved = db.take_object(b"a").unwrap();
+    assert!(!db.contains(b"a"));
+    check_counter(&db);
+    db.set_owned_object(b"b", moved, None);
+    assert_eq!(contents(&mut db, b"b"), items);
+    assert_eq!(db.expire(b"copy"), Some(1));
+    assert_eq!(db.take_object(b"missing").map(|_| ()), None);
+    db.set(b"s", b"string", None);
+    assert!(db.take_object(b"s").is_none() && db.dup_object(b"s").is_none());
+    check_counter(&db);
+}
+
+#[test]
+fn string_reads_of_a_list_key_do_not_panic() {
+    let mut db = Db::new();
+    push_all(&mut db, b"l", &[b"x".to_vec()], End::Tail);
+    assert_eq!(db.get(b"l"), None);
+    assert_eq!(db.get_touch(b"l"), None);
+    assert_eq!(db.get_string(b"l"), Err(WrongType));
+    assert_eq!(
+        db.lookup_unless_due(b"l", true, |_| false),
+        Lookup::Object(ObjType::List)
+    );
+    assert!(db.contains(b"l"));
+}
+
+#[test]
+fn lookups_report_missing_due_wrong_type_and_list() {
+    let mut db = Db::new();
+    db.set(b"s", b"v", None);
+    push_all(&mut db, b"l", &[b"x".to_vec()], End::Tail);
+    db.set_expire(b"l", Some(500));
+    assert!(matches!(
+        db.lookup_list_unless_due(b"none", true, |_| false),
+        ListLookup::Missing
+    ));
+    assert!(matches!(
+        db.lookup_list_unless_due(b"s", true, |_| false),
+        ListLookup::WrongType
+    ));
+    assert!(matches!(
+        db.lookup_list_unless_due(b"l", true, |t| t <= 600),
+        ListLookup::Due
+    ));
+    assert!(matches!(
+        db.lookup_list_unless_due(b"l", true, |t| t <= 100),
+        ListLookup::List(_)
+    ));
+    assert!(matches!(
+        db.lookup_list_write_unless_due(b"s", |_| false),
+        ListWriteLookup::WrongType
+    ));
+    assert!(matches!(
+        db.lookup_list_write_unless_due(b"l", |t| t <= 600),
+        ListWriteLookup::Due
+    ));
+    assert!(matches!(
+        db.lookup_list_write_unless_due(b"l", |_| false),
+        ListWriteLookup::List(_)
+    ));
+}
+
+#[test]
+fn remove_equal_follows_the_listpack_and_quicklist_iterators() {
+    for fill in [-2, 3] {
+        let _cfg = Config::set(fill, 0);
+        let mut db = Db::new();
+        let items: Vec<Vec<u8>> = "a b a c a d a e a".split(' ').map(|s| s.as_bytes().to_vec()).collect();
+        push_all(&mut db, b"l", &items, End::Tail);
+        let enc = db.encoding(b"l").unwrap();
+        assert_eq!(enc == Encoding::Listpack, fill == -2);
+        // From the head, two of them.
+        assert_eq!(db.list_write(b"l").unwrap().unwrap().remove_equal(b"a", 2, false), 2);
+        assert_eq!(contents(&mut db, b"l").concat(), b"bcadaea");
+        // From the tail, one.
+        assert_eq!(db.list_write(b"l").unwrap().unwrap().remove_equal(b"a", 1, true), 1);
+        assert_eq!(contents(&mut db, b"l").concat(), b"bcadae");
+        // All of them.
+        assert_eq!(db.list_write(b"l").unwrap().unwrap().remove_equal(b"a", 0, false), 2);
+        assert_eq!(contents(&mut db, b"l").concat(), b"bcde");
+        assert_eq!(db.list_write(b"l").unwrap().unwrap().remove_equal(b"zz", 0, true), 0);
+        check_counter(&db);
+    }
+}
+
+#[test]
+fn integer_entries_compare_by_canonical_text() {
+    assert!(value_eq(ListValue::Int(12), b"12"));
+    assert!(!value_eq(ListValue::Int(12), b"012"));
+    assert!(!value_eq(ListValue::Int(12), b"12 "));
+    assert!(value_eq(ListValue::Str(b"012"), b"012"));
+    let _cfg = Config::set(-2, 0);
+    let mut db = Db::new();
+    push_all(&mut db, b"l", &[b"12".to_vec(), b"abc".to_vec()], End::Tail);
+    let r = db.list_ref(b"l").unwrap().unwrap();
+    assert_eq!(r.find(b"12", false), Some(0));
+    assert_eq!(r.find(b"012", false), None);
+    assert_eq!(r.find(b"abc", true), Some(1));
+}
+
+#[test]
+fn memory_usage_counts_the_header_and_the_sampled_nodes() {
+    let _cfg = Config::set(4, 0);
+    let mut db = Db::new();
+    let items: Vec<Vec<u8>> = (0..12).map(|_| vec![b'm'; 10]).collect();
+    push_all(&mut db, b"l", &items, End::Tail);
+    let r = db.list_ref(b"l").unwrap().unwrap();
+    let info = r.quicklist_info().unwrap();
+    assert_eq!(info.nodes, 3);
+    let exact = r.alloc_bytes();
+    let sampled = r.memory_usage(5);
+    // Every node is alike, so the sample (3 of 3 nodes) reproduces the counter's total.
+    assert_eq!(sampled, exact);
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    Push(bool, Vec<u8>),
+    Pop(bool),
+    Insert(usize, bool, Vec<u8>),
+    Replace(i64, Vec<u8>),
+    Remove(Vec<u8>, usize, bool),
+    DelRange(i64, i64),
+    Shrink,
+}
+
+fn element() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        3 => proptest::collection::vec(0u8..4, 0..4),
+        2 => (0i64..2000).prop_map(|n| n.to_string().into_bytes()),
+        1 => proptest::collection::vec(any::<u8>(), 100..600),
+    ]
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        4 => (any::<bool>(), element()).prop_map(|(h, e)| Op::Push(h, e)),
+        2 => any::<bool>().prop_map(Op::Pop),
+        2 => (0usize..64, any::<bool>(), element()).prop_map(|(i, a, e)| Op::Insert(i, a, e)),
+        2 => (-70i64..70, element()).prop_map(|(i, e)| Op::Replace(i, e)),
+        1 => (element(), 0usize..4, any::<bool>()).prop_map(|(e, n, t)| Op::Remove(e, n, t)),
+        2 => (-70i64..70, -3i64..30).prop_map(|(s, c)| Op::DelRange(s, c)),
+        1 => Just(Op::Shrink),
+    ]
+}
+
+fn apply_model(model: &mut VecDeque<Vec<u8>>, op: &Op) {
+    match op {
+        Op::Push(head, e) => {
+            if *head {
+                model.push_front(e.clone())
+            } else {
+                model.push_back(e.clone())
+            }
+        }
+        Op::Pop(head) => {
+            if *head {
+                model.pop_front();
+            } else {
+                model.pop_back();
+            }
+        }
+        Op::Insert(i, after, e) => {
+            if model.is_empty() {
+                return;
+            }
+            let i = i % model.len();
+            model.insert(if *after { i + 1 } else { i }, e.clone());
+        }
+        Op::Replace(i, e) => {
+            let len = model.len() as i64;
+            let at = if *i < 0 { len + i } else { *i };
+            if at >= 0 && at < len {
+                model[at as usize] = e.clone();
+            }
+        }
+        Op::Remove(e, n, tail) => {
+            let mut left = if *n == 0 { usize::MAX } else { *n };
+            let mut idx: Vec<usize> = (0..model.len()).collect();
+            if *tail {
+                idx.reverse();
+            }
+            let mut kill = Vec::new();
+            for i in idx {
+                if left > 0 && model[i] == *e {
+                    kill.push(i);
+                    left -= 1;
+                }
+            }
+            kill.sort_unstable_by(|a, b| b.cmp(a));
+            for i in kill {
+                model.remove(i);
+            }
+        }
+        Op::DelRange(s, c) => {
+            let len = model.len() as i64;
+            let start = if *s < 0 { len + s } else { *s };
+            if *c <= 0 || start < 0 || start >= len {
+                return;
+            }
+            let end = (start + c).min(len);
+            model.drain(start as usize..end as usize);
+        }
+        Op::Shrink => {}
+    }
+}
+
+fn apply_real(db: &mut Db, op: &Op) {
+    match op {
+        Op::Push(head, e) => push_all(
+            db,
+            b"l",
+            std::slice::from_ref(e),
+            if *head { End::Head } else { End::Tail },
+        ),
+        Op::Pop(head) => {
+            let mut w = db.list_write(b"l").unwrap().unwrap();
+            w.pop(if *head { End::Head } else { End::Tail });
+            w.try_convert_shrinking();
+        }
+        Op::Insert(i, after, e) => {
+            let mut w = db.list_write(b"l").unwrap().unwrap();
+            if w.is_empty() {
+                return;
+            }
+            let i = (i % w.len()) as i64;
+            w.try_convert_growing(e.len(), 1);
+            w.insert_at(i, e, *after).unwrap();
+        }
+        Op::Replace(i, e) => {
+            let mut w = db.list_write(b"l").unwrap().unwrap();
+            w.try_convert_growing(e.len(), 1);
+            if w.replace_at_index(*i, e).unwrap() {
+                w.try_convert_shrinking();
+            }
+        }
+        Op::Remove(e, n, tail) => {
+            let mut w = db.list_write(b"l").unwrap().unwrap();
+            if w.remove_equal(e, *n, *tail) > 0 {
+                w.try_convert_shrinking();
+            }
+        }
+        Op::DelRange(s, c) => {
+            let mut w = db.list_write(b"l").unwrap().unwrap();
+            w.del_range(*s, *c);
+            w.try_convert_shrinking();
+        }
+        Op::Shrink => {
+            db.list_write(b"l").unwrap().unwrap().try_convert_shrinking();
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+    #[test]
+    fn every_mutator_agrees_with_a_vecdeque_in_both_encodings(
+        fill in prop_oneof![Just(-2), Just(-1), Just(1), Just(3), Just(8)],
+        compress in 0i32..3,
+        ops in proptest::collection::vec(op(), 1..60),
+    ) {
+        let _cfg = Config::set(fill, compress);
+        let mut db = Db::new();
+        push_all(&mut db, b"l", &[b"seed".to_vec()], End::Tail);
+        let mut model: VecDeque<Vec<u8>> = VecDeque::from([b"seed".to_vec()]);
+        for op in &ops {
+            apply_real(&mut db, op);
+            apply_model(&mut model, op);
+            let want: Vec<Vec<u8>> = model.iter().cloned().collect();
+            if model.is_empty() {
+                // The server deletes an emptied key; keep the key alive for the next op.
+                prop_assert_eq!(db.list_ref(b"l").unwrap().unwrap().len(), 0);
+                push_all(&mut db, b"l", &[b"seed".to_vec()], End::Tail);
+                model.push_back(b"seed".to_vec());
+                continue;
+            }
+            prop_assert_eq!(contents(&mut db, b"l"), want);
+            // Index reads, both directions, agree with the model.
+            let mut scratch = Scratch::new();
+            let r = db.list_ref(b"l").unwrap().unwrap();
+            prop_assert_eq!(r.len(), model.len());
+            let last = value_to_vec(r.get(-1, &mut scratch).unwrap());
+            prop_assert_eq!(&last, model.back().unwrap());
+            let mut rev = Vec::new();
+            r.range(-1, model.len(), true, |v| rev.push(value_to_vec(v)));
+            let mut fwd: Vec<Vec<u8>> = model.iter().cloned().collect();
+            fwd.reverse();
+            prop_assert_eq!(rev, fwd);
+            check_counter(&db);
+        }
+    }
+}

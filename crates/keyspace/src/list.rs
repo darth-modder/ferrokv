@@ -1,0 +1,960 @@
+// Copyright (c) 2009-2012, Redis Ltd. All rights reserved.
+// Copyright (c) 2024-present, Valkey contributors. All rights reserved.
+//! The list type (`OBJ_LIST`) in the keyspace, with its two encodings: a bare listpack and a
+//! quicklist (ADR-0007 sections 1 and 3).
+//!
+//! * The value pointer of a listpack-encoded list is the listpack block itself; that of a
+//!   quicklist-encoded list is the quicklist header. Neither has a wrapper.
+//! * Read commands use [`ListRef`], which only ever calls the quicklist's frozen API
+//!   (`frozen_iter`, `frozen_get`, `nodes`, `dup`): it takes `&self`, decompresses into a
+//!   caller-owned scratch buffer and never writes a node, so it is safe on a value the
+//!   snapshot reader is still serialising. The snapshot reader itself reaches a list through
+//!   [`ListOps`] and a borrowed, non-owning handle ([`encodings::quicklist::QuicklistRef`]),
+//!   never through `Quicklist::from_raw`, whose `Drop` would free the list.
+//! * Write commands use [`ListWrite`], which can only be obtained through
+//!   [`Db::write_object`]'s snapshot rule (clone a small unvisited list into a new entry,
+//!   record a large one under its SNAP_CLAIM before the first write). It is the only place
+//!   that uses the mutating quicklist iterator.
+//! * `list-max-listpack-size` and `list-compress-depth` apply to lists created after the
+//!   change. A live list keeps the fill and compress depth it was built with (a quicklist
+//!   carries them in its header), as in Valkey.
+use crate::entry::{Encoding, ObjType};
+use crate::snapshot_stream::{rdb_length, rdb_lzf_blob, rdb_raw_string_dump};
+use crate::value::{OwnedObject, ValueOps, register_value_ops};
+use crate::{Db, ObjWrite, WrongType};
+use encodings::listpack::{self as lp, Where};
+use encodings::quicklist::{
+    self as qlist, Container, Direction, FrozenIter, NodeEncoding, QuicklistMut, QuicklistRef,
+};
+pub use encodings::listpack::{Value as ListValue, string2ll};
+pub use encodings::quicklist::{ElementTooLarge, End, MAX_ELEMENT_SIZE, Quicklist, Scratch};
+use std::marker::PhantomData;
+use std::ptr::{self, NonNull};
+use std::sync::Once;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// `RDB_TYPE_LIST_QUICKLIST_2`.
+pub const RDB_TYPE_LIST_QUICKLIST_2: u8 = 18;
+/// `QUICKLIST_NODE_CONTAINER_PLAIN` / `_PACKED` as written in an RDB file.
+pub const NODE_CONTAINER_PLAIN: u64 = 1;
+pub const NODE_CONTAINER_PACKED: u64 = 2;
+/// A node's entry count is 16 bits (`quicklistNode::count`).
+pub const MAX_NODE_ENTRIES: usize = 0xFFFF;
+
+static LIST_MAX_LISTPACK_SIZE: AtomicI32 = AtomicI32::new(-2);
+static LIST_COMPRESS_DEPTH: AtomicI32 = AtomicI32::new(0);
+
+/// `server.list_max_listpack_size`. Lists created from now on use it; a live list keeps its own.
+pub fn set_max_listpack_size(fill: i32) {
+    LIST_MAX_LISTPACK_SIZE.store(fill, Ordering::Relaxed);
+}
+pub fn max_listpack_size() -> i32 {
+    LIST_MAX_LISTPACK_SIZE.load(Ordering::Relaxed)
+}
+/// `server.list_compress_depth`. Lists created from now on use it.
+pub fn set_compress_depth(depth: i32) {
+    LIST_COMPRESS_DEPTH.store(depth, Ordering::Relaxed);
+}
+pub fn compress_depth() -> i32 {
+    LIST_COMPRESS_DEPTH.load(Ordering::Relaxed)
+}
+
+/// `quicklistSetPackedThreshold` (`DEBUG QUICKLIST-PACKED-THRESHOLD`): false when above 4 GiB.
+pub fn set_packed_threshold(size: usize) -> bool {
+    qlist::set_packed_threshold(size)
+}
+
+// ---------------------------------------------------------------------------------------
+// ValueOps
+// ---------------------------------------------------------------------------------------
+
+struct ListpackOps;
+struct QuicklistOps;
+static LISTPACK_OPS: ListpackOps = ListpackOps;
+static QUICKLIST_OPS: QuicklistOps = QuicklistOps;
+
+static REGISTER: Once = Once::new();
+
+/// Registers the list encodings with the value registry. Called when a [`Db`] is created.
+pub(crate) fn ensure_registered() {
+    REGISTER.call_once(|| {
+        register_value_ops(ObjType::List, Encoding::Listpack, &LISTPACK_OPS);
+        register_value_ops(ObjType::List, Encoding::Quicklist, &QUICKLIST_OPS);
+    });
+}
+
+// SAFETY: a listpack is a plain byte block: `rdb_save` only reads it, `alloc_bytes` is the
+// allocator-reported size of the block, `clone_value` copies it (`lpDup`) and `free` releases
+// it (`lpFree`). A listpack owns no shared state, so it is `Send`.
+unsafe impl ValueOps for ListpackOps {
+    unsafe fn clone_value(&self, value: NonNull<u8>) -> NonNull<u8> {
+        // SAFETY: `value` is a live listpack (trait contract).
+        let copy = unsafe { lp::lp_dup(value.as_ptr()) };
+        NonNull::new(copy).unwrap_or_else(|| std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>()))
+    }
+    unsafe fn free(&self, value: NonNull<u8>) {
+        // SAFETY: `value` is a live listpack owned by the caller.
+        unsafe { lp::lp_free(value.as_ptr()) }
+    }
+    unsafe fn alloc_bytes(&self, value: NonNull<u8>) -> usize {
+        // SAFETY: `value` is a live listpack.
+        unsafe { lp::lp_alloc_bytes(value.as_ptr()) }
+    }
+    unsafe fn rdb_save(&self, value: NonNull<u8>, out: &mut Vec<u8>) -> u8 {
+        // SAFETY: forwarded contract.
+        unsafe { self.rdb_dump(value, out, false) }
+    }
+    unsafe fn rdb_dump(&self, value: NonNull<u8>, out: &mut Vec<u8>, compress: bool) -> u8 {
+        // port of valkey-9.1.2 rdb.c:rdbSaveObject (a listpack list is saved as a fake
+        // quicklist that has a single node)
+        // SAFETY: `value` is a live listpack that nothing mutates during the call.
+        let bytes = unsafe { lp::lp_as_slice(value.as_ptr()) };
+        rdb_length(out, 1);
+        rdb_length(out, NODE_CONTAINER_PACKED as usize);
+        rdb_raw_string_dump(out, bytes, compress);
+        RDB_TYPE_LIST_QUICKLIST_2
+    }
+}
+
+// SAFETY: the quicklist header is behind the value pointer: `rdb_save` reads it through the
+// non-owning `QuicklistRef` and its `&self` frozen API only, `alloc_bytes` is the list's O(1)
+// byte counter, `clone_value` is `quicklistDup` (read-only on the original) and `free` is the
+// quicklist's own `Drop`. A quicklist owns its nodes exclusively and is `Send`.
+unsafe impl ValueOps for QuicklistOps {
+    unsafe fn clone_value(&self, value: NonNull<u8>) -> NonNull<u8> {
+        // SAFETY: `value` is a live quicklist header; the borrowed handle frees nothing.
+        let copy = unsafe { Quicklist::borrow_raw(value.as_ptr()) }.dup();
+        NonNull::new(copy.into_raw()).expect("quicklist header is non-null")
+    }
+    unsafe fn free(&self, value: NonNull<u8>) {
+        // SAFETY: `value` is a live quicklist owned by the caller, which is not used again.
+        drop(unsafe { Quicklist::from_raw(value.as_ptr()) });
+    }
+    unsafe fn alloc_bytes(&self, value: NonNull<u8>) -> usize {
+        // SAFETY: `value` is a live quicklist header.
+        unsafe { Quicklist::borrow_raw(value.as_ptr()) }.alloc_bytes()
+    }
+    unsafe fn rdb_save(&self, value: NonNull<u8>, out: &mut Vec<u8>) -> u8 {
+        // SAFETY: forwarded contract.
+        unsafe { self.rdb_dump(value, out, false) }
+    }
+    unsafe fn rdb_dump(&self, value: NonNull<u8>, out: &mut Vec<u8>, compress: bool) -> u8 {
+        // port of valkey-9.1.2 rdb.c:rdbSaveObject
+        // SAFETY: `value` is a live quicklist that nothing mutates during the call (an
+        // unvisited value is frozen, or claimed by the caller); the handle is borrowed and
+        // read-only, so it frees nothing and writes no node.
+        let ql = unsafe { Quicklist::borrow_raw(value.as_ptr()) };
+        rdb_length(out, ql.node_count());
+        for node in ql.nodes() {
+            rdb_length(
+                out,
+                match node.container() {
+                    Container::Plain => NODE_CONTAINER_PLAIN,
+                    Container::Packed => NODE_CONTAINER_PACKED,
+                } as usize,
+            );
+            match node.encoding() {
+                // A compressed node is written from its in-memory LZF form.
+                NodeEncoding::Lzf => rdb_lzf_blob(out, node.stored(), node.sz()),
+                // An uncompressed node is written from its stored bytes, never from `sz()`
+                // (which can be stale after a failed in-place replace).
+                NodeEncoding::Raw => rdb_raw_string_dump(out, node.stored(), compress),
+            }
+        }
+        RDB_TYPE_LIST_QUICKLIST_2
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------------------
+
+/// An element as bytes (an integer entry as its decimal text).
+pub fn value_to_vec(value: ListValue<'_>) -> Vec<u8> {
+    match value {
+        ListValue::Str(s) => s.to_vec(),
+        ListValue::Int(n) => n.to_string().into_bytes(),
+    }
+}
+
+// port of valkey-9.1.2 listpack.c:lpCompare
+// port of valkey-9.1.2 quicklist.c:quicklistCompare
+/// Whether the element equals `s`: strings byte for byte, an integer entry when `s` is the
+/// canonical text of the same integer.
+pub fn value_eq(value: ListValue<'_>, s: &[u8]) -> bool {
+    match value {
+        ListValue::Str(v) => v == s,
+        ListValue::Int(n) => lp::string2ll(s) == Some(n),
+    }
+}
+
+/// A new, empty list in listpack encoding (`createListListpackObject`).
+pub fn new_list_object() -> OwnedObject {
+    ensure_registered();
+    let zl = lp::lp_new(0);
+    let zl = NonNull::new(zl)
+        .unwrap_or_else(|| std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>()));
+    // SAFETY: a fresh listpack, owned by nothing else, of the registered layout.
+    unsafe { OwnedObject::from_raw(ObjType::List, Encoding::Listpack, zl) }
+}
+
+/// A new quicklist with the configured fill and compress depth (`quicklistNew(
+/// server.list_max_listpack_size, server.list_compress_depth)`), for a loader to fill.
+pub fn new_quicklist() -> Quicklist {
+    Quicklist::new(max_listpack_size(), compress_depth())
+}
+
+/// Wraps a quicklist into a list object, then applies `listTypeTryConversion(o,
+/// LIST_CONV_AUTO)`: a quicklist that is one small node becomes a listpack.
+pub fn list_object_from_quicklist(ql: Quicklist) -> OwnedObject {
+    ensure_registered();
+    match try_convert_quicklist(ql, false) {
+        Ok(zl) => {
+            // SAFETY: the listpack was taken out of the dissolved quicklist; nothing else owns it.
+            unsafe {
+                OwnedObject::from_raw(
+                    ObjType::List,
+                    Encoding::Listpack,
+                    NonNull::new_unchecked(zl),
+                )
+            }
+        }
+        Err(ql) => {
+            // SAFETY: `into_raw` yields the header of a live quicklist, owned only by us.
+            unsafe {
+                OwnedObject::from_raw(
+                    ObjType::List,
+                    Encoding::Quicklist,
+                    NonNull::new_unchecked(ql.into_raw()),
+                )
+            }
+        }
+    }
+}
+
+// port of valkey-9.1.2 t_list.c:listTypeTryConvertQuicklist
+/// Dissolves `ql` into its listpack when it is one packed node within the (halved when
+/// `shrinking`) limits; returns the quicklist unchanged otherwise.
+fn try_convert_quicklist(ql: Quicklist, shrinking: bool) -> Result<*mut u8, Quicklist> {
+    // A quicklist can be converted to listpack only if it has only one packed node.
+    if ql.node_count() != 1 {
+        return Err(ql);
+    }
+    let (mut sz_limit, mut count_limit) = qlist::node_limit(max_listpack_size());
+    if shrinking {
+        sz_limit /= 2;
+        count_limit /= 2;
+    }
+    let ok = match ql.nodes().next() {
+        Some(head) => {
+            head.container() == Container::Packed
+                && head.sz() <= sz_limit
+                && ql.count() <= count_limit as usize
+        }
+        None => false,
+    };
+    if !ok {
+        return Err(ql);
+    }
+    ql.into_single_listpack()
+}
+
+// ---------------------------------------------------------------------------------------
+// Read access
+// ---------------------------------------------------------------------------------------
+
+enum Repr<'a> {
+    Listpack(NonNull<u8>, PhantomData<&'a ()>),
+    Quicklist(QuicklistRef<'a>),
+}
+
+/// A read handle on a list. It never mutates: a quicklist is read through its frozen API.
+pub struct ListRef<'a> {
+    repr: Repr<'a>,
+}
+
+/// Counters of a quicklist for `DEBUG OBJECT`.
+#[derive(Clone, Copy, Debug)]
+pub struct QuicklistInfo {
+    pub nodes: usize,
+    pub count: usize,
+    pub fill: i32,
+    pub compressed: bool,
+    pub uncompressed_size: usize,
+}
+
+impl<'a> ListRef<'a> {
+    /// # Safety
+    /// `ptr` is the live value pointer of a list of encoding `enc`, valid and unmutated for
+    /// `'a`.
+    pub(crate) unsafe fn new(enc: Encoding, ptr: NonNull<u8>) -> Self {
+        let repr = match enc {
+            Encoding::Listpack => Repr::Listpack(ptr, PhantomData),
+            Encoding::Quicklist => {
+                // SAFETY: by the contract; the handle only reads.
+                Repr::Quicklist(unsafe { Quicklist::borrow_raw(ptr.as_ptr()) })
+            }
+            other => panic!("a list cannot have the {other:?} encoding"),
+        };
+        Self { repr }
+    }
+
+    pub fn encoding(&self) -> Encoding {
+        match self.repr {
+            Repr::Listpack(..) => Encoding::Listpack,
+            Repr::Quicklist(_) => Encoding::Quicklist,
+        }
+    }
+
+    // port of valkey-9.1.2 t_list.c:listTypeLength
+    pub fn len(&self) -> usize {
+        match &self.repr {
+            // SAFETY: a live listpack.
+            Repr::Listpack(p, _) => unsafe { lp::lp_length(p.as_ptr()) },
+            Repr::Quicklist(q) => q.count(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// O(1) bytes held by the list at the allocator's usable size.
+    pub fn alloc_bytes(&self) -> usize {
+        match &self.repr {
+            // SAFETY: a live listpack.
+            Repr::Listpack(p, _) => unsafe { lp::lp_alloc_bytes(p.as_ptr()) },
+            Repr::Quicklist(q) => q.alloc_bytes(),
+        }
+    }
+
+    /// The element at `index` (negative counts from the tail), or `None` out of range.
+    // port of valkey-9.1.2 t_list.c:listTypeInitIterator (lindexCommand)
+    pub fn get<'s>(&'s self, index: i64, scratch: &'s mut Scratch) -> Option<ListValue<'s>> {
+        match &self.repr {
+            Repr::Listpack(p, _) => {
+                // SAFETY: a live listpack; `lp_seek` returns null or a valid entry.
+                unsafe {
+                    let e = lp::lp_seek(p.as_ptr(), index);
+                    if e.is_null() {
+                        None
+                    } else {
+                        Some(lp::lp_value(e))
+                    }
+                }
+            }
+            Repr::Quicklist(q) => q.frozen_get(index, scratch),
+        }
+    }
+
+    /// Calls `f` for each element from index `start` (negative counts from the tail), moving
+    /// towards the tail, or towards the head when `reverse`, until `f` returns false or the
+    /// list ends. Reads only.
+    pub fn iterate<F: FnMut(ListValue<'_>) -> bool>(&self, start: i64, reverse: bool, mut f: F) {
+        match &self.repr {
+            Repr::Listpack(p, _) => {
+                let zl = p.as_ptr();
+                // SAFETY: a live listpack; every entry pointer comes from lp_seek/next/prev.
+                unsafe {
+                    let mut e = lp::lp_seek(zl, start);
+                    while !e.is_null() {
+                        if !f(lp::lp_value(e)) {
+                            return;
+                        }
+                        e = if reverse {
+                            lp::lp_prev(zl, e)
+                        } else {
+                            lp::lp_next(zl, e)
+                        };
+                    }
+                }
+            }
+            Repr::Quicklist(q) => {
+                let mut scratch = Scratch::new();
+                let direction = if reverse {
+                    Direction::StartTail
+                } else {
+                    Direction::StartHead
+                };
+                let Some(mut it) = q.frozen_iter_at_idx(direction, start, &mut scratch) else {
+                    return;
+                };
+                while let Some(v) = it.next() {
+                    if !f(v) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `count` elements starting at index `from`, towards the tail or (reverse) the head.
+    // port of valkey-9.1.2 t_list.c:addListListpackRangeReply
+    // port of valkey-9.1.2 t_list.c:addListQuicklistRangeReply
+    pub fn range<F: FnMut(ListValue<'_>)>(&self, from: i64, count: usize, reverse: bool, mut f: F) {
+        if count == 0 {
+            return;
+        }
+        let mut left = count;
+        self.iterate(from, reverse, |v| {
+            f(v);
+            left -= 1;
+            left > 0
+        });
+    }
+
+    /// Index of the first element equal to `s` scanning from the head, or from the tail when
+    /// `reverse` (the index is still counted from the head).
+    pub fn find(&self, s: &[u8], reverse: bool) -> Option<usize> {
+        let len = self.len();
+        let mut at = 0usize;
+        let mut found = None;
+        self.iterate(if reverse { -1 } else { 0 }, reverse, |v| {
+            if value_eq(v, s) {
+                found = Some(if reverse { len - at - 1 } else { at });
+                return false;
+            }
+            at += 1;
+            true
+        });
+        found
+    }
+
+    // port of valkey-9.1.2 t_list.c:listTypeTryConvertListpack
+    /// Whether adding `add_bytes` bytes in `add_len` elements would convert this listpack to a
+    /// quicklist (`quicklistNodeExceedsLimit`). False for a quicklist.
+    pub fn would_convert_growing(&self, add_bytes: usize, add_len: usize) -> bool {
+        match &self.repr {
+            Repr::Listpack(p, _) => {
+                // SAFETY: a live listpack.
+                let (bytes, count) =
+                    unsafe { (lp::lp_bytes(p.as_ptr()), lp::lp_length(p.as_ptr())) };
+                qlist::node_exceeds_limit(
+                    max_listpack_size(),
+                    bytes + add_bytes,
+                    (count + add_len) as u32,
+                )
+            }
+            Repr::Quicklist(_) => false,
+        }
+    }
+
+    // port of valkey-9.1.2 t_list.c:listTypeTryConvertQuicklist
+    /// Whether `listTypeTryConversion(o, LIST_CONV_SHRINKING)` would turn this quicklist into a
+    /// listpack. False for a listpack.
+    pub fn would_convert_shrinking(&self) -> bool {
+        let Repr::Quicklist(q) = &self.repr else {
+            return false;
+        };
+        if q.node_count() != 1 {
+            return false;
+        }
+        let (sz_limit, count_limit) = qlist::node_limit(max_listpack_size());
+        let (sz_limit, count_limit) = (sz_limit / 2, count_limit / 2);
+        match q.nodes().next() {
+            Some(head) => {
+                head.container() == Container::Packed
+                    && head.sz() <= sz_limit
+                    && q.count() <= count_limit as usize
+            }
+            None => false,
+        }
+    }
+
+    /// Counters of a quicklist (`None` for a listpack).
+    pub fn quicklist_info(&self) -> Option<QuicklistInfo> {
+        let Repr::Quicklist(q) = &self.repr else {
+            return None;
+        };
+        Some(QuicklistInfo {
+            nodes: q.node_count(),
+            count: q.count(),
+            fill: q.fill(),
+            compressed: q.compress_depth() != 0,
+            uncompressed_size: q.nodes().map(|n| n.sz()).sum(),
+        })
+    }
+
+    // port of valkey-9.1.2 object.c:objectComputeSize
+    /// The size `objectComputeSize` adds for the value object itself: the listpack block, or
+    /// the quicklist header plus the sampled average node (node struct and entry) times the
+    /// node count. Sizes are this implementation's real ones (32-byte nodes, 48-byte header).
+    pub fn memory_usage(&self, sample_size: usize) -> usize {
+        match &self.repr {
+            // SAFETY: a live listpack.
+            Repr::Listpack(p, _) => unsafe { lp::lp_alloc_bytes(p.as_ptr()) },
+            Repr::Quicklist(q) => {
+                let mut asize = qlist::header_alloc_bytes();
+                let (mut elesize, mut samples) = (0usize, 0usize);
+                for node in q.nodes() {
+                    elesize += qlist::node_alloc_bytes() + node.entry_alloc_bytes();
+                    samples += 1;
+                    if samples >= sample_size {
+                        break;
+                    }
+                }
+                if samples > 0 {
+                    asize += (elesize as f64 / samples as f64 * q.node_count() as f64) as usize;
+                }
+                asize
+            }
+        }
+    }
+
+    /// A frozen iterator over a quicklist (used by tests and the digest).
+    pub fn quicklist_iter<'s>(
+        &'s self,
+        direction: Direction,
+        scratch: &'s mut Scratch,
+    ) -> Option<FrozenIter<'s>> {
+        match &self.repr {
+            Repr::Quicklist(q) => Some(q.frozen_iter(direction, scratch)),
+            Repr::Listpack(..) => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Write access
+// ---------------------------------------------------------------------------------------
+
+/// Write access to a list, valid for the life of the handle. Obtained only through
+/// [`Db::write_object`], so the snapshot rule has been applied: the list is writable (cloned
+/// into a new entry, or recorded under its SNAP_CLAIM, when a snapshot had not visited it).
+/// Dropping it settles the database's byte count.
+pub struct ListWrite<'a> {
+    w: ObjWrite<'a>,
+}
+
+impl<'a> ListWrite<'a> {
+    pub(crate) fn new(w: ObjWrite<'a>) -> Self {
+        debug_assert_eq!(w.ty(), ObjType::List);
+        Self { w }
+    }
+
+    /// A read view of the list.
+    pub fn as_ref(&self) -> ListRef<'_> {
+        // SAFETY: the write handle owns the entry for its lifetime, `&self` excludes mutation
+        // for the view's.
+        unsafe { ListRef::new(self.w.enc(), self.w.value()) }
+    }
+
+    pub fn encoding(&self) -> Encoding {
+        self.w.enc()
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_ref().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn lp(&self) -> *mut u8 {
+        debug_assert_eq!(self.w.enc(), Encoding::Listpack);
+        self.w.value().as_ptr()
+    }
+
+    fn set_lp(&mut self, new: *mut u8) {
+        // A null result is an allocation failure (or a 4 GiB listpack); Valkey aborts.
+        let Some(new) = NonNull::new(new) else {
+            std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>());
+        };
+        if new != self.w.value() {
+            self.w.set_value(new);
+        }
+    }
+
+    fn qlm(&mut self) -> QuicklistMut<'_> {
+        self.w.assert_writable();
+        debug_assert_eq!(self.w.enc(), Encoding::Quicklist);
+        // SAFETY: the entry owns a live quicklist for the handle's life, writable (the
+        // snapshot rule ran), and the borrow of `self` excludes any other access.
+        unsafe { Quicklist::borrow_raw_mut(self.w.value().as_ptr()) }
+    }
+
+    // port of valkey-9.1.2 t_list.c:listTypeTryConvertListpack
+    /// `listTypeTryConversionAppend`: converts a listpack to a quicklist when `add_len`
+    /// elements of `add_bytes` bytes in total would exceed the listpack limits.
+    pub fn try_convert_growing(&mut self, add_bytes: usize, add_len: usize) {
+        if !self.as_ref().would_convert_growing(add_bytes, add_len) {
+            return;
+        }
+        self.w.assert_writable();
+        let zl = self.lp();
+        let mut ql = new_quicklist();
+        // SAFETY: `zl` is a live listpack that the quicklist takes ownership of (or that is
+        // freed here when empty); the entry is re-pointed at the quicklist right below.
+        unsafe {
+            if lp::lp_length(zl) > 0 {
+                ql.append_listpack(zl);
+            } else {
+                lp::lp_free(zl);
+            }
+            let raw = NonNull::new_unchecked(ql.into_raw());
+            self.w.adopt(Encoding::Quicklist, raw);
+        }
+    }
+
+    // port of valkey-9.1.2 t_list.c:listTypeTryConvertQuicklist
+    /// `listTypeTryConversion(o, LIST_CONV_SHRINKING)`: a quicklist that is one small node
+    /// (below half the limits) becomes a listpack again.
+    pub fn try_convert_shrinking(&mut self) {
+        if !self.as_ref().would_convert_shrinking() {
+            return;
+        }
+        self.w.assert_writable();
+        // SAFETY: the entry owns the quicklist; `into_single_listpack` takes the listpack out
+        // and releases the shell, so the entry is re-pointed at the listpack without freeing.
+        unsafe {
+            let ql = Quicklist::from_raw(self.w.value().as_ptr());
+            match ql.into_single_listpack() {
+                Ok(zl) => self.w.adopt(Encoding::Listpack, NonNull::new_unchecked(zl)),
+                Err(ql) => {
+                    let _ = ql.into_raw();
+                }
+            }
+        }
+    }
+
+    // port of valkey-9.1.2 t_list.c:listTypePush
+    /// Pushes `value` at the head or tail. The caller has validated the size.
+    pub fn push(&mut self, end: End, value: &[u8]) -> Result<(), ElementTooLarge> {
+        self.w.assert_writable();
+        match self.w.enc() {
+            Encoding::Quicklist => self.qlm().push(value, end),
+            _ => {
+                if value.len() >= MAX_ELEMENT_SIZE {
+                    return Err(ElementTooLarge);
+                }
+                // SAFETY: a live listpack; `value` is not part of it.
+                let new = unsafe {
+                    match end {
+                        End::Head => lp::lp_prepend(self.lp(), value),
+                        End::Tail => lp::lp_append(self.lp(), value),
+                    }
+                };
+                self.set_lp(new);
+                Ok(())
+            }
+        }
+    }
+
+    // port of valkey-9.1.2 t_list.c:listTypePop
+    /// Removes the head or tail element and returns `f` of it.
+    pub fn pop_with<R>(&mut self, end: End, f: impl FnOnce(ListValue<'_>) -> R) -> Option<R> {
+        self.w.assert_writable();
+        match self.w.enc() {
+            Encoding::Quicklist => self.qlm().pop_with(end, f),
+            _ => {
+                let zl = self.lp();
+                // SAFETY: a live listpack; the entry pointer comes from lp_first/last and is
+                // read before the delete.
+                unsafe {
+                    let p = match end {
+                        End::Head => lp::lp_first(zl),
+                        End::Tail => lp::lp_last(zl),
+                    };
+                    if p.is_null() {
+                        return None;
+                    }
+                    let r = f(lp::lp_value(p));
+                    let new = lp::lp_delete(zl, p, ptr::null_mut());
+                    self.set_lp(new);
+                    Some(r)
+                }
+            }
+        }
+    }
+
+    /// Removes the head or tail element and returns it as bytes.
+    pub fn pop(&mut self, end: End) -> Option<Vec<u8>> {
+        self.pop_with(end, value_to_vec)
+    }
+
+    // port of valkey-9.1.2 t_list.c:listTypeReplaceAtIndex
+    /// Replaces the element at `index` (negative counts from the tail). `Ok(false)` when out
+    /// of range, with nothing changed.
+    pub fn replace_at_index(&mut self, index: i64, value: &[u8]) -> Result<bool, ElementTooLarge> {
+        self.w.assert_writable();
+        match self.w.enc() {
+            Encoding::Quicklist => self.qlm().replace_at_index(index, value),
+            _ => {
+                if value.len() >= MAX_ELEMENT_SIZE {
+                    return Err(ElementTooLarge);
+                }
+                let zl = self.lp();
+                // SAFETY: a live listpack; `p` comes from lp_seek.
+                unsafe {
+                    let mut p = lp::lp_seek(zl, index);
+                    if p.is_null() {
+                        return Ok(false);
+                    }
+                    let new = lp::lp_replace(zl, &mut p, value);
+                    self.set_lp(new);
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    // port of valkey-9.1.2 t_list.c:listTypeInsert
+    /// Inserts `value` before or after the element at `index`, which must exist.
+    pub fn insert_at(&mut self, index: i64, value: &[u8], after: bool) -> Result<(), ElementTooLarge> {
+        self.w.assert_writable();
+        match self.w.enc() {
+            Encoding::Quicklist => {
+                let mut ql = self.qlm();
+                let mut it = ql
+                    .iter_entry_at_idx(index)
+                    .expect("the pivot index is in range");
+                if after {
+                    it.insert_after_current(value)
+                } else {
+                    it.insert_before_current(value)
+                }
+            }
+            _ => {
+                if value.len() >= MAX_ELEMENT_SIZE {
+                    return Err(ElementTooLarge);
+                }
+                let zl = self.lp();
+                // SAFETY: a live listpack; `p` comes from lp_seek; `value` is not part of it.
+                unsafe {
+                    let p = lp::lp_seek(zl, index);
+                    assert!(!p.is_null(), "the pivot index is in range");
+                    let new = lp::lp_insert_string(
+                        zl,
+                        value,
+                        p,
+                        if after { Where::After } else { Where::Before },
+                        ptr::null_mut(),
+                    );
+                    self.set_lp(new);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    // port of valkey-9.1.2 t_list.c:listTypeDelRange
+    /// Deletes up to `count` elements starting at `start` (negative counts from the tail).
+    pub fn del_range(&mut self, start: i64, count: i64) {
+        self.w.assert_writable();
+        match self.w.enc() {
+            Encoding::Quicklist => {
+                self.qlm().del_range(start, count);
+            }
+            _ => {
+                // SAFETY: a live listpack.
+                let new = unsafe { lp::lp_delete_range(self.lp(), start, count.max(0) as u64) };
+                self.set_lp(new);
+            }
+        }
+    }
+
+    // port of valkey-9.1.2 t_list.c:lremCommand
+    // port of valkey-9.1.2 t_list.c:listTypeDelete
+    /// Removes the elements equal to `s`, scanning from the head or (`from_tail`) the tail,
+    /// at most `limit` of them (0 for all). Returns how many were removed.
+    pub fn remove_equal(&mut self, s: &[u8], limit: usize, from_tail: bool) -> usize {
+        self.w.assert_writable();
+        let mut removed = 0usize;
+        match self.w.enc() {
+            Encoding::Quicklist => {
+                let mut ql = self.qlm();
+                let direction = if from_tail {
+                    Direction::StartTail
+                } else {
+                    Direction::StartHead
+                };
+                let start = if from_tail { -1 } else { 0 };
+                let Some(mut it) = ql.iter_at_idx(direction, start) else {
+                    return 0;
+                };
+                while it.next().is_some() {
+                    if it.compare_current(s) {
+                        it.del_current();
+                        removed += 1;
+                        if limit != 0 && removed == limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {
+                let mut zl = self.lp();
+                // The iterator of the listpack encoding always points at the entry after the
+                // current one in its direction (`li->lpi`).
+                // SAFETY: a live listpack; every pointer comes from lp_seek/next/prev/delete
+                // on the current block.
+                unsafe {
+                    let mut lpi = lp::lp_seek(zl, if from_tail { -1 } else { 0 });
+                    while !lpi.is_null() {
+                        let cur = lpi;
+                        lpi = if from_tail {
+                            lp::lp_prev(zl, lpi)
+                        } else {
+                            lp::lp_next(zl, lpi)
+                        };
+                        if !lp::lp_compare(cur, s) {
+                            continue;
+                        }
+                        let mut next = cur;
+                        let new = lp::lp_delete(zl, cur, &mut next);
+                        self.set_lp(new);
+                        zl = self.lp();
+                        // Update the position of the iterator depending on the direction.
+                        if !from_tail {
+                            lpi = next;
+                        } else if !next.is_null() {
+                            lpi = lp::lp_prev(zl, next);
+                        } else {
+                            // We deleted the last element: continue from the new last one.
+                            lpi = lp::lp_last(zl);
+                        }
+                        removed += 1;
+                        if limit != 0 && removed == limit {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    /// `quicklistRepr` / `lpRepr` text for `DEBUG QUICKLIST` and `DEBUG LISTPACK`.
+    pub fn repr(&mut self, full: bool) -> String {
+        match self.w.enc() {
+            Encoding::Quicklist => self.qlm().repr(full),
+            // SAFETY: a live listpack.
+            _ => unsafe { lp::lp_repr(self.lp()) },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Db access
+// ---------------------------------------------------------------------------------------
+
+/// The result of [`Db::lookup_list_unless_due`].
+pub enum ListLookup<'a> {
+    Missing,
+    /// The key's deadline has passed: the caller runs its own expiry path.
+    Due,
+    /// The key holds something that is not a list.
+    WrongType,
+    List(ListRef<'a>),
+}
+
+/// The result of [`Db::lookup_list_write_unless_due`].
+pub enum ListWriteLookup<'a> {
+    Missing,
+    Due,
+    WrongType,
+    List(ListWrite<'a>),
+}
+
+impl Db {
+    /// `lookupKey` for a list command, in one table probe: the key is missing, due, of
+    /// another type, or a list (read-only view). The LRU word is refreshed when `touch`.
+    // port of valkey-9.1.2 db.c:lookupKey (expireIfNeeded after the single dictFind)
+    pub fn lookup_list_unless_due(
+        &mut self,
+        key: &[u8],
+        touch: bool,
+        is_due: impl FnOnce(i64) -> bool,
+    ) -> ListLookup<'_> {
+        let Some(entry) = self.keys.get(key) else {
+            return ListLookup::Missing;
+        };
+        if entry.expire().is_some_and(is_due) {
+            return ListLookup::Due;
+        }
+        if touch {
+            entry.set_lru(crate::lru_clock(), self.lru_needs_cas());
+        }
+        if entry.obj_type() != ObjType::List {
+            return ListLookup::WrongType;
+        }
+        // SAFETY: `&mut self` keeps the entry live and unmutated while the view lives.
+        ListLookup::List(unsafe { ListRef::new(entry.encoding(), entry.value_ptr()) })
+    }
+
+    /// As [`Db::lookup_list_unless_due`] for a command that will write: the list comes back
+    /// as a write handle, with the snapshot rule applied (cloned or recorded when a snapshot
+    /// has not visited it yet). The LRU word is refreshed (`lookupKeyWrite`).
+    // port of valkey-9.1.2 db.c:lookupKeyWrite
+    pub fn lookup_list_write_unless_due(
+        &mut self,
+        key: &[u8],
+        is_due: impl FnOnce(i64) -> bool,
+    ) -> ListWriteLookup<'_> {
+        let Some(entry) = self.keys.get(key) else {
+            return ListWriteLookup::Missing;
+        };
+        if entry.expire().is_some_and(is_due) {
+            return ListWriteLookup::Due;
+        }
+        entry.set_lru(crate::lru_clock(), self.lru_needs_cas());
+        if entry.obj_type() != ObjType::List {
+            return ListWriteLookup::WrongType;
+        }
+        ListWriteLookup::List(ListWrite::new(self.write_entry(key, entry)))
+    }
+
+    /// A read view of the list at `key` with no expiry check and no LRU update (DEBUG,
+    /// digests, MEMORY USAGE).
+    pub fn list_ref(&mut self, key: &[u8]) -> Result<Option<ListRef<'_>>, WrongType> {
+        match self.keys.get(key) {
+            None => Ok(None),
+            Some(entry) if entry.obj_type() == ObjType::List => {
+                // SAFETY: as in `lookup_list_unless_due`.
+                Ok(Some(unsafe {
+                    ListRef::new(entry.encoding(), entry.value_ptr())
+                }))
+            }
+            Some(_) => Err(WrongType),
+        }
+    }
+
+    /// A write handle on the list at `key`, with the snapshot rule applied.
+    pub fn list_write(&mut self, key: &[u8]) -> Result<Option<ListWrite<'_>>, WrongType> {
+        match self.keys.get(key) {
+            None => Ok(None),
+            Some(entry) if entry.obj_type() == ObjType::List => {
+                Ok(Some(ListWrite::new(self.write_entry(key, entry))))
+            }
+            Some(_) => Err(WrongType),
+        }
+    }
+
+    /// Creates an empty list at `key`, which must not exist, with no expire
+    /// (`createListListpackObject` + `dbAdd`), and returns its write handle.
+    pub fn list_create(&mut self, key: &[u8]) -> ListWrite<'_> {
+        debug_assert!(self.keys.get(key).is_none());
+        let obj = new_list_object();
+        self.set_owned_object(key, obj, None);
+        self.list_write(key)
+            .expect("the key holds a list")
+            .expect("the key was just created")
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// A tiny helper for tests and tools
+// ---------------------------------------------------------------------------------------
+
+/// Builds a list object of the given elements in the encoding the configured limits give.
+pub fn list_object_of(elements: &[&[u8]]) -> OwnedObject {
+    let mut ql = new_quicklist();
+    for e in elements {
+        ql.push(e, End::Tail).expect("element within limits");
+    }
+    if ql.count() == 0 {
+        return new_list_object();
+    }
+    list_object_from_quicklist(ql)
+}

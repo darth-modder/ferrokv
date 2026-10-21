@@ -1,6 +1,9 @@
 mod entry;
 #[cfg(all(test, loom))]
 mod loom_tests;
+pub mod list;
+#[cfg(test)]
+mod list_tests;
 #[cfg(test)]
 mod object_tests;
 pub mod snapshot_stream;
@@ -23,7 +26,7 @@ pub use table::ResizePolicy;
 #[derive(Debug, PartialEq, Eq)]
 pub struct WrongType;
 
-pub use value::{ObjRef, ValueOps, register_value_ops};
+pub use value::{ObjRef, OwnedObject, ValueOps, register_value_ops};
 
 /// Sizes needed to report a string key's memory like Valkey's `objectComputeSize`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,6 +145,8 @@ pub enum Lookup {
     Missing,
     Due,
     Hit(Vec<u8>),
+    /// The key holds a value object (a list, ...) of this type, which has no string bytes.
+    Object(ObjType),
 }
 
 pub struct Db {
@@ -160,6 +165,7 @@ impl Db {
         Self::new_for_index(0)
     }
     fn new_for_index(db_index: u32) -> Self {
+        list::ensure_registered();
         Self {
             db_index,
             keys: HashTable::new(),
@@ -288,6 +294,9 @@ impl Db {
         if touch {
             entry.set_lru(lru_clock(), self.lru_needs_cas());
         }
+        if !entry.is_string() {
+            return Lookup::Object(entry.obj_type());
+        }
         Lookup::Hit(entry.value())
     }
     /// Prefetch stage 1 for a key about to be looked up; returns the hash for `prefetch_entry`.
@@ -298,8 +307,17 @@ impl Db {
     pub fn prefetch_entry(&self, hash: u64) {
         self.keys.prefetch_entry(hash)
     }
+    /// The string value of `key`. A value object has no string bytes: it reads as absent
+    /// here, so use [`Db::key_type`] or [`Db::contains`] to test for existence.
     pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
-        self.keys.get(key).map(EntryPtr::value)
+        self.keys
+            .get(key)
+            .filter(|e| e.is_string())
+            .map(EntryPtr::value)
+    }
+    /// Whether `key` exists, whatever its type.
+    pub fn contains(&mut self, key: &[u8]) -> bool {
+        self.keys.get(key).is_some()
     }
     /// The string value of `key`: `Ok(None)` for a missing key, and a [`WrongType`] error
     /// (not a panic) for a value object, which has no string bytes.
@@ -314,7 +332,7 @@ impl Db {
     pub fn get_touch(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         let entry = self.keys.get(key)?;
         entry.set_lru(lru_clock(), self.lru_needs_cas());
-        Some(entry.value())
+        entry.is_string().then(|| entry.value())
     }
     /// Test-only: refresh the LRU word of a string key, as a read does.
     #[cfg(all(test, feature = "snapshot-thread"))]
@@ -725,15 +743,80 @@ impl Db {
         if entry.is_string() {
             return None;
         }
+        Some(self.write_entry(key, entry))
+    }
+
+    /// [`Db::write_object`] for an entry already found by the caller (one table probe).
+    pub(crate) fn write_entry(&mut self, key: &[u8], entry: EntryPtr) -> ObjWrite<'_> {
         let entry = self.make_value_writable(key, entry);
         let before = entry.allocation_bytes();
         let epoch = self.frozen_epoch();
-        Some(ObjWrite {
+        ObjWrite {
             db: self,
             entry,
             before,
             epoch,
-        })
+        }
+    }
+
+    /// Installs `object` at `key`, replacing a value of any type, with the optional absolute
+    /// expire. The Db takes ownership of the object.
+    pub fn set_owned_object(&mut self, key: &[u8], object: OwnedObject, expire: Option<i64>) {
+        let (ty, enc, ptr) = object.into_parts();
+        // SAFETY: an `OwnedObject` is a live object of exactly the registered layout, owned by
+        // nobody else; ownership moves to the Db here.
+        unsafe { self.set_object(key, ty, enc, ptr, expire) };
+    }
+
+    /// A deep copy of the value object at `key` (`None` for a string or a missing key). Reads
+    /// the original only, so it is allowed on a value a snapshot has not visited.
+    pub fn dup_object(&mut self, key: &[u8]) -> Option<OwnedObject> {
+        let entry = self.keys.get(key)?;
+        if entry.is_string() {
+            return None;
+        }
+        let (ty, enc) = (entry.obj_type(), entry.encoding());
+        // SAFETY: `entry` is live; cloning only reads the object, which is either writable
+        // (the executor owns it) or frozen and read-only for everybody.
+        let copy = unsafe { value::ops_for(ty, enc).clone_value(entry.value_ptr()) };
+        // SAFETY: `clone_value` returns an independent object of the same layout.
+        Some(unsafe { OwnedObject::from_raw(ty, enc, copy) })
+    }
+
+    /// Removes the value object at `key` from the keyspace and returns it (`None` for a string
+    /// or a missing key): RENAME and MOVE of a non-string key. The object itself moves (no
+    /// copy) unless a snapshot has not visited it yet, in which case the snapshot reader
+    /// still needs the original and the caller gets a copy.
+    pub fn take_object(&mut self, key: &[u8]) -> Option<OwnedObject> {
+        let entry = self.keys.get(key)?;
+        if entry.is_string() {
+            return None;
+        }
+        let (ty, enc) = (entry.obj_type(), entry.encoding());
+        #[cfg(feature = "snapshot-thread")]
+        let frozen = self
+            .thread_snapshot
+            .as_ref()
+            .is_some_and(|s| entry.version() < s.epoch);
+        #[cfg(not(feature = "snapshot-thread"))]
+        let frozen = false;
+        let object = if frozen {
+            // SAFETY: as in `dup_object`; the original stays with the entry for the reader.
+            let copy = unsafe { value::ops_for(ty, enc).clone_value(entry.value_ptr()) };
+            // SAFETY: an independent object of the same layout.
+            unsafe { OwnedObject::from_raw(ty, enc, copy) }
+        } else {
+            // A legacy snapshot records the pre-image now; then nobody else reads the value.
+            self.record_before_write(entry, false, false);
+            let before = entry.allocation_bytes();
+            let ptr = entry.detach_value();
+            self.entry_bytes -= before - entry.allocation_bytes();
+            // SAFETY: the entry gave up its (live, writable) object to us.
+            unsafe { OwnedObject::from_raw(ty, enc, ptr) }
+        };
+        assert!(self.remove_entry(key));
+        self.debug_check_expires();
+        Some(object)
     }
 
     /// Test-only: a write handle with no snapshot preparation, to show that the frozen-value
@@ -1193,6 +1276,22 @@ impl ObjWrite<'_> {
         self.entry.set_value_ptr(value);
         // SAFETY: the entry owned `old`, which the registered ops of the old encoding free.
         unsafe { value::ops_for(self.entry.obj_type(), old_enc).free(old) };
+    }
+}
+impl ObjWrite<'_> {
+    /// Re-points the entry at an object of another encoding that took over the contents of
+    /// the old one (a listpack moved into a quicklist or back): unlike [`ObjWrite::convert`]
+    /// the old object is **not** freed, because the caller already moved or released it.
+    ///
+    /// # Safety
+    /// `value` is a live object of the layout registered for (this type, `enc`), owned by
+    /// nothing else, and the previous object is no longer owned by the entry (moved into
+    /// `value` or already freed).
+    pub unsafe fn adopt(&mut self, enc: Encoding, value: std::ptr::NonNull<u8>) {
+        self.assert_writable();
+        let _ = value::ops_for(self.entry.obj_type(), enc);
+        self.entry.set_encoding(enc);
+        self.entry.set_value_ptr(value);
     }
 }
 impl Drop for ObjWrite<'_> {

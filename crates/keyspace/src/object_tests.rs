@@ -49,8 +49,8 @@ fn header_layout_matches_the_adr_bit_table() {
     }
     // An object entry: type in bits 0-3, encoding in bits 4-7, the rest untouched.
     let mut db = db_with(b"obj", b"abc", Some(99));
-    assert_eq!(db.key_type(b"obj"), Some(ObjType::List));
-    assert_eq!(db.encoding(b"obj"), Some(Encoding::Listpack));
+    assert_eq!(db.key_type(b"obj"), Some(tv::TY));
+    assert_eq!(db.encoding(b"obj"), Some(tv::ENC));
     assert_eq!(db.expire(b"obj"), Some(99));
     assert_eq!(db.expire_count(), 1);
 }
@@ -157,7 +157,7 @@ fn overwrite_delete_and_expire_index_work_across_types() {
     assert_eq!(db.expire_count(), 0);
     // SAFETY: `tv::make` returns a live object of the registered layout.
     unsafe { db.set_object(b"k", tv::TY, tv::ENC, tv::make(b"xyz"), Some(60)) };
-    assert_eq!(db.key_type(b"k"), Some(ObjType::List));
+    assert_eq!(db.key_type(b"k"), Some(tv::TY));
     assert_eq!(db.expire_count(), 1);
     assert_eq!(payload_of(&mut db, b"k"), b"xyz");
     db.flush();
@@ -785,7 +785,7 @@ mod claim_proptest {
             let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
             for (kind, slot, byte, len) in ops {
                 let key = vec![b'k', b'0' + slot];
-                let is_object = db.key_type(&key) == Some(ObjType::List);
+                let is_object = db.key_type(&key) == Some(tv::TY);
                 match kind {
                     // Append to an object (clone or record-before-write, by size).
                     0 | 1 if is_object => {

@@ -1534,6 +1534,20 @@ pub unsafe fn lp_dup(lp: *mut u8) -> *mut u8 {
     }
 }
 
+/// A listpack block holding a copy of `bytes` (the bytes of a listpack read from an RDB file
+/// or a DUMP payload; the caller validates them with [`lp_validate_integrity`] first). The block
+/// is sized like `zmalloc(len)` in `rdbGenericLoadStringObject`. Null on OOM.
+pub fn lp_from_bytes(bytes: &[u8]) -> *mut u8 {
+    // SAFETY: `lp_malloc` returns a block of at least `bytes.len()` bytes when non-null.
+    unsafe {
+        let lp = lp_malloc(bytes.len().max(LP_HDR_SIZE + 1));
+        if !lp.is_null() {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), lp, bytes.len());
+        }
+        lp
+    }
+}
+
 /// Port of valkey-9.1.2 listpack.c:lpEstimateBytesRepeatedInteger.
 pub fn lp_estimate_bytes_repeated_integer(lval: i64, rep: u64) -> usize {
     // port of valkey-9.1.2 listpack.c:lpEstimateBytesRepeatedInteger

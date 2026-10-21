@@ -333,6 +333,7 @@ name = "keyspace"
 version = "0.1.0"
 dependencies = [
  "alloc-acct",
+ "encodings",
  "hashbrown",
  "hdrhistogram",
  "keyspace",

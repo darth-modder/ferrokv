@@ -8,11 +8,11 @@ rust-version.workspace = true
 [features]
 default = []
 # jemalloc with background purge thread (Valkey default); jemalloc-nobg is for ablation.
-jemalloc = ["alloc-acct/jemalloc-bg"]
+jemalloc = ["alloc-acct/jemalloc-bg", "encodings/jemalloc"]
 jemalloc-nobg = ["alloc-acct/jemalloc"]
 # Ablation only: disable the incremental MADV_DONTNEED of rehashed old-table pages.
 no-dismiss = []
-mimalloc = ["alloc-acct/mimalloc"]
+mimalloc = ["alloc-acct/mimalloc", "encodings/mimalloc"]
 # Test-only fault-injection hooks on StreamHandle; enabled for this crate's own tests via
 # the self dev-dependency below, never in a normal build.
 test-hooks = []
@@ -20,6 +20,7 @@ snapshot-thread = []
 
 [dependencies]
 alloc-acct = { path = "../alloc-acct" }
+encodings = { path = "../encodings" }
 platform = { path = "../platform" }
 hashbrown = "0.17"
 libc = "0.2"
