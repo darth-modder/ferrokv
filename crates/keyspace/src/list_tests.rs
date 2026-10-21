@@ -35,13 +35,10 @@ impl Drop for Config<'_> {
 
 fn contents(db: &mut Db, key: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    db.list_ref(key)
-        .unwrap()
-        .unwrap()
-        .iterate(0, false, |v| {
-            out.push(value_to_vec(v));
-            true
-        });
+    db.list_ref(key).unwrap().unwrap().iterate(0, false, |v| {
+        out.push(value_to_vec(v));
+        true
+    });
     out
 }
 
@@ -119,16 +116,39 @@ fn a_config_change_applies_to_new_lists_only() {
     let mut db = Db::new();
     let items: Vec<Vec<u8>> = (0..9).map(|i| vec![b'a' + i; 3]).collect();
     push_all(&mut db, b"old", &items, End::Tail);
-    let before = db.list_ref(b"old").unwrap().unwrap().quicklist_info().unwrap();
+    let before = db
+        .list_ref(b"old")
+        .unwrap()
+        .unwrap()
+        .quicklist_info()
+        .unwrap();
     assert_eq!((before.fill, before.nodes), (4, 3));
     set_max_listpack_size(2);
     list::set_compress_depth(1);
     push_all(&mut db, b"old", &[b"zzz".to_vec()], End::Tail);
     push_all(&mut db, b"new", &items, End::Tail);
-    let old = db.list_ref(b"old").unwrap().unwrap().quicklist_info().unwrap();
-    let new = db.list_ref(b"new").unwrap().unwrap().quicklist_info().unwrap();
-    assert_eq!((old.fill, old.compressed), (4, false), "a live list keeps its fill");
-    assert_eq!((new.fill, new.compressed), (2, true), "a new list takes the config");
+    let old = db
+        .list_ref(b"old")
+        .unwrap()
+        .unwrap()
+        .quicklist_info()
+        .unwrap();
+    let new = db
+        .list_ref(b"new")
+        .unwrap()
+        .unwrap()
+        .quicklist_info()
+        .unwrap();
+    assert_eq!(
+        (old.fill, old.compressed),
+        (4, false),
+        "a live list keeps its fill"
+    );
+    assert_eq!(
+        (new.fill, new.compressed),
+        (2, true),
+        "a new list takes the config"
+    );
     check_counter(&db);
 }
 
@@ -148,9 +168,7 @@ fn rdb_body_of_a_listpack_is_a_one_node_quicklist() {
     unsafe {
         let copy = encodings::listpack::lp_from_bytes(&body[3..]);
         assert!(encodings::listpack::lp_validate_integrity(
-            copy,
-            lp_len,
-            None
+            copy, lp_len, None
         ));
         assert_eq!(encodings::listpack::lp_length(copy), 2);
         encodings::listpack::lp_free(copy);
@@ -163,7 +181,12 @@ fn rdb_body_of_a_quicklist_writes_compressed_nodes_from_their_lzf_form() {
     let mut db = Db::new();
     let items: Vec<Vec<u8>> = (0..9).map(|_| vec![b'q'; 4000]).collect();
     push_all(&mut db, b"l", &items, End::Tail);
-    let info = db.list_ref(b"l").unwrap().unwrap().quicklist_info().unwrap();
+    let info = db
+        .list_ref(b"l")
+        .unwrap()
+        .unwrap()
+        .quicklist_info()
+        .unwrap();
     assert!(info.nodes >= 4 && info.compressed);
     let obj = db.object(b"l").unwrap();
     let mut body = Vec::new();
@@ -255,20 +278,47 @@ fn remove_equal_follows_the_listpack_and_quicklist_iterators() {
     for fill in [-2, 3] {
         let _cfg = Config::set(fill, 0);
         let mut db = Db::new();
-        let items: Vec<Vec<u8>> = "a b a c a d a e a".split(' ').map(|s| s.as_bytes().to_vec()).collect();
+        let items: Vec<Vec<u8>> = "a b a c a d a e a"
+            .split(' ')
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
         push_all(&mut db, b"l", &items, End::Tail);
         let enc = db.encoding(b"l").unwrap();
         assert_eq!(enc == Encoding::Listpack, fill == -2);
         // From the head, two of them.
-        assert_eq!(db.list_write(b"l").unwrap().unwrap().remove_equal(b"a", 2, false), 2);
+        assert_eq!(
+            db.list_write(b"l")
+                .unwrap()
+                .unwrap()
+                .remove_equal(b"a", 2, false),
+            2
+        );
         assert_eq!(contents(&mut db, b"l").concat(), b"bcadaea");
         // From the tail, one.
-        assert_eq!(db.list_write(b"l").unwrap().unwrap().remove_equal(b"a", 1, true), 1);
+        assert_eq!(
+            db.list_write(b"l")
+                .unwrap()
+                .unwrap()
+                .remove_equal(b"a", 1, true),
+            1
+        );
         assert_eq!(contents(&mut db, b"l").concat(), b"bcadae");
         // All of them.
-        assert_eq!(db.list_write(b"l").unwrap().unwrap().remove_equal(b"a", 0, false), 2);
+        assert_eq!(
+            db.list_write(b"l")
+                .unwrap()
+                .unwrap()
+                .remove_equal(b"a", 0, false),
+            2
+        );
         assert_eq!(contents(&mut db, b"l").concat(), b"bcde");
-        assert_eq!(db.list_write(b"l").unwrap().unwrap().remove_equal(b"zz", 0, true), 0);
+        assert_eq!(
+            db.list_write(b"l")
+                .unwrap()
+                .unwrap()
+                .remove_equal(b"zz", 0, true),
+            0
+        );
         check_counter(&db);
     }
 }
@@ -436,7 +486,10 @@ fn apply_real(db: &mut Db, op: &Op) {
             w.try_convert_shrinking();
         }
         Op::Shrink => {
-            db.list_write(b"l").unwrap().unwrap().try_convert_shrinking();
+            db.list_write(b"l")
+                .unwrap()
+                .unwrap()
+                .try_convert_shrinking();
         }
     }
 }

@@ -274,6 +274,8 @@ pub(super) fn run() -> io::Result<()> {
     }
     if appendonly {
         server.aof = Some(Aof::open(&aof_options, &mut server)?);
+    } else {
+        server.load_startup_rdb()?;
     }
     let mut listener = TcpListener::bind(addr)?;
     let mut poll = Poll::new()?;

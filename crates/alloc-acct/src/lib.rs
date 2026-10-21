@@ -181,6 +181,17 @@ pub fn jemalloc_background_thread() -> Option<bool> {
 
 pub struct AccountedAllocator;
 
+// With the `global` feature this crate installs the allocator itself, so a binary that
+// enables a size-class allocator cannot forget it (the listpack queries the size class of a
+// live block, which is undefined behaviour on a block from another allocator) and cannot
+// install a second one (that is a link error).
+#[cfg(feature = "global")]
+#[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
+compile_error!("the `global` feature needs the `jemalloc` or `mimalloc` feature");
+#[cfg(feature = "global")]
+#[global_allocator]
+static GLOBAL: AccountedAllocator = AccountedAllocator;
+
 #[cfg(feature = "jemalloc")]
 const INNER: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[cfg(all(not(feature = "jemalloc"), feature = "mimalloc"))]

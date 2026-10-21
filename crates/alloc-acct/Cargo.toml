@@ -9,6 +9,9 @@ default = []
 jemalloc-bg = ["jemalloc", "tikv-jemalloc-sys/background_threads"]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-sys", "tikv-jemalloc-sys/disable_cache_oblivious"]
 mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
+# Declares AccountedAllocator as the binary's #[global_allocator] (needs jemalloc or mimalloc).
+# A second #[global_allocator] anywhere in the final binary is then a link error.
+global = []
 
 [dependencies]
 tikv-jemallocator = { version = "0.6", optional = true }

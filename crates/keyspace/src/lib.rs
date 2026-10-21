@@ -1,9 +1,9 @@
 mod entry;
-#[cfg(all(test, loom))]
-mod loom_tests;
 pub mod list;
 #[cfg(test)]
 mod list_tests;
+#[cfg(all(test, loom))]
+mod loom_tests;
 #[cfg(test)]
 mod object_tests;
 pub mod snapshot_stream;

@@ -23,6 +23,8 @@ const OPCODE_EXPIRETIME: u8 = 253;
 const OPCODE_SELECTDB: u8 = 254;
 const OPCODE_EOF: u8 = 255;
 const TYPE_STRING: u8 = 0;
+const TYPE_LIST: u8 = 1;
+const TYPE_LIST_QUICKLIST_2: u8 = 18;
 
 // port of valkey-9.1.2 rdb.h:RDB_VERSION and the foreign range
 const RDB_VERSION: u32 = 80;
@@ -57,6 +59,10 @@ pub(super) enum LoadError {
 /// A loaded value, before it is placed in the keyspace.
 pub(super) enum Loaded {
     Str(Vec<u8>),
+    /// A list object, in the encoding `listTypeTryConversion(LIST_CONV_AUTO)` leaves it.
+    List(keyspace::OwnedObject),
+    /// An empty collection (`goto emptykey`): the key is skipped, not an error.
+    Skip,
 }
 
 struct Input<R> {
@@ -163,10 +169,72 @@ impl<R: Read> Input<R> {
 fn load_object<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadError> {
     match code {
         TYPE_STRING => Ok(Loaded::Str(input.string()?)),
+        TYPE_LIST | TYPE_LIST_QUICKLIST_2 => load_list(code, input),
         other => Err(LoadError::Failed(format!(
             "RDB type {other} cannot be loaded by this build yet"
         ))),
     }
+}
+
+// port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_LIST, RDB_TYPE_LIST_QUICKLIST_2)
+fn load_list<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadError> {
+    use keyspace::list::{End, MAX_ELEMENT_SIZE, NODE_CONTAINER_PACKED, NODE_CONTAINER_PLAIN};
+    let corrupt = |what: &str| LoadError::Failed(what.to_string());
+    // `rdbLoadLen(rdb, NULL)`: an encoded length is read as its 6-bit value.
+    let len = input.len()?.0;
+    if len == 0 {
+        return Ok(Loaded::Skip);
+    }
+    let mut ql = keyspace::list::new_quicklist();
+    if code == TYPE_LIST {
+        // The old format: every element on its own.
+        for _ in 0..len {
+            let element = input.string()?;
+            if ql.push(&element, End::Tail).is_err() {
+                return Err(corrupt("List element too large"));
+            }
+        }
+    } else {
+        let mut container = NODE_CONTAINER_PACKED;
+        for _ in 0..len {
+            container = input.len()?.0;
+            if container != NODE_CONTAINER_PACKED && container != NODE_CONTAINER_PLAIN {
+                return Err(corrupt("Quicklist integrity check failed."));
+            }
+            let data = input.string()?;
+            if data.is_empty() {
+                return Err(corrupt("Quicklist node is empty"));
+            }
+            if container == NODE_CONTAINER_PLAIN {
+                // An element of 4 GiB - 1 MiB or more cannot be a node of this quicklist.
+                if data.len() >= MAX_ELEMENT_SIZE {
+                    return Err(corrupt("Quicklist plain node is too large"));
+                }
+                ql.append_plain_node(data.into_boxed_slice())
+                    .map_err(|_| corrupt("Quicklist plain node is too large"))?;
+                continue;
+            }
+            // Empty listpacks are skipped silently; an all-empty list fails below as an
+            // empty key.
+            keyspace::list::append_packed_node(&mut ql, &data).map_err(corrupt)?;
+        }
+        let _ = container;
+    }
+    if ql.count() == 0 {
+        return Ok(Loaded::Skip);
+    }
+    Ok(Loaded::List(keyspace::list::list_object_from_quicklist(ql)))
+}
+
+/// Loads the object of a DUMP payload (type byte, body, footer) as `rdbLoadObject` does for
+/// RESTORE. The reader sees the whole payload, footer included, as Valkey's does.
+pub(super) fn load_dump_object(payload: &[u8]) -> Result<Loaded, LoadError> {
+    let mut input = Input {
+        inner: payload,
+        crc: 0,
+    };
+    let code = input.byte()?;
+    load_object(code, &mut input)
 }
 
 // port of valkey-9.1.2 rdb.h:rdbIsForeignVersion
@@ -311,6 +379,11 @@ impl Server {
                 _ => {
                     let key = input.string()?;
                     let value = load_object(code, input)?;
+                    if matches!(value, Loaded::Skip) {
+                        // An empty collection: skipped like Valkey's RDB_LOAD_ERR_EMPTY_KEY.
+                        expire = None;
+                        continue;
+                    }
                     if expire.is_some_and(|at| at < now) {
                         stats.expired += 1;
                     } else {
@@ -324,6 +397,8 @@ impl Server {
                         }
                         match value {
                             Loaded::Str(bytes) => db.set(&key, &bytes, expire),
+                            Loaded::List(object) => db.set_owned_object(&key, object, expire),
+                            Loaded::Skip => unreachable!("skipped above"),
                         }
                         if exists {
                             // A MERGE overwrite replaces the key whatever it was: its fixture
@@ -351,6 +426,39 @@ impl Server {
             }
         }
         Ok(stats)
+    }
+
+    /// Loads `dir/dbfilename` when the server starts and no AOF is used, as Valkey's `loadDataFromDisk`
+    /// does. A missing file is an empty dataset; an unreadable or corrupt one is a fatal error.
+    // port of valkey-9.1.2 server.c:loadDataFromDisk
+    pub(super) fn load_startup_rdb(&mut self) -> std::io::Result<()> {
+        let path = self.rdb_path();
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let started = std::time::Instant::now();
+        match self.load_rdb(
+            std::io::BufReader::with_capacity(1 << 20, file),
+            LoadOptions::default(),
+        ) {
+            Ok(stats) => {
+                self.rdb_last_load = stats;
+                eprintln!(
+                    "DB loaded from disk: {:.3} seconds ({} keys, {} expired)",
+                    started.elapsed().as_secs_f64(),
+                    stats.loaded,
+                    stats.expired
+                );
+                Ok(())
+            }
+            Err(LoadError::Incompatible(message) | LoadError::Failed(message)) => {
+                Err(std::io::Error::other(format!(
+                    "Fatal error loading the DB, check server logs. Exiting. ({message})"
+                )))
+            }
+        }
     }
 
     fn config_is_yes(&self, name: &[u8]) -> bool {
@@ -565,13 +673,13 @@ mod tests {
                 Err(LoadError::Incompatible(_))
             ));
         }
-        // A list is not loadable yet.
+        // The ziplist-based quicklist (type 14) is not loadable.
         let mut list = b"VALKEY080".to_vec();
-        list.push(18);
+        list.push(14);
         rdb_raw_string(&mut list, b"l");
         assert!(matches!(
             Server::new().load_rdb(&list[..], LoadOptions::default()),
-            Err(LoadError::Failed(m)) if m.contains("type 18")
+            Err(LoadError::Failed(m)) if m.contains("type 14")
         ));
         let bytes = rdb(&[(0, None, b"a", b"1")]);
         let mut server = Server::new();

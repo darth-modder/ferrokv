@@ -33,6 +33,25 @@ pub(super) fn xor_string_digest(digest: &mut [u8; 20], value: &[u8], has_expire:
     }
 }
 
+/// The OBJ_LIST type number `xorObjectDigest` mixes in.
+const OBJ_LIST: u32 = 1;
+
+// port of valkey-9.1.2 debug.c:xorObjectDigest (OBJ_LIST)
+pub(super) fn xor_list_digest(
+    digest: &mut [u8; 20],
+    list: &keyspace::list::ListRef<'_>,
+    has_expire: bool,
+) {
+    mix_digest(digest, &OBJ_LIST.to_be_bytes());
+    list.iterate(0, false, |v| {
+        mix_digest(digest, &keyspace::list::value_to_vec(v));
+        true
+    });
+    if has_expire {
+        xor_digest(digest, b"!!expire!!");
+    }
+}
+
 pub(super) fn hex(digest: &[u8; 20]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -44,9 +63,18 @@ impl Server {
     pub(super) fn digest_value(&mut self, db: u32, key: &[u8]) -> Result<[u8; 20], NotString> {
         let mut digest = [0u8; 20];
         let database = self.store.db(db).expect("database index");
-        if let Some(value) = database.get_string(key).map_err(|_| NotString)? {
-            let has_expire = database.expire(key).is_some();
-            xor_string_digest(&mut digest, &value, has_expire);
+        let has_expire = database.expire(key).is_some();
+        match database.key_type(key) {
+            None => {}
+            Some(keyspace::ObjType::List) => {
+                let list = database.list_ref(key).ok().flatten().expect("a list");
+                xor_list_digest(&mut digest, &list, has_expire);
+            }
+            Some(keyspace::ObjType::String) => {
+                let value = database.get_string(key).map_err(|_| NotString)?;
+                xor_string_digest(&mut digest, &value.expect("a string"), has_expire);
+            }
+            Some(_) => return Err(NotString),
         }
         Ok(digest)
     }
@@ -72,12 +100,16 @@ impl Server {
             for key in keys {
                 let mut digest = [0u8; 20];
                 mix_digest(&mut digest, &key);
-                let value = db
-                    .get_string(&key)
-                    .map_err(|_| NotString)?
-                    .expect("scanned key exists");
                 let has_expire = db.expire(&key).is_some();
-                xor_string_digest(&mut digest, &value, has_expire);
+                if let Ok(Some(list)) = db.list_ref(&key) {
+                    xor_list_digest(&mut digest, &list, has_expire);
+                } else {
+                    let value = db
+                        .get_string(&key)
+                        .map_err(|_| NotString)?
+                        .expect("scanned key exists");
+                    xor_string_digest(&mut digest, &value, has_expire);
+                }
                 xor_digest(&mut fin, &digest);
             }
         }

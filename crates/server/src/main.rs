@@ -12,6 +12,7 @@ mod config;
 mod digest;
 mod expiry;
 mod info;
+mod list_cmds;
 mod network;
 mod notify;
 mod propagation;
@@ -23,7 +24,6 @@ mod snapshot;
 
 use command_table::{CommandInfo, CommandName, lookup_command_info};
 use keyspace::KvStore;
-use keyspace::snapshot_stream::rdb_length;
 use keyspace::{Encoding, SdsState, StrKind};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token};
@@ -35,7 +35,7 @@ use resp::{Command, Decoder};
 use rustc_apfloat::ieee::X87DoubleExtended;
 use rustc_apfloat::{Category, Float, Round};
 use sds_model::Sds;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -87,7 +87,6 @@ struct CommandStats {
 }
 #[derive(Clone)]
 enum NativeCollection {
-    List(VecDeque<Vec<u8>>),
     Set(HashSet<Vec<u8>>),
     Hash(HashMap<Vec<u8>, Vec<u8>>),
 }
@@ -397,123 +396,11 @@ fn format_long_double(value: X87DoubleExtended) -> String {
     trim_float_zeros(rounded.to_plain_string())
 }
 
-fn lzf_compress(input: &[u8]) -> Vec<u8> {
-    if input.len() < 3 {
-        return Vec::new();
-    }
-    const HLOG: u32 = 16;
-    const MAX_OFF: usize = 1 << 13;
-    const MAX_REF: usize = (1 << 8) + (1 << 3);
-    let mut table = vec![None; 1 << HLOG];
-    let mut output = vec![0];
-    let mut literals = 0usize;
-    let mut pos = 0usize;
-    let mut hash = (u32::from(input[0]) << 8) | u32::from(input[1]);
-    while pos < input.len() - 2 {
-        hash = hash.wrapping_shl(8) | u32::from(input[pos + 2]);
-        let slot =
-            ((hash >> (24 - HLOG)).wrapping_sub(hash.wrapping_mul(5)) & ((1 << HLOG) - 1)) as usize;
-        let reference = table[slot].replace(pos);
-        if let Some(reference) = reference.filter(|reference| {
-            *reference > 0
-                && pos - *reference - 1 < MAX_OFF
-                && input[*reference..*reference + 3] == input[pos..pos + 3]
-        }) {
-            let offset = pos - reference - 1;
-            let max_len = (input.len() - pos - 2).min(MAX_REF);
-            let mut match_len = 2;
-            if max_len > 16 {
-                let mut mismatch = false;
-                for _ in 0..16 {
-                    match_len += 1;
-                    if input[reference + match_len] != input[pos + match_len] {
-                        mismatch = true;
-                        break;
-                    }
-                }
-                if !mismatch {
-                    match_len += 1;
-                    while match_len < max_len
-                        && input[reference + match_len] == input[pos + match_len]
-                    {
-                        match_len += 1;
-                    }
-                }
-            } else {
-                match_len += 1;
-                while match_len < max_len && input[reference + match_len] == input[pos + match_len]
-                {
-                    match_len += 1;
-                }
-            }
-            if literals != 0 {
-                let literal_control = output.len() - literals - 1;
-                output[literal_control] = (literals - 1) as u8;
-            } else {
-                output.pop();
-            }
-            let encoded_len = match_len - 2;
-            if encoded_len < 7 {
-                output.push(((offset >> 8) as u8) + ((encoded_len as u8) << 5));
-            } else {
-                output.push(((offset >> 8) as u8) + (7 << 5));
-                output.push((encoded_len - 7) as u8);
-            }
-            output.push(offset as u8);
-            literals = 0;
-            output.push(0);
-            pos += match_len;
-            if pos < input.len() - 2 {
-                // Valkey builds LZF with VERY_FAST enabled: seed the two
-                // overlapping hash positions before resuming at the next byte.
-                let first_seed = pos - 2;
-                hash = (u32::from(input[first_seed]) << 8) | u32::from(input[first_seed + 1]);
-                hash = hash.wrapping_shl(8) | u32::from(input[first_seed + 2]);
-                let first_slot = (((hash >> (24 - HLOG)).wrapping_sub(hash.wrapping_mul(5)))
-                    & ((1 << HLOG) - 1)) as usize;
-                table[first_slot] = Some(first_seed);
-
-                let second_seed = pos - 1;
-                hash = hash.wrapping_shl(8) | u32::from(input[second_seed + 2]);
-                let second_slot = (((hash >> (24 - HLOG)).wrapping_sub(hash.wrapping_mul(5)))
-                    & ((1 << HLOG) - 1)) as usize;
-                table[second_slot] = Some(second_seed);
-            }
-        } else {
-            output.push(input[pos]);
-            literals += 1;
-            pos += 1;
-            if literals == 32 {
-                let literal_control = output.len() - literals - 1;
-                output[literal_control] = 31;
-                literals = 0;
-                output.push(0);
-            }
-        }
-    }
-    while pos < input.len() {
-        output.push(input[pos]);
-        literals += 1;
-        pos += 1;
-        if literals == 32 && pos < input.len() {
-            let literal_control = output.len() - literals - 1;
-            output[literal_control] = 31;
-            literals = 0;
-            output.push(0);
-        }
-    }
-    if literals != 0 {
-        let literal_control = output.len() - literals - 1;
-        output[literal_control] = (literals - 1) as u8;
-    } else if output.last() == Some(&0) {
-        output.pop();
-    }
-    output
-}
-
+// port of valkey-9.1.2 rdb.c:rdbLoadLzfStringObject (the decompression is encodings::lzf)
+/// Decompresses `input` to exactly `expected` bytes, or `None`. The claimed length is bounded
+/// by the largest possible LZF expansion (88:1) and by the protocol limit before anything is
+/// allocated, and the allocation itself is fallible.
 fn lzf_decompress(input: &[u8], expected: usize) -> Option<Vec<u8>> {
-    // LZF backreferences can expand at most 88:1 (264 output bytes for
-    // three encoded bytes). Keep a little room for the initial literal.
     if expected > PROTO_MAX_BULK_LEN || expected > input.len().checked_mul(90)?.saturating_add(1) {
         return None;
     }
@@ -522,80 +409,27 @@ fn lzf_decompress(input: &[u8], expected: usize) -> Option<Vec<u8>> {
     }
     let mut output = Vec::new();
     output.try_reserve_exact(expected).ok()?;
-    let mut pos = 0;
-    while pos < input.len() {
-        let control = usize::from(*input.get(pos)?);
-        pos += 1;
-        if control < 32 {
-            let length = control + 1;
-            let end = pos.checked_add(length)?;
-            if output.len().checked_add(length)? > expected {
-                return None;
-            }
-            output.extend_from_slice(input.get(pos..end)?);
-            pos += length;
-        } else {
-            let mut length = control >> 5;
-            let offset_high = (control & 0x1f) << 8;
-            if length == 7 {
-                length += usize::from(*input.get(pos)?);
-                pos += 1;
-            }
-            let offset = offset_high + usize::from(*input.get(pos)?) + 1;
-            pos += 1;
-            let reference = output.len().checked_sub(offset)?;
-            let length = length.checked_add(2)?;
-            if output.len().checked_add(length)? > expected {
-                return None;
-            }
-            for index in 0..length {
-                let byte = *output.get(reference + index)?;
-                output.push(byte);
-            }
-        }
+    output.resize(expected, 0);
+    match encodings::lzf::decompress(input, &mut output) {
+        Ok(written) if written == expected => Some(output),
+        _ => None,
     }
-    (output.len() == expected).then_some(output)
 }
 
-fn rdb_string_payload(value: &[u8]) -> Vec<u8> {
-    let mut payload = vec![0]; // RDB_TYPE_STRING.
-    if value.len() <= 11 {
-        if let Some(integer) = string2ll(value) {
-            if let Ok(integer) = i8::try_from(integer) {
-                payload.extend_from_slice(&[0xc0, integer as u8]);
-            } else if let Ok(integer) = i16::try_from(integer) {
-                payload.push(0xc1);
-                payload.extend_from_slice(&integer.to_le_bytes());
-            } else if let Ok(integer) = i32::try_from(integer) {
-                payload.push(0xc2);
-                payload.extend_from_slice(&integer.to_le_bytes());
-            } else {
-                rdb_length(&mut payload, value.len());
-                payload.extend_from_slice(value);
-            }
-        } else {
-            rdb_length(&mut payload, value.len());
-            payload.extend_from_slice(value);
-        }
-    } else if value.len() > 20 {
-        let compressed = lzf_compress(value);
-        if !compressed.is_empty() && compressed.len() < value.len() - 4 {
-            payload.push(0xc3); // RDB_ENCVAL | RDB_ENC_LZF.
-            rdb_length(&mut payload, compressed.len());
-            rdb_length(&mut payload, value.len());
-            payload.extend_from_slice(&compressed);
-        } else {
-            rdb_length(&mut payload, value.len());
-            payload.extend_from_slice(value);
-        }
-    } else {
-        rdb_length(&mut payload, value.len());
-        payload.extend_from_slice(value);
-    }
+/// The footer every DUMP payload ends with: the RDB version (2 bytes, little endian) and the
+/// CRC64 of everything before it.
+// port of valkey-9.1.2 cluster.c:createDumpPayload
+fn finish_dump_payload(mut payload: Vec<u8>) -> Vec<u8> {
     payload.extend_from_slice(&80u16.to_le_bytes());
     let checksum = keyspace::snapshot_stream::crc64(0, &payload);
     payload.extend_from_slice(&checksum.to_le_bytes());
     payload
+}
+
+fn rdb_string_payload(value: &[u8]) -> Vec<u8> {
+    let mut payload = vec![0]; // RDB_TYPE_STRING.
+    keyspace::snapshot_stream::rdb_raw_string_dump(&mut payload, value, true);
+    finish_dump_payload(payload)
 }
 
 fn rdb_load_string(data: &[u8]) -> Option<Vec<u8>> {

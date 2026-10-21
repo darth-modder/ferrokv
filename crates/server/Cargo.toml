@@ -10,6 +10,8 @@ bigdecimal = "0.4"
 num-bigint = "0.4"
 rustc_apfloat = "0.2.3"
 keyspace = { path = "../keyspace" }
+encodings = { path = "../encodings" }
+alloc-acct = { path = "../alloc-acct" }
 platform = { path = "../platform" }
 resp = { path = "../resp" }
 mio = { version = "1", features = ["os-poll", "net"] }
@@ -17,3 +19,6 @@ mio = { version = "1", features = ["os-poll", "net"] }
 [features]
 snapshot-thread = ["keyspace/snapshot-thread"]
 negctl = []
+# The server's global allocator is alloc-acct's AccountedAllocator over jemalloc or mimalloc.
+jemalloc = ["keyspace/jemalloc", "alloc-acct/global"]
+mimalloc = ["keyspace/mimalloc", "alloc-acct/global"]

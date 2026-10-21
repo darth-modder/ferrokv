@@ -233,6 +233,12 @@ const DEFS: &[Def] = &[
         immutable: false,
     },
     Def {
+        name: "list-compress-depth",
+        alias: None,
+        kind: Kind::Int(0, i32::MAX as i64),
+        immutable: false,
+    },
+    Def {
         name: "zset-max-listpack-entries",
         alias: Some("zset-max-ziplist-entries"),
         kind: Kind::Int(0, i64::MAX),
@@ -352,7 +358,7 @@ fn keyspace_events_flags_to_string(flags: u32) -> Vec<u8> {
 }
 
 // port of valkey-9.1.2 util.c:memtoull (the unit suffixes of memory parameters)
-fn memtoull(value: &[u8]) -> Option<u64> {
+pub(super) fn memtoull(value: &[u8]) -> Option<u64> {
     let text = std::str::from_utf8(value).ok()?;
     let digits_end = text
         .find(|c: char| !c.is_ascii_digit())
@@ -535,6 +541,23 @@ impl Server {
         {
             self.snapshot_min_duty_pct = pct as u64;
         }
+        // port of valkey-9.1.2 config.c:standardConfig (list-max-listpack-size and
+        // list-compress-depth are plain ints read when a list is created or converted):
+        // they apply to new lists only, a live list keeps the fill and depth it was built with.
+        if let Some(fill) = self
+            .config
+            .get(b"list-max-listpack-size".as_slice())
+            .and_then(|v| i64v(v))
+        {
+            keyspace::list::set_max_listpack_size(fill as i32);
+        }
+        if let Some(depth) = self
+            .config
+            .get(b"list-compress-depth".as_slice())
+            .and_then(|v| i64v(v))
+        {
+            keyspace::list::set_compress_depth(depth as i32);
+        }
         // port of valkey-9.1.2 config.c:setConfigNotifyKeyspaceEventsOption (the parsed flags are cached
         // so that a write's `notifyKeyspaceEvent` is one mask test)
         self.notify_flags = self
@@ -593,6 +616,16 @@ impl Server {
                 let Some(parsed) = memtoull(value) else {
                     return Err("argument must be a memory value".to_string());
                 };
+                // A list element must stay below 4 GiB - 1 MiB (the quicklist's node size is
+                // 32 bits), so the bulk length is capped there: a larger value is refused.
+                if def.name == "proto-max-bulk-len"
+                    && parsed >= keyspace::list::MAX_ELEMENT_SIZE as u64
+                {
+                    return Err(format!(
+                        "argument must be between {min} and {} inclusive",
+                        keyspace::list::MAX_ELEMENT_SIZE - 1
+                    ));
+                }
                 if parsed < min {
                     return Err(format!(
                         "argument must be between {min} and {} inclusive",

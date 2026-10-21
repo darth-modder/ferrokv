@@ -23,10 +23,10 @@ use crate::snapshot_stream::{rdb_length, rdb_lzf_blob, rdb_raw_string_dump};
 use crate::value::{OwnedObject, ValueOps, register_value_ops};
 use crate::{Db, ObjWrite, WrongType};
 use encodings::listpack::{self as lp, Where};
+pub use encodings::listpack::{Value as ListValue, string2ll};
 use encodings::quicklist::{
     self as qlist, Container, Direction, FrozenIter, NodeEncoding, QuicklistMut, QuicklistRef,
 };
-pub use encodings::listpack::{Value as ListValue, string2ll};
 pub use encodings::quicklist::{ElementTooLarge, End, MAX_ELEMENT_SIZE, Quicklist, Scratch};
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
@@ -90,7 +90,8 @@ unsafe impl ValueOps for ListpackOps {
     unsafe fn clone_value(&self, value: NonNull<u8>) -> NonNull<u8> {
         // SAFETY: `value` is a live listpack (trait contract).
         let copy = unsafe { lp::lp_dup(value.as_ptr()) };
-        NonNull::new(copy).unwrap_or_else(|| std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>()))
+        NonNull::new(copy)
+            .unwrap_or_else(|| std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>()))
     }
     unsafe fn free(&self, value: NonNull<u8>) {
         // SAFETY: `value` is a live listpack owned by the caller.
@@ -701,7 +702,12 @@ impl<'a> ListWrite<'a> {
 
     // port of valkey-9.1.2 t_list.c:listTypeInsert
     /// Inserts `value` before or after the element at `index`, which must exist.
-    pub fn insert_at(&mut self, index: i64, value: &[u8], after: bool) -> Result<(), ElementTooLarge> {
+    pub fn insert_at(
+        &mut self,
+        index: i64,
+        value: &[u8],
+        after: bool,
+    ) -> Result<(), ElementTooLarge> {
         self.w.assert_writable();
         match self.w.enc() {
             Encoding::Quicklist => {
@@ -957,4 +963,35 @@ pub fn list_object_of(elements: &[&[u8]]) -> OwnedObject {
         return new_list_object();
     }
     list_object_from_quicklist(ql)
+}
+
+// port of valkey-9.1.2 rdb.c:rdbLoadObject (the packed-node branch of RDB_TYPE_LIST_QUICKLIST_2)
+/// Appends the listpack `data` (read from an RDB file or a DUMP payload, so untrusted) to `ql`
+/// as a packed node. The listpack is validated first (`lpValidateIntegrity`); an empty one is
+/// skipped (`Ok(false)`); one with more than 65535 entries, whose node could not count them, is
+/// refused, like any corrupt one.
+pub fn append_packed_node(ql: &mut Quicklist, data: &[u8]) -> Result<bool, &'static str> {
+    let zl = lp::lp_from_bytes(data);
+    if zl.is_null() {
+        return Err("Out of memory loading a quicklist node");
+    }
+    // SAFETY: `zl` is a fresh block holding a copy of `data`, readable for its length; it is
+    // freed here unless the quicklist takes ownership at the end.
+    unsafe {
+        if !lp::lp_validate_integrity(zl, data.len(), None) {
+            lp::lp_free(zl);
+            return Err("Listpack integrity check failed.");
+        }
+        let entries = lp::lp_length(zl);
+        if entries == 0 {
+            lp::lp_free(zl);
+            return Ok(false);
+        }
+        if entries > MAX_NODE_ENTRIES {
+            lp::lp_free(zl);
+            return Err("Quicklist node has too many entries");
+        }
+        ql.append_listpack(zl);
+    }
+    Ok(true)
 }
