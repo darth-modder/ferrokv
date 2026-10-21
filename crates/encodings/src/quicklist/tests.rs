@@ -245,6 +245,10 @@ fn elements_of_4gib_are_refused() {
 #[test]
 fn every_mutator_refuses_an_element_of_4gib_and_leaves_the_list_unchanged() {
     let _g = guard();
+    // Touches about 8 GiB (the buffer and its clone): a memory-capped host sets this to skip it.
+    if std::env::var_os("FERROKV_SKIP_4GIB_TESTS").is_some() {
+        return;
+    }
     let huge = vec![0u8; MAX_ELEMENT_SIZE];
     for fill in [-2, 4] {
         let mut ql = Quicklist::new(fill, 1);
