@@ -9,12 +9,12 @@ use std::sync::{Mutex, MutexGuard};
 /// `list-max-listpack-size` and `list-compress-depth` are process-wide, like Valkey's server
 /// globals, so tests that change them run one at a time and restore them.
 static CONFIG: Mutex<()> = Mutex::new(());
-struct Config<'a> {
+pub(crate) struct Config<'a> {
     _guard: MutexGuard<'a, ()>,
     saved: (i32, i32, bool),
 }
 impl Config<'_> {
-    fn set(fill: i32, compress: i32) -> Self {
+    pub(crate) fn set(fill: i32, compress: i32) -> Self {
         let guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
         let saved = (max_listpack_size(), list::compress_depth(), true);
         set_max_listpack_size(fill);
@@ -56,7 +56,7 @@ fn check_counter(db: &Db) {
     );
 }
 
-fn push_all(db: &mut Db, key: &[u8], elements: &[Vec<u8>], end: End) {
+pub(crate) fn push_all(db: &mut Db, key: &[u8], elements: &[Vec<u8>], end: End) {
     let add: usize = elements.iter().map(Vec::len).sum();
     if !db.contains(key) {
         drop(db.list_create(key));

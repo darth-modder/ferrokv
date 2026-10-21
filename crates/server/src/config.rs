@@ -60,6 +60,14 @@ const DEFS: &[Def] = &[
         kind: Kind::String,
         immutable: false,
     },
+    // port of valkey-9.1.2 config.c:standardConfig (save): accepted and stored; FerroKV has no
+    // save points, BGSAVE and SAVE are explicit.
+    Def {
+        name: "save",
+        alias: None,
+        kind: Kind::String,
+        immutable: false,
+    },
     Def {
         name: "dbfilename",
         alias: None,

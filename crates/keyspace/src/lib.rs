@@ -1,5 +1,7 @@
 mod entry;
 pub mod list;
+#[cfg(all(test, feature = "snapshot-thread"))]
+mod list_snapshot_tests;
 #[cfg(test)]
 mod list_tests;
 #[cfg(all(test, loom))]

@@ -89,6 +89,7 @@ impl Server {
                 (b"hash-max-listpack-entries".to_vec(), b"512".to_vec()),
                 (b"list-max-listpack-size".to_vec(), b"-2".to_vec()),
                 (b"list-compress-depth".to_vec(), b"0".to_vec()),
+                (b"save".to_vec(), Vec::new()),
                 (b"zset-max-listpack-entries".to_vec(), b"128".to_vec()),
             ]),
             fixture_types: HashMap::new(),
