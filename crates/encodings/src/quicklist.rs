@@ -1335,16 +1335,24 @@ impl Quicklist {
     ///
     /// # Safety
     /// `zl` is a live, valid, non-empty listpack made by the `listpack` module, not used
-    /// elsewhere afterwards.
+    /// elsewhere afterwards, and holds at most 65535 entries (the node's count is 16 bits;
+    /// a longer listpack would silently lose its count, so this function panics instead of
+    /// truncating it. Callers that read untrusted data, such as RESTORE or RDB loading, must
+    /// check `lp_length` themselves first and report a corrupt payload.)
     pub unsafe fn append_listpack(&mut self, zl: *mut u8) {
         // port of valkey-9.1.2 quicklist.c:quicklistAppendListpack
         self.assert_mutable();
         // SAFETY: by the contract; `h` is live.
         unsafe {
+            let len = lp::lp_length(zl);
+            assert!(
+                len <= B_COUNT_MASK as usize,
+                "quicklist: listpack with more than 65535 entries"
+            );
             let h = self.hp();
             let node = create_node(h);
             set_new_entry(h, node, zl);
-            n_set_count(node, lp::lp_length(zl) as u32);
+            n_set_count(node, len as u32);
             (*node).sz = lp::lp_bytes(zl) as u32;
             insert_node(h, (*h).tail, node, true);
             (*h).count += n_count(node) as usize;

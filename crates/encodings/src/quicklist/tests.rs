@@ -238,6 +238,40 @@ fn elements_of_4gib_are_refused() {
 }
 
 #[test]
+fn append_listpack_rejects_more_than_65535_entries() {
+    let _g = guard();
+    let build = |n: usize| unsafe {
+        let mut zl = lp::lp_new(0);
+        for _ in 0..n {
+            zl = lp::lp_append(zl, b"x");
+        }
+        zl
+    };
+    // The boundary is accepted.
+    let mut ql = Quicklist::new(-2, 0);
+    // SAFETY: a fresh, valid listpack of 65535 entries, handed over once.
+    unsafe { ql.append_listpack(build(65535)) };
+    assert_eq!(ql.count(), 65535);
+    ql.check_invariants();
+    // 65537 entries: refused, and the list is unchanged. The listpack is ours to free.
+    let zl = build(65537);
+    let zp = zl as usize;
+    let p = std::panic::AssertUnwindSafe(&mut ql);
+    let r = std::panic::catch_unwind(move || {
+        let p = p;
+        // SAFETY: valid listpack; the call panics before taking it over.
+        unsafe { p.0.append_listpack(zl) }
+    });
+    assert!(r.is_err());
+    assert_eq!(ql.count(), 65535);
+    assert_eq!(ql.node_count(), 1);
+    ql.check_invariants();
+    // SAFETY: the rejected listpack was not taken over (the panic comes before that), so it is
+    // still ours to free.
+    unsafe { lp::lp_free(zp as *mut u8) };
+}
+
+#[test]
 fn plain_nodes_compress_in_the_interior() {
     let _g = guard();
     let mut ql = Quicklist::new(4, 1);
