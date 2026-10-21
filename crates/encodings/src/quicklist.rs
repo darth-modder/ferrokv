@@ -1002,11 +1002,15 @@ pub struct Quicklist {
     h: NonNull<Header>,
 }
 
-// SAFETY: a Quicklist owns its nodes exclusively; all `&self` methods only read (the frozen
-// API decompresses into caller-owned scratch), so sharing `&Quicklist` across threads is sound,
-// as is moving it.
+// SAFETY: a Quicklist owns its nodes exclusively and has no shared state, so moving it to
+// another thread is sound.
 unsafe impl Send for Quicklist {}
-// SAFETY: see above; the only interior-mutable field is an `AtomicBool`.
+// SAFETY: sharing `&Quicklist` is sound only because of this invariant: EVERY `&self` method
+// is read-only on the nodes, links and counters (the frozen API decompresses into
+// caller-owned scratch, never into a node). The only interior-mutable field is the debug
+// `frozen` `AtomicBool`, whose accesses are atomic. Each `&self` method carries an
+// `// INVARIANT:` note; a new `&self` method must not write through the header or a node,
+// or this impl becomes unsound.
 unsafe impl Sync for Quicklist {}
 
 impl Drop for Quicklist {
@@ -1083,12 +1087,14 @@ impl Quicklist {
 
     #[inline(always)]
     fn hp(&self) -> *mut Header {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         self.h.as_ptr()
     }
 
     /// Panics when the debug "frozen" flag is set (every mutating call starts with this).
     #[inline(always)]
     fn assert_mutable(&self) {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: the header is live while `self` is.
         let frozen = unsafe { (*self.hp()).frozen.load(Ordering::Relaxed) };
         assert!(
@@ -1100,11 +1106,13 @@ impl Quicklist {
     /// Debug flag (ADR-0007 section 3): while set, every mutating call, and creating an
     /// [`Iter`], panics. Reads through the frozen API are always allowed.
     pub fn set_frozen(&self, frozen: bool) {
+        // INVARIANT: &self method; the only write is an atomic store to the `frozen` flag.
         // SAFETY: the header is live; the flag is atomic.
         unsafe { (*self.hp()).frozen.store(frozen, Ordering::Relaxed) }
     }
 
     pub fn is_frozen(&self) -> bool {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: the header is live.
         unsafe { (*self.hp()).frozen.load(Ordering::Relaxed) }
     }
@@ -1168,17 +1176,20 @@ impl Quicklist {
     }
 
     pub fn fill(&self) -> i32 {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: live header.
         unsafe { (*self.hp()).fill as i32 }
     }
 
     pub fn compress_depth(&self) -> i32 {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: live header.
         unsafe { (*self.hp()).compress as i32 }
     }
 
     /// Port of valkey-9.1.2 quicklist.c:quicklistCount: the total number of entries.
     pub fn count(&self) -> usize {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // port of valkey-9.1.2 quicklist.c:quicklistCount
         // SAFETY: live header.
         unsafe { (*self.hp()).count }
@@ -1186,12 +1197,14 @@ impl Quicklist {
 
     /// The number of nodes (`quicklist->len`).
     pub fn node_count(&self) -> usize {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: live header.
         unsafe { (*self.hp()).len }
     }
 
     /// O(1) bytes held by the list: header, nodes and entries, at the allocator's usable size.
     pub fn alloc_bytes(&self) -> usize {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: live header.
         unsafe { (*self.hp()).alloc }
     }
@@ -1199,6 +1212,7 @@ impl Quicklist {
     /// O(nodes) recomputation of [`Quicklist::alloc_bytes`] from the structure (an audit for
     /// tests and DEBUG commands).
     pub fn recount_alloc_bytes(&self) -> usize {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: live list; read-only walk.
         unsafe {
             let mut total = usable(Layout::new::<Header>());
@@ -1214,6 +1228,7 @@ impl Quicklist {
     /// Checks the structural invariants (links, counts, head/tail uncompressed, the byte
     /// counter); panics with a message on a violation. For tests and DEBUG.
     pub fn check_invariants(&self) {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: live list; read-only walk.
         unsafe {
             let h = self.hp();
@@ -1599,6 +1614,7 @@ impl Quicklist {
     /// Port of valkey-9.1.2 quicklist.c:quicklistDup. The original is not modified (a compressed
     /// node is copied as compressed data), so this is allowed on a frozen list.
     pub fn dup(&self) -> Quicklist {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // port of valkey-9.1.2 quicklist.c:quicklistDup
         // SAFETY: read-only walk of `self`; every node of `copy` is built here.
         unsafe {
@@ -1728,6 +1744,7 @@ impl Quicklist {
         direction: Direction,
         scratch: &'a mut Scratch,
     ) -> FrozenIter<'a> {
+        // INVARIANT: &self method; read-only (decompresses only into `scratch`).
         // SAFETY: `h` is live; the iterator only reads.
         unsafe {
             let h = self.hp();
@@ -1747,6 +1764,7 @@ impl Quicklist {
         idx: i64,
         scratch: &'a mut Scratch,
     ) -> Option<FrozenIter<'a>> {
+        // INVARIANT: &self method; read-only (decompresses only into `scratch`).
         // SAFETY: as in `frozen_iter`.
         unsafe {
             let h = self.hp();
@@ -1757,6 +1775,7 @@ impl Quicklist {
 
     /// The element at `idx` (negative counts from the tail), read without mutation.
     pub fn frozen_get<'a>(&'a self, idx: i64, scratch: &'a mut Scratch) -> Option<Value<'a>> {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         let mut it = self.frozen_iter_at_idx(Direction::StartTail, idx, scratch)?;
         // SAFETY: the value borrows the scratch buffer or a node, both of which outlive 'a;
         // `FrozenIter` is consumed here so no later `next` can invalidate it.
@@ -1766,6 +1785,7 @@ impl Quicklist {
 
     /// Iterates over the nodes (head to tail) without decompressing anything.
     pub fn nodes(&self) -> NodeViews<'_> {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: live header.
         NodeViews {
             node: unsafe { (*self.hp()).head },
@@ -1985,15 +2005,18 @@ impl<'a> Iter<'a> {
 
     /// The offset of the current entry inside its node (negative counts from the node's end).
     pub fn current_offset(&self) -> i64 {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         self.offset
     }
 
     fn assert_current(&self) {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         assert!(self.have, "quicklist iterator has no current entry");
     }
 
     /// Port of valkey-9.1.2 quicklist.c:quicklistCompare: compares the current entry with `s`.
     pub fn compare_current(&self, s: &[u8]) -> bool {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // port of valkey-9.1.2 quicklist.c:quicklistCompare
         self.assert_current();
         // SAFETY: the current entry is valid (`have`).
@@ -2494,6 +2517,7 @@ pub struct NodeView<'a> {
 
 impl NodeView<'_> {
     pub fn container(&self) -> Container {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: the node is live for the view's lifetime.
         if unsafe { is_plain(self.node) } {
             Container::Plain
@@ -2502,6 +2526,7 @@ impl NodeView<'_> {
         }
     }
     pub fn encoding(&self) -> NodeEncoding {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: as above.
         if unsafe { is_lzf(self.node) } {
             NodeEncoding::Lzf
@@ -2511,17 +2536,20 @@ impl NodeView<'_> {
     }
     /// Number of entries in the node.
     pub fn count(&self) -> usize {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: as above.
         unsafe { n_count(self.node) as usize }
     }
     /// The node's `sz`: uncompressed size in bytes (a freshly replaced packed node can carry
     /// the size of its element until it is next modified; see the module docs).
     pub fn sz(&self) -> usize {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: as above.
         unsafe { (*self.node).sz as usize }
     }
     /// `recompress` / `attempted_compress` / `dont_compress` flags (for tests and DEBUG).
     pub fn flags(&self) -> (bool, bool, bool) {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: as above.
         unsafe {
             (
@@ -2534,6 +2562,7 @@ impl NodeView<'_> {
     /// The stored bytes: the listpack (header to EOF) or the plain element for a raw node, the
     /// LZF data (`quicklistGetLzf`) for a compressed one.
     pub fn stored(&self) -> &[u8] {
+        // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: a raw packed entry holds `lp_bytes` bytes, a raw plain entry `sz`, a
         // compressed entry `8 + lzf_len`; all live while the list is borrowed.
         unsafe {
