@@ -257,16 +257,6 @@ unsafe fn lzf_len(entry: *const u8) -> usize {
     unsafe { (entry as *const usize).read() }
 }
 
-/// Usable bytes of one node struct (32, a size class of every supported allocator).
-pub fn node_alloc_bytes() -> usize {
-    usable(Layout::new::<Node>())
-}
-
-/// Usable bytes of the list header (48).
-pub fn header_alloc_bytes() -> usize {
-    usable(Layout::new::<Header>())
-}
-
 /// Bytes charged for `n`'s entry (0 when it has none).
 unsafe fn entry_bytes(n: *mut Node) -> usize {
     // SAFETY: `n` is a live node whose `entry`, when non-null, matches its encoding/container.
@@ -2645,13 +2635,6 @@ impl NodeView<'_> {
         // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: as above.
         unsafe { (*self.node).sz as usize }
-    }
-    /// Bytes the node's entry holds at the allocator's usable size (what the list's byte
-    /// counter charges for it); 0 for a node without an entry.
-    pub fn entry_alloc_bytes(&self) -> usize {
-        // INVARIANT: &self method; read-only (no write to any node, link or counter).
-        // SAFETY: as above.
-        unsafe { entry_bytes(self.node) }
     }
     /// `recompress` / `attempted_compress` / `dont_compress` flags (for tests and DEBUG).
     pub fn flags(&self) -> (bool, bool, bool) {

@@ -1259,7 +1259,7 @@ fn into_single_listpack_takes_the_listpack_out_and_keeps_the_counters_exact() {
     for i in 0..6 {
         many.push_tail(format!("e{i}").as_bytes()).unwrap();
     }
-    let many = many.into_single_listpack().err().expect("three nodes");
+    let many = many.into_single_listpack().expect_err("three nodes");
     assert_eq!(many.count(), 6);
     many.check_invariants();
     let empty = Quicklist::create();

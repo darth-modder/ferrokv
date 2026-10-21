@@ -82,11 +82,13 @@ citations exist yet, so no row is `yes`.)
   pre-command data in that case; FerroKV keeps the old file on disk.
 - **FLUSHALL with save params** saves synchronously in Valkey (`db.c:814-818`). FerroKV has
   no `save` configuration yet, so this is not ported (P1, with the `save` config).
-- **Quicklist node and header sizes.** A node is 32 bytes and the header 48 (`sz` is 32 bits), where
-  Valkey's are 40 and 40, so `MEMORY USAGE` of a quicklist list follows `objectComputeSize`
-  with FerroKV's real sizes and is smaller than Valkey's. Elements of 4 GiB - 1 MiB or more are
-  refused (`proto-max-bulk-len` cannot be set that high, and a push of one is an error), so
-  Valkey's `large-memory` list tests skip themselves.
+- **Quicklist node and header sizes.** A FerroKV node is 32 bytes and the header 48 (`sz` is 32
+  bits), where Valkey's are 40 and 40. `MEMORY USAGE` of a list still reports what
+  `objectComputeSize` gives in Valkey (Valkey's struct sizes and the reference build's jemalloc
+  size classes, computed from the sizes), so it is comparable; the real footprint is
+  `used_memory`. Elements of 4 GiB - 1 MiB or more are refused (`proto-max-bulk-len` cannot be
+  set that high, and a push of one is an error), so Valkey's `large-memory` list tests skip
+  themselves.
 - **RDB list types.** `RDB_TYPE_LIST` and `RDB_TYPE_LIST_QUICKLIST_2` load; the ziplist-based
   `RDB_TYPE_LIST_ZIPLIST` and `RDB_TYPE_LIST_QUICKLIST` (Redis 6 and older) do not.
 - **HELLO** answers `HELLO 2` only (RESP3 is refused with NOPROTO).

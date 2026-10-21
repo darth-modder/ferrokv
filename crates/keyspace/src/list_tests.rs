@@ -339,18 +339,28 @@ fn integer_entries_compare_by_canonical_text() {
 }
 
 #[test]
-fn memory_usage_counts_the_header_and_the_sampled_nodes() {
+fn memory_usage_follows_object_compute_size_with_valkeys_struct_sizes() {
     let _cfg = Config::set(4, 0);
     let mut db = Db::new();
+    // A listpack list: the block at its size class (7 + 3 * 3 bytes, class 16).
+    push_all(
+        &mut db,
+        b"lp",
+        &[b"a".to_vec(), b"b".to_vec(), b"c".to_vec()],
+        End::Tail,
+    );
+    assert_eq!(db.list_ref(b"lp").unwrap().unwrap().memory_usage(5), 16);
+    // A quicklist of 3 alike nodes: sizeof(quicklist) 40 + 3 * (40 + class(entry)).
     let items: Vec<Vec<u8>> = (0..12).map(|_| vec![b'm'; 10]).collect();
     push_all(&mut db, b"l", &items, End::Tail);
     let r = db.list_ref(b"l").unwrap().unwrap();
     let info = r.quicklist_info().unwrap();
     assert_eq!(info.nodes, 3);
-    let exact = r.alloc_bytes();
-    let sampled = r.memory_usage(5);
-    // Every node is alike, so the sample (3 of 3 nodes) reproduces the counter's total.
-    assert_eq!(sampled, exact);
+    // Each node: 7 + 4 * 11 = 51 bytes, class 56.
+    assert_eq!(r.memory_usage(5), 40 + 3 * (40 + 56));
+    // A sample of one node gives the same, because the nodes are alike.
+    assert_eq!(r.memory_usage(1), 40 + 3 * (40 + 56));
+    assert!(r.alloc_bytes() > 0, "the real byte counter is separate");
 }
 
 #[derive(Clone, Debug)]

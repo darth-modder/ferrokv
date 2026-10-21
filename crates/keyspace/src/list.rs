@@ -477,18 +477,32 @@ impl<'a> ListRef<'a> {
     }
 
     // port of valkey-9.1.2 object.c:objectComputeSize
-    /// The size `objectComputeSize` adds for the value object itself: the listpack block, or
-    /// the quicklist header plus the sampled average node (node struct and entry) times the
-    /// node count. Sizes are this implementation's real ones (32-byte nodes, 48-byte header).
+    /// The size `objectComputeSize` adds for the value object itself, as Valkey would report it
+    /// (`MEMORY USAGE` is a documented estimate, and this keeps it comparable): the listpack
+    /// block at its jemalloc size class, or, for a quicklist, `sizeof(quicklist)` (40) plus the
+    /// sampled average over `sample_size` nodes of `sizeof(quicklistNode)` (40) and the size
+    /// class of the node's entry, times the node count. The classes are the reference build's
+    /// (8-byte quantum), computed from the sizes, not read from this process's allocator, and
+    /// the struct sizes are Valkey's: FerroKV's own nodes are 32 bytes and its header 48, see
+    /// [`ListRef::alloc_bytes`] for the real figure.
     pub fn memory_usage(&self, sample_size: usize) -> usize {
+        // sizeof(quicklist) and sizeof(quicklistNode) of valkey-9.1.2.
+        const SIZEOF_QUICKLIST: usize = 40;
+        const SIZEOF_QUICKLIST_NODE: usize = 40;
+        // sizeof(quicklistLZF): the length word before the compressed bytes.
+        const SIZEOF_QUICKLIST_LZF: usize = 8;
         match &self.repr {
             // SAFETY: a live listpack.
-            Repr::Listpack(p, _) => unsafe { lp::lp_alloc_bytes(p.as_ptr()) },
+            Repr::Listpack(p, _) => crate::size_class(unsafe { lp::lp_bytes(p.as_ptr()) }),
             Repr::Quicklist(q) => {
-                let mut asize = qlist::header_alloc_bytes();
+                let mut asize = SIZEOF_QUICKLIST;
                 let (mut elesize, mut samples) = (0usize, 0usize);
                 for node in q.nodes() {
-                    elesize += qlist::node_alloc_bytes() + node.entry_alloc_bytes();
+                    let entry = match node.encoding() {
+                        NodeEncoding::Lzf => SIZEOF_QUICKLIST_LZF + node.stored().len(),
+                        NodeEncoding::Raw => node.stored().len(),
+                    };
+                    elesize += SIZEOF_QUICKLIST_NODE + crate::size_class(entry);
                     samples += 1;
                     if samples >= sample_size {
                         break;

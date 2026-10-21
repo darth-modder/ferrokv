@@ -54,9 +54,8 @@ fn touch(db: &mut Db, key: &[u8], kind: u8, byte: u8) {
         }
         4 => {
             if let Some(mut w) = db.list_write(key).unwrap() {
-                let first = w.as_ref().find(&vec![byte; 7], false);
-                let _ = first;
-                w.remove_equal(&vec![byte.wrapping_add(1); 7], 1, true);
+                let _ = w.as_ref().find(&[byte; 7], false);
+                w.remove_equal(&[byte.wrapping_add(1); 7], 1, true);
             }
         }
         5 => {
@@ -74,7 +73,7 @@ fn touch(db: &mut Db, key: &[u8], kind: u8, byte: u8) {
         }
         _ => {
             if let Some(mut w) = db.list_write(key).unwrap() {
-                let _ = w.replace_at_index(0, &vec![byte; 11]);
+                let _ = w.replace_at_index(0, &[byte; 11]);
             }
         }
     }
