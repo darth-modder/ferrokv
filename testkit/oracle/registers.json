@@ -7,8 +7,8 @@
   },
   "known_open": {
     "differential": {
-      "_why": "p0-7-complete (2354670) measured twice with this exact config (artifacts/p1-0/oracle-main*): INFO 418 and COVERAGE_FAILURE 323 both times. (The pre-P0-7 p0-6b run showed INFO 399.) Both are the P1-deferred cascade (no real list/hash/set).",
-      "INFO": 418, "COVERAGE_FAILURE": 323
+      "_why": "p1-1c-2 (real lists), measured twice with this exact config (artifacts/p1-1c2/oracle1 and oracle2): INFO 353 and COVERAGE_FAILURE 323 both times. INFO was 418 at p0-7-complete (2354670): the list part of the P1-deferred cascade is gone, what remains is the hash and set fixtures. Every list label of p1_deferred is deleted too: MEMORY USAGE, DUMP and OBJECT ENCODING of a list match Valkey exactly now.",
+      "INFO": 353, "COVERAGE_FAILURE": 323
     },
     "replay": {}
   },
@@ -21,5 +21,5 @@
   "exemptions": ["CLIENT_LIST_volatile", "TIME_clock", "INFO_volatile", "RANDOMKEY_choice", "KEYS_order", "SCAN_page"],
   "identity": ["server.executable", "server.ferrokv_version", "server.gcc_version", "server.redis_build_id", "server.redis_git_sha1", "server.rustc_version", "server.server_name", "server.redis_git_dirty", "memory.mem_allocator"],
   "expected_stubs": ["COMMAND DOCS", "COMMAND INFO", "COMMAND", "COMMAND COUNT", "FUNCTION LIST"],
-  "p1_deferred": ["MEMORY USAGE:set", "MEMORY USAGE:list", "MEMORY USAGE:hash", "MEMORY USAGE:zset", "MEMORY USAGE:stream", "DUMP:set", "DUMP:list", "DUMP:hash", "DUMP:zset", "DUMP:stream", "OBJECT ENCODING:set", "OBJECT ENCODING:list", "OBJECT ENCODING:hash", "OBJECT ENCODING:zset", "OBJECT ENCODING:stream"]
+  "p1_deferred": ["MEMORY USAGE:set", "MEMORY USAGE:hash", "MEMORY USAGE:zset", "MEMORY USAGE:stream", "DUMP:set", "DUMP:hash", "DUMP:zset", "DUMP:stream", "OBJECT ENCODING:set", "OBJECT ENCODING:hash", "OBJECT ENCODING:zset", "OBJECT ENCODING:stream"]
 }
