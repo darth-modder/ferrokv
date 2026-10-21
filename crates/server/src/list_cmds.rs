@@ -950,6 +950,274 @@ mod tests {
         assert_eq!(dirty(&s), 15);
     }
 
+    static CONFIG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn with_config<R>(fill: i32, depth: i32, f: impl FnOnce() -> R) -> R {
+        let _guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        keyspace::list::set_max_listpack_size(fill);
+        keyspace::list::set_compress_depth(depth);
+        let out = f();
+        keyspace::list::set_max_listpack_size(-2);
+        keyspace::list::set_compress_depth(0);
+        out
+    }
+
+    fn events(server: &mut Server) -> Vec<String> {
+        std::mem::take(&mut server.published)
+            .into_iter()
+            .filter(|(channel, _)| channel.starts_with(b"__keyevent"))
+            .map(|(channel, key)| {
+                let name = String::from_utf8_lossy(&channel);
+                let name = name.rsplit(':').next().unwrap_or("").to_string();
+                format!("{name} {}", String::from_utf8_lossy(&key))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keyspace_events_fire_in_the_order_of_t_list_c() {
+        let mut s = Server::new();
+        s.capture_published = true;
+        let mut c = client();
+        exec(&mut s, &mut c, "CONFIG SET notify-keyspace-events KEnlg");
+        exec(&mut s, &mut c, "RPUSH l a b c");
+        assert_eq!(events(&mut s), ["new l", "rpush l"].map(String::from));
+        exec(&mut s, &mut c, "LPUSH l z");
+        assert_eq!(events(&mut s), ["lpush l"].map(String::from));
+        exec(&mut s, &mut c, "LINSERT l BEFORE b x");
+        exec(&mut s, &mut c, "LSET l 0 y");
+        exec(&mut s, &mut c, "LREM l 1 x");
+        exec(&mut s, &mut c, "LTRIM l 0 2");
+        assert_eq!(
+            events(&mut s),
+            ["linsert l", "lset l", "lrem l", "ltrim l"].map(String::from)
+        );
+        // LMOVE: the push on the destination first, then the pop on the source.
+        exec(&mut s, &mut c, "LMOVE l m LEFT RIGHT");
+        assert_eq!(
+            events(&mut s),
+            ["new m", "rpush m", "lpop l"].map(String::from)
+        );
+        exec(&mut s, &mut c, "LPOP l 5");
+        assert_eq!(events(&mut s), ["lpop l", "del l"].map(String::from));
+        exec(&mut s, &mut c, "LMPOP 2 nokey m LEFT");
+        assert_eq!(events(&mut s), ["lpop m", "del m"].map(String::from));
+        exec(&mut s, &mut c, "RPUSH t a");
+        events(&mut s);
+        exec(&mut s, &mut c, "LTRIM t 5 9");
+        assert_eq!(events(&mut s), ["ltrim t", "del t"].map(String::from));
+    }
+
+    #[test]
+    fn lmpop_replicates_as_a_pop_with_count_and_failures_do_not_propagate() {
+        let mut s = Server::new();
+        let mut c = client();
+        exec(&mut s, &mut c, "RPUSH l a b c");
+        s.propagated.clear();
+        exec(&mut s, &mut c, "LMPOP 2 nokey l RIGHT COUNT 10");
+        assert_eq!(
+            s.propagated.last().unwrap(),
+            &vec![b"RPOP".to_vec(), b"l".to_vec(), b"3".to_vec()]
+        );
+        s.propagated.clear();
+        assert_eq!(exec(&mut s, &mut c, "LMPOP 1 l LEFT"), "*-1\r\n");
+        exec(&mut s, &mut c, "LINSERT l BEFORE x y");
+        exec(&mut s, &mut c, "LSET l 0 x");
+        exec(&mut s, &mut c, "LREM l 0 x");
+        exec(&mut s, &mut c, "LPUSHX l x");
+        exec(&mut s, &mut c, "RPOPLPUSH l m");
+        assert!(s.propagated.is_empty(), "{:?}", s.propagated);
+    }
+
+    #[test]
+    fn dump_restore_and_rename_copy_move_keep_lists_and_their_encodings() {
+        with_config(4, 1, || {
+            let mut s = Server::new();
+            let mut c = client();
+            let elems: Vec<String> = (0..30).map(|i| format!("element-{i}")).collect();
+            exec(&mut s, &mut c, &format!("RPUSH q {}", elems.join(" ")));
+            exec(&mut s, &mut c, "RPUSH p 1 2 3");
+            assert_eq!(
+                exec(&mut s, &mut c, "OBJECT ENCODING q"),
+                "$9\r\nquicklist\r\n"
+            );
+            assert_eq!(
+                exec(&mut s, &mut c, "OBJECT ENCODING p"),
+                "$8\r\nlistpack\r\n"
+            );
+            assert_eq!(exec(&mut s, &mut c, "TYPE q"), "+list\r\n");
+            for key in ["q", "p"] {
+                let dump = run(&mut s, &mut c, &[b"DUMP", key.as_bytes()]);
+                // $<len>\r\n<payload>\r\n
+                let start = dump.iter().position(|b| *b == b'\n').unwrap() + 1;
+                let payload = &dump[start..dump.len() - 2];
+                let r = run(
+                    &mut s,
+                    &mut c,
+                    &[b"RESTORE", format!("{key}2").as_bytes(), b"0", payload],
+                );
+                assert_eq!(r, b"+OK\r\n", "{key}");
+                assert_eq!(
+                    exec(&mut s, &mut c, &format!("OBJECT ENCODING {key}2")),
+                    exec(&mut s, &mut c, &format!("OBJECT ENCODING {key}"))
+                );
+                assert_eq!(
+                    exec(&mut s, &mut c, &format!("LRANGE {key}2 0 -1")),
+                    exec(&mut s, &mut c, &format!("LRANGE {key} 0 -1"))
+                );
+                assert_eq!(
+                    exec(&mut s, &mut c, &format!("DEBUG DIGEST-VALUE {key}2")),
+                    exec(&mut s, &mut c, &format!("DEBUG DIGEST-VALUE {key}"))
+                );
+            }
+            assert_eq!(exec(&mut s, &mut c, "COPY q qc"), ":1\r\n");
+            assert_eq!(exec(&mut s, &mut c, "RENAME qc qr"), "+OK\r\n");
+            assert_eq!(exec(&mut s, &mut c, "EXISTS qc qr"), ":1\r\n");
+            assert_eq!(exec(&mut s, &mut c, "MOVE qr 1"), ":1\r\n");
+            assert_eq!(exec(&mut s, &mut c, "LRANGE q 0 -1"), {
+                c.db = 1;
+                let moved = exec(&mut s, &mut c, "LRANGE qr 0 -1");
+                c.db = 0;
+                moved
+            });
+            assert_eq!(exec(&mut s, &mut c, "SET q v NX"), "$-1\r\n");
+            assert_eq!(exec(&mut s, &mut c, "TYPE q"), "+list\r\n");
+            assert!(exec(&mut s, &mut c, "MEMORY USAGE q").starts_with(':'));
+            // A corrupt payload is refused, not loaded.
+            let bad = run(
+                &mut s,
+                &mut c,
+                &[
+                    b"RESTORE",
+                    b"bad",
+                    b"0",
+                    b"\x12\x01\x02\x05hello\x50\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+                ],
+            );
+            assert!(String::from_utf8_lossy(&bad).starts_with("-ERR"), "{bad:?}");
+        });
+    }
+
+    #[test]
+    fn a_listpack_of_65537_entries_and_bad_nodes_are_load_errors() {
+        use keyspace::snapshot_stream::{rdb_length, rdb_raw_string};
+        let node = |entries: usize| {
+            // Build a valid listpack of `entries` one-byte integers: 2 bytes each.
+            let mut lp = Vec::new();
+            let total = 6 + entries * 2 + 1;
+            lp.extend_from_slice(&(total as u32).to_le_bytes());
+            lp.extend_from_slice(&(entries.min(65535) as u16).to_le_bytes());
+            for _ in 0..entries {
+                lp.extend_from_slice(&[0x01, 0x01]);
+            }
+            lp.push(0xff);
+            lp
+        };
+        let load = |container: u64, data: &[u8]| {
+            let mut body = vec![18u8];
+            rdb_raw_string(&mut body, b"k");
+            rdb_length(&mut body, 1);
+            rdb_length(&mut body, container as usize);
+            rdb_raw_string(&mut body, data);
+            let mut file = b"VALKEY080".to_vec();
+            file.extend_from_slice(&body);
+            file.push(255);
+            let crc = keyspace::snapshot_stream::crc64(0, &file);
+            file.extend_from_slice(&crc.to_le_bytes());
+            Server::new().load_rdb(&file[..], rdb_load::LoadOptions::default())
+        };
+        assert!(load(2, &node(10)).is_ok());
+        assert!(load(2, &node(65535)).is_ok());
+        assert!(
+            load(2, &node(65537)).is_err(),
+            "more entries than a node can count"
+        );
+        assert!(load(3, &node(1)).is_err(), "bad container");
+        assert!(load(2, &node(3)[..8]).is_err(), "truncated listpack");
+        assert!(load(2, b"").is_err(), "empty node data");
+        // An empty listpack is skipped and the key with it (emptykey): no error, no key.
+        let mut server = Server::new();
+        let mut file = b"VALKEY080".to_vec();
+        file.push(18);
+        rdb_raw_string(&mut file, b"e");
+        rdb_length(&mut file, 1);
+        rdb_length(&mut file, 2);
+        rdb_raw_string(&mut file, &node(0));
+        file.push(255);
+        let crc = keyspace::snapshot_stream::crc64(0, &file);
+        file.extend_from_slice(&crc.to_le_bytes());
+        let stats = server
+            .load_rdb(&file[..], rdb_load::LoadOptions::default())
+            .unwrap();
+        assert_eq!(stats.loaded, 0);
+        assert!(!server.store.db(0).unwrap().contains(b"e"));
+    }
+
+    #[test]
+    fn a_saved_dataset_with_lists_loads_at_startup() {
+        with_config(4, 0, || {
+            let dir = std::env::temp_dir().join(format!("ferrokv-startup-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut s = Server::new();
+            s.snapshot_dir = dir.clone();
+            let mut c = client();
+            exec(&mut s, &mut c, "RPUSH big a b c d e f g h i j");
+            exec(&mut s, &mut c, "RPUSH small 1 2");
+            exec(&mut s, &mut c, "SET str v");
+            s.save_rdb().unwrap();
+            let mut fresh = Server::new();
+            fresh.snapshot_dir = dir.clone();
+            fresh.load_startup_rdb().unwrap();
+            let mut c2 = client();
+            assert_eq!(exec(&mut fresh, &mut c2, "LLEN big"), ":10\r\n");
+            assert_eq!(
+                exec(&mut fresh, &mut c2, "OBJECT ENCODING big"),
+                "$9\r\nquicklist\r\n"
+            );
+            assert_eq!(
+                exec(&mut fresh, &mut c2, "OBJECT ENCODING small"),
+                "$8\r\nlistpack\r\n"
+            );
+            assert_eq!(
+                exec(&mut fresh, &mut c2, "DEBUG DIGEST"),
+                exec(&mut s, &mut c, "DEBUG DIGEST")
+            );
+            // A missing file is an empty dataset.
+            let mut none = Server::new();
+            none.snapshot_dir = dir.join("nothing-here");
+            assert!(none.load_startup_rdb().is_ok());
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn config_changes_apply_to_new_lists_and_proto_max_bulk_len_is_capped() {
+        with_config(-2, 0, || {
+            let mut s = Server::new();
+            let mut c = client();
+            exec(&mut s, &mut c, "RPUSH old 1 2 3 4 5 6");
+            exec(&mut s, &mut c, "CONFIG SET list-max-listpack-size 4");
+            exec(&mut s, &mut c, "RPUSH old 7");
+            // The listpack limit is read from the config at each push (listTypeTryConvertListpack).
+            assert_eq!(
+                exec(&mut s, &mut c, "OBJECT ENCODING old"),
+                "$9\r\nquicklist\r\n"
+            );
+            exec(&mut s, &mut c, "RPUSH new 1 2 3 4 5 6");
+            assert_eq!(
+                exec(&mut s, &mut c, "OBJECT ENCODING new"),
+                "$9\r\nquicklist\r\n"
+            );
+            assert!(
+                exec(&mut s, &mut c, "CONFIG SET proto-max-bulk-len 10000000000")
+                    .starts_with("-ERR")
+            );
+            assert_eq!(
+                exec(&mut s, &mut c, "CONFIG SET proto-max-bulk-len 1048576000"),
+                "+OK\r\n"
+            );
+        });
+    }
+
     #[test]
     fn wrongtype_and_errors() {
         let mut s = Server::new();

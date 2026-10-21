@@ -46,7 +46,10 @@ jobs:
       - name: Clippy (snapshot-thread)
         run: cargo clippy --workspace --all-targets --features snapshot-thread -- -D warnings
       - name: Clippy (mimalloc)
-        run: cargo clippy -p keyspace --features mimalloc -- -D warnings
+        run: cargo clippy -p keyspace -p server --features mimalloc -- -D warnings
+      - name: Clippy (server jemalloc)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy -p server --all-targets --features jemalloc -- -D warnings
       - name: Workspace tests
         run: cargo nextest run --workspace --release
       - name: Workspace tests (snapshot-thread)
@@ -81,7 +84,9 @@ jobs:
           tar -xzf valkey.tgz
           make -C "valkey-${VALKEY_VERSION}" -j"$(nproc)"
       - name: Build FerroKV
-        run: cargo build --release -p server
+        # jemalloc: AccountedAllocator is the global allocator, so INFO used_memory is real
+        # (the list tests read it).
+        run: cargo build --release -p server --features jemalloc
       - name: Tcl regression gate
         run: python3 -I scripts/tcl_gate.py target/release/server "$PWD/valkey-${VALKEY_VERSION}" out/tcl
       - name: Oracle gate (differential and replay)
@@ -97,6 +102,7 @@ jobs:
           path: |
             out/tcl/driver.log
             out/tcl/tcl/raw.log
+            out/tcl/tcl-lists/raw.log
             out/oracle/diff.log
             out/oracle/replay.log
             out/oracle/diff/differential-summary.json

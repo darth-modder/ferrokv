@@ -10,7 +10,7 @@ cfg() { python3 -I -c "import json,sys;c=json.load(open('testkit/oracle/register
 # Only the FerroKV servers this script started are stopped, by PID (never by pattern: the dev
 # box is shared and a pattern kill would take down other workers' servers).
 ferro_pids=()
-start_ferro() { "$ferro" --port "$1" --enable-debug-command yes > "$2" 2>&1 & ferro_pids+=($!); }
+start_ferro() { mkdir -p "$2.dir"; rm -f "$2.dir/dump.rdb"; "$ferro" --port "$1" --enable-debug-command yes --dir "$2.dir" > "$2" 2>&1 & ferro_pids+=($!); }
 stop_ferros() { for pid in "${ferro_pids[@]}"; do kill "$pid" 2>/dev/null; done; for pid in "${ferro_pids[@]}"; do wait "$pid" 2>/dev/null; done; ferro_pids=(); }
 cleanup() { for p in 17100 17101 17102 17103 17104 17105; do timeout 5 "$vsrc/valkey-cli" -p $p shutdown nosave >/dev/null 2>&1; done; stop_ferros; true; }
 trap cleanup EXIT

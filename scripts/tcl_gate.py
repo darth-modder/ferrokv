@@ -10,6 +10,11 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 SUITE = REPO / "testkit/valkey-suite"
 VER = SUITE / "valkey-9.1.2"
 UNITS = ["unit/type/string", "unit/type/incr", "unit/expire", "unit/keyspace"]
+# The list files run in their own invocation: DEBUG tests are included (the server is started
+# with --enable-debug-command yes), RESP3 tests are denied (HELLO 3 is not implemented), and
+# the blocking tests (BLPOP, BRPOP, BLMOVE, BLMPOP, CLIENT UNBLOCK, ...) are skipped by name:
+# they belong to P1-1c-3 and raise a Tcl exception, which would end the whole file.
+LIST_UNITS = ["unit/type/list", "unit/type/list-2", "unit/type/list-3"]
 
 
 def load_parser():
@@ -36,7 +41,11 @@ def main():
     must = pr.read_applicable(VER / "must-pass.txt")
     scope = pr.read_applicable(VER / "p0-6-scope.txt")
     log = (out / "server.log").open("wb")
-    proc = subprocess.Popen(["timeout", "--signal=TERM", "--kill-after=5s", "3700s", str(ferro), "--port", str(port), "--enable-debug-command", "yes"],
+    # Its own working directory: the server loads dir/dump.rdb at startup and DEBUG RELOAD and
+    # SAVE write it, so a shared directory would leak data from one gate run into the next.
+    rundir = out / "run"
+    rundir.mkdir(exist_ok=True)
+    proc = subprocess.Popen(["timeout", "--signal=TERM", "--kill-after=5s", "3700s", str(ferro), "--port", str(port), "--enable-debug-command", "yes", "--dir", str(rundir.resolve())],
                             stdout=log, stderr=subprocess.STDOUT)
     try:
         for _ in range(200):
@@ -60,7 +69,22 @@ def main():
         if not raw.exists():
             print("TCL GATE FAIL: no raw.log")
             return 1
-        regress, gained = evaluate(pr.parse(raw), must, scope)
+        records = pr.parse(raw)
+        # The list files (a second invocation against the same server; the keyspace is
+        # flushed by the tests themselves).
+        dest2 = out / "tcl-lists"
+        cmd2 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest2)]
+        for u in LIST_UNITS:
+            cmd2 += ["--single", u]
+        cmd2 += ["--clients", "1", "--tags", "-resp3", "--skipfile", str(VER / "p1-1c-blocking-skipfile.txt")]
+        with (out / "driver-lists.log").open("wb") as o:
+            subprocess.run(cmd2, env=env, stdout=o, stderr=subprocess.STDOUT)
+        raw2 = dest2 / "raw.log"
+        if not raw2.exists():
+            print("TCL GATE FAIL: no raw.log for the list files")
+            return 1
+        records += pr.parse(raw2)
+        regress, gained = evaluate(records, must, scope)
         for e, r in regress:
             print(f"TCL GATE REGRESSION: {r}\t{e[0]}\t{e[1]}\t{e[2]}")
         for e in gained:
