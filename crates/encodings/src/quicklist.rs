@@ -669,6 +669,23 @@ unsafe fn compress_to_depth(h: *mut Header, node: *mut Node) {
     }
 }
 
+/// Panics (also in release) when an end node is compressed. Every listpack operation on an end
+/// node would otherwise treat an LZF blob as a listpack (undefined behaviour).
+#[inline(always)]
+unsafe fn assert_ends_raw(h: *mut Header) {
+    // SAFETY: `h` is live; a non-null head/tail is a live node.
+    unsafe {
+        assert!(
+            (*h).head.is_null() || !is_lzf((*h).head),
+            "quicklist: compressed head node"
+        );
+        assert!(
+            (*h).tail.is_null() || !is_lzf((*h).tail),
+            "quicklist: compressed tail node"
+        );
+    }
+}
+
 /// `quicklistCompress`: compress `n` directly when it was decompressed for use, else bring the
 /// list back to its compress depth.
 unsafe fn quicklist_compress(h: *mut Header, n: *mut Node) {
@@ -1080,15 +1097,48 @@ impl Quicklist {
     }
 
     /// Port of valkey-9.1.2 quicklist.c:quicklistSetCompressDepth.
+    ///
+    /// Deviation from C, which lets nodes compressed under the old depth stay compressed (so a
+    /// lowered depth can leave a compressed head or tail, which C then trips over and Rust
+    /// would treat as UB). On a list that already has nodes this decompresses every node and
+    /// recompresses the interior for the new depth: O(nodes), but only when the depth really
+    /// changes. (Asserting an empty list was the alternative; it would make CONFIG SET
+    /// unusable on live lists for no soundness gain.)
     pub fn set_compress_depth(&mut self, compress: i32) {
         // port of valkey-9.1.2 quicklist.c:quicklistSetCompressDepth
         self.assert_mutable();
         let compress = compress.clamp(0, COMPRESS_MAX);
-        // SAFETY: live header.
-        unsafe { (*self.hp()).compress = compress as u16 }
+        // SAFETY: live header; every node walked is a node of it.
+        unsafe {
+            let h = self.hp();
+            if (*h).compress as i32 == compress {
+                return;
+            }
+            // Bring every node to the raw form first, then compress what the new depth allows.
+            let mut n = (*h).head;
+            while !n.is_null() {
+                decompress_node(h, n);
+                n = (*n).next;
+            }
+            (*h).compress = compress as u16;
+            let depth = compress as usize;
+            if depth > 0 && (*h).len >= depth * 2 {
+                let mut n = (*h).head;
+                let mut idx = 0usize;
+                while !n.is_null() {
+                    if idx >= depth && idx < (*h).len - depth {
+                        compress_node(h, n);
+                    }
+                    idx += 1;
+                    n = (*n).next;
+                }
+            }
+            assert_ends_raw(h);
+        }
     }
 
-    /// Port of valkey-9.1.2 quicklist.c:quicklistSetFill.
+    /// Port of valkey-9.1.2 quicklist.c:quicklistSetFill. Safe on a non-empty list: the fill
+    /// only decides where later inserts go, it never changes how an existing node is stored.
     pub fn set_fill(&mut self, fill: i32) {
         // port of valkey-9.1.2 quicklist.c:quicklistSetFill
         self.assert_mutable();
@@ -1199,6 +1249,7 @@ impl Quicklist {
         // SAFETY: `h` is live; every node touched is a node of `h`.
         unsafe {
             let h = self.hp();
+            assert_ends_raw(h);
             let orig_head = (*h).head;
             let fill = (*h).fill as i32;
 
@@ -1235,6 +1286,7 @@ impl Quicklist {
         // SAFETY: `h` is live; every node touched is a node of `h`.
         unsafe {
             let h = self.hp();
+            assert_ends_raw(h);
             let orig_tail = (*h).tail;
             let fill = (*h).fill as i32;
             if is_large_element(sz, fill) {
@@ -1336,6 +1388,7 @@ impl Quicklist {
         // SAFETY: `h` is live; nodes visited are nodes of `h`.
         unsafe {
             let h = self.hp();
+            assert_ends_raw(h);
             let total = (*h).count as u64;
             if start >= 0 && extent > total.wrapping_sub(start as u64) {
                 // if requesting delete more elements than exist, limit to list size.
@@ -1429,6 +1482,7 @@ impl Quicklist {
         // SAFETY: `h` is live; the tail exists because count > 1.
         unsafe {
             let h = self.hp();
+            assert_ends_raw(h);
             if (*h).count <= 1 {
                 return;
             }

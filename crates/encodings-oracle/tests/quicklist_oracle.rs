@@ -591,7 +591,10 @@ impl Pair {
                 Op::SetOptions { fill, compress } => {
                     // Valkey sets the options when it creates a list. Changing the compress
                     // depth of a list that has nodes can leave a compressed node at an end
-                    // (C asserts on the next push), so only an empty list gets a new depth.
+                    // (C asserts on the next push). The port decompresses and recompresses
+                    // every node instead (a deliberate deviation, tested without the C
+                    // oracle in quicklist/tests.rs), so the two would differ in node
+                    // encodings: only an empty list gets a new depth here.
                     let compress = if self.r.node_count() == 0 {
                         *compress
                     } else {

@@ -233,8 +233,6 @@ fn plain_nodes_for_large_elements_and_the_packed_threshold() {
 
 #[test]
 fn elements_of_4gib_are_refused() {
-    // Only the size is checked, so a zero-length slice with a huge length is not needed:
-    // exercise the check through the public constant.
     assert_eq!(MAX_ELEMENT_SIZE, (1usize << 32) - (1 << 20));
     assert_eq!(Quicklist::check_size(&[]), Ok(()));
 }
@@ -678,6 +676,112 @@ fn frozen_reads_from_two_threads_are_safe() {
     });
 }
 
+/// A list with compressed interior nodes: the depth is lowered, raised, and switched off, each
+/// time followed by every kind of end operation (the pops make a formerly compressed node the
+/// head or tail). With the old code, depth 1 -> 0 left an LZF head that `push_head` then used
+/// as a listpack (found by the P1-1c-1 review; Miri reports the dealloc layout mismatch).
+fn lzf_ends_scenario(first: i32, then: i32) {
+    let mut ql = Quicklist::new(-2, first);
+    let mut model: VecDeque<Vec<u8>> = VecDeque::new();
+    for i in 0..20 {
+        let v = compressible(i, 3000);
+        ql.push_tail(&v).unwrap();
+        model.push_back(v);
+    }
+    ql.check_invariants();
+    ql.set_compress_depth(then);
+    ql.check_invariants();
+    assert_eq!(ql.compress_depth(), then.clamp(0, COMPRESS_MAX));
+    let expect_lzf = then > 0 && ql.node_count() > 2 * then.clamp(0, COMPRESS_MAX) as usize;
+    let any_lzf = ql.nodes().any(|n| n.encoding() == NodeEncoding::Lzf);
+    assert_eq!(any_lzf, expect_lzf);
+    assert_eq!(contents(&ql), model.iter().cloned().collect::<Vec<_>>());
+    // Pop head nodes (and the tail) so that former interior nodes become the ends.
+    for _ in 0..6 {
+        let a = ql.pop(End::Head);
+        assert_eq!(a.map(own_bytes), model.pop_front());
+        ql.check_invariants();
+    }
+    let a = ql.pop(End::Tail);
+    assert_eq!(a.map(own_bytes), model.pop_back());
+    ql.push_head(b"x").unwrap();
+    model.push_front(b"x".to_vec());
+    ql.push_tail(b"y").unwrap();
+    model.push_back(b"y".to_vec());
+    ql.rotate();
+    let t = model.pop_back().unwrap();
+    model.push_front(t);
+    assert!(ql.del_range(0, 2));
+    model.drain(..2);
+    ql.check_invariants();
+    assert_eq!(contents(&ql), model.iter().cloned().collect::<Vec<_>>());
+    drop(ql);
+}
+
+#[test]
+fn lowering_the_compress_depth_of_a_non_empty_list_keeps_the_ends_raw() {
+    let _g = guard();
+    lzf_ends_scenario(1, 0);
+    lzf_ends_scenario(2, 0);
+}
+
+#[test]
+fn raising_the_compress_depth_of_a_non_empty_list_keeps_the_ends_raw() {
+    let _g = guard();
+    lzf_ends_scenario(1, 100);
+    lzf_ends_scenario(1, 3);
+    lzf_ends_scenario(0, 2);
+    lzf_ends_scenario(3, 1);
+}
+
+/// The reviewer's exact reproduction.
+#[test]
+fn review_repro_depth_1_to_0_then_pop_head_and_push_head() {
+    let _g = guard();
+    let mut ql = Quicklist::new(-2, 1);
+    for i in 0..20 {
+        ql.push_tail(&compressible(i, 3000)).unwrap();
+    }
+    ql.set_compress_depth(0);
+    // Pop the whole head node, so that the next (formerly compressed) node becomes the head.
+    let nodes = ql.node_count();
+    while ql.node_count() == nodes {
+        ql.pop(End::Head).unwrap();
+    }
+    ql.push_head(b"x").unwrap();
+    ql.check_invariants();
+    assert_eq!(ql.count(), 19);
+}
+
+/// A compressed end node (which only an unsound caller could create) is refused loudly,
+/// also in release builds, before any listpack operation touches it.
+#[test]
+fn end_node_assert_fires_on_a_compressed_head() {
+    let _g = guard();
+    let mut ql = Quicklist::new(-2, 1);
+    for i in 0..20 {
+        ql.push_tail(&compressible(i, 3000)).unwrap();
+    }
+    // SAFETY: test-only; switch compression off by writing the header field directly (what the
+    // old set_compress_depth did), so that popping exposes a compressed node as the head.
+    unsafe { (*ql.hp()).compress = 0 };
+    while ql.nodes().next().unwrap().encoding() != NodeEncoding::Lzf {
+        ql.pop(End::Head).unwrap();
+    }
+    let p = std::panic::AssertUnwindSafe(&mut ql);
+    let r = std::panic::catch_unwind(move || {
+        let p = p;
+        let _ = p.0.push_head(b"x");
+    });
+    assert!(r.is_err());
+    // SAFETY: restore the invariant so the drop and the checks are normal.
+    unsafe {
+        let h = ql.hp();
+        decompress_node(h, (*h).head);
+    }
+    ql.check_invariants();
+}
+
 /// Random operations against a `VecDeque` model, comparing contents and the node invariants
 /// after every operation, for several fill / depth settings.
 #[test]
@@ -770,7 +874,12 @@ fn random_operations_match_a_model() {
                     model.remove(idx);
                 }
                 12 => {
-                    ql.set_options(fill, depth);
+                    // Change the fill and the depth on a list that has nodes (raise, lower
+                    // and switch off compression), as CONFIG SET could.
+                    let nf = [-5, -2, -1, 0, 3, 8][r.below(6)];
+                    let nd = [0, 1, 2, 100][r.below(4)];
+                    ql.set_options(nf, nd);
+                    ql.check_invariants();
                 }
                 13 if !model.is_empty() && r.below(8) == 0 => {
                     let copy = ql.dup();
