@@ -364,6 +364,7 @@ fn memory_usage_follows_object_compute_size_with_valkeys_struct_sizes() {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(miri, allow(dead_code))]
 enum Op {
     Push(bool, Vec<u8>),
     Pop(bool),
@@ -374,6 +375,7 @@ enum Op {
     Shrink,
 }
 
+#[cfg(not(miri))]
 fn element() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
         3 => proptest::collection::vec(0u8..4, 0..4),
@@ -382,6 +384,7 @@ fn element() -> impl Strategy<Value = Vec<u8>> {
     ]
 }
 
+#[cfg(not(miri))]
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         4 => (any::<bool>(), element()).prop_map(|(h, e)| Op::Push(h, e)),
