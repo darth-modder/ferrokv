@@ -237,6 +237,66 @@ fn elements_of_4gib_are_refused() {
     assert_eq!(Quicklist::check_size(&[]), Ok(()));
 }
 
+/// Every mutator must refuse an element of `MAX_ELEMENT_SIZE` bytes before touching the list
+/// (`sz` is a `u32`, so a missed check would truncate it and corrupt the allocation layout).
+/// The buffer is calloc'd and never touched, so it costs address space, not memory. Not run
+/// under Miri, which would really zero 4 GiB.
+#[cfg(all(target_pointer_width = "64", not(miri)))]
+#[test]
+fn every_mutator_refuses_an_element_of_4gib_and_leaves_the_list_unchanged() {
+    let _g = guard();
+    let huge = vec![0u8; MAX_ELEMENT_SIZE];
+    for fill in [-2, 4] {
+        let mut ql = Quicklist::new(fill, 1);
+        for i in 0..12 {
+            ql.push_tail(&compressible(i, 600)).unwrap();
+        }
+        let before = contents(&ql);
+        let bytes = ql.alloc_bytes();
+        let nodes = ql.node_count();
+        let same = |ql: &Quicklist| {
+            ql.check_invariants();
+            assert_eq!(contents(ql), before);
+            assert_eq!(ql.count(), before.len());
+            assert_eq!(ql.node_count(), nodes);
+            assert_eq!(ql.alloc_bytes(), bytes);
+        };
+        assert_eq!(ql.push_head(&huge), Err(ElementTooLarge));
+        same(&ql);
+        assert_eq!(ql.push_tail(&huge), Err(ElementTooLarge));
+        same(&ql);
+        assert_eq!(ql.push(&huge, End::Head), Err(ElementTooLarge));
+        assert_eq!(ql.push(&huge, End::Tail), Err(ElementTooLarge));
+        same(&ql);
+        assert_eq!(
+            ql.append_plain_node(huge.clone().into_boxed_slice()),
+            Err(ElementTooLarge)
+        );
+        same(&ql);
+        assert_eq!(ql.replace_at_index(5, &huge), Err(ElementTooLarge));
+        assert_eq!(ql.replace_at_index(-1, &huge), Err(ElementTooLarge));
+        same(&ql);
+        for idx in [0, 6, -1] {
+            let mut it = ql.iter_entry_at_idx(idx).unwrap();
+            assert_eq!(it.insert_before_current(&huge), Err(ElementTooLarge));
+            assert_eq!(it.insert_after_current(&huge), Err(ElementTooLarge));
+            assert_eq!(it.replace_current(&huge), Err(ElementTooLarge));
+            drop(it);
+            same(&ql);
+        }
+        // An empty list too.
+        let mut empty = Quicklist::new(fill, 0);
+        assert_eq!(empty.push_head(&huge), Err(ElementTooLarge));
+        assert_eq!(empty.push_tail(&huge), Err(ElementTooLarge));
+        assert_eq!(
+            empty.append_plain_node(huge.clone().into_boxed_slice()),
+            Err(ElementTooLarge)
+        );
+        assert_eq!(empty.count(), 0);
+        empty.check_invariants();
+    }
+}
+
 #[test]
 fn append_listpack_rejects_more_than_65535_entries() {
     let _g = guard();
