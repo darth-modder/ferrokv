@@ -2976,7 +2976,7 @@ mod tests {
         unsafe { e.destroy() };
         assert_eq!(alloc_acct::slot_bytes(9), before);
     }
-    #[cfg(all(feature = "jemalloc", not(miri)))]
+    #[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
     #[global_allocator]
     static ALLOC: alloc_acct::AccountedAllocator = alloc_acct::AccountedAllocator;
 }

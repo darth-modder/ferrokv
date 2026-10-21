@@ -31,6 +31,7 @@ pub(super) const COMMANDS: &[(&str, i32, bool)] = &[
     ("getex", -2, true),
     ("getrange", 4, false),
     ("getset", 3, true),
+    ("hello", -1, false),
     ("hset", -4, true),
     ("incr", 2, true),
     ("incrby", 3, true),

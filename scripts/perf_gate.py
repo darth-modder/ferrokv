@@ -165,7 +165,7 @@ class Gate:
         base = ["-p", self.port, "-c", self.d["clients"], "-r", self.d["keyspace"], "-d", self.d["datasize"]]
         try:
             if c.get("preload"):
-                x = run(["taskset", "-c", self.a.client_cpus, self.bench, *base, "-P", 16, "-n", self.d["preload_n"], "--sequential", *c["preload"]], 600)
+                x = run(["taskset", "-c", self.a.client_cpus, self.bench, *base, "-P", 16, "-n", c.get("preload_n", self.d["preload_n"]), "--sequential", *c["preload"]], 600)
                 (d / "preload.log").write_text(x.stdout)
             while load() >= self.a.max_load:
                 time.sleep(2)

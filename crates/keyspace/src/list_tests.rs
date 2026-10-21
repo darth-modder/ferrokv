@@ -494,6 +494,40 @@ fn apply_real(db: &mut Db, op: &Op) {
     }
 }
 
+fn run_model(fill: i32, compress: i32, ops: &[Op]) -> Result<(), TestCaseError> {
+    let _cfg = Config::set(fill, compress);
+    let mut db = Db::new();
+    push_all(&mut db, b"l", &[b"seed".to_vec()], End::Tail);
+    let mut model: VecDeque<Vec<u8>> = VecDeque::from([b"seed".to_vec()]);
+    for op in ops {
+        apply_real(&mut db, op);
+        apply_model(&mut model, op);
+        let want: Vec<Vec<u8>> = model.iter().cloned().collect();
+        if model.is_empty() {
+            // The server deletes an emptied key; keep the key alive for the next op.
+            prop_assert_eq!(db.list_ref(b"l").unwrap().unwrap().len(), 0);
+            push_all(&mut db, b"l", &[b"seed".to_vec()], End::Tail);
+            model.push_back(b"seed".to_vec());
+            continue;
+        }
+        prop_assert_eq!(contents(&mut db, b"l"), want);
+        // Index reads, both directions, agree with the model.
+        let mut scratch = Scratch::new();
+        let r = db.list_ref(b"l").unwrap().unwrap();
+        prop_assert_eq!(r.len(), model.len());
+        let last = value_to_vec(r.get(-1, &mut scratch).unwrap());
+        prop_assert_eq!(&last, model.back().unwrap());
+        let mut rev = Vec::new();
+        r.range(-1, model.len(), true, |v| rev.push(value_to_vec(v)));
+        let mut fwd: Vec<Vec<u8>> = model.iter().cloned().collect();
+        fwd.reverse();
+        prop_assert_eq!(rev, fwd);
+        check_counter(&db);
+    }
+    Ok(())
+}
+
+#[cfg(not(miri))]
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
     #[test]
@@ -502,34 +536,37 @@ proptest! {
         compress in 0i32..3,
         ops in proptest::collection::vec(op(), 1..60),
     ) {
-        let _cfg = Config::set(fill, compress);
-        let mut db = Db::new();
-        push_all(&mut db, b"l", &[b"seed".to_vec()], End::Tail);
-        let mut model: VecDeque<Vec<u8>> = VecDeque::from([b"seed".to_vec()]);
-        for op in &ops {
-            apply_real(&mut db, op);
-            apply_model(&mut model, op);
-            let want: Vec<Vec<u8>> = model.iter().cloned().collect();
-            if model.is_empty() {
-                // The server deletes an emptied key; keep the key alive for the next op.
-                prop_assert_eq!(db.list_ref(b"l").unwrap().unwrap().len(), 0);
-                push_all(&mut db, b"l", &[b"seed".to_vec()], End::Tail);
-                model.push_back(b"seed".to_vec());
-                continue;
-            }
-            prop_assert_eq!(contents(&mut db, b"l"), want);
-            // Index reads, both directions, agree with the model.
-            let mut scratch = Scratch::new();
-            let r = db.list_ref(b"l").unwrap().unwrap();
-            prop_assert_eq!(r.len(), model.len());
-            let last = value_to_vec(r.get(-1, &mut scratch).unwrap());
-            prop_assert_eq!(&last, model.back().unwrap());
-            let mut rev = Vec::new();
-            r.range(-1, model.len(), true, |v| rev.push(value_to_vec(v)));
-            let mut fwd: Vec<Vec<u8>> = model.iter().cloned().collect();
-            fwd.reverse();
-            prop_assert_eq!(rev, fwd);
-            check_counter(&db);
+        run_model(fill, compress, &ops)?;
+    }
+}
+
+/// A fixed pseudo-random walk over the same operations, small enough for Miri.
+#[test]
+fn miri_walk_every_mutator_agrees_with_a_vecdeque() {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    for (fill, compress) in [(-2, 0), (3, 1), (1, 2)] {
+        let mut ops = Vec::new();
+        for _ in 0..40 {
+            let e = match next(3) {
+                0 => vec![next(4) as u8; next(4) as usize],
+                1 => next(2000).to_string().into_bytes(),
+                _ => vec![next(250) as u8; 100 + next(100) as usize],
+            };
+            ops.push(match next(7) {
+                0 | 1 => Op::Push(next(2) == 0, e),
+                2 => Op::Pop(next(2) == 0),
+                3 => Op::Insert(next(64) as usize, next(2) == 0, e),
+                4 => Op::Replace(next(40) as i64 - 20, e),
+                5 => Op::Remove(e, next(3) as usize, next(2) == 0),
+                _ => Op::DelRange(next(40) as i64 - 20, next(10) as i64 - 2),
+            });
         }
+        run_model(fill, compress, &ops).unwrap();
     }
 }

@@ -675,6 +675,7 @@ impl Server {
             "restore" => self.restore(client.db, args),
             "time" => self.time(args),
             "client" => self.client(client, args),
+            "hello" => self.hello(client, args),
             "config" => self.config(args),
             "info" => self.info(client.replica, args),
             "command" => self.command_info(args),
@@ -2852,6 +2853,64 @@ impl Server {
         // port of valkey-9.1.2 cluster.c:restoreCommand
         self.key_changed(db, &a[1], &[(NOTIFY_GENERIC, "restore")], || propagated);
         simple(b"OK")
+    }
+    // port of valkey-9.1.2 networking.c:helloCommand
+    // Only RESP2 is implemented: HELLO 2 answers with the server properties, HELLO 3 is
+    // refused with NOPROTO, which tells a client to stay on RESP2.
+    fn hello(&mut self, c: &mut Client, a: &[Vec<u8>]) -> Vec<u8> {
+        let mut next = 1;
+        if a.len() >= 2 {
+            match string2ll(&a[1]) {
+                None => return err(b"ERR Protocol version is not an integer or out of range"),
+                Some(2) => next = 2,
+                Some(_) => return err(b"NOPROTO unsupported protocol version"),
+            }
+        }
+        // Options: AUTH <username> <password> (no authentication is configured, so it is
+        // refused as Valkey does with a wrong password) and SETNAME <name>.
+        let mut name = None;
+        while next < a.len() {
+            let more = a.len() - next - 1;
+            if eq(&a[next], b"auth") && more >= 2 {
+                return err(b"WRONGPASS invalid username-password pair or user is disabled.");
+            } else if eq(&a[next], b"setname") && more >= 1 {
+                if a[next + 1]
+                    .iter()
+                    .any(|byte| *byte <= b' ' || *byte == 0x7f)
+                {
+                    return err(
+                        b"ERR Client names cannot contain spaces, newlines or special characters.",
+                    );
+                }
+                name = Some(a[next + 1].clone());
+                next += 2;
+            } else {
+                return err(format!(
+                    "ERR Syntax error in HELLO option '{}'",
+                    String::from_utf8_lossy(&a[next])
+                )
+                .as_bytes());
+            }
+        }
+        if let Some(name) = name {
+            c.name = Some(name);
+        }
+        let mut out = b"*14\r\n".to_vec();
+        for (key, value) in [("server", "valkey"), ("version", info::VALKEY_VERSION)] {
+            out.extend(bulk(key.as_bytes()));
+            out.extend(bulk(value.as_bytes()));
+        }
+        out.extend(bulk(b"proto"));
+        out.extend(integer(2));
+        out.extend(bulk(b"id"));
+        out.extend(integer(c.id as i64));
+        for (key, value) in [("mode", "standalone"), ("role", "master")] {
+            out.extend(bulk(key.as_bytes()));
+            out.extend(bulk(value.as_bytes()));
+        }
+        out.extend(bulk(b"modules"));
+        out.extend_from_slice(b"*0\r\n");
+        out
     }
     // port of valkey-9.1.2 server.c:timeCommand
     fn time(&mut self, a: &[Vec<u8>]) -> Vec<u8> {

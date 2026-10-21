@@ -1,14 +1,375 @@
 {
-  "_doc": "Perf-gate cells. A new type adds its cells here (see the commented example in bench/README.md). Fields: name, bench (valkey-benchmark command and args after the options; __rand_int__ and __data__ are the tool's placeholders), preload (optional: same form, run once with --sequential and -n preload_n before the timed run), P (pipeline), policy (off | everysec), n (requests; use enough for >= 10 s per run), tags (selected with --tags).",
-  "defaults": {"clients": 50, "keyspace": 1000000, "datasize": 16, "preload_n": 1000000},
-  "cells": [
-    {"name": "set-off-p1",        "bench": ["SET", "key:__rand_int__", "__data__"], "P": 1,  "policy": "off",      "n": 1500000,  "tags": ["string", "core"]},
-    {"name": "set-everysec-p1",   "bench": ["SET", "key:__rand_int__", "__data__"], "P": 1,  "policy": "everysec", "n": 1500000,  "tags": ["string", "core"]},
-    {"name": "get-off-p1",        "bench": ["GET", "key:__rand_int__"], "preload": ["SET", "key:__rand_int__", "__data__"], "P": 1,  "policy": "off",      "n": 1500000,  "tags": ["string", "core"]},
-    {"name": "get-everysec-p1",   "bench": ["GET", "key:__rand_int__"], "preload": ["SET", "key:__rand_int__", "__data__"], "P": 1,  "policy": "everysec", "n": 1500000,  "tags": ["string", "core"]},
-    {"name": "set-off-p16",       "bench": ["SET", "key:__rand_int__", "__data__"], "P": 16, "policy": "off",      "n": 12000000, "tags": ["string", "core"]},
-    {"name": "set-everysec-p16",  "bench": ["SET", "key:__rand_int__", "__data__"], "P": 16, "policy": "everysec", "n": 12000000, "tags": ["string", "core"]},
-    {"name": "get-off-p16",       "bench": ["GET", "key:__rand_int__"], "preload": ["SET", "key:__rand_int__", "__data__"], "P": 16, "policy": "off",      "n": 12000000, "tags": ["string", "core"]},
-    {"name": "get-everysec-p16",  "bench": ["GET", "key:__rand_int__"], "preload": ["SET", "key:__rand_int__", "__data__"], "P": 16, "policy": "everysec", "n": 12000000, "tags": ["string", "core"]}
-  ]
+ "_doc": "Perf-gate cells. A new type adds its cells here (see the commented example in bench/README.md). Fields: name, bench (valkey-benchmark command and args after the options; __rand_int__ and __data__ are the tool's placeholders), preload (optional: same form, run once with --sequential and -n preload_n before the timed run), P (pipeline), policy (off | everysec), n (requests; use enough for >= 10 s per run), tags (selected with --tags). Optional per-cell preload_n overrides the default (list pops need at least n elements). The list cells are valkey-benchmark's own list tests (benchmark.c: lpush, rpush, lpop, rpop, lrange_100, lrange_600) spelled as explicit commands, because the gate reads the first 'requests per second' line and the built-in -t form prints a preparatory LPUSH first.",
+ "defaults": {
+  "clients": 50,
+  "keyspace": 1000000,
+  "datasize": 16,
+  "preload_n": 1000000
+ },
+ "cells": [
+  {
+   "name": "set-off-p1",
+   "bench": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "set-everysec-p1",
+   "bench": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "get-off-p1",
+   "bench": [
+    "GET",
+    "key:__rand_int__"
+   ],
+   "preload": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "get-everysec-p1",
+   "bench": [
+    "GET",
+    "key:__rand_int__"
+   ],
+   "preload": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "set-off-p16",
+   "bench": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "set-everysec-p16",
+   "bench": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "get-off-p16",
+   "bench": [
+    "GET",
+    "key:__rand_int__"
+   ],
+   "preload": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "get-everysec-p16",
+   "bench": [
+    "GET",
+    "key:__rand_int__"
+   ],
+   "preload": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "lpush-off-p1",
+   "bench": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "list",
+    "core"
+   ]
+  },
+  {
+   "name": "lpush-off-p16",
+   "bench": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "list",
+    "core"
+   ]
+  },
+  {
+   "name": "rpush-off-p1",
+   "bench": [
+    "RPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "list",
+    "core"
+   ]
+  },
+  {
+   "name": "rpush-off-p16",
+   "bench": [
+    "RPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "list",
+    "core"
+   ]
+  },
+  {
+   "name": "lpop-off-p1",
+   "bench": [
+    "LPOP",
+    "mylist"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 2000000
+  },
+  {
+   "name": "lpop-off-p16",
+   "bench": [
+    "LPOP",
+    "mylist"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 12500000
+  },
+  {
+   "name": "rpop-off-p1",
+   "bench": [
+    "RPOP",
+    "mylist"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 2000000
+  },
+  {
+   "name": "rpop-off-p16",
+   "bench": [
+    "RPOP",
+    "mylist"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 12500000
+  },
+  {
+   "name": "lrange_100-off-p1",
+   "bench": [
+    "LRANGE",
+    "mylist",
+    "0",
+    "99"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 100000
+  },
+  {
+   "name": "lrange_100-off-p16",
+   "bench": [
+    "LRANGE",
+    "mylist",
+    "0",
+    "99"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 3000000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 100000
+  },
+  {
+   "name": "lrange_600-off-p1",
+   "bench": [
+    "LRANGE",
+    "mylist",
+    "0",
+    "599"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 300000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 100000
+  },
+  {
+   "name": "lrange_600-off-p16",
+   "bench": [
+    "LRANGE",
+    "mylist",
+    "0",
+    "599"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 600000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 100000
+  }
+ ]
 }

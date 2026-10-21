@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 // Compatibility-level fields retained because Valkey clients inspect them.
 const REDIS_VERSION: &str = "7.2.4";
-const VALKEY_VERSION: &str = "9.1.2";
+pub(super) const VALKEY_VERSION: &str = "9.1.2";
 const FERROKV_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GIT_SHA1: &str = env!("FERROKV_GIT_SHA1");
 const GIT_DIRTY: &str = env!("FERROKV_GIT_DIRTY");
@@ -218,12 +218,35 @@ impl Server {
     fn info_memory(&self) -> String {
         let total = system_memory_size();
         let maxmemory: u64 = self.config_text("maxmemory", "0").parse().unwrap_or(0);
-        format!(
+        // port of valkey-9.1.2 server.c:genValkeyInfoString (used_memory is the bytes the
+        // allocator accounts, see alloc-acct; 0 when the binary does not install it)
+        static PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let used = alloc_acct::used_bytes();
+        let peak = PEAK
+            .fetch_max(used, std::sync::atomic::Ordering::Relaxed)
+            .max(used);
+        let text = format!(
             "# Memory\r\nused_memory:0\r\nused_memory_human:0B\r\nused_memory_rss:0\r\nused_memory_rss_human:0B\r\nused_memory_peak:0\r\nused_memory_peak_human:0B\r\nused_memory_peak_perc:0.00%\r\nused_memory_overhead:0\r\nused_memory_startup:0\r\nused_memory_dataset:0\r\nused_memory_dataset_perc:0.00%\r\nallocator_allocated:0\r\nallocator_active:0\r\nallocator_resident:0\r\nallocator_muzzy:0\r\ntotal_system_memory:{total}\r\ntotal_system_memory_human:{}\r\nused_memory_lua:0\r\nused_memory_vm_eval:0\r\nused_memory_lua_human:0B\r\nused_memory_scripts_eval:0\r\nnumber_of_cached_scripts:0\r\nnumber_of_functions:0\r\nnumber_of_libraries:0\r\nused_memory_vm_functions:0\r\nused_memory_vm_total:0\r\nused_memory_vm_total_human:0B\r\nused_memory_functions:0\r\nused_memory_scripts:0\r\nused_memory_scripts_human:0B\r\nmaxmemory:{maxmemory}\r\nmaxmemory_human:{}\r\nmaxmemory_policy:{}\r\nallocator_frag_ratio:0.00\r\nallocator_frag_bytes:0\r\nallocator_rss_ratio:0.00\r\nallocator_rss_bytes:0\r\nrss_overhead_ratio:0.00\r\nrss_overhead_bytes:0\r\nmem_fragmentation_ratio:0.00\r\nmem_fragmentation_bytes:0\r\nmem_not_counted_for_evict:0\r\nmem_replication_backlog:0\r\nmem_total_replication_buffers:0\r\nmem_replicas_repl_buffer:0\r\nmem_clients_slaves:0\r\nmem_clients_normal:0\r\nmem_cluster_links:0\r\nmem_cluster_slot_import:0\r\nmem_cluster_slot_export:0\r\nmem_aof_buffer:0\r\nmem_allocator:{MEM_ALLOCATOR}\r\nmem_overhead_db_hashtable_rehashing:0\r\nactive_defrag_running:0\r\nlazyfree_pending_objects:0\r\nlazyfreed_objects:{}\r\n",
             bytes_to_human(total),
             bytes_to_human(maxmemory),
             self.config_text("maxmemory-policy", "noeviction"),
             self.lazyfreed_objects,
+        );
+        text.replacen(
+            "used_memory:0\r\nused_memory_human:0B",
+            &format!(
+                "used_memory:{used}\r\nused_memory_human:{}",
+                bytes_to_human(used as u64)
+            ),
+            1,
+        )
+        .replacen(
+            "used_memory_peak:0\r\nused_memory_peak_human:0B",
+            &format!(
+                "used_memory_peak:{peak}\r\nused_memory_peak_human:{}",
+                bytes_to_human(peak as u64)
+            ),
+            1,
         )
     }
 
