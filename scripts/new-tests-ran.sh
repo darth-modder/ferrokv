@@ -85,6 +85,12 @@ tests=(
   sequences_without_compression_match_c
   ql_fuzz_one_million_ops
   packed_threshold_makes_plain_nodes_in_both
+  lowering_the_compress_depth_of_a_non_empty_list_keeps_the_ends_raw
+  raising_the_compress_depth_of_a_non_empty_list_keeps_the_ends_raw
+  review_repro_depth_1_to_0_then_pop_head_and_push_head
+  end_node_assert_fires_on_a_compressed_head
+  append_listpack_rejects_more_than_65535_entries
+  every_mutator_refuses_an_element_of_4gib_and_leaves_the_list_unchanged
 )
 rc=0
 : > "$out"
