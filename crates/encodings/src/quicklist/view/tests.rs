@@ -190,9 +190,9 @@ fn pops_and_iterator_edits_rebase_their_interior_pointers() {
         let mut model: VecDeque<Vec<u8>> = contents(&ql).into();
         let a = attach(&mut ql);
         // pop_with: the value is read from the shared leaf, then deleted from the copy
-        let got = ql.pop_with(End::Head, |v| vb(v)).unwrap();
+        let got = ql.pop_with(End::Head, vb).unwrap();
         assert_eq!(Some(got), model.pop_front());
-        let got = ql.pop_with(End::Tail, |v| vb(v)).unwrap();
+        let got = ql.pop_with(End::Tail, vb).unwrap();
         assert_eq!(Some(got), model.pop_back());
         // rotate
         ql.rotate();
@@ -400,7 +400,7 @@ fn run_seed(seed: u64, steps: usize) {
                 } else {
                     End::Tail
                 };
-                let got = ql.pop_with(end, |v| vb(v));
+                let got = ql.pop_with(end, vb);
                 let want = if end == End::Head {
                     model.pop_front()
                 } else {
