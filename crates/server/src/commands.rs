@@ -2019,6 +2019,9 @@ impl Server {
                 .expect("object");
             self.forget_fixture(db, &a[2]);
             self.forget_native(db, &a[2]);
+            // dbDelete(dst) before dbAdd(dst): the new key does not inherit the old entry's
+            // allocation (an expire slot reserved by it).
+            self.store.db(db).unwrap().delete(&a[2]);
             self.store
                 .db(db)
                 .unwrap()
@@ -2110,6 +2113,7 @@ impl Server {
                 .expect("object");
             self.forget_fixture(dest, &a[2]);
             self.forget_native(dest, &a[2]);
+            self.store.db(dest).unwrap().delete(&a[2]);
             self.store
                 .db(dest)
                 .unwrap()
@@ -2672,9 +2676,10 @@ impl Server {
                 None => null(),
                 Some(layout) => {
                     let mut size = object_compute_size(&layout);
-                    // port of valkey-9.1.2 object.c:objectComputeSize (OBJ_LIST)
+                    // port of valkey-9.1.2 object.c:objectComputeSize (OBJ_LIST): the sum is
+                    // made in floating point together with the object header.
                     if let Ok(Some(list)) = database.list_ref(&a[2]) {
-                        size += list.memory_usage(samples);
+                        size = list.memory_usage(size, samples);
                     }
                     integer(size as i64)
                 }
@@ -3263,8 +3268,9 @@ impl Server {
                 }
             }
             if !fast && let Some(object) = database.object(&a[2]) {
+                // rdbSavedObjectLen: the object as DUMP would save it (rdbcompression on).
                 let mut body = Vec::new();
-                object.rdb_save(&mut body);
+                object.rdb_dump(&mut body, true);
                 serialized = body.len();
             }
         } else if !fast && let Some(value) = database.get(&a[2]) {

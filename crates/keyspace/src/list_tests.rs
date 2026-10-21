@@ -349,7 +349,7 @@ fn memory_usage_follows_object_compute_size_with_valkeys_struct_sizes() {
         &[b"a".to_vec(), b"b".to_vec(), b"c".to_vec()],
         End::Tail,
     );
-    assert_eq!(db.list_ref(b"lp").unwrap().unwrap().memory_usage(5), 16);
+    assert_eq!(db.list_ref(b"lp").unwrap().unwrap().memory_usage(0, 5), 16);
     // A quicklist of 3 alike nodes: sizeof(quicklist) 40 + 3 * (40 + class(entry)).
     let items: Vec<Vec<u8>> = (0..12).map(|_| vec![b'm'; 10]).collect();
     push_all(&mut db, b"l", &items, End::Tail);
@@ -357,9 +357,9 @@ fn memory_usage_follows_object_compute_size_with_valkeys_struct_sizes() {
     let info = r.quicklist_info().unwrap();
     assert_eq!(info.nodes, 3);
     // Each node: 7 + 4 * 11 = 51 bytes, class 56.
-    assert_eq!(r.memory_usage(5), 40 + 3 * (40 + 56));
+    assert_eq!(r.memory_usage(0, 5), 40 + 3 * (40 + 56));
     // A sample of one node gives the same, because the nodes are alike.
-    assert_eq!(r.memory_usage(1), 40 + 3 * (40 + 56));
+    assert_eq!(r.memory_usage(0, 1), 40 + 3 * (40 + 56));
     assert!(r.alloc_bytes() > 0, "the real byte counter is separate");
 }
 

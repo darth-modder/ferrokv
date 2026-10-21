@@ -418,7 +418,9 @@ impl Server {
             Ok(true) => {}
         }
         let index = match long(&a[2]) {
-            Ok(i) => i,
+            // listTypeReplaceAtIndex takes an `int`: Valkey narrows the parsed `long` to 32
+            // bits (LSET key 9223372036854775807 replaces the last element).
+            Ok(i) => i64::from(i as i32),
             Err(reply) => return reply,
         };
         if a[3].len() >= MAX_ELEMENT_SIZE {

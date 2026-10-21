@@ -477,7 +477,8 @@ impl<'a> ListRef<'a> {
     }
 
     // port of valkey-9.1.2 object.c:objectComputeSize
-    /// The size `objectComputeSize` adds for the value object itself, as Valkey would report it
+    /// The size `objectComputeSize` gives for a list whose object header (`zmalloc_size(o)`) is
+    /// `base`, as Valkey would report it
     /// (`MEMORY USAGE` is a documented estimate, and this keeps it comparable): the listpack
     /// block at its jemalloc size class, or, for a quicklist, `sizeof(quicklist)` (40) plus the
     /// sampled average over `sample_size` nodes of `sizeof(quicklistNode)` (40) and the size
@@ -485,7 +486,7 @@ impl<'a> ListRef<'a> {
     /// (8-byte quantum), computed from the sizes, not read from this process's allocator, and
     /// the struct sizes are Valkey's: FerroKV's own nodes are 32 bytes and its header 48, see
     /// [`ListRef::alloc_bytes`] for the real figure.
-    pub fn memory_usage(&self, sample_size: usize) -> usize {
+    pub fn memory_usage(&self, base: usize, sample_size: usize) -> usize {
         // sizeof(quicklist) and sizeof(quicklistNode) of valkey-9.1.2.
         const SIZEOF_QUICKLIST: usize = 40;
         const SIZEOF_QUICKLIST_NODE: usize = 40;
@@ -493,9 +494,9 @@ impl<'a> ListRef<'a> {
         const SIZEOF_QUICKLIST_LZF: usize = 8;
         match &self.repr {
             // SAFETY: a live listpack.
-            Repr::Listpack(p, _) => crate::size_class(unsafe { lp::lp_bytes(p.as_ptr()) }),
+            Repr::Listpack(p, _) => base + crate::size_class(unsafe { lp::lp_bytes(p.as_ptr()) }),
             Repr::Quicklist(q) => {
-                let mut asize = SIZEOF_QUICKLIST;
+                let mut asize = base + SIZEOF_QUICKLIST;
                 let (mut elesize, mut samples) = (0usize, 0usize);
                 for node in q.nodes() {
                     let entry = match node.encoding() {
@@ -509,7 +510,11 @@ impl<'a> ListRef<'a> {
                     }
                 }
                 if samples > 0 {
-                    asize += (elesize as f64 / samples as f64 * q.node_count() as f64) as usize;
+                    // `asize += (double)elesize / samples * ql->len`: the sum is made in
+                    // floating point and truncated once, which can differ by one from
+                    // truncating the product first.
+                    asize = (asize as f64 + elesize as f64 / samples as f64 * q.node_count() as f64)
+                        as usize;
                 }
                 asize
             }
