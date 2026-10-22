@@ -234,6 +234,7 @@ fn view_storm(
     nodes: usize,
     rounds: usize,
     late_reader: bool,
+    lean: bool,
 ) {
     let _cfg = Config::set(fill, depth);
     if let Some(t) = plain_above {
@@ -250,11 +251,34 @@ fn view_storm(
     let mut db = Db::new();
     let mut originals = Vec::new();
     for key in [&b"a"[..], b"b", b"c"] {
-        let items: Vec<Vec<u8>> = (0..nodes * 2)
-            .map(|i| vec![key[0].wrapping_add(i as u8); if i % 5 == 0 { 3000 } else { 100 }])
-            .collect();
+        // `lean` (Miri): `a` has about `nodes` nodes, half of them PLAIN (2600 bytes above the
+        // 2500 threshold); `b` and `c` are just large enough for the view path.
+        let plain_len = plain_above.map_or(100, |t| t + 100);
+        let items: Vec<Vec<u8>> = match (lean, key == b"a") {
+            (true, true) => (0..nodes * 2)
+                .map(|i| {
+                    vec![key[0].wrapping_add(i as u8); if i % 2 == 0 { plain_len } else { 100 }]
+                })
+                .collect(),
+            (true, false) => (0..14)
+                .map(|i| vec![key[0].wrapping_add(i as u8); 3000])
+                .collect(),
+            _ => (0..nodes * 2)
+                .map(|i| vec![key[0].wrapping_add(i as u8); if i % 5 == 0 { 3000 } else { 100 }])
+                .collect(),
+        };
         push_all(&mut db, key, &items, End::Tail);
         assert_eq!(db.encoding(key), Some(Encoding::Quicklist));
+        if lean && key == b"a" {
+            let nodes_now = db
+                .list_ref(key)
+                .unwrap()
+                .unwrap()
+                .quicklist_info()
+                .unwrap()
+                .nodes;
+            assert!(nodes_now >= 200, "only {nodes_now} nodes");
+        }
         let expire = (key == b"b").then_some(777);
         if expire.is_some() {
             db.set_expire(key, expire);
@@ -355,21 +379,39 @@ fn a_write_storm_leaves_the_snapshot_digest_unchanged() {
     for fill in [-2, -5] {
         for depth in [0, 1] {
             for late in [false, true] {
-                view_storm(fill, depth, None, 200, 400, late);
-                view_storm(fill, depth, Some(2500), 200, 400, late);
+                view_storm(fill, depth, None, 200, 400, late, false);
+                view_storm(fill, depth, Some(2500), 200, 400, late, false);
             }
         }
     }
 }
 
-#[test]
-fn miri_two_thread_view_storm_on_a_200_node_list() {
-    // Fill -2 with PLAIN nodes (elements above 2500 bytes) and packed ones, depth 0 and 1.
+/// Fill -2 with PLAIN nodes (elements above 2500 bytes) and packed ones, about 200 nodes.
+fn storm_200(depth: i32, late: bool) {
     let rounds = if cfg!(miri) { 24 } else { 120 };
-    for late in [false, true] {
-        view_storm(-2, 0, Some(2500), 100, rounds, late);
-        view_storm(-2, 1, Some(2500), 100, rounds, late);
-    }
+    // Depth 1 compresses (LZF is slow under Miri): smaller PLAIN elements there.
+    let threshold = if depth == 0 { 2500 } else { 250 };
+    view_storm(-2, depth, Some(threshold), 200, rounds, late, true);
+}
+
+#[test]
+fn miri_two_thread_view_storm_200_nodes_depth_0() {
+    storm_200(0, false);
+}
+
+#[test]
+fn miri_view_storm_200_nodes_depth_1() {
+    storm_200(1, false);
+}
+
+#[test]
+fn miri_view_storm_200_nodes_depth_0_executor_claims() {
+    storm_200(0, true);
+}
+
+#[test]
+fn miri_view_storm_200_nodes_depth_1_executor_claims() {
+    storm_200(1, true);
 }
 
 #[test]

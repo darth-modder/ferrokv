@@ -146,7 +146,10 @@ tests=(
   views_attached_at_random_points_with_compression
   views_on_fill_minus_2_and_minus_5_with_plain_nodes
   a_write_storm_leaves_the_snapshot_digest_unchanged
-  miri_two_thread_view_storm_on_a_200_node_list
+  miri_two_thread_view_storm_200_nodes_depth_0
+  miri_view_storm_200_nodes_depth_1
+  miri_view_storm_200_nodes_depth_0_executor_claims
+  miri_view_storm_200_nodes_depth_1_executor_claims
 )
 rc=0
 : > "$out"
