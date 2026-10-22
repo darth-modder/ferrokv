@@ -192,6 +192,7 @@ pub struct ThreadControl {
     sink: Mutex<Box<dyn SnapshotSink + Send>>,
     /// Views of this snapshot that are not yet freed (queued, or being serialised).
     open_views: Arc<AtomicUsize>,
+    views_attached: AtomicUsize,
     abort: AtomicBool,
     scan_done: AtomicBool,
     reader_exited: AtomicBool,
@@ -266,6 +267,7 @@ impl ThreadControl {
             uncharged_peak_bytes: AtomicUsize::new(0),
             sink: Mutex::new(sink),
             open_views: Arc::new(AtomicUsize::new(0)),
+            views_attached: AtomicUsize::new(0),
             abort: AtomicBool::new(false),
             scan_done: AtomicBool::new(false),
             reader_exited: AtomicBool::new(false),
@@ -358,6 +360,11 @@ impl ThreadControl {
         }
     }
 
+    /// Spine views attached so far in this snapshot.
+    pub fn views_attached(&self) -> usize {
+        self.views_attached.load(Ordering::Relaxed)
+    }
+
     /// Views of this snapshot not yet freed.
     pub fn open_views(&self) -> usize {
         self.open_views.load(Ordering::Acquire)
@@ -418,8 +425,16 @@ impl ThreadControl {
         }
         // SAFETY: the claim is ours and the version is below the epoch: the value is frozen
         // and nobody writes it until `finish_claim`.
-        let view =
-            unsafe { list::attach_view(entry.value_ptr(), entry.key(), entry.expire(), db, &self.open_views) };
+        let view = unsafe {
+            list::attach_view(
+                entry.value_ptr(),
+                entry.key(),
+                entry.expire(),
+                db,
+                &self.open_views,
+            )
+        };
+        self.views_attached.fetch_add(1, Ordering::Relaxed);
         guard.finish_unlocked(epoch);
         if role == Role::Reader {
             return self.emit_view(view);

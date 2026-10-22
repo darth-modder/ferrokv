@@ -821,7 +821,10 @@ impl Db {
         // move the header (the view tag moves with it), ADR-0008.
         #[cfg(feature = "snapshot-thread")]
         if frozen && list::is_quicklist(ty, enc) {
-            let snapshot = self.thread_snapshot.as_ref().expect("frozen implies a snapshot");
+            let snapshot = self
+                .thread_snapshot
+                .as_ref()
+                .expect("frozen implies a snapshot");
             let (control, epoch) = (Arc::clone(&snapshot.control), snapshot.epoch);
             if entry.allocation_bytes() > control.clone_max() {
                 if control.is_aborted() || !control.record_for_write(entry, self.db_index, epoch) {

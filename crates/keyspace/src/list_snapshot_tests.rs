@@ -7,6 +7,16 @@ use crate::list_tests::{Config, push_all};
 use std::sync::{Arc, Mutex};
 
 struct Records(Arc<Mutex<Vec<Record>>>);
+/// A sink that holds the reader back (`backpressured`) while `GATE` is set by a test.
+struct Gated(Arc<Mutex<Vec<Record>>>, Arc<std::sync::atomic::AtomicBool>);
+impl SnapshotSink for Gated {
+    fn record(&mut self, record: Record) {
+        self.0.lock().unwrap().push(record);
+    }
+    fn backpressured(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
 impl SnapshotSink for Records {
     fn record(&mut self, record: Record) {
         self.0.lock().unwrap().push(record);
@@ -106,7 +116,7 @@ fn move_ops(db: &mut Db, key: &[u8], kind: u8, slot: u8, byte: u8) {
         }
         14 => {
             if db.key_type(key) == Some(ObjType::List) {
-                let expire = (byte % 2 == 0).then_some(5000 + i64::from(byte));
+                let expire = (byte.is_multiple_of(2)).then_some(5000 + i64::from(byte));
                 db.set_expire(key, expire);
             }
         }
@@ -211,6 +221,155 @@ fn miri_two_thread_lists_are_recorded_or_cloned_exactly_once() {
             (11, 4, 0),
         ],
     );
+}
+
+/// A write storm against a real reader on large lists (ADR-0008): LPUSH, RPOP, LSET, LINSERT,
+/// LTRIM, LREM on `a`, DEL on `c`, RENAME / MOVE of `b` and EXPIRE / PERSIST, all while the
+/// reader serialises. The record of every list must equal its pre-snapshot RDB body (the
+/// digest invariant), exactly once, and no view slot may outlive the snapshot.
+fn view_storm(
+    fill: i32,
+    depth: i32,
+    plain_above: Option<usize>,
+    nodes: usize,
+    rounds: usize,
+    late_reader: bool,
+) {
+    let _cfg = Config::set(fill, depth);
+    if let Some(t) = plain_above {
+        assert!(set_packed_threshold(t));
+    }
+    let records = Arc::new(Mutex::new(Vec::new()));
+    // `late_reader`: the reader is held back until the storm is over, so the executor claims
+    // every list itself (the executor-claimant path); else the reader wins some claims.
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(late_reader));
+    let control = snapshot_thread::ThreadControl::with_clone_max(
+        Box::new(Gated(records.clone(), gate.clone())),
+        4096,
+    );
+    let mut db = Db::new();
+    let mut originals = Vec::new();
+    for key in [&b"a"[..], b"b", b"c"] {
+        let items: Vec<Vec<u8>> = (0..nodes * 2)
+            .map(|i| vec![key[0].wrapping_add(i as u8); if i % 5 == 0 { 3000 } else { 100 }])
+            .collect();
+        push_all(&mut db, key, &items, End::Tail);
+        assert_eq!(db.encoding(key), Some(Encoding::Quicklist));
+        let expire = (key == b"b").then_some(777);
+        if expire.is_some() {
+            db.set_expire(key, expire);
+        }
+        originals.push(Record {
+            db: 0,
+            key: key.to_vec(),
+            value: body_of(&mut db, key),
+            expire,
+        });
+    }
+    let view = db.start_thread_snapshot(control.clone());
+    let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
+    let mut x = 12345u32;
+    let mut next = move || {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        (x >> 8) as usize
+    };
+    let mut bkey: &[u8] = b"b";
+    for round in 0..rounds {
+        let r = next();
+        let mut w = db.list_write(b"a").unwrap().unwrap();
+        match r % 7 {
+            0 => w.push(End::Head, &vec![b'h'; 50 + r % 40]).unwrap(),
+            1 => drop(w.pop(End::Tail)),
+            2 => {
+                let n = w.len() as i64;
+                let _ = w.replace_at_index((r % 1000) as i64 % n, &vec![b'r'; 20 + r % 3500]);
+            }
+            3 => {
+                let n = w.len() as i64;
+                w.insert_at((r % 997) as i64 % n, &[b'i'; 33], r % 2 == 0)
+                    .unwrap();
+            }
+            4 => {
+                let n = w.len() as i64;
+                if n > 8 {
+                    w.del_range((r % 7) as i64, 3);
+                }
+            }
+            5 => {
+                w.remove_equal(&[b'a'.wrapping_add((r % 90) as u8); 100], 1, r % 2 == 0);
+            }
+            _ => w.push(End::Tail, &[b't'; 200]).unwrap(),
+        }
+        drop(w);
+        match round % 6 {
+            0 => {
+                let expire = db.expire(bkey);
+                if let Some(o) = db.take_object(bkey) {
+                    let to: &[u8] = if bkey == b"b" { b"b2" } else { b"b" };
+                    db.set_owned_object(to, o, expire);
+                    bkey = to;
+                }
+            }
+            1 => {
+                db.set_expire(bkey, Some(9000 + round as i64));
+            }
+            2 => {
+                db.set_expire(bkey, None);
+            }
+            3 if round > rounds / 2 => {
+                db.delete(b"c");
+            }
+            4 => {
+                if let Some(o) = db.dup_object(b"a") {
+                    db.set_owned_object(b"copy", o, None);
+                }
+            }
+            _ => {}
+        }
+    }
+    gate.store(false, std::sync::atomic::Ordering::Release);
+    while !reader.is_scan_done() {
+        std::thread::yield_now();
+    }
+    assert!(!control.is_aborted(), "unexpected abort");
+    db.end_thread_snapshot();
+    reader.stop();
+    reader.join().unwrap();
+    let mut got = records.lock().unwrap().clone();
+    got.sort_by(|a, b| a.key.cmp(&b.key));
+    assert_eq!(got.len(), originals.len());
+    for (g, o) in got.iter().zip(&originals) {
+        assert!(
+            g == o,
+            "the record of {:?} differs from its pre-image",
+            o.key
+        );
+    }
+    assert_eq!(control.open_views(), 0);
+    assert!(control.views_attached() >= 1, "no view was attached");
+}
+
+#[cfg(not(miri))]
+#[test]
+fn a_write_storm_leaves_the_snapshot_digest_unchanged() {
+    for fill in [-2, -5] {
+        for depth in [0, 1] {
+            for late in [false, true] {
+                view_storm(fill, depth, None, 200, 400, late);
+                view_storm(fill, depth, Some(2500), 200, 400, late);
+            }
+        }
+    }
+}
+
+#[test]
+fn miri_two_thread_view_storm_on_a_200_node_list() {
+    // Fill -2 with PLAIN nodes (elements above 2500 bytes) and packed ones, depth 0 and 1.
+    let rounds = if cfg!(miri) { 24 } else { 120 };
+    for late in [false, true] {
+        view_storm(-2, 0, Some(2500), 100, rounds, late);
+        view_storm(-2, 1, Some(2500), 100, rounds, late);
+    }
 }
 
 #[test]

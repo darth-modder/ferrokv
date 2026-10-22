@@ -181,6 +181,7 @@ fn rdb_save_node(out: &mut Vec<u8>, node: &encodings::quicklist::NodeView<'_>, c
 // Spine views (ADR-0008)
 // ---------------------------------------------------------------------------------------
 
+#[cfg(feature = "snapshot-thread")]
 /// A spine view of one quicklist value, captured under the value's claim: the registry slot
 /// (spine copy and orphans) plus the key and expire as they were then. Owned by the snapshot.
 pub(crate) struct ListView {
@@ -192,17 +193,20 @@ pub(crate) struct ListView {
     open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
+#[cfg(feature = "snapshot-thread")]
 impl Drop for ListView {
     fn drop(&mut self) {
         self.open.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
+#[cfg(feature = "snapshot-thread")]
 /// Whether the value behind an entry is a quicklist (the only type with views).
 pub(crate) fn is_quicklist(ty: ObjType, enc: Encoding) -> bool {
     ty == ObjType::List && enc == Encoding::Quicklist
 }
 
+#[cfg(feature = "snapshot-thread")]
 /// Copies the spine of the quicklist at `value`, opens a slot and stores its tag in the list.
 ///
 /// # Safety
@@ -229,6 +233,7 @@ pub(crate) unsafe fn attach_view(
     }
 }
 
+#[cfg(feature = "snapshot-thread")]
 /// `ensure_marked` for the quicklist at `value` (executor, or the exclusive owner of a
 /// retired list).
 ///
@@ -239,6 +244,7 @@ pub(crate) unsafe fn mark_list(value: NonNull<u8>) {
     unsafe { Quicklist::borrow_raw_mut(value.as_ptr()) }.ensure_marked();
 }
 
+#[cfg(feature = "snapshot-thread")]
 /// The RDB record of a view, written from the spine copy alone (the live list is never read).
 pub(crate) fn encode_view(format: crate::BlobFormat, view: &ListView) -> Vec<u8> {
     crate::snapshot_stream::encode_object_record(format, &view.key, view.expire, &mut |out| {

@@ -907,7 +907,8 @@ impl VWorld {
         }
         if let Some(i) = self.lookup(tag) {
             let slot = &self.slots[i];
-            let early_done = self.fault.done_outside_lock && slot.done_early.load(Ordering::Acquire);
+            let early_done =
+                self.fault.done_outside_lock && slot.done_early.load(Ordering::Acquire);
             if !early_done {
                 let mut st = slot.state.lock().unwrap();
                 if !st.done || self.fault.done_outside_lock {
@@ -956,8 +957,12 @@ impl VWorld {
                 // Copy the leaf, repoint the node, orphan the old one.
                 let old = l.live.with(|p| unsafe { (*p)[n] });
                 let data = self.leaves[old].data.with(|p| unsafe { *p });
-                self.leaves[fresh_leaf].allocated.store(true, Ordering::Release);
-                self.leaves[fresh_leaf].data.with_mut(|p| unsafe { *p = data });
+                self.leaves[fresh_leaf]
+                    .allocated
+                    .store(true, Ordering::Release);
+                self.leaves[fresh_leaf]
+                    .data
+                    .with_mut(|p| unsafe { *p = data });
                 l.live.with_mut(|p| unsafe { (*p)[n] = fresh_leaf });
                 l.shared.with_mut(|p| unsafe { (*p)[n] = false });
                 self.orphan(tag, old);
@@ -1179,7 +1184,11 @@ fn loom_view_claim_push_drain() {
         reader.join().unwrap();
         w.drop_list(0);
         let sink = w.sink.lock().unwrap();
-        assert_eq!(*sink, vec![vec![10, 11]], "one record holding the pre-image");
+        assert_eq!(
+            *sink,
+            vec![vec![10, 11]],
+            "one record holding the pre-image"
+        );
         assert!(w.q.lock().unwrap().views.is_empty());
         w.assert_all_freed();
     });
@@ -1211,7 +1220,10 @@ fn loom_view_pushed_after_abort() {
         executor.join().unwrap();
         reader.join().unwrap();
         // ThreadControl::drop: nothing may be left in the queue.
-        assert!(w.q.lock().unwrap().views.is_empty(), "a view outlived the reader");
+        assert!(
+            w.q.lock().unwrap().views.is_empty(),
+            "a view outlived the reader"
+        );
         w.drop_list(0);
         assert!(w.sink.lock().unwrap().is_empty());
         w.assert_all_freed();
@@ -1292,7 +1304,11 @@ fn loom_view_stale_tag_at_a_second_snapshot() {
         let sink = w.sink.lock().unwrap();
         assert_eq!(sink.len(), 2);
         assert_eq!(sink[0], vec![10, 11]);
-        assert_eq!(sink[1], vec![100, 11], "the second view holds its own pre-image");
+        assert_eq!(
+            sink[1],
+            vec![100, 11],
+            "the second view holds its own pre-image"
+        );
     });
 }
 
@@ -1305,7 +1321,11 @@ fn loom_view_two_owners_with_colliding_slot_indices() {
     view_model(|fault| {
         let w = VWorld::new(fault, 6, &[[0, 1], [2, 3]], 2);
         // The owners number their slots alike; with the fault the index alone names the slot.
-        let (ix, iy) = if fault.registry_index_only { (0, 0) } else { (0, 1) };
+        let (ix, iy) = if fault.registry_index_only {
+            (0, 0)
+        } else {
+            (0, 1)
+        };
         // Owner X: a view of A, claimed and attached before the race.
         assert!(w.try_claim(0));
         let vx = w.attach(0, 1, ix);
