@@ -556,3 +556,31 @@ fn client_pause_write_pauses_active_and_lazy_expiry() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn client_no_touch_stops_reads_from_refreshing_the_idle_time() {
+    let server = Server::start("no-touch");
+    let mut admin = server.client();
+    let mut c = server.client();
+    assert_eq!(admin.call(&["SET", "s", "v"]), "+OK");
+    assert_eq!(admin.call(&["RPUSH", "l", "a"]), ":1");
+    std::thread::sleep(Duration::from_millis(2100));
+    assert_eq!(c.call(&["CLIENT", "NO-TOUCH", "ON"]), "+OK");
+    assert_eq!(c.call(&["GET", "s"]), "v");
+    assert_eq!(c.call(&["LRANGE", "l", "0", "-1"]), "[a]");
+    let idle = |admin: &mut Conn, k: &str| -> i64 {
+        admin
+            .call(&["OBJECT", "IDLETIME", k])
+            .trim_start_matches(':')
+            .parse()
+            .unwrap()
+    };
+    assert!(idle(&mut admin, "s") >= 2);
+    assert!(idle(&mut admin, "l") >= 2);
+    // Control: without NO-TOUCH the same reads refresh the key.
+    assert_eq!(c.call(&["CLIENT", "NO-TOUCH", "OFF"]), "+OK");
+    assert_eq!(c.call(&["GET", "s"]), "v");
+    assert_eq!(c.call(&["LRANGE", "l", "0", "-1"]), "[a]");
+    assert_eq!(idle(&mut admin, "s"), 0);
+    assert_eq!(idle(&mut admin, "l"), 0);
+}

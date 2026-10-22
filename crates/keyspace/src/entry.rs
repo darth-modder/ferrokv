@@ -185,6 +185,16 @@ thread_local! { static LRU_CLOCK: std::cell::Cell<u32> = const { std::cell::Cell
 pub fn lru_clock() -> u32 {
     LRU_CLOCK.with(std::cell::Cell::get)
 }
+thread_local! { static NO_TOUCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+/// Whether the running command comes from a `CLIENT NO-TOUCH` client: lookups then leave the
+/// LRU/LFU word alone.
+pub fn no_touch() -> bool {
+    NO_TOUCH.with(std::cell::Cell::get)
+}
+/// port of valkey-9.1.2 db.c:lookupKey (`current_client->flag.no_touch` forces LOOKUP_NOTOUCH)
+pub fn set_no_touch(on: bool) {
+    NO_TOUCH.with(|c| c.set(on));
+}
 /// port of valkey-9.1.2 lrulfu.c:lrulfu_updateClockAndPolicy
 pub fn set_lru_clock(clock: u32) {
     LRU_CLOCK.with(|c| c.set(clock & 0x00ff_ffff));

@@ -578,6 +578,9 @@ impl Server {
         }
         client.last_interaction = self.now_ms / 1000;
         // port of valkey-9.1.2 server.c:enterExecutionUnit (lrulfu_updateClockAndPolicy)
+        // port of valkey-9.1.2 db.c:lookupKey: a CLIENT NO-TOUCH client's commands, except
+        // TOUCH, leave the LRU/LFU word of the keys they read or write alone.
+        keyspace::set_no_touch(client.blocking.no_touch && info.base != "touch");
         // port of valkey-9.1.2 multi.c:queueMultiCommand
         let (name, fullname) = (CommandName(info.base), info.full);
         // port of valkey-9.1.2 server.c:processCommand (CMD_NO_MULTI)
