@@ -46,7 +46,8 @@ impl Server {
 
     // port of valkey-9.1.2 db.c:signalModifiedKey
     // touchWatchedKey and trackingInvalidateKey have no consumers yet.
-    pub(super) fn signal_modified_key(&mut self, _db: u32, _key: &[u8]) {
+    pub(super) fn signal_modified_key(&mut self, db: u32, key: &[u8]) {
+        self.touch_watched_key(db, key);
         self.modified_key_signals += 1;
     }
 
@@ -194,6 +195,7 @@ pub(super) mod tests {
             transaction_dirty: false,
             multi_state: false,
             is_local: true,
+            blocking: Default::default(),
         }
     }
 

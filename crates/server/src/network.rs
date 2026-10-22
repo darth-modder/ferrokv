@@ -53,6 +53,87 @@ fn should_reregister(current: Option<ClientInterest>, desired: ClientInterest) -
     current != Some(desired)
 }
 
+/// Executes the commands buffered for `c` until the buffer runs dry, the client blocks or is
+/// closing. Returns true when the connection must be closed (output limit exceeded).
+///
+/// After every command the keys it made ready are served (`processCommand` calls
+/// `handleClientsBlockedOnKeys` after `call`).
+fn run_commands(server: &mut Server, c: &mut Client) -> bool {
+    let mut executed = 0usize;
+    loop {
+        // A blocked client's input is only buffered (`processInputBuffer`).
+        if c.blocking.state.is_some() {
+            return false;
+        }
+        if executed.is_multiple_of(16) {
+            server.prefetch_pipeline(&c.decoder, c.db);
+        }
+        executed += 1;
+        // A command postponed by CLIENT PAUSE runs before the buffered input.
+        let next = match c.blocking.pending.take() {
+            Some(cmd) => Ok(Some(cmd)),
+            None => c.decoder.next_command(),
+        };
+        match next {
+            Ok(Some(cmd)) => {
+                let r = server.execute(c, cmd);
+                if !can_buffer_reply(c.output.len(), r.len(), OUTPUT_BUFFER_LIMIT) {
+                    return true;
+                }
+                if !r.is_empty() {
+                    let end = c.output.len() + r.len();
+                    c.output.extend(r);
+                    c.held.push((end, server.reply_tag()));
+                }
+                if server.blocked.has_ready_keys() {
+                    server.handle_clients_blocked_on_keys();
+                }
+                if c.close_after_reply {
+                    return false;
+                }
+            }
+            Ok(None) => return false,
+            Err(e) => {
+                let mut r = vec![b'-'];
+                if let Some(m) = e.wire_message() {
+                    m.write_to(&mut r)
+                } else {
+                    r.extend(b"ERR Protocol error")
+                }
+                r.extend(b"\r\n");
+                c.output.extend(r);
+                c.held.push((c.output.len(), server.reply_tag()));
+                c.close_after_reply = true;
+                return false;
+            }
+        }
+    }
+}
+
+/// Processes the buffered input of clients that were just unblocked.
+///
+/// port of valkey-9.1.2 blocked.c:processUnblockedClients
+fn process_unblocked_clients(
+    server: &mut Server,
+    client_interests: &mut HashMap<usize, ClientInterest>,
+) {
+    while let Some(token) = server.blocked.unblocked.pop_front() {
+        let Some(mut c) = server.clients.remove(&token) else {
+            continue;
+        };
+        c.blocking.unblocked = false;
+        if c.blocking.state.is_none() && !c.close_after_reply && run_commands(server, &mut c) {
+            client_interests.remove(&token);
+            if c.replica {
+                server.replica_count = server.replica_count.saturating_sub(1);
+            }
+            server.client_disconnected(&mut c);
+            continue;
+        }
+        server.clients.insert(token, c);
+    }
+}
+
 pub(super) fn run() -> io::Result<()> {
     let mut addr: SocketAddr = "127.0.0.1:6379".parse().unwrap();
     let mut aof_options = Options::default();
@@ -284,14 +365,18 @@ pub(super) fn run() -> io::Result<()> {
     let mut events = Events::with_capacity(1024);
     let mut client_interests = HashMap::new();
     loop {
-        poll.poll(
-            &mut events,
-            Some(if server.snapshot_active() {
-                Duration::ZERO
-            } else {
-                Duration::from_millis(100)
-            }),
-        )?;
+        let mut poll_timeout = if server.snapshot_active() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(100)
+        };
+        // Wake up for the earliest blocked-client deadline (a client times out once the clock
+        // is past it, timeout.c:handleBlockedClientsTimeout).
+        if let Some(deadline) = server.next_block_deadline() {
+            let wait = (deadline - crate::unix_ms() + 1).max(0) as u64;
+            poll_timeout = poll_timeout.min(Duration::from_millis(wait));
+        }
+        poll.poll(&mut events, Some(poll_timeout))?;
         server.update_cached_time();
         let ready: Vec<_> = events
             .iter()
@@ -333,6 +418,7 @@ pub(super) fn run() -> io::Result<()> {
                                     transaction_dirty: false,
                                     multi_state: false,
                                     is_local: peer.ip().is_loopback(),
+                                    blocking: super::blocked::ClientBlocking::with_token(id),
                                 },
                             );
                             server.total_connections_received += 1;
@@ -364,45 +450,9 @@ pub(super) fn run() -> io::Result<()> {
                                 close = true;
                                 break;
                             }
-                            let mut executed = 0usize;
-                            loop {
-                                if executed.is_multiple_of(16) {
-                                    server.prefetch_pipeline(&c.decoder, c.db);
-                                }
-                                executed += 1;
-                                match c.decoder.next_command() {
-                                    Ok(Some(cmd)) => {
-                                        let r = server.execute(&mut c, cmd);
-                                        if !can_buffer_reply(
-                                            c.output.len(),
-                                            r.len(),
-                                            OUTPUT_BUFFER_LIMIT,
-                                        ) {
-                                            close = true;
-                                            break;
-                                        }
-                                        let end = c.output.len() + r.len();
-                                        c.output.extend(r);
-                                        c.held.push((end, server.reply_tag()));
-                                        if c.close_after_reply {
-                                            break;
-                                        }
-                                    }
-                                    Ok(None) => break,
-                                    Err(e) => {
-                                        let mut r = vec![b'-'];
-                                        if let Some(m) = e.wire_message() {
-                                            m.write_to(&mut r)
-                                        } else {
-                                            r.extend(b"ERR Protocol error")
-                                        }
-                                        r.extend(b"\r\n");
-                                        c.output.extend(r);
-                                        c.held.push((c.output.len(), server.reply_tag()));
-                                        c.close_after_reply = true;
-                                        break;
-                                    }
-                                }
+                            if run_commands(&mut server, &mut c) {
+                                close = true;
+                                break;
                             }
                             if close || c.close_after_reply {
                                 break;
@@ -422,10 +472,16 @@ pub(super) fn run() -> io::Result<()> {
                 if c.replica {
                     server.replica_count = server.replica_count.saturating_sub(1);
                 }
+                server.client_disconnected(&mut c);
                 continue;
             }
             server.clients.insert(token.0, c);
         }
+
+        // port of valkey-9.1.2 blocked.c:blockedBeforeSleep
+        server.handle_blocked_clients_timeout();
+        server.handle_clients_blocked_on_keys();
+        process_unblocked_clients(&mut server, &mut client_interests);
 
         // Phase 3 ordering: consume every ready client, cross one durability
         // barrier, then release queued replies to all clients.
@@ -474,6 +530,7 @@ pub(super) fn run() -> io::Result<()> {
                 if c.replica {
                     server.replica_count = server.replica_count.saturating_sub(1);
                 }
+                server.client_disconnected(&mut c);
                 continue;
             }
             let interest = client_interest(c.close_after_reply, !c.output.is_empty());

@@ -5,6 +5,7 @@
 use bigdecimal::{BigDecimal, RoundingMode};
 use num_bigint::BigInt;
 mod aof;
+mod blocked;
 mod client_list;
 mod command_table;
 mod commands;
@@ -21,6 +22,7 @@ mod rdb_load;
 mod sds_model;
 mod sha1;
 mod snapshot;
+mod watch;
 
 use command_table::{CommandInfo, CommandName, lookup_command_info};
 use keyspace::KvStore;
@@ -67,6 +69,8 @@ struct Client {
     multi_state: bool,
     // The peer is a loopback address, decided once at accept (connIsLocal); false with no socket.
     is_local: bool,
+    /// Blocking-operation state of the client (`c->bstate` and the blocked flags).
+    blocking: blocked::ClientBlocking,
 }
 struct SavedStats {
     total_commands: u64,
@@ -167,6 +171,8 @@ struct Server {
     /// `signalModifiedKey` calls. WATCH and client tracking, its two consumers, are not
     /// implemented yet.
     modified_key_signals: u64,
+    /// The keys with blocked clients, the ready-keys list and the timeout table (blocked.c).
+    blocked: blocked::BlockedState,
 }
 fn main() -> io::Result<()> {
     network::run()

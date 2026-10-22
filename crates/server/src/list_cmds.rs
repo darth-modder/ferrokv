@@ -11,7 +11,7 @@ use super::notify::Event;
 use super::*;
 use keyspace::list::{
     End, ListLookup, ListRef, ListValue, ListWrite, ListWriteLookup, MAX_ELEMENT_SIZE, Scratch,
-    value_eq,
+    value_eq, value_to_vec,
 };
 
 const LPUSH: Event = (NOTIFY_LIST, "lpush");
@@ -245,6 +245,7 @@ impl Server {
                 let mut list = self.store.db(db).unwrap().list_create(key);
                 let out = (f.take().expect("called once"))(&mut list);
                 drop(list);
+                self.signal_key_as_ready(db, key);
                 self.notify_keyspace_event(NEW, key, db);
                 Ok(Some(out))
             }
@@ -748,6 +749,7 @@ impl Server {
         a: &[Vec<u8>],
         from_left: bool,
         to_left: bool,
+        propagated: &[Vec<u8>],
     ) -> Vec<u8> {
         // The source: lookupKeyWriteOrReply(null) + checkType.
         match self.list_exists_for_write(db, &a[1]) {
@@ -794,16 +796,127 @@ impl Server {
         }
         let dirty = self.list_elements_removed(db, &a[1], from_left, src_len, 1);
         if dirty > 0 {
-            self.propagate_uncounted(|| a.to_vec());
+            // BLMOVE and BRPOPLPUSH replicate as LMOVE and RPOPLPUSH.
+            self.propagate_uncounted(|| propagated.to_vec());
         }
         bulk(&value)
     }
 
-    // port of valkey-9.1.2 t_list.c:lmpopGenericCommand
-    // port of valkey-9.1.2 t_list.c:mpopGenericCommand
+    // port of valkey-9.1.2 sort.c:sortCommand
+    /// SORT of a list (or a missing key) with ASC, DESC, ALPHA, LIMIT and STORE. BY and GET
+    /// need the string and hash commands' lookups and are not supported yet; sets and sorted
+    /// sets are not sortable here.
+    pub(super) fn sort(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        let (mut desc, mut alpha, mut limit, mut store) = (false, false, None, None);
+        let mut j = 2;
+        while j < a.len() {
+            let left = a.len() - j - 1;
+            if eq(&a[j], b"asc") {
+                desc = false;
+            } else if eq(&a[j], b"desc") {
+                desc = true;
+            } else if eq(&a[j], b"alpha") {
+                alpha = true;
+            } else if eq(&a[j], b"limit") && left >= 2 {
+                let (Some(off), Some(cnt)) = (i64v(&a[j + 1]), i64v(&a[j + 2])) else {
+                    return err(b"ERR value is not an integer or out of range");
+                };
+                limit = Some((off, cnt));
+                j += 2;
+            } else if eq(&a[j], b"store") && left >= 1 {
+                store = Some(a[j + 1].clone());
+                j += 1;
+            } else {
+                return syntax();
+            }
+            j += 1;
+        }
+        let mut items: Vec<Vec<u8>> = Vec::new();
+        match self.list_read(db, &a[1], true, true, |l| {
+            l.range(0, l.len(), false, |v| items.push(value_to_vec(v)))
+        }) {
+            Err(()) => return wrong(),
+            Ok(_) => {}
+        }
+        if alpha {
+            items.sort();
+        } else {
+            let mut keyed = Vec::with_capacity(items.len());
+            for item in items {
+                let parsed = std::str::from_utf8(&item)
+                    .ok()
+                    .filter(|s| !s.is_empty() && !s.starts_with(char::is_whitespace))
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|n| !n.is_nan());
+                let Some(n) = parsed else {
+                    return err(b"ERR One or more scores can't be converted into double");
+                };
+                keyed.push((n, item));
+            }
+            keyed.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap().then_with(|| x.1.cmp(&y.1)));
+            items = keyed.into_iter().map(|(_, item)| item).collect();
+        }
+        if desc {
+            items.reverse();
+        }
+        if let Some((off, cnt)) = limit {
+            let len = items.len() as i64;
+            let start = off.max(0).min(len);
+            let end = if cnt < 0 { len } else { (start + cnt).min(len) };
+            items = items[start as usize..end as usize].to_vec();
+        }
+        let Some(dest) = store else {
+            return array(&items);
+        };
+        let n = items.len();
+        if n == 0 {
+            if self.store.db(db).unwrap().delete(&dest) {
+                self.signal_modified_key(db, &dest);
+                self.notify_keyspace_event(notify::DEL, &dest, db);
+                self.rdb_changes_since_last_save += 1;
+                self.propagate_uncounted(|| a.to_vec());
+            }
+        } else {
+            self.forget_fixture(db, &dest);
+            self.store.db(db).unwrap().delete(&dest);
+            let add_bytes: usize = items.iter().map(Vec::len).sum();
+            let _ = self.list_write(db, &dest, true, |w| {
+                w.try_convert_growing(add_bytes, n);
+                for item in &items {
+                    let _ = w.push(End::Tail, item);
+                }
+            });
+            self.signal_modified_key(db, &dest);
+            self.notify_keyspace_event((config::NOTIFY_LIST, "sortstore"), &dest, db);
+            self.rdb_changes_since_last_save += n as u64;
+            self.propagate_uncounted(|| a.to_vec());
+        }
+        integer(n as i64)
+    }
+
+    // port of valkey-9.1.2 t_list.c:lmpopCommand
     pub(super) fn list_mpop(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        self.lmpop_generic(db, a, 1, None)
+    }
+
+    // port of valkey-9.1.2 t_list.c:blmpopCommand
+    pub(super) fn list_blmpop(&mut self, c: &mut Client, a: &[Vec<u8>]) -> Vec<u8> {
+        let db = c.db;
+        self.lmpop_generic(db, a, 2, Some(c))
+    }
+
+    // port of valkey-9.1.2 t_list.c:lmpopGenericCommand
+    /// `numkeys_idx` is the position of the key count; `block` is the blocking client of
+    /// BLMPOP (`is_block`).
+    fn lmpop_generic(
+        &mut self,
+        db: u32,
+        a: &[Vec<u8>],
+        numkeys_idx: usize,
+        block: Option<&mut Client>,
+    ) -> Vec<u8> {
         let numkeys = match range_long(
-            &a[1],
+            &a[numkeys_idx],
             1,
             i64::MAX,
             Some("ERR numkeys should be greater than 0"),
@@ -812,7 +925,7 @@ impl Server {
             Err(reply) => return reply,
         };
         // The position of `where` in the arguments.
-        let where_idx = 1usize.saturating_add(numkeys).saturating_add(1);
+        let where_idx = numkeys_idx.saturating_add(numkeys).saturating_add(1);
         if where_idx >= a.len() {
             return syntax();
         }
@@ -843,37 +956,146 @@ impl Server {
         if count == -1 {
             count = 1;
         }
-        for key in &a[2..2 + numkeys] {
+        let keys = &a[numkeys_idx + 1..numkeys_idx + 1 + numkeys];
+        match block {
+            // NON-BLOCK
+            None => match self.mpop_keys(db, keys, left, count) {
+                Err(reply) => reply,
+                Ok(Some(reply)) => reply,
+                Ok(None) => null_array(),
+            },
+            // BLOCK: the timeout is argument 1.
+            Some(client) => self.blocking_pop_generic(client, a, keys, left, 1, count),
+        }
+    }
+
+    // port of valkey-9.1.2 t_list.c:mpopGenericCommand
+    /// Pops from the first non-empty key. `Ok(None)` when no key has elements, `Err` is a
+    /// WRONGTYPE reply.
+    fn mpop_keys(
+        &mut self,
+        db: u32,
+        keys: &[Vec<u8>],
+        left: bool,
+        count: i64,
+    ) -> Result<Option<Vec<u8>>, Vec<u8>> {
+        for key in keys {
+            match self.mpop_key(db, key, left, count) {
+                Err(()) => return Err(wrong()),
+                // Non-existing key, move to next key.
+                Ok(None) => continue,
+                Ok(Some(reply)) => return Ok(Some(reply)),
+            }
+        }
+        // Look like we are not able to pop up any elements.
+        Ok(None)
+    }
+
+    // port of valkey-9.1.2 t_list.c:listPopRangeAndReplyWithKey
+    /// Pops up to `count` elements of `key` as `[key, [elements]]`, with events and the
+    /// `[LR]POP key count` propagation. `Ok(None)` for a missing key, `Err` for a wrong type.
+    fn mpop_key(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        left: bool,
+        count: i64,
+    ) -> Result<Option<Vec<u8>>, ()> {
+        let popped = self.list_write(db, key, false, |w| {
+            let llen = w.len() as i64;
+            if llen == 0 {
+                return None;
+            }
+            let rangelen = count.min(llen);
+            let (rangestart, rangeend) = if left {
+                (0, rangelen - 1)
+            } else {
+                (-rangelen, -1)
+            };
+            // Pop a range of elements in a nested arrays way.
+            let mut out = Vec::new();
+            array_header(&mut out, 2);
+            bulk_into(&mut out, key);
+            out.extend(range_reply(&w.as_ref(), rangestart, rangeend, !left));
+            w.del_range(rangestart, rangelen);
+            let len = w.len();
+            if len > 0 {
+                w.try_convert_shrinking();
+            }
+            Some((out, len, rangelen))
+        });
+        match popped? {
+            None | Some(None) => Ok(None),
+            Some(Some((reply, len, rangelen))) => {
+                self.list_elements_removed(db, key, left, len, rangelen as u64);
+                // Replicate it as [LR]POP COUNT.
+                self.propagate_uncounted(|| {
+                    vec![
+                        if left {
+                            b"LPOP".to_vec()
+                        } else {
+                            b"RPOP".to_vec()
+                        },
+                        key.to_vec(),
+                        rangelen.to_string().into_bytes(),
+                    ]
+                });
+                Ok(Some(reply))
+            }
+        }
+    }
+
+    // port of valkey-9.1.2 t_list.c:blpopCommand
+    pub(super) fn list_blpop(&mut self, c: &mut Client, a: &[Vec<u8>], left: bool) -> Vec<u8> {
+        let keys = &a[1..a.len() - 1];
+        self.blocking_pop_generic(c, a, keys, left, a.len() - 1, -1)
+    }
+
+    // port of valkey-9.1.2 t_list.c:blockingPopGenericCommand
+    /// `count == -1` is a plain single pop (a `[key, element]` reply); otherwise BLMPOP.
+    fn blocking_pop_generic(
+        &mut self,
+        c: &mut Client,
+        a: &[Vec<u8>],
+        keys: &[Vec<u8>],
+        left: bool,
+        timeout_idx: usize,
+        count: i64,
+    ) -> Vec<u8> {
+        let timeout = match blocked::timeout_from_arg(&a[timeout_idx], self.now_ms) {
+            Ok(t) => t,
+            Err(reply) => return reply,
+        };
+        let db = c.db;
+        // Traverse all input keys, we take action only based on one key.
+        for key in keys {
+            if count != -1 {
+                match self.mpop_key(db, key, left, count) {
+                    Err(()) => return wrong(),
+                    Ok(None) => continue,
+                    Ok(Some(reply)) => return reply,
+                }
+            }
             let popped = self.list_write(db, key, false, |w| {
-                let llen = w.len() as i64;
-                if llen == 0 {
+                if w.len() == 0 {
                     return None;
                 }
-                let rangelen = count.min(llen);
-                let (rangestart, rangeend) = if left {
-                    (0, rangelen - 1)
-                } else {
-                    (-rangelen, -1)
-                };
-                // Pop a range of elements in a nested arrays way.
                 let mut out = Vec::new();
                 array_header(&mut out, 2);
                 bulk_into(&mut out, key);
-                out.extend(range_reply(&w.as_ref(), rangestart, rangeend, !left));
-                w.del_range(rangestart, rangelen);
+                w.pop_with(end_of(left), |v| value_into(&mut out, v));
                 let len = w.len();
                 if len > 0 {
                     w.try_convert_shrinking();
                 }
-                Some((out, len, rangelen))
+                Some((out, len))
             });
             match popped {
                 Err(()) => return wrong(),
-                // Non-existing key, move to next key.
                 Ok(None) | Ok(Some(None)) => continue,
-                Ok(Some(Some((reply, len, rangelen)))) => {
-                    self.list_elements_removed(db, key, left, len, rangelen as u64);
-                    // Replicate it as [LR]POP COUNT.
+                Ok(Some(Some((reply, len)))) => {
+                    self.list_elements_removed(db, key, left, len, 1);
+                    // Replicate it as an [LR]POP instead of B[LR]POP.
                     self.propagate_uncounted(|| {
                         vec![
                             if left {
@@ -882,16 +1104,98 @@ impl Server {
                                 b"RPOP".to_vec()
                             },
                             key.clone(),
-                            rangelen.to_string().into_bytes(),
                         ]
                     });
                     return reply;
                 }
             }
         }
-        // Look like we are not able to pop up any elements.
-        null_array()
+        // If we are not allowed to block the client, the only thing we can do is treating it
+        // as a timeout (even with timeout 0).
+        if c.blocking.deny_blocking {
+            return null_array();
+        }
+        // If the keys do not exist we must block.
+        self.block_for_keys(c, a, keys, timeout);
+        Vec::new()
     }
+
+    // port of valkey-9.1.2 t_list.c:blmoveCommand
+    pub(super) fn list_blmove(&mut self, c: &mut Client, a: &[Vec<u8>]) -> Vec<u8> {
+        let from_left = match list_position(&a[3]) {
+            Ok(p) => p,
+            Err(reply) => return reply,
+        };
+        let to_left = match list_position(&a[4]) {
+            Ok(p) => p,
+            Err(reply) => return reply,
+        };
+        let timeout = match blocked::timeout_from_arg(&a[5], self.now_ms) {
+            Ok(t) => t,
+            Err(reply) => return reply,
+        };
+        let propagated = vec![
+            b"LMOVE".to_vec(),
+            a[1].clone(),
+            a[2].clone(),
+            a[3].clone(),
+            a[4].clone(),
+        ];
+        self.blmove_generic(c, a, from_left, to_left, timeout, &propagated)
+    }
+
+    // port of valkey-9.1.2 t_list.c:brpoplpushCommand
+    pub(super) fn list_brpoplpush(&mut self, c: &mut Client, a: &[Vec<u8>]) -> Vec<u8> {
+        let timeout = match blocked::timeout_from_arg(&a[3], self.now_ms) {
+            Ok(t) => t,
+            Err(reply) => return reply,
+        };
+        let propagated = vec![b"RPOPLPUSH".to_vec(), a[1].clone(), a[2].clone()];
+        self.blmove_generic(c, a, false, true, timeout, &propagated)
+    }
+
+    // port of valkey-9.1.2 t_list.c:blmoveGenericCommand
+    fn blmove_generic(
+        &mut self,
+        c: &mut Client,
+        a: &[Vec<u8>],
+        from_left: bool,
+        to_left: bool,
+        timeout: i64,
+        propagated: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let db = c.db;
+        match self.list_exists_for_write(db, &a[1]) {
+            Err(()) => wrong(),
+            Ok(false) => {
+                if c.blocking.deny_blocking {
+                    // Blocking against an empty list when blocking is not allowed returns
+                    // immediately.
+                    null()
+                } else {
+                    // The list is empty and the client blocks.
+                    self.block_for_keys(c, a, &a[1..2], timeout);
+                    Vec::new()
+                }
+            }
+            // The list exists and has elements, so the regular lmoveCommand is executed.
+            Ok(true) => self.list_move(db, a, from_left, to_left, propagated),
+        }
+    }
+}
+
+/// Whether `key` currently holds a list, with no side effects (`lookupKeyReadWithFlags` with
+/// `LOOKUP_NOEFFECTS`): an expired key counts as missing but is not deleted.
+pub(super) fn list_key_is_list(server: &mut Server, db: u32, key: &[u8]) -> bool {
+    let (now, loading) = (server.now_ms, server.loading);
+    matches!(
+        server
+            .store
+            .db(db)
+            .unwrap()
+            .lookup_list_unless_due(key, false, |t| !loading && expiry::is_due(t, now)),
+        ListLookup::List(_)
+    )
 }
 
 #[cfg(test)]

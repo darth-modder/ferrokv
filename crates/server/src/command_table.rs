@@ -91,6 +91,14 @@ pub(super) const COMMAND_NAMES: &[&str] = &[
     "lmove",
     "rpoplpush",
     "lmpop",
+    "blpop",
+    "brpop",
+    "blmove",
+    "brpoplpush",
+    "blmpop",
+    "sort",
+    "watch",
+    "unwatch",
     "hset",
 ];
 
@@ -98,6 +106,14 @@ pub(super) const COMMAND_NAMES: &[&str] = &[
 // pinned Valkey 9.1.2 src/commands/*.json (c->cmd->arity in server.c:commandCheckArity).
 pub(super) const COMMAND_ARITY: &[(&str, i32)] = &[
     ("append", 3),
+    ("blmove", 6),
+    ("blmpop", -5),
+    ("blpop", -3),
+    ("sort", -2),
+    ("watch", -2),
+    ("unwatch", 1),
+    ("brpop", -3),
+    ("brpoplpush", 4),
     ("bgsave", -1),
     ("client", -2),
     ("client|caching", 3),

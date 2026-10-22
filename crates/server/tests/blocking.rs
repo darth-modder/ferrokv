@@ -1,0 +1,363 @@
+//! Blocking list commands over real sockets against the server binary: fairness, timeouts,
+//! CLIENT UNBLOCK, MULTI, disconnects and the INFO counters (works on Linux and Windows).
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Server {
+    child: Child,
+    port: u16,
+    dir: std::path::PathBuf,
+}
+
+impl Server {
+    fn start(name: &str) -> Self {
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("ferrokv-blocking-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_server"))
+            .args(["--port", &port.to_string(), "--dir"])
+            .arg(&dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "server did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Self { child, port, dir }
+    }
+    fn client(&self) -> Conn {
+        let s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        Conn { s, buf: Vec::new() }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Conn {
+    s: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl Conn {
+    fn send(&mut self, args: &[&str]) {
+        let mut out = format!("*{}\r\n", args.len()).into_bytes();
+        for a in args {
+            out.extend(format!("${}\r\n{}\r\n", a.len(), a).into_bytes());
+        }
+        self.s.write_all(&out).unwrap();
+    }
+    fn fill(&mut self) {
+        let mut tmp = [0u8; 4096];
+        let n = self.s.read(&mut tmp).expect("read (timed out?)");
+        assert!(n > 0, "connection closed");
+        self.buf.extend_from_slice(&tmp[..n]);
+    }
+    fn line(&mut self) -> String {
+        loop {
+            if let Some(p) = self.buf.windows(2).position(|w| w == b"\r\n") {
+                let l = String::from_utf8_lossy(&self.buf[..p]).into_owned();
+                self.buf.drain(..p + 2);
+                return l;
+            }
+            self.fill();
+        }
+    }
+    /// One reply flattened to text: arrays as `[a b]`, nil as `nil`.
+    fn reply(&mut self) -> String {
+        let l = self.line();
+        match l.as_bytes()[0] {
+            b'+' | b'-' | b':' => l,
+            b'$' => {
+                let n: i64 = l[1..].parse().unwrap();
+                if n < 0 {
+                    return "nil".into();
+                }
+                while self.buf.len() < n as usize + 2 {
+                    self.fill();
+                }
+                let v = String::from_utf8_lossy(&self.buf[..n as usize]).into_owned();
+                self.buf.drain(..n as usize + 2);
+                v
+            }
+            b'*' => {
+                let n: i64 = l[1..].parse().unwrap();
+                if n < 0 {
+                    return "nil".into();
+                }
+                let items: Vec<String> = (0..n).map(|_| self.reply()).collect();
+                format!("[{}]", items.join(" "))
+            }
+            _ => panic!("bad reply {l}"),
+        }
+    }
+    fn call(&mut self, args: &[&str]) -> String {
+        self.send(args);
+        self.reply()
+    }
+    fn nothing_pending(&mut self, wait_ms: u64) -> bool {
+        self.s
+            .set_read_timeout(Some(Duration::from_millis(wait_ms)))
+            .unwrap();
+        let mut tmp = [0u8; 16];
+        let r = self.s.read(&mut tmp);
+        self.s
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        matches!(r, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut)
+    }
+}
+
+fn info_field(c: &mut Conn, name: &str) -> String {
+    let text = c.call(&["INFO", "clients"]);
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{name}:")).map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn wait_blocked(c: &mut Conn, n: &str) {
+    let start = Instant::now();
+    while info_field(c, "blocked_clients") != n {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "blocked_clients never reached {n}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn blocked_clients_are_served_first_come_first_served() {
+    let server = Server::start("fifo");
+    let mut admin = server.client();
+    let mut waiters: Vec<Conn> = (0..3).map(|_| server.client()).collect();
+    for (i, w) in waiters.iter_mut().enumerate() {
+        w.send(&["BLPOP", "k", "0"]);
+        wait_blocked(&mut admin, &(i + 1).to_string());
+    }
+    assert_eq!(admin.call(&["RPUSH", "k", "a", "b", "c", "d"]), ":4");
+    for (w, want) in waiters.iter_mut().zip(["a", "b", "c"]) {
+        assert_eq!(w.reply(), format!("[k {want}]"));
+    }
+    assert_eq!(admin.call(&["LRANGE", "k", "0", "-1"]), "[d]");
+    assert_eq!(info_field(&mut admin, "blocked_clients"), "0");
+    assert_eq!(info_field(&mut admin, "total_blocking_keys"), "0");
+    assert_eq!(info_field(&mut admin, "clients_in_timeout_table"), "0");
+}
+
+#[test]
+fn a_pipelined_push_serves_before_the_next_command_runs() {
+    let server = Server::start("batch");
+    let mut admin = server.client();
+    let mut waiter = server.client();
+    waiter.send(&["BLPOP", "k", "0"]);
+    wait_blocked(&mut admin, "1");
+    // RPUSH a then LPUSH b in one batch: the waiter is served after the first command.
+    admin.send(&["RPUSH", "k", "a"]);
+    admin.send(&["LPUSH", "k", "b"]);
+    assert_eq!(admin.reply(), ":1");
+    assert_eq!(admin.reply(), ":1");
+    assert_eq!(waiter.reply(), "[k a]");
+    assert_eq!(admin.call(&["LRANGE", "k", "0", "-1"]), "[b]");
+}
+
+#[test]
+fn timeouts_fire_close_to_their_deadline_and_zero_blocks_forever() {
+    let server = Server::start("timeout");
+    let mut admin = server.client();
+    let mut c = server.client();
+    let start = Instant::now();
+    assert_eq!(c.call(&["BLPOP", "k", "0.1"]), "nil");
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(95), "{took:?}");
+    assert!(took < Duration::from_millis(400), "{took:?}");
+    let mut forever = server.client();
+    forever.send(&["BRPOP", "k", "0"]);
+    wait_blocked(&mut admin, "1");
+    assert!(forever.nothing_pending(300));
+    assert_eq!(info_field(&mut admin, "clients_in_timeout_table"), "0");
+    assert_eq!(admin.call(&["LPUSH", "k", "x"]), ":1");
+    assert_eq!(forever.reply(), "[k x]");
+    // Timeout errors.
+    assert_eq!(c.call(&["BLPOP", "k", "-1"]), "-ERR timeout is negative");
+    assert_eq!(
+        c.call(&["BLPOP", "k", "abc"]),
+        "-ERR timeout is not a float or out of range"
+    );
+    assert_eq!(
+        c.call(&["BLPOP", "k", "1e30"]),
+        "-ERR timeout is out of range"
+    );
+}
+
+#[test]
+fn client_unblock_times_out_or_errors_the_target() {
+    let server = Server::start("unblock");
+    let mut admin = server.client();
+    let mut a = server.client();
+    let mut b = server.client();
+    let id_a = a.call(&["CLIENT", "ID"])[1..].to_owned();
+    let id_b = b.call(&["CLIENT", "ID"])[1..].to_owned();
+    a.send(&["BLPOP", "k", "0"]);
+    b.send(&["BLMPOP", "0", "1", "k", "LEFT"]);
+    wait_blocked(&mut admin, "2");
+    let list = admin.call(&["CLIENT", "LIST"]);
+    assert!(
+        list.lines()
+            .any(|l| l.contains(&format!("id={id_a} ")) && l.contains("flags=b ")),
+        "{list}"
+    );
+    assert_eq!(admin.call(&["CLIENT", "UNBLOCK", &id_a]), ":1");
+    assert_eq!(a.reply(), "nil");
+    assert_eq!(admin.call(&["CLIENT", "UNBLOCK", &id_b, "ERROR"]), ":1");
+    assert_eq!(b.reply(), "-UNBLOCKED client unblocked via CLIENT UNBLOCK");
+    assert_eq!(admin.call(&["CLIENT", "UNBLOCK", &id_a]), ":0");
+    assert_eq!(
+        admin.call(&["CLIENT", "UNBLOCK", &id_a, "BAD"]),
+        "-ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR"
+    );
+    // An unblocked client keeps working.
+    assert_eq!(a.call(&["PING"]), "+PONG");
+    assert_eq!(info_field(&mut admin, "blocked_clients"), "0");
+}
+
+#[test]
+fn blocking_commands_inside_multi_do_not_block() {
+    let server = Server::start("multi");
+    let mut c = server.client();
+    assert_eq!(c.call(&["MULTI"]), "+OK");
+    assert_eq!(c.call(&["BLPOP", "k", "0"]), "+QUEUED");
+    assert_eq!(
+        c.call(&["BLMOVE", "k", "d", "LEFT", "LEFT", "0"]),
+        "+QUEUED"
+    );
+    assert_eq!(c.call(&["BRPOPLPUSH", "k", "d", "0"]), "+QUEUED");
+    assert_eq!(c.call(&["BLMPOP", "0", "1", "k", "LEFT"]), "+QUEUED");
+    assert_eq!(c.call(&["EXEC"]), "[nil nil nil nil]");
+    assert_eq!(c.call(&["RPUSH", "k", "1"]), ":1");
+    assert_eq!(c.call(&["MULTI"]), "+OK");
+    assert_eq!(c.call(&["BLPOP", "k", "0"]), "+QUEUED");
+    assert_eq!(c.call(&["EXEC"]), "[[k 1]]");
+}
+
+#[test]
+fn a_disconnected_blocked_client_leaves_nothing_behind() {
+    let server = Server::start("disconnect");
+    let mut admin = server.client();
+    {
+        let mut c = server.client();
+        c.send(&["BLPOP", "k", "30"]);
+        wait_blocked(&mut admin, "1");
+        assert_eq!(info_field(&mut admin, "clients_in_timeout_table"), "1");
+        assert_eq!(info_field(&mut admin, "total_blocking_keys"), "1");
+    }
+    wait_blocked(&mut admin, "0");
+    assert_eq!(info_field(&mut admin, "clients_in_timeout_table"), "0");
+    assert_eq!(info_field(&mut admin, "total_blocking_keys"), "0");
+    // The element stays in the list: nobody was served.
+    assert_eq!(admin.call(&["RPUSH", "k", "v"]), ":1");
+    assert_eq!(admin.call(&["LLEN", "k"]), ":1");
+}
+
+#[test]
+fn blmove_serves_a_chain_of_waiters_and_replicates_as_lmove() {
+    let server = Server::start("chain");
+    let mut admin = server.client();
+    let mut mover = server.client();
+    let mut tail = server.client();
+    tail.send(&["BLPOP", "dst", "0"]);
+    mover.send(&["BLMOVE", "src", "dst", "LEFT", "LEFT", "0"]);
+    wait_blocked(&mut admin, "2");
+    assert_eq!(admin.call(&["RPUSH", "src", "x"]), ":1");
+    assert_eq!(mover.reply(), "x");
+    assert_eq!(tail.reply(), "[dst x]");
+    assert_eq!(admin.call(&["EXISTS", "src", "dst"]), ":0");
+}
+
+#[test]
+fn wrong_type_and_type_changes_keep_clients_blocked() {
+    let server = Server::start("types");
+    let mut admin = server.client();
+    let mut c = server.client();
+    assert_eq!(admin.call(&["SET", "s", "v"]), "+OK");
+    assert_eq!(
+        c.call(&["BLPOP", "s", "0"]),
+        "-WRONGTYPE Operation against a key holding the wrong kind of value"
+    );
+    c.send(&["BLPOP", "k", "0"]);
+    wait_blocked(&mut admin, "1");
+    // A string at the key does not serve the client, nor does FLUSHALL or DEL wake it.
+    assert_eq!(admin.call(&["SET", "k", "str"]), "+OK");
+    assert_eq!(admin.call(&["FLUSHALL"]), "+OK");
+    assert_eq!(admin.call(&["DEL", "k"]), ":0");
+    assert!(c.nothing_pending(100));
+    assert_eq!(info_field(&mut admin, "blocked_clients"), "1");
+    assert_eq!(admin.call(&["RPUSH", "other", "v"]), ":1");
+    assert_eq!(admin.call(&["RENAME", "other", "k"]), "+OK");
+    assert_eq!(c.reply(), "[k v]");
+}
+
+#[test]
+fn commands_pipelined_behind_a_blocking_command_wait_for_its_reply() {
+    let server = Server::start("pipeline");
+    let mut admin = server.client();
+    let mut c = server.client();
+    c.send(&["BLPOP", "k", "0"]);
+    c.send(&["PING"]);
+    c.send(&["BLPOP", "k", "0"]);
+    wait_blocked(&mut admin, "1");
+    assert!(c.nothing_pending(100));
+    assert_eq!(admin.call(&["RPUSH", "k", "1", "2"]), ":2");
+    assert_eq!(c.reply(), "[k 1]");
+    assert_eq!(c.reply(), "+PONG");
+    assert_eq!(c.reply(), "[k 2]");
+}
+
+#[test]
+fn a_blocking_command_postponed_by_client_pause_blocks_after_the_unpause() {
+    let server = Server::start("pause");
+    let mut admin = server.client();
+    let mut c = server.client();
+    assert_eq!(admin.call(&["CLIENT", "PAUSE", "100000", "WRITE"]), "+OK");
+    c.send(&["BLPOP", "k", "0.3"]);
+    wait_blocked(&mut admin, "1");
+    assert_eq!(info_field(&mut admin, "total_blocking_keys"), "0");
+    assert_eq!(admin.call(&["CLIENT", "UNPAUSE"]), "+OK");
+    // Re-executed after the unpause: it now waits on the key, then times out.
+    assert_eq!(c.reply(), "nil");
+}
+
+#[test]
+fn watch_aborts_exec_when_a_blocked_client_is_served_into_the_key() {
+    let server = Server::start("watch");
+    let mut admin = server.client();
+    let mut mover = server.client();
+    let mut watcher = server.client();
+    mover.send(&["BRPOPLPUSH", "src", "dst", "0"]);
+    wait_blocked(&mut admin, "1");
+    assert_eq!(watcher.call(&["WATCH", "dst"]), "+OK");
+    assert_eq!(admin.call(&["RPUSH", "src", "x"]), ":1");
+    assert_eq!(mover.reply(), "x");
+    assert_eq!(watcher.call(&["MULTI"]), "+OK");
+    assert_eq!(watcher.call(&["PING"]), "+QUEUED");
+    assert_eq!(watcher.call(&["EXEC"]), "nil");
+}

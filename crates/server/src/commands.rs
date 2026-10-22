@@ -116,6 +116,7 @@ impl Server {
             published: Vec::new(),
             capture_published: false,
             modified_key_signals: 0,
+            blocked: blocked::BlockedState::default(),
         }
     }
     // port of valkey-9.1.2 server.c:updateCachedTime (called once per event-loop iteration, beforeSleep/aeMain)
@@ -530,6 +531,7 @@ impl Server {
                 self.record_error_reply(&reply);
                 if eq(&args[0], b"exec") && client.transaction.take().is_some() {
                     client.transaction_dirty = false;
+                    self.unwatch_all_keys(client);
                     return err(format!(
                         "EXECABORT Transaction discarded because of: {}",
                         String::from_utf8_lossy(&reply[1..reply.len() - 2])
@@ -548,6 +550,21 @@ impl Server {
             self.total_commands += 1;
             return rejected;
         }
+        // port of valkey-9.1.2 server.c:processCommand (CLIENT PAUSE postpones the command)
+        let may_replicate = info.is_write
+            || (info.base == "exec"
+                && client.transaction.as_ref().is_some_and(|queued| {
+                    queued.iter().any(|q| {
+                        q.0.first().is_some_and(|name| {
+                            lookup_command_info(&name.to_ascii_lowercase())
+                                .is_some_and(|i| i.is_write)
+                        })
+                    })
+                }));
+        if self.pause_applies(client, may_replicate) {
+            self.postpone_client(client, args);
+            return Vec::new();
+        }
         client.commands_processed += 1;
         self.propagation_db = client.db;
         // port of valkey-9.1.2 server.c:call (cmd_time_snapshot = server.mstime, the time cached
@@ -559,6 +576,13 @@ impl Server {
         // port of valkey-9.1.2 server.c:enterExecutionUnit (lrulfu_updateClockAndPolicy)
         // port of valkey-9.1.2 multi.c:queueMultiCommand
         let (name, fullname) = (CommandName(info.base), info.full);
+        // port of valkey-9.1.2 server.c:processCommand (CMD_NO_MULTI)
+        if name.as_str() == "watch" && client.transaction.is_some() {
+            client.transaction_dirty = true;
+            let reply = err(b"ERR Command 'watch' not allowed inside a transaction");
+            self.record_error_reply(&reply);
+            return reply;
+        }
         if !matches!(name.as_str(), "multi" | "exec" | "discard")
             && let Some(queued) = client.transaction.as_mut()
         {
@@ -628,6 +652,8 @@ impl Server {
                 None if args.len() == 2 => err(b"ERR value is not an integer or out of range"),
                 _ => arity("select"),
             },
+            "watch" => self.watch_command(client, args),
+            "unwatch" => self.unwatch_command(client, args),
             "multi" => self.multi_command(client, args),
             "exec" => self.exec_command(client, args),
             "discard" => self.discard_command(client, args),
@@ -697,14 +723,26 @@ impl Server {
                 list_cmds::list_position(&args[3]),
                 list_cmds::list_position(&args[4]),
             ) {
-                (Ok(from), Ok(to)) => self.list_move(client.db, args, from, to),
+                (Ok(from), Ok(to)) => self.list_move(client.db, args, from, to, args),
                 (Err(reply), _) | (_, Err(reply)) => reply,
             },
-            "rpoplpush" => self.list_move(client.db, args, false, true),
+            "rpoplpush" => self.list_move(client.db, args, false, true, args),
             "lmpop" => self.list_mpop(client.db, args),
+            "sort" => self.sort(client.db, args),
+            "blpop" | "brpop" => self.list_blpop(client, args, name == "blpop"),
+            "blmove" => self.list_blmove(client, args),
+            "brpoplpush" => self.list_brpoplpush(client, args),
+            "blmpop" => self.list_blmpop(client, args),
             "sadd" | "hset" => self.opaque(client.db, args, &name),
             _ => unknown_command(args),
         };
+        // port of valkey-9.1.2 server.c:call: a command that blocked its client is not counted
+        // (calls, commands_processed, total commands); it is when it is served or times out.
+        if client.blocking.state.is_some() {
+            client.commands_processed -= 1;
+            self.finish_execution_unit();
+            return out;
+        }
         self.record_error_reply(&out);
         // port of valkey-9.1.2 server.c:incrCommandStatsOnError
         let failed = self.total_error_replies > self.prev_err_count;
@@ -746,13 +784,27 @@ impl Server {
         };
         // port of valkey-9.1.2 multi.c:execCommand (CLIENT_DIRTY_EXEC)
         if std::mem::take(&mut client.transaction_dirty) {
+            self.unwatch_all_keys(client);
             return err(b"EXECABORT Transaction discarded because of previous errors.");
         }
+        // A watched key changed (or expired): the transaction is discarded with a null reply.
+        if self.watch_is_dirty(client) {
+            self.unwatch_all_keys(client);
+            return null_array();
+        }
+        // Unwatch ASAP otherwise we'll waste CPU cycles.
+        self.unwatch_all_keys(client);
         self.force_transaction = true;
+        // We do not want to allow blocking commands inside multi.
+        let old_deny_blocking = client.blocking.deny_blocking;
+        client.blocking.deny_blocking = true;
         let mut replies = format!("*{}\r\n", queued.len()).into_bytes();
         for queued_command in queued {
             replies.extend(self.execute(client, queued_command));
         }
+        client.blocking.deny_blocking = old_deny_blocking;
+        // c->cmd is restored to EXEC once the queued commands ran.
+        client.last_command = "exec";
         replies
     }
     // port of valkey-9.1.2 multi.c:discardCommand
@@ -762,6 +814,7 @@ impl Server {
         }
         if client.transaction.take().is_some() {
             client.transaction_dirty = false;
+            self.unwatch_all_keys(client);
             simple(b"OK")
         } else {
             err(b"ERR DISCARD without MULTI")
@@ -1958,6 +2011,7 @@ impl Server {
         };
         let aborted_before = self.snapshot_aborted();
         for i in start..end {
+            self.touch_all_watched_keys_in_db(i as u32, None);
             let db = self.store.db(i as u32).unwrap();
             if asynchronous {
                 // port of valkey-9.1.2 lazyfree.c:emptyDbAsync (lazyfreed_objects)
@@ -2026,6 +2080,7 @@ impl Server {
                 .db(db)
                 .unwrap()
                 .set_owned_object(&a[2], object, ttl);
+            self.signal_key_as_ready(db, &a[2]);
             self.signal_modified_key(db, &a[1]);
             self.signal_modified_key(db, &a[2]);
             self.notify_keyspace_event((NOTIFY_GENERIC, "rename_from"), &a[1], db);
@@ -2118,6 +2173,7 @@ impl Server {
                 .db(dest)
                 .unwrap()
                 .set_owned_object(&a[2], object, ttl);
+            self.signal_key_as_ready(dest, &a[2]);
             self.propagation_db = db;
             self.signal_modified_key(dest, &a[2]);
             self.notify_keyspace_event((NOTIFY_GENERIC, "copy_to"), &a[2], dest);
@@ -2194,6 +2250,7 @@ impl Server {
                 .db(to as u32)
                 .unwrap()
                 .set_owned_object(&a[1], object, ttl);
+            self.signal_key_as_ready(to as u32, &a[1]);
             return integer(1);
         }
         self.propagation_db = db;
@@ -2236,8 +2293,13 @@ impl Server {
             return err(b"ERR DB index is out of range");
         }
         let aborted_before = self.snapshot_aborted();
+        self.touch_all_watched_keys_in_db(x as u32, Some(y as u32));
+        self.touch_all_watched_keys_in_db(y as u32, Some(x as u32));
         self.store.swap_dbs(x as u32, y as u32);
         self.note_snapshot_killed_by_command(aborted_before);
+        // port of valkey-9.1.2 db.c:dbSwapDatabases (scanDatabaseForReadyKeys)
+        self.scan_database_for_ready_keys(x as u32);
+        self.scan_database_for_ready_keys(y as u32);
         let native = self.native_collections.drain().collect::<Vec<_>>();
         for ((db, key), value) in native {
             let target = if db == x as u32 {
@@ -2835,6 +2897,7 @@ impl Server {
                 .db(db)
                 .unwrap()
                 .set_owned_object(&a[1], object, expire);
+            self.signal_key_as_ready(db, &a[1]);
         } else {
             self.place_string(
                 db,
@@ -3033,6 +3096,30 @@ impl Server {
             simple(b"OK")
         } else if eq(&a[1], b"setinfo") {
             arity("client|setinfo")
+        // port of valkey-9.1.2 networking.c:clientNoTouchCommand
+        } else if eq(&a[1], b"no-touch") && a.len() == 3 {
+            if eq(&a[2], b"on") {
+                c.blocking.no_touch = true;
+            } else if eq(&a[2], b"off") {
+                c.blocking.no_touch = false;
+            } else {
+                return syntax();
+            }
+            simple(b"OK")
+        } else if eq(&a[1], b"no-touch") {
+            arity("client|no-touch")
+        } else if eq(&a[1], b"pause") && a.len() >= 3 && a.len() <= 4 {
+            self.client_pause(a)
+        } else if eq(&a[1], b"pause") {
+            arity("client|pause")
+        } else if eq(&a[1], b"unpause") && a.len() == 2 {
+            self.client_unpause()
+        } else if eq(&a[1], b"unpause") {
+            arity("client|unpause")
+        } else if eq(&a[1], b"unblock") && a.len() >= 3 {
+            self.client_unblock(a)
+        } else if eq(&a[1], b"unblock") {
+            arity("client|unblock")
         } else if eq(&a[1], b"list") {
             self.client_list(c, a)
         } else if eq(&a[1], b"info") && a.len() == 2 {
@@ -3089,6 +3176,15 @@ impl Server {
         if c.transaction.is_some() {
             flags.push('x');
         }
+        if c.blocking.state.is_some() {
+            flags.push('b');
+        }
+        if c.blocking.unblocked {
+            flags.push('u');
+        }
+        if c.blocking.no_touch {
+            flags.push('T');
+        }
         if flags.is_empty() {
             flags.push('N');
         }
@@ -3143,7 +3239,7 @@ impl Server {
             .as_bytes())
         }
     }
-    fn record_error_reply(&mut self, reply: &[u8]) {
+    pub(super) fn record_error_reply(&mut self, reply: &[u8]) {
         let Some(error) = reply.strip_prefix(b"-") else {
             return;
         };
@@ -3326,6 +3422,9 @@ impl Server {
         match result {
             Ok(stats) => {
                 self.rdb_last_load = stats;
+                for i in 0..DB_COUNT as u32 {
+                    self.scan_database_for_ready_keys(i);
+                }
                 simple(b"OK")
             }
             Err(error) => {
@@ -3550,6 +3649,7 @@ mod lazy_expiry_tests {
             transaction_dirty: false,
             multi_state: false,
             is_local: true,
+            blocking: Default::default(),
         }
     }
 
@@ -4183,6 +4283,7 @@ mod lazy_expiry_tests {
             transaction_dirty: false,
             multi_state: false,
             is_local: true,
+            blocking: Default::default(),
         };
         let mut server = Server::new();
         let other_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4210,6 +4311,7 @@ mod lazy_expiry_tests {
             transaction_dirty: false,
             multi_state: false,
             is_local: true,
+            blocking: Default::default(),
         };
         server.clients.insert(60, other);
         assert_eq!(
