@@ -116,7 +116,7 @@ impl Server {
             published: Vec::new(),
             capture_published: false,
             modified_key_signals: 0,
-            blocked: blocked::BlockedState::default(),
+            blocked: blocked::BlockedState::new(),
         }
     }
     // port of valkey-9.1.2 server.c:updateCachedTime (called once per event-loop iteration, beforeSleep/aeMain)

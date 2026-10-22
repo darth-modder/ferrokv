@@ -13,6 +13,9 @@ struct Server {
 
 impl Server {
     fn start(name: &str) -> Self {
+        Self::start_with(name, &[])
+    }
+    fn start_with(name: &str, extra: &[&str]) -> Self {
         let port = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
@@ -23,6 +26,7 @@ impl Server {
         let child = Command::new(env!("CARGO_BIN_EXE_server"))
             .args(["--port", &port.to_string(), "--dir"])
             .arg(&dir)
+            .args(extra)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -360,4 +364,20 @@ fn watch_aborts_exec_when_a_blocked_client_is_served_into_the_key() {
     assert_eq!(watcher.call(&["MULTI"]), "+OK");
     assert_eq!(watcher.call(&["PING"]), "+QUEUED");
     assert_eq!(watcher.call(&["EXEC"]), "nil");
+}
+
+#[test]
+fn debug_reload_with_a_client_postponed_by_pause_does_not_crash() {
+    // A postponed client is in the blocked table but has no key list; the post-load scan of
+    // ready keys must not index the (never-built) per-database tables.
+    let server = Server::start_with("pause-reload", &["--enable-debug-command", "yes"]);
+    let mut admin = server.client();
+    let mut c = server.client();
+    assert_eq!(admin.call(&["CLIENT", "PAUSE", "5000", "WRITE"]), "+OK");
+    c.send(&["LPUSH", "k", "v"]);
+    wait_blocked(&mut admin, "1");
+    assert_eq!(admin.call(&["DEBUG", "RELOAD"]), "+OK");
+    assert_eq!(admin.call(&["CLIENT", "UNPAUSE"]), "+OK");
+    assert_eq!(c.reply(), ":1");
+    assert_eq!(admin.call(&["LRANGE", "k", "0", "-1"]), "[v]");
 }

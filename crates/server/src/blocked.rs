@@ -64,7 +64,6 @@ impl ClientBlocking {
 }
 
 /// The server-wide blocking tables.
-#[derive(Default)]
 pub(super) struct BlockedState {
     /// `db->blocking_keys`: per database, the client ids waiting for a key, oldest first.
     keys: Vec<HashMap<Vec<u8>, VecDeque<u64>>>,
@@ -89,7 +88,31 @@ pub(super) struct BlockedState {
     pub(super) watch: super::watch::WatchState,
 }
 
+impl Default for BlockedState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BlockedState {
+    /// The per-database tables are sized up front: CLIENT PAUSE postpones clients (they are in
+    /// `tokens`) without ever calling `block_for_keys`, and DEBUG RELOAD scans every database.
+    pub(super) fn new() -> Self {
+        Self {
+            keys: (0..DB_COUNT).map(|_| HashMap::new()).collect(),
+            ready: Vec::new(),
+            ready_set: HashSet::new(),
+            timeouts: BTreeSet::new(),
+            tokens: HashMap::new(),
+            unblocked: VecDeque::new(),
+            in_handling: false,
+            pause_end: 0,
+            pause_all: false,
+            postponed: VecDeque::new(),
+            watch: super::watch::WatchState::default(),
+        }
+    }
+
     pub(super) fn has_ready_keys(&self) -> bool {
         !self.ready.is_empty()
     }
@@ -141,9 +164,6 @@ impl Server {
             timeout
         };
         c.blocking.timeout = timeout;
-        if self.blocked.keys.is_empty() {
-            self.blocked.keys.resize_with(DB_COUNT, HashMap::new);
-        }
         let mut seen: HashSet<&[u8]> = HashSet::with_capacity(keys.len());
         let mut distinct = Vec::with_capacity(keys.len());
         for key in keys {
@@ -470,7 +490,12 @@ impl Server {
         if self.blocked.tokens.is_empty() {
             return;
         }
-        if !self.blocked.keys[db as usize].contains_key(key) {
+        if !self
+            .blocked
+            .keys
+            .get(db as usize)
+            .is_some_and(|m| m.contains_key(key))
+        {
             return;
         }
         if self.blocked.ready_set.insert((db, key.to_vec())) {
@@ -483,7 +508,10 @@ impl Server {
         if self.blocked.tokens.is_empty() {
             return;
         }
-        let waiting: Vec<Vec<u8>> = self.blocked.keys[db as usize].keys().cloned().collect();
+        let Some(map) = self.blocked.keys.get(db as usize) else {
+            return;
+        };
+        let waiting: Vec<Vec<u8>> = map.keys().cloned().collect();
         for key in waiting {
             if self.store.db(db).unwrap().contains(&key) {
                 self.signal_key_as_ready(db, &key);
