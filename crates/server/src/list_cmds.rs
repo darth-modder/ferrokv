@@ -153,6 +153,21 @@ fn range_reply(list: &ListRef<'_>, start: i64, end: i64, reverse: bool) -> Vec<u
     out
 }
 
+/// The reply for SORT forms that are not ported yet.
+const SORT_UNSUPPORTED: &[u8] =
+    b"ERR SORT with BY or GET, or on a set or sorted set, is not supported yet";
+
+/// Whether `strtod(text)` would have set ERANGE: an overflow to infinity (not the literal
+/// "inf"), or an underflow to zero or to a subnormal.
+fn strtod_out_of_range(text: &str, value: f64) -> bool {
+    if value.is_infinite() {
+        return !text.to_ascii_lowercase().contains("inf");
+    }
+    let mantissa = text.split(['e', 'E']).next().unwrap_or("");
+    let nonzero_mantissa = mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b));
+    nonzero_mantissa && value.abs() < f64::MIN_POSITIVE
+}
+
 impl Server {
     // The state a list command's lookup found.
     //
@@ -808,6 +823,7 @@ impl Server {
     /// sets are not sortable here.
     pub(super) fn sort(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         let (mut desc, mut alpha, mut limit, mut store) = (false, false, None, None);
+        let mut unsupported = false;
         let mut j = 2;
         while j < a.len() {
             let left = a.len() - j - 1;
@@ -826,10 +842,24 @@ impl Server {
             } else if eq(&a[j], b"store") && left >= 1 {
                 store = Some(a[j + 1].clone());
                 j += 1;
+            } else if (eq(&a[j], b"by") || eq(&a[j], b"get")) && left >= 1 {
+                // Valkey looks the weights and the values up in other keys (string and hash
+                // lookups); that is not ported yet.
+                unsupported = true;
+                j += 1;
             } else {
                 return syntax();
             }
             j += 1;
+        }
+        if unsupported {
+            return err(SORT_UNSUPPORTED);
+        }
+        // Sets and sorted sets are sortable in Valkey; not ported yet, so say so instead of
+        // answering WRONGTYPE.
+        self.expire_if_needed(db, &a[1]);
+        if matches!(self.type_name(db, &a[1]), "set" | "zset") {
+            return err(SORT_UNSUPPORTED);
         }
         let mut items: Vec<Vec<u8>> = Vec::new();
         if self
@@ -848,8 +878,15 @@ impl Server {
                 let parsed = std::str::from_utf8(&item)
                     .ok()
                     .filter(|s| !s.is_empty() && !s.starts_with(char::is_whitespace))
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|n| !n.is_nan());
+                    .and_then(|s| {
+                        s.parse::<f64>()
+                            .ok()
+                            .filter(|n| !n.is_nan())
+                            .map(|n| (s, n))
+                    })
+                    // sort.c:sortCommand rejects what strtod reports with ERANGE.
+                    .filter(|(s, n)| !strtod_out_of_range(s, *n))
+                    .map(|(_, n)| n);
                 let Some(n) = parsed else {
                     return err(b"ERR One or more scores can't be converted into double");
                 };

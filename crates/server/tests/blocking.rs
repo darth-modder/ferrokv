@@ -584,3 +584,25 @@ fn client_no_touch_stops_reads_from_refreshing_the_idle_time() {
     assert_eq!(idle(&mut admin, "s"), 0);
     assert_eq!(idle(&mut admin, "l"), 0);
 }
+
+#[test]
+fn sort_forms_that_are_not_ported_say_so_and_out_of_range_scores_are_rejected() {
+    let server = Server::start("sort");
+    let mut c = server.client();
+    assert_eq!(c.call(&["RPUSH", "l", "3", "1", "2"]), ":3");
+    let unsupported = "-ERR SORT with BY or GET, or on a set or sorted set, is not supported yet";
+    assert_eq!(c.call(&["SORT", "l", "BY", "w_*"]), unsupported);
+    assert_eq!(c.call(&["SORT", "l", "GET", "#"]), unsupported);
+    assert_eq!(c.call(&["SORT", "l", "BY"]), "-ERR syntax error");
+    assert_eq!(c.call(&["SADD", "s", "b", "a"]), ":2");
+    assert_eq!(c.call(&["SORT", "s", "ALPHA"]), unsupported);
+    assert_eq!(c.call(&["SORT", "l"]), "[1 2 3]");
+    // sort.c: strtod ERANGE is "can't be converted into double"; the literal inf is fine.
+    let range = "-ERR One or more scores can't be converted into double";
+    assert_eq!(c.call(&["RPUSH", "big", "1e400"]), ":1");
+    assert_eq!(c.call(&["SORT", "big"]), range);
+    assert_eq!(c.call(&["RPUSH", "tiny", "1e-400"]), ":1");
+    assert_eq!(c.call(&["SORT", "tiny"]), range);
+    assert_eq!(c.call(&["RPUSH", "ok", "inf", "-1e300", "0e-400"]), ":3");
+    assert_eq!(c.call(&["SORT", "ok"]), "[-1e300 0e-400 inf]");
+}
