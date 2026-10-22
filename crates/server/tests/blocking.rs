@@ -408,3 +408,74 @@ fn info_reports_the_remaining_pause_time() {
     assert!(left > 50_000 && left <= 60_000, "{left}");
     assert_eq!(admin.call(&["CLIENT", "UNPAUSE"]), "+OK");
 }
+
+fn debug_server(name: &str) -> Server {
+    Server::start_with(name, &["--enable-debug-command", "yes"])
+}
+
+/// Sets `x` with a 1 ms ttl, lets it go stale and keeps active expiry off, so the key is
+/// logically expired but still in the keyspace.
+fn make_stale(c: &mut Conn, key: &str) {
+    assert_eq!(c.call(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]), "+OK");
+    assert_eq!(c.call(&["SET", key, "foo", "PX", "1"]), "+OK");
+    std::thread::sleep(Duration::from_millis(5));
+}
+
+#[test]
+fn watching_a_stale_key_does_not_fail_exec_when_it_is_lazily_deleted() {
+    // multi.tcl "Delete WATCHed stale keys should not fail EXEC"
+    let server = debug_server("watch-lazy");
+    let mut c = server.client();
+    make_stale(&mut c, "x");
+    assert_eq!(c.call(&["WATCH", "x"]), "+OK");
+    assert_eq!(c.call(&["EXISTS", "x"]), ":0");
+    assert_eq!(c.call(&["MULTI"]), "+OK");
+    assert_eq!(c.call(&["PING"]), "+QUEUED");
+    assert_eq!(c.call(&["EXEC"]), "[+PONG]");
+}
+
+#[test]
+fn flushdb_while_watching_a_stale_key_does_not_fail_exec() {
+    // multi.tcl "FLUSHDB while watching stale keys should not fail EXEC"
+    let server = debug_server("watch-flush");
+    let mut c = server.client();
+    make_stale(&mut c, "x");
+    assert_eq!(c.call(&["WATCH", "x"]), "+OK");
+    assert_eq!(c.call(&["FLUSHDB"]), "+OK");
+    assert_eq!(c.call(&["MULTI"]), "+OK");
+    assert_eq!(c.call(&["PING"]), "+QUEUED");
+    assert_eq!(c.call(&["EXEC"]), "[+PONG]");
+}
+
+#[test]
+fn swapdb_does_not_touch_watched_stale_keys_but_touches_live_ones() {
+    // multi.tcl "SWAPDB does not touch watched stale keys" and the non-existing variant
+    let server = debug_server("watch-swap");
+    let mut c = server.client();
+    assert_eq!(c.call(&["SELECT", "1"]), "+OK");
+    make_stale(&mut c, "x");
+    assert_eq!(c.call(&["WATCH", "x"]), "+OK");
+    assert_eq!(c.call(&["SWAPDB", "0", "1"]), "+OK"); // stale key replaced with no key
+    assert_eq!(c.call(&["MULTI"]), "+OK");
+    assert_eq!(c.call(&["PING"]), "+QUEUED");
+    assert_eq!(c.call(&["EXEC"]), "[+PONG]");
+    // A missing key replaced with a stale key is no change either.
+    assert_eq!(c.call(&["FLUSHALL"]), "+OK");
+    assert_eq!(c.call(&["SELECT", "0"]), "+OK");
+    make_stale(&mut c, "x");
+    assert_eq!(c.call(&["SELECT", "1"]), "+OK");
+    assert_eq!(c.call(&["WATCH", "x"]), "+OK");
+    assert_eq!(c.call(&["SWAPDB", "0", "1"]), "+OK");
+    assert_eq!(c.call(&["MULTI"]), "+OK");
+    assert_eq!(c.call(&["PING"]), "+QUEUED");
+    assert_eq!(c.call(&["EXEC"]), "[+PONG]");
+    // A live key replaced by another key still aborts the transaction.
+    assert_eq!(c.call(&["FLUSHALL"]), "+OK");
+    assert_eq!(c.call(&["SELECT", "0"]), "+OK");
+    assert_eq!(c.call(&["SET", "y", "1"]), "+OK");
+    assert_eq!(c.call(&["WATCH", "y"]), "+OK");
+    assert_eq!(c.call(&["SWAPDB", "0", "1"]), "+OK");
+    assert_eq!(c.call(&["MULTI"]), "+OK");
+    assert_eq!(c.call(&["PING"]), "+QUEUED");
+    assert_eq!(c.call(&["EXEC"]), "nil");
+}

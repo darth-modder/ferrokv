@@ -38,8 +38,6 @@ pub(super) struct ClientBlocking {
     pub(super) reexecuting: bool,
     /// `c->bstate->timeout`, kept across re-executions.
     timeout: i64,
-    /// The keys the client WATCHes (`mstate->watched_keys`).
-    pub(super) watched: Vec<super::watch::WatchedKey>,
     /// A postponed command to run before the buffered input (`CLIENT_PENDING_COMMAND`).
     pub(super) pending: Option<Command>,
     /// `CLIENT NO-TOUCH`: shown as the `T` flag.
@@ -234,7 +232,7 @@ impl Server {
     /// port of valkey-9.1.2 networking.c:freeClient (unblockClient when blocked)
     pub(super) fn client_disconnected(&mut self, c: &mut Client) {
         self.unblock_client(c, false);
-        self.unwatch_all_keys(c);
+        self.reset_watch(c);
         if c.blocking.unblocked {
             let token = c.blocking.token;
             self.blocked.unblocked.retain(|t| *t != token);

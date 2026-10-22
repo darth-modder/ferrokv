@@ -531,7 +531,7 @@ impl Server {
                 self.record_error_reply(&reply);
                 if eq(&args[0], b"exec") && client.transaction.take().is_some() {
                     client.transaction_dirty = false;
-                    self.unwatch_all_keys(client);
+                    self.reset_watch(client);
                     return err(format!(
                         "EXECABORT Transaction discarded because of: {}",
                         String::from_utf8_lossy(&reply[1..reply.len() - 2])
@@ -784,16 +784,16 @@ impl Server {
         };
         // port of valkey-9.1.2 multi.c:execCommand (CLIENT_DIRTY_EXEC)
         if std::mem::take(&mut client.transaction_dirty) {
-            self.unwatch_all_keys(client);
+            self.reset_watch(client);
             return err(b"EXECABORT Transaction discarded because of previous errors.");
         }
         // A watched key changed (or expired): the transaction is discarded with a null reply.
         if self.watch_is_dirty(client) {
-            self.unwatch_all_keys(client);
+            self.reset_watch(client);
             return null_array();
         }
         // Unwatch ASAP otherwise we'll waste CPU cycles.
-        self.unwatch_all_keys(client);
+        self.reset_watch(client);
         self.force_transaction = true;
         // We do not want to allow blocking commands inside multi.
         let old_deny_blocking = client.blocking.deny_blocking;
@@ -814,7 +814,7 @@ impl Server {
         }
         if client.transaction.take().is_some() {
             client.transaction_dirty = false;
-            self.unwatch_all_keys(client);
+            self.reset_watch(client);
             simple(b"OK")
         } else {
             err(b"ERR DISCARD without MULTI")
@@ -3179,6 +3179,9 @@ impl Server {
         if c.blocking.state.is_some() {
             flags.push('b');
         }
+        if self.watch_dirty_flag(c) {
+            flags.push('d');
+        }
         if c.blocking.unblocked {
             flags.push('u');
         }
@@ -3189,7 +3192,7 @@ impl Server {
             flags.push('N');
         }
         format!(
-            "id={} addr={} laddr={} fd={} name={} age={} idle={} flags={} capa= db={} sub=0 psub=0 ssub=0 multi={} watch=0 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=16384 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user=default redir=-1 resp={} lib-name={} lib-ver={} tot-net-in=0 tot-net-out=0 tot-cmds={}",
+            "id={} addr={} laddr={} fd={} name={} age={} idle={} flags={} capa= db={} sub=0 psub=0 ssub=0 multi={} watch={} qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=16384 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user=default redir=-1 resp={} lib-name={} lib-ver={} tot-net-in=0 tot-net-out=0 tot-cmds={}",
             c.id,
             addr,
             laddr,
@@ -3200,6 +3203,7 @@ impl Server {
             flags,
             c.db,
             multi,
+            self.watched_key_count(c),
             last_command,
             c.resp,
             lib_name,
