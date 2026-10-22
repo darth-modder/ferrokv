@@ -1251,5 +1251,4 @@ fn ll2string_matches_util_c_for_every_buffer_length() {
 // Size-class allocators (jemalloc/mimalloc features): the listpack queries the block's size
 // class, so AccountedAllocator must be this binary's global allocator.
 #[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
-#[global_allocator]
-static TEST_ALLOC: alloc_acct::AccountedAllocator = alloc_acct::AccountedAllocator;
+alloc_acct::install_global_allocator!();

@@ -2980,6 +2980,5 @@ mod tests {
         assert_eq!(alloc_acct::slot_bytes(9), before);
     }
     #[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
-    #[global_allocator]
-    static ALLOC: alloc_acct::AccountedAllocator = alloc_acct::AccountedAllocator;
+    alloc_acct::install_global_allocator!();
 }

@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
-use alloc_acct::{AccountedAllocator, used_bytes};
+use alloc_acct::used_bytes;
 use keyspace::Db;
 use std::alloc::Layout;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[global_allocator]
-static ALLOC: AccountedAllocator = AccountedAllocator;
+alloc_acct::install_global_allocator!();
 
 fn rss_bytes() -> usize {
     let status = std::fs::read_to_string("/proc/self/status").expect("proc status");

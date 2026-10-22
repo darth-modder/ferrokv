@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-use alloc_acct::AccountedAllocator;
 use hashbrown::HashMap;
 use keyspace::{Db, Record, SnapshotSink};
 use std::io::{BufWriter, Write};
@@ -7,8 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 static MAX_CRON_NS: AtomicU64 = AtomicU64::new(0);
 
-#[global_allocator]
-static ALLOC: AccountedAllocator = AccountedAllocator;
+alloc_acct::install_global_allocator!();
 struct DiscardSink;
 impl SnapshotSink for DiscardSink {
     fn record(&mut self, _record: Record) {}
