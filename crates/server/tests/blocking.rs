@@ -534,3 +534,25 @@ fn watch_inside_multi_is_a_rejected_call() {
         "{stats}"
     );
 }
+
+#[test]
+fn client_pause_write_pauses_active_and_lazy_expiry() {
+    // expire.c:463 and 1029: nothing is deleted (or propagated) while the pause lasts.
+    let server = Server::start("pause-expiry");
+    let mut admin = server.client();
+    assert_eq!(admin.call(&["SET", "x", "v", "PX", "50"]), "+OK");
+    assert_eq!(admin.call(&["CLIENT", "PAUSE", "60000", "WRITE"]), "+OK");
+    std::thread::sleep(Duration::from_millis(400));
+    // The key reads as missing (lazy path) but is still in the keyspace, and the active cycle
+    // did not touch it.
+    assert_eq!(admin.call(&["GET", "x"]), "nil");
+    assert_eq!(admin.call(&["DBSIZE"]), ":1");
+    let stats = admin.call(&["INFO", "stats"]);
+    assert!(stats.contains("expired_keys:0\r\n"), "{stats}");
+    assert_eq!(admin.call(&["CLIENT", "UNPAUSE"]), "+OK");
+    let start = Instant::now();
+    while admin.call(&["DBSIZE"]) != ":0" {
+        assert!(start.elapsed() < Duration::from_secs(5), "never expired");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

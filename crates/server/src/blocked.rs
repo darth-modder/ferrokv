@@ -418,10 +418,21 @@ impl Server {
         }
     }
 
+    // port of valkey-9.1.2 networking.c:isPausedActionsWithUpdate (PAUSE_ACTION_EXPIRE, and
+    // PAUSE_ACTION_EVICT, which every CLIENT PAUSE sets alongside the client actions)
+    /// Whether expiry and eviction are paused: any CLIENT PAUSE, WRITE or ALL, pauses them.
+    pub(super) fn expiry_paused(&mut self) -> bool {
+        if self.blocked.pause_end == 0 {
+            return false;
+        }
+        self.update_paused_actions();
+        self.blocked.pause_end != 0
+    }
+
     // port of valkey-9.1.2 networking.c:updatePausedActions
     /// A pause whose end time is not after the cached time is cleared and the postponed
     /// clients are reprocessed.
-    fn update_paused_actions(&mut self) {
+    pub(super) fn update_paused_actions(&mut self) {
         if self.blocked.pause_end != 0 && self.blocked.pause_end <= self.now_ms {
             self.unpause_actions();
         }

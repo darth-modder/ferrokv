@@ -376,6 +376,10 @@ impl Server {
         if !self.active_expire_enabled || self.loading {
             return;
         }
+        // port of valkey-9.1.2 expire.c:activeExpireCycle (isPausedActionsWithUpdate)
+        if self.expiry_paused() {
+            return;
+        }
         if !slow && !self.expire_time_limit_exit && self.expire_stale_ratio < 0.25 {
             return;
         }
@@ -1095,6 +1099,11 @@ impl Server {
             .expire(k)
             .is_some_and(|t| expiry::is_due(t, self.now_ms));
         if expired {
+            // port of valkey-9.1.2 db.c:expireIfNeeded (POLICY_KEEP_EXPIRED while the expire
+            // action is paused): the key reads as missing but stays, nothing is propagated.
+            if self.expiry_paused() {
+                return true;
+            }
             self.store.db(db).unwrap().delete(k);
             self.forget_fixture(db, k);
             self.forget_native(db, k);
