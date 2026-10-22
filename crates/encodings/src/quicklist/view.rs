@@ -295,6 +295,20 @@ impl ViewSlot {
     ///
     /// Then every entry of the spine is a live shared leaf or an orphan this slot holds, and
     /// neither is written or freed until the slot is finished.
+    ///
+    /// The returned iterator borrows the slot, so it can not outlive [`ViewSlot::finish`]:
+    ///
+    /// ```compile_fail
+    /// use encodings::quicklist::{Quicklist, ViewSlot};
+    /// let ql = Quicklist::new(-2, 0);
+    /// let slot = ViewSlot::open(ql.view_spine());
+    /// // SAFETY: (the protocol holds; this only shows the lifetime)
+    /// let nodes = unsafe { slot.nodes() };
+    /// drop(slot.finish());
+    /// for n in nodes {
+    ///     let _ = n.count();
+    /// }
+    /// ```
     pub unsafe fn nodes(&self) -> NodeViews<'_> {
         NodeViews::slice(&self.spine.nodes)
     }

@@ -52,6 +52,8 @@ step "nextest (encodings + oracle, debug profile)"
 # C-oracle comparisons, with smaller case counts) once with debug assertions on.
 LP_PROPTEST_CASES=2000 QL_PROPTEST_CASES=1000 LZF_PROPTEST_CASES=2000 \
   timeout 2400 cargo nextest run -p encodings -p encodings-oracle
+step "doc tests (encodings: the ViewSlot lifetime compile_fail)"
+timeout 1200 cargo test --doc -p encodings --release
 step "nextest (alloc-acct guard, debug, jemalloc)"
 timeout 1200 cargo nextest run -p alloc-acct --features jemalloc
 step "nextest (debug, snapshot-thread)"
