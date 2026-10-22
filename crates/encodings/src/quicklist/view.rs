@@ -223,6 +223,8 @@ pub(super) fn push_orphan(tag: u64, orphan: Orphan) -> Result<(), Orphan> {
     let mut reg = registry();
     match reg.live_mut(tag) {
         Some(s) => {
+            #[cfg(test)]
+            tests::inject_push_panic();
             if s.orphans.try_reserve(1).is_err() {
                 alloc::handle_alloc_error(Layout::new::<Orphan>());
             }

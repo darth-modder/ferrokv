@@ -927,6 +927,16 @@ unsafe fn del_index(h: *mut Header, node: *mut Node, p: *mut *mut u8) -> bool {
         // `*p` is an interior pointer of the entry: `lp_update` rebases it, and `target` (a
         // copy of it), if the leaf is unshared (I6). The closure reads `target` through a raw
         // pointer, after the rebase.
+        if n_count(node) == 1 {
+            // The node is about to go away: do not copy a shared leaf just to free the copy.
+            // `del_node` releases the entry (an orphan if a view still reads it). Like
+            // `lp_delete` on a one-element listpack, `*p` ends up past the end.
+            *p = ptr::null_mut();
+            n_set_count(node, 0);
+            del_node(h, node);
+            (*h).count -= 1;
+            return true;
+        }
         let mut target = *p;
         let tp: *mut *mut u8 = ptr::addr_of_mut!(target);
         lp_update(h, node, &mut [p, tp], move |e| {
@@ -995,26 +1005,25 @@ unsafe fn listpack_merge(h: *mut Header, a: *mut Node, b: *mut Node) -> *mut Nod
     unsafe {
         decompress_node(h, a);
         decompress_node(h, b);
-        // ADR-0008: lp_merge reallocs one listpack and frees the other, so both must be
-        // private first.
-        let ta = unshare(h, a, &mut []);
-        let tb = unshare(h, b, &mut []);
-        let before = (*a).entry.lp_alloc_bytes() + (*b).entry.lp_alloc_bytes();
-        let mut ea = ta.ptr();
-        let mut eb = tb.ptr();
-        if !lp::lp_merge(&mut ea, &mut eb).is_null() {
-            // `lp_merge` leaves one side null (freed) and the other the merged listpack.
-            set_entry(a, Entry::from_raw(ea));
-            set_entry(b, Entry::from_raw(eb));
+        // ADR-0008: the merge reallocs the larger listpack and drops the other, so only the
+        // larger one must be private. The smaller is only read, then released: a shared leaf
+        // becomes an orphan without being copied first.
+        let keep_a = (*a).entry.lp_merge_keeps_first((*b).entry);
+        let (keep, nokeep) = if keep_a { (a, b) } else { (b, a) };
+        let target = unshare(h, keep, &mut []);
+        let keep_before = (*keep).entry.lp_alloc_bytes();
+        let merged = (*nokeep).entry.lp_merge_into(target, !keep_a);
+        if !merged.is_null() {
+            set_entry(keep, Entry::from_raw(merged));
             // We merged listpacks! Now remove the unused quicklistNode.
-            let (keep, nokeep) = if (*a).entry.is_null() { (b, a) } else { (a, b) };
-            (*h).alloc = (*h).alloc - before + (*keep).entry.lp_alloc_bytes();
+            (*h).alloc = (*h).alloc - keep_before + (*keep).entry.lp_alloc_bytes();
             n_set_count(keep, (*keep).entry.lp_length() as u32);
             update_sz(keep);
             // Prevent 'keep' from being recompressed if it becomes head or tail after merging.
             n_set_flag(keep, B_RECOMPRESS, false);
 
             n_set_count(nokeep, 0);
+            // `del_node` releases the smaller listpack (an orphan if a view still reads it).
             del_node(h, nokeep);
             quicklist_compress(h, keep);
             keep

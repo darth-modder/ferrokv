@@ -4,6 +4,17 @@
 use super::*;
 use std::collections::VecDeque;
 
+thread_local! {
+    static PANIC_IN_PUSH: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Called by `push_orphan` (test builds) while it holds the orphan: panics when a test asked.
+pub(super) fn inject_push_panic() {
+    if PANIC_IN_PUSH.with(Cell::get) {
+        panic!("injected panic in push_orphan");
+    }
+}
+
 type Snap = (Container, NodeEncoding, usize, usize, Vec<u8>);
 
 fn snap_live(ql: &Quicklist) -> Vec<Snap> {
@@ -544,6 +555,130 @@ fn set_view_tag_replaces_a_tag_that_is_no_longer_live() {
     let b = attach(&mut ql);
     assert_ne!(ql.view_tag(), old);
     finish(b, Some(&ql));
+}
+
+#[test]
+fn the_first_write_after_a_view_ends_clears_the_stale_tag() {
+    let mut ql = build(-2, 0, 40, 300);
+    let a = attach(&mut ql);
+    let tag = a.slot.tag();
+    finish(a, Some(&ql));
+    assert_eq!(
+        ql.view_tag(),
+        tag,
+        "the tag stays until a write sees it is stale"
+    );
+    ql.push_tail(b"x").unwrap();
+    assert_eq!(
+        ql.view_tag(),
+        0,
+        "a stale tag is dropped at the first write"
+    );
+    // later writes and deletes of leaves that still carry B_SHARED take no registry lock and
+    // create no orphans
+    let s0 = orphan_stats();
+    while ql.pop(End::Head).is_some() {}
+    assert_eq!(orphan_stats(), s0);
+}
+
+#[test]
+fn deleting_the_last_entry_of_a_shared_leaf_orphans_it_without_copying_it() {
+    let mut ql = Quicklist::new(1, 0); // one entry per node
+    for i in 0..6 {
+        ql.push_tail(&compressible(i, 200)).unwrap();
+    }
+    assert_eq!(ql.node_count(), 6);
+    let a = attach(&mut ql);
+    let copies = entry::unshare_copies();
+    let freed = orphan_stats().1;
+    assert!(ql.pop_with(End::Head, vb).is_some());
+    assert!(ql.pop_with(End::Tail, vb).is_some());
+    assert_eq!(
+        entry::unshare_copies(),
+        copies,
+        "a leaf that is going away was copied"
+    );
+    assert_eq!(
+        orphan_stats().1,
+        freed,
+        "something was freed under the view"
+    );
+    assert_eq!(a.slot.orphan_count(), 2);
+    ql.check_invariants();
+    finish(a, Some(&ql));
+}
+
+#[test]
+fn merging_two_shared_leaves_copies_only_the_one_it_keeps() {
+    let mut ql = build(-2, 0, 150, 200);
+    assert!(ql.node_count() >= 3);
+    let a = attach(&mut ql);
+    let count = ql.count();
+    let nodes = ql.node_count();
+    let copies = entry::unshare_copies();
+    // SAFETY: the list is live and owned by this test; the first two nodes are adjacent,
+    // raw and packed.
+    let keep = unsafe {
+        let h = ql.hp();
+        let first = (*h).head;
+        listpack_merge(h, first, (*first).next)
+    };
+    assert!(!keep.is_null());
+    assert_eq!(
+        entry::unshare_copies() - copies,
+        1,
+        "the smaller leaf was copied too"
+    );
+    assert_eq!(ql.node_count(), nodes - 1);
+    assert_eq!(ql.count(), count);
+    assert_eq!(
+        a.slot.orphan_count(),
+        2,
+        "both original leaves go to the view"
+    );
+    ql.check_invariants();
+    assert_eq!(ql.alloc_bytes(), ql.recount_alloc_bytes());
+    finish(a, Some(&ql));
+}
+
+#[test]
+#[should_panic(expected = "duplicate location in the rebase list")]
+fn a_duplicate_rebase_location_is_refused() {
+    let mut ql = build(-2, 0, 20, 300);
+    let _a = attach(&mut ql);
+    // SAFETY: a live, marked list; the locations are valid, and the duplicate must be refused
+    // before any rebase happens.
+    unsafe {
+        let h = ql.hp();
+        let n = (*h).head;
+        let mut p = (*n).entry.lp_seek(0);
+        let loc: *mut *mut u8 = &mut p;
+        unshare(h, n, &mut [loc, loc]);
+    }
+}
+
+#[cfg(not(miri))] // the panic leaks one orphan on purpose, which Miri reports
+#[test]
+fn a_panicking_push_never_frees_an_orphan_under_a_view() {
+    let mut ql = build(-2, 0, 20, 300);
+    let a = attach(&mut ql);
+    let freed = orphan_stats().1;
+    PANIC_IN_PUSH.with(|f| f.set(true));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ql.push_tail(b"x").unwrap();
+    }));
+    PANIC_IN_PUSH.with(|f| f.set(false));
+    assert!(r.is_err(), "the injected panic did not happen");
+    assert_eq!(
+        orphan_stats().1,
+        freed,
+        "the unwind freed an orphan under the view"
+    );
+    // The orphan is leaked, not freed: the view still reads its pre-image (the registry lock
+    // was poisoned by the panic and is recovered).
+    assert!(snap_spine(&a.slot) == a.pre, "the view changed");
+    drop(a.slot.finish());
+    drop(ql);
 }
 
 #[test]

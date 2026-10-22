@@ -97,12 +97,42 @@ impl Entry {
         // SAFETY: by the contract; read-only.
         unsafe { lp::lp_prev(self.0, p) }
     }
+    /// Whether `lp_merge` keeps `self` (as `first`) rather than `second`: the larger one.
+    ///
+    /// # Safety
+    /// Both are live raw packed listpacks.
+    pub(super) unsafe fn lp_merge_keeps_first(self, second: Entry) -> bool {
+        // SAFETY: by the contract; read-only.
+        unsafe { lp::lp_merge_keeps_first(self.0, second.0) }
+    }
+    /// Merges this listpack (the smaller one; only read, so it may be shared) into the private
+    /// `target` (the larger one) by realloc of `target`, and returns the merged listpack (null
+    /// on failure, `target` then still valid). The caller releases `self` afterwards.
+    ///
+    /// # Safety
+    /// Both are live raw packed listpacks of different nodes; `target` is the larger.
+    pub(super) unsafe fn lp_merge_into(self, target: Private, source_is_first: bool) -> *mut u8 {
+        // SAFETY: by the contract; `self` is only read.
+        unsafe { lp::lp_merge_into(target.ptr(), self.0, source_is_first) }
+    }
     /// # Safety
     /// As [`Entry::lp_bytes`].
     pub(super) unsafe fn lp_repr(self) -> String {
         // SAFETY: by the contract; read-only.
         unsafe { lp::lp_repr(self.0) }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Leaves copied by `unshare` on this thread (a test aid).
+    static COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Leaves copied by `unshare` on the calling thread so far (tests).
+#[cfg(test)]
+pub(super) fn unshare_copies() -> usize {
+    COPIES.with(|c| c.get())
 }
 
 /// Proof that [`unshare`] ran: the packed entry it names is private to its list and may be
@@ -148,6 +178,11 @@ pub(super) unsafe fn release_entry(h: *mut Header, n: *mut Node) {
             return;
         }
         n_set_flag(n, B_SHARED, false);
+        if (*h).view.load(Ordering::Acquire) == 0 {
+            // A shared bit left over from a view that is gone (its stale tag was cleared).
+            free_entry_raw(e.0, kind);
+            return;
+        }
         orphan_or_free(h, Orphan::new(e.0, kind, bytes));
     }
 }
@@ -211,6 +246,15 @@ unsafe fn unshare_slow(h: *mut Header, n: *mut Node, rebase: &mut [*mut *mut u8]
             n_set_flag(n, B_SHARED, false);
             return;
         }
+        // Two locations that are the same would be rebased twice, the second time from an
+        // address in the copy (offset_from across allocations: UB). Hard assert, release too.
+        for (i, a) in rebase.iter().enumerate() {
+            for b in &rebase[i + 1..] {
+                assert!(a != b, "unshare: duplicate location in the rebase list");
+            }
+        }
+        #[cfg(test)]
+        COPIES.with(|c| c.set(c.get() + 1));
         let old = (*n).entry.0;
         let old_bytes = lp::lp_alloc_bytes(old);
         let copy = lpnn(lp::lp_dup(old));

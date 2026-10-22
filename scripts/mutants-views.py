@@ -31,6 +31,8 @@ CMD = CAP + ["cargo", "nextest", "run", "-p", "encodings", "-E", "test(view)", "
 RAWFN = (ENTRY, "    pub(super) const NULL: Entry = Entry(ptr::null_mut());",
          "    pub(super) const NULL: Entry = Entry(ptr::null_mut());\n    pub(super) fn mutant_raw(self) -> *mut u8 {\n        self.0\n    }")
 
+PRIVFN = (ENTRY, "pub(super) struct Private(*mut u8);", "pub(super) struct Private(*mut u8);\n\npub(super) fn mutant_private(p: *mut u8) -> Private {\n    Private(p)\n}")
+
 def q(old, new):
     return (QL, old, new)
 
@@ -53,9 +55,16 @@ MUTANTS = [
         "            lp_update(h, node, &mut [], move |e| {\n                debug_assert_within(e, *zp);\n                lp::lp_insert_string(e, value, *zp, lp::Where::Before")], False),
     ("zi_not_rebased_replace: replace the current entry passes no rebase list",
      [q("let ok = lp_update_soft(h, node, &mut [zp], move |e| {", "let ok = lp_update_soft(h, node, &mut [], move |e| {")], False),
-    ("merge_frees_shared: listpack_merge does not unshare",
-     [RAWFN, q("        let ta = unshare(h, a, &mut []);\n        let tb = unshare(h, b, &mut []);\n", ""),
-      q("        let mut ea = ta.ptr();\n        let mut eb = tb.ptr();", "        let mut ea = (*a).entry.mutant_raw();\n        let mut eb = (*b).entry.mutant_raw();")], False),
+    ("merge_frees_shared: listpack_merge does not unshare the leaf it keeps",
+     [RAWFN, PRIVFN, q("        let target = unshare(h, keep, &mut []);", "        let target = entry::mutant_private((*keep).entry.mutant_raw());")], False),
+    ("merge_copies_both: listpack_merge also copies the leaf it only reads (L2)",
+     [q("        let target = unshare(h, keep, &mut []);", "        let _ = unshare(h, nokeep, &mut []);\n        let target = unshare(h, keep, &mut []);")], False),
+    ("del_index_copies_dying_leaf: del_index copies a one-entry shared leaf before freeing it (L2)",
+     [q("        if n_count(node) == 1 {", "        if false {")], False),
+    ("stale_tag_kept: a stale tag is never cleared (L1)",
+     [(VIEW, "        let _ = (*h)\n            .view\n            .compare_exchange(tag, 0, Ordering::AcqRel, Ordering::Relaxed);", "        let _ = (h, tag);")], False),
+    ("duplicate_rebase_allowed: no assertion against a duplicate rebase location (L3)",
+     [(ENTRY, "                assert!(a != b, \"unshare: duplicate location in the rebase list\");", "                let _ = (a, b);")], False),
     ("compress_frees_shared: compress frees the raw entry instead of releasing it",
      [RAWFN, q("        release_entry(h, node);\n        (*node).sz = sz as u32;",
                "        {\n            let e = (*node).entry;\n            let (bytes, kind) = (entry_bytes(node), entry_kind(node));\n            acct_sub(h, bytes);\n            set_entry(node, Entry::NULL);\n            n_set_flag(node, B_SHARED, false);\n            free_entry_raw(e.mutant_raw(), kind);\n        }\n        (*node).sz = sz as u32;")], False),
