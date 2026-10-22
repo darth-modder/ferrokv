@@ -367,7 +367,10 @@ unsafe fn orphan_or_free(h: *mut Header, o: Orphan) {
         let tag = (*h).view.load(Ordering::Acquire);
         if tag != 0 {
             // An Err hands the orphan back: the slot is done or stale, so it is freed here.
-            drop(push_orphan(tag, o).err());
+            if let Some(o) = push_orphan(tag, o).err() {
+                view::clear_stale_tag(h, tag);
+                drop(o);
+            }
         }
         // else: `o` drops here and frees the entry.
     }
@@ -407,6 +410,9 @@ unsafe fn unshare_slow(h: *mut Header, n: *mut Node, rebase: &mut [*mut *mut u8]
         let tag = (*h).view.load(Ordering::Acquire);
         let live = tag_is_live(tag);
         if !live {
+            if tag != 0 {
+                view::clear_stale_tag(h, tag);
+            }
             n_set_flag(n, B_SHARED, false);
             return false;
         }
@@ -1332,6 +1338,8 @@ impl Quicklist {
         // node struct and the header.
         unsafe {
             let h = self.hp();
+            // A list with a live view tag is marked first, so that the unshare below sees it.
+            view::mark_if_needed(h);
             let n = (*h).head;
             if (*h).len != 1 || n.is_null() || is_plain(n) || is_lzf(n) || (*n).entry.is_null() {
                 return Err(self);
@@ -1351,21 +1359,21 @@ impl Quicklist {
         self.h.as_ptr()
     }
 
-    /// Panics when the debug "frozen" flag is set (every mutating call starts with this).
+    /// Every mutating call starts with this. Panics when the debug "frozen" flag is set, then
+    /// marks the list if it has a live view tag that it was not yet marked for (ADR-0008: one
+    /// Acquire load when there is no tag, in release builds too), so no caller can write a
+    /// list under a view before it is marked.
     #[inline(always)]
-    fn assert_mutable(&self) {
-        // INVARIANT: &self method; read-only (no write to any node, link or counter).
+    fn assert_mutable(&mut self) {
         // SAFETY: the header is live while `self` is.
         let frozen = unsafe { (*self.hp()).frozen.load(Ordering::Relaxed) };
         assert!(
             !frozen,
             "quicklist: mutation of a frozen quicklist (ADR-0007 section 3)"
         );
-        // ADR-0008: a list with a live view must have been marked before it is written.
-        #[cfg(debug_assertions)]
-        // SAFETY: the header is live while `self` is.
+        // SAFETY: `&mut self` is the executor's exclusive access to the list's nodes.
         unsafe {
-            view::debug_assert_marked(self.hp());
+            view::mark_if_needed(self.hp());
         }
     }
 

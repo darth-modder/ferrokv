@@ -356,9 +356,26 @@ impl Drop for ViewSlot {
 // Marking
 // ---------------------------------------------------------------------------------------
 
+/// Clears a tag that is known not to be live (a finished or foreign slot never becomes live
+/// again: epochs are never reused), so later writes skip the registry lock. Compare-exchange,
+/// so a new tag stored meanwhile is kept.
+pub(super) unsafe fn clear_stale_tag(h: *mut Header, tag: u64) {
+    // SAFETY: `h` is a live header; the tag is atomic.
+    unsafe {
+        let _ = (*h)
+            .view
+            .compare_exchange(tag, 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
+}
+
 /// `ensure_marked` on a raw header: when the tag is live and this list was not yet marked for
 /// its epoch, sets `B_SHARED` on every node that has an entry (plain stores, executor only) and
-/// records the epoch. Returns whether it walked.
+/// records the epoch. Returns whether it walked. Every mutator runs it (`assert_mutable`,
+/// `into_single_listpack`, `Drop`): with no tag that is one Acquire load.
+///
+/// The epoch is recorded only after a walk, never for a tag that is not live: a not-live tag
+/// is cleared instead, so an epoch can not be recorded as "done" for a view that was not yet
+/// registered when the tag was stored.
 pub(super) unsafe fn mark_if_needed(h: *mut Header) -> bool {
     // SAFETY: `h` is a live header owned (for writing) by the caller.
     unsafe {
@@ -370,9 +387,8 @@ pub(super) unsafe fn mark_if_needed(h: *mut Header) -> bool {
         if (*h).marked_epoch == epoch {
             return false;
         }
-        // Whatever the answer, this epoch is settled for this list: a stale tag stays stale.
-        (*h).marked_epoch = epoch;
         if !tag_is_live(tag) {
+            clear_stale_tag(h, tag);
             return false;
         }
         let mut n = (*h).head;
@@ -382,22 +398,8 @@ pub(super) unsafe fn mark_if_needed(h: *mut Header) -> bool {
             }
             n = (*n).next;
         }
+        (*h).marked_epoch = epoch;
         true
-    }
-}
-
-/// Debug check run by every mutator: a list with a live tag must have been marked.
-#[cfg(debug_assertions)]
-pub(super) unsafe fn debug_assert_marked(h: *mut Header) {
-    // SAFETY: `h` is a live header.
-    unsafe {
-        let tag = (*h).view.load(Ordering::Acquire);
-        if tag != 0 && (*h).marked_epoch != tag_epoch(tag) {
-            debug_assert!(
-                !tag_is_live(tag),
-                "quicklist: written with a live view but not marked (ensure_marked)"
-            );
-        }
     }
 }
 

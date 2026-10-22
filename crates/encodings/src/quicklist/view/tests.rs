@@ -366,6 +366,107 @@ fn two_owners_whose_slot_indices_collide_never_cross_deliver() {
     assert!(collided, "the registry never reused an index in 500 tries");
 }
 
+/// Attaches a view WITHOUT calling `ensure_marked`: the mutators must mark the list themselves.
+fn attach_unmarked(ql: &Quicklist) -> Attached {
+    let slot = ViewSlot::open(ql.view_spine());
+    ql.set_view_tag(slot.tag());
+    assert_eq!(ql.shared_node_count(), 0);
+    let pre = snap_live(ql);
+    Attached { slot, pre }
+}
+
+#[test]
+fn every_mutator_marks_an_unmarked_list_before_its_first_write() {
+    type Mutate = fn(&mut Quicklist);
+    let cases: [(&str, Mutate); 8] = [
+        ("push_tail", |q| {
+            q.push_tail(b"t").unwrap();
+        }),
+        ("push_head", |q| {
+            q.push_head(b"h").unwrap();
+        }),
+        ("pop_with", |q| {
+            q.pop_with(End::Tail, |_| ());
+        }),
+        ("rotate", |q| q.rotate()),
+        ("del_range", |q| {
+            q.del_range(3, 40);
+        }),
+        ("replace_at_index", |q| {
+            q.replace_at_index(7, b"replaced").unwrap();
+        }),
+        ("iter_edit", |q| {
+            let mut it = q.iter_entry_at_idx(5).unwrap();
+            it.insert_after_current(b"ins").unwrap();
+        }),
+        ("append_plain_node", |q| {
+            q.append_plain_node(vec![7u8; 9000].into_boxed_slice())
+                .unwrap();
+        }),
+    ];
+    for (name, mutate) in cases {
+        let mut ql = build(-2, 0, 100, 300);
+        let a = attach_unmarked(&ql);
+        mutate(&mut ql);
+        assert_eq!(
+            snap_spine(&a.slot),
+            a.pre,
+            "{name}: the view changed (written before it was marked)"
+        );
+        assert!(
+            a.slot.orphan_count() > 0 || name.starts_with("append"),
+            "{name}: nothing was orphaned"
+        );
+        ql.check_invariants();
+        finish(a, Some(&ql));
+    }
+}
+
+#[test]
+fn into_single_listpack_marks_an_unmarked_list_and_hands_out_a_private_copy() {
+    let ql = build(-2, 0, 5, 100);
+    assert_eq!(ql.node_count(), 1);
+    let a = attach_unmarked(&ql);
+    let live = ql.entry_addrs();
+    let zl = match ql.into_single_listpack() {
+        Ok(zl) => zl,
+        Err(_) => panic!("one packed node"),
+    };
+    assert_ne!(zl.addr(), live[0], "the caller got the shared leaf");
+    assert_eq!(snap_spine(&a.slot), a.pre, "the view changed");
+    // SAFETY: `zl` is a listpack that we own; writing it must not touch the view.
+    unsafe {
+        let mut zl = zl;
+        zl = lp::lp_append(zl, b"more");
+        lp::lp_free(zl);
+    }
+    assert_eq!(snap_spine(&a.slot), a.pre, "the view changed");
+    assert_eq!(a.slot.orphan_addrs(), live);
+    finish(a, None);
+}
+
+#[test]
+fn a_tag_stored_before_its_slot_exists_does_not_record_the_epoch_as_done() {
+    let mut ql = build(-2, 0, 20, 300);
+    // The tag of a slot that is not open yet: an epoch nobody has opened.
+    let future = view_tag(new_epoch(), 0, 3);
+    force_tag(&ql, future);
+    assert!(!ql.ensure_marked());
+    // SAFETY: the header is live.
+    assert_eq!(
+        unsafe { (*ql.hp()).marked_epoch },
+        0,
+        "the epoch was recorded for a view that was not registered"
+    );
+    assert_eq!(ql.view_tag(), 0, "a tag that is not live is cleared");
+    // a real attach afterwards marks the list
+    let a = attach(&mut ql);
+    assert_eq!(ql.shared_node_count(), ql.node_count());
+    ql.push_tail(b"x").unwrap();
+    assert_eq!(snap_spine(&a.slot), a.pre);
+    finish(a, Some(&ql));
+}
+
 #[test]
 fn dup_does_not_copy_the_shared_bit_and_into_single_listpack_copies_a_shared_leaf() {
     let mut ql = build(-2, 0, 5, 100);
