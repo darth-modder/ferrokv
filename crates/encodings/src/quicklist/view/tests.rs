@@ -76,10 +76,10 @@ fn attach(ql: &mut Quicklist) -> Attached {
     Attached { slot, pre }
 }
 
-/// Checks the view against its pre-image and the I1/I3 address rule, then finishes the slot and
-/// frees its orphans. `live` is the live list if it still exists.
-fn finish(a: Attached, live: Option<&Quicklist>) -> usize {
-    assert_eq!(snap_spine(&a.slot), a.pre, "the view is not the pre-image");
+/// The I1/I3 address rule: every entry of the view is a live node's entry or an orphan the slot
+/// holds, and every orphan is an entry of the view. It reads no entry bytes, so it is safe to run
+/// when a bug has freed one: an assertion, not a crash.
+fn check_addrs(a: &Attached, live: Option<&Quicklist>) {
     let orphans = a.slot.orphan_addrs();
     let live_addrs = live.map(|l| l.entry_addrs()).unwrap_or_default();
     let spine_addrs = a.slot.spine().entry_addrs();
@@ -99,6 +99,17 @@ fn finish(a: Attached, live: Option<&Quicklist>) -> usize {
     sorted.sort_unstable();
     sorted.dedup();
     assert_eq!(sorted.len(), orphans.len(), "an orphan pushed twice");
+}
+
+/// Checks the address rule, then the view against its pre-image, then finishes the slot and
+/// frees its orphans. `live` is the live list if it still exists.
+fn finish(a: Attached, live: Option<&Quicklist>) -> usize {
+    check_addrs(&a, live);
+    assert!(
+        snap_spine(&a.slot) == a.pre,
+        "the view is not the pre-image"
+    );
+    let orphans = a.slot.orphan_addrs();
     let done = a.slot.finish();
     assert_eq!(done.len(), orphans.len());
     let n = done.len();
@@ -240,6 +251,43 @@ fn pops_and_iterator_edits_rebase_their_interior_pointers() {
 }
 
 #[test]
+fn insert_and_replace_into_a_still_shared_leaf_rebase_their_pointer() {
+    // Each operation runs on a fresh view of a list whose leaves are ALL still shared, so the
+    // interior pointer of the iterator is rebased by the very first write (the delete loop of
+    // the test above unshares every leaf before it gets to insert and replace).
+    for depth in [0, 1] {
+        for op in 0..3 {
+            for idx in [0i64, 1, 11, 29, 58, 59] {
+                let mut ql = build(-2, depth, 60, 200);
+                let mut model: VecDeque<Vec<u8>> = contents(&ql).into();
+                let a = attach(&mut ql);
+                let mut it = ql.iter_entry_at_idx(idx).unwrap();
+                let k = idx as usize;
+                match op {
+                    0 => {
+                        it.insert_after_current(b"after").unwrap();
+                        model.insert(k + 1, b"after".to_vec());
+                    }
+                    1 => {
+                        it.insert_before_current(b"before").unwrap();
+                        model.insert(k, b"before".to_vec());
+                    }
+                    _ => {
+                        it.replace_current(b"replaced").unwrap();
+                        model[k] = b"replaced".to_vec();
+                    }
+                }
+                drop(it);
+                assert_eq!(contents(&ql), Vec::from(model), "op {op} idx {idx}");
+                assert!(a.slot.orphan_count() >= 1, "op {op} idx {idx}: no copy");
+                ql.check_invariants();
+                finish(a, Some(&ql));
+            }
+        }
+    }
+}
+
+#[test]
 fn plain_and_lzf_entries_are_released_never_copied() {
     let mut ql = Quicklist::new(-2, 1);
     for i in 0..30 {
@@ -258,6 +306,7 @@ fn plain_and_lzf_entries_are_released_never_copied() {
         .count();
     assert!(plain >= 3 && lzf >= 3, "plain {plain}, lzf {lzf}");
     let a = attach(&mut ql);
+    check_addrs(&a, Some(&ql));
     // decompress every interior node and recompress it (an Iter walk)
     let mut it = ql.iter(Direction::StartHead);
     while it.next().is_some() {}
@@ -408,9 +457,9 @@ fn every_mutator_marks_an_unmarked_list_before_its_first_write() {
         let mut ql = build(-2, 0, 100, 300);
         let a = attach_unmarked(&ql);
         mutate(&mut ql);
-        assert_eq!(
-            snap_spine(&a.slot),
-            a.pre,
+        check_addrs(&a, Some(&ql));
+        assert!(
+            snap_spine(&a.slot) == a.pre,
             "{name}: the view changed (written before it was marked)"
         );
         assert!(
@@ -433,14 +482,14 @@ fn into_single_listpack_marks_an_unmarked_list_and_hands_out_a_private_copy() {
         Err(_) => panic!("one packed node"),
     };
     assert_ne!(zl.addr(), live[0], "the caller got the shared leaf");
-    assert_eq!(snap_spine(&a.slot), a.pre, "the view changed");
+    assert!(snap_spine(&a.slot) == a.pre, "the view changed");
     // SAFETY: `zl` is a listpack that we own; writing it must not touch the view.
     unsafe {
         let mut zl = zl;
         zl = lp::lp_append(zl, b"more");
         lp::lp_free(zl);
     }
-    assert_eq!(snap_spine(&a.slot), a.pre, "the view changed");
+    assert!(snap_spine(&a.slot) == a.pre, "the view changed");
     assert_eq!(a.slot.orphan_addrs(), live);
     finish(a, None);
 }
@@ -463,7 +512,8 @@ fn a_tag_stored_before_its_slot_exists_does_not_record_the_epoch_as_done() {
     let a = attach(&mut ql);
     assert_eq!(ql.shared_node_count(), ql.node_count());
     ql.push_tail(b"x").unwrap();
-    assert_eq!(snap_spine(&a.slot), a.pre);
+    check_addrs(&a, Some(&ql));
+    assert!(snap_spine(&a.slot) == a.pre);
     finish(a, Some(&ql));
 }
 
@@ -665,6 +715,9 @@ fn run_seed(seed: u64, steps: usize) {
             Vec::from(model.clone()),
             "seed {seed} step {step}"
         );
+        for (_, v) in &views {
+            check_addrs(v, Some(&ql));
+        }
         // finish due views (the live list may be dropped first at the last step)
         let mut i = 0;
         while i < views.len() {

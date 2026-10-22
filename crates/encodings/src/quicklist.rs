@@ -291,10 +291,27 @@ unsafe fn entry_bytes(n: *mut Node) -> usize {
 unsafe fn free_entry_raw(e: *mut u8, kind: OrphanKind) {
     // SAFETY: by the contract.
     unsafe {
+        // Test builds: poison the entry first, so that a view that still reads a freed leaf
+        // sees 0xDD bytes (an assertion on the pre-image) rather than whatever the allocator
+        // left behind.
         match kind {
-            OrphanKind::Lzf => alloc::dealloc(e, lzf_layout(LZF_HDR + lzf_len(e))),
-            OrphanKind::Plain(sz) => alloc::dealloc(e, byte_layout(sz)),
-            OrphanKind::Packed => lp::lp_free(e),
+            OrphanKind::Lzf => {
+                let total = LZF_HDR + lzf_len(e);
+                #[cfg(test)]
+                ptr::write_bytes(e.add(LZF_HDR), 0xDD, total - LZF_HDR);
+                alloc::dealloc(e, lzf_layout(total))
+            }
+            OrphanKind::Plain(sz) => {
+                #[cfg(test)]
+                ptr::write_bytes(e, 0xDD, sz);
+                alloc::dealloc(e, byte_layout(sz))
+            }
+            OrphanKind::Packed => {
+                #[cfg(test)]
+                // (the 6-byte header stays: `lp_free` reads the size from it)
+                ptr::write_bytes(e.add(6), 0xDD, lp::lp_bytes(e) - 6);
+                lp::lp_free(e)
+            }
         }
     }
 }
@@ -312,6 +329,26 @@ unsafe fn entry_kind(n: *mut Node) -> OrphanKind {
             OrphanKind::Packed
         }
     }
+}
+
+/// Debug check of I6 for the closures of `lp_update*`: an interior pointer that is about to be
+/// used on the (possibly just unshared) listpack `e` lies inside `e`. A rebase that was
+/// forgotten shows up here as an assertion, not as heap corruption. No-op in release builds.
+#[inline(always)]
+unsafe fn debug_assert_within(e: *mut u8, p: *mut u8) {
+    #[cfg(debug_assertions)]
+    // SAFETY: `e` is a live listpack.
+    unsafe {
+        if !p.is_null() {
+            let len = lp::lp_bytes(e);
+            assert!(
+                p.addr() >= e.addr() && p.addr() < e.addr() + len,
+                "quicklist: interior pointer outside its listpack (missing rebase, I6)"
+            );
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (e, p);
 }
 
 /// Installs a freshly allocated, previously unaccounted listpack as `n`'s entry.
@@ -892,7 +929,11 @@ unsafe fn del_index(h: *mut Header, node: *mut Node, p: *mut *mut u8) -> bool {
         // pointer, after the rebase.
         let mut target = *p;
         let tp: *mut *mut u8 = ptr::addr_of_mut!(target);
-        lp_update(h, node, &mut [p, tp], move |e| lp::lp_delete(e, *tp, p));
+        lp_update(h, node, &mut [p, tp], move |e| {
+            debug_assert_within(e, *tp);
+            debug_assert_within(e, *p);
+            lp::lp_delete(e, *tp, p)
+        });
         n_set_count(node, n_count(node) - 1);
         let gone = n_count(node) == 0;
         if gone {
@@ -2378,6 +2419,7 @@ unsafe fn insert_impl(it: &mut Iter<'_>, entry: &mut EntryRef, value: &[u8], aft
             let mut zi = entry.zi;
             let zp: *mut *mut u8 = ptr::addr_of_mut!(zi);
             lp_update(h, node, &mut [zp], move |e| {
+                debug_assert_within(e, *zp);
                 lp::lp_insert_string(e, value, *zp, lp::Where::After, ptr::null_mut())
             });
             n_set_count(node, n_count(node) + 1);
@@ -2388,6 +2430,7 @@ unsafe fn insert_impl(it: &mut Iter<'_>, entry: &mut EntryRef, value: &[u8], aft
             let mut zi = entry.zi;
             let zp: *mut *mut u8 = ptr::addr_of_mut!(zi);
             lp_update(h, node, &mut [zp], move |e| {
+                debug_assert_within(e, *zp);
                 lp::lp_insert_string(e, value, *zp, lp::Where::Before, ptr::null_mut())
             });
             n_set_count(node, n_count(node) + 1);
@@ -2461,6 +2504,7 @@ unsafe fn replace_impl(it: &mut Iter<'_>, entry: &mut EntryRef, data: &[u8]) {
             let mut zi = entry.zi;
             let zp: *mut *mut u8 = ptr::addr_of_mut!(zi);
             let ok = lp_update_soft(h, node, &mut [zp], move |e| {
+                debug_assert_within(e, *zp);
                 lp::lp_replace(e, &mut *zp, data)
             });
             entry.zi = zi;
