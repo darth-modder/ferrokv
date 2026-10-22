@@ -239,16 +239,13 @@ fn elements_of_4gib_are_refused() {
 
 /// Every mutator must refuse an element of `MAX_ELEMENT_SIZE` bytes before touching the list
 /// (`sz` is a `u32`, so a missed check would truncate it and corrupt the allocation layout).
-/// The buffer is calloc'd and never touched, so it costs address space, not memory. Not run
+/// The buffers are calloc'd (`vec![0u8; N]`, also the boxed copies for `append_plain_node`) and never
+/// touched, so they cost address space, not memory (the test passes under a 2.5 GB cap). Not run
 /// under Miri, which would really zero 4 GiB.
 #[cfg(all(target_pointer_width = "64", not(miri)))]
 #[test]
 fn every_mutator_refuses_an_element_of_4gib_and_leaves_the_list_unchanged() {
     let _g = guard();
-    // Touches about 8 GiB (the buffer and its clone): a memory-capped host sets this to skip it.
-    if std::env::var_os("FERROKV_SKIP_4GIB_TESTS").is_some() {
-        return;
-    }
     let huge = vec![0u8; MAX_ELEMENT_SIZE];
     for fill in [-2, 4] {
         let mut ql = Quicklist::new(fill, 1);
@@ -273,7 +270,7 @@ fn every_mutator_refuses_an_element_of_4gib_and_leaves_the_list_unchanged() {
         assert_eq!(ql.push(&huge, End::Tail), Err(ElementTooLarge));
         same(&ql);
         assert_eq!(
-            ql.append_plain_node(huge.clone().into_boxed_slice()),
+            ql.append_plain_node(vec![0u8; MAX_ELEMENT_SIZE].into_boxed_slice()),
             Err(ElementTooLarge)
         );
         same(&ql);
@@ -293,7 +290,7 @@ fn every_mutator_refuses_an_element_of_4gib_and_leaves_the_list_unchanged() {
         assert_eq!(empty.push_head(&huge), Err(ElementTooLarge));
         assert_eq!(empty.push_tail(&huge), Err(ElementTooLarge));
         assert_eq!(
-            empty.append_plain_node(huge.clone().into_boxed_slice()),
+            empty.append_plain_node(vec![0u8; MAX_ELEMENT_SIZE].into_boxed_slice()),
             Err(ElementTooLarge)
         );
         assert_eq!(empty.count(), 0);
