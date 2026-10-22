@@ -23,6 +23,11 @@ step "clippy (server, jemalloc: AccountedAllocator is the global allocator)"
 timeout 1200 cargo clippy -p server --all-targets --features jemalloc -- -D warnings
 step "clippy (server, mimalloc)"
 timeout 1200 cargo clippy -p server --all-targets --features mimalloc -- -D warnings
+step "clippy (keyspace + server together: feature unification must not give two global allocators)"
+timeout 1200 cargo clippy -p keyspace -p server --features mimalloc -- -D warnings
+timeout 1200 cargo clippy -p keyspace -p server --features mimalloc --all-targets -- -D warnings
+timeout 1200 cargo clippy -p keyspace -p server --features jemalloc --all-targets -- -D warnings
+timeout 1200 cargo clippy -p keyspace -p server --all-targets -- -D warnings
 step "nextest (release, workspace)"
 # Includes crates/encodings (listpack, LZF and quicklist unit tests) and crates/encodings-oracle: the differential
 # tests against Valkey's C listpack.c, quicklist.c and lzf (vendored, compiled for those tests

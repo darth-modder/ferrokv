@@ -172,5 +172,4 @@ fn main() {
 // Size-class allocators: the listpack queries the block's size class, so AccountedAllocator
 // must be the global allocator.
 #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
-#[global_allocator]
-static ALLOC: alloc_acct::AccountedAllocator = alloc_acct::AccountedAllocator;
+alloc_acct::install_global_allocator!();

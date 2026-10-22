@@ -262,5 +262,4 @@ fn fuzz_compress_and_decompress() {
 }
 
 #[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
-#[global_allocator]
-static TEST_ALLOC: alloc_acct::AccountedAllocator = alloc_acct::AccountedAllocator;
+alloc_acct::install_global_allocator!();
