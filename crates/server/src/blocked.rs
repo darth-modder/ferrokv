@@ -389,18 +389,14 @@ impl Server {
         } else {
             0
         };
-        // Keep the higher end time and the most restrictive action.
-        let was_paused = self.blocked.pause_end != 0;
-        self.blocked.pause_all = pause_all || (was_paused && self.blocked.pause_all);
-        self.blocked.pause_end = if was_paused {
-            self.blocked.pause_end.max(end)
-        } else {
-            end
-        };
-        if self.blocked.pause_end == 0 {
-            // A zero timeout pauses until it is cancelled.
-            self.blocked.pause_end = i64::MAX;
-        }
+        // port of valkey-9.1.2 networking.c:pauseClientsByClient and pauseActions: the new
+        // actions replace the old ones (WRITE never weakens a pause for ALL), the higher end
+        // time is kept, and an end time that is not in the future (CLIENT PAUSE 0) pauses
+        // nothing: updatePausedActions clears it at once.
+        self.update_paused_actions();
+        self.blocked.pause_all = pause_all || self.blocked.pause_all;
+        self.blocked.pause_end = self.blocked.pause_end.max(end);
+        self.update_paused_actions();
         simple(b"OK")
     }
 
@@ -420,6 +416,15 @@ impl Server {
     /// The pause ran out (`checkClientPauseTimeoutAndReturnIfPaused`).
     fn check_pause_timeout(&mut self) {
         if self.blocked.pause_end != 0 && unix_ms() >= self.blocked.pause_end {
+            self.unpause_actions();
+        }
+    }
+
+    // port of valkey-9.1.2 networking.c:updatePausedActions
+    /// A pause whose end time is not after the cached time is cleared and the postponed
+    /// clients are reprocessed.
+    fn update_paused_actions(&mut self) {
+        if self.blocked.pause_end != 0 && self.blocked.pause_end <= self.now_ms {
             self.unpause_actions();
         }
     }
@@ -467,11 +472,8 @@ impl Server {
         if self.blocked.pause_end == 0 {
             return ("none", "none", 0);
         }
-        let remaining = if self.blocked.pause_end == i64::MAX {
-            i64::MAX
-        } else {
-            (self.blocked.pause_end - unix_ms()).max(0)
-        };
+        // port of valkey-9.1.2 networking.c:getPausedActionTimeout (end - server.mstime)
+        let remaining = (self.blocked.pause_end - self.now_ms).max(0);
         (
             "client_pause",
             if self.blocked.pause_all {

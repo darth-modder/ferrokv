@@ -381,3 +381,30 @@ fn debug_reload_with_a_client_postponed_by_pause_does_not_crash() {
     assert_eq!(c.reply(), ":1");
     assert_eq!(admin.call(&["LRANGE", "k", "0", "-1"]), "[v]");
 }
+
+#[test]
+fn client_pause_zero_pauses_nothing() {
+    // The end time 0 is not in the future: Valkey's updatePausedActions clears it at once.
+    let server = Server::start("pause-zero");
+    let mut admin = server.client();
+    let mut c = server.client();
+    assert_eq!(admin.call(&["CLIENT", "PAUSE", "0", "WRITE"]), "+OK");
+    assert_eq!(c.call(&["SET", "x", "1"]), "+OK");
+    assert_eq!(info_field(&mut admin, "paused_actions"), "none");
+    assert_eq!(info_field(&mut admin, "paused_timeout_milliseconds"), "0");
+    assert_eq!(admin.call(&["CLIENT", "PAUSE", "0", "ALL"]), "+OK");
+    assert_eq!(c.call(&["GET", "x"]), "1");
+}
+
+#[test]
+fn info_reports_the_remaining_pause_time() {
+    let server = Server::start("pause-info");
+    let mut admin = server.client();
+    assert_eq!(admin.call(&["CLIENT", "PAUSE", "60000", "WRITE"]), "+OK");
+    assert_eq!(info_field(&mut admin, "paused_actions"), "write");
+    let left: i64 = info_field(&mut admin, "paused_timeout_milliseconds")
+        .parse()
+        .unwrap();
+    assert!(left > 50_000 && left <= 60_000, "{left}");
+    assert_eq!(admin.call(&["CLIENT", "UNPAUSE"]), "+OK");
+}
