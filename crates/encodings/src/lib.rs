@@ -13,8 +13,7 @@ pub mod quicklist;
 // quicklist tests can compare their byte counter with the allocator's own slot accounting;
 // Miri uses the plain system allocator and skips that comparison).
 #[cfg(all(test, not(feature = "size-check"), not(miri)))]
-#[global_allocator]
-static TEST_ALLOC: alloc_acct::AccountedAllocator = alloc_acct::AccountedAllocator;
+alloc_acct::install_global_allocator!();
 
 // Test-only checking allocator (feature `size-check`): wraps AccountedAllocator and verifies
 // the Layout size of every dealloc/realloc.

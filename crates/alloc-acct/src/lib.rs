@@ -192,6 +192,25 @@ compile_error!("the `global` feature needs the `jemalloc` or `mimalloc` feature"
 #[global_allocator]
 static GLOBAL: AccountedAllocator = AccountedAllocator;
 
+/// Installs [`AccountedAllocator`] as this binary's `#[global_allocator]` unless the `global`
+/// feature already does (cargo unifies features across a build, so `-p server` together with
+/// `-p keyspace` turns `global` on for keyspace's test and bench binaries too; a second
+/// `#[global_allocator]` is a link error). The choice is made by alloc-acct's own features,
+/// so it is correct under feature unification. Invoke at most once per binary.
+#[cfg(feature = "global")]
+#[macro_export]
+macro_rules! install_global_allocator {
+    () => {};
+}
+#[cfg(not(feature = "global"))]
+#[macro_export]
+macro_rules! install_global_allocator {
+    () => {
+        #[global_allocator]
+        static __ACCOUNTED_GLOBAL: $crate::AccountedAllocator = $crate::AccountedAllocator;
+    };
+}
+
 #[cfg(feature = "jemalloc")]
 const INNER: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[cfg(all(not(feature = "jemalloc"), feature = "mimalloc"))]

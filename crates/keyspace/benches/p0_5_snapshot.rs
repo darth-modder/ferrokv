@@ -1,4 +1,4 @@
-use alloc_acct::{AccountedAllocator, Category, category_bytes, set_thread_slot};
+use alloc_acct::{Category, category_bytes, set_thread_slot};
 use hdrhistogram::Histogram;
 use keyspace::snapshot_stream::{StreamHandle, visit, writer};
 use keyspace::{Db, Record, SnapshotSink};
@@ -10,8 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[global_allocator]
-static ALLOC: AccountedAllocator = AccountedAllocator;
+alloc_acct::install_global_allocator!();
 
 const BASELINE_SECS: u64 = 3;
 /// Calibration run length. A short burst understates sustained capacity (D1: ~10.5%), so
