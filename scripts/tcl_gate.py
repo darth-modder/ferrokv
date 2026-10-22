@@ -11,9 +11,7 @@ SUITE = REPO / "testkit/valkey-suite"
 VER = SUITE / "valkey-9.1.2"
 UNITS = ["unit/type/string", "unit/type/incr", "unit/expire", "unit/keyspace"]
 # The list files run in their own invocation: DEBUG tests are included (the server is started
-# with --enable-debug-command yes), RESP3 tests are denied (HELLO 3 is not implemented), and
-# the blocking tests (BLPOP, BRPOP, BLMOVE, BLMPOP, CLIENT UNBLOCK, ...) are skipped by name:
-# they belong to P1-1c-3 and raise a Tcl exception, which would end the whole file.
+# with --enable-debug-command yes) and RESP3 tests are denied (HELLO 3 is not implemented).
 LIST_UNITS = ["unit/type/list", "unit/type/list-2", "unit/type/list-3"]
 
 
@@ -76,7 +74,7 @@ def main():
         cmd2 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest2)]
         for u in LIST_UNITS:
             cmd2 += ["--single", u]
-        cmd2 += ["--clients", "1", "--tags", "-resp3", "--skipfile", str(VER / "p1-1c-blocking-skipfile.txt")]
+        cmd2 += ["--clients", "1", "--tags", "-resp3"]
         with (out / "driver-lists.log").open("wb") as o:
             subprocess.run(cmd2, env=env, stdout=o, stderr=subprocess.STDOUT)
         raw2 = dest2 / "raw.log"
