@@ -6,6 +6,19 @@
 set -euo pipefail
 log="${1:?check.log}"; out="${2:-/dev/stdout}"
 tests=(
+  blocked_clients_are_served_first_come_first_served
+  a_pipelined_push_serves_before_the_next_command_runs
+  timeouts_fire_close_to_their_deadline_and_zero_blocks_forever
+  client_unblock_times_out_or_errors_the_target
+  blocking_commands_inside_multi_do_not_block
+  a_disconnected_blocked_client_leaves_nothing_behind
+  blmove_serves_a_chain_of_waiters_and_replicates_as_lmove
+  wrong_type_and_type_changes_keep_clients_blocked
+  commands_pipelined_behind_a_blocking_command_wait_for_its_reply
+  a_blocking_command_postponed_by_client_pause_blocks_after_the_unpause
+  watch_aborts_exec_when_a_blocked_client_is_served_into_the_key
+  timeouts_are_parsed_as_long_double_seconds_rounded_up_to_ms
+  timeout_errors_match_valkey
   output_stall_does_not_hold_the_executor_exact_limit
   output_stall_does_not_hold_the_executor_large_values
   output_stall_does_not_hold_the_executor_many_small_values

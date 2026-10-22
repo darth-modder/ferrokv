@@ -832,11 +832,13 @@ impl Server {
             j += 1;
         }
         let mut items: Vec<Vec<u8>> = Vec::new();
-        match self.list_read(db, &a[1], true, true, |l| {
-            l.range(0, l.len(), false, |v| items.push(value_to_vec(v)))
-        }) {
-            Err(()) => return wrong(),
-            Ok(_) => {}
+        if self
+            .list_read(db, &a[1], true, true, |l| {
+                l.range(0, l.len(), false, |v| items.push(value_to_vec(v)))
+            })
+            .is_err()
+        {
+            return wrong();
         }
         if alpha {
             items.sort();
@@ -1077,7 +1079,7 @@ impl Server {
                 }
             }
             let popped = self.list_write(db, key, false, |w| {
-                if w.len() == 0 {
+                if w.is_empty() {
                     return None;
                 }
                 let mut out = Vec::new();

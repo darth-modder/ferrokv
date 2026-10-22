@@ -570,3 +570,39 @@ impl Server {
         self.blocked.keys.iter().map(HashMap::len).sum()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeouts_are_parsed_as_long_double_seconds_rounded_up_to_ms() {
+        assert_eq!(timeout_from_arg(b"0", 1000), Ok(0));
+        assert_eq!(timeout_from_arg(b"1", 1000), Ok(2000));
+        assert_eq!(timeout_from_arg(b"0.0001", 1000), Ok(1001));
+        assert_eq!(timeout_from_arg(b"0.1", 0), Ok(100));
+        assert_eq!(timeout_from_arg(b"1.5e0", 0), Ok(1500));
+        // ceill(-0.1) is -0: a tiny negative timeout means "forever", like Valkey.
+        assert_eq!(timeout_from_arg(b"-0.0001", 5), Ok(0));
+    }
+
+    #[test]
+    fn timeout_errors_match_valkey() {
+        let bad = |arg: &[u8]| String::from_utf8(timeout_from_arg(arg, 0).unwrap_err()).unwrap();
+        assert_eq!(
+            bad(b"abc"),
+            "-ERR timeout is not a float or out of range\r\n"
+        );
+        assert_eq!(
+            bad(b"nan"),
+            "-ERR timeout is not a float or out of range\r\n"
+        );
+        assert_eq!(bad(b"-1"), "-ERR timeout is negative\r\n");
+        assert_eq!(bad(b"-inf"), "-ERR timeout is negative\r\n");
+        assert_eq!(bad(b"inf"), "-ERR timeout is out of range\r\n");
+        assert_eq!(bad(b"1e30"), "-ERR timeout is out of range\r\n");
+        assert_eq!(bad(b"0x7FFFFFFFFFFFFF"), "-ERR timeout is out of range\r\n");
+        // deadline + now overflows
+        assert!(timeout_from_arg(b"9223372036854775", i64::MAX / 2).is_err());
+    }
+}
