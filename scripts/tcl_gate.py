@@ -82,6 +82,21 @@ def main():
             print("TCL GATE FAIL: no raw.log for the list files")
             return 1
         records += pr.parse(raw2)
+        # unit/multi runs in its own invocation: its skipfile holds only the tests that need
+        # commands or features FerroKV does not have (SPOP, SCRIPT, replication streams,
+        # maxmemory, SAVE/SHUTDOWN/BGREWRITEAOF inside MULTI, CLIENT REPLY, AUTH); a test
+        # that calls a missing command aborts the whole file, so they cannot just fail.
+        dest3 = out / "tcl-multi"
+        cmd3 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest3),
+                "--single", "unit/multi", "--clients", "1", "--tags", "-needs:repl -needs:config-maxmemory",
+                "--skipfile", str(VER / "multi-skipfile.txt")]
+        with (out / "driver-multi.log").open("wb") as o:
+            subprocess.run(cmd3, env=env, stdout=o, stderr=subprocess.STDOUT)
+        raw3 = dest3 / "raw.log"
+        if not raw3.exists():
+            print("TCL GATE FAIL: no raw.log for unit/multi")
+            return 1
+        records += pr.parse(raw3)
         regress, gained = evaluate(records, must, scope)
         for e, r in regress:
             print(f"TCL GATE REGRESSION: {r}\t{e[0]}\t{e[1]}\t{e[2]}")

@@ -543,3 +543,39 @@ unit/type/list	1	Blocking command accounted only once in commandstats after time
 unit/type/list	1	Command being unblocked cause another command to get unblocked execution order test
 unit/type/list	1	Blocking timeout following PAUSE should honor the timeout
 unit/type/list	1	CLIENT NO-TOUCH with BRPOP and RPUSH regression test
+unit/multi	1	MULTI / EXEC basics
+unit/multi	1	DISCARD
+unit/multi	1	Nested MULTI are not allowed
+unit/multi	1	WATCH inside MULTI is not allowed
+unit/multi	1	EXEC fails if there are errors while queueing commands #1
+unit/multi	1	If EXEC aborts, the client MULTI state is cleared
+unit/multi	1	EXEC works on WATCHed key not modified
+unit/multi	1	EXEC fail on WATCHed key modified (1 key of 1 watched)
+unit/multi	1	EXEC fail on WATCHed key modified (1 key of 5 watched)
+unit/multi	1	EXEC fail on WATCHed key modified by SORT with STORE even if the result is empty
+unit/multi	1	EXEC fail on lazy expired WATCHed key
+unit/multi	1	WATCH stale keys should not fail EXEC
+unit/multi	1	Delete WATCHed stale keys should not fail EXEC
+unit/multi	1	FLUSHDB while watching stale keys should not fail EXEC
+unit/multi	1	After successful EXEC key is no longer watched
+unit/multi	1	After failed EXEC key is no longer watched
+unit/multi	1	It is possible to UNWATCH
+unit/multi	1	UNWATCH when there is nothing watched works as expected
+unit/multi	1	FLUSHALL is able to touch the watched keys
+unit/multi	1	FLUSHALL does not touch non affected keys
+unit/multi	1	FLUSHDB is able to touch the watched keys
+unit/multi	1	FLUSHDB does not touch non affected keys
+unit/multi	1	SWAPDB is able to touch the watched keys that exist
+unit/multi	1	SWAPDB is able to touch the watched keys that do not exist
+unit/multi	1	SWAPDB does not touch watched stale keys
+unit/multi	1	SWAPDB does not touch non-existing key replaced with stale key
+unit/multi	1	SWAPDB does not touch stale key replaced with another stale key
+unit/multi	1	WATCH is able to remember the DB a key belongs to
+unit/multi	1	WATCH will consider touched keys target of EXPIRE
+unit/multi	1	WATCH will consider touched expired keys
+unit/multi	1	WATCH same key multiple times should be fine
+unit/multi	1	WATCH same key name in different DBs
+unit/multi	1	WATCH with large number of keys
+unit/multi	1	DISCARD should clear the WATCH dirty flag on the client
+unit/multi	1	DISCARD should UNWATCH all the keys
+unit/multi	1	Flushall while watching several keys by one client
