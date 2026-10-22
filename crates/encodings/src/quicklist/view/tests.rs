@@ -20,7 +20,7 @@ fn snap_live(ql: &Quicklist) -> Vec<Snap> {
         .collect()
 }
 
-fn snap_spine(v: &ViewSpine) -> Vec<Snap> {
+fn snap_spine(v: &ViewSlot) -> Vec<Snap> {
     // SAFETY: every test finishes the slot only after it has read the spine.
     unsafe { v.nodes() }
         .map(|n| {
@@ -63,30 +63,26 @@ fn compressible(seed: usize, len: usize) -> Vec<u8> {
 
 /// An attached view: the spine, its tag and the pre-image.
 struct Attached {
-    tag: u64,
-    spine: ViewSpine,
+    slot: ViewSlot,
     pre: Vec<Snap>,
 }
 
 fn attach(ql: &mut Quicklist) -> Attached {
-    let sink = CollectingSink::global();
-    let tag = sink.open();
-    let spine = ql.view_spine();
-    ql.set_view_tag(tag);
+    let slot = ViewSlot::open(ql.view_spine());
+    ql.set_view_tag(slot.tag());
     assert!(ql.ensure_marked());
     let pre = snap_live(ql);
-    assert_eq!(snap_spine(&spine), pre);
-    Attached { tag, spine, pre }
+    assert_eq!(snap_spine(&slot), pre);
+    Attached { slot, pre }
 }
 
 /// Checks the view against its pre-image and the I1/I3 address rule, then finishes the slot and
 /// frees its orphans. `live` is the live list if it still exists.
 fn finish(a: Attached, live: Option<&Quicklist>) -> usize {
-    let sink = CollectingSink::global();
-    assert_eq!(snap_spine(&a.spine), a.pre, "the view is not the pre-image");
-    let orphans = sink.orphan_addrs(a.tag);
+    assert_eq!(snap_spine(&a.slot), a.pre, "the view is not the pre-image");
+    let orphans = a.slot.orphan_addrs();
     let live_addrs = live.map(|l| l.entry_addrs()).unwrap_or_default();
-    let spine_addrs = a.spine.entry_addrs();
+    let spine_addrs = a.slot.spine().entry_addrs();
     for e in &spine_addrs {
         assert!(
             live_addrs.contains(e) || orphans.contains(e),
@@ -103,7 +99,7 @@ fn finish(a: Attached, live: Option<&Quicklist>) -> usize {
     sorted.sort_unstable();
     sorted.dedup();
     assert_eq!(sorted.len(), orphans.len(), "an orphan pushed twice");
-    let done = sink.finish(a.tag);
+    let done = a.slot.finish();
     assert_eq!(done.len(), orphans.len());
     let n = done.len();
     drop(done);
@@ -119,22 +115,27 @@ fn build(fill: i32, depth: i32, n: usize, len: usize) -> Quicklist {
 }
 
 #[test]
-fn the_tag_packs_an_epoch_and_a_slot() {
-    assert_eq!(view_tag(1, 0), (1 << 32) | 1);
-    let t = view_tag(7, 41);
-    assert_eq!((tag_epoch(t), tag_slot(t)), (7, Some(41)));
+fn the_tag_packs_an_epoch_a_generation_and_a_slot() {
+    assert_eq!(view_tag(1, 0, 0), 1 << 32);
+    let t = view_tag(7, 3, 41);
+    assert_eq!(
+        (tag_epoch(t), tag_generation(t), tag_slot(t)),
+        (7, 3, Some(41))
+    );
     assert_eq!((tag_epoch(0), tag_slot(0)), (0, None));
+    let (a, b) = (new_epoch(), new_epoch());
+    assert!(a != 0 && b > a);
 }
 
 #[test]
 fn a_spine_is_the_list_as_copied_and_ensure_marked_walks_once_per_epoch() {
     let mut ql = build(-2, 0, 100, 300);
     assert!(ql.node_count() > 3);
-    let sink = CollectingSink::global();
     let spine = ql.view_spine();
     assert_eq!(spine.node_count(), ql.node_count());
     assert_eq!(spine.count(), ql.count());
-    let tag = sink.open();
+    let slot = ViewSlot::open(spine);
+    let tag = slot.tag();
     ql.set_view_tag(tag);
     assert_eq!(ql.view_tag(), tag);
     assert_eq!(ql.shared_node_count(), 0);
@@ -142,15 +143,12 @@ fn a_spine_is_the_list_as_copied_and_ensure_marked_walks_once_per_epoch() {
     assert_eq!(ql.shared_node_count(), ql.node_count());
     assert!(!ql.ensure_marked(), "marked again for the same epoch");
     let a = Attached {
-        tag,
         pre: snap_live(&ql),
-        spine,
+        slot,
     };
     finish(a, Some(&ql));
-    // a done slot is not live: a new epoch with a stale tag marks nothing
-    let t2 = sink.open();
-    sink.finish(t2);
-    ql.set_view_tag(t2);
+    // a done slot is not live: a stale tag marks nothing
+    ql.ensure_marked();
     assert!(!ql.ensure_marked());
     ql.check_invariants();
 }
@@ -160,22 +158,21 @@ fn a_write_to_a_shared_leaf_copies_it_once_and_orphans_the_original() {
     let mut ql = build(-2, 0, 100, 300);
     let nodes = ql.node_count();
     let a = attach(&mut ql);
-    let sink = CollectingSink::global();
     let before = ql.entry_addrs();
     ql.push_tail(b"tail").unwrap();
     let after = ql.entry_addrs();
-    assert_eq!(sink.orphan_addrs(a.tag), vec![before[nodes - 1]]);
+    assert_eq!(a.slot.orphan_addrs(), vec![before[nodes - 1]]);
     assert_ne!(after[nodes - 1], before[nodes - 1]);
     assert_eq!(&after[..nodes - 1], &before[..nodes - 1]);
     assert_eq!(ql.shared_node_count(), nodes - 1);
     ql.push_tail(b"tail2").unwrap();
     assert_eq!(
-        sink.orphan_addrs(a.tag).len(),
+        a.slot.orphan_addrs().len(),
         1,
         "a private leaf is written in place"
     );
     ql.push_head(b"head").unwrap();
-    assert_eq!(sink.orphan_addrs(a.tag).len(), 2);
+    assert_eq!(a.slot.orphan_addrs().len(), 2);
     ql.check_invariants();
     let stats = orphan_stats();
     assert_eq!(finish(a, Some(&ql)), 2);
@@ -261,7 +258,6 @@ fn plain_and_lzf_entries_are_released_never_copied() {
         .count();
     assert!(plain >= 3 && lzf >= 3, "plain {plain}, lzf {lzf}");
     let a = attach(&mut ql);
-    let sink = CollectingSink::global();
     // decompress every interior node and recompress it (an Iter walk)
     let mut it = ql.iter(Direction::StartHead);
     while it.next().is_some() {}
@@ -276,7 +272,7 @@ fn plain_and_lzf_entries_are_released_never_copied() {
         .unwrap();
     ql.replace_at_index(idx, &compressible(1, 9500)).unwrap();
     ql.del_range(idx, 1);
-    assert!(sink.orphan_addrs(a.tag).len() >= plain.min(2) + lzf.min(2));
+    assert!(a.slot.orphan_addrs().len() >= plain.min(2) + lzf.min(2));
     ql.check_invariants();
     finish(a, Some(&ql));
     assert_eq!(ql.alloc_bytes(), ql.recount_alloc_bytes());
@@ -285,16 +281,14 @@ fn plain_and_lzf_entries_are_released_never_copied() {
 #[test]
 fn dropping_a_list_with_a_view_orphans_its_entries_even_if_unmarked() {
     let ql = build(-2, 1, 50, 400);
-    let sink = CollectingSink::global();
-    let tag = sink.open();
-    let spine = ql.view_spine();
+    let slot = ViewSlot::open(ql.view_spine());
     let pre = snap_live(&ql);
-    ql.set_view_tag(tag); // not marked: the Drop backstop marks
+    ql.set_view_tag(slot.tag()); // not marked: the Drop backstop marks
     let nodes = ql.node_count();
     let s0 = orphan_stats();
     drop(ql);
-    assert_eq!(sink.orphan_addrs(tag).len(), nodes);
-    finish(Attached { tag, spine, pre }, None);
+    assert_eq!(slot.orphan_addrs().len(), nodes);
+    finish(Attached { slot, pre }, None);
     let s1 = orphan_stats();
     assert_eq!((s1.0 - s0.0, s1.1 - s0.1), (nodes, nodes));
 }
@@ -303,15 +297,73 @@ fn dropping_a_list_with_a_view_orphans_its_entries_even_if_unmarked() {
 fn a_stale_tag_is_ignored_and_writes_happen_in_place() {
     let mut ql = build(-2, 0, 20, 300);
     let a = attach(&mut ql);
-    let tag = a.tag;
     finish(a, Some(&ql));
     let s0 = orphan_stats();
     ql.push_tail(b"x").unwrap();
     ql.push_head(b"y").unwrap();
     while ql.pop(End::Head).is_some() {}
     assert_eq!(orphan_stats(), s0, "no orphans for a done slot");
-    assert!(CollectingSink::global().orphan_addrs(tag).is_empty());
     assert_eq!(ql.alloc_bytes(), ql.recount_alloc_bytes());
+}
+
+/// Stores `tag` in the list without any of the checks of `set_view_tag` (a forged or foreign
+/// tag, which the checked API refuses).
+fn force_tag(ql: &Quicklist, tag: u64) {
+    // SAFETY: the header is live; the tag is atomic.
+    unsafe { (*ql.hp()).view.store(tag, Ordering::Release) }
+}
+
+#[test]
+fn two_owners_whose_slot_indices_collide_never_cross_deliver() {
+    let mut collided = false;
+    // Other tests run in this process and may take the freed index; retry until it is reused.
+    for _ in 0..500 {
+        // owner A: attaches to `la`, finishes (its index goes back to the registry)
+        let mut la = build(-2, 0, 30, 300);
+        let a = attach(&mut la);
+        let (ta, ia) = (a.slot.tag(), tag_slot(a.slot.tag()).unwrap());
+        finish(a, Some(&la));
+        // owner B: a different snapshot owner with its own list; may reuse A's index
+        let mut lb = build(-2, 0, 30, 300);
+        let b = attach(&mut lb);
+        if tag_slot(b.slot.tag()) != Some(ia) {
+            finish(b, Some(&lb));
+            continue;
+        }
+        collided = true;
+        let tb = b.slot.tag();
+        assert_ne!(tag_epoch(ta), tag_epoch(tb), "epochs are unique");
+        assert!(
+            !tag_is_live(ta),
+            "A's tag is stale even though its index is B's"
+        );
+        assert!(tag_is_live(tb));
+        // A's stale list: its writes happen in place and deliver nothing to B's slot
+        let s0 = orphan_stats();
+        assert!(!la.ensure_marked());
+        la.push_tail(b"x").unwrap();
+        la.push_head(b"y").unwrap();
+        while la.pop(End::Head).is_some() {}
+        assert_eq!(orphan_stats(), s0, "an orphan was created for a stale tag");
+        assert_eq!(
+            b.slot.orphan_count(),
+            0,
+            "A's orphans crossed into B's slot"
+        );
+        // a forged tag: A's epoch with B's index and generation
+        let lf = build(-2, 0, 30, 300);
+        force_tag(&lf, view_tag(tag_epoch(ta), tag_generation(tb), ia));
+        let mut lf = lf;
+        assert!(!lf.ensure_marked());
+        lf.push_tail(b"x").unwrap();
+        assert_eq!(b.slot.orphan_count(), 0, "a forged tag delivered to B");
+        // B's own list still gets its orphans
+        lb.push_tail(b"z").unwrap();
+        assert_eq!(b.slot.orphan_count(), 1);
+        finish(b, Some(&lb));
+        break;
+    }
+    assert!(collided, "the registry never reused an index in 500 tries");
 }
 
 #[test]
@@ -331,7 +383,7 @@ fn dup_does_not_copy_the_shared_bit_and_into_single_listpack_copies_a_shared_lea
         assert_eq!(lp::lp_length(zl), 5);
         lp::lp_free(zl);
     }
-    assert_eq!(CollectingSink::global().orphan_addrs(a.tag), live);
+    assert_eq!(a.slot.orphan_addrs(), live);
     finish(a, None);
 }
 

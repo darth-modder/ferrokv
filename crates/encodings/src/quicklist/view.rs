@@ -7,59 +7,94 @@
 //! nothing writes, reallocs or frees a shared entry in place: the four primitives
 //! (`lp_update_soft`, `listpack_merge`, `split_node`, `into_single_listpack`) copy a shared
 //! packed leaf first (`unshare`), and every free of a node entry goes through `release_entry`,
-//! which hands a shared entry to the [`OrphanSink`] instead of freeing it.
+//! which hands a shared entry to the view's [`ViewSlot`] instead of freeing it.
 //!
-//! # Where orphans go
-//! This crate does not know the keyspace. A process registers one [`OrphanSink`] with
-//! [`set_orphan_sink`] (once, at startup). The sink maps a tag to the snapshot's view slot:
-//! * [`OrphanSink::is_live`]: the tag's epoch is the active snapshot's and the slot is not
-//!   done. `unshare` copies a leaf only when this is true; with a stale tag the entry is
-//!   private again and is written in place.
-//! * [`OrphanSink::push`]: takes ownership of an [`Orphan`] (the slot keeps it until the view
-//!   is serialised, then drops it, which frees it) or hands it back (`Err`) when the slot is
-//!   done or stale; the caller then drops it, which frees it. The sink may be called from any
-//!   thread (the executor, the snapshot reader, a background-free thread). It must not call
-//!   back into the quicklist.
+//! # Where orphans go: the registry
+//! `encodings` owns a process-wide **registry** of view slots; there is no sink to install and
+//! nothing for the keyspace to implement. The snapshot owner turns a [`ViewSpine`] into a
+//! [`ViewSlot`] with [`ViewSlot::open`], which takes a fresh *epoch* from a global `AtomicU32`
+//! (never 0, never reused in the life of the process) and a registry index. The slot's **tag**
+//! ([`ViewSlot::tag`]) encodes `(epoch, generation, index)`. A lookup succeeds only when the
+//! index names a slot that is open *and* whose epoch and generation both equal the tag's, so a
+//! stale tag (the slot was finished, even if its index was reused by another owner), a foreign
+//! tag or a forged one is never live. Two keyspaces or snapshot owners in one process therefore
+//! never see each other's orphans, whatever their slot indices.
+//! * `unshare` copies a leaf only when the list's tag is live; with a tag that is not live
+//!   (no slot was ever opened, or it was finished) the entry is private again and is written
+//!   in place, exactly as for a list with no view at all. There is no "registry not set up"
+//!   state to get wrong: with no slot open, no tag is live.
+//! * Releasing a shared entry pushes an [`Orphan`] into the tag's slot, which keeps it until
+//!   [`ViewSlot::finish`] (or drop); a push for a slot that is no longer live is refused and
+//!   the caller frees the orphan. Any thread may push (the executor, the snapshot reader, a
+//!   background-free thread). `push` does not call back into the quicklist and cannot panic
+//!   (it reserves first and aborts on allocation failure), so an orphan under a view is never
+//!   freed by an unwind.
+//! * [`ViewSlot::finish`] closes the slot under the registry lock and hands the orphans back;
+//!   dropping them (outside the lock) frees them. It consumes the slot, and
+//!   [`ViewSlot::nodes`] borrows it, so a view can not be read after it is finished.
 //!
-//! An [`Orphan`] owns its allocation and frees it when dropped, so a sink can neither leak
-//! nor double-free through the type system alone: dropping the slot's orphans is the free.
-//! [`CollectingSink`] is a complete reference sink (used by the tests and a model for the
-//! keyspace's).
+//! An [`Orphan`] owns its allocation and frees it when dropped, so the registry can neither
+//! leak nor double-free through the type system alone.
 //!
 //! # Contracts the caller keeps (the keyspace, step 2 of ADR-0008)
-//! * Attach order: build the [`ViewSpine`] from a quiescent list, register the slot with the
-//!   sink so that `is_live(tag)` holds, then [`Quicklist::set_view_tag`] (Release).
+//! * Attach order: build the [`ViewSpine`] from a quiescent list, [`ViewSlot::open`] it, then
+//!   [`Quicklist::set_view_tag`] (Release) with the slot's tag.
 //! * Call [`Quicklist::ensure_marked`] (executor only) before every write to, take of, or drop
-//!   of a list that has a tag. (Drop marks as a backstop. A debug build asserts on a mutator
-//!   that runs with a live tag on an unmarked list.)
-//! * A [`ViewSpine`] is read ([`ViewSpine::nodes`]) only until its slot is done; the sink keeps
-//!   every orphan until then, and a leaf that is still live is never freed or written in place.
+//!   of a list that has a tag. (Drop marks as a backstop.)
+//! * A [`ViewSlot`] is read ([`ViewSlot::nodes`]) only while the list protocol holds for it;
+//!   see the Safety contract there.
 use super::*;
 use std::cell::Cell;
-use std::sync::{Mutex, OnceLock};
+use std::mem::ManuallyDrop;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU32;
 
 // ---------------------------------------------------------------------------------------
 // The tag
 // ---------------------------------------------------------------------------------------
 
-/// The tag of a view: `epoch << 32 | slot + 1`. `epoch` is the snapshot's (never 0, so that a
-/// fresh list's `marked_epoch` of 0 never matches), `slot` is the sink's index of the view.
-/// A tag of 0 means "no view".
-pub const fn view_tag(epoch: u32, slot: u32) -> u64 {
+/// The tag of a view: `epoch << 32 | generation << 24 | index`. `epoch` comes from [`new_epoch`]
+/// (never 0, so a tag is never 0 and a fresh list's `marked_epoch` of 0 never matches), the
+/// generation counts reuses of the registry index, and the index is the slot's position in the
+/// registry (below 2^24). A tag of 0 means "no view".
+pub const fn view_tag(epoch: u32, generation: u8, index: u32) -> u64 {
     assert!(epoch != 0, "a view epoch must not be 0");
-    assert!(slot != u32::MAX, "view slot out of range");
-    ((epoch as u64) << 32) | (slot as u64 + 1)
+    assert!(index < MAX_SLOTS, "view slot index out of range");
+    ((epoch as u64) << 32) | ((generation as u64) << 24) | index as u64
 }
+
+/// The most slots open at once.
+const MAX_SLOTS: u32 = 1 << 24;
 
 /// The epoch of a tag (0 for the tag 0).
 pub const fn tag_epoch(tag: u64) -> u32 {
     (tag >> 32) as u32
 }
 
-/// The slot of a tag, `None` for the tag 0.
+/// The generation of a tag.
+pub const fn tag_generation(tag: u64) -> u8 {
+    (tag >> 24) as u8
+}
+
+/// The registry index of a tag, `None` for the tag 0.
 pub const fn tag_slot(tag: u64) -> Option<u32> {
-    let low = tag as u32;
-    if low == 0 { None } else { Some(low - 1) }
+    if tag == 0 {
+        None
+    } else {
+        Some((tag & (MAX_SLOTS as u64 - 1)) as u32)
+    }
+}
+
+static EPOCH: AtomicU32 = AtomicU32::new(1);
+
+/// A fresh epoch: unique across the process, never 0, never reused. Panics after 2^32 - 1
+/// epochs (a process would have to open that many views).
+pub fn new_epoch() -> u32 {
+    let e = EPOCH
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |e| e.checked_add(1))
+        .expect("view epochs exhausted");
+    debug_assert!(e != 0);
+    e
 }
 
 // ---------------------------------------------------------------------------------------
@@ -90,7 +125,7 @@ pub fn orphan_stats() -> (usize, usize) {
 }
 
 /// A node entry that the live list no longer owns but a view may still read. Dropping it
-/// frees the entry; the [`OrphanSink`] keeps it until the view is done.
+/// frees the entry; the [`ViewSlot`] keeps it until the view is done.
 pub struct Orphan {
     ptr: *mut u8,
     kind: OrphanKind,
@@ -140,29 +175,181 @@ impl std::fmt::Debug for Orphan {
     }
 }
 
-/// Where orphans go (see the module docs).
-pub trait OrphanSink: Sync {
-    /// Whether `tag` names a view that is still being read: its epoch is the active
-    /// snapshot's and its slot is not done.
-    fn is_live(&self, tag: u64) -> bool;
-    /// Takes ownership of `orphan` for the view `tag`, or hands it back when the view is done
-    /// or stale (the caller then drops it, freeing the entry).
-    fn push(&self, tag: u64, orphan: Orphan) -> Result<(), Orphan>;
+/// One registry slot. `epoch == 0` means free.
+struct RegSlot {
+    epoch: u32,
+    generation: u8,
+    orphans: Vec<Orphan>,
+    orphan_bytes: usize,
 }
 
-static SINK: OnceLock<&'static dyn OrphanSink> = OnceLock::new();
+struct Registry {
+    slots: Vec<RegSlot>,
+    free: Vec<u32>,
+}
 
-/// Registers the process-wide orphan sink. Only the first call succeeds; a later one returns
-/// the sink that is already registered. Until one is registered no tag is live.
-pub fn set_orphan_sink(sink: &'static dyn OrphanSink) -> Result<(), &'static dyn OrphanSink> {
-    match SINK.set(sink) {
-        Ok(()) => Ok(()),
-        Err(_) => Err(SINK.get().copied().unwrap_or(sink)),
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+    slots: Vec::new(),
+    free: Vec::new(),
+});
+
+fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    // A poisoned lock is still consistent: every critical section is a few plain stores.
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Registry {
+    /// The open slot `tag` names: index in range, slot open, epoch and generation equal.
+    fn live_mut(&mut self, tag: u64) -> Option<&mut RegSlot> {
+        let i = tag_slot(tag)? as usize;
+        let s = self.slots.get_mut(i)?;
+        (s.epoch != 0 && s.epoch == tag_epoch(tag) && s.generation == tag_generation(tag))
+            .then_some(s)
     }
 }
 
-pub(super) fn orphan_sink() -> Option<&'static dyn OrphanSink> {
-    SINK.get().copied()
+/// Whether `tag` names a view slot that is open (see the module docs). A tag of 0, a stale
+/// tag and a foreign tag are all not live.
+pub(super) fn tag_is_live(tag: u64) -> bool {
+    tag != 0 && registry().live_mut(tag).is_some()
+}
+
+/// Takes ownership of `orphan` for the slot `tag` names, or hands it back when no open slot
+/// answers to the tag (the caller then frees it). Cannot panic: it reserves room first and
+/// aborts on allocation failure, so the orphan is never dropped by an unwind.
+pub(super) fn push_orphan(tag: u64, orphan: Orphan) -> Result<(), Orphan> {
+    // From here until it is stored the orphan is never dropped by a panic.
+    let orphan = ManuallyDrop::new(orphan);
+    let mut reg = registry();
+    match reg.live_mut(tag) {
+        Some(s) => {
+            if s.orphans.try_reserve(1).is_err() {
+                alloc::handle_alloc_error(Layout::new::<Orphan>());
+            }
+            s.orphan_bytes += orphan.bytes;
+            s.orphans.push(ManuallyDrop::into_inner(orphan));
+            Ok(())
+        }
+        None => Err(ManuallyDrop::into_inner(orphan)),
+    }
+}
+
+/// A view: the spine copy, and the registry slot that keeps the orphans it needs. Owned by
+/// the snapshot. Dropping it (or [`ViewSlot::finish`]) closes the slot.
+pub struct ViewSlot {
+    spine: ViewSpine,
+    /// 0 once released.
+    tag: u64,
+}
+
+impl ViewSlot {
+    /// Registers `spine` as a new view: a fresh epoch and a free (or new) registry index.
+    /// The returned slot is live; store its [`tag`](ViewSlot::tag) in the list
+    /// ([`Quicklist::set_view_tag`]) afterwards.
+    pub fn open(spine: ViewSpine) -> ViewSlot {
+        let epoch = new_epoch();
+        let mut reg = registry();
+        let index = match reg.free.pop() {
+            Some(i) => i,
+            None => {
+                let i = reg.slots.len() as u32;
+                assert!(i < MAX_SLOTS, "too many open view slots");
+                reg.slots.push(RegSlot {
+                    epoch: 0,
+                    generation: 0,
+                    orphans: Vec::new(),
+                    orphan_bytes: 0,
+                });
+                i
+            }
+        };
+        let s = &mut reg.slots[index as usize];
+        debug_assert!(s.epoch == 0 && s.orphans.is_empty());
+        s.epoch = epoch;
+        let tag = view_tag(epoch, s.generation, index);
+        drop(reg);
+        ViewSlot { spine, tag }
+    }
+
+    /// The slot's tag (never 0 while the slot exists).
+    pub fn tag(&self) -> u64 {
+        self.tag
+    }
+
+    /// The spine copy (counts and entry addresses; reading its nodes needs [`ViewSlot::nodes`]).
+    pub fn spine(&self) -> &ViewSpine {
+        &self.spine
+    }
+
+    /// The nodes of the view, head to tail, without decompressing anything (a slice walk, no
+    /// links). The iterator borrows the slot, so it can not outlive [`ViewSlot::finish`].
+    ///
+    /// # Safety
+    /// The list protocol holds for this view:
+    /// * the slot was opened (live) *before* its tag was stored in the list
+    ///   ([`Quicklist::set_view_tag`] enforces it);
+    /// * the list was marked ([`Quicklist::ensure_marked`]) before its first write after the
+    ///   tag was stored (the mutators enforce it); and
+    /// * the tag stored in the list was never overwritten while the slot was open
+    ///   ([`Quicklist::set_view_tag`] enforces it).
+    ///
+    /// Then every entry of the spine is a live shared leaf or an orphan this slot holds, and
+    /// neither is written or freed until the slot is finished.
+    pub unsafe fn nodes(&self) -> NodeViews<'_> {
+        NodeViews::slice(&self.spine.nodes)
+    }
+
+    /// Addresses of the orphans pushed so far (for tests and diagnostics).
+    pub fn orphan_addrs(&self) -> Vec<usize> {
+        let mut reg = registry();
+        reg.live_mut(self.tag)
+            .map(|s| s.orphans.iter().map(Orphan::addr).collect())
+            .unwrap_or_default()
+    }
+
+    /// Number of orphans pushed so far.
+    pub fn orphan_count(&self) -> usize {
+        let mut reg = registry();
+        reg.live_mut(self.tag).map_or(0, |s| s.orphans.len())
+    }
+
+    /// Allocator-usable bytes of the orphans pushed so far.
+    pub fn orphan_bytes(&self) -> usize {
+        let mut reg = registry();
+        reg.live_mut(self.tag).map_or(0, |s| s.orphan_bytes)
+    }
+
+    /// Closes the slot (the tag is no longer live, a later push for it is refused) and returns
+    /// its orphans; dropping them frees them. The registry lock is not held when this returns,
+    /// so the caller frees them outside it. The spine is dropped here.
+    #[must_use = "dropping the orphans frees them"]
+    pub fn finish(mut self) -> Vec<Orphan> {
+        self.release()
+    }
+
+    fn release(&mut self) -> Vec<Orphan> {
+        if self.tag == 0 {
+            return Vec::new();
+        }
+        let tag = std::mem::replace(&mut self.tag, 0);
+        let mut reg = registry();
+        let Some(s) = reg.live_mut(tag) else {
+            return Vec::new();
+        };
+        s.epoch = 0;
+        s.generation = s.generation.wrapping_add(1);
+        s.orphan_bytes = 0;
+        let orphans = std::mem::take(&mut s.orphans);
+        reg.free.push(tag_slot(tag).unwrap_or(0));
+        orphans
+    }
+}
+
+impl Drop for ViewSlot {
+    fn drop(&mut self) {
+        // Frees the orphans after the slot is closed and the lock is released.
+        drop(self.release());
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -185,7 +372,7 @@ pub(super) unsafe fn mark_if_needed(h: *mut Header) -> bool {
         }
         // Whatever the answer, this epoch is settled for this list: a stale tag stays stale.
         (*h).marked_epoch = epoch;
-        if !orphan_sink().is_some_and(|s| s.is_live(tag)) {
+        if !tag_is_live(tag) {
             return false;
         }
         let mut n = (*h).head;
@@ -207,7 +394,7 @@ pub(super) unsafe fn debug_assert_marked(h: *mut Header) {
         let tag = (*h).view.load(Ordering::Acquire);
         if tag != 0 && (*h).marked_epoch != tag_epoch(tag) {
             debug_assert!(
-                !orphan_sink().is_some_and(|s| s.is_live(tag)),
+                !tag_is_live(tag),
                 "quicklist: written with a live view but not marked (ensure_marked)"
             );
         }
@@ -251,14 +438,6 @@ impl ViewSpine {
     /// Number of entries in the list when it was copied.
     pub fn count(&self) -> usize {
         self.count
-    }
-    /// The nodes, head to tail, without decompressing anything (a slice walk, no links).
-    ///
-    /// # Safety
-    /// The view's slot is not done: every entry of the spine is still alive and unwritten
-    /// (it is a live shared leaf, or an orphan the sink still holds).
-    pub unsafe fn nodes(&self) -> NodeViews<'_> {
-        NodeViews::slice(&self.nodes)
     }
     /// Addresses of the spine's entries (for tests: each must be a live node's entry or an
     /// orphan, invariants I1 and I3).
@@ -352,102 +531,6 @@ impl Quicklist {
                 n = (*n).next;
             }
             c
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------
-// A reference sink
-// ---------------------------------------------------------------------------------------
-
-struct SinkSlot {
-    epoch: u32,
-    done: bool,
-    orphans: Vec<Orphan>,
-}
-
-/// A complete [`OrphanSink`] that keeps each view's orphans in a vector until
-/// [`CollectingSink::finish`]. Used by the tests; the keyspace's `ViewSlot` does the same under
-/// its own mutex.
-pub struct CollectingSink {
-    slots: Mutex<Vec<SinkSlot>>,
-}
-
-static COLLECTING: OnceLock<CollectingSink> = OnceLock::new();
-
-impl CollectingSink {
-    /// The process-wide instance, registered as the orphan sink on first use. (Panics if some
-    /// other sink was registered first.)
-    pub fn global() -> &'static CollectingSink {
-        let s = COLLECTING.get_or_init(|| CollectingSink {
-            slots: Mutex::new(Vec::new()),
-        });
-        match set_orphan_sink(s) {
-            Ok(()) => {}
-            Err(other) => assert!(
-                std::ptr::addr_eq(other as *const dyn OrphanSink, s as *const CollectingSink),
-                "another orphan sink is registered"
-            ),
-        }
-        s
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<SinkSlot>> {
-        self.slots.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Opens a view slot and returns its tag (a new epoch each time).
-    pub fn open(&self) -> u64 {
-        let mut slots = self.lock();
-        let slot = slots.len() as u32;
-        let epoch = slot + 1;
-        slots.push(SinkSlot {
-            epoch,
-            done: false,
-            orphans: Vec::new(),
-        });
-        view_tag(epoch, slot)
-    }
-
-    /// Addresses of the orphans pushed to `tag` so far.
-    pub fn orphan_addrs(&self, tag: u64) -> Vec<usize> {
-        let slots = self.lock();
-        match tag_slot(tag).and_then(|s| slots.get(s as usize)) {
-            Some(s) => s.orphans.iter().map(Orphan::addr).collect(),
-            None => vec![],
-        }
-    }
-
-    /// Marks the view done and returns its orphans (dropping them frees them). A later push
-    /// for this tag is refused, and the tag is no longer live.
-    pub fn finish(&self, tag: u64) -> Vec<Orphan> {
-        let mut slots = self.lock();
-        match tag_slot(tag).and_then(|s| slots.get_mut(s as usize)) {
-            Some(s) => {
-                s.done = true;
-                std::mem::take(&mut s.orphans)
-            }
-            None => vec![],
-        }
-    }
-}
-
-impl OrphanSink for CollectingSink {
-    fn is_live(&self, tag: u64) -> bool {
-        let slots = self.lock();
-        match tag_slot(tag).and_then(|s| slots.get(s as usize)) {
-            Some(s) => s.epoch == tag_epoch(tag) && !s.done,
-            None => false,
-        }
-    }
-    fn push(&self, tag: u64, orphan: Orphan) -> Result<(), Orphan> {
-        let mut slots = self.lock();
-        match tag_slot(tag).and_then(|s| slots.get_mut(s as usize)) {
-            Some(s) if s.epoch == tag_epoch(tag) && !s.done => {
-                s.orphans.push(orphan);
-                Ok(())
-            }
-            _ => Err(orphan),
         }
     }
 }

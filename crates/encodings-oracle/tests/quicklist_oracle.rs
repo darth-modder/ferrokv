@@ -847,7 +847,7 @@ proptest! {
 
 // ------------------------------------------------------------------ spine views (ADR-0008)
 
-fn view_nodes(v: &rq::ViewSpine) -> Vec<NodeInfo> {
+fn view_nodes(v: &rq::ViewSlot) -> Vec<NodeInfo> {
     // SAFETY: the view's slot is finished only after this read.
     unsafe { v.nodes() }
         .map(|n| {
@@ -866,8 +866,7 @@ fn view_nodes(v: &rq::ViewSpine) -> Vec<NodeInfo> {
 }
 
 struct AttachedView {
-    tag: u64,
-    spine: rq::ViewSpine,
+    slot: rq::ViewSlot,
     /// The C list's nodes at attach time: the pre-image.
     pre: Vec<NodeInfo>,
     /// Entries of the C list at attach time, as logical content.
@@ -888,20 +887,17 @@ fn run_ops_with_view(
     drop_live_first: bool,
 ) {
     let _g = guard();
-    let sink = rq::CollectingSink::global();
     let stats0 = rq::orphan_stats();
     let mut pair = Pair::new(fill, compress);
     let mut view: Option<AttachedView> = None;
     let mut done = false;
     for (i, op) in ops.iter().enumerate() {
         if i == attach_at && view.is_none() {
-            let tag = sink.open();
-            let spine = pair.r.view_spine();
-            pair.r.set_view_tag(tag);
+            let slot = rq::ViewSlot::open(pair.r.view_spine());
+            pair.r.set_view_tag(slot.tag());
             pair.r.ensure_marked();
             view = Some(AttachedView {
-                tag,
-                spine,
+                slot,
                 pre: c_nodes(pair.c),
                 pre_content: c_content(pair.c),
             });
@@ -910,14 +906,14 @@ fn run_ops_with_view(
         pair.verify(true, &format!("op {i} {:?}", short(op)));
         if view.is_some() && !done && i >= finish_at.max(attach_at) {
             done = true;
-            finish_view(&mut pair, view.take().unwrap(), sink, drop_live_first);
+            finish_view(&mut pair, view.take().unwrap(), drop_live_first);
             if drop_live_first {
                 break; // the live list is gone; the C list is not compared any further
             }
         }
     }
     if let Some(v) = view.take() {
-        finish_view(&mut pair, v, sink, drop_live_first);
+        finish_view(&mut pair, v, drop_live_first);
     }
     drop(pair);
     let stats1 = rq::orphan_stats();
@@ -929,26 +925,26 @@ fn run_ops_with_view(
     set_threshold(0);
 }
 
-fn finish_view(pair: &mut Pair, v: AttachedView, sink: &rq::CollectingSink, drop_live_first: bool) {
+fn finish_view(pair: &mut Pair, v: AttachedView, drop_live_first: bool) {
     // The view bytes equal the pre-image: the C list as it was at attach time.
-    assert_eq!(view_nodes(&v.spine), v.pre, "view != pre-image");
-    let orphans = sink.orphan_addrs(v.tag);
+    assert_eq!(view_nodes(&v.slot), v.pre, "view != pre-image");
+    let orphans = v.slot.orphan_addrs();
     let live = if drop_live_first {
         // The keyspace marks before dropping; the Drop backstop would do it too.
         pair.r.ensure_marked();
         drop(std::mem::replace(&mut pair.r, Quicklist::create()));
-        let after = sink.orphan_addrs(v.tag);
+        let after = v.slot.orphan_addrs();
         // everything the live list still held (and had not copied) became an orphan
         assert!(after.len() >= orphans.len());
-        for e in v.spine.entry_addrs() {
+        for e in v.slot.spine().entry_addrs() {
             assert!(after.contains(&e), "an entry of the dropped list was freed");
         }
-        assert_eq!(view_nodes(&v.spine), v.pre, "view != pre-image after drop");
+        assert_eq!(view_nodes(&v.slot), v.pre, "view != pre-image after drop");
         after
     } else {
         pair.r.check_invariants();
         let live = pair.r.entry_addrs();
-        for e in v.spine.entry_addrs() {
+        for e in v.slot.spine().entry_addrs() {
             assert!(
                 live.contains(&e) || orphans.contains(&e),
                 "a view entry is neither live nor an orphan"
@@ -958,13 +954,13 @@ fn finish_view(pair: &mut Pair, v: AttachedView, sink: &rq::CollectingSink, drop
     };
     for o in &live {
         assert!(
-            v.spine.entry_addrs().contains(o),
+            v.slot.spine().entry_addrs().contains(o),
             "an orphan the view does not reference"
         );
     }
     // the logical content of the view equals the C list's at attach time
     let mut content = vec![];
-    for n in unsafe { v.spine.nodes() } {
+    for n in unsafe { v.slot.nodes() } {
         let mut scratch = rq::Scratch::new();
         let bytes = n.contents(&mut scratch).to_vec();
         if n.container() == rq::Container::Plain {
@@ -982,7 +978,7 @@ fn finish_view(pair: &mut Pair, v: AttachedView, sink: &rq::CollectingSink, drop
         }
     }
     assert_eq!(content, v.pre_content, "view content != pre-image content");
-    drop(sink.finish(v.tag));
+    drop(v.slot.finish());
 }
 
 proptest! {

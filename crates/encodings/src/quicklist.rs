@@ -337,7 +337,7 @@ unsafe fn entry_mut(n: *mut Node) -> *mut u8 {
 /// subtracts it from the counter, clears `B_SHARED` and nulls the entry.
 /// * Not shared (the common case): the entry is freed.
 /// * `B_SHARED` and the list's view tag is live: the entry becomes an [`Orphan`] handed to the
-///   registered [`OrphanSink`], which keeps it alive for the view; if the sink refuses it (the
+///   tag's [`ViewSlot`], which keeps it alive for the view; if the slot refuses it (the
 ///   view is done) it is freed.
 /// * `B_SHARED` with no or a stale tag: freed.
 unsafe fn release_entry(h: *mut Header, n: *mut Node) {
@@ -365,11 +365,9 @@ unsafe fn orphan_or_free(h: *mut Header, o: Orphan) {
     // SAFETY: `h` is a live header.
     unsafe {
         let tag = (*h).view.load(Ordering::Acquire);
-        if tag != 0
-            && let Some(sink) = orphan_sink()
-        {
+        if tag != 0 {
             // An Err hands the orphan back: the slot is done or stale, so it is freed here.
-            drop(sink.push(tag, o).err());
+            drop(push_orphan(tag, o).err());
         }
         // else: `o` drops here and frees the entry.
     }
@@ -407,7 +405,7 @@ unsafe fn unshare_slow(h: *mut Header, n: *mut Node, rebase: &mut [*mut *mut u8]
     unsafe {
         debug_assert!(!is_plain(n) && !is_lzf(n), "unshare of a plain or LZF node");
         let tag = (*h).view.load(Ordering::Acquire);
-        let live = tag != 0 && orphan_sink().is_some_and(|s| s.is_live(tag));
+        let live = tag_is_live(tag);
         if !live {
             n_set_flag(n, B_SHARED, false);
             return false;
@@ -2943,10 +2941,10 @@ impl<'a> Iterator for NodeViews<'a> {
 
 mod view;
 pub use view::{
-    CollectingSink, Orphan, OrphanSink, SaveForm, ViewSpine, orphan_stats, set_orphan_sink,
-    tag_epoch, tag_slot, view_tag,
+    Orphan, SaveForm, ViewSlot, ViewSpine, new_epoch, orphan_stats, tag_epoch, tag_generation,
+    tag_slot, view_tag,
 };
-use view::{OrphanKind, orphan_sink};
+use view::{OrphanKind, push_orphan, tag_is_live};
 
 #[cfg(test)]
 mod tests;
