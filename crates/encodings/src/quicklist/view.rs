@@ -486,12 +486,39 @@ impl Quicklist {
         unsafe { (*self.hp()).view.load(Ordering::Acquire) }
     }
 
-    /// Stores the view tag (Release). The caller has copied the spine and registered the slot
-    /// first; the list must be marked ([`Quicklist::ensure_marked`]) before it is written.
+    /// Stores the view tag (Release). The caller has opened the slot ([`ViewSlot::open`]) and
+    /// copied the spine first; the list is marked ([`Quicklist::ensure_marked`], or by the
+    /// next mutator) before it is written.
+    ///
+    /// # Panics
+    /// In release builds too, so that the protocol can not be broken silently:
+    /// * if `tag` is not live (its slot must be open *before* the tag is stored), and
+    /// * if the list already has a live tag other than `tag` (a live view is never overwritten:
+    ///   its leaves would be orphaned into the new slot and freed under the old view). A tag
+    ///   that is not live (finished, or cleared) may be replaced.
     pub fn set_view_tag(&self, tag: u64) {
+        assert!(tag != 0, "set_view_tag: the tag 0 is not a view");
+        assert!(
+            tag_is_live(tag),
+            "set_view_tag: the slot of the tag is not open (open the ViewSlot first)"
+        );
         // INVARIANT: &self method; the only write is an atomic store to the `view` tag.
         // SAFETY: the header is live; the tag is atomic.
-        unsafe { (*self.hp()).view.store(tag, Ordering::Release) }
+        unsafe {
+            let h = self.hp();
+            let old = (*h).view.load(Ordering::Acquire);
+            assert!(
+                old == 0 || old == tag || !tag_is_live(old),
+                "set_view_tag: the list already has a live view (finish it first)"
+            );
+            if (*h)
+                .view
+                .compare_exchange(old, tag, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                panic!("set_view_tag: the tag changed concurrently");
+            }
+        }
     }
 
     /// `ensure_marked` (ADR-0008): if the tag is live and this list has not been marked for the

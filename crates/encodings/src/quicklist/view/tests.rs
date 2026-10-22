@@ -468,6 +468,35 @@ fn a_tag_stored_before_its_slot_exists_does_not_record_the_epoch_as_done() {
 }
 
 #[test]
+#[should_panic(expected = "already has a live view")]
+fn set_view_tag_refuses_to_overwrite_a_live_tag() {
+    let ql = build(-2, 0, 20, 300);
+    let a = ViewSlot::open(ql.view_spine());
+    let b = ViewSlot::open(ql.view_spine());
+    ql.set_view_tag(a.tag());
+    ql.set_view_tag(a.tag()); // the same tag again is fine
+    ql.set_view_tag(b.tag()); // a second live view: refused
+}
+
+#[test]
+#[should_panic(expected = "slot of the tag is not open")]
+fn set_view_tag_refuses_a_tag_whose_slot_is_not_open() {
+    let ql = build(-2, 0, 20, 300);
+    ql.set_view_tag(view_tag(new_epoch(), 0, 5));
+}
+
+#[test]
+fn set_view_tag_replaces_a_tag_that_is_no_longer_live() {
+    let mut ql = build(-2, 0, 20, 300);
+    let a = attach(&mut ql);
+    let old = a.slot.tag();
+    finish(a, Some(&ql));
+    let b = attach(&mut ql);
+    assert_ne!(ql.view_tag(), old);
+    finish(b, Some(&ql));
+}
+
+#[test]
 fn dup_does_not_copy_the_shared_bit_and_into_single_listpack_copies_a_shared_leaf() {
     let mut ql = build(-2, 0, 5, 100);
     assert_eq!(ql.node_count(), 1);
