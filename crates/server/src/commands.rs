@@ -577,10 +577,15 @@ impl Server {
         // port of valkey-9.1.2 multi.c:queueMultiCommand
         let (name, fullname) = (CommandName(info.base), info.full);
         // port of valkey-9.1.2 server.c:processCommand (CMD_NO_MULTI)
-        if name.as_str() == "watch" && client.transaction.is_some() {
+        if matches!(name.as_str(), "watch" | "multi") && client.transaction.is_some() {
             client.transaction_dirty = true;
-            let reply = err(b"ERR Command 'watch' not allowed inside a transaction");
+            let reply = err(format!(
+                "ERR Command '{}' not allowed inside a transaction",
+                info.full
+            )
+            .as_bytes());
             self.record_error_reply(&reply);
+            self.stats.entry(info.full).or_default().rejected += 1;
             return reply;
         }
         if !matches!(name.as_str(), "multi" | "exec" | "discard")

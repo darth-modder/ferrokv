@@ -479,3 +479,58 @@ fn swapdb_does_not_touch_watched_stale_keys_but_touches_live_ones() {
     assert_eq!(c.call(&["PING"]), "+QUEUED");
     assert_eq!(c.call(&["EXEC"]), "nil");
 }
+
+fn client_list_line(c: &mut Conn, id: &str) -> String {
+    let all = c.call(&["CLIENT", "LIST"]);
+    all.lines()
+        .find(|l| l.starts_with(&format!("id={id} ")))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn a_touched_watcher_drops_its_watches_and_shows_the_d_flag_until_exec() {
+    let server = Server::start("watch-dirty");
+    let mut admin = server.client();
+    let mut w = server.client();
+    let id = w.call(&["CLIENT", "ID"]).trim_start_matches(':').to_owned();
+    assert_eq!(w.call(&["WATCH", "a", "b"]), "+OK");
+    assert_eq!(info_field(&mut admin, "watching_clients"), "1");
+    assert_eq!(info_field(&mut admin, "total_watched_keys"), "2");
+    assert!(client_list_line(&mut admin, &id).contains(" watch=2 "));
+    assert_eq!(admin.call(&["SET", "a", "1"]), "+OK");
+    // multi.c:touchWatchedKey unwatches every key of the touched client.
+    assert_eq!(info_field(&mut admin, "watching_clients"), "0");
+    assert_eq!(info_field(&mut admin, "total_watched_keys"), "0");
+    let line = client_list_line(&mut admin, &id);
+    assert!(
+        line.contains(" flags=d ") && line.contains(" watch=0 "),
+        "{line}"
+    );
+    assert_eq!(w.call(&["MULTI"]), "+OK");
+    assert_eq!(w.call(&["EXEC"]), "nil");
+    assert!(client_list_line(&mut admin, &id).contains(" flags=N "));
+}
+
+#[test]
+fn watch_inside_multi_is_a_rejected_call() {
+    let server = Server::start("watch-rejected");
+    let mut c = server.client();
+    assert_eq!(c.call(&["MULTI"]), "+OK");
+    assert_eq!(
+        c.call(&["WATCH", "k"]),
+        "-ERR Command 'watch' not allowed inside a transaction"
+    );
+    assert_eq!(
+        c.call(&["MULTI"]),
+        "-ERR Command 'multi' not allowed inside a transaction"
+    );
+    assert!(c.call(&["EXEC"]).starts_with("-EXECABORT"));
+    let stats = c.call(&["INFO", "commandstats"]);
+    assert!(
+        stats.contains(
+            "cmdstat_watch:calls=0,usec=0,usec_per_call=0.00,rejected_calls=1,failed_calls=0"
+        ),
+        "{stats}"
+    );
+}
