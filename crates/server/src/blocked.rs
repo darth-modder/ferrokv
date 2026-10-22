@@ -454,6 +454,11 @@ impl Server {
         }
     }
 
+    /// A CLIENT PAUSE is in effect (as far as the last check of the clock knows).
+    pub(super) fn blocked_pause_active(&self) -> bool {
+        self.blocked.pause_end != 0
+    }
+
     /// Whether `processCommand` must postpone this command because of CLIENT PAUSE.
     pub(super) fn pause_applies(&self, c: &Client, is_write: bool) -> bool {
         self.blocked.pause_end != 0

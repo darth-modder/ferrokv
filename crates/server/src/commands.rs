@@ -556,7 +556,9 @@ impl Server {
         }
         // port of valkey-9.1.2 server.c:processCommand (CLIENT PAUSE postpones the command)
         let may_replicate = info.is_write
-            || (info.base == "exec"
+            // Only needed to decide on a pause: skip the lowercasing of every queued name.
+            || (self.blocked_pause_active()
+                && info.base == "exec"
                 && client.transaction.as_ref().is_some_and(|queued| {
                     queued.iter().any(|q| {
                         q.0.first().is_some_and(|name| {
