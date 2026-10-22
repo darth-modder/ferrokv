@@ -327,8 +327,9 @@ impl Server {
                 &{
                     // FerroKV-specific, not Valkey fields (the second-thread traversal).
                     let [sync, waits, wait_max_us, peak, uncharged_peak] = self.snapshot_counters();
+                    let (orphans, orphan_peak) = keyspace::list::snapshot_orphan_bytes();
                     format!(
-                        "snapshot_writer_bytes:{}\r\nsnapshot_sync_records:{sync}\r\nsnapshot_limit_waits:{waits}\r\nsnapshot_limit_wait_max_us:{wait_max_us}\r\nsnapshot_retired_peak_bytes:{peak}\r\nsnapshot_uncharged_retired_peak_bytes:{uncharged_peak}\r\n",
+                        "snapshot_writer_bytes:{}\r\nsnapshot_sync_records:{sync}\r\nsnapshot_limit_waits:{waits}\r\nsnapshot_limit_wait_max_us:{wait_max_us}\r\nsnapshot_retired_peak_bytes:{peak}\r\nsnapshot_uncharged_retired_peak_bytes:{uncharged_peak}\r\nsnapshot_orphan_bytes:{orphans}\r\nsnapshot_orphan_bytes_peak:{orphan_peak}\r\n",
                         self.snapshot_writer_bytes()
                     )
                 },

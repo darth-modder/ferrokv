@@ -47,7 +47,7 @@ use super::*;
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicUsize};
 
 // ---------------------------------------------------------------------------------------
 // The tag
@@ -130,6 +130,25 @@ pub struct Orphan {
     ptr: *mut u8,
     kind: OrphanKind,
     bytes: usize,
+    /// Set when a slot took it: its bytes are then charged to `Category::SnapshotBuffer` and
+    /// counted in the INFO orphan counters until it is dropped.
+    charged: bool,
+}
+
+static ORPHAN_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ORPHAN_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+/// Bytes of orphans currently held by view slots, process wide (INFO `snapshot_orphan_bytes`).
+pub fn orphan_bytes() -> usize {
+    ORPHAN_BYTES.load(Ordering::Relaxed)
+}
+/// High-water mark of [`orphan_bytes`] (INFO `snapshot_orphan_bytes_peak`).
+pub fn orphan_bytes_peak() -> usize {
+    ORPHAN_PEAK.load(Ordering::Relaxed)
+}
+/// Restarts the peak at the current value (a new snapshot begins).
+pub fn reset_orphan_bytes_peak() {
+    ORPHAN_PEAK.store(ORPHAN_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
 // SAFETY: an Orphan is the unique owner of a heap allocation (nothing else may free or write
@@ -143,7 +162,12 @@ impl Orphan {
     /// writing; `bytes` is what the live list had charged for it.
     pub(super) unsafe fn new(ptr: *mut u8, kind: OrphanKind, bytes: usize) -> Orphan {
         let _ = STATS.try_with(|s| s.set((s.get().0 + 1, s.get().1)));
-        Orphan { ptr, kind, bytes }
+        Orphan {
+            ptr,
+            kind,
+            bytes,
+            charged: false,
+        }
     }
     /// Allocator-usable bytes of the entry (what the live list's counter lost).
     pub fn bytes(&self) -> usize {
@@ -159,6 +183,10 @@ impl Drop for Orphan {
     fn drop(&mut self) {
         // SAFETY: the orphan uniquely owns a live entry of exactly `kind` (see `new`).
         unsafe { free_entry_raw(self.ptr, self.kind) };
+        if self.charged {
+            alloc_acct::discharge(alloc_acct::Category::SnapshotBuffer, self.bytes);
+            ORPHAN_BYTES.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
         let _ = STATS.try_with(|s| s.set((s.get().0, s.get().1 + 1)));
     }
 }
@@ -229,7 +257,12 @@ pub(super) fn push_orphan(tag: u64, orphan: Orphan) -> Result<(), Orphan> {
                 alloc::handle_alloc_error(Layout::new::<Orphan>());
             }
             s.orphan_bytes += orphan.bytes;
-            s.orphans.push(ManuallyDrop::into_inner(orphan));
+            let mut orphan = ManuallyDrop::into_inner(orphan);
+            orphan.charged = true;
+            alloc_acct::charge(alloc_acct::Category::SnapshotBuffer, orphan.bytes);
+            let now = ORPHAN_BYTES.fetch_add(orphan.bytes, Ordering::Relaxed) + orphan.bytes;
+            ORPHAN_PEAK.fetch_max(now, Ordering::Relaxed);
+            s.orphans.push(orphan);
             Ok(())
         }
         None => Err(ManuallyDrop::into_inner(orphan)),

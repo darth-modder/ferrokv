@@ -79,6 +79,53 @@ fn touch(db: &mut Db, key: &[u8], kind: u8, byte: u8) {
     }
 }
 
+/// RENAME (to a new key, over another list), COPY, EXPIRE/PERSIST and a two-key LMOVE
+/// (ADR-0008 step 3): all take the attach path on a large unvisited list.
+fn move_ops(db: &mut Db, key: &[u8], kind: u8, slot: u8, byte: u8) {
+    let with = |suffix: &[u8]| [key, suffix].concat();
+    match kind {
+        11 | 12 => {
+            let dest = if kind == 11 {
+                with(b"r")
+            } else {
+                vec![b'k', b'0' + (slot + 1) % 6]
+            };
+            if dest == key {
+                return;
+            }
+            let expire = db.expire(key);
+            if let Some(object) = db.take_object(key) {
+                db.set_owned_object(&dest, object, expire);
+            }
+        }
+        13 => {
+            if let Some(object) = db.dup_object(key) {
+                let expire = db.expire(key);
+                db.set_owned_object(&with(b"c"), object, expire);
+            }
+        }
+        14 => {
+            if db.key_type(key) == Some(ObjType::List) {
+                let expire = (byte % 2 == 0).then_some(5000 + i64::from(byte));
+                db.set_expire(key, expire);
+            }
+        }
+        _ => {
+            let moved = db
+                .list_write(key)
+                .ok()
+                .flatten()
+                .and_then(|mut w| w.pop(End::Tail));
+            if let Some(element) = moved {
+                let dest = with(b"m");
+                if db.key_type(&dest).is_none_or(|t| t == ObjType::List) {
+                    push_all(db, &dest, &[element], End::Head);
+                }
+            }
+        }
+    }
+}
+
 fn run_exactly_once(clone_max: usize, ops: &[(u8, u8, u8)]) {
     let _cfg = Config::set(4, 1);
     let records = Arc::new(Mutex::new(Vec::new()));
@@ -112,13 +159,14 @@ fn run_exactly_once(clone_max: usize, ops: &[(u8, u8, u8)]) {
     let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
     for &(kind, slot, byte) in ops {
         let key = vec![b'k', b'0' + slot % 6];
-        match kind % 11 {
+        match kind % 16 {
             9 => {
                 db.delete(&key);
             }
             10 => {
                 db.set(&key, b"overwritten", None);
             }
+            11..=15 => move_ops(&mut db, &key, kind, slot, byte),
             other => touch(&mut db, &key, other, byte),
         }
     }
@@ -134,6 +182,7 @@ fn run_exactly_once(clone_max: usize, ops: &[(u8, u8, u8)]) {
     assert_eq!(got.len(), originals.len());
     assert!(got == originals, "snapshot differs from the lists at T");
     assert_eq!(db.memory().version_metadata, 0);
+    assert_eq!(control.open_views(), 0, "a view slot outlived its snapshot");
 }
 
 #[test]
@@ -154,6 +203,12 @@ fn miri_two_thread_lists_are_recorded_or_cloned_exactly_once() {
             (4, 2, 8),
             (5, 0, 9),
             (1, 4, 10),
+            (11, 1, 0),
+            (12, 2, 0),
+            (13, 3, 0),
+            (14, 4, 2),
+            (15, 0, 0),
+            (11, 4, 0),
         ],
     );
 }
@@ -208,7 +263,7 @@ mod proptest_lists {
         #[test]
         fn thread_snapshot_proptest_exactly_once_with_lists(
             clone_max in prop_oneof![Just(0usize), Just(64usize), Just(2000usize), Just(1usize << 16)],
-            ops in proptest::collection::vec((0u8..11, 0u8..6, any::<u8>()), 1..50)
+            ops in proptest::collection::vec((0u8..16, 0u8..6, any::<u8>()), 1..50)
         ) {
             run_exactly_once(clone_max, &ops);
         }

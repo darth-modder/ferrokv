@@ -809,6 +809,8 @@ mod tests {
             "snapshot_limit_wait_max_us:0\r\n",
             "snapshot_retired_peak_bytes:0\r\n",
             "snapshot_uncharged_retired_peak_bytes:0\r\n",
+            "snapshot_orphan_bytes:0\r\n",
+            "snapshot_orphan_bytes_peak:0\r\n",
         ] {
             assert!(
                 info.contains(field),

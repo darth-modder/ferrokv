@@ -2887,7 +2887,8 @@ mod entry;
 use entry::{Entry, release_entry, set_entry, unshare};
 mod view;
 pub use view::{
-    Orphan, SaveForm, ViewSlot, ViewSpine, new_epoch, orphan_stats, tag_epoch, tag_generation,
+    Orphan, SaveForm, ViewSlot, ViewSpine, new_epoch, orphan_bytes, orphan_bytes_peak, orphan_stats,
+    reset_orphan_bytes_peak, tag_epoch, tag_generation,
     tag_slot, view_tag,
 };
 use view::{OrphanKind, push_orphan, tag_is_live};
