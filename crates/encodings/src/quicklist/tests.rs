@@ -246,6 +246,8 @@ fn elements_of_4gib_are_refused() {
 fn every_mutator_refuses_an_element_of_4gib_and_leaves_the_list_unchanged() {
     let _g = guard();
     let huge = vec![0u8; MAX_ELEMENT_SIZE];
+    // A second calloc'd (untouched) buffer, instead of a clone that would copy 4 GiB.
+    let fresh_huge = || vec![0u8; MAX_ELEMENT_SIZE].into_boxed_slice();
     for fill in [-2, 4] {
         let mut ql = Quicklist::new(fill, 1);
         for i in 0..12 {
@@ -269,7 +271,7 @@ fn every_mutator_refuses_an_element_of_4gib_and_leaves_the_list_unchanged() {
         assert_eq!(ql.push(&huge, End::Tail), Err(ElementTooLarge));
         same(&ql);
         assert_eq!(
-            ql.append_plain_node(huge.clone().into_boxed_slice()),
+            ql.append_plain_node(fresh_huge()),
             Err(ElementTooLarge)
         );
         same(&ql);
@@ -289,7 +291,7 @@ fn every_mutator_refuses_an_element_of_4gib_and_leaves_the_list_unchanged() {
         assert_eq!(empty.push_head(&huge), Err(ElementTooLarge));
         assert_eq!(empty.push_tail(&huge), Err(ElementTooLarge));
         assert_eq!(
-            empty.append_plain_node(huge.clone().into_boxed_slice()),
+            empty.append_plain_node(fresh_huge()),
             Err(ElementTooLarge)
         );
         assert_eq!(empty.count(), 0);
