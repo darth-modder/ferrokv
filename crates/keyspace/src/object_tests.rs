@@ -124,11 +124,12 @@ fn unknown_encoding_bits_panic_instead_of_defaulting_to_raw() {
 }
 
 #[test]
-fn allocation_bytes_cover_entry_trailing_word_and_the_whole_value() {
+fn allocation_bytes_cover_the_entry_and_the_whole_value() {
     let mut db = db_with(b"obj", &[7u8; 1000], None);
     let entry = db.keys.get(b"obj").unwrap();
+    // A value-object entry has no trailing state word (only raw strings do).
     let entry_part =
-        alloc_acct::usable_size(std::alloc::Layout::from_size_align(entry.size() + 4, 8).unwrap());
+        alloc_acct::usable_size(std::alloc::Layout::from_size_align(entry.size(), 8).unwrap());
     // SAFETY: the entry is live and nothing mutates it.
     let value_part = unsafe { entry.object() }.alloc_bytes();
     assert_eq!(entry.allocation_bytes(), entry_part + value_part);

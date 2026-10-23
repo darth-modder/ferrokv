@@ -698,13 +698,13 @@ mod tests {
                 Err(LoadError::Incompatible(_))
             ));
         }
-        // The ziplist-based quicklist (type 14) is not loadable.
+        // A zset ziplist (type 12) is not loadable until the zset type exists (P1-2).
         let mut list = b"VALKEY080".to_vec();
-        list.push(14);
+        list.push(12);
         rdb_raw_string(&mut list, b"l");
         assert!(matches!(
             Server::new().load_rdb(&list[..], LoadOptions::default()),
-            Err(LoadError::Failed(m)) if m.contains("type 14")
+            Err(LoadError::Failed(m)) if m.contains("type 12")
         ));
         let bytes = rdb(&[(0, None, b"a", b"1")]);
         let mut server = Server::new();
