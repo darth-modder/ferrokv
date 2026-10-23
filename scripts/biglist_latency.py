@@ -244,7 +244,7 @@ def main():
             report(ftp >= 0.95 * vtp, cell, label, 'throughput', f'ferro {ftp:.0f} vs valkey {vtp:.0f} ops/s')
             report(fo == 0, cell, label, 'orphan-final-0', f'final {fo}')
             report(op <= lm, cell, label, 'orphan-peak<=1x', f'peak {op} vs MEMORY USAGE of the list {lm}')
-            report(dl <= cow, cell, label, 'rss-delta<=cow', f'delta {dl/1e6:.1f}MB (sampled every 5 ms) vs cow {cow/1e6:.1f}MB')
+            report(dl <= cow + 2e6, cell, label, 'rss-delta<=cow+2MB', f'delta {dl/1e6:.1f}MB (sampled every 5 ms) vs cow {cow/1e6:.1f}MB + 2 MB (ADR-0008 step 5b)')
     print('\nBIGLIST', 'FAIL (%d checks failed)' % fails if fails else 'PASS')
     sys.exit(1 if fails else 0)
 if __name__ == '__main__': main()

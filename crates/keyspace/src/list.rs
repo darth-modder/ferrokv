@@ -302,7 +302,10 @@ impl crate::StreamedRecord for ListView {
     fn estimated_bytes(&self) -> usize {
         self.slot.spine().payload_bytes()
     }
-    fn write_body(&self, emit: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+    fn write_body(
+        &self,
+        emit: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let mut scratch = Vec::new();
         rdb_length(&mut scratch, self.slot.spine().node_count());
         emit(&scratch)?;

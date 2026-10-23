@@ -1266,7 +1266,10 @@ impl StreamedRecord for Fake {
     fn estimated_bytes(&self) -> usize {
         self.est
     }
-    fn write_body(&self, emit: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+    fn write_body(
+        &self,
+        emit: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         for (i, piece) in self.pieces.iter().enumerate() {
             if i > 0
                 && let Some(gate) = &self.gate
@@ -1305,7 +1308,11 @@ fn streamed_records_are_framed_in_order_and_all_written_before_the_trailer() {
     let drops = Arc::new(AtomicUsize::new(0));
     let path = artifact_path("streamed-order");
     let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(5, 1), None).expect("writer");
-    let mut a = Fake::new(b"first", vec![vec![1; 10], vec![2; 20_000], vec![3; 5]], &drops);
+    let mut a = Fake::new(
+        b"first",
+        vec![vec![1; 10], vec![2; 20_000], vec![3; 5]],
+        &drops,
+    );
     a.expire = Some(77);
     let b = Fake::new(b"second", vec![vec![4; 7]], &drops);
     let c = Fake::new(b"third", vec![vec![5; 30_000], vec![6; 1]], &drops);
@@ -1329,7 +1336,11 @@ fn streamed_records_are_framed_in_order_and_all_written_before_the_trailer() {
     handle.test_hold_writer(false);
     sink.finish(true);
     handle.wait().expect("committed rdb");
-    assert_eq!(drops.load(Ordering::SeqCst), 3, "the writer dropped every view");
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        3,
+        "the writer dropped every view"
+    );
     let bytes = std::fs::read(&path).expect("rdb bytes");
     assert_eq!(
         u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap()),
@@ -1346,9 +1357,15 @@ fn streamed_records_are_framed_in_order_and_all_written_before_the_trailer() {
         })
         .collect();
     assert!(at[0] < at[1] && at[1] < at[2], "queue order is file order");
-    let before = bytes.windows(12).position(|w| w == b"plain-before").unwrap();
+    let before = bytes
+        .windows(12)
+        .position(|w| w == b"plain-before")
+        .unwrap();
     let after = bytes.windows(11).position(|w| w == b"plain-after").unwrap();
-    assert!(before < at[0] && at[2] < after, "records around the views keep their place");
+    assert!(
+        before < at[0] && at[2] < after,
+        "records around the views keep their place"
+    );
     std::fs::remove_file(path).expect("remove rdb");
 }
 
@@ -1366,7 +1383,10 @@ fn a_queued_view_charges_back_pressure_but_no_memory() {
     let mut fake = Fake::new(b"huge", vec![vec![9; 1000]], &drops);
     fake.est = 600 << 20; // the estimate of a 600 MB value, far above the 512 MiB cap
     assert!(sink.record_streamed(Box::new(fake)).is_ok());
-    assert!(sink.backpressured(), "the view's estimate holds the reader back");
+    assert!(
+        sink.backpressured(),
+        "the view's estimate holds the reader back"
+    );
     assert_eq!(handle.test_view_estimate(), 600 << 20);
     // Only the 5-byte SELECTDB framing is buffered; the 600 MB value is not.
     assert!(handle.queued_bytes() <= 16, "no buffered value bytes");
@@ -1393,7 +1413,11 @@ fn an_abort_stops_the_writer_between_pieces_and_drops_every_view() {
     let path = artifact_path("streamed-abort");
     let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(2, 0), None).expect("writer");
     let gate = Arc::new(AtomicBool::new(false));
-    let mut held = Fake::new(b"held", vec![vec![1; 100], vec![2; 100], vec![3; 100]], &drops);
+    let mut held = Fake::new(
+        b"held",
+        vec![vec![1; 100], vec![2; 100], vec![3; 100]],
+        &drops,
+    );
     held.gate = Some(Arc::clone(&gate));
     held.est = 300;
     let emitted = Arc::clone(&held.emitted);
@@ -1404,11 +1428,26 @@ fn an_abort_stops_the_writer_between_pieces_and_drops_every_view() {
         emitted.load(Ordering::SeqCst) == 1
     });
     sink.finish(false); // the queued view is dropped here; the writer holds the other
-    assert_eq!(drops.load(Ordering::SeqCst), 1, "the queued view was dropped by the abort");
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "the queued view was dropped by the abort"
+    );
     gate.store(true, Ordering::Release);
-    assert!(handle.wait().is_err(), "an aborted snapshot reports an error");
-    assert_eq!(drops.load(Ordering::SeqCst), 2, "the writer dropped the view it held");
-    assert_eq!(emitted.load(Ordering::SeqCst), 1, "no piece after the abort");
+    assert!(
+        handle.wait().is_err(),
+        "an aborted snapshot reports an error"
+    );
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        2,
+        "the writer dropped the view it held"
+    );
+    assert_eq!(
+        emitted.load(Ordering::SeqCst),
+        1,
+        "no piece after the abort"
+    );
     assert!(!path.exists(), "nothing was committed");
 }
 
@@ -1423,7 +1462,9 @@ fn an_abort_releases_a_writer_held_inside_a_view() {
     let fake = Fake::new(b"k", vec![vec![1; 100], vec![2; 100]], &drops);
     let emitted = Arc::clone(&fake.emitted);
     assert!(sink.record_streamed(Box::new(fake)).is_ok());
-    wait_until("first piece written", || emitted.load(Ordering::SeqCst) == 1);
+    wait_until("first piece written", || {
+        emitted.load(Ordering::SeqCst) == 1
+    });
     sink.finish(false);
     assert!(handle.wait().is_err());
     assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -1441,12 +1482,17 @@ fn a_writer_failure_inside_a_view_drops_it() {
     let fake = Fake::new(b"k", vec![vec![1; 100], vec![2; 100]], &drops);
     let emitted = Arc::clone(&fake.emitted);
     assert!(sink.record_streamed(Box::new(fake)).is_ok());
-    wait_until("first piece written", || emitted.load(Ordering::SeqCst) == 1);
+    wait_until("first piece written", || {
+        emitted.load(Ordering::SeqCst) == 1
+    });
     handle.test_fail_writer();
     assert!(handle.wait().is_err());
     assert_eq!(drops.load(Ordering::SeqCst), 1);
-    assert!(sink.record_streamed(Box::new(Fake::new(b"late", vec![], &drops))).is_err(),
-        "a failed sink gives the record back");
+    assert!(
+        sink.record_streamed(Box::new(Fake::new(b"late", vec![], &drops)))
+            .is_err(),
+        "a failed sink gives the record back"
+    );
     assert_eq!(drops.load(Ordering::SeqCst), 2);
     sink.finish(false);
 }

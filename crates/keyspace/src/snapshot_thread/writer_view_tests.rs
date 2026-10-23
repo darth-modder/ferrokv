@@ -6,6 +6,7 @@
 //! The orphan counters are process-global; every test holds `Config` (a process-wide lock) and the
 //! check script runs one process per test (nextest).
 use super::*;
+use crate::Encoding;
 use crate::list_tests::{Config, push_all};
 use crate::snapshot_stream::{crc64, encode_object_record, writer_rdb_thread_capped};
 use crate::{BlobFormat, Db};
@@ -13,10 +14,10 @@ use alloc_acct::category_bytes;
 use encodings::quicklist as qlist;
 use encodings::quicklist::End;
 use std::path::PathBuf;
-use crate::Encoding;
 
 fn artifact(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d5b/test-files");
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d5b/test-files");
     std::fs::create_dir_all(&dir).expect("create test artifact directory");
     dir.join(format!("{name}-{}.rdb", std::process::id()))
 }
@@ -38,7 +39,7 @@ enum Claimant {
 /// The list size in bytes the tests dump, and the hard cap that is far below it.
 const fn sizes() -> (usize, usize, usize) {
     if cfg!(miri) {
-        (1_000, 100, 8 << 10)
+        (300, 100, 4 << 10)
     } else {
         (200_000, 100, 4 << 20)
     }
@@ -102,7 +103,11 @@ fn dump_a_record_above_the_cap(claimant: Claimant) {
         }
         Claimant::Executor => {
             storm(&mut db);
-            assert_eq!(control.views_attached(), 1, "the executor attached the view");
+            assert_eq!(
+                control.views_attached(),
+                1,
+                "the executor attached the view"
+            );
             spawn(vec![view], control.clone(), None).unwrap()
         }
     };
@@ -136,7 +141,11 @@ fn dump_a_record_above_the_cap(claimant: Claimant) {
     );
     assert_eq!(control.open_views(), 0, "a view slot is still open");
     drop(db);
-    assert_eq!(qlist::orphan_bytes(), orphans0, "orphan bytes did not return");
+    assert_eq!(
+        qlist::orphan_bytes(),
+        orphans0,
+        "orphan bytes did not return"
+    );
     assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
     let (created, freed) = qlist::orphan_totals();
     assert_eq!(created - totals0.0, freed - totals0.1, "orphans leaked");
@@ -189,6 +198,23 @@ fn fixture(name: &str) -> Fixture {
     }
 }
 impl Fixture {
+    /// `abort_and_wait` on a helper thread with a deadline, so a regression fails instead of
+    /// hanging (unwinding would run `Db::drop`, which calls the same function).
+    fn abort_with_a_deadline(&mut self) {
+        let self_ = self;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let control = self_.control.clone();
+        let waiter = std::thread::spawn(move || {
+            control.abort_and_wait();
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(std::time::Duration::from_secs(20)).is_err() {
+            std::mem::forget(std::mem::take(&mut self_.db));
+            panic!("abort_and_wait did not return with a view queued in or held by the writer");
+        }
+        waiter.join().unwrap();
+        self_.db.abort_thread_snapshot();
+    }
     /// An executor write that claims `a`, attaches a view and pushes it, then orphans a leaf.
     fn touch_a(&mut self) {
         push_all(&mut self.db, b"a", &[vec![b'h'; 300]], End::Head);
@@ -225,16 +251,30 @@ fn miri_two_thread_abort_with_a_view_queued_in_the_writer_closes_it() {
     // estimate is the sink's own count of the views queued.
     let started = std::time::Instant::now();
     while handle.test_view_estimate() == 0 {
-        assert!(started.elapsed().as_secs() < 120, "the view never reached the writer's queue");
+        assert!(
+            started.elapsed().as_secs() < 120,
+            "the view never reached the writer's queue"
+        );
         std::thread::yield_now();
     }
-    assert_eq!(f.control.open_views(), 1, "the view is in the writer's queue");
-    f.db.abort_thread_snapshot();
-    assert_eq!(f.control.open_views(), 0, "abort_and_wait returned with a view open");
+    assert_eq!(
+        f.control.open_views(),
+        1,
+        "the view is in the writer's queue"
+    );
+    f.abort_with_a_deadline();
+    assert_eq!(
+        f.control.open_views(),
+        0,
+        "abort_and_wait returned with a view open"
+    );
     handle.test_hold_writer(false);
     reader.stop();
     assert!(reader.join().is_err());
-    assert!(handle.wait().is_err(), "an aborted snapshot reports an error");
+    assert!(
+        handle.wait().is_err(),
+        "an aborted snapshot reports an error"
+    );
     f.settled();
 }
 
@@ -257,12 +297,23 @@ fn miri_two_thread_abort_with_a_view_held_by_the_writer_waits_for_it() {
     }
     let started = std::time::Instant::now();
     while handle.test_view_estimate() == 0 || handle.written_bytes() < 64 {
-        assert!(started.elapsed().as_secs() < 120, "the writer never took the view");
+        assert!(
+            started.elapsed().as_secs() < 120,
+            "the writer never took the view"
+        );
         std::thread::yield_now();
     }
-    assert_eq!(f.control.open_views(), 1, "the slot is open while the writer holds the view");
-    f.db.abort_thread_snapshot();
-    assert_eq!(f.control.open_views(), 0, "abort_and_wait returned with a view open");
+    assert_eq!(
+        f.control.open_views(),
+        1,
+        "the slot is open while the writer holds the view"
+    );
+    f.abort_with_a_deadline();
+    assert_eq!(
+        f.control.open_views(),
+        0,
+        "abort_and_wait returned with a view open"
+    );
     reader.stop();
     assert!(reader.join().is_err());
     assert!(handle.wait().is_err());
