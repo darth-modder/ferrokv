@@ -583,3 +583,111 @@ fn miri_walk_every_mutator_agrees_with_a_vecdeque() {
         run_model(fill, compress, &ops).unwrap();
     }
 }
+
+fn zl_strings(entries: &[encodings::ziplist::Entry<'_>]) -> Vec<Vec<u8>> {
+    entries
+        .iter()
+        .map(|e| match e {
+            encodings::ziplist::Entry::Str(s) => s.to_vec(),
+            encodings::ziplist::Entry::Int(v) => v.to_string().into_bytes(),
+        })
+        .collect()
+}
+
+fn db_with(ql: encodings::quicklist::Quicklist, convert: bool) -> Db {
+    let obj = if convert {
+        list_object_from_quicklist(ql)
+    } else {
+        list_object_from_quicklist_unconverted(ql)
+    };
+    let mut db = Db::new();
+    db.set_owned_object(b"k", obj, None);
+    db
+}
+
+#[test]
+fn ziplists_convert_to_listpack_nodes_and_to_a_quicklist_of_strings() {
+    use encodings::ziplist::{Entry, build};
+    let _cfg = Config::set(-2, 0);
+    let big = vec![b'b'; 300];
+    let entries = [
+        Entry::Str(b"a"),
+        Entry::Int(5),
+        Entry::Int(-70_000),
+        Entry::Str(&big),
+        Entry::Int(i64::MIN),
+        Entry::Str(b""),
+    ];
+    let want = zl_strings(&entries);
+    let zl = build(&entries);
+    // Type 14: one listpack node per ziplist, empty ziplists skipped, then auto-conversion.
+    let mut ql = new_quicklist();
+    assert_eq!(append_ziplist_nodes(&mut ql, &zl), Ok(true));
+    assert_eq!(append_ziplist_nodes(&mut ql, &build(&[])), Ok(false));
+    assert_eq!((ql.count(), ql.node_count()), (6, 1));
+    let mut db = db_with(ql, true);
+    assert_eq!(db.encoding(b"k"), Some(Encoding::Listpack));
+    assert_eq!(contents(&mut db, b"k"), want);
+    check_counter(&db);
+    // Type 10: elements pushed one by one; the object stays a quicklist.
+    let mut ql = new_quicklist();
+    push_ziplist(&mut ql, &zl).unwrap();
+    let mut db = db_with(ql, false);
+    assert_eq!(db.encoding(b"k"), Some(Encoding::Quicklist));
+    assert_eq!(contents(&mut db, b"k"), want);
+    check_counter(&db);
+}
+
+#[test]
+fn a_ziplist_of_70000_entries_becomes_two_nodes() {
+    use encodings::ziplist::{Entry, build};
+    let _cfg = Config::set(-2, 0);
+    let n = if cfg!(miri) {
+        ZIPLIST_NODE_ENTRIES + 3
+    } else {
+        70_000
+    };
+    let entries: Vec<Entry> = (0..n as i64).map(|i| Entry::Int(i % 13)).collect();
+    let zl = build(&entries);
+    let mut ql = new_quicklist();
+    assert_eq!(append_ziplist_nodes(&mut ql, &zl), Ok(true));
+    assert_eq!((ql.count(), ql.node_count()), (n, 2));
+    let mut db = db_with(ql, true);
+    assert_eq!(contents(&mut db, b"k"), zl_strings(&entries));
+    check_counter(&db);
+}
+
+#[test]
+fn corrupt_ziplists_are_refused_without_leaks_or_ub() {
+    use encodings::ziplist::{Entry, build};
+    let _cfg = Config::set(-2, 0);
+    let big = vec![b'z'; 70];
+    let zl = build(&[
+        Entry::Str(b"abc"),
+        Entry::Int(300),
+        Entry::Str(&big),
+        Entry::Int(i64::MAX),
+    ]);
+    let step = if cfg!(miri) { 29 } else { 1 };
+    for i in 0..zl.len() {
+        for v in (0..=255u8).step_by(step) {
+            let mut z = zl.clone();
+            z[i] = v;
+            let mut ql = new_quicklist();
+            let r1 = append_ziplist_nodes(&mut ql, &z);
+            let mut ql2 = new_quicklist();
+            let r2 = push_ziplist(&mut ql2, &z);
+            // Both loaders judge the blob the same way, and a refusal appends nothing.
+            assert_eq!(r1.is_ok(), r2.is_ok(), "pos {i} value {v}");
+            if r1.is_err() {
+                assert_eq!(ql.count(), 0, "pos {i} value {v}");
+            }
+        }
+    }
+    for cut in 0..zl.len() {
+        let mut ql = new_quicklist();
+        assert!(append_ziplist_nodes(&mut ql, &zl[..cut]).is_err());
+        assert_eq!(ql.count(), 0);
+        assert!(push_ziplist(&mut new_quicklist(), &zl[..cut]).is_err());
+    }
+}

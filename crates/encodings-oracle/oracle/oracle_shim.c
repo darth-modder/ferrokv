@@ -226,3 +226,55 @@ int string2ll(const char *s, size_t slen, long long *value) {
     return string2llScalar(s, slen, value);
 }
 
+
+/* ---- ziplist oracle (test only): thin wrappers over the verbatim valkey-9.1.2 ziplist.c ---- */
+#include "ziplist.h"
+
+typedef struct {
+    unsigned char *out;
+    size_t cap, len;
+    int overflow;
+} zl_ctx;
+
+static void zl_put(zl_ctx *c, const void *b, size_t n) {
+    if (c->len + n > c->cap) { c->overflow = 1; return; }
+    memcpy(c->out + c->len, b, n);
+    c->len += n;
+}
+
+/* The entry callback records what rdb.c's _listZiplistEntryConvertAndValidate would see:
+ * kind 1 = string (u32 length, bytes), kind 2 = integer (i64). */
+static int zl_cb(unsigned char *p, unsigned int head_count, void *u) {
+    (void)head_count;
+    zl_ctx *c = u;
+    unsigned char *str;
+    unsigned int slen;
+    long long vll;
+    if (!ziplistGet(p, &str, &slen, &vll)) return 0;
+    if (str) {
+        unsigned char k = 1;
+        uint32_t l = slen;
+        zl_put(c, &k, 1); zl_put(c, &l, 4); zl_put(c, str, slen);
+    } else {
+        unsigned char k = 2;
+        int64_t v = vll;
+        zl_put(c, &k, 1); zl_put(c, &v, 8);
+    }
+    return 1;
+}
+
+/* Returns -1 when ziplistValidateIntegrity rejects the blob, -2 when `out` was too small,
+ * otherwise the number of bytes written to `out`. */
+long oracle_zl_validate(unsigned char *zl, size_t size, int deep, unsigned char *out, size_t cap) {
+    zl_ctx c = {out, cap, 0, 0};
+    if (!ziplistValidateIntegrity(zl, size, deep, zl_cb, &c)) return -1;
+    if (c.overflow) return -2;
+    return (long)c.len;
+}
+
+unsigned char *oracle_zl_new(void) { return ziplistNew(); }
+unsigned char *oracle_zl_push(unsigned char *zl, const unsigned char *s, size_t len, int tail) {
+    return ziplistPush(zl, (unsigned char *)s, (unsigned int)len, tail ? ZIPLIST_TAIL : ZIPLIST_HEAD);
+}
+size_t oracle_zl_blob_len(unsigned char *zl) { return ziplistBlobLen(zl); }
+void oracle_zl_free(unsigned char *zl) { zfree(zl); }

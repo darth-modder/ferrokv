@@ -24,6 +24,8 @@ const OPCODE_SELECTDB: u8 = 254;
 const OPCODE_EOF: u8 = 255;
 const TYPE_STRING: u8 = 0;
 const TYPE_LIST: u8 = 1;
+const TYPE_LIST_ZIPLIST: u8 = 10;
+const TYPE_LIST_QUICKLIST: u8 = 14;
 const TYPE_LIST_QUICKLIST_2: u8 = 18;
 
 // port of valkey-9.1.2 rdb.h:RDB_VERSION and the foreign range
@@ -169,17 +171,33 @@ impl<R: Read> Input<R> {
 fn load_object<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadError> {
     match code {
         TYPE_STRING => Ok(Loaded::Str(input.string()?)),
-        TYPE_LIST | TYPE_LIST_QUICKLIST_2 => load_list(code, input),
+        TYPE_LIST | TYPE_LIST_ZIPLIST | TYPE_LIST_QUICKLIST | TYPE_LIST_QUICKLIST_2 => {
+            load_list(code, input)
+        }
         other => Err(LoadError::Failed(format!(
             "RDB type {other} cannot be loaded by this build yet"
         ))),
     }
 }
 
-// port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_LIST, RDB_TYPE_LIST_QUICKLIST_2)
+// port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_LIST, RDB_TYPE_LIST_ZIPLIST,
+// RDB_TYPE_LIST_QUICKLIST, RDB_TYPE_LIST_QUICKLIST_2)
 fn load_list<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadError> {
     use keyspace::list::{End, MAX_ELEMENT_SIZE, NODE_CONTAINER_PACKED, NODE_CONTAINER_PLAIN};
     let corrupt = |what: &str| LoadError::Failed(what.to_string());
+    if code == TYPE_LIST_ZIPLIST {
+        // The whole list is one ziplist blob (a string); an empty list is an empty key.
+        let blob = input.string()?;
+        let mut ql = keyspace::list::new_quicklist();
+        keyspace::list::push_ziplist(&mut ql, &blob).map_err(corrupt)?;
+        if ql.count() == 0 {
+            return Ok(Loaded::Skip);
+        }
+        // rdb.c does not run listTypeTryConversion for this type: it stays a quicklist.
+        return Ok(Loaded::List(
+            keyspace::list::list_object_from_quicklist_unconverted(ql),
+        ));
+    }
     // `rdbLoadLen(rdb, NULL)`: an encoded length is read as its 6-bit value.
     let len = input.len()?.0;
     if len == 0 {
@@ -197,7 +215,10 @@ fn load_list<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadErro
     } else {
         let mut container = NODE_CONTAINER_PACKED;
         for _ in 0..len {
-            container = input.len()?.0;
+            // Type 14 (quicklist v1) has no container byte: every node is a ziplist.
+            if code == TYPE_LIST_QUICKLIST_2 {
+                container = input.len()?.0;
+            }
             if container != NODE_CONTAINER_PACKED && container != NODE_CONTAINER_PLAIN {
                 return Err(corrupt("Quicklist integrity check failed."));
             }
@@ -214,9 +235,13 @@ fn load_list<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadErro
                     .map_err(|_| corrupt("Quicklist plain node is too large"))?;
                 continue;
             }
-            // Empty listpacks are skipped silently; an all-empty list fails below as an
-            // empty key.
-            keyspace::list::append_packed_node(&mut ql, &data).map_err(corrupt)?;
+            // Empty listpacks and ziplists are skipped silently; an all-empty list fails below
+            // as an empty key.
+            if code == TYPE_LIST_QUICKLIST_2 {
+                keyspace::list::append_packed_node(&mut ql, &data).map_err(corrupt)?;
+            } else {
+                keyspace::list::append_ziplist_nodes(&mut ql, &data).map_err(corrupt)?;
+            }
         }
         let _ = container;
     }
@@ -244,7 +269,7 @@ fn is_foreign_version(version: u32) -> bool {
 
 // port of valkey-9.1.2 rdb.c:rdbIsVersionAccepted (the default strict version check,
 // rdb-version-check strict: a future version and the foreign range are refused)
-fn version_accepted(version: u32, valkey_magic: bool, redis_magic: bool) -> bool {
+pub(crate) fn version_accepted(version: u32, valkey_magic: bool, redis_magic: bool) -> bool {
     if version < 1 {
         return false;
     }

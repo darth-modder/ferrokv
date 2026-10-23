@@ -144,6 +144,22 @@ tests=(
   a_saved_dataset_with_lists_loads_at_startup
   config_changes_apply_to_new_lists_and_proto_max_bulk_len_is_capped
   the_accounted_allocator_is_the_global_allocator
+  roundtrip_every_encoding
+  rejects_structural_damage
+  rejects_hostile_headers
+  exhaustive_single_byte_mutation_never_panics
+  a_saturated_header_count_is_not_checked_against_the_entries
+  valid_blobs_agree
+  build_matches_c
+  mutated_blobs_agree
+  every_byte_every_position_agrees
+  ziplists_convert_to_listpack_nodes_and_to_a_quicklist_of_strings
+  a_ziplist_of_70000_entries_becomes_two_nodes
+  corrupt_ziplists_are_refused_without_leaks_or_ub
+  a_redis_62_dump_with_ziplist_lists_loads_at_startup
+  restore_accepts_ziplist_list_payloads
+  a_corrupt_ziplist_in_a_startup_dump_stops_the_server_like_valkey
+  small_list_entries_have_no_state_word_and_match_valkeys_size_class
 )
 rc=0
 : > "$out"

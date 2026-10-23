@@ -2873,7 +2873,8 @@ impl Server {
         let footer = payload.len() - 10;
         let version = u16::from_le_bytes([payload[footer], payload[footer + 1]]);
         let checksum = u64::from_le_bytes(payload[payload.len() - 8..].try_into().unwrap());
-        if version != 80
+        // port of valkey-9.1.2 cluster.c:verifyDumpPayload (rdbIsVersionAccepted(rdbver, 0, 0))
+        if !rdb_load::version_accepted(u32::from(version), false, false)
             || keyspace::snapshot_stream::crc64(0, &payload[..payload.len() - 8]) != checksum
         {
             return err(b"ERR DUMP payload version or checksum are wrong");
@@ -2882,7 +2883,7 @@ impl Server {
         // a malformed string declares more bytes than the object body contains.
         let object_data = payload.as_slice();
         let mut loaded_object = None;
-        let (value, fixture_type) = if matches!(object_data.first(), Some(&1) | Some(&18)) {
+        let (value, fixture_type) = if matches!(object_data.first(), Some(&1 | &10 | &14 | &18)) {
             // port of valkey-9.1.2 cluster.c:restoreCommand (rdbLoadObject)
             match rdb_load::load_dump_object(object_data) {
                 Ok(rdb_load::Loaded::List(object)) => loaded_object = Some(object),

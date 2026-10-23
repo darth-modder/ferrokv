@@ -233,6 +233,22 @@ pub fn list_object_from_quicklist(ql: Quicklist) -> OwnedObject {
     }
 }
 
+/// Wraps a quicklist into a list object *without* the automatic conversion: a list loaded
+/// from an RDB_TYPE_LIST_ZIPLIST stays a quicklist however small (rdb.c sets
+/// `OBJ_ENCODING_QUICKLIST` and does not call `listTypeTryConversion` there; it converts
+/// later, on the first write that shrinks it).
+pub fn list_object_from_quicklist_unconverted(ql: Quicklist) -> OwnedObject {
+    ensure_registered();
+    // SAFETY: `into_raw` yields the header of a live quicklist, owned only by us.
+    unsafe {
+        OwnedObject::from_raw(
+            ObjType::List,
+            Encoding::Quicklist,
+            NonNull::new_unchecked(ql.into_raw()),
+        )
+    }
+}
+
 // port of valkey-9.1.2 t_list.c:listTypeTryConvertQuicklist
 /// Dissolves `ql` into its listpack when it is one packed node within the (halved when
 /// `shrinking`) limits; returns the quicklist unchanged otherwise.
@@ -984,6 +1000,129 @@ pub fn list_object_of(elements: &[&[u8]]) -> OwnedObject {
         return new_list_object();
     }
     list_object_from_quicklist(ql)
+}
+
+// port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_LIST_ZIPLIST) and
+// rdb.c:_listZiplistEntryConvertAndValidate
+/// Loads a legacy ziplist (RDB type 10, Redis <= 6.2) into `ql`: the blob is validated
+/// (`ziplistValidateIntegrity`, deep) and every entry pushed to the tail, integers as their
+/// decimal strings. `ql` may be left partly filled on `Err`; the caller drops it.
+pub fn push_ziplist(ql: &mut Quicklist, zl: &[u8]) -> Result<(), &'static str> {
+    let mut too_large = false;
+    let ok = encodings::ziplist::validate_integrity(zl, true, |e| {
+        let r = match e {
+            encodings::ziplist::Entry::Str(s) => ql.push(s, End::Tail),
+            encodings::ziplist::Entry::Int(v) => {
+                let mut buf = [0u8; 24];
+                let n = lp::ll2string(&mut buf, v);
+                ql.push(&buf[..n], End::Tail)
+            }
+        };
+        too_large = r.is_err();
+        !too_large
+    });
+    if too_large {
+        return Err("List element too large");
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err("List ziplist integrity check failed.")
+    }
+}
+
+/// Entries per listpack node when a ziplist is split. A node counts at most [`MAX_NODE_ENTRIES`]
+/// (65535); under Miri the split point is 100 so the interpreter can reach it.
+pub(crate) const ZIPLIST_NODE_ENTRIES: usize = if cfg!(miri) { 100 } else { MAX_NODE_ENTRIES };
+
+/// Owns the listpacks built so far while a ziplist is converted, so every exit frees them.
+struct NodeBuilder {
+    done: Vec<*mut u8>,
+    cur: *mut u8,
+    failed: bool,
+}
+
+impl Drop for NodeBuilder {
+    fn drop(&mut self) {
+        // SAFETY: every pointer in `done` and `cur` is a live listpack this builder owns.
+        unsafe {
+            for &n in &self.done {
+                lp::lp_free(n);
+            }
+            if !self.cur.is_null() {
+                lp::lp_free(self.cur);
+            }
+        }
+    }
+}
+
+// port of valkey-9.1.2 rdb.c:rdbLoadObject (the ziplist branch of RDB_TYPE_LIST_QUICKLIST) and
+// rdb.c:_ziplistEntryConvertAndValidate
+/// Converts the ziplist `data` (a node of an RDB type 14 quicklist, untrusted) to listpack
+/// nodes and appends them to `ql`. Valkey converts one ziplist to one listpack
+/// (`lpNew(encoded_len)`, `lpAppend` per entry, `lpShrinkToFit`) and skips an empty one
+/// silently (`Ok(false)`). A node here counts its entries in 16 bits, so a ziplist of more
+/// than 65535 entries (legal in Redis with a positive `list-max-ziplist-size`) is split into
+/// several nodes instead of refused; the list's contents and order are unchanged. Nothing is
+/// appended to `ql` unless the whole ziplist validated.
+pub fn append_ziplist_nodes(ql: &mut Quicklist, data: &[u8]) -> Result<bool, &'static str> {
+    const OOM: &str = "Out of memory loading a quicklist node";
+    let mut b = NodeBuilder {
+        done: Vec::new(),
+        cur: ptr::null_mut(),
+        failed: false,
+    };
+    let ok = encodings::ziplist::validate_integrity(data, true, |e| {
+        // SAFETY: `b.cur` is null or a live listpack owned by `b`; lp_append* return the
+        // (possibly moved) listpack, or null on OOM / overflow with the old block still live.
+        unsafe {
+            if b.cur.is_null() {
+                b.cur = lp::lp_new(data.len());
+                if b.cur.is_null() {
+                    b.failed = true;
+                    return false;
+                }
+            }
+            let next = match e {
+                encodings::ziplist::Entry::Str(s) => lp::lp_append(b.cur, s),
+                encodings::ziplist::Entry::Int(v) => lp::lp_append_integer(b.cur, v),
+            };
+            if next.is_null() {
+                b.failed = true;
+                return false;
+            }
+            b.cur = next;
+            if lp::lp_length(b.cur) >= ZIPLIST_NODE_ENTRIES {
+                let full = std::mem::replace(&mut b.cur, ptr::null_mut());
+                b.done.push(full);
+            }
+        }
+        true
+    });
+    if b.failed {
+        return Err(OOM);
+    }
+    if !ok {
+        return Err("Ziplist integrity check failed.");
+    }
+    if !b.cur.is_null() {
+        let cur = std::mem::replace(&mut b.cur, ptr::null_mut());
+        // SAFETY: a live listpack owned by `b`.
+        let shrunk = unsafe { lp::lp_shrink_to_fit(cur) };
+        if shrunk.is_null() {
+            b.cur = cur;
+            return Err(OOM);
+        }
+        b.done.push(shrunk);
+    }
+    let nodes = std::mem::take(&mut b.done);
+    let appended = !nodes.is_empty();
+    for n in nodes {
+        // SAFETY: `n` is a live, non-empty listpack of at most MAX_NODE_ENTRIES entries that
+        // the quicklist now owns (it was taken out of `b`).
+        unsafe { ql.append_listpack(n) };
+    }
+    Ok(appended)
 }
 
 // port of valkey-9.1.2 rdb.c:rdbLoadObject (the packed-node branch of RDB_TYPE_LIST_QUICKLIST_2)

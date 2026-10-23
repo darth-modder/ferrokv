@@ -1,4 +1,4 @@
-//! Builds the vendored Valkey listpack.c, quicklist.c and LZF sources as a test-only
+//! Builds the vendored Valkey listpack.c, quicklist.c, ziplist.c and LZF sources as a test-only
 //! differential oracle. Skipped on Windows (MSVC cannot build the POSIX-flavoured C; the oracle
 //! tests are cfg'd out there).
 fn main() {
@@ -10,6 +10,7 @@ fn main() {
             .include("oracle")
             .file("oracle/listpack.c")
             .file("oracle/quicklist.c")
+            .file("oracle/ziplist.c")
             .file("oracle/lzf_d.c")
             .file("oracle/oracle_shim.c")
             .flag_if_supported("-std=gnu11")
