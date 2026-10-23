@@ -365,8 +365,10 @@ pub(super) fn run() -> io::Result<()> {
     let mut events = Events::with_capacity(1024);
     let mut client_interests = HashMap::new();
     loop {
-        let mut poll_timeout = if server.snapshot_active() {
+        let mut poll_timeout = if server.snapshot_steps_inline() {
             Duration::ZERO
+        } else if server.snapshot_active() {
+            Duration::from_millis(1)
         } else {
             Duration::from_millis(100)
         };

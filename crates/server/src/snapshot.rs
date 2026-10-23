@@ -361,6 +361,20 @@ impl Server {
         self.snapshot_reader_cpu.or(self.snapshot_writer_cpu)
     }
 
+    /// True while the executor itself steps the traversal (scheme C), so its event loop must
+    /// not sleep in `poll`. With a traversal thread, or once traversal is done and only the
+    /// writer is left, there is nothing to step: the loop polls with a short timeout (to
+    /// notice the end of the scan and of the writer) instead of spinning at 100% CPU.
+    pub(super) fn snapshot_steps_inline(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|run| {
+            #[cfg(feature = "snapshot-thread")]
+            if run.thread.is_some() {
+                return false;
+            }
+            !run.traversal_done
+        })
+    }
+
     pub(super) fn snapshot_active(&self) -> bool {
         self.snapshot.is_some()
     }

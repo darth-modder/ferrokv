@@ -5,7 +5,7 @@ use keyspace::snapshot_stream::{
     test_create_temp_exclusive, test_next_temp_path, verify_exact, writer, writer_rdb,
     writer_with_cap,
 };
-use keyspace::{Db, KvStore, Record, ResizePolicy, SnapshotSink, ValueRef};
+use keyspace::{Db, KvStore, Record, ResizePolicy, SnapshotSink, StreamedRecord, ValueRef};
 use proptest::prelude::*;
 use std::cell::Cell;
 #[cfg(miri)]
@@ -13,7 +13,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 #[cfg(miri)]
@@ -1198,4 +1199,298 @@ fn writer_bytes_counter_matches_file_size() {
     result.expect("write complete");
     assert_eq!(written as u64, std::fs::metadata(&path).unwrap().len());
     std::fs::remove_file(path).expect("remove snapshot");
+}
+
+// ---------------------------------------------------------------------------------------
+// Streamed records (ADR-0008 step 5b): the writer produces the body piece by piece.
+// ---------------------------------------------------------------------------------------
+
+/// A streamed record with a fixed body in pieces. `est` is the back-pressure estimate it
+/// reports. `gate`, when closed, blocks the record's own code before each piece after the
+/// first (a stand-in for a slow read), so a test can hold the writer inside the record.
+struct Fake {
+    key: Vec<u8>,
+    expire: Option<i64>,
+    pieces: Vec<Vec<u8>>,
+    est: usize,
+    gate: Option<Arc<AtomicBool>>,
+    emitted: Arc<AtomicUsize>,
+    drops: Arc<AtomicUsize>,
+}
+impl Fake {
+    fn new(key: &[u8], pieces: Vec<Vec<u8>>, drops: &Arc<AtomicUsize>) -> Self {
+        Self {
+            key: key.to_vec(),
+            expire: None,
+            pieces,
+            est: 0,
+            gate: None,
+            emitted: Arc::new(AtomicUsize::new(0)),
+            drops: Arc::clone(drops),
+        }
+    }
+    /// The RDB record the writer must produce for it.
+    fn expected(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(ms) = self.expire {
+            out.push(0xfc);
+            out.extend_from_slice(&ms.to_le_bytes());
+        }
+        out.push(18);
+        rdb_length(&mut out, self.key.len());
+        out.extend_from_slice(&self.key);
+        for piece in &self.pieces {
+            out.extend_from_slice(piece);
+        }
+        out
+    }
+}
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl StreamedRecord for Fake {
+    fn db(&self) -> u32 {
+        0
+    }
+    fn key(&self) -> &[u8] {
+        &self.key
+    }
+    fn expire(&self) -> Option<i64> {
+        self.expire
+    }
+    fn type_byte(&self) -> u8 {
+        18
+    }
+    fn estimated_bytes(&self) -> usize {
+        self.est
+    }
+    fn write_body(&self, emit: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+        for (i, piece) in self.pieces.iter().enumerate() {
+            if i > 0
+                && let Some(gate) = &self.gate
+            {
+                while !gate.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            emit(piece)?;
+            self.emitted.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn counts_for(keys: usize, expires: usize) -> [(usize, usize); 16] {
+    let mut counts = [(0, 0); 16];
+    counts[0] = (keys, expires);
+    counts
+}
+
+/// The writer frames a streamed record exactly as an encoded one (expire, type, key, body), in
+/// queue order with the records around it, and the checksum covers all of it. Every queued
+/// view is written before the trailer (I7).
+#[test]
+fn streamed_records_are_framed_in_order_and_all_written_before_the_trailer() {
+    let _guard = serial();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let path = artifact_path("streamed-order");
+    let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(5, 1), None).expect("writer");
+    let mut a = Fake::new(b"first", vec![vec![1; 10], vec![2; 20_000], vec![3; 5]], &drops);
+    a.expire = Some(77);
+    let b = Fake::new(b"second", vec![vec![4; 7]], &drops);
+    let c = Fake::new(b"third", vec![vec![5; 30_000], vec![6; 1]], &drops);
+    let expected = [a.expected(), b.expected(), c.expected()];
+    sink.record(Record {
+        db: 0,
+        key: b"plain-before".to_vec(),
+        value: b"x".to_vec(),
+        expire: None,
+    });
+    handle.test_hold_writer(true);
+    for record in [a, b, c] {
+        assert!(sink.record_streamed(Box::new(record)).is_ok());
+    }
+    sink.record(Record {
+        db: 0,
+        key: b"plain-after".to_vec(),
+        value: b"y".to_vec(),
+        expire: None,
+    });
+    handle.test_hold_writer(false);
+    sink.finish(true);
+    handle.wait().expect("committed rdb");
+    assert_eq!(drops.load(Ordering::SeqCst), 3, "the writer dropped every view");
+    let bytes = std::fs::read(&path).expect("rdb bytes");
+    assert_eq!(
+        u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap()),
+        crc64(0, &bytes[..bytes.len() - 8]),
+        "the checksum covers the streamed pieces"
+    );
+    let at: Vec<usize> = expected
+        .iter()
+        .map(|e| {
+            bytes
+                .windows(e.len())
+                .position(|w| w == e.as_slice())
+                .expect("the record is in the file")
+        })
+        .collect();
+    assert!(at[0] < at[1] && at[1] < at[2], "queue order is file order");
+    let before = bytes.windows(12).position(|w| w == b"plain-before").unwrap();
+    let after = bytes.windows(11).position(|w| w == b"plain-after").unwrap();
+    assert!(before < at[0] && at[2] < after, "records around the views keep their place");
+    std::fs::remove_file(path).expect("remove rdb");
+}
+
+/// A queued view is charged to back-pressure at its estimate, not to the buffer account or the
+/// hard cap, and the charge falls as the writer writes it.
+#[test]
+fn a_queued_view_charges_back_pressure_but_no_memory() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let path = artifact_path("streamed-backpressure");
+    let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(1, 0), None).expect("writer");
+    handle.test_hold_writer(true);
+    assert!(!sink.backpressured());
+    let mut fake = Fake::new(b"huge", vec![vec![9; 1000]], &drops);
+    fake.est = 600 << 20; // the estimate of a 600 MB value, far above the 512 MiB cap
+    assert!(sink.record_streamed(Box::new(fake)).is_ok());
+    assert!(sink.backpressured(), "the view's estimate holds the reader back");
+    assert_eq!(handle.test_view_estimate(), 600 << 20);
+    // Only the 5-byte SELECTDB framing is buffered; the 600 MB value is not.
+    assert!(handle.queued_bytes() <= 16, "no buffered value bytes");
+    assert!(
+        category_bytes(Category::SnapshotBuffer) - before <= 16,
+        "nothing but the SELECTDB framing is charged to memory"
+    );
+    assert!(!handle.failed(), "the hard cap does not apply to a view");
+    handle.test_hold_writer(false);
+    wait_until("back-pressure released", || !sink.backpressured());
+    assert_eq!(handle.test_view_estimate(), 0);
+    sink.finish(true);
+    handle.wait().expect("committed rdb");
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    std::fs::remove_file(path).expect("remove rdb");
+}
+
+/// Aborting while the writer is inside a record: it stops between two pieces, drops the record
+/// it holds and the ones still queued, and commits nothing.
+#[test]
+fn an_abort_stops_the_writer_between_pieces_and_drops_every_view() {
+    let _guard = serial();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let path = artifact_path("streamed-abort");
+    let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(2, 0), None).expect("writer");
+    let gate = Arc::new(AtomicBool::new(false));
+    let mut held = Fake::new(b"held", vec![vec![1; 100], vec![2; 100], vec![3; 100]], &drops);
+    held.gate = Some(Arc::clone(&gate));
+    held.est = 300;
+    let emitted = Arc::clone(&held.emitted);
+    let queued = Fake::new(b"queued", vec![vec![4; 10]], &drops);
+    assert!(sink.record_streamed(Box::new(held)).is_ok());
+    assert!(sink.record_streamed(Box::new(queued)).is_ok());
+    wait_until("the writer is inside the first record", || {
+        emitted.load(Ordering::SeqCst) == 1
+    });
+    sink.finish(false); // the queued view is dropped here; the writer holds the other
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "the queued view was dropped by the abort");
+    gate.store(true, Ordering::Release);
+    assert!(handle.wait().is_err(), "an aborted snapshot reports an error");
+    assert_eq!(drops.load(Ordering::SeqCst), 2, "the writer dropped the view it held");
+    assert_eq!(emitted.load(Ordering::SeqCst), 1, "no piece after the abort");
+    assert!(!path.exists(), "nothing was committed");
+}
+
+/// A hold inside the record (the test hook) is released by an abort too.
+#[test]
+fn an_abort_releases_a_writer_held_inside_a_view() {
+    let _guard = serial();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let path = artifact_path("streamed-hold-abort");
+    let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(1, 0), None).expect("writer");
+    handle.test_hold_in_view(true);
+    let fake = Fake::new(b"k", vec![vec![1; 100], vec![2; 100]], &drops);
+    let emitted = Arc::clone(&fake.emitted);
+    assert!(sink.record_streamed(Box::new(fake)).is_ok());
+    wait_until("first piece written", || emitted.load(Ordering::SeqCst) == 1);
+    sink.finish(false);
+    assert!(handle.wait().is_err());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(emitted.load(Ordering::SeqCst), 1);
+}
+
+/// A write failure in the middle of a view fails the snapshot and drops the view.
+#[test]
+fn a_writer_failure_inside_a_view_drops_it() {
+    let _guard = serial();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let path = artifact_path("streamed-fail");
+    let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(1, 0), None).expect("writer");
+    handle.test_hold_in_view(true);
+    let fake = Fake::new(b"k", vec![vec![1; 100], vec![2; 100]], &drops);
+    let emitted = Arc::clone(&fake.emitted);
+    assert!(sink.record_streamed(Box::new(fake)).is_ok());
+    wait_until("first piece written", || emitted.load(Ordering::SeqCst) == 1);
+    handle.test_fail_writer();
+    assert!(handle.wait().is_err());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(sink.record_streamed(Box::new(Fake::new(b"late", vec![], &drops))).is_err(),
+        "a failed sink gives the record back");
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    sink.finish(false);
+}
+
+/// The hard cap bounds what accumulates, not one finished record: a single encoded record far
+/// above the cap (the scheme-C path of a 600 MB list) is admitted, as many as are queued, and
+/// the dump commits. Chunks that are not whole records still trip the cap (see
+/// `cap_trip_in_finish_flush_keeps_good_dump`).
+#[test]
+fn a_whole_encoded_record_above_the_hard_cap_is_admitted() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let path = artifact_path("record-above-cap");
+    let (mut sink, handle) = writer_with_cap(&path, 1 << 20, 16 << 10).expect("writer");
+    handle.test_hold_writer(true);
+    let big = vec![7u8; 200 << 10];
+    sink.record_encoded(0, b"a", None, big.clone());
+    sink.record_encoded(0, b"b", None, big.clone());
+    assert!(!handle.failed(), "records above the cap are admitted");
+    assert!(handle.queued_bytes() >= 400 << 10);
+    handle.test_hold_writer(false);
+    sink.finish(true);
+    handle.wait().expect("a record above the cap commits");
+    let bytes = std::fs::read(&path).expect("bytes");
+    assert!(bytes.len() >= 400 << 10);
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    std::fs::remove_file(path).expect("remove");
+}
+
+/// Small chunks still accumulate against the cap while a big record is queued.
+#[test]
+fn small_chunks_still_trip_the_cap_next_to_a_big_record() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let path = artifact_path("small-chunks-cap");
+    let (mut sink, handle) = writer_with_cap(&path, 1 << 20, 16 << 10).expect("writer");
+    handle.test_hold_writer(true);
+    sink.record_encoded(0, b"big", None, vec![1u8; 100 << 10]);
+    for i in 0..4 {
+        sink.record_encoded(0, &[i], None, vec![2u8; 6 << 10]);
+    }
+    assert!(handle.failed(), "6 KiB records past a 16 KiB cap trip it");
+    handle.test_hold_writer(false);
+    sink.finish(false);
+    assert!(handle.wait().is_err());
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
 }

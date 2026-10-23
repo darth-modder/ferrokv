@@ -86,8 +86,47 @@ pub enum BlobFormat {
     Rdb,
 }
 
+/// A value record whose body is produced piece by piece on the thread that writes it
+/// (ADR-0008 step 5b), so the whole encoded record never exists in memory.
+pub trait StreamedRecord: Send {
+    fn db(&self) -> u32;
+    fn key(&self) -> &[u8];
+    fn expire(&self) -> Option<i64>;
+    /// The RDB type byte of the body.
+    fn type_byte(&self) -> u8;
+    /// An upper-bound estimate of the encoded body, used only for back-pressure.
+    fn estimated_bytes(&self) -> usize;
+    /// Produces the body (everything after the key) in pieces. `emit` returns `Err` to stop
+    /// (a failed or aborted snapshot); the error is returned as is.
+    fn write_body(&self, emit: &mut dyn FnMut(&[u8]) -> std::io::Result<()>)
+    -> std::io::Result<()>;
+}
+
 pub trait SnapshotSink {
     fn record(&mut self, record: Record);
+    /// Appends a record whose body is written in pieces later, by the sink's writer. O(1) in the
+    /// record size. `Err` gives the record back untouched (the sink is finished or failed), so
+    /// the caller frees it outside the sink lock. The default encodes it at once.
+    fn record_streamed(
+        &mut self,
+        record: Box<dyn StreamedRecord>,
+    ) -> Result<(), Box<dyn StreamedRecord>> {
+        let format = self.blob_format();
+        let encoded = snapshot_stream::encode_object_record(
+            format,
+            record.key(),
+            record.expire(),
+            &mut |out| {
+                let _ = record.write_body(&mut |piece| {
+                    out.extend_from_slice(piece);
+                    Ok(())
+                });
+                record.type_byte()
+            },
+        );
+        self.record_encoded(record.db(), record.key(), record.expire(), encoded);
+        Ok(())
+    }
     /// The format of buffers this sink accepts in [`SnapshotSink::record_encoded`].
     fn blob_format(&self) -> BlobFormat {
         BlobFormat::Plain

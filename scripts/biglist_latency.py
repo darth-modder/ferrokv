@@ -109,7 +109,7 @@ def run(a, cell, kind, label, binp, rep, port):
         rss0 = rss_mb(p.pid)
         d0 = digest(c) if a.digest_check else None
         if a.digest_check and d0 is None: rec['problems'].append('DEBUG DIGEST refused before BGSAVE')
-        ops, slp, nthr = cell_ops(cell); allv = []; probe_v = []; stop_ev = threading.Event(); errs = [0]
+        ops, slp, nthr = cell_ops(cell); slow_ops = []; allv = []; probe_v = []; stop_ev = threading.Event(); errs = [0]
         go = threading.Event()  # the writers start after the BGSAVE reply, so the dump equals the digest above
         def loop(k):
             w = C(port); go.wait()
@@ -117,6 +117,7 @@ def run(a, cell, kind, label, binp, rep, port):
                 op = ops[k % len(ops)]; k += 1
                 t0 = time.perf_counter(); r = w.cmd(*op); t1 = time.perf_counter()
                 allv.append((t0, t1, (t1 - t0) * 1000)); errs[0] += err(r)
+                if (t1 - t0) > 0.003: slow_ops.append((round(t0 - tb0, 3), round((t1 - t0) * 1000, 1), op[0]))
                 if slp: time.sleep(slp)
         def probe():
             # A PING client changes no data, so it can run across the BGSAVE call itself: a server that blocks
@@ -158,6 +159,8 @@ def run(a, cell, kind, label, binp, rep, port):
                    orphan_peak=orph_peak if ferro and 'snapshot_orphan_bytes' in inf else None,
                    orphan_final=int(inf['snapshot_orphan_bytes']) if ferro and 'snapshot_orphan_bytes' in inf else None,
                    cow=None if ferro else int(inf.get('rdb_last_cow_size', 0)), rss_delta_mb=round(peak[0] - rss0, 1),
+                   slow_ops=sorted(slow_ops, key=lambda x: -x[1])[:5],
+                   waits={k: inf.get(k) for k in ('snapshot_limit_waits', 'snapshot_limit_wait_max_us', 'snapshot_sync_records', 'snapshot_retired_peak_bytes')},
                    list_bytes=count * elem, list_mem=list_mem if isinstance(list_mem, int) else None)
         if errs[0]: rec['problems'].append('%d error replies' % errs[0])
         if ferro and rec['orphan_final'] is None: rec['problems'].append('INFO has no snapshot_orphan_bytes')
@@ -207,7 +210,7 @@ def main():
                     print(f"{cell:24s} {label:14s} rep{rep}: {'; '.join(r['problems'])}", flush=True); continue
                 print(f"{cell:24s} {label:14s} rep{rep}: rss {r['rss_mb']}MB BGSAVE {r['bgsave_ms']:.1f}ms GATE[{fmt(r['gate'])}] old[{fmt(r['old'])}] "
                       f"{r['throughput']:.0f} ops/s orphan peak/final {r['orphan_peak']}/{r['orphan_final']} cow {r['cow']} rssΔ {r['rss_delta_mb']}MB "
-                      f"errs {r['errs']} digest {r.get('digest')}" + (f" PROBLEMS {r['problems']}" if r['problems'] else ''), flush=True)
+                      f"errs {r['errs']} digest {r.get('digest')}" + (f" slowest(t_s,ms,op) {r['slow_ops']} {r['waits']}" if r['slow_ops'] and r['server'] != 'valkey' else '') + (f" PROBLEMS {r['problems']}" if r['problems'] else ''), flush=True)
     if a.out: Path(a.out).write_text(json.dumps({'args': vars(a), 'results': recs}, indent=1))
     print('\n== GATE (ADR-0008), worst over reps. Cells where Valkey max < 5 ms: ferro max <= 5 ms and <= valkey max + 2 ms;'
           ' other cells: ferro max <= valkey max + 2 ms (REL). BGSAVE reply <= valkey + 2 ms; p99 <= valkey p99 + 2 ms;'

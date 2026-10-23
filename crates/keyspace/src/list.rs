@@ -283,18 +283,40 @@ pub(crate) unsafe fn mark_list(value: NonNull<u8>) {
 }
 
 #[cfg(feature = "snapshot-thread")]
-/// The RDB record of a view, written from the spine copy alone (the live list is never read).
-pub(crate) fn encode_view(format: crate::BlobFormat, view: &ListView) -> Vec<u8> {
-    crate::snapshot_stream::encode_object_record(format, &view.key, view.expire, &mut |out| {
-        rdb_length(out, view.slot.spine().node_count());
-        // SAFETY: the slot was opened before its tag was stored (`attach_view`), the list is
-        // marked before its first write (every mutator marks), and the tag is never
-        // overwritten while the slot is open (`set_view_tag` asserts it).
-        for node in unsafe { view.slot.nodes() } {
-            rdb_save_node(out, &node, false);
-        }
+/// A view is written by the snapshot writer thread, node by node from the spine copy alone (the
+/// live list is never read), straight into its output (ADR-0008 step 5b). Dropping it after the
+/// write closes the slot and frees its orphans.
+impl crate::StreamedRecord for ListView {
+    fn db(&self) -> u32 {
+        self.db
+    }
+    fn key(&self) -> &[u8] {
+        &self.key
+    }
+    fn expire(&self) -> Option<i64> {
+        self.expire
+    }
+    fn type_byte(&self) -> u8 {
         RDB_TYPE_LIST_QUICKLIST_2
-    })
+    }
+    fn estimated_bytes(&self) -> usize {
+        self.slot.spine().payload_bytes()
+    }
+    fn write_body(&self, emit: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+        let mut scratch = Vec::new();
+        rdb_length(&mut scratch, self.slot.spine().node_count());
+        emit(&scratch)?;
+        // SAFETY: the slot was opened before its tag was stored (`attach_view`), the list is
+        // marked before its first write (every mutator marks), the tag is never overwritten
+        // while the slot is open (`set_view_tag` asserts it), and `self` owns the slot, which
+        // stays open until `self` is dropped, so this holds on whichever thread calls.
+        for node in unsafe { self.slot.nodes() } {
+            scratch.clear();
+            rdb_save_node(&mut scratch, &node, false);
+            emit(&scratch)?;
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------------------

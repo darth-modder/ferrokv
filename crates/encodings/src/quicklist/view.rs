@@ -500,6 +500,11 @@ impl ViewSpine {
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
+    /// Sum of the nodes' `sz` (uncompressed bytes): an estimate of the encoded size, from the
+    /// spine copy alone (reads no entry).
+    pub fn payload_bytes(&self) -> usize {
+        self.nodes.iter().map(|n| n.sz as usize).sum()
+    }
     /// Number of entries in the list when it was copied.
     pub fn count(&self) -> usize {
         self.count

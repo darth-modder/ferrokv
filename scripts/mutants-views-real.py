@@ -30,9 +30,10 @@ ST = "crates/keyspace/src/snapshot_thread.rs"
 LIST = "crates/keyspace/src/list.rs"
 LIB = "crates/keyspace/src/lib.rs"
 VIEW = "crates/encodings/src/quicklist/view.rs"
+STREAM = "crates/keyspace/src/snapshot_stream.rs"
 CAP = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=2500M", "-p", "MemorySwapMax=512M", "timeout", "1200"]
 CMD = CAP + ["cargo", "nextest", "run", "-p", "keyspace", "--release", "--features", "snapshot-thread", "--no-fail-fast",
-             "-E", "test(view_lifecycle_tests) | test(view_abort_tests) | test(list_snapshot_tests)"]
+             "-E", "test(view_lifecycle_tests) | test(view_abort_tests) | test(list_snapshot_tests) | test(writer_view_tests)"]
 
 # (name, [(file, old, new)], expected-equivalent)
 MUTANTS = [
@@ -56,6 +57,10 @@ MUTANTS = [
     ("counter_before_slot: ListView counts itself closed before its slot is released (L1)",
      [(LIST, "    slot: encodings::quicklist::ViewSlot,\n", "    _first: OpenGuard,\n    slot: encodings::quicklist::ViewSlot,\n"),
       (LIST, "        _open: OpenGuard(std::sync::Arc::clone(open)),\n    }", "        _first: OpenGuard(std::sync::Arc::clone(open)),\n        _open: OpenGuard(std::sync::Arc::new(Default::default())),\n    }")], False),
+    ("writer_forgets_view: the writer never drops a view it streamed (step 5b)",
+     [(STREAM, "                    drop(record);\n                    result", "                    std::mem::forget(record);\n                    result")], False),
+    ("abort_does_not_finish_sink: abort_and_wait waits for views without finishing the sink (step 5b); killed by the test's own 20 s guard",
+     [(ST, "        drop(queue);\n        self.finish_sink();\n", "        drop(queue);\n")], False),
     ("orphan_not_discharged: a freed orphan keeps its bytes in the counter",
      [(VIEW, "            ORPHAN_BYTES.fetch_sub(self.bytes, Ordering::Relaxed);", "            let _ = self.bytes;")], False),
     ("orphan_not_charged: an orphan is stored without its bytes in the counter",

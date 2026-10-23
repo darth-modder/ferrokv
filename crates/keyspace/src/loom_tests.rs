@@ -741,6 +741,11 @@ fn loom_wake_skip_two_waiters() {
 // `encodings`, exercised by its own two-owner test) and the byte accounting.
 // REDs (LOOM_FAULT=...): late_view_dropped, done_outside_lock, stale_tag_shared, mark_skipped,
 // orphan_freed_early, registry_index_only.
+// Step 5b adds a fourth thread to the model: the reader hands each view to the sink's writer
+// thread (`via_writer`), which reads the spine, appends the record and only then closes the
+// slot; the reader's `finish_sink` ends the writer once every handed-over view is written.
+// REDs: view_slot_early (the hand-over closes the slot), writer_drop_first (the writer closes
+// the slot before it reads), writer_exit_early (the writer leaves at `done` with views queued).
 // ---------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Default)]
@@ -751,6 +756,9 @@ struct VFault {
     mark_skipped: bool,
     orphan_freed_early: bool,
     registry_index_only: bool,
+    view_slot_early: bool,
+    writer_drop_first: bool,
+    writer_exit_early: bool,
 }
 
 impl VFault {
@@ -763,6 +771,9 @@ impl VFault {
             mark_skipped: name == "mark_skipped",
             orphan_freed_early: name == "orphan_freed_early",
             registry_index_only: name == "registry_index_only",
+            view_slot_early: name == "view_slot_early",
+            writer_drop_first: name == "writer_drop_first",
+            writer_exit_early: name == "writer_exit_early",
         }
     }
 }
@@ -810,7 +821,17 @@ struct VQueue {
     closed: bool,
 }
 
+/// The sink's queue of views handed to its writer thread.
+struct VWriterQueue {
+    views: Vec<VView>,
+    done: bool,
+}
+
 struct VWorld {
+    /// Step 5b: `emit` hands the view to the writer thread instead of writing it.
+    via_writer: AtomicBool,
+    wq: Mutex<VWriterQueue>,
+    wcv: loom::sync::Condvar,
     leaves: Vec<VLeaf>,
     lists: Vec<VList>,
     slots: Vec<VSlot>,
@@ -829,6 +850,12 @@ fn vtag(epoch: usize, index: usize) -> usize {
 impl VWorld {
     fn new(fault: VFault, leaves: usize, lists: &[[usize; 2]], slots: usize) -> Arc<Self> {
         Arc::new(Self {
+            via_writer: AtomicBool::new(false),
+            wq: Mutex::new(VWriterQueue {
+                views: Vec::new(),
+                done: false,
+            }),
+            wcv: loom::sync::Condvar::new(),
             leaves: (0..leaves)
                 .map(|i| VLeaf {
                     data: UnsafeCell::new(10 + i),
@@ -1010,6 +1037,23 @@ impl VWorld {
     /// Serialises a view from its spine alone, appends it, then closes the slot: `done` under
     /// the slot mutex, orphans taken, freed outside it.
     fn emit(&self, v: VView) {
+        if self.via_writer.load(Ordering::Acquire) {
+            // `emit_view` + `record_streamed`: an O(1) enqueue; the writer reads the spine.
+            if self.fault.view_slot_early {
+                self.finish_slot(v.slot, v.epoch);
+            }
+            self.wq.lock().unwrap().views.push(v);
+            self.wcv.notify_all();
+            return;
+        }
+        self.write_view(v);
+    }
+
+    /// The writer thread's `write_streamed`: read the spine, append, drop the view.
+    fn write_view(&self, v: VView) {
+        if self.fault.writer_drop_first {
+            self.finish_slot(v.slot, v.epoch);
+        }
         if !self.abort.load(Ordering::Acquire) {
             let mut rec = Vec::new();
             for &leaf in &v.spine {
@@ -1022,6 +1066,33 @@ impl VWorld {
             self.sink.lock().unwrap().push(rec);
         }
         self.finish_slot(v.slot, v.epoch);
+    }
+
+    /// The writer thread: writes queued views in order, and leaves at `done` once the queue is
+    /// empty (I7: `finish_sink` runs after the writer has written every queued view).
+    fn writer_loop(&self) {
+        loop {
+            let mut q = self.wq.lock().unwrap();
+            if q.done && self.fault.writer_exit_early {
+                return; // RED: leaves with views still queued
+            }
+            if !q.views.is_empty() {
+                let v = q.views.remove(0);
+                drop(q);
+                self.write_view(v);
+                continue;
+            }
+            if q.done {
+                return;
+            }
+            drop(self.wcv.wait(q).unwrap());
+        }
+    }
+
+    /// `finish_sink(true)`, called by the reader after its final drain.
+    fn finish_sink(&self) {
+        self.wq.lock().unwrap().done = true;
+        self.wcv.notify_all();
     }
 
     fn finish_slot(&self, index: usize, _epoch: usize) {
@@ -1353,5 +1424,49 @@ fn loom_view_two_owners_with_colliding_slot_indices() {
         reader_y.join().unwrap();
         let sink = w.sink.lock().unwrap();
         assert!(sink.contains(&vec![10, 11]) && sink.contains(&vec![12, 13]));
+    });
+}
+
+/// Step 5b: a view handed to a third thread, the sink's writer. The reader scans and drains,
+/// the executor records and rewrites both nodes, and the writer reads the spine after the
+/// executor's writes were possible: the record still holds the pre-image, the slot stays open
+/// until the writer closes it, and the writer writes every queued view before it leaves.
+#[test]
+fn loom_view_streamed_by_writer() {
+    view_model(|fault| {
+        let w = VWorld::new(fault, 4, &[[0, 1]], 1);
+        w.via_writer.store(true, Ordering::Release);
+        let writer = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || w.writer_loop())
+        };
+        let reader = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                w.reader_scan(0, 1, 0);
+                w.post_scan();
+                w.finish_sink();
+            })
+        };
+        let executor = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                w.executor_record(0, 1, 0);
+                w.write_node(0, 0, 100, 2);
+                w.write_node(0, 1, 101, 3);
+                w.wake_stop();
+            })
+        };
+        executor.join().unwrap();
+        reader.join().unwrap();
+        writer.join().unwrap();
+        w.drop_list(0);
+        assert_eq!(
+            *w.sink.lock().unwrap(),
+            vec![vec![10, 11]],
+            "one record holding the pre-image"
+        );
+        assert!(w.wq.lock().unwrap().views.is_empty());
+        w.assert_all_freed();
     });
 }

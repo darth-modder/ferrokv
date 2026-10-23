@@ -18,6 +18,10 @@ pub const DEFAULT_CLONE_MAX_BYTES: usize = 64 * 1024;
 #[cfg(test)]
 pub(crate) const DEFAULT_RETIRE_LIMIT: usize = RETIRE_LIMIT;
 const READER_SLOT: usize = 2;
+/// `wait_output` yields this many times before it starts to sleep, and sleeps at most
+/// `MAX_BACKOFF_US` (the queue holds at least a megabyte, which a disk drains in more time).
+const SPIN_YIELDS: u32 = 200;
+const MAX_BACKOFF_US: u64 = 200;
 
 #[cfg(test)]
 struct SyncTimer<'a>(&'a std::sync::atomic::AtomicU64, std::time::Instant);
@@ -343,6 +347,13 @@ impl ThreadControl {
         while !self.is_scan_done() {
             queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
+        // Views handed to the sink's writer (step 5b) are freed by it, or by the sink when it
+        // is finished unsuccessfully. The reader would finish the sink only after `stop`, so do
+        // it here (idempotent) before waiting for the views; the writer, which may hold one
+        // mid-write, sees the abort between two nodes and drops it.
+        drop(queue);
+        self.finish_sink();
+        let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
         // Never go on (and so never open a new snapshot) while an earlier slot is open: the
         // aborted reader frees its views at its next drain; if it is gone, free them here.
         while self.open_views.load(Ordering::Acquire) != 0 {
@@ -386,23 +397,30 @@ impl ThreadControl {
         Ok(())
     }
 
-    /// Serialises a view from its spine copy, outside every lock, and appends it. The view is
-    /// freed (its orphans with it) after the sink lock is released.
+    /// Hands a view to the sink's writer, which streams it from its spine copy (ADR-0008 step
+    /// 5b): O(1) under the sink lock, nothing encoded here. The writer drops the view after
+    /// writing it, which closes the slot and frees its orphans. A refused view is dropped
+    /// here, after the sink lock is released.
     fn emit_view(&self, view: ListView) -> Recorded {
         if self.is_aborted() {
             return Recorded::Failed;
         }
-        let encoded = list::encode_view(self.format, &view);
         let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         if sink.failed() {
             drop(sink);
             self.request_abort();
             return Recorded::Failed;
         }
-        sink.record_encoded(view.db, &view.key, view.expire, encoded);
+        let refused = sink.record_streamed(Box::new(view));
         drop(sink);
-        drop(view);
-        Recorded::ByCaller
+        match refused {
+            Ok(()) => Recorded::ByCaller,
+            Err(view) => {
+                drop(view);
+                self.request_abort();
+                Recorded::Failed
+            }
+        }
     }
 
     /// The large-quicklist branch of `record_entry` (ADR-0008), with the claim held: copy the
@@ -737,6 +755,7 @@ impl ThreadControl {
     }
 
     fn wait_output(&self, held: &mut VecDeque<EntryPtr>) {
+        let (mut spins, mut sleep_us) = (0, 20u64);
         loop {
             let (failed, backpressured) = {
                 let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
@@ -754,7 +773,17 @@ impl ThreadControl {
             if self.over_limit() {
                 self.free_recorded(held);
             }
-            thread::yield_now();
+            // Yield while the writer is likely to catch up within microseconds, then back
+            // off to short sleeps: a slow writer (a disk stall, `rdb-key-save-delay`) used to
+            // keep this thread at 100% CPU for the whole dump and took a core from the
+            // executor (P1-1d Ryzen slow_writer stall, ADR-0008 step 5b).
+            if spins < SPIN_YIELDS {
+                spins += 1;
+                thread::yield_now();
+            } else {
+                thread::sleep(std::time::Duration::from_micros(sleep_us));
+                sleep_us = (sleep_us * 2).min(MAX_BACKOFF_US);
+            }
         }
     }
 
@@ -1075,3 +1104,5 @@ pub fn spawn(
 
 #[cfg(test)]
 mod view_abort_tests;
+#[cfg(test)]
+mod writer_view_tests;

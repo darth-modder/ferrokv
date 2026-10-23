@@ -1,7 +1,7 @@
 // Copyright (c) 2006-2020, Redis Ltd. All rights reserved.
 // Copyright (c) 2024-present, Valkey contributors. All rights reserved.
 //! Fork-free scheme-C snapshot stream with internal KSS and Valkey RDB framing.
-use crate::{BlobFormat, RawValue, Record, SnapshotSink, ValueRef};
+use crate::{BlobFormat, RawValue, Record, SnapshotSink, StreamedRecord, ValueRef};
 use alloc_acct::{Category, charge, discharge};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, remove_file};
@@ -272,19 +272,25 @@ pub fn crc64(mut crc: u64, bytes: &[u8]) -> u64 {
 
 enum Chunk {
     Bytes(Vec<u8>),
-    Moved { header: Vec<u8>, value: RawValue },
+    Moved {
+        header: Vec<u8>,
+        value: RawValue,
+    },
+    /// A record the writer streams from its own source (ADR-0008 step 5b). It holds no encoded
+    /// bytes: `est` is the back-pressure charge (see `Shared::view_est`), not an allocation.
+    View {
+        record: Box<dyn StreamedRecord>,
+        est: usize,
+    },
 }
 impl Chunk {
+    /// Bytes this chunk holds in memory (the snapshot-buffer account and the hard cap). A view
+    /// holds none of its own: the value it reads exists regardless of the snapshot.
     fn bytes(&self) -> usize {
         match self {
             Self::Bytes(v) => v.len(),
             Self::Moved { header, value } => header.len() + value.allocation_bytes(),
-        }
-    }
-    fn wire_bytes(&self) -> usize {
-        match self {
-            Self::Bytes(v) => v.len(),
-            Self::Moved { header, value } => header.len() + value.len(),
+            Self::View { .. } => 0,
         }
     }
 }
@@ -304,9 +310,45 @@ struct Shared {
     written: AtomicUsize,
     error: Mutex<Option<String>>,
     failed: std::sync::atomic::AtomicBool,
+    /// Set by `complete(false)`: the writer stops between two nodes of a streamed record.
+    aborted: std::sync::atomic::AtomicBool,
+    /// Test-only: the writer waits (until aborted, failed or released) before the second piece
+    /// of a streamed record, so a test can hold a view mid-write.
+    #[cfg(feature = "test-hooks")]
+    hold_in_view: std::sync::atomic::AtomicBool,
     hard_cap: usize,
+    /// Bytes of queued chunks that count toward `hard_cap`: those no larger than the cap. The
+    /// cap bounds how much *accumulates*; a single record bigger than the cap is already fully
+    /// in memory when it is queued (its encoder has built it), so refusing it saves nothing
+    /// and failed the BGSAVE of a 600 MB list (P1-1d Ryzen gate). It is admitted alone and
+    /// back-pressure holds everything behind it.
+    capped: AtomicUsize,
+    /// Estimated encoded bytes of queued and still-unwritten streamed records. Counts in
+    /// `backpressured()` so the reader does not run ahead of the writer, but not in `bytes`,
+    /// the cap or the snapshot-buffer account: it is not memory. The writer gives it back node
+    /// by node as it writes, so a huge value releases back-pressure as it streams.
+    view_est: AtomicUsize,
 }
 impl Shared {
+    /// Gives back a popped or drained chunk's memory accounting.
+    fn release(&self, len: usize) {
+        self.bytes.fetch_sub(len, Ordering::Relaxed);
+        if len <= self.hard_cap {
+            self.capped.fetch_sub(len, Ordering::Relaxed);
+        }
+        discharge(Category::SnapshotBuffer, len);
+    }
+    /// Empties the queue (under the lock) and frees the chunks outside it, so a streamed
+    /// record's slot and orphans are never freed under the lock.
+    fn discard_queued(&self) {
+        let chunks: Vec<Chunk> = self.lock_queue().chunks.drain(..).collect();
+        for chunk in chunks {
+            self.release(chunk.bytes());
+            if let Chunk::View { est, .. } = &chunk {
+                self.view_est.fetch_sub(*est, Ordering::Relaxed);
+            }
+        }
+    }
     /// Lock the queue, treating a poisoned mutex (a writer panic while holding it) as a
     /// snapshot failure rather than panicking the executor. The guard is still recovered so
     /// the caller can drain and clean up.
@@ -332,10 +374,25 @@ impl Shared {
         self.failed.load(Ordering::Acquire)
     }
     fn enqueue(&self, chunk: Chunk) {
+        self.enqueue_checked(chunk, false);
+    }
+    /// `whole_record`: the chunk is one finished record whose encoder already built it in
+    /// memory, so a record larger than the cap is admitted on its own (see `capped`).
+    fn enqueue_checked(&self, chunk: Chunk, whole_record: bool) {
         let len = chunk.bytes();
-        if self.bytes.load(Ordering::Acquire).saturating_add(len) > self.hard_cap {
+        if len > self.hard_cap && !whole_record {
             self.fail("snapshot hard buffer cap exceeded");
             return;
+        }
+        if len <= self.hard_cap {
+            if self.capped.load(Ordering::Acquire).saturating_add(len) > self.hard_cap {
+                self.fail("snapshot hard buffer cap exceeded");
+                return;
+            }
+            self.capped.fetch_add(len, Ordering::Relaxed);
+        }
+        if let Chunk::View { est, .. } = &chunk {
+            self.view_est.fetch_add(*est, Ordering::Relaxed);
         }
         charge(Category::SnapshotBuffer, len);
         let now = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
@@ -351,30 +408,25 @@ impl Shared {
         }
     }
     fn complete(&self, success: bool) {
-        let mut queue = self.lock_queue();
+        if !success {
+            self.aborted.store(true, Ordering::Release);
+        }
         // Discharge queued chunks whenever this snapshot is not a success *or* the writer
         // has already failed: a chunk enqueued by the final `flush_pending` after a writer
-        // error must not be stranded.
+        // error must not be stranded. Queued views are dropped here, so their slots close.
         if !success || self.is_failed() {
-            for chunk in queue.chunks.drain(..) {
-                let len = chunk.bytes();
-                self.bytes.fetch_sub(len, Ordering::Relaxed);
-                discharge(Category::SnapshotBuffer, len);
-            }
+            self.discard_queued();
         }
+        let mut queue = self.lock_queue();
         queue.done = Some(success);
+        drop(queue);
         self.wake.notify_one();
     }
     /// Discharge every chunk still queued once the writer has stopped (write error or
     /// panic) or once a failure is observed in `wait()`/`Drop`. Draining empties the queue
     /// under the lock, so the writer, `wait()` and `Drop` cannot double-discharge a chunk.
     fn drain_remaining(&self) {
-        let mut queue = self.lock_queue();
-        for chunk in queue.chunks.drain(..) {
-            let len = chunk.bytes();
-            self.bytes.fetch_sub(len, Ordering::Relaxed);
-            discharge(Category::SnapshotBuffer, len);
-        }
+        self.discard_queued();
     }
 }
 
@@ -411,6 +463,30 @@ impl StreamSink {
         self.pending.extend_from_slice(payload);
         if self.pending.len() >= CHUNK || self.pending.len() >= self.limit.max(1) {
             self.flush_pending();
+        }
+    }
+
+    /// Appends the SELECTDB framing when the record's database differs from the last one.
+    fn select_db(&mut self, db: u32) {
+        if self.db != Some(db) {
+            match &self.format {
+                StreamFormat::Rdb { counts } => {
+                    let (keys, expires) = counts[db as usize];
+                    let mut select = vec![0xfe];
+                    rdb_length(&mut select, db as usize);
+                    select.push(0xfb);
+                    rdb_length(&mut select, keys);
+                    rdb_length(&mut select, expires);
+                    self.append_raw(&select);
+                }
+                StreamFormat::Kss => {
+                    let mut select = [0u8; 5];
+                    select[0] = 1;
+                    select[1..].copy_from_slice(&db.to_le_bytes());
+                    self.append(&select);
+                }
+            }
+            self.db = Some(db);
         }
     }
 
@@ -515,30 +591,38 @@ impl SnapshotSink for StreamSink {
         if self.completed || self.failed() {
             return;
         }
-        if self.db != Some(db) {
-            match &self.format {
-                StreamFormat::Rdb { counts } => {
-                    let (keys, expires) = counts[db as usize];
-                    let mut select = vec![0xfe];
-                    rdb_length(&mut select, db as usize);
-                    select.push(0xfb);
-                    rdb_length(&mut select, keys);
-                    rdb_length(&mut select, expires);
-                    self.append_raw(&select);
-                }
-                StreamFormat::Kss => {
-                    let mut select = [0u8; 5];
-                    select[0] = 1;
-                    select[1..].copy_from_slice(&db.to_le_bytes());
-                    self.append(&select);
-                }
-            }
-            self.db = Some(db);
-        }
+        self.select_db(db);
         // The finished buffer moves into the queue: no copy of the value.
         self.flush_pending();
-        self.shared.enqueue(Chunk::Bytes(encoded));
+        self.shared.enqueue_checked(Chunk::Bytes(encoded), true);
         self.shared.records.fetch_add(1, Ordering::Relaxed);
+    }
+    fn record_streamed(
+        &mut self,
+        record: Box<dyn StreamedRecord>,
+    ) -> Result<(), Box<dyn StreamedRecord>> {
+        if self.completed || self.failed() {
+            return Err(record);
+        }
+        // The writer streams RDB bodies; the KSS record needs its length up front.
+        if !matches!(self.format, StreamFormat::Rdb { .. }) {
+            let format = self.blob_format();
+            let encoded = encode_object_record(format, record.key(), record.expire(), &mut |out| {
+                let _ = record.write_body(&mut |piece| {
+                    out.extend_from_slice(piece);
+                    Ok(())
+                });
+                record.type_byte()
+            });
+            self.record_encoded(record.db(), record.key(), record.expire(), encoded);
+            return Ok(());
+        }
+        self.select_db(record.db());
+        self.flush_pending();
+        let est = record.estimated_bytes();
+        self.shared.enqueue(Chunk::View { record, est });
+        self.shared.records.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
     fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
         // Once `finish` has run the sink is returned to the caller; a late `record_raw`
@@ -621,7 +705,10 @@ impl SnapshotSink for StreamSink {
         }
     }
     fn backpressured(&self) -> bool {
-        self.shared.bytes.load(Ordering::Relaxed) + self.pending.len() >= self.limit
+        self.shared.bytes.load(Ordering::Relaxed)
+            + self.shared.view_est.load(Ordering::Relaxed)
+            + self.pending.len()
+            >= self.limit
     }
     fn failed(&self) -> bool {
         self.shared.is_failed()
@@ -700,6 +787,19 @@ impl StreamHandle {
     pub fn test_hold_writer(&self, hold: bool) {
         self.shared.lock_queue().hold = hold;
         self.shared.wake.notify_all();
+    }
+    /// Test-only: hold the writer after the first piece of the next streamed record (until
+    /// released, failed or aborted).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_hold_in_view(&self, hold: bool) {
+        self.shared.hold_in_view.store(hold, Ordering::Release);
+    }
+    /// Test-only: back-pressure estimate of the streamed records not yet written.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_view_estimate(&self) -> usize {
+        self.shared.view_est.load(Ordering::Relaxed)
     }
     /// Test-only: inject a writer failure while chunks are queued (a failing-I/O hook).
     #[cfg(feature = "test-hooks")]
@@ -894,10 +994,24 @@ pub fn writer_rdb_thread(
     counts: [(usize, usize); 16],
     writer_cpu: Option<usize>,
 ) -> io::Result<(Box<dyn SnapshotSink + Send>, StreamHandle)> {
+    writer_rdb_thread_capped(path, limit, 512 * 1024 * 1024, counts, writer_cpu)
+}
+
+/// [`writer_rdb_thread`] with an explicit hard buffer cap (the default is 512 MiB). The cap
+/// bounds the bytes of buffered chunks that accumulate; a streamed record (a spine view)
+/// holds none, so a record of any size passes.
+#[cfg(feature = "snapshot-thread")]
+pub fn writer_rdb_thread_capped(
+    path: impl AsRef<Path>,
+    limit: usize,
+    hard_cap: usize,
+    counts: [(usize, usize); 16],
+    writer_cpu: Option<usize>,
+) -> io::Result<(Box<dyn SnapshotSink + Send>, StreamHandle)> {
     let (sink, handle) = writer_format(
         path,
         limit,
-        512 * 1024 * 1024,
+        hard_cap,
         StreamFormat::Rdb {
             counts: Arc::new(counts),
         },
@@ -938,7 +1052,12 @@ fn writer_format(
         written: AtomicUsize::new(0),
         error: Mutex::new(None),
         failed: std::sync::atomic::AtomicBool::new(false),
+        aborted: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(feature = "test-hooks")]
+        hold_in_view: std::sync::atomic::AtomicBool::new(false),
         hard_cap,
+        capped: AtomicUsize::new(0),
+        view_est: AtomicUsize::new(0),
     });
     let writer_shared = shared.clone();
     let writer_format = format.clone();
@@ -1069,7 +1188,7 @@ fn write_loop_inner(
     shared: &Shared,
     format: StreamFormat,
 ) -> io::Result<()> {
-    let mut output = BufWriter::new(file);
+    let output = BufWriter::new(file);
     let prefix = match format {
         StreamFormat::Kss => MAGIC.to_vec(),
         StreamFormat::Rdb { .. } => {
@@ -1090,11 +1209,16 @@ fn write_loop_inner(
             prefix
         }
     };
-    let mut crc = crc64(0, &prefix);
-    output.write_all(&prefix)?;
+    let rdb = matches!(format, StreamFormat::Rdb { .. });
+    let mut out = Out {
+        crc: crc64(0, &prefix),
+        written: prefix.len(),
+        reclaimed: 0,
+        rdb,
+        output,
+    };
+    out.output.write_all(&prefix)?;
     shared.written.store(prefix.len(), Ordering::Relaxed);
-    let mut written = prefix.len();
-    let mut reclaimed = 0;
     loop {
         let (chunk, done) = {
             let mut queue = shared.lock_queue();
@@ -1110,51 +1234,29 @@ fn write_loop_inner(
             (queue.chunks.pop_front(), queue.done)
         };
         if let Some(chunk) = chunk {
-            let wire_len = chunk.wire_bytes();
-            let result = match &chunk {
-                Chunk::Bytes(bytes) => output.write_all(bytes).map(|_| {
-                    crc = crc64(crc, bytes);
-                }),
-                Chunk::Moved { header, value } => output
-                    .write_all(header)
-                    .and_then(|_| output.write_all(value.bytes()))
-                    .map(|_| {
-                        crc = crc64(crc, header);
-                        crc = crc64(crc, value.bytes());
-                    }),
-            };
             let len = chunk.bytes();
-            shared.bytes.fetch_sub(len, Ordering::Relaxed);
-            discharge(Category::SnapshotBuffer, len);
+            let result = match chunk {
+                Chunk::Bytes(bytes) => out.put(shared, &bytes),
+                Chunk::Moved { header, value } => out
+                    .put(shared, &header)
+                    .and_then(|()| out.put(shared, value.bytes())),
+                Chunk::View { record, est } => {
+                    let result = write_streamed(&mut out, shared, record.as_ref(), est);
+                    // The writer drops the view here: its slot closes and its orphans are
+                    // freed on this thread, whether the write succeeded or not.
+                    drop(record);
+                    result
+                }
+            };
+            shared.release(len);
             // Stop immediately on a write error; the executor sees `failed()` and aborts,
             // freeing anything still queued.
             result?;
-            written += wire_len;
-            shared.written.store(written, Ordering::Relaxed);
             let delay = WRITER_CHUNK_DELAY_US.load(Ordering::Relaxed);
             if delay > 0 {
                 std::thread::sleep(std::time::Duration::from_micros(delay));
             }
-            if matches!(format, StreamFormat::Rdb { .. }) && written - reclaimed >= 4 * 1024 * 1024
-            {
-                output.flush()?;
-                output.get_ref().sync_data()?;
-                #[cfg(target_os = "linux")]
-                {
-                    use std::os::fd::AsRawFd;
-                    // SAFETY: BufWriter still owns the open file descriptor. The advised
-                    // range is nonnegative and was fully written and fdatasync'd above.
-                    let _ = unsafe {
-                        libc::posix_fadvise(
-                            output.get_ref().as_raw_fd(),
-                            reclaimed as i64,
-                            (written - reclaimed) as i64,
-                            libc::POSIX_FADV_DONTNEED,
-                        )
-                    };
-                }
-                reclaimed = written;
-            }
+            out.reclaim_if_due()?;
             continue;
         }
         if let Some(success) = done {
@@ -1163,29 +1265,118 @@ fn write_loop_inner(
             // writer can fail earlier while chunks were still queued. Never write the trailer
             // or rename over a good dump when failed.
             if !success || shared.is_failed() {
-                drop(output);
+                drop(out);
                 remove_file(temp)?;
                 return Err(io::Error::other("snapshot aborted"));
             }
-            let eof: &[u8] = if matches!(format, StreamFormat::Rdb { .. }) {
+            let eof: &[u8] = if out.rdb {
                 &[0xff]
             } else {
                 &0u64.to_le_bytes()
             };
-            output.write_all(eof)?;
-            output.write_all(&crc64(crc, eof).to_le_bytes())?;
+            out.output.write_all(eof)?;
+            out.output.write_all(&crc64(out.crc, eof).to_le_bytes())?;
             shared
                 .written
-                .store(written + eof.len() + 8, Ordering::Relaxed);
-            output.flush()?;
+                .store(out.written + eof.len() + 8, Ordering::Relaxed);
+            out.output.flush()?;
             // fsync the temporary file before the atomic rename; a failure here keeps the
             // previous dump intact.
-            output.get_ref().sync_all()?;
-            drop(output);
+            out.output.get_ref().sync_all()?;
+            drop(out);
             platform::durable_replace(temp, final_path)?;
             return Ok(());
         }
     }
+}
+
+/// The writer's output: the buffered file, the running CRC and the byte counters.
+struct Out {
+    output: BufWriter<File>,
+    crc: u64,
+    written: usize,
+    reclaimed: usize,
+    rdb: bool,
+}
+impl Out {
+    /// Writes `bytes`, then updates the CRC and the shared byte count.
+    fn put(&mut self, shared: &Shared, bytes: &[u8]) -> io::Result<()> {
+        self.output.write_all(bytes)?;
+        self.crc = crc64(self.crc, bytes);
+        self.written += bytes.len();
+        shared.written.store(self.written, Ordering::Relaxed);
+        Ok(())
+    }
+    /// RDB output only: every 4 MiB written, flush, fdatasync and drop the written pages from
+    /// the page cache, so a long dump does not fill memory with it.
+    fn reclaim_if_due(&mut self) -> io::Result<()> {
+        if !self.rdb || self.written - self.reclaimed < 4 * 1024 * 1024 {
+            return Ok(());
+        }
+        self.output.flush()?;
+        self.output.get_ref().sync_data()?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: BufWriter still owns the open file descriptor. The advised
+            // range is nonnegative and was fully written and fdatasync'd above.
+            let _ = unsafe {
+                libc::posix_fadvise(
+                    self.output.get_ref().as_raw_fd(),
+                    self.reclaimed as i64,
+                    (self.written - self.reclaimed) as i64,
+                    libc::POSIX_FADV_DONTNEED,
+                )
+            };
+        }
+        self.reclaimed = self.written;
+        Ok(())
+    }
+}
+
+/// Writes one RDB record whose body the record produces piece by piece: the framing (optional
+/// expire, type byte, key) from the record's captured fields, then its body, each piece going
+/// straight into the buffered file and the CRC. Stops between two pieces when the snapshot has
+/// failed or been aborted. Gives the record's back-pressure charge back as it goes.
+fn write_streamed(
+    out: &mut Out,
+    shared: &Shared,
+    record: &dyn StreamedRecord,
+    est: usize,
+) -> io::Result<()> {
+    let key = record.key();
+    let mut head = Vec::with_capacity(key.len() + 20);
+    if let Some(ms) = record.expire() {
+        head.push(0xfc);
+        head.extend_from_slice(&ms.to_le_bytes());
+    }
+    head.push(record.type_byte());
+    rdb_length(&mut head, key.len());
+    head.extend_from_slice(key);
+    out.put(shared, &head)?;
+    let mut given = 0usize;
+    let mut pieces = 0usize;
+    let result = record.write_body(&mut |piece| {
+        #[cfg(feature = "test-hooks")]
+        while pieces > 0
+            && shared.hold_in_view.load(Ordering::Acquire)
+            && !shared.is_failed()
+            && !shared.aborted.load(Ordering::Acquire)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        pieces += 1;
+        if shared.is_failed() || shared.aborted.load(Ordering::Acquire) {
+            return Err(io::Error::other("snapshot aborted"));
+        }
+        out.put(shared, piece)?;
+        let give = piece.len().min(est - given);
+        given += give;
+        shared.view_est.fetch_sub(give, Ordering::Relaxed);
+        out.reclaim_if_due()
+    });
+    shared.view_est.fetch_sub(est - given, Ordering::Relaxed);
+    result
 }
 
 pub fn load(path: impl AsRef<Path>) -> io::Result<Vec<Record>> {
