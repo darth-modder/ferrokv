@@ -399,7 +399,9 @@ impl EntryPtr {
                 0
             };
         // The allocator's slack is free space for an expire field (object.c creation functions).
-        if !has_expire && size_class(min) >= min + 8 {
+        // A raw string also carries the 4-byte state word, which shares that slack.
+        let state = if enc == Encoding::Raw { STATE_BYTES } else { 0 };
+        if !has_expire && size_class(min + state) >= min + state + 8 {
             has_expire = true;
         }
         let size = base
@@ -411,7 +413,6 @@ impl EntryPtr {
             } else {
                 0
             };
-        let state = if enc == Encoding::Raw { STATE_BYTES } else { 0 };
         let layout = Layout::from_size_align(size + state, 8).expect("entry layout");
         // SAFETY: valid nonzero layout; failure is handled before dereference.
         let raw = unsafe { alloc(layout) };
@@ -636,8 +637,6 @@ impl EntryPtr {
             header.store((old & !(LRU_MASK << LRU_SHIFT)) | field, Ordering::Relaxed);
         }
     }
-    /// The SDS type and allocation size a raw value was grown to, when it is not the fresh
-    /// `sdsnewlen()` default.
     /// Bytes of the trailing state word: 4 for a raw string, none for any other entry.
     fn state_bytes(self) -> usize {
         if self.is_string() && self.encoding() == Encoding::Raw {
@@ -646,8 +645,10 @@ impl EntryPtr {
             0
         }
     }
+    /// The SDS type and allocation size a raw value was grown to, when it is not the fresh
+    /// `sdsnewlen()` default.
     pub fn sds_state(self) -> Option<SdsState> {
-        if self.encoding() == Encoding::Raw {
+        if self.state_bytes() != 0 {
             // SAFETY: a raw-string entry carries an initialized trailing state word at `size()`.
             let bits =
                 unsafe { ptr::read_unaligned(self.0.as_ptr().add(self.size()).cast::<u32>()) };
@@ -1082,6 +1083,46 @@ mod tests {
             raw.destroy();
             emb.destroy();
         }
+    }
+
+    /// Raw-string entries keep a 4-byte state word, which must share the allocator's slack with
+    /// the embedded expire field. For min sizes 60..90 the entry lands in Valkey's size class
+    /// whenever the word fits in that class, and never more than the word's own bytes above it.
+    #[test]
+    fn raw_string_entries_stay_in_valkeys_size_class_when_the_state_word_fits() {
+        let mut seen = 0;
+        for klen in 0..100usize {
+            let min = 16 + 1 + sds_size(klen, true);
+            if !(60..=90).contains(&min) {
+                continue;
+            }
+            seen += 1;
+            // Valkey: the slack of the allocation holds the expire field (object.c).
+            let vsize = if size_class(min) >= min + 8 { min + 8 } else { min };
+            let valkey = size_class(vsize);
+            let key = vec![b'k'; klen];
+            let spec = StringSpec {
+                kind: StrKind::Raw,
+                ..StringSpec::default()
+            };
+            let e = EntryPtr::create(&key, b"value", None, 0, spec);
+            let ours = size_class(e.size() + e.state_bytes());
+            if vsize + STATE_BYTES <= valkey {
+                assert_eq!(ours, valkey, "min {min}: the state word fits, same class");
+            } else {
+                assert!(ours <= size_class(vsize + STATE_BYTES), "min {min}");
+                assert!(ours >= valkey, "min {min}");
+            }
+            if cfg!(any(feature = "jemalloc", feature = "mimalloc")) {
+                let real = alloc_acct::usable_size(
+                    Layout::from_size_align(e.size() + e.state_bytes(), 8).unwrap(),
+                );
+                assert_eq!(real, ours, "min {min}");
+            }
+            // SAFETY: e is not referenced elsewhere.
+            unsafe { e.destroy() };
+        }
+        assert!(seen >= 25);
     }
 
     #[test]

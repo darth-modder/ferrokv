@@ -8,6 +8,8 @@ log="${1:?check.log}"; out="${2:-/dev/stdout}"
 tests=(
   blocked_clients_are_served_first_come_first_served
   a_pipelined_push_serves_before_the_next_command_runs
+  a_split_ziplist_allocates_about_its_blob_size
+  raw_string_entries_stay_in_valkeys_size_class_when_the_state_word_fits
   timeouts_fire_close_to_their_deadline_and_zero_blocks_forever
   client_unblock_times_out_or_errors_the_target
   blocking_commands_inside_multi_do_not_block
