@@ -10,6 +10,7 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 SUITE = REPO / "testkit/valkey-suite"
 VER = SUITE / "valkey-9.1.2"
 UNITS = ["unit/type/string", "unit/type/incr", "unit/expire", "unit/keyspace"]
+# unit/dump and integration/corrupt-dump run in their own invocations (see main).
 # The list files run in their own invocation: DEBUG tests are included (the server is started
 # with --enable-debug-command yes) and RESP3 tests are denied (HELLO 3 is not implemented).
 LIST_UNITS = ["unit/type/list", "unit/type/list-2", "unit/type/list-3"]
@@ -28,6 +29,28 @@ def evaluate(records, must, scope):
     mset = set(must)
     gained = [e for e in scope if e not in mset and outcomes.get(e) == "ok"]
     return regress, gained
+
+
+def run_corrupt_dump(ferro, tree, out, baseport, pr):
+    """Runs integration/corrupt-dump.tcl with FerroKV as the server under test."""
+    bindir = out / "ferro-bin"
+    bindir.mkdir(exist_ok=True)
+    for name in ("valkey-cli", "valkey-benchmark", "valkey-check-rdb", "valkey-check-aof"):
+        link = bindir / name
+        link.unlink(missing_ok=True)
+        link.symlink_to(tree / "src" / name)
+    wrapper = bindir / "valkey-server"
+    wrapper.write_text(f'#!/bin/sh\nexec python3 -I "{SUITE / "ferro-server-wrapper.py"}" "$@"\n')
+    wrapper.chmod(0o755)
+    dest = out / "tcl-corrupt-dump"
+    dest.mkdir(exist_ok=True)
+    env = dict(os.environ, FERRO_BIN=str(ferro), VALKEY_BIN_DIR=str(bindir))
+    cmd = ["timeout", "1500s", "./runtest", "--single", "integration/corrupt-dump", "--clients", "1",
+           "--baseport", str(baseport), "--portcount", "40", "--verbose", "--dump-logs",
+           "--skipfile", str(VER / "corrupt-dump-skipfile.txt")]
+    with (dest / "raw.log").open("wb") as o:
+        subprocess.run(cmd, cwd=tree, env=env, stdout=o, stderr=subprocess.STDOUT)
+    return pr.parse(dest / "raw.log")
 
 
 def main():
@@ -97,6 +120,23 @@ def main():
             print("TCL GATE FAIL: no raw.log for unit/multi")
             return 1
         records += pr.parse(raw3)
+        # unit/dump against the same server (DEBUG set-skip-checksum-validation and
+        # rdb-version-check are implemented); its skipfile holds the tests of features FerroKV
+        # lacks (RESTORE IDLETIME/FREQ, expired RESTORE propagation, streams).
+        dest4 = out / "tcl-dump"
+        cmd4 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest4),
+                "--single", "unit/dump", "--clients", "1", "--skipfile", str(VER / "dump-skipfile.txt")]
+        with (out / "driver-dump.log").open("wb") as o:
+            subprocess.run(cmd4, env=env, stdout=o, stderr=subprocess.STDOUT)
+        raw4 = dest4 / "raw.log"
+        if not raw4.exists():
+            print("TCL GATE FAIL: no raw.log for unit/dump")
+            return 1
+        records += pr.parse(raw4)
+        # integration/corrupt-dump starts its own servers (tag external:skip), so it runs
+        # through the runner directly with src/valkey-server replaced by a wrapper that starts
+        # FerroKV; its skipfile holds the hash, set, zset and stream payload tests.
+        records += run_corrupt_dump(ferro, tree, out, port + 100, pr)
         regress, gained = evaluate(records, must, scope)
         for e, r in regress:
             print(f"TCL GATE REGRESSION: {r}\t{e[0]}\t{e[1]}\t{e[2]}")

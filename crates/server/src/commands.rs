@@ -85,6 +85,7 @@ impl Server {
                 (b"rdbcompression".to_vec(), b"no".to_vec()),
                 (b"rdbchecksum".to_vec(), b"yes".to_vec()),
                 (b"rdb-version-check".to_vec(), b"strict".to_vec()),
+                (b"loglevel".to_vec(), b"notice".to_vec()),
                 (b"snapshot-slice-us".to_vec(), b"20".to_vec()),
                 (b"snapshot-clone-max-bytes".to_vec(), b"65536".to_vec()),
                 (b"snapshot-min-duty-pct".to_vec(), b"5".to_vec()),
@@ -2891,6 +2892,13 @@ impl Server {
             // port of valkey-9.1.2 cluster.c:restoreCommand (rdbLoadObject)
             match rdb_load::load_dump_object(object_data) {
                 Ok(rdb_load::Loaded::List(object)) => loaded_object = Some(object),
+                Err(rdb_load::LoadError::Failed(message)) => {
+                    // port of valkey-9.1.2 rdb.c:rdbReportError (RESTORE context: logged at verbose)
+                    self.log_verbose(&format!(
+                        "Internal error in RDB reading offset 0, function at rdb.c -> {message}"
+                    ));
+                    return err(b"ERR Bad data format");
+                }
                 _ => return err(b"ERR Bad data format"),
             }
             (Vec::new(), None)
@@ -3285,6 +3293,13 @@ impl Server {
             integer(257)
         } else {
             array(&[])
+        }
+    }
+    /// `serverLog(LL_VERBOSE, ...)`: printed when `loglevel` is `verbose` or `debug`.
+    fn log_verbose(&self, message: &str) {
+        let level = self.config.get(b"loglevel".as_slice());
+        if level.is_some_and(|v| eq(v, b"verbose") || eq(v, b"debug")) {
+            eprintln!("{}:M {}", std::process::id(), message);
         }
     }
     // port of valkey-9.1.2 debug.c:debugCommand

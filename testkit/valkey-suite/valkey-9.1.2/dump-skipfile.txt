@@ -1,0 +1,5 @@
+RESTORE with ABSTTL in the past
+RESTORE can set LRU
+RESTORE can set LFU
+RESTORE should not store key that are already expired, with REPLACE will propagate it as DEL or UNLINK
+RESTORE rejects stream with shared NACK across consumers
