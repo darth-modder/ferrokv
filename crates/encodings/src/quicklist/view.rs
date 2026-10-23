@@ -136,6 +136,18 @@ pub struct Orphan {
 }
 
 static ORPHAN_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Orphans ever built and ever freed, process wide: a cold-path pair of relaxed counters that
+/// lets a multi-threaded test check "freed exactly once" (created == freed once the dust settles).
+static ORPHANS_CREATED: AtomicUsize = AtomicUsize::new(0);
+static ORPHANS_FREED: AtomicUsize = AtomicUsize::new(0);
+
+/// (created, freed) orphan counts of the whole process.
+pub fn orphan_totals() -> (usize, usize) {
+    (
+        ORPHANS_CREATED.load(Ordering::Relaxed),
+        ORPHANS_FREED.load(Ordering::Relaxed),
+    )
+}
 static ORPHAN_PEAK: AtomicUsize = AtomicUsize::new(0);
 
 /// Bytes of orphans currently held by view slots, process wide (INFO `snapshot_orphan_bytes`).
@@ -162,6 +174,7 @@ impl Orphan {
     /// writing; `bytes` is what the live list had charged for it.
     pub(super) unsafe fn new(ptr: *mut u8, kind: OrphanKind, bytes: usize) -> Orphan {
         let _ = STATS.try_with(|s| s.set((s.get().0 + 1, s.get().1)));
+        ORPHANS_CREATED.fetch_add(1, Ordering::Relaxed);
         Orphan {
             ptr,
             kind,
@@ -188,6 +201,7 @@ impl Drop for Orphan {
             ORPHAN_BYTES.fetch_sub(self.bytes, Ordering::Relaxed);
         }
         let _ = STATS.try_with(|s| s.set((s.get().0, s.get().1 + 1)));
+        ORPHANS_FREED.fetch_add(1, Ordering::Relaxed);
     }
 }
 

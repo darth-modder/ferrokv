@@ -1072,3 +1072,6 @@ pub fn spawn(
         thread: Some(thread),
     })
 }
+
+#[cfg(test)]
+mod view_abort_tests;
