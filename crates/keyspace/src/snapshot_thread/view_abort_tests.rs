@@ -180,8 +180,11 @@ fn miri_abort_and_wait_frees_the_views_of_an_exited_reader() {
         control.abort_and_wait();
         let _ = tx.send(());
     });
-    rx.recv_timeout(std::time::Duration::from_secs(20))
-        .expect("abort_and_wait did not return with a view queued and the reader gone");
+    if rx.recv_timeout(std::time::Duration::from_secs(20)).is_err() {
+        // Unwinding would run Db::drop, which calls the same function and would hang too.
+        std::mem::forget(f);
+        panic!("abort_and_wait did not return with a view queued and the reader gone");
+    }
     waiter.join().unwrap();
     f.db.abort_thread_snapshot();
     assert_eq!(f.control.open_views(), 0);
@@ -442,6 +445,9 @@ fn a_view_is_counted_open_until_its_orphans_are_freed() {
     let mut f = fixture(2000, false);
     let _view = f.db.start_thread_snapshot(f.control.clone());
     let open = f.open_counter();
+    // No reader exists: say so, or a retire charged past the limit would wait for it forever
+    // (a regression must fail an assertion, not hang).
+    f.control.reader_exited.store(true, Ordering::Release);
     push_all(&mut f.db, b"a", &[vec![b'h'; 300]], End::Head);
     assert!(f.db.delete(b"a")); // every leaf of the viewed list becomes an orphan
     assert!(
