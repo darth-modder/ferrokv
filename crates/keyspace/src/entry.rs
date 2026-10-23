@@ -523,6 +523,13 @@ impl EntryPtr {
         let p = unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) };
         NonNull::new(p).expect("non-string entry with a null value pointer")
     }
+    /// As [`value_ptr`](Self::value_ptr), `None` for a detached shell.
+    #[cfg(feature = "snapshot-thread")]
+    pub fn value_ptr_opt(self) -> Option<NonNull<u8>> {
+        debug_assert!(!self.is_string());
+        // SAFETY: a non-string entry stores its value pointer in the word at offset 8.
+        NonNull::new(unsafe { ptr::read_unaligned(self.0.as_ptr().add(8).cast::<*mut u8>()) })
+    }
     /// Takes the value object out of a non-string entry, leaving a null pointer, so that the
     /// entry shell can be rebuilt around it (adding an expire slot) and the old shell freed or
     /// retired without freeing the value. The detached shell must not be read as an object.

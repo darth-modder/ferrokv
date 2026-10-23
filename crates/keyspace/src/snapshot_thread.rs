@@ -1,5 +1,6 @@
 //! Concurrent string snapshot traversal. All raw-pointer ownership stays in keyspace.
 use crate::entry::{Claim, EntryPtr};
+use crate::list::{self, ListView};
 use crate::snapshot_stream;
 use crate::table::SnapshotView;
 use crate::{BlobFormat, SnapshotSink};
@@ -26,6 +27,18 @@ impl Drop for SyncTimer<'_> {
         self.0
             .fetch_max(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
+}
+
+/// Who calls [`ThreadControl::record_entry`], which decides what a large quicklist does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Role {
+    /// The reader walking the tables: serialises a view of the list outside the claim.
+    Reader,
+    /// The executor, before a write: attaches the view and hands it to the reader.
+    Executor,
+    /// The reader, for an entry the executor retired: nobody else can touch it, so it is
+    /// serialised directly.
+    Retired,
 }
 
 /// What [`ThreadControl::record_entry`] did.
@@ -65,6 +78,13 @@ struct ClaimGuard<'a> {
 impl ClaimGuard<'_> {
     /// Marks the value `version := epoch` and clears the claim while the caller still holds
     /// the sink lock, then wakes an executor waiting on this value.
+    /// As [`ClaimGuard::finish`] for a claim whose value is not recorded in the sink here (a
+    /// spine view, ADR-0008): marks `version := epoch` and clears the claim.
+    fn finish_unlocked(mut self, epoch: u32) {
+        self.entry.finish_claim(epoch);
+        self.armed = false;
+        self.control.wake_all();
+    }
     fn finish(mut self, epoch: u32, sink: std::sync::MutexGuard<'_, Box<dyn SnapshotSink + Send>>) {
         self.entry.finish_claim(epoch);
         self.armed = false;
@@ -124,10 +144,16 @@ impl Drop for PendingDrain<'_> {
 struct RetireQueue {
     pending: VecDeque<Retired>,
     done: VecDeque<Retired>,
+    /// Spine views the executor attached (ADR-0008) and the reader has not yet serialised.
+    /// I7: a value with `version >= epoch` is in the stream or in here.
+    views: VecDeque<ListView>,
+    /// Set by the reader when it has made its final drain: a view pushed later is refused and
+    /// freed by the pusher.
+    closed: bool,
 }
 impl RetireQueue {
     fn is_empty(&self) -> bool {
-        self.pending.is_empty() && self.done.is_empty()
+        self.pending.is_empty() && self.done.is_empty() && self.views.is_empty()
     }
 }
 
@@ -164,6 +190,9 @@ pub struct ThreadControl {
     clone_max: usize,
     format: BlobFormat,
     sink: Mutex<Box<dyn SnapshotSink + Send>>,
+    /// Views of this snapshot that are not yet freed (queued, or being serialised).
+    open_views: Arc<AtomicUsize>,
+    views_attached: AtomicUsize,
     abort: AtomicBool,
     scan_done: AtomicBool,
     reader_exited: AtomicBool,
@@ -225,6 +254,7 @@ impl ThreadControl {
         clone_max: usize,
     ) -> Arc<Self> {
         let format = sink.blob_format();
+        encodings::quicklist::reset_orphan_bytes_peak();
         Arc::new(Self {
             limit,
             clone_max,
@@ -236,6 +266,8 @@ impl ThreadControl {
             uncharged_bytes: AtomicUsize::new(0),
             uncharged_peak_bytes: AtomicUsize::new(0),
             sink: Mutex::new(sink),
+            open_views: Arc::new(AtomicUsize::new(0)),
+            views_attached: AtomicUsize::new(0),
             abort: AtomicBool::new(false),
             scan_done: AtomicBool::new(false),
             reader_exited: AtomicBool::new(false),
@@ -311,6 +343,108 @@ impl ThreadControl {
         while !self.is_scan_done() {
             queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
+        // Never go on (and so never open a new snapshot) while an earlier slot is open: the
+        // aborted reader frees its views at its next drain; if it is gone, free them here.
+        while self.open_views.load(Ordering::Acquire) != 0 {
+            if self.reader_exited.load(Ordering::Acquire) {
+                let views = std::mem::take(&mut queue.views);
+                drop(queue);
+                drop(views);
+                break;
+            }
+            queue = self
+                .wake
+                .wait_timeout(queue, std::time::Duration::from_millis(1))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// Spine views attached so far in this snapshot.
+    pub fn views_attached(&self) -> usize {
+        self.views_attached.load(Ordering::Relaxed)
+    }
+
+    /// Views of this snapshot not yet freed.
+    pub fn open_views(&self) -> usize {
+        self.open_views.load(Ordering::Acquire)
+    }
+
+    /// Hands a view to the reader (I7). `Err` gives it back when the reader has already made
+    /// its final drain (the snapshot was aborted or failed): the caller drops it, which frees
+    /// the slot and its orphans.
+    fn push_view(&self, view: ListView) -> Result<(), ListView> {
+        let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.closed {
+            return Err(view);
+        }
+        queue.views.push_back(view);
+        fence(Ordering::SeqCst);
+        if self.waiters.load(Ordering::Relaxed) != 0 {
+            self.wake.notify_all();
+        }
+        Ok(())
+    }
+
+    /// Serialises a view from its spine copy, outside every lock, and appends it. The view is
+    /// freed (its orphans with it) after the sink lock is released.
+    fn emit_view(&self, view: ListView) -> Recorded {
+        if self.is_aborted() {
+            return Recorded::Failed;
+        }
+        let encoded = list::encode_view(self.format, &view);
+        let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        if sink.failed() {
+            drop(sink);
+            self.request_abort();
+            return Recorded::Failed;
+        }
+        sink.record_encoded(view.db, &view.key, view.expire, encoded);
+        drop(sink);
+        drop(view);
+        Recorded::ByCaller
+    }
+
+    /// The large-quicklist branch of `record_entry` (ADR-0008), with the claim held: copy the
+    /// spine, open the slot and tag the list, then `finish_claim` (the only thing a Busy
+    /// executor waits for).
+    fn record_view(
+        &self,
+        guard: ClaimGuard<'_>,
+        entry: EntryPtr,
+        db: u32,
+        epoch: u32,
+        role: Role,
+    ) -> Recorded {
+        if role == Role::Reader {
+            let failed = self.sink.lock().unwrap_or_else(|e| e.into_inner()).failed();
+            if failed {
+                self.request_abort();
+                return Recorded::Failed; // the guard releases the claim
+            }
+        }
+        // SAFETY: the claim is ours and the version is below the epoch: the value is frozen
+        // and nobody writes it until `finish_claim`.
+        let view = unsafe {
+            list::attach_view(
+                entry.value_ptr(),
+                entry.key(),
+                entry.expire(),
+                db,
+                &self.open_views,
+            )
+        };
+        self.views_attached.fetch_add(1, Ordering::Relaxed);
+        guard.finish_unlocked(epoch);
+        if role == Role::Reader {
+            return self.emit_view(view);
+        }
+        // SAFETY: the executor owns the (now visited) list.
+        unsafe { list::mark_list(entry.value_ptr()) };
+        if let Err(view) = self.push_view(view) {
+            drop(view);
+        }
+        Recorded::ByCaller
     }
 
     pub fn stop(&self) {
@@ -402,7 +536,7 @@ impl ThreadControl {
         let started = std::time::Instant::now();
         #[cfg(test)]
         let _timer = SyncTimer(&self.max_sync_ns, started);
-        if self.record_entry(entry, db, epoch, true) == Recorded::ByCaller {
+        if self.record_entry(entry, db, epoch, Role::Executor) == Recorded::ByCaller {
             self.sync_records.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -412,7 +546,7 @@ impl ThreadControl {
     /// the caller may mutate it. `false` means the snapshot failed and is being aborted.
     /// Waits only for this one value if the reader is serialising it.
     pub(crate) fn record_for_write(&self, entry: EntryPtr, db: u32, epoch: u32) -> bool {
-        self.record_entry(entry, db, epoch, true) != Recorded::Failed
+        self.record_entry(entry, db, epoch, Role::Executor) != Recorded::Failed
     }
 
     /// Serialises an unvisited value into the sink exactly once (ADR-0007 section 3).
@@ -430,7 +564,8 @@ impl ThreadControl {
     /// Either way the claimant then marks `version := epoch` and clears the claim in one
     /// release CAS. A loser that is the reader skips the value, which its claimant will
     /// finish; a loser that is the executor (`wait_busy`) waits for that one value.
-    fn record_entry(&self, entry: EntryPtr, db: u32, epoch: u32, wait_busy: bool) -> Recorded {
+    fn record_entry(&self, entry: EntryPtr, db: u32, epoch: u32, role: Role) -> Recorded {
+        let wait_busy = role == Role::Executor;
         loop {
             match entry.try_claim(epoch) {
                 Claim::Won => break,
@@ -452,7 +587,14 @@ impl ThreadControl {
         // nobody mutates or finishes the value until we do: an executor write waits on the
         // claim (objects) or replaces the entry (strings, small objects), and only the
         // reader frees retired entries.
-        if entry.allocation_bytes() <= self.clone_max {
+        let bytes = entry.allocation_bytes();
+        if bytes > self.clone_max
+            && role != Role::Retired
+            && list::is_quicklist(entry.obj_type(), entry.encoding())
+        {
+            return self.record_view(guard, entry, db, epoch, role);
+        }
+        if bytes <= self.clone_max {
             let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
             if sink.failed() {
                 drop(sink);
@@ -539,7 +681,11 @@ impl ThreadControl {
     }
 
     fn serialize(&self, entry: EntryPtr, db: u32, epoch: u32) {
-        self.record_entry(entry, db, epoch, false);
+        self.record_entry(entry, db, epoch, Role::Reader);
+    }
+
+    fn serialize_retired(&self, entry: EntryPtr, db: u32, epoch: u32) {
+        self.record_entry(entry, db, epoch, Role::Retired);
     }
 
     /// Frees retired entries whose preimage is already in the stream, without waiting
@@ -644,12 +790,40 @@ impl ThreadControl {
         // of the batch before the reader can block on an unvisited one behind them. Taking
         // `pending` first would hide `done` bytes from `free_recorded` while the drain
         // waits on the output (review 4).
-        let batch = {
+        let (views, done, pending) = {
             let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-            let mut batch = std::mem::take(&mut queue.done);
-            batch.append(&mut queue.pending);
-            batch
+            (
+                std::mem::take(&mut queue.views),
+                std::mem::take(&mut queue.done),
+                std::mem::take(&mut queue.pending),
+            )
         };
+        // Free `done` before any view is serialised: a view encode takes tens of ms for a
+        // large list, and an executor in `wait_below_limit` waits for these bytes (review 2b H1).
+        let mut done = PendingDrain {
+            control: self,
+            batch: done,
+        };
+        while done.batch.front().is_some() {
+            if let Some((prev, bytes)) = done.release_front()
+                && prev >= self.limit
+                && prev - bytes < self.limit
+            {
+                self.wake_all();
+            }
+        }
+        drop(done);
+        // Views next: serialising one frees its slot, so a retired list that shares leaves
+        // with it is later destroyed without orphaning them. A panic drops the rest.
+        for view in views {
+            if self.is_aborted() {
+                drop(view);
+                continue;
+            }
+            self.wait_output(&mut VecDeque::new());
+            self.emit_view(view);
+        }
+        let batch = pending;
         // If serialization panics, the guard still owns the unprocessed entries and frees
         // them while unwinding (the reader is dying, so nothing reads them again).
         let mut pending = PendingDrain {
@@ -663,7 +837,7 @@ impl ThreadControl {
             if entry.version() < epoch && !self.is_aborted() {
                 self.wait_output(&mut VecDeque::new());
                 if !self.is_aborted() {
-                    self.serialize(entry, db, epoch);
+                    self.serialize_retired(entry, db, epoch);
                 }
             }
             #[cfg(test)]
@@ -703,6 +877,8 @@ impl Drop for ThreadControl {
         // here; the last Arc drops only after the reader has exited and every Db has
         // ended access, so this is the final owner cleanup path.
         let queue = self.retired.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Slots of views the reader never drained (a panic, or pushed after it left).
+        queue.views.clear();
         for item in queue.pending.drain(..).chain(queue.done.drain(..)) {
             // SAFETY: retired entries are absent from both indexes, and the reader
             // thread no longer exists when the final ThreadControl Arc is dropped.
@@ -727,6 +903,14 @@ impl Drop for ReaderExit {
                 control.finish_sink();
             }));
         }
+        // I7: close the queue; a view pushed later is refused and freed by its pusher. The
+        // normal path closed it already, a panic leaves views here.
+        let views = {
+            let mut queue = control.retired.lock().unwrap_or_else(|e| e.into_inner());
+            queue.closed = true;
+            std::mem::take(&mut queue.views)
+        };
+        drop(views);
         control.scan_done.store(true, Ordering::Release);
         control.reader_exited.store(true, Ordering::Release);
         control.wake_all();
@@ -868,7 +1052,19 @@ pub fn spawn(
                     );
                 }
             }
-            reader_control.drain();
+            // I7: leave only when a final drain found the queue and `views` empty, and close
+            // the queue in the same critical section, so a late view is refused, never lost.
+            loop {
+                reader_control.drain();
+                let mut queue = reader_control
+                    .retired
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if queue.is_empty() {
+                    queue.closed = true;
+                    break;
+                }
+            }
             reader_control.finish_sink();
         })?;
     Ok(ThreadHandle {
@@ -876,3 +1072,6 @@ pub fn spawn(
         thread: Some(thread),
     })
 }
+
+#[cfg(test)]
+mod view_abort_tests;

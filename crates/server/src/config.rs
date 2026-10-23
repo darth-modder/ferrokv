@@ -117,6 +117,14 @@ const DEFS: &[Def] = &[
         kind: Kind::Int(0, i64::MAX),
         immutable: false,
     },
+    // Valkey's hidden DEBUG_CONFIG of the same name: microseconds the snapshot writer sleeps per
+    // saved key. Used by the big-list latency harness to model a slow disk.
+    Def {
+        name: "rdb-key-save-delay",
+        alias: None,
+        kind: Kind::Int(0, i64::MAX),
+        immutable: false,
+    },
     Def {
         name: "snapshot-min-duty-pct",
         alias: None,
@@ -557,6 +565,14 @@ impl Server {
             .and_then(|v| i64v(v))
         {
             self.snapshot_slice_us = slice as u64;
+        }
+        if let Some(delay) = self
+            .config
+            .get(b"rdb-key-save-delay".as_slice())
+            .and_then(|v| i64v(v))
+        {
+            keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US
+                .store(delay as u64, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(pct) = self
             .config

@@ -1457,41 +1457,37 @@ pub unsafe fn lp_batch_delete(lp: *mut u8, ps: &[*mut u8]) -> *mut u8 {
     }
 }
 
-/// Port of valkey-9.1.2 listpack.c:lpMerge. Appends the smaller listpack into the larger one
-/// (by exact realloc), frees the other, nulls its slot and returns the merged listpack.
-pub unsafe fn lp_merge(first: *mut *mut u8, second: *mut *mut u8) -> *mut u8 {
-    // port of valkey-9.1.2 listpack.c:lpMerge
-    // SAFETY: both slots, when non-null, hold distinct live listpacks.
+/// Which listpack `lp_merge` keeps: the larger one (`first` on a tie).
+pub unsafe fn lp_merge_keeps_first(first: *mut u8, second: *mut u8) -> bool {
+    // SAFETY: both are live listpacks.
+    unsafe { lp_bytes(first) >= lp_bytes(second) }
+}
+
+/// The merge of `lp_merge` without the free: appends `source` to `target` (when `source_is_first`
+/// is false) or prepends it (when true), growing `target` by exact realloc, and returns the
+/// merged listpack (null on failure, `target` then still valid). `source` is only read, so it
+/// may be a shared leaf that the caller releases afterwards instead of freeing.
+///
+/// # Safety
+/// `target` and `source` are distinct live listpacks, and `target` is the larger one.
+pub unsafe fn lp_merge_into(target: *mut u8, source: *const u8, source_is_first: bool) -> *mut u8 {
+    // SAFETY: by the contract.
     unsafe {
-        if first.is_null() || (*first).is_null() || second.is_null() || (*second).is_null() {
-            return ptr::null_mut();
-        }
-        if *first == *second {
-            return ptr::null_mut();
-        }
-        let first_bytes = lp_bytes(*first);
-        let first_len = lp_length(*first);
-        let second_bytes = lp_bytes(*second);
-        let second_len = lp_length(*second);
-
-        let append = first_bytes >= second_bytes;
-        let (target, target_bytes, source, source_bytes) = if append {
-            (*first, first_bytes, *second, second_bytes)
-        } else {
-            (*second, second_bytes, *first, first_bytes)
-        };
-
-        let lpbytes = first_bytes as u64 + second_bytes as u64 - LP_HDR_SIZE as u64 - 1;
+        let source = source as *mut u8;
+        let target_bytes = lp_bytes(target);
+        let target_len = lp_length(target);
+        let source_bytes = lp_bytes(source);
+        let source_len = lp_length(source);
+        let lpbytes = target_bytes as u64 + source_bytes as u64 - LP_HDR_SIZE as u64 - 1;
         assert!(lpbytes < u32::MAX as u64);
-        let mut lplength = first_len + second_len;
-        lplength = lplength.min(u16::MAX as usize);
+        let lplength = (target_len + source_len).min(u16::MAX as usize);
 
         let usable = lp_malloc_size_hint(target, target_bytes);
         let target = lp_realloc(target, usable, lpbytes as usize);
         if target.is_null() {
             return target;
         }
-        if append {
+        if !source_is_first {
             ptr::copy_nonoverlapping(
                 source.add(LP_HDR_SIZE),
                 target.add(target_bytes - 1),
@@ -1507,16 +1503,42 @@ pub unsafe fn lp_merge(first: *mut *mut u8, second: *mut *mut u8) -> *mut u8 {
         }
         set_num_elements(target, lplength as u32);
         set_total_bytes(target, lpbytes as u32);
+        target
+    }
+}
+
+/// Port of valkey-9.1.2 listpack.c:lpMerge. Appends the smaller listpack into the larger one
+/// (by exact realloc), frees the other, nulls its slot and returns the merged listpack.
+pub unsafe fn lp_merge(first: *mut *mut u8, second: *mut *mut u8) -> *mut u8 {
+    // port of valkey-9.1.2 listpack.c:lpMerge
+    // SAFETY: both slots, when non-null, hold distinct live listpacks.
+    unsafe {
+        if first.is_null() || (*first).is_null() || second.is_null() || (*second).is_null() {
+            return ptr::null_mut();
+        }
+        if *first == *second {
+            return ptr::null_mut();
+        }
+        let append = lp_merge_keeps_first(*first, *second);
+        let (target, source) = if append {
+            (*first, *second)
+        } else {
+            (*second, *first)
+        };
+        let merged = lp_merge_into(target, source, !append);
+        if merged.is_null() {
+            return merged;
+        }
         if append {
             lp_free(*second);
             *second = ptr::null_mut();
-            *first = target;
+            *first = merged;
         } else {
             lp_free(*first);
             *first = ptr::null_mut();
-            *second = target;
+            *second = merged;
         }
-        target
+        merged
     }
 }
 

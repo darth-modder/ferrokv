@@ -845,6 +845,197 @@ proptest! {
     }
 }
 
+// ------------------------------------------------------------------ spine views (ADR-0008)
+
+fn view_nodes(v: &rq::ViewSlot) -> Vec<NodeInfo> {
+    // SAFETY: the view's slot is finished only after this read.
+    unsafe { v.nodes() }
+        .map(|n| {
+            let (recompress, _attempted, dont_compress) = n.flags();
+            NodeInfo {
+                plain: n.container() == rq::Container::Plain,
+                lzf: n.encoding() == rq::NodeEncoding::Lzf,
+                count: n.count(),
+                sz: n.sz(),
+                recompress,
+                dont_compress,
+                bytes: n.stored().to_vec(),
+            }
+        })
+        .collect()
+}
+
+struct AttachedView {
+    slot: rq::ViewSlot,
+    /// The C list's nodes at attach time: the pre-image.
+    pre: Vec<NodeInfo>,
+    /// Entries of the C list at attach time, as logical content.
+    pre_content: Vec<Vec<u8>>,
+}
+
+/// Runs `ops` against the pair; a view is attached after `attach_at` ops (the spine is copied,
+/// the tag stored and the list marked) and checked after `finish_at` more ops, optionally
+/// after the live list was dropped. The view must equal the C list as it was at attach time,
+/// every view entry must be live or an orphan, `check_invariants` must hold throughout, and
+/// orphans created must equal orphans freed. `attach_at >= ops.len()` attaches nothing.
+fn run_ops_with_view(
+    fill: i32,
+    compress: i32,
+    ops: &[Op],
+    attach_at: usize,
+    finish_at: usize,
+    drop_live_first: bool,
+) {
+    let _g = guard();
+    let stats0 = rq::orphan_stats();
+    let mut pair = Pair::new(fill, compress);
+    let mut view: Option<AttachedView> = None;
+    let mut done = false;
+    for (i, op) in ops.iter().enumerate() {
+        if i == attach_at && view.is_none() {
+            let slot = rq::ViewSlot::open(pair.r.view_spine());
+            pair.r.set_view_tag(slot.tag());
+            pair.r.ensure_marked();
+            view = Some(AttachedView {
+                slot,
+                pre: c_nodes(pair.c),
+                pre_content: c_content(pair.c),
+            });
+        }
+        pair.apply(op);
+        pair.verify(true, &format!("op {i} {:?}", short(op)));
+        if view.is_some() && !done && i >= finish_at.max(attach_at) {
+            done = true;
+            finish_view(&mut pair, view.take().unwrap(), drop_live_first);
+            if drop_live_first {
+                break; // the live list is gone; the C list is not compared any further
+            }
+        }
+    }
+    if let Some(v) = view.take() {
+        finish_view(&mut pair, v, drop_live_first);
+    }
+    drop(pair);
+    let stats1 = rq::orphan_stats();
+    assert_eq!(
+        stats1.0 - stats0.0,
+        stats1.1 - stats0.1,
+        "orphans created != orphans freed"
+    );
+    set_threshold(0);
+}
+
+fn finish_view(pair: &mut Pair, v: AttachedView, drop_live_first: bool) {
+    // The view bytes equal the pre-image: the C list as it was at attach time.
+    assert_eq!(view_nodes(&v.slot), v.pre, "view != pre-image");
+    let orphans = v.slot.orphan_addrs();
+    let live = if drop_live_first {
+        // The keyspace marks before dropping; the Drop backstop would do it too.
+        pair.r.ensure_marked();
+        drop(std::mem::replace(&mut pair.r, Quicklist::create()));
+        let after = v.slot.orphan_addrs();
+        // everything the live list still held (and had not copied) became an orphan
+        assert!(after.len() >= orphans.len());
+        for e in v.slot.spine().entry_addrs() {
+            assert!(after.contains(&e), "an entry of the dropped list was freed");
+        }
+        assert_eq!(view_nodes(&v.slot), v.pre, "view != pre-image after drop");
+        after
+    } else {
+        pair.r.check_invariants();
+        let live = pair.r.entry_addrs();
+        for e in v.slot.spine().entry_addrs() {
+            assert!(
+                live.contains(&e) || orphans.contains(&e),
+                "a view entry is neither live nor an orphan"
+            );
+        }
+        orphans
+    };
+    for o in &live {
+        assert!(
+            v.slot.spine().entry_addrs().contains(o),
+            "an orphan the view does not reference"
+        );
+    }
+    // the logical content of the view equals the C list's at attach time
+    let mut content = vec![];
+    for n in unsafe { v.slot.nodes() } {
+        let mut scratch = rq::Scratch::new();
+        let bytes = n.contents(&mut scratch).to_vec();
+        if n.container() == rq::Container::Plain {
+            content.push(bytes);
+        } else {
+            // SAFETY: `bytes` is a complete listpack.
+            unsafe {
+                let base = bytes.as_ptr() as *mut u8;
+                let mut p = lp::lp_first(base);
+                while !p.is_null() {
+                    content.push(vbytes(lp::lp_value(p)));
+                    p = lp::lp_next(base, p);
+                }
+            }
+        }
+    }
+    assert_eq!(content, v.pre_content, "view content != pre-image content");
+    drop(v.slot.finish());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: cases(), failure_persistence: None, .. ProptestConfig::default() })]
+
+    /// A view attached at a random point and read at a random later point is the pre-image,
+    /// no compression.
+    #[test]
+    fn views_attached_at_random_points_without_compression(
+        fill in fill_strategy(),
+        ops in proptest::collection::vec(op_strategy(), 1..80),
+        attach_at in 0usize..80,
+        finish_after in 0usize..80,
+        drop_live_first in any::<bool>(),
+    ) {
+        run_ops_with_view(fill, 0, &ops, attach_at, attach_at + finish_after, drop_live_first);
+    }
+
+    /// The same with compress depth 1..3 (LZF nodes are released, never copied).
+    #[test]
+    fn views_attached_at_random_points_with_compression(
+        fill in fill_strategy(),
+        depth in 1i32..4,
+        ops in proptest::collection::vec(op_strategy(), 1..100),
+        attach_at in 0usize..100,
+        finish_after in 0usize..100,
+        drop_live_first in any::<bool>(),
+    ) {
+        run_ops_with_view(fill, depth, &ops, attach_at, attach_at + finish_after, drop_live_first);
+    }
+
+}
+
+proptest! {
+    // Values of 9-20 KB make each case slow: an eighth of the cases.
+    #![proptest_config(ProptestConfig { cases: (cases() / 8).max(8), failure_persistence: None, .. ProptestConfig::default() })]
+
+    /// Fills -2 and -5 at depth 0 and 1 with plain-node-sized values and longer sequences.
+    #[test]
+    fn views_on_fill_minus_2_and_minus_5_with_plain_nodes(
+        fill in prop_oneof![Just(-2), Just(-5)],
+        depth in 0i32..2,
+        ops in proptest::collection::vec(
+            prop_oneof![
+                4 => (any::<u64>(), 9000usize..20000).prop_map(|(s, l)| Op::PushTail(compressible(s, l))),
+                2 => (any::<u64>(), 9000usize..20000).prop_map(|(s, l)| Op::PushHead(compressible(s, l))),
+                8 => op_strategy(),
+            ],
+            20..120,
+        ),
+        attach_at in 0usize..120,
+        finish_after in 0usize..120,
+    ) {
+        run_ops_with_view(fill, depth, &ops, attach_at, attach_at + finish_after, false);
+    }
+}
+
 // ------------------------------------------------------------------ deterministic checks
 
 #[test]

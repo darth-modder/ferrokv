@@ -15,6 +15,8 @@ mod table;
 #[cfg(test)]
 mod test_value;
 mod value;
+#[cfg(all(test, feature = "snapshot-thread"))]
+mod view_lifecycle_tests;
 use entry::StringSpec;
 pub use entry::{
     Encoding, ObjType, RawValue, SdsState, StrKind, lru_clock, no_touch, set_lru_clock,
@@ -160,6 +162,10 @@ pub struct Db {
     snapshot: Option<Snapshot>,
     #[cfg(feature = "snapshot-thread")]
     thread_snapshot: Option<ThreadSnapshot>,
+    /// The control of the previous thread snapshot: a new one opens only after every view
+    /// slot of the old one is done (ADR-0008).
+    #[cfg(feature = "snapshot-thread")]
+    last_control: Option<std::sync::Weak<snapshot_thread::ThreadControl>>,
     entry_bytes: usize,
 }
 
@@ -177,6 +183,8 @@ impl Db {
             snapshot: None,
             #[cfg(feature = "snapshot-thread")]
             thread_snapshot: None,
+            #[cfg(feature = "snapshot-thread")]
+            last_control: None,
             entry_bytes: 0,
         }
     }
@@ -221,6 +229,14 @@ impl Db {
         control: Arc<snapshot_thread::ThreadControl>,
     ) -> snapshot_thread::ThreadDbView {
         assert!(self.snapshot.is_none() && self.thread_snapshot.is_none());
+        if let Some(old) = self.last_control.take().and_then(|w| w.upgrade()) {
+            assert_eq!(
+                old.open_views(),
+                0,
+                "a new snapshot opened while a view slot of the previous one is still open"
+            );
+        }
+        self.last_control = Some(Arc::downgrade(&control));
         self.epoch = (self.epoch + 1) & ((1 << 29) - 1);
         if self.epoch == 0 {
             self.keys.for_each(|e| e.set_version(0));
@@ -438,8 +454,18 @@ impl Db {
             // A deletion or overwrite: the pre-image is not charged against the limit while
             // it is unvisited, so this never waits behind a large value.
             let recorded = old.version() >= epoch;
+            // A visited list whose view is still open: drop the value here (O(nodes), the
+            // shared leaves become orphans) and retire only the shell, so the retire limit
+            // is not charged with a value the reader would free behind the view encode.
+            let retire_bytes = if recorded && list::drop_viewed_quicklist(old) {
+                old.allocation_bytes()
+            } else {
+                bytes
+            };
             self.keys
-                .remove_with(key, |entry| control.retire(entry, bytes, false, db, epoch))
+                .remove_with(key, |entry| {
+                    control.retire(entry, retire_bytes, false, db, epoch)
+                })
                 .expect("entry still present");
             self.entry_bytes -= bytes;
             if recorded {
@@ -754,6 +780,7 @@ impl Db {
     /// [`Db::write_object`] for an entry already found by the caller (one table probe).
     pub(crate) fn write_entry(&mut self, key: &[u8], entry: EntryPtr) -> ObjWrite<'_> {
         let entry = self.make_value_writable(key, entry);
+        self.mark_view_list(entry);
         let before = entry.allocation_bytes();
         let epoch = self.frozen_epoch();
         ObjWrite {
@@ -799,12 +826,28 @@ impl Db {
         }
         let (ty, enc) = (entry.obj_type(), entry.encoding());
         #[cfg(feature = "snapshot-thread")]
-        let frozen = self
+        let mut frozen = self
             .thread_snapshot
             .as_ref()
             .is_some_and(|s| entry.version() < s.epoch);
         #[cfg(not(feature = "snapshot-thread"))]
         let frozen = false;
+        // A large quicklist is not copied: claim it, attach a spine view for the reader and
+        // move the header (the view tag moves with it), ADR-0008.
+        #[cfg(feature = "snapshot-thread")]
+        if frozen && list::is_quicklist(ty, enc) {
+            let snapshot = self
+                .thread_snapshot
+                .as_ref()
+                .expect("frozen implies a snapshot");
+            let (control, epoch) = (Arc::clone(&snapshot.control), snapshot.epoch);
+            if entry.allocation_bytes() > control.clone_max() {
+                if control.is_aborted() || !control.record_for_write(entry, self.db_index, epoch) {
+                    self.abort_thread_snapshot();
+                }
+                frozen = false;
+            }
+        }
         let object = if frozen {
             // SAFETY: as in `dup_object`; the original stays with the entry for the reader.
             let copy = unsafe { value::ops_for(ty, enc).clone_value(entry.value_ptr()) };
@@ -813,6 +856,7 @@ impl Db {
         } else {
             // A legacy snapshot records the pre-image now; then nobody else reads the value.
             self.record_before_write(entry, false, false);
+            self.mark_view_list(entry);
             let before = entry.allocation_bytes();
             let ptr = entry.detach_value();
             self.entry_bytes -= before - entry.allocation_bytes();
@@ -837,6 +881,21 @@ impl Db {
             before,
             epoch,
         })
+    }
+
+    /// `ensure_marked` (ADR-0008) for a list a view may share leaves with, before a write, a
+    /// take or a drop. The mutators mark as well; this is the explicit entry-point call.
+    #[inline]
+    fn mark_view_list(&mut self, entry: EntryPtr) {
+        #[cfg(feature = "snapshot-thread")]
+        if self.thread_snapshot.is_some()
+            && !entry.is_string()
+            && list::is_quicklist(entry.obj_type(), entry.encoding())
+        {
+            // SAFETY: the executor owns the list (`&mut self`).
+            unsafe { list::mark_list(entry.value_ptr()) };
+        }
+        let _ = entry;
     }
 
     /// Returns the entry whose value may now be mutated: `entry` itself, or its clone.

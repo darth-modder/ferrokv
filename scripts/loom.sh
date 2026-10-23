@@ -10,7 +10,7 @@ run() { LOOM_FAULT="$1" timeout 1700 cargo test -p keyspace --release loom_ >"$2
 out="$(mktemp)"
 trap 'rm -f "$out"' EXIT
 run "" "$out" || { cat "$out"; echo "loom: green run FAILED"; exit 1; }
-for fault in nofence mutate seqlock claim_nocas append_early finish_relaxed size_before_claim release_no_wake wake_nofence_both wake_no_waiter_fence wake_no_notifier_fence; do
+for fault in nofence mutate seqlock claim_nocas append_early finish_relaxed size_before_claim release_no_wake wake_nofence_both wake_no_waiter_fence wake_no_notifier_fence late_view_dropped done_outside_lock stale_tag_shared mark_skipped orphan_freed_early registry_index_only; do
   if run "$fault" "$out"; then
     echo "loom: RED $fault did not fail"
     exit 1

@@ -147,23 +147,154 @@ unsafe impl ValueOps for QuicklistOps {
         let ql = unsafe { Quicklist::borrow_raw(value.as_ptr()) };
         rdb_length(out, ql.node_count());
         for node in ql.nodes() {
-            rdb_length(
-                out,
-                match node.container() {
-                    Container::Plain => NODE_CONTAINER_PLAIN,
-                    Container::Packed => NODE_CONTAINER_PACKED,
-                } as usize,
-            );
-            match node.encoding() {
-                // A compressed node is written from its in-memory LZF form.
-                NodeEncoding::Lzf => rdb_lzf_blob(out, node.stored(), node.sz()),
-                // An uncompressed node is written from its stored bytes, never from `sz()`
-                // (which can be stale after a failed in-place replace).
-                NodeEncoding::Raw => rdb_raw_string_dump(out, node.stored(), compress),
-            }
+            rdb_save_node(out, &node, compress);
         }
         RDB_TYPE_LIST_QUICKLIST_2
     }
+}
+
+/// Bytes of snapshot orphans now, and their high-water mark since the last snapshot began
+/// (INFO `snapshot_orphan_bytes`, `snapshot_orphan_bytes_peak`).
+pub fn snapshot_orphan_bytes() -> (usize, usize) {
+    (qlist::orphan_bytes(), qlist::orphan_bytes_peak())
+}
+
+/// One quicklist node as `rdbSaveObject` writes it, shared by the live list and a spine view
+/// so both produce identical bytes (ADR-0008). A compressed node is written from its in-memory
+/// LZF form; a raw one from its stored bytes, never from `sz()`.
+fn rdb_save_node(out: &mut Vec<u8>, node: &encodings::quicklist::NodeView<'_>, compress: bool) {
+    let (container, form) = node.save_form();
+    rdb_length(
+        out,
+        match container {
+            Container::Plain => NODE_CONTAINER_PLAIN,
+            Container::Packed => NODE_CONTAINER_PACKED,
+        } as usize,
+    );
+    match form {
+        encodings::quicklist::SaveForm::Lzf { blob, sz } => rdb_lzf_blob(out, blob, sz),
+        encodings::quicklist::SaveForm::Raw(bytes) => rdb_raw_string_dump(out, bytes, compress),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Spine views (ADR-0008)
+// ---------------------------------------------------------------------------------------
+
+#[cfg(feature = "snapshot-thread")]
+/// A spine view of one quicklist value, captured under the value's claim: the registry slot
+/// (spine copy and orphans) plus the key and expire as they were then. Owned by the snapshot.
+pub(crate) struct ListView {
+    slot: encodings::quicklist::ViewSlot,
+    pub(crate) key: Box<[u8]>,
+    pub(crate) expire: Option<i64>,
+    pub(crate) db: u32,
+    /// Counts the open views of the owning snapshot. Declared LAST: fields drop in declaration
+    /// order, so the count falls only after `slot` has closed its registry slot and freed its
+    /// orphans, and `abort_and_wait` (which waits for the count to reach 0) never returns while
+    /// the slot is still live.
+    _open: OpenGuard,
+}
+
+#[cfg(feature = "snapshot-thread")]
+struct OpenGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(feature = "snapshot-thread")]
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(feature = "snapshot-thread")]
+/// Whether the value behind an entry is a quicklist (the only type with views).
+pub(crate) fn is_quicklist(ty: ObjType, enc: Encoding) -> bool {
+    ty == ObjType::List && enc == Encoding::Quicklist
+}
+
+#[cfg(feature = "snapshot-thread")]
+/// Copies the spine of the quicklist at `value`, opens a slot and stores its tag in the list.
+///
+/// # Safety
+/// `value` is a live quicklist header that is frozen for the call: the caller holds its
+/// SNAP_CLAIM (version below the epoch), so nobody writes it.
+pub(crate) unsafe fn attach_view(
+    value: NonNull<u8>,
+    key: &[u8],
+    expire: Option<i64>,
+    db: u32,
+    open: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> ListView {
+    // SAFETY: by the contract the list is live and unwritten; both calls are `&self`.
+    let ql = unsafe { Quicklist::borrow_raw(value.as_ptr()) };
+    let slot = encodings::quicklist::ViewSlot::open(ql.view_spine());
+    ql.set_view_tag(slot.tag());
+    open.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    ListView {
+        slot,
+        key: key.into(),
+        expire,
+        db,
+        _open: OpenGuard(std::sync::Arc::clone(open)),
+    }
+}
+
+#[cfg(feature = "snapshot-thread")]
+/// For a visited quicklist, whether or not its view slot is still open: takes the value out
+/// of the entry and drops it here, on the executor. That is O(nodes): the leaves the view still shares become
+/// orphans of its slot, the private ones are freed. Returns whether it did (the entry is then
+/// a shell with no value). The reader would otherwise do the same when it frees the entry, but
+/// the executor would wait for it behind the view serialisation (ADR-0008, review 2b H1).
+///
+/// The caller is the executor and the entry is visited (`version >= epoch`): the reader
+/// never reads its value.
+pub(crate) fn drop_viewed_quicklist(entry: crate::entry::EntryPtr) -> bool {
+    if entry.is_string() || !is_quicklist(entry.obj_type(), entry.encoding()) {
+        return false;
+    }
+    // A shell whose value was taken (RENAME, MOVE) has nothing left to drop.
+    if entry.value_ptr_opt().is_none() {
+        return false;
+    }
+    let value = entry.detach_value();
+    // SAFETY: dropping the value here is sound whether or not its view is still open. The
+    // entry is visited (`version >= epoch`, set after the claim tag CAS), so the reader never
+    // reads this value again: it reads only its spine copy, whose leaves are B_SHARED (the
+    // list's Drop marks them first) or already orphaned. If the slot has finished, nobody
+    // reads the leaves and the list's Drop frees them; if it is open, they become orphans of
+    // the slot. Private leaves were never in the spine. Retiring the value whole instead
+    // would make the retire limit wait for a reader that is busy encoding another list
+    // (review 2c, residual stall: 45 ms for a 40 MB DEL).
+    // The entry gave up its quicklist to us, which is not used again; the list's own Drop marks
+    // and orphans the shared leaves.
+    unsafe { crate::value::ops_for(entry.obj_type(), entry.encoding()).free(value) };
+    true
+}
+
+#[cfg(feature = "snapshot-thread")]
+/// `ensure_marked` for the quicklist at `value` (executor, or the exclusive owner of a
+/// retired list).
+///
+/// # Safety
+/// `value` is a live quicklist header that the caller may write (exclusive access).
+pub(crate) unsafe fn mark_list(value: NonNull<u8>) {
+    // SAFETY: by the contract.
+    unsafe { Quicklist::borrow_raw_mut(value.as_ptr()) }.ensure_marked();
+}
+
+#[cfg(feature = "snapshot-thread")]
+/// The RDB record of a view, written from the spine copy alone (the live list is never read).
+pub(crate) fn encode_view(format: crate::BlobFormat, view: &ListView) -> Vec<u8> {
+    crate::snapshot_stream::encode_object_record(format, &view.key, view.expire, &mut |out| {
+        rdb_length(out, view.slot.spine().node_count());
+        // SAFETY: the slot was opened before its tag was stored (`attach_view`), the list is
+        // marked before its first write (every mutator marks), and the tag is never
+        // overwritten while the slot is open (`set_view_tag` asserts it).
+        for node in unsafe { view.slot.nodes() } {
+            rdb_save_node(out, &node, false);
+        }
+        RDB_TYPE_LIST_QUICKLIST_2
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -500,7 +631,7 @@ impl<'a> ListRef<'a> {
     /// sampled average over `sample_size` nodes of `sizeof(quicklistNode)` (40) and the size
     /// class of the node's entry, times the node count. The classes are the reference build's
     /// (8-byte quantum), computed from the sizes, not read from this process's allocator, and
-    /// the struct sizes are Valkey's: FerroKV's own nodes are 32 bytes and its header 48, see
+    /// the struct sizes are Valkey's: FerroKV's own nodes are 32 bytes and its header 64, see
     /// [`ListRef::alloc_bytes`] for the real figure.
     pub fn memory_usage(&self, base: usize, sample_size: usize) -> usize {
         // sizeof(quicklist) and sizeof(quicklistNode) of valkey-9.1.2.

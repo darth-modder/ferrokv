@@ -63,9 +63,9 @@ fn compressible(i: usize, len: usize) -> Vec<u8> {
 }
 
 #[test]
-fn node_is_32_bytes_and_the_header_48() {
+fn node_is_32_bytes_and_the_header_64() {
     assert_eq!(std::mem::size_of::<Node>(), 32);
-    assert_eq!(std::mem::size_of::<Header>(), 48);
+    assert_eq!(std::mem::size_of::<Header>(), 64);
     assert_eq!(std::mem::size_of::<Quicklist>(), 8);
 }
 
@@ -239,7 +239,8 @@ fn elements_of_4gib_are_refused() {
 
 /// Every mutator must refuse an element of `MAX_ELEMENT_SIZE` bytes before touching the list
 /// (`sz` is a `u32`, so a missed check would truncate it and corrupt the allocation layout).
-/// The buffer is calloc'd and never touched, so it costs address space, not memory. Not run
+/// The buffers are calloc'd (`vec![0u8; N]`, also the boxed copies for `append_plain_node`) and never
+/// touched, so they cost address space, not memory (the test passes under a 2.5 GB cap). Not run
 /// under Miri, which would really zero 4 GiB.
 #[cfg(all(target_pointer_width = "64", not(miri)))]
 #[test]

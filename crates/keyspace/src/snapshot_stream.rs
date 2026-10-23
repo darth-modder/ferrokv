@@ -129,15 +129,56 @@ pub fn encode_record(
     value: &ValueRef<'_>,
     expire: Option<i64>,
 ) -> Vec<u8> {
+    if let ValueRef::Object(o) = value {
+        return encode_object_record(format, key, expire, &mut |out| o.rdb_save(out));
+    }
+    let bytes = plain_bytes(value);
     match format {
-        BlobFormat::Plain => match value {
-            ValueRef::Object(o) => {
-                let mut body = Vec::new();
-                o.rdb_save(&mut body);
-                body
+        BlobFormat::Plain => bytes,
+        BlobFormat::Rdb => {
+            let mut out = Vec::new();
+            if let Some(ms) = expire {
+                out.push(0xfc);
+                out.extend_from_slice(&ms.to_le_bytes());
             }
-            other => plain_bytes(other),
-        },
+            out.push(0); // RDB_TYPE_STRING
+            rdb_length(&mut out, key.len());
+            out.extend_from_slice(key);
+            rdb_raw_string(&mut out, &bytes);
+            out
+        }
+        BlobFormat::Kss => kss_record(key, expire, &bytes),
+    }
+}
+
+fn kss_record(key: &[u8], expire: Option<i64>, bytes: &[u8]) -> Vec<u8> {
+    let payload_len = 26usize + key.len() + bytes.len();
+    let mut out = Vec::with_capacity(8 + payload_len);
+    out.extend_from_slice(&(payload_len as u64).to_le_bytes());
+    out.push(2);
+    out.push(u8::from(expire.is_some()));
+    out.extend_from_slice(&expire.unwrap_or_default().to_le_bytes());
+    out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(key);
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// [`encode_record`] for a value object whose RDB body is written by `save` (it returns the
+/// RDB type byte). The live-object path and the spine-view path (ADR-0008) share this.
+pub fn encode_object_record(
+    format: BlobFormat,
+    key: &[u8],
+    expire: Option<i64>,
+    save: &mut dyn FnMut(&mut Vec<u8>) -> u8,
+) -> Vec<u8> {
+    match format {
+        BlobFormat::Plain => {
+            let mut body = Vec::new();
+            save(&mut body);
+            body
+        }
         BlobFormat::Rdb => {
             let mut out = Vec::new();
             if let Some(ms) = expire {
@@ -145,36 +186,16 @@ pub fn encode_record(
                 out.extend_from_slice(&ms.to_le_bytes());
             }
             let type_at = out.len();
-            out.push(0); // RDB_TYPE_STRING unless the object says otherwise
+            out.push(0);
             rdb_length(&mut out, key.len());
             out.extend_from_slice(key);
-            if let ValueRef::Object(o) = value {
-                out[type_at] = o.rdb_save(&mut out);
-            } else {
-                rdb_raw_string(&mut out, &plain_bytes(value));
-            }
+            out[type_at] = save(&mut out);
             out
         }
         BlobFormat::Kss => {
-            let bytes = match value {
-                ValueRef::Object(o) => {
-                    let mut body = Vec::new();
-                    o.rdb_save(&mut body);
-                    body
-                }
-                other => plain_bytes(other),
-            };
-            let payload_len = 26usize + key.len() + bytes.len();
-            let mut out = Vec::with_capacity(8 + payload_len);
-            out.extend_from_slice(&(payload_len as u64).to_le_bytes());
-            out.push(2);
-            out.push(u8::from(expire.is_some()));
-            out.extend_from_slice(&expire.unwrap_or_default().to_le_bytes());
-            out.extend_from_slice(&(key.len() as u64).to_le_bytes());
-            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            out.extend_from_slice(key);
-            out.extend_from_slice(&bytes);
-            out
+            let mut body = Vec::new();
+            save(&mut body);
+            kss_record(key, expire, &body)
         }
     }
 }
@@ -1016,6 +1037,12 @@ pub(crate) fn pin_writer(_cpu: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// Microseconds the snapshot writer sleeps after each chunk it writes (the `rdb-key-save-delay`
+/// config, which Valkey's child honours per key): a slow-disk stand-in for tests and the
+/// big-list latency harness. 0 (the default) costs one relaxed load per chunk.
+pub static WRITER_CHUNK_DELAY_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 fn write_loop(
     file: File,
     temp: &Path,
@@ -1104,6 +1131,10 @@ fn write_loop_inner(
             result?;
             written += wire_len;
             shared.written.store(written, Ordering::Relaxed);
+            let delay = WRITER_CHUNK_DELAY_US.load(Ordering::Relaxed);
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_micros(delay));
+            }
             if matches!(format, StreamFormat::Rdb { .. }) && written - reclaimed >= 4 * 1024 * 1024
             {
                 output.flush()?;

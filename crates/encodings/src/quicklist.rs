@@ -2,7 +2,7 @@
 //! interior nodes ("compress depth") and PLAIN nodes for large elements.
 //!
 //! # Layout and memory (ADR-0007 section 1)
-//! * [`Quicklist`] is one pointer to a heap `Header` (48 bytes, one allocation, no wrapper).
+//! * [`Quicklist`] is one pointer to a heap `Header` (64 bytes, one allocation, no wrapper; ADR-0008 added the view tag and `marked_epoch`).
 //! * Nodes are **32 bytes** (`prev`, `next`, `entry`, `sz: u32`, a 32-bit field for count,
 //!   encoding, container and flags). Valkey 9.1.2's node is 40 bytes because `sz` is a
 //!   `size_t`; here `sz` is 32 bits, so an element must stay below 4 GiB - 1 MiB, the ceiling
@@ -44,7 +44,7 @@ use crate::lzf;
 use std::alloc::{self, Layout};
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 // ---------------------------------------------------------------------------------------
 // Constants (quicklist.h / quicklist.c)
@@ -114,7 +114,7 @@ pub struct ElementTooLarge;
 struct Node {
     prev: *mut Node,
     next: *mut Node,
-    entry: *mut u8,
+    entry: Entry,
     /// Entry size in bytes: the listpack's total bytes, or the plain element's size; for a
     /// compressed node the size once decompressed.
     sz: u32,
@@ -128,8 +128,13 @@ const B_CONT_SHIFT: u32 = 18;
 const B_RECOMPRESS: u32 = 1 << 20;
 const B_ATTEMPTED: u32 = 1 << 21;
 const B_DONT_COMPRESS: u32 = 1 << 22;
+/// The node's entry is also referenced by a spine view (ADR-0008): nothing may write, realloc
+/// or free it in place. Set by [`Quicklist::ensure_marked`] with plain stores (the executor is
+/// the only writer of a live node); cleared when the entry is copied or released.
+const B_SHARED: u32 = 1 << 23;
 
-/// `quicklist`: head, tail, total entry count, node count, byte counter, fill, compress depth.
+/// `quicklist`: head, tail, total entry count, node count, byte counter, fill, compress depth,
+/// and the spine-view tag (ADR-0008), 64 bytes.
 #[repr(C)]
 struct Header {
     head: *mut Node,
@@ -140,12 +145,18 @@ struct Header {
     len: usize,
     /// O(1) byte counter (see the module docs).
     alloc: usize,
+    /// The spine-view tag (`epoch << 32 | slot + 1`; 0 means none), stored by whoever attaches
+    /// a view (Release) and read by the executor (Acquire). See [`view_tag`].
+    view: AtomicU64,
     fill: i16,
     compress: u16,
+    /// The epoch for which [`Quicklist::ensure_marked`] last marked this list. Written by the
+    /// executor only (under `&mut Quicklist`).
+    marked_epoch: u32,
     /// Debug flag: no mutation allowed.
     frozen: AtomicBool,
 }
-const _: () = assert!(std::mem::size_of::<Header>() == 48);
+const _: () = assert!(std::mem::size_of::<Header>() == 64);
 
 // Node field helpers. They take raw pointers and never create references.
 #[inline(always)]
@@ -264,32 +275,80 @@ unsafe fn entry_bytes(n: *mut Node) -> usize {
         if (*n).entry.is_null() {
             0
         } else if is_lzf(n) {
-            usable(lzf_layout(LZF_HDR + lzf_len((*n).entry)))
+            usable(lzf_layout(LZF_HDR + lzf_len((*n).entry.as_ptr())))
         } else if is_plain(n) {
             usable(byte_layout((*n).sz as usize))
         } else {
-            lp::lp_alloc_bytes((*n).entry)
+            (*n).entry.lp_alloc_bytes()
         }
     }
 }
 
-/// Frees `n`'s entry, whatever its form, and subtracts it from the counter.
-unsafe fn free_entry(h: *mut Header, n: *mut Node) {
-    // SAFETY: `n` is a live node of `h`.
+/// Frees an entry of the given form (the one place a node entry is deallocated).
+///
+/// # Safety
+/// `e` is a live entry of exactly this form and nothing else references it.
+unsafe fn free_entry_raw(e: *mut u8, kind: OrphanKind) {
+    // SAFETY: by the contract.
     unsafe {
-        if (*n).entry.is_null() {
-            return;
+        // Test builds: poison the entry first, so that a view that still reads a freed leaf
+        // sees 0xDD bytes (an assertion on the pre-image) rather than whatever the allocator
+        // left behind.
+        match kind {
+            OrphanKind::Lzf => {
+                let total = LZF_HDR + lzf_len(e);
+                #[cfg(test)]
+                ptr::write_bytes(e.add(LZF_HDR), 0xDD, total - LZF_HDR);
+                alloc::dealloc(e, lzf_layout(total))
+            }
+            OrphanKind::Plain(sz) => {
+                #[cfg(test)]
+                ptr::write_bytes(e, 0xDD, sz);
+                alloc::dealloc(e, byte_layout(sz))
+            }
+            OrphanKind::Packed => {
+                #[cfg(test)]
+                // (the 6-byte header stays: `lp_free` reads the size from it)
+                ptr::write_bytes(e.add(6), 0xDD, lp::lp_bytes(e) - 6);
+                lp::lp_free(e)
+            }
         }
-        acct_sub(h, entry_bytes(n));
-        if is_lzf(n) {
-            alloc::dealloc((*n).entry, lzf_layout(LZF_HDR + lzf_len((*n).entry)));
-        } else if is_plain(n) {
-            alloc::dealloc((*n).entry, byte_layout((*n).sz as usize));
-        } else {
-            lp::lp_free((*n).entry);
-        }
-        (*n).entry = ptr::null_mut();
     }
+}
+
+/// The form of `n`'s entry.
+#[inline(always)]
+unsafe fn entry_kind(n: *mut Node) -> OrphanKind {
+    // SAFETY: `n` is a live node.
+    unsafe {
+        if is_lzf(n) {
+            OrphanKind::Lzf
+        } else if is_plain(n) {
+            OrphanKind::Plain((*n).sz as usize)
+        } else {
+            OrphanKind::Packed
+        }
+    }
+}
+
+/// Debug check of I6 for the closures of `lp_update*`: an interior pointer that is about to be
+/// used on the (possibly just unshared) listpack `e` lies inside `e`. A rebase that was
+/// forgotten shows up here as an assertion, not as heap corruption. No-op in release builds.
+#[inline(always)]
+unsafe fn debug_assert_within(e: *mut u8, p: *mut u8) {
+    #[cfg(debug_assertions)]
+    // SAFETY: `e` is a live listpack.
+    unsafe {
+        if !p.is_null() {
+            let len = lp::lp_bytes(e);
+            assert!(
+                p.addr() >= e.addr() && p.addr() < e.addr() + len,
+                "quicklist: interior pointer outside its listpack (missing rebase, I6)"
+            );
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (e, p);
 }
 
 /// Installs a freshly allocated, previously unaccounted listpack as `n`'s entry.
@@ -297,25 +356,34 @@ unsafe fn set_new_entry(h: *mut Header, n: *mut Node, entry: *mut u8) {
     // SAFETY: `entry` is a live listpack owned by nobody else; `n` has no entry.
     unsafe {
         debug_assert!((*n).entry.is_null());
-        (*n).entry = entry;
+        set_entry(n, Entry::from_raw(entry));
         acct_add(h, lp::lp_alloc_bytes(entry));
     }
 }
 
-/// Runs a listpack operation on `n`'s (raw, packed) entry and keeps the counter exact.
+/// Runs a listpack operation on `n`'s (raw, packed) entry and keeps the counter exact. This is
+/// one of the four primitives that unshare (ADR-0008): a shared leaf is copied first, and the
+/// pointers in `rebase` (locations holding entry pointers, such as an iterator's `zi`) are
+/// rebased onto the copy before `f` runs. `f` must read those locations through raw pointers
+/// *after* this call has rebased them (I6), never capture a reference to them.
 /// `f` returns the new listpack pointer; null (OOM / too big) leaves the old one in place and
 /// is returned as `false`. Only `replace_impl` uses this soft form (as C does, it falls back
 /// to a node split); every other caller uses [`lp_update`].
-unsafe fn lp_update_soft(h: *mut Header, n: *mut Node, f: impl FnOnce(*mut u8) -> *mut u8) -> bool {
+unsafe fn lp_update_soft(
+    h: *mut Header,
+    n: *mut Node,
+    rebase: &mut [*mut *mut u8],
+    f: impl FnOnce(*mut u8) -> *mut u8,
+) -> bool {
     // SAFETY: `n` holds a live listpack.
     unsafe {
-        let old = (*n).entry;
+        let old = unshare(h, n, rebase).ptr();
         let before = lp::lp_alloc_bytes(old);
         let new = f(old);
         if new.is_null() {
             return false;
         }
-        (*n).entry = new;
+        set_entry(n, Entry::from_raw(new));
         (*h).alloc = (*h).alloc - before + lp::lp_alloc_bytes(new);
         true
     }
@@ -326,9 +394,14 @@ unsafe fn lp_update_soft(h: *mut Header, n: *mut Node, f: impl FnOnce(*mut u8) -
 /// element would be dropped while the node and list counts still went up (a count that
 /// disagrees with the contents is unsound for every later index walk). Aborting keeps the
 /// behaviour of C and needs no error path through the whole mutator API.
-unsafe fn lp_update(h: *mut Header, n: *mut Node, f: impl FnOnce(*mut u8) -> *mut u8) -> bool {
+unsafe fn lp_update(
+    h: *mut Header,
+    n: *mut Node,
+    rebase: &mut [*mut *mut u8],
+    f: impl FnOnce(*mut u8) -> *mut u8,
+) -> bool {
     // SAFETY: as `lp_update_soft`.
-    let ok = unsafe { lp_update_soft(h, n, f) };
+    let ok = unsafe { lp_update_soft(h, n, rebase, f) };
     if !ok {
         alloc::handle_alloc_error(Layout::new::<u8>());
     }
@@ -338,7 +411,7 @@ unsafe fn lp_update(h: *mut Header, n: *mut Node, f: impl FnOnce(*mut u8) -> *mu
 #[inline(always)]
 unsafe fn update_sz(n: *mut Node) {
     // SAFETY: `n` holds a live listpack. (quicklistNodeUpdateSz)
-    unsafe { (*n).sz = lp::lp_bytes((*n).entry) as u32 }
+    unsafe { (*n).sz = (*n).entry.lp_bytes() as u32 }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -475,7 +548,7 @@ unsafe fn create_node(h: *mut Header) -> *mut Node {
         n.write(Node {
             prev: ptr::null_mut(),
             next: ptr::null_mut(),
-            entry: ptr::null_mut(),
+            entry: Entry::NULL,
             sz: 0,
             bits: 0,
         });
@@ -521,7 +594,7 @@ unsafe fn compress_node_inner(h: *mut Header, node: *mut Node) -> bool {
         let sz = if is_plain(node) {
             (*node).sz as usize
         } else {
-            lp::lp_bytes((*node).entry)
+            (*node).entry.lp_bytes()
         };
         if sz < MIN_COMPRESS_BYTES {
             return false;
@@ -529,7 +602,7 @@ unsafe fn compress_node_inner(h: *mut Header, node: *mut Node) -> bool {
 
         let total = LZF_HDR + sz;
         let lzf_ptr = alloc_bytes_raw(lzf_layout(total));
-        let input = std::slice::from_raw_parts((*node).entry, sz);
+        let input = std::slice::from_raw_parts((*node).entry.as_ptr(), sz);
         let out = std::slice::from_raw_parts_mut(lzf_ptr.add(LZF_HDR), sz);
         let csz = lzf::compress(input, out);
 
@@ -544,9 +617,9 @@ unsafe fn compress_node_inner(h: *mut Header, node: *mut Node) -> bool {
         if lzf_ptr.is_null() {
             alloc::handle_alloc_error(lzf_layout(new_total));
         }
-        free_entry(h, node);
+        release_entry(h, node);
         (*node).sz = sz as u32;
-        (*node).entry = lzf_ptr;
+        set_entry(node, Entry::from_raw(lzf_ptr));
         n_set_enc(node, ENC_LZF);
         acct_add(h, usable(lzf_layout(new_total)));
         true
@@ -570,8 +643,8 @@ unsafe fn decompress_node_inner(h: *mut Header, node: *mut Node) -> bool {
             lpnn(lp::lp_malloc(sz))
         };
         let lzf_ptr = (*node).entry;
-        let csz = lzf_len(lzf_ptr);
-        let input = std::slice::from_raw_parts(lzf_ptr.add(LZF_HDR), csz);
+        let csz = lzf_len(lzf_ptr.as_ptr());
+        let input = std::slice::from_raw_parts(lzf_ptr.as_ptr().add(LZF_HDR), csz);
         let out = std::slice::from_raw_parts_mut(decompressed, sz);
         match lzf::decompress(input, out) {
             Ok(n) if n == sz => {}
@@ -585,8 +658,8 @@ unsafe fn decompress_node_inner(h: *mut Header, node: *mut Node) -> bool {
                 return false;
             }
         }
-        free_entry(h, node);
-        (*node).entry = decompressed;
+        release_entry(h, node);
+        set_entry(node, Entry::from_raw(decompressed));
         n_set_enc(node, ENC_RAW);
         acct_add(
             h,
@@ -801,7 +874,7 @@ unsafe fn del_node(h: *mut Header, node: *mut Node) {
         // needing to be decompressed.
         compress_to_depth(h, ptr::null_mut());
 
-        free_entry(h, node);
+        release_entry(h, node);
         free_node_struct(h, node);
     }
 }
@@ -816,7 +889,7 @@ unsafe fn create_node_with_value(h: *mut Header, container: u32, value: &[u8]) -
         if container == CONTAINER_PLAIN {
             let e = alloc_bytes_raw(byte_layout(value.len()));
             ptr::copy_nonoverlapping(value.as_ptr(), e, value.len());
-            (*n).entry = e;
+            set_entry(n, Entry::from_raw(e));
             (*n).sz = value.len() as u32;
             acct_add(h, usable(byte_layout(value.len())));
         } else {
@@ -851,8 +924,26 @@ unsafe fn del_index(h: *mut Header, node: *mut Node, p: *mut *mut u8) -> bool {
             del_node(h, node);
             return true;
         }
-        let target = *p;
-        lp_update(h, node, |e| lp::lp_delete(e, target, p));
+        // `*p` is an interior pointer of the entry: `lp_update` rebases it, and `target` (a
+        // copy of it), if the leaf is unshared (I6). The closure reads `target` through a raw
+        // pointer, after the rebase.
+        if n_count(node) == 1 {
+            // The node is about to go away: do not copy a shared leaf just to free the copy.
+            // `del_node` releases the entry (an orphan if a view still reads it). Like
+            // `lp_delete` on a one-element listpack, `*p` ends up past the end.
+            *p = ptr::null_mut();
+            n_set_count(node, 0);
+            del_node(h, node);
+            (*h).count -= 1;
+            return true;
+        }
+        let mut target = *p;
+        let tp: *mut *mut u8 = ptr::addr_of_mut!(target);
+        lp_update(h, node, &mut [p, tp], move |e| {
+            debug_assert_within(e, *tp);
+            debug_assert_within(e, *p);
+            lp::lp_delete(e, *tp, p)
+        });
         n_set_count(node, n_count(node) - 1);
         let gone = n_count(node) == 0;
         if gone {
@@ -871,9 +962,12 @@ unsafe fn split_node(h: *mut Header, node: *mut Node, mut offset: i64, after: bo
     // port of valkey-9.1.2 quicklist.c:_quicklistSplitNode
     // SAFETY: `node` is a live raw packed node of `h`.
     unsafe {
+        // ADR-0008: the input is unshared first (a shared leaf is copied once here; the dup and
+        // the trims below then read and write private bytes). The new node is born private.
+        unshare(h, node, &mut []);
         let new_node = create_node(h);
         // Copy original listpack so we can split it (its real size, see the module docs).
-        let copy = lpnn(lp::lp_dup((*node).entry));
+        let copy = lpnn((*node).entry.lp_dup());
         set_new_entry(h, new_node, copy);
 
         // Need positive offset for calculating extent below.
@@ -887,16 +981,16 @@ unsafe fn split_node(h: *mut Header, node: *mut Node, mut offset: i64, after: bo
         let new_start = if after { 0 } else { offset };
         let new_extent: i64 = if after { offset + 1 } else { -1 };
 
-        lp_update(h, node, |e| {
+        lp_update(h, node, &mut [], |e| {
             lp::lp_delete_range(e, orig_start, orig_extent as u64)
         });
-        n_set_count(node, lp::lp_length((*node).entry) as u32);
+        n_set_count(node, (*node).entry.lp_length() as u32);
         update_sz(node);
 
-        lp_update(h, new_node, |e| {
+        lp_update(h, new_node, &mut [], |e| {
             lp::lp_delete_range(e, new_start, new_extent as u64)
         });
-        n_set_count(new_node, lp::lp_length((*new_node).entry) as u32);
+        n_set_count(new_node, (*new_node).entry.lp_length() as u32);
         update_sz(new_node);
 
         new_node
@@ -911,21 +1005,25 @@ unsafe fn listpack_merge(h: *mut Header, a: *mut Node, b: *mut Node) -> *mut Nod
     unsafe {
         decompress_node(h, a);
         decompress_node(h, b);
-        let before = lp::lp_alloc_bytes((*a).entry) + lp::lp_alloc_bytes((*b).entry);
-        let mut ea = (*a).entry;
-        let mut eb = (*b).entry;
-        if !lp::lp_merge(&mut ea, &mut eb).is_null() {
-            (*a).entry = ea;
-            (*b).entry = eb;
+        // ADR-0008: the merge reallocs the larger listpack and drops the other, so only the
+        // larger one must be private. The smaller is only read, then released: a shared leaf
+        // becomes an orphan without being copied first.
+        let keep_a = (*a).entry.lp_merge_keeps_first((*b).entry);
+        let (keep, nokeep) = if keep_a { (a, b) } else { (b, a) };
+        let target = unshare(h, keep, &mut []);
+        let keep_before = (*keep).entry.lp_alloc_bytes();
+        let merged = (*nokeep).entry.lp_merge_into(target, !keep_a);
+        if !merged.is_null() {
+            set_entry(keep, Entry::from_raw(merged));
             // We merged listpacks! Now remove the unused quicklistNode.
-            let (keep, nokeep) = if (*a).entry.is_null() { (b, a) } else { (a, b) };
-            (*h).alloc = (*h).alloc - before + lp::lp_alloc_bytes((*keep).entry);
-            n_set_count(keep, lp::lp_length((*keep).entry) as u32);
+            (*h).alloc = (*h).alloc - keep_before + (*keep).entry.lp_alloc_bytes();
+            n_set_count(keep, (*keep).entry.lp_length() as u32);
             update_sz(keep);
             // Prevent 'keep' from being recompressed if it becomes head or tail after merging.
             n_set_flag(keep, B_RECOMPRESS, false);
 
             n_set_count(nokeep, 0);
+            // `del_node` releases the smaller listpack (an orphan if a view still reads it).
             del_node(h, nokeep);
             quicklist_compress(h, keep);
             keep
@@ -1056,10 +1154,13 @@ impl Drop for Quicklist {
         // SAFETY: the header and every node are owned by this list and freed exactly once.
         unsafe {
             let h = self.h.as_ptr();
+            // ADR-0008: a leaf that a live view still references is orphaned, never freed.
+            // The keyspace marks before dropping (ensure_marked); this is the backstop.
+            view::mark_if_needed(h);
             let mut current = (*h).head;
             while !current.is_null() {
                 let next = (*current).next;
-                free_entry(h, current);
+                release_entry(h, current);
                 free_node_struct(h, current);
                 current = next;
             }
@@ -1088,8 +1189,10 @@ impl Quicklist {
                 count: 0,
                 len: 0,
                 alloc: usable(l),
+                view: AtomicU64::new(0),
                 fill: -2,
                 compress: 0,
+                marked_epoch: 0,
                 frozen: AtomicBool::new(false),
             });
             Quicklist {
@@ -1163,13 +1266,16 @@ impl Quicklist {
         // node struct and the header.
         unsafe {
             let h = self.hp();
+            // A list with a live view tag is marked first, so that the unshare below sees it.
+            view::mark_if_needed(h);
             let n = (*h).head;
             if (*h).len != 1 || n.is_null() || is_plain(n) || is_lzf(n) || (*n).entry.is_null() {
                 return Err(self);
             }
-            let zl = (*n).entry;
+            // The caller owns (and will write) the listpack: it must be private.
+            let zl = unshare(h, n, &mut []).ptr();
             acct_sub(h, lp::lp_alloc_bytes(zl));
-            (*n).entry = ptr::null_mut();
+            set_entry(n, Entry::NULL);
             Ok(zl)
         }
     }
@@ -1180,16 +1286,22 @@ impl Quicklist {
         self.h.as_ptr()
     }
 
-    /// Panics when the debug "frozen" flag is set (every mutating call starts with this).
+    /// Every mutating call starts with this. Panics when the debug "frozen" flag is set, then
+    /// marks the list if it has a live view tag that it was not yet marked for (ADR-0008: one
+    /// Acquire load when there is no tag, in release builds too), so no caller can write a
+    /// list under a view before it is marked.
     #[inline(always)]
-    fn assert_mutable(&self) {
-        // INVARIANT: &self method; read-only (no write to any node, link or counter).
+    fn assert_mutable(&mut self) {
         // SAFETY: the header is live while `self` is.
         let frozen = unsafe { (*self.hp()).frozen.load(Ordering::Relaxed) };
         assert!(
             !frozen,
             "quicklist: mutation of a frozen quicklist (ADR-0007 section 3)"
         );
+        // SAFETY: `&mut self` is the executor's exclusive access to the list's nodes.
+        unsafe {
+            view::mark_if_needed(self.hp());
+        }
     }
 
     /// Debug flag (ADR-0007 section 3): while set, every mutating call, and creating an
@@ -1377,7 +1489,7 @@ impl Quicklist {
 
             if node_allow_insert((*h).head, fill, sz) {
                 let head = (*h).head;
-                lp_update(h, head, |e| lp::lp_prepend(e, value));
+                lp_update(h, head, &mut [], |e| lp::lp_prepend(e, value));
                 update_sz(head);
             } else {
                 let node = create_node(h);
@@ -1413,7 +1525,7 @@ impl Quicklist {
 
             if node_allow_insert((*h).tail, fill, sz) {
                 let tail = (*h).tail;
-                lp_update(h, tail, |e| lp::lp_append(e, value));
+                lp_update(h, tail, &mut [], |e| lp::lp_append(e, value));
                 update_sz(tail);
             } else {
                 let node = create_node(h);
@@ -1489,7 +1601,7 @@ impl Quicklist {
             let h = self.hp();
             let sz = data.len();
             let node = create_node(h);
-            (*node).entry = Box::into_raw(data) as *mut u8;
+            set_entry(node, Entry::from_raw(Box::into_raw(data) as *mut u8));
             acct_add(h, usable(byte_layout(sz)));
             n_set_count(node, 1);
             (*node).sz = sz as u32;
@@ -1563,7 +1675,7 @@ impl Quicklist {
                     del_node(h, node);
                 } else {
                     decompress_node_for_use(h, node);
-                    lp_update(h, node, |e| lp::lp_delete_range(e, offset, del));
+                    lp_update(h, node, &mut [], |e| lp::lp_delete_range(e, offset, del));
                     update_sz(node);
                     n_set_count(node, n_count(node) - del as u32);
                     (*h).count -= del as usize;
@@ -1617,7 +1729,7 @@ impl Quicklist {
             }
 
             // First, get the tail entry.
-            let mut p = lp::lp_seek((*(*h).tail).entry, -1);
+            let mut p = (*(*h).tail).entry.lp_seek(-1);
             let mut intbuf = [0u8; 32];
             let copy: Vec<u8>;
             let value: &[u8] = match lp::lp_value(p) {
@@ -1642,7 +1754,7 @@ impl Quicklist {
             // PushHead() could have reallocated our single listpack, which would make our
             // pre-existing 'p' unusable.
             if (*h).len == 1 {
-                p = lp::lp_seek((*(*h).tail).entry, -1);
+                p = (*(*h).tail).entry.lp_seek(-1);
             }
 
             // Remove tail entry.
@@ -1677,14 +1789,14 @@ impl Quicklist {
             assert!(!is_lzf(node));
 
             if is_plain(node) {
-                let v = std::slice::from_raw_parts((*node).entry, (*node).sz as usize);
+                let v = std::slice::from_raw_parts((*node).entry.as_ptr(), (*node).sz as usize);
                 let r = f(Value::Str(v));
                 del_index(h, node, ptr::null_mut());
                 return Some(r);
             }
 
             let pos = if end == End::Head { 0 } else { -1 };
-            let mut p = lp::lp_seek((*node).entry, pos);
+            let mut p = (*node).entry.lp_seek(pos);
             let r = f(lp::lp_value(p));
             del_index(h, node, &mut p);
             Some(r)
@@ -1714,20 +1826,20 @@ impl Quicklist {
             while !current.is_null() {
                 let node = create_node(c);
                 if is_lzf(current) {
-                    let total = LZF_HDR + lzf_len((*current).entry);
+                    let total = LZF_HDR + lzf_len((*current).entry.as_ptr());
                     let e = alloc_bytes_raw(lzf_layout(total));
-                    ptr::copy_nonoverlapping((*current).entry, e, total);
-                    (*node).entry = e;
+                    ptr::copy_nonoverlapping((*current).entry.as_ptr(), e, total);
+                    set_entry(node, Entry::from_raw(e));
                     acct_add(c, usable(lzf_layout(total)));
                 } else if is_plain(current) {
                     let sz = (*current).sz as usize;
                     let e = alloc_bytes_raw(byte_layout(sz));
-                    ptr::copy_nonoverlapping((*current).entry, e, sz);
-                    (*node).entry = e;
+                    ptr::copy_nonoverlapping((*current).entry.as_ptr(), e, sz);
+                    set_entry(node, Entry::from_raw(e));
                     acct_add(c, usable(byte_layout(sz)));
                 } else {
                     // The real listpack size, not the possibly stale `sz` (module docs).
-                    set_new_entry(c, node, lpnn(lp::lp_dup((*current).entry)));
+                    set_new_entry(c, node, lpnn((*current).entry.lp_dup()));
                 }
 
                 n_set_count(node, n_count(current));
@@ -1780,10 +1892,11 @@ impl Quicklist {
                     decompress_node(h, node);
                     if !is_plain(node) {
                         let _ = writeln!(out, "{{ listpack:");
-                        out.push_str(&lp::lp_repr((*node).entry));
+                        out.push_str(&(*node).entry.lp_repr());
                         let _ = writeln!(out, "}}");
                     } else {
-                        let s = std::slice::from_raw_parts((*node).entry, (*node).sz as usize);
+                        let s =
+                            std::slice::from_raw_parts((*node).entry.as_ptr(), (*node).sz as usize);
                         let _ = writeln!(out, "{{ entry : {} }}", String::from_utf8_lossy(s));
                     }
                     let _ = writeln!(out, "}}");
@@ -1876,10 +1989,7 @@ impl Quicklist {
     pub fn nodes(&self) -> NodeViews<'_> {
         // INVARIANT: &self method; read-only (no write to any node, link or counter).
         // SAFETY: live header.
-        NodeViews {
-            node: unsafe { (*self.hp()).head },
-            _m: PhantomData,
-        }
+        NodeViews::linked(unsafe { (*self.hp()).head })
     }
 }
 
@@ -2044,9 +2154,10 @@ impl<'a> Iter<'a> {
                     // If !zi, use current index.
                     decompress_node_for_use(self.h, cur);
                     self.zi = if plain {
-                        (*cur).entry
+                        // A plain entry is only read through `zi`, never written.
+                        (*cur).entry.as_ptr().cast_mut()
                     } else {
-                        lp::lp_seek((*cur).entry, self.offset)
+                        (*cur).entry.lp_seek(self.offset)
                     };
                 } else if plain {
                     self.zi = ptr::null_mut();
@@ -2054,11 +2165,11 @@ impl<'a> Iter<'a> {
                     // else, use existing iterator offset and get prev/next as necessary.
                     match self.direction {
                         Direction::StartHead => {
-                            self.zi = lp::lp_next((*cur).entry, self.zi);
+                            self.zi = (*cur).entry.lp_next(self.zi);
                             self.offset += 1;
                         }
                         Direction::StartTail => {
-                            self.zi = lp::lp_prev((*cur).entry, self.zi);
+                            self.zi = (*cur).entry.lp_prev(self.zi);
                             self.offset -= 1;
                         }
                     }
@@ -2067,7 +2178,8 @@ impl<'a> Iter<'a> {
                 if !self.zi.is_null() {
                     self.have = true;
                     if plain {
-                        let s = std::slice::from_raw_parts((*cur).entry, (*cur).sz as usize);
+                        let s =
+                            std::slice::from_raw_parts((*cur).entry.as_ptr(), (*cur).sz as usize);
                         return Some(Value::Str(s));
                     }
                     // Populate value from existing listpack position.
@@ -2111,8 +2223,10 @@ impl<'a> Iter<'a> {
         // SAFETY: the current entry is valid (`have`).
         unsafe {
             if is_plain(self.current) {
-                let v =
-                    std::slice::from_raw_parts((*self.current).entry, (*self.current).sz as usize);
+                let v = std::slice::from_raw_parts(
+                    (*self.current).entry.as_ptr(),
+                    (*self.current).sz as usize,
+                );
                 return v == s;
             }
             lp::lp_compare(self.zi, s)
@@ -2310,18 +2424,23 @@ unsafe fn insert_impl(it: &mut Iter<'_>, entry: &mut EntryRef, value: &[u8], aft
         // Now determine where and how to insert the new element.
         if !full && after {
             decompress_node_for_use(h, node);
-            let zi = entry.zi;
-            lp_update(h, node, |e| {
-                lp::lp_insert_string(e, value, zi, lp::Where::After, ptr::null_mut())
+            // `zi` is rebased if the leaf is unshared; the closure reads it afterwards.
+            let mut zi = entry.zi;
+            let zp: *mut *mut u8 = ptr::addr_of_mut!(zi);
+            lp_update(h, node, &mut [zp], move |e| {
+                debug_assert_within(e, *zp);
+                lp::lp_insert_string(e, value, *zp, lp::Where::After, ptr::null_mut())
             });
             n_set_count(node, n_count(node) + 1);
             update_sz(node);
             recompress_only(h, node);
         } else if !full && !after {
             decompress_node_for_use(h, node);
-            let zi = entry.zi;
-            lp_update(h, node, |e| {
-                lp::lp_insert_string(e, value, zi, lp::Where::Before, ptr::null_mut())
+            let mut zi = entry.zi;
+            let zp: *mut *mut u8 = ptr::addr_of_mut!(zi);
+            lp_update(h, node, &mut [zp], move |e| {
+                debug_assert_within(e, *zp);
+                lp::lp_insert_string(e, value, *zp, lp::Where::Before, ptr::null_mut())
             });
             n_set_count(node, n_count(node) + 1);
             update_sz(node);
@@ -2331,7 +2450,7 @@ unsafe fn insert_impl(it: &mut Iter<'_>, entry: &mut EntryRef, value: &[u8], aft
             //   - insert entry at head of next node.
             new_node = (*node).next;
             decompress_node_for_use(h, new_node);
-            lp_update(h, new_node, |e| lp::lp_prepend(e, value));
+            lp_update(h, new_node, &mut [], |e| lp::lp_prepend(e, value));
             n_set_count(new_node, n_count(new_node) + 1);
             update_sz(new_node);
             recompress_only(h, new_node);
@@ -2341,7 +2460,7 @@ unsafe fn insert_impl(it: &mut Iter<'_>, entry: &mut EntryRef, value: &[u8], aft
             //   - insert entry at tail of previous node.
             new_node = (*node).prev;
             decompress_node_for_use(h, new_node);
-            lp_update(h, new_node, |e| lp::lp_append(e, value));
+            lp_update(h, new_node, &mut [], |e| lp::lp_append(e, value));
             n_set_count(new_node, n_count(new_node) + 1);
             update_sz(new_node);
             recompress_only(h, new_node);
@@ -2361,9 +2480,9 @@ unsafe fn insert_impl(it: &mut Iter<'_>, entry: &mut EntryRef, value: &[u8], aft
             decompress_node_for_use(h, node);
             new_node = split_node(h, node, entry.offset, after);
             if after {
-                lp_update(h, new_node, |e| lp::lp_prepend(e, value));
+                lp_update(h, new_node, &mut [], |e| lp::lp_prepend(e, value));
             } else {
-                lp_update(h, new_node, |e| lp::lp_append(e, value));
+                lp_update(h, new_node, &mut [], |e| lp::lp_append(e, value));
             }
             n_set_count(new_node, n_count(new_node) + 1);
             update_sz(new_node);
@@ -2392,7 +2511,11 @@ unsafe fn replace_impl(it: &mut Iter<'_>, entry: &mut EntryRef, data: &[u8]) {
         let mut replaced = false;
         if !is_plain(node) && !large {
             let mut zi = entry.zi;
-            let ok = lp_update_soft(h, node, |e| lp::lp_replace(e, &mut zi, data));
+            let zp: *mut *mut u8 = ptr::addr_of_mut!(zi);
+            let ok = lp_update_soft(h, node, &mut [zp], move |e| {
+                debug_assert_within(e, *zp);
+                lp::lp_replace(e, &mut *zp, data)
+            });
             entry.zi = zi;
             if ok {
                 replaced = true;
@@ -2406,9 +2529,9 @@ unsafe fn replace_impl(it: &mut Iter<'_>, entry: &mut EntryRef, data: &[u8]) {
             // done
         } else if is_plain(node) {
             if large {
-                free_entry(h, node);
+                release_entry(h, node);
                 let e = alloc_bytes_raw(byte_layout(sz));
-                (*node).entry = e;
+                set_entry(node, Entry::from_raw(e));
                 (*node).sz = sz as u32;
                 ptr::copy_nonoverlapping(data.as_ptr(), e, sz);
                 acct_add(h, usable(byte_layout(sz)));
@@ -2449,7 +2572,7 @@ unsafe fn replace_impl(it: &mut Iter<'_>, entry: &mut EntryRef, data: &[u8]) {
             if n_count(entry.node) == 1 {
                 del_node(h, entry.node);
             } else {
-                let mut p = lp::lp_seek((*entry.node).entry, -1);
+                let mut p = (*entry.node).entry.lp_seek(-1);
                 del_index(h, entry.node, &mut p);
                 n_set_flag(entry.node, B_DONT_COMPRESS, false); // Re-enable compression.
                 new_node = merge_nodes(h, new_node);
@@ -2543,7 +2666,7 @@ impl<'a> FrozenIter<'a> {
                         if self.scratch.buf.len() < sz {
                             self.scratch.buf.resize(sz, 0);
                         }
-                        let lzf_ptr = (*cur).entry;
+                        let lzf_ptr = (*cur).entry.as_ptr();
                         let input =
                             std::slice::from_raw_parts(lzf_ptr.add(LZF_HDR), lzf_len(lzf_ptr));
                         match lzf::decompress(input, &mut self.scratch.buf[..sz]) {
@@ -2552,7 +2675,8 @@ impl<'a> FrozenIter<'a> {
                         }
                         self.scratch.buf.as_mut_ptr()
                     } else {
-                        (*cur).entry
+                        // A plain or packed entry read through `base`; never written.
+                        (*cur).entry.as_ptr().cast_mut()
                     };
                     self.zi = if plain {
                         self.base
@@ -2655,16 +2779,31 @@ impl NodeView<'_> {
         // SAFETY: a raw packed entry holds `lp_bytes` bytes, a raw plain entry `sz`, a
         // compressed entry `8 + lzf_len`; all live while the list is borrowed.
         unsafe {
-            let e = (*self.node).entry;
+            let e = (*self.node).entry.as_ptr();
             if is_lzf(self.node) {
                 std::slice::from_raw_parts(e.add(LZF_HDR), lzf_len(e))
             } else if is_plain(self.node) {
                 std::slice::from_raw_parts(e, (*self.node).sz as usize)
             } else {
-                lp::lp_as_slice(e)
+                std::slice::from_raw_parts(e, (*self.node).entry.lp_bytes())
             }
         }
     }
+    /// How the node is written to an RDB file (`rdbSaveObject`'s per-node step), shared by the
+    /// live list and a [`ViewSpine`] so both produce identical bytes: the node's container and
+    /// either its in-memory LZF blob (written as is) or its stored raw bytes (never `sz()`,
+    /// which can be stale after a failed in-place replace).
+    pub fn save_form(&self) -> (Container, SaveForm<'_>) {
+        let form = match self.encoding() {
+            NodeEncoding::Lzf => SaveForm::Lzf {
+                blob: self.stored(),
+                sz: self.sz(),
+            },
+            NodeEncoding::Raw => SaveForm::Raw(self.stored()),
+        };
+        (self.container(), form)
+    }
+
     /// The node's uncompressed bytes (listpack or plain element): borrowed from the node when
     /// raw, decompressed into `scratch` when LZF. Never modifies the node.
     pub fn contents<'s>(&'s self, scratch: &'s mut Scratch) -> &'s [u8] {
@@ -2683,27 +2822,76 @@ impl NodeView<'_> {
     }
 }
 
-/// Iterator over [`NodeView`]s from head to tail.
+/// Iterator over [`NodeView`]s from head to tail: of a live list (following `next`) or of a
+/// [`ViewSpine`] (walking its flat slice; its links are nulled).
 pub struct NodeViews<'a> {
-    node: *mut Node,
+    cursor: Cursor,
     _m: PhantomData<&'a Quicklist>,
+}
+
+enum Cursor {
+    /// A live list: the next node to yield, null at the end.
+    Linked(*mut Node),
+    /// A spine slice: the next node to yield and the end pointer.
+    Slice(*const Node, *const Node),
+}
+
+impl<'a> NodeViews<'a> {
+    fn linked(first: *mut Node) -> NodeViews<'a> {
+        NodeViews {
+            cursor: Cursor::Linked(first),
+            _m: PhantomData,
+        }
+    }
+    fn slice(nodes: &'a [Node]) -> NodeViews<'a> {
+        let r = nodes.as_ptr_range();
+        NodeViews {
+            cursor: Cursor::Slice(r.start, r.end),
+            _m: PhantomData,
+        }
+    }
 }
 
 impl<'a> Iterator for NodeViews<'a> {
     type Item = NodeView<'a>;
     fn next(&mut self) -> Option<NodeView<'a>> {
-        if self.node.is_null() {
-            return None;
-        }
-        let v = NodeView {
-            node: self.node,
-            _m: PhantomData,
+        let node = match &mut self.cursor {
+            Cursor::Linked(n) => {
+                let node = *n;
+                if node.is_null() {
+                    return None;
+                }
+                // SAFETY: the node is live while the list is borrowed.
+                *n = unsafe { (*node).next };
+                node
+            }
+            Cursor::Slice(cur, end) => {
+                if *cur == *end {
+                    return None;
+                }
+                let node = *cur as *mut Node;
+                // SAFETY: `cur < end` within the slice's allocation.
+                *cur = unsafe { cur.add(1) };
+                node
+            }
         };
-        // SAFETY: the node is live while the list is borrowed.
-        self.node = unsafe { (*self.node).next };
-        Some(v)
+        // NodeView only ever reads through `node` (see its methods).
+        Some(NodeView {
+            node,
+            _m: PhantomData,
+        })
     }
 }
+
+mod entry;
+use entry::{Entry, release_entry, set_entry, unshare};
+mod view;
+pub use view::{
+    Orphan, SaveForm, ViewSlot, ViewSpine, new_epoch, orphan_bytes, orphan_bytes_peak,
+    orphan_stats, orphan_totals, reset_orphan_bytes_peak, tag_epoch, tag_generation, tag_slot,
+    view_tag,
+};
+use view::{OrphanKind, push_orphan, tag_is_live};
 
 #[cfg(test)]
 mod tests;

@@ -725,3 +725,633 @@ fn loom_wake_skip_two_waiters() {
         notifier.join().unwrap();
     });
 }
+
+// ---------------------------------------------------------------------------------------
+// Spine views (ADR-0008). A model of the view protocol over a two-node list: node leaves are
+// loom `UnsafeCell`s, so a write to a leaf a view still reads (or a read of a freed one) is a
+// failure, not a lucky interleaving. `freed` checks that every leaf is freed exactly once and
+// never while a view can read it.
+//
+// What it covers: the claim -> spine copy -> tag -> finish_claim order; the executor-only
+// marking (`ensure_marked`, with the epoch compared, not a flag); unshare (copy the leaf, orphan
+// the old one into the tag's slot, or free it when the tag is not live); the slot's `done`
+// flag under its mutex; the views queue with its `closed` flag, the I7 wait and the final
+// drain; a drop on a third thread; a second snapshot over a stale tag; and tags that resolve
+// by (epoch, index), not by index alone. What it leaves out: the real registry (a Mutex in
+// `encodings`, exercised by its own two-owner test) and the byte accounting.
+// REDs (LOOM_FAULT=...): late_view_dropped, done_outside_lock, stale_tag_shared, mark_skipped,
+// orphan_freed_early, registry_index_only.
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Default)]
+struct VFault {
+    late_view_dropped: bool,
+    done_outside_lock: bool,
+    stale_tag_shared: bool,
+    mark_skipped: bool,
+    orphan_freed_early: bool,
+    registry_index_only: bool,
+}
+
+impl VFault {
+    fn from_env() -> Self {
+        let name = std::env::var("LOOM_FAULT").unwrap_or_default();
+        Self {
+            late_view_dropped: name == "late_view_dropped",
+            done_outside_lock: name == "done_outside_lock",
+            stale_tag_shared: name == "stale_tag_shared",
+            mark_skipped: name == "mark_skipped",
+            orphan_freed_early: name == "orphan_freed_early",
+            registry_index_only: name == "registry_index_only",
+        }
+    }
+}
+
+struct VLeaf {
+    data: UnsafeCell<usize>,
+    freed: AtomicBool,
+    /// Allocated (an initial leaf, or the copy of an unshare); only those must be freed.
+    allocated: AtomicBool,
+}
+
+struct VState {
+    orphans: Vec<usize>,
+    done: bool,
+}
+
+struct VSlot {
+    /// 0: free. Otherwise the epoch of the owner.
+    epoch: AtomicUsize,
+    state: Mutex<VState>,
+    /// RED `done_outside_lock` publishes `done` here, before the lock is taken.
+    done_early: AtomicBool,
+}
+
+struct VList {
+    /// Leaf id of each node. Written by the executor only; read by a claimant's spine copy.
+    live: UnsafeCell<[usize; 2]>,
+    /// `B_SHARED` of each node (executor only).
+    shared: UnsafeCell<[bool; 2]>,
+    /// The epoch this list was last marked for (executor only).
+    marked: UnsafeCell<usize>,
+    /// `epoch << 4 | index`; 0 means none.
+    tag: AtomicUsize,
+    header: AtomicUsize, // bit 0: visited (this snapshot), bit 1: SNAP_CLAIM
+}
+
+struct VView {
+    slot: usize,
+    epoch: usize,
+    spine: [usize; 2],
+}
+
+struct VQueue {
+    views: Vec<VView>,
+    closed: bool,
+}
+
+struct VWorld {
+    leaves: Vec<VLeaf>,
+    lists: Vec<VList>,
+    slots: Vec<VSlot>,
+    q: Mutex<VQueue>,
+    cv: loom::sync::Condvar,
+    sink: Mutex<Vec<Vec<usize>>>,
+    stop: AtomicBool,
+    abort: AtomicBool,
+    fault: VFault,
+}
+
+fn vtag(epoch: usize, index: usize) -> usize {
+    epoch << 4 | index
+}
+
+impl VWorld {
+    fn new(fault: VFault, leaves: usize, lists: &[[usize; 2]], slots: usize) -> Arc<Self> {
+        Arc::new(Self {
+            leaves: (0..leaves)
+                .map(|i| VLeaf {
+                    data: UnsafeCell::new(10 + i),
+                    freed: AtomicBool::new(false),
+                    allocated: AtomicBool::new(i < 2 * lists.len()),
+                })
+                .collect(),
+            lists: lists
+                .iter()
+                .map(|&live| VList {
+                    live: UnsafeCell::new(live),
+                    shared: UnsafeCell::new([false; 2]),
+                    marked: UnsafeCell::new(0),
+                    tag: AtomicUsize::new(0),
+                    header: AtomicUsize::new(0),
+                })
+                .collect(),
+            slots: (0..slots)
+                .map(|_| VSlot {
+                    epoch: AtomicUsize::new(0),
+                    state: Mutex::new(VState {
+                        orphans: Vec::new(),
+                        done: false,
+                    }),
+                    done_early: AtomicBool::new(false),
+                })
+                .collect(),
+            q: Mutex::new(VQueue {
+                views: Vec::new(),
+                closed: false,
+            }),
+            cv: loom::sync::Condvar::new(),
+            sink: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+            abort: AtomicBool::new(false),
+            fault,
+        })
+    }
+
+    fn free(&self, leaf: usize) {
+        assert!(
+            !self.leaves[leaf].freed.swap(true, Ordering::AcqRel),
+            "leaf {leaf} freed twice"
+        );
+    }
+
+    /// The registry lookup: the open slot a tag names. RED `registry_index_only` ignores the
+    /// epoch, as a per-owner index would.
+    fn lookup(&self, tag: usize) -> Option<usize> {
+        if tag == 0 {
+            return None;
+        }
+        let (epoch, index) = (tag >> 4, tag & 15);
+        let e = self.slots[index].epoch.load(Ordering::Acquire);
+        (e != 0 && (self.fault.registry_index_only || e == epoch)).then_some(index)
+    }
+
+    /// `ViewSlot::open`.
+    fn open_slot(&self, epoch: usize, index: usize) -> usize {
+        let slot = &self.slots[index];
+        let mut st = slot.state.lock().unwrap();
+        st.done = false;
+        slot.done_early.store(false, Ordering::Release);
+        slot.epoch.store(epoch, Ordering::Release);
+        drop(st);
+        vtag(epoch, index)
+    }
+
+    /// `release_entry` of a shared leaf: orphan it into the tag's slot, or free it.
+    fn orphan(&self, tag: usize, leaf: usize) {
+        let mut pushed = false;
+        if self.fault.orphan_freed_early {
+            // RED: the leaf is freed at once although a view may still read it.
+            self.free(leaf);
+            return;
+        }
+        if let Some(i) = self.lookup(tag) {
+            let slot = &self.slots[i];
+            let early_done =
+                self.fault.done_outside_lock && slot.done_early.load(Ordering::Acquire);
+            if !early_done {
+                let mut st = slot.state.lock().unwrap();
+                if !st.done || self.fault.done_outside_lock {
+                    // (RED done_outside_lock trusts the unlocked flag only.)
+                    st.orphans.push(leaf);
+                    pushed = true;
+                }
+            }
+        }
+        if !pushed {
+            self.free(leaf);
+        }
+    }
+
+    /// `ensure_marked` (executor, or the exclusive owner of a retired list).
+    fn mark(&self, list: usize) {
+        if self.fault.mark_skipped {
+            return;
+        }
+        let l = &self.lists[list];
+        let tag = l.tag.load(Ordering::Acquire);
+        if tag == 0 {
+            return;
+        }
+        let epoch = tag >> 4;
+        let already = l.marked.with(|p| unsafe { *p });
+        // RED stale_tag_shared: "marked" is a flag, so an old mark hides a new snapshot.
+        if already == epoch || (self.fault.stale_tag_shared && already != 0) {
+            return;
+        }
+        if self.lookup(tag).is_none() {
+            l.tag.store(0, Ordering::Release);
+            return;
+        }
+        l.shared.with_mut(|p| unsafe { *p = [true, true] });
+        l.marked.with_mut(|p| unsafe { *p = epoch });
+    }
+
+    /// `Quicklist` write to node `n`: unshare first, then write the leaf.
+    fn write_node(&self, list: usize, n: usize, value: usize, fresh_leaf: usize) {
+        self.mark(list);
+        let l = &self.lists[list];
+        if l.shared.with(|p| unsafe { (*p)[n] }) {
+            let tag = l.tag.load(Ordering::Acquire);
+            if self.lookup(tag).is_some() {
+                // Copy the leaf, repoint the node, orphan the old one.
+                let old = l.live.with(|p| unsafe { (*p)[n] });
+                let data = self.leaves[old].data.with(|p| unsafe { *p });
+                self.leaves[fresh_leaf]
+                    .allocated
+                    .store(true, Ordering::Release);
+                self.leaves[fresh_leaf]
+                    .data
+                    .with_mut(|p| unsafe { *p = data });
+                l.live.with_mut(|p| unsafe { (*p)[n] = fresh_leaf });
+                l.shared.with_mut(|p| unsafe { (*p)[n] = false });
+                self.orphan(tag, old);
+            } else {
+                l.shared.with_mut(|p| unsafe { (*p)[n] = false });
+            }
+        }
+        let leaf = l.live.with(|p| unsafe { (*p)[n] });
+        self.leaves[leaf].data.with_mut(|p| unsafe { *p = value });
+    }
+
+    fn try_claim_list(&self, list: usize) -> bool {
+        self.try_claim(list)
+    }
+
+    fn try_claim(&self, list: usize) -> bool {
+        let h = &self.lists[list].header;
+        let mut old = h.load(Ordering::Acquire);
+        loop {
+            if old & 3 != 0 {
+                return false;
+            }
+            match h.compare_exchange_weak(old, old | 2, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(now) => old = now,
+            }
+        }
+    }
+
+    /// The claimant's steps: copy the spine (read only), open the slot, store the tag, then
+    /// finish the claim (version := epoch, claim cleared, one Release store).
+    fn attach(&self, list: usize, epoch: usize, index: usize) -> VView {
+        let l = &self.lists[list];
+        let spine = l.live.with(|p| unsafe { *p });
+        let tag = self.open_slot(epoch, index);
+        l.tag.store(tag, Ordering::Release);
+        l.header.store(1, Ordering::Release);
+        VView {
+            slot: index,
+            epoch,
+            spine,
+        }
+    }
+
+    /// Serialises a view from its spine alone, appends it, then closes the slot: `done` under
+    /// the slot mutex, orphans taken, freed outside it.
+    fn emit(&self, v: VView) {
+        if !self.abort.load(Ordering::Acquire) {
+            let mut rec = Vec::new();
+            for &leaf in &v.spine {
+                assert!(
+                    !self.leaves[leaf].freed.load(Ordering::Acquire),
+                    "the view reads a freed leaf"
+                );
+                rec.push(self.leaves[leaf].data.with(|p| unsafe { *p }));
+            }
+            self.sink.lock().unwrap().push(rec);
+        }
+        self.finish_slot(v.slot, v.epoch);
+    }
+
+    fn finish_slot(&self, index: usize, _epoch: usize) {
+        let slot = &self.slots[index];
+        if self.fault.done_outside_lock {
+            slot.done_early.store(true, Ordering::Release);
+            thread::yield_now();
+        }
+        let orphans = {
+            let mut st = slot.state.lock().unwrap();
+            st.done = true;
+            slot.epoch.store(0, Ordering::Release);
+            std::mem::take(&mut st.orphans)
+        };
+        for o in orphans {
+            self.free(o);
+        }
+    }
+
+    /// `push_view`: refused (the caller frees the slot) once the reader closed the queue.
+    fn push_view(&self, v: VView) {
+        let mut q = self.q.lock().unwrap();
+        if q.closed {
+            drop(q);
+            self.finish_slot(v.slot, v.epoch);
+            return;
+        }
+        q.views.push(v);
+        self.cv.notify_all();
+    }
+
+    /// The reader's post-scan loop: drain `views`, sleep while `views` is empty and not
+    /// stopped, and leave (closing the queue) only after a drain found `views` empty.
+    fn post_scan(&self) {
+        loop {
+            let views = std::mem::take(&mut self.q.lock().unwrap().views);
+            for v in views {
+                self.emit(v);
+            }
+            let mut q = self.q.lock().unwrap();
+            if q.views.is_empty() {
+                if self.stop.load(Ordering::Acquire) {
+                    q.closed = true;
+                    return;
+                }
+                drop(self.cv.wait(q).unwrap());
+            } else if self.fault.late_view_dropped && self.stop.load(Ordering::Acquire) {
+                // RED: views pushed after the last scan step are dropped at stop.
+                let late = std::mem::take(&mut q.views);
+                q.closed = true;
+                drop(q);
+                for v in late {
+                    self.finish_slot(v.slot, v.epoch);
+                }
+                return;
+            }
+        }
+    }
+
+    fn wake_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        drop(self.q.lock().unwrap());
+        self.cv.notify_all();
+    }
+
+    /// The executor's `record_for_write`: wait for a Busy claim, or claim and attach, mark and
+    /// push. After it returns the list is visited.
+    fn executor_record(&self, list: usize, epoch: usize, index: usize) {
+        let h = &self.lists[list].header;
+        loop {
+            let v = h.load(Ordering::Acquire);
+            if v & 1 != 0 {
+                return;
+            }
+            if v & 2 != 0 {
+                thread::yield_now();
+                continue;
+            }
+            if self.try_claim(list) {
+                let view = self.attach(list, epoch, index);
+                self.mark(list);
+                self.push_view(view);
+                return;
+            }
+        }
+    }
+
+    /// The reader's table-walk step for a list: claim it and serialise a view.
+    fn reader_scan(&self, list: usize, epoch: usize, index: usize) {
+        if self.lists[list].header.load(Ordering::Acquire) & 1 != 0 {
+            return;
+        }
+        if self.try_claim(list) {
+            let view = self.attach(list, epoch, index);
+            self.emit(view);
+        }
+    }
+
+    /// `Drop` of the live list: release every leaf (shared ones are orphaned).
+    fn drop_list(&self, list: usize) {
+        self.mark(list);
+        let l = &self.lists[list];
+        let tag = l.tag.load(Ordering::Acquire);
+        for n in 0..2 {
+            let leaf = l.live.with(|p| unsafe { (*p)[n] });
+            if l.shared.with(|p| unsafe { (*p)[n] }) {
+                self.orphan(tag, leaf);
+            } else {
+                self.free(leaf);
+            }
+        }
+    }
+
+    fn assert_all_freed(&self) {
+        for (i, l) in self.leaves.iter().enumerate() {
+            assert!(
+                !l.allocated.load(Ordering::Acquire) || l.freed.load(Ordering::Acquire),
+                "leaf {i} leaked"
+            );
+        }
+    }
+}
+
+fn view_model(f: impl Fn(VFault) + Sync + Send + 'static) {
+    let fault = VFault::from_env();
+    let mut builder = Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.max_permutations = Some(60_000);
+    builder.check(move || f(fault));
+}
+
+/// The spine copy racing the executor's frozen reads and its record-before-write, an
+/// executor claim and push racing the drain, and a late view after the scan: the reader
+/// scans the list (and may win the claim), the executor records and then writes both nodes,
+/// stops, and the reader leaves only after its final drain. One record, holding the
+/// pre-image, whoever claimed.
+#[test]
+fn loom_view_claim_push_drain() {
+    view_model(|fault| {
+        let w = VWorld::new(fault, 4, &[[0, 1]], 1);
+        let reader = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                w.reader_scan(0, 1, 0);
+                w.post_scan();
+            })
+        };
+        let executor = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                // A frozen read of the list (what a read command does).
+                let _ = w.lists[0].live.with(|p| unsafe { *p });
+                w.executor_record(0, 1, 0);
+                w.write_node(0, 0, 100, 2);
+                w.write_node(0, 1, 101, 3);
+                w.wake_stop();
+            })
+        };
+        executor.join().unwrap();
+        reader.join().unwrap();
+        w.drop_list(0);
+        let sink = w.sink.lock().unwrap();
+        assert_eq!(
+            *sink,
+            vec![vec![10, 11]],
+            "one record holding the pre-image"
+        );
+        assert!(w.q.lock().unwrap().views.is_empty());
+        w.assert_all_freed();
+    });
+}
+
+/// A view pushed after the reader exited or aborted: the reader aborts before the executor
+/// attaches. The slot is freed exactly once (by the reader's drain or by the refused pusher),
+/// nothing is recorded, and no leaf is leaked or freed twice.
+#[test]
+fn loom_view_pushed_after_abort() {
+    view_model(|fault| {
+        let w = VWorld::new(fault, 4, &[[0, 1]], 1);
+        let reader = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                w.abort.store(true, Ordering::Release);
+                w.post_scan();
+            })
+        };
+        let executor = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                w.executor_record(0, 1, 0);
+                w.write_node(0, 0, 100, 2);
+                w.write_node(0, 1, 101, 3);
+                w.wake_stop();
+            })
+        };
+        executor.join().unwrap();
+        reader.join().unwrap();
+        // ThreadControl::drop: nothing may be left in the queue.
+        assert!(
+            w.q.lock().unwrap().views.is_empty(),
+            "a view outlived the reader"
+        );
+        w.drop_list(0);
+        assert!(w.sink.lock().unwrap().is_empty());
+        w.assert_all_freed();
+    });
+}
+
+/// A drop on a third thread pushing orphans: the executor attaches and pushes, then hands
+/// the list to a background-free thread that drops it (marking first) while the reader
+/// serialises the view and closes the slot.
+#[test]
+fn loom_view_drop_on_a_third_thread() {
+    view_model(|fault| {
+        let w = VWorld::new(fault, 2, &[[0, 1]], 1);
+        let reader = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                w.post_scan();
+            })
+        };
+        let executor = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                // Attach as the executor claimant but leave marking to the dropper, which
+                // has the list to itself after the hand-off.
+                assert!(w.try_claim(0));
+                let view = w.attach(0, 1, 0);
+                w.push_view(view);
+                let bio = {
+                    let w = Arc::clone(&w);
+                    thread::spawn(move || w.drop_list(0))
+                };
+                bio.join().unwrap();
+                w.wake_stop();
+            })
+        };
+        executor.join().unwrap();
+        reader.join().unwrap();
+        assert_eq!(*w.sink.lock().unwrap(), vec![vec![10, 11]]);
+        w.assert_all_freed();
+    });
+}
+
+/// A stale tag at a second snapshot: snapshot 1 (epoch 1) attached, the executor wrote node 0
+/// (unshared, so it is private again) and the slot was finished. Snapshot 2 (epoch 2) attaches
+/// to the same list: the executor must mark again (the epoch is compared, not a flag) before
+/// it rewrites node 0, or it writes a leaf the second view reads.
+#[test]
+fn loom_view_stale_tag_at_a_second_snapshot() {
+    view_model(|fault| {
+        let w = VWorld::new(fault, 6, &[[0, 1]], 1);
+        // Snapshot 1, in line: the executor attaches and marks, writes node 0 (so it is
+        // private again, node 1 stays shared), and the reader emits the view.
+        w.executor_record(0, 1, 0);
+        w.write_node(0, 0, 100, 2);
+        let v = w.q.lock().unwrap().views.pop().unwrap();
+        w.emit(v);
+        assert_eq!(w.sink.lock().unwrap().len(), 1);
+        // Snapshot 2: the header's version is reset for the new epoch.
+        w.lists[0].header.store(0, Ordering::Release);
+        let reader = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                w.reader_scan(0, 2, 0);
+                w.post_scan();
+            })
+        };
+        let executor = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                w.executor_record(0, 2, 0);
+                w.write_node(0, 0, 200, 3);
+                w.write_node(0, 1, 201, 4);
+                w.wake_stop();
+            })
+        };
+        executor.join().unwrap();
+        reader.join().unwrap();
+        let sink = w.sink.lock().unwrap();
+        assert_eq!(sink.len(), 2);
+        assert_eq!(sink[0], vec![10, 11]);
+        assert_eq!(
+            sink[1],
+            vec![100, 11],
+            "the second view holds its own pre-image"
+        );
+    });
+}
+
+/// Two snapshot owners whose slot indices collide: owner X (epoch 1) views list A, owner Y
+/// (epoch 2) views list B, and both number their slot 0. A tag resolves by (epoch, index), so
+/// the executor's write to B orphans B's leaf into Y's slot, never X's; X finishing first
+/// must not free what Y's view still reads.
+#[test]
+fn loom_view_two_owners_with_colliding_slot_indices() {
+    view_model(|fault| {
+        let w = VWorld::new(fault, 6, &[[0, 1], [2, 3]], 2);
+        // The owners number their slots alike; with the fault the index alone names the slot.
+        let (ix, iy) = if fault.registry_index_only {
+            (0, 0)
+        } else {
+            (0, 1)
+        };
+        // Owner X: a view of A, claimed and attached before the race.
+        assert!(w.try_claim(0));
+        let vx = w.attach(0, 1, ix);
+        // Owner Y: a view of B.
+        assert!(w.try_claim_list(1));
+        let vy = w.attach(1, 2, iy);
+        let finisher = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                w.emit(vx); // X finishes first
+            })
+        };
+        let writer = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                w.write_node(1, 0, 300, 4);
+            })
+        };
+        let reader_y = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || w.emit(vy))
+        };
+        finisher.join().unwrap();
+        writer.join().unwrap();
+        reader_y.join().unwrap();
+        let sink = w.sink.lock().unwrap();
+        assert!(sink.contains(&vec![10, 11]) && sink.contains(&vec![12, 13]));
+    });
+}

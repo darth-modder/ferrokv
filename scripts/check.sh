@@ -6,6 +6,9 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_HOME="${CARGO_HOME:-$PWD/../artifacts/p0-4/cargo-home}"
 step() { echo; echo "=== $* ==="; }
 
+step "quicklist unshare/release sites (ADR-0008 CI grep)"
+scripts/check_quicklist_sites.sh --selftest
+scripts/check_quicklist_sites.sh
 step "cargo fmt --check"
 timeout 300 cargo fmt --all --check
 step "clippy (default)"
@@ -54,6 +57,8 @@ step "nextest (encodings + oracle, debug profile)"
 # C-oracle comparisons, with smaller case counts) once with debug assertions on.
 LP_PROPTEST_CASES=2000 QL_PROPTEST_CASES=1000 LZF_PROPTEST_CASES=2000 \
   timeout 2400 cargo nextest run -p encodings -p encodings-oracle
+step "doc tests (encodings: the ViewSlot lifetime compile_fail)"
+timeout 1200 cargo test --doc -p encodings --release
 step "nextest (alloc-acct guard, debug, jemalloc)"
 timeout 1200 cargo nextest run -p alloc-acct --features jemalloc
 step "nextest (debug, snapshot-thread)"
@@ -67,9 +72,16 @@ MIRI_TIMEOUT="${MIRI_TIMEOUT:-3600}"
 MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
 MIRIFLAGS="$MIRIFLAGS" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace
 step "miri (keyspace, snapshot-thread)"
-MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread
+# One invocation (and one MIRI_TIMEOUT) per test binary: the library tests (with the ADR-0008 view
+# storms), the scan property test and the snapshot-stream tests together outgrew a single budget.
+# `--doc` keeps a future keyspace doctest from being skipped silently (review 2b L4).
+for target in --lib "--test properties" "--test snapshot_stream" --doc; do
+  # shellcheck disable=SC2086
+  MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread $target
+done
 step "miri (keyspace, snapshot-thread two-thread tests, 64 seeds)"
-# The two-thread tests (small table, chained table, chain created during the scan) race a real reader against the executor.
+# The two-thread tests (small table, chained table, chain created during the scan, the ADR-0008 view storms
+# incl. the LZF depth-1 case, the visited-list DEL/SET and the abort/flush ones) race a real reader against the executor.
 # Many seeds with a high preemption rate explore far more schedules than the default one.
 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" \
   timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread

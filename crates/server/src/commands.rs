@@ -89,6 +89,7 @@ impl Server {
                 (b"snapshot-slice-us".to_vec(), b"20".to_vec()),
                 (b"snapshot-clone-max-bytes".to_vec(), b"65536".to_vec()),
                 (b"snapshot-min-duty-pct".to_vec(), b"5".to_vec()),
+                (b"rdb-key-save-delay".to_vec(), b"0".to_vec()),
                 (b"hash-max-listpack-entries".to_vec(), b"512".to_vec()),
                 (b"list-max-listpack-size".to_vec(), b"-2".to_vec()),
                 (b"list-compress-depth".to_vec(), b"0".to_vec()),
