@@ -442,7 +442,7 @@ fn miri_abort_and_panic_stress_with_open_views() {
 #[test]
 fn a_view_is_counted_open_until_its_orphans_are_freed() {
     let _cfg = Config::set(-2, 0);
-    let mut f = fixture(2000, false);
+    let mut f = fixture(5000, false);
     let _view = f.db.start_thread_snapshot(f.control.clone());
     let open = f.open_counter();
     // No reader exists: say so, or a retire charged past the limit would wait for it forever
@@ -456,15 +456,21 @@ fn a_view_is_counted_open_until_its_orphans_are_freed() {
     );
     let view = f.control.retired.lock().unwrap().views.pop_front().unwrap();
     let base = f.base.orphan_bytes;
+    // The poller must be spinning before the drop starts, or it could miss the window.
+    let ready = Arc::new(AtomicBool::new(false));
     let poller = {
-        let open = open.clone();
+        let (open, ready) = (open.clone(), ready.clone());
         std::thread::spawn(move || {
+            ready.store(true, Ordering::Release);
             while open.load(Ordering::Acquire) != 0 {
                 std::hint::spin_loop();
             }
             qlist::orphan_bytes()
         })
     };
+    while !ready.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
     drop(view);
     assert_eq!(
         poller.join().unwrap(),
