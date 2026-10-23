@@ -15,6 +15,8 @@ mod table;
 #[cfg(test)]
 mod test_value;
 mod value;
+#[cfg(all(test, feature = "snapshot-thread"))]
+mod view_lifecycle_tests;
 use entry::StringSpec;
 pub use entry::{
     Encoding, ObjType, RawValue, SdsState, StrKind, lru_clock, set_lru_clock, size_class,
@@ -449,8 +451,18 @@ impl Db {
             // A deletion or overwrite: the pre-image is not charged against the limit while
             // it is unvisited, so this never waits behind a large value.
             let recorded = old.version() >= epoch;
+            // A visited list whose view is still open: drop the value here (O(nodes), the
+            // shared leaves become orphans) and retire only the shell, so the retire limit
+            // is not charged with a value the reader would free behind the view encode.
+            let retire_bytes = if recorded && list::drop_viewed_quicklist(old) {
+                old.allocation_bytes()
+            } else {
+                bytes
+            };
             self.keys
-                .remove_with(key, |entry| control.retire(entry, bytes, false, db, epoch))
+                .remove_with(key, |entry| {
+                    control.retire(entry, retire_bytes, false, db, epoch)
+                })
                 .expect("entry still present");
             self.entry_bytes -= bytes;
             if recorded {

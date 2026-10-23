@@ -528,6 +528,13 @@ impl Quicklist {
         }
     }
 
+    /// Whether the list carries a tag whose slot is still open (a snapshot may be reading its
+    /// leaves). Dropping such a list orphans the shared leaves instead of freeing them.
+    pub fn has_live_view(&self) -> bool {
+        let tag = self.view_tag();
+        tag != 0 && tag_is_live(tag)
+    }
+
     /// The list's view tag (0: none).
     pub fn view_tag(&self) -> u64 {
         // INVARIANT: &self method; read-only (an atomic load).

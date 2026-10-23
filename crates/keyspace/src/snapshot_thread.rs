@@ -790,13 +790,30 @@ impl ThreadControl {
         // of the batch before the reader can block on an unvisited one behind them. Taking
         // `pending` first would hide `done` bytes from `free_recorded` while the drain
         // waits on the output (review 4).
-        let (views, batch) = {
+        let (views, done, pending) = {
             let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-            let mut batch = std::mem::take(&mut queue.done);
-            batch.append(&mut queue.pending);
-            (std::mem::take(&mut queue.views), batch)
+            (
+                std::mem::take(&mut queue.views),
+                std::mem::take(&mut queue.done),
+                std::mem::take(&mut queue.pending),
+            )
         };
-        // Views first: serialising one frees its slot, so a retired list that shares leaves
+        // Free `done` before any view is serialised: a view encode takes tens of ms for a
+        // large list, and an executor in `wait_below_limit` waits for these bytes (review 2b H1).
+        let mut done = PendingDrain {
+            control: self,
+            batch: done,
+        };
+        while done.batch.front().is_some() {
+            if let Some((prev, bytes)) = done.release_front()
+                && prev >= self.limit
+                && prev - bytes < self.limit
+            {
+                self.wake_all();
+            }
+        }
+        drop(done);
+        // Views next: serialising one frees its slot, so a retired list that shares leaves
         // with it is later destroyed without orphaning them. A panic drops the rest.
         for view in views {
             if self.is_aborted() {
@@ -806,6 +823,7 @@ impl ThreadControl {
             self.wait_output(&mut VecDeque::new());
             self.emit_view(view);
         }
+        let batch = pending;
         // If serialization panics, the guard still owns the unprocessed entries and frees
         // them while unwinding (the reader is dying, so nothing reads them again).
         let mut pending = PendingDrain {

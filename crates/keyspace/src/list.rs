@@ -234,6 +234,35 @@ pub(crate) unsafe fn attach_view(
 }
 
 #[cfg(feature = "snapshot-thread")]
+/// For a quicklist whose view slot is still open: takes the value out of the entry and drops
+/// it here, on the executor. That is O(nodes): the leaves the view still shares become
+/// orphans of its slot, the private ones are freed. Returns whether it did (the entry is then
+/// a shell with no value). The reader would otherwise do the same when it frees the entry, but
+/// the executor would wait for it behind the view serialisation (ADR-0008, review 2b H1).
+///
+/// The caller is the executor and the entry is visited (`version >= epoch`): the reader
+/// never reads its value.
+pub(crate) fn drop_viewed_quicklist(entry: crate::entry::EntryPtr) -> bool {
+    if entry.is_string() || !is_quicklist(entry.obj_type(), entry.encoding()) {
+        return false;
+    }
+    // A shell whose value was taken (RENAME, MOVE) has nothing left to drop.
+    let Some(value) = entry.value_ptr_opt() else {
+        return false;
+    };
+    // SAFETY: a live quicklist header of a visited entry; `has_live_view` is `&self`.
+    let live = unsafe { Quicklist::borrow_raw(value.as_ptr()) }.has_live_view();
+    if !live {
+        return false;
+    }
+    let value = entry.detach_value();
+    // SAFETY: the entry gave up its quicklist to us, which is not used again; the list's own
+    // Drop marks and orphans the shared leaves.
+    unsafe { crate::value::ops_for(entry.obj_type(), entry.encoding()).free(value) };
+    true
+}
+
+#[cfg(feature = "snapshot-thread")]
 /// `ensure_marked` for the quicklist at `value` (executor, or the exclusive owner of a
 /// retired list).
 ///
