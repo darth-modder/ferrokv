@@ -43,12 +43,14 @@ impl Baseline {
 /// Dropped first (it is the first field of [`Fixture`]): when a test assertion unwinds with no
 /// reader thread, `Db::drop` would wait forever in `abort_and_wait` for a scan that never ends and
 /// the failure would show as a hang. This marks the scan done so the failure shows as a failure.
-struct ReleaseOnUnwind(Arc<ThreadControl>);
+struct ReleaseOnUnwind(std::sync::Weak<ThreadControl>);
 impl Drop for ReleaseOnUnwind {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.scan_done.store(true, Ordering::Release);
-            self.0.reader_exited.store(true, Ordering::Release);
+        if std::thread::panicking()
+            && let Some(control) = self.0.upgrade()
+        {
+            control.scan_done.store(true, Ordering::Release);
+            control.reader_exited.store(true, Ordering::Release);
         }
     }
 }
@@ -80,7 +82,7 @@ fn fixture(nodes: usize, gated: bool) -> Fixture {
         assert_eq!(db.encoding(key), Some(crate::Encoding::Quicklist));
     }
     Fixture {
-        _release: ReleaseOnUnwind(control.clone()),
+        _release: ReleaseOnUnwind(Arc::downgrade(&control)),
         db,
         control,
         gate,
