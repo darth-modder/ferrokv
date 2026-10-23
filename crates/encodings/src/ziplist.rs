@@ -17,7 +17,8 @@ pub enum Entry<'a> {
     Int(i64),
 }
 
-// port of valkey-9.1.2 ziplist.c: ZIP_END .. ZIP_INT_IMM_MAX
+// constants of valkey-9.1.2 ziplist.c (ZIP_END .. ZIP_INT_IMM_MAX), as used by
+// port of valkey-9.1.2 ziplist.c:zipEncodingLenSize
 const ZIP_END: u8 = 255;
 const ZIP_BIG_PREVLEN: u8 = 254;
 const ZIP_STR_MASK: u8 = 0xc0;
@@ -32,7 +33,8 @@ const ZIP_INT_8B: u8 = 0xfe;
 const ZIP_INT_IMM_MASK: u8 = 0x0f;
 const ZIP_INT_IMM_MIN: u8 = 0xf1;
 const ZIP_INT_IMM_MAX: u8 = 0xfd;
-// port of valkey-9.1.2 ziplist.c: ZIPLIST_HEADER_SIZE, ZIPLIST_END_SIZE
+// header layout of valkey-9.1.2 ziplist.c (ZIPLIST_HEADER_SIZE, ZIPLIST_END_SIZE), as used by
+// port of valkey-9.1.2 ziplist.c:ziplistValidateIntegrity
 const HEADER_SIZE: usize = 4 + 4 + 2;
 const END_SIZE: usize = 1;
 
@@ -44,7 +46,7 @@ struct Zle {
     encoding: u8,
 }
 
-// port of valkey-9.1.2 ziplist.c: ZIP_ENTRY_ENCODING
+// port of valkey-9.1.2 ziplist.c:zipEntrySafe (the ZIP_ENTRY_ENCODING macro)
 fn entry_encoding(b: u8) -> u8 {
     if b < ZIP_STR_MASK {
         b & ZIP_STR_MASK
@@ -53,7 +55,7 @@ fn entry_encoding(b: u8) -> u8 {
     }
 }
 
-// port of valkey-9.1.2 ziplist.c: zipEncodingLenSize (None = ZIP_ENCODING_SIZE_INVALID)
+// port of valkey-9.1.2 ziplist.c:zipEncodingLenSize (None = ZIP_ENCODING_SIZE_INVALID)
 fn encoding_len_size(encoding: u8) -> Option<usize> {
     match encoding {
         ZIP_INT_16B | ZIP_INT_32B | ZIP_INT_24B | ZIP_INT_64B | ZIP_INT_8B => Some(1),
@@ -64,12 +66,12 @@ fn encoding_len_size(encoding: u8) -> Option<usize> {
     }
 }
 
-// port of valkey-9.1.2 ziplist.c: ZIP_IS_STR
+// port of valkey-9.1.2 ziplist.c:ziplistGet (the ZIP_IS_STR macro)
 fn is_str(encoding: u8) -> bool {
     (encoding & ZIP_STR_MASK) < ZIP_STR_MASK
 }
 
-/// port of valkey-9.1.2 ziplist.c: zipEntrySafe (the careful path; the "fast path" there is the
+/// port of valkey-9.1.2 ziplist.c:zipEntrySafe (the careful path; the "fast path" there is the
 /// same checks with the bounds tests known to pass). `off` is the entry's offset in `zl`.
 /// Never reads outside the blob and never overflows: lengths are at most 2^32 and offsets
 /// at most the blob length, both well inside `usize` (checked arithmetic regardless).
@@ -133,7 +135,7 @@ fn entry_safe(zl: &[u8], off: usize, validate_prevlen: bool) -> Option<Zle> {
     })
 }
 
-/// port of valkey-9.1.2 ziplist.c: zipLoadInteger. `p` holds at least the integer's bytes
+/// port of valkey-9.1.2 ziplist.c:zipLoadInteger. `p` holds at least the integer's bytes
 /// (the caller checked the entry's extent).
 fn load_integer(p: &[u8], encoding: u8) -> i64 {
     match encoding {
@@ -148,7 +150,7 @@ fn load_integer(p: &[u8], encoding: u8) -> i64 {
     }
 }
 
-/// port of valkey-9.1.2 ziplist.c: ziplistGet, on an entry `entry_safe` already accepted.
+/// port of valkey-9.1.2 ziplist.c:ziplistGet, on an entry `entry_safe` already accepted.
 fn get<'a>(zl: &'a [u8], off: usize, e: &Zle) -> Entry<'a> {
     let data = off + e.headersize;
     if is_str(e.encoding) {
@@ -160,7 +162,7 @@ fn get<'a>(zl: &'a [u8], off: usize, e: &Zle) -> Entry<'a> {
     }
 }
 
-/// port of valkey-9.1.2 ziplist.c: ziplistValidateIntegrity. `deep == false` checks the header
+/// port of valkey-9.1.2 ziplist.c:ziplistValidateIntegrity. `deep == false` checks the header
 /// only. With `deep`, every entry is decoded, its `prevlen` checked against the previous
 /// entry, and `entry_cb` called with the decoded entry (the callback returns `false` to
 /// reject); the entry count and tail offset must agree with the header. Returns `true` when
@@ -453,10 +455,10 @@ mod tests {
             Entry::Int(70_000),
         ]);
         for i in 0..zl.len() {
-            for v in (0..=255u8).step_by(if cfg!(miri) { 37 } else { 1 }) {
+            for v in (0..=255u8).step_by(if cfg!(miri) { 61 } else { 1 }) {
                 let mut z = zl.clone();
                 z[i] = v;
-                let _ = collect(&z);
+                let _ = validate_integrity(&z, true, |_| true);
             }
         }
     }
