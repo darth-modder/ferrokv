@@ -267,9 +267,14 @@ fn is_foreign_version(version: u32) -> bool {
     (RDB_FOREIGN_VERSION_MIN..=RDB_FOREIGN_VERSION_MAX).contains(&version)
 }
 
-// port of valkey-9.1.2 rdb.c:rdbIsVersionAccepted (the default strict version check,
-// rdb-version-check strict: a future version and the foreign range are refused)
-pub(crate) fn version_accepted(version: u32, valkey_magic: bool, redis_magic: bool) -> bool {
+// port of valkey-9.1.2 rdb.c:rdbIsVersionAccepted (`relaxed` is rdb-version-check relaxed; in
+// strict mode a future version and the foreign range are refused)
+pub(crate) fn version_accepted(
+    version: u32,
+    valkey_magic: bool,
+    redis_magic: bool,
+    relaxed: bool,
+) -> bool {
     if version < 1 {
         return false;
     }
@@ -279,10 +284,15 @@ pub(crate) fn version_accepted(version: u32, valkey_magic: bool, redis_magic: bo
     if redis_magic && version > RDB_FOREIGN_VERSION_MAX {
         return false;
     }
-    if version > RDB_VERSION {
-        return false;
+    if !relaxed {
+        if version > RDB_VERSION {
+            return false;
+        }
+        if is_foreign_version(version) {
+            return false;
+        }
     }
-    !is_foreign_version(version)
+    true
 }
 
 impl Server {
@@ -310,7 +320,12 @@ impl Server {
             .ok()
             .and_then(|digits| digits.parse().ok())
             .unwrap_or(0);
-        if !version_accepted(version, valkey_magic, redis_magic) {
+        if !version_accepted(
+            version,
+            valkey_magic,
+            redis_magic,
+            self.rdb_version_relaxed(),
+        ) {
             return Err(LoadError::Incompatible(format!(
                 "Can't handle RDB format version {version}"
             )));
@@ -444,7 +459,12 @@ impl Server {
             let mut b = [0u8; 8];
             input.exact(&mut b)?;
             let stored = u64::from_le_bytes(b);
-            if self.config_is_yes(b"rdbchecksum") && stored != 0 && stored != expected {
+            // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx (server.skip_checksum_validation)
+            if self.config_is_yes(b"rdbchecksum")
+                && !self.skip_checksum_validation
+                && stored != 0
+                && stored != expected
+            {
                 return Err(LoadError::Failed(format!(
                     "Wrong RDB checksum expected: ({expected:x}) but got ({stored:x})"
                 )));
@@ -484,6 +504,13 @@ impl Server {
                 )))
             }
         }
+    }
+
+    /// `rdb-version-check relaxed`.
+    pub(crate) fn rdb_version_relaxed(&self) -> bool {
+        self.config
+            .get(b"rdb-version-check".as_slice())
+            .is_some_and(|v| eq(v, b"relaxed"))
     }
 
     fn config_is_yes(&self, name: &[u8]) -> bool {

@@ -1098,7 +1098,11 @@ mod tests {
             }
             seen += 1;
             // Valkey: the slack of the allocation holds the expire field (object.c).
-            let vsize = if size_class(min) >= min + 8 { min + 8 } else { min };
+            let vsize = if size_class(min) >= min + 8 {
+                min + 8
+            } else {
+                min
+            };
             let valkey = size_class(vsize);
             let key = vec![b'k'; klen];
             let spec = StringSpec {

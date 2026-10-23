@@ -34,6 +34,7 @@ const MAXMEMORY_POLICIES: &[&str] = &[
 const APPENDFSYNC_POLICIES: &[&str] = &["always", "everysec", "no"];
 const RDB_COMPRESSION: &[&str] = &["no"];
 const RDB_CHECKSUM: &[&str] = &["yes"];
+const RDB_VERSION_CHECK: &[&str] = &["strict", "relaxed"];
 
 // The parameters of the pinned Valkey 9.1.2 `config.c` table (standardConfig static_configs)
 // that this server stores, with their types and bounds.
@@ -84,6 +85,13 @@ const DEFS: &[Def] = &[
         name: "rdbchecksum",
         alias: None,
         kind: Kind::Enum(RDB_CHECKSUM),
+        immutable: false,
+    },
+    // port of valkey-9.1.2 config.c:standardConfig (rdb-version-check, MODIFIABLE_CONFIG)
+    Def {
+        name: "rdb-version-check",
+        alias: None,
+        kind: Kind::Enum(RDB_VERSION_CHECK),
         immutable: false,
     },
     Def {

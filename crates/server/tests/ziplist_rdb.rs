@@ -455,3 +455,57 @@ fn valkey_loads_the_same_files_and_the_digests_match() {
         drop(v);
     }
 }
+
+// dump.tcl: "RESTORE key with future RDB version, strict/relaxed version check" and the
+// `DEBUG set-skip-checksum-validation` the corrupt-dump tests use.
+#[test]
+fn rdb_version_check_and_skip_checksum_validation_follow_valkey() {
+    let f = Proc::start(
+        Path::new(env!("CARGO_BIN_EXE_server")),
+        false,
+        "versioncheck",
+        &redis62_rdb(&[]),
+    );
+    // "bar" as a string, RDB version 222, valid CRC64 (the payload dump.tcl uses).
+    let future = b"\x00\x03bar\xde\x00\x0fYUza\xd3\xec\xe0";
+    let wrong = b"DUMP payload version or checksum are wrong";
+    let r = f.call(&[b"RESTORE", b"foo", b"0", future, b"REPLACE"]);
+    assert!(String::from_utf8_lossy(&r).contains(&*String::from_utf8_lossy(wrong)));
+    assert_eq!(
+        f.text(&["CONFIG", "SET", "rdb-version-check", "relaxed"]),
+        "+OK\r\n"
+    );
+    assert_eq!(
+        f.call(&[b"RESTORE", b"foo", b"0", future, b"REPLACE"]),
+        b"+OK\r\n"
+    );
+    assert_eq!(f.text(&["GET", "foo"]), "$3\r\nbar\r\n");
+    assert_eq!(
+        f.text(&["CONFIG", "SET", "rdb-version-check", "strict"]),
+        "+OK\r\n"
+    );
+    assert!(
+        f.text(&["CONFIG", "SET", "rdb-version-check", "bogus"])
+            .starts_with('-')
+    );
+    // A bad CRC is refused until the checksum check is switched off; the version stays checked.
+    let mut bad_crc = b"\x00\x03bar\x09\x00".to_vec();
+    bad_crc.extend_from_slice(&[0u8; 8]);
+    let r = f.call(&[b"RESTORE", b"crc", b"0", &bad_crc]);
+    assert!(r.starts_with(b"-ERR DUMP payload version or checksum are wrong"));
+    assert_eq!(
+        f.text(&["DEBUG", "SET-SKIP-CHECKSUM-VALIDATION", "1"]),
+        "+OK\r\n"
+    );
+    assert_eq!(f.call(&[b"RESTORE", b"crc", b"0", &bad_crc]), b"+OK\r\n");
+    let r = f.call(&[b"RESTORE", b"v", b"0", future, b"REPLACE"]);
+    assert!(r.starts_with(b"-ERR DUMP payload version"));
+    assert_eq!(
+        f.text(&["DEBUG", "SET-SKIP-CHECKSUM-VALIDATION", "0"]),
+        "+OK\r\n"
+    );
+    assert!(
+        f.call(&[b"RESTORE", b"crc2", b"0", &bad_crc])
+            .starts_with(b"-ERR DUMP")
+    );
+}
