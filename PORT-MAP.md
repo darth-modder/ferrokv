@@ -89,8 +89,12 @@ citations exist yet, so no row is `yes`.)
   `used_memory`. Elements of 4 GiB - 1 MiB or more are refused (`proto-max-bulk-len` cannot be
   set that high, and a push of one is an error), so Valkey's `large-memory` list tests skip
   themselves.
-- **RDB list types.** `RDB_TYPE_LIST` and `RDB_TYPE_LIST_QUICKLIST_2` load; the ziplist-based
-  `RDB_TYPE_LIST_ZIPLIST` and `RDB_TYPE_LIST_QUICKLIST` (Redis 6 and older) do not.
+- **RDB list types.** `RDB_TYPE_LIST`, `RDB_TYPE_LIST_QUICKLIST_2` and the ziplist-based
+  `RDB_TYPE_LIST_ZIPLIST` and `RDB_TYPE_LIST_QUICKLIST` (Redis 6 and older) load. **Known
+  deviation:** a type 14 ziplist node of more than 65535 entries (legal in Redis with a positive
+  `list-max-ziplist-size`) is split into several listpack nodes here. Valkey 9.1.2 keeps one
+  node whose 16-bit `node->count` wraps: `LLEN` of a 200000-entry type 14 node is 3392 there and
+  200000 here. This is deliberate, not parity.
 - **HELLO** answers `HELLO 2` only (RESP3 is refused with NOPROTO).
 - **SORT** (`sort.c:sortCommand`) sorts a list or a missing key with ASC, DESC, ALPHA, LIMIT and
   STORE. `BY`, `GET`, and a set or sorted-set source are not ported yet (they need the string
