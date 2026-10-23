@@ -240,8 +240,8 @@ pub(crate) unsafe fn attach_view(
 }
 
 #[cfg(feature = "snapshot-thread")]
-/// For a quicklist whose view slot is still open: takes the value out of the entry and drops
-/// it here, on the executor. That is O(nodes): the leaves the view still shares become
+/// For a visited quicklist, whether or not its view slot is still open: takes the value out
+/// of the entry and drops it here, on the executor. That is O(nodes): the leaves the view still shares become
 /// orphans of its slot, the private ones are freed. Returns whether it did (the entry is then
 /// a shell with no value). The reader would otherwise do the same when it frees the entry, but
 /// the executor would wait for it behind the view serialisation (ADR-0008, review 2b H1).
@@ -253,17 +253,20 @@ pub(crate) fn drop_viewed_quicklist(entry: crate::entry::EntryPtr) -> bool {
         return false;
     }
     // A shell whose value was taken (RENAME, MOVE) has nothing left to drop.
-    let Some(value) = entry.value_ptr_opt() else {
-        return false;
-    };
-    // SAFETY: a live quicklist header of a visited entry; `has_live_view` is `&self`.
-    let live = unsafe { Quicklist::borrow_raw(value.as_ptr()) }.has_live_view();
-    if !live {
+    if entry.value_ptr_opt().is_none() {
         return false;
     }
     let value = entry.detach_value();
-    // SAFETY: the entry gave up its quicklist to us, which is not used again; the list's own
-    // Drop marks and orphans the shared leaves.
+    // SAFETY: dropping the value here is sound whether or not its view is still open. The
+    // entry is visited (`version >= epoch`, set after the claim tag CAS), so the reader never
+    // reads this value again: it reads only its spine copy, whose leaves are B_SHARED (the
+    // list's Drop marks them first) or already orphaned. If the slot has finished, nobody
+    // reads the leaves and the list's Drop frees them; if it is open, they become orphans of
+    // the slot. Private leaves were never in the spine. Retiring the value whole instead
+    // would make the retire limit wait for a reader that is busy encoding another list
+    // (review 2c, residual stall: 45 ms for a 40 MB DEL).
+    // The entry gave up its quicklist to us, which is not used again; the list's own Drop marks
+    // and orphans the shared leaves.
     unsafe { crate::value::ops_for(entry.obj_type(), entry.encoding()).free(value) };
     true
 }
