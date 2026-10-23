@@ -292,7 +292,7 @@ fn miri_two_thread_abort_with_a_view_held_by_the_writer_waits_for_it() {
     f.touch_a();
     // The view leaves the retire queue and the sink's queue: the writer holds it. `written_bytes`
     // passes the prefix once the first piece is out.
-    while f.control.retired.lock().unwrap().views.len() != 0 {
+    while !f.control.retired.lock().unwrap().views.is_empty() {
         std::thread::yield_now();
     }
     let started = std::time::Instant::now();
