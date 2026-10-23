@@ -1040,7 +1040,8 @@ pub(crate) fn pin_writer(_cpu: usize) -> io::Result<()> {
 /// Microseconds the snapshot writer sleeps after each chunk it writes (the `rdb-key-save-delay`
 /// config, which Valkey's child honours per key): a slow-disk stand-in for tests and the
 /// big-list latency harness. 0 (the default) costs one relaxed load per chunk.
-pub static WRITER_CHUNK_DELAY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WRITER_CHUNK_DELAY_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 fn write_loop(
     file: File,

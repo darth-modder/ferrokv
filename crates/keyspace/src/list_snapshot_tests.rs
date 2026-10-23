@@ -240,6 +240,7 @@ fn view_storm(
     if let Some(t) = plain_above {
         assert!(set_packed_threshold(t));
     }
+    let orphans0 = snapshot_orphan_bytes().0;
     let records = Arc::new(Mutex::new(Vec::new()));
     // `late_reader`: the reader is held back until the storm is over, so the executor claims
     // every list itself (the executor-claimant path); else the reader wins some claims.
@@ -340,6 +341,8 @@ fn view_storm(
             2 => {
                 db.set_expire(bkey, None);
             }
+            // `c` is visited first (a push claims it, or the reader got there), deleted later.
+            3 if round == 3 => push_all(&mut db, b"c", &[vec![b'v'; 77]], End::Head),
             3 if round > rounds / 2 => {
                 db.delete(b"c");
             }
@@ -348,9 +351,20 @@ fn view_storm(
                     db.set_owned_object(b"copy", o, None);
                 }
             }
+            // `b` (renamed, expired) is also written while its view is pending.
+            5 => {
+                if let Some(mut w) = db.list_write(bkey).unwrap() {
+                    w.push(End::Head, &vec![b'b'; 120 + round % 50]).unwrap();
+                    let n = w.len() as i64;
+                    let _ = w.replace_at_index((round as i64 * 7) % n, &vec![b'q'; 300]);
+                    w.pop(End::Tail);
+                }
+            }
             _ => {}
         }
     }
+    // ... and deleted while its view is still pending (late reader) or just emitted.
+    assert!(db.delete(bkey));
     gate.store(false, std::sync::atomic::Ordering::Release);
     while !reader.is_scan_done() {
         std::thread::yield_now();
@@ -371,6 +385,95 @@ fn view_storm(
     }
     assert_eq!(control.open_views(), 0);
     assert!(control.views_attached() >= 1, "no view was attached");
+    drop(db);
+    assert_eq!(
+        snapshot_orphan_bytes().0,
+        orphans0,
+        "snapshot_orphan_bytes did not return to 0"
+    );
+}
+
+/// MOVE across databases during a snapshot of both: a large list moves 0 -> 1 and a second one
+/// 1 -> 0 (twice each), with writes between the moves. Both pre-images are in the dump under
+/// their original database, exactly once, and the orphan bytes return to 0.
+fn move_across_dbs_storm(late_reader: bool) {
+    let _cfg = Config::set(-2, 0);
+    let orphans0 = snapshot_orphan_bytes().0;
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(late_reader));
+    let control = snapshot_thread::ThreadControl::with_clone_max(
+        Box::new(Gated(records.clone(), gate.clone())),
+        4096,
+    );
+    let mut store = KvStore::new();
+    let mut originals = Vec::new();
+    for (index, key) in [(0u32, &b"m0"[..]), (1, b"m1")] {
+        let db = store.db(index).unwrap();
+        let items: Vec<Vec<u8>> = (0..300)
+            .map(|i| vec![key[1].wrapping_add(i as u8); 150])
+            .collect();
+        push_all(db, key, &items, End::Tail);
+        assert_eq!(db.encoding(key), Some(Encoding::Quicklist));
+        originals.push(Record {
+            db: index,
+            key: key.to_vec(),
+            value: body_of(db, key),
+            expire: None,
+        });
+    }
+    let views = vec![
+        store.db(0).unwrap().start_thread_snapshot(control.clone()),
+        store.db(1).unwrap().start_thread_snapshot(control.clone()),
+    ];
+    let reader = snapshot_thread::spawn(views, control.clone(), None).unwrap();
+    for round in 0..4u8 {
+        for (from, to, key) in [(0u32, 1u32, &b"m0"[..]), (1, 0, b"m1")] {
+            // Wherever the key is now: move it to the other database.
+            let (from, to) = if round % 2 == 0 {
+                (from, to)
+            } else {
+                (to, from)
+            };
+            let expire = store.db(from).unwrap().expire(key);
+            if let Some(object) = store.db(from).unwrap().take_object(key) {
+                store.db(to).unwrap().set_owned_object(key, object, expire);
+            }
+            let db = store.db(to).unwrap();
+            if let Some(mut w) = db.list_write(key).unwrap() {
+                w.push(End::Head, &vec![b'w'; 90]).unwrap();
+                w.pop(End::Tail);
+            }
+        }
+    }
+    gate.store(false, std::sync::atomic::Ordering::Release);
+    while !reader.is_scan_done() {
+        std::thread::yield_now();
+    }
+    assert!(!control.is_aborted(), "unexpected abort");
+    for index in 0..2 {
+        store.db(index).unwrap().end_thread_snapshot();
+    }
+    reader.stop();
+    reader.join().unwrap();
+    let mut got = records.lock().unwrap().clone();
+    got.sort_by(|a, b| (a.db, &a.key).cmp(&(b.db, &b.key)));
+    assert_eq!(got.len(), originals.len(), "every key exactly once");
+    for (g, o) in got.iter().zip(&originals) {
+        assert!(g == o, "the record of {:?} in db {} differs", o.key, o.db);
+    }
+    assert_eq!(control.open_views(), 0);
+    drop(store);
+    assert_eq!(snapshot_orphan_bytes().0, orphans0);
+}
+
+#[test]
+fn miri_two_thread_move_across_dbs_during_a_snapshot_late_reader() {
+    move_across_dbs_storm(true);
+}
+
+#[test]
+fn miri_two_thread_move_across_dbs_during_a_snapshot_racing_reader() {
+    move_across_dbs_storm(false);
 }
 
 #[cfg(not(miri))]
