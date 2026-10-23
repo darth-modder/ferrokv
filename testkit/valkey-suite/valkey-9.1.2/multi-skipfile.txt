@@ -1,0 +1,11 @@
+MULTI where commands alter argc/argv
+/script timeout
+/propagat
+/REPLICAOF
+/OOM
+/state change
+/^Blocking commands ignores the timeout
+/^MULTI with 
+/CLIENT REPLY
+/^AUTH errored
+/^Regression test

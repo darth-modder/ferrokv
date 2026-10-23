@@ -92,3 +92,28 @@ citations exist yet, so no row is `yes`.)
 - **RDB list types.** `RDB_TYPE_LIST` and `RDB_TYPE_LIST_QUICKLIST_2` load; the ziplist-based
   `RDB_TYPE_LIST_ZIPLIST` and `RDB_TYPE_LIST_QUICKLIST` (Redis 6 and older) do not.
 - **HELLO** answers `HELLO 2` only (RESP3 is refused with NOPROTO).
+- **SORT** (`sort.c:sortCommand`) sorts a list or a missing key with ASC, DESC, ALPHA, LIMIT and
+  STORE. `BY`, `GET`, and a set or sorted-set source are not ported yet (they need the string
+  and hash lookups and the set types): they return `ERR SORT with BY or GET, or on a set or
+  sorted set, is not supported yet` rather than a syntax error or WRONGTYPE. Numeric scores
+  that `strtod` would flag with ERANGE (`1e400`, `1e-400`) are rejected like Valkey; the
+  underflow test is "non-zero mantissa that converts to zero or a subnormal". `ALPHA` compares
+  bytes where Valkey uses `strcoll`; they agree in the C locale and the difference is deferred
+  to locale support.
+- **Blocking and WATCH over-signalling.** `SORT ... STORE` onto an existing key of another type
+  deletes and recreates it, so it signals the key as ready and can serve a blocked client, while
+  Valkey's `setKey` overwrite never calls `signalKeyAsReady` and leaves the waiter blocked. The
+  scan after `DEBUG RELOAD` signals every loaded key a client waits for, where Valkey's
+  `dbAddRDBLoad` does not. Both only wake a client whose key now exists as a list, so they are
+  benign. Zset and stream creators must call `signal_key_as_ready` themselves (there is no
+  `dbAdd` hook).
+- **CLIENT PAUSE** pauses client commands, expiry (active and lazy) and, in Valkey, eviction
+  (`PAUSE_ACTION_EXPIRE`, `PAUSE_ACTION_EVICT`). Eviction is not implemented, so only expiry is
+  paused. The replica traffic pause (`PAUSE_ACTION_REPLICA`) is not ported.
+- **WATCH state** lives on the server keyed by client id (the executing client is out of the
+  client table while it runs), so `touchWatchedKey` can flag it directly: `CLIENT_DIRTY_CAS` is a
+  set of ids, shown as the `d` flag of CLIENT LIST. Valkey's `resetClientMultiState` on a
+  touched client (freeing its queued commands) is not done; EXEC discards them anyway.
+- **unit/multi** runs in the Tcl gate with `valkey-9.1.2/multi-skipfile.txt`, which skips the
+  tests that need SPOP, SCRIPT, XGROUP, replication streams, maxmemory, SAVE/SHUTDOWN/
+  BGREWRITEAOF inside MULTI, CLIENT REPLY or AUTH.

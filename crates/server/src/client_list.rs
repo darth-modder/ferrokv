@@ -294,7 +294,16 @@ fn matches_flag_filter(client: &Client, filter: &[u8]) -> bool {
     filter.iter().all(|flag| match flag {
         b'S' => client.replica,
         b'x' => client.transaction.is_some(),
-        b'N' => !client.replica && client.transaction.is_none(),
+        b'b' => client.blocking.state.is_some(),
+        b'u' => client.blocking.unblocked,
+        b'T' => client.blocking.no_touch,
+        b'N' => {
+            !client.replica
+                && client.transaction.is_none()
+                && client.blocking.state.is_none()
+                && !client.blocking.unblocked
+                && !client.blocking.no_touch
+        }
         _ => false,
     })
 }

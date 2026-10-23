@@ -1026,7 +1026,7 @@ impl Db {
         if entry.expire().is_some_and(is_due) {
             return ListLookup::Due;
         }
-        if touch {
+        if touch && !crate::no_touch() {
             entry.set_lru(crate::lru_clock(), self.lru_needs_cas());
         }
         if entry.obj_type() != ObjType::List {
@@ -1051,7 +1051,9 @@ impl Db {
         if entry.expire().is_some_and(is_due) {
             return ListWriteLookup::Due;
         }
-        entry.set_lru(crate::lru_clock(), self.lru_needs_cas());
+        if !crate::no_touch() {
+            entry.set_lru(crate::lru_clock(), self.lru_needs_cas());
+        }
         if entry.obj_type() != ObjType::List {
             return ListWriteLookup::WrongType;
         }

@@ -11,9 +11,7 @@ SUITE = REPO / "testkit/valkey-suite"
 VER = SUITE / "valkey-9.1.2"
 UNITS = ["unit/type/string", "unit/type/incr", "unit/expire", "unit/keyspace"]
 # The list files run in their own invocation: DEBUG tests are included (the server is started
-# with --enable-debug-command yes), RESP3 tests are denied (HELLO 3 is not implemented), and
-# the blocking tests (BLPOP, BRPOP, BLMOVE, BLMPOP, CLIENT UNBLOCK, ...) are skipped by name:
-# they belong to P1-1c-3 and raise a Tcl exception, which would end the whole file.
+# with --enable-debug-command yes) and RESP3 tests are denied (HELLO 3 is not implemented).
 LIST_UNITS = ["unit/type/list", "unit/type/list-2", "unit/type/list-3"]
 
 
@@ -76,7 +74,7 @@ def main():
         cmd2 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest2)]
         for u in LIST_UNITS:
             cmd2 += ["--single", u]
-        cmd2 += ["--clients", "1", "--tags", "-resp3", "--skipfile", str(VER / "p1-1c-blocking-skipfile.txt")]
+        cmd2 += ["--clients", "1", "--tags", "-resp3"]
         with (out / "driver-lists.log").open("wb") as o:
             subprocess.run(cmd2, env=env, stdout=o, stderr=subprocess.STDOUT)
         raw2 = dest2 / "raw.log"
@@ -84,6 +82,21 @@ def main():
             print("TCL GATE FAIL: no raw.log for the list files")
             return 1
         records += pr.parse(raw2)
+        # unit/multi runs in its own invocation: its skipfile holds only the tests that need
+        # commands or features FerroKV does not have (SPOP, SCRIPT, replication streams,
+        # maxmemory, SAVE/SHUTDOWN/BGREWRITEAOF inside MULTI, CLIENT REPLY, AUTH); a test
+        # that calls a missing command aborts the whole file, so they cannot just fail.
+        dest3 = out / "tcl-multi"
+        cmd3 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest3),
+                "--single", "unit/multi", "--clients", "1", "--tags", "-needs:repl -needs:config-maxmemory",
+                "--skipfile", str(VER / "multi-skipfile.txt")]
+        with (out / "driver-multi.log").open("wb") as o:
+            subprocess.run(cmd3, env=env, stdout=o, stderr=subprocess.STDOUT)
+        raw3 = dest3 / "raw.log"
+        if not raw3.exists():
+            print("TCL GATE FAIL: no raw.log for unit/multi")
+            return 1
+        records += pr.parse(raw3)
         regress, gained = evaluate(records, must, scope)
         for e, r in regress:
             print(f"TCL GATE REGRESSION: {r}\t{e[0]}\t{e[1]}\t{e[2]}")

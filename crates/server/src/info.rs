@@ -209,8 +209,16 @@ impl Server {
         // The executing client is not in the map while a command runs.
         let normal = self.clients.values().filter(|c| !c.replica).count() + usize::from(!replica);
         format!(
-            "# Clients\r\nconnected_clients:{normal}\r\ncluster_connections:0\r\nmaxclients:{}\r\nclient_recent_max_input_buffer:0\r\nclient_recent_max_output_buffer:0\r\nblocked_clients:0\r\ntracking_clients:0\r\npubsub_clients:0\r\nwatching_clients:0\r\nclients_in_timeout_table:0\r\ntotal_watched_keys:0\r\ntotal_blocking_keys:0\r\ntotal_blocking_keys_on_nokey:0\r\npaused_reason:none\r\npaused_actions:none\r\npaused_timeout_milliseconds:0\r\n",
+            "# Clients\r\nconnected_clients:{normal}\r\ncluster_connections:0\r\nmaxclients:{}\r\nclient_recent_max_input_buffer:0\r\nclient_recent_max_output_buffer:0\r\nblocked_clients:{}\r\ntracking_clients:0\r\npubsub_clients:0\r\nwatching_clients:{}\r\nclients_in_timeout_table:{}\r\ntotal_watched_keys:{}\r\ntotal_blocking_keys:{}\r\ntotal_blocking_keys_on_nokey:0\r\npaused_reason:{}\r\npaused_actions:{}\r\npaused_timeout_milliseconds:{}\r\n",
             self.config_text("maxclients", "10000"),
+            self.blocked_clients(),
+            self.watching_clients(),
+            self.clients_in_timeout_table(),
+            self.total_watched_keys(),
+            self.total_blocking_keys(),
+            self.pause_info().0,
+            self.pause_info().1,
+            self.pause_info().2,
         )
     }
 

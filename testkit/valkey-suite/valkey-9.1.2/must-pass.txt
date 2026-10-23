@@ -435,3 +435,147 @@ unit/type/list-3	1	ziplist implementation: value encoding and backlink
 unit/type/list-3	1	ziplist implementation: encoding stress testing
 unit/type/list-2	1	LTRIM stress testing - quicklist
 unit/type/list-2	1	LTRIM stress testing - listpack
+unit/type/list	1	BLPOP: single existing list - quicklist
+unit/type/list	1	BLPOP: multiple existing lists - quicklist
+unit/type/list	1	BLPOP: second list has an entry - quicklist
+unit/type/list	1	BLMPOP_LEFT: single existing list - quicklist
+unit/type/list	1	BLMPOP_LEFT: multiple existing lists - quicklist
+unit/type/list	1	BLMPOP_LEFT: second list has an entry - quicklist
+unit/type/list	1	BRPOPLPUSH - quicklist
+unit/type/list	1	BLMOVE left left - quicklist
+unit/type/list	1	BLMOVE left right - quicklist
+unit/type/list	1	BLMOVE right left - quicklist
+unit/type/list	1	BLMOVE right right - quicklist
+unit/type/list	1	BLPOP: single existing list - listpack
+unit/type/list	1	BLPOP: multiple existing lists - listpack
+unit/type/list	1	BLPOP: second list has an entry - listpack
+unit/type/list	1	BLMPOP_LEFT: single existing list - listpack
+unit/type/list	1	BLMPOP_LEFT: multiple existing lists - listpack
+unit/type/list	1	BLMPOP_LEFT: second list has an entry - listpack
+unit/type/list	1	BRPOPLPUSH - listpack
+unit/type/list	1	BLMOVE left left - listpack
+unit/type/list	1	BLMOVE left right - listpack
+unit/type/list	1	BLMOVE right left - listpack
+unit/type/list	1	BLMOVE right right - listpack
+unit/type/list	1	BLPOP, LPUSH + DEL should not awake blocked client
+unit/type/list	1	BLPOP, LPUSH + DEL + SET should not awake blocked client
+unit/type/list	1	BLMPOP_LEFT, LPUSH + DEL should not awake blocked client
+unit/type/list	1	BLMPOP_LEFT, LPUSH + DEL + SET should not awake blocked client
+unit/type/list	1	BLPOP with same key multiple times should work (issue #801)
+unit/type/list	1	MULTI/EXEC is isolated from the point of view of BLPOP
+unit/type/list	1	BLPOP with variadic LPUSH
+unit/type/list	1	MULTI/EXEC is isolated from the point of view of BLMPOP_LEFT
+unit/type/list	1	BLMPOP_LEFT with variadic LPUSH
+unit/type/list	1	BRPOPLPUSH with zero timeout should block indefinitely
+unit/type/list	1	BLMOVE left left with zero timeout should block indefinitely
+unit/type/list	1	BLMOVE left right with zero timeout should block indefinitely
+unit/type/list	1	BLMOVE right left with zero timeout should block indefinitely
+unit/type/list	1	BLMOVE right right with zero timeout should block indefinitely
+unit/type/list	1	BLMOVE (left, left) with a client BLPOPing the target list
+unit/type/list	1	BLMOVE (left, right) with a client BLPOPing the target list
+unit/type/list	1	BLMOVE (right, left) with a client BLPOPing the target list
+unit/type/list	1	BLMOVE (right, right) with a client BLPOPing the target list
+unit/type/list	1	BRPOPLPUSH with wrong source type
+unit/type/list	1	BRPOPLPUSH with wrong destination type
+unit/type/list	1	BRPOPLPUSH maintains order of elements after failure
+unit/type/list	1	BRPOPLPUSH with multiple blocked clients
+unit/type/list	1	BLMPOP with multiple blocked clients
+unit/type/list	1	Linked LMOVEs
+unit/type/list	1	Circular BRPOPLPUSH
+unit/type/list	1	Self-referential BRPOPLPUSH
+unit/type/list	1	BRPOPLPUSH inside a transaction
+unit/type/list	1	PUSH resulting from BRPOPLPUSH affect WATCH
+unit/type/list	1	BRPOPLPUSH does not affect WATCH while still blocked
+unit/type/list	1	BRPOPLPUSH timeout
+unit/type/list	1	SWAPDB awakes blocked client
+unit/type/list	1	SWAPDB wants to wake blocked client, but the key already expired
+unit/type/list	1	MULTI + LPUSH + EXPIRE + DEBUG SLEEP on blocked client, key already expired
+unit/type/list	1	BLPOP unblock but the key is expired and then block again - reprocessing command
+unit/type/list	1	BLPOP when new key is moved into place
+unit/type/list	1	BLPOP when result key is created by SORT..STORE
+unit/type/list	1	BLMPOP_LEFT when new key is moved into place
+unit/type/list	1	BLMPOP_LEFT when result key is created by SORT..STORE
+unit/type/list	1	BLPOP: timeout value out of range
+unit/type/list	1	BLPOP: with single empty list argument
+unit/type/list	1	BLPOP: with negative timeout
+unit/type/list	1	BLPOP: with non-integer timeout
+unit/type/list	1	BLPOP: with zero timeout should block indefinitely
+unit/type/list	1	BLPOP: with 0.001 timeout should not block indefinitely
+unit/type/list	1	BLPOP: second argument is not a list
+unit/type/list	1	BLPOP: timeout
+unit/type/list	1	BLPOP: arguments are empty
+unit/type/list	1	BRPOP: with single empty list argument
+unit/type/list	1	BRPOP: with negative timeout
+unit/type/list	1	BRPOP: with non-integer timeout
+unit/type/list	1	BRPOP: with zero timeout should block indefinitely
+unit/type/list	1	BRPOP: with 0.001 timeout should not block indefinitely
+unit/type/list	1	BRPOP: second argument is not a list
+unit/type/list	1	BRPOP: timeout
+unit/type/list	1	BRPOP: arguments are empty
+unit/type/list	1	BLMPOP_LEFT: with single empty list argument
+unit/type/list	1	BLMPOP_LEFT: with negative timeout
+unit/type/list	1	BLMPOP_LEFT: with non-integer timeout
+unit/type/list	1	BLMPOP_LEFT: with zero timeout should block indefinitely
+unit/type/list	1	BLMPOP_LEFT: with 0.001 timeout should not block indefinitely
+unit/type/list	1	BLMPOP_LEFT: second argument is not a list
+unit/type/list	1	BLMPOP_LEFT: timeout
+unit/type/list	1	BLMPOP_LEFT: arguments are empty
+unit/type/list	1	BLMPOP_RIGHT: with single empty list argument
+unit/type/list	1	BLMPOP_RIGHT: with negative timeout
+unit/type/list	1	BLMPOP_RIGHT: with non-integer timeout
+unit/type/list	1	BLMPOP_RIGHT: with zero timeout should block indefinitely
+unit/type/list	1	BLMPOP_RIGHT: with 0.001 timeout should not block indefinitely
+unit/type/list	1	BLMPOP_RIGHT: second argument is not a list
+unit/type/list	1	BLMPOP_RIGHT: timeout
+unit/type/list	1	BLMPOP_RIGHT: arguments are empty
+unit/type/list	1	BLPOP inside a transaction
+unit/type/list	1	BLMPOP_LEFT inside a transaction
+unit/type/list	1	BLMPOP propagate as pop with count command to replica
+unit/type/list	1	LPOP/RPOP/LMPOP NON-BLOCK or BLOCK against non list value
+unit/type/list	1	Regression for bug 593 - chaining BRPOPLPUSH with other blocking cmds
+unit/type/list	1	BLPOP/BLMOVE should increase dirty
+unit/type/list	1	client unblock tests
+unit/type/list	2	client unblock tests
+unit/type/list	1	Unblock fairness is kept while pipelining
+unit/type/list	1	Unblock fairness is kept during nested unblock
+unit/type/list	1	Blocking command accounted only once in commandstats
+unit/type/list	1	Blocking command accounted only once in commandstats after timeout
+unit/type/list	1	Command being unblocked cause another command to get unblocked execution order test
+unit/type/list	1	Blocking timeout following PAUSE should honor the timeout
+unit/type/list	1	CLIENT NO-TOUCH with BRPOP and RPUSH regression test
+unit/multi	1	MULTI / EXEC basics
+unit/multi	1	DISCARD
+unit/multi	1	Nested MULTI are not allowed
+unit/multi	1	WATCH inside MULTI is not allowed
+unit/multi	1	EXEC fails if there are errors while queueing commands #1
+unit/multi	1	If EXEC aborts, the client MULTI state is cleared
+unit/multi	1	EXEC works on WATCHed key not modified
+unit/multi	1	EXEC fail on WATCHed key modified (1 key of 1 watched)
+unit/multi	1	EXEC fail on WATCHed key modified (1 key of 5 watched)
+unit/multi	1	EXEC fail on WATCHed key modified by SORT with STORE even if the result is empty
+unit/multi	1	EXEC fail on lazy expired WATCHed key
+unit/multi	1	WATCH stale keys should not fail EXEC
+unit/multi	1	Delete WATCHed stale keys should not fail EXEC
+unit/multi	1	FLUSHDB while watching stale keys should not fail EXEC
+unit/multi	1	After successful EXEC key is no longer watched
+unit/multi	1	After failed EXEC key is no longer watched
+unit/multi	1	It is possible to UNWATCH
+unit/multi	1	UNWATCH when there is nothing watched works as expected
+unit/multi	1	FLUSHALL is able to touch the watched keys
+unit/multi	1	FLUSHALL does not touch non affected keys
+unit/multi	1	FLUSHDB is able to touch the watched keys
+unit/multi	1	FLUSHDB does not touch non affected keys
+unit/multi	1	SWAPDB is able to touch the watched keys that exist
+unit/multi	1	SWAPDB is able to touch the watched keys that do not exist
+unit/multi	1	SWAPDB does not touch watched stale keys
+unit/multi	1	SWAPDB does not touch non-existing key replaced with stale key
+unit/multi	1	SWAPDB does not touch stale key replaced with another stale key
+unit/multi	1	WATCH is able to remember the DB a key belongs to
+unit/multi	1	WATCH will consider touched keys target of EXPIRE
+unit/multi	1	WATCH will consider touched expired keys
+unit/multi	1	WATCH same key multiple times should be fine
+unit/multi	1	WATCH same key name in different DBs
+unit/multi	1	WATCH with large number of keys
+unit/multi	1	DISCARD should clear the WATCH dirty flag on the client
+unit/multi	1	DISCARD should UNWATCH all the keys
+unit/multi	1	Flushall while watching several keys by one client

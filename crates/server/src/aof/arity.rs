@@ -4,6 +4,14 @@
 // write-denied-by-disk-error check.
 pub(super) const COMMANDS: &[(&str, i32, bool)] = &[
     ("append", 3, true),
+    ("blmove", 6, true),
+    ("blmpop", -5, true),
+    ("blpop", -3, true),
+    ("sort", -2, true),
+    ("watch", -2, false),
+    ("unwatch", 1, false),
+    ("brpop", -3, true),
+    ("brpoplpush", 4, true),
     ("client", -2, false),
     ("command", -1, false),
     ("config", -2, false),

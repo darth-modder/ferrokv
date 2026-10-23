@@ -19,7 +19,8 @@ mod value;
 mod view_lifecycle_tests;
 use entry::StringSpec;
 pub use entry::{
-    Encoding, ObjType, RawValue, SdsState, StrKind, lru_clock, set_lru_clock, size_class,
+    Encoding, ObjType, RawValue, SdsState, StrKind, lru_clock, no_touch, set_lru_clock,
+    set_no_touch, size_class,
 };
 use entry::{EntryPtr, normalize_expire};
 #[cfg(feature = "snapshot-thread")]
@@ -309,7 +310,7 @@ impl Db {
         if entry.expire().is_some_and(is_due) {
             return Lookup::Due;
         }
-        if touch {
+        if touch && !no_touch() {
             entry.set_lru(lru_clock(), self.lru_needs_cas());
         }
         if !entry.is_string() {
@@ -349,7 +350,9 @@ impl Db {
     /// Read a value and refresh its LRU word (`lookupKey()` without `LOOKUP_NOTOUCH`).
     pub fn get_touch(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         let entry = self.keys.get(key)?;
-        entry.set_lru(lru_clock(), self.lru_needs_cas());
+        if !no_touch() {
+            entry.set_lru(lru_clock(), self.lru_needs_cas());
+        }
         entry.is_string().then(|| entry.value())
     }
     /// Test-only: refresh the LRU word of a string key, as a read does.
