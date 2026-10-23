@@ -94,7 +94,7 @@ fn fixture(nodes: usize, gated: bool) -> Fixture {
 
 impl Fixture {
     fn drop_db(&mut self) {
-        drop(std::mem::replace(&mut self.db, Db::new()));
+        drop(std::mem::take(&mut self.db));
     }
     /// Writes that make the executor claim `a`, attach and queue its view, and then orphan
     /// leaves into the slot.

@@ -522,6 +522,7 @@ impl EntryPtr {
         NonNull::new(p).expect("non-string entry with a null value pointer")
     }
     /// As [`value_ptr`](Self::value_ptr), `None` for a detached shell.
+    #[cfg(feature = "snapshot-thread")]
     pub fn value_ptr_opt(self) -> Option<NonNull<u8>> {
         debug_assert!(!self.is_string());
         // SAFETY: a non-string entry stores its value pointer in the word at offset 8.

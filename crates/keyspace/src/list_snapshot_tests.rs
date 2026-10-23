@@ -440,7 +440,7 @@ fn move_across_dbs_storm(late_reader: bool) {
             }
             let db = store.db(to).unwrap();
             if let Some(mut w) = db.list_write(key).unwrap() {
-                w.push(End::Head, &vec![b'w'; 90]).unwrap();
+                w.push(End::Head, &[b'w'; 90]).unwrap();
                 w.pop(End::Tail);
             }
         }
