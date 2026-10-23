@@ -9,6 +9,8 @@ import os, random, select, shutil, socket, subprocess, sys, time
 R = '/home/gomputer-server/workspace/general/git/valkey-rust-project'
 V = R + '/reference/valkey-9.1.2/src'
 FERRO, SEEDS, N = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+# The two server ports; BLOCKING_DIFF_PORT picks the Valkey one (FerroKV gets the next).
+PV = int(os.environ.get('BLOCKING_DIFF_PORT', '17300'))
 def enc(*a):
     out = b'*%d\r\n' % len(a)
     for x in a:
@@ -108,10 +110,10 @@ def main():
     fails = 0
     for seed in range(SEEDS):
         r = random.Random(seed)
-        pv = start('valkey', 17300, '/home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p1-1c3/bd/v')
-        pf = start('ferro', 17301, '/home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p1-1c3/bd/f')
+        pv = start('valkey', PV, '/home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p1-1c3/bd/v')
+        pf = start('ferro', PV + 1, '/home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p1-1c3/bd/f')
         try:
-            ports = (17300, 17301)
+            ports = (PV, PV + 1)
             adm = [C(p) for p in ports]
             bl = [[C(p) for _ in range(3)] for p in ports]
             ids = [[int(b.call(b'CLIENT', b'ID')[1:-2]) for b in side] for side in bl]
