@@ -119,6 +119,14 @@ fn visited_list_op(op: Op, claimant: Claimant) -> std::time::Duration {
             "the executor waited on the retire limit"
         );
     }
+    // Not a timing check, so it holds in every profile: only the entry shell was charged against
+    // the retire limit, not the 10-40 MB value (whose shared leaves became orphans).
+    assert!(
+        control.retired_peak_bytes() < original.len() / 10,
+        "the retire limit was charged {} B for a {} B list",
+        control.retired_peak_bytes(),
+        original.len()
+    );
     watchdog.0.store(true, Ordering::Release);
     watchdog.1.join().unwrap();
     gate.store(false, Ordering::Release);
