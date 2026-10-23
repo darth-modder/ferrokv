@@ -128,7 +128,24 @@ def markdown(meta, rows, threshold):
     return "\n".join(out) + "\n"
 
 
+def resume_error(old, ident, have_records):
+    """Why --resume must be refused (stored identity `old` vs this run's `ident`), or None."""
+    if old is None:
+        return ("refusing --resume: the stored records have no run-identity.json, so their binary "
+                "and --target-secs are unknown") if have_records else None
+    if old != ident:
+        diff = {k: (old.get(k), ident[k]) for k in ident if old.get(k) != ident[k]}
+        return f"refusing --resume: this run differs from the stored one (stored, now): {diff}"
+    return None
+
+
 def self_test():
+    a = dict(ferro_sha256="a", target_secs=25.0, scale=1.0)
+    assert resume_error(None, a, False) is None
+    assert resume_error(None, a, True)
+    assert resume_error(a, a, True) is None
+    assert "ferro_sha256" in resume_error(a, dict(a, ferro_sha256="b"), True)
+    assert "target_secs" in resume_error(a, dict(a, target_secs=5.0), True)
     # CI math: identical engines straddle 1, a clear 20% loss is wholly below 0.95, a clear gain passes.
     same = bootstrap_ratio([100, 101, 99, 100, 102], [100, 99, 101, 100, 100])
     assert same[0] < 1 < same[1], same
@@ -197,6 +214,13 @@ class Gate:
             argv = [self.a.ferro, "--port", self.port, "--bind", "127.0.0.1", "--dir", d, "--appendonly", ao, "--appendfsync", fs]
         p = subprocess.Popen(["timeout", "--kill-after=5s", "3000s", "taskset", "-c", self.a.server_cpus, *map(str, argv)],
                              stdout=open(d / "out.log", "w"), stderr=subprocess.STDOUT, start_new_session=True)
+        # perf-gate.sh kills these by recorded PID (group leader) if the harness dies
+        pid_dir = os.environ.get("PERF_GATE_PIDDIR")
+        if pid_dir:
+            try:
+                (pathlib.Path(pid_dir) / str(p.pid)).write_text("")
+            except OSError:
+                pass
         for _ in range(100):
             if self.listening():
                 return p
@@ -210,6 +234,12 @@ class Gate:
         """Stop the server and wait until its port is closed. A port that will not close is
         retired (the next start picks another), so shutdown never aborts the run."""
         port = self.port
+        pid_dir = os.environ.get("PERF_GATE_PIDDIR")
+        if pid_dir:
+            try:
+                (pathlib.Path(pid_dir) / str(p.pid)).unlink()
+            except OSError:
+                pass
         for attempt in range(3):
             if attempt == 0:
                 run(["fuser", "-k", f"{port}/tcp"], 10)
@@ -313,6 +343,19 @@ class Gate:
         rf = self.a.out / "records.json"
         pf = self.a.out / "pilots.json"
         pilots = {}
+        # A resumed run must use the same binary and the same sizing as the stored records, or
+        # records of different binaries or settings would be mixed in one verdict.
+        kf = self.a.out / "run-identity.json"
+        ident = dict(ferro_sha256=hashlib.sha256(pathlib.Path(self.a.ferro).read_bytes()).hexdigest(),
+                     target_secs=self.a.target_secs, scale=self.a.scale)
+        if self.a.resume:
+            err = resume_error(json.loads(kf.read_text()) if kf.exists() else None, ident, rf.exists() or pf.exists())
+            if err:
+                sys.exit(err)
+        elif rf.exists() or pf.exists():
+            for f in (rf, pf):
+                f.unlink(missing_ok=True)
+        kf.write_text(json.dumps(ident, indent=1))
         if self.a.resume:
             if rf.exists():
                 records = json.loads(rf.read_text())
