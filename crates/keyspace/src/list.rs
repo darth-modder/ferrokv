@@ -1072,17 +1072,26 @@ pub fn append_ziplist_nodes(ql: &mut Quicklist, data: &[u8]) -> Result<bool, &'s
         cur: ptr::null_mut(),
         failed: false,
     };
+    // Lower bound of the ziplist bytes already moved into finished nodes: a later node is
+    // sized from what remains, not from the whole blob, so a split blob does not reserve
+    // (node count x blob) bytes with a size-class allocator.
+    let mut consumed = 0usize;
+    let mut node_bytes = 0usize;
     let ok = encodings::ziplist::validate_integrity(data, true, |e| {
         // SAFETY: `b.cur` is null or a live listpack owned by `b`; lp_append* return the
         // (possibly moved) listpack, or null on OOM / overflow with the old block still live.
         unsafe {
             if b.cur.is_null() {
-                b.cur = lp::lp_new(data.len());
+                b.cur = lp::lp_new(data.len().saturating_sub(consumed));
                 if b.cur.is_null() {
                     b.failed = true;
                     return false;
                 }
             }
+            node_bytes += 2 + match e {
+                encodings::ziplist::Entry::Str(s) => s.len(),
+                encodings::ziplist::Entry::Int(_) => 0,
+            };
             let next = match e {
                 encodings::ziplist::Entry::Str(s) => lp::lp_append(b.cur, s),
                 encodings::ziplist::Entry::Int(v) => lp::lp_append_integer(b.cur, v),
@@ -1094,7 +1103,16 @@ pub fn append_ziplist_nodes(ql: &mut Quicklist, data: &[u8]) -> Result<bool, &'s
             b.cur = next;
             if lp::lp_length(b.cur) >= ZIPLIST_NODE_ENTRIES {
                 let full = std::mem::replace(&mut b.cur, ptr::null_mut());
-                b.done.push(full);
+                // port of valkey-9.1.2 listpack.c:lpShrinkToFit, per node
+                let shrunk = lp::lp_shrink_to_fit(full);
+                if shrunk.is_null() {
+                    b.cur = full;
+                    b.failed = true;
+                    return false;
+                }
+                b.done.push(shrunk);
+                consumed += node_bytes;
+                node_bytes = 0;
             }
         }
         true

@@ -657,6 +657,28 @@ fn a_ziplist_of_70000_entries_becomes_two_nodes() {
     check_counter(&db);
 }
 
+/// A split ziplist must not reserve (node count x blob) bytes: with a size-class allocator
+/// every finished node is shrunk and later nodes are sized from the bytes that remain.
+#[cfg(all(feature = "jemalloc", not(miri)))]
+#[test]
+fn a_split_ziplist_allocates_about_its_blob_size() {
+    use encodings::ziplist::{Entry, build};
+    let _cfg = Config::set(-2, 0);
+    let entries: Vec<Entry> = (0..400_000i64).map(|i| Entry::Int(i % 13)).collect();
+    let zl = build(&entries);
+    let mut ql = new_quicklist();
+    assert_eq!(append_ziplist_nodes(&mut ql, &zl), Ok(true));
+    assert_eq!(ql.node_count(), 7);
+    let db = db_with(ql, true);
+    let mut total = 0;
+    db.keys.for_each(|e| total += e.allocation_bytes());
+    assert!(
+        total <= 2 * zl.len(),
+        "allocated {total} bytes for a {} byte blob",
+        zl.len()
+    );
+}
+
 #[test]
 fn corrupt_ziplists_are_refused_without_leaks_or_ub() {
     use encodings::ziplist::{Entry, build};
