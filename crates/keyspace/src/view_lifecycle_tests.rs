@@ -160,9 +160,12 @@ fn visited_list_op(op: Op, claimant: Claimant) -> std::time::Duration {
 /// The executor now frees every visited quicklist itself, even when the reader already finished
 /// its view (the reader-claimant cases often do), so these ops include a synchronous 40 MB free
 /// (3-8 ms here, like Valkey's DEL). The bound is therefore 15 ms; the stall is 45 ms and up.
-/// `DEL_BOUND` is the strict 5 ms bound of the two-list test, where the free is the only work.
+/// `DEL_BOUND` is the 15 ms bound of the two-list test
+/// (`del_of_a_finished_view_while_the_reader_encodes_another_list`, the only user), where the
+/// free is the only work: it still catches the 45 ms stall the test guards against, while
+/// allowing the ~3-5 ms cost of freeing a 40 MB list on the executor across platforms.
 const STALL_BOUND: std::time::Duration = std::time::Duration::from_millis(15);
-const DEL_BOUND: std::time::Duration = std::time::Duration::from_millis(5);
+const DEL_BOUND: std::time::Duration = std::time::Duration::from_millis(15);
 
 fn run(op: Op, claimant: Claimant) {
     let mut worst = std::time::Duration::ZERO;
