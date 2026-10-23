@@ -40,7 +40,21 @@ impl Baseline {
     }
 }
 
+/// Dropped first (it is the first field of [`Fixture`]): when a test assertion unwinds with no
+/// reader thread, `Db::drop` would wait forever in `abort_and_wait` for a scan that never ends and
+/// the failure would show as a hang. This marks the scan done so the failure shows as a failure.
+struct ReleaseOnUnwind(Arc<ThreadControl>);
+impl Drop for ReleaseOnUnwind {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.scan_done.store(true, Ordering::Release);
+            self.0.reader_exited.store(true, Ordering::Release);
+        }
+    }
+}
+
 struct Fixture {
+    _release: ReleaseOnUnwind,
     db: Db,
     control: Arc<ThreadControl>,
     gate: Arc<AtomicBool>,
@@ -66,6 +80,7 @@ fn fixture(nodes: usize, gated: bool) -> Fixture {
         assert_eq!(db.encoding(key), Some(crate::Encoding::Quicklist));
     }
     Fixture {
+        _release: ReleaseOnUnwind(control.clone()),
         db,
         control,
         gate,
@@ -411,6 +426,49 @@ fn abort_and_panic_stress_with_open_views() {
 }
 
 #[test]
-fn miri_two_thread_abort_and_panic_stress_with_open_views() {
+fn miri_abort_and_panic_stress_with_open_views() {
     abort_stress(if cfg!(miri) { 2 } else { 20 });
+}
+
+/// Review 2b L1: a view stays counted as open until its slot is closed and its orphans are freed.
+/// A poller thread watches the counter while the view (with thousands of orphans) is dropped; the
+/// moment it reads 0 the orphan bytes must already be back at the baseline.
+#[cfg(not(miri))]
+#[test]
+fn a_view_is_counted_open_until_its_orphans_are_freed() {
+    let _cfg = Config::set(-2, 0);
+    let mut f = fixture(2000, false);
+    let _view = f.db.start_thread_snapshot(f.control.clone());
+    let open = f.open_counter();
+    push_all(&mut f.db, b"a", &[vec![b'h'; 300]], End::Head);
+    assert!(f.db.delete(b"a")); // every leaf of the viewed list becomes an orphan
+    assert!(
+        qlist::orphan_bytes() > f.base.orphan_bytes + 1_000_000,
+        "the slot holds the leaves"
+    );
+    let view = f.control.retired.lock().unwrap().views.pop_front().unwrap();
+    let base = f.base.orphan_bytes;
+    let poller = {
+        let open = open.clone();
+        std::thread::spawn(move || {
+            while open.load(Ordering::Acquire) != 0 {
+                std::hint::spin_loop();
+            }
+            qlist::orphan_bytes()
+        })
+    };
+    drop(view);
+    assert_eq!(
+        poller.join().unwrap(),
+        base,
+        "open_views reached 0 while the slot still held orphans"
+    );
+    f.control.scan_done.store(true, Ordering::Release);
+    f.db.end_thread_snapshot();
+    f.drop_db();
+    // The retired shell of the deleted list (no reader to free it) goes with the control.
+    let Fixture { control, base, .. } = f;
+    drop(control);
+    assert_eq!(open.load(Ordering::Acquire), 0);
+    assert_eq!(Baseline::take(), base);
 }

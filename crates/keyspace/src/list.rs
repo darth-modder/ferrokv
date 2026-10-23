@@ -189,14 +189,20 @@ pub(crate) struct ListView {
     pub(crate) key: Box<[u8]>,
     pub(crate) expire: Option<i64>,
     pub(crate) db: u32,
-    /// Counts the open views of the owning snapshot.
-    open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Counts the open views of the owning snapshot. Declared LAST: fields drop in declaration
+    /// order, so the count falls only after `slot` has closed its registry slot and freed its
+    /// orphans, and `abort_and_wait` (which waits for the count to reach 0) never returns while
+    /// the slot is still live.
+    _open: OpenGuard,
 }
 
 #[cfg(feature = "snapshot-thread")]
-impl Drop for ListView {
+struct OpenGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(feature = "snapshot-thread")]
+impl Drop for OpenGuard {
     fn drop(&mut self) {
-        self.open.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -229,7 +235,7 @@ pub(crate) unsafe fn attach_view(
         key: key.into(),
         expire,
         db,
-        open: std::sync::Arc::clone(open),
+        _open: OpenGuard(std::sync::Arc::clone(open)),
     }
 }
 
