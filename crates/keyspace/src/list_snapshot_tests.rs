@@ -517,6 +517,101 @@ fn miri_view_storm_200_nodes_depth_1_executor_claims() {
     storm_200(1, true);
 }
 
+/// The cheap LZF case for Miri (review 2b L3): fill 4 and depth 1 give nodes of 4 elements of 64
+/// bytes, about 8 nodes per list, and the interior ones are LZF-compressed (a 256-byte listpack
+/// of repeated bytes compresses). Writes decompress, recompress, split and merge nodes while the
+/// views read the shared blobs. Takes milliseconds under Miri, so it joins the 64-seed step.
+fn lzf_storm(late_reader: bool) {
+    let _cfg = Config::set(4, 1);
+    let orphans0 = snapshot_orphan_bytes().0;
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(late_reader));
+    let control = snapshot_thread::ThreadControl::with_clone_max(
+        Box::new(Gated(records.clone(), gate.clone())),
+        256,
+    );
+    let mut db = Db::new();
+    let mut originals = Vec::new();
+    for key in [&b"a"[..], b"b", b"c"] {
+        let items: Vec<Vec<u8>> = (0..32).map(|i| vec![key[0] + (i / 4) as u8; 64]).collect();
+        push_all(&mut db, key, &items, End::Tail);
+        let info = db.list_ref(key).unwrap().unwrap().quicklist_info().unwrap();
+        assert!(
+            info.nodes >= 8 && info.compressed,
+            "{} nodes, compressed {}",
+            info.nodes,
+            info.compressed
+        );
+        originals.push(Record {
+            db: 0,
+            key: key.to_vec(),
+            value: body_of(&mut db, key),
+            expire: None,
+        });
+    }
+    let view = db.start_thread_snapshot(control.clone());
+    let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
+    for round in 0..16usize {
+        let mut w = db.list_write(b"a").unwrap().unwrap();
+        let n = w.len() as i64;
+        match round % 4 {
+            0 => w.push(End::Head, &[b'h'; 64]).unwrap(),
+            1 => drop(w.pop(End::Tail)),
+            2 => {
+                let _ = w.replace_at_index((round as i64 * 5) % n, &[b'r'; 70]);
+            }
+            _ => w
+                .insert_at((round as i64 * 3) % n, &[b'i'; 64], round % 2 == 0)
+                .unwrap(),
+        }
+        drop(w);
+        match round {
+            2 => {
+                let expire = db.expire(b"b");
+                if let Some(o) = db.take_object(b"b") {
+                    db.set_owned_object(b"b2", o, expire);
+                }
+            }
+            5 => {
+                db.delete(b"c");
+            }
+            _ => {}
+        }
+    }
+    gate.store(false, std::sync::atomic::Ordering::Release);
+    while !reader.is_scan_done() {
+        std::thread::yield_now();
+    }
+    assert!(!control.is_aborted(), "unexpected abort");
+    db.end_thread_snapshot();
+    reader.stop();
+    reader.join().unwrap();
+    let mut got = records.lock().unwrap().clone();
+    got.sort_by(|a, b| a.key.cmp(&b.key));
+    assert_eq!(got.len(), originals.len());
+    for (g, o) in got.iter().zip(&originals) {
+        assert!(
+            g == o,
+            "the record of {:?} differs from its pre-image",
+            o.key
+        );
+    }
+    assert!(control.views_attached() >= 1, "no view was attached");
+    assert_eq!(control.open_views(), 0);
+    drop(db);
+    assert_eq!(snapshot_orphan_bytes().0, orphans0);
+}
+
+#[test]
+fn miri_two_thread_view_storm_lzf_depth_1_fill_4() {
+    lzf_storm(false);
+}
+
+#[test]
+fn miri_two_thread_view_storm_lzf_depth_1_fill_4_executor_claims() {
+    lzf_storm(true);
+}
+
 #[test]
 fn an_lrange_during_a_snapshot_of_a_large_list_reads_without_writing() {
     let _cfg = Config::set(-2, 1);

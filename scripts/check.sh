@@ -74,12 +74,14 @@ MIRIFLAGS="$MIRIFLAGS" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keysp
 step "miri (keyspace, snapshot-thread)"
 # One invocation (and one MIRI_TIMEOUT) per test binary: the library tests (with the ADR-0008 view
 # storms), the scan property test and the snapshot-stream tests together outgrew a single budget.
-for target in --lib "--test properties" "--test snapshot_stream"; do
+# `--doc` keeps a future keyspace doctest from being skipped silently (review 2b L4).
+for target in --lib "--test properties" "--test snapshot_stream" --doc; do
   # shellcheck disable=SC2086
   MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread $target
 done
 step "miri (keyspace, snapshot-thread two-thread tests, 64 seeds)"
-# The two-thread tests (small table, chained table, chain created during the scan) race a real reader against the executor.
+# The two-thread tests (small table, chained table, chain created during the scan, the ADR-0008 view storms
+# incl. the LZF depth-1 case, the visited-list DEL/SET and the abort/flush ones) race a real reader against the executor.
 # Many seeds with a high preemption rate explore far more schedules than the default one.
 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" \
   timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread
