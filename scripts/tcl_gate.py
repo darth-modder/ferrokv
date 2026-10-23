@@ -50,7 +50,7 @@ def run_corrupt_dump(ferro, tree, out, baseport, pr):
            "--skipfile", str(VER / "corrupt-dump-skipfile.txt")]
     with (dest / "raw.log").open("wb") as o:
         subprocess.run(cmd, cwd=tree, env=env, stdout=o, stderr=subprocess.STDOUT)
-    return pr.parse(dest / "raw.log")
+    return pr.parse(dest / "raw.log", default_unit="integration/corrupt-dump")
 
 
 def main():
