@@ -1683,37 +1683,72 @@ fn a_writer_failure_inside_a_view_drops_it() {
 }
 
 /// The hard cap bounds what accumulates, not one finished record: a single encoded record far
-/// above the cap (the scheme-C path of a 600 MB list) is admitted alone and the dump commits,
-/// while a second over-cap record queued behind it is refused so accumulation stays bounded
-/// (red: before the one-in-flight bound both records were admitted).
+/// above the cap (the scheme-C path of a 600 MB list) is admitted alone, and a second
+/// over-cap record waits for the writer to release the slot instead of failing, so a dump
+/// the writer is still draining commits (red: before the one-in-flight bound both records
+/// were admitted; the interim fix failed the second instead of waiting for it).
+#[cfg(feature = "snapshot-thread")]
 #[test]
-fn a_whole_encoded_record_above_the_hard_cap_is_admitted() {
+fn a_second_over_cap_record_waits_for_the_first_instead_of_failing() {
     let _guard = serial();
     let before = category_bytes(Category::SnapshotBuffer);
-    let path = artifact_path("record-above-cap");
-    let (mut sink, handle) = writer_with_cap(&path, 1 << 20, 16 << 10).expect("writer");
+    let path = artifact_path("record-above-cap-waits");
+    let (sink, handle) = keyspace::snapshot_stream::writer_rdb_thread_capped(
+        &path,
+        1 << 20,
+        16 << 10,
+        counts_for(2, 0),
+        None,
+    )
+    .expect("writer");
     handle.test_hold_writer(true);
+    let sink = Arc::new(Mutex::new(sink));
     let big = vec![7u8; 200 << 10];
-    sink.record_encoded(0, b"a", None, big.clone());
+    sink.lock()
+        .unwrap()
+        .record_encoded(0, b"a", None, big.clone());
     assert!(
         !handle.failed(),
         "the first record above the cap is admitted"
     );
     assert!(handle.queued_bytes() >= 200 << 10);
-    sink.record_encoded(0, b"b", None, big.clone());
+    // The second record waits while the first is still queued: it must neither fail the
+    // snapshot nor be admitted (accumulation stays bounded to one over-cap record).
+    let sink2 = Arc::clone(&sink);
+    let second = std::thread::spawn(move || {
+        sink2
+            .lock()
+            .unwrap()
+            .record_encoded(0, b"b", None, vec![7u8; 200 << 10]);
+    });
+    let mut peak = 0usize;
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(500) {
+        assert!(
+            !handle.failed(),
+            "a waiting second record must not trip the cap"
+        );
+        peak = peak.max(handle.queued_bytes());
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(
-        handle.failed(),
-        "a second over-cap record while one is in flight trips the cap"
+        !second.is_finished(),
+        "the second record waits while the first is queued"
     );
     assert!(
-        handle.queued_bytes() < 400 << 10,
-        "accumulation stays bounded to one over-cap record"
+        peak < 300 << 10,
+        "only one over-cap record is queued while waiting, got {peak}"
     );
     handle.test_hold_writer(false);
-    sink.finish(false);
-    assert!(handle.wait().is_err());
+    second
+        .join()
+        .expect("second admitted after the first is written");
+    sink.lock().unwrap().finish(true);
+    handle.wait().expect("both over-cap records commit");
+    let bytes = std::fs::read(&path).expect("bytes");
+    assert!(bytes.len() >= 400 << 10, "both records are in the dump");
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
-    let _ = std::fs::remove_file(path);
+    std::fs::remove_file(path).expect("remove");
 }
 
 /// One over-cap record alone still commits (the 600 MB list saves on the scheme-C path).
@@ -1757,8 +1792,9 @@ fn small_chunks_still_trip_the_cap_next_to_a_big_record() {
 
 /// An over-cap record on the production RDB admission path (Db record_raw of two large
 /// quicklist objects through record_encoded): the first is admitted alone and the second
-/// trips the cap, so accumulation stays bounded to one over-cap record (red: both were
-/// admitted before the one-in-flight bound).
+/// waits for the writer to release the slot, so both commit and accumulation stays bounded
+/// to one over-cap record (red: both were admitted before the one-in-flight bound; the
+/// interim fix failed the second instead of waiting for it).
 #[test]
 fn production_rdb_admission_bounds_over_cap_records() {
     let _guard = serial();
@@ -1784,18 +1820,39 @@ fn production_rdb_admission_bounds_over_cap_records() {
     let (sink, handle) =
         writer_rdb_with_cap(&path, 1 << 20, 16 << 10, counts, None).expect("writer");
     handle.test_hold_writer(true);
+    let handle = Arc::new(Mutex::new(handle));
+    // The writer is held, so the second over-cap record must wait (not fail) until the
+    // releaser lets the writer drain the first.
+    let releaser = {
+        let handle = Arc::clone(&handle);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let handle = handle.lock().unwrap();
+            assert!(
+                !handle.failed(),
+                "a waiting second record must not trip the cap"
+            );
+            handle.test_hold_writer(false);
+        })
+    };
     db.start_snapshot(sink);
     let _sink = db.finish_snapshot();
-    assert!(
-        handle.failed(),
-        "the second over-cap object on the production path trips the cap"
-    );
-    assert!(
-        handle.queued_bytes() < 450 << 10,
-        "accumulation stays bounded to one over-cap record"
-    );
-    handle.test_hold_writer(false);
-    assert!(handle.wait().is_err());
+    releaser.join().expect("releaser");
+    let handle = match Arc::try_unwrap(handle) {
+        Ok(h) => h.into_inner().expect("unpoisoned"),
+        Err(_) => panic!("the releaser still holds the handle"),
+    };
+    handle.wait().expect("both over-cap records commit");
+    // RDB compresses the repetitive payloads, so look for the literal keys (as the
+    // writer-view streaming test does) rather than asserting on file size.
+    let bytes = std::fs::read(&path).expect("dump");
+    for key in [b"big1".to_vec(), b"big2".to_vec()] {
+        assert!(
+            bytes.windows(key.len()).any(|w| w == key.as_slice()),
+            "both large objects are in the dump"
+        );
+    }
+    drop(db);
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
     let _ = std::fs::remove_file(path);
 }

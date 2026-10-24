@@ -325,11 +325,12 @@ struct Shared {
     /// cap bounds how much *accumulates*; a single record bigger than the cap is already fully
     /// in memory when it is queued (its encoder has built it), so refusing it saves nothing
     /// and failed the BGSAVE of a 600 MB list (P1-1d Ryzen gate). At most one such record is
-    /// admitted at a time (see `over_cap`); further big records fail so accumulation stays
-    /// bounded, and back-pressure holds everything behind the admitted one.
+    /// admitted at a time (see `over_cap`); a further big record waits for the writer to
+    /// release the slot, so accumulation stays bounded without failing a dump the writer is
+    /// still draining.
     capped: AtomicUsize,
     /// Over-cap whole records currently queued or held by the writer (0 or 1). A second
-    /// over-cap record is refused while one is still in flight.
+    /// over-cap record waits for the slot instead of being refused.
     over_cap: AtomicUsize,
     /// Estimated encoded bytes of queued and still-unwritten streamed records. Counts in
     /// `backpressured()` so the reader does not run ahead of the writer, but not in `bytes`,
@@ -338,13 +339,16 @@ struct Shared {
     view_est: AtomicUsize,
 }
 impl Shared {
-    /// Gives back a popped or drained chunk's memory accounting.
+    /// Gives back a popped or drained chunk's memory accounting, and wakes a producer
+    /// waiting for the over-cap slot (the writer holds no sink-side lock, so this cannot
+    /// deadlock it).
     fn release(&self, len: usize) {
         self.bytes.fetch_sub(len, Ordering::Relaxed);
         if len <= self.hard_cap {
             self.capped.fetch_sub(len, Ordering::Relaxed);
         } else {
             self.over_cap.fetch_sub(1, Ordering::Relaxed);
+            self.wake.notify_all();
         }
         discharge(Category::SnapshotBuffer, len);
     }
@@ -376,6 +380,9 @@ impl Shared {
         if slot.is_none() {
             *slot = Some(msg);
         }
+        // Wake any producer waiting for the over-cap slot: it must observe the failure
+        // and give up instead of waiting behind a writer that has stopped.
+        self.wake.notify_all();
     }
     fn take_error(&self) -> Option<String> {
         self.error.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -389,7 +396,9 @@ impl Shared {
     /// `whole_record`: the chunk is one finished record whose encoder already built it in
     /// memory, so one record larger than the cap is admitted on its own (see `capped` and
     /// `over_cap`). A second over-cap record while one is still queued or held by the writer
-    /// fails, so the cap still bounds accumulation.
+    /// waits for the slot instead of failing, so the cap still bounds accumulation without
+    /// failing a dump the writer is still draining. A failed or aborted snapshot refuses
+    /// instead of waiting.
     fn enqueue_checked(&self, chunk: Chunk, whole_record: bool) {
         let len = chunk.bytes();
         if len > self.hard_cap && !whole_record {
@@ -397,11 +406,22 @@ impl Shared {
             return;
         }
         if len > self.hard_cap {
-            if self.over_cap.load(Ordering::Acquire) != 0 {
-                self.fail("snapshot hard buffer cap exceeded");
+            let mut queue = self.lock_queue();
+            while self.over_cap.load(Ordering::Acquire) != 0
+                && !self.is_failed()
+                && !self.aborted.load(Ordering::Acquire)
+            {
+                queue = self
+                    .wake
+                    .wait_timeout(queue, std::time::Duration::from_millis(1))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            if self.is_failed() || self.aborted.load(Ordering::Acquire) {
                 return;
             }
             self.over_cap.fetch_add(1, Ordering::Relaxed);
+            drop(queue);
         } else {
             if self.capped.load(Ordering::Acquire).saturating_add(len) > self.hard_cap {
                 self.fail("snapshot hard buffer cap exceeded");
