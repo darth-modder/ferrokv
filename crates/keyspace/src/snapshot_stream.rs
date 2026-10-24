@@ -1013,10 +1013,22 @@ pub fn writer_rdb(
     counts: [(usize, usize); 16],
     writer_cpu: Option<usize>,
 ) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
+    writer_rdb_with_cap(path, limit, 512 * 1024 * 1024, counts, writer_cpu)
+}
+
+/// [`writer_rdb`] with an explicit hard buffer cap (tests use a tiny one to exercise the
+/// over-cap path on the production RDB admission route).
+pub fn writer_rdb_with_cap(
+    path: impl AsRef<Path>,
+    limit: usize,
+    hard_cap: usize,
+    counts: [(usize, usize); 16],
+    writer_cpu: Option<usize>,
+) -> io::Result<(Box<dyn SnapshotSink>, StreamHandle)> {
     let (sink, handle) = writer_format(
         path,
         limit,
-        512 * 1024 * 1024,
+        hard_cap,
         StreamFormat::Rdb {
             counts: Arc::new(counts),
         },

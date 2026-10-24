@@ -451,3 +451,256 @@ fn miri_two_thread_finish_waits_for_the_writer_to_write_the_queued_view() {
     );
     f.settled();
 }
+
+/// A writer-streamed RDB dump with LZF-compressed and PLAIN list nodes across two databases
+/// with expires: `valkey-check-rdb` accepts it and a throwaway Valkey 9.1.2 loads it to the
+/// same DEBUG DIGEST as a Valkey holding the same data.
+#[cfg(not(miri))]
+#[test]
+fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
+    use crate::KvStore;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+    const EXPIRE_MS: i64 = 4_102_444_800_000;
+    let _cfg = Config::set(-2, 1);
+    let orphans0 = qlist::orphan_bytes();
+    let buffer0 = category_bytes(Category::SnapshotBuffer);
+    let totals0 = qlist::orphan_totals();
+    // Deterministic elements: repetitive (LZF-compressible packed nodes) and large
+    // deterministic blobs (PLAIN nodes, one element per node).
+    let lzf_items: Vec<Vec<u8>> = (0..1500).map(|i| vec![b'a' + (i % 4) as u8; 200]).collect();
+    let plain_items: Vec<Vec<u8>> = (0..8)
+        .map(|i| {
+            let mut x = 0x9e37_79b9u32.wrapping_add((i as u32).wrapping_mul(0x85eb_ca6b));
+            (0..20_000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    (x % 251) as u8
+                })
+                .collect()
+        })
+        .collect();
+    // FerroKV: the same data in two databases with identical absolute expires.
+    let mut store = KvStore::new();
+    push_all(store.db(0).unwrap(), b"lzf", &lzf_items, End::Tail);
+    assert!(store.db(0).unwrap().set_expire(b"lzf", Some(EXPIRE_MS)));
+    push_all(store.db(1).unwrap(), b"plain", &plain_items, End::Tail);
+    assert!(store.db(1).unwrap().set_expire(b"plain", Some(EXPIRE_MS)));
+    assert_eq!(
+        store.db(0).unwrap().encoding(b"lzf"),
+        Some(Encoding::Quicklist)
+    );
+    assert_eq!(
+        store.db(1).unwrap().encoding(b"plain"),
+        Some(Encoding::Quicklist)
+    );
+    let mut counts = [(0, 0); 16];
+    counts[0] = (1, 1);
+    counts[1] = (1, 1);
+    let dump_path = artifact("crossload-digest");
+    let (sink, handle) =
+        writer_rdb_thread_capped(&dump_path, 64 << 10, 512 << 20, counts, None).expect("writer");
+    let control = ThreadControl::with_clone_max(sink, 4096);
+    let views = vec![
+        store.db(0).unwrap().start_thread_snapshot(control.clone()),
+        store.db(1).unwrap().start_thread_snapshot(control.clone()),
+    ];
+    let reader = spawn(views, control.clone(), None).unwrap();
+    while !reader.is_scan_done() {
+        std::thread::yield_now();
+    }
+    assert!(!control.is_aborted(), "unexpected abort");
+    store.db(0).unwrap().end_thread_snapshot();
+    store.db(1).unwrap().end_thread_snapshot();
+    reader.stop();
+    reader.join().unwrap();
+    let peak_memory = handle.peak_memory_bytes();
+    handle.wait().expect("the dump commits");
+    assert!(
+        peak_memory < 1 << 20,
+        "peak buffered memory {peak_memory} B: the record was buffered, not streamed"
+    );
+    assert_eq!(control.open_views(), 0);
+    // valkey-check-rdb from the read-only Valkey 9.1.2 reference.
+    let vsrc = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../reference/valkey-9.1.2/src");
+    let check = vsrc.join("valkey-check-rdb");
+    assert!(check.exists(), "missing {}", check.display());
+    let out = Command::new(&check)
+        .arg(&dump_path)
+        .output()
+        .expect("run valkey-check-rdb");
+    assert!(
+        out.status.success(),
+        "valkey-check-rdb failed: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Minimal RESP client (only + - : $ replies; no arrays needed here).
+    struct Resp;
+    impl Resp {
+        fn read_line(s: &mut TcpStream) -> Vec<u8> {
+            let mut line = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                s.read_exact(&mut b).expect("read");
+                if b[0] == b'\n' {
+                    assert!(line.pop() == Some(b'\r'));
+                    return line;
+                }
+                line.push(b[0]);
+            }
+        }
+        fn cmd(s: &mut TcpStream, args: &[&[u8]]) -> String {
+            let mut req = format!("*{}\r\n", args.len()).into_bytes();
+            for a in args {
+                req.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
+                req.extend_from_slice(a);
+                req.extend_from_slice(b"\r\n");
+            }
+            s.write_all(&req).expect("write");
+            let line = Self::read_line(s);
+            match line[0] {
+                b'+' => String::from_utf8(line[1..].to_vec()).expect("utf8"),
+                b':' => String::from_utf8(line[1..].to_vec()).expect("utf8"),
+                b'$' => {
+                    let n: i64 = std::str::from_utf8(&line[1..]).expect("int").parse().expect("n");
+                    assert!(n >= 0, "unexpected nil reply");
+                    let mut buf = vec![0u8; n as usize + 2];
+                    s.read_exact(&mut buf).expect("bulk");
+                    assert!(buf.ends_with(b"\r\n"));
+                    buf.truncate(n as usize);
+                    String::from_utf8(buf).expect("utf8")
+                }
+                b'-' => panic!("server error: {}", String::from_utf8_lossy(&line[1..])),
+                _ => panic!("unexpected reply: {}", String::from_utf8_lossy(&line)),
+            }
+        }
+    }
+    fn free_port() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        l.local_addr().expect("addr").port()
+    }
+    // Kills only the PID it started, even when the test unwinds.
+    struct Guard(Option<Child>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    fn start_valkey(vsrc: &std::path::Path, port: u16, dir: &PathBuf) -> Guard {
+        std::fs::create_dir_all(dir).expect("dir");
+        let log = dir.join("log");
+        let mut child: Child = Command::new(vsrc.join("valkey-server"))
+            .args([
+                "--port",
+                &port.to_string(),
+                "--bind",
+                "127.0.0.1",
+                "--dir",
+                dir.to_str().expect("dir"),
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+                "--enable-debug-command",
+                "yes",
+                "--logfile",
+                log.to_str().expect("log"),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn valkey-server");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("valkey-server on {port} did not start");
+            }
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                s.set_read_timeout(Some(Duration::from_secs(20))).expect("timeout");
+                if Resp::cmd(&mut s, &[b"PING"]) == "PONG" {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Guard(Some(child))
+    }
+    let workdir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d5b/test-files");
+    let tag = format!("{}-{}", std::process::id(), Instant::now().elapsed().as_nanos());
+    let v1dir = workdir.join(format!("crossload-v1-{tag}"));
+    let v2dir = workdir.join(format!("crossload-v2-{tag}"));
+    let port1 = free_port();
+    let port2 = free_port();
+    let server_bin = vsrc.clone();
+    // V1 holds the same logical data (reference pre-image digest).
+    let mut g1 = start_valkey(&server_bin, port1, &v1dir);
+    let digest1 = {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(20))).expect("timeout");
+        Resp::cmd(&mut s, &[b"CONFIG", b"SET", b"list-max-listpack-size", b"-2"]);
+        Resp::cmd(&mut s, &[b"CONFIG", b"SET", b"list-compress-depth", b"1"]);
+        Resp::cmd(&mut s, &[b"SELECT", b"0"]);
+        for chunk in lzf_items.chunks(300) {
+            let mut args: Vec<&[u8]> = vec![b"RPUSH", b"lzf"];
+            args.extend(chunk.iter().map(Vec::as_slice));
+            Resp::cmd(&mut s, &args);
+        }
+        Resp::cmd(
+            &mut s,
+            &[b"PEXPIREAT", b"lzf", EXPIRE_MS.to_string().as_bytes()],
+        );
+        Resp::cmd(&mut s, &[b"SELECT", b"1"]);
+        for chunk in plain_items.chunks(4) {
+            let mut args: Vec<&[u8]> = vec![b"RPUSH", b"plain"];
+            args.extend(chunk.iter().map(Vec::as_slice));
+            Resp::cmd(&mut s, &args);
+        }
+        Resp::cmd(
+            &mut s,
+            &[b"PEXPIREAT", b"plain", EXPIRE_MS.to_string().as_bytes()],
+        );
+        Resp::cmd(&mut s, &[b"DEBUG", b"DIGEST"])
+    };
+    g1.0.take().map(|mut c| {
+        let _ = c.kill();
+        let _ = c.wait();
+    });
+    // V2 loads the FerroKV dump.
+    std::fs::create_dir_all(&v2dir).expect("v2dir");
+    std::fs::copy(&dump_path, v2dir.join("dump.rdb")).expect("copy dump");
+    let mut g2 = start_valkey(&server_bin, port2, &v2dir);
+    let digest2 = {
+        let mut s = TcpStream::connect(("127.0.0.1", port2)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(20))).expect("timeout");
+        Resp::cmd(&mut s, &[b"DEBUG", b"DIGEST"])
+    };
+    g2.0.take().map(|mut c| {
+        let _ = c.kill();
+        let _ = c.wait();
+    });
+    assert_eq!(
+        digest2, digest1,
+        "Valkey loaded from the streamed dump must match the pre-image digest"
+    );
+    drop(store);
+    assert_eq!(qlist::orphan_bytes(), orphans0);
+    assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
+    let (created, freed) = qlist::orphan_totals();
+    assert_eq!(created - totals0.0, freed - totals0.1);
+    let _ = std::fs::remove_file(&dump_path);
+    let _ = std::fs::remove_dir_all(&v1dir);
+    let _ = std::fs::remove_dir_all(&v2dir);
+}

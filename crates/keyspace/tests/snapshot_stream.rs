@@ -3,7 +3,7 @@ use alloc_acct::{Category, category_bytes};
 use keyspace::snapshot_stream::{
     ExpectedState, crc64, crc64_bytewise, load, rdb_length, sweep_stale_temp_files,
     test_create_temp_exclusive, test_next_temp_path, verify_exact, writer, writer_rdb,
-    writer_with_cap,
+    writer_rdb_with_cap, writer_with_cap,
 };
 use keyspace::{Db, KvStore, Record, ResizePolicy, SnapshotSink, StreamedRecord, ValueRef};
 use proptest::prelude::*;
@@ -1741,4 +1741,49 @@ fn small_chunks_still_trip_the_cap_next_to_a_big_record() {
     sink.finish(false);
     assert!(handle.wait().is_err());
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+}
+
+/// An over-cap record on the production RDB admission path (Db record_raw of two large
+/// quicklist objects through record_encoded): the first is admitted alone and the second
+/// trips the cap, so accumulation stays bounded to one over-cap record (red: both were
+/// admitted before the one-in-flight bound).
+#[test]
+fn production_rdb_admission_bounds_over_cap_records() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let mut db = Db::new();
+    for key in [b"big1".as_slice(), b"big2".as_slice()] {
+        let mut w = db.list_create(key);
+        w.try_convert_growing(25 * 9000, 25);
+        for _ in 0..25 {
+            w.push(keyspace::list::End::Tail, &vec![b'x'; 9000])
+                .expect("push");
+        }
+        drop(w);
+        assert_eq!(
+            db.encoding(key),
+            Some(keyspace::Encoding::Quicklist),
+            "the value must take the object record path"
+        );
+    }
+    let mut counts = [(0, 0); 16];
+    counts[0] = (2, 0);
+    let path = artifact_path("production-over-cap");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 1 << 20, 16 << 10, counts, None).expect("writer");
+    handle.test_hold_writer(true);
+    db.start_snapshot(sink);
+    let _sink = db.finish_snapshot();
+    assert!(
+        handle.failed(),
+        "the second over-cap object on the production path trips the cap"
+    );
+    assert!(
+        handle.queued_bytes() < 450 << 10,
+        "accumulation stays bounded to one over-cap record"
+    );
+    handle.test_hold_writer(false);
+    assert!(handle.wait().is_err());
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    let _ = std::fs::remove_file(path);
 }
