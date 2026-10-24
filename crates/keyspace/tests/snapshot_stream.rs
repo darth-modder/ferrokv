@@ -17,6 +17,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+// The jemalloc/mimalloc runs query block size classes, which is only defined for blocks
+// from AccountedAllocator, so the test binary installs it globally like the lib tests;
+// under Miri (or without those features) the macro is a no-op.
+#[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
+alloc_acct::install_global_allocator!();
+
 #[cfg(miri)]
 const N: u32 = 128;
 #[cfg(not(miri))]

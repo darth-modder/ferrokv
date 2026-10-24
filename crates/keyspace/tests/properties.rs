@@ -4,6 +4,12 @@ use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+// The jemalloc/mimalloc runs query block size classes, which is only defined for blocks
+// from AccountedAllocator, so the test binary installs it globally like the lib tests;
+// under Miri (or without those features) the macro is a no-op.
+#[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
+alloc_acct::install_global_allocator!();
+
 struct SharedSink(Arc<Mutex<Vec<Record>>>);
 impl SnapshotSink for SharedSink {
     fn record(&mut self, record: Record) {
