@@ -1520,6 +1520,133 @@ fn an_aborted_view_writes_no_head_and_leaves_no_temp() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A streamed body that fails is never committed as a truncated record (red: the KSS and
+/// default fallbacks swallowed the error with `let _` and recorded the partial body).
+#[test]
+fn a_failing_streamed_body_is_not_committed() {
+    let _guard = serial();
+    struct Failing {
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for Failing {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl StreamedRecord for Failing {
+        fn db(&self) -> u32 {
+            0
+        }
+        fn key(&self) -> &[u8] {
+            b"bad"
+        }
+        fn expire(&self) -> Option<i64> {
+            None
+        }
+        fn type_byte(&self) -> u8 {
+            18
+        }
+        fn estimated_bytes(&self) -> usize {
+            100
+        }
+        fn write_body(
+            &self,
+            emit: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            emit(&[1; 10])?;
+            Err(std::io::Error::other("injected body failure"))
+        }
+    }
+    // KSS fallback: the error fails the snapshot and the record comes back.
+    let drops = Arc::new(AtomicUsize::new(0));
+    let path = artifact_path("streamed-body-fail-kss");
+    let (mut sink, handle) = writer_with_cap(&path, 1 << 20, 16 << 10).expect("writer");
+    assert!(
+        sink.record_streamed(Box::new(Failing {
+            drops: Arc::clone(&drops)
+        }))
+        .is_err(),
+        "a failing body must not be committed"
+    );
+    assert!(handle.failed(), "the snapshot fails");
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    sink.finish(false);
+    assert!(handle.wait().is_err());
+    let _ = std::fs::remove_file(path);
+    // Default fallback (VecSink): the same, with nothing recorded.
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut vec_sink = keyspace::VecSink(Vec::new());
+    assert!(
+        vec_sink
+            .record_streamed(Box::new(Failing {
+                drops: Arc::clone(&drops)
+            }))
+            .is_err()
+    );
+    assert!(vec_sink.0.is_empty(), "no truncated record may be kept");
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+/// A `write_body` panic still releases the view's back-pressure charge (red: the panic
+/// unwound past the remainder `fetch_sub`, leaving `view_est` stuck high).
+#[test]
+fn a_panicking_view_releases_its_estimate() {
+    let _guard = serial();
+    struct Panicker {
+        est: usize,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for Panicker {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl StreamedRecord for Panicker {
+        fn db(&self) -> u32 {
+            0
+        }
+        fn key(&self) -> &[u8] {
+            b"panic"
+        }
+        fn expire(&self) -> Option<i64> {
+            None
+        }
+        fn type_byte(&self) -> u8 {
+            18
+        }
+        fn estimated_bytes(&self) -> usize {
+            self.est
+        }
+        fn write_body(
+            &self,
+            emit: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            emit(&[1; 10])?;
+            panic!("injected view panic");
+        }
+    }
+    let drops = Arc::new(AtomicUsize::new(0));
+    let path = artifact_path("streamed-panic-est");
+    let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(1, 0), None).expect("writer");
+    assert!(
+        sink.record_streamed(Box::new(Panicker {
+            est: 1000,
+            drops: Arc::clone(&drops)
+        }))
+        .is_ok()
+    );
+    assert_eq!(handle.test_view_estimate(), 1000);
+    sink.finish(true);
+    wait_until("panic releases the estimate", || {
+        handle.test_view_estimate() == 0
+    });
+    assert!(handle.wait().is_err(), "a panicking view fails the snapshot");
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(!path.exists());
+    assert!(!temp_leftovers(&path));
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A write failure in the middle of a view fails the snapshot and drops the view.
 #[test]
 fn a_writer_failure_inside_a_view_drops_it() {

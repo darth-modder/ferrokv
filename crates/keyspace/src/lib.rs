@@ -112,18 +112,25 @@ pub trait SnapshotSink {
         record: Box<dyn StreamedRecord>,
     ) -> Result<(), Box<dyn StreamedRecord>> {
         let format = self.blob_format();
+        let mut body_error: Option<String> = None;
         let encoded = snapshot_stream::encode_object_record(
             format,
             record.key(),
             record.expire(),
             &mut |out| {
-                let _ = record.write_body(&mut |piece| {
+                if let Err(e) = record.write_body(&mut |piece| {
                     out.extend_from_slice(piece);
                     Ok(())
-                });
+                }) {
+                    body_error = Some(e.to_string());
+                }
                 record.type_byte()
             },
         );
+        // A streamed body that failed must not be committed as a truncated record.
+        if body_error.is_some() {
+            return Err(record);
+        }
         self.record_encoded(record.db(), record.key(), record.expire(), encoded);
         Ok(())
     }

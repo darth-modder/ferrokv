@@ -630,13 +630,22 @@ impl SnapshotSink for StreamSink {
         // The writer streams RDB bodies; the KSS record needs its length up front.
         if !matches!(self.format, StreamFormat::Rdb { .. }) {
             let format = self.blob_format();
+            let mut body_error: Option<String> = None;
             let encoded = encode_object_record(format, record.key(), record.expire(), &mut |out| {
-                let _ = record.write_body(&mut |piece| {
+                if let Err(e) = record.write_body(&mut |piece| {
                     out.extend_from_slice(piece);
                     Ok(())
-                });
+                }) {
+                    body_error = Some(e.to_string());
+                }
                 record.type_byte()
             });
+            // A streamed body that failed must not be committed as a truncated record:
+            // fail the snapshot and give the record back so its slot closes.
+            if let Some(msg) = body_error {
+                self.shared.fail(msg);
+                return Err(record);
+            }
             self.record_encoded(record.db(), record.key(), record.expire(), encoded);
             return Ok(());
         }
@@ -1387,6 +1396,29 @@ fn write_streamed(
     record: &dyn StreamedRecord,
     est: usize,
 ) -> io::Result<()> {
+    // Releases the remainder of the back-pressure charge when this returns or panics, so a
+    // head-write failure or a `write_body` panic cannot leave `view_est` stuck high.
+    struct EstGuard<'a> {
+        shared: &'a Shared,
+        est: usize,
+        given: &'a std::cell::Cell<usize>,
+    }
+    impl Drop for EstGuard<'_> {
+        fn drop(&mut self) {
+            let given = self.given.get();
+            if given < self.est {
+                self.shared
+                    .view_est
+                    .fetch_sub(self.est - given, Ordering::Relaxed);
+            }
+        }
+    }
+    let given = std::cell::Cell::new(0usize);
+    let _est_guard = EstGuard {
+        shared,
+        est,
+        given: &given,
+    };
     // Check before writing anything: an aborted view must not leave even its head behind.
     if shared.is_failed() || shared.aborted.load(Ordering::Acquire) {
         return Err(io::Error::other("snapshot aborted"));
@@ -1401,9 +1433,8 @@ fn write_streamed(
     rdb_length(&mut head, key.len());
     head.extend_from_slice(key);
     out.put(shared, &head)?;
-    let mut given = 0usize;
     let mut pieces = 0usize;
-    let result = record.write_body(&mut |piece| {
+    record.write_body(&mut |piece| {
         #[cfg(feature = "test-hooks")]
         while pieces > 0
             && shared.hold_in_view.load(Ordering::Acquire)
@@ -1417,13 +1448,11 @@ fn write_streamed(
             return Err(io::Error::other("snapshot aborted"));
         }
         out.put(shared, piece)?;
-        let give = piece.len().min(est - given);
-        given += give;
+        let give = piece.len().min(est - given.get());
+        given.set(given.get() + give);
         shared.view_est.fetch_sub(give, Ordering::Relaxed);
         out.reclaim_if_due()
-    });
-    shared.view_est.fetch_sub(est - given, Ordering::Relaxed);
-    result
+    })
 }
 
 #[cfg(test)]
