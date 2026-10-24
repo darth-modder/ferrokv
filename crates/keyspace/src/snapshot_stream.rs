@@ -320,9 +320,13 @@ struct Shared {
     /// Bytes of queued chunks that count toward `hard_cap`: those no larger than the cap. The
     /// cap bounds how much *accumulates*; a single record bigger than the cap is already fully
     /// in memory when it is queued (its encoder has built it), so refusing it saves nothing
-    /// and failed the BGSAVE of a 600 MB list (P1-1d Ryzen gate). It is admitted alone and
-    /// back-pressure holds everything behind it.
+    /// and failed the BGSAVE of a 600 MB list (P1-1d Ryzen gate). At most one such record is
+    /// admitted at a time (see `over_cap`); further big records fail so accumulation stays
+    /// bounded, and back-pressure holds everything behind the admitted one.
     capped: AtomicUsize,
+    /// Over-cap whole records currently queued or held by the writer (0 or 1). A second
+    /// over-cap record is refused while one is still in flight.
+    over_cap: AtomicUsize,
     /// Estimated encoded bytes of queued and still-unwritten streamed records. Counts in
     /// `backpressured()` so the reader does not run ahead of the writer, but not in `bytes`,
     /// the cap or the snapshot-buffer account: it is not memory. The writer gives it back node
@@ -335,6 +339,8 @@ impl Shared {
         self.bytes.fetch_sub(len, Ordering::Relaxed);
         if len <= self.hard_cap {
             self.capped.fetch_sub(len, Ordering::Relaxed);
+        } else {
+            self.over_cap.fetch_sub(1, Ordering::Relaxed);
         }
         discharge(Category::SnapshotBuffer, len);
     }
@@ -377,14 +383,22 @@ impl Shared {
         self.enqueue_checked(chunk, false);
     }
     /// `whole_record`: the chunk is one finished record whose encoder already built it in
-    /// memory, so a record larger than the cap is admitted on its own (see `capped`).
+    /// memory, so one record larger than the cap is admitted on its own (see `capped` and
+    /// `over_cap`). A second over-cap record while one is still queued or held by the writer
+    /// fails, so the cap still bounds accumulation.
     fn enqueue_checked(&self, chunk: Chunk, whole_record: bool) {
         let len = chunk.bytes();
         if len > self.hard_cap && !whole_record {
             self.fail("snapshot hard buffer cap exceeded");
             return;
         }
-        if len <= self.hard_cap {
+        if len > self.hard_cap {
+            if self.over_cap.load(Ordering::Acquire) != 0 {
+                self.fail("snapshot hard buffer cap exceeded");
+                return;
+            }
+            self.over_cap.fetch_add(1, Ordering::Relaxed);
+        } else {
             if self.capped.load(Ordering::Acquire).saturating_add(len) > self.hard_cap {
                 self.fail("snapshot hard buffer cap exceeded");
                 return;
@@ -1057,6 +1071,7 @@ fn writer_format(
         hold_in_view: std::sync::atomic::AtomicBool::new(false),
         hard_cap,
         capped: AtomicUsize::new(0),
+        over_cap: AtomicUsize::new(0),
         view_est: AtomicUsize::new(0),
     });
     let writer_shared = shared.clone();

@@ -1498,9 +1498,9 @@ fn a_writer_failure_inside_a_view_drops_it() {
 }
 
 /// The hard cap bounds what accumulates, not one finished record: a single encoded record far
-/// above the cap (the scheme-C path of a 600 MB list) is admitted, as many as are queued, and
-/// the dump commits. Chunks that are not whole records still trip the cap (see
-/// `cap_trip_in_finish_flush_keeps_good_dump`).
+/// above the cap (the scheme-C path of a 600 MB list) is admitted alone and the dump commits,
+/// while a second over-cap record queued behind it is refused so accumulation stays bounded
+/// (red: before the one-in-flight bound both records were admitted).
 #[test]
 fn a_whole_encoded_record_above_the_hard_cap_is_admitted() {
     let _guard = serial();
@@ -1510,14 +1510,40 @@ fn a_whole_encoded_record_above_the_hard_cap_is_admitted() {
     handle.test_hold_writer(true);
     let big = vec![7u8; 200 << 10];
     sink.record_encoded(0, b"a", None, big.clone());
+    assert!(!handle.failed(), "the first record above the cap is admitted");
+    assert!(handle.queued_bytes() >= 200 << 10);
     sink.record_encoded(0, b"b", None, big.clone());
-    assert!(!handle.failed(), "records above the cap are admitted");
-    assert!(handle.queued_bytes() >= 400 << 10);
+    assert!(
+        handle.failed(),
+        "a second over-cap record while one is in flight trips the cap"
+    );
+    assert!(
+        handle.queued_bytes() < 400 << 10,
+        "accumulation stays bounded to one over-cap record"
+    );
+    handle.test_hold_writer(false);
+    sink.finish(false);
+    assert!(handle.wait().is_err());
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    let _ = std::fs::remove_file(path);
+}
+
+/// One over-cap record alone still commits (the 600 MB list saves on the scheme-C path).
+#[test]
+fn a_single_whole_encoded_record_above_the_hard_cap_commits() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let path = artifact_path("record-above-cap-single");
+    let (mut sink, handle) = writer_with_cap(&path, 1 << 20, 16 << 10).expect("writer");
+    handle.test_hold_writer(true);
+    let big = vec![7u8; 200 << 10];
+    sink.record_encoded(0, b"a", None, big.clone());
+    assert!(!handle.failed(), "a lone over-cap record is admitted");
     handle.test_hold_writer(false);
     sink.finish(true);
-    handle.wait().expect("a record above the cap commits");
+    handle.wait().expect("a lone record above the cap commits");
     let bytes = std::fs::read(&path).expect("bytes");
-    assert!(bytes.len() >= 400 << 10);
+    assert!(bytes.len() >= 200 << 10);
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
     std::fs::remove_file(path).expect("remove");
 }
