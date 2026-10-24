@@ -743,6 +743,15 @@ impl SnapshotSink for StreamSink {
             + self.pending.len()
             >= self.limit
     }
+    fn reader_backpressured(&self) -> bool {
+        // As `backpressured` without the orphan bytes: the reader is the only thread that
+        // can hand queued views to the writer, and writing them is what frees the orphans,
+        // so orphan-driven pressure must not pin it (see `reader_backpressured`).
+        self.shared.bytes.load(Ordering::Relaxed)
+            + self.shared.view_est.load(Ordering::Relaxed)
+            + self.pending.len()
+            >= self.limit
+    }
     fn failed(&self) -> bool {
         self.shared.is_failed()
     }

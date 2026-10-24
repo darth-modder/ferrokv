@@ -160,6 +160,18 @@ pub trait SnapshotSink {
     fn backpressured(&self) -> bool {
         false
     }
+    /// Whether the snapshot *reader* must pause before serialising more: the output-side
+    /// pressure (buffered bytes, queued view estimates, pending framing) without the
+    /// snapshot orphan bytes. The orphans belong to view slots whose views only the reader
+    /// can hand to the writer, so blocking the reader on them deadlocks an
+    /// executor-attached view behind its own orphans: the reader would sleep in
+    /// `wait_output` while the writer idles on its empty queue, and the orphans are freed
+    /// only when the view is written. The executor still sees the orphans in
+    /// `backpressured` and stops mutating. The default is `backpressured()` (a gated test
+    /// sink holds both alike).
+    fn reader_backpressured(&self) -> bool {
+        self.backpressured()
+    }
     /// True once the sink can no longer make progress (writer I/O error or panic). The
     /// executor polls this during traversal and in the write hook, then aborts the snapshot.
     fn failed(&self) -> bool {
