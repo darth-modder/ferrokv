@@ -759,6 +759,8 @@ struct VFault {
     view_slot_early: bool,
     writer_drop_first: bool,
     writer_exit_early: bool,
+    writer_reads_after_slot_finished: bool,
+    abort_checked_once: bool,
 }
 
 impl VFault {
@@ -774,6 +776,8 @@ impl VFault {
             view_slot_early: name == "view_slot_early",
             writer_drop_first: name == "writer_drop_first",
             writer_exit_early: name == "writer_exit_early",
+            writer_reads_after_slot_finished: name == "writer_reads_after_slot_finished",
+            abort_checked_once: name == "abort_checked_once",
         }
     }
 }
@@ -840,6 +844,9 @@ struct VWorld {
     sink: Mutex<Vec<Vec<usize>>>,
     stop: AtomicBool,
     abort: AtomicBool,
+    /// Abort checks the writer performed (per leaf plus final): RED `abort_checked_once`
+    /// performs exactly one.
+    abort_checks: AtomicUsize,
     fault: VFault,
 }
 
@@ -891,6 +898,7 @@ impl VWorld {
             sink: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             abort: AtomicBool::new(false),
+            abort_checks: AtomicUsize::new(0),
             fault,
         })
     }
@@ -1049,20 +1057,54 @@ impl VWorld {
         self.write_view(v);
     }
 
-    /// The writer thread's `write_streamed`: read the spine, append, drop the view.
+    /// The writer thread's `write_streamed`: read the spine leaf by leaf (checking abort
+    /// before every leaf, as the real writer does between two nodes), append, drop the view.
     fn write_view(&self, v: VView) {
         if self.fault.writer_drop_first {
             self.finish_slot(v.slot, v.epoch);
         }
-        if !self.abort.load(Ordering::Acquire) {
-            let mut rec = Vec::new();
-            for &leaf in &v.spine {
-                assert!(
-                    !self.leaves[leaf].freed.load(Ordering::Acquire),
-                    "the view reads a freed leaf"
-                );
-                rec.push(self.leaves[leaf].data.with(|p| unsafe { *p }));
+        // RED `abort_checked_once` checks abort only once, before the first leaf.
+        self.abort_checks.fetch_add(1, Ordering::Relaxed);
+        let aborted_once = self.abort.load(Ordering::Acquire);
+        if self.fault.abort_checked_once {
+            if aborted_once {
+                self.finish_slot(v.slot, v.epoch);
+                return;
             }
+        }
+        let mut rec = Vec::new();
+        for (i, &leaf) in v.spine.iter().enumerate() {
+            if !self.fault.abort_checked_once {
+                self.abort_checks.fetch_add(1, Ordering::Relaxed);
+                if self.abort.load(Ordering::Acquire) {
+                    self.finish_slot(v.slot, v.epoch);
+                    return;
+                }
+            }
+            // RED `writer_reads_after_slot_finished`: close the slot after the first leaf,
+            // then keep reading with the slot done.
+            if self.fault.writer_reads_after_slot_finished && i == 1 {
+                self.finish_slot(v.slot, v.epoch);
+            }
+            assert!(
+                !self.slots[v.slot].state.lock().unwrap().done
+                    || self.fault.done_outside_lock,
+                "the writer reads after its slot finished"
+            );
+            assert!(
+                !self.leaves[leaf].freed.load(Ordering::Acquire),
+                "the view reads a freed leaf"
+            );
+            rec.push(self.leaves[leaf].data.with(|p| unsafe { *p }));
+        }
+        if !self.fault.abort_checked_once {
+            self.abort_checks.fetch_add(1, Ordering::Relaxed);
+            if self.abort.load(Ordering::Acquire) {
+                self.finish_slot(v.slot, v.epoch);
+                return;
+            }
+        }
+        if !(self.fault.abort_checked_once && aborted_once) {
             self.sink.lock().unwrap().push(rec);
         }
         self.finish_slot(v.slot, v.epoch);
@@ -1467,6 +1509,60 @@ fn loom_view_streamed_by_writer() {
             "one record holding the pre-image"
         );
         assert!(w.wq.lock().unwrap().views.is_empty());
+        w.assert_all_freed();
+    });
+}
+
+/// Step 5b, the central new hazard: the writer reads a view's spine and leaves while the
+/// executor concurrently unshares, orphans and drops that same list. The reader scans and
+/// drains to the writer, the executor records, rewrites both nodes (unshare plus orphan)
+/// and then drops the list (marking first, shared leaves orphaned) while the writer may be
+/// mid-read, and the writer checks abort before every leaf. The record still holds the
+/// pre-image, the slot stays open until the writer closes it, every leaf is freed exactly
+/// once, and the writer performed per-leaf abort checks (RED `abort_checked_once` performs
+/// exactly one; RED `writer_reads_after_slot_finished` reads with the slot done).
+#[test]
+fn loom_view_writer_races_drop_unshare_orphan() {
+    view_model(|fault| {
+        let w = VWorld::new(fault, 4, &[[0, 1]], 1);
+        w.via_writer.store(true, Ordering::Release);
+        let writer = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || w.writer_loop())
+        };
+        let reader = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                w.reader_scan(0, 1, 0);
+                w.post_scan();
+                w.finish_sink();
+            })
+        };
+        let executor = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                w.executor_record(0, 1, 0);
+                w.write_node(0, 0, 100, 2);
+                w.write_node(0, 1, 101, 3);
+                // Drop (marking first) while the writer may hold the view: shared leaves
+                // become orphans of the slot the writer still reads.
+                w.drop_list(0);
+                w.wake_stop();
+            })
+        };
+        executor.join().unwrap();
+        reader.join().unwrap();
+        writer.join().unwrap();
+        assert_eq!(
+            *w.sink.lock().unwrap(),
+            vec![vec![10, 11]],
+            "one record holding the pre-image"
+        );
+        assert!(w.wq.lock().unwrap().views.is_empty());
+        assert!(
+            w.abort_checks.load(Ordering::Acquire) >= 3,
+            "the writer checks abort before every leaf"
+        );
         w.assert_all_freed();
     });
 }
