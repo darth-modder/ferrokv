@@ -1640,7 +1640,10 @@ fn a_panicking_view_releases_its_estimate() {
     wait_until("panic releases the estimate", || {
         handle.test_view_estimate() == 0
     });
-    assert!(handle.wait().is_err(), "a panicking view fails the snapshot");
+    assert!(
+        handle.wait().is_err(),
+        "a panicking view fails the snapshot"
+    );
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert!(!path.exists());
     assert!(!temp_leftovers(&path));
@@ -1686,7 +1689,10 @@ fn a_whole_encoded_record_above_the_hard_cap_is_admitted() {
     handle.test_hold_writer(true);
     let big = vec![7u8; 200 << 10];
     sink.record_encoded(0, b"a", None, big.clone());
-    assert!(!handle.failed(), "the first record above the cap is admitted");
+    assert!(
+        !handle.failed(),
+        "the first record above the cap is admitted"
+    );
     assert!(handle.queued_bytes() >= 200 << 10);
     sink.record_encoded(0, b"b", None, big.clone());
     assert!(

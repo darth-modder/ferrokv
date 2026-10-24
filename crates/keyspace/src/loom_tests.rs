@@ -1087,8 +1087,7 @@ impl VWorld {
                 self.finish_slot(v.slot, v.epoch);
             }
             assert!(
-                !self.slots[v.slot].state.lock().unwrap().done
-                    || self.fault.done_outside_lock,
+                !self.slots[v.slot].state.lock().unwrap().done || self.fault.done_outside_lock,
                 "the writer reads after its slot finished"
             );
             assert!(

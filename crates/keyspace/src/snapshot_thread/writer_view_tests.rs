@@ -526,8 +526,8 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
     );
     assert_eq!(control.open_views(), 0);
     // valkey-check-rdb from the read-only Valkey 9.1.2 reference.
-    let vsrc = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../reference/valkey-9.1.2/src");
+    let vsrc =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/valkey-9.1.2/src");
     let check = vsrc.join("valkey-check-rdb");
     assert!(check.exists(), "missing {}", check.display());
     let out = Command::new(&check)
@@ -568,7 +568,10 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
                 b'+' => String::from_utf8(line[1..].to_vec()).expect("utf8"),
                 b':' => String::from_utf8(line[1..].to_vec()).expect("utf8"),
                 b'$' => {
-                    let n: i64 = std::str::from_utf8(&line[1..]).expect("int").parse().expect("n");
+                    let n: i64 = std::str::from_utf8(&line[1..])
+                        .expect("int")
+                        .parse()
+                        .expect("n");
                     assert!(n >= 0, "unexpected nil reply");
                     let mut buf = vec![0u8; n as usize + 2];
                     s.read_exact(&mut buf).expect("bulk");
@@ -628,7 +631,8 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
                 panic!("valkey-server on {port} did not start");
             }
             if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
-                s.set_read_timeout(Some(Duration::from_secs(20))).expect("timeout");
+                s.set_read_timeout(Some(Duration::from_secs(20)))
+                    .expect("timeout");
                 if Resp::cmd(&mut s, &[b"PING"]) == "PONG" {
                     break;
                 }
@@ -639,7 +643,11 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
     }
     let workdir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d5b/test-files");
-    let tag = format!("{}-{}", std::process::id(), Instant::now().elapsed().as_nanos());
+    let tag = format!(
+        "{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    );
     let v1dir = workdir.join(format!("crossload-v1-{tag}"));
     let v2dir = workdir.join(format!("crossload-v2-{tag}"));
     let port1 = free_port();
@@ -649,8 +657,12 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
     let mut g1 = start_valkey(&server_bin, port1, &v1dir);
     let digest1 = {
         let mut s = TcpStream::connect(("127.0.0.1", port1)).expect("connect");
-        s.set_read_timeout(Some(Duration::from_secs(20))).expect("timeout");
-        Resp::cmd(&mut s, &[b"CONFIG", b"SET", b"list-max-listpack-size", b"-2"]);
+        s.set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        Resp::cmd(
+            &mut s,
+            &[b"CONFIG", b"SET", b"list-max-listpack-size", b"-2"],
+        );
         Resp::cmd(&mut s, &[b"CONFIG", b"SET", b"list-compress-depth", b"1"]);
         Resp::cmd(&mut s, &[b"SELECT", b"0"]);
         for chunk in lzf_items.chunks(300) {
@@ -684,7 +696,8 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
     let mut g2 = start_valkey(&server_bin, port2, &v2dir);
     let digest2 = {
         let mut s = TcpStream::connect(("127.0.0.1", port2)).expect("connect");
-        s.set_read_timeout(Some(Duration::from_secs(20))).expect("timeout");
+        s.set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
         Resp::cmd(&mut s, &[b"DEBUG", b"DIGEST"])
     };
     g2.0.take().map(|mut c| {

@@ -774,8 +774,7 @@ impl StreamHandle {
     /// Buffered chunk bytes plus the back-pressure estimates of queued streamed views, so a
     /// streamed record is visible in the same metric a buffered one would be.
     pub fn queued_bytes(&self) -> usize {
-        self.shared.bytes.load(Ordering::Relaxed)
-            + self.shared.view_est.load(Ordering::Relaxed)
+        self.shared.bytes.load(Ordering::Relaxed) + self.shared.view_est.load(Ordering::Relaxed)
     }
     pub fn peak_bytes(&self) -> usize {
         self.shared.peak.load(Ordering::Relaxed)
