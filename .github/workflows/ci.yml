@@ -94,6 +94,13 @@ jobs:
         run: |
           mkdir -p ../reference && ln -sfn "$PWD/valkey-${VALKEY_VERSION}" "../reference/valkey-${VALKEY_VERSION}"
           scripts/oracle-gate.sh target/release/server "valkey-${VALKEY_VERSION}/src" out/oracle
+      - name: Ziplist RDB cross-check (Redis 6.2 dump, DEBUG DIGEST against Valkey)
+        # Builds a REDIS0009 dump with list types 10 and 14, loads it in FerroKV and Valkey, compares DEBUG DIGEST.
+        env:
+          VALKEY_SERVER: ${{ github.workspace }}/valkey-${{ env.VALKEY_VERSION }}/src/valkey-server
+        # --features jemalloc: the same feature set as the Build FerroKV step, so the deps are shared, and the
+        # size-class allocator is the one that would show an oversized node.
+        run: cargo test --release -p server --features jemalloc --test ziplist_rdb
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4

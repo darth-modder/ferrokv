@@ -1,0 +1,63 @@
+corrupt payload: hash with valid zip list header, invalid entry len
+corrupt payload: zipmap value length integer overflow
+corrupt payload: invalid zlbytes header
+corrupt payload: valid zipped hash header, dup records
+corrupt payload: load corrupted rdb with no CRC - #3505
+corrupt payload: load corrupted rdb with empty keys
+corrupt payload: stream with duplicate consumers
+corrupt payload: hash ziplist with duplicate records
+corrupt payload: hash listpack with duplicate records
+corrupt payload: hash listpack with duplicate records - convert
+corrupt payload: hash ziplist uneven record count
+corrupt payload: hash duplicate records
+corrupt payload: hash empty zipmap
+corrupt payload: fuzzer findings - NPD in streamIteratorGetID
+corrupt payload: fuzzer findings - listpack NPD on invalid stream
+corrupt payload: fuzzer findings - hash crash
+corrupt payload: fuzzer findings - uneven entry count in hash
+corrupt payload: fuzzer findings - leak in rdbloading due to dup entry in set
+corrupt payload: fuzzer findings - empty intset
+corrupt payload: fuzzer findings - zset ziplist entry lensize is 0
+corrupt payload: fuzzer findings - valgrind - bad rdbLoadDoubleValue
+corrupt payload: fuzzer findings - stream bad lp_count
+corrupt payload: fuzzer findings - stream integrity check issue
+corrupt payload: fuzzer findings - infinite loop
+corrupt payload: fuzzer findings - hash ziplist too long entry len
+corrupt payload: OOM in rdbGenericLoadStringObject
+corrupt payload: fuzzer findings - OOM in dictExpand
+corrupt payload: fuzzer findings - zset ziplist invalid tail offset
+corrupt payload: fuzzer findings - negative reply length
+corrupt payload: fuzzer findings - valgrind negative malloc
+corrupt payload: fuzzer findings - valgrind invalid read
+corrupt payload: fuzzer findings - empty hash ziplist
+corrupt payload: fuzzer findings - stream with no records
+corrupt payload: fuzzer findings - dict init to huge size
+corrupt payload: fuzzer findings - huge string
+corrupt payload: fuzzer findings - stream PEL without consumer
+corrupt payload: fuzzer findings - stream listpack valgrind issue
+corrupt payload: fuzzer findings - stream with bad lpFirst
+corrupt payload: fuzzer findings - stream listpack lpPrev valgrind issue
+corrupt payload: fuzzer findings - stream with non-integer entry id
+corrupt payload: fuzzer findings - empty zset
+corrupt payload: fuzzer findings - hash with len of 0
+corrupt payload: fuzzer findings - hash listpack first element too long entry len
+corrupt payload: fuzzer findings - stream double free listpack when insert dup node to rax returns 0
+corrupt payload: fuzzer findings - LCS OOM
+corrupt payload: fuzzer findings - gcc asan reports false leak on assert
+corrupt payload: fuzzer findings - lpFind invalid access
+corrupt payload: fuzzer findings - zset zslInsert with a NAN score
+corrupt payload: zset listpack with NAN score
+corrupt payload: stream length inconsistent with valid entries
+corrupt payload: zset ziplist with NAN score
+corrupt payload: stream listpack with negative field count
+corrupt payload: stream listpack with negative deleted count
+corrupt payload: stream listpack live and deleted counts do not match the records
+corrupt payload: fuzzer findings - streamLastValidID panic
+corrupt payload: fuzzer findings - valgrind fishy value warning
+corrupt payload: fuzzer findings - empty set listpack
+corrupt payload: fuzzer findings - set with duplicate elements causes sdiff to hang
+corrupt payload: stream with duplicate consumer PEL entry
+corrupt payload: listpack invalid size header
+corrupt payload: listpack too long entry prev len
+corrupt payload: fuzzer findings - encoded entry header reach outside the allocation
+corrupt payload: fuzzer findings - invalid read in lzf_decompress

@@ -176,8 +176,11 @@ pub struct StringSpec {
     pub lru: Option<u32>,
 }
 
-/// Bytes of the SDS state word after every entry (not part of the modelled object size).
-/// LRU now occupies the header's 24-bit field; the allocation size is unchanged.
+/// Bytes of the SDS state word after a raw-string entry (not part of the modelled object
+/// size). Only raw strings carry one: it records the SDS type and size class the value was
+/// grown to. Every other entry is exactly Valkey's `kvobj` size, so it lands in the same
+/// allocator size class (a word on every entry pushed a 29-byte list entry from the 32-byte
+/// class into the 48-byte one: +16 B per small-list key, P1-1e).
 const STATE_BYTES: usize = 4;
 thread_local! { static LRU_CLOCK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 /// The cached LRU clock (seconds, 24 bits) of the executor thread, used to initialise new
@@ -396,7 +399,9 @@ impl EntryPtr {
                 0
             };
         // The allocator's slack is free space for an expire field (object.c creation functions).
-        if !has_expire && size_class(min) >= min + 8 {
+        // A raw string also carries the 4-byte state word, which shares that slack.
+        let state = if enc == Encoding::Raw { STATE_BYTES } else { 0 };
+        if !has_expire && size_class(min + state) >= min + state + 8 {
             has_expire = true;
         }
         let size = base
@@ -408,7 +413,7 @@ impl EntryPtr {
             } else {
                 0
             };
-        let layout = Layout::from_size_align(size + STATE_BYTES, 8).expect("entry layout");
+        let layout = Layout::from_size_align(size + state, 8).expect("entry layout");
         // SAFETY: valid nonzero layout; failure is handled before dereference.
         let raw = unsafe { alloc(layout) };
         if raw.is_null() {
@@ -448,14 +453,12 @@ impl EntryPtr {
             if enc == Encoding::Embstr {
                 write_sds(tail.add(sds_size(key.len(), true)), value, false);
             }
-            ptr::write_unaligned(
-                raw.add(size).cast::<u32>(),
-                if enc == Encoding::Raw {
-                    spec.sds.map_or(0, SdsState::encode) as u32
-                } else {
-                    0
-                },
-            );
+            if enc == Encoding::Raw {
+                ptr::write_unaligned(
+                    raw.add(size).cast::<u32>(),
+                    spec.sds.map_or(0, SdsState::encode) as u32,
+                );
+            }
         }
         p
     }
@@ -484,11 +487,11 @@ impl EntryPtr {
         let mut has_expire = expire.is_some() || key.len() >= 128 || reserve_slot;
         let min = 16 + usize::from(has_expire) * 8 + 1 + sds_size(key.len(), true);
         // The allocator's slack is free space for an expire field (object.c creation functions).
-        if !has_expire && size_class(min + STATE_BYTES) >= min + STATE_BYTES + 8 {
+        if !has_expire && size_class(min) >= min + 8 {
             has_expire = true;
         }
         let size = 16 + usize::from(has_expire) * 8 + 1 + sds_size(key.len(), true);
-        let layout = Layout::from_size_align(size + STATE_BYTES, 8).expect("entry layout");
+        let layout = Layout::from_size_align(size, 8).expect("entry layout");
         // SAFETY: valid nonzero layout; failure is handled before dereference.
         let raw = unsafe { alloc(layout) };
         if raw.is_null() {
@@ -499,7 +502,7 @@ impl EntryPtr {
             | if has_expire { EXPIRE } else { 0 }
             | ((u64::from(lru.unwrap_or_else(lru_clock)) & LRU_MASK) << LRU_SHIFT)
             | ((u64::from(version) & VERSION_MASK) << VERSION_SHIFT);
-        // SAFETY: all offsets below are within the new allocation of `size + STATE_BYTES`.
+        // SAFETY: all offsets below are within the new allocation of `size` bytes.
         unsafe {
             ptr::write(raw.cast::<AtomicU64>(), AtomicU64::new(flags));
             ptr::write_unaligned(raw.add(8).cast::<*mut u8>(), value.as_ptr());
@@ -510,7 +513,6 @@ impl EntryPtr {
             }
             *tail = sds_hdr(key.len(), true) as u8;
             write_sds(tail.add(1), key, true);
-            ptr::write_unaligned(raw.add(size).cast::<u32>(), 0);
         }
         Self(NonNull::new(raw).expect("allocator returned non-null"))
     }
@@ -642,11 +644,19 @@ impl EntryPtr {
             header.store((old & !(LRU_MASK << LRU_SHIFT)) | field, Ordering::Relaxed);
         }
     }
+    /// Bytes of the trailing state word: 4 for a raw string, none for any other entry.
+    fn state_bytes(self) -> usize {
+        if self.is_string() && self.encoding() == Encoding::Raw {
+            STATE_BYTES
+        } else {
+            0
+        }
+    }
     /// The SDS type and allocation size a raw value was grown to, when it is not the fresh
     /// `sdsnewlen()` default.
     pub fn sds_state(self) -> Option<SdsState> {
-        if self.encoding() == Encoding::Raw {
-            // SAFETY: every entry carries an initialized trailing state word at `size()`.
+        if self.state_bytes() != 0 {
+            // SAFETY: a raw-string entry carries an initialized trailing state word at `size()`.
             let bits =
                 unsafe { ptr::read_unaligned(self.0.as_ptr().add(self.size()).cast::<u32>()) };
             SdsState::decode(u64::from(bits))
@@ -888,7 +898,7 @@ impl EntryPtr {
     /// state word, the separate SDS of a raw string, or the byte counter of a value object.
     pub fn allocation_bytes(self) -> usize {
         let mut bytes = alloc_acct::usable_size(
-            Layout::from_size_align(self.size() + STATE_BYTES, 8).expect("entry layout"),
+            Layout::from_size_align(self.size() + self.state_bytes(), 8).expect("entry layout"),
         );
         if !self.is_string() {
             // A detached shell (see `detach_value`) has no value left to count.
@@ -933,7 +943,8 @@ impl EntryPtr {
     /// # Safety
     /// Caller must remove every non-owning table reference first.
     pub unsafe fn destroy(self) {
-        let layout = Layout::from_size_align(self.size() + STATE_BYTES, 8).expect("entry layout");
+        let layout =
+            Layout::from_size_align(self.size() + self.state_bytes(), 8).expect("entry layout");
         if !self.is_string() {
             let (ty, enc) = (self.obj_type(), self.encoding());
             // SAFETY: the word at offset 8 belongs to this entry.
@@ -1043,6 +1054,86 @@ mod tests {
                 assert_eq!(unsafe { read_hdr(buf.as_ptr()) }, (hdr, len));
             }
         }
+    }
+
+    /// A list entry is Valkey's `kvobj` size and nothing more: 16-byte header, the key's SDS and
+    /// no trailing word, so a 10-byte key (29 bytes) sits in the 32-byte class like Valkey's.
+    /// Raw strings alone keep the 4-byte SDS state word. (P1-1e: the word on every entry made
+    /// this entry 33 bytes, the 48-byte class, +16 B per small-list key.)
+    #[test]
+    fn small_list_entries_have_no_state_word_and_match_valkeys_size_class() {
+        let key = b"k:00000001";
+        let (ty, enc, value) = crate::list::new_list_object().into_parts();
+        let e = EntryPtr::create_object(key, ty, enc, value, None, 0, None, false);
+        assert!(!e.has_expire_slot());
+        assert_eq!(e.size(), 16 + 1 + sds_size(key.len(), true));
+        assert_eq!(e.size(), 29);
+        assert_eq!(e.state_bytes(), 0);
+        let shell = alloc_acct::usable_size(Layout::from_size_align(e.size(), 8).unwrap());
+        if cfg!(any(feature = "jemalloc", feature = "mimalloc")) {
+            assert_eq!(shell, size_class(29));
+        }
+        // The entry's share of allocation_bytes is that class; the rest is the listpack.
+        assert_eq!(e.allocation_bytes() - shell, {
+            // SAFETY: e is live and its value is not written.
+            unsafe { e.object() }.alloc_bytes()
+        });
+        // SAFETY: e is not referenced elsewhere.
+        unsafe { e.destroy() };
+        // A raw string keeps its state word; an embstr and an int do not.
+        let raw = EntryPtr::new(b"k", &[b'x'; 300], None, 0);
+        assert_eq!(raw.state_bytes(), 4);
+        let emb = EntryPtr::new(b"k", b"value", None, 0);
+        assert_eq!(emb.state_bytes(), 0);
+        // SAFETY: neither entry is referenced elsewhere.
+        unsafe {
+            raw.destroy();
+            emb.destroy();
+        }
+    }
+
+    /// Raw-string entries keep a 4-byte state word, which must share the allocator's slack with
+    /// the embedded expire field. For min sizes 60..90 the entry lands in Valkey's size class
+    /// whenever the word fits in that class, and never more than the word's own bytes above it.
+    #[test]
+    fn raw_string_entries_stay_in_valkeys_size_class_when_the_state_word_fits() {
+        let mut seen = 0;
+        for klen in 0..100usize {
+            let min = 16 + 1 + sds_size(klen, true);
+            if !(60..=90).contains(&min) {
+                continue;
+            }
+            seen += 1;
+            // Valkey: the slack of the allocation holds the expire field (object.c).
+            let vsize = if size_class(min) >= min + 8 {
+                min + 8
+            } else {
+                min
+            };
+            let valkey = size_class(vsize);
+            let key = vec![b'k'; klen];
+            let spec = StringSpec {
+                kind: StrKind::Raw,
+                ..StringSpec::default()
+            };
+            let e = EntryPtr::create(&key, b"value", None, 0, spec);
+            let ours = size_class(e.size() + e.state_bytes());
+            if vsize + STATE_BYTES <= valkey {
+                assert_eq!(ours, valkey, "min {min}: the state word fits, same class");
+            } else {
+                assert!(ours <= size_class(vsize + STATE_BYTES), "min {min}");
+                assert!(ours >= valkey, "min {min}");
+            }
+            if cfg!(any(feature = "jemalloc", feature = "mimalloc")) {
+                let real = alloc_acct::usable_size(
+                    Layout::from_size_align(e.size() + e.state_bytes(), 8).unwrap(),
+                );
+                assert_eq!(real, ours, "min {min}");
+            }
+            // SAFETY: e is not referenced elsewhere.
+            unsafe { e.destroy() };
+        }
+        assert!(seen >= 25);
     }
 
     #[test]

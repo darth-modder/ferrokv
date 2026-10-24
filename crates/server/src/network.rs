@@ -181,6 +181,22 @@ pub(super) fn run() -> io::Result<()> {
                 };
                 protected_options.push((a[2..].to_string(), value));
             }
+            // port of valkey-9.1.2 config.c:standardConfig (loglevel)
+            "--loglevel" => {
+                let value = it.next().map(|v| v.to_ascii_lowercase()).filter(|v| {
+                    matches!(
+                        v.as_str(),
+                        "debug" | "verbose" | "notice" | "warning" | "nothing"
+                    )
+                });
+                let Some(value) = value else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "loglevel must be one of debug, verbose, notice, warning, nothing",
+                    ));
+                };
+                protected_options.push((a[2..].to_string(), value));
+            }
             "--rdbcompression" => {
                 if !it.next().is_some_and(|v| v.eq_ignore_ascii_case("no")) {
                     return Err(io::Error::new(

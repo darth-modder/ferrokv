@@ -2,11 +2,16 @@
 """FerroKV perf gate: Valkey vs FerroKV, interleaved, bootstrap CI of F/V per cell.
 
 Exit 0 = every cell passes, 1 = some cell's 95% CI of F/V lies wholly below the
-threshold (default 0.95), 2 = some cell is inconclusive (too few clean reps).
+threshold (default 0.95), 3 = no FAIL but some cell ended in ERROR (benchmark timeout,
+unparseable output, server would not start; the run continues past it), 2 = some cell
+is inconclusive (too few clean reps).
+Each cell's -n is sized from a short pilot so a rep takes about --target-secs (default 25 s)
+whatever the throughput (--no-pilot uses the cell's fixed n times --scale). --resume
+continues a run from the records already in the output directory.
 Run it through scripts/perf-gate.sh (flock, process group, cleanup trap).
 Protocol: vault Benchmark Protocol; method follows artifacts/p0-6b/perf3/ryzen/run_matrix2.py.
 """
-import argparse, hashlib, json, os, pathlib, random, re, shutil, socket, statistics, subprocess, sys, time
+import argparse, hashlib, json, os, pathlib, random, re, shutil, signal, socket, statistics, subprocess, sys, time
 
 SPIN = "import time;t=time.perf_counter();x=0\nfor i in range(4000000):x+=i\nprint(time.perf_counter()-t)"
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -15,6 +20,29 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 def run(argv, secs):
     return subprocess.run(["timeout", "--signal=TERM", "--kill-after=5s", f"{secs}s", *map(str, argv)],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+class CellError(Exception):
+    """One attempt of one cell failed in a way that says nothing about performance."""
+
+
+MIN_N, MAX_N = 2000, 200_000_000
+
+
+def sized_n(ops, target_secs, scale):
+    """Requests that take about target_secs at ops/s."""
+    return int(min(MAX_N, max(MIN_N, ops * target_secs * scale)))
+
+
+def parse_bench(text):
+    m = re.search(r"([\d.]+) requests per second", text)
+    if not m:
+        raise CellError("unparseable benchmark output: " + " ".join(text.split())[-200:])
+    h = [(float(p_), float(t)) for p_, t in re.findall(r"([\d.]+)%\s*<=\s*([\d.]+) milliseconds", text)]
+    if not h:
+        raise CellError("benchmark output has no latency histogram")
+    pc = lambda w: min(h, key=lambda q: abs(q[0] - w))[1]
+    return float(m.group(1)), pc(50), pc(99)
 
 
 def mhz():
@@ -44,9 +72,13 @@ def analyse(records, cells, threshold, min_reps, baseline=None):
     for c in cells:
         recs = [r for r in records if r["cell"] == c["name"]]
         good = [r for r in recs if r["accepted"]]
+        errs = [r["error"] for r in recs if r.get("error")]
         row = {"cell": c["name"], "reps_total": len({r["rep"] for r in recs}), "reps_accepted": len(good)}
         if len(good) < min_reps:
-            row.update(verdict="INCONCLUSIVE")
+            if errs:
+                row.update(verdict="ERROR", error=f"{len(errs)} errored attempt(s); last: {errs[-1]}")
+            else:
+                row.update(verdict="INCONCLUSIVE")
             rows.append(row)
             continue
         v = [r["runs"][0]["ops"] for r in good]
@@ -67,6 +99,8 @@ def analyse(records, cells, threshold, min_reps, baseline=None):
 def exit_code(rows):
     if any(r["verdict"] == "FAIL" for r in rows):
         return 1
+    if any(r["verdict"] == "ERROR" for r in rows):
+        return 3
     if any(r["verdict"] == "INCONCLUSIVE" for r in rows):
         return 2
     return 0
@@ -87,11 +121,31 @@ def markdown(meta, rows, threshold):
         out.append(f"| {r['cell']} | {r['valkey_ops']:,.0f} | {r['ferro_ops']:,.0f} | {r['ratio']:.3f} | "
                    f"[{r['ci_lo']:.3f}, {r['ci_hi']:.3f}] | {p0} | {r['reps_accepted']}/{r['reps_total']} | "
                    f"{r['valkey_p99_ms']:.3f}/{r['ferro_p99_ms']:.3f} | {r['verdict']} |")
-    out += ["", f"Overall: **{'PASS' if exit_code(rows) == 0 else ('FAIL' if exit_code(rows) == 1 else 'INCONCLUSIVE')}**"]
+    for r in rows:
+        if r.get("error"):
+            out.append(f"\nERROR {r['cell']}: {r['error']}")
+    out += ["", f"Overall: **{ {0: 'PASS', 1: 'FAIL', 2: 'INCONCLUSIVE', 3: 'ERROR'}[exit_code(rows)] }**"]
     return "\n".join(out) + "\n"
 
 
+def resume_error(old, ident, have_records):
+    """Why --resume must be refused (stored identity `old` vs this run's `ident`), or None."""
+    if old is None:
+        return ("refusing --resume: the stored records have no run-identity.json, so their binary "
+                "and --target-secs are unknown") if have_records else None
+    if old != ident:
+        diff = {k: (old.get(k), ident[k]) for k in ident if old.get(k) != ident[k]}
+        return f"refusing --resume: this run differs from the stored one (stored, now): {diff}"
+    return None
+
+
 def self_test():
+    a = dict(ferro_sha256="a", target_secs=25.0, scale=1.0)
+    assert resume_error(None, a, False) is None
+    assert resume_error(None, a, True)
+    assert resume_error(a, a, True) is None
+    assert "ferro_sha256" in resume_error(a, dict(a, ferro_sha256="b"), True)
+    assert "target_secs" in resume_error(a, dict(a, target_secs=5.0), True)
     # CI math: identical engines straddle 1, a clear 20% loss is wholly below 0.95, a clear gain passes.
     same = bootstrap_ratio([100, 101, 99, 100, 102], [100, 99, 101, 100, 100])
     assert same[0] < 1 < same[1], same
@@ -103,6 +157,17 @@ def self_test():
     assert exit_code(analyse(mk([0.8] * 5), cells, 0.95, 3)) == 1
     assert exit_code(analyse(mk([1.0, 1.02, 0.99, 1.0, 1.01]), cells, 0.95, 3)) == 0
     assert exit_code(analyse(mk([1.0] * 5)[:2], cells, 0.95, 3)) == 2
+    bad = [{"cell": "x", "rep": i, "att": 1, "accepted": False, "error": "benchmark timed out", "runs": []} for i in range(1, 3)]
+    rows = analyse(bad, cells, 0.95, 3)
+    assert rows[0]["verdict"] == "ERROR" and exit_code(rows) == 3 and "timed out" in markdown(
+        dict(sha="s", ferro_sha256="0" * 12, valkey_version="9", host="h", reps=2, server_cpus="0", client_cpus="1"), rows, 0.95)
+    assert exit_code(analyse(mk([0.8] * 5) + bad, cells, 0.95, 3)) == 1
+    assert sized_n(1000.0, 25, 1.0) == 25000 and sized_n(1.0, 25, 1.0) == MIN_N and sized_n(1e12, 25, 1.0) == MAX_N
+    try:
+        parse_bench("garbage")
+        raise SystemExit("parse_bench accepted garbage")
+    except CellError:
+        pass
     print("self-test ok")
 
 
@@ -110,17 +175,25 @@ class Gate:
     def __init__(self, a, cells, defaults):
         self.a, self.cells, self.d = a, cells, defaults
         self.port = 0
+        self.cursor = 0
+        self.burned = set()
         self.bench = pathlib.Path(a.valkey_src) / "valkey-benchmark"
         self.vsrv = pathlib.Path(a.valkey_src) / "valkey-server"
 
     def pick(self):
-        for p in range(self.a.port_lo, self.a.port_hi):
+        """Next free port, round-robin through the range so a fresh port is used each run.
+        Ports whose previous server would not release them are skipped for good."""
+        n = self.a.port_hi - self.a.port_lo
+        for i in range(n):
+            p = self.a.port_lo + (self.cursor + i) % n
+            if p in self.burned:
+                continue
             s = socket.socket()
             try:
-                s.bind(("127.0.0.1", p)); s.close(); self.port = p; return
+                s.bind(("127.0.0.1", p)); s.close(); self.port = p; self.cursor = (p - self.a.port_lo + 1) % n; return
             except OSError:
                 s.close()
-        raise RuntimeError("no free port")
+        raise CellError("no free port in range")
 
     def listening(self):
         try:
@@ -141,42 +214,125 @@ class Gate:
             argv = [self.a.ferro, "--port", self.port, "--bind", "127.0.0.1", "--dir", d, "--appendonly", ao, "--appendfsync", fs]
         p = subprocess.Popen(["timeout", "--kill-after=5s", "3000s", "taskset", "-c", self.a.server_cpus, *map(str, argv)],
                              stdout=open(d / "out.log", "w"), stderr=subprocess.STDOUT, start_new_session=True)
+        # perf-gate.sh kills these by recorded PID (group leader) if the harness dies
+        pid_dir = os.environ.get("PERF_GATE_PIDDIR")
+        if pid_dir:
+            try:
+                (pathlib.Path(pid_dir) / str(p.pid)).write_text("")
+            except OSError:
+                pass
         for _ in range(100):
             if self.listening():
                 return p
+            if p.poll() is not None:
+                break
             time.sleep(.1)
-        raise RuntimeError("server did not start")
+        self.stop(p)
+        raise CellError(f"{eng} server did not start on port {self.port}")
 
     def stop(self, p):
-        run(["fuser", "-k", f"{self.port}/tcp"], 10)
-        try:
-            p.wait(10)
-        except Exception:
-            p.kill()
-        for _ in range(400):
-            if not self.listening():
-                return
-            time.sleep(.1)
-        raise RuntimeError("port still open after stop")
+        """Stop the server and wait until its port is closed. A port that will not close is
+        retired (the next start picks another), so shutdown never aborts the run."""
+        port = self.port
+        pid_dir = os.environ.get("PERF_GATE_PIDDIR")
+        if pid_dir:
+            try:
+                (pathlib.Path(pid_dir) / str(p.pid)).unlink()
+            except OSError:
+                pass
+        for attempt in range(3):
+            if attempt == 0:
+                run(["fuser", "-k", f"{port}/tcp"], 10)
+            else:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            try:
+                p.wait(10)
+            except Exception:
+                p.kill()
+                try:
+                    p.wait(10)
+                except Exception:
+                    pass
+            for _ in range(200):
+                if not self.listening_on(port):
+                    return
+                time.sleep(.1)
+        self.burned.add(port)
+        print(f"WARNING: port {port} still open after stop; retired it", flush=True)
 
-    def one(self, eng, c, rep, att):
+    def listening_on(self, port):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=.2).close(); return True
+        except OSError:
+            return False
+
+    def bench_run(self, base, c, n, tmo):
+        x = run(["taskset", "-c", self.a.client_cpus, self.bench, *base, "-P", c["P"], "-n", n, *c["bench"]], tmo)
+        if x.returncode in (124, 137, -9, -15):
+            raise CellError(f"benchmark timed out after {tmo}s (n={n})")
+        return x
+
+    def bench_timeout(self):
+        return int(self.a.bench_timeout or max(120, self.a.target_secs * 8))
+
+    def preload_n(self, c, n):
+        """Pop-style cells preload a little more than n; fixed-size cells keep their own."""
+        pn = c.get("preload_n", self.d["preload_n"])
+        return max(1, int(n * pn / c["n"])) if pn > c["n"] else pn
+
+    def prepare(self, c, n, d):
+        base = ["-p", self.port, "-c", self.d["clients"], "-r", self.d["keyspace"], "-d", self.d["datasize"]]
+        if c.get("preload"):
+            x = run(["taskset", "-c", self.a.client_cpus, self.bench, *base, "-P", 16, "-n", self.preload_n(c, n), "--sequential", *c["preload"]],
+                    max(600, int(self.a.target_secs * 20)))
+            (d / "preload.log").write_text(x.stdout)
+        return base
+
+    def pilot(self, c):
+        """Measure each engine briefly and return n for about target_secs on the slower one."""
+        if self.a.no_pilot:
+            return int(c["n"] * self.a.scale)
+        ops = []
+        for eng in ("valkey", "ferro"):
+            d = self.a.work / c["name"] / "pilot" / eng
+            n = int(min(c["n"], 20000))
+            best = None
+            for rnd in range(3):
+                p = self.start(eng, c["policy"], d)
+                try:
+                    base = self.prepare(c, max(n, 1), d) if c.get("preload") else ["-p", self.port, "-c", self.d["clients"], "-r", self.d["keyspace"], "-d", self.d["datasize"]]
+                    t0 = time.time()
+                    x = self.bench_run(base, c, n, self.bench_timeout())
+                    el = time.time() - t0
+                    best, _, _ = parse_bench(x.stdout)
+                finally:
+                    self.stop(p)
+                    for f in d.glob("append*"):
+                        shutil.rmtree(f, ignore_errors=True)
+                if el >= 1.0 or n >= c["n"] * 50:
+                    break
+                n = sized_n(best, 2.0, 1.0)  # too short to trust: one longer pilot of about 2 s
+            ops.append(best)
+        n = sized_n(min(ops), self.a.target_secs, self.a.scale)
+        print(f"pilot {c['name']}: valkey {ops[0]:,.0f} ferro {ops[1]:,.0f} ops/s -> n={n}", flush=True)
+        return n
+
+    def one(self, eng, c, rep, att, n):
         d = self.a.work / c["name"] / f"rep{rep}-a{att}" / eng
         p = self.start(eng, c["policy"], d)
-        base = ["-p", self.port, "-c", self.d["clients"], "-r", self.d["keyspace"], "-d", self.d["datasize"]]
         try:
-            if c.get("preload"):
-                x = run(["taskset", "-c", self.a.client_cpus, self.bench, *base, "-P", 16, "-n", c.get("preload_n", self.d["preload_n"]), "--sequential", *c["preload"]], 600)
-                (d / "preload.log").write_text(x.stdout)
+            base = self.prepare(c, n, d)
             while load() >= self.a.max_load:
                 time.sleep(2)
             s0, m0, l = self.spin(), mhz(), load()
-            x = run(["taskset", "-c", self.a.client_cpus, self.bench, *base, "-P", c["P"], "-n", int(c["n"] * self.a.scale), *c["bench"]], 1200)
+            x = self.bench_run(base, c, n, self.bench_timeout())
             (d / "bench.log").write_text(x.stdout)
             s1, m1 = self.spin(), mhz()
-            ops = float(re.search(r"([\d.]+) requests per second", x.stdout).group(1))
-            h = [(float(p_), float(t)) for p_, t in re.findall(r"([\d.]+)%\s*<=\s*([\d.]+) milliseconds", x.stdout)]
-            pc = lambda w: min(h, key=lambda q: abs(q[0] - w))[1]
-            return dict(engine=eng, ops=ops, p50=pc(50), p99=pc(99), spin=(s0 + s1) / 2, mhz=(m0 + m1) / 2, load=l, log=str(d / "bench.log"))
+            ops, p50, p99 = parse_bench(x.stdout)
+            return dict(engine=eng, ops=ops, p50=p50, p99=p99, spin=(s0 + s1) / 2, mhz=(m0 + m1) / 2, load=l, log=str(d / "bench.log"), n=n)
         finally:
             self.stop(p)
             for f in d.glob("append*"):
@@ -185,21 +341,59 @@ class Gate:
     def main(self):
         records = []
         rf = self.a.out / "records.json"
+        pf = self.a.out / "pilots.json"
+        pilots = {}
+        # A resumed run must use the same binary and the same sizing as the stored records, or
+        # records of different binaries or settings would be mixed in one verdict.
+        kf = self.a.out / "run-identity.json"
+        ident = dict(ferro_sha256=hashlib.sha256(pathlib.Path(self.a.ferro).read_bytes()).hexdigest(),
+                     target_secs=self.a.target_secs, scale=self.a.scale)
+        if self.a.resume:
+            err = resume_error(json.loads(kf.read_text()) if kf.exists() else None, ident, rf.exists() or pf.exists())
+            if err:
+                sys.exit(err)
+        elif rf.exists() or pf.exists():
+            for f in (rf, pf):
+                f.unlink(missing_ok=True)
+        kf.write_text(json.dumps(ident, indent=1))
+        if self.a.resume:
+            if rf.exists():
+                records = json.loads(rf.read_text())
+            if pf.exists():
+                pilots = json.loads(pf.read_text())
+            print(f"resume: {len(records)} records, pilots for {sorted(pilots)}", flush=True)
         for rep in range(1, self.a.reps + 1):
             # reps are the outer loop so a slow drift hits all cells equally
             for c in self.cells:
-                att = 0
+                mine = [r for r in records if r["cell"] == c["name"] and r["rep"] == rep]
+                if any(r["accepted"] for r in mine) or len(mine) >= self.a.max_attempts:
+                    continue  # finished in the resumed run
+                att = max([r["att"] for r in mine], default=0)
+                if c["name"] not in pilots:
+                    try:
+                        pilots[c["name"]] = self.pilot(c)
+                    except Exception as e:  # a failed pilot falls back to the fixed n
+                        print(c["name"], "PILOT ERROR", e, flush=True)
+                        pilots[c["name"]] = int(c["n"] * self.a.scale)
+                    pf.write_text(json.dumps(pilots, indent=1))
+                n = pilots[c["name"]]
                 while True:
                     att += 1
                     order = ("valkey", "ferro") if (rep + att) % 2 else ("ferro", "valkey")  # alternate who goes first
-                    res = {e: self.one(e, c, rep, att) for e in order}
-                    pair = [res["valkey"], res["ferro"]]
-                    dl = abs(pair[0]["spin"] - pair[1]["spin"]) / min(pair[0]["spin"], pair[1]["spin"])
-                    ok = dl <= self.a.spin_tol
-                    records.append(dict(cell=c["name"], rep=rep, att=att, spin_delta=dl, accepted=ok, runs=pair))
+                    try:
+                        res = {e: self.one(e, c, rep, att, n) for e in order}
+                        pair = [res["valkey"], res["ferro"]]
+                        dl = abs(pair[0]["spin"] - pair[1]["spin"]) / min(pair[0]["spin"], pair[1]["spin"])
+                        ok = dl <= self.a.spin_tol
+                        records.append(dict(cell=c["name"], rep=rep, att=att, spin_delta=dl, accepted=ok, runs=pair))
+                        print(c["name"], rep, att, f"spin_delta={dl:.3f}", "ok" if ok else "DISCARD",
+                              [r["ops"] for r in pair], flush=True)
+                    except Exception as e:
+                        ok = False
+                        msg = f"{type(e).__name__}: {e}"[:400]
+                        records.append(dict(cell=c["name"], rep=rep, att=att, spin_delta=None, accepted=False, error=msg, runs=[]))
+                        print(c["name"], rep, att, "ERROR", msg, flush=True)
                     rf.write_text(json.dumps(records, indent=1))
-                    print(c["name"], rep, att, f"spin_delta={dl:.3f}", "ok" if ok else "DISCARD",
-                          [r["ops"] for r in pair], flush=True)
                     if ok or att >= self.a.max_attempts:
                         break
         return records
@@ -218,7 +412,11 @@ def main():
     ap.add_argument("--threshold", type=float, default=0.95)
     ap.add_argument("--spin-tol", dest="spin_tol", type=float, default=0.05)
     ap.add_argument("--max-attempts", type=int, default=4)
-    ap.add_argument("--scale", type=float, default=1.0, help="multiply every cell's n")
+    ap.add_argument("--scale", type=float, default=1.0, help="multiply every cell's n (with a pilot: the target rep duration)")
+    ap.add_argument("--target-secs", dest="target_secs", type=float, default=25.0, help="rep duration the pilot sizes -n for")
+    ap.add_argument("--bench-timeout", dest="bench_timeout", type=float, default=0, help="seconds before a benchmark run is an ERROR (default max(120, 8 x target-secs))")
+    ap.add_argument("--no-pilot", dest="no_pilot", action="store_true", help="use each cell's fixed n times --scale")
+    ap.add_argument("--resume", action="store_true", help="continue from records.json in the output directory")
     ap.add_argument("--server-cpus", default=None)
     ap.add_argument("--client-cpus", default=None)
     ap.add_argument("--max-load", type=float, default=1.0)
@@ -243,11 +441,16 @@ def main():
     baseline = {}
     if os.path.exists(a.baseline):
         baseline = {k: v["ratio"] for k, v in json.load(open(a.baseline)).get("perf", {}).items() if v.get("ratio") is not None}
+    # The servers run with their own working directory and log paths: make every path absolute.
+    if a.ferro:
+        a.ferro = str(pathlib.Path(a.ferro).resolve())
+    if a.valkey_src:
+        a.valkey_src = str(pathlib.Path(a.valkey_src).resolve())
     ncpu = os.cpu_count() or 4
     a.server_cpus = a.server_cpus or ("0" if ncpu >= 8 else "0,2")
     a.client_cpus = a.client_cpus or ("4,6" if ncpu >= 8 else "1,3")
     sha = a.sha or subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short=7", "HEAD"], capture_output=True, text=True).stdout.strip() or "unknown"
-    root = pathlib.Path(a.out_root or os.environ.get("PERF_GATE_OUT") or REPO.parent / "artifacts" / "perf-gate")
+    root = pathlib.Path(a.out_root or os.environ.get("PERF_GATE_OUT") or REPO.parent / "artifacts" / "perf-gate").resolve()
     a.out = root / sha
     a.work = a.out / "work"
     a.out.mkdir(parents=True, exist_ok=True)

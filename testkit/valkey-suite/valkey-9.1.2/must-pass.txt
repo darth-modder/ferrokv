@@ -579,3 +579,34 @@ unit/multi	1	WATCH with large number of keys
 unit/multi	1	DISCARD should clear the WATCH dirty flag on the client
 unit/multi	1	DISCARD should UNWATCH all the keys
 unit/multi	1	Flushall while watching several keys by one client
+unit/dump	1	DUMP / RESTORE are able to serialize / unserialize a simple key
+unit/dump	1	RESTORE can set an arbitrary expire to the materialized key
+unit/dump	1	RESTORE can set an expire that overflows a 32 bit integer
+unit/dump	1	RESTORE can set an absolute expire
+unit/dump	1	RESTORE returns an error of the key already exists
+unit/dump	1	RESTORE can overwrite an existing key with REPLACE
+unit/dump	1	RESTORE can detect a syntax error for unrecognized options
+unit/dump	1	RESTORE key with future RDB version, strict version check
+unit/dump	1	RESTORE key with future RDB version, relaxed version check
+unit/dump	1	DUMP of non existing key returns nil
+unit/dump	1	MIGRATE cached connections are released after some time
+unit/dump	1	RESTORE rejects zipmap with overlong field length encoding (CVE-2026-25243)
+integration/corrupt-dump	1	corrupt payload: #7445 - with sanitize
+integration/corrupt-dump	1	corrupt payload: quicklist big ziplist prev len
+integration/corrupt-dump	1	corrupt payload: quicklist small ziplist prev len
+integration/corrupt-dump	1	corrupt payload: quicklist ziplist wrong count
+integration/corrupt-dump	1	corrupt payload: #3080 - quicklist
+integration/corrupt-dump	1	corrupt payload: quicklist with empty ziplist
+integration/corrupt-dump	1	corrupt payload: quicklist encoded_len is 0
+integration/corrupt-dump	1	corrupt payload: quicklist listpack entry start with EOF
+integration/corrupt-dump	1	corrupt payload: #3080 - ziplist
+integration/corrupt-dump	1	corrupt payload: listpack too long entry len
+integration/corrupt-dump	1	corrupt payload: listpack very long entry len
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - NPD in quicklistIndex
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - invalid ziplist encoding
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - valgrind ziplist prevlen reaches outside the ziplist
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - valgrind ziplist prev too big
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - lzf decompression fails, avoid valgrind invalid read
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - quicklist ziplist tail followed by extra data which start with 0xff
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - empty quicklist
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - invalid access in ziplist tail prevlen decoding

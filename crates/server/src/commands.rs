@@ -56,6 +56,7 @@ impl Server {
             expire_stale_ratio: 0.0,
             expire_time_limit_exit: false,
             active_expire_enabled: true,
+            skip_checksum_validation: false,
             config: HashMap::from([
                 (b"databases".to_vec(), b"16".to_vec()),
                 (b"hz".to_vec(), b"10".to_vec()),
@@ -83,6 +84,8 @@ impl Server {
                 (b"enable-debug-command".to_vec(), b"no".to_vec()),
                 (b"rdbcompression".to_vec(), b"no".to_vec()),
                 (b"rdbchecksum".to_vec(), b"yes".to_vec()),
+                (b"rdb-version-check".to_vec(), b"strict".to_vec()),
+                (b"loglevel".to_vec(), b"notice".to_vec()),
                 (b"snapshot-slice-us".to_vec(), b"20".to_vec()),
                 (b"snapshot-clone-max-bytes".to_vec(), b"65536".to_vec()),
                 (b"snapshot-min-duty-pct".to_vec(), b"5".to_vec()),
@@ -2874,8 +2877,11 @@ impl Server {
         let footer = payload.len() - 10;
         let version = u16::from_le_bytes([payload[footer], payload[footer + 1]]);
         let checksum = u64::from_le_bytes(payload[payload.len() - 8..].try_into().unwrap());
-        if version != 80
-            || keyspace::snapshot_stream::crc64(0, &payload[..payload.len() - 8]) != checksum
+        // port of valkey-9.1.2 cluster.c:verifyDumpPayload (rdbIsVersionAccepted(rdbver, 0, 0))
+        // (`DEBUG set-skip-checksum-validation 1` skips the CRC64 compare, not the version check)
+        if !rdb_load::version_accepted(u32::from(version), false, false, self.rdb_version_relaxed())
+            || (!self.skip_checksum_validation
+                && keyspace::snapshot_stream::crc64(0, &payload[..payload.len() - 8]) != checksum)
         {
             return err(b"ERR DUMP payload version or checksum are wrong");
         }
@@ -2883,10 +2889,17 @@ impl Server {
         // a malformed string declares more bytes than the object body contains.
         let object_data = payload.as_slice();
         let mut loaded_object = None;
-        let (value, fixture_type) = if matches!(object_data.first(), Some(&1) | Some(&18)) {
+        let (value, fixture_type) = if matches!(object_data.first(), Some(&1 | &10 | &14 | &18)) {
             // port of valkey-9.1.2 cluster.c:restoreCommand (rdbLoadObject)
             match rdb_load::load_dump_object(object_data) {
                 Ok(rdb_load::Loaded::List(object)) => loaded_object = Some(object),
+                Err(rdb_load::LoadError::Failed(message)) => {
+                    // port of valkey-9.1.2 rdb.c:rdbReportError (RESTORE context: logged at verbose)
+                    self.log_verbose(&format!(
+                        "Internal error in RDB reading offset 0, function at rdb.c -> {message}"
+                    ));
+                    return err(b"ERR Bad data format");
+                }
                 _ => return err(b"ERR Bad data format"),
             }
             (Vec::new(), None)
@@ -3283,8 +3296,20 @@ impl Server {
             array(&[])
         }
     }
+    /// `serverLog(LL_VERBOSE, ...)`: printed when `loglevel` is `verbose` or `debug`.
+    fn log_verbose(&self, message: &str) {
+        let level = self.config.get(b"loglevel".as_slice());
+        if level.is_some_and(|v| eq(v, b"verbose") || eq(v, b"debug")) {
+            eprintln!("{}:M {}", std::process::id(), message);
+        }
+    }
     // port of valkey-9.1.2 debug.c:debugCommand
     pub(super) fn debug(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        // port of valkey-9.1.2 debug.c:debugCommand (set-skip-checksum-validation): atoi
+        if a.len() == 3 && eq(&a[1], b"set-skip-checksum-validation") {
+            self.skip_checksum_validation = atoi(&a[2]) != 0;
+            return simple(b"OK");
+        }
         if a.len() == 3 && eq(&a[1], b"set-active-expire") {
             self.active_expire_enabled = i64v(&a[2]).is_some_and(|value| value != 0);
             return simple(b"OK");

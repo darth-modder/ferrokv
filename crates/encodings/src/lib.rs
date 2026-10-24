@@ -1,4 +1,4 @@
-//! Exact ports of Valkey 9.1.2's compact encodings (ADR-0007). Currently: [`listpack`], [`lzf`] and [`quicklist`].
+//! Exact ports of Valkey 9.1.2's compact encodings (ADR-0007). Currently: [`listpack`], [`lzf`], [`quicklist`] and the read-only [`ziplist`] loader.
 //!
 //! This crate is audited like `keyspace`: it uses `unsafe` on purpose, because the encodings
 //! are raw byte blobs addressed by a bare pointer (no Box/Vec wrapper) that grow by exact
@@ -6,6 +6,7 @@
 pub mod listpack;
 pub mod lzf;
 pub mod quicklist;
+pub mod ziplist;
 
 // With a size-class allocator the listpack asks the allocator for the size class of its block
 // (`alloc_acct::block_usable_size`), which is only sound when that allocator really is the

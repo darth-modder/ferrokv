@@ -133,6 +133,8 @@ struct Server {
     expire_stale_ratio: f64,
     expire_time_limit_exit: bool,
     active_expire_enabled: bool,
+    /// `DEBUG set-skip-checksum-validation`: RDB and RESTORE payload CRC64 checks are skipped.
+    skip_checksum_validation: bool,
     config: HashMap<Vec<u8>, Vec<u8>>,
     fixture_types: HashMap<(u32, Vec<u8>), &'static str>,
     native_collections: HashMap<(u32, Vec<u8>), NativeCollection>,
@@ -183,6 +185,23 @@ fn eq(a: &[u8], b: &[u8]) -> bool {
 }
 fn i64v(x: &[u8]) -> Option<i64> {
     std::str::from_utf8(x).ok()?.parse().ok()
+}
+/// C `atoi`: leading white space, an optional sign, then digits; anything else gives 0.
+fn atoi(x: &[u8]) -> i32 {
+    let mut i = 0;
+    while i < x.len() && (x[i] == b' ' || (9..=13).contains(&x[i])) {
+        i += 1;
+    }
+    let neg = x.get(i) == Some(&b'-');
+    if matches!(x.get(i), Some(b'-' | b'+')) {
+        i += 1;
+    }
+    let mut v: i64 = 0;
+    while i < x.len() && x[i].is_ascii_digit() {
+        v = (v * 10 + i64::from(x[i] - b'0')).min(i64::from(u32::MAX));
+        i += 1;
+    }
+    (if neg { -v } else { v }) as i32
 }
 fn string2ll(x: &[u8]) -> Option<i64> {
     if x.is_empty() || x.len() >= 21 {

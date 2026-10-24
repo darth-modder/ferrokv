@@ -323,6 +323,36 @@ def time_reply_valid(reply, bracket):
     return bracket[0] * 1000 - 1000 <= observed <= bracket[1] * 1000 + 1000
 
 
+def rebase_stamps(cmd, seed_now, delta):
+    """Shift the absolute expiry stamps of one command by `delta` ms (send time minus the time
+    the seed was generated), so a loaded host cannot push a stamp such as `now + 10 s` into the
+    past between generation and sending. Stamps far from `seed_now` (deliberate past or
+    far-future values) are left alone."""
+    name = cmd[0].upper()
+    spots = []
+    if name in (b"EXPIREAT", b"PEXPIREAT") and len(cmd) > 2:
+        spots.append((2, 1000 if name == b"EXPIREAT" else 1))
+    elif name == b"RESTORE" and len(cmd) > 4 and any(a.upper() == b"ABSTTL" for a in cmd[4:]):
+        spots.append((2, 1))
+    elif name in (b"SET", b"GETEX", b"MSETEX"):
+        for i, arg in enumerate(cmd[:-1]):
+            if arg.upper() == b"EXAT":
+                spots.append((i + 1, 1000))
+            elif arg.upper() == b"PXAT":
+                spots.append((i + 1, 1))
+    if not spots:
+        return cmd
+    out = list(cmd)
+    for i, unit in spots:
+        try:
+            ms = int(out[i]) * unit
+        except ValueError:
+            continue
+        if abs(ms - seed_now) <= 5 * 86400000:
+            out[i] = str(int(out[i]) + delta // unit).encode()
+    return out
+
+
 def deadline_from_command(cmd, left_bracket, right_bracket):
     name = cmd[0].upper()
     options = {arg.upper(): i for i, arg in enumerate(cmd)}
@@ -1385,14 +1415,16 @@ def run(args):
                                                               weights=(50, 25, 20, 5))[0])
                     planned_batches[chosen_size] += 1
                     special = {b"SCAN", b"KEYS", b"RANDOMKEY", b"TIME", b"INFO", b"CLIENT", b"CONFIG", b"OBJECT",
-                               b"TTL", b"PTTL", b"EXPIRETIME", b"PEXPIRETIME", b"MEMORY", b"DUMP"}
+                               b"TTL", b"PTTL", b"EXPIRETIME", b"PEXPIRETIME", b"MEMORY", b"DUMP", b"DBSIZE"}
                     if cmd[0].upper() not in special:
                         while end < min(len(work), offset + chosen_size):
                             next_conn, next_db, next_cmd, _ = work[end][:4]
                             if (next_conn, next_db) != (connection, db) or next_cmd[0].upper() in special:
                                 break
                             end += 1
-                    batch = work[offset:end]
+                    send_delta = int(time.time() * 1000) - now
+                    batch = [(it[0], it[1], rebase_stamps(it[2], now, send_delta), *it[3:])
+                             for it in work[offset:end]]
                     left_replies = None
                     actual_batches[len(batch)] += 1
                     wide = any(item[2][0].upper() in (b"DBSIZE", b"KEYS", b"SCAN", b"RANDOMKEY", b"INFO") for item in batch)
