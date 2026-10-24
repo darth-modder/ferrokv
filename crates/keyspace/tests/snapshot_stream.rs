@@ -1388,8 +1388,20 @@ fn a_queued_view_charges_back_pressure_but_no_memory() {
         "the view's estimate holds the reader back"
     );
     assert_eq!(handle.test_view_estimate(), 600 << 20);
-    // Only the 5-byte SELECTDB framing is buffered; the 600 MB value is not.
-    assert!(handle.queued_bytes() <= 16, "no buffered value bytes");
+    // The queued metric counts the view (red: it used to stay at the framing size), while
+    // only the 5-byte SELECTDB framing is buffered in memory.
+    assert!(
+        handle.queued_bytes() >= 600 << 20,
+        "queued views count in the queue metric"
+    );
+    assert!(
+        handle.peak_bytes() >= 600 << 20,
+        "queued views count in the peak metric"
+    );
+    assert!(
+        handle.peak_memory_bytes() <= 16,
+        "no buffered value bytes in the memory peak"
+    );
     assert!(
         category_bytes(Category::SnapshotBuffer) - before <= 16,
         "nothing but the SELECTDB framing is charged to memory"

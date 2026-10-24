@@ -305,7 +305,11 @@ struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
     bytes: AtomicUsize,
+    /// High-water mark of `bytes + view_est`: buffered bytes plus queued streamed estimates,
+    /// so a streamed record counts just as a buffered one would.
     peak: AtomicUsize,
+    /// High-water mark of `bytes` alone (real buffered memory, the SnapshotBuffer account).
+    peak_memory: AtomicUsize,
     records: AtomicUsize,
     written: AtomicUsize,
     error: Mutex<Option<String>>,
@@ -410,7 +414,12 @@ impl Shared {
         }
         charge(Category::SnapshotBuffer, len);
         let now = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
-        self.peak.fetch_max(now, Ordering::Relaxed);
+        self.peak_memory.fetch_max(now, Ordering::Relaxed);
+        // The peak covers buffered bytes and queued view estimates together, so a streamed
+        // record counts just as a buffered one would and the `peak < hard_cap` assertion is
+        // not vacuous.
+        let total = now + self.view_est.load(Ordering::Relaxed);
+        self.peak.fetch_max(total, Ordering::Relaxed);
         // Wake the writer only when it may be asleep (the queue was empty) or when a
         // megabyte is waiting; otherwise it is busy and will find the chunk on its own.
         let mut queue = self.lock_queue();
@@ -721,6 +730,7 @@ impl SnapshotSink for StreamSink {
     fn backpressured(&self) -> bool {
         self.shared.bytes.load(Ordering::Relaxed)
             + self.shared.view_est.load(Ordering::Relaxed)
+            + encodings::quicklist::orphan_bytes()
             + self.pending.len()
             >= self.limit
     }
@@ -752,11 +762,19 @@ impl StreamHandle {
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_some_and(JoinHandle::is_finished)
     }
+    /// Buffered chunk bytes plus the back-pressure estimates of queued streamed views, so a
+    /// streamed record is visible in the same metric a buffered one would be.
     pub fn queued_bytes(&self) -> usize {
         self.shared.bytes.load(Ordering::Relaxed)
+            + self.shared.view_est.load(Ordering::Relaxed)
     }
     pub fn peak_bytes(&self) -> usize {
         self.shared.peak.load(Ordering::Relaxed)
+    }
+    /// High-water mark of buffered chunk bytes alone (real memory, without view estimates):
+    /// for a streamed record this stays far below the cap, which is the streaming proof.
+    pub fn peak_memory_bytes(&self) -> usize {
+        self.shared.peak_memory.load(Ordering::Relaxed)
     }
     /// Bytes the writer has put into the output file so far (prefix, records and trailer).
     pub fn written_bytes(&self) -> usize {
@@ -1062,6 +1080,7 @@ fn writer_format(
         wake: Condvar::new(),
         bytes: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
+        peak_memory: AtomicUsize::new(0),
         records: AtomicUsize::new(0),
         written: AtomicUsize::new(0),
         error: Mutex::new(None),

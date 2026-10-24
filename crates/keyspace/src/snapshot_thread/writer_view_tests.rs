@@ -128,6 +128,7 @@ fn dump_a_record_above_the_cap(claimant: Claimant) {
     reader.stop();
     reader.join().unwrap();
     let peak = handle.peak_bytes();
+    let peak_memory = handle.peak_memory_bytes();
     let (result, written) = handle.wait_counted();
     result.expect("the dump commits");
 
@@ -145,8 +146,13 @@ fn dump_a_record_above_the_cap(claimant: Claimant) {
         "the streamed record equals the pre-image record"
     );
     assert!(
-        peak < hard_cap,
-        "peak buffered {peak} B vs cap {hard_cap} B: the record was buffered"
+        peak >= expected.len(),
+        "peak {peak} B misses the {} B streamed record: views are not counted",
+        expected.len()
+    );
+    assert!(
+        peak_memory < hard_cap,
+        "peak buffered memory {peak_memory} B vs cap {hard_cap} B: the record was buffered"
     );
     assert_eq!(control.open_views(), 0, "a view slot is still open");
     drop(db);
@@ -160,6 +166,47 @@ fn dump_a_record_above_the_cap(claimant: Claimant) {
     assert_eq!(created - totals0.0, freed - totals0.1, "orphans leaked");
     assert!(created > totals0.0, "the storm made no orphan");
     std::fs::remove_file(path).expect("remove dump");
+}
+
+/// Orphan bytes hold back-pressure even with nothing queued (red: `backpressured` ignored
+/// orphans, so an empty sink with a small limit stayed unblocked while megabytes of orphans
+/// were still held).
+#[test]
+fn orphans_hold_back_pressure_with_nothing_queued() {
+    use crate::snapshot_stream::writer_rdb;
+    let _cfg = Config::set(-2, 0);
+    let mut db = Db::new();
+    let items: Vec<Vec<u8>> = (0..600).map(|i| vec![b'a' + (i % 20) as u8; 200]).collect();
+    push_all(&mut db, b"a", &items, End::Tail);
+    let path = artifact("orphan-backpressure");
+    let (sink, handle) =
+        writer_rdb_thread_capped(&path, 1 << 20, 512 << 20, counts(), None).expect("writer");
+    let control = ThreadControl::with_clone_max(sink, 4096);
+    let view = db.start_thread_snapshot(control.clone());
+    let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // Attach a view and orphan leaves into its slot.
+    push_all(&mut db, b"a", &[vec![b'h'; 300]], End::Head);
+    {
+        let mut w = db.list_write(b"a").unwrap().unwrap();
+        w.replace_at_index(3, &vec![b'r'; 450]).unwrap();
+    }
+    assert!(qlist::orphan_bytes() > 0, "the storm made no orphan");
+    // An empty sink with limit 1 is blocked by the orphan bytes alone.
+    let probe_path = artifact("orphan-backpressure-probe");
+    let (mut probe_sink, probe_handle) =
+        writer_rdb(&probe_path, 1, [(0, 0); 16], None).expect("probe writer");
+    assert!(
+        probe_sink.backpressured(),
+        "orphan bytes must hold back-pressure"
+    );
+    probe_sink.finish(true);
+    probe_handle.wait().expect("probe writer");
+    let _ = std::fs::remove_file(probe_path);
+    db.abort_thread_snapshot();
+    reader.stop();
+    let _ = reader.join();
+    let _ = handle.wait();
+    let _ = std::fs::remove_file(path);
 }
 
 /// The writer thread reads the view the reader claimed (Miri: the read path on a third thread).

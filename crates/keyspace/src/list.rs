@@ -189,6 +189,10 @@ pub(crate) struct ListView {
     pub(crate) key: Box<[u8]>,
     pub(crate) expire: Option<i64>,
     pub(crate) db: u32,
+    /// Upper-bound estimate of the encoded record, computed once at attach from the spine
+    /// copy (so `estimated_bytes` stays O(1) under the sink lock): the uncompressed payload
+    /// plus per-node framing, the node-count prefix and the head.
+    est: usize,
     /// Counts the open views of the owning snapshot. Declared LAST: fields drop in declaration
     /// order, so the count falls only after `slot` has closed its registry slot and freed its
     /// orphans, and `abort_and_wait` (which waits for the count to reach 0) never returns while
@@ -228,6 +232,15 @@ pub(crate) unsafe fn attach_view(
     // SAFETY: by the contract the list is live and unwritten; both calls are `&self`.
     let ql = unsafe { Quicklist::borrow_raw(value.as_ptr()) };
     let slot = encodings::quicklist::ViewSlot::open(ql.view_spine());
+    // Upper bound, computed here while the spine is copied (not under the sink lock): the
+    // payload plus up to 32 framing bytes per node (container id, length prefixes and a
+    // possible LZF header; the wire form is never larger than the uncompressed payload),
+    // plus the node-count prefix, the key and the head.
+    let est = slot.spine().payload_bytes()
+        + slot.spine().node_count() * 32
+        + key.len()
+        + 32
+        + if expire.is_some() { 9 } else { 0 };
     ql.set_view_tag(slot.tag());
     open.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     ListView {
@@ -235,6 +248,7 @@ pub(crate) unsafe fn attach_view(
         key: key.into(),
         expire,
         db,
+        est,
         _open: OpenGuard(std::sync::Arc::clone(open)),
     }
 }
@@ -300,7 +314,7 @@ impl crate::StreamedRecord for ListView {
         RDB_TYPE_LIST_QUICKLIST_2
     }
     fn estimated_bytes(&self) -> usize {
-        self.slot.spine().payload_bytes()
+        self.est
     }
     fn write_body(
         &self,
