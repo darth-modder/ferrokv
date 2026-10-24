@@ -329,6 +329,50 @@ fn miri_two_thread_abort_with_a_view_held_by_the_writer_waits_for_it() {
     f.settled();
 }
 
+/// The writer-held abort with the reader already gone: `abort_and_wait` must still wait for
+/// the writer-held view instead of returning with the slot open (red: the `reader_exited`
+/// branch dropped the queued views and broke out while the writer still held one).
+#[test]
+fn miri_two_thread_abort_with_writer_held_view_after_reader_exit_waits() {
+    use std::sync::atomic::Ordering;
+    let _cfg = Config::set(-2, 0);
+    let mut f = fixture("abort-held-reader-gone");
+    let handle = f.handle.take().unwrap();
+    handle.test_hold_in_view(true);
+    let view = f.db.start_thread_snapshot(f.control.clone());
+    let reader = spawn(vec![view], f.control.clone(), None).unwrap();
+    f.touch_a();
+    while !f.control.retired.lock().unwrap().views.is_empty() {
+        std::thread::yield_now();
+    }
+    let started = std::time::Instant::now();
+    while handle.test_view_estimate() == 0 || handle.written_bytes() < 64 {
+        assert!(
+            started.elapsed().as_secs() < 120,
+            "the writer never took the view"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        f.control.open_views(),
+        1,
+        "the slot is open while the writer holds the view"
+    );
+    // The reader is gone (its exit was recorded) while the writer still holds the view.
+    f.control.scan_done.store(true, Ordering::Release);
+    f.control.reader_exited.store(true, Ordering::Release);
+    f.abort_with_a_deadline();
+    assert_eq!(
+        f.control.open_views(),
+        0,
+        "abort_and_wait returned with a writer-held view open"
+    );
+    reader.stop();
+    assert!(reader.join().is_err());
+    assert!(handle.wait().is_err());
+    f.settled();
+}
+
 /// A normal finish: `finish_sink(true)` runs after the writer has written every queued view, so
 /// the view of a list written during the snapshot is in the file (I7 across the writer).
 #[test]

@@ -355,13 +355,19 @@ impl ThreadControl {
         self.finish_sink();
         let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
         // Never go on (and so never open a new snapshot) while an earlier slot is open: the
-        // aborted reader frees its views at its next drain; if it is gone, free them here.
+        // aborted reader frees its views at its next drain; if it is gone, free the queued
+        // ones here but keep waiting for any view the sink's writer still holds (step 5b).
+        // The writer sees the abort between two nodes and drops it, which closes the slot;
+        // the drop itself does not wake us, so this polls with a 1 ms timeout.
         while self.open_views.load(Ordering::Acquire) != 0 {
             if self.reader_exited.load(Ordering::Acquire) {
                 let views = std::mem::take(&mut queue.views);
                 drop(queue);
                 drop(views);
-                break;
+                queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+                if self.open_views.load(Ordering::Acquire) == 0 {
+                    break;
+                }
             }
             queue = self
                 .wake
