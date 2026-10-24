@@ -1483,6 +1483,43 @@ fn an_abort_releases_a_writer_held_inside_a_view() {
     assert_eq!(emitted.load(Ordering::SeqCst), 1);
 }
 
+/// An abort queued before the writer takes a view writes not even its head (red: the head
+/// was written before the first abort check, so an aborted view still grew the temp file),
+/// and every error path leaves no temp file behind.
+#[test]
+fn an_aborted_view_writes_no_head_and_leaves_no_temp() {
+    let _guard = serial();
+    let drops = Arc::new(AtomicUsize::new(0));
+    // Prefix size of an empty aborted dump: the writer writes the prefix, then removes it.
+    let empty_path = artifact_path("streamed-abort-prefix");
+    let (mut empty_sink, empty_handle) =
+        writer_rdb(&empty_path, 1 << 20, counts_for(0, 0), None).expect("writer");
+    empty_sink.finish(false);
+    let (empty_outcome, empty_written) = empty_handle.wait_counted();
+    assert!(empty_outcome.is_err());
+    assert!(!empty_path.exists());
+    assert!(!temp_leftovers(&empty_path));
+    let _ = std::fs::remove_file(&empty_path);
+    // A view aborted while the writer is held: nothing but the prefix is ever written.
+    let path = artifact_path("streamed-abort-head");
+    let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(1, 0), None).expect("writer");
+    handle.test_hold_writer(true);
+    let fake = Fake::new(b"aborted-head", vec![vec![9; 100]], &drops);
+    assert!(sink.record_streamed(Box::new(fake)).is_ok());
+    sink.finish(false);
+    handle.test_hold_writer(false);
+    let (outcome, written) = handle.wait_counted();
+    assert!(outcome.is_err());
+    assert_eq!(
+        written, empty_written,
+        "an aborted view must not write even its head"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(!path.exists(), "nothing was committed");
+    assert!(!temp_leftovers(&path), "temporary file cleaned up");
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A write failure in the middle of a view fails the snapshot and drops the view.
 #[test]
 fn a_writer_failure_inside_a_view_drops_it() {
