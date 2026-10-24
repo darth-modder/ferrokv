@@ -779,6 +779,10 @@ impl ThreadControl {
             if self.over_limit() {
                 self.free_recorded(held);
             }
+            // Hand queued views to the writer: their slots own the orphan bytes that may
+            // hold this back-pressure, and the writer is idle until it gets them, so only
+            // the reader can relieve an orphan-driven pressure by emitting them.
+            self.drain_views();
             // Yield while the writer is likely to catch up within microseconds, then back
             // off to short sleeps: a slow writer (a disk stall, `rdb-key-save-delay`) used to
             // keep this thread at 100% CPU for the whole dump and took a core from the
@@ -813,6 +817,30 @@ impl ThreadControl {
         }
     }
 
+    /// Hands every queued view to the sink's writer without waiting for the output first:
+    /// a view holds no buffered memory, and the writer is idle until it gets the view, while
+    /// the orphan bytes the view's slot owns are exactly what holds the back-pressure.
+    /// Waiting here deadlocks an executor-attached view behind its own orphans (the reader
+    /// sleeps in `wait_output`, the writer sleeps on its empty queue, and the orphans are
+    /// freed only when the view is written). `emit_view` still refuses the view when the
+    /// snapshot already failed or was aborted. `wait_output` calls this while it waits, so
+    /// an orphan-driven pressure the reader itself must relieve cannot pin the reader.
+    fn drain_views(&self) {
+        let views = {
+            let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut queue.views)
+        };
+        // Serialising one frees its slot, so a retired list that shares leaves with it is
+        // later destroyed without orphaning them. A panic drops the rest.
+        for view in views {
+            if self.is_aborted() {
+                drop(view);
+                continue;
+            }
+            self.emit_view(view);
+        }
+    }
+
     fn drain(&self) {
         #[cfg(test)]
         assert!(
@@ -825,10 +853,9 @@ impl ThreadControl {
         // of the batch before the reader can block on an unvisited one behind them. Taking
         // `pending` first would hide `done` bytes from `free_recorded` while the drain
         // waits on the output (review 4).
-        let (views, done, pending) = {
+        let (done, pending) = {
             let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
             (
-                std::mem::take(&mut queue.views),
                 std::mem::take(&mut queue.done),
                 std::mem::take(&mut queue.pending),
             )
@@ -848,16 +875,8 @@ impl ThreadControl {
             }
         }
         drop(done);
-        // Views next: serialising one frees its slot, so a retired list that shares leaves
-        // with it is later destroyed without orphaning them. A panic drops the rest.
-        for view in views {
-            if self.is_aborted() {
-                drop(view);
-                continue;
-            }
-            self.wait_output(&mut VecDeque::new());
-            self.emit_view(view);
-        }
+        // Views next: `drain_views` hands them over without waiting for the output.
+        self.drain_views();
         let batch = pending;
         // If serialization panics, the guard still owns the unprocessed entries and frees
         // them while unwinding (the reader is dying, so nothing reads them again).
