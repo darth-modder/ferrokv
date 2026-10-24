@@ -686,10 +686,10 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
         );
         Resp::cmd(&mut s, &[b"DEBUG", b"DIGEST"])
     };
-    g1.0.take().map(|mut c| {
+    if let Some(mut c) = g1.0.take() {
         let _ = c.kill();
         let _ = c.wait();
-    });
+    }
     // V2 loads the FerroKV dump.
     std::fs::create_dir_all(&v2dir).expect("v2dir");
     std::fs::copy(&dump_path, v2dir.join("dump.rdb")).expect("copy dump");
@@ -700,10 +700,10 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
             .expect("timeout");
         Resp::cmd(&mut s, &[b"DEBUG", b"DIGEST"])
     };
-    g2.0.take().map(|mut c| {
+    if let Some(mut c) = g2.0.take() {
         let _ = c.kill();
         let _ = c.wait();
-    });
+    }
     assert_eq!(
         digest2, digest1,
         "Valkey loaded from the streamed dump must match the pre-image digest"

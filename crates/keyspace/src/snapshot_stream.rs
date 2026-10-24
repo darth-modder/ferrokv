@@ -1466,90 +1466,6 @@ fn write_streamed(
     })
 }
 
-#[cfg(test)]
-mod streamed_head_tests {
-    use super::*;
-    struct Tiny;
-    impl crate::StreamedRecord for Tiny {
-        fn db(&self) -> u32 {
-            0
-        }
-        fn key(&self) -> &[u8] {
-            b"k"
-        }
-        fn expire(&self) -> Option<i64> {
-            None
-        }
-        fn type_byte(&self) -> u8 {
-            18
-        }
-        fn estimated_bytes(&self) -> usize {
-            100
-        }
-        fn write_body(
-            &self,
-            emit: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
-        ) -> std::io::Result<()> {
-            emit(&[9; 100])?;
-            Ok(())
-        }
-    }
-    fn test_shared(aborted: bool) -> Arc<Shared> {
-        Arc::new(Shared {
-            queue: Mutex::new(Queue {
-                chunks: VecDeque::new(),
-                done: None,
-                hold: false,
-            }),
-            wake: Condvar::new(),
-            bytes: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-            peak_memory: AtomicUsize::new(0),
-            records: AtomicUsize::new(0),
-            written: AtomicUsize::new(0),
-            error: Mutex::new(None),
-            failed: std::sync::atomic::AtomicBool::new(false),
-            aborted: std::sync::atomic::AtomicBool::new(aborted),
-            #[cfg(feature = "test-hooks")]
-            hold_in_view: std::sync::atomic::AtomicBool::new(false),
-            hard_cap: 512 << 20,
-            capped: AtomicUsize::new(0),
-            over_cap: AtomicUsize::new(0),
-            view_est: AtomicUsize::new(0),
-        })
-    }
-    /// An aborted view writes not even its head (red: the head was emitted before the first
-    /// abort check).
-    #[test]
-    fn an_aborted_view_writes_no_head() {
-        let dir = std::env::temp_dir().join(format!("ferro-abort-head-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let file_path = dir.join("out.bin");
-        let file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&file_path)
-            .expect("file");
-        let shared = test_shared(true);
-        let mut out = Out {
-            output: BufWriter::new(file),
-            crc: 0,
-            written: 0,
-            reclaimed: 0,
-            rdb: true,
-        };
-        let result = write_streamed(&mut out, &shared, &Tiny, 100);
-        assert!(result.is_err(), "an aborted view must fail");
-        assert_eq!(out.written, 0, "not even the head may be written");
-        drop(out);
-        let len = std::fs::metadata(&file_path).expect("meta").len();
-        assert_eq!(len, 0, "the file holds no head bytes");
-        let _ = std::fs::remove_file(&file_path);
-        let _ = std::fs::remove_dir(&dir);
-    }
-}
-
 pub fn load(path: impl AsRef<Path>) -> io::Result<Vec<Record>> {
     let mut records = Vec::new();
     visit(path, |record| {
@@ -1654,4 +1570,88 @@ pub fn verify_exact(records: &[Record], expected: &ExpectedState) -> Result<(), 
         return Err("snapshot differs from state at T".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod streamed_head_tests {
+    use super::*;
+    struct Tiny;
+    impl crate::StreamedRecord for Tiny {
+        fn db(&self) -> u32 {
+            0
+        }
+        fn key(&self) -> &[u8] {
+            b"k"
+        }
+        fn expire(&self) -> Option<i64> {
+            None
+        }
+        fn type_byte(&self) -> u8 {
+            18
+        }
+        fn estimated_bytes(&self) -> usize {
+            100
+        }
+        fn write_body(
+            &self,
+            emit: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            emit(&[9; 100])?;
+            Ok(())
+        }
+    }
+    fn test_shared(aborted: bool) -> Arc<Shared> {
+        Arc::new(Shared {
+            queue: Mutex::new(Queue {
+                chunks: VecDeque::new(),
+                done: None,
+                hold: false,
+            }),
+            wake: Condvar::new(),
+            bytes: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            peak_memory: AtomicUsize::new(0),
+            records: AtomicUsize::new(0),
+            written: AtomicUsize::new(0),
+            error: Mutex::new(None),
+            failed: std::sync::atomic::AtomicBool::new(false),
+            aborted: std::sync::atomic::AtomicBool::new(aborted),
+            #[cfg(feature = "test-hooks")]
+            hold_in_view: std::sync::atomic::AtomicBool::new(false),
+            hard_cap: 512 << 20,
+            capped: AtomicUsize::new(0),
+            over_cap: AtomicUsize::new(0),
+            view_est: AtomicUsize::new(0),
+        })
+    }
+    /// An aborted view writes not even its head (red: the head was emitted before the first
+    /// abort check).
+    #[test]
+    fn an_aborted_view_writes_no_head() {
+        let dir = std::env::temp_dir().join(format!("ferro-abort-head-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file_path = dir.join("out.bin");
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&file_path)
+            .expect("file");
+        let shared = test_shared(true);
+        let mut out = Out {
+            output: BufWriter::new(file),
+            crc: 0,
+            written: 0,
+            reclaimed: 0,
+            rdb: true,
+        };
+        let result = write_streamed(&mut out, &shared, &Tiny, 100);
+        assert!(result.is_err(), "an aborted view must fail");
+        assert_eq!(out.written, 0, "not even the head may be written");
+        drop(out);
+        let len = std::fs::metadata(&file_path).expect("meta").len();
+        assert_eq!(len, 0, "the file holds no head bytes");
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
