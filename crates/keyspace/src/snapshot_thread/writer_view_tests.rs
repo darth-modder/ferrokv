@@ -181,6 +181,10 @@ fn orphans_hold_back_pressure_with_nothing_queued() {
     let path = artifact("orphan-backpressure");
     let (sink, handle) =
         writer_rdb_thread_capped(&path, 1 << 20, 512 << 20, counts(), None).expect("writer");
+    // Hold the writer: the slot must stay open (and its orphans held) until the probe
+    // below has run. Otherwise a fast reader and writer could stream the view and free
+    // the orphans before the assertions, and the test would flake.
+    handle.test_hold_writer(true);
     let control = ThreadControl::with_clone_max(sink, 4096);
     let view = db.start_thread_snapshot(control.clone());
     let reader = spawn(vec![view], control.clone(), None).unwrap();
@@ -205,6 +209,7 @@ fn orphans_hold_back_pressure_with_nothing_queued() {
     db.abort_thread_snapshot();
     reader.stop();
     let _ = reader.join();
+    handle.test_hold_writer(false);
     let _ = handle.wait();
     let _ = std::fs::remove_file(path);
 }
