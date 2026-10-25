@@ -463,6 +463,9 @@ impl Shared {
     pub fn is_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
     fn enqueue(&self, chunk: Chunk) -> bool {
         self.enqueue_checked(chunk, false, None)
     }
@@ -630,6 +633,19 @@ impl Drop for OverCapSlot {
 /// retry). `Failed` and `Busy` are never mixed up.
 pub enum Acquire {
     Got(OverCapSlot),
+    Busy,
+    Failed,
+}
+
+/// Non-blocking answer of a sink admission method (`record_raw`): `Admitted` means the
+/// record is buffered or queued, `Busy` means the over-cap slot is held by another
+/// record (drop any sink lock, wait with no lock held, then retry), `Failed` means the
+/// sink failed or was aborted (abort, never retry). Sink methods never park: a method
+/// that would have waited returns `Busy` instead, so waiting while holding the sink
+/// mutex (which deadlocked a token holder needing that mutex to enqueue) is impossible.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SinkRecord {
+    Admitted,
     Busy,
     Failed,
 }
@@ -843,150 +859,20 @@ impl StreamSink {
             self.flush_pending();
         }
     }
-}
-impl SnapshotSink for StreamSink {
-    fn record(&mut self, record: Record) {
-        self.record_raw(
-            record.db,
-            &record.key,
-            ValueRef::Bytes(&record.value),
-            record.expire,
-        );
-    }
-    fn blob_format(&self) -> BlobFormat {
-        match self.format {
-            StreamFormat::Kss => BlobFormat::Kss,
-            StreamFormat::Rdb { .. } => BlobFormat::Rdb,
+    /// Admission status after a non-blocking `record_raw` body ran: the sink may have
+    /// failed (or been aborted) under us; report it so the caller aborts instead of
+    /// marking the entry recorded.
+    fn record_status(&self) -> SinkRecord {
+        if self.failed() || self.shared.is_aborted() {
+            SinkRecord::Failed
+        } else {
+            SinkRecord::Admitted
         }
     }
-    fn record_encoded(
-        &mut self,
-        db: u32,
-        _key: &[u8],
-        _expire: Option<i64>,
-        encoded: Vec<u8>,
-        slot: Option<OverCapSlot>,
-    ) {
-        if self.completed || self.failed() {
-            return;
-        }
-        self.select_db(db);
-        // The finished buffer moves into the queue: no copy of the value.
-        self.flush_pending();
-        let chunk = Chunk::Bytes {
-            data: encoded,
-            slot: None,
-        };
-        if self.shared.enqueue_checked(chunk, true, slot) {
-            self.shared.records.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    fn record_streamed(
-        &mut self,
-        record: Box<dyn StreamedRecord>,
-    ) -> Result<(), Box<dyn StreamedRecord>> {
-        if self.completed || self.failed() {
-            return Err(record);
-        }
-        // The writer streams RDB bodies; the KSS record needs its length up front.
-        // Same over-cap gate as the encoded path, and the encode below holds only `&mut`
-        // (no ThreadControl sink mutex for direct callers; the thread build bypasses this
-        // branch in `emit_view` and encodes outside the lock).
-        if !matches!(self.format, StreamFormat::Rdb { .. }) {
-            let est = record.estimated_bytes();
-            let mut slot: Option<OverCapSlot> = None;
-            if est > self.shared.hard_cap {
-                loop {
-                    match self.shared.try_acquire_slot() {
-                        Acquire::Got(s) => {
-                            slot = Some(s);
-                            break;
-                        }
-                        Acquire::Busy => {
-                            if !self.shared.wait_not_hard_blocked() {
-                                return Err(record);
-                            }
-                            continue;
-                        }
-                        Acquire::Failed => return Err(record),
-                    }
-                }
-            } else if self.shared.hard_blocked() && !self.shared.wait_not_hard_blocked() {
-                return Err(record);
-            }
-            let format = self.blob_format();
-            let mut body_error: Option<String> = None;
-            let encoded = encode_object_record(format, record.key(), record.expire(), &mut |out| {
-                if let Err(e) = record.write_body(&mut |piece| {
-                    out.extend_from_slice(piece);
-                    Ok(())
-                }) {
-                    body_error = Some(e.to_string());
-                }
-                record.type_byte()
-            });
-            // A streamed body that failed must not be committed as a truncated record:
-            // fail the snapshot and give the record back so its slot closes.
-            if let Some(msg) = body_error {
-                drop(slot);
-                self.shared.fail(msg);
-                return Err(record);
-            }
-            if encoded.len() <= self.shared.hard_cap {
-                drop(slot);
-                self.record_encoded(record.db(), record.key(), record.expire(), encoded, None);
-            } else {
-                // `slot` is `Some` here (est was an upper bound, so an over-cap encoding
-                // implies we acquired); if the estimate missed, the gate violation fails
-                // loudly instead of parking.
-                self.record_encoded(record.db(), record.key(), record.expire(), encoded, slot);
-            }
-            return Ok(());
-        }
-        self.select_db(record.db());
-        self.flush_pending();
-        let est = record.estimated_bytes();
-        if self.shared.enqueue(Chunk::View { record, est }) {
-            self.shared.records.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(())
-    }
-    fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
-        // Once `finish` has run the sink is returned to the caller; a late `record_raw`
-        // must not enqueue a chunk after `done` was set.
-        if self.completed || self.failed() {
-            return;
-        }
-        if let ValueRef::Object(_) = value {
-            // Object path (Db calls this only when the upper-bound estimate fits; the
-            // thread build encodes via `record_entry` with its own slot). Gate first so no
-            // second big buffer is built while blocked, then encode and admit with a token
-            // only when the finished record actually exceeds the cap.
-            if self.shared.hard_blocked() && !self.shared.wait_not_hard_blocked() {
-                return;
-            }
-            let encoded = encode_record(self.blob_format(), key, &value, expire);
-            if encoded.len() <= self.shared.hard_cap {
-                self.record_encoded(db, key, expire, encoded, None);
-            } else {
-                match self.shared.try_acquire_slot() {
-                    Acquire::Got(slot) => self.record_encoded(db, key, expire, encoded, Some(slot)),
-                    Acquire::Busy | Acquire::Failed => {
-                        debug_assert!(
-                            false,
-                            "over-cap encode raced the slot: gate before encoding"
-                        );
-                        self.shared.fail("snapshot over-cap record without slot");
-                    }
-                }
-            }
-            return;
-        }
-        if let StreamFormat::Rdb { counts } = &self.format {
-            let count = counts[db as usize];
-            self.record_rdb(db, key, value, expire, count);
-            return;
-        }
+    /// KSS/Plain string path of `record_raw` (non-RDB formats only): buffer small values,
+    /// queue moved ones. Never waits and never touches the over-cap slot: strings are
+    /// bounded by `clone_max`, far below any production cap.
+    fn record_plain(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
         if self.db != Some(db) {
             let mut select = [0u8; 5];
             select[0] = 1;
@@ -1056,6 +942,183 @@ impl SnapshotSink for StreamSink {
             }
         }
     }
+}
+impl SnapshotSink for StreamSink {
+    fn record(&mut self, record: Record) {
+        // `Bytes` values never touch the over-cap slot, so `record_raw` cannot return
+        // `Busy` here; a `Failed` sink drops the record, as before.
+        let _ = self.record_raw(
+            record.db,
+            &record.key,
+            ValueRef::Bytes(&record.value),
+            record.expire,
+        );
+    }
+    fn blob_format(&self) -> BlobFormat {
+        match self.format {
+            StreamFormat::Kss => BlobFormat::Kss,
+            StreamFormat::Rdb { .. } => BlobFormat::Rdb,
+        }
+    }
+    fn record_encoded(
+        &mut self,
+        db: u32,
+        _key: &[u8],
+        _expire: Option<i64>,
+        encoded: Vec<u8>,
+        slot: Option<OverCapSlot>,
+    ) {
+        if self.completed || self.failed() {
+            return;
+        }
+        self.select_db(db);
+        // The finished buffer moves into the queue: no copy of the value.
+        self.flush_pending();
+        let chunk = Chunk::Bytes {
+            data: encoded,
+            slot: None,
+        };
+        if self.shared.enqueue_checked(chunk, true, slot) {
+            self.shared.records.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn record_streamed(
+        &mut self,
+        record: Box<dyn StreamedRecord>,
+    ) -> Result<(), Box<dyn StreamedRecord>> {
+        if self.completed || self.failed() {
+            return Err(record);
+        }
+        // The writer streams RDB bodies; the KSS record needs its length up front.
+        // Same over-cap gate as the encoded path, but non-blocking (`Err` means
+        // Busy-or-Failed): the encode below holds only `&mut`, and the thread build
+        // bypasses this branch in `emit_view`, which waits outside the sink lock.
+        // Sink methods never park while a caller may hold the sink mutex.
+        if !matches!(self.format, StreamFormat::Rdb { .. }) {
+            let est = record.estimated_bytes();
+            let mut slot: Option<OverCapSlot> = None;
+            if est > self.shared.hard_cap {
+                match self.shared.try_acquire_slot() {
+                    Acquire::Got(s) => slot = Some(s),
+                    Acquire::Busy | Acquire::Failed => return Err(record),
+                }
+            } else if self.shared.hard_blocked() {
+                return Err(record);
+            }
+            let format = self.blob_format();
+            let mut body_error: Option<String> = None;
+            let encoded = encode_object_record(format, record.key(), record.expire(), &mut |out| {
+                if let Err(e) = record.write_body(&mut |piece| {
+                    out.extend_from_slice(piece);
+                    Ok(())
+                }) {
+                    body_error = Some(e.to_string());
+                }
+                record.type_byte()
+            });
+            // A streamed body that failed must not be committed as a truncated record:
+            // fail the snapshot and give the record back so its slot closes.
+            if let Some(msg) = body_error {
+                drop(slot);
+                self.shared.fail(msg);
+                return Err(record);
+            }
+            if encoded.len() <= self.shared.hard_cap {
+                drop(slot);
+                self.record_encoded(record.db(), record.key(), record.expire(), encoded, None);
+            } else {
+                // `slot` is `Some` here (est was an upper bound, so an over-cap encoding
+                // implies we acquired); if the estimate missed, the gate violation fails
+                // loudly instead of parking.
+                self.record_encoded(record.db(), record.key(), record.expire(), encoded, slot);
+            }
+            return Ok(());
+        }
+        self.select_db(record.db());
+        self.flush_pending();
+        let est = record.estimated_bytes();
+        if self.shared.enqueue(Chunk::View { record, est }) {
+            self.shared.records.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    fn record_raw(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        value: ValueRef<'_>,
+        expire: Option<i64>,
+    ) -> SinkRecord {
+        // Once `finish` has run the sink is returned to the caller; a late `record_raw`
+        // must not enqueue a chunk after `done` was set.
+        if self.completed || self.failed() || self.shared.is_aborted() {
+            return SinkRecord::Failed;
+        }
+        // Upper-bound estimate of the encoded object, when there is one. `None` for
+        // strings/ints/moved values, which never touch the over-cap slot.
+        let object_est = match &value {
+            ValueRef::Object(obj) => Some(
+                obj.alloc_bytes()
+                    .saturating_add(key.len())
+                    .saturating_add(64),
+            ),
+            _ => None,
+        };
+        if let Some(est) = object_est {
+            // Object path: never wait. The thread-build caller holds the sink mutex
+            // here, and a token holder needs that same mutex to enqueue, so parking
+            // deadlocks BGSAVE (HIGH). Return `Busy`; the caller drops the lock, waits
+            // with no lock held, and retries.
+            if self.shared.hard_blocked() {
+                return SinkRecord::Busy;
+            }
+            if self.shared.is_aborted() {
+                return SinkRecord::Failed;
+            }
+            // Acquire before encoding when the record could exceed the cap, so no
+            // second big buffer is built while one is in flight.
+            if est > self.shared.hard_cap {
+                match self.shared.try_acquire_slot() {
+                    Acquire::Got(slot) => {
+                        let encoded = encode_record(self.blob_format(), key, &value, expire);
+                        if encoded.len() <= self.shared.hard_cap {
+                            drop(slot);
+                            self.record_encoded(db, key, expire, encoded, None);
+                        } else {
+                            self.record_encoded(db, key, expire, encoded, Some(slot));
+                        }
+                        return self.record_status();
+                    }
+                    Acquire::Busy => return SinkRecord::Busy,
+                    Acquire::Failed => return SinkRecord::Failed,
+                }
+            }
+            let encoded = encode_record(self.blob_format(), key, &value, expire);
+            if encoded.len() <= self.shared.hard_cap {
+                self.record_encoded(db, key, expire, encoded, None);
+                return self.record_status();
+            }
+            // The estimate said the record fits but the encoding is over the cap: the
+            // bound was violated. Take the slot if it is still free, else let the
+            // caller retry; never park and never fail loudly on a transient race.
+            match self.shared.try_acquire_slot() {
+                Acquire::Got(slot) => {
+                    self.record_encoded(db, key, expire, encoded, Some(slot));
+                    self.record_status()
+                }
+                Acquire::Busy => SinkRecord::Busy,
+                Acquire::Failed => SinkRecord::Failed,
+            }
+        } else {
+            if let StreamFormat::Rdb { counts } = &self.format {
+                let count = counts[db as usize];
+                self.record_rdb(db, key, value, expire, count);
+                return self.record_status();
+            }
+            self.record_plain(db, key, value, expire);
+            self.record_status()
+        }
+    }
     fn hard_blocked(&self) -> bool {
         self.shared.hard_blocked()
     }
@@ -1064,6 +1127,9 @@ impl SnapshotSink for StreamSink {
     }
     fn abort_sink(&self) {
         self.shared.abort_sink();
+    }
+    fn aborted(&self) -> bool {
+        self.shared.is_aborted()
     }
     fn hard_cap(&self) -> usize {
         self.shared.hard_cap
@@ -1431,6 +1497,20 @@ pub fn writer_rdb_thread_capped(
         },
         writer_cpu,
     )?;
+    Ok((sink, handle))
+}
+
+/// KSS writer used by the traversal thread, with an explicit hard buffer cap. The KSS
+/// record needs its length up front, so an over-cap list is encoded into a buffer (via
+/// the over-cap slot) rather than streamed.
+#[cfg(feature = "snapshot-thread")]
+pub fn writer_kss_thread_capped(
+    path: impl AsRef<Path>,
+    limit: usize,
+    hard_cap: usize,
+    writer_cpu: Option<usize>,
+) -> io::Result<(Box<dyn SnapshotSink + Send>, StreamHandle)> {
+    let (sink, handle) = writer_format(path, limit, hard_cap, StreamFormat::Kss, writer_cpu)?;
     Ok((sink, handle))
 }
 

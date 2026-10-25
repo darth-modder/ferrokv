@@ -1,0 +1,9 @@
+/home/gomputer-server/workspace/general/git/valkey-rust-project/engine-p1-1d5b/target-loom/release/build/crossbeam-utils-6399afee21374d53/build_script_build-6399afee21374d53.d: /home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/crossbeam-utils-0.8.23/build.rs /home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/crossbeam-utils-0.8.23/no_atomic.rs /home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/crossbeam-utils-0.8.23/build-common.rs
+
+/home/gomputer-server/workspace/general/git/valkey-rust-project/engine-p1-1d5b/target-loom/release/build/crossbeam-utils-6399afee21374d53/build_script_build-6399afee21374d53: /home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/crossbeam-utils-0.8.23/build.rs /home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/crossbeam-utils-0.8.23/no_atomic.rs /home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/crossbeam-utils-0.8.23/build-common.rs
+
+/home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/crossbeam-utils-0.8.23/build.rs:
+/home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/crossbeam-utils-0.8.23/no_atomic.rs:
+/home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/crossbeam-utils-0.8.23/build-common.rs:
+
+# env-dep:CARGO_PKG_NAME=crossbeam-utils

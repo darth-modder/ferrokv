@@ -1,0 +1,1 @@
+{"rustc":5244445300240561903,"features":"[]","declared_features":"[]","target":17698849193518812729,"profile":854319013279132213,"path":2593225337281080413,"deps":[],"local":[{"CheckDepInfo":{"dep_info":"release/.fingerprint/scoped-tls-4f649098a84159b7/dep-lib-scoped_tls","checksum":false}}],"rustflags":["--cfg","loom"],"config":9396254390672932401,"compile_kind":0}

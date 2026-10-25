@@ -64,8 +64,41 @@ impl SnapshotSink for DbSink {
     fn record(&mut self, record: Record) {
         self.shared.borrow_mut().record(record);
     }
-    fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
-        self.shared.borrow_mut().record_raw(db, key, value, expire);
+    fn record_raw(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        value: ValueRef<'_>,
+        expire: Option<i64>,
+    ) -> keyspace::snapshot_stream::SinkRecord {
+        self.shared.borrow_mut().record_raw(db, key, value, expire)
+    }
+    fn record_encoded(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        expire: Option<i64>,
+        encoded: Vec<u8>,
+        slot: Option<keyspace::snapshot_stream::OverCapSlot>,
+    ) {
+        self.shared
+            .borrow_mut()
+            .record_encoded(db, key, expire, encoded, slot);
+    }
+    fn record_streamed(
+        &mut self,
+        record: Box<dyn keyspace::StreamedRecord>,
+    ) -> Result<(), Box<dyn keyspace::StreamedRecord>> {
+        self.shared.borrow_mut().record_streamed(record)
+    }
+    fn blob_format(&self) -> keyspace::BlobFormat {
+        self.shared.borrow().blob_format()
+    }
+    fn hard_cap(&self) -> usize {
+        self.shared.borrow().hard_cap()
+    }
+    fn try_acquire_slot(&self) -> keyspace::snapshot_stream::Acquire {
+        self.shared.borrow().try_acquire_slot()
     }
     fn backpressured(&self) -> bool {
         self.shared.borrow().backpressured()
@@ -84,6 +117,9 @@ impl SnapshotSink for DbSink {
     }
     fn abort_sink(&self) {
         self.shared.borrow().abort_sink();
+    }
+    fn aborted(&self) -> bool {
+        self.shared.borrow().aborted()
     }
     fn hard_wait_handle(&self) -> Option<keyspace::snapshot_stream::HardWaitHandle> {
         self.shared.borrow().hard_wait_handle()
@@ -256,7 +292,10 @@ impl Server {
                 return;
             }
         }
-        if run.cancelled.get() || run.sink.borrow().failed() {
+        if run.cancelled.get()
+            || run.sink.borrow().failed()
+            || run.sink.borrow().aborted()
+        {
             for &db in &run.dbs {
                 self.store.db(db).expect("database index").abort_snapshot();
             }
@@ -293,7 +332,10 @@ impl Server {
                 let active = db.snapshot_step_slice_forced(started + slice, SLICE_BUCKETS, due);
                 run.traversal_ns += started.elapsed().as_nanos() as u64;
                 if !active {
-                    if run.cancelled.get() || run.sink.borrow().failed() {
+                    if run.cancelled.get()
+                        || run.sink.borrow().failed()
+                        || run.sink.borrow().aborted()
+                    {
                         for &db in &run.dbs {
                             self.store.db(db).expect("database index").abort_snapshot();
                         }
@@ -363,7 +405,7 @@ impl Server {
             if let Some(thread) = &run.thread {
                 return thread.is_aborted();
             }
-            run.cancelled.get() || run.sink.borrow().failed()
+            run.cancelled.get() || run.sink.borrow().failed() || run.sink.borrow().aborted()
         })
     }
     /// Called after FLUSHALL, FLUSHDB or SWAPDB with `snapshot_aborted()` as it was before:

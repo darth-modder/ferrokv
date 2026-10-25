@@ -1,0 +1,8 @@
+/home/gomputer-server/workspace/general/git/valkey-rust-project/engine-p1-1d5b/target-loom/release/deps/tracing_log-178d252c3582e672.d: /home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/tracing-log-0.2.0/src/lib.rs /home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/tracing-log-0.2.0/src/log_tracer.rs
+
+/home/gomputer-server/workspace/general/git/valkey-rust-project/engine-p1-1d5b/target-loom/release/deps/libtracing_log-178d252c3582e672.rlib: /home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/tracing-log-0.2.0/src/lib.rs /home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/tracing-log-0.2.0/src/log_tracer.rs
+
+/home/gomputer-server/workspace/general/git/valkey-rust-project/engine-p1-1d5b/target-loom/release/deps/libtracing_log-178d252c3582e672.rmeta: /home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/tracing-log-0.2.0/src/lib.rs /home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/tracing-log-0.2.0/src/log_tracer.rs
+
+/home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/tracing-log-0.2.0/src/lib.rs:
+/home/gomputer-server/workspace/general/git/valkey-rust-project/artifacts/p0-4/cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/tracing-log-0.2.0/src/log_tracer.rs:

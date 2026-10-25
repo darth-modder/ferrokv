@@ -235,11 +235,13 @@ pub(crate) unsafe fn attach_view(
     // Upper bound, computed here while the spine is copied (not under the sink lock): the
     // payload plus up to 32 framing bytes per node (container id, length prefixes and a
     // possible LZF header; the wire form is never larger than the uncompressed payload),
-    // plus the node-count prefix, the key and the head.
+    // plus the node-count prefix, the key and the head. The head allowance (+64) also
+    // covers the KSS length prefix and metadata, so the estimate is a true bound for an
+    // empty (`n == 0`) list in every format.
     let est = slot.spine().payload_bytes()
         + slot.spine().node_count() * 32
         + key.len()
-        + 32
+        + 64
         + if expire.is_some() { 9 } else { 0 };
     ql.set_view_tag(slot.tag());
     open.fetch_add(1, std::sync::atomic::Ordering::AcqRel);

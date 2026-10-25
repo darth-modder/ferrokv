@@ -756,32 +756,52 @@ impl ThreadControl {
             return self.record_view(guard, entry, db, epoch, role);
         }
         if bytes <= self.clone_max {
-            // Hard over-cap gate before taking the sink mutex: while an over-cap record is
-            // in flight, wait outside the sink lock (never holding it while blocked).
-            if let Some(hard_wait) = &self.hard_wait
-                && hard_wait.hard_blocked()
-                && !hard_wait.wait_not_hard_blocked()
-            {
-                self.request_abort();
-                return Recorded::Failed;
+            // Small path: `record_raw` is non-blocking (`Busy` while an over-cap
+            // record is in flight). Never wait while holding the sink mutex: drop the
+            // lock, wait with no lock held, and retry. A token holder needs this same
+            // mutex to enqueue, so parking here deadlocks BGSAVE (HIGH).
+            use crate::snapshot_stream::SinkRecord;
+            loop {
+                if self.is_aborted() {
+                    return Recorded::Failed;
+                }
+                let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+                if sink.failed() {
+                    drop(sink);
+                    self.request_abort();
+                    return Recorded::Failed; // the guard releases the claim
+                }
+                // SAFETY: as above (the claim is ours until `guard.finish`/`drop`).
+                let outcome = sink.record_raw(
+                    db,
+                    entry.key(),
+                    unsafe { entry.value_ref() },
+                    entry.expire(),
+                );
+                match outcome {
+                    SinkRecord::Admitted => {
+                        guard.finish(epoch, sink);
+                        return Recorded::ByCaller;
+                    }
+                    SinkRecord::Busy => {
+                        drop(sink);
+                        match &self.hard_wait {
+                            Some(hard_wait) if hard_wait.wait_not_hard_blocked() => continue,
+                            _ => {
+                                // No slot to wait on, or the snapshot failed/aborted:
+                                // a `Busy` here is a gate violation, never a retry.
+                                self.request_abort();
+                                return Recorded::Failed;
+                            }
+                        }
+                    }
+                    SinkRecord::Failed => {
+                        drop(sink);
+                        self.request_abort();
+                        return Recorded::Failed;
+                    }
+                }
             }
-            if self.is_aborted() {
-                return Recorded::Failed;
-            }
-            let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
-            if sink.failed() {
-                drop(sink);
-                self.request_abort();
-                return Recorded::Failed; // the guard releases the claim
-            }
-            sink.record_raw(
-                db,
-                entry.key(),
-                unsafe { entry.value_ref() },
-                entry.expire(),
-            );
-            guard.finish(epoch, sink);
-            return Recorded::ByCaller;
         }
         // Large-value path: acquire the over-cap slot only when the record could exceed
         // the cap (upper-bound estimate = value bytes plus framing). Records whose estimate

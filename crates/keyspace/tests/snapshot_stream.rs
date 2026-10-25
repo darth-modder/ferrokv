@@ -170,7 +170,13 @@ impl SnapshotSink for Collector {
     fn record(&mut self, record: Record) {
         self.records.borrow_mut().push(record);
     }
-    fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
+    fn record_raw(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        value: ValueRef<'_>,
+        expire: Option<i64>,
+    ) -> keyspace::snapshot_stream::SinkRecord {
         if matches!(&value, ValueRef::Moved(_)) {
             self.moved.set(self.moved.get() + 1);
         }
@@ -180,6 +186,7 @@ impl SnapshotSink for Collector {
             value: value.into_bytes(),
             expire,
         });
+        keyspace::snapshot_stream::SinkRecord::Admitted
     }
 }
 
@@ -195,14 +202,23 @@ impl SnapshotSink for CountingSink {
     fn record(&mut self, record: Record) {
         self.inner.record(record);
     }
-    fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
+    fn record_raw(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        value: ValueRef<'_>,
+        expire: Option<i64>,
+    ) -> keyspace::snapshot_stream::SinkRecord {
         if matches!(&value, ValueRef::Moved(_)) {
             self.moved.set(self.moved.get() + 1);
         }
-        self.inner.record_raw(db, key, value, expire);
+        self.inner.record_raw(db, key, value, expire)
     }
     fn backpressured(&self) -> bool {
         self.inner.backpressured()
+    }
+    fn aborted(&self) -> bool {
+        self.inner.aborted()
     }
     fn failed(&self) -> bool {
         self.inner.failed()

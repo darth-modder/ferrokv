@@ -409,7 +409,8 @@ impl SnapshotSink for DiscardSink {
         _key: &[u8],
         _value: keyspace::ValueRef<'_>,
         _expire: Option<i64>,
-    ) {
+    ) -> keyspace::snapshot_stream::SinkRecord {
+        keyspace::snapshot_stream::SinkRecord::Admitted
     }
 }
 type SnapshotOutput = (StreamHandle, Vec<u32>, PathBuf);

@@ -168,13 +168,20 @@ pub trait SnapshotSink {
     fn try_acquire_slot(&self) -> snapshot_stream::Acquire {
         snapshot_stream::Acquire::Failed
     }
-    fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
+    fn record_raw(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        value: ValueRef<'_>,
+        expire: Option<i64>,
+    ) -> snapshot_stream::SinkRecord {
         self.record(Record {
             db,
             key: key.to_vec(),
             value: value.into_bytes(),
             expire,
         });
+        snapshot_stream::SinkRecord::Admitted
     }
     fn backpressured(&self) -> bool {
         false
@@ -196,6 +203,12 @@ pub trait SnapshotSink {
     /// respect to the sink lock: setting the flag then notifying cannot block the aborter
     /// behind a reader holding the sink mutex.
     fn abort_sink(&self) {}
+    /// True once the snapshot was aborted (a writer failure, an over-cap admission
+    /// failure, or an explicit abort). Unlike `failed()`, which reports writer I/O
+    /// errors, this also covers aborts that carry no error.
+    fn aborted(&self) -> bool {
+        false
+    }
     /// Cloneable over-cap wait handle, if this sink has one. Lets a caller park or abort
     /// without holding any sink lock (the traversal thread's pre-encode gate).
     fn hard_wait_handle(&self) -> Option<crate::snapshot_stream::HardWaitHandle> {
@@ -516,6 +529,10 @@ impl Db {
             self.abort_snapshot();
             return;
         }
+        // `record_raw` never parks: on `Busy` the executor waits with no sink lock held
+        // (the default build has no sink mutex) and retries; the loop below cannot
+        // deadlock a token holder that needs no lock to enqueue.
+        let mut abort = false;
         if let Some(s) = &mut self.snapshot
             && entry.version() < s.epoch
         {
@@ -532,9 +549,58 @@ impl Db {
                 // handed to the sink on the next line.
                 unsafe { entry.value_ref() }
             });
-            s.sink
-                .record_raw(self.db_index, entry.key(), value, entry.expire());
-            entry.set_version(s.epoch);
+            // `record_raw` never parks: on `Busy` (the over-cap slot is held) wait with
+            // no sink lock held and retry. This runs on the executor without holding any
+            // sink mutex (the default build has none), so the wait cannot deadlock a
+            // token holder. Only objects can be `Busy`; strings/ints/moved values are
+            // buffering or a loud cap refusal, never a retry.
+            use snapshot_stream::SinkRecord;
+            if matches!(&value, ValueRef::Object(_)) {
+                // `ObjRef` is a borrow handle (`Copy`), so a `Busy` retry re-encodes
+                // without moving the original value.
+                let ValueRef::Object(obj) = value else {
+                    unreachable!("matched as an object above")
+                };
+                loop {
+                    match s.sink.record_raw(
+                        self.db_index,
+                        entry.key(),
+                        ValueRef::Object(obj),
+                        entry.expire(),
+                    ) {
+                        SinkRecord::Admitted => {
+                            entry.set_version(s.epoch);
+                            break;
+                        }
+                        SinkRecord::Busy => {
+                            if s.sink.wait_not_hard_blocked() {
+                                continue;
+                            }
+                            abort = true;
+                            break;
+                        }
+                        SinkRecord::Failed => {
+                            abort = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                match s.sink.record_raw(self.db_index, entry.key(), value, entry.expire()) {
+                    SinkRecord::Admitted => entry.set_version(s.epoch),
+                    SinkRecord::Busy => {
+                        debug_assert!(
+                            false,
+                            "only objects ever report Busy: strings buffer, moved values queue"
+                        );
+                        abort = true;
+                    }
+                    SinkRecord::Failed => abort = true,
+                }
+            }
+        }
+        if abort {
+            self.abort_snapshot();
         }
     }
     fn remove_entry(&mut self, key: &[u8]) -> bool {
@@ -1172,6 +1238,12 @@ impl Db {
         if s.finished {
             return false;
         }
+        // `Acquire::Failed` (and any abort) is terminal: the snapshot that reported it
+        // marked the sink, so terminate here instead of spinning on retries.
+        if s.sink.failed() || s.sink.aborted() {
+            self.abort_snapshot();
+            return false;
+        }
         // Hard over-cap gate before encoding each entry (never overridden): while an
         // over-cap record is in flight, leave the entry unvisited and return without
         // advancing, so the next tick retries after the writer releases the slot. Already
@@ -1236,18 +1308,34 @@ impl Db {
                             return true;
                         }
                         crate::snapshot_stream::Acquire::Failed => {
-                            // Writer failed/aborted: abort instead of retrying (no busy-spin).
+                            // Writer failed/aborted: mark the sink; the terminal check at
+                            // the top (and the budget/slice/finish loops) aborts the
+                            // snapshot instead of retrying (no busy-spin, no unbounded loop).
                             s.sink.abort_sink();
                             return true;
                         }
                     }
                 } else {
+                    // `record_raw` never parks: on `Busy` leave `e` unvisited and retry on
+                    // the next tick; on `Failed` mark the sink for the terminal abort.
                     // SAFETY: as above.
-                    s.sink
-                        .record_raw(self.db_index, e.key(), unsafe { e.value_ref() }, e.expire());
+                    match s.sink.record_raw(
+                        self.db_index,
+                        e.key(),
+                        unsafe { e.value_ref() },
+                        e.expire(),
+                    ) {
+                        crate::snapshot_stream::SinkRecord::Admitted => {
+                            e.set_version(s.epoch)
+                        }
+                        crate::snapshot_stream::SinkRecord::Busy => return true,
+                        crate::snapshot_stream::SinkRecord::Failed => {
+                            s.sink.abort_sink();
+                            return true;
+                        }
+                    }
                     // A small record's encode cannot exceed the cap (estimate fits and the
                     // estimate is an upper bound); if the sink failed, the next gate aborts.
-                    e.set_version(s.epoch);
                 }
             }
         }
@@ -1265,7 +1353,7 @@ impl Db {
                     return false;
                 };
                 (
-                    s.sink.failed(),
+                    s.sink.failed() || s.sink.aborted(),
                     s.sink.hard_blocked(),
                     s.sink.backpressured(),
                     s.finished,
@@ -1310,7 +1398,7 @@ impl Db {
             let Some(s) = &self.snapshot else {
                 return false;
             };
-            if s.sink.failed() {
+            if s.sink.failed() || s.sink.aborted() {
                 self.abort_snapshot();
                 return false;
             }
@@ -1347,7 +1435,11 @@ impl Db {
             .is_some_and(|s| s.sink.hard_blocked())
     }
     pub fn finish_snapshot(&mut self) -> Option<Box<dyn SnapshotSink>> {
-        if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.sink.failed() || s.sink.aborted())
+        {
             return Some(self.abort_snapshot().expect("active snapshot"));
         }
         // Never park the event loop: while the over-cap slot is busy the snapshot stays
@@ -1360,6 +1452,15 @@ impl Db {
             return None;
         }
         loop {
+            // `Acquire::Failed` is terminal: a step that marked the sink must abort the
+            // snapshot here instead of spinning on retries.
+            if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.sink.failed() || s.sink.aborted())
+            {
+                return Some(self.abort_snapshot().expect("active snapshot"));
+            }
             if self
                 .snapshot
                 .as_ref()
@@ -1374,7 +1475,11 @@ impl Db {
         // The final drain can trip the hard cap (or the writer can fail) partway through.
         // Re-check after the drain so a failed snapshot is aborted, never committed over a
         // good dump.
-        if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.sink.failed() || s.sink.aborted())
+        {
             return Some(self.abort_snapshot().expect("active snapshot"));
         }
         // The last record may have filled the slot: do not park, retry next tick.
@@ -1645,7 +1750,13 @@ mod thread_snapshot_tests {
         fn record(&mut self, record: Record) {
             self.records.lock().unwrap().push(record);
         }
-        fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
+        fn record_raw(
+            &mut self,
+            db: u32,
+            key: &[u8],
+            value: ValueRef<'_>,
+            expire: Option<i64>,
+        ) -> snapshot_stream::SinkRecord {
             self.entered.send(()).unwrap();
             self.release.recv().unwrap();
             self.records.lock().unwrap().push(Record {
@@ -1654,6 +1765,7 @@ mod thread_snapshot_tests {
                 value: value.into_bytes(),
                 expire,
             });
+            snapshot_stream::SinkRecord::Admitted
         }
     }
 
