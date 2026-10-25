@@ -1995,8 +1995,7 @@ fn write_hook_gates_over_cap_strings_on_the_slot() {
     let mut counts = [(0, 0); 16];
     counts[0] = (6, 0);
     let path = artifact_path("write-hook-over-cap-gate");
-    let (sink, handle) =
-        writer_rdb_with_cap(&path, 1 << 20, 1024, counts, None).expect("writer");
+    let (sink, handle) = writer_rdb_with_cap(&path, 1 << 20, 1024, counts, None).expect("writer");
     handle.test_hold_writer(true);
     db.start_snapshot(sink);
     // Admit exactly one over-cap record, then the gate must hold: it stays queued
@@ -2043,12 +2042,28 @@ fn write_hook_gates_over_cap_strings_on_the_slot() {
     // At most one over-cap record was ever encoded-but-unwritten: two 8 KiB records
     // at once would peak at twice the value.
     let peak = handle.over_cap_bytes_peak();
-    assert!(peak < 12_000, "peak over-cap bytes {peak} exceeds one record");
-    handle.wait().expect("dump with hooked over-cap strings commits");
+    assert!(
+        peak < 12_000,
+        "peak over-cap bytes {peak} exceeds one record"
+    );
+    handle
+        .wait()
+        .expect("dump with hooked over-cap strings commits");
     let bytes = std::fs::read(&path).expect("dump bytes");
     let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
-    for key in [b"o1".to_vec(), b"o2".to_vec(), b"d1".to_vec(), b"d2".to_vec(), b"e1".to_vec(), b"e2".to_vec()] {
-        assert!(contains(&key), "key {} is in the dump", String::from_utf8_lossy(&key));
+    for key in [
+        b"o1".to_vec(),
+        b"o2".to_vec(),
+        b"d1".to_vec(),
+        b"d2".to_vec(),
+        b"e1".to_vec(),
+        b"e2".to_vec(),
+    ] {
+        assert!(
+            contains(&key),
+            "key {} is in the dump",
+            String::from_utf8_lossy(&key)
+        );
     }
     // Pre-images, not the replacements: whichever key the first slice visited was
     // recorded by the traversal, the rest by the hook; replacements are skipped.
@@ -2066,7 +2081,10 @@ fn write_hook_gates_over_cap_strings_on_the_slot() {
             String::from_utf8_lossy(marker)
         );
     }
-    for marker in [b"NEW-O1-MARKER-1001".as_slice(), b"NEW-O2-MARKER-1002".as_slice()] {
+    for marker in [
+        b"NEW-O1-MARKER-1001".as_slice(),
+        b"NEW-O2-MARKER-1002".as_slice(),
+    ] {
         assert!(
             !contains(marker),
             "replacement {} must not be in the dump",
@@ -2092,18 +2110,14 @@ fn finish_snapshot_after_failed_steps_reports_failure_without_panicking() {
     let mut counts = [(0, 0); 16];
     counts[0] = (2, 0);
     let path = artifact_path("finish-after-failed-steps");
-    let (sink, handle) =
-        writer_rdb_with_cap(&path, 1 << 20, 1024, counts, None).expect("writer");
+    let (sink, handle) = writer_rdb_with_cap(&path, 1 << 20, 1024, counts, None).expect("writer");
     db.start_snapshot(sink);
     handle.test_fail_writer();
     // The crate's own traversal idiom: steps mark the terminal sink and stop.
     while db.snapshot_step() {}
     // The budget and slice variants mark, not take, either.
     assert!(!db.snapshot_step_budget(Duration::from_secs(1)));
-    assert!(!db.snapshot_step_slice(
-        std::time::Instant::now() + Duration::from_secs(1),
-        4
-    ));
+    assert!(!db.snapshot_step_slice(std::time::Instant::now() + Duration::from_secs(1), 4));
     let sink = db.finish_snapshot();
     let mut sink = sink.expect("finish reports the failed snapshot");
     assert!(sink.failed() || sink.aborted(), "failure is reported");

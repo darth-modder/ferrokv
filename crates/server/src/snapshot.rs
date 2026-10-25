@@ -566,10 +566,7 @@ mod tests {
         // L-1: `backpressured` includes the held over-cap slot while
         // `reader_backpressured` excludes it; both must forward the inner sink (the
         // trait defaults would report `false` and `backpressured()` respectively).
-        assert_eq!(
-            probe.backpressured(),
-            probe_shared.borrow().backpressured()
-        );
+        assert_eq!(probe.backpressured(), probe_shared.borrow().backpressured());
         assert!(probe.backpressured(), "held slot backpressures the writer");
         assert_eq!(
             probe.reader_backpressured(),
