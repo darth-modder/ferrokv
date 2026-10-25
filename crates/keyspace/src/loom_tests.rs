@@ -1573,20 +1573,34 @@ fn loom_view_writer_races_drop_unshare_orphan() {
 // ---------------------------------------------------------------------------------------
 // Over-cap slot token (fix round 4). Models `Shared::try_acquire_slot` / `OverCapSlot::drop`
 // with the queue mutex held for the release+notify, and every wait as a 10 ms timeout loop
-// that re-checks the predicate, `failed` and `aborted`. RED `overcap_notify_outside_lock`
-// notifies without holding the queue lock and uses an untimed wait: the wakeup slips
-// between the predicate test and the wait and loom deadlocks.
+// that re-checks the predicate, `failed` and `aborted`.
+//
+// Two single-variable REDs (fix round 5):
+// - `overcap_notify_outside_lock` changes only the lock: the release notifies without
+//   holding the queue lock. The waiter can miss the wakeup between its predicate test
+//   and its wait; loom never fires timeouts (`wait_timeout` is an untimed wait there),
+//   so nothing rescues it and loom reports a deadlock.
+// - `overcap_untimed_wait` changes only the timeout: every wait becomes a single poll
+//   (a zero timeout with no re-check loop) instead of parking. A waiter that arrives
+//   while the slot is held gives up instead of acquiring, so the "second producer
+//   acquires" assertion fails. (A plain untimed wait could not fail under loom: with
+//   the lock ordering intact nothing is ever missed, and loom ignores durations, so
+//   the timeout would be unobservable. Poll-once is the only timeout-only change loom
+//   can see.)
 // ---------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 struct OFault {
     notify_outside_lock: bool,
+    untimed_wait: bool,
 }
 
 impl OFault {
     fn from_env() -> Self {
+        let fault = std::env::var("LOOM_FAULT").unwrap_or_default();
         Self {
-            notify_outside_lock: std::env::var("LOOM_FAULT").unwrap_or_default()
-                == "overcap_notify_outside_lock",
+            notify_outside_lock: fault == "overcap_notify_outside_lock",
+            untimed_wait: fault == "overcap_untimed_wait",
         }
     }
 }
@@ -1665,8 +1679,17 @@ impl OShared {
         }
     }
 
-    /// Green: 10 ms timeout loop that re-checks predicate/failed/aborted. RED: untimed wait.
+    /// Green: 10 ms timeout loop that re-checks predicate/failed/aborted. RED
+    /// (`untimed_wait`): a single poll with no re-check loop — the waiter gives up
+    /// instead of parking, so a waiter that arrives while the slot is held never
+    /// acquires it.
     fn wait_not_blocked(&self) -> bool {
+        if self.fault.untimed_wait {
+            if self.is_failed() || self.aborted.load(Ordering::Acquire) {
+                return false;
+            }
+            return self.over_cap.load(Ordering::Acquire) == 0;
+        }
         let mut guard = self.queue.lock().unwrap();
         loop {
             if self.is_failed() || self.aborted.load(Ordering::Acquire) {
@@ -1675,15 +1698,11 @@ impl OShared {
             if self.over_cap.load(Ordering::Acquire) == 0 {
                 return true;
             }
-            if self.fault.notify_outside_lock {
-                guard = self.wake.wait(guard).unwrap();
-            } else {
-                let timed = self
-                    .wake
-                    .wait_timeout(guard, std::time::Duration::from_millis(10))
-                    .unwrap();
-                guard = timed.0;
-            }
+            let timed = self
+                .wake
+                .wait_timeout(guard, std::time::Duration::from_millis(10))
+                .unwrap();
+            guard = timed.0;
         }
     }
 
@@ -1714,11 +1733,7 @@ fn overcap_model(f: impl Fn(Arc<OShared>) + Sync + Send + 'static) {
     let fault = OFault::from_env();
     let mut builder = Builder::new();
     builder.preemption_bound = Some(3);
-    builder.check(move || {
-        f(OShared::new(OFault {
-            notify_outside_lock: fault.notify_outside_lock,
-        }))
-    });
+    builder.check(move || f(OShared::new(fault)));
 }
 
 /// Producer acquires, hands the token to the writer via the queue, the writer drops it;
@@ -1761,16 +1776,18 @@ fn loom_over_cap_token_no_lost_wakeup_exclusive_release() {
                     if q.is_some() {
                         break q.take();
                     }
-                    // Timeout loop so a missed notify still makes progress (green).
-                    if shared.fault.notify_outside_lock {
-                        q = shared.wcv.wait(q).unwrap();
-                    } else {
-                        let timed = shared
-                            .wcv
-                            .wait_timeout(q, std::time::Duration::from_millis(10))
-                            .unwrap();
-                        q = timed.0;
+                    if shared.fault.untimed_wait {
+                        // RED: poll once instead of parking (zero timeout, no retry):
+                        // the writer gives up while the token is still with the
+                        // producer, so the hand-off assertion below fails.
+                        break None;
                     }
+                    // Timeout loop so a missed notify still makes progress (green).
+                    let timed = shared
+                        .wcv
+                        .wait_timeout(q, std::time::Duration::from_millis(10))
+                        .unwrap();
+                    q = timed.0;
                     if shared.is_failed() || shared.aborted.load(Ordering::Acquire) {
                         return;
                     }
@@ -1781,10 +1798,12 @@ fn loom_over_cap_token_no_lost_wakeup_exclusive_release() {
         };
         // Main is a second producer: it must wait while the first token is in flight and
         // acquire only after the writer drops it.
+        let mut main_acquired = false;
         loop {
             match shared.try_acquire() {
                 1 => {
                     shared.release_token();
+                    main_acquired = true;
                     break;
                 }
                 0 => {
@@ -1797,6 +1816,10 @@ fn loom_over_cap_token_no_lost_wakeup_exclusive_release() {
         }
         producer.join().unwrap();
         writer.join().unwrap();
+        assert!(
+            main_acquired,
+            "the second producer must eventually acquire the slot"
+        );
         assert_eq!(
             shared.over_cap.load(Ordering::Acquire),
             0,
@@ -1817,6 +1840,44 @@ fn loom_over_cap_token_no_lost_wakeup_exclusive_release() {
         assert!(
             !shared.wait_not_blocked(),
             "failure wakes the waiter with failure"
+        );
+    });
+}
+
+/// A holder drops its token when an abort lands (RAII on the abort path, like
+/// `discard_queued` dropping queued chunks): the slot is always released, never more
+/// than one holder, on every interleaving.
+#[test]
+fn loom_over_cap_abort_drops_token() {
+    overcap_model(|shared| {
+        // Holder: acquires the free slot, then drops it once the abort is visible.
+        let holder = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                if shared.try_acquire() == 1 {
+                    while !shared.aborted.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    shared.release_token();
+                }
+            })
+        };
+        // Wait until the holder owns the slot (it always acquires: nothing aborts or
+        // fails before this point), then abort.
+        while shared.holders.load(Ordering::Acquire) == 0 {
+            thread::yield_now();
+        }
+        shared.abort_sink();
+        holder.join().unwrap();
+        assert_eq!(
+            shared.over_cap.load(Ordering::Acquire),
+            0,
+            "the aborted token is released"
+        );
+        assert_eq!(
+            shared.holders.load(Ordering::Acquire),
+            0,
+            "no holder remains after abort"
         );
     });
 }
