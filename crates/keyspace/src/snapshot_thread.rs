@@ -567,8 +567,17 @@ impl ThreadControl {
         let refused = sink.record_streamed(Box::new(view));
         drop(sink);
         match refused {
-            Ok(()) => Recorded::ByCaller,
-            Err(view) => {
+            // This is the RDB branch, which never reports `Busy` (a view holds no
+            // encoded bytes and takes no slot); a `Busy` here aborts loudly rather
+            // than parking under the sink lock or dropping the view silently.
+            crate::snapshot_stream::StreamedStatus::Admitted => Recorded::ByCaller,
+            crate::snapshot_stream::StreamedStatus::Busy(view) => {
+                debug_assert!(false, "RDB streamed views never report Busy");
+                drop(view);
+                self.request_abort();
+                Recorded::Failed
+            }
+            crate::snapshot_stream::StreamedStatus::Failed(view) => {
                 drop(view);
                 self.request_abort();
                 Recorded::Failed

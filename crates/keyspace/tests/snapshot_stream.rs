@@ -1378,7 +1378,10 @@ fn streamed_records_are_framed_in_order_and_all_written_before_the_trailer() {
     });
     handle.test_hold_writer(true);
     for record in [a, b, c] {
-        assert!(sink.record_streamed(Box::new(record)).is_ok());
+        assert!(matches!(
+            sink.record_streamed(Box::new(record)),
+            keyspace::snapshot_stream::StreamedStatus::Admitted
+        ));
     }
     sink.record(Record {
         db: 0,
@@ -1435,7 +1438,10 @@ fn a_queued_view_charges_back_pressure_but_no_memory() {
     assert!(!sink.backpressured());
     let mut fake = Fake::new(b"huge", vec![vec![9; 1000]], &drops);
     fake.est = 600 << 20; // the estimate of a 600 MB value, far above the 512 MiB cap
-    assert!(sink.record_streamed(Box::new(fake)).is_ok());
+    assert!(matches!(
+        sink.record_streamed(Box::new(fake)),
+        keyspace::snapshot_stream::StreamedStatus::Admitted
+    ));
     assert!(
         sink.backpressured(),
         "the view's estimate holds the reader back"
@@ -1487,8 +1493,14 @@ fn an_abort_stops_the_writer_between_pieces_and_drops_every_view() {
     held.est = 300;
     let emitted = Arc::clone(&held.emitted);
     let queued = Fake::new(b"queued", vec![vec![4; 10]], &drops);
-    assert!(sink.record_streamed(Box::new(held)).is_ok());
-    assert!(sink.record_streamed(Box::new(queued)).is_ok());
+    assert!(matches!(
+        sink.record_streamed(Box::new(held)),
+        keyspace::snapshot_stream::StreamedStatus::Admitted
+    ));
+    assert!(matches!(
+        sink.record_streamed(Box::new(queued)),
+        keyspace::snapshot_stream::StreamedStatus::Admitted
+    ));
     wait_until("the writer is inside the first record", || {
         emitted.load(Ordering::SeqCst) == 1
     });
@@ -1526,7 +1538,10 @@ fn an_abort_releases_a_writer_held_inside_a_view() {
     handle.test_hold_in_view(true);
     let fake = Fake::new(b"k", vec![vec![1; 100], vec![2; 100]], &drops);
     let emitted = Arc::clone(&fake.emitted);
-    assert!(sink.record_streamed(Box::new(fake)).is_ok());
+    assert!(matches!(
+        sink.record_streamed(Box::new(fake)),
+        keyspace::snapshot_stream::StreamedStatus::Admitted
+    ));
     wait_until("first piece written", || {
         emitted.load(Ordering::SeqCst) == 1
     });
@@ -1558,7 +1573,10 @@ fn an_aborted_view_writes_no_head_and_leaves_no_temp() {
     let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(1, 0), None).expect("writer");
     handle.test_hold_writer(true);
     let fake = Fake::new(b"aborted-head", vec![vec![9; 100]], &drops);
-    assert!(sink.record_streamed(Box::new(fake)).is_ok());
+    assert!(matches!(
+        sink.record_streamed(Box::new(fake)),
+        keyspace::snapshot_stream::StreamedStatus::Admitted
+    ));
     sink.finish(false);
     handle.test_hold_writer(false);
     let (outcome, written) = handle.wait_counted();
@@ -1615,10 +1633,12 @@ fn a_failing_streamed_body_is_not_committed() {
     let path = artifact_path("streamed-body-fail-kss");
     let (mut sink, handle) = writer_with_cap(&path, 1 << 20, 16 << 10).expect("writer");
     assert!(
-        sink.record_streamed(Box::new(Failing {
-            drops: Arc::clone(&drops)
-        }))
-        .is_err(),
+        matches!(
+            sink.record_streamed(Box::new(Failing {
+                drops: Arc::clone(&drops)
+            })),
+            keyspace::snapshot_stream::StreamedStatus::Failed(_)
+        ),
         "a failing body must not be committed"
     );
     assert!(handle.failed(), "the snapshot fails");
@@ -1629,13 +1649,12 @@ fn a_failing_streamed_body_is_not_committed() {
     // Default fallback (VecSink): the same, with nothing recorded.
     let drops = Arc::new(AtomicUsize::new(0));
     let mut vec_sink = keyspace::VecSink(Vec::new());
-    assert!(
-        vec_sink
-            .record_streamed(Box::new(Failing {
-                drops: Arc::clone(&drops)
-            }))
-            .is_err()
-    );
+    assert!(matches!(
+        vec_sink.record_streamed(Box::new(Failing {
+            drops: Arc::clone(&drops)
+        })),
+        keyspace::snapshot_stream::StreamedStatus::Failed(_)
+    ));
     assert!(vec_sink.0.is_empty(), "no truncated record may be kept");
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
@@ -1681,13 +1700,13 @@ fn a_panicking_view_releases_its_estimate() {
     let drops = Arc::new(AtomicUsize::new(0));
     let path = artifact_path("streamed-panic-est");
     let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(1, 0), None).expect("writer");
-    assert!(
+    assert!(matches!(
         sink.record_streamed(Box::new(Panicker {
             est: 1000,
             drops: Arc::clone(&drops)
-        }))
-        .is_ok()
-    );
+        })),
+        keyspace::snapshot_stream::StreamedStatus::Admitted
+    ));
     assert_eq!(handle.test_view_estimate(), 1000);
     sink.finish(true);
     wait_until("panic releases the estimate", || {
@@ -1713,7 +1732,10 @@ fn a_writer_failure_inside_a_view_drops_it() {
     handle.test_hold_in_view(true);
     let fake = Fake::new(b"k", vec![vec![1; 100], vec![2; 100]], &drops);
     let emitted = Arc::clone(&fake.emitted);
-    assert!(sink.record_streamed(Box::new(fake)).is_ok());
+    assert!(matches!(
+        sink.record_streamed(Box::new(fake)),
+        keyspace::snapshot_stream::StreamedStatus::Admitted
+    ));
     wait_until("first piece written", || {
         emitted.load(Ordering::SeqCst) == 1
     });
@@ -1721,8 +1743,10 @@ fn a_writer_failure_inside_a_view_drops_it() {
     assert!(handle.wait().is_err());
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert!(
-        sink.record_streamed(Box::new(Fake::new(b"late", vec![], &drops)))
-            .is_err(),
+        matches!(
+            sink.record_streamed(Box::new(Fake::new(b"late", vec![], &drops))),
+            keyspace::snapshot_stream::StreamedStatus::Failed(_)
+        ),
         "a failed sink gives the record back"
     );
     assert_eq!(drops.load(Ordering::SeqCst), 2);
@@ -2116,6 +2140,45 @@ fn aborted_sink_refuses_commit_on_finish_true() {
     assert!(handle.wait().is_err(), "aborted snapshot reports the abort");
     assert!(!path.exists(), "no partial dump is left behind");
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    let _ = std::fs::remove_file(path);
+}
+
+/// L-5: a direct KSS `record_streamed` reports a held slot as retryable `Busy` and a
+/// dead sink as terminal `Failed`, not the same `Err`. The writer distinguishes them
+/// the way `record_raw` callers do: wait with no lock held, then retry on `Busy`.
+#[test]
+fn kss_record_streamed_distinguishes_busy_from_failed() {
+    use keyspace::snapshot_stream::StreamedStatus;
+    let _guard = serial();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let path = artifact_path("streamed-busy-vs-failed");
+    let (mut sink, handle) = writer_with_cap(&path, 1 << 20, 1024).expect("writer");
+    // Hold the slot directly: an over-cap record is retryable, and the sink is fine.
+    let slot = match sink.try_acquire_slot() {
+        Acquire::Got(s) => s,
+        Acquire::Busy | Acquire::Failed => panic!("slot must be free"),
+    };
+    let mut big = Fake::new(b"big", vec![vec![1; 10]], &drops);
+    big.est = 2048;
+    match sink.record_streamed(Box::new(big)) {
+        StreamedStatus::Busy(record) => {
+            assert_eq!(record.key(), b"big", "Busy gives the record back untouched");
+        }
+        StreamedStatus::Admitted => panic!("slot is held: must not admit"),
+        StreamedStatus::Failed(_) => panic!("slot held is retryable, not terminal"),
+    }
+    assert!(!sink.failed());
+    drop(slot);
+    // After an abort the same record is terminal.
+    sink.abort_sink();
+    let mut big = Fake::new(b"big", vec![vec![1; 10]], &drops);
+    big.est = 2048;
+    assert!(matches!(
+        sink.record_streamed(Box::new(big)),
+        StreamedStatus::Failed(_)
+    ));
+    sink.finish(false);
+    assert!(handle.wait().is_err());
     let _ = std::fs::remove_file(path);
 }
 

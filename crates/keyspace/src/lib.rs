@@ -105,12 +105,15 @@ pub trait StreamedRecord: Send {
 pub trait SnapshotSink {
     fn record(&mut self, record: Record);
     /// Appends a record whose body is written in pieces later, by the sink's writer. O(1) in the
-    /// record size. `Err` gives the record back untouched (the sink is finished or failed), so
-    /// the caller frees it outside the sink lock. The default encodes it at once.
+    /// record size. A record that was not admitted comes back, so the caller frees it outside
+    /// the sink lock: `Busy` (the over-cap slot is held: wait with no sink lock held, then
+    /// retry) or `Failed` (the sink is finished, failed or aborted: abort, never retry).
+    /// The default encodes it at once.
     fn record_streamed(
         &mut self,
         record: Box<dyn StreamedRecord>,
-    ) -> Result<(), Box<dyn StreamedRecord>> {
+    ) -> snapshot_stream::StreamedStatus {
+        use snapshot_stream::StreamedStatus;
         let format = self.blob_format();
         let mut body_error: Option<String> = None;
         let encoded = snapshot_stream::encode_object_record(
@@ -129,10 +132,10 @@ pub trait SnapshotSink {
         );
         // A streamed body that failed must not be committed as a truncated record.
         if body_error.is_some() {
-            return Err(record);
+            return StreamedStatus::Failed(record);
         }
         self.record_encoded(record.db(), record.key(), record.expire(), encoded, None);
-        Ok(())
+        StreamedStatus::Admitted
     }
     /// The format of buffers this sink accepts in [`SnapshotSink::record_encoded`].
     fn blob_format(&self) -> BlobFormat {

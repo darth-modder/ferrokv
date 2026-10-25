@@ -88,7 +88,7 @@ impl SnapshotSink for DbSink {
     fn record_streamed(
         &mut self,
         record: Box<dyn keyspace::StreamedRecord>,
-    ) -> Result<(), Box<dyn keyspace::StreamedRecord>> {
+    ) -> keyspace::snapshot_stream::StreamedStatus {
         self.shared.borrow_mut().record_streamed(record)
     }
     fn blob_format(&self) -> keyspace::BlobFormat {
@@ -593,7 +593,10 @@ mod tests {
             keyspace::snapshot_stream::SinkRecord::Admitted
         );
         assert!(
-            probe.record_streamed(Box::new(DummyStreamed)).is_ok(),
+            matches!(
+                probe.record_streamed(Box::new(DummyStreamed)),
+                keyspace::snapshot_stream::StreamedStatus::Admitted
+            ),
             "streamed record admitted"
         );
         // `abort_sink`/`aborted` forward too, and the parked waiter wakes as a failure.

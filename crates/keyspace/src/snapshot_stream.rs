@@ -651,6 +651,17 @@ pub enum SinkRecord {
     Failed,
 }
 
+/// Outcome of [`SnapshotSink::record_streamed`](crate::SnapshotSink::record_streamed):
+/// like [`SinkRecord`], but the record comes back when it was not admitted, so the
+/// caller can tell a retryable `Busy` (the over-cap slot is held: wait with no sink
+/// lock held, then retry) from a terminal `Failed` (abort, never retry). Sink methods
+/// never park.
+pub enum StreamedStatus {
+    Admitted,
+    Busy(Box<dyn StreamedRecord>),
+    Failed(Box<dyn StreamedRecord>),
+}
+
 /// Cloneable wait/abort handle for the over-cap slot. Lets the traversal thread park on
 /// `Shared::wake` and lets `request_abort` wake it without taking the sink mutex: the
 /// handle owns its own `Arc<Shared>`, so neither side holds the sink lock while waiting
@@ -1010,17 +1021,16 @@ impl SnapshotSink for StreamSink {
             self.shared.records.fetch_add(1, Ordering::Relaxed);
         }
     }
-    fn record_streamed(
-        &mut self,
-        record: Box<dyn StreamedRecord>,
-    ) -> Result<(), Box<dyn StreamedRecord>> {
+    fn record_streamed(&mut self, record: Box<dyn StreamedRecord>) -> StreamedStatus {
         if self.completed || self.failed() {
-            return Err(record);
+            return StreamedStatus::Failed(record);
         }
         // The writer streams RDB bodies; the KSS record needs its length up front.
-        // Same over-cap gate as the encoded path, but non-blocking (`Err` means
-        // Busy-or-Failed): the encode below holds only `&mut`, and the thread build
-        // bypasses this branch in `emit_view`, which waits outside the sink lock.
+        // Same over-cap gate as the encoded path, but non-blocking: `Busy` means the
+        // slot is held (drop any sink lock, wait with no lock held, then retry),
+        // `Failed` means the sink failed or was aborted (abort, never retry). The
+        // encode below holds only `&mut`, and the thread build bypasses this branch
+        // in `emit_view`, which waits outside the sink lock.
         // Sink methods never park while a caller may hold the sink mutex.
         if !matches!(self.format, StreamFormat::Rdb { .. }) {
             let est = record.estimated_bytes();
@@ -1028,10 +1038,11 @@ impl SnapshotSink for StreamSink {
             if est > self.shared.hard_cap {
                 match self.shared.try_acquire_slot() {
                     Acquire::Got(s) => slot = Some(s),
-                    Acquire::Busy | Acquire::Failed => return Err(record),
+                    Acquire::Busy => return StreamedStatus::Busy(record),
+                    Acquire::Failed => return StreamedStatus::Failed(record),
                 }
             } else if self.shared.hard_blocked() {
-                return Err(record);
+                return StreamedStatus::Busy(record);
             }
             let format = self.blob_format();
             let mut body_error: Option<String> = None;
@@ -1049,7 +1060,7 @@ impl SnapshotSink for StreamSink {
             if let Some(msg) = body_error {
                 drop(slot);
                 self.shared.fail(msg);
-                return Err(record);
+                return StreamedStatus::Failed(record);
             }
             if encoded.len() <= self.shared.hard_cap {
                 drop(slot);
@@ -1060,7 +1071,7 @@ impl SnapshotSink for StreamSink {
                 // loudly instead of parking.
                 self.record_encoded(record.db(), record.key(), record.expire(), encoded, slot);
             }
-            return Ok(());
+            return StreamedStatus::Admitted;
         }
         self.select_db(record.db());
         self.flush_pending();
@@ -1068,7 +1079,7 @@ impl SnapshotSink for StreamSink {
         if self.shared.enqueue(Chunk::View { record, est }) {
             self.shared.records.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(())
+        StreamedStatus::Admitted
     }
     fn record_raw(
         &mut self,
