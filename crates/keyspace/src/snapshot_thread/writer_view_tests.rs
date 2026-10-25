@@ -955,3 +955,114 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
     let _ = std::fs::remove_dir_all(&v1dir);
     let _ = std::fs::remove_dir_all(&v2dir);
 }
+
+/// CRITICAL regression: a large-but-not-over-cap value (above `clone_max`, below the hard
+/// cap) must not reserve the over-cap slot. Old code reserved for every value above
+/// `clone_max` and never released on the `len <= hard_cap` branch, hanging BGSAVE. Uses a
+/// 1 MiB string plus several small keys (tiny sizes under Miri) through the production
+/// `record_entry` path; the snapshot completes and the slot is free afterwards.
+// port of valkey-9.1.2 rdb.c:rdbSaveKeyValuePair (large string record)
+#[test]
+fn miri_two_thread_large_value_below_cap_completes_and_frees_the_slot() {
+    let _cfg = Config::set(-2, 0);
+    let buffer0 = category_bytes(Category::SnapshotBuffer);
+    let (big_len, small_count, hard_cap, clone_max) = if cfg!(miri) {
+        (1024usize, 3usize, 4096usize, 256usize)
+    } else {
+        (1 << 20, 5usize, 512 << 20, 64 << 10)
+    };
+    let mut db = Db::new();
+    db.set(b"big", &vec![b'v'; big_len], None);
+    for i in 0..small_count {
+        let k = format!("k{i}");
+        db.set(k.as_bytes(), b"x", None);
+    }
+    let path = artifact("large-below-cap");
+    let mut counts = [(0, 0); 16];
+    counts[0] = (1 + small_count, 0);
+    let (sink, handle) =
+        writer_rdb_thread_capped(&path, 1 << 20, hard_cap, counts, None).expect("writer");
+    let control = ThreadControl::with_clone_max(sink, clone_max);
+    let view = db.start_thread_snapshot(control.clone());
+    let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // Bounded wait: the old leak hung here forever.
+    let start = std::time::Instant::now();
+    while !reader.is_scan_done() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 30 } else { 60 }),
+            "BGSAVE with a large-but-fitting value hung (CRITICAL leak)"
+        );
+        std::thread::yield_now();
+    }
+    db.end_thread_snapshot();
+    reader.stop();
+    reader.join().expect("snapshot completes");
+    assert!(
+        !handle.hard_blocked(),
+        "the over-cap slot must be free after a fitting record"
+    );
+    assert_eq!(
+        handle.over_cap_bytes_peak(),
+        0,
+        "no over-cap bytes were ever admitted"
+    );
+    assert_eq!(
+        handle.recorded_keys(),
+        1 + small_count,
+        "all keys recorded"
+    );
+    handle.wait().expect("dump commits");
+    drop(db);
+    assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
+    let _ = std::fs::remove_file(path);
+}
+
+/// Writer failure while the reader waits for the over-cap slot: the reader stops promptly
+/// (no busy-spin) and the snapshot reports failure. The old reserve loop treated `false`
+/// as a CAS loss and retried forever; `Acquire::Failed` now aborts immediately.
+#[test]
+fn miri_two_thread_writer_failure_during_pending_acquire_fails_promptly() {
+    let _cfg = Config::set(-2, 0);
+    let buffer0 = category_bytes(Category::SnapshotBuffer);
+    let mut db = Db::new();
+    let big_value = vec![b'v'; if cfg!(miri) { 512 } else { 8192 }];
+    db.set(b"big", &big_value, None);
+    let path = artifact("pending-acquire-fails");
+    let (sink, handle) =
+        writer_rdb_thread_capped(&path, 1 << 20, 32, counts(), None).expect("writer");
+    handle.test_hold_writer(true);
+    let control = ThreadControl::with_clone_max(sink, 1024);
+    // Hold the slot with a first over-cap record.
+    {
+        let mut sink_guard = control.sink.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = match sink_guard.try_acquire_slot() {
+            crate::snapshot_stream::Acquire::Got(s) => Some(s),
+            _ => panic!("slot must be free"),
+        };
+        sink_guard.record_encoded(0, b"first", None, vec![7u8; 64], slot);
+        assert!(sink_guard.hard_blocked());
+    }
+    let view = db.start_thread_snapshot(control.clone());
+    let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // Let the reader reach its pending acquire (blocked on the held slot).
+    std::thread::sleep(std::time::Duration::from_millis(if cfg!(miri) {
+        50
+    } else {
+        200
+    }));
+    // Fail the writer while the reader waits: it must stop, not spin.
+    handle.test_fail_writer();
+    let start = std::time::Instant::now();
+    reader.stop();
+    let joined = reader.join();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(20),
+        "reader spun on writer failure instead of failing"
+    );
+    assert!(joined.is_err(), "snapshot must report failure");
+    assert!(handle.failed(), "writer failure is visible");
+    db.abort_thread_snapshot();
+    drop(db);
+    assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
+    let _ = std::fs::remove_file(path);
+}

@@ -846,6 +846,16 @@ mod tests {
     }
 
     #[test]
+    fn info_reports_snapshot_hardcap_blocked_ticks_exactly_once() {
+        let info = Server::new().info_persistence();
+        let n = info.matches("snapshot_hardcap_blocked_ticks:").count();
+        assert_eq!(
+            n, 1,
+            "snapshot_hardcap_blocked_ticks must appear exactly once, got {n} in {info}"
+        );
+    }
+
+    #[test]
     fn info_reports_snapshot_uncharged_retired_peak_bytes() {
         let info = Server::new().info_persistence();
         assert!(

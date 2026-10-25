@@ -1569,3 +1569,252 @@ fn loom_view_writer_races_drop_unshare_orphan() {
         w.assert_all_freed();
     });
 }
+
+// ---------------------------------------------------------------------------------------
+// Over-cap slot token (fix round 4). Models `Shared::try_acquire_slot` / `OverCapSlot::drop`
+// with the queue mutex held for the release+notify, and every wait as a 10 ms timeout loop
+// that re-checks the predicate, `failed` and `aborted`. RED `overcap_notify_outside_lock`
+// notifies without holding the queue lock and uses an untimed wait: the wakeup slips
+// between the predicate test and the wait and loom deadlocks.
+// ---------------------------------------------------------------------------------------
+
+struct OFault {
+    notify_outside_lock: bool,
+}
+
+impl OFault {
+    fn from_env() -> Self {
+        Self {
+            notify_outside_lock: std::env::var("LOOM_FAULT").unwrap_or_default()
+                == "overcap_notify_outside_lock",
+        }
+    }
+}
+
+struct OShared {
+    queue: Mutex<()>,
+    wake: loom::sync::Condvar,
+    /// Token hand-off from producer to writer: `Some` means a token is queued.
+    queued: Mutex<Option<()>>,
+    wcv: loom::sync::Condvar,
+    over_cap: AtomicUsize,
+    failed: AtomicBool,
+    aborted: AtomicBool,
+    /// Holders currently owning the slot (0 or 1): more than one is a gate violation.
+    holders: AtomicUsize,
+    fault: OFault,
+}
+
+impl OShared {
+    fn new(fault: OFault) -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(()),
+            wake: loom::sync::Condvar::new(),
+            queued: Mutex::new(None),
+            wcv: loom::sync::Condvar::new(),
+            over_cap: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+            aborted: AtomicBool::new(false),
+            holders: AtomicUsize::new(0),
+            fault,
+        })
+    }
+
+    fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// Green: non-blocking CAS; `Failed` when failed/aborted, `Busy` otherwise.
+    /// Returns 1 for Got (caller becomes the holder), 0 for Busy, -1 for Failed.
+    fn try_acquire(&self) -> i8 {
+        if self.is_failed() || self.aborted.load(Ordering::Acquire) {
+            return -1;
+        }
+        match self
+            .over_cap
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                let prev = self.holders.fetch_add(1, Ordering::AcqRel);
+                assert_eq!(prev, 0, "never more than one holder");
+                1
+            }
+            Err(_) => {
+                if self.is_failed() || self.aborted.load(Ordering::Acquire) {
+                    -1
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    fn release_token(&self) {
+        let prev = self.holders.fetch_sub(1, Ordering::AcqRel);
+        assert_eq!(prev, 1, "the slot is always released exactly once");
+        if self.fault.notify_outside_lock {
+            // RED: predicate change + notify without the queue lock; the waiter can miss it.
+            self.over_cap.fetch_sub(1, Ordering::Release);
+            self.wake.notify_all();
+        } else {
+            // Green: release while holding the queue mutex, then notify there.
+            let guard = self.queue.lock().unwrap();
+            self.over_cap.fetch_sub(1, Ordering::Release);
+            self.wake.notify_all();
+            drop(guard);
+        }
+    }
+
+    /// Green: 10 ms timeout loop that re-checks predicate/failed/aborted. RED: untimed wait.
+    fn wait_not_blocked(&self) -> bool {
+        let mut guard = self.queue.lock().unwrap();
+        loop {
+            if self.is_failed() || self.aborted.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.over_cap.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            if self.fault.notify_outside_lock {
+                guard = self.wake.wait(guard).unwrap();
+            } else {
+                let timed = self
+                    .wake
+                    .wait_timeout(guard, std::time::Duration::from_millis(10))
+                    .unwrap();
+                guard = timed.0;
+            }
+        }
+    }
+
+    fn abort_sink(&self) {
+        self.aborted.store(true, Ordering::Release);
+        if self.fault.notify_outside_lock {
+            self.wake.notify_all();
+        } else {
+            let guard = self.queue.lock().unwrap();
+            self.wake.notify_all();
+            drop(guard);
+        }
+    }
+
+    fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+        if self.fault.notify_outside_lock {
+            self.wake.notify_all();
+        } else {
+            let guard = self.queue.lock().unwrap();
+            self.wake.notify_all();
+            drop(guard);
+        }
+    }
+}
+
+fn overcap_model(f: impl Fn(Arc<OShared>) + Sync + Send + 'static) {
+    let fault = OFault::from_env();
+    let mut builder = Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(move || f(OShared::new(OFault {
+        notify_outside_lock: fault.notify_outside_lock,
+    })));
+}
+
+/// Producer acquires, hands the token to the writer via the queue, the writer drops it;
+/// a second producer waits and must wake when the token drops. No lost wakeup, the slot
+/// is always released, never more than one holder. Abort/fail wakes waiters as Failed.
+#[test]
+fn loom_over_cap_token_no_lost_wakeup_exclusive_release() {
+    overcap_model(|shared| {
+        // Producer: acquire, hand the token to the writer, done.
+        let producer = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                let got = loop {
+                    match shared.try_acquire() {
+                        1 => break true,
+                        0 => {
+                            if !shared.wait_not_blocked() {
+                                return;
+                            }
+                        }
+                        _ => return,
+                    }
+                };
+                assert!(got, "producer must acquire");
+                // Hand-off: queue the token for the writer and wake it.
+                {
+                    let mut q = shared.queued.lock().unwrap();
+                    assert!(q.is_none(), "at most one token queued");
+                    *q = Some(());
+                }
+                shared.wcv.notify_one();
+            })
+        };
+        // Writer: waits for the queued token, drops it (releases the slot).
+        let writer = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                let token = loop {
+                    let mut q = shared.queued.lock().unwrap();
+                    if q.is_some() {
+                        break q.take();
+                    }
+                    // Timeout loop so a missed notify still makes progress (green).
+                    if shared.fault.notify_outside_lock {
+                        q = shared.wcv.wait(q).unwrap();
+                    } else {
+                        let timed = shared
+                            .wcv
+                            .wait_timeout(q, std::time::Duration::from_millis(10))
+                            .unwrap();
+                        q = timed.0;
+                    }
+                    if shared.is_failed() || shared.aborted.load(Ordering::Acquire) {
+                        return;
+                    }
+                };
+                assert!(token.is_some(), "writer must get the token");
+                shared.release_token();
+            })
+        };
+        // Main is a second producer: it must wait while the first token is in flight and
+        // acquire only after the writer drops it.
+        loop {
+            match shared.try_acquire() {
+                1 => {
+                    shared.release_token();
+                    break;
+                }
+                0 => {
+                    if !shared.wait_not_blocked() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        producer.join().unwrap();
+        writer.join().unwrap();
+        assert_eq!(
+            shared.over_cap.load(Ordering::Acquire),
+            0,
+            "the slot is always released"
+        );
+        assert_eq!(
+            shared.holders.load(Ordering::Acquire),
+            0,
+            "no holder remains"
+        );
+        // Abort/fail path: a waiter observes Failed promptly instead of spinning.
+        shared.abort_sink();
+        assert!(
+            !shared.wait_not_blocked(),
+            "abort wakes the waiter with failure"
+        );
+        shared.fail();
+        assert!(
+            !shared.wait_not_blocked(),
+            "failure wakes the waiter with failure"
+        );
+    });
+}
