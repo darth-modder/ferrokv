@@ -292,10 +292,7 @@ impl Server {
                 return;
             }
         }
-        if run.cancelled.get()
-            || run.sink.borrow().failed()
-            || run.sink.borrow().aborted()
-        {
+        if run.cancelled.get() || run.sink.borrow().failed() || run.sink.borrow().aborted() {
             for &db in &run.dbs {
                 self.store.db(db).expect("database index").abort_snapshot();
             }
@@ -589,7 +586,9 @@ mod tests {
         probe_shared.borrow_mut().finish(false);
         drop(probe_shared);
         drop(probe_cancelled);
-        probe_handle.wait().expect_err("aborted probe writer reports the abort");
+        probe_handle
+            .wait()
+            .expect_err("aborted probe writer reports the abort");
         let _ = std::fs::remove_file(&probe_path);
 
         // Production path: one over-cap string and one over-cap object through the

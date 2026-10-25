@@ -586,7 +586,10 @@ impl Db {
                     }
                 }
             } else {
-                match s.sink.record_raw(self.db_index, entry.key(), value, entry.expire()) {
+                match s
+                    .sink
+                    .record_raw(self.db_index, entry.key(), value, entry.expire())
+                {
                     SinkRecord::Admitted => entry.set_version(s.epoch),
                     SinkRecord::Busy => {
                         debug_assert!(
@@ -1325,9 +1328,7 @@ impl Db {
                         unsafe { e.value_ref() },
                         e.expire(),
                     ) {
-                        crate::snapshot_stream::SinkRecord::Admitted => {
-                            e.set_version(s.epoch)
-                        }
+                        crate::snapshot_stream::SinkRecord::Admitted => e.set_version(s.epoch),
                         crate::snapshot_stream::SinkRecord::Busy => return true,
                         crate::snapshot_stream::SinkRecord::Failed => {
                             s.sink.abort_sink();

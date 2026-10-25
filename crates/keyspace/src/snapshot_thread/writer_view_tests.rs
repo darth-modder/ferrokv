@@ -1091,7 +1091,12 @@ fn miri_two_thread_small_object_record_entry_holds_no_sink_mutex_while_waiting()
     // Small lists: far below `clone_max`, so `record_entry` takes the small path and
     // calls `record_raw` with the sink mutex held.
     for i in 0..3 {
-        push_all(&mut db, format!("s{i}").as_bytes(), &[b"x".to_vec()], End::Tail);
+        push_all(
+            &mut db,
+            format!("s{i}").as_bytes(),
+            &[b"x".to_vec()],
+            End::Tail,
+        );
     }
     // Collect the entry pointers up front (no reader will run, so nothing can claim
     // them before the helper thread does).
@@ -1127,8 +1132,7 @@ fn miri_two_thread_small_object_record_entry_holds_no_sink_mutex_while_waiting()
     let helper_control = control.clone();
     let helper = std::thread::spawn(move || {
         for SendEntry(entry) in entries {
-            let recorded =
-                helper_control.record_entry(entry, view_db, view_epoch, Role::Executor);
+            let recorded = helper_control.record_entry(entry, view_db, view_epoch, Role::Executor);
             assert!(
                 recorded != Recorded::Failed,
                 "the helper must record, not fail"
@@ -1186,11 +1190,7 @@ fn miri_two_thread_small_object_record_entry_holds_no_sink_mutex_while_waiting()
         !handle.hard_blocked(),
         "the slot is free after the small records"
     );
-    assert_eq!(
-        handle.recorded_keys(),
-        3,
-        "all small objects are recorded"
-    );
+    assert_eq!(handle.recorded_keys(), 3, "all small objects are recorded");
     handle.wait().expect("dump commits");
     drop(db);
     assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
@@ -1210,8 +1210,7 @@ fn plain_sink_emit_view_uses_record_streamed_not_kss_encode() {
         }
     }
     let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let control =
-        ThreadControl::with_clone_max(Box::new(SharedRecords(records.clone())), 4096);
+    let control = ThreadControl::with_clone_max(Box::new(SharedRecords(records.clone())), 4096);
     let mut db = Db::new();
     // A real quicklist (a listpack has no view spine): force the conversion, then grow it.
     let mut w = db.list_create(b"big");
@@ -1383,7 +1382,11 @@ fn miri_two_thread_kss_over_cap_emit_view_admits_through_slot() {
     );
     assert_eq!(control.open_views(), 0, "a view slot is still open");
     drop(db);
-    assert_eq!(qlist::orphan_bytes(), orphans0, "orphan bytes did not return");
+    assert_eq!(
+        qlist::orphan_bytes(),
+        orphans0,
+        "orphan bytes did not return"
+    );
     assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
     let (created, freed) = qlist::orphan_totals();
     assert_eq!(created - totals0.0, freed - totals0.1, "orphans leaked");
