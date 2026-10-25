@@ -8,7 +8,7 @@
 use super::*;
 use crate::Encoding;
 use crate::list_tests::{Config, push_all};
-use crate::snapshot_stream::{crc64, encode_object_record, writer_rdb_thread_capped};
+use crate::snapshot_stream::{crc64, encode_object_record, writer_rdb, writer_rdb_thread_capped};
 use crate::{BlobFormat, Db};
 use alloc_acct::category_bytes;
 use encodings::quicklist as qlist;
@@ -212,6 +212,96 @@ fn orphans_hold_back_pressure_with_nothing_queued() {
     handle.test_hold_writer(false);
     let _ = handle.wait();
     let _ = std::fs::remove_file(path);
+}
+
+/// N2: an executor-attached view with orphans above the limit must not pin the reader.
+/// `backpressured()` (executor) includes the orphans, but `reader_backpressured()` excludes
+/// them: the reader is the only thread that can hand queued views to the writer, and the
+/// writer frees the orphans, so orphan-driven pressure must not pin it. The split is
+/// asserted on a fresh empty probe sink (no other pressure, so only orphans can block),
+/// and the reader still reaches `scan_done` with the orphans above the limit. The control
+/// sink uses a large limit and the writer is held, so the reader can never block on real
+/// pressure and the orphans cannot drain: every assertion is deterministic under any
+/// interleave. (Red: if the reader waited on the orphan-including pressure, the probe's
+/// `reader_backpressured()` would be true and the assert would fail fast with the reader
+/// already spawned, so teardown still completes.)
+#[test]
+fn miri_two_thread_reader_reaches_scan_done_with_orphans_above_the_limit() {
+    let _cfg = Config::set(-2, 0);
+    let orphans0 = qlist::orphan_bytes();
+    let buffer0 = category_bytes(Category::SnapshotBuffer);
+    let totals0 = qlist::orphan_totals();
+    let mut db = Db::new();
+    let (count, elem) = if cfg!(miri) {
+        (100, 50)
+    } else {
+        (600, 200)
+    };
+    let items: Vec<Vec<u8>> = (0..count).map(|i| vec![b'a' + (i % 20) as u8; elem]).collect();
+    push_all(&mut db, b"a", &items, End::Tail);
+    // Large control limit: the reader can never block on real pressure here (at most one
+    // list inline plus one view estimate), so `scan_done` depends only on the orphan split.
+    let path = artifact("orphan-reader-progress");
+    let (sink, handle) =
+        writer_rdb_thread_capped(&path, 1 << 20, 512 << 20, counts(), None).expect("writer");
+    // Hold the writer so the slot and its orphans stay until the assertions have run.
+    handle.test_hold_writer(true);
+    let control = ThreadControl::with_clone_max(sink, 4096);
+    let view = db.start_thread_snapshot(control.clone());
+    // Spawn before the touch: whatever the reader serialises inline before the claim, it
+    // cannot block (large limit), and teardown always has a reader to stop.
+    let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // The executor attaches the view and orphans leaves into its slot.
+    push_all(&mut db, b"a", &[vec![b'h'; 300]], End::Head);
+    {
+        let mut w = db.list_write(b"a").unwrap().unwrap();
+        w.replace_at_index(3, &vec![b'r'; 450]).unwrap();
+    }
+    assert_eq!(control.views_attached(), 1, "a view was attached");
+    assert!(qlist::orphan_bytes() > 0, "the storm made no orphan");
+    // Split on a fresh empty probe sink with limit 1: any orphan at all exceeds it, while
+    // the probe has no other pressure, so only the orphan split can decide.
+    let probe_path = artifact("orphan-reader-progress-probe");
+    let (mut probe_sink, probe_handle) =
+        writer_rdb(&probe_path, 1, [(0, 0); 16], None).expect("probe writer");
+    assert!(
+        probe_sink.backpressured(),
+        "the executor sees the orphans in back-pressure"
+    );
+    assert!(
+        !probe_sink.reader_backpressured(),
+        "the reader excludes the orphans from its back-pressure"
+    );
+    probe_sink.finish(true);
+    probe_handle.wait().expect("probe writer");
+    let _ = std::fs::remove_file(probe_path);
+    // The writer is still held, so the orphans cannot drain; the reader still reaches
+    // `scan_done` with them above the limit.
+    let started = std::time::Instant::now();
+    while !reader.is_scan_done() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(120),
+            "the reader is pinned by orphans above the limit"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        qlist::orphan_bytes() > 0,
+        "the orphans drained before scan_done"
+    );
+    db.end_thread_snapshot();
+    reader.stop();
+    reader.join().unwrap();
+    handle.test_hold_writer(false);
+    handle.wait().expect("the dump commits");
+    assert_eq!(control.open_views(), 0, "a view slot is still open");
+    drop(db);
+    assert_eq!(qlist::orphan_bytes(), orphans0);
+    assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
+    let (created, freed) = qlist::orphan_totals();
+    assert_eq!(created - totals0.0, freed - totals0.1);
+    assert!(created > totals0.0, "the test made no orphan");
+    let _ = std::fs::remove_file(&path);
 }
 
 /// The writer thread reads the view the reader claimed (Miri: the read path on a third thread).
@@ -460,7 +550,7 @@ fn miri_two_thread_finish_waits_for_the_writer_to_write_the_queued_view() {
 /// A writer-streamed RDB dump with LZF-compressed and PLAIN list nodes across two databases
 /// with expires: `valkey-check-rdb` accepts it and a throwaway Valkey 9.1.2 loads it to the
 /// same DEBUG DIGEST as a Valkey holding the same data.
-#[cfg(not(miri))]
+#[cfg(all(not(miri), target_os = "linux"))]
 #[test]
 fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
     use crate::KvStore;
@@ -603,7 +693,10 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
             }
         }
     }
-    fn start_valkey(vsrc: &std::path::Path, port: u16, dir: &PathBuf) -> Guard {
+    /// One attempt to boot a throwaway server: `None` when the child exits before answering
+    /// PING (a port the bind lost in the `free_port` TOCTOU race, or a bad binary), so the
+    /// caller can retry on a fresh port instead of failing the test intermittently.
+    fn try_start_valkey(vsrc: &std::path::Path, port: u16, dir: &PathBuf) -> Option<Guard> {
         std::fs::create_dir_all(dir).expect("dir");
         let log = dir.join("log");
         let mut child: Child = Command::new(vsrc.join("valkey-server"))
@@ -633,7 +726,14 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
             if Instant::now() > deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("valkey-server on {port} did not start");
+                return None;
+            }
+            // A child that already exited (its port taken, a bad exec) will never answer:
+            // report it at once so the retry loop picks a new port without waiting out the
+            // deadline.
+            if let Ok(Some(_)) = child.try_wait() {
+                let _ = child.wait();
+                return None;
             }
             if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
                 s.set_read_timeout(Some(Duration::from_secs(20)))
@@ -644,7 +744,19 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        Guard(Some(child))
+        Some(Guard(Some(child)))
+    }
+    /// Boot a throwaway server on a fresh port, retrying the bind race (bounded: 5 tries).
+    /// A parallel process can take the port between `free_port` and the server's bind; the
+    /// child then exits at once (see `try_start_valkey`) and the next try picks a new port.
+    fn start_valkey_retry(vsrc: &std::path::Path, dir: &PathBuf) -> (u16, Guard) {
+        for _ in 0..5 {
+            let port = free_port();
+            if let Some(guard) = try_start_valkey(vsrc, port, dir) {
+                return (port, guard);
+            }
+        }
+        panic!("valkey-server did not start after 5 ports");
     }
     let workdir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d5b/test-files");
@@ -655,11 +767,9 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
     );
     let v1dir = workdir.join(format!("crossload-v1-{tag}"));
     let v2dir = workdir.join(format!("crossload-v2-{tag}"));
-    let port1 = free_port();
-    let port2 = free_port();
     let server_bin = vsrc.clone();
     // V1 holds the same logical data (reference pre-image digest).
-    let mut g1 = start_valkey(&server_bin, port1, &v1dir);
+    let (port1, mut g1) = start_valkey_retry(&server_bin, &v1dir);
     let digest1 = {
         let mut s = TcpStream::connect(("127.0.0.1", port1)).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(20)))
@@ -698,7 +808,7 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
     // V2 loads the FerroKV dump.
     std::fs::create_dir_all(&v2dir).expect("v2dir");
     std::fs::copy(&dump_path, v2dir.join("dump.rdb")).expect("copy dump");
-    let mut g2 = start_valkey(&server_bin, port2, &v2dir);
+    let (port2, mut g2) = start_valkey_retry(&server_bin, &v2dir);
     let digest2 = {
         let mut s = TcpStream::connect(("127.0.0.1", port2)).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(20)))

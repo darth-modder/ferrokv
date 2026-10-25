@@ -1094,6 +1094,10 @@ impl VWorld {
                 !self.leaves[leaf].freed.load(Ordering::Acquire),
                 "the view reads a freed leaf"
             );
+            // SAFETY: `data` is the loom model's `UnsafeCell` for a shared leaf. The two
+            // asserts above are the model's soundness checks for this read (the slot is still
+            // open and the leaf is not freed, exactly when the real writer may read between
+            // two abort checks), and loom runs the closure atomically under its scheduler.
             rec.push(self.leaves[leaf].data.with(|p| unsafe { *p }));
         }
         if !self.fault.abort_checked_once {
