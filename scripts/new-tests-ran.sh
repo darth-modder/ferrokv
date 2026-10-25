@@ -212,6 +212,27 @@ tests=(
   miri_two_thread_move_across_dbs_during_a_snapshot_racing_reader
   miri_two_thread_view_storm_lzf_depth_1_fill_4
   miri_two_thread_view_storm_lzf_depth_1_fill_4_executor_claims
+  embedded_type5_layout_matches_valkey
+  embedded_with_expiry_uses_type8
+  large_value_uses_ptr_layout
+  no_change_returns_same_entry
+  string_ref_layout
+  update_in_place_rule_and_expiry_toggle
+  add_find_delete_sizes
+  forced_chain_compacts_on_pop
+  freeze_stops_rehash_shrink_and_compaction
+  incremental_find_matches_find
+  iterators_agree_with_scan
+  mem_usage_counts_tables_and_children
+  random_entries_are_members
+  scan_covers_every_entry
+  siphash_matches_reference_vectors
+  two_phase_insert_pop_and_replace
+  hashtable_diff_random_ops
+  hashtable_scan_sequences_match
+  hashtable_fuzz_1m_ops
+  entry_layouts_and_updates_match_c
+  entry_string_ref_matches_c
 )
 rc=0
 : > "$out"
