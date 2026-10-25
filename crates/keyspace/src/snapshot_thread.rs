@@ -690,9 +690,7 @@ impl ThreadControl {
         drop(value);
         let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         if sink.failed() || self.is_aborted() {
-            if reserved
-                && let Some(hard_wait) = &self.hard_wait
-            {
+            if reserved && let Some(hard_wait) = &self.hard_wait {
                 hard_wait.cancel_over_cap_reservation();
             }
             drop(sink);
@@ -700,7 +698,8 @@ impl ThreadControl {
             return Recorded::Failed;
         }
         sink.record_encoded(db, entry.key(), entry.expire(), encoded);
-        if sink.failed() && reserved
+        if sink.failed()
+            && reserved
             && let Some(hard_wait) = &self.hard_wait
         {
             hard_wait.cancel_over_cap_reservation();

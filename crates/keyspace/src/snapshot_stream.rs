@@ -382,13 +382,9 @@ impl Shared {
         if self.is_failed() || self.aborted.load(Ordering::Acquire) {
             return false;
         }
-        match self
-            .over_cap
+        self.over_cap
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => true,
-            Err(_) => false,
-        }
+            .is_ok()
     }
     /// Releases a reservation taken by `reserve_over_cap_for_encode` when the encode never
     /// reached the queue (failure/abort between reserve and enqueue).

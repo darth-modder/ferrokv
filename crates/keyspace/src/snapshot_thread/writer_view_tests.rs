@@ -376,11 +376,11 @@ fn miri_two_thread_hard_blocked_reader_holds_no_sink_mutex_and_aborts_promptly()
     {
         let mut sink_guard = control.sink.lock().unwrap_or_else(|e| e.into_inner());
         sink_guard.record_encoded(0, b"first", None, vec![7u8; 64]);
-        assert!(!sink_guard.failed(), "the first over-cap record is admitted");
         assert!(
-            sink_guard.hard_blocked(),
-            "over_cap != 0 must hard-block"
+            !sink_guard.failed(),
+            "the first over-cap record is admitted"
         );
+        assert!(sink_guard.hard_blocked(), "over_cap != 0 must hard-block");
     }
     assert!(handle.hard_blocked(), "the handle sees the held slot");
     let view = db.start_thread_snapshot(control.clone());
@@ -416,10 +416,16 @@ fn miri_two_thread_hard_blocked_reader_holds_no_sink_mutex_and_aborts_promptly()
     aborter.join().unwrap();
     db.abort_thread_snapshot();
     reader.stop();
-    assert!(reader.join().is_err(), "an aborted snapshot reports an error");
+    assert!(
+        reader.join().is_err(),
+        "an aborted snapshot reports an error"
+    );
     drop(_writer_guard);
     handle.test_hold_writer(false);
-    assert!(handle.wait().is_err(), "an aborted snapshot reports an error");
+    assert!(
+        handle.wait().is_err(),
+        "an aborted snapshot reports an error"
+    );
     drop(db);
     assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
     let _ = std::fs::remove_file(path);

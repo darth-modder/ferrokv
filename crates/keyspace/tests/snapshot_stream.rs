@@ -1732,37 +1732,37 @@ fn three_over_cap_records_commit_with_one_in_flight() {
     // `Shared::wake` outside the sink lock, then encode and enqueue once the slot frees.
     // This is what `Db::snapshot_step_slice_forced`/`finish_snapshot` do; the test drives
     // the sink directly so the high-water mark is observable.
-    let gate_aware = |sink: Arc<Mutex<Box<dyn SnapshotSink + Send>>>, key: &'static [u8], len: usize| {
-        loop {
-            let waiter = {
-                let guard = sink.lock().unwrap();
-                if guard.failed() {
-                    return;
-                }
-                guard.hard_wait_handle()
-            };
-            match waiter {
-                Some(h) if h.hard_blocked() => {
-                    if !h.wait_not_hard_blocked() {
+    let gate_aware =
+        |sink: Arc<Mutex<Box<dyn SnapshotSink + Send>>>, key: &'static [u8], len: usize| {
+            loop {
+                let waiter = {
+                    let guard = sink.lock().unwrap();
+                    if guard.failed() {
                         return;
                     }
+                    guard.hard_wait_handle()
+                };
+                match waiter {
+                    Some(h) if h.hard_blocked() => {
+                        if !h.wait_not_hard_blocked() {
+                            return;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                // Slot free: allocate only now, so no second big buffer exists while blocked.
+                let buf = vec![7u8; len];
+                let mut guard = sink.lock().unwrap();
+                if guard.failed() || guard.hard_blocked() {
                     continue;
                 }
-                _ => {}
+                guard.record_encoded(0, key, None, buf);
+                return;
             }
-            // Slot free: allocate only now, so no second big buffer exists while blocked.
-            let buf = vec![7u8; len];
-            let mut guard = sink.lock().unwrap();
-            if guard.failed() || guard.hard_blocked() {
-                continue;
-            }
-            guard.record_encoded(0, key, None, buf);
-            return;
-        }
-    };
+        };
     let (sink2, sink3) = (Arc::clone(&sink), Arc::clone(&sink));
-    let second =
-        std::thread::spawn(move || gate_aware(sink2, b"b", big_len));
+    let second = std::thread::spawn(move || gate_aware(sink2, b"b", big_len));
     let third = std::thread::spawn(move || gate_aware(sink3, b"c", big_len));
     // Slow-writer high-water mark with the progress floor due: a `due` slice must return
     // promptly without encoding while hard-blocked (M2), so queued bytes never reach two
@@ -1793,7 +1793,9 @@ fn three_over_cap_records_commit_with_one_in_flight() {
         handle.over_cap_bytes_peak()
     );
     handle.test_hold_writer(false);
-    second.join().expect("second admitted after the first is written");
+    second
+        .join()
+        .expect("second admitted after the first is written");
     third.join().expect("third admitted after the slot frees");
     assert!(
         handle.over_cap_bytes_peak() < big_len * 2,
@@ -1828,7 +1830,8 @@ fn hard_gate_blocks_due_slice_without_encoding() {
     let mut counts = [(0, 0); 16];
     counts[0] = (2, 0);
     let path = artifact_path("hard-gate-due");
-    let (sink, handle) = writer_rdb_with_cap(&path, 1 << 20, 16 << 10, counts, None).expect("writer");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 1 << 20, 16 << 10, counts, None).expect("writer");
     handle.test_hold_writer(true);
     db.start_snapshot(sink);
     // Admit the first over-cap record via one forced slice, then the gate must hold.
@@ -2016,29 +2019,31 @@ fn miri_two_thread_over_cap_wait_admits_one_at_a_time() {
     // Gate-aware waiter: waits before allocating, so no second 64 B buffer exists while
     // blocked; admitted only after the writer releases the slot.
     let sink2 = Arc::clone(&sink);
-    let waiter = std::thread::spawn(move || loop {
-        let waiter = {
-            let guard = sink2.lock().unwrap();
-            if guard.failed() {
-                return;
-            }
-            guard.hard_wait_handle()
-        };
-        match waiter {
-            Some(h) if h.hard_blocked() => {
-                if !h.wait_not_hard_blocked() {
+    let waiter = std::thread::spawn(move || {
+        loop {
+            let waiter = {
+                let guard = sink2.lock().unwrap();
+                if guard.failed() {
                     return;
                 }
+                guard.hard_wait_handle()
+            };
+            match waiter {
+                Some(h) if h.hard_blocked() => {
+                    if !h.wait_not_hard_blocked() {
+                        return;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let mut guard = sink2.lock().unwrap();
+            if guard.failed() || guard.hard_blocked() {
                 continue;
             }
-            _ => {}
+            guard.record_encoded(0, b"b", None, vec![7u8; 64]);
+            return;
         }
-        let mut guard = sink2.lock().unwrap();
-        if guard.failed() || guard.hard_blocked() {
-            continue;
-        }
-        guard.record_encoded(0, b"b", None, vec![7u8; 64]);
-        return;
     });
     let started = std::time::Instant::now();
     while started.elapsed() < Duration::from_millis(200) {
