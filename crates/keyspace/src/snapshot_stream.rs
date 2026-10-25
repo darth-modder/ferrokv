@@ -2090,7 +2090,18 @@ mod streamed_head_tests {
     /// abort check).
     #[test]
     fn an_aborted_view_writes_no_head() {
-        let dir = std::env::temp_dir().join(format!("ferro-abort-head-{}", std::process::id()));
+        // Unique per call and per Miri seed: the many-seeds mode runs each seed as a
+        // separate interpreter in one host process, so statics restart at 0 in every
+        // seed and only the clock tells them apart.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "ferro-abort-head-{}-{n}-{nanos}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("dir");
         let file_path = dir.join("out.bin");
         let file = File::options()

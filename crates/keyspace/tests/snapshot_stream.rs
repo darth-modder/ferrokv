@@ -56,7 +56,16 @@ fn key(i: u32) -> Vec<u8> {
 fn artifact_path(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p0-5b/test-files");
     std::fs::create_dir_all(&dir).expect("create test artifact directory");
-    dir.join(format!("{name}-{}.bin", std::process::id()))
+    // Unique per call and per Miri seed: the many-seeds mode runs each seed as a separate
+    // interpreter in one host process, so statics restart at 0 in every seed and only the
+    // clock tells them apart.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let n = format!("{n}-{nanos}");
+    dir.join(format!("{name}-{}-{n}.bin", std::process::id()))
 }
 
 #[test]

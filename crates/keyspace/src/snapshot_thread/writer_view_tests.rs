@@ -889,11 +889,15 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
     }
     let workdir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d5b/test-files");
-    let tag = format!(
-        "{}-{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    );
+    // Unique per call and per Miri seed: the many-seeds mode runs each seed as a separate
+    // interpreter in one host process, so statics restart at 0 in every seed and only the
+    // clock tells them apart (`Instant::now().elapsed()` is ~0 for every seed).
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tag = format!("{}-{n}-{nanos}", std::process::id());
     let v1dir = workdir.join(format!("crossload-v1-{tag}"));
     let v2dir = workdir.join(format!("crossload-v2-{tag}"));
     let server_bin = vsrc.clone();
