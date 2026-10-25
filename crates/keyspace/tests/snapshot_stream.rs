@@ -1683,27 +1683,34 @@ fn a_writer_failure_inside_a_view_drops_it() {
 }
 
 /// The hard cap bounds what accumulates, not one finished record: a single encoded record far
-/// above the cap (the scheme-C path of a 600 MB list) is admitted alone, and a second
-/// over-cap record waits for the writer to release the slot instead of failing, so a dump
-/// the writer is still draining commits (red: before the one-in-flight bound both records
-/// were admitted; the interim fix failed the second instead of waiting for it).
+/// above the cap (the scheme-C path of a 600 MB list) is admitted alone, and further
+/// over-cap records wait for the writer to release the slot instead of failing, so a dump
+/// the writer is still draining commits with three big records and at most one over-cap
+/// record in flight (red: before the one-in-flight bound both records were admitted; the
+/// interim fix failed the second instead of waiting for it).
 #[cfg(feature = "snapshot-thread")]
 #[test]
 fn a_second_over_cap_record_waits_for_the_first_instead_of_failing() {
     let _guard = serial();
     let before = category_bytes(Category::SnapshotBuffer);
     let path = artifact_path("record-above-cap-waits");
+    // Tiny under Miri (the `--test snapshot_stream` gate also runs under Miri).
+    let (cap, big_len) = if cfg!(miri) {
+        (64usize, 256usize)
+    } else {
+        (16 << 10, 200 << 10)
+    };
     let (sink, handle) = keyspace::snapshot_stream::writer_rdb_thread_capped(
         &path,
         1 << 20,
-        16 << 10,
-        counts_for(2, 0),
+        cap,
+        counts_for(3, 0),
         None,
     )
     .expect("writer");
     handle.test_hold_writer(true);
     let sink = Arc::new(Mutex::new(sink));
-    let big = vec![7u8; 200 << 10];
+    let big = vec![7u8; big_len];
     sink.lock()
         .unwrap()
         .record_encoded(0, b"a", None, big.clone());
@@ -1711,42 +1718,62 @@ fn a_second_over_cap_record_waits_for_the_first_instead_of_failing() {
         !handle.failed(),
         "the first record above the cap is admitted"
     );
-    assert!(handle.queued_bytes() >= 200 << 10);
-    // The second record waits while the first is still queued: it must neither fail the
-    // snapshot nor be admitted (accumulation stays bounded to one over-cap record).
-    let sink2 = Arc::clone(&sink);
+    assert!(handle.queued_bytes() >= big_len);
+    // N1 executor-side back-pressure: one over-cap record in flight holds the executor
+    // back even though the queued bytes are far below the limit, so the next big record
+    // is not even encoded (no second 600 MB buffer) until the writer releases the slot.
+    assert!(
+        sink.lock().unwrap().backpressured(),
+        "over_cap != 0 must hold the executor back"
+    );
+    // The second and third records wait while the first is still queued: they must neither
+    // fail the snapshot nor be admitted (accumulation stays bounded to one over-cap record).
+    let (sink2, sink3) = (Arc::clone(&sink), Arc::clone(&sink));
     let second = std::thread::spawn(move || {
-        sink2
+        sink2.lock().unwrap().record_encoded(0, b"b", None, big);
+    });
+    // The third must also wait: with the slot still held, `backpressured()` (which sees
+    // `over_cap != 0`) holds the executor back before it even encodes.
+    let big3 = vec![7u8; big_len];
+    let third = std::thread::spawn(move || {
+        sink3
             .lock()
             .unwrap()
-            .record_encoded(0, b"b", None, vec![7u8; 200 << 10]);
+            .record_encoded(0, b"c", None, big3);
     });
     let mut peak = 0usize;
     let started = std::time::Instant::now();
     while started.elapsed() < Duration::from_millis(500) {
         assert!(
             !handle.failed(),
-            "a waiting second record must not trip the cap"
+            "waiting over-cap records must not trip the cap"
         );
         peak = peak.max(handle.queued_bytes());
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        !second.is_finished(),
-        "the second record waits while the first is queued"
+        !second.is_finished() || !third.is_finished(),
+        "waiting records stay queued while the first is held"
     );
     assert!(
-        peak < 300 << 10,
+        peak < big_len * 2,
         "only one over-cap record is queued while waiting, got {peak}"
     );
     handle.test_hold_writer(false);
     second
         .join()
         .expect("second admitted after the first is written");
+    third.join().expect("third admitted after the slot frees");
+    assert_eq!(
+        handle.over_cap_peak(),
+        1,
+        "at most one over-cap record is ever in flight"
+    );
+    assert_eq!(handle.recorded_keys(), 3, "all three records are counted");
     sink.lock().unwrap().finish(true);
-    handle.wait().expect("both over-cap records commit");
+    handle.wait().expect("all three over-cap records commit");
     let bytes = std::fs::read(&path).expect("bytes");
-    assert!(bytes.len() >= 400 << 10, "both records are in the dump");
+    assert!(bytes.len() >= big_len * 3, "all records are in the dump");
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
     std::fs::remove_file(path).expect("remove");
 }
@@ -1842,6 +1869,12 @@ fn production_rdb_admission_bounds_over_cap_records() {
         Ok(h) => h.into_inner().expect("unpoisoned"),
         Err(_) => panic!("the releaser still holds the handle"),
     };
+    assert_eq!(
+        handle.over_cap_peak(),
+        1,
+        "at most one over-cap record is ever in flight"
+    );
+    assert_eq!(handle.recorded_keys(), 2, "both records are counted");
     handle.wait().expect("both over-cap records commit");
     // RDB compresses the repetitive payloads, so look for the literal keys (as the
     // writer-view streaming test does) rather than asserting on file size.
@@ -1855,4 +1888,50 @@ fn production_rdb_admission_bounds_over_cap_records() {
     drop(db);
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
     let _ = std::fs::remove_file(path);
+}
+
+/// The over-cap slot hand-off across two threads: the waiter parks on the shared condvar
+/// (holding only the queue lock, which the condvar releases while parked) and the writer's
+/// `release` wakes it without needing any sink-side lock. Runs in the 64-seed
+/// `miri_two_thread` gate, so sizes stay tiny.
+#[cfg(feature = "snapshot-thread")]
+#[test]
+fn miri_two_thread_over_cap_wait_admits_one_at_a_time() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let path = artifact_path("record-over-cap-two-thread");
+    let (sink, handle) = keyspace::snapshot_stream::writer_rdb_thread_capped(
+        &path,
+        1 << 10,
+        32,
+        counts_for(2, 0),
+        None,
+    )
+    .expect("writer");
+    handle.test_hold_writer(true);
+    let sink = Arc::new(Mutex::new(sink));
+    sink.lock()
+        .unwrap()
+        .record_encoded(0, b"a", None, vec![7u8; 64]);
+    assert!(!handle.failed(), "the first over-cap record is admitted");
+    let sink2 = Arc::clone(&sink);
+    let waiter = std::thread::spawn(move || {
+        sink2.lock().unwrap().record_encoded(0, b"b", None, vec![7u8; 64]);
+    });
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(200) {
+        assert!(!handle.failed(), "the waiter must not trip the cap");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !waiter.is_finished(),
+        "the second record waits while the writer holds the first"
+    );
+    handle.test_hold_writer(false);
+    waiter.join().expect("waiter admitted after release");
+    assert_eq!(handle.over_cap_peak(), 1, "one over-cap record at a time");
+    sink.lock().unwrap().finish(true);
+    handle.wait().expect("both records commit");
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    std::fs::remove_file(path).expect("remove");
 }

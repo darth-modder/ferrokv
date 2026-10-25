@@ -330,8 +330,14 @@ struct Shared {
     /// still draining.
     capped: AtomicUsize,
     /// Over-cap whole records currently queued or held by the writer (0 or 1). A second
-    /// over-cap record waits for the slot instead of being refused.
+    /// over-cap record waits for the slot instead of being refused. Admission uses a
+    /// `compare_exchange` (0 -> 1): every enqueue runs under the queue lock (single
+    /// producer through `StreamSink`), while only the writer `fetch_sub`s, so the CAS is a
+    /// backstop against a future lock-free caller admitting two.
     over_cap: AtomicUsize,
+    /// High-water mark of `over_cap`: proves at most one over-cap record is ever in
+    /// flight (see the two/three-big-record tests).
+    over_cap_peak: AtomicUsize,
     /// Estimated encoded bytes of queued and still-unwritten streamed records. Counts in
     /// `backpressured()` so the reader does not run ahead of the writer, but not in `bytes`,
     /// the cap or the snapshot-buffer account: it is not memory. The writer gives it back node
@@ -390,42 +396,61 @@ impl Shared {
     pub fn is_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
-    fn enqueue(&self, chunk: Chunk) {
-        self.enqueue_checked(chunk, false);
+    fn enqueue(&self, chunk: Chunk) -> bool {
+        self.enqueue_checked(chunk, false)
     }
     /// `whole_record`: the chunk is one finished record whose encoder already built it in
     /// memory, so one record larger than the cap is admitted on its own (see `capped` and
     /// `over_cap`). A second over-cap record while one is still queued or held by the writer
     /// waits for the slot instead of failing, so the cap still bounds accumulation without
     /// failing a dump the writer is still draining. A failed or aborted snapshot refuses
-    /// instead of waiting.
-    fn enqueue_checked(&self, chunk: Chunk, whole_record: bool) {
+    /// instead of waiting. Returns whether the chunk was admitted (N8: callers only count
+    /// `records` on `true`).
+    ///
+    /// The wait holds only the queue lock (released by the condvar while parked): the
+    /// writer's `release` needs no queue lock and no sink lock, so this cannot deadlock the
+    /// reader/writer hand-off. The primary executor wait is `backpressured()` (which sees
+    /// `over_cap != 0` and stops the executor before it even encodes the next big record,
+    /// so no second 600 MB buffer is built); this wait is the backstop for the race where
+    /// the slot fills between the check and the enqueue.
+    fn enqueue_checked(&self, chunk: Chunk, whole_record: bool) -> bool {
         let len = chunk.bytes();
         if len > self.hard_cap && !whole_record {
             self.fail("snapshot hard buffer cap exceeded");
-            return;
+            return false;
         }
         if len > self.hard_cap {
             let mut queue = self.lock_queue();
-            while self.over_cap.load(Ordering::Acquire) != 0
-                && !self.is_failed()
-                && !self.aborted.load(Ordering::Acquire)
-            {
-                queue = self
-                    .wake
-                    .wait_timeout(queue, std::time::Duration::from_millis(1))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+            loop {
+                while self.over_cap.load(Ordering::Acquire) != 0
+                    && !self.is_failed()
+                    && !self.aborted.load(Ordering::Acquire)
+                {
+                    queue = self
+                        .wake
+                        .wait_timeout(queue, std::time::Duration::from_millis(1))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                if self.is_failed() || self.aborted.load(Ordering::Acquire) {
+                    return false;
+                }
+                match self.over_cap.compare_exchange(
+                    0,
+                    1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(_) => continue,
+                }
             }
-            if self.is_failed() || self.aborted.load(Ordering::Acquire) {
-                return;
-            }
-            self.over_cap.fetch_add(1, Ordering::Relaxed);
+            self.over_cap_peak.fetch_max(1, Ordering::Relaxed);
             drop(queue);
         } else {
             if self.capped.load(Ordering::Acquire).saturating_add(len) > self.hard_cap {
                 self.fail("snapshot hard buffer cap exceeded");
-                return;
+                return false;
             }
             self.capped.fetch_add(len, Ordering::Relaxed);
         }
@@ -449,6 +474,7 @@ impl Shared {
         if was_empty || now >= WAKE_BYTES {
             self.wake.notify_one();
         }
+        true
     }
     fn complete(&self, success: bool) {
         if !success {
@@ -603,10 +629,12 @@ impl StreamSink {
                 own_header.extend_from_slice(key);
                 rdb_length(&mut own_header, raw.len());
                 self.flush_pending();
-                self.shared.enqueue(Chunk::Moved {
+                if !self.shared.enqueue(Chunk::Moved {
                     header: own_header,
                     value: raw,
-                });
+                }) {
+                    return;
+                }
             }
         }
         if self.pending.len() >= CHUNK || self.pending.len() >= self.limit.max(1) {
@@ -637,8 +665,9 @@ impl SnapshotSink for StreamSink {
         self.select_db(db);
         // The finished buffer moves into the queue: no copy of the value.
         self.flush_pending();
-        self.shared.enqueue_checked(Chunk::Bytes(encoded), true);
-        self.shared.records.fetch_add(1, Ordering::Relaxed);
+        if self.shared.enqueue_checked(Chunk::Bytes(encoded), true) {
+            self.shared.records.fetch_add(1, Ordering::Relaxed);
+        }
     }
     fn record_streamed(
         &mut self,
@@ -672,8 +701,9 @@ impl SnapshotSink for StreamSink {
         self.select_db(record.db());
         self.flush_pending();
         let est = record.estimated_bytes();
-        self.shared.enqueue(Chunk::View { record, est });
-        self.shared.records.fetch_add(1, Ordering::Relaxed);
+        if self.shared.enqueue(Chunk::View { record, est }) {
+            self.shared.records.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
     fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
@@ -757,11 +787,16 @@ impl SnapshotSink for StreamSink {
         }
     }
     fn backpressured(&self) -> bool {
-        self.shared.bytes.load(Ordering::Relaxed)
-            + self.shared.view_est.load(Ordering::Relaxed)
-            + encodings::quicklist::orphan_bytes()
-            + self.pending.len()
-            >= self.limit
+        // An over-cap record in flight also holds the executor back: the next big record
+        // must not even be encoded (a second 600 MB buffer) until the writer releases the
+        // slot. The reader path (`reader_backpressured`) deliberately omits this: it never
+        // produces over-cap whole records, only streamed views.
+        self.shared.over_cap.load(Ordering::Acquire) != 0
+            || self.shared.bytes.load(Ordering::Relaxed)
+                + self.shared.view_est.load(Ordering::Relaxed)
+                + encodings::quicklist::orphan_bytes()
+                + self.pending.len()
+                >= self.limit
     }
     fn reader_backpressured(&self) -> bool {
         // As `backpressured` without the orphan bytes: the reader is the only thread that
@@ -869,6 +904,11 @@ impl StreamHandle {
     #[doc(hidden)]
     pub fn test_view_estimate(&self) -> usize {
         self.shared.view_est.load(Ordering::Relaxed)
+    }
+    /// Peak over-cap records in flight (0 or 1): the bound the two/three-big-record
+    /// tests assert never exceeds 1.
+    pub fn over_cap_peak(&self) -> usize {
+        self.shared.over_cap_peak.load(Ordering::Relaxed)
     }
     /// Test-only: inject a writer failure while chunks are queued (a failing-I/O hook).
     #[cfg(feature = "test-hooks")]
@@ -1140,6 +1180,7 @@ fn writer_format(
         hard_cap,
         capped: AtomicUsize::new(0),
         over_cap: AtomicUsize::new(0),
+        over_cap_peak: AtomicUsize::new(0),
         view_est: AtomicUsize::new(0),
     });
     let writer_shared = shared.clone();
@@ -1430,6 +1471,7 @@ impl Out {
 /// expire, type byte, key) from the record's captured fields, then its body, each piece going
 /// straight into the buffered file and the CRC. Stops between two pieces when the snapshot has
 /// failed or been aborted. Gives the record's back-pressure charge back as it goes.
+// port of valkey-9.1.2 rdb.c:rdbSaveKeyValuePair
 fn write_streamed(
     out: &mut Out,
     shared: &Shared,
@@ -1650,6 +1692,7 @@ mod streamed_head_tests {
             hard_cap: 512 << 20,
             capped: AtomicUsize::new(0),
             over_cap: AtomicUsize::new(0),
+            over_cap_peak: AtomicUsize::new(0),
             view_est: AtomicUsize::new(0),
         })
     }
