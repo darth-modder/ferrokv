@@ -536,69 +536,85 @@ impl Db {
         if let Some(s) = &mut self.snapshot
             && entry.version() < s.epoch
         {
-            let value = if move_value && entry.value_len() >= snapshot_stream::MOVE_MIN_BYTES {
-                entry.detach_raw().map(|raw| {
-                    self.entry_bytes -= raw.allocation_bytes();
-                    ValueRef::Moved(raw)
-                })
-            } else {
-                None
-            };
-            let value = value.unwrap_or_else(|| {
-                // SAFETY: `entry` is live in the table and is not mutated before `value` is
-                // handed to the sink on the next line.
-                unsafe { entry.value_ref() }
-            });
             // `record_raw` never parks: on `Busy` (the over-cap slot is held) wait with
             // no sink lock held and retry. This runs on the executor without holding any
             // sink mutex (the default build has none), so the wait cannot deadlock a
-            // token holder. Only objects can be `Busy`; strings/ints/moved values are
-            // buffering or a loud cap refusal, never a retry.
+            // token holder. Objects loop below; over-cap strings pre-wait before
+            // detaching (a `Busy` retry must never lose a moved SDS), so their single
+            // `record_raw` owns the slot on this single-producer thread.
             use snapshot_stream::SinkRecord;
-            if matches!(&value, ValueRef::Object(_)) {
-                // `ObjRef` is a borrow handle (`Copy`), so a `Busy` retry re-encodes
-                // without moving the original value.
-                let ValueRef::Object(obj) = value else {
-                    unreachable!("matched as an object above")
-                };
-                loop {
-                    match s.sink.record_raw(
-                        self.db_index,
-                        entry.key(),
-                        ValueRef::Object(obj),
-                        entry.expire(),
-                    ) {
-                        SinkRecord::Admitted => {
-                            entry.set_version(s.epoch);
-                            break;
-                        }
-                        SinkRecord::Busy => {
-                            if s.sink.wait_not_hard_blocked() {
-                                continue;
-                            }
-                            abort = true;
-                            break;
-                        }
-                        SinkRecord::Failed => {
-                            abort = true;
-                            break;
-                        }
-                    }
-                }
+            // Peek the gate before detaching: moving the SDS out of the entry and then
+            // hitting `Busy` would lose the pre-image on retry.
+            let over_cap_string = entry.is_string()
+                && entry
+                    .value_len()
+                    .saturating_add(entry.key().len())
+                    .saturating_add(64)
+                    > s.sink.hard_cap();
+            if over_cap_string && s.sink.hard_blocked() && !s.sink.wait_not_hard_blocked() {
+                abort = true;
             } else {
-                match s
-                    .sink
-                    .record_raw(self.db_index, entry.key(), value, entry.expire())
-                {
-                    SinkRecord::Admitted => entry.set_version(s.epoch),
-                    SinkRecord::Busy => {
-                        debug_assert!(
-                            false,
-                            "only objects ever report Busy: strings buffer, moved values queue"
-                        );
-                        abort = true;
+                let value = if move_value && entry.value_len() >= snapshot_stream::MOVE_MIN_BYTES {
+                    entry.detach_raw().map(|raw| {
+                        self.entry_bytes -= raw.allocation_bytes();
+                        ValueRef::Moved(raw)
+                    })
+                } else {
+                    None
+                };
+                let value = value.unwrap_or_else(|| {
+                    // SAFETY: `entry` is live in the table and is not mutated before `value` is
+                    // handed to the sink on the next line.
+                    unsafe { entry.value_ref() }
+                });
+                if matches!(&value, ValueRef::Object(_)) {
+                    // `ObjRef` is a borrow handle (`Copy`), so a `Busy` retry re-encodes
+                    // without moving the original value.
+                    let ValueRef::Object(obj) = value else {
+                        unreachable!("matched as an object above")
+                    };
+                    loop {
+                        match s.sink.record_raw(
+                            self.db_index,
+                            entry.key(),
+                            ValueRef::Object(obj),
+                            entry.expire(),
+                        ) {
+                            SinkRecord::Admitted => {
+                                entry.set_version(s.epoch);
+                                break;
+                            }
+                            SinkRecord::Busy => {
+                                if s.sink.wait_not_hard_blocked() {
+                                    continue;
+                                }
+                                abort = true;
+                                break;
+                            }
+                            SinkRecord::Failed => {
+                                abort = true;
+                                break;
+                            }
+                        }
                     }
-                    SinkRecord::Failed => abort = true,
+                } else {
+                    match s
+                        .sink
+                        .record_raw(self.db_index, entry.key(), value, entry.expire())
+                    {
+                        SinkRecord::Admitted => entry.set_version(s.epoch),
+                        SinkRecord::Busy => {
+                            // Backstop: small strings never touch the slot and over-cap
+                            // strings pre-waited above, so `Busy` here aborts loudly
+                            // instead of losing a moved value on retry.
+                            debug_assert!(
+                                false,
+                                "gated strings pre-wait for the slot before detaching"
+                            );
+                            abort = true;
+                        }
+                        SinkRecord::Failed => abort = true,
+                    }
                 }
             }
         }

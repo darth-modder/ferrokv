@@ -771,6 +771,8 @@ impl StreamSink {
     }
 
     // port of valkey-9.1.2 rdb.c:rdbSaveKeyValuePair
+    // `slot` is `Some` only for a large moved value whose estimate exceeded the cap
+    // (M-1): buffered small values never carry it.
     fn record_rdb(
         &mut self,
         db: u32,
@@ -778,6 +780,7 @@ impl StreamSink {
         value: ValueRef<'_>,
         expire: Option<i64>,
         count: (usize, usize),
+        slot: Option<OverCapSlot>,
     ) {
         if self.db != Some(db) {
             let mut select = vec![0xfe];
@@ -844,11 +847,19 @@ impl StreamSink {
                 own_header.extend_from_slice(key);
                 rdb_length(&mut own_header, raw.len());
                 self.flush_pending();
-                if !self.shared.enqueue(Chunk::Moved {
-                    header: own_header,
-                    value: raw,
-                    slot: None,
-                }) {
+                // A slot means the caller estimated over the cap (M-1): the move is one
+                // whole record carrying the token. Without it an over-cap move is
+                // refused loudly, as before.
+                let whole = slot.is_some();
+                if !self.shared.enqueue_checked(
+                    Chunk::Moved {
+                        header: own_header,
+                        value: raw,
+                        slot: None,
+                    },
+                    whole,
+                    slot,
+                ) {
                     return;
                 }
                 self.shared.records.fetch_add(1, Ordering::Relaxed);
@@ -870,9 +881,18 @@ impl StreamSink {
         }
     }
     /// KSS/Plain string path of `record_raw` (non-RDB formats only): buffer small values,
-    /// queue moved ones. Never waits and never touches the over-cap slot: strings are
-    /// bounded by `clone_max`, far below any production cap.
-    fn record_plain(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
+    /// queue moved ones. Never waits; only a large moved value whose estimate exceeded
+    /// the cap carries the over-cap slot (M-1).
+    /// `slot` is `Some` only for a large moved value whose estimate exceeded the cap
+    /// (M-1): buffered small values never carry it.
+    fn record_plain(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        value: ValueRef<'_>,
+        expire: Option<i64>,
+        slot: Option<OverCapSlot>,
+    ) {
         if self.db != Some(db) {
             let mut select = [0u8; 5];
             select[0] = 1;
@@ -922,11 +942,18 @@ impl StreamSink {
                 let mut own_header = Vec::with_capacity(header.len() + key.len());
                 own_header.extend_from_slice(&header);
                 own_header.extend_from_slice(key);
-                if self.shared.enqueue(Chunk::Moved {
-                    header: own_header,
-                    value: raw,
-                    slot: None,
-                }) {
+                // A slot means the caller estimated over the cap (M-1): the move is one
+                // whole record carrying the token.
+                let whole = slot.is_some();
+                if self.shared.enqueue_checked(
+                    Chunk::Moved {
+                        header: own_header,
+                        value: raw,
+                        slot: None,
+                    },
+                    whole,
+                    slot,
+                ) {
                     self.shared.records.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -1110,12 +1137,59 @@ impl SnapshotSink for StreamSink {
                 Acquire::Failed => SinkRecord::Failed,
             }
         } else {
+            // Strings/ints/moved values (M-1): estimate the encoded record and own the
+            // over-cap slot before building anything, exactly like the object path.
+            // Without this the write hook buffered a second over-cap record with no
+            // token and the flush refused it, aborting the dump.
+            let value_len = match &value {
+                ValueRef::Bytes(v) => v.len(),
+                // Upper bound: an i64 needs at most 20 bytes as text.
+                ValueRef::Integer(_) => 20,
+                ValueRef::Moved(raw) => raw.len(),
+                ValueRef::Object(_) => unreachable!("objects are encoded above"),
+            };
+            let est = value_len.saturating_add(key.len()).saturating_add(64);
+            if est > self.shared.hard_cap {
+                // Gate before copying anything. Never wait here: on `Busy` the caller
+                // waits with no sink lock held and retries.
+                let slot = match self.shared.try_acquire_slot() {
+                    Acquire::Got(slot) => slot,
+                    Acquire::Busy => return SinkRecord::Busy,
+                    Acquire::Failed => return SinkRecord::Failed,
+                };
+                match value {
+                    ValueRef::Bytes(_) | ValueRef::Integer(_) => {
+                        // One gated copy, admitted whole with the token. An
+                        // overestimate that fits drops the slot and takes the normal
+                        // capped path.
+                        let encoded = encode_record(self.blob_format(), key, &value, expire);
+                        if encoded.len() <= self.shared.hard_cap {
+                            drop(slot);
+                            self.record_encoded(db, key, expire, encoded, None);
+                        } else {
+                            self.record_encoded(db, key, expire, encoded, Some(slot));
+                        }
+                        return self.record_status();
+                    }
+                    ValueRef::Moved(_) => {
+                        // Move the SDS without copying; the token is attached at enqueue.
+                        if let StreamFormat::Rdb { counts } = &self.format {
+                            let count = counts[db as usize];
+                            self.record_rdb(db, key, value, expire, count, Some(slot));
+                        } else {
+                            self.record_plain(db, key, value, expire, Some(slot));
+                        }
+                        return self.record_status();
+                    }
+                    ValueRef::Object(_) => unreachable!("objects are encoded above"),
+                }
+            }
             if let StreamFormat::Rdb { counts } = &self.format {
                 let count = counts[db as usize];
-                self.record_rdb(db, key, value, expire, count);
+                self.record_rdb(db, key, value, expire, count, None);
                 return self.record_status();
             }
-            self.record_plain(db, key, value, expire);
+            self.record_plain(db, key, value, expire, None);
             self.record_status()
         }
     }

@@ -1939,6 +1939,121 @@ fn a_single_whole_encoded_record_above_the_hard_cap_commits() {
     std::fs::remove_file(path).expect("remove");
 }
 
+/// M-1: the default-build write hook gates over-cap strings on the over-cap slot.
+/// One over-cap record is held in flight then other over-cap strings are overwritten,
+/// deleted and expired. The dump must succeed with the pre-images, and at most one
+/// over-cap record is ever in flight. Before the fix the hook built the second record
+/// with no token and the flush refused it, failing the snapshot.
+#[test]
+fn write_hook_gates_over_cap_strings_on_the_slot() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    // Plain strings are stored verbatim (no integer/LZF recode on this path), so an
+    // ASCII marker at the front of each value is findable in the dump.
+    fn marked(marker: &[u8], fill: u8) -> Vec<u8> {
+        let mut v = vec![fill; 8192];
+        v[..marker.len()].copy_from_slice(marker);
+        v
+    }
+    let mut db = Db::new();
+    // Two keys per op type: the first forced slice visits exactly one key, so every op
+    // still has an unvisited key exercising the hook whatever the scan order is.
+    for (key, marker) in [
+        (b"o1".as_slice(), b"OLD-O1-MARKER-0001".as_slice()),
+        (b"o2".as_slice(), b"OLD-O2-MARKER-0002".as_slice()),
+        (b"d1".as_slice(), b"OLD-D1-MARKER-0003".as_slice()),
+        (b"d2".as_slice(), b"OLD-D2-MARKER-0004".as_slice()),
+        (b"e1".as_slice(), b"OLD-E1-MARKER-0005".as_slice()),
+        (b"e2".as_slice(), b"OLD-E2-MARKER-0006".as_slice()),
+    ] {
+        db.set(key, &marked(marker, b'a'), None);
+    }
+    let mut counts = [(0, 0); 16];
+    counts[0] = (6, 0);
+    let path = artifact_path("write-hook-over-cap-gate");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 1 << 20, 1024, counts, None).expect("writer");
+    handle.test_hold_writer(true);
+    db.start_snapshot(sink);
+    // Admit exactly one over-cap record, then the gate must hold: it stays queued
+    // (the writer is held) with the slot owned.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    assert!(db.snapshot_step_slice_forced(deadline, usize::MAX, false));
+    assert!(
+        db.snapshot_hard_blocked(),
+        "one over-cap record in flight hard-blocks"
+    );
+    // Release before the hook writes below: they wait (bounded by the writer draining
+    // the held record) and the gate serialises the rest, one at a time.
+    handle.test_hold_writer(false);
+    // Overwrite (moved SDS), delete (moved SDS) and expire (borrowed copy) over-cap
+    // strings while the first record is still in flight or just drained.
+    db.set(b"o1", &marked(b"NEW-O1-MARKER-1001", b'b'), None);
+    db.set(b"o2", &marked(b"NEW-O2-MARKER-1002", b'b'), None);
+    assert!(db.delete(b"d1"));
+    assert!(db.delete(b"d2"));
+    assert!(db.set_expire(b"e1", Some(1_234_567_890_123)));
+    assert!(db.set_expire(b"e2", Some(1_234_567_890_124)));
+    // Drain via production gates.
+    let start = std::time::Instant::now();
+    loop {
+        while db.snapshot_step_slice_forced(
+            std::time::Instant::now() + Duration::from_secs(10),
+            usize::MAX,
+            false,
+        ) {}
+        if db.snapshot_hard_blocked() {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "writer did not release the slot"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        match db.finish_snapshot() {
+            Some(_sink) => break,
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert_eq!(handle.recorded_keys(), 6, "every key is recorded once");
+    // At most one over-cap record was ever encoded-but-unwritten: two 8 KiB records
+    // at once would peak at twice the value.
+    let peak = handle.over_cap_bytes_peak();
+    assert!(peak < 12_000, "peak over-cap bytes {peak} exceeds one record");
+    handle.wait().expect("dump with hooked over-cap strings commits");
+    let bytes = std::fs::read(&path).expect("dump bytes");
+    let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    for key in [b"o1".to_vec(), b"o2".to_vec(), b"d1".to_vec(), b"d2".to_vec(), b"e1".to_vec(), b"e2".to_vec()] {
+        assert!(contains(&key), "key {} is in the dump", String::from_utf8_lossy(&key));
+    }
+    // Pre-images, not the replacements: whichever key the first slice visited was
+    // recorded by the traversal, the rest by the hook; replacements are skipped.
+    for marker in [
+        b"OLD-O1-MARKER-0001".as_slice(),
+        b"OLD-O2-MARKER-0002".as_slice(),
+        b"OLD-D1-MARKER-0003".as_slice(),
+        b"OLD-D2-MARKER-0004".as_slice(),
+        b"OLD-E1-MARKER-0005".as_slice(),
+        b"OLD-E2-MARKER-0006".as_slice(),
+    ] {
+        assert!(
+            contains(marker),
+            "pre-image {} is in the dump",
+            String::from_utf8_lossy(marker)
+        );
+    }
+    for marker in [b"NEW-O1-MARKER-1001".as_slice(), b"NEW-O2-MARKER-1002".as_slice()] {
+        assert!(
+            !contains(marker),
+            "replacement {} must not be in the dump",
+            String::from_utf8_lossy(marker)
+        );
+    }
+    drop(db);
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    let _ = std::fs::remove_file(path);
+}
+
 /// Small chunks still accumulate against the cap while a big record is queued, through the
 /// `pending_records` path (`record_raw` small records buffered, then a refused flush), so
 /// a revert of the L3 counting fix fails.
