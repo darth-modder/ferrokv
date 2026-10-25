@@ -3,6 +3,8 @@
 //! This crate is audited like `keyspace`: it uses `unsafe` on purpose, because the encodings
 //! are raw byte blobs addressed by a bare pointer (no Box/Vec wrapper) that grow by exact
 //! `realloc`, exactly as Valkey does. Every `unsafe` block carries a `// SAFETY:` comment.
+pub mod entry;
+pub mod hashtable;
 pub mod listpack;
 pub mod lzf;
 pub mod quicklist;

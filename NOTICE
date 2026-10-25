@@ -10,9 +10,13 @@ which is itself distributed under the BSD 3-Clause License. The two notices
 below are reproduced verbatim from reference/valkey-9.1.2/COPYING.
 
 Test-only vendored C: crates/encodings-oracle/oracle/{listpack.c,listpack.h,listpack_malloc.h,
-quicklist.c,quicklist.h,lzf_c.c,lzf_d.c,lzf.h,lzfP.h}
-are verbatim copies of Valkey 9.1.2 src/ files, and oracle_shim.c copies a few functions from
-src/util.c. They are compiled only by the separate, unpublished crates/encodings-oracle (its tests and
+quicklist.c,quicklist.h,lzf_c.c,lzf_d.c,lzf.h,lzfP.h,ziplist.c,ziplist.h,
+hashtable.c,hashtable.h,entry.c,entry.h,siphash.c,sds.c,sds.h,sdsalloc.h,
+mt19937-64.c,mt19937-64.h,fmacros.h}
+are verbatim copies of Valkey 9.1.2 src/ files; ht_shim.c and the minimal
+server.h/monotonic.h/endianconv.h/config.h/serverassert.h/util.h/zmalloc.h stand-ins are
+test-only harnesses written for the hashtable/entry oracle, and oracle_shim.c copies a few
+functions from src/util.c. They are compiled only by the separate, unpublished crates/encodings-oracle (its tests and
 example) as a differential oracle. Nothing depends on that crate, so the C code is never part
 of the server binary or of any other crate's build.
 

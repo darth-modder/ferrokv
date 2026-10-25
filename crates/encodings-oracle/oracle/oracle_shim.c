@@ -65,10 +65,42 @@ void *zrealloc_usable(void *ptr, size_t size, size_t *usable) {
     return m + HDR;
 }
 void *zmalloc(size_t size) { return zmalloc_usable(size, NULL); }
+void *zcalloc(size_t size) { void *p = zmalloc(size); if (p) memset(p, 0, size); return p; }
+void *ztrycalloc(size_t size) { return zcalloc(size); }
 void *zrealloc(void *ptr, size_t size) { return zrealloc_usable(ptr, size, NULL); }
+void *ztrymalloc(size_t size) { return zmalloc(size); }
+void *ztryrealloc(void *ptr, size_t size) { return zrealloc(ptr, size); }
+void *ztrymalloc_usable(size_t size, size_t *usable) { return zmalloc_usable(size, usable); }
+void *ztryrealloc_usable(void *ptr, size_t size, size_t *usable) { return zrealloc_usable(ptr, size, usable); }
 char *zstrdup(const char *s) { size_t l = strlen(s) + 1; char *p = zmalloc(l); memcpy(p, s, l); return p; }
 void zfree(void *ptr) { if (ptr) free((unsigned char *)ptr - HDR); }
+void zfree_with_size(void *ptr, size_t size) { (void)size; zfree(ptr); }
 size_t zmalloc_usable_size(void *ptr) { return *(size_t *)((unsigned char *)ptr - HDR); }
+size_t zmalloc_size(void *ptr) { return zmalloc_usable_size(ptr); }
+void zmadvise_dontneed(void *ptr, size_t size_hint) { (void)ptr; (void)size_hint; }
+void zmadvise_dontneed_range(void *ptr, size_t size) { (void)ptr; (void)size; }
+
+/* ---- hashtable/entry oracle extras ---- */
+uint64_t wangHash64(uint64_t hash) {
+    hash = (~hash) + (hash << 21);
+    hash = hash ^ (hash >> 24);
+    hash = (hash + (hash << 3)) + (hash << 8);
+    hash = hash ^ (hash >> 14);
+    hash = (hash + (hash << 2)) + (hash << 4);
+    hash = hash ^ (hash >> 28);
+    hash = hash + (hash << 31);
+    return hash;
+}
+#include <time.h>
+static uint64_t oracle_monotonic_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
+}
+uint64_t (*getMonotonicUs)(void) = oracle_monotonic_us;
+/* Expiry clock for entryIsExpired (entry.c reads commandTimeSnapshot). */
+long long commandTimeSnapshot = 0;
+void dismissSds(char *s) { (void)s; }
 
 /* ---- verbatim from util.c (copyright notice at the top of this file) ---- */
 uint32_t digits10(uint64_t v) {

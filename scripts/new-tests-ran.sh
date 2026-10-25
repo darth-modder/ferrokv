@@ -243,6 +243,39 @@ tests=(
   loom_view_writer_races_drop_unshare_orphan
   writer_streamed_lzf_plain_multidb_digest_matches_valkey
   miri_two_thread_finish_waits_for_the_writer_to_write_the_queued_view
+  embedded_type5_layout_matches_valkey
+  embedded_with_expiry_uses_type8
+  large_value_uses_ptr_layout
+  no_change_returns_same_entry
+  string_ref_layout
+  update_in_place_rule_and_expiry_toggle
+  add_find_delete_sizes
+  forced_chain_compacts_on_pop
+  freeze_stops_rehash_shrink_and_compaction
+  incremental_find_matches_find
+  iterators_agree_with_scan
+  mem_usage_counts_tables_and_children
+  random_entries_are_members
+  scan_covers_every_entry
+  siphash_matches_reference_vectors
+  two_phase_insert_pop_and_replace
+  hashtable_diff_random_ops
+  hashtable_scan_sequences_match
+  hashtable_fuzz_1m_ops
+  hashtable_empty_mid_rehash_matches_c
+  hashtable_release_mid_rehash_matches_c
+  hashtable_stats_match_c
+  hashtable_metadata_size_matches_c
+  hashtable_resize_policy_and_abort_match_c
+  entry_layouts_and_updates_match_c
+  entry_string_ref_matches_c
+  entry_expiry_boundary_matches_c
+  empty_mid_rehash_destroys_entries_in_both_tables
+  instant_rehashing_respects_pause
+  histogram_matches_c_format
+  hash_seed_getter_returns_a_copy
+  create_with_empty_value_is_in_bounds
+  value_sds_alloc_records_usable_size
 )
 rc=0
 : > "$out"
