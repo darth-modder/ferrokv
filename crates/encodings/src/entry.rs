@@ -290,14 +290,16 @@ unsafe fn entry_malloc(sz: usize) -> *mut u8 {
 }
 
 // SAFETY: `p` is a live block from `entry_malloc` whose usable size is `usable`.
-unsafe fn entry_free_block(p: *mut u8, usable: usize) {
+unsafe // port of valkey-9.1.2 zmalloc.c:zfree (block release for this module)
+fn entry_free_block(p: *mut u8, usable: usize) {
     // SAFETY: live block of this module with layout size `usable`.
     unsafe { alloc::dealloc(p, layout(usable)) };
 }
 
 // Usable size of a live entry/value block (`zmalloc_usable_size`).
 // SAFETY: `p` is a live block of this module; `requested` is the size it was asked for.
-unsafe fn entry_usable_size(p: *mut u8, requested: usize) -> usize {
+unsafe // port of valkey-9.1.2 zmalloc.c:zmalloc_usable (query the block's usable size)
+fn entry_usable_size(p: *mut u8, requested: usize) -> usize {
     // SAFETY: live block of this module (caller contract).
     unsafe { alloc_acct::block_usable_size(p, requested) }
 }
@@ -553,6 +555,7 @@ fn entry_set_value_sds(e: *mut Entry, value: *mut u8) {
     }
 }
 
+// port of valkey-9.1.2 sds.c:sdsnewlen
 fn sds_newlen(init: &[u8]) -> *mut u8 {
     let mut typ = sds_req_type(init.len());
     if typ == SDS_TYPE_5 && init.is_empty() {
@@ -853,6 +856,7 @@ pub unsafe fn entry_update(e: *mut Entry, value: Option<&[u8]>, expiry: Mstime) 
     }
 }
 
+// port of valkey-9.1.2 sds.c:sdsnewlen (borrowed-slice variant for updates)
 fn sds_newlen_from_ptr(p: *const u8, len: usize) -> *mut u8 {
     // SAFETY: `p` holds `len` readable bytes (caller contract).
     unsafe {
@@ -864,6 +868,7 @@ fn sds_newlen_from_ptr(p: *const u8, len: usize) -> *mut u8 {
     }
 }
 
+// port of valkey-9.1.2 sds.c:sdsdup (duplicate live sds bytes into a fresh sds)
 fn sds_dup_from_ptr(p: *const u8, len: usize) -> *mut u8 {
     sds_newlen_from_ptr(p, len)
 }

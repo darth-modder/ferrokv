@@ -95,6 +95,7 @@ fn rotl(x: u64, b: u32) -> u64 {
 }
 
 #[inline]
+// port of valkey-9.1.2 siphash.c:siphash (the SIPROUND step)
 fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
     *v0 = v0.wrapping_add(*v1);
     *v1 = rotl(*v1, 13);
@@ -169,6 +170,7 @@ fn siphash(input: &[u8], k: &[u8; 16]) -> u64 {
 }
 
 #[inline]
+// port of valkey-9.1.2 siphash.c:siphash_nocase (the case-folding step)
 fn siptlw(c: u8) -> u8 {
     if c.is_ascii_uppercase() {
         c + (b'a' - b'A')
@@ -820,6 +822,7 @@ fn check_candidate(
     }
 }
 
+// port of valkey-9.1.2 hashtable.c:findKeyInBucketSSE2
 // Scalar port of findKeyInBucketSSE2/Neon: same position order, same compare+validate.
 fn find_key_in_bucket(
     ht: *mut Hashtable,
@@ -1559,6 +1562,7 @@ pub unsafe fn hashtable_resume_auto_shrink(ht: *mut Hashtable) {
     }
 }
 
+// port of valkey-9.1.2 hashtable.c:hashtablePauseRehashing
 fn pause_rehashing(ht: *mut Hashtable) {
     // SAFETY: `ht` is live (caller contract).
     unsafe {
@@ -1570,6 +1574,7 @@ fn pause_rehashing(ht: *mut Hashtable) {
     }
 }
 
+// port of valkey-9.1.2 hashtable.c:hashtableResumeRehashing
 fn resume_rehashing(ht: *mut Hashtable) {
     // SAFETY: `ht` is live (caller contract).
     unsafe {
@@ -2119,6 +2124,7 @@ pub unsafe fn incremental_find_get_result(
 // Scan
 // ---------------------------------------------------------------------------------------
 
+// port of valkey-9.1.2 hashtable.c:hashtableScan (chain-emitting helper)
 fn emit_chain(
     ht: *mut Hashtable,
     mut b: *mut Bucket,
@@ -2263,10 +2269,12 @@ pub unsafe fn hashtable_scan(
 // Iterators
 // ---------------------------------------------------------------------------------------
 
+// port of valkey-9.1.2 hashtable.c:isSafe
 fn is_safe(it: &Iter) -> bool {
     it.flags & HASHTABLE_ITER_SAFE != 0
 }
 
+// port of valkey-9.1.2 hashtable.c:trackSafeIterator
 fn track_safe_iterator(it: *mut Iter) {
     // SAFETY: `it` points at a live user iterator with null link (caller contract).
     unsafe {
@@ -2277,6 +2285,7 @@ fn track_safe_iterator(it: *mut Iter) {
     }
 }
 
+// port of valkey-9.1.2 hashtable.c:untrackSafeIterator
 fn untrack_safe_iterator(it: *mut Iter) {
     // SAFETY: `it` is tracked in its table's list (caller contract).
     unsafe {
@@ -2297,6 +2306,7 @@ fn untrack_safe_iterator(it: *mut Iter) {
     }
 }
 
+// port of valkey-9.1.2 hashtable.c:invalidateAllSafeIterators
 fn invalidate_all_safe_iterators(ht: *mut Hashtable) {
     // SAFETY: `ht` is live (caller contract).
     unsafe {
@@ -2823,6 +2833,48 @@ pub unsafe fn hashtable_dump(ht: *const Hashtable) -> String {
     }
 }
 
+// port of valkey-9.1.2 hashtable.c:hashtableHistogram (returns text instead of printing)
+pub unsafe fn hashtable_histogram(ht: *const Hashtable) -> String {
+    // SAFETY: `ht` is live (caller contract); bucket blocks and chain links are live.
+    unsafe {
+        let mut out = String::new();
+        for t in 0..2 {
+            if (*ht).bucket_exp[t] < 0 {
+                continue;
+            }
+            if (*ht).tables[t].is_null() {
+                continue;
+            }
+            let size = num_buckets((*ht).bucket_exp[t]);
+            let mut cursors: Vec<*mut Bucket> =
+                (0..size).map(|idx| (*ht).tables[t].add(idx)).collect();
+            out.push_str(&format!(
+                "Bucket fill table={} size={} children={} used={}:\n",
+                t, size, (*ht).child_buckets[t], (*ht).used[t]
+            ));
+            let mut chains_left = size;
+            while chains_left > 0 {
+                out.push_str("    ");
+                for idx in 0..size {
+                    let b = cursors[idx];
+                    if b.is_null() {
+                        out.push(' ');
+                        continue;
+                    }
+                    // C prints `popcount(b->presence)` (filled-slot count), not the mask.
+                    out.push_str(&format!("{:X}", (*b).presence().count_ones()));
+                    cursors[idx] = (*b).child();
+                    if cursors[idx].is_null() {
+                        chains_left -= 1;
+                    }
+                }
+                out.push('\n');
+            }
+        }
+        out
+    }
+}
+
 impl HashtableIterator {
     /// Zeroed storage for a stack iterator; pass to [`hashtable_init_iterator`].
     pub fn zeroed() -> Self {
@@ -3079,6 +3131,45 @@ mod tests {
                 assert_eq!(hashtable_size(ht), 300);
                 hashtable_release(ht);
             }
+        }
+    }
+
+    #[test]
+    fn histogram_matches_c_format() {
+        // SAFETY: test-only; every pointer derives from a live test allocation.
+        struct PolicyGuard;
+        impl Drop for PolicyGuard {
+            fn drop(&mut self) {
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+            }
+        }
+        unsafe {
+            let _g = lock_seed(&[0x77u8; 16]);
+            // Identity hash: every key lands in bucket 0. FORBID keeps the
+            // single-bucket table (restored by the guard for other tests).
+            fn id_hash(_k: *const c_void) -> u64 {
+                0
+            }
+            let mut ty = HashtableType {
+                entry_get_key: Some(u64_key),
+                hash_function: Some(id_hash),
+                key_compare: Some(u64_cmp),
+                entry_destructor: Some(u64_free),
+                ..HashtableType::default()
+            };
+            hashtable_set_resize_policy(ResizePolicy::Forbid);
+            let _pg = PolicyGuard;
+            let ht = hashtable_create(&mut ty);
+            for v in 0..8u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            // 6 in the top bucket (slot 7 is the child pointer), 2 in the single
+            // child: C prints one hex digit per bucket level plus the header.
+            assert_eq!(
+                hashtable_histogram(ht),
+                "Bucket fill table=0 size=1 children=1 used=8:\n    6\n    2\n"
+            );
+            hashtable_release(ht);
         }
     }
 
