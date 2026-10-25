@@ -795,12 +795,33 @@ fn failed_snapshot_never_replaces_good_dump() {
     handle.wait().expect("first dump completes");
     let good = std::fs::read(&path).expect("good dump bytes");
 
-    // A 256 KiB Raw value exceeds the 64 KiB hard cap during the final drain: the
-    // finished snapshot must not be committed over the existing good dump.
+    // Small-chunk accumulation trips the 64 KiB hard cap during the drain: the failed
+    // snapshot must not be committed over the existing good dump. (A single 256 KiB record
+    // alone would now be admitted as over-cap via its token; failure needs accumulation.)
+    for i in 0..64 {
+        db.set(&key(i), &vec![b'b'; 2048], None);
+    }
     db.set(b"big", &vec![b'a'; 256 * 1024], None);
     let (sink, handle) = writer_with_cap(&path, 1 << 20, 64 << 10).expect("writer");
     db.start_snapshot(sink);
-    db.finish_snapshot().expect("snapshot finished");
+    // Non-blocking finish: loop until it completes (here it completes with failure, since
+    // the capped accumulation trips; the over-cap big record alone would succeed).
+    loop {
+        while db.snapshot_step_slice_forced(
+            std::time::Instant::now() + Duration::from_secs(10),
+            usize::MAX,
+            false,
+        ) {}
+        if handle.failed() {
+            // The cap trip already aborted the Db snapshot (step_slice took it); no finish.
+            let _ = db.abort_snapshot();
+            break;
+        }
+        match db.finish_snapshot() {
+            Some(_s) => break,
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
     assert!(handle.wait().is_err(), "failed snapshot must not commit");
     assert_eq!(
         std::fs::read(&path).expect("old dump still present"),

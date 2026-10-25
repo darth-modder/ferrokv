@@ -431,7 +431,7 @@ impl ThreadControl {
         // Gate on the over-cap slot and encode outside the sink lock (LOW).
         let is_kss = {
             let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
-            let is_kss = sink.blob_format() != BlobFormat::Rdb;
+            let is_kss = sink.blob_format() == BlobFormat::Kss;
             let failed = sink.failed();
             drop(sink);
             if failed {
