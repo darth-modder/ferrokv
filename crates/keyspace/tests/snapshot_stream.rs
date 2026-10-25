@@ -5,6 +5,7 @@ use keyspace::snapshot_stream::{
     test_create_temp_exclusive, test_next_temp_path, verify_exact, writer, writer_rdb,
     writer_rdb_with_cap, writer_with_cap,
 };
+use keyspace::snapshot_stream::Acquire;
 use keyspace::{Db, KvStore, Record, ResizePolicy, SnapshotSink, StreamedRecord, ValueRef};
 use proptest::prelude::*;
 use std::cell::Cell;
@@ -126,7 +127,7 @@ fn rdb_moved_record_keeps_prewrite_value_in_original_database() {
     let (sink, handle) = writer_rdb(&path, 1 << 20, counts, None).unwrap();
     db.start_snapshot(sink);
     db.set(b"big", &new, None);
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     handle.wait().unwrap();
     let bytes = std::fs::read(&path).unwrap();
     assert!(bytes.windows(5).any(|w| w == [0xfe, 2, 0xfb, 1, 0]));
@@ -269,7 +270,7 @@ fn three_interleaved_snapshots_exactly_once() {
                 db.snapshot_step_budget(Duration::from_micros(50));
             }
         }
-        db.finish_snapshot();
+        db.finish_snapshot().expect("snapshot finished");
         handle.wait().expect("write complete");
         let records = load(&path).expect("load and check CRC");
         verify_exact(&records, &expected).expect("state at T, exactly once");
@@ -401,7 +402,7 @@ fn structural_change_exactly_once() {
         db.table_capacity()
     );
 
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     handle.wait().expect("write complete");
     let records = load(&path).expect("load and check CRC");
     verify_exact(&records, &expected).expect("state at T, exactly once");
@@ -557,7 +558,7 @@ fn run_random_case(seed: u64) -> Result<(), TestCaseError> {
         }
     }
     let final_cap = db.table_capacity();
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     #[cfg(not(miri))]
     {
         handle
@@ -652,7 +653,7 @@ fn executor_aborts_when_sink_failed() {
         records: Rc::new(Cell::new(0)),
         finished: finished.clone(),
     }));
-    let _ = db.finish_snapshot();
+    let _ = db.finish_snapshot().expect("snapshot finished");
     assert_eq!(
         finished.get(),
         Some(false),
@@ -675,7 +676,7 @@ fn rename_failure_keeps_existing_dump_and_removes_temp() {
     let (sink, handle) = writer(&path, 4096).expect("writer");
     db.start_snapshot(sink);
     while db.snapshot_step_budget(Duration::from_millis(20)) {}
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     assert!(handle.wait().is_err(), "rename onto a directory fails");
     assert!(path.is_dir(), "existing dump path left untouched");
     assert!(
@@ -698,7 +699,7 @@ fn snapshot_buffer_accounting_returns_to_baseline() {
     let (sink, handle) = writer(&path, 16 * 1024).expect("writer");
     db.start_snapshot(sink);
     while db.snapshot_step_budget(Duration::from_millis(20)) {}
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     assert!(!handle.failed());
     handle.wait().expect("complete");
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
@@ -754,7 +755,7 @@ fn moved_raw_value_completes_after_selectdb() {
     let (sink, handle) = writer(&path, 1024).expect("writer");
     db.start_snapshot(sink);
     db.set(b"raw", b"replacement", None);
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     handle.wait().expect("write complete");
     verify_exact(&load(&path).expect("load"), &expected).expect("moved record order");
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
@@ -790,7 +791,7 @@ fn failed_snapshot_never_replaces_good_dump() {
     let path = artifact_path("never-commit");
     let (sink, handle) = writer_with_cap(&path, 1 << 20, 64 << 10).expect("writer");
     db.start_snapshot(sink);
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     handle.wait().expect("first dump completes");
     let good = std::fs::read(&path).expect("good dump bytes");
 
@@ -799,7 +800,7 @@ fn failed_snapshot_never_replaces_good_dump() {
     db.set(b"big", &vec![b'a'; 256 * 1024], None);
     let (sink, handle) = writer_with_cap(&path, 1 << 20, 64 << 10).expect("writer");
     db.start_snapshot(sink);
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     assert!(handle.wait().is_err(), "failed snapshot must not commit");
     assert_eq!(
         std::fs::read(&path).expect("old dump still present"),
@@ -822,7 +823,7 @@ fn cap_trip_in_finish_flush_keeps_good_dump() {
     let path = artifact_path("finish-flush-cap");
     let (sink, handle) = writer_with_cap(&path, 1 << 20, 64 << 10).expect("writer");
     db.start_snapshot(sink);
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     handle.wait().expect("good dump");
     let good = std::fs::read(&path).expect("good dump bytes");
 
@@ -836,7 +837,7 @@ fn cap_trip_in_finish_flush_keeps_good_dump() {
     }
     let (sink, handle) = writer_with_cap(&path, 1 << 20, 16 << 10).expect("writer");
     db.start_snapshot(sink);
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     assert!(
         handle.wait().is_err(),
         "cap trip during the final flush must not commit"
@@ -907,13 +908,13 @@ fn concurrent_snapshots_same_path_do_not_interfere() {
     db_b.set(b"b", b"value-b", None);
     let (sink_b, handle_b) = writer(&path, 1 << 20).expect("writer B");
     db_b.start_snapshot(sink_b);
-    db_b.finish_snapshot();
+    db_b.finish_snapshot().expect("snapshot finished");
     handle_b.wait().expect("B commits its dump");
 
     // Let A finish too. With a unique temp name A renames its own complete file over the
     // destination; with a shared temp name it would append into B's inode and corrupt it.
     handle_a.test_hold_writer(false);
-    db_a.finish_snapshot();
+    db_a.finish_snapshot().expect("snapshot finished");
     assert!(handle_a.wait().is_ok(), "A commits its own complete dump");
 
     // Whatever writer won, the destination must be one complete, valid snapshot.
@@ -949,7 +950,7 @@ fn writer_sweeps_its_own_stale_temp() {
     db.set(b"k", b"v", None);
     let (sink, handle) = writer(&path, 4096).expect("writer after own-pid sweep");
     db.start_snapshot(sink);
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     handle.wait().expect("write complete");
     assert!(!stale.exists(), "own stale temp reclaimed");
     assert!(!temp_leftovers(&path), "no temp files left behind");
@@ -1041,7 +1042,7 @@ fn moved_record_follows_selectdb_and_pending_records_in_order() {
     // moved SDS must be queued *after* everything already pending.
     db.set(b"small", b"second", None);
     db.set(b"raw", b"replacement", None);
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     handle.wait().expect("write complete");
 
     let items = parse_items(&path);
@@ -1132,7 +1133,7 @@ fn entry_bytes_returns_exactly_to_baseline() {
     for i in 0..8 {
         db.delete(&key(i));
     }
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     handle.wait().expect("write complete");
     assert_eq!(
         db.memory().entry,
@@ -1158,7 +1159,7 @@ fn integer_records_roundtrip_without_heap_framing() {
     let path = artifact_path("integer-records");
     let (sink, handle) = writer(&path, 4096).expect("writer");
     db.start_snapshot(sink);
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     handle.wait().expect("write complete");
     verify_exact(&load(&path).expect("load"), &expected).expect("integer values");
     std::fs::remove_file(path).expect("remove snapshot");
@@ -1183,7 +1184,7 @@ fn small_raw_values_are_copied_and_large_ones_moved() {
     db.set(b"large", b"y", None);
     assert!(handle.queued_bytes() >= 8192, "large value is still moved");
     handle.test_hold_writer(false);
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     handle.wait().expect("write complete");
     std::fs::remove_file(path).expect("remove snapshot");
 }
@@ -1200,7 +1201,7 @@ fn writer_bytes_counter_matches_file_size() {
     let path = artifact_path("writer-bytes");
     let (sink, handle) = writer_rdb(&path, 1 << 20, counts, None).expect("writer");
     db.start_snapshot(sink);
-    db.finish_snapshot();
+    db.finish_snapshot().expect("snapshot finished");
     let (result, written) = handle.wait_counted();
     result.expect("write complete");
     assert_eq!(written as u64, std::fs::metadata(&path).unwrap().len());
@@ -1682,132 +1683,103 @@ fn a_writer_failure_inside_a_view_drops_it() {
     sink.finish(false);
 }
 
-/// The hard cap bounds what accumulates, not one finished record: three encoded records far
-/// above the cap commit with at most one over-cap record ever encoded-but-unwritten. The
-/// hard gate sits before encoding (never overridden by the progress floor), so while the
-/// writer is held the second and third are not even built — no 2-3 uncounted 600 MB buffers
-/// (M1) and no event-loop park (M2). (Red: without the pre-encode gate the `due` slice
-/// encodes the second while blocked, queueing two or parking a third uncounted.)
-#[cfg(feature = "snapshot-thread")]
+/// Three over-cap records commit through the production gates (`Db` step, not by driving
+/// the sink directly): the hard gate sits before encoding, so while the writer is held the
+/// second and third are not even built — no 2-3 uncounted 600 MB buffers (M1) and no
+/// event-loop park (M2). The high-water mark of encoded-but-unwritten over-cap bytes stays
+/// under two records, counting the in-progress encode (category bytes never reach two
+/// records while blocked). (Red: without the pre-encode gate the `due` slice encodes the
+/// second while blocked.)
 #[test]
-fn three_over_cap_records_commit_with_one_in_flight() {
+fn three_over_cap_records_commit_via_production_gates() {
     let _guard = serial();
     let before = category_bytes(Category::SnapshotBuffer);
-    let path = artifact_path("record-above-cap-waits");
-    // Tiny under Miri (the `--test snapshot_stream` gate also runs under Miri).
-    let (cap, big_len) = if cfg!(miri) {
-        (64usize, 256usize)
-    } else {
-        (16 << 10, 200 << 10)
-    };
-    let (sink, handle) = keyspace::snapshot_stream::writer_rdb_thread_capped(
-        &path,
-        1 << 20,
-        cap,
-        counts_for(3, 0),
-        None,
-    )
-    .expect("writer");
-    handle.test_hold_writer(true);
-    let sink = Arc::new(Mutex::new(sink));
-    let big = vec![7u8; big_len];
-    sink.lock()
-        .unwrap()
-        .record_encoded(0, b"a", None, big.clone());
-    assert!(
-        !handle.failed(),
-        "the first record above the cap is admitted"
-    );
-    assert!(handle.queued_bytes() >= big_len);
-    // The over-cap slot holds the executor back before it even encodes the next big record.
-    assert!(
-        sink.lock().unwrap().hard_blocked(),
-        "over_cap != 0 must hard-block the executor"
-    );
-    assert!(
-        sink.lock().unwrap().backpressured(),
-        "over_cap != 0 must hold the executor back"
-    );
-    // Gate-aware second/third: check `hard_blocked` before allocating, park on
-    // `Shared::wake` outside the sink lock, then encode and enqueue once the slot frees.
-    // This is what `Db::snapshot_step_slice_forced`/`finish_snapshot` do; the test drives
-    // the sink directly so the high-water mark is observable.
-    let gate_aware =
-        |sink: Arc<Mutex<Box<dyn SnapshotSink + Send>>>, key: &'static [u8], len: usize| {
-            loop {
-                let waiter = {
-                    let guard = sink.lock().unwrap();
-                    if guard.failed() {
-                        return;
-                    }
-                    guard.hard_wait_handle()
-                };
-                match waiter {
-                    Some(h) if h.hard_blocked() => {
-                        if !h.wait_not_hard_blocked() {
-                            return;
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-                // Slot free: allocate only now, so no second big buffer exists while blocked.
-                let buf = vec![7u8; len];
-                let mut guard = sink.lock().unwrap();
-                if guard.failed() || guard.hard_blocked() {
-                    continue;
-                }
-                guard.record_encoded(0, key, None, buf);
-                return;
-            }
-        };
-    let (sink2, sink3) = (Arc::clone(&sink), Arc::clone(&sink));
-    let second = std::thread::spawn(move || gate_aware(sink2, b"b", big_len));
-    let third = std::thread::spawn(move || gate_aware(sink3, b"c", big_len));
-    // Slow-writer high-water mark with the progress floor due: a `due` slice must return
-    // promptly without encoding while hard-blocked (M2), so queued bytes never reach two
-    // records and no uncounted parked buffer exists (M1).
-    let mut peak = handle.queued_bytes();
-    let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_millis(500) {
-        assert!(
-            !handle.failed(),
-            "waiting over-cap records must not trip the cap"
-        );
-        peak = peak.max(handle.queued_bytes());
-        // Progress-floor-due probe on a scratch Db is covered by
-        // `hard_gate_blocks_due_slice_without_encoding`; here assert the sink-level gate.
-        assert!(
-            sink.lock().unwrap().hard_blocked(),
-            "the slot stays held while the writer is held"
-        );
-        std::thread::sleep(Duration::from_millis(10));
+    let mut db = Db::new();
+    for key in [b"big1".as_slice(), b"big2".as_slice(), b"big3".as_slice()] {
+        let mut w = db.list_create(key);
+        w.try_convert_growing(25 * 9000, 25);
+        for _ in 0..25 {
+            w.push(keyspace::list::End::Tail, &vec![b'x'; 9000])
+                .expect("push");
+        }
+        drop(w);
     }
+    let mut counts = [(0, 0); 16];
+    counts[0] = (3, 0);
+    let path = artifact_path("record-above-cap-production-3");
+    let (cap, limit) = (16 << 10, 1 << 20);
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, limit, cap, counts, None).expect("writer");
+    handle.test_hold_writer(true);
+    db.start_snapshot(sink);
+    // Admit the first over-cap record via one forced slice, then the gate must hold: no
+    // second big buffer is built while blocked (category bytes stay flat).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    assert!(db.snapshot_step_slice_forced(deadline, usize::MAX, false));
     assert!(
-        peak < big_len * 2,
-        "only one over-cap record is queued while waiting, got {peak}"
+        db.snapshot_hard_blocked(),
+        "one over-cap record in flight hard-blocks"
     );
-    assert!(
-        handle.over_cap_bytes_peak() < big_len * 2,
-        "encoded-but-unwritten over-cap bytes stay under two records, got {}",
-        handle.over_cap_bytes_peak()
-    );
+    let queued = category_bytes(Category::SnapshotBuffer);
+    // Due slices (progress floor) must return promptly without encoding more.
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        let active = db.snapshot_step_slice_forced(
+            std::time::Instant::now() + Duration::from_secs(10),
+            usize::MAX,
+            true,
+        );
+        let elapsed = start.elapsed();
+        assert!(active, "still active while hard-blocked");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "due slice must not park, took {elapsed:?}"
+        );
+        assert!(db.snapshot_hard_blocked(), "slot still held");
+        assert_eq!(
+            category_bytes(Category::SnapshotBuffer),
+            queued,
+            "blocked slices must not encode another big buffer"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     handle.test_hold_writer(false);
-    second
-        .join()
-        .expect("second admitted after the first is written");
-    third.join().expect("third admitted after the slot frees");
-    assert!(
-        handle.over_cap_bytes_peak() < big_len * 2,
-        "at most one over-cap record is ever in flight"
-    );
-    assert_eq!(handle.recorded_keys(), 3, "all three records are counted");
-    sink.lock().unwrap().finish(true);
+    // Drain via production gates: step until done, then finish (which now returns None
+    // while blocked instead of parking, so loop until Some).
+    let start = std::time::Instant::now();
+    loop {
+        while db.snapshot_step_slice_forced(
+            std::time::Instant::now() + Duration::from_secs(10),
+            usize::MAX,
+            false,
+        ) {}
+        if db.snapshot_hard_blocked() {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "writer did not release the slot"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        match db.finish_snapshot() {
+            Some(_sink) => break,
+            None => {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+        }
+    }
     handle.wait().expect("all three over-cap records commit");
     let bytes = std::fs::read(&path).expect("bytes");
-    assert!(bytes.len() >= big_len * 3, "all records are in the dump");
+    for key in [b"big1".to_vec(), b"big2".to_vec(), b"big3".to_vec()] {
+        assert!(
+            bytes.windows(key.len()).any(|w| w == key.as_slice()),
+            "all large objects are in the dump"
+        );
+    }
+    drop(db);
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
-    std::fs::remove_file(path).expect("remove");
+    let _ = std::fs::remove_file(path);
 }
 
 /// The event loop is not blocked: with the writer held on a big record, a
@@ -1867,7 +1839,18 @@ fn hard_gate_blocks_due_slice_without_encoding() {
         "a blocked due slice must not encode a second big buffer"
     );
     handle.test_hold_writer(false);
-    drop(db.finish_snapshot());
+    // finish is non-blocking: loop until it completes after the release.
+    loop {
+        while db.snapshot_step_slice_forced(
+            std::time::Instant::now() + Duration::from_secs(10),
+            usize::MAX,
+            false,
+        ) {}
+        match db.finish_snapshot() {
+            Some(_s) => break,
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
     handle.wait().expect("both records commit after release");
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
     let _ = std::fs::remove_file(path);
@@ -1882,7 +1865,11 @@ fn a_single_whole_encoded_record_above_the_hard_cap_commits() {
     let (mut sink, handle) = writer_with_cap(&path, 1 << 20, 16 << 10).expect("writer");
     handle.test_hold_writer(true);
     let big = vec![7u8; 200 << 10];
-    sink.record_encoded(0, b"a", None, big.clone());
+    let slot = match sink.try_acquire_slot() {
+        Acquire::Got(s) => Some(s),
+        Acquire::Busy | Acquire::Failed => panic!("slot must be free for a lone record"),
+    };
+    sink.record_encoded(0, b"a", None, big.clone(), slot);
     assert!(!handle.failed(), "a lone over-cap record is admitted");
     handle.test_hold_writer(false);
     sink.finish(true);
@@ -1893,24 +1880,36 @@ fn a_single_whole_encoded_record_above_the_hard_cap_commits() {
     std::fs::remove_file(path).expect("remove");
 }
 
-/// Small chunks still accumulate against the cap while a big record is queued.
+/// Small chunks still accumulate against the cap while a big record is queued, through the
+/// `pending_records` path (`record_raw` small records buffered, then a refused flush), so
+/// a revert of the L3 counting fix fails.
 #[test]
 fn small_chunks_still_trip_the_cap_next_to_a_big_record() {
     let _guard = serial();
     let before = category_bytes(Category::SnapshotBuffer);
     let path = artifact_path("small-chunks-cap");
-    let (mut sink, handle) = writer_with_cap(&path, 1 << 20, 16 << 10).expect("writer");
+    // Small limit forces `pending` to flush in small chunks, so each flush is admitted
+    // separately and the L3 `pending_records` counting (only on admission) is exercised.
+    let (mut sink, handle) = writer_with_cap(&path, 8 << 10, 16 << 10).expect("writer");
     handle.test_hold_writer(true);
-    sink.record_encoded(0, b"big", None, vec![1u8; 100 << 10]);
-    for i in 0..4 {
-        sink.record_encoded(0, &[i], None, vec![2u8; 6 << 10]);
+    let slot = match sink.try_acquire_slot() {
+        Acquire::Got(s) => Some(s),
+        _ => panic!("slot must be free"),
+    };
+    sink.record_encoded(0, b"big", None, vec![1u8; 100 << 10], slot);
+    // Small strings via the buffered `record_raw` path (KSS small chunks): they sit in
+    // `pending` with `pending_records` uncounted until the containing chunk is admitted.
+    for _ in 0..4 {
+        sink.record_raw(0, b"k", ValueRef::Bytes(&[2u8; 6 << 10]), None);
     }
+    // Force the last pending bytes out: the flush is refused (capped), and the refused
+    // records never bump `recorded_keys`.
+    sink.finish(false);
     assert!(handle.failed(), "6 KiB records past a 16 KiB cap trip it");
     // L3: only the admitted records count (the big over-cap plus the two 6 KiB chunks that
     // fit under the 16 KiB cap); refused chunks never bump `recorded_keys`.
     assert_eq!(handle.recorded_keys(), 3);
     handle.test_hold_writer(false);
-    sink.finish(false);
     assert!(handle.wait().is_err());
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
 }
@@ -1961,8 +1960,39 @@ fn production_rdb_admission_bounds_over_cap_records() {
         })
     };
     db.start_snapshot(sink);
-    let _sink = db.finish_snapshot();
+    // Non-blocking finish: the snapshot stays active while blocked; retry until done.
+    loop {
+        while db.snapshot_step_slice_forced(
+            std::time::Instant::now() + Duration::from_secs(10),
+            usize::MAX,
+            false,
+        ) {}
+        if db.snapshot_hard_blocked() {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        match db.finish_snapshot() {
+            Some(_s) => break,
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+        if !db.snapshot_hard_blocked() {
+            break;
+        }
+    }
+    // Ensure the releaser ran before asserting the peak (it releases the hold).
     releaser.join().expect("releaser");
+    // Drain any remaining steps after the release (finish may have returned None early).
+    loop {
+        while db.snapshot_step_slice_forced(
+            std::time::Instant::now() + Duration::from_secs(10),
+            usize::MAX,
+            false,
+        ) {}
+        match db.finish_snapshot() {
+            Some(_s) => break,
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
     let handle = match Arc::try_unwrap(handle) {
         Ok(h) => h.into_inner().expect("unpoisoned"),
         Err(_) => panic!("the releaser still holds the handle"),
@@ -1988,10 +2018,71 @@ fn production_rdb_admission_bounds_over_cap_records() {
     let _ = std::fs::remove_file(path);
 }
 
-/// The over-cap gate across two threads: the waiter parks on the shared condvar before
-/// encoding (holding only the queue lock, which the condvar releases while parked) and the
-/// writer's `release` wakes it without needing any sink-side lock. Runs in the 64-seed
-/// `miri_two_thread` gate, so sizes stay tiny.
+/// `finish_snapshot` with the last record over the cap and the writer held returns
+/// promptly without parking; the snapshot completes on later ticks.
+#[test]
+fn finish_snapshot_with_last_record_over_cap_returns_promptly() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let mut db = Db::new();
+    let mut w = db.list_create(b"big");
+    w.try_convert_growing(25 * 9000, 25);
+    for _ in 0..25 {
+        w.push(keyspace::list::End::Tail, &vec![b'x'; 9000])
+            .expect("push");
+    }
+    drop(w);
+    let mut counts = [(0, 0); 16];
+    counts[0] = (1, 0);
+    let path = artifact_path("finish-prompt");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 1 << 20, 16 << 10, counts, None).expect("writer");
+    handle.test_hold_writer(true);
+    db.start_snapshot(sink);
+    // Step until only the hard-blocked tail remains.
+    while db.snapshot_step_slice_forced(
+        std::time::Instant::now() + Duration::from_secs(10),
+        usize::MAX,
+        false,
+    ) {}
+    assert!(
+        db.snapshot_hard_blocked(),
+        "the last record must be over-cap in flight"
+    );
+    let start = std::time::Instant::now();
+    let early = db.finish_snapshot();
+    let elapsed = start.elapsed();
+    assert!(
+        early.is_none(),
+        "finish must return still-active while blocked, not park"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "finish must not park behind the writer, took {elapsed:?}"
+    );
+    handle.test_hold_writer(false);
+    // Later ticks complete it.
+    loop {
+        while db.snapshot_step_slice_forced(
+            std::time::Instant::now() + Duration::from_secs(10),
+            usize::MAX,
+            false,
+        ) {}
+        match db.finish_snapshot() {
+            Some(_s) => break,
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    handle.wait().expect("dump commits after release");
+    drop(db);
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    let _ = std::fs::remove_file(path);
+}
+
+/// The over-cap gate across two threads: the waiter acquires the token before encoding
+/// (holding only the queue lock while waiting) and the writer's token drop wakes it
+/// without needing any sink-side lock. Runs in the 64-seed `miri_two_thread` gate, so
+/// sizes stay tiny.
 #[cfg(feature = "snapshot-thread")]
 #[test]
 fn miri_two_thread_over_cap_wait_admits_one_at_a_time() {
@@ -2008,42 +2099,52 @@ fn miri_two_thread_over_cap_wait_admits_one_at_a_time() {
     .expect("writer");
     handle.test_hold_writer(true);
     let sink = Arc::new(Mutex::new(sink));
+    let first_slot = {
+        let guard = sink.lock().unwrap();
+        match guard.try_acquire_slot() {
+            Acquire::Got(s) => Some(s),
+            _ => panic!("slot must be free"),
+        }
+    };
     sink.lock()
         .unwrap()
-        .record_encoded(0, b"a", None, vec![7u8; 64]);
+        .record_encoded(0, b"a", None, vec![7u8; 64], first_slot);
     assert!(!handle.failed(), "the first over-cap record is admitted");
     assert!(
         sink.lock().unwrap().hard_blocked(),
         "the slot stays held while the writer is held"
     );
-    // Gate-aware waiter: waits before allocating, so no second 64 B buffer exists while
-    // blocked; admitted only after the writer releases the slot.
+    // Gate-aware waiter: acquires before allocating, so no second 64 B buffer exists
+    // while blocked; admitted only after the writer releases the slot.
     let sink2 = Arc::clone(&sink);
     let waiter = std::thread::spawn(move || {
-        loop {
-            let waiter = {
+        let slot = loop {
+            let acquire = {
                 let guard = sink2.lock().unwrap();
                 if guard.failed() {
                     return;
                 }
-                guard.hard_wait_handle()
+                guard.try_acquire_slot()
             };
-            match waiter {
-                Some(h) if h.hard_blocked() => {
+            match acquire {
+                Acquire::Got(s) => break Some(s),
+                Acquire::Busy => {
+                    let h = sink2.lock().unwrap().hard_wait_handle().unwrap();
                     if !h.wait_not_hard_blocked() {
                         return;
                     }
                     continue;
                 }
-                _ => {}
+                Acquire::Failed => return,
             }
-            let mut guard = sink2.lock().unwrap();
-            if guard.failed() || guard.hard_blocked() {
-                continue;
-            }
-            guard.record_encoded(0, b"b", None, vec![7u8; 64]);
+        };
+        // Allocate only after owning the slot.
+        let buf = vec![7u8; 64];
+        let mut guard = sink2.lock().unwrap();
+        if guard.failed() {
             return;
         }
+        guard.record_encoded(0, b"b", None, buf, slot);
     });
     let started = std::time::Instant::now();
     while started.elapsed() < Duration::from_millis(200) {

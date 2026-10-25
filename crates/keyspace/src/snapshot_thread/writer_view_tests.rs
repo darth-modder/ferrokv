@@ -367,7 +367,11 @@ fn miri_two_thread_hard_blocked_reader_holds_no_sink_mutex_and_aborts_promptly()
     // behind the held writer.
     {
         let mut sink_guard = control.sink.lock().unwrap_or_else(|e| e.into_inner());
-        sink_guard.record_encoded(0, b"first", None, vec![7u8; 64]);
+        let slot = match sink_guard.try_acquire_slot() {
+            crate::snapshot_stream::Acquire::Got(s) => Some(s),
+            _ => panic!("slot must be free"),
+        };
+        sink_guard.record_encoded(0, b"first", None, vec![7u8; 64], slot);
         assert!(
             !sink_guard.failed(),
             "the first over-cap record is admitted"

@@ -86,7 +86,7 @@ proptest! {
             if action & 8 != 0 { db.snapshot_step(); }
             if action & 16 != 0 { db.rehash_microseconds(1); }
         }
-        db.finish_snapshot();
+        db.finish_snapshot().expect("snapshot finished");
         let got = records.lock().expect("sink mutex");
         let mut actual = BTreeMap::new();
         for r in got.iter() {
