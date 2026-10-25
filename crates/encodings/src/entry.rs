@@ -90,6 +90,18 @@ pub fn sds_req_type(string_size: usize) -> i32 {
     SDS_TYPE_64
 }
 
+// port of valkey-9.1.2 sds.h:sdsTypeMaxSize (64-bit only, like the rest of this port)
+fn sds_type_max_size(typ: i32) -> usize {
+    match typ {
+        SDS_TYPE_5 => (1 << 5) - 1,
+        SDS_TYPE_8 => (1 << 8) - 1,
+        SDS_TYPE_16 => (1 << 16) - 1,
+        SDS_TYPE_32 => (1usize << 32) - 1,
+        SDS_TYPE_64 => usize::MAX,
+        _ => panic!("unknown sds type {typ}"),
+    }
+}
+
 // port of valkey-9.1.2 sds.h:sdsReqSize
 pub fn sds_req_size(len: usize, typ: i32) -> usize {
     len + sds_hdr_size(typ) + 1
@@ -134,21 +146,21 @@ pub unsafe fn sds_alloc(s: *const u8) -> usize {
     unsafe {
         match sds_type(s) {
             SDS_TYPE_5 => (*s.offset(-1) >> SDS_TYPE_BITS) as usize,
-            SDS_TYPE_8 => *s.offset(-3) as usize,
-            SDS_TYPE_16 => u16::from_le_bytes([*s.offset(-5), *s.offset(-4)]) as usize,
+            SDS_TYPE_8 => *s.offset(-2) as usize,
+            SDS_TYPE_16 => u16::from_le_bytes([*s.offset(-3), *s.offset(-2)]) as usize,
             SDS_TYPE_32 => {
-                u32::from_le_bytes([*s.offset(-9), *s.offset(-8), *s.offset(-7), *s.offset(-6)])
+                u32::from_le_bytes([*s.offset(-5), *s.offset(-4), *s.offset(-3), *s.offset(-2)])
                     as usize
             }
             SDS_TYPE_64 => u64::from_le_bytes([
-                *s.offset(-17),
-                *s.offset(-16),
-                *s.offset(-15),
-                *s.offset(-14),
-                *s.offset(-13),
-                *s.offset(-12),
-                *s.offset(-11),
-                *s.offset(-10),
+                *s.offset(-9),
+                *s.offset(-8),
+                *s.offset(-7),
+                *s.offset(-6),
+                *s.offset(-5),
+                *s.offset(-4),
+                *s.offset(-3),
+                *s.offset(-2),
             ]) as usize,
             t => panic!("unknown sds type {t}"),
         }
@@ -568,7 +580,14 @@ fn sds_newlen(init: &[u8]) -> *mut u8 {
         if buf.is_null() {
             alloc::handle_alloc_error(layout(request_size(req)));
         }
-        sds_write(buf, req, typ, init.as_ptr(), init.len())
+        // Like C `_sdsnewlen` + `adjustTypeIfNeeded`: the sds `alloc` records
+        // the allocator's usable size, bumping the type when the slack crosses
+        // a size boundary (only observable with size-class allocators).
+        let bufsize = entry_usable_size(buf, request_size(req));
+        if typ != SDS_TYPE_5 && bufsize - sds_hdr_size(typ) - 1 > sds_type_max_size(typ) {
+            typ = sds_req_type(bufsize - sds_hdr_size(typ) - 1);
+        }
+        sds_write(buf, bufsize, typ, init.as_ptr(), init.len())
     }
 }
 
@@ -1006,6 +1025,34 @@ mod tests {
     fn value(e: *const Entry) -> Vec<u8> {
         // SAFETY: test entries are live for the whole test.
         unsafe { entry_get_value_bytes(e).to_vec() }
+    }
+
+    #[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
+    #[test]
+    fn value_sds_alloc_records_usable_size() {
+        // SAFETY: test-only; blocks come from this module's allocator.
+        // Like C `_sdsnewlen` + `adjustTypeIfNeeded`: the value sds `alloc`
+        // must span the allocator's usable size (including the type bump when
+        // the slack crosses a size boundary), not just the request. Fails
+        // before the fix wherever the size class adds slack.
+        unsafe {
+            // TYPE_5 stores no alloc field (length lives in the flags byte, as
+            // in C), so only non-5 types can absorb slack.
+            for len in [40usize, 100, 250, 251, 252, 300] {
+                let v = vec![b'x'; len];
+                let s = sds_newlen(&v);
+                let typ = sds_type(s);
+                assert_ne!(typ, SDS_TYPE_5, "len={len}");
+                let base = sds_alloc_ptr(s) as *mut u8;
+                let usable = entry_usable_size(base, request_size(sds_req_size(len, typ)));
+                assert_eq!(
+                    sds_alloc(s) + sds_hdr_size(typ) + 1,
+                    usable,
+                    "alloc spans usable (len={len} type={typ})"
+                );
+                entry_free_block(base, usable);
+            }
+        }
     }
 
     #[test]
