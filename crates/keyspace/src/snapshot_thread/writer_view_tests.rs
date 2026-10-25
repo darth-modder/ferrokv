@@ -1113,9 +1113,10 @@ fn miri_two_thread_small_object_record_entry_holds_no_sink_mutex_while_waiting()
         }
     }
     assert_eq!(entries.len(), 3, "three small objects to record");
-    // Entries cross into the helper thread like production `Retired` values do: the
-    // main thread touches neither the table nor the entries until the helper joins,
-    // and the table outlives the thread, so the transfer is sound.
+    // Entries cross into the helper thread like production `Retired` values do.
+    // SAFETY: the main thread touches neither the table nor the entries until the
+    // helper joins, the claim protocol forbids concurrent mutation of a claimed
+    // entry, and the table outlives the thread, so the transfer is sound.
     struct SendEntry(crate::entry::EntryPtr);
     unsafe impl Send for SendEntry {}
     let entries: Vec<SendEntry> = entries.into_iter().map(SendEntry).collect();
