@@ -586,10 +586,11 @@ impl Shared {
         if !success {
             self.aborted.store(true, Ordering::Release);
         }
-        // Discharge queued chunks whenever this snapshot is not a success *or* the writer
-        // has already failed: a chunk enqueued by the final `flush_pending` after a writer
-        // error must not be stranded. Queued views are dropped here, so their slots close.
-        if !success || self.is_failed() {
+        // Discharge queued chunks whenever this snapshot is not a success, the writer
+        // has already failed, or the sink was aborted (L-3): an abort followed by
+        // `finish(true)` must never rename a partial dump. Queued views are dropped
+        // here, so their slots close.
+        if !success || self.is_failed() || self.is_aborted() {
             self.discard_queued();
         }
         let mut queue = self.lock_queue();
@@ -1858,9 +1859,10 @@ fn write_loop_inner(
         if let Some(success) = done {
             // A failure can be recorded after `done = Some(true)` was set: the hard cap can
             // trip while `StreamSink::finish(true)` flushes its last pending bytes, or the
-            // writer can fail earlier while chunks were still queued. Never write the trailer
-            // or rename over a good dump when failed.
-            if !success || shared.is_failed() {
+            // writer can fail earlier while chunks were still queued. An explicit abort
+            // followed by `finish(true)` must not commit either (L-3). Never write the
+            // trailer or rename over a good dump when failed.
+            if !success || shared.is_failed() || shared.is_aborted() {
                 drop(out);
                 remove_file(temp)?;
                 return Err(io::Error::other("snapshot aborted"));

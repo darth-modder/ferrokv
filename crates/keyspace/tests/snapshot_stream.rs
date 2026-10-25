@@ -2091,6 +2091,34 @@ fn finish_snapshot_after_failed_steps_reports_failure_without_panicking() {
     let _ = std::fs::remove_file(path);
 }
 
+/// L-3: an aborted-but-not-failed sink can never commit. Abort, then `finish(true)`:
+/// the writer must refuse the trailer/rename and report the abort instead of leaving
+/// a partial dump. Before the fix `complete(true)` and the writer's commit check
+/// ignored `aborted`, so the partial dump was renamed over any good one.
+#[test]
+fn aborted_sink_refuses_commit_on_finish_true() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let mut counts = [(0, 0); 16];
+    counts[0] = (1, 0);
+    let path = artifact_path("aborted-no-commit");
+    let (mut sink, handle) =
+        writer_rdb_with_cap(&path, 1 << 20, 1024, counts, None).expect("writer");
+    sink.record(Record {
+        db: 0,
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+        expire: None,
+    });
+    sink.abort_sink();
+    assert!(sink.aborted());
+    sink.finish(true);
+    assert!(handle.wait().is_err(), "aborted snapshot reports the abort");
+    assert!(!path.exists(), "no partial dump is left behind");
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    let _ = std::fs::remove_file(path);
+}
+
 /// Small chunks still accumulate against the cap while a big record is queued, through the
 /// `pending_records` path (`record_raw` small records buffered, then a refused flush), so
 /// a revert of the L3 counting fix fails.
