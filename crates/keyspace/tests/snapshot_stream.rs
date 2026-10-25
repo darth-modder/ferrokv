@@ -2054,6 +2054,43 @@ fn write_hook_gates_over_cap_strings_on_the_slot() {
     let _ = std::fs::remove_file(path);
 }
 
+/// M-2: the step functions must not consume the snapshot on a terminal abort.
+/// Fail the writer, run the crate's own `while snapshot_step() {}` idiom, then finish:
+/// it must not panic and must report the failure. Before the fix the step took the
+/// snapshot and `finish_snapshot` panicked on `expect("active snapshot")`.
+#[test]
+fn finish_snapshot_after_failed_steps_reports_failure_without_panicking() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let mut db = Db::new();
+    db.set(b"k1", b"v1", None);
+    db.set(b"k2", b"v2", None);
+    let mut counts = [(0, 0); 16];
+    counts[0] = (2, 0);
+    let path = artifact_path("finish-after-failed-steps");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 1 << 20, 1024, counts, None).expect("writer");
+    db.start_snapshot(sink);
+    handle.test_fail_writer();
+    // The crate's own traversal idiom: steps mark the terminal sink and stop.
+    while db.snapshot_step() {}
+    // The budget and slice variants mark, not take, either.
+    assert!(!db.snapshot_step_budget(Duration::from_secs(1)));
+    assert!(!db.snapshot_step_slice(
+        std::time::Instant::now() + Duration::from_secs(1),
+        4
+    ));
+    let sink = db.finish_snapshot();
+    let mut sink = sink.expect("finish reports the failed snapshot");
+    assert!(sink.failed() || sink.aborted(), "failure is reported");
+    sink.finish(false);
+    drop(sink);
+    drop(db);
+    assert!(handle.wait().is_err(), "writer reports the failure");
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    let _ = std::fs::remove_file(path);
+}
+
 /// Small chunks still accumulate against the cap while a big record is queued, through the
 /// `pending_records` path (`record_raw` small records buffered, then a refused flush), so
 /// a revert of the L3 counting fix fails.

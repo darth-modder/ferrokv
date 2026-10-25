@@ -1257,10 +1257,11 @@ impl Db {
         if s.finished {
             return false;
         }
-        // `Acquire::Failed` (and any abort) is terminal: the snapshot that reported it
-        // marked the sink, so terminate here instead of spinning on retries.
+        // `Acquire::Failed` (and any abort) is terminal: mark the sink and stop, but
+        // leave the snapshot for `finish_snapshot`/`abort_snapshot` to take (M-2).
+        // Taking it here made `finish_snapshot` panic after `while snapshot_step() {}`.
         if s.sink.failed() || s.sink.aborted() {
-            self.abort_snapshot();
+            s.sink.abort_sink();
             return false;
         }
         // Hard over-cap gate before encoding each entry (never overridden): while an
@@ -1379,8 +1380,12 @@ impl Db {
             if finished {
                 return false;
             }
+            // Terminal failure: mark the sink and stop, leaving the snapshot for
+            // `finish_snapshot`/`abort_snapshot` to take (M-2).
             if failed {
-                self.abort_snapshot();
+                if let Some(s) = &self.snapshot {
+                    s.sink.abort_sink();
+                }
                 return false;
             }
             // The hard over-cap gate may never be overridden: return without encoding while
@@ -1415,8 +1420,10 @@ impl Db {
             let Some(s) = &self.snapshot else {
                 return false;
             };
+            // Terminal failure: mark the sink and stop, leaving the snapshot for
+            // `finish_snapshot`/`abort_snapshot` to take (M-2).
             if s.sink.failed() || s.sink.aborted() {
-                self.abort_snapshot();
+                s.sink.abort_sink();
                 return false;
             }
             if s.finished {
@@ -1451,13 +1458,18 @@ impl Db {
             .as_ref()
             .is_some_and(|s| s.sink.hard_blocked())
     }
+    /// Finish the traversal and commit the dump. Returns the sink when the snapshot is
+    /// done (committed) or terminally failed/aborted, and `None` while an over-cap
+    /// record is still in flight (retry on the next tick) or when no snapshot is active.
+    /// Never blocks and never panics: the step functions only mark a terminally failed
+    /// sink, so the snapshot is still here for this call (or `abort_snapshot`) to take.
     pub fn finish_snapshot(&mut self) -> Option<Box<dyn SnapshotSink>> {
         if self
             .snapshot
             .as_ref()
             .is_some_and(|s| s.sink.failed() || s.sink.aborted())
         {
-            return Some(self.abort_snapshot().expect("active snapshot"));
+            return self.abort_snapshot();
         }
         // Never park the event loop: while the over-cap slot is busy the snapshot stays
         // active and the server retries on the next tick.
@@ -1476,7 +1488,7 @@ impl Db {
                 .as_ref()
                 .is_some_and(|s| s.sink.failed() || s.sink.aborted())
             {
-                return Some(self.abort_snapshot().expect("active snapshot"));
+                return self.abort_snapshot();
             }
             if self
                 .snapshot
@@ -1497,7 +1509,7 @@ impl Db {
             .as_ref()
             .is_some_and(|s| s.sink.failed() || s.sink.aborted())
         {
-            return Some(self.abort_snapshot().expect("active snapshot"));
+            return self.abort_snapshot();
         }
         // The last record may have filled the slot: do not park, retry next tick.
         if self
@@ -1507,7 +1519,7 @@ impl Db {
         {
             return None;
         }
-        let mut s = self.snapshot.take().expect("active snapshot");
+        let mut s = self.snapshot.take()?;
         self.set_policy(s.prior_policy);
         s.sink.finish(true);
         Some(s.sink)
