@@ -68,6 +68,25 @@ fn artifact_path(name: &str) -> PathBuf {
     dir.join(format!("{name}-{}-{n}.bin", std::process::id()))
 }
 
+// Big-list construction shared by the over-cap gate tests: each list must stay well
+// over the 16 KiB hard cap and on the quicklist object path. Smaller fills under Miri
+// (fix8: a 3 x 225 KiB drain took ~75 s wall-clock under Miri, tripping the 30 s bound
+// — slow, not a hang — so Miri uses ~50 KiB lists and a wider drain bound).
+#[cfg(miri)]
+const BIG_FILL: usize = 2000;
+#[cfg(not(miri))]
+const BIG_FILL: usize = 9000;
+
+fn push_big_list(db: &mut Db, key: &[u8]) {
+    let mut w = db.list_create(key);
+    w.try_convert_growing(25 * BIG_FILL, 25);
+    for _ in 0..25 {
+        w.push(keyspace::list::End::Tail, &vec![b'x'; BIG_FILL])
+            .expect("push");
+    }
+    drop(w);
+}
+
 #[test]
 fn rdb_writer_frames_multiple_databases_and_checksum() {
     let _guard = serial();
@@ -1801,13 +1820,7 @@ fn three_over_cap_records_commit_via_production_gates() {
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     for key in [b"big1".as_slice(), b"big2".as_slice(), b"big3".as_slice()] {
-        let mut w = db.list_create(key);
-        w.try_convert_growing(25 * 9000, 25);
-        for _ in 0..25 {
-            w.push(keyspace::list::End::Tail, &vec![b'x'; 9000])
-                .expect("push");
-        }
-        drop(w);
+        push_big_list(&mut db, key);
     }
     let mut counts = [(0, 0); 16];
     counts[0] = (3, 0);
@@ -1872,8 +1885,10 @@ fn three_over_cap_records_commit_via_production_gates() {
             false,
         ) {}
         if db.snapshot_hard_blocked() {
+            // Miri runs ~100x slower (fix8 measured a ~75 s drain): the native bound
+            // stays tight, Miri gets headroom. A real hang still fails via this bound.
             assert!(
-                start.elapsed() < Duration::from_secs(30),
+                start.elapsed() < Duration::from_secs(if cfg!(miri) { 300 } else { 30 }),
                 "writer did not release the slot"
             );
             std::thread::sleep(Duration::from_millis(5));
@@ -1909,13 +1924,7 @@ fn hard_gate_blocks_due_slice_without_encoding() {
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     for key in [b"big1".as_slice(), b"big2".as_slice()] {
-        let mut w = db.list_create(key);
-        w.try_convert_growing(25 * 9000, 25);
-        for _ in 0..25 {
-            w.push(keyspace::list::End::Tail, &vec![b'x'; 9000])
-                .expect("push");
-        }
-        drop(w);
+        push_big_list(&mut db, key);
     }
     let mut counts = [(0, 0); 16];
     counts[0] = (2, 0);
@@ -2282,13 +2291,7 @@ fn production_rdb_admission_bounds_over_cap_records() {
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     for key in [b"big1".as_slice(), b"big2".as_slice()] {
-        let mut w = db.list_create(key);
-        w.try_convert_growing(25 * 9000, 25);
-        for _ in 0..25 {
-            w.push(keyspace::list::End::Tail, &vec![b'x'; 9000])
-                .expect("push");
-        }
-        drop(w);
+        push_big_list(&mut db, key);
         assert_eq!(
             db.encoding(key),
             Some(keyspace::Encoding::Quicklist),
@@ -2321,8 +2324,10 @@ fn production_rdb_admission_bounds_over_cap_records() {
     // The releaser frees the writer after 300 ms; the gate waits instead of failing.
     let start = std::time::Instant::now();
     loop {
+        // Miri runs ~100x slower (fix8 measured a ~75 s drain on the sibling
+        // three-record test): the native bound stays tight, Miri gets headroom.
         assert!(
-            start.elapsed() < Duration::from_secs(30),
+            start.elapsed() < Duration::from_secs(if cfg!(miri) { 300 } else { 30 }),
             "snapshot did not complete after release"
         );
         if db.snapshot_hard_blocked() {
@@ -2364,9 +2369,13 @@ fn production_rdb_admission_bounds_over_cap_records() {
         Ok(h) => h.into_inner().expect("unpoisoned"),
         Err(_) => panic!("the releaser still holds the handle"),
     };
+    // At most one over-cap record is ever in flight: native records are ~225 KiB
+    // (two would peak at ~450 KiB), Miri records ~50 KiB. Two at once would peak at
+    // twice the value either way.
+    let one_record_peak = if cfg!(miri) { 100 << 10 } else { 400 << 10 };
     assert!(
-        handle.over_cap_bytes_peak() < (400 << 10),
-        "at most one over-cap record is ever in flight (one ~225 KiB record, two would be ~450 KiB), got {}",
+        handle.over_cap_bytes_peak() < one_record_peak,
+        "at most one over-cap record is ever in flight, got {}",
         handle.over_cap_bytes_peak()
     );
     assert_eq!(handle.recorded_keys(), 2, "both records are counted");
@@ -2392,13 +2401,7 @@ fn finish_snapshot_with_last_record_over_cap_returns_promptly() {
     let _guard = serial();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
-    let mut w = db.list_create(b"big");
-    w.try_convert_growing(25 * 9000, 25);
-    for _ in 0..25 {
-        w.push(keyspace::list::End::Tail, &vec![b'x'; 9000])
-            .expect("push");
-    }
-    drop(w);
+    push_big_list(&mut db, b"big");
     let mut counts = [(0, 0); 16];
     counts[0] = (1, 0);
     let path = artifact_path("finish-prompt");
