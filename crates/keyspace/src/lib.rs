@@ -1193,7 +1193,8 @@ impl Db {
                 // SAFETY: `e` is live in the table and `scan_collect` handed back a batch
                 // of pointers with no mutation possible until this batch is recorded.
                 let hard_cap = s.sink.hard_cap();
-                let est = e.allocation_bytes()
+                let est = e
+                    .allocation_bytes()
                     .saturating_add(e.key().len())
                     .saturating_add(64);
                 if est > hard_cap {
@@ -1242,12 +1243,8 @@ impl Db {
                     }
                 } else {
                     // SAFETY: as above.
-                    s.sink.record_raw(
-                        self.db_index,
-                        e.key(),
-                        unsafe { e.value_ref() },
-                        e.expire(),
-                    );
+                    s.sink
+                        .record_raw(self.db_index, e.key(), unsafe { e.value_ref() }, e.expire());
                     // A small record's encode cannot exceed the cap (estimate fits and the
                     // estimate is an upper bound); if the sink failed, the next gate aborts.
                     e.set_version(s.epoch);

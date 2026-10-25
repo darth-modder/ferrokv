@@ -1006,11 +1006,7 @@ fn miri_two_thread_large_value_below_cap_completes_and_frees_the_slot() {
         0,
         "no over-cap bytes were ever admitted"
     );
-    assert_eq!(
-        handle.recorded_keys(),
-        1 + small_count,
-        "all keys recorded"
-    );
+    assert_eq!(handle.recorded_keys(), 1 + small_count, "all keys recorded");
     handle.wait().expect("dump commits");
     drop(db);
     assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);

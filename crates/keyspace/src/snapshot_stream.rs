@@ -478,12 +478,7 @@ impl Shared {
     /// mutex or the event loop. Because of RAII, a panic between acquire and enqueue drops
     /// the token and releases the slot.
     // port of valkey-9.1.2 rdb.c:rdbSaveRio (admission bound)
-    fn enqueue_checked(
-        &self,
-        chunk: Chunk,
-        whole_record: bool,
-        slot: Option<OverCapSlot>,
-    ) -> bool {
+    fn enqueue_checked(&self, chunk: Chunk, whole_record: bool, slot: Option<OverCapSlot>) -> bool {
         let len = chunk.bytes();
         if len > self.hard_cap && !whole_record {
             drop(slot);
@@ -882,10 +877,7 @@ impl SnapshotSink for StreamSink {
             data: encoded,
             slot: None,
         };
-        if self
-            .shared
-            .enqueue_checked(chunk, true, slot)
-        {
+        if self.shared.enqueue_checked(chunk, true, slot) {
             self.shared.records.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -919,10 +911,8 @@ impl SnapshotSink for StreamSink {
                         Acquire::Failed => return Err(record),
                     }
                 }
-            } else if self.shared.hard_blocked() {
-                if !self.shared.wait_not_hard_blocked() {
-                    return Err(record);
-                }
+            } else if self.shared.hard_blocked() && !self.shared.wait_not_hard_blocked() {
+                return Err(record);
             }
             let format = self.blob_format();
             let mut body_error: Option<String> = None;
@@ -980,9 +970,7 @@ impl SnapshotSink for StreamSink {
                 self.record_encoded(db, key, expire, encoded, None);
             } else {
                 match self.shared.try_acquire_slot() {
-                    Acquire::Got(slot) => {
-                        self.record_encoded(db, key, expire, encoded, Some(slot))
-                    }
+                    Acquire::Got(slot) => self.record_encoded(db, key, expire, encoded, Some(slot)),
                     Acquire::Busy | Acquire::Failed => {
                         debug_assert!(
                             false,
@@ -1672,7 +1660,11 @@ fn write_loop_inner(
             let len = chunk.bytes();
             let (result, token) = match chunk {
                 Chunk::Bytes { data, slot } => (out.put(shared, &data), slot),
-                Chunk::Moved { header, value, slot } => (
+                Chunk::Moved {
+                    header,
+                    value,
+                    slot,
+                } => (
                     out.put(shared, &header)
                         .and_then(|()| out.put(shared, value.bytes())),
                     slot,

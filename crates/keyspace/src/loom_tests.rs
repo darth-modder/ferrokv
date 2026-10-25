@@ -1714,9 +1714,11 @@ fn overcap_model(f: impl Fn(Arc<OShared>) + Sync + Send + 'static) {
     let fault = OFault::from_env();
     let mut builder = Builder::new();
     builder.preemption_bound = Some(3);
-    builder.check(move || f(OShared::new(OFault {
-        notify_outside_lock: fault.notify_outside_lock,
-    })));
+    builder.check(move || {
+        f(OShared::new(OFault {
+            notify_outside_lock: fault.notify_outside_lock,
+        }))
+    });
 }
 
 /// Producer acquires, hands the token to the writer via the queue, the writer drops it;

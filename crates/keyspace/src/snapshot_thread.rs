@@ -1,6 +1,6 @@
 //! Concurrent string snapshot traversal. All raw-pointer ownership stays in keyspace.
-use crate::entry::{Claim, EntryPtr};
 use crate::StreamedRecord;
+use crate::entry::{Claim, EntryPtr};
 use crate::list::{self, ListView};
 use crate::snapshot_stream::{self, HardWaitHandle};
 use crate::table::SnapshotView;
@@ -476,12 +476,13 @@ impl ThreadControl {
                         }
                     }
                 }
-            } else if let Some(h) = &hard_wait {
-                if h.hard_blocked() && !h.wait_not_hard_blocked() {
-                    drop(view);
-                    self.request_abort();
-                    return Recorded::Failed;
-                }
+            } else if let Some(h) = &hard_wait
+                && h.hard_blocked()
+                && !h.wait_not_hard_blocked()
+            {
+                drop(view);
+                self.request_abort();
+                return Recorded::Failed;
             }
             if self.is_aborted() {
                 drop(slot);
@@ -490,11 +491,8 @@ impl ThreadControl {
             }
             // Encode outside the sink lock.
             let mut body_error: Option<String> = None;
-            let encoded = encode_object_record(
-                BlobFormat::Kss,
-                view.key(),
-                view.expire(),
-                &mut |out| {
+            let encoded =
+                encode_object_record(BlobFormat::Kss, view.key(), view.expire(), &mut |out| {
                     if let Err(e) = view.write_body(&mut |piece| {
                         out.extend_from_slice(piece);
                         Ok(())
@@ -502,8 +500,7 @@ impl ThreadControl {
                         body_error = Some(e.to_string());
                     }
                     view.type_byte()
-                },
-            );
+                });
             if let Some(msg) = body_error {
                 drop(slot);
                 drop(view);
@@ -793,16 +790,14 @@ impl ThreadControl {
         // A `Failed` acquire aborts immediately and is never retried (fixes the busy-spin);
         // RAII drops the token on panic between acquire and enqueue.
         use crate::snapshot_stream::Acquire;
-        let hard_cap = self
-            .hard_wait
-            .as_ref()
-            .map_or(usize::MAX, |h| h.hard_cap());
-        let est = bytes
-            .saturating_add(entry.key().len())
-            .saturating_add(64);
+        let hard_cap = self.hard_wait.as_ref().map_or(usize::MAX, |h| h.hard_cap());
+        let est = bytes.saturating_add(entry.key().len()).saturating_add(64);
         let mut slot: Option<crate::snapshot_stream::OverCapSlot> = None;
         if est > hard_cap {
-            let hard_wait = self.hard_wait.clone().expect("over-cap needs a wait handle");
+            let hard_wait = self
+                .hard_wait
+                .clone()
+                .expect("over-cap needs a wait handle");
             loop {
                 if self.is_aborted() {
                     return Recorded::Failed;

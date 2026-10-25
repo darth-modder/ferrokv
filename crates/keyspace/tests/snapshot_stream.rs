@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 use alloc_acct::{Category, category_bytes};
+use keyspace::snapshot_stream::Acquire;
 use keyspace::snapshot_stream::{
     ExpectedState, crc64, crc64_bytewise, load, rdb_length, sweep_stale_temp_files,
     test_create_temp_exclusive, test_next_temp_path, verify_exact, writer, writer_rdb,
     writer_rdb_with_cap, writer_with_cap,
 };
-use keyspace::snapshot_stream::Acquire;
 use keyspace::{Db, KvStore, Record, ResizePolicy, SnapshotSink, StreamedRecord, ValueRef};
 use proptest::prelude::*;
 use std::cell::Cell;
@@ -1708,8 +1708,7 @@ fn three_over_cap_records_commit_via_production_gates() {
     counts[0] = (3, 0);
     let path = artifact_path("record-above-cap-production-3");
     let (cap, limit) = (16 << 10, 1 << 20);
-    let (sink, handle) =
-        writer_rdb_with_cap(&path, limit, cap, counts, None).expect("writer");
+    let (sink, handle) = writer_rdb_with_cap(&path, limit, cap, counts, None).expect("writer");
     handle.test_hold_writer(true);
     db.start_snapshot(sink);
     // Admit the first over-cap record via one forced slice, then the gate must hold: no
