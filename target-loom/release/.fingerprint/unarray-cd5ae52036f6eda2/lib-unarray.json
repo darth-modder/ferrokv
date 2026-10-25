@@ -1,1 +1,0 @@
-{"rustc":5244445300240561903,"features":"[]","declared_features":"[]","target":229427725475139140,"profile":854319013279132213,"path":6127439356735199006,"deps":[],"local":[{"CheckDepInfo":{"dep_info":"release/.fingerprint/unarray-cd5ae52036f6eda2/dep-lib-unarray","checksum":false}}],"rustflags":["--cfg","loom"],"config":9396254390672932401,"compile_kind":0}
