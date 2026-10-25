@@ -202,6 +202,34 @@ fn entry_layouts_and_updates_match_c() {
 }
 
 #[test]
+fn entry_expiry_boundary_matches_c() {
+    let _g = guard();
+    // C timestampIsExpired is `now > when`: expiry == now is NOT expired.
+    for (expiry, now, expect) in [
+        (4999i64, 5000i64, true),
+        (5000, 5000, false),
+        (5001, 5000, false),
+        (0, 0, false),
+        (0, 1, true),
+    ] {
+        let ctx = format!("expiry={expiry} now={now}");
+        unsafe { ht_test_set_time(now) };
+        let c = unsafe {
+            ht_entry_create(b"f".as_ptr(), 1, b"v".as_ptr(), 1, expiry, 1)
+        };
+        let r = re::entry_create(b"f", Some(b"v"), expiry);
+        let rc = unsafe { ht_entry_is_expired(c) != 0 };
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        let rr = unsafe { re::entry_is_expired(r, now) };
+        assert_eq!((rc, rr), (expect, expect), "boundary {ctx}");
+        unsafe { ht_entry_free(c) };
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        unsafe { re::entry_free(r) };
+    }
+    unsafe { ht_test_set_time(5000) };
+}
+
+#[test]
 fn entry_string_ref_matches_c() {
     let _g = guard();
     // External buffers backing the stringRefs (never freed while entries live).

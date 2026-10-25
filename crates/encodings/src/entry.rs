@@ -894,7 +894,8 @@ pub unsafe fn entry_is_expired(entry: *const Entry, now_ms: Mstime) -> bool {
         if expiry == EXPIRY_NONE {
             return false;
         }
-        expiry <= now_ms
+        // Matches C timestampIsExpired (`now > when`): expiry == now is not expired.
+        now_ms > expiry
     }
 }
 
@@ -1032,7 +1033,9 @@ mod tests {
             assert_eq!(entry_get_expiry(e), 12345);
             assert_eq!(field(e), b"foo");
             assert_eq!(value(e), b"bar");
-            assert!(entry_is_expired(e, 12345));
+            assert!(entry_is_expired(e, 12346));
+            // Equality is not expired (C timestampIsExpired: now > when).
+            assert!(!entry_is_expired(e, 12345));
             assert!(!entry_is_expired(e, 12344));
             entry_free(e);
         }
