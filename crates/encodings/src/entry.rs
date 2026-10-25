@@ -755,22 +755,19 @@ pub unsafe fn entry_update(e: *mut Entry, value: Option<&[u8]>, expiry: Mstime) 
         if !update_value && !update_expiry {
             return e;
         }
-        // SAFETY: entry `e` is live (caller contract); copied out immediately.
-        let field = entry_get_field_bytes(e).to_vec();
-        // Owned copy of the current value when the caller passes none.
-        let mut owned_current: Vec<u8> = Vec::new();
+        // Borrow, don't copy: the field/value bytes stay live in `e` for the
+        // whole decision below (nothing is freed until the rebuild path's
+        // `entry_free`). Copies happen only when rebuilding.
+        // SAFETY: entry `e` is live (caller contract); raw parts, no borrow kept.
+        let field_len = sds_len(entry_get_field(e));
         let (value_ptr, value_len): (*const u8, usize) = match value {
             Some(v) => (v.as_ptr(), v.len()),
             None => {
                 let (p, len) = entry_get_value(e);
-                // SAFETY: value bytes are live (entry contract); copy them out.
-                if !p.is_null() && len > 0 {
-                    owned_current.extend_from_slice(std::slice::from_raw_parts(p, len));
-                }
-                (owned_current.as_ptr(), len)
+                (p as *const u8, len)
             }
         };
-        let req = entry_req_size(field.len(), Some(value_len), expiry);
+        let req = entry_req_size(field_len, Some(value_len), expiry);
         let current_embedded_usage = if entry_has_embedded_value(e) {
             entry_mem_usage(e)
         } else {
@@ -815,6 +812,10 @@ pub unsafe fn entry_update(e: *mut Entry, value: Option<&[u8]>, expiry: Mstime) 
             return e;
         }
 
+        // Rebuild path only: copy the field out now (it must survive the
+        // `entry_free(e)` below; `entry_construct` copies it synchronously).
+        // SAFETY: entry `e` is live (caller contract); copied out immediately.
+        let field = entry_get_field_bytes(e).to_vec();
         // New entry: hand the value sds over when only the expiry changes (no dup).
         let sds_value: *mut u8 = if !update_value {
             if entry_has_embedded_value(e) {
