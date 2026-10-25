@@ -582,7 +582,7 @@ fn entry_construct(
     expiry: Mstime,
 ) -> *mut Entry {
     debug_assert!(
-        (sds_value.is_null() && stringref_value.is_null() && (req.embed_value || field.is_empty()))
+        (sds_value.is_null() && stringref_value.is_null() && req.embed_value)
             || (!sds_value.is_null() && stringref_value.is_null())
             || (sds_value.is_null() && !stringref_value.is_null() && !req.embed_value)
     );
@@ -656,13 +656,13 @@ fn entry_construct(
 }
 
 // port of valkey-9.1.2 entry.c:entryCreate
-pub fn entry_create(field: &[u8], value: Option<&[u8]>, expiry: Mstime) -> *mut Entry {
-    let sds_value: *mut u8 = match value {
-        Some(v) => sds_newlen(v),
-        None => ptr::null_mut(),
-    };
-    let value_len = value.map(|v| v.len());
-    let req = entry_req_size(field.len(), value_len, expiry);
+// The value is mandatory, exactly like C (`entryCreate(field, value, expiry)`:
+// there is no valueless entry layout; sizing a block without the pointer slot
+// and then writing it is a heap out-of-bounds write). `value` is borrowed and
+// copied into the entry.
+pub fn entry_create(field: &[u8], value: &[u8], expiry: Mstime) -> *mut Entry {
+    let sds_value: *mut u8 = sds_newlen(value);
+    let req = entry_req_size(field.len(), Some(value.len()), expiry);
     entry_construct(req, field, sds_value, ptr::null_mut(), expiry)
 }
 
@@ -1003,10 +1003,31 @@ mod tests {
     }
 
     #[test]
+    fn create_with_empty_value_is_in_bounds() {
+        // SAFETY: test-only; every pointer derives from a live test allocation.
+        // The old `entry_create(field, None, …)` path sized the block without
+        // the value pointer slot and then wrote it (heap OOB, caught by Miri).
+        // The value is now mandatory like C `entryCreate`; the closest shape —
+        // an empty value — must stay in bounds. Runs under Miri.
+        unsafe {
+            let e = entry_create(b"field", b"", EXPIRY_NONE);
+            assert!(!e.is_null());
+            assert_eq!(field(e), b"field");
+            assert_eq!(value(e), b"");
+            entry_free(e);
+            let e = entry_create(b"", b"v", 777);
+            assert_eq!(field(e), b"");
+            assert_eq!(value(e), b"v");
+            assert_eq!(entry_get_expiry(e), 777);
+            entry_free(e);
+        }
+    }
+
+    #[test]
     fn embedded_type5_layout_matches_valkey() {
         // SAFETY: test-only; every pointer derives from a live test allocation.
         unsafe {
-            let e = entry_create(b"foo", Some(b"bar"), EXPIRY_NONE);
+            let e = entry_create(b"foo", b"bar", EXPIRY_NONE);
             assert!(!e.is_null());
             assert!(entry_has_embedded_value(e));
             assert!(!entry_has_expiry(e));
@@ -1027,7 +1048,7 @@ mod tests {
     fn embedded_with_expiry_uses_type8() {
         // SAFETY: test-only; every pointer derives from a live test allocation.
         unsafe {
-            let e = entry_create(b"foo", Some(b"bar"), 12345);
+            let e = entry_create(b"foo", b"bar", 12345);
             assert!(entry_has_embedded_value(e));
             assert!(entry_has_expiry(e));
             assert_eq!(entry_get_expiry(e), 12345);
@@ -1046,7 +1067,7 @@ mod tests {
         // SAFETY: test-only; every pointer derives from a live test allocation.
         unsafe {
             let big = vec![b'x'; 200];
-            let e = entry_create(b"f", Some(&big), EXPIRY_NONE);
+            let e = entry_create(b"f", &big, EXPIRY_NONE);
             assert!(!entry_has_embedded_value(e));
             assert!(!entry_has_string_ref(e));
             assert_eq!(value(e), big.as_slice());
@@ -1060,7 +1081,7 @@ mod tests {
         // SAFETY: test-only; every pointer derives from a live test allocation.
         unsafe {
             let ext = b"external-value".to_vec();
-            let mut e = entry_create(b"k", Some(b"v"), EXPIRY_NONE);
+            let mut e = entry_create(b"k", b"v", EXPIRY_NONE);
             e = entry_update_as_string_ref(e, ext.as_ptr(), ext.len(), EXPIRY_NONE);
             assert!(entry_has_string_ref(e));
             assert_eq!(value(e), b"external-value");
@@ -1073,7 +1094,7 @@ mod tests {
     fn update_in_place_rule_and_expiry_toggle() {
         // SAFETY: test-only; every pointer derives from a live test allocation.
         unsafe {
-            let mut e = entry_create(b"field", Some(b"value-1"), EXPIRY_NONE);
+            let mut e = entry_create(b"field", b"value-1", EXPIRY_NONE);
             #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
             let before = e;
             e = entry_update(e, Some(b"value-2"), EXPIRY_NONE);
@@ -1099,7 +1120,7 @@ mod tests {
     fn no_change_returns_same_entry() {
         // SAFETY: test-only; every pointer derives from a live test allocation.
         unsafe {
-            let mut e = entry_create(b"a", Some(b"b"), EXPIRY_NONE);
+            let mut e = entry_create(b"a", b"b", EXPIRY_NONE);
             let p = e;
             e = entry_update(e, None, EXPIRY_NONE);
             assert_eq!(e, p);

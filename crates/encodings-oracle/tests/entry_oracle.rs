@@ -150,7 +150,7 @@ fn entry_layouts_and_updates_match_c() {
                 let mut c = unsafe {
                     ht_entry_create(f.as_ptr(), f.len(), v.as_ptr(), v.len(), expiry, has)
                 };
-                let mut r = re::entry_create(f, Some(v), exp.unwrap_or(re::EXPIRY_NONE));
+                let mut r = re::entry_create(f, v, exp.unwrap_or(re::EXPIRY_NONE));
                 check_pair(c, r, &format!("create {ctx}"));
                 // Expiry query at the frozen clock.
                 assert_eq!(
@@ -217,7 +217,7 @@ fn entry_expiry_boundary_matches_c() {
         let c = unsafe {
             ht_entry_create(b"f".as_ptr(), 1, b"v".as_ptr(), 1, expiry, 1)
         };
-        let r = re::entry_create(b"f", Some(b"v"), expiry);
+        let r = re::entry_create(b"f", b"v", expiry);
         let rc = unsafe { ht_entry_is_expired(c) != 0 };
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
         let rr = unsafe { re::entry_is_expired(r, now) };
@@ -240,7 +240,7 @@ fn entry_string_ref_matches_c() {
         let f = bytes_of(flen, 0xF0);
         let ctx = format!("f={flen} exp={has_exp}");
         let mut c = unsafe { ht_entry_create(f.as_ptr(), f.len(), b"seed".as_ptr(), 4, 0, 0) };
-        let mut r = re::entry_create(&f, Some(b"seed"), re::EXPIRY_NONE);
+        let mut r = re::entry_create(&f, b"seed", re::EXPIRY_NONE);
         c = unsafe { ht_entry_update_ref(c, ext_c.as_ptr(), ext_c.len(), 777, has_exp) };
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
         r = unsafe {
