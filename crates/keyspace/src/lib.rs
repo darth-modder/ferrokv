@@ -1153,10 +1153,21 @@ impl Db {
         if s.finished {
             return false;
         }
+        // Hard over-cap gate before encoding each entry (never overridden): while an
+        // over-cap record is in flight, leave the entry unvisited and return without
+        // advancing, so the next tick retries after the writer releases the slot. Already
+        // visited entries in this batch stay marked and are skipped on retry.
+        if s.sink.hard_blocked() {
+            return true;
+        }
         let (next, to_record) = self.keys.scan_collect(s.cursor);
         let s = self.snapshot.as_mut().expect("active snapshot");
         for e in to_record {
             if e.version() < s.epoch {
+                if s.sink.hard_blocked() {
+                    // Leave `e` unvisited and the cursor unadvanced for the retry.
+                    return true;
+                }
                 // SAFETY: `e` is live in the table and `scan_collect` handed back a batch of
                 // pointers with no mutation possible until this batch is recorded.
                 s.sink

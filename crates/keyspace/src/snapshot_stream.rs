@@ -615,11 +615,6 @@ pub struct StreamSink {
     format: StreamFormat,
 }
 impl StreamSink {
-    /// Test-only: how many buffered records are still waiting for admission.
-    #[cfg(test)]
-    pub(crate) fn pending_record_count(&self) -> usize {
-        self.pending_records
-    }
     /// Clones the over-cap wait/abort handle, so a caller can park or abort without
     /// holding any sink lock.
     pub fn hard_wait_handle(&self) -> HardWaitHandle {

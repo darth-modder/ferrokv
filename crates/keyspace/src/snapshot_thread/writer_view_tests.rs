@@ -244,24 +244,61 @@ fn miri_two_thread_reader_reaches_scan_done_with_orphans_above_the_limit() {
         writer_rdb_thread_capped(&path, 1 << 20, 512 << 20, counts(), None).expect("writer");
     // Hold the writer so the slot and its orphans stay until the assertions have run.
     handle.test_hold_writer(true);
+    // Releases the writer hold and waits bounded for it to finish when unwinding, so every
+    // spawned thread is joined including on the failure path (Miri: no leaked thread).
+    // Declared before the reader so it drops after it (reader joins first, sets `done`,
+    // then the writer can finish).
+    struct ReleaseHoldOnDrop<'a> {
+        handle: &'a snapshot_stream::StreamHandle,
+    }
+    impl Drop for ReleaseHoldOnDrop<'_> {
+        fn drop(&mut self) {
+            self.handle.test_hold_writer(false);
+            self.handle.test_hold_in_view(false);
+            let start = std::time::Instant::now();
+            while !self.handle.is_finished()
+                && start.elapsed() < std::time::Duration::from_secs(120)
+            {
+                std::thread::yield_now();
+            }
+        }
+    }
+    let _writer_guard = ReleaseHoldOnDrop { handle: &handle };
     let control = ThreadControl::with_clone_max(sink, 4096);
     let view = db.start_thread_snapshot(control.clone());
-    // Spawn before the touch: whatever the reader serialises inline before the claim, it
-    // cannot block (large limit), and teardown always has a reader to stop.
-    let reader = spawn(vec![view], control.clone(), None).unwrap();
-    // The executor attaches the view and orphans leaves into its slot.
+    // Attach the view and orphan leaves into its slot before spawning the reader: with no
+    // reader running, the executor's claim wins deterministically (no scan race), so
+    // `views_attached() == 1` holds under any Miri interleaving. (Before: spawn-then-touch
+    // let the reader visit first, so the assert saw 0 under some seeds.)
     push_all(&mut db, b"a", &[vec![b'h'; 300]], End::Head);
     {
         let mut w = db.list_write(b"a").unwrap().unwrap();
         w.replace_at_index(3, &vec![b'r'; 450]).unwrap();
     }
-    assert_eq!(control.views_attached(), 1, "a view was attached");
+    // Wait on explicit state (not timing): the executor's attach is synchronous, but the
+    // retire queue hand-off is not — poll until the view is counted, bounded so a regression
+    // fails instead of hanging.
+    let attached_start = std::time::Instant::now();
+    while control.views_attached() != 1 {
+        assert!(
+            attached_start.elapsed() < std::time::Duration::from_secs(120),
+            "a view was attached: left {}, right 1",
+            control.views_attached()
+        );
+        std::thread::yield_now();
+    }
     assert!(qlist::orphan_bytes() > 0, "the storm made no orphan");
+    // Spawn only after the attach: teardown always has a reader to stop, and `ThreadHandle`
+    // joins it on drop, so no thread outlives the test even on panic.
+    let reader = spawn(vec![view], control.clone(), None).unwrap();
     // Split on a fresh empty probe sink with limit 1: any orphan at all exceeds it, while
-    // the probe has no other pressure, so only the orphan split can decide.
+    // the probe has no other pressure, so only the orphan split can decide. Finish and join
+    // the probe before asserting, so its writer thread never outlives the test on panic.
     let probe_path = artifact("orphan-reader-progress-probe");
     let (mut probe_sink, probe_handle) =
         writer_rdb(&probe_path, 1, [(0, 0); 16], None).expect("probe writer");
+    probe_sink.finish(true);
+    probe_handle.wait().expect("probe writer");
     assert!(
         probe_sink.backpressured(),
         "the executor sees the orphans in back-pressure"
@@ -270,11 +307,9 @@ fn miri_two_thread_reader_reaches_scan_done_with_orphans_above_the_limit() {
         !probe_sink.reader_backpressured(),
         "the reader excludes the orphans from its back-pressure"
     );
-    probe_sink.finish(true);
-    probe_handle.wait().expect("probe writer");
     let _ = std::fs::remove_file(probe_path);
     // The writer is still held, so the orphans cannot drain; the reader still reaches
-    // `scan_done` with them above the limit.
+    // `scan_done` with them above the limit. Waits on explicit reader state.
     let started = std::time::Instant::now();
     while !reader.is_scan_done() {
         assert!(
@@ -290,6 +325,7 @@ fn miri_two_thread_reader_reaches_scan_done_with_orphans_above_the_limit() {
     db.end_thread_snapshot();
     reader.stop();
     reader.join().unwrap();
+    drop(_writer_guard);
     handle.test_hold_writer(false);
     handle.wait().expect("the dump commits");
     assert_eq!(control.open_views(), 0, "a view slot is still open");
@@ -300,6 +336,93 @@ fn miri_two_thread_reader_reaches_scan_done_with_orphans_above_the_limit() {
     assert_eq!(created - totals0.0, freed - totals0.1);
     assert!(created > totals0.0, "the test made no orphan");
     let _ = std::fs::remove_file(&path);
+}
+
+/// The hard over-cap gate never holds the sink mutex while blocked, and `abort_and_wait`
+/// returns promptly while a big record is in flight (M2/L2). The reader blocks in the
+/// pre-encode gate (outside the sink lock, before building its own big buffer); the abort
+/// wakes it via `Shared::aborted` without needing that lock.
+#[test]
+fn miri_two_thread_hard_blocked_reader_holds_no_sink_mutex_and_aborts_promptly() {
+    let _cfg = Config::set(-2, 0);
+    let buffer0 = category_bytes(Category::SnapshotBuffer);
+    let mut db = Db::new();
+    // Large string (not a quicklist, so the large-encode path) far above the tiny hard cap.
+    let big_value = vec![b'v'; 8192];
+    db.set(b"big", &big_value, None);
+    let path = artifact("hard-blocked-abort");
+    let (sink, handle) =
+        writer_rdb_thread_capped(&path, 1 << 20, 32, counts(), None).expect("writer");
+    handle.test_hold_writer(true);
+    struct ReleaseHoldOnDrop<'a> {
+        handle: &'a snapshot_stream::StreamHandle,
+    }
+    impl Drop for ReleaseHoldOnDrop<'_> {
+        fn drop(&mut self) {
+            self.handle.test_hold_writer(false);
+            self.handle.test_hold_in_view(false);
+            let start = std::time::Instant::now();
+            while !self.handle.is_finished()
+                && start.elapsed() < std::time::Duration::from_secs(120)
+            {
+                std::thread::yield_now();
+            }
+        }
+    }
+    let _writer_guard = ReleaseHoldOnDrop { handle: &handle };
+    let control = ThreadControl::with_clone_max(sink, 1024);
+    // Admit the first over-cap record directly (one producer, slot free): it stays queued
+    // behind the held writer.
+    {
+        let mut sink_guard = control.sink.lock().unwrap_or_else(|e| e.into_inner());
+        sink_guard.record_encoded(0, b"first", None, vec![7u8; 64]);
+        assert!(!sink_guard.failed(), "the first over-cap record is admitted");
+        assert!(
+            sink_guard.hard_blocked(),
+            "over_cap != 0 must hard-block"
+        );
+    }
+    assert!(handle.hard_blocked(), "the handle sees the held slot");
+    let view = db.start_thread_snapshot(control.clone());
+    let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // Let the reader reach its pre-encode gate for the 8 KiB string (it must wait there,
+    // without its own big buffer and without the sink mutex, until the slot frees).
+    std::thread::sleep(std::time::Duration::from_millis(if cfg!(miri) {
+        50
+    } else {
+        200
+    }));
+    assert!(
+        !reader.is_scan_done(),
+        "the reader must still be blocked on the held slot"
+    );
+    // The reader holds no sink mutex while blocked: a try_lock succeeds.
+    assert!(
+        control.sink.try_lock().is_ok(),
+        "the blocked reader must not hold the sink mutex"
+    );
+    // `abort_and_wait` returns promptly even with the big record still in flight (L2): the
+    // control abort wakes the gate waiter via `Shared::aborted`, without the sink mutex.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let abort_control = control.clone();
+    let aborter = std::thread::spawn(move || {
+        abort_control.abort_and_wait();
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(20)).is_ok(),
+        "abort_and_wait did not return promptly with a big record in flight"
+    );
+    aborter.join().unwrap();
+    db.abort_thread_snapshot();
+    reader.stop();
+    assert!(reader.join().is_err(), "an aborted snapshot reports an error");
+    drop(_writer_guard);
+    handle.test_hold_writer(false);
+    assert!(handle.wait().is_err(), "an aborted snapshot reports an error");
+    drop(db);
+    assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
+    let _ = std::fs::remove_file(path);
 }
 
 /// The writer thread reads the view the reader claimed (Miri: the read path on a third thread).
