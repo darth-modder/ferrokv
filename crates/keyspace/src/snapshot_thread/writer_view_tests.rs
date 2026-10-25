@@ -232,7 +232,7 @@ fn miri_two_thread_reader_reaches_scan_done_with_orphans_above_the_limit() {
     let buffer0 = category_bytes(Category::SnapshotBuffer);
     let totals0 = qlist::orphan_totals();
     let mut db = Db::new();
-    let (count, elem) = if cfg!(miri) { (100, 50) } else { (600, 200) };
+    let (count, elem) = if cfg!(miri) { (300, 100) } else { (600, 200) };
     let items: Vec<Vec<u8>> = (0..count)
         .map(|i| vec![b'a' + (i % 20) as u8; elem])
         .collect();
@@ -278,15 +278,7 @@ fn miri_two_thread_reader_reaches_scan_done_with_orphans_above_the_limit() {
     // Wait on explicit state (not timing): the executor's attach is synchronous, but the
     // retire queue hand-off is not — poll until the view is counted, bounded so a regression
     // fails instead of hanging.
-    let attached_start = std::time::Instant::now();
-    while control.views_attached() != 1 {
-        assert!(
-            attached_start.elapsed() < std::time::Duration::from_secs(120),
-            "a view was attached: left {}, right 1",
-            control.views_attached()
-        );
-        std::thread::yield_now();
-    }
+    assert_eq!(control.views_attached(), 1, "a view was attached");
     assert!(qlist::orphan_bytes() > 0, "the storm made no orphan");
     // Spawn only after the attach: teardown always has a reader to stop, and `ThreadHandle`
     // joins it on drop, so no thread outlives the test even on panic.
