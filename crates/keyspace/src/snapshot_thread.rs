@@ -232,6 +232,10 @@ pub struct ThreadControl {
     limit_waits: AtomicU64,
     limit_wait_max_us: AtomicU64,
     retired_peak_bytes: AtomicUsize,
+    /// Test hook: set while the KSS `emit_view` branch encodes outside the sink lock, so
+    /// a test can observe the encode window (and that it holds no sink mutex).
+    #[cfg(test)]
+    pub(crate) in_kss_encode: AtomicBool,
     /// Longest `record_synchronously` call (sink-lock wait plus the record itself).
     #[cfg(test)]
     pub(crate) max_sync_ns: std::sync::atomic::AtomicU64,
@@ -308,6 +312,8 @@ impl ThreadControl {
             retired_peak_bytes: AtomicUsize::new(0),
             #[cfg(test)]
             max_sync_ns: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            in_kss_encode: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             error: Mutex::new(None),
         })
@@ -490,6 +496,8 @@ impl ThreadControl {
                 return Recorded::Failed;
             }
             // Encode outside the sink lock.
+            #[cfg(test)]
+            self.in_kss_encode.store(true, Ordering::Release);
             let mut body_error: Option<String> = None;
             let encoded =
                 encode_object_record(BlobFormat::Kss, view.key(), view.expire(), &mut |out| {
@@ -501,6 +509,8 @@ impl ThreadControl {
                     }
                     view.type_byte()
                 });
+            #[cfg(test)]
+            self.in_kss_encode.store(false, Ordering::Release);
             if let Some(msg) = body_error {
                 drop(slot);
                 drop(view);

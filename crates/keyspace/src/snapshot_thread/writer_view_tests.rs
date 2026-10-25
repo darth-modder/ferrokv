@@ -1185,3 +1185,196 @@ fn miri_two_thread_small_object_record_entry_holds_no_sink_mutex_while_waiting()
     assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
     let _ = std::fs::remove_file(path);
 }
+
+/// `emit_view` takes the KSS fast path only for `BlobFormat::Kss`: a `Plain` test sink
+/// keeps the default `record_streamed` encoding. (The old `!= Rdb` check sent `Plain`
+/// down the KSS branch and produced KSS bytes.)
+#[test]
+fn plain_sink_emit_view_uses_record_streamed_not_kss_encode() {
+    let _cfg = Config::set(-2, 0);
+    struct SharedRecords(std::sync::Arc<std::sync::Mutex<Vec<crate::Record>>>);
+    impl SnapshotSink for SharedRecords {
+        fn record(&mut self, record: crate::Record) {
+            self.0.lock().unwrap().push(record);
+        }
+    }
+    let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let control =
+        ThreadControl::with_clone_max(Box::new(SharedRecords(records.clone())), 4096);
+    let mut db = Db::new();
+    // A real quicklist (a listpack has no view spine): force the conversion, then grow it.
+    let mut w = db.list_create(b"big");
+    w.try_convert_growing(9000, 3);
+    for i in 0..3 {
+        w.push(End::Tail, &vec![b'a' + i as u8; 100]).expect("push");
+    }
+    drop(w);
+    assert_eq!(
+        db.encoding(b"big"),
+        Some(Encoding::Quicklist),
+        "the view needs a quicklist spine"
+    );
+    let mut body = Vec::new();
+    db.object(b"big").unwrap().rdb_save(&mut body);
+    let ptr = db.object(b"big").unwrap().as_ptr();
+    let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // SAFETY: the list is live and unwritten for the attach and the emit.
+    let view = unsafe {
+        crate::list::attach_view(
+            std::ptr::NonNull::new(ptr as *mut u8).unwrap(),
+            b"big",
+            None,
+            0,
+            &open,
+        )
+    };
+    assert_eq!(control.emit_view(view), Recorded::ByCaller);
+    assert_eq!(
+        open.load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "the view slot closes on emit"
+    );
+    let records = records.lock().unwrap();
+    assert_eq!(records.len(), 1, "one record streams through");
+    assert_eq!(records[0].key, b"big");
+    assert_eq!(
+        records[0].value, body,
+        "a Plain sink keeps the RDB body, not KSS framing"
+    );
+    drop(db);
+}
+
+/// Thread-build KSS path through `emit_view`: a list far over the hard cap is admitted
+/// via the over-cap slot (acquire before encoding), encoded outside the sink lock, and
+/// the dump holds the KSS record. While the slot is held the reader waits without the
+/// sink mutex; after the release the encode window itself must not hold it either.
+#[test]
+fn miri_two_thread_kss_over_cap_emit_view_admits_through_slot() {
+    let _cfg = Config::set(-2, 0);
+    let buffer0 = category_bytes(Category::SnapshotBuffer);
+    let orphans0 = qlist::orphan_bytes();
+    let totals0 = qlist::orphan_totals();
+    let mut db = Db::new();
+    let (count, elem, hard_cap) = sizes();
+    let items: Vec<Vec<u8>> = (0..count)
+        .map(|i| vec![b'a' + (i % 20) as u8; elem])
+        .collect();
+    push_all(&mut db, b"big", &items, End::Tail);
+    drop(items);
+    assert_eq!(
+        db.encoding(b"big"),
+        Some(Encoding::Quicklist),
+        "the record must be a quicklist"
+    );
+    let expected = encode_object_record(BlobFormat::Kss, b"big", None, &mut |out| {
+        db.object(b"big").unwrap().rdb_save(out)
+    });
+    assert!(
+        expected.len() > 2 * hard_cap,
+        "the record ({} B) must exceed the hard cap ({hard_cap} B)",
+        expected.len()
+    );
+    let path = artifact("kss-over-cap-emit-view");
+    let (sink, handle) =
+        crate::snapshot_stream::writer_kss_thread_capped(&path, 1 << 20, hard_cap, None)
+            .expect("writer");
+    let control = ThreadControl::with_clone_max(sink, 4096);
+    // Hold the token: the reader's KSS `emit_view` must wait outside the sink lock.
+    let slot = {
+        let sink_guard = control.sink.lock().unwrap_or_else(|e| e.into_inner());
+        match sink_guard.try_acquire_slot() {
+            crate::snapshot_stream::Acquire::Got(s) => Some(s),
+            _ => panic!("slot must be free"),
+        }
+    };
+    assert!(handle.hard_blocked(), "the held token hard-blocks");
+    let view = db.start_thread_snapshot(control.clone());
+    let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // Let the reader reach its pending acquire (blocked on the held slot).
+    std::thread::sleep(std::time::Duration::from_millis(if cfg!(miri) {
+        50
+    } else {
+        200
+    }));
+    assert!(
+        !reader.is_scan_done(),
+        "the reader must wait for the held slot"
+    );
+    assert!(
+        control.sink.try_lock().is_ok(),
+        "the blocked reader must not hold the sink mutex"
+    );
+    drop(slot);
+    // Wait until the reader enters the KSS encode (bounded; also exits if the record
+    // lands implausibly fast).
+    let start = std::time::Instant::now();
+    while !control.in_kss_encode.load(Ordering::Acquire) && handle.recorded_keys() == 0 {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            "the reader did not enter the KSS encode after the release"
+        );
+        std::thread::yield_now();
+    }
+    // Sample while it encodes: the sink lock must stay free. A single sample could hit
+    // the brief `record_encoded` step, so count successes instead.
+    let mut unlocked = 0;
+    for _ in 0..20 {
+        if control.sink.try_lock().is_ok() {
+            unlocked += 1;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        unlocked > 0,
+        "the KSS encode must run outside the sink lock"
+    );
+    // Bounded wait for the record to land after the release.
+    while handle.recorded_keys() == 0 {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            "the reader did not record after the token was released"
+        );
+        std::thread::yield_now();
+    }
+    // Bounded wait for the scan to finish.
+    while !reader.is_scan_done() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            "the reader did not finish after the token was released"
+        );
+        std::thread::yield_now();
+    }
+    db.end_thread_snapshot();
+    reader.stop();
+    reader.join().expect("snapshot completes");
+    // Bounded wait for the writer to drain the over-cap record and release the slot.
+    while handle.hard_blocked() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            "the writer did not release the slot"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        handle.over_cap_bytes_peak() <= expected.len(),
+        "one over-cap record in flight at most, got {}",
+        handle.over_cap_bytes_peak()
+    );
+    let (result, written) = handle.wait_counted();
+    result.expect("the dump commits");
+    let bytes = std::fs::read(&path).expect("dump");
+    assert_eq!(written, bytes.len());
+    assert!(
+        bytes
+            .windows(expected.len())
+            .any(|w| w == expected.as_slice()),
+        "the dump holds the KSS record"
+    );
+    assert_eq!(control.open_views(), 0, "a view slot is still open");
+    drop(db);
+    assert_eq!(qlist::orphan_bytes(), orphans0, "orphan bytes did not return");
+    assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
+    let (created, freed) = qlist::orphan_totals();
+    assert_eq!(created - totals0.0, freed - totals0.1, "orphans leaked");
+    let _ = std::fs::remove_file(path);
+}
