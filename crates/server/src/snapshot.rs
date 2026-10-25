@@ -103,6 +103,9 @@ impl SnapshotSink for DbSink {
     fn backpressured(&self) -> bool {
         self.shared.borrow().backpressured()
     }
+    fn reader_backpressured(&self) -> bool {
+        self.shared.borrow().reader_backpressured()
+    }
     fn hard_blocked(&self) -> bool {
         self.shared.borrow().hard_blocked()
     }
@@ -560,6 +563,22 @@ mod tests {
             _ => panic!("slot must be free"),
         };
         assert!(matches!(probe.try_acquire_slot(), Acquire::Busy));
+        // L-1: `backpressured` includes the held over-cap slot while
+        // `reader_backpressured` excludes it; both must forward the inner sink (the
+        // trait defaults would report `false` and `backpressured()` respectively).
+        assert_eq!(
+            probe.backpressured(),
+            probe_shared.borrow().backpressured()
+        );
+        assert!(probe.backpressured(), "held slot backpressures the writer");
+        assert_eq!(
+            probe.reader_backpressured(),
+            probe_shared.borrow().reader_backpressured()
+        );
+        assert!(
+            !probe.reader_backpressured(),
+            "held slot must not pin the reader"
+        );
         drop(slot);
         assert!(matches!(probe.try_acquire_slot(), Acquire::Got(_)));
         // `record`/`record_raw`/`record_streamed` forward to the inner sink.
@@ -577,9 +596,13 @@ mod tests {
             probe.record_streamed(Box::new(DummyStreamed)).is_ok(),
             "streamed record admitted"
         );
-        // `abort_sink`/`aborted` forward too.
+        // `abort_sink`/`aborted` forward too, and the parked waiter wakes as a failure.
         probe.abort_sink();
         assert!(probe.aborted());
+        assert!(
+            !probe.wait_not_hard_blocked(),
+            "aborted waiter reports failure, never parks (the trait default is true)"
+        );
         drop(probe);
         // `finish` wakes the writer through `done` (`abort_sink` alone does not stop
         // it); the aborted writer stops without replacing any file.
