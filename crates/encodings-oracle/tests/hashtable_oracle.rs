@@ -908,7 +908,7 @@ impl Tables {
                     let ck = unsafe { std::slice::from_raw_parts(ck, len).to_vec() };
                     assert_eq!(rk, ck, "del-iter emitted");
                     count += 1;
-                    if count % 3 == 0 {
+                    if count.is_multiple_of(3) {
                         let tk = tkey(&rk);
                         // SAFETY: tables/entries are live under the oracle lock.
                         let r = unsafe {
@@ -1081,7 +1081,11 @@ fn c_stats_text(ht: *mut c_void, table: i32) -> String {
     let n = unsafe { ht_test_stats_text(ht, table, buf.as_mut_ptr(), buf.len()) };
     assert!(n < buf.len());
     // SAFETY: C wrote n bytes of text into buf.
-    unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned() }
+    unsafe {
+        std::ffi::CStr::from_ptr(buf.as_ptr())
+            .to_string_lossy()
+            .into_owned()
+    }
 }
 
 /// Parse C `hashtableGetStatsMsg` (full): (max_chain_len, chain-length vector,
@@ -1101,13 +1105,12 @@ fn parse_c_stats(text: &str) -> (usize, [usize; 50], usize, usize) {
             child = v.trim().parse().expect("child");
         } else {
             let mut parts = t.splitn(2, ':');
-            if let (Some(i), Some(rest)) = (parts.next(), parts.next()) {
-                if let (Ok(i), Some(cnt)) = (i.trim().parse::<usize>(), rest.trim().split(' ').next())
-                {
-                    if i < 50 {
-                        vec[i] = cnt.parse().expect("clvector count");
-                    }
-                }
+            if let (Some(i), Some(rest)) = (parts.next(), parts.next())
+                && let (Ok(i), Some(cnt)) =
+                    (i.trim().parse::<usize>(), rest.trim().split(' ').next())
+                && i < 50
+            {
+                vec[i] = cnt.parse().expect("clvector count");
             }
         }
     }
@@ -1165,7 +1168,11 @@ fn hashtable_metadata_size_matches_c() {
             std::slice::from_raw_parts(ht_test_metadata(c) as *const u8, 32),
             "metadata zeroed"
         );
-        assert_eq!(rh::hashtable_mem_usage(r), ht_test_mem(c), "meta mem create");
+        assert_eq!(
+            rh::hashtable_mem_usage(r),
+            ht_test_mem(c),
+            "meta mem create"
+        );
     }
     for i in 0..200u32 {
         let k = format!("meta-{i:03}").into_bytes();
@@ -1184,7 +1191,11 @@ fn hashtable_metadata_size_matches_c() {
         );
         assert!(rh::hashtable_expand(r, 5000));
         assert!(ht_test_expand(c, 5000));
-        assert_eq!(rh::hashtable_mem_usage(r), ht_test_mem(c), "meta mem rehash");
+        assert_eq!(
+            rh::hashtable_mem_usage(r),
+            ht_test_mem(c),
+            "meta mem rehash"
+        );
         rh::hashtable_release(r);
         ht_test_destroy(c);
         assert_eq!(
@@ -1245,7 +1256,7 @@ fn hashtable_resize_policy_and_abort_match_c() {
     }
     drain_rehash(&t, 500);
     // FORBID: both refuse a fresh resize; ALLOW/AVOID accept it.
-    for (pol,allon) in [
+    for (pol, allon) in [
         (rh::ResizePolicy::Forbid, 2),
         (rh::ResizePolicy::Avoid, 1),
         (rh::ResizePolicy::Allow, 0),
@@ -1433,9 +1444,7 @@ fn drain_rehash(t: &Tables, _n: u32) {
         let tk = tkey(k);
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
         let mut rf: *mut c_void = null_mut();
-        unsafe {
-            rh::hashtable_find(t.r, &tk as *const TKey as *const c_void, Some(&mut rf))
-        };
+        unsafe { rh::hashtable_find(t.r, &tk as *const TKey as *const c_void, Some(&mut rf)) };
         unsafe { ht_test_find(t.c, k.as_ptr(), k.len()) };
     }
     // SAFETY: tables/entries are live under the oracle lock (see module docs).

@@ -302,16 +302,16 @@ unsafe fn entry_malloc(sz: usize) -> *mut u8 {
 }
 
 // SAFETY: `p` is a live block from `entry_malloc` whose usable size is `usable`.
-unsafe // port of valkey-9.1.2 zmalloc.c:zfree (block release for this module)
-fn entry_free_block(p: *mut u8, usable: usize) {
+// port of valkey-9.1.2 zmalloc.c:zfree (block release for this module)
+unsafe fn entry_free_block(p: *mut u8, usable: usize) {
     // SAFETY: live block of this module with layout size `usable`.
     unsafe { alloc::dealloc(p, layout(usable)) };
 }
 
 // Usable size of a live entry/value block (`zmalloc_usable_size`).
 // SAFETY: `p` is a live block of this module; `requested` is the size it was asked for.
-unsafe // port of valkey-9.1.2 zmalloc.c:zmalloc_usable (query the block's usable size)
-fn entry_usable_size(p: *mut u8, requested: usize) -> usize {
+// port of valkey-9.1.2 zmalloc.c:zmalloc_usable (query the block's usable size)
+unsafe fn entry_usable_size(p: *mut u8, requested: usize) -> usize {
     // SAFETY: live block of this module (caller contract).
     unsafe { alloc_acct::block_usable_size(p, requested) }
 }

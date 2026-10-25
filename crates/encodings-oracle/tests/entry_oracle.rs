@@ -214,9 +214,7 @@ fn entry_expiry_boundary_matches_c() {
     ] {
         let ctx = format!("expiry={expiry} now={now}");
         unsafe { ht_test_set_time(now) };
-        let c = unsafe {
-            ht_entry_create(b"f".as_ptr(), 1, b"v".as_ptr(), 1, expiry, 1)
-        };
+        let c = unsafe { ht_entry_create(b"f".as_ptr(), 1, b"v".as_ptr(), 1, expiry, 1) };
         let r = re::entry_create(b"f", b"v", expiry);
         let rc = unsafe { ht_entry_is_expired(c) != 0 };
         // SAFETY: tables/entries are live under the oracle lock (see module docs).

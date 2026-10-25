@@ -2853,21 +2853,24 @@ pub unsafe fn hashtable_histogram(ht: *const Hashtable) -> String {
                 (0..size).map(|idx| (*ht).tables[t].add(idx)).collect();
             out.push_str(&format!(
                 "Bucket fill table={} size={} children={} used={}:\n",
-                t, size, (*ht).child_buckets[t], (*ht).used[t]
+                t,
+                size,
+                (*ht).child_buckets[t],
+                (*ht).used[t]
             ));
             let mut chains_left = size;
             while chains_left > 0 {
                 out.push_str("    ");
-                for idx in 0..size {
-                    let b = cursors[idx];
+                for slot in cursors.iter_mut() {
+                    let b = *slot;
                     if b.is_null() {
                         out.push(' ');
                         continue;
                     }
                     // C prints `popcount(b->presence)` (filled-slot count), not the mask.
                     out.push_str(&format!("{:X}", (*b).presence().count_ones()));
-                    cursors[idx] = (*b).child();
-                    if cursors[idx].is_null() {
+                    *slot = (*b).child();
+                    if (*slot).is_null() {
                         chains_left -= 1;
                     }
                 }
@@ -3139,16 +3142,14 @@ mod tests {
 
     #[test]
     fn hash_seed_getter_returns_a_copy() {
-        // SAFETY: test-only.
-        unsafe {
-            let _g = lock_seed(&[0x11u8; 16]);
-            let mut s = hashtable_get_hash_function_seed();
-            s[0] ^= 0xFF;
-            // Mutating the returned copy must not disturb the live seed.
-            assert_eq!(hashtable_get_hash_function_seed(), [0x11u8; 16]);
-            hashtable_set_hash_function_seed(&[0x22u8; 16]);
-            assert_eq!(hashtable_get_hash_function_seed(), [0x22u8; 16]);
-        }
+        let _g = lock_seed(&[0x11u8; 16]);
+        let mut s = hashtable_get_hash_function_seed();
+        s[0] ^= 0xFF;
+        // Mutating the returned copy leaves the live seed alone.
+        assert_ne!(s, hashtable_get_hash_function_seed());
+        assert_eq!(hashtable_get_hash_function_seed(), [0x11u8; 16]);
+        hashtable_set_hash_function_seed(&[0x22u8; 16]);
+        assert_eq!(hashtable_get_hash_function_seed(), [0x22u8; 16]);
     }
 
     #[test]
