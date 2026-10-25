@@ -666,6 +666,13 @@ fn executor_aborts_when_sink_failed() {
         finished: finished.clone(),
     }));
     assert!(!db.snapshot_step_budget(Duration::from_millis(1)));
+    // M-2: the step marks the terminal sink but never takes the snapshot; finish
+    // takes it and reports the failure.
+    let sink = db
+        .finish_snapshot()
+        .expect("finish reports the failed snapshot");
+    assert!(sink.failed() || sink.aborted());
+    drop(sink);
     assert_eq!(finished.get(), Some(false), "snapshot aborted");
     assert_eq!(records.get(), 0, "no records after failure");
 
@@ -787,21 +794,44 @@ fn moved_raw_value_completes_after_selectdb() {
     std::fs::remove_file(path).expect("remove snapshot");
 }
 
+/// M-1: an over-cap moved value is admitted whole through the slot (not refused),
+/// and its SDS is freed exactly once by the writer. Before the fix the hook queued
+/// the move with no token and the admission refused it, failing the snapshot.
 #[test]
-fn hard_cap_aborts_and_frees_moved_value() {
+fn over_cap_moved_value_admits_through_slot_and_frees() {
     let _guard = serial();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     db.set(b"raw", &vec![b'a'; 256 * 1024], None);
-    let path = artifact_path("cap-abort");
+    let path = artifact_path("over-cap-move-admits");
     let (sink, handle) = writer_with_cap(&path, 4096, 64 * 1024).expect("writer");
     db.start_snapshot(sink);
+    // Overwrite before the traversal visits: the hook moves the 256 KiB SDS into one
+    // whole over-cap record instead of failing the snapshot.
     db.set(b"raw", b"new", None);
-    assert!(handle.failed(), "moved value exceeds hard cap");
-    assert!(!db.snapshot_step_budget(Duration::from_millis(1)));
-    assert!(handle.wait().is_err());
+    assert!(!handle.failed(), "over-cap move is admitted through the slot");
+    loop {
+        while db.snapshot_step_slice_forced(
+            std::time::Instant::now() + Duration::from_secs(10),
+            usize::MAX,
+            false,
+        ) {}
+        if db.snapshot_hard_blocked() {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        match db.finish_snapshot() {
+            Some(_s) => break,
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert!(!handle.failed());
+    assert_eq!(handle.recorded_keys(), 1, "pre-image recorded once");
+    handle.wait().expect("dump with the moved pre-image commits");
+    assert!(path.exists(), "admitted record commits a dump");
+    drop(db);
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
-    assert!(!path.exists());
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
