@@ -1288,7 +1288,11 @@ fn resize(
             } else {
                 (*t).instant_rehashing
             };
-            if instant {
+            // FREEZE SEAM (ADR-0009 E5): no rehash step while `pause_rehash > 0`,
+            // even for instant-rehashing types (C resize always drains here, but
+            // the seam pauses incremental steps on all paths, and the instant
+            // loop is all steps at once).
+            if instant && !is_rehashing_paused(ht) {
                 while is_rehashing(ht) {
                     rehash_step(ht);
                 }
@@ -3028,6 +3032,54 @@ mod tests {
             assert_eq!(NCB.load(Ordering::Relaxed), 2);
             hashtable_release(ht);
             assert_eq!(NDTOR.load(Ordering::Relaxed), 300);
+        }
+    }
+
+    #[test]
+    fn instant_rehashing_respects_pause() {
+        // SAFETY: test-only; every pointer derives from a live test allocation.
+        unsafe {
+            let _g = lock_seed(&[0x1Bu8; 16]);
+            for paused in [false, true] {
+                let mut ty = HashtableType {
+                    instant_rehashing: true,
+                    ..test_type()
+                };
+                let ht = hashtable_create(&mut ty);
+                for v in 0..300u64 {
+                    assert!(hashtable_add(ht, mk(v)));
+                }
+                // Finish any auto-started rehash so expand starts a fresh one.
+                for v in 0..2000u64 {
+                    let (_b, k) = key_of(v % 300);
+                    let mut f: *mut c_void = ptr::null_mut();
+                    assert!(hashtable_find(ht, k, Some(&mut f)));
+                    drop(Box::from_raw(_b));
+                    if get_rehashing_index(ht) == -1 {
+                        break;
+                    }
+                }
+                assert_eq!(get_rehashing_index(ht), -1);
+                if paused {
+                    hashtable_freeze(ht);
+                }
+                assert!(hashtable_expand(ht, 5000));
+                if paused {
+                    // FREEZE SEAM: no rehash step while `pause_rehash > 0`, even
+                    // for instant-rehashing types.
+                    assert!(
+                        get_rehashing_index(ht) >= 0,
+                        "instant rehash must not run while paused"
+                    );
+                    hashtable_unfreeze(ht);
+                } else {
+                    assert_eq!(get_rehashing_index(ht), -1, "instant rehash drains");
+                }
+                // Drain and release without leaks.
+                hashtable_rehash_microseconds(ht, u64::MAX);
+                assert_eq!(hashtable_size(ht), 300);
+                hashtable_release(ht);
+            }
         }
     }
 
