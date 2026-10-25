@@ -1,7 +1,7 @@
 //! Concurrent string snapshot traversal. All raw-pointer ownership stays in keyspace.
 use crate::entry::{Claim, EntryPtr};
 use crate::list::{self, ListView};
-use crate::snapshot_stream;
+use crate::snapshot_stream::{self, HardWaitHandle};
 use crate::table::SnapshotView;
 use crate::{BlobFormat, SnapshotSink};
 use alloc_acct::{Category, charge, discharge};
@@ -194,6 +194,9 @@ pub struct ThreadControl {
     clone_max: usize,
     format: BlobFormat,
     sink: Mutex<Box<dyn SnapshotSink + Send>>,
+    /// Over-cap wait/abort handle cloned from the sink at construction, so the reader can
+    /// park on `Shared::wake` and `request_abort` can wake it without taking the sink mutex.
+    hard_wait: Option<HardWaitHandle>,
     /// Views of this snapshot that are not yet freed (queued, or being serialised).
     open_views: Arc<AtomicUsize>,
     views_attached: AtomicUsize,
@@ -258,6 +261,7 @@ impl ThreadControl {
         clone_max: usize,
     ) -> Arc<Self> {
         let format = sink.blob_format();
+        let hard_wait = sink.hard_wait_handle();
         encodings::quicklist::reset_orphan_bytes_peak();
         Arc::new(Self {
             limit,
@@ -270,6 +274,7 @@ impl ThreadControl {
             uncharged_bytes: AtomicUsize::new(0),
             uncharged_peak_bytes: AtomicUsize::new(0),
             sink: Mutex::new(sink),
+            hard_wait,
             open_views: Arc::new(AtomicUsize::new(0)),
             views_attached: AtomicUsize::new(0),
             abort: AtomicBool::new(false),
@@ -335,6 +340,12 @@ impl ThreadControl {
 
     pub fn request_abort(&self) {
         self.abort.store(true, Ordering::Release);
+        // L2: wake any over-cap waiter promptly without needing the sink mutex. The waiter
+        // parks on `Shared::wake` outside the sink lock; setting `Shared::aborted` plus a
+        // notify lets it stop even while a big record is still in flight.
+        if let Some(hard_wait) = &self.hard_wait {
+            hard_wait.abort();
+        }
         self.wake_all();
     }
 
@@ -619,6 +630,18 @@ impl ThreadControl {
             return self.record_view(guard, entry, db, epoch, role);
         }
         if bytes <= self.clone_max {
+            // Hard over-cap gate before taking the sink mutex: while an over-cap record is
+            // in flight, wait outside the sink lock (never holding it while blocked).
+            if let Some(hard_wait) = &self.hard_wait
+                && hard_wait.hard_blocked()
+                && !hard_wait.wait_not_hard_blocked()
+            {
+                self.request_abort();
+                return Recorded::Failed;
+            }
+            if self.is_aborted() {
+                return Recorded::Failed;
+            }
             let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
             if sink.failed() {
                 drop(sink);
@@ -634,17 +657,54 @@ impl ThreadControl {
             guard.finish(epoch, sink);
             return Recorded::ByCaller;
         }
+        // Large-value path (an executor `record_for_write`/`record_synchronously` that must
+        // capture the pre-image of a large value while an over-cap record is in flight, or a
+        // reader serialising one): the write must not wait while holding the sink mutex. Park
+        // on `Shared::wake` outside the sink lock and observe the control abort (L2). Known
+        // large-value limitation that ADR-0010 will remove: a large in-place mutation waits
+        // here for the writer to drain the over-cap slot instead of cloning.
+        let mut reserved = false;
+        if let Some(hard_wait) = &self.hard_wait {
+            loop {
+                if self.is_aborted() {
+                    return Recorded::Failed;
+                }
+                if !hard_wait.hard_blocked() {
+                    if hard_wait.reserve_over_cap_for_encode() {
+                        reserved = true;
+                        break;
+                    }
+                    // Lost the reserve race (two producers): retry the wait instead of
+                    // building a second big buffer.
+                    continue;
+                }
+                if !hard_wait.wait_not_hard_blocked() {
+                    self.request_abort();
+                    return Recorded::Failed;
+                }
+            }
+        }
         let value = unsafe { entry.value_ref() };
         let encoded =
             crate::snapshot_stream::encode_record(self.format, entry.key(), &value, entry.expire());
         drop(value);
         let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
-        if sink.failed() {
+        if sink.failed() || self.is_aborted() {
+            if reserved
+                && let Some(hard_wait) = &self.hard_wait
+            {
+                hard_wait.cancel_over_cap_reservation();
+            }
             drop(sink);
             self.request_abort();
             return Recorded::Failed;
         }
         sink.record_encoded(db, entry.key(), entry.expire(), encoded);
+        if sink.failed() && reserved
+            && let Some(hard_wait) = &self.hard_wait
+        {
+            hard_wait.cancel_over_cap_reservation();
+        }
         guard.finish(epoch, sink);
         Recorded::ByCaller
     }

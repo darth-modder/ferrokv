@@ -107,6 +107,7 @@ impl Server {
             snapshot_slice_us: 20,
             snapshot_min_duty_pct: 5,
             snapshot_backpressure_skipped_ticks: 0,
+            snapshot_hardcap_blocked_ticks: 0,
             snapshot_writer_bytes_done: 0,
             snapshot_counters: [0; 5],
             rdb_last_save_time: unix_ms() / 1000,

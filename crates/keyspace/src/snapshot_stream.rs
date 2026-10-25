@@ -325,19 +325,21 @@ struct Shared {
     /// cap bounds how much *accumulates*; a single record bigger than the cap is already fully
     /// in memory when it is queued (its encoder has built it), so refusing it saves nothing
     /// and failed the BGSAVE of a 600 MB list (P1-1d Ryzen gate). At most one such record is
-    /// admitted at a time (see `over_cap`); a further big record waits for the writer to
-    /// release the slot, so accumulation stays bounded without failing a dump the writer is
-    /// still draining.
+    /// admitted at a time (see `over_cap`); callers check `hard_blocked()` before encoding,
+    /// so no second big buffer is ever built while the writer still drains the first.
     capped: AtomicUsize,
-    /// Over-cap whole records currently queued or held by the writer (0 or 1). A second
-    /// over-cap record waits for the slot instead of being refused. Admission uses a
-    /// `compare_exchange` (0 -> 1): every enqueue runs under the queue lock (single
+    /// Over-cap whole records currently queued or held by the writer (0 or 1). Admission uses
+    /// a `compare_exchange` (0 -> 1): every enqueue runs under the queue lock (single
     /// producer through `StreamSink`), while only the writer `fetch_sub`s, so the CAS is a
     /// backstop against a future lock-free caller admitting two.
     over_cap: AtomicUsize,
-    /// High-water mark of `over_cap`: proves at most one over-cap record is ever in
-    /// flight (see the two/three-big-record tests).
-    over_cap_peak: AtomicUsize,
+    /// Bytes of the over-cap record currently queued or held by the writer (0 when none).
+    /// Admitted over-cap bytes plus this counter's high-water mark are the real bound the
+    /// over-cap tests assert: at most one record's worth is ever encoded-but-unwritten.
+    over_cap_bytes: AtomicUsize,
+    /// High-water mark of `over_cap_bytes`: the maximum encoded-but-unwritten over-cap
+    /// bytes observed. Replaces the tautological 0/1 `over_cap_peak`.
+    over_cap_bytes_peak: AtomicUsize,
     /// Estimated encoded bytes of queued and still-unwritten streamed records. Counts in
     /// `backpressured()` so the reader does not run ahead of the writer, but not in `bytes`,
     /// the cap or the snapshot-buffer account: it is not memory. The writer gives it back node
@@ -345,6 +347,62 @@ struct Shared {
     view_est: AtomicUsize,
 }
 impl Shared {
+    /// True while an over-cap record is queued or held by the writer. The progress floor
+    /// may never override it: callers must not encode the next record until it clears.
+    fn hard_blocked(&self) -> bool {
+        self.over_cap.load(Ordering::Acquire) != 0
+    }
+    /// Parks on `wake` (holding only the queue lock, released while parked) until the
+    /// over-cap slot frees or the snapshot fails/aborts. Returns false when the caller must
+    /// abort instead of encoding. The writer's `release` needs no sink lock, so waiting here
+    /// never holds the sink mutex or the event loop.
+    fn wait_not_hard_blocked(&self) -> bool {
+        let mut queue = self.lock_queue();
+        while self.over_cap.load(Ordering::Acquire) != 0
+            && !self.is_failed()
+            && !self.aborted.load(Ordering::Acquire)
+        {
+            queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+        !(self.is_failed() || self.aborted.load(Ordering::Acquire))
+    }
+    /// Reserves the over-cap slot for an encode that has not happened yet (the traversal
+    /// thread's large-value path with two producers). Waits as `wait_not_hard_blocked`
+    /// does, then CAS 0->1 without holding the sink lock, so no second big buffer is built
+    /// while the first is still encoding. The caller must either enqueue the finished
+    /// buffer (which sets the byte count) or `cancel_over_cap_reservation` on failure.
+    fn reserve_over_cap_for_encode(&self) -> bool {
+        let mut queue = self.lock_queue();
+        while self.over_cap.load(Ordering::Acquire) != 0
+            && !self.is_failed()
+            && !self.aborted.load(Ordering::Acquire)
+        {
+            queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+        if self.is_failed() || self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        match self
+            .over_cap
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+    /// Releases a reservation taken by `reserve_over_cap_for_encode` when the encode never
+    /// reached the queue (failure/abort between reserve and enqueue).
+    fn cancel_over_cap_reservation(&self) {
+        self.over_cap.fetch_sub(1, Ordering::Relaxed);
+        self.wake.notify_all();
+    }
+    /// Marks the sink aborted and wakes any `wait_not_hard_blocked` waiter. Only an atomic
+    /// store plus a notify: needs no sink or queue mutex, so `request_abort` stays prompt
+    /// even while a reader holds the sink mutex for a short encode.
+    fn abort_sink(&self) {
+        self.aborted.store(true, Ordering::Release);
+        self.wake.notify_all();
+    }
     /// Gives back a popped or drained chunk's memory accounting, and wakes a producer
     /// waiting for the over-cap slot (the writer holds no sink-side lock, so this cannot
     /// deadlock it).
@@ -353,6 +411,7 @@ impl Shared {
         if len <= self.hard_cap {
             self.capped.fetch_sub(len, Ordering::Relaxed);
         } else {
+            self.over_cap_bytes.fetch_sub(len, Ordering::Relaxed);
             self.over_cap.fetch_sub(1, Ordering::Relaxed);
             self.wake.notify_all();
         }
@@ -401,18 +460,15 @@ impl Shared {
     }
     /// `whole_record`: the chunk is one finished record whose encoder already built it in
     /// memory, so one record larger than the cap is admitted on its own (see `capped` and
-    /// `over_cap`). A second over-cap record while one is still queued or held by the writer
-    /// waits for the slot instead of failing, so the cap still bounds accumulation without
-    /// failing a dump the writer is still draining. A failed or aborted snapshot refuses
-    /// instead of waiting. Returns whether the chunk was admitted (N8: callers only count
-    /// `records` on `true`).
+    /// `over_cap`). A failed or aborted snapshot refuses instead of admitting. Returns
+    /// whether the chunk was admitted (N8: callers only count `records` on `true`).
     ///
-    /// The wait holds only the queue lock (released by the condvar while parked): the
-    /// writer's `release` needs no queue lock and no sink lock, so this cannot deadlock the
-    /// reader/writer hand-off. The primary executor wait is `backpressured()` (which sees
-    /// `over_cap != 0` and stops the executor before it even encodes the next big record,
-    /// so no second 600 MB buffer is built); this wait is the backstop for the race where
-    /// the slot fills between the check and the enqueue.
+    /// There is one producer per sink and only the writer lowers `over_cap`, so
+    /// "check `hard_blocked` -> encode -> enqueue" cannot race: a caller that encoded while
+    /// unblocked finds the slot still free here. A call that arrives while `over_cap != 0`
+    /// is a gate violation (the caller encoded without checking): it fails the snapshot
+    /// with a distinct message instead of parking, so nothing ever parks while holding the
+    /// sink mutex or the event loop.
     fn enqueue_checked(&self, chunk: Chunk, whole_record: bool) -> bool {
         let len = chunk.bytes();
         if len > self.hard_cap && !whole_record {
@@ -420,31 +476,49 @@ impl Shared {
             return false;
         }
         if len > self.hard_cap {
-            let mut queue = self.lock_queue();
-            loop {
-                while self.over_cap.load(Ordering::Acquire) != 0
-                    && !self.is_failed()
-                    && !self.aborted.load(Ordering::Acquire)
-                {
-                    queue = self
-                        .wake
-                        .wait_timeout(queue, std::time::Duration::from_millis(1))
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                }
-                if self.is_failed() || self.aborted.load(Ordering::Acquire) {
+            if self.is_failed() || self.aborted.load(Ordering::Acquire) {
+                return false;
+            }
+            // A reservation held by this encode (the traversal thread reserves before
+            // encoding so two producers cannot build two big buffers): admit it by setting
+            // the byte count, without another CAS.
+            if self.over_cap.load(Ordering::Acquire) != 0
+                && self.over_cap_bytes.load(Ordering::Acquire) == 0
+            {
+                // Own reservation: claim the byte count. A foreign admitted record always
+                // has bytes != 0, so this branch cannot steal it (single reserver by CAS).
+                self.over_cap_bytes.fetch_add(len, Ordering::Relaxed);
+                self.over_cap_bytes_peak.fetch_max(
+                    self.over_cap_bytes.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+            } else {
+                if self.over_cap.load(Ordering::Acquire) != 0 {
+                    debug_assert!(
+                        false,
+                        "over-cap enqueue while hard-blocked: check hard_blocked() before encoding"
+                    );
+                    self.fail("snapshot over-cap slot busy");
                     return false;
                 }
-                match self
+                if self
                     .over_cap
                     .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
                 {
-                    Ok(_) => break,
-                    Err(_) => continue,
+                    debug_assert!(
+                        false,
+                        "over-cap enqueue race: single producer must not admit two"
+                    );
+                    self.fail("snapshot over-cap slot busy");
+                    return false;
                 }
+                self.over_cap_bytes.fetch_add(len, Ordering::Relaxed);
+                self.over_cap_bytes_peak.fetch_max(
+                    self.over_cap_bytes.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
             }
-            self.over_cap_peak.fetch_max(1, Ordering::Relaxed);
-            drop(queue);
         } else {
             if self.capped.load(Ordering::Acquire).saturating_add(len) > self.hard_cap {
                 self.fail("snapshot hard buffer cap exceeded");
@@ -497,19 +571,78 @@ impl Shared {
     }
 }
 
+/// Cloneable wait/abort handle for the over-cap slot. Lets the traversal thread park on
+/// `Shared::wake` and lets `request_abort` wake it without taking the sink mutex: the
+/// handle owns its own `Arc<Shared>`, so neither side holds the sink lock while waiting
+/// or aborting.
+#[derive(Clone)]
+pub struct HardWaitHandle {
+    shared: Arc<Shared>,
+}
+impl HardWaitHandle {
+    /// True while an over-cap record is queued or held by the writer.
+    pub fn hard_blocked(&self) -> bool {
+        self.shared.hard_blocked()
+    }
+    /// Parks until the slot frees or the snapshot fails/aborts; false means abort.
+    pub fn wait_not_hard_blocked(&self) -> bool {
+        self.shared.wait_not_hard_blocked()
+    }
+    /// Reserves the slot for an encode that has not happened yet; false means abort.
+    /// See `Shared::reserve_over_cap_for_encode`.
+    pub fn reserve_over_cap_for_encode(&self) -> bool {
+        self.shared.reserve_over_cap_for_encode()
+    }
+    /// Releases a reservation that never reached the queue.
+    pub fn cancel_over_cap_reservation(&self) {
+        self.shared.cancel_over_cap_reservation();
+    }
+    /// Wakes any waiter promptly, without needing the sink mutex.
+    pub fn abort(&self) {
+        self.shared.abort_sink();
+    }
+}
+
 pub struct StreamSink {
     shared: Arc<Shared>,
     pending: Vec<u8>,
+    /// Records buffered in `pending` but not yet admitted: counted only once the
+    /// containing chunk is admitted (L3), so a refused flush never overcounts.
+    pending_records: usize,
     db: Option<u32>,
     limit: usize,
     completed: bool,
     format: StreamFormat,
 }
 impl StreamSink {
-    fn flush_pending(&mut self) {
-        if !self.pending.is_empty() {
-            self.shared
-                .enqueue(Chunk::Bytes(std::mem::take(&mut self.pending)));
+    /// Test-only: how many buffered records are still waiting for admission.
+    #[cfg(test)]
+    pub(crate) fn pending_record_count(&self) -> usize {
+        self.pending_records
+    }
+    /// Clones the over-cap wait/abort handle, so a caller can park or abort without
+    /// holding any sink lock.
+    pub fn hard_wait_handle(&self) -> HardWaitHandle {
+        HardWaitHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+    fn flush_pending(&mut self) -> bool {
+        if self.pending.is_empty() {
+            return !self.shared.is_failed();
+        }
+        let admitted = self
+            .shared
+            .enqueue(Chunk::Bytes(std::mem::take(&mut self.pending)));
+        if admitted {
+            let n = std::mem::take(&mut self.pending_records);
+            if n != 0 {
+                self.shared.records.fetch_add(n, Ordering::Relaxed);
+            }
+            true
+        } else {
+            self.pending_records = 0;
+            false
         }
     }
     fn append(&mut self, payload: &[u8]) {
@@ -598,6 +731,8 @@ impl StreamSink {
                 self.pending
                     .extend_from_slice(&value_len[..value_len_bytes]);
                 self.pending.extend_from_slice(bytes);
+                // Buffered, not yet admitted: counted when the containing chunk is.
+                self.pending_records += 1;
             }
             ValueRef::Integer(number) => {
                 let text = number.to_string();
@@ -608,6 +743,7 @@ impl StreamSink {
                 self.pending
                     .extend_from_slice(&value_len[..value_len_bytes]);
                 self.pending.extend_from_slice(text.as_bytes());
+                self.pending_records += 1;
             }
             ValueRef::Object(_) => unreachable!("objects are encoded by record_raw"),
             ValueRef::Moved(raw) if raw.len() < MOVE_MIN_BYTES => {
@@ -619,6 +755,7 @@ impl StreamSink {
                 self.pending
                     .extend_from_slice(&value_len[..value_len_bytes]);
                 self.pending.extend_from_slice(bytes);
+                self.pending_records += 1;
             }
             ValueRef::Moved(raw) => {
                 let mut own_header = Vec::with_capacity(header_len + key_len_bytes + key.len() + 9);
@@ -633,12 +770,13 @@ impl StreamSink {
                 }) {
                     return;
                 }
+                self.shared.records.fetch_add(1, Ordering::Relaxed);
+                return;
             }
         }
         if self.pending.len() >= CHUNK || self.pending.len() >= self.limit.max(1) {
             self.flush_pending();
         }
-        self.shared.records.fetch_add(1, Ordering::Relaxed);
     }
 }
 impl SnapshotSink for StreamSink {
@@ -769,20 +907,36 @@ impl SnapshotSink for StreamSink {
                 let mut own_header = Vec::with_capacity(header.len() + key.len());
                 own_header.extend_from_slice(&header);
                 own_header.extend_from_slice(key);
-                self.shared.enqueue(Chunk::Moved {
+                if self.shared.enqueue(Chunk::Moved {
                     header: own_header,
                     value: raw,
-                });
+                }) {
+                    self.shared.records.fetch_add(1, Ordering::Relaxed);
+                }
             }
             _ => {
                 self.pending.extend_from_slice(&header);
                 self.pending.extend_from_slice(key);
                 self.pending.extend_from_slice(bytes);
+                // Buffered, not yet admitted: counted when the containing chunk is.
+                self.pending_records += 1;
                 if self.pending.len() >= CHUNK || self.pending.len() >= self.limit.max(1) {
                     self.flush_pending();
                 }
             }
         }
+    }
+    fn hard_blocked(&self) -> bool {
+        self.shared.hard_blocked()
+    }
+    fn wait_not_hard_blocked(&self) -> bool {
+        self.shared.wait_not_hard_blocked()
+    }
+    fn abort_sink(&self) {
+        self.shared.abort_sink();
+    }
+    fn hard_wait_handle(&self) -> Option<HardWaitHandle> {
+        Some(self.hard_wait_handle())
     }
     fn backpressured(&self) -> bool {
         // An over-cap record in flight also holds the executor back: the next big record
@@ -903,10 +1057,15 @@ impl StreamHandle {
     pub fn test_view_estimate(&self) -> usize {
         self.shared.view_est.load(Ordering::Relaxed)
     }
-    /// Peak over-cap records in flight (0 or 1): the bound the two/three-big-record
-    /// tests assert never exceeds 1.
-    pub fn over_cap_peak(&self) -> usize {
-        self.shared.over_cap_peak.load(Ordering::Relaxed)
+    /// High-water mark of encoded-but-unwritten over-cap bytes: at most one record's worth
+    /// is ever in flight (the hard gate before encoding guarantees it). Replaces the
+    /// tautological 0/1 `over_cap_peak`.
+    pub fn over_cap_bytes_peak(&self) -> usize {
+        self.shared.over_cap_bytes_peak.load(Ordering::Relaxed)
+    }
+    /// True while an over-cap record is queued or held by the writer.
+    pub fn hard_blocked(&self) -> bool {
+        self.shared.hard_blocked()
     }
     /// Test-only: inject a writer failure while chunks are queued (a failing-I/O hook).
     #[cfg(feature = "test-hooks")]
@@ -1178,7 +1337,8 @@ fn writer_format(
         hard_cap,
         capped: AtomicUsize::new(0),
         over_cap: AtomicUsize::new(0),
-        over_cap_peak: AtomicUsize::new(0),
+        over_cap_bytes: AtomicUsize::new(0),
+        over_cap_bytes_peak: AtomicUsize::new(0),
         view_est: AtomicUsize::new(0),
     });
     let writer_shared = shared.clone();
@@ -1213,6 +1373,7 @@ fn writer_format(
         Box::new(StreamSink {
             shared: shared.clone(),
             pending: Vec::new(),
+            pending_records: 0,
             db: None,
             limit,
             completed: false,
@@ -1690,7 +1851,8 @@ mod streamed_head_tests {
             hard_cap: 512 << 20,
             capped: AtomicUsize::new(0),
             over_cap: AtomicUsize::new(0),
-            over_cap_peak: AtomicUsize::new(0),
+            over_cap_bytes: AtomicUsize::new(0),
+            over_cap_bytes_peak: AtomicUsize::new(0),
             view_est: AtomicUsize::new(0),
         })
     }

@@ -151,6 +151,7 @@ struct Server {
     snapshot_slice_us: u64,
     snapshot_min_duty_pct: u64,
     snapshot_backpressure_skipped_ticks: u64,
+    snapshot_hardcap_blocked_ticks: u64,
     snapshot_writer_bytes_done: u64,
     /// FerroKV-specific counters of the last (or running) BGSAVE traversal, reset when a
     /// BGSAVE starts: synchronous records, limit waits, longest wait in us, retired peak bytes.

@@ -160,6 +160,28 @@ pub trait SnapshotSink {
     fn backpressured(&self) -> bool {
         false
     }
+    /// True while an over-cap record is queued or held by the writer. Unlike
+    /// `backpressured()`, the progress floor may never override it: the caller must not
+    /// encode the next record until it clears, so at most one over-cap record is ever
+    /// encoded-but-unwritten.
+    fn hard_blocked(&self) -> bool {
+        false
+    }
+    /// Parks until `hard_blocked()` clears or the snapshot fails/aborts. Returns false when
+    /// the caller must abort instead of encoding. Never holds the sink lock while parked;
+    /// the writer releases the slot without it. The default never blocks.
+    fn wait_not_hard_blocked(&self) -> bool {
+        true
+    }
+    /// Marks the sink aborted and wakes any `wait_not_hard_blocked` waiter. Lock-free with
+    /// respect to the sink lock: setting the flag then notifying cannot block the aborter
+    /// behind a reader holding the sink mutex.
+    fn abort_sink(&self) {}
+    /// Cloneable over-cap wait handle, if this sink has one. Lets a caller park or abort
+    /// without holding any sink lock (the traversal thread's pre-encode gate).
+    fn hard_wait_handle(&self) -> Option<crate::snapshot_stream::HardWaitHandle> {
+        None
+    }
     /// Whether the snapshot *reader* must pause before serialising more: the output-side
     /// pressure (buffered bytes, queued view estimates, pending framing) without the
     /// snapshot orphan bytes. The orphans belong to view slots whose views only the reader
@@ -1151,11 +1173,16 @@ impl Db {
     pub fn snapshot_step_budget(&mut self, budget: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + budget;
         loop {
-            let (failed, backpressured, finished) = {
+            let (failed, hard_blocked, backpressured, finished) = {
                 let Some(s) = &self.snapshot else {
                     return false;
                 };
-                (s.sink.failed(), s.sink.backpressured(), s.finished)
+                (
+                    s.sink.failed(),
+                    s.sink.hard_blocked(),
+                    s.sink.backpressured(),
+                    s.finished,
+                )
             };
             if finished {
                 return false;
@@ -1163,6 +1190,11 @@ impl Db {
             if failed {
                 self.abort_snapshot();
                 return false;
+            }
+            // The hard over-cap gate may never be overridden: return without encoding while
+            // an over-cap record is still queued or held by the writer.
+            if hard_blocked {
+                return true;
             }
             if backpressured || std::time::Instant::now() >= deadline {
                 return true;
@@ -1179,6 +1211,8 @@ impl Db {
     }
     /// As [`Db::snapshot_step_slice`]; with `ignore_backpressure` the progress floor can take
     /// a deadline-bounded slice even while the writer queue is full (the hard cap still binds).
+    /// `ignore_backpressure` never bypasses the hard over-cap gate: while `hard_blocked()`
+    /// holds the slice returns without encoding, whatever `due` says.
     pub fn snapshot_step_slice_forced(
         &mut self,
         deadline: std::time::Instant,
@@ -1196,6 +1230,12 @@ impl Db {
             if s.finished {
                 return false;
             }
+            // Hard gate before encoding and before the deadline/due logic: break the slice
+            // loop whatever `due` (`ignore_backpressure`) says. The next tick retries after
+            // the writer releases the over-cap slot.
+            if s.sink.hard_blocked() {
+                return true;
+            }
             if (!ignore_backpressure && s.sink.backpressured())
                 || std::time::Instant::now() >= deadline
             {
@@ -1212,11 +1252,41 @@ impl Db {
             .as_ref()
             .is_some_and(|s| s.sink.backpressured())
     }
+    /// True while an over-cap record is queued or held by the writer. The progress floor
+    /// may never override it.
+    pub fn snapshot_hard_blocked(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|s| s.sink.hard_blocked())
+    }
     pub fn finish_snapshot(&mut self) -> Box<dyn SnapshotSink> {
         if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
             return self.abort_snapshot().expect("active snapshot");
         }
-        while self.snapshot_step() {}
+        loop {
+            let hard_blocked = self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.sink.hard_blocked());
+            if hard_blocked {
+                // Must run to completion, so wait for the slot without holding the sink
+                // borrow: clone the wait out, drop the borrow, then park on `Shared::wake`.
+                // Re-checks `failed` on wake; a failed snapshot aborts instead of committing.
+                let waited = {
+                    let Some(s) = &self.snapshot else {
+                        break;
+                    };
+                    s.sink.wait_not_hard_blocked()
+                };
+                if !waited {
+                    return self.abort_snapshot().expect("active snapshot");
+                }
+                continue;
+            }
+            if !self.snapshot_step() {
+                break;
+            }
+        }
         // The final drain can trip the hard cap (or the writer can fail) partway through.
         // Re-check after the drain so a failed snapshot is aborted, never committed over a
         // good dump.

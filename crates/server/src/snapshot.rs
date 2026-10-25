@@ -70,6 +70,24 @@ impl SnapshotSink for DbSink {
     fn backpressured(&self) -> bool {
         self.shared.borrow().backpressured()
     }
+    fn hard_blocked(&self) -> bool {
+        self.shared.borrow().hard_blocked()
+    }
+    fn wait_not_hard_blocked(&self) -> bool {
+        // Clone the wait handle under a short borrow, then park without holding the
+        // `RefCell` borrow: the writer releases the slot without it.
+        let handle = self.shared.borrow().hard_wait_handle();
+        match handle {
+            Some(h) => h.wait_not_hard_blocked(),
+            None => !self.shared.borrow().failed(),
+        }
+    }
+    fn abort_sink(&self) {
+        self.shared.borrow().abort_sink();
+    }
+    fn hard_wait_handle(&self) -> Option<keyspace::snapshot_stream::HardWaitHandle> {
+        self.shared.borrow().hard_wait_handle()
+    }
     fn failed(&self) -> bool {
         self.cancelled.get() || self.shared.borrow().failed()
     }
@@ -250,6 +268,14 @@ impl Server {
                 let started = Instant::now();
                 let elapsed = started.duration_since(run.started).as_nanos() as u64;
                 let due = floor_due(run.traversal_ns, elapsed, self.snapshot_min_duty_pct);
+                // Hard over-cap gate before the `due` logic: while an over-cap record is
+                // queued or held by the writer, break the slice loop whatever `due` says.
+                // The next tick retries after the writer releases the slot, so the event
+                // loop never parks behind a big disk write.
+                if db.snapshot_hard_blocked() {
+                    self.snapshot_hardcap_blocked_ticks += 1;
+                    break;
+                }
                 // A busy iteration always gets one slice; further slices only while the
                 // time-based floor is unmet.
                 if taken > 0 && !due {
