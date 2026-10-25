@@ -809,7 +809,10 @@ fn over_cap_moved_value_admits_through_slot_and_frees() {
     // Overwrite before the traversal visits: the hook moves the 256 KiB SDS into one
     // whole over-cap record instead of failing the snapshot.
     db.set(b"raw", b"new", None);
-    assert!(!handle.failed(), "over-cap move is admitted through the slot");
+    assert!(
+        !handle.failed(),
+        "over-cap move is admitted through the slot"
+    );
     loop {
         while db.snapshot_step_slice_forced(
             std::time::Instant::now() + Duration::from_secs(10),
@@ -827,7 +830,9 @@ fn over_cap_moved_value_admits_through_slot_and_frees() {
     }
     assert!(!handle.failed());
     assert_eq!(handle.recorded_keys(), 1, "pre-image recorded once");
-    handle.wait().expect("dump with the moved pre-image commits");
+    handle
+        .wait()
+        .expect("dump with the moved pre-image commits");
     assert!(path.exists(), "admitted record commits a dump");
     drop(db);
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
