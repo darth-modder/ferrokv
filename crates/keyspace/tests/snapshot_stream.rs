@@ -1736,10 +1736,7 @@ fn a_second_over_cap_record_waits_for_the_first_instead_of_failing() {
     // `over_cap != 0`) holds the executor back before it even encodes.
     let big3 = vec![7u8; big_len];
     let third = std::thread::spawn(move || {
-        sink3
-            .lock()
-            .unwrap()
-            .record_encoded(0, b"c", None, big3);
+        sink3.lock().unwrap().record_encoded(0, b"c", None, big3);
     });
     let mut peak = 0usize;
     let started = std::time::Instant::now();
@@ -1916,7 +1913,10 @@ fn miri_two_thread_over_cap_wait_admits_one_at_a_time() {
     assert!(!handle.failed(), "the first over-cap record is admitted");
     let sink2 = Arc::clone(&sink);
     let waiter = std::thread::spawn(move || {
-        sink2.lock().unwrap().record_encoded(0, b"b", None, vec![7u8; 64]);
+        sink2
+            .lock()
+            .unwrap()
+            .record_encoded(0, b"b", None, vec![7u8; 64]);
     });
     let started = std::time::Instant::now();
     while started.elapsed() < Duration::from_millis(200) {

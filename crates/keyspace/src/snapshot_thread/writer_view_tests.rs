@@ -232,12 +232,10 @@ fn miri_two_thread_reader_reaches_scan_done_with_orphans_above_the_limit() {
     let buffer0 = category_bytes(Category::SnapshotBuffer);
     let totals0 = qlist::orphan_totals();
     let mut db = Db::new();
-    let (count, elem) = if cfg!(miri) {
-        (100, 50)
-    } else {
-        (600, 200)
-    };
-    let items: Vec<Vec<u8>> = (0..count).map(|i| vec![b'a' + (i % 20) as u8; elem]).collect();
+    let (count, elem) = if cfg!(miri) { (100, 50) } else { (600, 200) };
+    let items: Vec<Vec<u8>> = (0..count)
+        .map(|i| vec![b'a' + (i % 20) as u8; elem])
+        .collect();
     push_all(&mut db, b"a", &items, End::Tail);
     // Large control limit: the reader can never block on real pressure here (at most one
     // list inline plus one view estimate), so `scan_done` depends only on the orphan split.

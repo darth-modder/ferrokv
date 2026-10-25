@@ -435,12 +435,10 @@ impl Shared {
                 if self.is_failed() || self.aborted.load(Ordering::Acquire) {
                     return false;
                 }
-                match self.over_cap.compare_exchange(
-                    0,
-                    1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
+                match self
+                    .over_cap
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                {
                     Ok(_) => break,
                     Err(_) => continue,
                 }

@@ -218,6 +218,7 @@ tests=(
   an_abort_releases_a_writer_held_inside_a_view
   a_writer_failure_inside_a_view_drops_it
   a_second_over_cap_record_waits_for_the_first_instead_of_failing
+  miri_two_thread_over_cap_wait_admits_one_at_a_time
   a_single_whole_encoded_record_above_the_hard_cap_commits
   small_chunks_still_trip_the_cap_next_to_a_big_record
   production_rdb_admission_bounds_over_cap_records
@@ -227,6 +228,7 @@ tests=(
   miri_two_thread_abort_with_a_view_held_by_the_writer_waits_for_it
   miri_two_thread_abort_with_writer_held_view_after_reader_exit_waits
   orphans_hold_back_pressure_with_nothing_queued
+  miri_two_thread_reader_reaches_scan_done_with_orphans_above_the_limit
   an_aborted_view_writes_no_head
   an_aborted_view_writes_no_head_and_leaves_no_temp
   a_failing_streamed_body_is_not_committed
