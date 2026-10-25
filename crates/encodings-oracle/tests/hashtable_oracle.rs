@@ -59,6 +59,11 @@ unsafe extern "C" {
     fn ht_test_shrink(ht: *mut c_void) -> bool;
     fn ht_test_rightsize(ht: *mut c_void) -> bool;
     fn ht_test_rehash_us(ht: *mut c_void, us: std::ffi::c_ulonglong) -> std::ffi::c_int;
+    fn ht_test_empty(ht: *mut c_void);
+    fn ht_test_empty_count(ht: *mut c_void) -> usize;
+    fn ht_test_dtor_count() -> std::ffi::c_long;
+    fn ht_test_mem_tracked() -> std::ffi::c_long;
+    fn ht_test_rehash_completed() -> std::ffi::c_long;
     fn ht_test_pause_shrink(ht: *mut c_void);
     fn ht_test_resume_shrink(ht: *mut c_void);
     fn ht_test_pop_find_ref(
@@ -95,6 +100,9 @@ unsafe extern "C" {
 
 static GLOBAL: Mutex<()> = Mutex::new(());
 static R_VALIDATE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static R_DTOR_COUNT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static R_COMPLETED_COUNT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static R_MEM_TRACKED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 fn guard() -> MutexGuard<'static, ()> {
     GLOBAL.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -163,9 +171,18 @@ fn r_validate(_ht: *mut rh::Hashtable, e: *mut c_void) -> bool {
 
 fn r_dtor(e: *mut c_void) {
     // SAFETY: entries are boxes leaked by the harness.
+    R_DTOR_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     unsafe {
         drop(Box::from_raw(e as *mut TEntry));
     }
+}
+
+fn r_completed(_ht: *mut rh::Hashtable) {
+    R_COMPLETED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn r_track(_ht: *mut rh::Hashtable, delta: isize) {
+    R_MEM_TRACKED.fetch_add(delta as i64, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn r_mk(k: &[u8]) -> *mut c_void {
@@ -187,8 +204,16 @@ fn test_type() -> rh::HashtableType {
         key_compare: Some(r_cmp),
         validate_entry: Some(r_validate),
         entry_destructor: Some(r_dtor),
+        rehashing_completed: Some(r_completed),
+        track_mem_usage: Some(r_track),
         ..rh::HashtableType::default()
     }
+}
+
+fn reset_r_counters() {
+    R_DTOR_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    R_COMPLETED_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    R_MEM_TRACKED.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn is_hidden(k: &[u8]) -> bool {
@@ -213,6 +238,7 @@ impl Tables {
             ht_test_set_validate(1);
             ht_test_reset_counters();
         }
+        reset_r_counters();
         rh::hashtable_set_hash_function_seed(seed);
         R_VALIDATE_ON.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut ty = Box::new(test_type());
@@ -947,6 +973,155 @@ fn hashtable_scan_sequences_match() {
         }
     }
     t.check_full_sets("scan-seq");
+}
+
+static R_EMPTY_CB_COUNT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+fn r_empty_cb(_ht: *mut rh::Hashtable) {
+    R_EMPTY_CB_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Drive any in-progress rehash to completion (finds step one bucket per call
+/// under ALLOW on both sides), so a later expand starts a fresh rehash.
+fn drain_rehash(t: &Tables, n: u32) {
+    for round in 0..2000 {
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        let ri = unsafe { rh::get_rehashing_index(t.r) };
+        let ci = unsafe { ht_test_rehash_idx(t.c) };
+        if ri == -1 && ci == -1 {
+            break;
+        }
+        let k = format!("empty-{:04}", round % n).into_bytes();
+        let tk = tkey(&k);
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        let mut rf: *mut c_void = null_mut();
+        unsafe {
+            rh::hashtable_find(t.r, &tk as *const TKey as *const c_void, Some(&mut rf))
+        };
+        unsafe { ht_test_find(t.c, k.as_ptr(), k.len()) };
+    }
+    // SAFETY: tables/entries are live under the oracle lock (see module docs).
+    assert_eq!(unsafe { rh::get_rehashing_index(t.r) }, -1);
+    assert_eq!(unsafe { ht_test_rehash_idx(t.c) }, -1);
+}
+
+/// Build both tables with identical entries and leave them mid-rehash.
+fn build_mid_rehash(t: &mut Tables, n: u32) {
+    for i in 0..n {
+        let k = format!("empty-{i:04}").into_bytes();
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        let r = unsafe { rh::hashtable_add(t.r, r_mk(&k)) };
+        let c = unsafe { ht_test_add(t.c, k.as_ptr(), k.len()) };
+        assert!(r && !c.is_null());
+        t.inc(&k);
+    }
+    drain_rehash(t, n);
+    // SAFETY: tables/entries are live under the oracle lock (see module docs).
+    assert!(unsafe { rh::hashtable_expand(t.r, 5000) });
+    assert!(unsafe { ht_test_expand(t.c, 5000) });
+    // Step partway: both sides must still be rehashing.
+    for i in 0..5u32 {
+        let k = format!("empty-{i:04}").into_bytes();
+        let tk = tkey(&k);
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        let mut rf: *mut c_void = null_mut();
+        assert!(unsafe {
+            rh::hashtable_find(t.r, &tk as *const TKey as *const c_void, Some(&mut rf))
+        });
+        assert!(!unsafe { ht_test_find(t.c, k.as_ptr(), k.len()) }.is_null());
+    }
+    // SAFETY: tables/entries are live under the oracle lock (see module docs).
+    let ri = unsafe { rh::get_rehashing_index(t.r) };
+    let ci = unsafe { ht_test_rehash_idx(t.c) };
+    assert!(ri >= 0 && ci >= 0, "both rehashing: r={ri} c={ci}");
+    assert_eq!(ri as std::ffi::c_longlong, ci, "rehash idx in lockstep");
+}
+
+#[test]
+fn hashtable_empty_mid_rehash_matches_c() {
+    let _g = guard();
+    let mut t = Tables::new(&[0x3Cu8; 16]);
+    build_mid_rehash(&mut t, 500);
+    // SAFETY: tables/entries are live under the oracle lock (see module docs).
+    let size = unsafe { rh::hashtable_size(t.r) };
+    assert_eq!(size, unsafe { ht_test_size(t.c) });
+    // Tracked memory agrees before the empty.
+    assert_eq!(
+        R_MEM_TRACKED.load(std::sync::atomic::Ordering::Relaxed),
+        unsafe { ht_test_mem_tracked() } as i64,
+        "tracked mem before empty"
+    );
+    // Empty with a progress callback on both sides.
+    R_EMPTY_CB_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    let completed_before_r = R_COMPLETED_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let completed_before_c = unsafe { ht_test_rehash_completed() };
+    // SAFETY: tables/entries are live under the oracle lock (see module docs).
+    unsafe { rh::hashtable_empty(t.r, Some(r_empty_cb)) };
+    let r_cb = R_EMPTY_CB_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let c_cb = unsafe { ht_test_empty_count(t.c) } as i64;
+    assert_eq!(r_cb, c_cb, "progress callback count");
+    // Every entry's destructor ran on both sides (no mid-rehash leak).
+    assert_eq!(
+        R_DTOR_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+        unsafe { ht_test_dtor_count() } as i64,
+        "destructor count"
+    );
+    assert_eq!(
+        R_DTOR_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+        size as i64,
+        "all entries destroyed"
+    );
+    // Pretending rehashing completed fires the hook exactly once per side.
+    assert_eq!(
+        R_COMPLETED_COUNT.load(std::sync::atomic::Ordering::Relaxed) - completed_before_r,
+        unsafe { ht_test_rehash_completed() } - completed_before_c,
+        "rehashing_completed count"
+    );
+    assert_eq!(
+        R_COMPLETED_COUNT.load(std::sync::atomic::Ordering::Relaxed) - completed_before_r,
+        1,
+        "completed hook fired once"
+    );
+    // Tracked memory agrees after the empty, and shapes are empty/idle.
+    assert_eq!(
+        R_MEM_TRACKED.load(std::sync::atomic::Ordering::Relaxed),
+        unsafe { ht_test_mem_tracked() } as i64,
+        "tracked mem after empty"
+    );
+    t.model.clear();
+    t.check_shapes("after empty");
+    // SAFETY: tables/entries are live under the oracle lock (see module docs).
+    assert_eq!(unsafe { rh::get_rehashing_index(t.r) }, -1);
+    assert_eq!(unsafe { ht_test_rehash_idx(t.c) }, -1);
+}
+
+#[test]
+fn hashtable_release_mid_rehash_matches_c() {
+    let _g = guard();
+    let mut t = Tables::new(&[0x3Du8; 16]);
+    build_mid_rehash(&mut t, 500);
+    // SAFETY: tables/entries are live under the oracle lock (see module docs).
+    let size = unsafe { rh::hashtable_size(t.r) };
+    // Release mid-rehash (release empties first): same destructor/track agreement.
+    // SAFETY: tables/entries are live under the oracle lock (see module docs).
+    unsafe { rh::hashtable_release(t.r) };
+    unsafe { ht_test_destroy(t.c) };
+    assert_eq!(
+        R_DTOR_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+        unsafe { ht_test_dtor_count() } as i64,
+        "release destructor count"
+    );
+    assert_eq!(
+        R_DTOR_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+        size as i64,
+        "release destroyed all entries"
+    );
+    assert_eq!(
+        R_MEM_TRACKED.load(std::sync::atomic::Ordering::Relaxed),
+        unsafe { ht_test_mem_tracked() } as i64,
+        "release tracked mem"
+    );
+    // Both tables are gone; prevent Tables::drop from releasing them again.
+    std::mem::forget(t);
 }
 
 #[test]

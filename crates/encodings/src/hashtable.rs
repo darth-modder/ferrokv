@@ -1394,20 +1394,20 @@ pub unsafe fn hashtable_create(rtype: *mut HashtableType) -> *mut Hashtable {
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableEmpty
-pub unsafe fn hashtable_empty(ht: *mut Hashtable, mut callback: Option<fn(*mut Hashtable)>) {
+pub unsafe fn hashtable_empty(ht: *mut Hashtable, callback: Option<fn(*mut Hashtable)>) {
     // SAFETY: `ht` is a live table (caller contract); blocks below are live per invariant.
     unsafe {
         if is_rehashing(ht) {
-            if let Some(cb) = callback.take() {
-                cb(ht);
+            // Pretend rehashing completed: fire the type's `rehashing_completed`
+            // hook (not the progress callback) and mark rehashing done. Both
+            // tables are emptied with the destructor loop below; table 1 is not
+            // freed early, so entries waiting to be rehashed still run destructors.
+            let t = (*ht).rtype;
+            if !t.is_null()
+                && let Some(f) = (*t).rehashing_completed
+            {
+                f(ht);
             }
-            // Pretend rehashing finished: drop table 1, keep table 0 as-is.
-            if !(*ht).tables[1].is_null() {
-                let n = num_buckets((*ht).bucket_exp[1]);
-                ht_free((*ht).tables[1] as *mut u8, n * size_of::<Bucket>());
-                track(ht, -((size_of::<Bucket>() * n) as isize));
-            }
-            reset_table(ht, 1);
             (*ht).rehash_idx = -1;
         }
         for t in 0..2 {
@@ -2966,6 +2966,68 @@ mod tests {
             assert_eq!(hashtable_size(ht), 0);
             assert_eq!(hashtable_chained_buckets(ht, 0), 0);
             hashtable_release(ht);
+        }
+    }
+
+    #[test]
+    fn empty_mid_rehash_destroys_entries_in_both_tables() {
+        // SAFETY: test-only; every pointer derives from a live test allocation.
+        static NDTOR: AtomicU64 = AtomicU64::new(0);
+        static NCOMPLETED: AtomicU64 = AtomicU64::new(0);
+        fn counting_free(entry: *mut c_void) {
+            NDTOR.fetch_add(1, Ordering::Relaxed);
+            u64_free(entry);
+        }
+        fn counting_completed(_ht: *mut Hashtable) {
+            NCOMPLETED.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe {
+            let _g = lock_seed(&[0x0Eu8; 16]);
+            NDTOR.store(0, Ordering::Relaxed);
+            NCOMPLETED.store(0, Ordering::Relaxed);
+            let mut ty = HashtableType {
+                entry_destructor: Some(counting_free),
+                rehashing_completed: Some(counting_completed),
+                ..test_type()
+            };
+            let ht = hashtable_create(&mut ty);
+            for v in 0..300u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            // Finish any auto-started rehash, then start a fresh one and step partway.
+            for v in 0..300u64 {
+                let (_b, k) = key_of(v);
+                let mut f: *mut c_void = ptr::null_mut();
+                assert!(hashtable_find(ht, k, Some(&mut f)));
+                drop(Box::from_raw(_b));
+                if get_rehashing_index(ht) == -1 {
+                    break;
+                }
+            }
+            assert!(hashtable_expand(ht, 5000));
+            for v in 0..5u64 {
+                let (_b, k) = key_of(v);
+                let mut f: *mut c_void = ptr::null_mut();
+                assert!(hashtable_find(ht, k, Some(&mut f)));
+                drop(Box::from_raw(_b));
+            }
+            assert!(get_rehashing_index(ht) >= 0, "mid-rehash");
+            let before = NCOMPLETED.load(Ordering::Relaxed);
+            static NCB: AtomicU64 = AtomicU64::new(0);
+            fn cb(_ht: *mut Hashtable) {
+                NCB.fetch_add(1, Ordering::Relaxed);
+            }
+            NCB.store(0, Ordering::Relaxed);
+            hashtable_empty(ht, Some(cb));
+            // All 300 entries destroyed (both tables), hook fired once, size zero.
+            assert_eq!(NDTOR.load(Ordering::Relaxed), 300);
+            assert_eq!(NCOMPLETED.load(Ordering::Relaxed) - before, 1);
+            assert_eq!(hashtable_size(ht), 0);
+            assert_eq!(get_rehashing_index(ht), -1);
+            // One progress call per non-empty table (both held entries mid-rehash).
+            assert_eq!(NCB.load(Ordering::Relaxed), 2);
+            hashtable_release(ht);
+            assert_eq!(NDTOR.load(Ordering::Relaxed), 300);
         }
     }
 

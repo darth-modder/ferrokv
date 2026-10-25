@@ -21,6 +21,7 @@ typedef struct {
 static long ht_mem_tracked;
 static long ht_rehash_started;
 static long ht_rehash_completed;
+static long ht_dtor_count;
 static int ht_validate_on;
 
 static const void *htEntryGetKey(const void *entry) {
@@ -47,6 +48,7 @@ static bool htValidate(hashtable *ht, void *entry) {
 
 static void htDtor(void *entry) {
     htTestEntry *t = (htTestEntry *)entry;
+    ht_dtor_count++;
     sdsfree(t->key);
     zfree(t);
 }
@@ -111,6 +113,7 @@ void ht_test_reset_counters(void) {
     ht_mem_tracked = 0;
     ht_rehash_started = 0;
     ht_rehash_completed = 0;
+    ht_dtor_count = 0;
 }
 
 long ht_test_rehash_started(void) {
@@ -119,6 +122,27 @@ long ht_test_rehash_started(void) {
 
 long ht_test_rehash_completed(void) {
     return ht_rehash_completed;
+}
+
+long ht_test_dtor_count(void) {
+    return ht_dtor_count;
+}
+
+static long ht_empty_cb_count;
+
+static void ht_empty_cb(hashtable *ht) {
+    (void)ht;
+    ht_empty_cb_count++;
+}
+
+void ht_test_empty(hashtable *ht) {
+    hashtableEmpty(ht, NULL);
+}
+
+size_t ht_test_empty_count(hashtable *ht) {
+    ht_empty_cb_count = 0;
+    hashtableEmpty(ht, ht_empty_cb);
+    return (size_t)ht_empty_cb_count;
 }
 
 /* --- entries --- */
