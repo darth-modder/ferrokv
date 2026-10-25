@@ -1217,7 +1217,7 @@ fn plain_sink_emit_view_uses_record_streamed_not_kss_encode() {
     let mut w = db.list_create(b"big");
     w.try_convert_growing(9000, 3);
     for i in 0..3 {
-        w.push(End::Tail, &vec![b'a' + i as u8; 100]).expect("push");
+        w.push(End::Tail, &[b'a' + i as u8; 100]).expect("push");
     }
     drop(w);
     assert_eq!(
