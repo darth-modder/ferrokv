@@ -1961,38 +1961,48 @@ fn production_rdb_admission_bounds_over_cap_records() {
     };
     db.start_snapshot(sink);
     // Non-blocking finish: the snapshot stays active while blocked; retry until done.
+    // The releaser frees the writer after 300 ms; the gate waits instead of failing.
+    let start = std::time::Instant::now();
     loop {
-        while db.snapshot_step_slice_forced(
-            std::time::Instant::now() + Duration::from_secs(10),
-            usize::MAX,
-            false,
-        ) {}
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "snapshot did not complete after release"
+        );
         if db.snapshot_hard_blocked() {
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
-        match db.finish_snapshot() {
-            Some(_s) => break,
-            None => std::thread::sleep(Duration::from_millis(5)),
-        }
-        if !db.snapshot_hard_blocked() {
-            break;
-        }
-    }
-    // Ensure the releaser ran before asserting the peak (it releases the hold).
-    releaser.join().expect("releaser");
-    // Drain any remaining steps after the release (finish may have returned None early).
-    loop {
+        // Step until the slice says done (false) or blocked (true with hard_blocked set
+        // on the next check). A single slice may admit the next over-cap record and then
+        // report active; the outer loop retries after the writer drains it.
+        let mut stepped = false;
         while db.snapshot_step_slice_forced(
             std::time::Instant::now() + Duration::from_secs(10),
             usize::MAX,
             false,
-        ) {}
-        match db.finish_snapshot() {
-            Some(_s) => break,
-            None => std::thread::sleep(Duration::from_millis(5)),
+        ) {
+            stepped = true;
+            if db.snapshot_hard_blocked() {
+                break;
+            }
+        }
+        if db.snapshot_hard_blocked() {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        // No more entries and no slot held: finish must complete.
+        if !stepped {
+            match db.finish_snapshot() {
+                Some(_s) => break,
+                None => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+            }
         }
     }
+    // Ensure the releaser ran before asserting the peak (it releases the hold).
+    releaser.join().expect("releaser");
     let handle = match Arc::try_unwrap(handle) {
         Ok(h) => h.into_inner().expect("unpoisoned"),
         Err(_) => panic!("the releaser still holds the handle"),

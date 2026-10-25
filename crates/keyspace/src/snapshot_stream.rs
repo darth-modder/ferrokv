@@ -1077,6 +1077,12 @@ impl SnapshotSink for StreamSink {
     fn abort_sink(&self) {
         self.shared.abort_sink();
     }
+    fn hard_cap(&self) -> usize {
+        self.shared.hard_cap
+    }
+    fn try_acquire_slot(&self) -> Acquire {
+        self.shared.try_acquire_slot()
+    }
     fn hard_wait_handle(&self) -> Option<HardWaitHandle> {
         Some(self.hard_wait_handle())
     }
