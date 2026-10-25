@@ -1062,3 +1062,126 @@ fn miri_two_thread_writer_failure_during_pending_acquire_fails_promptly() {
     assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
     let _ = std::fs::remove_file(path);
 }
+
+/// HIGH: the small-object path of `record_entry` never holds the sink mutex while
+/// waiting for the over-cap slot. The main thread holds the sink mutex while a reader
+/// and a helper thread run small-object `record_entry`s (the helper takes whatever the
+/// reader has not claimed); both block in `sink.lock()` with the slot free. The main
+/// thread then acquires the token and drops the lock: their `record_raw`s see the held
+/// slot and must wait without the sink mutex (`try_lock` succeeds while they wait)
+/// until the token is released, then all complete. The old `record_raw` parked in
+/// `wait_not_hard_blocked` while the caller held the sink mutex, so `try_lock` failed
+/// and a token holder needing that mutex to enqueue deadlocked BGSAVE.
+#[test]
+fn miri_two_thread_small_object_record_entry_holds_no_sink_mutex_while_waiting() {
+    let _cfg = Config::set(-2, 0);
+    let buffer0 = category_bytes(Category::SnapshotBuffer);
+    let mut db = Db::new();
+    // Small lists: far below `clone_max`, so `record_entry` takes the small path and
+    // calls `record_raw` with the sink mutex held.
+    for i in 0..3 {
+        push_all(&mut db, format!("s{i}").as_bytes(), &[b"x".to_vec()], End::Tail);
+    }
+    // Collect the entry pointers up front (no reader will run, so nothing can claim
+    // them before the helper thread does).
+    let mut entries = Vec::new();
+    let mut cursor = 0;
+    loop {
+        cursor = db.scan(cursor, |e| entries.push(e));
+        if cursor == 0 {
+            break;
+        }
+    }
+    assert_eq!(entries.len(), 3, "three small objects to record");
+    // Entries cross into the helper thread like production `Retired` values do: the
+    // main thread touches neither the table nor the entries until the helper joins,
+    // and the table outlives the thread, so the transfer is sound.
+    struct SendEntry(crate::entry::EntryPtr);
+    unsafe impl Send for SendEntry {}
+    let entries: Vec<SendEntry> = entries.into_iter().map(SendEntry).collect();
+    let path = artifact("small-object-no-sink-mutex");
+    let (sink, handle) =
+        writer_rdb_thread_capped(&path, 1 << 20, 1024, counts(), None).expect("writer");
+    let control = ThreadControl::with_clone_max(sink, 1024);
+    let view = db.start_thread_snapshot(control.clone());
+    let (view_db, view_epoch) = (view.db, view.epoch);
+    // Take the sink mutex first, then spawn the reader and the helper: both must block
+    // in `sink.lock()` (past the free-slot gate) while the main thread holds the
+    // mutex, so no record can complete before the token is held.
+    let guard = control.sink.lock().unwrap_or_else(|e| e.into_inner());
+    let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // The helper plays a second executor: it reaches the small path for whatever the
+    // reader has not claimed yet (the reader records the rest); neither can complete
+    // while the mutex is held.
+    let helper_control = control.clone();
+    let helper = std::thread::spawn(move || {
+        for SendEntry(entry) in entries {
+            let recorded =
+                helper_control.record_entry(entry, view_db, view_epoch, Role::Executor);
+            assert!(
+                recorded != Recorded::Failed,
+                "the helper must record, not fail"
+            );
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(if cfg!(miri) {
+        50
+    } else {
+        200
+    }));
+    let slot = match guard.try_acquire_slot() {
+        crate::snapshot_stream::Acquire::Got(s) => Some(s),
+        _ => panic!("slot must be free: only the main thread can hold it"),
+    };
+    assert!(handle.hard_blocked(), "the held token hard-blocks");
+    drop(guard);
+    // Settle: the reader and the helper take the freed mutex and reach their waits
+    // (new code drops the lock and waits outside it; old code parks holding it).
+    std::thread::sleep(std::time::Duration::from_millis(if cfg!(miri) {
+        50
+    } else {
+        100
+    }));
+    // Neither waiter may hold the sink mutex. Count successes rather than asserting
+    // every sample: a retry takes the lock for nanoseconds, and a single sample could
+    // catch it. On the old code the helper parks inside `record_raw` holding the
+    // mutex for the whole wait, so the count stays zero.
+    let mut unlocked = 0;
+    for _ in 0..50 {
+        if control.sink.try_lock().is_ok() {
+            unlocked += 1;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        unlocked > 0,
+        "a blocked waiter must not hold the sink mutex"
+    );
+    drop(slot);
+    helper.join().expect("the helper records after the release");
+    // Bounded wait for the reader to finish after the release.
+    let start = std::time::Instant::now();
+    while !reader.is_scan_done() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 30 } else { 60 }),
+            "the reader did not finish after the token was released"
+        );
+        std::thread::yield_now();
+    }
+    db.end_thread_snapshot();
+    reader.stop();
+    reader.join().expect("snapshot completes");
+    assert!(
+        !handle.hard_blocked(),
+        "the slot is free after the small records"
+    );
+    assert_eq!(
+        handle.recorded_keys(),
+        3,
+        "all small objects are recorded"
+    );
+    handle.wait().expect("dump commits");
+    drop(db);
+    assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
+    let _ = std::fs::remove_file(path);
+}

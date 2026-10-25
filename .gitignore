@@ -7,3 +7,4 @@
 appendonlydir/
 __pycache__/
 *.pyc
+/target-loom/
