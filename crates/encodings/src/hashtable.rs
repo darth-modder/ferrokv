@@ -276,8 +276,11 @@ pub fn hashtable_set_hash_function_seed(seed: &[u8; 16]) {
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableGetHashFunctionSeed
-pub fn hashtable_get_hash_function_seed() -> *mut u8 {
-    HASH_SEED.as_ptr() as *mut u8
+// C hands out a mutable pointer to the seed array; this port returns a copy
+// instead (writing through a raw pointer into the atomics would be a data
+// race). Use [`hashtable_set_hash_function_seed`] to change the seed.
+pub fn hashtable_get_hash_function_seed() -> [u8; 16] {
+    read_seed()
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableGenHashFunction
@@ -3131,6 +3134,20 @@ mod tests {
                 assert_eq!(hashtable_size(ht), 300);
                 hashtable_release(ht);
             }
+        }
+    }
+
+    #[test]
+    fn hash_seed_getter_returns_a_copy() {
+        // SAFETY: test-only.
+        unsafe {
+            let _g = lock_seed(&[0x11u8; 16]);
+            let mut s = hashtable_get_hash_function_seed();
+            s[0] ^= 0xFF;
+            // Mutating the returned copy must not disturb the live seed.
+            assert_eq!(hashtable_get_hash_function_seed(), [0x11u8; 16]);
+            hashtable_set_hash_function_seed(&[0x22u8; 16]);
+            assert_eq!(hashtable_get_hash_function_seed(), [0x22u8; 16]);
         }
     }
 
