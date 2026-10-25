@@ -152,7 +152,11 @@ impl Server {
                 .and_then(|v| i64v(v))
                 .map_or(snapshot_thread::DEFAULT_CLONE_MAX_BYTES, |v| {
                     v.max(0) as usize
-                });
+                })
+                // Clamp to at most the hard cap (LOW): the small path never takes the
+                // over-cap slot, so a small record must always fit. `ThreadControl`
+                // clamps again against the sink's actual cap.
+                .min(512 * 1024 * 1024);
             let control = ThreadControl::with_clone_max(sink, clone_max);
             let views = dbs
                 .iter()
@@ -295,9 +299,13 @@ impl Server {
                         }
                         run.sink.borrow_mut().finish(false);
                         run.traversal_done = true;
-                    } else {
-                        drop(db.finish_snapshot());
+                    } else if let Some(_sink) = db.finish_snapshot() {
+                        drop(_sink);
                         run.next_db += 1;
+                    } else {
+                        // The last record is still over-cap in flight: stay active and retry
+                        // on the next tick, never parking the event loop.
+                        self.snapshot_hardcap_blocked_ticks += 1;
                     }
                     break;
                 }

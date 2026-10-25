@@ -496,7 +496,7 @@ fn run(
                         if handle.as_ref().is_some_and(StreamHandle::failed) {
                             return Err(io::Error::other("snapshot writer failed"));
                         }
-                        drop(db.finish_snapshot());
+                        drop(db.finish_snapshot().expect("snapshot finished"));
                     }
                 } else {
                     std::hint::spin_loop();
@@ -516,7 +516,7 @@ fn run(
                 if handle.as_ref().is_some_and(StreamHandle::failed) {
                     return Err(io::Error::other("snapshot writer failed"));
                 }
-                drop(db.finish_snapshot());
+                drop(db.finish_snapshot().expect("snapshot finished"));
             }
         }
         let i = random(seed) as usize % versions.len();

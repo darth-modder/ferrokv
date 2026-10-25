@@ -271,10 +271,14 @@ pub fn crc64(mut crc: u64, bytes: &[u8]) -> u64 {
 }
 
 enum Chunk {
-    Bytes(Vec<u8>),
+    Bytes {
+        data: Vec<u8>,
+        slot: Option<OverCapSlot>,
+    },
     Moved {
         header: Vec<u8>,
         value: RawValue,
+        slot: Option<OverCapSlot>,
     },
     /// A record the writer streams from its own source (ADR-0008 step 5b). It holds no encoded
     /// bytes: `est` is the back-pressure charge (see `Shared::view_est`), not an allocation.
@@ -288,8 +292,8 @@ impl Chunk {
     /// holds none of its own: the value it reads exists regardless of the snapshot.
     fn bytes(&self) -> usize {
         match self {
-            Self::Bytes(v) => v.len(),
-            Self::Moved { header, value } => header.len() + value.allocation_bytes(),
+            Self::Bytes { data, .. } => data.len(),
+            Self::Moved { header, value, .. } => header.len() + value.allocation_bytes(),
             Self::View { .. } => 0,
         }
     }
@@ -354,62 +358,68 @@ impl Shared {
     }
     /// Parks on `wake` (holding only the queue lock, released while parked) until the
     /// over-cap slot frees or the snapshot fails/aborts. Returns false when the caller must
-    /// abort instead of encoding. The writer's `release` needs no sink lock, so waiting here
-    /// never holds the sink mutex or the event loop.
+    /// abort instead of encoding. The writer's slot release needs no sink lock, so waiting
+    /// here never holds the sink mutex or the event loop. Every wait is a 10 ms timeout
+    /// loop that re-checks the predicate, `failed` and `aborted`, so a missed notify can
+    /// only delay progress by 10 ms, never hang it.
     fn wait_not_hard_blocked(&self) -> bool {
         let mut queue = self.lock_queue();
-        while self.over_cap.load(Ordering::Acquire) != 0
-            && !self.is_failed()
-            && !self.aborted.load(Ordering::Acquire)
-        {
-            queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.is_failed() || self.aborted.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.over_cap.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            let timed = self
+                .wake
+                .wait_timeout(queue, std::time::Duration::from_millis(10))
+                .unwrap_or_else(|e| e.into_inner());
+            queue = timed.0;
         }
-        !(self.is_failed() || self.aborted.load(Ordering::Acquire))
     }
-    /// Reserves the over-cap slot for an encode that has not happened yet (the traversal
-    /// thread's large-value path with two producers). Waits as `wait_not_hard_blocked`
-    /// does, then CAS 0->1 without holding the sink lock, so no second big buffer is built
-    /// while the first is still encoding. The caller must either enqueue the finished
-    /// buffer (which sets the byte count) or `cancel_over_cap_reservation` on failure.
-    fn reserve_over_cap_for_encode(&self) -> bool {
-        let mut queue = self.lock_queue();
-        while self.over_cap.load(Ordering::Acquire) != 0
-            && !self.is_failed()
-            && !self.aborted.load(Ordering::Acquire)
-        {
-            queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
-        }
+    /// Non-blocking attempt to own the one over-cap slot. `Got` owns it (release by drop),
+    /// `Busy` means another record holds it (wait via `wait_not_hard_blocked`, then retry),
+    /// `Failed` means the sink failed or was aborted (abort, never retry). Never blocks.
+    fn try_acquire_slot(self: &Arc<Self>) -> Acquire {
         if self.is_failed() || self.aborted.load(Ordering::Acquire) {
-            return false;
+            return Acquire::Failed;
         }
-        self.over_cap
+        match self
+            .over_cap
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        {
+            Ok(_) => Acquire::Got(OverCapSlot {
+                shared: Arc::clone(self),
+            }),
+            Err(_) => {
+                if self.is_failed() || self.aborted.load(Ordering::Acquire) {
+                    Acquire::Failed
+                } else {
+                    Acquire::Busy
+                }
+            }
+        }
     }
-    /// Releases a reservation taken by `reserve_over_cap_for_encode` when the encode never
-    /// reached the queue (failure/abort between reserve and enqueue).
-    fn cancel_over_cap_reservation(&self) {
-        self.over_cap.fetch_sub(1, Ordering::Relaxed);
-        self.wake.notify_all();
-    }
-    /// Marks the sink aborted and wakes any `wait_not_hard_blocked` waiter. Only an atomic
-    /// store plus a notify: needs no sink or queue mutex, so `request_abort` stays prompt
-    /// even while a reader holds the sink mutex for a short encode.
+    /// Marks the sink aborted and wakes any `wait_not_hard_blocked` waiter while holding
+    /// the queue mutex, so the wakeup cannot slip between the predicate test and the wait.
+    /// Needs no sink mutex, so `request_abort` stays prompt even while a reader holds the
+    /// sink mutex for a short encode.
     fn abort_sink(&self) {
         self.aborted.store(true, Ordering::Release);
+        let queue = self.lock_queue();
         self.wake.notify_all();
+        drop(queue);
     }
-    /// Gives back a popped or drained chunk's memory accounting, and wakes a producer
-    /// waiting for the over-cap slot (the writer holds no sink-side lock, so this cannot
-    /// deadlock it).
+    /// Gives back a popped or drained chunk's memory accounting. The over-cap slot itself
+    /// is released only by dropping its `OverCapSlot` (after this call in the writer, or in
+    /// `discard_queued` on abort), whose notify wakes waiters while holding the queue lock.
     fn release(&self, len: usize) {
         self.bytes.fetch_sub(len, Ordering::Relaxed);
         if len <= self.hard_cap {
             self.capped.fetch_sub(len, Ordering::Relaxed);
         } else {
             self.over_cap_bytes.fetch_sub(len, Ordering::Relaxed);
-            self.over_cap.fetch_sub(1, Ordering::Relaxed);
-            self.wake.notify_all();
         }
         discharge(Category::SnapshotBuffer, len);
     }
@@ -441,9 +451,11 @@ impl Shared {
         if slot.is_none() {
             *slot = Some(msg);
         }
-        // Wake any producer waiting for the over-cap slot: it must observe the failure
-        // and give up instead of waiting behind a writer that has stopped.
+        // Wake any producer waiting for the over-cap slot while holding the queue mutex,
+        // so the wakeup cannot slip between its predicate test and its wait.
+        let queue = self.lock_queue();
         self.wake.notify_all();
+        drop(queue);
     }
     fn take_error(&self) -> Option<String> {
         self.error.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -452,22 +464,29 @@ impl Shared {
         self.failed.load(Ordering::Acquire)
     }
     fn enqueue(&self, chunk: Chunk) -> bool {
-        self.enqueue_checked(chunk, false)
+        self.enqueue_checked(chunk, false, None)
     }
     /// `whole_record`: the chunk is one finished record whose encoder already built it in
     /// memory, so one record larger than the cap is admitted on its own (see `capped` and
     /// `over_cap`). A failed or aborted snapshot refuses instead of admitting. Returns
     /// whether the chunk was admitted (N8: callers only count `records` on `true`).
     ///
-    /// There is one producer per sink and only the writer lowers `over_cap`, so
-    /// "check `hard_blocked` -> encode -> enqueue" cannot race: a caller that encoded while
-    /// unblocked finds the slot still free here. A call that arrives while `over_cap != 0`
-    /// is a gate violation (the caller encoded without checking): it fails the snapshot
-    /// with a distinct message instead of parking, so nothing ever parks while holding the
-    /// sink mutex or the event loop.
-    fn enqueue_checked(&self, chunk: Chunk, whole_record: bool) -> bool {
+    /// The over-cap slot is owned by an `OverCapSlot` token: `slot` must be `Some` exactly
+    /// when `len > hard_cap`. A call that arrives over-cap without a token is a gate
+    /// violation (the caller encoded without acquiring): it fails the snapshot with a
+    /// distinct message instead of parking, so nothing ever parks while holding the sink
+    /// mutex or the event loop. Because of RAII, a panic between acquire and enqueue drops
+    /// the token and releases the slot.
+    // port of valkey-9.1.2 rdb.c:rdbSaveRio (admission bound)
+    fn enqueue_checked(
+        &self,
+        chunk: Chunk,
+        whole_record: bool,
+        slot: Option<OverCapSlot>,
+    ) -> bool {
         let len = chunk.bytes();
         if len > self.hard_cap && !whole_record {
+            drop(slot);
             self.fail("snapshot hard buffer cap exceeded");
             return false;
         }
@@ -475,53 +494,74 @@ impl Shared {
             if self.is_failed() || self.aborted.load(Ordering::Acquire) {
                 return false;
             }
-            // A reservation held by this encode (the traversal thread reserves before
-            // encoding so two producers cannot build two big buffers): admit it by setting
-            // the byte count, without another CAS.
-            if self.over_cap.load(Ordering::Acquire) != 0
-                && self.over_cap_bytes.load(Ordering::Acquire) == 0
-            {
-                // Own reservation: claim the byte count. A foreign admitted record always
-                // has bytes != 0, so this branch cannot steal it (single reserver by CAS).
-                self.over_cap_bytes.fetch_add(len, Ordering::Relaxed);
-                self.over_cap_bytes_peak.fetch_max(
-                    self.over_cap_bytes.load(Ordering::Relaxed),
-                    Ordering::Relaxed,
+            let Some(token) = slot else {
+                debug_assert!(
+                    false,
+                    "over-cap enqueue without a slot: acquire before encoding"
                 );
-            } else {
-                if self.over_cap.load(Ordering::Acquire) != 0 {
-                    debug_assert!(
-                        false,
-                        "over-cap enqueue while hard-blocked: check hard_blocked() before encoding"
-                    );
-                    self.fail("snapshot over-cap slot busy");
-                    return false;
-                }
-                if self
-                    .over_cap
-                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    debug_assert!(
-                        false,
-                        "over-cap enqueue race: single producer must not admit two"
-                    );
-                    self.fail("snapshot over-cap slot busy");
-                    return false;
-                }
-                self.over_cap_bytes.fetch_add(len, Ordering::Relaxed);
-                self.over_cap_bytes_peak.fetch_max(
-                    self.over_cap_bytes.load(Ordering::Relaxed),
-                    Ordering::Relaxed,
-                );
-            }
-        } else {
-            if self.capped.load(Ordering::Acquire).saturating_add(len) > self.hard_cap {
-                self.fail("snapshot hard buffer cap exceeded");
+                self.fail("snapshot over-cap record without slot");
                 return false;
+            };
+            // Rebuild the queued chunk so the over-cap entry carries its token inside.
+            let chunk = match chunk {
+                Chunk::Bytes { data, .. } => Chunk::Bytes {
+                    data,
+                    slot: Some(token),
+                },
+                Chunk::Moved { header, value, .. } => Chunk::Moved {
+                    header,
+                    value,
+                    slot: Some(token),
+                },
+                Chunk::View { record, est } => {
+                    debug_assert!(
+                        false,
+                        "streamed view carries no over-cap bytes: must not hold a slot"
+                    );
+                    Chunk::View { record, est }
+                }
+            };
+            self.over_cap_bytes.fetch_add(len, Ordering::Relaxed);
+            self.over_cap_bytes_peak.fetch_max(
+                self.over_cap_bytes.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            // Queue below with the token inside; the writer drops it after the write.
+            // Fall through to the common queueing with `chunk` rebound.
+            if let Chunk::View { est, .. } = &chunk {
+                self.view_est.fetch_add(*est, Ordering::Relaxed);
             }
-            self.capped.fetch_add(len, Ordering::Relaxed);
+            charge(Category::SnapshotBuffer, len);
+            let now = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
+            self.peak_memory.fetch_max(now, Ordering::Relaxed);
+            let total = now + self.view_est.load(Ordering::Relaxed);
+            self.peak.fetch_max(total, Ordering::Relaxed);
+            let mut queue = self.lock_queue();
+            let was_empty = queue.chunks.is_empty();
+            queue.chunks.push_back(chunk);
+            drop(queue);
+            if was_empty || now >= WAKE_BYTES {
+                self.wake.notify_one();
+            }
+            return true;
         }
+        // The record fits: a token passed by mistake is dropped here, releasing the slot
+        // right away (fixes the CRITICAL reservation leak).
+        drop(slot);
+        let chunk = match chunk {
+            Chunk::Bytes { data, .. } => Chunk::Bytes { data, slot: None },
+            Chunk::Moved { header, value, .. } => Chunk::Moved {
+                header,
+                value,
+                slot: None,
+            },
+            v @ Chunk::View { .. } => v,
+        };
+        if self.capped.load(Ordering::Acquire).saturating_add(len) > self.hard_cap {
+            self.fail("snapshot hard buffer cap exceeded");
+            return false;
+        }
+        self.capped.fetch_add(len, Ordering::Relaxed);
         if let Chunk::View { est, .. } = &chunk {
             self.view_est.fetch_add(*est, Ordering::Relaxed);
         }
@@ -567,6 +607,38 @@ impl Shared {
     }
 }
 
+/// Ownership token for the one over-cap slot. The token is the only way to admit a
+/// record above `hard_cap`: `try_acquire_slot` hands one out, `record_encoded` /
+/// `enqueue_checked` take it, and the queued `Chunk` carries it until the writer drops it
+/// after writing (or `discard_queued` drops it on abort). Dropping without enqueueing
+/// releases the slot right away (a record that turned out to fit, a failure, or a panic
+/// between acquire and enqueue), so hand-managed reserve/cancel pairs cannot leak.
+pub struct OverCapSlot {
+    shared: Arc<Shared>,
+}
+// SAFETY: the slot owns one `Arc<Shared>`; `Shared` is `Send + Sync`, so moving the token
+// across threads is sound.
+unsafe impl Send for OverCapSlot {}
+impl Drop for OverCapSlot {
+    fn drop(&mut self) {
+        // Release while holding the queue mutex and notify there, so the wakeup cannot slip
+        // between a waiter's predicate test and its wait (fixes the lost wakeup).
+        let queue = self.shared.lock_queue();
+        self.shared.over_cap.fetch_sub(1, Ordering::Release);
+        self.shared.wake.notify_all();
+        drop(queue);
+    }
+}
+
+/// Result of `try_acquire_slot`: `Got` owns the slot, `Busy` means another record holds
+/// it (wait, then retry), `Failed` means the sink failed or was aborted (abort, never a
+/// retry). `Failed` and `Busy` are never mixed up.
+pub enum Acquire {
+    Got(OverCapSlot),
+    Busy,
+    Failed,
+}
+
 /// Cloneable wait/abort handle for the over-cap slot. Lets the traversal thread park on
 /// `Shared::wake` and lets `request_abort` wake it without taking the sink mutex: the
 /// handle owns its own `Arc<Shared>`, so neither side holds the sink lock while waiting
@@ -580,18 +652,23 @@ impl HardWaitHandle {
     pub fn hard_blocked(&self) -> bool {
         self.shared.hard_blocked()
     }
-    /// Parks until the slot frees or the snapshot fails/aborts; false means abort.
+    /// Parks (10 ms timeout loop) until the slot frees or the snapshot fails/aborts;
+    /// false means abort.
     pub fn wait_not_hard_blocked(&self) -> bool {
         self.shared.wait_not_hard_blocked()
     }
-    /// Reserves the slot for an encode that has not happened yet; false means abort.
-    /// See `Shared::reserve_over_cap_for_encode`.
-    pub fn reserve_over_cap_for_encode(&self) -> bool {
-        self.shared.reserve_over_cap_for_encode()
+    /// Non-blocking attempt to own the slot for an encode that has not happened yet.
+    pub fn try_acquire_slot(&self) -> Acquire {
+        self.shared.try_acquire_slot()
     }
-    /// Releases a reservation that never reached the queue.
-    pub fn cancel_over_cap_reservation(&self) {
-        self.shared.cancel_over_cap_reservation();
+    /// The hard buffer cap this handle guards: only records whose upper-bound estimate
+    /// exceeds it ever touch the slot.
+    pub fn hard_cap(&self) -> usize {
+        self.shared.hard_cap
+    }
+    /// True once the sink can make no progress (writer I/O error or panic).
+    pub fn failed(&self) -> bool {
+        self.shared.is_failed()
     }
     /// Wakes any waiter promptly, without needing the sink mutex.
     pub fn abort(&self) {
@@ -622,9 +699,10 @@ impl StreamSink {
         if self.pending.is_empty() {
             return !self.shared.is_failed();
         }
-        let admitted = self
-            .shared
-            .enqueue(Chunk::Bytes(std::mem::take(&mut self.pending)));
+        let admitted = self.shared.enqueue(Chunk::Bytes {
+            data: std::mem::take(&mut self.pending),
+            slot: None,
+        });
         if admitted {
             let n = std::mem::take(&mut self.pending_records);
             if n != 0 {
@@ -758,6 +836,7 @@ impl StreamSink {
                 if !self.shared.enqueue(Chunk::Moved {
                     header: own_header,
                     value: raw,
+                    slot: None,
                 }) {
                     return;
                 }
@@ -785,14 +864,28 @@ impl SnapshotSink for StreamSink {
             StreamFormat::Rdb { .. } => BlobFormat::Rdb,
         }
     }
-    fn record_encoded(&mut self, db: u32, _key: &[u8], _expire: Option<i64>, encoded: Vec<u8>) {
+    fn record_encoded(
+        &mut self,
+        db: u32,
+        _key: &[u8],
+        _expire: Option<i64>,
+        encoded: Vec<u8>,
+        slot: Option<OverCapSlot>,
+    ) {
         if self.completed || self.failed() {
             return;
         }
         self.select_db(db);
         // The finished buffer moves into the queue: no copy of the value.
         self.flush_pending();
-        if self.shared.enqueue_checked(Chunk::Bytes(encoded), true) {
+        let chunk = Chunk::Bytes {
+            data: encoded,
+            slot: None,
+        };
+        if self
+            .shared
+            .enqueue_checked(chunk, true, slot)
+        {
             self.shared.records.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -804,7 +897,33 @@ impl SnapshotSink for StreamSink {
             return Err(record);
         }
         // The writer streams RDB bodies; the KSS record needs its length up front.
+        // Same over-cap gate as the encoded path, and the encode below holds only `&mut`
+        // (no ThreadControl sink mutex for direct callers; the thread build bypasses this
+        // branch in `emit_view` and encodes outside the lock).
         if !matches!(self.format, StreamFormat::Rdb { .. }) {
+            let est = record.estimated_bytes();
+            let mut slot: Option<OverCapSlot> = None;
+            if est > self.shared.hard_cap {
+                loop {
+                    match self.shared.try_acquire_slot() {
+                        Acquire::Got(s) => {
+                            slot = Some(s);
+                            break;
+                        }
+                        Acquire::Busy => {
+                            if !self.shared.wait_not_hard_blocked() {
+                                return Err(record);
+                            }
+                            continue;
+                        }
+                        Acquire::Failed => return Err(record),
+                    }
+                }
+            } else if self.shared.hard_blocked() {
+                if !self.shared.wait_not_hard_blocked() {
+                    return Err(record);
+                }
+            }
             let format = self.blob_format();
             let mut body_error: Option<String> = None;
             let encoded = encode_object_record(format, record.key(), record.expire(), &mut |out| {
@@ -819,10 +938,19 @@ impl SnapshotSink for StreamSink {
             // A streamed body that failed must not be committed as a truncated record:
             // fail the snapshot and give the record back so its slot closes.
             if let Some(msg) = body_error {
+                drop(slot);
                 self.shared.fail(msg);
                 return Err(record);
             }
-            self.record_encoded(record.db(), record.key(), record.expire(), encoded);
+            if encoded.len() <= self.shared.hard_cap {
+                drop(slot);
+                self.record_encoded(record.db(), record.key(), record.expire(), encoded, None);
+            } else {
+                // `slot` is `Some` here (est was an upper bound, so an over-cap encoding
+                // implies we acquired); if the estimate missed, the gate violation fails
+                // loudly instead of parking.
+                self.record_encoded(record.db(), record.key(), record.expire(), encoded, slot);
+            }
             return Ok(());
         }
         self.select_db(record.db());
@@ -840,8 +968,30 @@ impl SnapshotSink for StreamSink {
             return;
         }
         if let ValueRef::Object(_) = value {
+            // Object path (Db calls this only when the upper-bound estimate fits; the
+            // thread build encodes via `record_entry` with its own slot). Gate first so no
+            // second big buffer is built while blocked, then encode and admit with a token
+            // only when the finished record actually exceeds the cap.
+            if self.shared.hard_blocked() && !self.shared.wait_not_hard_blocked() {
+                return;
+            }
             let encoded = encode_record(self.blob_format(), key, &value, expire);
-            self.record_encoded(db, key, expire, encoded);
+            if encoded.len() <= self.shared.hard_cap {
+                self.record_encoded(db, key, expire, encoded, None);
+            } else {
+                match self.shared.try_acquire_slot() {
+                    Acquire::Got(slot) => {
+                        self.record_encoded(db, key, expire, encoded, Some(slot))
+                    }
+                    Acquire::Busy | Acquire::Failed => {
+                        debug_assert!(
+                            false,
+                            "over-cap encode raced the slot: gate before encoding"
+                        );
+                        self.shared.fail("snapshot over-cap record without slot");
+                    }
+                }
+            }
             return;
         }
         if let StreamFormat::Rdb { counts } = &self.format {
@@ -901,6 +1051,7 @@ impl SnapshotSink for StreamSink {
                 if self.shared.enqueue(Chunk::Moved {
                     header: own_header,
                     value: raw,
+                    slot: None,
                 }) {
                     self.shared.records.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1503,26 +1654,36 @@ fn write_loop_inner(
                 if !queue.hold && (!queue.chunks.is_empty() || queue.done.is_some()) {
                     break;
                 }
-                queue = shared.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+                let timed = shared
+                    .wake
+                    .wait_timeout(queue, std::time::Duration::from_millis(10))
+                    .unwrap_or_else(|e| e.into_inner());
+                queue = timed.0;
             }
             (queue.chunks.pop_front(), queue.done)
         };
         if let Some(chunk) = chunk {
             let len = chunk.bytes();
-            let result = match chunk {
-                Chunk::Bytes(bytes) => out.put(shared, &bytes),
-                Chunk::Moved { header, value } => out
-                    .put(shared, &header)
-                    .and_then(|()| out.put(shared, value.bytes())),
+            let (result, token) = match chunk {
+                Chunk::Bytes { data, slot } => (out.put(shared, &data), slot),
+                Chunk::Moved { header, value, slot } => (
+                    out.put(shared, &header)
+                        .and_then(|()| out.put(shared, value.bytes())),
+                    slot,
+                ),
                 Chunk::View { record, est } => {
                     let result = write_streamed(&mut out, shared, record.as_ref(), est);
                     // The writer drops the view here: its slot closes and its orphans are
                     // freed on this thread, whether the write succeeded or not.
                     drop(record);
-                    result
+                    (result, None)
                 }
             };
             shared.release(len);
+            // Drop the over-cap token after the byte accounting, while holding the queue
+            // mutex for the notify (see `OverCapSlot::drop`): waiters then see both the
+            // freed slot and the lowered byte count.
+            drop(token);
             // Stop immediately on a write error; the executor sees `failed()` and aborts,
             // freeing anything still queued. Remove the temp file on this path too (the
             // outer writer does as well, as a backstop) so no error path leaves a partial.

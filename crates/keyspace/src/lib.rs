@@ -131,7 +131,7 @@ pub trait SnapshotSink {
         if body_error.is_some() {
             return Err(record);
         }
-        self.record_encoded(record.db(), record.key(), record.expire(), encoded);
+        self.record_encoded(record.db(), record.key(), record.expire(), encoded, None);
         Ok(())
     }
     /// The format of buffers this sink accepts in [`SnapshotSink::record_encoded`].
@@ -139,15 +139,34 @@ pub trait SnapshotSink {
         BlobFormat::Plain
     }
     /// Appends a record that was serialised outside the sink lock, as `blob_format` says.
-    /// Must be O(1) in the record size (a move of the buffer). The default suits
-    /// [`BlobFormat::Plain`].
-    fn record_encoded(&mut self, db: u32, key: &[u8], expire: Option<i64>, encoded: Vec<u8>) {
+    /// Must be O(1) in the record size (a move of the buffer). `slot` must be `Some`
+    /// exactly when `encoded.len()` exceeds the hard cap; an over-cap chunk without a
+    /// token fails the snapshot. The default suits [`BlobFormat::Plain`].
+    fn record_encoded(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        expire: Option<i64>,
+        encoded: Vec<u8>,
+        _slot: Option<snapshot_stream::OverCapSlot>,
+    ) {
         self.record(Record {
             db,
             key: key.to_vec(),
             value: encoded,
             expire,
         });
+    }
+    /// The hard buffer cap: only records whose upper-bound estimate exceeds it ever touch
+    /// the over-cap slot. Sinks without a cap return `usize::MAX`, so no record ever does.
+    fn hard_cap(&self) -> usize {
+        usize::MAX
+    }
+    /// Non-blocking attempt to own the over-cap slot. Sinks without a slot return
+    /// `Failed`; callers only call this when their estimate exceeds `hard_cap()`, so the
+    /// default is unreachable.
+    fn try_acquire_slot(&self) -> snapshot_stream::Acquire {
+        snapshot_stream::Acquire::Failed
     }
     fn record_raw(&mut self, db: u32, key: &[u8], value: ValueRef<'_>, expire: Option<i64>) {
         self.record(Record {
@@ -1168,11 +1187,71 @@ impl Db {
                     // Leave `e` unvisited and the cursor unadvanced for the retry.
                     return true;
                 }
-                // SAFETY: `e` is live in the table and `scan_collect` handed back a batch of
-                // pointers with no mutation possible until this batch is recorded.
-                s.sink
-                    .record_raw(self.db_index, e.key(), unsafe { e.value_ref() }, e.expire());
-                e.set_version(s.epoch);
+                // Upper-bound estimate of the encoded record: allocation plus key and
+                // framing. Only records whose estimate exceeds the cap ever touch the slot;
+                // the rest never do. An overestimate only costs an acquire-then-drop.
+                // SAFETY: `e` is live in the table and `scan_collect` handed back a batch
+                // of pointers with no mutation possible until this batch is recorded.
+                let hard_cap = s.sink.hard_cap();
+                let est = e.allocation_bytes()
+                    .saturating_add(e.key().len())
+                    .saturating_add(64);
+                if est > hard_cap {
+                    match s.sink.try_acquire_slot() {
+                        crate::snapshot_stream::Acquire::Got(slot) => {
+                            let encoded = unsafe {
+                                crate::snapshot_stream::encode_record(
+                                    s.sink.blob_format(),
+                                    e.key(),
+                                    &e.value_ref(),
+                                    e.expire(),
+                                )
+                            };
+                            if encoded.len() <= hard_cap {
+                                drop(slot);
+                                s.sink.record_encoded(
+                                    self.db_index,
+                                    e.key(),
+                                    e.expire(),
+                                    encoded,
+                                    None,
+                                );
+                            } else {
+                                s.sink.record_encoded(
+                                    self.db_index,
+                                    e.key(),
+                                    e.expire(),
+                                    encoded,
+                                    Some(slot),
+                                );
+                            }
+                            if s.sink.failed() {
+                                return true;
+                            }
+                            e.set_version(s.epoch);
+                        }
+                        crate::snapshot_stream::Acquire::Busy => {
+                            // Slot busy: leave `e` unvisited for the next tick, never park.
+                            return true;
+                        }
+                        crate::snapshot_stream::Acquire::Failed => {
+                            // Writer failed/aborted: abort instead of retrying (no busy-spin).
+                            s.sink.abort_sink();
+                            return true;
+                        }
+                    }
+                } else {
+                    // SAFETY: as above.
+                    s.sink.record_raw(
+                        self.db_index,
+                        e.key(),
+                        unsafe { e.value_ref() },
+                        e.expire(),
+                    );
+                    // A small record's encode cannot exceed the cap (estimate fits and the
+                    // estimate is an upper bound); if the sink failed, the next gate aborts.
+                    e.set_version(s.epoch);
+                }
             }
         }
         s.cursor = next;
@@ -1270,29 +1349,26 @@ impl Db {
             .as_ref()
             .is_some_and(|s| s.sink.hard_blocked())
     }
-    pub fn finish_snapshot(&mut self) -> Box<dyn SnapshotSink> {
+    pub fn finish_snapshot(&mut self) -> Option<Box<dyn SnapshotSink>> {
         if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
-            return self.abort_snapshot().expect("active snapshot");
+            return Some(self.abort_snapshot().expect("active snapshot"));
+        }
+        // Never park the event loop: while the over-cap slot is busy the snapshot stays
+        // active and the server retries on the next tick.
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.sink.hard_blocked())
+        {
+            return None;
         }
         loop {
-            let hard_blocked = self
+            if self
                 .snapshot
                 .as_ref()
-                .is_some_and(|s| s.sink.hard_blocked());
-            if hard_blocked {
-                // Must run to completion, so wait for the slot without holding the sink
-                // borrow: clone the wait out, drop the borrow, then park on `Shared::wake`.
-                // Re-checks `failed` on wake; a failed snapshot aborts instead of committing.
-                let waited = {
-                    let Some(s) = &self.snapshot else {
-                        break;
-                    };
-                    s.sink.wait_not_hard_blocked()
-                };
-                if !waited {
-                    return self.abort_snapshot().expect("active snapshot");
-                }
-                continue;
+                .is_some_and(|s| s.sink.hard_blocked())
+            {
+                return None;
             }
             if !self.snapshot_step() {
                 break;
@@ -1302,12 +1378,20 @@ impl Db {
         // Re-check after the drain so a failed snapshot is aborted, never committed over a
         // good dump.
         if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
-            return self.abort_snapshot().expect("active snapshot");
+            return Some(self.abort_snapshot().expect("active snapshot"));
+        }
+        // The last record may have filled the slot: do not park, retry next tick.
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.sink.hard_blocked())
+        {
+            return None;
         }
         let mut s = self.snapshot.take().expect("active snapshot");
         self.set_policy(s.prior_policy);
         s.sink.finish(true);
-        s.sink
+        Some(s.sink)
     }
     pub fn abort_snapshot(&mut self) -> Option<Box<dyn SnapshotSink>> {
         let mut s = self.snapshot.take()?;
@@ -3022,7 +3106,7 @@ mod tests {
                 db.rehash_microseconds(1);
             }
         }
-        db.finish_snapshot();
+        db.finish_snapshot().expect("snapshot finished");
         let recs = sink.borrow();
         assert_eq!(recs.len(), 80);
         assert!(
@@ -3051,7 +3135,7 @@ mod tests {
         db.start_snapshot(Box::new(Count(rec.clone())));
         assert_eq!(db.epoch, 1);
         db.keys.for_each(|e| assert_eq!(e.version(), 0));
-        db.finish_snapshot();
+        db.finish_snapshot().expect("snapshot finished");
         assert_eq!(rec.get(), 50);
         db.keys.for_each(|e| assert_eq!(e.version(), 1));
     }

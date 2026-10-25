@@ -482,7 +482,14 @@ mod claim_protocol {
         fn record(&mut self, record: Record) {
             self.records.lock().unwrap().push(record);
         }
-        fn record_encoded(&mut self, db: u32, key: &[u8], expire: Option<i64>, encoded: Vec<u8>) {
+        fn record_encoded(
+            &mut self,
+            db: u32,
+            key: &[u8],
+            expire: Option<i64>,
+            encoded: Vec<u8>,
+            _slot: Option<crate::snapshot_stream::OverCapSlot>,
+        ) {
             // A second caller (the executor recording the value after the reader died) finds
             // the channels closed and goes straight on.
             let _ = self.entered.send(());

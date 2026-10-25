@@ -1,5 +1,6 @@
 //! Concurrent string snapshot traversal. All raw-pointer ownership stays in keyspace.
 use crate::entry::{Claim, EntryPtr};
+use crate::StreamedRecord;
 use crate::list::{self, ListView};
 use crate::snapshot_stream::{self, HardWaitHandle};
 use crate::table::SnapshotView;
@@ -261,6 +262,9 @@ impl ThreadControl {
         clone_max: usize,
     ) -> Arc<Self> {
         let format = sink.blob_format();
+        // Clamp `snapshot-clone-max-bytes` to at most the hard cap: the small path never
+        // takes the over-cap slot, so a small record must always fit.
+        let clone_max = clone_max.min(sink.hard_cap());
         let hard_wait = sink.hard_wait_handle();
         encodings::quicklist::reset_orphan_bytes_peak();
         Arc::new(Self {
@@ -420,11 +424,136 @@ impl ThreadControl {
     /// here, after the sink lock is released.
     fn emit_view(&self, view: ListView) -> Recorded {
         if self.is_aborted() {
+            drop(view);
             return Recorded::Failed;
+        }
+        // KSS path: the record needs its length up front, so the whole body is encoded.
+        // Gate on the over-cap slot and encode outside the sink lock (LOW).
+        let is_kss = {
+            let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+            let is_kss = sink.blob_format() != BlobFormat::Rdb;
+            let failed = sink.failed();
+            drop(sink);
+            if failed {
+                drop(view);
+                self.request_abort();
+                return Recorded::Failed;
+            }
+            is_kss
+        };
+        if is_kss {
+            use crate::snapshot_stream::{Acquire, encode_object_record};
+            let est = view.estimated_bytes();
+            let (hard_cap, hard_wait) = match &self.hard_wait {
+                Some(h) => (h.hard_cap(), Some(h.clone())),
+                None => (usize::MAX, None),
+            };
+            let mut slot = None;
+            if est > hard_cap {
+                let h = hard_wait.expect("over-cap needs a wait handle");
+                loop {
+                    if self.is_aborted() {
+                        drop(view);
+                        return Recorded::Failed;
+                    }
+                    match h.try_acquire_slot() {
+                        Acquire::Got(s) => {
+                            slot = Some(s);
+                            break;
+                        }
+                        Acquire::Busy => {
+                            if !h.wait_not_hard_blocked() {
+                                drop(view);
+                                self.request_abort();
+                                return Recorded::Failed;
+                            }
+                            continue;
+                        }
+                        Acquire::Failed => {
+                            drop(view);
+                            self.request_abort();
+                            return Recorded::Failed;
+                        }
+                    }
+                }
+            } else if let Some(h) = &hard_wait {
+                if h.hard_blocked() && !h.wait_not_hard_blocked() {
+                    drop(view);
+                    self.request_abort();
+                    return Recorded::Failed;
+                }
+            }
+            if self.is_aborted() {
+                drop(slot);
+                drop(view);
+                return Recorded::Failed;
+            }
+            // Encode outside the sink lock.
+            let mut body_error: Option<String> = None;
+            let encoded = encode_object_record(
+                BlobFormat::Kss,
+                view.key(),
+                view.expire(),
+                &mut |out| {
+                    if let Err(e) = view.write_body(&mut |piece| {
+                        out.extend_from_slice(piece);
+                        Ok(())
+                    }) {
+                        body_error = Some(e.to_string());
+                    }
+                    view.type_byte()
+                },
+            );
+            if let Some(msg) = body_error {
+                drop(slot);
+                drop(view);
+                self.sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .abort_sink();
+                self.request_abort();
+                let _ = msg;
+                return Recorded::Failed;
+            }
+            let db = view.db();
+            let key = view.key().to_vec();
+            let expire = view.expire();
+            drop(view);
+            if self.is_aborted() {
+                drop(slot);
+                self.request_abort();
+                return Recorded::Failed;
+            }
+            let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+            if sink.failed() || self.is_aborted() {
+                drop(sink);
+                drop(slot);
+                self.request_abort();
+                return Recorded::Failed;
+            }
+            if encoded.len() <= hard_cap {
+                drop(slot);
+                sink.record_encoded(db, &key, expire, encoded, None);
+            } else if slot.is_some() {
+                sink.record_encoded(db, &key, expire, encoded, slot);
+            } else {
+                // Upper-bound estimate missed an over-cap record: gate violation, never park.
+                drop(sink);
+                self.request_abort();
+                return Recorded::Failed;
+            }
+            if sink.failed() {
+                drop(sink);
+                self.request_abort();
+                return Recorded::Failed;
+            }
+            drop(sink);
+            return Recorded::ByCaller;
         }
         let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         if sink.failed() {
             drop(sink);
+            drop(view);
             self.request_abort();
             return Recorded::Failed;
         }
@@ -657,52 +786,92 @@ impl ThreadControl {
             guard.finish(epoch, sink);
             return Recorded::ByCaller;
         }
-        // Large-value path (an executor `record_for_write`/`record_synchronously` that must
-        // capture the pre-image of a large value while an over-cap record is in flight, or a
-        // reader serialising one): the write must not wait while holding the sink mutex. Park
-        // on `Shared::wake` outside the sink lock and observe the control abort (L2). Known
-        // large-value limitation that ADR-0010 will remove: a large in-place mutation waits
-        // here for the writer to drain the over-cap slot instead of cloning.
-        let mut reserved = false;
-        if let Some(hard_wait) = &self.hard_wait {
+        // Large-value path: acquire the over-cap slot only when the record could exceed
+        // the cap (upper-bound estimate = value bytes plus framing). Records whose estimate
+        // fits never touch the slot; a token acquired for one that turns out to fit is
+        // dropped right away (fixes the CRITICAL leak). All waits are outside the sink lock.
+        // A `Failed` acquire aborts immediately and is never retried (fixes the busy-spin);
+        // RAII drops the token on panic between acquire and enqueue.
+        use crate::snapshot_stream::Acquire;
+        let hard_cap = self
+            .hard_wait
+            .as_ref()
+            .map_or(usize::MAX, |h| h.hard_cap());
+        let est = bytes
+            .saturating_add(entry.key().len())
+            .saturating_add(64);
+        let mut slot: Option<crate::snapshot_stream::OverCapSlot> = None;
+        if est > hard_cap {
+            let hard_wait = self.hard_wait.clone().expect("over-cap needs a wait handle");
             loop {
                 if self.is_aborted() {
                     return Recorded::Failed;
                 }
-                if !hard_wait.hard_blocked() {
-                    if hard_wait.reserve_over_cap_for_encode() {
-                        reserved = true;
+                match hard_wait.try_acquire_slot() {
+                    Acquire::Got(s) => {
+                        slot = Some(s);
                         break;
                     }
-                    // Lost the reserve race (two producers): retry the wait instead of
-                    // building a second big buffer.
-                    continue;
-                }
-                if !hard_wait.wait_not_hard_blocked() {
-                    self.request_abort();
-                    return Recorded::Failed;
+                    Acquire::Busy => {
+                        if !hard_wait.wait_not_hard_blocked() {
+                            self.request_abort();
+                            return Recorded::Failed;
+                        }
+                        continue;
+                    }
+                    Acquire::Failed => {
+                        self.request_abort();
+                        return Recorded::Failed;
+                    }
                 }
             }
+        } else if let Some(hard_wait) = &self.hard_wait
+            && hard_wait.hard_blocked()
+            && !hard_wait.wait_not_hard_blocked()
+        {
+            self.request_abort();
+            return Recorded::Failed;
+        }
+        if self.is_aborted() {
+            drop(slot);
+            return Recorded::Failed;
         }
         let value = unsafe { entry.value_ref() };
         let encoded =
             crate::snapshot_stream::encode_record(self.format, entry.key(), &value, entry.expire());
         drop(value);
+        if self.is_aborted() {
+            drop(slot);
+            return Recorded::Failed;
+        }
         let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         if sink.failed() || self.is_aborted() {
-            if reserved && let Some(hard_wait) = &self.hard_wait {
-                hard_wait.cancel_over_cap_reservation();
-            }
             drop(sink);
+            drop(slot);
             self.request_abort();
             return Recorded::Failed;
         }
-        sink.record_encoded(db, entry.key(), entry.expire(), encoded);
-        if sink.failed()
-            && reserved
-            && let Some(hard_wait) = &self.hard_wait
-        {
-            hard_wait.cancel_over_cap_reservation();
+        if encoded.len() > hard_cap {
+            if slot.is_none() {
+                // Upper-bound estimate missed an over-cap record: gate violation, never park.
+                debug_assert!(
+                    false,
+                    "over-cap encode without a slot: estimate must cover framing"
+                );
+                drop(sink);
+                drop(slot);
+                self.request_abort();
+                return Recorded::Failed;
+            }
+            sink.record_encoded(db, entry.key(), entry.expire(), encoded, slot);
+        } else {
+            drop(slot);
+            sink.record_encoded(db, entry.key(), entry.expire(), encoded, None);
+        }
+        if sink.failed() {
+            drop(sink);
+            self.request_abort();
+            return Recorded::Failed;
         }
         guard.finish(epoch, sink);
         Recorded::ByCaller
