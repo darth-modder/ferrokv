@@ -2002,10 +2002,16 @@ fn a_single_whole_encoded_record_above_the_hard_cap_commits() {
 fn write_hook_gates_over_cap_strings_on_the_slot() {
     let _guard = serial();
     let before = category_bytes(Category::SnapshotBuffer);
+    // Smaller values under Miri (still over the 1024 cap and over MOVE_MIN_BYTES, so
+    // the gated Bytes and Moved paths are both exercised).
+    #[cfg(miri)]
+    const VALUE_LEN: usize = 5000;
+    #[cfg(not(miri))]
+    const VALUE_LEN: usize = 8192;
     // Plain strings are stored verbatim (no integer/LZF recode on this path), so an
     // ASCII marker at the front of each value is findable in the dump.
     fn marked(marker: &[u8], fill: u8) -> Vec<u8> {
-        let mut v = vec![fill; 8192];
+        let mut v = vec![fill; VALUE_LEN];
         v[..marker.len()].copy_from_slice(marker);
         v
     }
@@ -2069,11 +2075,11 @@ fn write_hook_gates_over_cap_strings_on_the_slot() {
         }
     }
     assert_eq!(handle.recorded_keys(), 6, "every key is recorded once");
-    // At most one over-cap record was ever encoded-but-unwritten: two 8 KiB records
-    // at once would peak at twice the value.
+    // At most one over-cap record was ever encoded-but-unwritten: two values at once
+    // would peak at twice the value.
     let peak = handle.over_cap_bytes_peak();
     assert!(
-        peak < 12_000,
+        peak < VALUE_LEN + 2500,
         "peak over-cap bytes {peak} exceeds one record"
     );
     handle
