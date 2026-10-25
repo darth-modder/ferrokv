@@ -487,3 +487,168 @@ impl Server {
             .map_or(-1, |r| r.started.elapsed().as_secs() as i64)
     }
 }
+
+#[cfg(all(test, not(feature = "snapshot-thread")))]
+mod tests {
+    use super::*;
+    use keyspace::snapshot_stream::{Acquire, writer_rdb_with_cap};
+    use keyspace::{BlobFormat, StreamedRecord};
+
+    struct DummyStreamed;
+    impl StreamedRecord for DummyStreamed {
+        fn db(&self) -> u32 {
+            0
+        }
+        fn key(&self) -> &[u8] {
+            b"streamed"
+        }
+        fn expire(&self) -> Option<i64> {
+            None
+        }
+        fn type_byte(&self) -> u8 {
+            0
+        }
+        fn estimated_bytes(&self) -> usize {
+            8
+        }
+        fn write_body(
+            &self,
+            emit: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            emit(b"v")?;
+            Ok(())
+        }
+    }
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ferrokv-dbsink-{name}-{}", std::process::id()))
+    }
+
+    /// `DbSink` forwards every `SnapshotSink` method with a default to the inner sink.
+    /// The pre-fix wrapper shadowed `hard_cap` (and the slot/encoding methods) with
+    /// `usize::MAX`/no-ops, so the new estimate/token gate in `Db::snapshot_step` was
+    /// dead in the default build: an over-cap string could not be dumped at all. This
+    /// test compares each forwarded value and then admits one over-cap string and one
+    /// over-cap object through the production `snapshot_step` path; both round-trip in
+    /// the dump. If a new defaulted trait method is added without a forward here, extend
+    /// this test to compare it too.
+    #[test]
+    fn db_sink_forwards_capped_sink_through_snapshot_step() {
+        let mut counts = [(0usize, 0usize); 16];
+        counts[0] = (2, 0);
+        // Forwarding probes on a throwaway sink (the abort check poisons it).
+        let probe_path = temp_path("forward");
+        let (probe_sink, probe_handle) =
+            writer_rdb_with_cap(&probe_path, 1 << 20, 1024, counts, None).expect("writer");
+        let probe_shared = Rc::new(RefCell::new(probe_sink));
+        let probe_cancelled = Rc::new(Cell::new(false));
+        let mut probe = DbSink {
+            shared: probe_shared.clone(),
+            cancelled: probe_cancelled.clone(),
+        };
+        assert_eq!(probe.hard_cap(), 1024, "hard_cap must forward");
+        assert_eq!(
+            probe.blob_format(),
+            BlobFormat::Rdb,
+            "blob_format must forward"
+        );
+        assert!(!probe.hard_blocked());
+        assert!(!probe.failed());
+        assert!(!probe.aborted());
+        assert!(probe.hard_wait_handle().is_some());
+        assert!(probe.wait_not_hard_blocked());
+        // Slot acquire/release round-trips through the wrapper.
+        let slot = match probe.try_acquire_slot() {
+            Acquire::Got(s) => s,
+            _ => panic!("slot must be free"),
+        };
+        assert!(matches!(probe.try_acquire_slot(), Acquire::Busy));
+        drop(slot);
+        assert!(matches!(probe.try_acquire_slot(), Acquire::Got(_)));
+        // `record`/`record_raw`/`record_streamed` forward to the inner sink.
+        probe.record(Record {
+            db: 0,
+            key: b"tiny".to_vec(),
+            value: b"v".to_vec(),
+            expire: None,
+        });
+        assert_eq!(
+            probe.record_raw(0, b"rk", keyspace::ValueRef::Bytes(b"v"), None),
+            keyspace::snapshot_stream::SinkRecord::Admitted
+        );
+        assert!(
+            probe.record_streamed(Box::new(DummyStreamed)).is_ok(),
+            "streamed record admitted"
+        );
+        // `abort_sink`/`aborted` forward too.
+        probe.abort_sink();
+        assert!(probe.aborted());
+        drop(probe);
+        // `finish` wakes the writer through `done` (`abort_sink` alone does not stop
+        // it); the aborted writer stops without replacing any file.
+        probe_shared.borrow_mut().finish(false);
+        drop(probe_shared);
+        drop(probe_cancelled);
+        probe_handle.wait().expect_err("aborted probe writer reports the abort");
+        let _ = std::fs::remove_file(&probe_path);
+
+        // Production path: one over-cap string and one over-cap object through the
+        // real `snapshot_step` gate, which needs the forwarded `hard_cap`,
+        // `try_acquire_slot` and `record_encoded`.
+        let path = temp_path("production");
+        let (sink, handle) =
+            writer_rdb_with_cap(&path, 1 << 20, 1024, counts, None).expect("writer");
+        let shared = Rc::new(RefCell::new(sink));
+        let cancelled = Rc::new(Cell::new(false));
+        let probe = DbSink {
+            shared: shared.clone(),
+            cancelled: cancelled.clone(),
+        };
+        drop(probe);
+        let mut db = keyspace::Db::new();
+        db.set(b"bigstr", &vec![b'x'; 2048], None);
+        let mut w = db.list_create(b"bigobj");
+        w.try_convert_growing(2400, 8);
+        for i in 0..8 {
+            w.push(keyspace::list::End::Tail, &vec![b'y' + i as u8; 300])
+                .expect("push");
+        }
+        drop(w);
+        db.start_snapshot(Box::new(DbSink {
+            shared: shared.clone(),
+            cancelled: cancelled.clone(),
+        }));
+        while db.snapshot_step() {
+            std::thread::yield_now();
+        }
+        loop {
+            match db.finish_snapshot() {
+                Some(_sink) => break,
+                None => std::thread::yield_now(),
+            }
+        }
+        assert!(!shared.borrow().failed(), "snapshot must not fail");
+        // As in `Server::snapshot_tick`, the traversal returning the `DbSink` wrapper
+        // is not enough: the inner sink must be finished so the writer sees `done`.
+        shared.borrow_mut().finish(true);
+        assert_eq!(
+            handle.recorded_keys(),
+            2,
+            "both over-cap records are counted"
+        );
+        handle.wait().expect("dump commits");
+        // RDB compresses the repetitive payloads, so look for the literal keys (as the
+        // keyspace production-gate tests do) rather than decoding the value bytes.
+        let bytes = std::fs::read(&path).expect("dump");
+        for key in [b"bigstr".as_slice(), b"bigobj".as_slice()] {
+            assert!(
+                bytes.windows(key.len()).any(|w| w == key),
+                "over-cap key {} round-trips, dump is {} bytes",
+                String::from_utf8_lossy(key),
+                bytes.len()
+            );
+        }
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+}

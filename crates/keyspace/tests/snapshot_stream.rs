@@ -1747,6 +1747,19 @@ fn three_over_cap_records_commit_via_production_gates() {
     let (cap, limit) = (16 << 10, 1 << 20);
     let (sink, handle) = writer_rdb_with_cap(&path, limit, cap, counts, None).expect("writer");
     handle.test_hold_writer(true);
+    // Watchdog for the promptness assertions below (`Db` is `!Send`, so the slice
+    // calls cannot move to a thread): if a revert ever parks a due slice while the
+    // slot is held, abort the sink after 15 s so the test fails on the elapsed
+    // assertions instead of hanging the binary. Disarmed before the drain.
+    let due_watchdog_wait = sink.hard_wait_handle().expect("a wait handle");
+    let due_watchdog_done = Arc::new(AtomicBool::new(false));
+    let due_watchdog_flag = Arc::clone(&due_watchdog_done);
+    let _due_watchdog = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(15));
+        if !due_watchdog_flag.load(Ordering::Acquire) {
+            due_watchdog_wait.abort();
+        }
+    });
     db.start_snapshot(sink);
     // Admit the first over-cap record via one forced slice, then the gate must hold: no
     // second big buffer is built while blocked (category bytes stay flat).
@@ -1780,6 +1793,7 @@ fn three_over_cap_records_commit_via_production_gates() {
         std::thread::sleep(Duration::from_millis(20));
     }
     handle.test_hold_writer(false);
+    due_watchdog_done.store(true, Ordering::Release);
     // Drain via production gates: step until done, then finish (which now returns None
     // while blocked instead of parking, so loop until Some).
     let start = std::time::Instant::now();
@@ -2084,6 +2098,19 @@ fn finish_snapshot_with_last_record_over_cap_returns_promptly() {
     let (sink, handle) =
         writer_rdb_with_cap(&path, 1 << 20, 16 << 10, counts, None).expect("writer");
     handle.test_hold_writer(true);
+    // Watchdog for the promptness assertion below (`Db` is `!Send`, so the `finish`
+    // call itself cannot move to a thread): if a revert ever parks the finish while
+    // the slot is held, abort the sink after 10 s so the test fails on the elapsed
+    // assertion instead of hanging the binary. Disarmed right after the call.
+    let watchdog_wait = sink.hard_wait_handle().expect("a wait handle");
+    let watchdog_done = Arc::new(AtomicBool::new(false));
+    let watchdog_flag = Arc::clone(&watchdog_done);
+    let _watchdog = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(10));
+        if !watchdog_flag.load(Ordering::Acquire) {
+            watchdog_wait.abort();
+        }
+    });
     db.start_snapshot(sink);
     // Step until only the hard-blocked tail remains.
     while db.snapshot_step_slice_forced(
@@ -2098,6 +2125,7 @@ fn finish_snapshot_with_last_record_over_cap_returns_promptly() {
     let start = std::time::Instant::now();
     let early = db.finish_snapshot();
     let elapsed = start.elapsed();
+    watchdog_done.store(true, Ordering::Release);
     assert!(
         early.is_none(),
         "finish must return still-active while blocked, not park"
@@ -2212,4 +2240,62 @@ fn miri_two_thread_over_cap_wait_admits_one_at_a_time() {
     handle.wait().expect("both records commit");
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
     std::fs::remove_file(path).expect("remove");
+}
+
+/// `Acquire::Failed` is terminal: with the writer failed and the slot free
+/// (`over_cap == 0`), a pending acquire reports `Failed` instead of spinning. The
+/// round-3 `reserve()` returned false here (`over_cap == 0 && failed`) and the caller
+/// retried forever as a "lost reserve race", so the acquire loop runs in a thread with
+/// a bounded `recv_timeout`: on the old code the timeout fires instead of hanging the
+/// test binary.
+#[test]
+fn failed_sink_with_free_slot_reports_failed_not_busy() {
+    let _guard = serial();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let path = artifact_path("failed-free-slot");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 1 << 20, 1024, counts_for(0, 0), None).expect("writer");
+    // Fail the writer with the slot free.
+    handle.test_fail_writer();
+    assert!(handle.failed(), "writer failure is visible");
+    assert!(
+        !sink.hard_blocked(),
+        "no over-cap record is in flight (over_cap == 0)"
+    );
+    // Direct: a failed sink reports `Failed`, never `Busy`, when the slot is free.
+    assert!(
+        matches!(sink.try_acquire_slot(), Acquire::Failed),
+        "a failed sink must report Failed, not Busy"
+    );
+    // Production loop shape (acquire, wait outside any sink lock, retry; abort on
+    // `Failed`): it terminates promptly instead of spinning.
+    let hard_wait = sink.hard_wait_handle().expect("a wait handle");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let admitted = loop {
+            match hard_wait.try_acquire_slot() {
+                Acquire::Got(slot) => {
+                    drop(slot);
+                    break true;
+                }
+                Acquire::Busy => {
+                    if !hard_wait.wait_not_hard_blocked() {
+                        break false;
+                    }
+                }
+                Acquire::Failed => break false,
+            }
+        };
+        let _ = tx.send(admitted);
+    });
+    assert!(
+        !rx.recv_timeout(Duration::from_secs(10))
+            .expect("the pending acquire must terminate"),
+        "a failed sink must report Failed, not spin"
+    );
+    waiter.join().expect("waiter thread joins");
+    drop(sink);
+    assert!(handle.wait().is_err(), "injected writer failure");
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    let _ = std::fs::remove_file(path);
 }

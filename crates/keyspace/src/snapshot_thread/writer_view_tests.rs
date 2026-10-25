@@ -416,6 +416,12 @@ fn miri_two_thread_hard_blocked_reader_holds_no_sink_mutex_and_aborts_promptly()
         reader.join().is_err(),
         "an aborted snapshot reports an error"
     );
+    // The abort discarded the queued over-cap chunk, so its token is released even
+    // though the writer is still held.
+    assert!(
+        !handle.hard_blocked(),
+        "the abort must release the over-cap slot"
+    );
     drop(_writer_guard);
     handle.test_hold_writer(false);
     assert!(
@@ -1048,14 +1054,19 @@ fn miri_two_thread_writer_failure_during_pending_acquire_fails_promptly() {
     }));
     // Fail the writer while the reader waits: it must stop, not spin.
     handle.test_fail_writer();
-    let start = std::time::Instant::now();
     reader.stop();
-    let joined = reader.join();
+    // Bounded join: run it in a thread plus `recv_timeout`, so a revert that spins
+    // instead of failing fails the test instead of hanging `join` forever.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let joiner = std::thread::spawn(move || {
+        let _ = tx.send(reader.join().is_err());
+    });
     assert!(
-        start.elapsed() < std::time::Duration::from_secs(20),
-        "reader spun on writer failure instead of failing"
+        rx.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the reader must stop promptly on writer failure"),
+        "snapshot must report failure"
     );
-    assert!(joined.is_err(), "snapshot must report failure");
+    joiner.join().expect("joiner thread joins");
     assert!(handle.failed(), "writer failure is visible");
     db.abort_thread_snapshot();
     drop(db);
