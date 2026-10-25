@@ -281,6 +281,48 @@ void ht_test_pause_shrink(hashtable *ht) {
     hashtablePauseAutoShrink(ht);
 }
 
+void ht_test_set_resize_policy(int policy) {
+    hashtableSetResizePolicy((hashtableResizePolicy)policy);
+}
+
+void ht_test_set_can_abort_shrink(int on) {
+    hashtableSetCanAbortShrink(on ? true : false);
+}
+
+unsigned long ht_test_longest_chain(hashtable *ht) {
+    /* Debug helper, defined in hashtable.c but not declared in hashtable.h. */
+    extern int hashtableLongestBucketChain(hashtable *ht);
+    return (unsigned long)hashtableLongestBucketChain(ht);
+}
+
+/* Second test type with a 32-byte caller metadata area (getMetadataSize). */
+static size_t htMetaSize(void) {
+    return 32;
+}
+
+static hashtableType htTestTypeMeta = {
+    htEntryGetKey,
+    htHash,
+    htCmp,
+    htValidate,
+    htDtor,
+    NULL,
+    NULL,
+    htStarted,
+    htCompleted,
+    htTrack,
+    htMetaSize,
+    0,
+};
+
+hashtable *ht_test_create_meta(void) {
+    return hashtableCreate(&htTestTypeMeta);
+}
+
+void *ht_test_metadata(hashtable *ht) {
+    return hashtableMetadata(ht);
+}
+
 void ht_test_resume_shrink(hashtable *ht) {
     hashtableResumeAutoShrink(ht);
 }
@@ -368,6 +410,27 @@ size_t ht_test_iter(hashtable *ht, uint8_t flags) {
 
 size_t ht_test_col_n(void) {
     return ht_col_n;
+}
+
+/* Stepwise safe-iterator driver (delete-while-iterating differential test). */
+static hashtableIterator *ht_step_it;
+
+void ht_test_step_iter_open(hashtable *ht, uint8_t flags) {
+    if (ht_step_it) hashtableReleaseIterator(ht_step_it);
+    ht_col_n = 0;
+    ht_step_it = hashtableCreateIterator(ht, flags);
+}
+
+int ht_test_step_iter_next(void) {
+    void *e = NULL;
+    if (!ht_step_it || !hashtableNext(ht_step_it, &e)) return 0;
+    ht_col_cb(NULL, e);
+    return 1;
+}
+
+void ht_test_step_iter_close(void) {
+    if (ht_step_it) hashtableReleaseIterator(ht_step_it);
+    ht_step_it = NULL;
 }
 
 const char *ht_test_col_key(size_t i, size_t *len) {

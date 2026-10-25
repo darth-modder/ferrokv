@@ -2666,8 +2666,10 @@ pub unsafe fn hashtable_get_stats_ht(
             let n = num_buckets((*ht).bucket_exp[table_index]);
             for idx in 0..n {
                 let mut b = (*ht).tables[table_index].add(idx);
-                let mut chain = 1usize;
-                while !(*b).child().is_null() {
+                // Chain length counts child hops from 0, exactly like C
+                // (`while (b->chained) { chainlen++; b = getChildBucket(b); }`).
+                let mut chain = 0usize;
+                while (*b).chained() {
                     chain += 1;
                     b = (*b).child();
                 }
@@ -2773,15 +2775,12 @@ pub unsafe fn hashtable_longest_bucket_chain(ht: *const Hashtable) -> usize {
                 continue;
             }
             for idx in 0..n {
+                // Child hops from 0, exactly like C (`while (b->chained)`).
                 let mut b = (*ht).tables[t].add(idx);
                 let mut len = 0usize;
-                loop {
+                while (*b).chained() {
                     len += 1;
-                    let c = (*b).child();
-                    if c.is_null() {
-                        break;
-                    }
-                    b = c;
+                    b = (*b).child();
                 }
                 longest = longest.max(len);
             }

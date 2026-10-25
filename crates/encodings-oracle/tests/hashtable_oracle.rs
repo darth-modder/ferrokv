@@ -59,11 +59,24 @@ unsafe extern "C" {
     fn ht_test_shrink(ht: *mut c_void) -> bool;
     fn ht_test_rightsize(ht: *mut c_void) -> bool;
     fn ht_test_rehash_us(ht: *mut c_void, us: std::ffi::c_ulonglong) -> std::ffi::c_int;
-    fn ht_test_empty(ht: *mut c_void);
     fn ht_test_empty_count(ht: *mut c_void) -> usize;
     fn ht_test_dtor_count() -> std::ffi::c_long;
     fn ht_test_mem_tracked() -> std::ffi::c_long;
     fn ht_test_rehash_completed() -> std::ffi::c_long;
+    fn ht_test_set_resize_policy(policy: std::ffi::c_int);
+    fn ht_test_set_can_abort_shrink(on: std::ffi::c_int);
+    fn ht_test_create_meta() -> *mut c_void;
+    fn ht_test_metadata(ht: *mut c_void) -> *mut c_void;
+    fn ht_test_stats_text(
+        ht: *mut c_void,
+        table: std::ffi::c_int,
+        buf: *mut std::ffi::c_char,
+        cap: usize,
+    ) -> usize;
+    fn ht_test_longest_chain(ht: *mut c_void) -> std::ffi::c_ulong;
+    fn ht_test_step_iter_open(ht: *mut c_void, flags: u8);
+    fn ht_test_step_iter_next() -> std::ffi::c_int;
+    fn ht_test_step_iter_close();
     fn ht_test_pause_shrink(ht: *mut c_void);
     fn ht_test_resume_shrink(ht: *mut c_void);
     fn ht_test_pop_find_ref(
@@ -237,7 +250,11 @@ impl Tables {
             ht_test_set_seed(seed.as_ptr());
             ht_test_set_validate(1);
             ht_test_reset_counters();
+            ht_test_set_resize_policy(0);
+            ht_test_set_can_abort_shrink(1);
         }
+        rh::hashtable_set_resize_policy(rh::ResizePolicy::Allow);
+        rh::hashtable_set_can_abort_shrink(true);
         reset_r_counters();
         rh::hashtable_set_hash_function_seed(seed);
         R_VALIDATE_ON.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -298,6 +315,12 @@ impl Tables {
                 ht_test_mem(self.c),
                 rh::hashtable_mem_usage(self.r),
                 "mem {ctx}"
+            );
+            // Byte-accounting hook deltas agree too (request sizes, both sides).
+            assert_eq!(
+                ht_test_mem_tracked(),
+                R_MEM_TRACKED.load(std::sync::atomic::Ordering::Relaxed) as std::ffi::c_long,
+                "tracked {ctx}"
             );
             for t in 0..2 {
                 assert_eq!(
@@ -496,6 +519,10 @@ enum Op {
     PauseResume,
     Validate(bool),
     ScanStep,
+    DeleteInScan,
+    DeleteInSafeIter,
+    SetPolicy(u8),
+    CanAbort(bool),
     Random,
     FairRandom,
     Sample(u32),
@@ -537,6 +564,10 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         Just(Op::PauseResume),
         any::<bool>().prop_map(Op::Validate),
         Just(Op::ScanStep),
+        Just(Op::DeleteInScan),
+        Just(Op::DeleteInSafeIter),
+        (0u8..3).prop_map(Op::SetPolicy),
+        any::<bool>().prop_map(Op::CanAbort),
         Just(Op::Random),
         Just(Op::FairRandom),
         (0u32..16).prop_map(Op::Sample),
@@ -808,6 +839,123 @@ impl Tables {
                 assert_eq!(rkeys, ckeys, "scan emitted");
                 *cursor = rc;
             }
+            Op::DeleteInScan => {
+                // Scan to cursor 0, deleting up to 2 just-emitted keys per step
+                // on both sides (exercises the scan-site compaction paths on
+                // the steps that follow the deletes).
+                let mut cur = *cursor;
+                for _ in 0..10000 {
+                    let cc = unsafe { ht_test_scan(self.c, cur) };
+                    let ckeys = c_collected();
+                    let mut rkeys = Vec::new();
+                    let rc = r_scan_step(self.r, cur, &mut rkeys);
+                    assert_eq!(rc, cc, "del-scan cursor");
+                    let mut a = rkeys.clone();
+                    a.sort();
+                    let mut b = ckeys.clone();
+                    b.sort();
+                    assert_eq!(a, b, "del-scan emitted");
+                    let mut gone = 0;
+                    for k in &rkeys {
+                        if gone >= 2 {
+                            break;
+                        }
+                        if !self.has(k) {
+                            continue;
+                        }
+                        let tk = tkey(k);
+                        // SAFETY: tables/entries are live under the oracle lock.
+                        let r = unsafe {
+                            rh::hashtable_delete(self.r, &tk as *const TKey as *const c_void)
+                        };
+                        let c = unsafe { ht_test_del(self.c, k.as_ptr(), k.len()) };
+                        assert_eq!(r, c != 0, "del-scan del {k:?}");
+                        if r {
+                            self.dec(k);
+                            gone += 1;
+                        }
+                    }
+                    cur = rc;
+                    if cur == 0 {
+                        break;
+                    }
+                }
+                assert_eq!(cur, 0, "del-scan terminated");
+                *cursor = 0;
+            }
+            Op::DeleteInSafeIter => {
+                // Lockstep safe iteration, deleting every 3rd emitted entry on
+                // both sides (deletes while paused do not compact immediately;
+                // compactBucketChain runs at chain end on both sides).
+                let mut rit = rh::HashtableIterator::zeroed();
+                // SAFETY: tables/entries are live under the oracle lock.
+                unsafe { rh::hashtable_init_iterator(&mut rit, self.r, rh::HASHTABLE_ITER_SAFE) };
+                unsafe { ht_test_step_iter_open(self.c, rh::HASHTABLE_ITER_SAFE) };
+                let mut count = 0usize;
+                loop {
+                    let cn0 = unsafe { ht_test_col_n() };
+                    let cmore = unsafe { ht_test_step_iter_next() };
+                    let mut re: *mut c_void = null_mut();
+                    // SAFETY: tables/entries are live under the oracle lock.
+                    let rmore = unsafe { rh::hashtable_next(&mut rit, Some(&mut re)) };
+                    assert_eq!(rmore, cmore != 0, "del-iter lockstep");
+                    if !rmore {
+                        break;
+                    }
+                    let rk = r_key_bytes_of_entry(re);
+                    let mut len = 0usize;
+                    let ck = unsafe { ht_test_col_key(cn0, &mut len) };
+                    let ck = unsafe { std::slice::from_raw_parts(ck, len).to_vec() };
+                    assert_eq!(rk, ck, "del-iter emitted");
+                    count += 1;
+                    if count % 3 == 0 {
+                        let tk = tkey(&rk);
+                        // SAFETY: tables/entries are live under the oracle lock.
+                        let r = unsafe {
+                            rh::hashtable_delete(self.r, &tk as *const TKey as *const c_void)
+                        };
+                        let c = unsafe { ht_test_del(self.c, rk.as_ptr(), rk.len()) };
+                        assert_eq!(r, c != 0, "del-iter del {rk:?}");
+                        if r {
+                            self.dec(&rk);
+                        }
+                    }
+                }
+                rh::hashtable_cleanup_iterator(&mut rit);
+                unsafe { ht_test_step_iter_close() };
+                let mut ckeys = c_collected();
+                ckeys.sort();
+                // Rust-side set comes from a fresh full scan (iteration sets
+                // with mid-iteration deletes need not equal the model).
+                let (mut cfull, mut rfull) = self.full_scan_sets();
+                cfull.sort();
+                rfull.sort();
+                assert_eq!(cfull, rfull, "del-iter final sets");
+                let _ = ckeys;
+            }
+            Op::SetPolicy(p) => {
+                let pol = match p % 3 {
+                    0 => rh::ResizePolicy::Allow,
+                    1 => rh::ResizePolicy::Avoid,
+                    _ => rh::ResizePolicy::Forbid,
+                };
+                rh::hashtable_set_resize_policy(pol);
+                unsafe { ht_test_set_resize_policy((p % 3) as std::ffi::c_int) };
+                // Probe: try-expand behaves identically under each policy.
+                // SAFETY: tables/entries are live under the oracle lock.
+                let r = unsafe { rh::hashtable_try_expand(self.r, 4000) };
+                let c = unsafe { ht_test_try_expand(self.c, 4000) };
+                assert_eq!(r, c, "policy probe {p}");
+            }
+            Op::CanAbort(on) => {
+                rh::hashtable_set_can_abort_shrink(*on);
+                unsafe { ht_test_set_can_abort_shrink(*on as std::ffi::c_int) };
+                // Probe expand_if_needed (abortShrinkIfNeeded lives there).
+                // SAFETY: tables/entries are live under the oracle lock.
+                let r = unsafe { rh::hashtable_expand_if_needed(self.r) };
+                let c = unsafe { ht_test_expand_if_needed(self.c) };
+                assert_eq!(r, c, "canabort probe");
+            }
             Op::Random | Op::FairRandom => {
                 if self.visible_total() == 0 {
                     return;
@@ -927,6 +1075,295 @@ proptest! {
     }
 }
 
+fn c_stats_text(ht: *mut c_void, table: i32) -> String {
+    let mut buf = vec![0 as std::ffi::c_char; 65536];
+    // SAFETY: tables are live under the oracle lock; buf is ours.
+    let n = unsafe { ht_test_stats_text(ht, table, buf.as_mut_ptr(), buf.len()) };
+    assert!(n < buf.len());
+    // SAFETY: C wrote n bytes of text into buf.
+    unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned() }
+}
+
+/// Parse C `hashtableGetStatsMsg` (full): (max_chain_len, chain-length vector,
+/// top-level buckets, child buckets).
+fn parse_c_stats(text: &str) -> (usize, [usize; 50], usize, usize) {
+    let mut max = 0usize;
+    let mut vec = [0usize; 50];
+    let mut top = 0usize;
+    let mut child = 0usize;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("max chain length:") {
+            max = v.trim().parse().expect("max chain");
+        } else if let Some(v) = t.strip_prefix("top-level buckets:") {
+            top = v.trim().parse().expect("top-level");
+        } else if let Some(v) = t.strip_prefix("child buckets:") {
+            child = v.trim().parse().expect("child");
+        } else {
+            let mut parts = t.splitn(2, ':');
+            if let (Some(i), Some(rest)) = (parts.next(), parts.next()) {
+                if let (Ok(i), Some(cnt)) = (i.trim().parse::<usize>(), rest.trim().split(' ').next())
+                {
+                    if i < 50 {
+                        vec[i] = cnt.parse().expect("clvector count");
+                    }
+                }
+            }
+        }
+    }
+    (max, vec, top, child)
+}
+
+fn check_stats(t: &Tables, ctx: &str) {
+    // SAFETY: tables are live under the oracle lock (see module docs).
+    for table in 0..2 {
+        let r = unsafe { rh::hashtable_get_stats_ht(t.r, table, true) };
+        let (cmax, cvec, ctop, cchild) = parse_c_stats(&c_stats_text(t.c, table as i32));
+        assert_eq!(r.max_chain_len, cmax, "max_chain_len t{table} {ctx}");
+        assert_eq!(r.clvector, cvec, "clvector t{table} {ctx}");
+        assert_eq!(r.toplevel_buckets, ctop, "toplevel t{table} {ctx}");
+        assert_eq!(r.child_buckets, cchild, "child t{table} {ctx}");
+    }
+    assert_eq!(
+        unsafe { rh::hashtable_longest_bucket_chain(t.r) },
+        unsafe { ht_test_longest_chain(t.c) } as usize,
+        "longest chain {ctx}"
+    );
+}
+
+fn test_type_meta() -> rh::HashtableType {
+    rh::HashtableType {
+        get_metadata_size: Some(|| 32),
+        ..test_type()
+    }
+}
+
+#[test]
+fn hashtable_metadata_size_matches_c() {
+    let _g = guard();
+    let seed = [0x77u8; 16];
+    unsafe {
+        ht_test_set_seed(seed.as_ptr());
+        ht_test_set_validate(1);
+        ht_test_reset_counters();
+        ht_test_set_resize_policy(0);
+        ht_test_set_can_abort_shrink(1);
+    }
+    rh::hashtable_set_hash_function_seed(&seed);
+    rh::hashtable_set_resize_policy(rh::ResizePolicy::Allow);
+    rh::hashtable_set_can_abort_shrink(true);
+    reset_r_counters();
+    R_VALIDATE_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut ty = Box::new(test_type_meta());
+    // SAFETY: tables/entries are live under the oracle lock (see module docs).
+    let r = unsafe { rh::hashtable_create(&mut *ty as *mut rh::HashtableType) };
+    let c = unsafe { ht_test_create_meta() };
+    // SAFETY: tables are live under the oracle lock (see module docs).
+    unsafe {
+        assert_eq!(
+            std::slice::from_raw_parts(rh::hashtable_metadata(r), 32),
+            std::slice::from_raw_parts(ht_test_metadata(c) as *const u8, 32),
+            "metadata zeroed"
+        );
+        assert_eq!(rh::hashtable_mem_usage(r), ht_test_mem(c), "meta mem create");
+    }
+    for i in 0..200u32 {
+        let k = format!("meta-{i:03}").into_bytes();
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        let added = unsafe { rh::hashtable_add(r, r_mk(&k)) };
+        let ce = unsafe { ht_test_add(c, k.as_ptr(), k.len()) };
+        assert!(added && !ce.is_null());
+    }
+    // SAFETY: tables/entries are live under the oracle lock (see module docs).
+    unsafe {
+        assert_eq!(rh::hashtable_mem_usage(r), ht_test_mem(c), "meta mem adds");
+        assert_eq!(
+            R_MEM_TRACKED.load(std::sync::atomic::Ordering::Relaxed) as std::ffi::c_long,
+            ht_test_mem_tracked(),
+            "meta tracked"
+        );
+        assert!(rh::hashtable_expand(r, 5000));
+        assert!(ht_test_expand(c, 5000));
+        assert_eq!(rh::hashtable_mem_usage(r), ht_test_mem(c), "meta mem rehash");
+        rh::hashtable_release(r);
+        ht_test_destroy(c);
+        assert_eq!(
+            R_MEM_TRACKED.load(std::sync::atomic::Ordering::Relaxed) as std::ffi::c_long,
+            ht_test_mem_tracked(),
+            "meta tracked after release"
+        );
+    }
+    let _ = &ty;
+}
+
+#[test]
+fn hashtable_stats_match_c() {
+    let _g = guard();
+    let mut t = Tables::new(&[0xBEu8; 16]);
+    // Enough keys for real bucket chains (child buckets).
+    for i in 0..2000u32 {
+        let k = format!("stat-{i:05}").into_bytes();
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        let r = unsafe { rh::hashtable_add(t.r, r_mk(&k)) };
+        let c = unsafe { ht_test_add(t.c, k.as_ptr(), k.len()) };
+        assert!(r && !c.is_null());
+        t.inc(&k);
+    }
+    t.check("stats build");
+    check_stats(&t, "idle");
+    // Mid-rehash: per-table chain stats must match on both tables.
+    drain_rehash(&t, 2000);
+    // SAFETY: tables/entries are live under the oracle lock (see module docs).
+    assert!(unsafe { rh::hashtable_expand(t.r, 20000) });
+    assert!(unsafe { ht_test_expand(t.c, 20000) });
+    for i in 0..10u32 {
+        let k = format!("stat-{i:05}").into_bytes();
+        let tk = tkey(&k);
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        let mut rf: *mut c_void = null_mut();
+        assert!(unsafe {
+            rh::hashtable_find(t.r, &tk as *const TKey as *const c_void, Some(&mut rf))
+        });
+        assert!(!unsafe { ht_test_find(t.c, k.as_ptr(), k.len()) }.is_null());
+    }
+    check_stats(&t, "mid-rehash");
+    drain_rehash(&t, 2000);
+    check_stats(&t, "drained");
+}
+
+#[test]
+fn hashtable_resize_policy_and_abort_match_c() {
+    let _g = guard();
+    let mut t = Tables::new(&[0xC1u8; 16]);
+    for i in 0..500u32 {
+        let k = format!("pol-{i:04}").into_bytes();
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        let r = unsafe { rh::hashtable_add(t.r, r_mk(&k)) };
+        let c = unsafe { ht_test_add(t.c, k.as_ptr(), k.len()) };
+        assert!(r && !c.is_null());
+        t.inc(&k);
+    }
+    drain_rehash(&t, 500);
+    // FORBID: both refuse a fresh resize; ALLOW/AVOID accept it.
+    for (pol,allon) in [
+        (rh::ResizePolicy::Forbid, 2),
+        (rh::ResizePolicy::Avoid, 1),
+        (rh::ResizePolicy::Allow, 0),
+    ] {
+        rh::hashtable_set_resize_policy(pol);
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        unsafe { ht_test_set_resize_policy(allon) };
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        let r = unsafe { rh::hashtable_try_expand(t.r, 20000) };
+        let c = unsafe { ht_test_try_expand(t.c, 20000) };
+        assert_eq!(r, c, "try_expand under {pol:?}");
+        if r {
+            // A resize started on both sides; drain under ALLOW before the
+            // next policy (AVOID only steps on writes).
+            rh::hashtable_set_resize_policy(rh::ResizePolicy::Allow);
+            // SAFETY: tables/entries are live under the oracle lock (see module docs).
+            unsafe { ht_test_set_resize_policy(0) };
+            drain_rehash(&t, 500);
+        }
+        t.check(&format!("policy {pol:?}"));
+    }
+    rh::hashtable_set_resize_policy(rh::ResizePolicy::Allow);
+    // SAFETY: tables/entries are live under the oracle lock (see module docs).
+    unsafe { ht_test_set_resize_policy(0) };
+    // can-abort-shrink: shrink rehash in progress, then grow back past the hard
+    // fill limit and probe expand_if_needed (abortShrinkIfNeeded lives there).
+    for on in [true, false] {
+        // Restart from a big idle table.
+        let mut t2 = Tables::new(&[if on { 0xC2 } else { 0xC3 }; 16]);
+        for i in 0..2000u32 {
+            let k = format!("abort-{i:05}").into_bytes();
+            // SAFETY: tables/entries are live under the oracle lock (see module docs).
+            let r = unsafe { rh::hashtable_add(t2.r, r_mk(&k)) };
+            let c = unsafe { ht_test_add(t2.c, k.as_ptr(), k.len()) };
+            assert!(r && !c.is_null());
+            t2.inc(&k);
+        }
+        drain_rehash(&t2, 2000);
+        // Pause auto-shrink so the mass delete cannot shrink incrementally;
+        // resume afterwards to start exactly one shrink rehash, still at idx 0
+        // (adds under ALLOW do not step it).
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        unsafe {
+            rh::hashtable_pause_auto_shrink(t2.r);
+            ht_test_pause_shrink(t2.c);
+        }
+        // Delete almost everything, then shrink: a shrink rehash must be live.
+        let keys: Vec<Vec<u8>> = t2.model.keys().cloned().collect();
+        for k in keys.iter().take(1990) {
+            let tk = tkey(k);
+            // SAFETY: tables/entries are live under the oracle lock (see module docs).
+            let r = unsafe { rh::hashtable_delete(t2.r, &tk as *const TKey as *const c_void) };
+            let c = unsafe { ht_test_del(t2.c, k.as_ptr(), k.len()) };
+            assert_eq!(r, c != 0);
+            if r {
+                t2.dec(k);
+            }
+        }
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        unsafe {
+            rh::hashtable_resume_auto_shrink(t2.r);
+            ht_test_resume_shrink(t2.c);
+        }
+        assert!(
+            unsafe { rh::get_rehashing_index(t2.r) } != -1
+                && unsafe { ht_test_rehash_idx(t2.c) } != -1,
+            "shrink rehash live"
+        );
+        rh::hashtable_set_can_abort_shrink(on);
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        unsafe { ht_test_set_can_abort_shrink(on as std::ffi::c_int) };
+        // Grow back hard past the shrink target. Under FORBID nothing steps the
+        // rehash (reads step only on ALLOW, writes only on AVOID), so the
+        // shrink stays live and abortShrinkIfNeeded — which ignores the policy —
+        // is the only thing that can flip it.
+        rh::hashtable_set_resize_policy(rh::ResizePolicy::Forbid);
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        unsafe { ht_test_set_resize_policy(2) };
+        for i in 0..1500u32 {
+            let k = format!("grow-{i:05}").into_bytes();
+            // SAFETY: tables/entries are live under the oracle lock (see module docs).
+            let r = unsafe { rh::hashtable_add(t2.r, r_mk(&k)) };
+            let c = unsafe { ht_test_add(t2.c, k.as_ptr(), k.len()) };
+            assert_eq!(r, !c.is_null());
+            if r {
+                t2.inc(&k);
+            }
+        }
+        rh::hashtable_set_resize_policy(rh::ResizePolicy::Allow);
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        unsafe { ht_test_set_resize_policy(0) };
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        let r = unsafe { rh::hashtable_expand_if_needed(t2.r) };
+        let c = unsafe { ht_test_expand_if_needed(t2.c) };
+        assert_eq!(r, c, "abort probe on={on}");
+        // The abort path must observably run: with on=true the shrink flips to
+        // an expand (table 1 bigger than table 0); with on=false it is still a
+        // shrink. Both sides agree.
+        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+        let (r0, r1) = unsafe {
+            (
+                rh::hashtable_get_stats_ht(t2.r, 0, false).toplevel_buckets,
+                rh::hashtable_get_stats_ht(t2.r, 1, false).toplevel_buckets,
+            )
+        };
+        let (_, _, c0, _) = parse_c_stats(&c_stats_text(t2.c, 0));
+        let (_, _, c1, _) = parse_c_stats(&c_stats_text(t2.c, 1));
+        assert_eq!((r0, r1), (c0, c1), "table sizes on={on}");
+        if on {
+            assert!(r0 < r1, "abort flipped shrink to expand on={on}");
+        } else {
+            assert!(r0 > r1, "still shrinking on={on}");
+        }
+        t2.check(&format!("abort on={on}"));
+        t2.check_full_sets(&format!("abort sets on={on}"));
+    }
+}
+
 #[test]
 fn hashtable_scan_sequences_match() {
     let _g = guard();
@@ -982,16 +1419,18 @@ fn r_empty_cb(_ht: *mut rh::Hashtable) {
 
 /// Drive any in-progress rehash to completion (finds step one bucket per call
 /// under ALLOW on both sides), so a later expand starts a fresh rehash.
-fn drain_rehash(t: &Tables, n: u32) {
-    for round in 0..2000 {
+fn drain_rehash(t: &Tables, _n: u32) {
+    let keys: Vec<Vec<u8>> = t.model.keys().cloned().collect();
+    assert!(!keys.is_empty(), "drain needs model keys");
+    for round in 0..20000 {
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
         let ri = unsafe { rh::get_rehashing_index(t.r) };
         let ci = unsafe { ht_test_rehash_idx(t.c) };
         if ri == -1 && ci == -1 {
             break;
         }
-        let k = format!("empty-{:04}", round % n).into_bytes();
-        let tk = tkey(&k);
+        let k = &keys[round % keys.len()];
+        let tk = tkey(k);
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
         let mut rf: *mut c_void = null_mut();
         unsafe {
