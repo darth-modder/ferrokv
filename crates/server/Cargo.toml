@@ -22,3 +22,8 @@ negctl = []
 # The server's global allocator is alloc-acct's AccountedAllocator over jemalloc or mimalloc.
 jemalloc = ["keyspace/jemalloc", "alloc-acct/global"]
 mimalloc = ["keyspace/mimalloc", "alloc-acct/global"]
+
+[dev-dependencies]
+# Test-only fault-injection hooks on `StreamHandle` (hold the writer in a view, observe
+# the queued view estimate); enabled for this crate's tests only, never in production.
+keyspace = { path = "../keyspace", features = ["test-hooks"] }

@@ -10,6 +10,7 @@
 use super::*;
 use crate::list_tests::{Config, push_all};
 use crate::snapshot_stream::{self, writer_rdb_with_cap};
+use crate::test_value as tv;
 use alloc_acct::{Category, category_bytes};
 use encodings::quicklist as qlist;
 use encodings::quicklist::End;
@@ -364,6 +365,155 @@ fn snapshot_orphan_peak_resets_on_each_snapshot() {
         "the second run must not inherit the first run's peak"
     );
     std::fs::remove_file(path2).expect("remove dump");
+}
+
+/// A big incompressible value object (the zset/skiplist test encoding): a non-list object
+/// over the hard cap, for the over-cap *object* branch of `record_raw`
+/// (acquire-before-encode, `Busy` retry, token in the queued chunk). The whole-record
+/// over-cap gate tests in `tests/snapshot_stream.rs` use strings (`#![forbid(unsafe_code)]`
+/// blocks `set_object` there), so the object branch is pinned here, where `unsafe` is
+/// allowed. Large lists take the writer-streamed view path instead (pinned by the race
+/// and digest tests above), never this branch.
+#[cfg(miri)]
+const OBJECT_FILL: usize = 2000;
+#[cfg(not(miri))]
+const OBJECT_FILL: usize = 9000;
+fn push_big_object(db: &mut Db, key: &[u8]) {
+    tv::register();
+    let mut x = 0x9e37_79b9u32.wrapping_add((key.len() as u32).wrapping_mul(0x85eb_ca6b));
+    let bytes: Vec<u8> = (0..25 * OBJECT_FILL)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x >> 5;
+            (x % 251) as u8
+        })
+        .collect();
+    // SAFETY: `tv::make` returns a live object of the registered layout, owned by nobody.
+    unsafe { db.set_object(key, tv::TY, tv::ENC, tv::make(&bytes), None) };
+}
+
+/// Two over-cap objects commit through the production gates (`Db` step, not by driving the
+/// sink directly): the first is admitted alone and the second waits for the writer to
+/// release the slot, so both commit and accumulation stays bounded to one over-cap
+/// record. No view is attached (objects never take the view path).
+#[test]
+fn production_gates_admit_over_cap_objects_one_at_a_time() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    let _cfg = Config::set(-2, 0);
+    tv::register();
+    let before = category_bytes(Category::SnapshotBuffer);
+    let mut db = Db::new();
+    for key in [b"big1".as_slice(), b"big2".as_slice()] {
+        push_big_object(&mut db, key);
+    }
+    let mut counts = [(0, 0); 16];
+    counts[0] = (2, 0);
+    let path = artifact("production-over-cap-objects");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 1 << 20, 16 << 10, counts, None).expect("writer");
+    handle.test_hold_writer(true);
+    let handle = Arc::new(Mutex::new(handle));
+    // The writer is held, so the second over-cap record must wait (not fail) until the
+    // releaser lets the writer drain the first.
+    let releaser = {
+        let handle = Arc::clone(&handle);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let handle = handle.lock().unwrap();
+            assert!(
+                !handle.failed(),
+                "a waiting second record must not trip the cap"
+            );
+            handle.test_hold_writer(false);
+        })
+    };
+    db.start_snapshot(sink);
+    // Admit the first over-cap object via one forced slice, then the gate must hold.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    assert!(db.snapshot_step_slice_forced(deadline, usize::MAX, false));
+    assert!(
+        db.snapshot_hard_blocked(),
+        "one over-cap object in flight hard-blocks"
+    );
+    // Mutating the unvisited over-cap object goes through the `record_raw` *object*
+    // branch (acquire-before-encode plus the hook's `Busy` retry): the slot is held, so
+    // the hook waits until the releaser frees the writer. Deleting both keys is order
+    // independent: the visited one is a no-op (already versioned), the unvisited one
+    // records its pre-image through the object branch.
+    assert!(db.delete(b"big1"));
+    assert!(db.delete(b"big2"));
+    // Non-blocking finish: the snapshot stays active while blocked; retry until done.
+    // The releaser frees the writer after 300 ms; the gate waits instead of failing.
+    let start = std::time::Instant::now();
+    loop {
+        // Miri runs ~100x slower: the native bound stays tight, Miri gets headroom. A
+        // real hang still fails via this bound.
+        assert!(
+            start.elapsed() < Duration::from_secs(if cfg!(miri) { 300 } else { 30 }),
+            "snapshot did not complete after release"
+        );
+        if db.snapshot_hard_blocked() {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let mut stepped = false;
+        while db.snapshot_step_slice_forced(
+            std::time::Instant::now() + Duration::from_secs(10),
+            usize::MAX,
+            false,
+        ) {
+            stepped = true;
+            if db.snapshot_hard_blocked() {
+                break;
+            }
+        }
+        if db.snapshot_hard_blocked() {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        if !stepped {
+            match db.finish_snapshot() {
+                Some(_s) => break,
+                None => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+            }
+        }
+    }
+    releaser.join().expect("releaser");
+    let handle = match Arc::try_unwrap(handle) {
+        Ok(h) => h.into_inner().expect("unpoisoned"),
+        Err(_) => panic!("the releaser still holds the handle"),
+    };
+    assert_eq!(
+        db.snapshot_views_attached(),
+        0,
+        "objects take the over-cap object path, never the view path"
+    );
+    // At most one over-cap record is ever in flight: native objects are ~225 KiB (two
+    // would peak at ~450 KiB), Miri objects ~50 KiB. Two at once would peak at twice the
+    // value either way.
+    let one_record_peak = if cfg!(miri) { 100 << 10 } else { 400 << 10 };
+    assert!(
+        handle.over_cap_bytes_peak() < one_record_peak,
+        "at most one over-cap record is ever in flight, got {}",
+        handle.over_cap_bytes_peak()
+    );
+    assert_eq!(handle.recorded_keys(), 2, "both records are counted");
+    handle.wait().expect("both over-cap objects commit");
+    let bytes = std::fs::read(&path).expect("dump");
+    for key in [b"big1".to_vec(), b"big2".to_vec()] {
+        assert!(
+            bytes.windows(key.len()).any(|w| w == key.as_slice()),
+            "both large objects are in the dump"
+        );
+    }
+    drop(db);
+    assert_eq!(category_bytes(Category::SnapshotBuffer), before);
+    let _ = std::fs::remove_file(path);
 }
 
 /// A fixture for the abort tests: a large list, a real writer held inside the next view,

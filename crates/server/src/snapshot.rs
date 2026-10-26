@@ -585,6 +585,20 @@ mod tests {
         std::env::temp_dir().join(format!("ferrokv-dbsink-{name}-{}", std::process::id()))
     }
 
+    /// An incompressible payload over `cap`: the encoding never shrinks it below the cap,
+    /// so an object holding it takes the over-cap slot instead of the small path.
+    fn big_object_payload(cap: usize) -> Vec<u8> {
+        let mut x = 0x9e37_79b9u32;
+        (0..2 * cap)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x >> 5;
+                (x % 251) as u8
+            })
+            .collect()
+    }
+
     /// `DbSink` forwards every `SnapshotSink` method with a default to the inner sink.
     /// The pre-fix wrapper shadowed `hard_cap` (and the slot/encoding methods) with
     /// `usize::MAX`/no-ops, so the new estimate/token gate in `Db::snapshot_step` was
@@ -675,9 +689,12 @@ mod tests {
             .expect_err("aborted probe writer reports the abort");
         let _ = std::fs::remove_file(&probe_path);
 
-        // Production path: one over-cap string and one over-cap object through the
-        // real `snapshot_step` gate, which needs the forwarded `hard_cap`,
-        // `try_acquire_slot` and `record_encoded`.
+        // Production path: one over-cap string and one over-cap non-list object through
+        // the real `snapshot_step` gate, which needs the forwarded `hard_cap`,
+        // `try_acquire_slot` and `record_encoded`. The object is a zset test value, not
+        // a quicklist: quicklists above `clone_max` (clamped to the 1024 B cap here)
+        // take the writer-streamed view path since step 4, so a quicklist would no
+        // longer exercise the over-cap object admission.
         let path = temp_path("production");
         let (sink, handle) =
             writer_rdb_with_cap(&path, 1 << 20, 1024, counts, None).expect("writer");
@@ -690,13 +707,10 @@ mod tests {
         drop(probe);
         let mut db = keyspace::Db::new();
         db.set(b"bigstr", &vec![b'x'; 2048], None);
-        let mut w = db.list_create(b"bigobj");
-        w.try_convert_growing(2400, 8);
-        for i in 0..8 {
-            w.push(keyspace::list::End::Tail, &vec![b'y' + i as u8; 300])
-                .expect("push");
-        }
-        drop(w);
+        // A non-list object over the cap. Safe installer (the server forbids `unsafe`):
+        // the keyspace owns the raw object behind a `test-hooks` gate, never in
+        // production builds.
+        keyspace::test_value::install(&mut db, b"bigobj", &big_object_payload(1024), None);
         db.start_snapshot(Box::new(DbSink {
             shared: shared.clone(),
             cancelled: cancelled.clone(),
@@ -704,6 +718,11 @@ mod tests {
         while db.snapshot_step() {
             std::thread::yield_now();
         }
+        assert_eq!(
+            db.snapshot_views_attached(),
+            0,
+            "a non-list object takes the over-cap object path, never the view path"
+        );
         loop {
             match db.finish_snapshot() {
                 Some(_sink) => break,
@@ -731,6 +750,87 @@ mod tests {
                 bytes.len()
             );
         }
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A large list streams through the `DbSink`-wrapped writer as a view: while the writer
+    /// is held the queued view estimate is visible through the wrapper (so a missing
+    /// `record_streamed` forward, which would drop the view instead of streaming it,
+    /// fails the estimate assert), and at the end the buffered peak stays far below the
+    /// list size (so the same regression fails the memory assert).
+    #[test]
+    fn db_sink_streams_large_lists_as_views() {
+        let mut counts = [(0usize, 0usize); 16];
+        counts[0] = (1, 0);
+        let path = temp_path("view");
+        let (sink, handle) =
+            writer_rdb_with_cap(&path, 1 << 20, 1024, counts, None).expect("writer");
+        // Hold the writer so the queued view is observable before it is written.
+        handle.test_hold_writer(true);
+        let shared = Rc::new(RefCell::new(sink));
+        let cancelled = Rc::new(Cell::new(false));
+        let mut db = keyspace::Db::new();
+        let mut w = db.list_create(b"biglist");
+        // Force a quicklist regardless of the fill setting (nothing in this binary
+        // reconfigures it, but the limit wording must not decide the path): the empty
+        // listpack converts at once, so every push below lands in quicklist nodes.
+        w.try_convert_growing(1 << 20, 1 << 20);
+        for i in 0..8 {
+            w.push(keyspace::list::End::Tail, &vec![b'y' + i as u8; 300])
+                .expect("push");
+        }
+        drop(w);
+        assert_eq!(
+            db.encoding(b"biglist"),
+            Some(keyspace::Encoding::Quicklist),
+            "the view test needs a quicklist"
+        );
+        // `clone_max` below the list size (the production `start_bgsave` clamps it to the
+        // hard cap the same way): the list must take the view path, never the whole
+        // record encode.
+        db.start_snapshot_with_clone_max(
+            Box::new(DbSink {
+                shared: shared.clone(),
+                cancelled: cancelled.clone(),
+            }),
+            512,
+        );
+        while db.snapshot_views_attached() == 0 && db.snapshot_step() {}
+        assert_eq!(
+            db.snapshot_views_attached(),
+            1,
+            "the traversal attached no view through DbSink"
+        );
+        assert!(
+            handle.test_view_estimate() > 0,
+            "the queued view estimate must be visible through the DbSink forward"
+        );
+        handle.test_hold_writer(false);
+        while db.snapshot_step() {
+            std::thread::yield_now();
+        }
+        loop {
+            match db.finish_snapshot() {
+                Some(_sink) => break,
+                None => std::thread::yield_now(),
+            }
+        }
+        assert!(!shared.borrow().failed(), "snapshot must not fail");
+        shared.borrow_mut().finish(true);
+        assert_eq!(handle.recorded_keys(), 1, "the view is counted");
+        let peak_memory = handle.peak_memory_bytes();
+        handle.wait().expect("dump commits");
+        assert!(
+            peak_memory < 1024,
+            "peak buffered memory {peak_memory} B: the list was buffered, not streamed"
+        );
+        let bytes = std::fs::read(&path).expect("dump");
+        assert!(
+            bytes.windows(7).any(|w| w == b"biglist"),
+            "the streamed list round-trips, dump is {} bytes",
+            bytes.len()
+        );
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

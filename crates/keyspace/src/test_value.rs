@@ -2,20 +2,34 @@
 //! allocation `[bytes: usize][len: usize][payload...]`, with an exact-size realloc on growth
 //! like a listpack. It is registered as a sorted set in skiplist encoding and serialises as an RDB
 //! string, so the snapshot tests can read its pre-images back as plain bytes.
+//!
+//! Behind `test-hooks` it is also visible to other crates' tests (the server forbids
+//! `unsafe`, so it installs objects through [`install`]); never in production builds.
 use crate::snapshot_stream::rdb_raw_string;
 use crate::{Encoding, ObjType, ValueOps, register_value_ops};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
 use std::ptr::NonNull;
 
-pub(crate) const TY: ObjType = ObjType::Zset;
-pub(crate) const ENC: Encoding = Encoding::Skiplist;
+pub const TY: ObjType = ObjType::Zset;
+pub const ENC: Encoding = Encoding::Skiplist;
 const HDR: usize = 16;
 
 struct TestOps;
 static OPS: TestOps = TestOps;
 
-pub(crate) fn register() {
+pub fn register() {
     register_value_ops(TY, ENC, &OPS);
+}
+
+/// Test-only installer for crates that forbid `unsafe` (behind `test-hooks`, never
+/// production): registers the test encoding and installs `payload` as a value object at
+/// `key`, so over-cap *object* gates can be driven without raw pointers.
+#[cfg(feature = "test-hooks")]
+pub fn install(db: &mut crate::Db, key: &[u8], payload: &[u8], expire: Option<i64>) {
+    register();
+    // SAFETY: `make` returns a live object of the registered layout, owned by nobody;
+    // ownership moves to the Db here.
+    unsafe { db.set_object(key, TY, ENC, make(payload), expire) };
 }
 
 fn layout(len: usize) -> Layout {
@@ -27,7 +41,7 @@ fn payload_len(v: NonNull<u8>) -> usize {
 }
 
 /// A new value holding `bytes`.
-pub(crate) fn make(bytes: &[u8]) -> NonNull<u8> {
+pub fn make(bytes: &[u8]) -> NonNull<u8> {
     let l = layout(bytes.len());
     // SAFETY: nonzero layout, failure handled; the header and payload stay inside it.
     unsafe {
@@ -42,13 +56,14 @@ pub(crate) fn make(bytes: &[u8]) -> NonNull<u8> {
     }
 }
 /// The payload of a value.
-pub(crate) fn bytes<'a>(v: NonNull<u8>) -> &'a [u8] {
+pub fn bytes<'a>(v: NonNull<u8>) -> &'a [u8] {
     // SAFETY: the caller keeps the value live and unmutated for `'a`.
     unsafe { std::slice::from_raw_parts(v.as_ptr().add(HDR), payload_len(v)) }
 }
 /// Appends `extra` with an exact realloc (the pointer moves) and returns the new pointer.
 /// Callers must hold write access (`ObjWrite::assert_writable`).
-pub(crate) fn append(v: NonNull<u8>, extra: &[u8]) -> NonNull<u8> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn append(v: NonNull<u8>, extra: &[u8]) -> NonNull<u8> {
     let len = payload_len(v);
     let new_len = len + extra.len();
     // SAFETY: `v` was allocated with `layout(len)`; the new size is nonzero.

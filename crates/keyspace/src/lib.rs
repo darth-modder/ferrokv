@@ -14,8 +14,8 @@ pub mod snapshot_stream;
 #[cfg(feature = "snapshot-thread")]
 pub mod snapshot_thread;
 mod table;
-#[cfg(test)]
-mod test_value;
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod test_value;
 mod value;
 #[cfg(all(test, feature = "snapshot-thread"))]
 mod view_lifecycle_tests;
