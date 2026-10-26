@@ -6,19 +6,32 @@
 //!
 //! The executor detaches the value: it moves ownership of the whole value object out of the
 //! keyspace (an [`EntryPtr`](crate::entry::EntryPtr) or, for `FLUSHALL ASYNC`, the two index
-//! tables) and sends it to the thread, which destroys it there. The drop on the bio thread
-//! touches no shared state except allocator calls and atomic counters: entry shells and SDS
-//! blocks go through the global allocator (whose accounting is thread-safe by construction),
-//! quicklist leaves shared with an open snapshot view become orphans through the view
-//! registry (whose push path takes the registry mutex and is documented as callable from any
-//! thread, including a background-free thread), and the orphan/pending/freed counters are
-//! relaxed atomics.
+//! tables) and sends it to the thread, which destroys it there. Aborted snapshots hand over
+//! their queued views and large buffers the same way (see `submit_view`): a `Chunk::View`
+//! drop closes its registry slot and frees its orphans, which must never run on the event
+//! loop. The drop on the bio thread touches only the allocator, the view-registry mutex
+//! (which serialises slot open/push/finish across threads) and atomic counters: entry
+//! shells and SDS blocks go through the global allocator (whose accounting is thread-safe
+//! by construction), quicklist leaves shared with an open snapshot view become orphans
+//! through the view registry (whose push path takes the registry mutex and is documented
+//! as callable from any thread, including a background-free thread), and the
+//! orphan/pending/freed counters are relaxed atomics.
 //!
 //! Soundness of freeing a list with a live view on this thread: after the executor unlinks
 //! the entry it never touches the value again, so the bio thread has exclusive ownership of
 //! the list object. The snapshot reader never reads the live list, only its spine copy and
 //! the slot's orphans; the registry lookup/push is mutex-protected. `Quicklist::drop` marks
 //! the list first (the backstop) and orphans shared leaves instead of freeing them.
+//!
+//! Soundness of dropping a `ListView`/`ViewSlot` on this thread: the view (spine copy plus
+//! slot tag) is exclusively owned by the aborted snapshot's queue — the writer never took
+//! it, the executor never reads it after `discard_queued` — so the bio thread is its sole
+//! owner. `ViewSlot::drop` takes the process-wide view-registry mutex, closes the slot
+//! (epoch 0, orphans taken under the lock), releases the lock, then frees the orphans:
+//! no other thread can push to the closed slot (a racing push gets its orphan back and
+//! frees it itself), and the shared `open_views` counter is decremented only after the
+//! slot's fields drop (`ListView` declares `_open` last), so a waiter for 0 never proceeds
+//! while the slot is still live.
 //!
 //! Shutdown: the worker is never joined on server exit; the queue is abandoned. That is
 //! sound because every job owns its entries/tables exclusively (nothing else references
@@ -55,6 +68,21 @@ pub(crate) fn on_bio_thread() -> bool {
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static ON_BIO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ON_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread is the snapshot writer thread (which legitimately drops
+/// views it has streamed). The writer sets it for its lifetime; the view-drop hook reads
+/// it so writer drops are not counted as executor drops.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn on_writer_thread() -> bool {
+    ON_WRITER.with(|b| b.get())
+}
+
+/// Marks the calling thread as the snapshot writer (see `ON_WRITER`).
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn mark_writer_thread() {
+    ON_WRITER.with(|b| b.set(true));
 }
 
 /// Test hook: entries destroyed on the calling thread (see `SYNC_FREED`).
@@ -68,10 +96,35 @@ pub(crate) fn note_sync_free() {
     SYNC_FREED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Test hook: snapshot views (`ListView`) dropped on the calling thread instead of the
+/// bio thread. Lets a test prove that an aborted snapshot freed no view orphan on the
+/// executor (`sync_views` delta 0): the view drop closes the registry slot and frees its
+/// orphans on whichever thread runs it.
+#[cfg(any(test, feature = "test-hooks"))]
+static SYNC_VIEWS: AtomicUsize = AtomicUsize::new(0);
+
+/// Test hook: views dropped on the calling thread (see `SYNC_VIEWS`).
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn sync_views() -> usize {
+    SYNC_VIEWS.load(Ordering::Relaxed)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn note_sync_view() {
+    SYNC_VIEWS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// A value the executor unlinked and handed to the bio thread.
 enum Job {
     Entry(EntryPtr),
     Tables(Box<TablesJob>),
+    /// An aborted snapshot's queued view: dropping it on the bio thread closes its
+    /// registry slot and frees its orphans off the event loop.
+    View(Box<dyn crate::StreamedRecord>),
+    /// An aborted snapshot's large buffered chunk (see `discard_queued`).
+    Buffer(Vec<u8>),
+    /// An aborted snapshot's large moved SDS (see `discard_queued`).
+    Moved(crate::entry::RawValue),
 }
 
 /// The two index tables of a flushed database (see `Db::flush_async`).
@@ -81,9 +134,12 @@ struct TablesJob {
     count: usize,
 }
 
-// SAFETY: every job owns its entries/tables exclusively after the executor unlinked them;
-// the bio thread is their sole freer, and destroying them touches only the allocator,
-// the view registry mutex and atomic counters.
+// SAFETY: every job owns its entries/tables/views/buffers exclusively after the executor
+// unlinked them or dequeued them from an aborted snapshot; the bio thread is their sole
+// freer. Destroying an entry/view touches only the allocator (thread-safe), the
+// view-registry mutex (which serialises slot open/push/finish), and atomic counters; a
+// `ListView` drop decrements the shared `open_views` only after its slot closes (field
+// order: `slot` before `_open`).
 unsafe impl Send for Job {}
 
 struct Queue {
@@ -191,6 +247,23 @@ fn worker() {
                 PENDING.fetch_sub(count, Ordering::Release);
                 FREED.fetch_add(count, Ordering::Release);
             }
+            Job::View(record) => {
+                // The aborted snapshot dequeued this view exclusively; the writer never
+                // took it and the executor never reads it again. Dropping it here closes
+                // the registry slot under its mutex and frees the orphans off the event
+                // loop; `open_views` falls only after the slot closes (field order).
+                // Views are not keys, so the INFO pending/freed counts do not move.
+                drop(record);
+            }
+            Job::Buffer(data) => {
+                // A large buffered chunk from an aborted snapshot; freeing the bytes here
+                // keeps a multi-megabyte dealloc off the event loop.
+                drop(data);
+            }
+            Job::Moved(value) => {
+                // A detached SDS from an aborted snapshot; same as above.
+                drop(value);
+            }
         }
     }
 }
@@ -206,10 +279,15 @@ pub(crate) fn free_effort(entry: EntryPtr) -> usize {
     if entry.is_string() {
         return 1;
     }
+    // A detached shell (RENAME/MOVE took the value, `remove_entry` frees the shell) has no
+    // value to free: effort 1, never async.
+    let Some(value) = entry.value_ptr_opt() else {
+        return 1;
+    };
     let (ty, enc) = (entry.obj_type(), entry.encoding());
     if crate::list::is_quicklist(ty, enc) {
         // SAFETY: the entry is live in its table and the node count is a read-only load.
-        unsafe { crate::list::quicklist_node_count(entry.value_ptr()) }
+        unsafe { crate::list::quicklist_node_count(value) }
     } else {
         1
     }
@@ -253,12 +331,45 @@ pub(crate) fn submit_tables(keys: HashTable, expires: HashTable, count: usize) {
     cvar.notify_one();
 }
 
-/// Port of valkey-9.1.2 lazyfree.c:`lazyfreeGetPendingObjectsCount`.
+/// Hands an aborted snapshot's queued view to the bio thread. The caller must have
+/// dequeued it exclusively (see `discard_queued`) and must never touch it again.
+/// Views are not keys: the INFO pending/freed counts do not move.
+pub(crate) fn submit_view(record: Box<dyn crate::StreamedRecord>) {
+    enqueue(Job::View(record));
+}
+
+/// Hands an aborted snapshot's large buffered chunk to the bio thread (same ownership
+/// rule as above).
+pub(crate) fn submit_buffer(data: Vec<u8>) {
+    enqueue(Job::Buffer(data));
+}
+
+/// Hands an aborted snapshot's large moved SDS to the bio thread (same ownership rule).
+pub(crate) fn submit_moved(value: crate::entry::RawValue) {
+    enqueue(Job::Moved(value));
+}
+
+fn enqueue(job: Job) {
+    ensure_started();
+    let (lock, cvar) = queue();
+    lock.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .jobs
+        .push_back(job);
+    cvar.notify_one();
+}
+
+/// Port of valkey-9.1.2 lazyfree.c:`lazyfreeGetPendingObjectsCount`. Counts only default-build
+/// bio frees (entries/tables handed over after unlink). Under the `snapshot-thread` build
+/// deletes retire to the reader instead (see `Db::remove_entry`): the reader frees off the
+/// executor, so these counters do not move there by design (ADR-0007); INFO reports them
+/// as-is on that build.
 pub fn pending() -> usize {
     PENDING.load(Ordering::Acquire)
 }
 
-/// Port of valkey-9.1.2 lazyfree.c:`lazyfreeGetFreedObjectsCount`.
+/// Port of valkey-9.1.2 lazyfree.c:`lazyfreeGetFreedObjectsCount`. Same build deviation as
+/// [`pending`]: thread-build reader frees never land here.
 pub fn freed() -> usize {
     FREED.load(Ordering::Acquire)
 }
@@ -297,9 +408,11 @@ pub fn drain(timeout: std::time::Duration) -> bool {
     true
 }
 
-/// The pending/freed counters are process-global, so every test asserting on them
-/// (here, in the snapshot suites and in the server) holds this lock, like the `Config`
-/// lock for the fill, and asserts deltas.
+/// The pending/freed counters and the `sync_freed`/`sync_views` hooks are process-global,
+/// so every test asserting on them holds this lock (like the `Config` lock for the fill)
+/// and asserts deltas. The suites run one process per test under nextest; a plain
+/// `cargo test` run in one process can observe another test's frees and flake the delta-0
+/// assertions — run these suites under nextest.
 #[cfg(any(test, feature = "test-hooks"))]
 pub static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

@@ -430,14 +430,43 @@ impl Shared {
         }
         discharge(Category::SnapshotBuffer, len);
     }
-    /// Empties the queue (under the lock) and frees the chunks outside it, so a streamed
-    /// record's slot and orphans are never freed under the lock.
+    /// Empties the queue (under the lock) and hands the chunks to the bio thread (views
+    /// and large buffers) or frees them outside the lock. A `Chunk::View` drop closes its
+    /// registry slot and frees its orphans — up to the size of the list — so it must never
+    /// run on the event loop (FLUSHALL ASYNC, sink failure, `record_before_write` aborts):
+    /// dequeued views go to `lazyfree` and are dropped on the bio thread, which owns them
+    /// exclusively from here on. Large `Bytes`/`Moved` chunks go the same way; small ones
+    /// free inline. The over-cap token itself is cheap and drops on the caller.
     fn discard_queued(&self) {
         let chunks: Vec<Chunk> = self.lock_queue().chunks.drain(..).collect();
         for chunk in chunks {
             self.release(chunk.bytes());
-            if let Chunk::View { est, .. } = &chunk {
-                self.view_est.fetch_sub(*est, Ordering::Relaxed);
+            match chunk {
+                Chunk::View { record, est } => {
+                    self.view_est.fetch_sub(est, Ordering::Relaxed);
+                    crate::lazyfree::submit_view(record);
+                }
+                Chunk::Moved {
+                    header,
+                    value,
+                    slot,
+                } => {
+                    drop(slot);
+                    drop(header);
+                    if value.allocation_bytes() >= MOVE_MIN_BYTES {
+                        crate::lazyfree::submit_moved(value);
+                    } else {
+                        drop(value);
+                    }
+                }
+                Chunk::Bytes { data, slot } => {
+                    drop(slot);
+                    if data.len() >= MOVE_MIN_BYTES {
+                        crate::lazyfree::submit_buffer(data);
+                    } else {
+                        drop(data);
+                    }
+                }
             }
         }
     }
@@ -1730,6 +1759,8 @@ fn writer_format(
         .name("snapshot-writer".into())
         .spawn(move || {
             alloc_acct::set_thread_slot(WRITER_SLOT);
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::lazyfree::mark_writer_thread();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Reclaim stale temps and create this writer's temp under the live-set
                 // lock, before the first write. The lock is the same `LIVE_TEMPS` mutex

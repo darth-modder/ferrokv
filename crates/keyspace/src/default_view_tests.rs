@@ -1138,6 +1138,30 @@ fn lazyfree_unlink_large_list_while_writer_holds_view() {
     assert!(db.delete(b"big"));
     db.set_allow_async(false);
     assert!(!db.contains(b"big"), "the key must be gone on return");
+    // Deterministic cross-thread ordering: wait for the bio thread while the writer is
+    // still held, then assert the freed leaves orphaned into the open slot. Without this
+    // the writer resume races the bio free and a `B_SHARED` regression could slip
+    // through (the writer might only touch the leaf after the bio is done).
+    assert!(
+        crate::lazyfree::drain(std::time::Duration::from_secs(if cfg!(miri) {
+            600
+        } else {
+            60
+        })),
+        "bio thread did not drain while the writer was held"
+    );
+    assert!(
+        crate::lazyfree::wait_for_freed(
+            freed0,
+            1,
+            std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 })
+        ),
+        "bio thread did not free the unlinked list while the writer was held"
+    );
+    assert!(
+        qlist::orphan_bytes() > orphans0,
+        "the bio free must orphan the shared leaves into the held view"
+    );
     // Release the writer and drain both the snapshot and the bio thread.
     handle.test_hold_in_view(false);
     while db.snapshot_step() {}
@@ -1180,6 +1204,226 @@ fn lazyfree_unlink_large_list_while_writer_holds_view() {
     let (created, freed) = qlist::orphan_totals();
     assert_eq!(created - totals0.0, freed - totals0.1, "orphans leaked");
     assert!(created > totals0.0, "the drop made no orphan");
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Abort while a queued view holds ~1x list of orphans: the abort must hand the view to
+/// the bio thread instead of freeing its orphans on the event loop. The writer is held so
+/// the view stays queued (the writer cannot have taken it); `sync_views` delta 0 proves no
+/// view — and so no orphan — was freed on the calling thread, and `open_views` 0 plus the
+/// orphan/baseline checks prove everything was freed later on the bio thread.
+#[test]
+fn abort_queued_view_with_orphans_frees_on_bio_thread() {
+    let _serial = crate::lazyfree::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct ShutdownOnDrop;
+    impl Drop for ShutdownOnDrop {
+        fn drop(&mut self) {
+            crate::lazyfree::shutdown();
+        }
+    }
+    let _shutdown = ShutdownOnDrop;
+    #[cfg(not(miri))]
+    let _cfg = Config::set(-2, 0);
+    #[cfg(miri)]
+    let _cfg = Config::set(1, 0);
+    let (nodes, elem, clone_max) = if cfg!(miri) {
+        (70usize, 16usize, 256usize)
+    } else {
+        (70usize, 9000usize, 4096usize)
+    };
+    let orphans0 = qlist::orphan_bytes();
+    let totals0 = qlist::orphan_totals();
+    let buffer0 = category_bytes(Category::SnapshotBuffer);
+    let mut db = Db::new();
+    let items: Vec<Vec<u8>> = (0..nodes).map(|i| vec![(i % 251) as u8; elem]).collect();
+    push_all(&mut db, b"big", &items, End::Tail);
+    drop(items);
+    assert_eq!(db.encoding(b"big"), Some(Encoding::Quicklist));
+    let path = artifact("abort-queued-view-bio");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None).expect("writer");
+    // Hold the writer so the attached view stays queued instead of being taken.
+    handle.test_hold_writer(true);
+    db.start_snapshot_with_clone_max(sink, clone_max);
+    while db.snapshot_views_attached() == 0 && db.snapshot_step() {}
+    assert_eq!(
+        db.snapshot_views_attached(),
+        1,
+        "the traversal attached no view"
+    );
+    let open_views = db.snapshot_open_views_shared().expect("snapshot active");
+    assert_eq!(open_views.load(Ordering::Acquire), 1, "the view is live");
+    // Mutate the live list while the view is queued: unshare copies the shared leaves
+    // and the old ones become orphans of the queued slot (~1x the list).
+    for round in 0..20usize {
+        push_all(&mut db, b"big", &[vec![b'h'; 300]], End::Head);
+        let mut w = db.list_write(b"big").unwrap().unwrap();
+        let n = w.len() as i64;
+        w.replace_at_index((round as i64 * n) / 21, &vec![b'r'; 450])
+            .unwrap();
+        w.pop(End::Tail);
+        drop(w);
+    }
+    let orphans_queued = qlist::orphan_bytes();
+    assert!(
+        orphans_queued > orphans0,
+        "the storm made no orphan while the view was queued"
+    );
+    let sync0 = crate::lazyfree::sync_views();
+    // Abort with the writer still held: the queued view must go to the bio thread, so no
+    // view drop — and no orphan free — runs on this thread.
+    db.abort_snapshot();
+    assert_eq!(
+        crate::lazyfree::sync_views() - sync0,
+        0,
+        "the abort freed a queued view on the calling thread"
+    );
+    // Release the writer (it sees the abort and fails) and wait for the bio thread to
+    // close the slot: `open_views` falls only after the slot closes.
+    handle.test_hold_writer(false);
+    let started = std::time::Instant::now();
+    while open_views.load(Ordering::Acquire) != 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 }),
+            "the bio thread never closed the aborted view"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // Bounded join of the writer: it must observe the abort instead of hanging.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(handle.wait());
+    });
+    let outcome = rx
+        .recv_timeout(std::time::Duration::from_secs(if cfg!(miri) {
+            300
+        } else {
+            60
+        }))
+        .expect("the writer must return after the abort");
+    assert!(outcome.is_err(), "an aborted snapshot reports an error");
+    assert_eq!(
+        open_views.load(Ordering::Relaxed),
+        0,
+        "open_views reached 0"
+    );
+    let started = std::time::Instant::now();
+    while qlist::orphan_bytes() != orphans0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 }),
+            "orphan bytes did not return after the bio free"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
+    let (created, freed) = qlist::orphan_totals();
+    assert_eq!(created - totals0.0, freed - totals0.1, "orphans leaked");
+    assert!(created > totals0.0, "the queued view held no orphan");
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// FLUSHALL ASYNC with a writer-held view: the abort runs first (same path as the sync
+/// flush), the tables swap at once, and the bio thread frees both the tables and the
+/// aborted views. No crash, `open_views` 0, orphans back to baseline, frees settle.
+#[test]
+fn flush_async_with_writer_held_view_empties_and_frees_on_bio() {
+    let _serial = crate::lazyfree::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct ShutdownOnDrop;
+    impl Drop for ShutdownOnDrop {
+        fn drop(&mut self) {
+            crate::lazyfree::shutdown();
+        }
+    }
+    let _shutdown = ShutdownOnDrop;
+    #[cfg(not(miri))]
+    let _cfg = Config::set(-2, 0);
+    #[cfg(miri)]
+    let _cfg = Config::set(1, 0);
+    let (nodes, elem, clone_max) = if cfg!(miri) {
+        (70usize, 16usize, 256usize)
+    } else {
+        (70usize, 9000usize, 4096usize)
+    };
+    let orphans0 = qlist::orphan_bytes();
+    let totals0 = qlist::orphan_totals();
+    let buffer0 = category_bytes(Category::SnapshotBuffer);
+    let freed0 = crate::lazyfree::freed();
+    let mut db = Db::new();
+    let items: Vec<Vec<u8>> = (0..nodes).map(|i| vec![(i % 251) as u8; elem]).collect();
+    push_all(&mut db, b"big", &items, End::Tail);
+    drop(items);
+    db.set(b"s", b"v", None);
+    assert_eq!(db.encoding(b"big"), Some(Encoding::Quicklist));
+    let path = artifact("flush-async-view");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(2), None).expect("writer");
+    handle.test_hold_in_view(true);
+    db.start_snapshot_with_clone_max(sink, clone_max);
+    while db.snapshot_views_attached() == 0 && db.snapshot_step() {}
+    assert_eq!(
+        db.snapshot_views_attached(),
+        1,
+        "the traversal attached no view"
+    );
+    let open_views = db.snapshot_open_views_shared().expect("snapshot active");
+    let started = std::time::Instant::now();
+    while handle.test_view_estimate() == 0 || handle.written_bytes() < 64 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            "the writer never entered the view"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(open_views.load(Ordering::Acquire), 1, "the view is live");
+    // FLUSHALL ASYNC aborts the snapshot first, then swaps empty tables at once.
+    db.flush_async();
+    assert!(db.is_empty(), "the tables must be swapped on return");
+    assert!(!db.snapshot_views_pending(), "the abort took the snapshot");
+    // Release the writer and drain both the snapshot writer and the bio thread.
+    handle.test_hold_in_view(false);
+    let started = std::time::Instant::now();
+    while open_views.load(Ordering::Acquire) != 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 }),
+            "open_views never reached 0 after FLUSHALL ASYNC"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        crate::lazyfree::drain(std::time::Duration::from_secs(if cfg!(miri) {
+            600
+        } else {
+            60
+        })),
+        "bio thread did not drain"
+    );
+    assert!(
+        crate::lazyfree::wait_for_freed(
+            freed0,
+            2,
+            std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 })
+        ),
+        "bio thread did not free the flushed tables"
+    );
+    assert_eq!(
+        open_views.load(Ordering::Relaxed),
+        0,
+        "open_views reached 0"
+    );
+    assert_eq!(
+        qlist::orphan_bytes(),
+        orphans0,
+        "orphan bytes did not return"
+    );
+    assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
+    let (created, freed) = qlist::orphan_totals();
+    assert_eq!(created - totals0.0, freed - totals0.1, "orphans leaked");
     drop(db);
     let _ = std::fs::remove_file(&path);
 }

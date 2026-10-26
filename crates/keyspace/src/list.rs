@@ -198,8 +198,23 @@ pub(crate) struct ListView {
     /// Counts the open views of the owning snapshot. Declared LAST: fields drop in declaration
     /// order, so the count falls only after `slot` has closed its registry slot and freed its
     /// orphans, and no waiter for the count (the thread build's `abort_and_wait`, the
-    /// default build's `finish_snapshot` retry) proceeds while the slot is still live.
+    /// default build's `finish_snapshot` retry) proceeds while the slot is still live. The
+    /// bio thread may run this drop (see `lazyfree::submit_view`): `ViewSlot::drop` takes
+    /// only the view-registry mutex and writes the exclusively owned node bits/marked epoch,
+    /// and `_open` is an atomic decrement after the slot closes.
     _open: OpenGuard,
+}
+
+impl Drop for ListView {
+    fn drop(&mut self) {
+        // Test hook: a view dropped on the executor means its orphans were freed there.
+        // Writer-taken views drop on the writer and bio-routed ones on the bio thread;
+        // neither counts.
+        #[cfg(any(test, feature = "test-hooks"))]
+        if !crate::lazyfree::on_bio_thread() && !crate::lazyfree::on_writer_thread() {
+            crate::lazyfree::note_sync_view();
+        }
+    }
 }
 
 struct OpenGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
