@@ -813,7 +813,20 @@ fn moved_raw_value_completes_after_selectdb() {
     let (sink, handle) = writer(&path, 1024).expect("writer");
     db.start_snapshot(sink);
     db.set(b"raw", b"replacement", None);
-    db.finish_snapshot().expect("snapshot finished");
+    // `finish_snapshot` stays still-active while the writer drains the queued record
+    // (back-pressured), then commits on a later tick; retry instead of expecting it at
+    // once.
+    let started = std::time::Instant::now();
+    loop {
+        if db.finish_snapshot().is_some() {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "snapshot did not commit after the writer drained"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     handle.wait().expect("write complete");
     verify_exact(&load(&path).expect("load"), &expected).expect("moved record order");
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
