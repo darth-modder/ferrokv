@@ -619,18 +619,21 @@ impl Db {
             return;
         }
         // `record_raw` never parks: on `Busy` the executor waits with no sink lock held
-        // (the default build has no sink mutex) and retries; the loop below cannot
-        // deadlock a token holder that needs no lock to enqueue.
+        // (the default `DbSink` is `Rc<RefCell<...>>`, not a mutex, and its
+        // `wait_not_hard_blocked` clones the wait handle under a short borrow that is
+        // never held across the wait) and retries; the loop below cannot deadlock a
+        // token holder that needs no lock to enqueue.
         let mut abort = false;
         if let Some(s) = &mut self.snapshot
             && entry.version() < s.epoch
         {
             // `record_raw` never parks: on `Busy` (the over-cap slot is held) wait with
             // no sink lock held and retry. This runs on the executor without holding any
-            // sink mutex (the default build has none), so the wait cannot deadlock a
-            // token holder. Objects loop below; over-cap strings pre-wait before
-            // detaching (a `Busy` retry must never lose a moved SDS), so their single
-            // `record_raw` owns the slot on this single-producer thread.
+            // sink mutex or `RefCell` borrow (see `DbSink::wait_not_hard_blocked`), so
+            // the wait cannot deadlock a token holder. Objects loop below; over-cap
+            // strings pre-wait before detaching (a `Busy` retry must never lose a moved
+            // SDS), so their single `record_raw` owns the slot on this single-producer
+            // thread.
             use snapshot_stream::SinkRecord;
             // Peek the gate before detaching: moving the SDS out of the entry and then
             // hitting `Busy` would lose the pre-image on retry.

@@ -111,7 +111,10 @@ impl SnapshotSink for DbSink {
     }
     fn wait_not_hard_blocked(&self) -> bool {
         // Clone the wait handle under a short borrow, then park without holding the
-        // `RefCell` borrow: the writer releases the slot without it.
+        // `RefCell` borrow: the writer releases the slot without it. The borrow must
+        // never be held across the wait: the default sink is `Rc<RefCell<...>>`, and
+        // parking while borrowed would reintroduce the fix5 HIGH (a waiter holding the
+        // borrow while the slot releaser needs the sink).
         let handle = self.shared.borrow().hard_wait_handle();
         match handle {
             Some(h) => h.wait_not_hard_blocked(),
@@ -406,9 +409,9 @@ impl Server {
         while self.snapshot.is_some() {
             self.snapshot_tick(true);
             // The synchronous SAVE waits on background work (the writer draining views or
-            // an over-cap record, back-pressure lifting): yield instead of spinning at 100%.
+            // an over-cap record, back-pressure lifting): sleep instead of spinning at 100%.
             if self.snapshot_stalled() {
-                std::thread::yield_now();
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
         if self.rdb_last_bgsave_ok {
@@ -419,9 +422,9 @@ impl Server {
     }
 
     /// True while the running snapshot needs no executor-side work right now: traversal is
-    /// done, or the current database is hard-blocked, back-pressured or waiting on
-    /// writer-held views. The event loop (and the synchronous SAVE) then waits instead of
-    /// spinning.
+    /// done, or the current database is hard-blocked, back-pressured, scan-finished or
+    /// waiting on writer-held views. The event loop (and the synchronous SAVE) then waits
+    /// instead of spinning.
     fn snapshot_stalled(&mut self) -> bool {
         let (traversal_done, index) = match self.snapshot.as_ref() {
             Some(run) => (run.traversal_done, run.dbs.get(run.next_db).copied()),
@@ -436,7 +439,10 @@ impl Server {
         let Some(db) = self.store.db(index) else {
             return false;
         };
-        db.snapshot_hard_blocked() || db.snapshot_scan_finished() || db.snapshot_backpressured()
+        db.snapshot_hard_blocked()
+            || db.snapshot_scan_finished()
+            || db.snapshot_backpressured()
+            || db.snapshot_views_pending()
     }
 
     /// True once the running snapshot has been aborted (by a destructive command, a write
