@@ -1589,6 +1589,20 @@ impl Db {
             .as_ref()
             .is_some_and(|s| s.open_views.load(Ordering::Acquire) != 0)
     }
+    /// Open writer-held views of the running snapshot (tests): the count `finish_snapshot`
+    /// polls before committing.
+    pub fn snapshot_open_views(&self) -> usize {
+        self.snapshot
+            .as_ref()
+            .map_or(0, |s| s.open_views.load(Ordering::Acquire))
+    }
+    /// The shared open-view count, still observable after `abort_snapshot`/`flush` took the
+    /// snapshot (tests): queued and writer-held views keep the `Arc` alive until their slots
+    /// close, so polling it (bounded) proves the count reaches 0 instead of asserting
+    /// through the now-missing `Db::snapshot`.
+    pub fn snapshot_open_views_shared(&self) -> Option<Arc<AtomicUsize>> {
+        self.snapshot.as_ref().map(|s| Arc::clone(&s.open_views))
+    }
     /// Spine views attached so far in this snapshot (tests).
     pub fn snapshot_views_attached(&self) -> usize {
         self.snapshot.as_ref().map_or(0, |s| s.views_attached)

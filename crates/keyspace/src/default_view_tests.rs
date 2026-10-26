@@ -195,7 +195,9 @@ fn finish_with_writer(db: &mut Db) {
 
 /// The executor mutates the list (unshare plus orphan) while the writer streams its view: the
 /// dump holds the pre-image, the peak buffered memory stays bounded (no whole-value buffer),
-/// and every slot and orphan is gone at the end.
+/// and every slot and orphan is gone at the end. The writer is held inside the view while the
+/// storm runs, so the overlap is forced: the dump can only match the pre-image when the
+/// mark/unshare protocol kept every shared leaf alive.
 #[test]
 fn miri_two_thread_executor_mutates_while_writer_streams_view() {
     let _cfg = Config::set(-2, 0);
@@ -226,6 +228,9 @@ fn miri_two_thread_executor_mutates_while_writer_streams_view() {
     let path = artifact("default-two-thread");
     let (sink, handle) =
         writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None).expect("writer");
+    // Hold the writer inside the view: it streams the first piece, then waits, so the
+    // storm below provably overlaps the live view instead of racing it.
+    handle.test_hold_in_view(true);
     db.start_snapshot_with_clone_max(sink, clone_max);
     // The traversal attaches the view; the writer starts streaming it.
     while db.snapshot_views_attached() == 0 && db.snapshot_step() {}
@@ -235,7 +240,25 @@ fn miri_two_thread_executor_mutates_while_writer_streams_view() {
         "the traversal attached no view"
     );
     assert!(db.snapshot_views_pending());
-    // The storm mutates the live list while the writer reads the spine copy.
+    // The writer is provably inside the view once the estimate is queued and the head is
+    // out; the open-view count stays live through the shared counter.
+    let open_views = db
+        .snapshot_open_views_shared()
+        .expect("the snapshot is active");
+    let started = std::time::Instant::now();
+    while handle.test_view_estimate() == 0 || handle.written_bytes() < 64 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            "the writer never entered the view"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        open_views.load(Ordering::Acquire),
+        1,
+        "the view is live while the storm runs"
+    );
+    // The storm mutates the live list while the writer holds the spine copy.
     for round in 0..20usize {
         push_all(&mut db, b"big", &[vec![b'h'; 300]], End::Head);
         let mut w = db.list_write(b"big").unwrap().unwrap();
@@ -246,6 +269,8 @@ fn miri_two_thread_executor_mutates_while_writer_streams_view() {
         drop(w);
     }
     assert_eq!(db.snapshot_views_attached(), 1, "exactly one view");
+    // Release the writer, then drain: the dump must equal the pre-image recorded above.
+    handle.test_hold_in_view(false);
     while db.snapshot_step() {}
     finish_with_writer(&mut db);
     assert!(
@@ -254,6 +279,11 @@ fn miri_two_thread_executor_mutates_while_writer_streams_view() {
     );
     let peak_memory = handle.peak_memory_bytes();
     handle.wait().expect("the dump commits");
+    assert_eq!(
+        open_views.load(Ordering::Relaxed),
+        0,
+        "open_views reached 0"
+    );
     assert!(
         peak_memory < 4 << 20,
         "peak buffered memory {peak_memory} B: the record was buffered, not streamed"
