@@ -1908,6 +1908,7 @@ impl Server {
             Err(()) => wrong(),
             Ok(v) => {
                 if v.is_some() {
+                    // port of valkey-9.1.2 t_string.c:getdelCommand (`dbSyncDelete`).
                     self.store.db(db).unwrap().delete(&a[1]);
                     self.key_changed(db, &a[1], &[notify::DEL], || {
                         vec![b"DEL".to_vec(), a[1].clone()]

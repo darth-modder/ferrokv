@@ -19,6 +19,12 @@
 //! the list object. The snapshot reader never reads the live list, only its spine copy and
 //! the slot's orphans; the registry lookup/push is mutex-protected. `Quicklist::drop` marks
 //! the list first (the backstop) and orphans shared leaves instead of freeing them.
+//!
+//! Shutdown: the worker is never joined on server exit; the queue is abandoned. That is
+//! sound because every job owns its entries/tables exclusively (nothing else references
+//! them) and the counters are atomics: pending jobs simply never run and the OS reclaims
+//! their memory, exactly as an orderly drain would leave nothing reachable. Tests join the
+//! worker through the test-only `shutdown` so Miri sees no leaked thread.
 
 use crate::entry::EntryPtr;
 use crate::table::HashTable;
