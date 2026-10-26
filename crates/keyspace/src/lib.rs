@@ -1327,6 +1327,11 @@ impl Db {
     /// above it are attached as writer-streamed spine views (ADR-0008 step 4).
     pub fn start_snapshot_with_clone_max(&mut self, sink: Box<dyn SnapshotSink>, clone_max: usize) {
         assert!(self.snapshot.is_none());
+        // A new snapshot begins: restart the orphan high-water mark (INFO
+        // `snapshot_orphan_bytes_peak`), as the thread build does in
+        // `ThreadControl::with_options`. Done here so every default-build run,
+        // however it was started, measures only its own orphans.
+        encodings::quicklist::reset_orphan_bytes_peak();
         // A legacy snapshot mutates versions with plain stores and detaches raw values,
         // which would race a traversal thread.
         #[cfg(feature = "snapshot-thread")]

@@ -278,6 +278,64 @@ fn miri_two_thread_executor_mutates_while_writer_streams_view() {
     std::fs::remove_file(path).expect("remove dump");
 }
 
+/// A new snapshot restarts the orphan high-water mark: two snapshots in a row, the
+/// second (with no orphans of its own) must observe a reset peak, not the first run's.
+#[test]
+fn snapshot_orphan_peak_resets_on_each_snapshot() {
+    let _cfg = Config::set(-2, 0);
+    let mut db = Db::new();
+    big_list(&mut db, b"big", 15, 200);
+    // First snapshot: attach the view, then mutate the live list so unshare builds
+    // orphans and the peak rises above the resting baseline.
+    let path1 = artifact("peak-reset-1");
+    let (sink1, handle1) =
+        writer_rdb_with_cap(&path1, 8 << 20, 512 << 20, counts_for(1), None).expect("writer");
+    db.start_snapshot_with_clone_max(sink1, 4096);
+    while db.snapshot_views_attached() == 0 && db.snapshot_step() {}
+    assert_eq!(db.snapshot_views_attached(), 1);
+    // Mutate nodes that predate the attach (spread across the list, as the race test
+    // does): unshare copies the marked leaves and the old ones become slot orphans.
+    // Pushing only at the head would touch fresh private nodes and orphan nothing.
+    for round in 0..10usize {
+        push_all(&mut db, b"big", &[vec![b'h'; 300]], End::Head);
+        let mut w = db.list_write(b"big").unwrap().unwrap();
+        let n = w.len() as i64;
+        w.replace_at_index((round as i64 * n) / 11, &vec![b'r'; 450])
+            .unwrap();
+        w.pop(End::Tail);
+        drop(w);
+    }
+    while db.snapshot_step() {}
+    finish_with_writer(&mut db);
+    handle1.wait().expect("the dump commits");
+    let peak1 = qlist::orphan_bytes_peak();
+    assert!(
+        peak1 > qlist::orphan_bytes(),
+        "the first snapshot made no orphan (peak {peak1})"
+    );
+    std::fs::remove_file(path1).expect("remove dump");
+    // Second snapshot on a small keyspace: the peak restarts at the current value.
+    db.set(b"tiny", b"v", None);
+    assert!(db.delete(b"big"));
+    let path2 = artifact("peak-reset-2");
+    let (sink2, handle2) =
+        writer_rdb_with_cap(&path2, 8 << 20, 512 << 20, counts_for(1), None).expect("writer");
+    db.start_snapshot_with_clone_max(sink2, 4096);
+    assert_eq!(
+        qlist::orphan_bytes_peak(),
+        qlist::orphan_bytes(),
+        "the peak must reset when the second snapshot begins"
+    );
+    while db.snapshot_step() {}
+    finish_with_writer(&mut db);
+    handle2.wait().expect("the dump commits");
+    assert!(
+        qlist::orphan_bytes_peak() <= peak1,
+        "the second run must not inherit the first run's peak"
+    );
+    std::fs::remove_file(path2).expect("remove dump");
+}
+
 /// A fixture for the abort tests: a large list, a real writer held inside the next view,
 /// and a snapshot whose traversal attached it.
 struct HeldView {

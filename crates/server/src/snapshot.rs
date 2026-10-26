@@ -241,6 +241,11 @@ impl Server {
         {
             let (sink, handle) =
                 writer_rdb(path, 8 * 1024 * 1024, counts, self.snapshot_writer_cpu)?;
+            // A new snapshot begins: restart the orphan high-water mark once per BGSAVE
+            // run, before the DB loop (the thread build does the same in
+            // `ThreadControl::with_options`; `start_snapshot_with_clone_max` repeats it
+            // per DB, which is idempotent before any view is attached).
+            encodings::quicklist::reset_orphan_bytes_peak();
             let shared = Rc::new(RefCell::new(sink));
             let cancelled = Rc::new(Cell::new(false));
             // Large quicklists ride writer-streamed views (ADR-0008 step 4) above this
