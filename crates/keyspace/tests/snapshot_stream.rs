@@ -3,8 +3,8 @@ use alloc_acct::{Category, category_bytes};
 use keyspace::snapshot_stream::Acquire;
 use keyspace::snapshot_stream::{
     ExpectedState, crc64, crc64_bytewise, load, rdb_length, sweep_stale_temp_files,
-    test_create_temp_exclusive, test_next_temp_path, verify_exact, writer, writer_rdb,
-    writer_rdb_with_cap, writer_with_cap,
+    test_create_temp_exclusive, test_next_temp_path, test_reset_sync_fs_ops, test_sync_fs_ops,
+    verify_exact, writer, writer_rdb, writer_rdb_with_cap, writer_with_cap,
 };
 use keyspace::{Db, KvStore, Record, ResizePolicy, SnapshotSink, StreamedRecord, ValueRef};
 use proptest::prelude::*;
@@ -2623,4 +2623,184 @@ fn failed_sink_with_free_slot_reports_failed_not_busy() {
     assert!(handle.wait().is_err(), "injected writer failure");
     assert_eq!(category_bytes(Category::SnapshotBuffer), before);
     let _ = std::fs::remove_file(path);
+}
+
+// Fix2 (scheme C): BGSAVE must do no filesystem work on the calling thread. Fresh temp
+// folders only; every path below is removed by its own test.
+fn fix2_fresh_dir(name: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "ferrokv-fix2-{name}-{}-{n}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("fresh temp dir");
+    dir
+}
+
+fn fix2_temp_names(path: &Path) -> Vec<PathBuf> {
+    let stem = path
+        .file_name()
+        .expect("file name")
+        .to_string_lossy()
+        .into_owned();
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    std::fs::read_dir(parent)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name().is_some_and(|n| {
+                        let n = n.to_string_lossy().into_owned();
+                        n.starts_with(&stem) && n.contains(".tmp-")
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The synchronous part of `writer()` performs no filesystem calls: the stale-temp
+/// reclaim and the exclusive temp create run in the writer thread before its first
+/// write. Fails if the caller thread issued even one fs op.
+#[test]
+fn fix2_writer_sync_path_performs_no_fs_calls() {
+    let _guard = serial();
+    let dir = fix2_fresh_dir("nofs");
+    let path = dir.join("dump.rdb");
+    test_reset_sync_fs_ops();
+    let (mut sink, handle) = writer(&path, 1024).expect("writer stays sync-Ok");
+    assert_eq!(
+        test_sync_fs_ops(),
+        0,
+        "writer() must do no fs on the calling thread"
+    );
+    test_reset_sync_fs_ops();
+    let mut counts = [(0usize, 0usize); 16];
+    counts[0] = (1, 0);
+    let (mut rdb_sink, rdb_handle) =
+        writer_rdb(&path, 1024, counts, None).expect("rdb writer stays sync-Ok");
+    assert_eq!(
+        test_sync_fs_ops(),
+        0,
+        "writer_rdb() must do no fs on the calling thread"
+    );
+    sink.record(Record {
+        db: 0,
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+        expire: None,
+    });
+    sink.finish(true);
+    handle.wait().expect("kss writer commits");
+    rdb_sink.record(Record {
+        db: 0,
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+        expire: None,
+    });
+    rdb_sink.finish(true);
+    rdb_handle.wait().expect("rdb writer commits");
+    assert!(fix2_temp_names(&path).is_empty(), "no temp left behind");
+    std::fs::remove_file(&path).ok();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A temp-create failure is reported asynchronously: `writer()` still succeeds
+/// synchronously and the error surfaces in `wait()`, like Valkey's failed child.
+#[test]
+fn fix2_writer_temp_create_failure_is_async() {
+    let _guard = serial();
+    let dir = fix2_fresh_dir("asyncfail");
+    // The parent directory does not exist, so the exclusive create fails with NotFound
+    // in the writer thread, never on the caller.
+    let path = dir.join("no-such-dir").join("dump.rdb");
+    test_reset_sync_fs_ops();
+    let (mut sink, handle) = writer(&path, 1024)
+        .expect("temp-create failure must not fail synchronously");
+    assert_eq!(
+        test_sync_fs_ops(),
+        0,
+        "no fs on the calling thread even when the create will fail"
+    );
+    sink.record(Record {
+        db: 0,
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+        expire: None,
+    });
+    sink.finish(true);
+    let error = handle.wait().expect_err("missing parent must fail asynchronously");
+    assert!(
+        !path.exists(),
+        "no partial dump at the destination: {error}"
+    );
+    assert!(fix2_temp_names(&path).is_empty(), "no temp left behind");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A concurrent writer is never swept: while writer A's temp exists on disk, creating
+/// writer B (whose thread sweeps before its own first write) must leave A's temp alone,
+/// and both writers then commit.
+#[test]
+fn fix2_concurrent_writer_is_never_swept() {
+    let _guard = serial();
+    let dir = fix2_fresh_dir("nosweep");
+    let path = dir.join("dump.rdb");
+    let (mut sink_a, handle_a) = writer(&path, 1024).expect("writer A");
+    // Wait (bounded) until A's writer thread has created its temp on disk.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let temp_a = loop {
+        let temps = fix2_temp_names(&path);
+        if let Some(first) = temps.into_iter().next() {
+            break first;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "writer A never created its temp"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(temp_a.exists(), "writer A's temp is on disk");
+    let (mut sink_b, handle_b) = writer(&path, 1024).expect("writer B");
+    // Wait (bounded) until B's writer thread has created its own temp: B's sweep ran
+    // before that create, so A's temp must have survived it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let temps = fix2_temp_names(&path);
+        if temps.len() >= 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "writer B never created its temp"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        temp_a.exists(),
+        "writer B's sweep must not delete writer A's live temp"
+    );
+    for (sink, key) in [(&mut sink_a, b"a".as_slice()), (&mut sink_b, b"b".as_slice())] {
+        sink.record(Record {
+            db: 0,
+            key: key.to_vec(),
+            value: b"v".to_vec(),
+            expire: None,
+        });
+        sink.finish(true);
+    }
+    handle_a.wait().expect("writer A commits");
+    handle_b.wait().expect("writer B commits");
+    assert!(fix2_temp_names(&path).is_empty(), "no temp left behind");
+    let records = load(&path).expect("destination is a complete dump");
+    assert_eq!(records.len(), 1, "last writer wins with one record");
+    std::fs::remove_file(&path).ok();
+    std::fs::remove_dir_all(&dir).ok();
 }

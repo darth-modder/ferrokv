@@ -1041,3 +1041,131 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 }
+
+/// Fix2 (both builds): BGSAVE does no filesystem work on the event loop. Fresh temp
+/// folders only; every directory below is removed by its own test.
+#[cfg(test)]
+mod fix2_bgsave_fs_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "ferrokv-fix2-srv-{name}-{}-{n}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("fresh temp dir");
+        dir
+    }
+
+    fn run_bgsave_to_end(server: &mut Server) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while server.snapshot.is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "BGSAVE did not finish (bounded wait)"
+            );
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+    }
+
+    /// The synchronous part of `start_bgsave` performs no filesystem calls and the
+    /// thread spawn plus CPU-pinning setup is trivially cheap. The `Instant` here is
+    /// the test-only timer for `snapshot_thread::spawn` and the writer-thread spawn:
+    /// both spawns (and the pinning option they carry into the new threads) happen
+    /// before the reply, and the 1 s bound is two orders of magnitude above a spawn
+    /// (~0.1 ms) yet far below the 35-1485 ms BGSAVE-reply stalls this fix removes.
+    #[test]
+    fn bgsave_sync_path_does_no_fs_and_spawns_quickly() {
+        let mut server = Server::new();
+        let dir = fresh_dir("nofs");
+        server.snapshot_dir = dir.clone();
+        server.store.db(0).expect("db").set(b"k", b"v", None);
+        keyspace::snapshot_stream::test_reset_sync_fs_ops();
+        let started = Instant::now();
+        server.start_bgsave().expect("start_bgsave stays sync-Ok");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            keyspace::snapshot_stream::test_sync_fs_ops(),
+            0,
+            "start_bgsave must do no fs on the event loop (both builds)"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "spawn + pinning setup must be trivially cheap, took {elapsed:?}"
+        );
+        run_bgsave_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "BGSAVE commits");
+        assert!(
+            server
+                .info_persistence()
+                .contains("rdb_last_bgsave_status:ok\r\n"),
+            "status ok"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A temp-create failure never fails the BGSAVE reply: `start_bgsave` (and
+    /// `bgsave_command`) succeed synchronously and the failure surfaces
+    /// asynchronously as `rdb_last_bgsave_status:err` plus the warning log, like
+    /// Valkey's failed child. Synchronous SAVE keeps its synchronous error.
+    #[test]
+    fn bgsave_temp_create_failure_is_async_with_err_status() {
+        let mut server = Server::new();
+        let base = fresh_dir("asyncfail");
+        // The parent directory does not exist, so the writer thread's exclusive
+        // create fails with NotFound long after the reply was sent.
+        server.snapshot_dir = base.join("no-such-dir");
+        server.store.db(0).expect("db").set(b"k", b"v", None);
+        let reply = server.bgsave_command(&[b"BGSAVE".to_vec()]);
+        assert_eq!(
+            reply, b"+Background saving started\r\n".to_vec(),
+            "the BGSAVE reply stays started even when the temp create will fail"
+        );
+        run_bgsave_to_end(&mut server);
+        assert!(!server.rdb_last_bgsave_ok, "failed save reports err");
+        assert!(
+            server
+                .info_persistence()
+                .contains("rdb_last_bgsave_status:err\r\n"),
+            "INFO reports rdb_last_bgsave_status:err"
+        );
+        let detail = server.rdb_last_bgsave_error.clone().unwrap_or_default();
+        assert!(
+            !detail.is_empty(),
+            "the async failure carries the writer error for the warning log"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Synchronous SAVE on the same unwritable layout fails synchronously (it joins
+    /// the failed writer before returning).
+    #[test]
+    fn save_with_unwritable_dir_fails_synchronously() {
+        let mut server = Server::new();
+        let base = fresh_dir("savesync");
+        server.snapshot_dir = base.join("no-such-dir");
+        server.store.db(0).expect("db").set(b"k", b"v", None);
+        let error = server.save_rdb().expect_err("SAVE must fail");
+        assert_eq!(error.to_string(), "RDB save failed");
+        assert!(!server.rdb_last_bgsave_ok, "failed save reports err");
+        assert!(
+            server
+                .info_persistence()
+                .contains("rdb_last_bgsave_status:err\r\n"),
+            "INFO reports rdb_last_bgsave_status:err"
+        );
+        assert!(
+            server.rdb_last_bgsave_error.is_some_and(|m| !m.is_empty()),
+            "the warning log detail is stored"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+}
