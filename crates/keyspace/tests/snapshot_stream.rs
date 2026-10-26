@@ -77,14 +77,21 @@ const BIG_FILL: usize = 2000;
 #[cfg(not(miri))]
 const BIG_FILL: usize = 9000;
 
-fn push_big_list(db: &mut Db, key: &[u8]) {
-    let mut w = db.list_create(key);
-    w.try_convert_growing(25 * BIG_FILL, 25);
-    for _ in 0..25 {
-        w.push(keyspace::list::End::Tail, &vec![b'x'; BIG_FILL])
-            .expect("push");
-    }
-    drop(w);
+// Big-string construction for the whole-record over-cap gate tests: each string must stay
+// well over the 16 KiB hard cap. Since ADR-0008 step 4, large quicklists stream through
+// writer-held views and never touch the over-cap slot, so these tests use incompressible
+// strings (an LZF-friendly pattern would encode small and never trip the gate).
+fn push_big_string(db: &mut Db, key: &[u8]) {
+    let mut x = 0x9e37_79b9u32.wrapping_add((key.len() as u32).wrapping_mul(0x85eb_ca6b));
+    let bytes: Vec<u8> = (0..25 * BIG_FILL)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x % 251) as u8
+        })
+        .collect();
+    db.set(key, &bytes, None);
 }
 
 #[test]
@@ -1820,7 +1827,7 @@ fn three_over_cap_records_commit_via_production_gates() {
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     for key in [b"big1".as_slice(), b"big2".as_slice(), b"big3".as_slice()] {
-        push_big_list(&mut db, key);
+        push_big_string(&mut db, key);
     }
     let mut counts = [(0, 0); 16];
     counts[0] = (3, 0);
@@ -1924,7 +1931,7 @@ fn hard_gate_blocks_due_slice_without_encoding() {
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     for key in [b"big1".as_slice(), b"big2".as_slice()] {
-        push_big_list(&mut db, key);
+        push_big_string(&mut db, key);
     }
     let mut counts = [(0, 0); 16];
     counts[0] = (2, 0);
@@ -2281,7 +2288,7 @@ fn small_chunks_still_trip_the_cap_next_to_a_big_record() {
 }
 
 /// An over-cap record on the production RDB admission path (Db record_raw of two large
-/// quicklist objects through record_encoded): the first is admitted alone and the second
+/// strings through record_encoded; large lists stream via views since step 4): the first is admitted alone and the second
 /// waits for the writer to release the slot, so both commit and accumulation stays bounded
 /// to one over-cap record (red: both were admitted before the one-in-flight bound; the
 /// interim fix failed the second instead of waiting for it).
@@ -2291,12 +2298,7 @@ fn production_rdb_admission_bounds_over_cap_records() {
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     for key in [b"big1".as_slice(), b"big2".as_slice()] {
-        push_big_list(&mut db, key);
-        assert_eq!(
-            db.encoding(key),
-            Some(keyspace::Encoding::Quicklist),
-            "the value must take the object record path"
-        );
+        push_big_string(&mut db, key);
     }
     let mut counts = [(0, 0); 16];
     counts[0] = (2, 0);
@@ -2401,7 +2403,7 @@ fn finish_snapshot_with_last_record_over_cap_returns_promptly() {
     let _guard = serial();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
-    push_big_list(&mut db, b"big");
+    push_big_string(&mut db, b"big");
     let mut counts = [(0, 0); 16];
     counts[0] = (1, 0);
     let path = artifact_path("finish-prompt");
