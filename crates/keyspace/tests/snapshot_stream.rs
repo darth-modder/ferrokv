@@ -1591,12 +1591,10 @@ fn an_abort_stops_the_writer_between_pieces_and_drops_every_view() {
     wait_until("the writer is inside the first record", || {
         emitted.load(Ordering::SeqCst) == 1
     });
-    sink.finish(false); // the queued view is dropped here; the writer holds the other
-    assert_eq!(
-        drops.load(Ordering::SeqCst),
-        1,
-        "the queued view was dropped by the abort"
-    );
+    sink.finish(false); // the queued view goes to the bio thread; the writer holds the other
+    wait_until("the bio thread dropped the queued view", || {
+        drops.load(Ordering::SeqCst) == 1
+    });
     gate.store(true, Ordering::Release);
     assert!(
         handle.wait().is_err(),
@@ -1672,7 +1670,9 @@ fn an_aborted_view_writes_no_head_and_leaves_no_temp() {
         written, empty_written,
         "an aborted view must not write even its head"
     );
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    wait_until("the bio thread dropped the aborted view", || {
+        drops.load(Ordering::SeqCst) == 1
+    });
     assert!(!path.exists(), "nothing was committed");
     assert!(!temp_leftovers(&path), "temporary file cleaned up");
     let _ = std::fs::remove_file(&path);
