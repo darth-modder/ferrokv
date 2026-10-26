@@ -943,6 +943,10 @@ impl EntryPtr {
     /// # Safety
     /// Caller must remove every non-owning table reference first.
     pub unsafe fn destroy(self) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if !crate::lazyfree::on_bio_thread() {
+            crate::lazyfree::note_sync_free();
+        }
         let layout =
             Layout::from_size_align(self.size() + self.state_bytes(), 8).expect("entry layout");
         if !self.is_string() {

@@ -1066,3 +1066,120 @@ fn digest_under_a_write_storm_matches_the_pre_image() {
     let _ = std::fs::remove_dir_all(&v1dir);
     let _ = std::fs::remove_dir_all(&v2dir);
 }
+
+/// UNLINK of a large list while the writer holds its view: the unlink returns at once (the
+/// value goes to the bio thread), the dump still holds the pre-image, and every slot and
+/// orphan is gone at the end (`open_views` 0, orphans back to baseline, one `lazyfreed`).
+#[test]
+fn lazyfree_unlink_large_list_while_writer_holds_view() {
+    let _serial = crate::lazyfree::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct ShutdownOnDrop;
+    impl Drop for ShutdownOnDrop {
+        fn drop(&mut self) {
+            crate::lazyfree::shutdown();
+        }
+    }
+    let _shutdown = ShutdownOnDrop;
+    #[cfg(not(miri))]
+    let _cfg = Config::set(-2, 0);
+    #[cfg(miri)]
+    let _cfg = Config::set(1, 0);
+    let (nodes, elem, clone_max) = if cfg!(miri) {
+        // 70 nodes of tiny elements (fill 1 above), still over the lazyfree threshold.
+        (70usize, 16usize, 256usize)
+    } else {
+        (70usize, 9000usize, 4096usize)
+    };
+    let orphans0 = qlist::orphan_bytes();
+    let totals0 = qlist::orphan_totals();
+    let freed0 = crate::lazyfree::freed();
+    let mut db = Db::new();
+    let items: Vec<Vec<u8>> = (0..nodes).map(|i| vec![(i % 251) as u8; elem]).collect();
+    push_all(&mut db, b"big", &items, End::Tail);
+    drop(items);
+    assert_eq!(db.encoding(b"big"), Some(Encoding::Quicklist));
+    assert!(
+        db.free_effort_of(b"big").expect("list") > crate::lazyfree::LAZYFREE_THRESHOLD,
+        "the list must be over the lazyfree threshold"
+    );
+    let expected =
+        snapshot_stream::encode_object_record(BlobFormat::Rdb, b"big", None, &mut |out| {
+            db.object(b"big").unwrap().rdb_save(out)
+        });
+    assert!(
+        expected.len() > clone_max,
+        "the record must take the view path"
+    );
+    let path = artifact("lazyfree-unlink-view");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None).expect("writer");
+    handle.test_hold_in_view(true);
+    db.start_snapshot_with_clone_max(sink, clone_max);
+    while db.snapshot_views_attached() == 0 && db.snapshot_step() {}
+    assert_eq!(
+        db.snapshot_views_attached(),
+        1,
+        "the traversal attached no view"
+    );
+    let open_views = db.snapshot_open_views_shared().expect("snapshot active");
+    let started = std::time::Instant::now();
+    while handle.test_view_estimate() == 0 || handle.written_bytes() < 64 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            "the writer never entered the view"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(open_views.load(Ordering::Acquire), 1, "the view is live");
+    // UNLINK while the view is open: unlinked at once, freed on the bio thread.
+    db.set_allow_async(true);
+    assert!(db.delete(b"big"));
+    db.set_allow_async(false);
+    assert!(!db.contains(b"big"), "the key must be gone on return");
+    // Release the writer and drain both the snapshot and the bio thread.
+    handle.test_hold_in_view(false);
+    while db.snapshot_step() {}
+    finish_with_writer(&mut db);
+    assert!(
+        crate::lazyfree::drain(std::time::Duration::from_secs(if cfg!(miri) {
+            600
+        } else {
+            60
+        })),
+        "bio thread did not drain"
+    );
+    assert!(
+        crate::lazyfree::wait_for_freed(
+            freed0,
+            1,
+            std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 })
+        ),
+        "bio thread did not free the unlinked list"
+    );
+    assert!(!db.snapshot_views_pending());
+    handle.wait().expect("the dump commits");
+    let bytes = std::fs::read(&path).expect("dump");
+    assert!(
+        bytes
+            .windows(expected.len())
+            .any(|w| w == expected.as_slice()),
+        "the streamed record equals the pre-image record"
+    );
+    assert_eq!(
+        open_views.load(Ordering::Relaxed),
+        0,
+        "open_views reached 0"
+    );
+    assert_eq!(
+        qlist::orphan_bytes(),
+        orphans0,
+        "orphan bytes did not return"
+    );
+    let (created, freed) = qlist::orphan_totals();
+    assert_eq!(created - totals0.0, freed - totals0.1, "orphans leaked");
+    assert!(created > totals0.0, "the drop made no orphan");
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}

@@ -668,3 +668,59 @@ mod proptest_lists {
         }
     }
 }
+
+/// Under a thread snapshot a delete retires to the reader instead of the bio thread: the
+/// `allow_async` hint is ignored (the reader already frees off the executor), the dump
+/// still holds the pre-image, and the bio counters do not move.
+#[test]
+fn delete_large_list_while_thread_snapshot_open_retires_to_reader() {
+    let _serial = crate::lazyfree::SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    #[cfg(miri)]
+    let _cfg = Config::set(1, 0);
+    let elem = if cfg!(miri) { 16 } else { 9000 };
+    let mut db = Db::new();
+    let items: Vec<Vec<u8>> = (0..70).map(|i| vec![(i % 251) as u8; elem]).collect();
+    push_all(&mut db, b"big", &items, End::Tail);
+    drop(items);
+    assert_eq!(db.encoding(b"big"), Some(Encoding::Quicklist));
+    assert!(
+        db.free_effort_of(b"big").expect("list") > crate::lazyfree::LAZYFREE_THRESHOLD,
+        "the list must be over the lazyfree threshold"
+    );
+    let pre = body_of(&mut db, b"big");
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let control = snapshot_thread::ThreadControl::new(Box::new(Records(records.clone())));
+    let view = db.start_thread_snapshot(control.clone());
+    let reader = snapshot_thread::spawn(vec![view], control, None).unwrap();
+    let (pending0, freed0) = (crate::lazyfree::pending(), crate::lazyfree::freed());
+    db.set_allow_async(true);
+    assert!(db.delete(b"big"));
+    db.set_allow_async(false);
+    assert!(!db.contains(b"big"), "the key must be gone on return");
+    assert_eq!(
+        crate::lazyfree::pending() - pending0,
+        0,
+        "a delete under a thread snapshot retires to the reader, never the bio thread"
+    );
+    while !reader.is_scan_done() {
+        std::thread::yield_now();
+    }
+    db.end_thread_snapshot();
+    reader.stop();
+    reader.join().unwrap();
+    let got = records.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "the dump holds exactly the pre-image");
+    assert_eq!(got[0].key, b"big");
+    assert_eq!(got[0].value, pre, "the dump holds the pre-image value");
+    assert_eq!(db.memory().version_metadata, 0);
+    assert_eq!(
+        (
+            crate::lazyfree::pending(),
+            crate::lazyfree::freed() - freed0
+        ),
+        (pending0, 0),
+        "the bio thread freed nothing for a retired delete"
+    );
+}

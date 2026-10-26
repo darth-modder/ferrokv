@@ -215,6 +215,16 @@ pub(crate) fn is_quicklist(ty: ObjType, enc: Encoding) -> bool {
     ty == ObjType::List && enc == Encoding::Quicklist
 }
 
+/// The node count of the quicklist at `value` (the `ql->len` term of
+/// `lazyfreeGetFreeEffort`).
+///
+/// # Safety
+/// `value` is a live quicklist header; the count is a read-only load.
+pub(crate) unsafe fn quicklist_node_count(value: NonNull<u8>) -> usize {
+    // SAFETY: by the contract; `node_count` only reads the header.
+    unsafe { Quicklist::borrow_raw(value.as_ptr()).node_count() }
+}
+
 /// Copies the spine of the quicklist at `value`, opens a slot and stores its tag in the list.
 ///
 /// # Safety

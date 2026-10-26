@@ -1,6 +1,7 @@
 #[cfg(all(test, not(feature = "snapshot-thread")))]
 mod default_view_tests;
 mod entry;
+pub mod lazyfree;
 pub mod list;
 #[cfg(all(test, feature = "snapshot-thread"))]
 mod list_snapshot_tests;
@@ -297,6 +298,12 @@ pub struct Db {
     #[cfg(feature = "snapshot-thread")]
     last_control: Option<std::sync::Weak<snapshot_thread::ThreadControl>>,
     entry_bytes: usize,
+    /// Whether the next frees may go to the bio thread. The executor sets this from the
+    /// `lazyfree-lazy-*` config that owns each site (user-del for DEL, server-del for
+    /// overwrites, expire for expiry) before the call and resets it after; the default is
+    /// synchronous. UNLINK sets it unconditionally. Single-threaded executor only: the bio
+    /// thread never touches a Db.
+    allow_async: bool,
 }
 
 impl Db {
@@ -316,7 +323,19 @@ impl Db {
             #[cfg(feature = "snapshot-thread")]
             last_control: None,
             entry_bytes: 0,
+            allow_async: false,
         }
+    }
+    /// Sets the async-free hint for the next mutating calls (see the field docs). The
+    /// executor sets this from the owning `lazyfree-lazy-*` config per site.
+    pub fn set_allow_async(&mut self, allow: bool) {
+        self.allow_async = allow;
+    }
+    /// The free effort of the value at `key` (`None` for a missing key): the
+    /// `lazyfreeGetFreeEffort` rule the async decision uses. Test hook.
+    #[cfg(test)]
+    pub(crate) fn free_effort_of(&mut self, key: &[u8]) -> Option<usize> {
+        self.keys.get(key).map(lazyfree::free_effort)
     }
     pub fn len(&self) -> usize {
         self.keys.len()
@@ -756,8 +775,18 @@ impl Db {
             self.expires.remove(key);
         }
         self.entry_bytes -= old.allocation_bytes();
-        // SAFETY: both indexes have been unlinked; no snapshot reader exists on this path.
-        unsafe { old.destroy() };
+        // Port of valkey-9.1.2 db.c:dbGenericDelete's async arm (`freeObjAsync`): above
+        // `LAZYFREE_THRESHOLD` the unlinked entry goes to the bio thread when the owning
+        // site allowed it (`allow_async`); small values and disallowed sites free here.
+        // A value with a live snapshot view is still safe to hand over: after this unlink
+        // the executor never touches it again, the reader only reads its spine copy, and
+        // the drop orphans shared leaves through the registry mutex (see `lazyfree`).
+        if self.allow_async && lazyfree::should_free_async(old) {
+            lazyfree::submit(old);
+        } else {
+            // SAFETY: both indexes have been unlinked; no snapshot reader exists on this path.
+            unsafe { old.destroy() };
+        }
         true
     }
     /// Debug-only invariant: an entry is in `expires` iff `expire().is_some()`. Counting
@@ -1716,6 +1745,24 @@ impl Db {
         self.abort_snapshot();
         let mut old = Self::new_for_index(self.db_index);
         std::mem::swap(self, &mut old);
+    }
+    /// Port of valkey-9.1.2 lazyfree.c:`emptyDbAsync`: swap in empty tables on the executor
+    /// in O(1) and free the old ones on the bio thread. Snapshot interaction: a running
+    /// snapshot is aborted first, exactly as the synchronous path does (FLUSHALL kills it).
+    pub fn flush_async(&mut self) {
+        #[cfg(feature = "snapshot-thread")]
+        self.abort_thread_snapshot();
+        self.abort_snapshot();
+        let count = self.keys.len();
+        let mut old = Self::new_for_index(self.db_index);
+        std::mem::swap(self, &mut old);
+        let keys = std::mem::take(&mut old.keys);
+        let expires = std::mem::take(&mut old.expires);
+        // `old` now holds empty tables: dropping it frees nothing. The expires index holds
+        // no ownership (see `Db::drop`); the bio thread destroys the entries through `keys`
+        // and drops both tables.
+        drop(old);
+        lazyfree::submit_tables(keys, expires, count);
     }
     /// The callback gets no access to the database, so the batch of entry pointers cannot
     /// be invalidated while it is being visited.
