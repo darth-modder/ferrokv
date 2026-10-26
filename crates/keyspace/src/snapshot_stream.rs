@@ -711,6 +711,14 @@ impl HardWaitHandle {
     pub fn abort(&self) {
         self.shared.abort_sink();
     }
+    /// Test-only: hold or release the writer inside the next streamed record, so a test
+    /// can force a snapshot to wait on a live view and release it from another thread
+    /// (the handle is `Clone + Send`, unlike the writer `StreamHandle`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_hold_in_view(&self, hold: bool) {
+        self.shared.hold_in_view.store(hold, Ordering::Release);
+    }
     /// Test-only: how often any thread has parked on the over-cap gate.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]

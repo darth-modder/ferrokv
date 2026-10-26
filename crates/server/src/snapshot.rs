@@ -38,6 +38,25 @@ const SLICE_BUCKETS: usize = usize::MAX;
 /// A busy event-loop iteration runs at most this many slices (each at most `snapshot-slice-us`).
 const MAX_SLICES_PER_TICK: usize = 4;
 
+/// Test-only hook for a SAVE-while-held test: when armed, the next default-build BGSAVE
+/// holds its writer inside the first view and stashes a wait handle the test can release
+/// from another thread. Never armed in production builds.
+#[cfg(all(test, not(feature = "snapshot-thread")))]
+static HOLD_NEXT_BGSAVE_WRITER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(all(test, not(feature = "snapshot-thread")))]
+static HELD_WRITER_HANDLE: std::sync::Mutex<Option<keyspace::snapshot_stream::HardWaitHandle>> =
+    std::sync::Mutex::new(None);
+#[cfg(all(test, not(feature = "snapshot-thread")))]
+fn hold_next_bgsave_writer() -> bool {
+    HOLD_NEXT_BGSAVE_WRITER.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+#[cfg(all(test, not(feature = "snapshot-thread")))]
+fn held_writer_handle()
+-> std::sync::MutexGuard<'static, Option<keyspace::snapshot_stream::HardWaitHandle>> {
+    HELD_WRITER_HANDLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(feature = "snapshot-thread")]
 fn counters_of(control: &ThreadControl) -> [u64; 5] {
     [
@@ -249,6 +268,15 @@ impl Server {
             // `ThreadControl::with_options`; `start_snapshot_with_clone_max` repeats it
             // per DB, which is idempotent before any view is attached).
             encodings::quicklist::reset_orphan_bytes_peak();
+            #[cfg(test)]
+            if hold_next_bgsave_writer() {
+                // Test-only: hold the writer inside the first view and stash a releaser,
+                // so a test can drive `save_rdb` against a held writer from another
+                // thread (`StreamHandle` is not `Clone + Send`, the wait handle is).
+                handle.test_hold_in_view(true);
+                *held_writer_handle() =
+                    Some(sink.hard_wait_handle().expect("writer has a wait handle"));
+            }
             let shared = Rc::new(RefCell::new(sink));
             let cancelled = Rc::new(Cell::new(false));
             // Large quicklists ride writer-streamed views (ADR-0008 step 4) above this
@@ -839,5 +867,162 @@ mod tests {
         );
         drop(db);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A large quicklist for the held-view server tests: forced to a quicklist regardless
+    /// of the fill setting, over `clone_max` so it takes the writer-streamed view path.
+    fn big_quicklist(db: &mut keyspace::Db, key: &[u8]) {
+        let mut w = db.list_create(key);
+        w.try_convert_growing(1 << 20, 1 << 20);
+        for i in 0..8 {
+            w.push(keyspace::list::End::Tail, &vec![b'y' + i as u8; 300])
+                .expect("push");
+        }
+        drop(w);
+        assert_eq!(
+            db.encoding(key),
+            Some(keyspace::Encoding::Quicklist),
+            "the held-view tests need a quicklist"
+        );
+    }
+
+    /// A BGSAVE waiting on a writer-held view polls with a nonzero timeout and still
+    /// completes: while the view is open the executor has nothing to step, so
+    /// `snapshot_steps_inline` is false (the event loop polls with 1 ms in
+    /// `network.rs`, never with a zero timeout that spins) and `snapshot_stalled` is
+    /// true (the synchronous SAVE sleeps instead of burning a core). The view is
+    /// attached through a write hook, so the scan is still unfinished: the stall must
+    /// come from `snapshot_views_pending`, not from the scan-finished disjunct.
+    #[test]
+    fn bgsave_waiting_on_held_view_polls_nonzero_and_completes() {
+        let mut server = Server::new();
+        let dir = temp_path("held-view");
+        std::fs::create_dir_all(&dir).expect("dir");
+        server.snapshot_dir = dir.clone();
+        big_quicklist(server.store.db(0).expect("database index"), b"big");
+        let mut counts = [(0usize, 0usize); 16];
+        counts[0] = (1, 0);
+        let path = temp_path("held-view-dump");
+        let (sink, handle) =
+            writer_rdb_with_cap(&path, 1 << 20, 1024, counts, None).expect("writer");
+        // Hold the writer inside the view: once attached, the view stays open until the
+        // test releases it, so the predicates below are stable, not racy.
+        handle.test_hold_in_view(true);
+        let shared = Rc::new(RefCell::new(sink));
+        let cancelled = Rc::new(Cell::new(false));
+        server
+            .store
+            .db(0)
+            .expect("database index")
+            .start_snapshot_with_clone_max(
+                Box::new(DbSink {
+                    shared: shared.clone(),
+                    cancelled: cancelled.clone(),
+                }),
+                512,
+            );
+        server.snapshot = Some(SnapshotRun {
+            sink: shared.clone(),
+            cancelled: cancelled.clone(),
+            handle: Some(handle),
+            dbs: vec![0],
+            next_db: 0,
+            started: std::time::Instant::now(),
+            traversal_done: false,
+            killed: false,
+            changes_at_start: server.rdb_changes_since_last_save,
+            total: 1,
+            traversal_ns: 0,
+        });
+        // A write hook attaches the view without advancing the scan.
+        {
+            let db = server.store.db(0).expect("database index");
+            let mut w = db.list_write(b"big").expect("list").expect("writable");
+            w.push(keyspace::list::End::Head, &[b'z'; 100])
+                .expect("push");
+        }
+        let db = server.store.db(0).expect("database index");
+        assert_eq!(
+            db.snapshot_views_attached(),
+            1,
+            "the hook attached the view"
+        );
+        assert!(!db.snapshot_scan_finished(), "the scan is still unfinished");
+        assert!(
+            db.snapshot_views_pending(),
+            "the view is held by the writer"
+        );
+        // The event loop must not step (nothing to do) and must not spin: a zero
+        // poll timeout here would burn a core until the writer drains the view.
+        assert!(server.snapshot_active());
+        assert!(
+            !server.snapshot_steps_inline(),
+            "while the view is held the loop polls with 1 ms, not zero"
+        );
+        assert!(
+            server.snapshot_stalled(),
+            "while the view is held the loop waits instead of spinning"
+        );
+        // Release the writer and let the BGSAVE complete through `snapshot_tick`.
+        server
+            .snapshot
+            .as_mut()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle")
+            .test_hold_in_view(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while server.snapshot.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "BGSAVE did not complete after the release"
+            );
+            server.snapshot_tick(true);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(server.rdb_last_bgsave_ok, "BGSAVE completed");
+        std::fs::remove_dir_all(dir).ok();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A synchronous SAVE completes while the writer is held inside a view: the SAVE
+    /// loop ticks and sleeps 1 ms while stalled, then commits once the writer drains.
+    /// The hold is armed through the test-only BGSAVE hook and released from a helper
+    /// thread through the stashed wait handle (`StreamHandle` is not `Clone + Send`).
+    #[test]
+    fn save_completes_while_writer_held() {
+        let mut server = Server::new();
+        let dir = temp_path("save-held");
+        std::fs::create_dir_all(&dir).expect("dir");
+        server.snapshot_dir = dir.clone();
+        big_quicklist(server.store.db(0).expect("database index"), b"big");
+        // Lower the view threshold so the test list streams instead of encoding whole.
+        server
+            .config
+            .insert(b"snapshot-clone-max-bytes".to_vec(), b"512".to_vec());
+        HOLD_NEXT_BGSAVE_WRITER.store(true, std::sync::atomic::Ordering::Release);
+        let releaser = std::thread::spawn(|| {
+            let handle = loop {
+                if let Some(handle) = held_writer_handle().take() {
+                    break handle;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            handle.test_hold_in_view(false);
+        });
+        server
+            .save_rdb()
+            .expect("SAVE completes while the writer is held");
+        releaser.join().expect("releaser joins");
+        assert!(server.rdb_last_bgsave_ok, "SAVE completed");
+        let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
+        assert!(
+            bytes.windows(3).any(|w| w == b"big"),
+            "the streamed list is in the dump, {} bytes",
+            bytes.len()
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }
