@@ -446,11 +446,11 @@ fn digest_under_a_write_storm_matches_the_pre_image() {
         let n = w.len() as i64;
         let at = (round as i64 * 7919) % n.max(1);
         w.replace_at_index(at, &vec![b'r'; 450]).unwrap();
-        w.insert_at(at, &vec![b'm'; 100], true).unwrap();
+        w.insert_at(at, &[b'm'; 100], true).unwrap();
         w.pop(End::Head);
         w.pop(End::Tail);
-        w.remove_equal(&vec![b'm'; 100], 1, false);
-        if round % 4 == 0 && w.len() > 10 {
+        w.remove_equal(&[b'm'; 100], 1, false);
+        if round.is_multiple_of(4) && w.len() > 10 {
             w.del_range(0, 1);
         }
         drop(w);
