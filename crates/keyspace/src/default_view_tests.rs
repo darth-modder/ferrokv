@@ -269,3 +269,423 @@ fn miri_two_thread_executor_mutates_while_writer_streams_view() {
     assert!(created > totals0.0, "the storm made no orphan");
     std::fs::remove_file(path).expect("remove dump");
 }
+
+/// A fixture for the abort tests: a large list, a real writer held inside the next view,
+/// and a snapshot whose traversal attached it.
+struct HeldView {
+    db: Db,
+    handle: Option<snapshot_stream::StreamHandle>,
+    path: PathBuf,
+    orphans0: usize,
+    buffer0: usize,
+    totals0: (usize, usize),
+}
+fn held_view_fixture(name: &str) -> HeldView {
+    let _cfg = Config::set(-2, 0);
+    let orphans0 = qlist::orphan_bytes();
+    let buffer0 = category_bytes(Category::SnapshotBuffer);
+    let totals0 = qlist::orphan_totals();
+    let mut db = Db::new();
+    big_list(&mut db, b"big", 15, 200);
+    let path = artifact(name);
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None).expect("writer");
+    handle.test_hold_in_view(true);
+    db.start_snapshot_with_clone_max(sink, 4096);
+    while db.snapshot_views_attached() == 0 && db.snapshot_step() {}
+    assert_eq!(db.snapshot_views_attached(), 1, "the traversal attached no view");
+    // The writer holds the view once the estimate is queued and the head is out.
+    let started = std::time::Instant::now();
+    while handle.test_view_estimate() == 0 || handle.written_bytes() < 64 {
+        assert!(
+            started.elapsed().as_secs() < 120,
+            "the writer never took the view"
+        );
+        std::thread::yield_now();
+    }
+    assert!(db.snapshot_views_pending());
+    HeldView {
+        db,
+        handle: Some(handle),
+        path,
+        orphans0,
+        buffer0,
+        totals0,
+    }
+}
+impl HeldView {
+    /// Bounded wait: the writer sees the abort between two nodes and drops the view.
+    fn views_closed(&self) {
+        let started = std::time::Instant::now();
+        while self.db.snapshot_views_pending() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+                "abort returned with a view still open"
+            );
+            std::thread::yield_now();
+        }
+    }
+    fn settled(mut self) {
+        let handle = self.handle.take().unwrap();
+        handle.test_hold_in_view(false);
+        assert!(handle.wait().is_err(), "an aborted snapshot reports an error");
+        self.views_closed();
+        drop(std::mem::take(&mut self.db));
+        assert_eq!(qlist::orphan_bytes(), self.orphans0);
+        assert_eq!(category_bytes(Category::SnapshotBuffer), self.buffer0);
+        let (created, freed) = qlist::orphan_totals();
+        assert_eq!(created - self.totals0.0, freed - self.totals0.1);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Abort during a writer-held view: bounded return, no event-loop park, no leak. The queued
+/// view is dropped by the abort; the held one is dropped by the writer between two nodes.
+#[test]
+fn miri_two_thread_abort_with_a_writer_held_view_closes_it() {
+    // (The fixture holds `Config`; taking it twice would deadlock the shared mutex.)
+    let mut f = held_view_fixture("abort-held");
+    // `abort_snapshot` never waits for the writer (it marks, drops and wakes), so this
+    // returns at once; the elapsed bound fails a regression that parks instead of
+    // hanging the test binary.
+    let started = std::time::Instant::now();
+    f.db.abort_snapshot();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "abort_snapshot parked instead of returning at once"
+    );
+    f.settled();
+}
+
+/// FLUSHALL during a writer-held view: the same bounded abort through `Db::flush`.
+#[test]
+fn miri_two_thread_flush_during_a_writer_held_view() {
+    // (The fixture holds `Config`; taking it twice would deadlock the shared mutex.)
+    let mut f = held_view_fixture("flush-held");
+    // As above: `flush` aborts without waiting for the writer.
+    let started = std::time::Instant::now();
+    f.db.flush();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "flush parked instead of returning at once"
+    );
+    f.settled();
+}
+
+/// A BGSAVE of a large list (LZF and PLAIN nodes, compression depth 1) under a write storm:
+/// the dump must load in Valkey 9.1.2 with a matching DEBUG DIGEST of the pre-image.
+#[cfg(all(not(miri), target_os = "linux"))]
+#[test]
+fn digest_under_a_write_storm_matches_the_pre_image() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+    const EXPIRE_MS: i64 = 4_102_444_800_000;
+    let _cfg = Config::set(-2, 1);
+    let orphans0 = qlist::orphan_bytes();
+    let buffer0 = category_bytes(Category::SnapshotBuffer);
+    let totals0 = qlist::orphan_totals();
+    // Deterministic elements: repetitive (LZF-compressible packed nodes) and large
+    // deterministic blobs (PLAIN nodes, one element per node).
+    let lzf_items: Vec<Vec<u8>> = (0..4000).map(|i| vec![b'a' + (i % 4) as u8; 200]).collect();
+    let plain_items: Vec<Vec<u8>> = (0..8)
+        .map(|i| {
+            let mut x = 0x9e37_79b9u32.wrapping_add((i as u32).wrapping_mul(0x85eb_ca6b));
+            (0..20_000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    (x % 251) as u8
+                })
+                .collect()
+        })
+        .collect();
+    // FerroKV: the pre-image data in database 0.
+    let mut store = KvStore::new();
+    let db0 = store.db(0).unwrap();
+    push_all(db0, b"big", &lzf_items, End::Tail);
+    push_all(db0, b"plain", &plain_items, End::Tail);
+    db0.set(b"s1", b"v1", None);
+    assert!(db0.set_expire(b"big", Some(EXPIRE_MS)));
+    assert_eq!(db0.encoding(b"big"), Some(Encoding::Quicklist));
+    assert_eq!(db0.encoding(b"plain"), Some(Encoding::Quicklist));
+    let mut counts = [(0, 0); 16];
+    counts[0] = (3, 1);
+    let dump_path = artifact("storm-digest");
+    let (sink, handle) =
+        writer_rdb_with_cap(&dump_path, 8 << 20, 512 << 20, counts, None).expect("writer");
+    store
+        .db(0)
+        .unwrap()
+        .start_snapshot_with_clone_max(sink, 4096);
+    // The storm: every mutating cell (LPUSH/RPUSH/LPOP/RPOP/LSET/LINSERT/LREM/LTRIM/LMOVE
+    // and DEL/RENAME/MOVE/EXPIRE) interleaved with traversal slices. Whatever runs first
+    // freezes the pre-image; every later write mutates the visited live list.
+    let storm_round = |db: &mut Db, round: usize| {
+        push_all(db, b"big", &[vec![b'h'; 300]], End::Head);
+        push_all(db, b"big", &[vec![b't'; 300]], End::Tail);
+        let mut w = db.list_write(b"big").unwrap().unwrap();
+        let n = w.len() as i64;
+        let at = (round as i64 * 7919) % n.max(1);
+        w.replace_at_index(at, &vec![b'r'; 450]).unwrap();
+        w.insert_at(at, &vec![b'm'; 100], true).unwrap();
+        w.pop(End::Head);
+        w.pop(End::Tail);
+        w.remove_equal(&vec![b'm'; 100], 1, false);
+        if round % 4 == 0 && w.len() > 10 {
+            w.del_range(0, 1);
+        }
+        drop(w);
+        // LMOVE big -> plain (pop tail, push head) and back.
+        let mut w = db.list_write(b"big").unwrap().unwrap();
+        let moved = w.pop(End::Tail);
+        drop(w);
+        if let Some(elem) = moved {
+            let mut w = db.list_write(b"plain").unwrap().unwrap();
+            w.push(End::Head, &elem).unwrap();
+            drop(w);
+            let mut w = db.list_write(b"plain").unwrap().unwrap();
+            let back = w.pop(End::Head);
+            drop(w);
+            if let Some(elem) = back {
+                push_all(db, b"big", &[elem], End::Tail);
+            }
+        }
+        // DEL / overwrite / RENAME / MOVE / EXPIRE / PERSIST across the small keys and
+        // the plain list.
+        db.set(b"s1", format!("v{round}").as_bytes(), None);
+        let obj = db.take_object(b"plain");
+        if let Some(obj) = obj {
+            db.set_owned_object(format!("ren{round}").as_bytes(), obj, None);
+            let back = db.take_object(format!("ren{round}").as_bytes());
+            if let Some(back) = back {
+                db.set_owned_object(b"plain", back, None);
+            }
+        }
+        let _ = db.set_expire(b"big", Some(EXPIRE_MS + round as i64));
+        let _ = db.set_expire(b"big", None);
+        let _ = db.delete(format!("gone{round}").as_bytes());
+        db.set(format!("gone{round}").as_bytes(), b"x", None);
+    };
+    for round in 0..30usize {
+        storm_round(store.db(0).unwrap(), round);
+        let db = store.db(0).unwrap();
+        while db.snapshot_views_attached() == 0 && db.snapshot_step() {}
+        let _ = db.snapshot_step();
+    }
+    {
+        let db = store.db(0).unwrap();
+        while db.snapshot_step() {}
+        finish_with_writer(db);
+    }
+    handle.wait().expect("the dump commits");
+    assert!(
+        !store.db(0).unwrap().snapshot_views_pending(),
+        "no view is open once the dump commits"
+    );
+    // valkey-check-rdb from the read-only Valkey 9.1.2 reference.
+    let vsrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/valkey-9.1.2/src");
+    let check = vsrc.join("valkey-check-rdb");
+    assert!(check.exists(), "missing {}", check.display());
+    let out = Command::new(&check)
+        .arg(&dump_path)
+        .output()
+        .expect("run valkey-check-rdb");
+    assert!(
+        out.status.success(),
+        "valkey-check-rdb failed: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Minimal RESP client (only + - : $ replies; no arrays needed here).
+    struct Resp;
+    impl Resp {
+        fn read_line(s: &mut TcpStream) -> Vec<u8> {
+            let mut line = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                s.read_exact(&mut b).expect("read");
+                if b[0] == b'\n' {
+                    assert!(line.pop() == Some(b'\r'));
+                    return line;
+                }
+                line.push(b[0]);
+            }
+        }
+        fn cmd(s: &mut TcpStream, args: &[&[u8]]) -> String {
+            let mut req = format!("*{}\r\n", args.len()).into_bytes();
+            for a in args {
+                req.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
+                req.extend_from_slice(a);
+                req.extend_from_slice(b"\r\n");
+            }
+            s.write_all(&req).expect("write");
+            let line = Self::read_line(s);
+            match line[0] {
+                b'+' => String::from_utf8(line[1..].to_vec()).expect("utf8"),
+                b':' => String::from_utf8(line[1..].to_vec()).expect("utf8"),
+                b'$' => {
+                    let n: i64 = std::str::from_utf8(&line[1..])
+                        .expect("int")
+                        .parse()
+                        .expect("n");
+                    assert!(n >= 0, "unexpected nil reply");
+                    let mut buf = vec![0u8; n as usize + 2];
+                    s.read_exact(&mut buf).expect("bulk");
+                    assert!(buf.ends_with(b"\r\n"));
+                    buf.truncate(n as usize);
+                    String::from_utf8(buf).expect("utf8")
+                }
+                b'-' => panic!("server error: {}", String::from_utf8_lossy(&line[1..])),
+                _ => panic!("unexpected reply: {}", String::from_utf8_lossy(&line)),
+            }
+        }
+    }
+    fn free_port() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        l.local_addr().expect("addr").port()
+    }
+    // Kills only the PID it started, even when the test unwinds.
+    struct Guard(Option<Child>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    /// One attempt to boot a throwaway server: `None` when the child exits before answering
+    /// PING (a port the bind lost in the `free_port` TOCTOU race, or a bad binary), so the
+    /// caller can retry on a fresh port instead of failing the test intermittently.
+    fn try_start_valkey(vsrc: &std::path::Path, port: u16, dir: &PathBuf) -> Option<Guard> {
+        std::fs::create_dir_all(dir).expect("dir");
+        let log = dir.join("log");
+        let mut child: Child = Command::new(vsrc.join("valkey-server"))
+            .args([
+                "--port",
+                &port.to_string(),
+                "--bind",
+                "127.0.0.1",
+                "--dir",
+                dir.to_str().expect("dir"),
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+                "--enable-debug-command",
+                "yes",
+                "--logfile",
+                log.to_str().expect("log"),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn valkey-server");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                let _ = child.wait();
+                return None;
+            }
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                s.set_read_timeout(Some(Duration::from_secs(20)))
+                    .expect("timeout");
+                if Resp::cmd(&mut s, &[b"PING"]) == "PONG" {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Some(Guard(Some(child)))
+    }
+    /// Boot a throwaway server on a fresh port, retrying the bind race (bounded: 5 tries).
+    fn start_valkey_retry(vsrc: &std::path::Path, dir: &PathBuf) -> (u16, Guard) {
+        for _ in 0..5 {
+            let port = free_port();
+            if let Some(guard) = try_start_valkey(vsrc, port, dir) {
+                return (port, guard);
+            }
+        }
+        panic!("valkey-server did not start after 5 ports");
+    }
+    let workdir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d4/test-files");
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tag = format!("{}-{n}-{nanos}", std::process::id());
+    let v1dir = workdir.join(format!("storm-v1-{tag}"));
+    let v2dir = workdir.join(format!("storm-v2-{tag}"));
+    let server_bin = vsrc.clone();
+    // V1 holds the pre-image data (reference DEBUG DIGEST).
+    let (port1, mut g1) = start_valkey_retry(&server_bin, &v1dir);
+    let digest1 = {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        Resp::cmd(
+            &mut s,
+            &[b"CONFIG", b"SET", b"list-max-listpack-size", b"-2"],
+        );
+        Resp::cmd(&mut s, &[b"CONFIG", b"SET", b"list-compress-depth", b"1"]);
+        Resp::cmd(&mut s, &[b"SELECT", b"0"]);
+        for chunk in lzf_items.chunks(300) {
+            let mut args: Vec<&[u8]> = vec![b"RPUSH", b"big"];
+            args.extend(chunk.iter().map(Vec::as_slice));
+            Resp::cmd(&mut s, &args);
+        }
+        for chunk in plain_items.chunks(4) {
+            let mut args: Vec<&[u8]> = vec![b"RPUSH", b"plain"];
+            args.extend(chunk.iter().map(Vec::as_slice));
+            Resp::cmd(&mut s, &args);
+        }
+        Resp::cmd(&mut s, &[b"SET", b"s1", b"v1"]);
+        Resp::cmd(
+            &mut s,
+            &[b"PEXPIREAT", b"big", EXPIRE_MS.to_string().as_bytes()],
+        );
+        Resp::cmd(&mut s, &[b"DEBUG", b"DIGEST"])
+    };
+    if let Some(mut c) = g1.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    // V2 loads the FerroKV dump.
+    std::fs::create_dir_all(&v2dir).expect("v2dir");
+    std::fs::copy(&dump_path, v2dir.join("dump.rdb")).expect("copy dump");
+    let (port2, mut g2) = start_valkey_retry(&server_bin, &v2dir);
+    let digest2 = {
+        let mut s = TcpStream::connect(("127.0.0.1", port2)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        Resp::cmd(&mut s, &[b"DEBUG", b"DIGEST"])
+    };
+    if let Some(mut c) = g2.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    assert_eq!(
+        digest2, digest1,
+        "Valkey loaded from the stormed dump must match the pre-image digest"
+    );
+    drop(store);
+    assert_eq!(qlist::orphan_bytes(), orphans0);
+    assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
+    let (created, freed) = qlist::orphan_totals();
+    assert_eq!(created - totals0.0, freed - totals0.1);
+    assert!(created > totals0.0, "the storm made no orphan");
+    let _ = std::fs::remove_file(&dump_path);
+    let _ = std::fs::remove_dir_all(&v1dir);
+    let _ = std::fs::remove_dir_all(&v2dir);
+}
