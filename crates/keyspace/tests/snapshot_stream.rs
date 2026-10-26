@@ -2722,8 +2722,8 @@ fn fix2_writer_temp_create_failure_is_async() {
     // in the writer thread, never on the caller.
     let path = dir.join("no-such-dir").join("dump.rdb");
     test_reset_sync_fs_ops();
-    let (mut sink, handle) = writer(&path, 1024)
-        .expect("temp-create failure must not fail synchronously");
+    let (mut sink, handle) =
+        writer(&path, 1024).expect("temp-create failure must not fail synchronously");
     assert_eq!(
         test_sync_fs_ops(),
         0,
@@ -2736,7 +2736,9 @@ fn fix2_writer_temp_create_failure_is_async() {
         expire: None,
     });
     sink.finish(true);
-    let error = handle.wait().expect_err("missing parent must fail asynchronously");
+    let error = handle
+        .wait()
+        .expect_err("missing parent must fail asynchronously");
     assert!(
         !path.exists(),
         "no partial dump at the destination: {error}"
@@ -2787,7 +2789,10 @@ fn fix2_concurrent_writer_is_never_swept() {
         temp_a.exists(),
         "writer B's sweep must not delete writer A's live temp"
     );
-    for (sink, key) in [(&mut sink_a, b"a".as_slice()), (&mut sink_b, b"b".as_slice())] {
+    for (sink, key) in [
+        (&mut sink_a, b"a".as_slice()),
+        (&mut sink_b, b"b".as_slice()),
+    ] {
         sink.record(Record {
             db: 0,
             key: key.to_vec(),

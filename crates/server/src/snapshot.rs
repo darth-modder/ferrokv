@@ -1126,7 +1126,8 @@ mod fix2_bgsave_fs_tests {
         server.store.db(0).expect("db").set(b"k", b"v", None);
         let reply = server.bgsave_command(&[b"BGSAVE".to_vec()]);
         assert_eq!(
-            reply, b"+Background saving started\r\n".to_vec(),
+            reply,
+            b"+Background saving started\r\n".to_vec(),
             "the BGSAVE reply stays started even when the temp create will fail"
         );
         run_bgsave_to_end(&mut server);
