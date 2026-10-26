@@ -181,9 +181,11 @@ fn rdb_save_node(out: &mut Vec<u8>, node: &encodings::quicklist::NodeView<'_>, c
 // Spine views (ADR-0008)
 // ---------------------------------------------------------------------------------------
 
-#[cfg(feature = "snapshot-thread")]
-/// A spine view of one quicklist value, captured under the value's claim: the registry slot
-/// (spine copy and orphans) plus the key and expire as they were then. Owned by the snapshot.
+/// A spine view of one quicklist value: the registry slot (spine copy and orphans) plus
+/// the key and expire as they were at attach. Owned by the snapshot: queued in the sink
+/// (`Chunk::View`) on both builds, written by the writer thread. On the thread build it is
+/// captured under the value's SNAP_CLAIM; on the default build the executor owns the list
+/// exclusively, so no claim is needed.
 pub(crate) struct ListView {
     slot: encodings::quicklist::ViewSlot,
     pub(crate) key: Box<[u8]>,
@@ -195,33 +197,30 @@ pub(crate) struct ListView {
     est: usize,
     /// Counts the open views of the owning snapshot. Declared LAST: fields drop in declaration
     /// order, so the count falls only after `slot` has closed its registry slot and freed its
-    /// orphans, and `abort_and_wait` (which waits for the count to reach 0) never returns while
-    /// the slot is still live.
+    /// orphans, and no waiter for the count (the thread build's `abort_and_wait`, the
+    /// default build's `finish_snapshot` retry) proceeds while the slot is still live.
     _open: OpenGuard,
 }
 
-#[cfg(feature = "snapshot-thread")]
 struct OpenGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
-#[cfg(feature = "snapshot-thread")]
 impl Drop for OpenGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
-#[cfg(feature = "snapshot-thread")]
 /// Whether the value behind an entry is a quicklist (the only type with views).
 pub(crate) fn is_quicklist(ty: ObjType, enc: Encoding) -> bool {
     ty == ObjType::List && enc == Encoding::Quicklist
 }
 
-#[cfg(feature = "snapshot-thread")]
 /// Copies the spine of the quicklist at `value`, opens a slot and stores its tag in the list.
 ///
 /// # Safety
-/// `value` is a live quicklist header that is frozen for the call: the caller holds its
-/// SNAP_CLAIM (version below the epoch), so nobody writes it.
+/// `value` is a live quicklist header that nobody writes for the call: on the thread build
+/// the caller holds its SNAP_CLAIM (version below the epoch); on the default build the
+/// executor owns the list exclusively.
 pub(crate) unsafe fn attach_view(
     value: NonNull<u8>,
     key: &[u8],
@@ -253,6 +252,18 @@ pub(crate) unsafe fn attach_view(
         est,
         _open: OpenGuard(std::sync::Arc::clone(open)),
     }
+}
+
+/// Whether the quicklist at `value` still carries a live view tag: a previous snapshot's
+/// writer may still read its leaves. A new view must never overwrite a live tag (I1: a
+/// shared entry has exactly one slot), so the caller leaves the entry unvisited (traversal)
+/// or records it whole (write hook) instead of attaching.
+///
+/// # Safety
+/// `value` is a live quicklist header.
+pub(crate) unsafe fn has_live_view(value: NonNull<u8>) -> bool {
+    // SAFETY: by the contract; a read-only load.
+    unsafe { Quicklist::borrow_raw(value.as_ptr()) }.has_live_view()
 }
 
 #[cfg(feature = "snapshot-thread")]
@@ -287,7 +298,6 @@ pub(crate) fn drop_viewed_quicklist(entry: crate::entry::EntryPtr) -> bool {
     true
 }
 
-#[cfg(feature = "snapshot-thread")]
 /// `ensure_marked` for the quicklist at `value` (executor, or the exclusive owner of a
 /// retired list).
 ///
@@ -298,10 +308,9 @@ pub(crate) unsafe fn mark_list(value: NonNull<u8>) {
     unsafe { Quicklist::borrow_raw_mut(value.as_ptr()) }.ensure_marked();
 }
 
-#[cfg(feature = "snapshot-thread")]
 /// A view is written by the snapshot writer thread, node by node from the spine copy alone (the
 /// live list is never read), straight into its output (ADR-0008 step 5b). Dropping it after the
-/// write closes the slot and frees its orphans.
+/// write closes the slot and frees its orphans. Both builds share this writer path.
 impl crate::StreamedRecord for ListView {
     fn db(&self) -> u32 {
         self.db

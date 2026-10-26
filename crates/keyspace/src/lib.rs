@@ -6,6 +6,8 @@ mod list_snapshot_tests;
 mod list_tests;
 #[cfg(all(test, loom))]
 mod loom_tests;
+#[cfg(all(test, not(feature = "snapshot-thread")))]
+mod default_view_tests;
 #[cfg(test)]
 mod object_tests;
 pub mod snapshot_stream;
@@ -23,10 +25,18 @@ pub use entry::{
     set_no_touch, size_class,
 };
 use entry::{EntryPtr, normalize_expire};
-#[cfg(feature = "snapshot-thread")]
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use table::HashTable;
 pub use table::ResizePolicy;
+/// `snapshot-clone-max-bytes`: values up to this many bytes are cloned before a write
+/// (thread build) or recorded whole on the executor (default build); larger quicklists go
+/// through writer-streamed spine views (ADR-0008) on both builds.
+#[cfg(feature = "snapshot-thread")]
+pub(crate) use snapshot_thread::DEFAULT_CLONE_MAX_BYTES;
+/// `snapshot-clone-max-bytes` (the thread build shares `snapshot_thread`'s copy).
+#[cfg(not(feature = "snapshot-thread"))]
+pub(crate) const DEFAULT_CLONE_MAX_BYTES: usize = 64 * 1024;
 /// The key holds a value object where a string was asked for.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WrongType;
@@ -250,6 +260,15 @@ struct Snapshot {
     finished: bool,
     sink: Box<dyn SnapshotSink>,
     prior_policy: ResizePolicy,
+    /// `snapshot-clone-max-bytes`, clamped to the sink's hard cap: quicklists above it go
+    /// through writer-streamed spine views (ADR-0008 step 4), not the whole-value encode.
+    clone_max: usize,
+    /// Open views of this snapshot (queued in or held by the writer). The writer drops each
+    /// view after writing it, which closes its slot and frees its orphans; `finish_snapshot`
+    /// reports "still active" while any is open, and the server retries on the next tick.
+    open_views: Arc<AtomicUsize>,
+    /// Spine views attached so far in this snapshot (tests).
+    views_attached: usize,
 }
 
 #[cfg(feature = "snapshot-thread")]
@@ -504,6 +523,52 @@ impl Db {
             sds: e.sds_state(),
         })
     }
+    /// Attaches a writer-streamed spine view of a large unvisited quicklist to the
+    /// default-build snapshot (ADR-0008 step 4): copies the spine into a view slot, marks the
+    /// list and enqueues a `Chunk::View` for the writer, with no whole-value encode. The
+    /// caller then mutates at once; the unshare/orphan protocol keeps the view's leaves alive
+    /// until the writer drops the view. The sink enqueue never waits; a `Busy` answer (only a
+    /// non-RDB sink reports one) retries with no lock held, a `Failed` one aborts.
+    ///
+    /// The caller checked the entry is unvisited, a large quicklist, and carries no live tag
+    /// of a previous snapshot (a live tag is never overwritten: I1).
+    fn attach_legacy_view(snapshot: &mut Snapshot, db: u32, entry: EntryPtr) {
+        // A write hook never parks, so it attaches regardless of back-pressure: the enqueue
+        // below never waits, and the view's estimate charges it exactly as in 5b.
+        // SAFETY: the executor owns the list exclusively (`&mut self` at every caller), and
+        // the caller checked it is unvisited, so nobody writes it for the copy.
+        let view = unsafe {
+            list::attach_view(
+                entry.value_ptr(),
+                entry.key(),
+                entry.expire(),
+                db,
+                &snapshot.open_views,
+            )
+        };
+        // SAFETY: as above; the executor owns the (now visited) list.
+        unsafe { list::mark_list(entry.value_ptr()) };
+        snapshot.views_attached += 1;
+        let epoch = snapshot.epoch;
+        let mut pending: Option<Box<dyn StreamedRecord>> = Some(Box::new(view));
+        while let Some(record) = pending.take() {
+            match snapshot.sink.record_streamed(record) {
+                snapshot_stream::StreamedStatus::Admitted => entry.set_version(epoch),
+                snapshot_stream::StreamedStatus::Busy(record) => {
+                    if snapshot.sink.wait_not_hard_blocked() {
+                        pending = Some(record);
+                        continue;
+                    }
+                    drop(record);
+                    snapshot.sink.abort_sink();
+                }
+                snapshot_stream::StreamedStatus::Failed(record) => {
+                    drop(record);
+                    snapshot.sink.abort_sink();
+                }
+            }
+        }
+    }
     /// Record-before-write for a write that replaces `entry`. `charged` says the write adds
     /// memory (a replacement), so under a thread snapshot it may have to record the pre-image
     /// synchronously when the retire queue is full. A deletion or an overwrite passes `false`:
@@ -530,6 +595,31 @@ impl Db {
         let _ = charged;
         if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
             self.abort_snapshot();
+            return;
+        }
+        // A large quicklist met by a write hook (DEL, overwrite, RENAME/MOVE, EXPIRE/PERSIST):
+        // attach a writer-streamed spine view and mutate at once (ADR-0008 step 4), with no
+        // whole-value encode. A list still tagged by a previous snapshot keeps the old path:
+        // its tag is never overwritten while live (I1).
+        // SAFETY: the executor owns the entry (`&mut self`); `has_live_view` only reads it.
+        let needs_view = self.snapshot.as_ref().is_some_and(|s| {
+            entry.version() < s.epoch
+                && !entry.is_string()
+                && list::is_quicklist(entry.obj_type(), entry.encoding())
+                && entry.allocation_bytes() > s.clone_max
+                && unsafe { !list::has_live_view(entry.value_ptr()) }
+        });
+        if needs_view {
+            if let Some(s) = &mut self.snapshot {
+                Self::attach_legacy_view(s, self.db_index, entry);
+            }
+            if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.sink.failed() || s.sink.aborted())
+            {
+                self.abort_snapshot();
+            }
             return;
         }
         // `record_raw` never parks: on `Busy` the executor waits with no sink lock held
@@ -1074,8 +1164,10 @@ impl Db {
     /// take or a drop. The mutators mark as well; this is the explicit entry-point call.
     #[inline]
     fn mark_view_list(&mut self, entry: EntryPtr) {
+        let snapshot_active = self.snapshot.is_some();
         #[cfg(feature = "snapshot-thread")]
-        if self.thread_snapshot.is_some()
+        let snapshot_active = snapshot_active || self.thread_snapshot.is_some();
+        if snapshot_active
             && !entry.is_string()
             && list::is_quicklist(entry.obj_type(), entry.encoding())
         {
@@ -1233,6 +1325,15 @@ impl Db {
         true
     }
     pub fn start_snapshot(&mut self, sink: Box<dyn SnapshotSink>) {
+        self.start_snapshot_with_clone_max(sink, DEFAULT_CLONE_MAX_BYTES);
+    }
+    /// [`Db::start_snapshot`] with an explicit `snapshot-clone-max-bytes` threshold: quicklists
+    /// above it are attached as writer-streamed spine views (ADR-0008 step 4).
+    pub fn start_snapshot_with_clone_max(
+        &mut self,
+        sink: Box<dyn SnapshotSink>,
+        clone_max: usize,
+    ) {
         assert!(self.snapshot.is_none());
         // A legacy snapshot mutates versions with plain stores and detaches raw values,
         // which would race a traversal thread.
@@ -1245,12 +1346,18 @@ impl Db {
         }
         let prior_policy = self.keys.policy();
         self.set_policy(ResizePolicy::Avoid);
+        // Clamp to at most the hard cap: the small path never takes the over-cap slot, so a
+        // small record must always fit (`ThreadControl` clamps the same way).
+        let clone_max = clone_max.min(sink.hard_cap());
         self.snapshot = Some(Snapshot {
             epoch: self.epoch,
             cursor: 0,
             finished: false,
             sink,
             prior_policy,
+            clone_max,
+            open_views: Arc::new(AtomicUsize::new(0)),
+            views_attached: 0,
         });
     }
     pub fn snapshot_step(&mut self) -> bool {
@@ -1281,6 +1388,28 @@ impl Db {
                 if s.sink.hard_blocked() {
                     // Leave `e` unvisited and the cursor unadvanced for the retry.
                     return true;
+                }
+                // Large quicklists ride writer-streamed spine views (ADR-0008 step 4), never
+                // the whole-value encode below: attach (copy the spine, mark, enqueue a
+                // `Chunk::View`) and visit at once. While back-pressured the entry stays
+                // unvisited for the next tick; views are charged by their estimate exactly
+                // as in 5b. A list still tagged by a previous snapshot keeps the old path.
+                if !e.is_string()
+                    && list::is_quicklist(e.obj_type(), e.encoding())
+                    && e.allocation_bytes() > s.clone_max
+                {
+                    // SAFETY: the executor owns the entry; `has_live_view` only reads it.
+                    if unsafe { list::has_live_view(e.value_ptr()) }
+                        || s.sink.backpressured()
+                    {
+                        return true;
+                    }
+                    Self::attach_legacy_view(s, self.db_index, e);
+                    if s.sink.failed() || s.sink.aborted() {
+                        s.sink.abort_sink();
+                        return true;
+                    }
+                    continue;
                 }
                 // Upper-bound estimate of the encoded record: allocation plus key and
                 // framing. Only records whose estimate exceeds the cap ever touch the slot;
@@ -1454,6 +1583,21 @@ impl Db {
             .as_ref()
             .is_some_and(|s| s.sink.backpressured())
     }
+    /// True once the scan wrapped; views may still be queued in or held by the writer.
+    pub fn snapshot_scan_finished(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| s.finished)
+    }
+    /// True while writer-held views are still open (queued or mid-write): the server must not
+    /// poll with a zero timeout (it would spin), and `finish_snapshot` stays "still active".
+    pub fn snapshot_views_pending(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|s| s.open_views.load(Ordering::Acquire) != 0)
+    }
+    /// Spine views attached so far in this snapshot (tests).
+    pub fn snapshot_views_attached(&self) -> usize {
+        self.snapshot.as_ref().map_or(0, |s| s.views_attached)
+    }
     /// True while an over-cap record is queued or held by the writer. The progress floor
     /// may never override it.
     pub fn snapshot_hard_blocked(&self) -> bool {
@@ -1463,7 +1607,8 @@ impl Db {
     }
     /// Finish the traversal and commit the dump. Returns the sink when the snapshot is
     /// done (committed) or terminally failed/aborted, and `None` while an over-cap
-    /// record is still in flight (retry on the next tick) or when no snapshot is active.
+    /// record is still in flight or writer-held views are still open (retry on the next
+    /// tick) or when no snapshot is active.
     /// Never blocks and never panics: the step functions only mark a terminally failed
     /// sink, so the snapshot is still here for this call (or `abort_snapshot`) to take.
     pub fn finish_snapshot(&mut self) -> Option<Box<dyn SnapshotSink>> {
@@ -1474,13 +1619,12 @@ impl Db {
         {
             return self.abort_snapshot();
         }
-        // Never park the event loop: while the over-cap slot is busy the snapshot stays
-        // active and the server retries on the next tick.
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| s.sink.hard_blocked())
-        {
+        // Never park the event loop: while the over-cap slot is busy or writer-held views
+        // are still open, the snapshot stays active and the server retries on the next tick.
+        if self.snapshot.as_ref().is_some_and(|s| {
+            s.sink.hard_blocked()
+                || s.open_views.load(Ordering::Acquire) != 0
+        }) {
             return None;
         }
         loop {
@@ -1493,11 +1637,10 @@ impl Db {
             {
                 return self.abort_snapshot();
             }
-            if self
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| s.sink.hard_blocked())
-            {
+            if self.snapshot.as_ref().is_some_and(|s| {
+                s.sink.hard_blocked()
+                    || s.open_views.load(Ordering::Acquire) != 0
+            }) {
                 return None;
             }
             if !self.snapshot_step() {
@@ -1514,12 +1657,12 @@ impl Db {
         {
             return self.abort_snapshot();
         }
-        // The last record may have filled the slot: do not park, retry next tick.
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| s.sink.hard_blocked())
-        {
+        // The last record may have filled the slot, or its view may still be queued in or
+        // held by the writer: do not park, retry next tick.
+        if self.snapshot.as_ref().is_some_and(|s| {
+            s.sink.hard_blocked()
+                || s.open_views.load(Ordering::Acquire) != 0
+        }) {
             return None;
         }
         let mut s = self.snapshot.take()?;
