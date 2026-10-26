@@ -423,10 +423,25 @@ impl Server {
             }
             self.rdb_last_bgsave_ok = ok;
             if ok {
+                self.rdb_last_bgsave_error = None;
                 self.rdb_last_save_time = unix_ms() / 1000;
                 self.rdb_changes_since_last_save = self
                     .rdb_changes_since_last_save
                     .saturating_sub(run.changes_at_start);
+            } else {
+                // port of valkey-9.1.2 rdb.c:backgroundSaveDoneHandlerDisk (a failed
+                // child sets lastbgsave_status to err and logs a warning; the BGSAVE
+                // reply was already sent as "Background saving started", and a
+                // synchronous SAVE reports the failure when it joins the writer).
+                // Covers temp-create failures, which now happen in the writer thread:
+                // the event loop never sees them synchronously.
+                let message = match &result {
+                    Err(error) => error.to_string(),
+                    Ok(()) if run.cancelled.get() => "snapshot aborted".to_string(),
+                    Ok(()) => "Background saving failed".to_string(),
+                };
+                self.rdb_last_bgsave_error = Some(message.clone());
+                eprintln!("Background saving error: {message}");
             }
         }
     }

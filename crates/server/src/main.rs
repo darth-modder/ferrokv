@@ -159,6 +159,9 @@ struct Server {
     rdb_last_save_time: i64,
     rdb_last_bgsave_ok: bool,
     rdb_last_bgsave_time_sec: i64,
+    /// Detail of the last failed BGSAVE for the fix2 async-failure test (`None` after a
+    /// successful save): mirrors the warning logged like Valkey's failed child.
+    pub(crate) rdb_last_bgsave_error: Option<String>,
     rdb_saves: u64,
     rdb_changes_since_last_save: u64,
     /// Keys loaded and expired by the last RDB load (`rdb_last_load_keys_*`).

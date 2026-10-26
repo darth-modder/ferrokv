@@ -113,6 +113,7 @@ impl Server {
             rdb_last_save_time: unix_ms() / 1000,
             rdb_last_bgsave_ok: true,
             rdb_last_bgsave_time_sec: -1,
+            rdb_last_bgsave_error: None,
             rdb_saves: 0,
             rdb_changes_since_last_save: 0,
             rdb_last_load: rdb_load::LoadStats::default(),

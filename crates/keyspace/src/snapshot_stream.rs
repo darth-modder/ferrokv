@@ -1453,6 +1453,33 @@ static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// one live snapshot per path, which is P0-6's job).
 static LIVE_TEMPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+// Test-only count of filesystem syscalls issued on the calling thread: `sweep_impl`
+// (`readdir` + `unlink`) and `create_temp_exclusive` (`open`, plus `unlink` on the
+// `AlreadyExists` retry) bump it. `writer_format` must leave the caller's (event-loop)
+// count at zero: reclaim and create run in the writer thread, which owns its own
+// thread-local count.
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static SYNC_FS_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_reset_sync_fs_ops() {
+    SYNC_FS_OPS.with(|c| c.set(0));
+}
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_sync_fs_ops() -> usize {
+    SYNC_FS_OPS.with(|c| c.get())
+}
+#[cfg(feature = "test-hooks")]
+fn count_sync_fs_op() {
+    SYNC_FS_OPS.with(|c| c.set(c.get().saturating_add(1)));
+}
+#[cfg(not(feature = "test-hooks"))]
+#[inline]
+fn count_sync_fs_op() {}
+
 fn temp_path_for(path: &Path) -> PathBuf {
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut name = path.as_os_str().to_os_string();
@@ -1481,6 +1508,7 @@ fn sweep_impl(path: &Path, own_pid_only: bool, live: &[PathBuf]) {
     };
     let stem = stem.to_string_lossy().into_owned();
     let own_prefix = format!("{stem}.tmp-{}-", std::process::id());
+    count_sync_fs_op();
     if let Ok(entries) = std::fs::read_dir(parent) {
         for entry in entries.flatten() {
             let candidate = entry.path();
@@ -1526,10 +1554,13 @@ fn is_temp_name(stem: &str, name: &str) -> bool {
 /// pid+counter, e.g. a constant container pid), remove it and retry once, like Valkey
 /// truncating `temp-<pid>.rdb`.
 fn create_temp_exclusive(temp: &Path) -> io::Result<File> {
+    count_sync_fs_op();
     match File::options().write(true).create_new(true).open(temp) {
         Ok(file) => Ok(file),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            count_sync_fs_op();
             remove_file(temp)?;
+            count_sync_fs_op();
             File::options().write(true).create_new(true).open(temp)
         }
         Err(e) => Err(e),
@@ -1660,18 +1691,13 @@ fn writer_format(
     format: StreamFormat,
     writer_cpu: Option<usize>,
 ) -> io::Result<(Box<StreamSink>, StreamHandle)> {
+    // No filesystem calls on the caller's thread (the event loop for BGSAVE): the stale-temp
+    // reclaim and the exclusive temp create run in the writer thread before its first write,
+    // like Valkey's forked child creating `temp-<pid>.rdb` (`rdb.c:rdbSaveBackground`).
+    // A temp-create failure is therefore reported asynchronously through the shared failure
+    // flag (the BGSAVE reply stays "Background saving started"), while `SAVE` still fails
+    // synchronously when it joins the writer. Only thread spawn (no fs) stays synchronous.
     let final_path = path.as_ref().to_path_buf();
-    let (temp, file) = {
-        let mut live = LIVE_TEMPS.lock().unwrap_or_else(|e| e.into_inner());
-        // Reclaim stale temps from our own crashed runs, then create this writer's temp under
-        // the live-set lock, so a concurrent writer cannot be swept between its create and
-        // its registration. A full sweep over every pid is the explicit start-up call.
-        sweep_impl(&final_path, true, &live);
-        let temp = temp_path_for(&final_path);
-        let file = create_temp_exclusive(&temp)?;
-        live.push(temp.clone());
-        (temp, file)
-    };
     let shared = Arc::new(Shared {
         queue: Mutex::new(Queue {
             chunks: VecDeque::new(),
@@ -1705,10 +1731,57 @@ fn writer_format(
         .spawn(move || {
             alloc_acct::set_thread_slot(WRITER_SLOT);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Reclaim stale temps and create this writer's temp under the live-set
+                // lock, before the first write. The lock is the same `LIVE_TEMPS` mutex
+                // the start-up sweep and every other writer thread take, so moving the
+                // critical section off the caller's thread keeps the invariant: a
+                // concurrent writer can never be swept between its create and its
+                // registration, because sweep and create are still mutually exclusive
+                // with every other sweep/create. A full sweep over every pid stays the
+                // explicit start-up call (`sweep_stale_temp_files`).
+                let (temp, file) = {
+                    let mut live = LIVE_TEMPS.lock().unwrap_or_else(|e| e.into_inner());
+                    sweep_impl(&final_path, true, &live);
+                    let temp = temp_path_for(&final_path);
+                    let file = match create_temp_exclusive(&temp) {
+                        Ok(file) => file,
+                        // Nothing was registered in the live set, so nothing to
+                        // deregister; report asynchronously through the shared flag.
+                        Err(error) => return Err(error),
+                    };
+                    live.push(temp.clone());
+                    (temp, file)
+                };
+                // From here the temp is live-registered. The guard deregisters it on
+                // every exit (normal, error or panic during unwind), so a panicking
+                // writer never leaks a live entry and the start-up sweep may reclaim
+                // the temp afterwards. The file removal is a backstop: `write_loop`
+                // removes a created temp on its own error paths, and on success the
+                // temp was renamed away so the removal fails silently. Never touches
+                // an existing complete dump at `final_path`.
+                struct LiveGuard {
+                    temp: Option<PathBuf>,
+                }
+                impl Drop for LiveGuard {
+                    fn drop(&mut self) {
+                        if let Some(temp) = self.temp.take() {
+                            let _ = remove_file(&temp);
+                            LIVE_TEMPS
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .retain(|p| p != &temp);
+                        }
+                    }
+                }
+                let guard = LiveGuard {
+                    temp: Some(temp.clone()),
+                };
                 if let Some(cpu) = writer_cpu {
                     pin_writer(cpu)?;
                 }
-                write_loop(file, &temp, &final_path, &writer_shared, writer_format)
+                let result = write_loop(file, &temp, &final_path, &writer_shared, writer_format);
+                drop(guard);
+                result
             }))
             .unwrap_or_else(|_| {
                 writer_shared.fail("snapshot writer panicked");
@@ -1716,14 +1789,7 @@ fn writer_format(
             });
             if let Err(error) = &result {
                 writer_shared.fail(error.to_string());
-                // Never touch an existing complete dump at `final_path` on failure.
-                let _ = remove_file(&temp);
             }
-            // This temp is no longer a live writer's, so the start-up sweep may reclaim it.
-            LIVE_TEMPS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|p| p != &temp);
             result
         })?;
     Ok((
