@@ -209,16 +209,16 @@ fn miri_two_thread_executor_mutates_while_writer_streams_view() {
     let buffer0 = category_bytes(Category::SnapshotBuffer);
     let totals0 = qlist::orphan_totals();
     let mut db = Db::new();
-    let items: Vec<Vec<u8>> = (0..count).map(|i| vec![b'a' + (i % 20) as u8; elem]).collect();
+    let items: Vec<Vec<u8>> = (0..count)
+        .map(|i| vec![b'a' + (i % 20) as u8; elem])
+        .collect();
     push_all(&mut db, b"big", &items, End::Tail);
     drop(items);
     assert_eq!(db.encoding(b"big"), Some(Encoding::Quicklist));
-    let expected = snapshot_stream::encode_object_record(
-        BlobFormat::Rdb,
-        b"big",
-        None,
-        &mut |out| db.object(b"big").unwrap().rdb_save(out),
-    );
+    let expected =
+        snapshot_stream::encode_object_record(BlobFormat::Rdb, b"big", None, &mut |out| {
+            db.object(b"big").unwrap().rdb_save(out)
+        });
     assert!(
         expected.len() > clone_max,
         "the record must take the view path"
@@ -229,7 +229,11 @@ fn miri_two_thread_executor_mutates_while_writer_streams_view() {
     db.start_snapshot_with_clone_max(sink, clone_max);
     // The traversal attaches the view; the writer starts streaming it.
     while db.snapshot_views_attached() == 0 && db.snapshot_step() {}
-    assert_eq!(db.snapshot_views_attached(), 1, "the traversal attached no view");
+    assert_eq!(
+        db.snapshot_views_attached(),
+        1,
+        "the traversal attached no view"
+    );
     assert!(db.snapshot_views_pending());
     // The storm mutates the live list while the writer reads the spine copy.
     for round in 0..20usize {
@@ -262,7 +266,11 @@ fn miri_two_thread_executor_mutates_while_writer_streams_view() {
         "the streamed record equals the pre-image record"
     );
     drop(db);
-    assert_eq!(qlist::orphan_bytes(), orphans0, "orphan bytes did not return");
+    assert_eq!(
+        qlist::orphan_bytes(),
+        orphans0,
+        "orphan bytes did not return"
+    );
     assert_eq!(category_bytes(Category::SnapshotBuffer), buffer0);
     let (created, freed) = qlist::orphan_totals();
     assert_eq!(created - totals0.0, freed - totals0.1, "orphans leaked");
@@ -293,7 +301,11 @@ fn held_view_fixture(name: &str) -> HeldView {
     handle.test_hold_in_view(true);
     db.start_snapshot_with_clone_max(sink, 4096);
     while db.snapshot_views_attached() == 0 && db.snapshot_step() {}
-    assert_eq!(db.snapshot_views_attached(), 1, "the traversal attached no view");
+    assert_eq!(
+        db.snapshot_views_attached(),
+        1,
+        "the traversal attached no view"
+    );
     // The writer holds the view once the estimate is queued and the head is out.
     let started = std::time::Instant::now();
     while handle.test_view_estimate() == 0 || handle.written_bytes() < 64 {
@@ -319,7 +331,8 @@ impl HeldView {
         let started = std::time::Instant::now();
         while self.db.snapshot_views_pending() {
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+                started.elapsed()
+                    < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
                 "abort returned with a view still open"
             );
             std::thread::yield_now();
@@ -328,7 +341,10 @@ impl HeldView {
     fn settled(mut self) {
         let handle = self.handle.take().unwrap();
         handle.test_hold_in_view(false);
-        assert!(handle.wait().is_err(), "an aborted snapshot reports an error");
+        assert!(
+            handle.wait().is_err(),
+            "an aborted snapshot reports an error"
+        );
         self.views_closed();
         drop(std::mem::take(&mut self.db));
         assert_eq!(qlist::orphan_bytes(), self.orphans0);
@@ -486,7 +502,8 @@ fn digest_under_a_write_storm_matches_the_pre_image() {
         "no view is open once the dump commits"
     );
     // valkey-check-rdb from the read-only Valkey 9.1.2 reference.
-    let vsrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/valkey-9.1.2/src");
+    let vsrc =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/valkey-9.1.2/src");
     let check = vsrc.join("valkey-check-rdb");
     assert!(check.exists(), "missing {}", check.display());
     let out = Command::new(&check)
