@@ -243,14 +243,28 @@ impl Server {
                 writer_rdb(path, 8 * 1024 * 1024, counts, self.snapshot_writer_cpu)?;
             let shared = Rc::new(RefCell::new(sink));
             let cancelled = Rc::new(Cell::new(false));
+            // Large quicklists ride writer-streamed views (ADR-0008 step 4) above this
+            // threshold; small values keep the whole-value encode. Clamped to the hard
+            // cap (like the thread build), so a small record always fits without a slot.
+            let clone_max = self
+                .config
+                .get(b"snapshot-clone-max-bytes".as_slice())
+                .and_then(|v| i64v(v))
+                .map_or(keyspace::DEFAULT_CLONE_MAX_BYTES, |v| {
+                    v.max(0) as usize
+                })
+                .min(512 * 1024 * 1024);
             for &db in &dbs {
                 self.store
                     .db(db)
                     .expect("database index")
-                    .start_snapshot(Box::new(DbSink {
-                        shared: shared.clone(),
-                        cancelled: cancelled.clone(),
-                    }));
+                    .start_snapshot_with_clone_max(
+                        Box::new(DbSink {
+                            shared: shared.clone(),
+                            cancelled: cancelled.clone(),
+                        }),
+                        clone_max,
+                    );
             }
             self.snapshot = Some(SnapshotRun {
                 sink: shared,
@@ -345,8 +359,10 @@ impl Server {
                         drop(_sink);
                         run.next_db += 1;
                     } else {
-                        // The last record is still over-cap in flight: stay active and retry
-                        // on the next tick, never parking the event loop.
+                        // Still active: the last record is over-cap in flight, or its view
+                        // (or another view) is still queued in or held by the writer.
+                        // Stay active and retry on the next tick, never parking the event
+                        // loop; `snapshot_steps_inline` polls with 1 ms meanwhile.
                         self.snapshot_hardcap_blocked_ticks += 1;
                     }
                     break;
@@ -386,7 +402,9 @@ impl Server {
         self.start_bgsave()?;
         while self.snapshot.is_some() {
             self.snapshot_tick(true);
-            if self.snapshot.as_ref().is_some_and(|run| run.traversal_done) {
+            // The synchronous SAVE waits on background work (the writer draining views or
+            // an over-cap record, back-pressure lifting): yield instead of spinning at 100%.
+            if self.snapshot_stalled() {
                 std::thread::yield_now();
             }
         }
@@ -395,6 +413,29 @@ impl Server {
         } else {
             Err(io::Error::other("RDB save failed"))
         }
+    }
+
+    /// True while the running snapshot needs no executor-side work right now: traversal is
+    /// done, or the current database is hard-blocked, back-pressured or waiting on
+    /// writer-held views. The event loop (and the synchronous SAVE) then waits instead of
+    /// spinning.
+    fn snapshot_stalled(&mut self) -> bool {
+        let (traversal_done, index) = match self.snapshot.as_ref() {
+            Some(run) => (run.traversal_done, run.dbs.get(run.next_db).copied()),
+            None => return false,
+        };
+        if traversal_done {
+            return true;
+        }
+        let Some(index) = index else {
+            return true;
+        };
+        let Some(db) = self.store.db(index) else {
+            return false;
+        };
+        db.snapshot_hard_blocked()
+            || db.snapshot_scan_finished()
+            || db.snapshot_backpressured()
     }
 
     /// True once the running snapshot has been aborted (by a destructive command, a write
@@ -440,15 +481,34 @@ impl Server {
     /// True while the executor itself steps the traversal (scheme C), so its event loop must
     /// not sleep in `poll`. With a traversal thread, or once traversal is done and only the
     /// writer is left, there is nothing to step: the loop polls with a short timeout (to
-    /// notice the end of the scan and of the writer) instead of spinning at 100% CPU.
-    pub(super) fn snapshot_steps_inline(&self) -> bool {
-        self.snapshot.as_ref().is_some_and(|run| {
-            #[cfg(feature = "snapshot-thread")]
-            if run.thread.is_some() {
-                return false;
+    /// notice the end of the scan and of the writer) instead of spinning at 100% CPU. While
+    /// the default build is hard-blocked, back-pressured or waiting on writer-held views,
+    /// there is likewise nothing to step right now: poll with 1 ms (ADR-0008 step 5b
+    /// follow-up) instead of spinning with a zero timeout.
+    pub(super) fn snapshot_steps_inline(&mut self) -> bool {
+        let (traversal_done, index) = match self.snapshot.as_ref() {
+            Some(run) => {
+                #[cfg(feature = "snapshot-thread")]
+                if run.thread.is_some() {
+                    return false;
+                }
+                (run.traversal_done, run.dbs.get(run.next_db).copied())
             }
-            !run.traversal_done
-        })
+            None => return false,
+        };
+        if traversal_done {
+            return false;
+        }
+        let Some(index) = index else {
+            return false;
+        };
+        let Some(db) = self.store.db(index) else {
+            return false;
+        };
+        !db.snapshot_scan_finished()
+            && !db.snapshot_hard_blocked()
+            && !db.snapshot_backpressured()
+            && !db.snapshot_views_pending()
     }
 
     pub(super) fn snapshot_active(&self) -> bool {

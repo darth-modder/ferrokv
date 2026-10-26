@@ -13,10 +13,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 const RETIRE_LIMIT: usize = 8 * 1024 * 1024;
-/// `snapshot-clone-max-bytes`: values up to this many bytes are recorded under the sink lock
-/// (strings) or cloned before a write (objects); larger ones go through the SNAP_CLAIM path.
-/// The default build shares the value through `crate::DEFAULT_CLONE_MAX_BYTES`.
-pub const DEFAULT_CLONE_MAX_BYTES: usize = 64 * 1024;
+/// `snapshot-clone-max-bytes` (shared with the default build): values up to this many bytes
+/// are recorded under the sink lock (strings) or cloned before a write (objects); larger
+/// ones go through the SNAP_CLAIM path.
+pub use crate::DEFAULT_CLONE_MAX_BYTES;
 #[cfg(test)]
 pub(crate) const DEFAULT_RETIRE_LIMIT: usize = RETIRE_LIMIT;
 const READER_SLOT: usize = 2;

@@ -32,11 +32,7 @@ pub use table::ResizePolicy;
 /// `snapshot-clone-max-bytes`: values up to this many bytes are cloned before a write
 /// (thread build) or recorded whole on the executor (default build); larger quicklists go
 /// through writer-streamed spine views (ADR-0008) on both builds.
-#[cfg(feature = "snapshot-thread")]
-pub(crate) use snapshot_thread::DEFAULT_CLONE_MAX_BYTES;
-/// `snapshot-clone-max-bytes` (the thread build shares `snapshot_thread`'s copy).
-#[cfg(not(feature = "snapshot-thread"))]
-pub(crate) const DEFAULT_CLONE_MAX_BYTES: usize = 64 * 1024;
+pub const DEFAULT_CLONE_MAX_BYTES: usize = 64 * 1024;
 /// The key holds a value object where a string was asked for.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WrongType;
