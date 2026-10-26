@@ -367,10 +367,14 @@ fn snapshot_orphan_peak_resets_on_each_snapshot() {
 }
 
 /// A fixture for the abort tests: a large list, a real writer held inside the next view,
-/// and a snapshot whose traversal attached it.
+/// and a snapshot whose traversal attached it. The writer handle stays usable across the
+/// abort (it is joined only in `settled`, with a bound), and the open-view count is
+/// observed through the shared counter: after `abort_snapshot`/`flush` the `Db::snapshot`
+/// is gone, so polling it would be vacuous.
 struct HeldView {
     db: Db,
     handle: Option<snapshot_stream::StreamHandle>,
+    open_views: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     path: PathBuf,
     orphans0: usize,
     buffer0: usize,
@@ -404,9 +408,18 @@ fn held_view_fixture(name: &str) -> HeldView {
         std::thread::yield_now();
     }
     assert!(db.snapshot_views_pending());
+    let open_views = db
+        .snapshot_open_views_shared()
+        .expect("the snapshot is active");
+    assert_eq!(
+        open_views.load(Ordering::Acquire),
+        1,
+        "the view is live before the abort"
+    );
     HeldView {
         db,
         handle: Some(handle),
+        open_views,
         path,
         orphans0,
         buffer0,
@@ -414,10 +427,11 @@ fn held_view_fixture(name: &str) -> HeldView {
     }
 }
 impl HeldView {
-    /// Bounded wait: the writer sees the abort between two nodes and drops the view.
+    /// Bounded wait on the shared counter: the abort drops the queued view and the writer
+    /// drops the held one between two nodes, so the count reaches 0.
     fn views_closed(&self) {
         let started = std::time::Instant::now();
-        while self.db.snapshot_views_pending() {
+        while self.open_views.load(Ordering::Acquire) != 0 {
             assert!(
                 started.elapsed()
                     < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
@@ -429,11 +443,29 @@ impl HeldView {
     fn settled(mut self) {
         let handle = self.handle.take().unwrap();
         handle.test_hold_in_view(false);
+        // Bounded join in a helper thread: a regression where the abort stops signalling
+        // the writer must fail the test instead of hanging it in `wait` forever.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(handle.wait());
+        });
+        let outcome = rx
+            .recv_timeout(std::time::Duration::from_secs(if cfg!(miri) {
+                300
+            } else {
+                60
+            }))
+            .expect("the writer must return within the bound after abort");
         assert!(
-            handle.wait().is_err(),
+            outcome.is_err(),
             "an aborted snapshot reports an error"
         );
         self.views_closed();
+        assert_eq!(
+            self.open_views.load(Ordering::Acquire),
+            0,
+            "open_views reached 0 after the join"
+        );
         drop(std::mem::take(&mut self.db));
         assert_eq!(qlist::orphan_bytes(), self.orphans0);
         assert_eq!(category_bytes(Category::SnapshotBuffer), self.buffer0);
