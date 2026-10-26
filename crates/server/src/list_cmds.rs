@@ -309,7 +309,9 @@ impl Server {
     ) -> u64 {
         self.notify_keyspace_event(if left { LPOP } else { RPOP }, key, db);
         if now_len == 0 {
-            self.store.db(db).unwrap().delete(key);
+            // An emptied key is a `dbDelete` (`server.lazyfree_lazy_server_del`).
+            let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+            self.db_delete(db, key, allow_async);
             self.notify_keyspace_event(notify::DEL, key, db);
         }
         self.signal_modified_key(db, key);
@@ -605,7 +607,8 @@ impl Server {
         }
         self.notify_keyspace_event((NOTIFY_LIST, "ltrim"), &a[1], db);
         if now_len == 0 {
-            self.store.db(db).unwrap().delete(&a[1]);
+            let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+            self.db_delete(db, &a[1], allow_async);
             self.notify_keyspace_event(notify::DEL, &a[1], db);
         }
         let total_trim = (ltrim + rtrim) as u64;
@@ -745,7 +748,8 @@ impl Server {
         if removed > 0 {
             self.notify_keyspace_event((NOTIFY_LIST, "lrem"), &a[1], db);
             if len == 0 {
-                self.store.db(db).unwrap().delete(&a[1]);
+                let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+                self.db_delete(db, &a[1], allow_async);
                 self.notify_keyspace_event(notify::DEL, &a[1], db);
             } else {
                 let _ = self.list_write(db, &a[1], false, |w| w.try_convert_shrinking());
@@ -898,6 +902,8 @@ impl Server {
         if desc {
             items.reverse();
         }
+        // SORT ... STORE overwrites the destination (`dbDelete`, `server-del`).
+        let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
         if let Some((off, cnt)) = limit {
             let len = items.len() as i64;
             let start = off.max(0).min(len);
@@ -909,7 +915,7 @@ impl Server {
         };
         let n = items.len();
         if n == 0 {
-            if self.store.db(db).unwrap().delete(&dest) {
+            if self.db_delete(db, &dest, allow_async) {
                 self.signal_modified_key(db, &dest);
                 self.notify_keyspace_event(notify::DEL, &dest, db);
                 self.rdb_changes_since_last_save += 1;
@@ -917,7 +923,7 @@ impl Server {
             }
         } else {
             self.forget_fixture(db, &dest);
-            self.store.db(db).unwrap().delete(&dest);
+            self.db_delete(db, &dest, allow_async);
             let add_bytes: usize = items.iter().map(Vec::len).sum();
             let _ = self.list_write(db, &dest, true, |w| {
                 w.try_convert_growing(add_bytes, n);

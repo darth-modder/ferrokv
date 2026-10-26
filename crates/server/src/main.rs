@@ -105,7 +105,6 @@ struct Server {
     total_commands: u64,
     total_error_replies: u64,
     prev_err_count: u64,
-    lazyfreed_objects: u64,
     hits: u64,
     misses: u64,
     expired_keys: u64,

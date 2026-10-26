@@ -17,6 +17,8 @@ fn object_compute_size(layout: &keyspace::ObjectLayout) -> usize {
 
 impl Server {
     pub(super) fn new() -> Self {
+        // Starts the BIO_LAZY_FREE equivalent once per process (idempotent).
+        keyspace::lazyfree::ensure_started();
         Self {
             store: KvStore::new(),
             clients: HashMap::new(),
@@ -29,7 +31,6 @@ impl Server {
             total_commands: 0,
             total_error_replies: 0,
             prev_err_count: 0,
-            lazyfreed_objects: 0,
             hits: 0,
             misses: 0,
             expired_keys: 0,
@@ -174,6 +175,41 @@ impl Server {
     }
     fn is_fixture(&self, db: u32, key: &[u8]) -> bool {
         !self.fixture_types.is_empty() && self.fixture_types.contains_key(&(db, key.to_vec()))
+    }
+    // Whether the `lazyfree-lazy-*` switch `name` is `yes`, read at each site so
+    // runtime CONFIG SET changes take effect at once (Valkey's `server.*` flags).
+    pub(super) fn lazyfree_enabled(&self, name: &[u8]) -> bool {
+        self.config.get(name).is_some_and(|v| eq(v, b"yes"))
+    }
+    /// Deletes `key` through the keyspace with the async hint set for this one call
+    /// (the `async` argument of Valkey's `dbGenericDelete`): when the switch allows it
+    /// and the value is over `LAZYFREE_THRESHOLD`, the bio thread frees it.
+    pub(super) fn db_delete(&mut self, db: u32, key: &[u8], allow_async: bool) -> bool {
+        self.store.db(db).unwrap().set_allow_async(allow_async);
+        let done = self.store.db(db).unwrap().delete(key);
+        self.store.db(db).unwrap().set_allow_async(false);
+        done
+    }
+    /// Overwrites a string through the keyspace with the async hint set for this one
+    /// call (Valkey's `freeObjAsync` arm of `dbSetValue`, owned by `server-del`).
+    /// Eight arguments because it mirrors `Db::set_string` plus the hint.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn db_set_string(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        value: &[u8],
+        expire: Option<i64>,
+        kind: StrKind,
+        sds: Option<SdsState>,
+        allow_async: bool,
+    ) {
+        self.store.db(db).unwrap().set_allow_async(allow_async);
+        self.store
+            .db(db)
+            .unwrap()
+            .set_string(key, value, expire, kind, sds);
+        self.store.db(db).unwrap().set_allow_async(false);
     }
 
     // True when a propagated command would be seen by the AOF, a connected replica or the
@@ -420,8 +456,11 @@ impl Server {
                 sampled += db_sampled - sampled_before;
                 expired_total += expired.len();
                 self.expired_keys += expired.len() as u64;
+                // port of valkey-9.1.2 db.c:deleteExpiredKeyAndPropagate in the active
+                // cycle: `server.lazyfree_lazy_expire` picks sync vs async per key.
+                let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-expire");
                 for key in expired {
-                    self.store.db(i as u32).unwrap().delete(&key);
+                    self.db_delete(i as u32, &key, allow_async);
                     self.forget_fixture(i as u32, &key);
                     self.propagation_db = i as u32;
                     self.key_deleted(i as u32, key, notify::EXPIRED, false);
@@ -962,7 +1001,10 @@ impl Server {
         }
         if saw_expire && ttl.is_some_and(|deadline| self.check_already_expired(deadline)) {
             if self.store.db(db).unwrap().contains(&a[1]) {
-                self.store.db(db).unwrap().delete(&a[1]);
+                // port of valkey-9.1.2 db.c:deleteExpiredKeyFromOverwriteAndPropagate
+                // (`server.lazyfree_lazy_expire`).
+                let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-expire");
+                self.db_delete(db, &a[1], allow_async);
                 self.forget_fixture(db, &a[1]);
                 self.key_deleted(db, a[1].clone(), notify::EXPIRED, true);
             }
@@ -1115,7 +1157,10 @@ impl Server {
             if self.expiry_paused() {
                 return true;
             }
-            self.store.db(db).unwrap().delete(k);
+            // port of valkey-9.1.2 db.c:deleteExpiredKeyAndPropagate
+            // (`server.lazyfree_lazy_expire` picks DEL vs UNLINK and sync vs async).
+            let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-expire");
+            self.db_delete(db, k, allow_async);
             self.forget_fixture(db, k);
             self.forget_native(db, k);
             self.expired_keys += 1;
@@ -1349,10 +1394,10 @@ impl Server {
         let sds = last_argument
             .then(|| sds_model::argv_value_state(value.len()))
             .flatten();
-        self.store
-            .db(db)
-            .unwrap()
-            .set_string(key, value, ttl, StrKind::Auto, sds);
+        // port of valkey-9.1.2 db.c:dbSetValue: the overwritten object goes through
+        // `freeObjAsync` when `server.lazyfree_lazy_server_del` is set.
+        let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+        self.db_set_string(db, key, value, ttl, StrKind::Auto, sds, allow_async);
         self.forget_native(db, key);
     }
     // How the object of a string key is rebuilt when it is copied to another key
@@ -1376,9 +1421,11 @@ impl Server {
         sds: Option<SdsState>,
     ) {
         self.forget_native(db, key);
-        let database = self.store.db(db).unwrap();
-        database.delete(key);
-        database.set_string(key, value, ttl, kind, sds);
+        // The overwrite half of RENAME/COPY/MOVE: `dbDelete` of the destination, which uses
+        // `server.lazyfree_lazy_server_del`.
+        let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+        self.db_delete(db, key, allow_async);
+        self.db_set_string(db, key, value, ttl, kind, sds, allow_async);
     }
     // The SDS of the value of an existing string key as `dbUnshareStringValue()` leaves it:
     // the sds of a raw value is kept, any other encoding is copied into a fresh raw sds.
@@ -1409,12 +1456,16 @@ impl Server {
                 let sds = self.unshared_sds(db, &a[1], v.len()).cat_len(a[2].len());
                 v.extend(&a[2]);
                 let ttl = self.store.db(db).unwrap().expire(&a[1]);
-                self.store.db(db).unwrap().set_string(
+                // port of valkey-9.1.2 db.c:dbSetValue (`server-del` owns append).
+                let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+                self.db_set_string(
+                    db,
                     &a[1],
                     &v,
                     ttl,
                     StrKind::Raw,
                     Some(sds.state()),
+                    allow_async,
                 );
                 v.len()
             }
@@ -1498,10 +1549,17 @@ impl Server {
         }
         v[p as usize..end].copy_from_slice(&a[3]);
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
-        self.store
-            .db(db)
-            .unwrap()
-            .set_string(&a[1], &v, ttl, StrKind::Raw, Some(sds.state()));
+        // port of valkey-9.1.2 db.c:dbSetValue (`server-del` owns setrange).
+        let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+        self.db_set_string(
+            db,
+            &a[1],
+            &v,
+            ttl,
+            StrKind::Raw,
+            Some(sds.state()),
+            allow_async,
+        );
         self.key_changed(db, &a[1], &[(NOTIFY_STRING, "setrange")], || a.to_vec());
         integer(v.len() as i64)
     }
@@ -1548,10 +1606,17 @@ impl Server {
             }
         }
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
-        self.store
-            .db(db)
-            .unwrap()
-            .set_string(&a[1], &value, ttl, StrKind::Raw, Some(sds.state()));
+        // port of valkey-9.1.2 db.c:dbSetValue (`server-del` owns setbit).
+        let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+        self.db_set_string(
+            db,
+            &a[1],
+            &value,
+            ttl,
+            StrKind::Raw,
+            Some(sds.state()),
+            allow_async,
+        );
         if dirty || old != on {
             self.key_changed(db, &a[1], &[(NOTIFY_STRING, "setbit")], || {
                 vec![b"SETBIT".to_vec(), a[1].clone(), a[2].clone(), a[3].clone()]
@@ -1591,6 +1656,7 @@ impl Server {
             Err(()) => wrong(),
             Ok(None) => integer(0),
             Ok(Some(v)) if v == a[2] => {
+                // port of valkey-9.1.2 t_string.c:delifeqCommand (`dbSyncDelete`).
                 self.store.db(db).unwrap().delete(&a[1]);
                 self.key_changed(db, &a[1], &[notify::DEL], || {
                     vec![b"DEL".to_vec(), a[1].clone()]
@@ -1779,7 +1845,11 @@ impl Server {
         };
         let v = x.to_string().into_bytes();
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
+        // port of valkey-9.1.2 db.c:dbSetValue (`server-del` owns the INCR family).
+        let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+        self.store.db(db).unwrap().set_allow_async(allow_async);
         self.store.db(db).unwrap().set(&a[1], &v, ttl);
+        self.store.db(db).unwrap().set_allow_async(false);
         // port of valkey-9.1.2 t_string.c:incrDecrCommand (the event is "incrby" for all four)
         self.key_changed(db, &a[1], &[(NOTIFY_STRING, "incrby")], || a.to_vec());
         integer(x)
@@ -1808,10 +1878,17 @@ impl Server {
         }
         let s = format_long_double(z);
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
-        self.store
-            .db(db)
-            .unwrap()
-            .set_string(&a[1], s.as_bytes(), ttl, StrKind::NoInt, None);
+        // port of valkey-9.1.2 db.c:dbSetValue (`server-del` owns INCRBYFLOAT).
+        let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+        self.db_set_string(
+            db,
+            &a[1],
+            s.as_bytes(),
+            ttl,
+            StrKind::NoInt,
+            None,
+            allow_async,
+        );
         self.key_changed(db, &a[1], &[(NOTIFY_STRING, "incrbyfloat")], || {
             vec![
                 b"SET".to_vec(),
@@ -1906,7 +1983,10 @@ impl Server {
                     }
                 }
                 Some(deadline) if self.check_already_expired(deadline) => {
-                    self.store.db(db).unwrap().delete(&a[1]);
+                    // port of valkey-9.1.2 db.c:deleteExpiredKeyFromOverwriteAndPropagate
+                    // (`server.lazyfree_lazy_expire`).
+                    let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-expire");
+                    self.db_delete(db, &a[1], allow_async);
                     self.expired_keys += 1;
                     self.key_deleted(db, a[1].clone(), notify::EXPIRED, true);
                 }
@@ -1930,16 +2010,20 @@ impl Server {
         v.map_or_else(null, |x| bulk(&x))
     }
     // port of valkey-9.1.2 db.c:delCommand
+    // port of valkey-9.1.2 db.c:delGenericCommand: DEL uses
+    // `server.lazyfree_lazy_user_del`, UNLINK is always async.
     fn del(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 2 {
             return arity(&String::from_utf8_lossy(&a[0]).to_ascii_lowercase());
         }
+        let unlink = eq(&a[0], b"unlink");
+        let user_async = self.lazyfree_enabled(b"lazyfree-lazy-user-del");
         let mut n = 0;
         for k in &a[1..] {
             if self.expire_if_needed(db, k) {
                 continue;
             }
-            if self.store.db(db).unwrap().delete(k) {
+            if self.db_delete(db, k, unlink || user_async) {
                 n += 1;
                 self.forget_fixture(db, k);
                 // The event fires inside the loop, so a later key's expiry comes after it.
@@ -2037,12 +2121,14 @@ impl Server {
         let aborted_before = self.snapshot_aborted();
         for i in start..end {
             self.touch_all_watched_keys_in_db(i as u32, None);
-            let db = self.store.db(i as u32).unwrap();
             if asynchronous {
-                // port of valkey-9.1.2 lazyfree.c:emptyDbAsync (lazyfreed_objects)
-                self.lazyfreed_objects += db.len() as u64;
+                // port of valkey-9.1.2 lazyfree.c:emptyDbAsync: swap in empty tables in
+                // O(1); the old ones are freed on the bio thread (`lazyfree_pending`
+                // counts them until then, `lazyfreed` after).
+                self.store.db(i as u32).unwrap().flush_async();
+            } else {
+                self.store.db(i as u32).unwrap().flush();
             }
-            self.store.db(i as u32).unwrap().flush()
         }
         self.note_snapshot_killed_by_command(aborted_before);
         self.fixture_types.retain(|(fixture_db, _), _| {
@@ -2086,6 +2172,9 @@ impl Server {
         if nx && destination_exists {
             return integer(0);
         }
+        // Both frees of a rename (the destination's old value and the source entry)
+        // are `dbDelete`s: `server.lazyfree_lazy_server_del` owns them.
+        let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
         if object_source {
             // The value object itself moves to the new key (no copy unless a snapshot still
             // needs the original).
@@ -2100,7 +2189,7 @@ impl Server {
             self.forget_native(db, &a[2]);
             // dbDelete(dst) before dbAdd(dst): the new key does not inherit the old entry's
             // allocation (an expire slot reserved by it).
-            self.store.db(db).unwrap().delete(&a[2]);
+            self.db_delete(db, &a[2], allow_async);
             self.store
                 .db(db)
                 .unwrap()
@@ -2120,7 +2209,7 @@ impl Server {
         let native = self.forget_native(db, &a[1]);
         self.forget_fixture(db, &a[2]);
         self.place_string(db, &a[2], &v, ttl, kind, sds);
-        self.store.db(db).unwrap().delete(&a[1]);
+        self.db_delete(db, &a[1], allow_async);
         self.forget_fixture(db, &a[1]);
         if let Some(kind) = source_kind {
             self.fixture_types.insert((db, a[2].clone()), kind);
@@ -2193,7 +2282,12 @@ impl Server {
                 .expect("object");
             self.forget_fixture(dest, &a[2]);
             self.forget_native(dest, &a[2]);
-            self.store.db(dest).unwrap().delete(&a[2]);
+            // COPY ... REPLACE deletes the destination's old value (`dbDelete`).
+            self.db_delete(
+                dest,
+                &a[2],
+                self.lazyfree_enabled(b"lazyfree-lazy-server-del"),
+            );
             self.store
                 .db(dest)
                 .unwrap()
@@ -2290,7 +2384,12 @@ impl Server {
         let sds = self.store.db(db).unwrap().sds_state(&a[1]);
         let native = self.forget_native(db, &a[1]);
         self.place_string(to as u32, &a[1], &v, ttl, kind, sds);
-        self.store.db(db).unwrap().delete(&a[1]);
+        // MOVE's removal of the source entry is a `dbDelete` (`server-del`).
+        self.db_delete(
+            db,
+            &a[1],
+            self.lazyfree_enabled(b"lazyfree-lazy-server-del"),
+        );
         if let Some(kind) = self.forget_fixture(db, &a[1]) {
             self.fixture_types.insert((to as u32, a[1].clone()), kind);
         }
@@ -2416,7 +2515,10 @@ impl Server {
             return integer(0);
         }
         if self.check_already_expired(deadline) {
-            self.store.db(db).unwrap().delete(&a[1]);
+            // port of valkey-9.1.2 db.c:deleteExpiredKeyFromOverwriteAndPropagate
+            // (`server.lazyfree_lazy_expire`).
+            let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-expire");
+            self.db_delete(db, &a[1], allow_async);
             self.forget_fixture(db, &a[1]);
             self.expired_keys += 1;
             self.key_deleted(db, a[1].clone(), notify::EXPIRED, true);
@@ -2922,12 +3024,17 @@ impl Server {
         if ttl > 0 && !absttl {
             ttl += self.now_ms;
         }
-        // The previous value is deleted before the new object is added (REPLACE).
+        // The previous value is deleted before the new object is added (REPLACE):
+        // `dbDelete`, owned by `server.lazyfree_lazy_server_del`.
         if let Some(object) = loaded_object {
             self.forget_native(db, &a[1]);
             self.forget_fixture(db, &a[1]);
             let expire = if ttl > 0 { Some(ttl) } else { None };
-            self.store.db(db).unwrap().delete(&a[1]);
+            self.db_delete(
+                db,
+                &a[1],
+                self.lazyfree_enabled(b"lazyfree-lazy-server-del"),
+            );
             self.store
                 .db(db)
                 .unwrap()
@@ -3264,7 +3371,8 @@ impl Server {
             self.error_stats.clear();
             self.total_error_replies = 0;
             self.prev_err_count = 0;
-            self.lazyfreed_objects = 0;
+            // port of valkey-9.1.2 lazyfree.c:lazyfreeResetStats
+            keyspace::lazyfree::reset_stats();
             simple(b"OK")
         } else if eq(&a[1], b"get") {
             self.config_get(a)
@@ -3929,13 +4037,27 @@ mod lazy_expiry_tests {
 
     #[test]
     fn async_flush_counts_lazyfreed_objects() {
+        let _serial = keyspace::lazyfree::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut server = Server::new();
+        let freed0 = keyspace::lazyfree::freed();
         server.store.db(0).unwrap().set(b"a", b"1", None);
         server.store.db(1).unwrap().set(b"b", b"1", None);
         server.flush(0, "flushall", &args(&[b"FLUSHALL"]));
+        // Async: freed only after the bio thread runs (polled: the worker bumps
+        // `freed` after it settles `pending`).
+        assert!(keyspace::lazyfree::drain(std::time::Duration::from_secs(
+            60
+        )));
+        assert!(keyspace::lazyfree::wait_for_freed(
+            freed0,
+            2,
+            std::time::Duration::from_secs(60)
+        ));
         server.store.db(0).unwrap().set(b"a", b"1", None);
         server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"SYNC"]));
-        assert_eq!(server.lazyfreed_objects, 2);
+        assert_eq!(keyspace::lazyfree::freed() - freed0, 2);
     }
 
     #[test]
@@ -5750,5 +5872,278 @@ mod snapshot_kill_tests {
         run_bgsave_to_end(&mut server);
         assert!(!server.rdb_last_bgsave_ok);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod lazyfree_tests {
+    use super::*;
+
+    fn args(parts: &[&[u8]]) -> Vec<Vec<u8>> {
+        parts.iter().map(|part| part.to_vec()).collect()
+    }
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        keyspace::lazyfree::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn drain_bio() {
+        assert!(
+            keyspace::lazyfree::drain(std::time::Duration::from_secs(60)),
+            "bio thread did not drain"
+        );
+    }
+
+    /// Waits until the bio thread's `freed` count reaches `base + count`: the worker
+    /// bumps `freed` after it drops `pending`, so a settled drain does not imply it.
+    fn wait_freed(base: usize, count: usize) {
+        assert!(
+            keyspace::lazyfree::wait_for_freed(base, count, std::time::Duration::from_secs(60)),
+            "bio thread did not free {count} objects"
+        );
+    }
+
+    /// A list over the lazyfree threshold: every 9 KiB element takes its own fill--2
+    /// node, so 70 of them are 70 nodes of free effort.
+    fn big_list(server: &mut Server, db: u32, key: &[u8]) {
+        let mut argv = vec![b"RPUSH".to_vec(), key.to_vec()];
+        for i in 0..70 {
+            argv.push(vec![(i % 251) as u8; 9000]);
+        }
+        let out = server.opaque(db, &argv, "rpush");
+        assert_eq!(out, integer(70), "RPUSH must store 70 elements");
+    }
+
+    fn set_config(server: &mut Server, name: &[u8], value: &[u8]) {
+        let out = server.config(&args(&[b"CONFIG", b"SET", name, value]));
+        assert_eq!(out, b"+OK\r\n".to_vec(), "CONFIG SET must apply at runtime");
+    }
+
+    fn info_field(server: &mut Server, section: &[u8], field: &str) -> String {
+        let reply = server.info(false, &args(&[b"INFO", section]));
+        let text = String::from_utf8_lossy(&reply).into_owned();
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{field}:")))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{field} missing in INFO {}",
+                    String::from_utf8_lossy(section)
+                )
+            })
+            .to_string()
+    }
+
+    /// `sync_freed` proves what ran on the executor (unlike `pending`, it cannot race
+    /// the bio thread): 0 means the delete freed nothing here.
+    #[test]
+    fn del_routing_follows_user_del_and_unlink_is_always_async() {
+        let _serial = serial();
+        let mut server = Server::new();
+        big_list(&mut server, 0, b"big");
+        // Default `lazyfree-lazy-user-del yes`: DEL frees on the bio thread.
+        let (sync0, freed0) = (
+            keyspace::lazyfree::sync_freed(),
+            keyspace::lazyfree::freed(),
+        );
+        assert_eq!(server.del(0, &args(&[b"DEL", b"big"])), integer(1));
+        assert!(server.store.db(0).unwrap().get(b"big").is_none());
+        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 0);
+        drain_bio();
+        wait_freed(freed0, 1);
+        // `no`: DEL frees on the executor.
+        big_list(&mut server, 0, b"big");
+        set_config(&mut server, b"lazyfree-lazy-user-del", b"no");
+        let sync0 = keyspace::lazyfree::sync_freed();
+        assert_eq!(server.del(0, &args(&[b"DEL", b"big"])), integer(1));
+        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 1);
+        // UNLINK is always async, even with `user-del no`.
+        big_list(&mut server, 0, b"big");
+        let (sync0, freed0) = (
+            keyspace::lazyfree::sync_freed(),
+            keyspace::lazyfree::freed(),
+        );
+        assert_eq!(server.del(0, &args(&[b"UNLINK", b"big"])), integer(1));
+        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 0);
+        drain_bio();
+        wait_freed(freed0, 1);
+        // Small values stay synchronous whatever the switches say.
+        server.store.db(0).unwrap().set(b"s", b"v", None);
+        let sync0 = keyspace::lazyfree::sync_freed();
+        assert_eq!(server.del(0, &args(&[b"UNLINK", b"s"])), integer(1));
+        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 1);
+    }
+
+    #[test]
+    fn overwrite_routing_follows_server_del() {
+        let _serial = serial();
+        let mut server = Server::new();
+        big_list(&mut server, 0, b"big");
+        let (sync0, freed0) = (
+            keyspace::lazyfree::sync_freed(),
+            keyspace::lazyfree::freed(),
+        );
+        assert_eq!(
+            server.set(0, &args(&[b"SET", b"big", b"small"])),
+            simple(b"OK")
+        );
+        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 0);
+        drain_bio();
+        wait_freed(freed0, 1);
+        // `server-del no`: the overwrite frees on the executor.
+        assert_eq!(server.del(0, &args(&[b"DEL", b"big"])), integer(1));
+        big_list(&mut server, 0, b"big");
+        set_config(&mut server, b"lazyfree-lazy-server-del", b"no");
+        let sync0 = keyspace::lazyfree::sync_freed();
+        assert_eq!(
+            server.set(0, &args(&[b"SET", b"big", b"small"])),
+            simple(b"OK")
+        );
+        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 1);
+    }
+
+    #[test]
+    fn expire_routing_follows_lazy_expire() {
+        let _serial = serial();
+        let mut server = Server::new();
+        server.now_ms = unix_ms();
+        big_list(&mut server, 0, b"big");
+        server
+            .store
+            .db(0)
+            .unwrap()
+            .set_expire(b"big", Some(server.now_ms - 1));
+        let (sync0, freed0) = (
+            keyspace::lazyfree::sync_freed(),
+            keyspace::lazyfree::freed(),
+        );
+        // Lazy expiry through a read (GET) with the default `lazyfree-lazy-expire yes`.
+        assert_eq!(server.get(0, &args(&[b"GET", b"big"])), null());
+        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 0);
+        drain_bio();
+        wait_freed(freed0, 1);
+        // `expire no`: the same lazy expiry frees on the executor.
+        big_list(&mut server, 0, b"big");
+        server
+            .store
+            .db(0)
+            .unwrap()
+            .set_expire(b"big", Some(server.now_ms - 1));
+        set_config(&mut server, b"lazyfree-lazy-expire", b"no");
+        let sync0 = keyspace::lazyfree::sync_freed();
+        assert_eq!(server.get(0, &args(&[b"GET", b"big"])), null());
+        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 1);
+    }
+
+    #[test]
+    fn flush_routing_follows_user_flush_and_explicit_option() {
+        let _serial = serial();
+        let mut server = Server::new();
+        // Default (`user-flush yes`): FLUSHALL with no option is async.
+        big_list(&mut server, 0, b"a");
+        server.store.db(1).unwrap().set(b"b", b"v", None);
+        let (sync0, freed0) = (
+            keyspace::lazyfree::sync_freed(),
+            keyspace::lazyfree::freed(),
+        );
+        assert_eq!(
+            server.flush(0, "flushall", &args(&[b"FLUSHALL"])),
+            simple(b"OK")
+        );
+        assert_eq!(server.store.db(0).unwrap().len(), 0);
+        assert_eq!(server.store.db(1).unwrap().len(), 0);
+        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 0);
+        drain_bio();
+        wait_freed(freed0, 2);
+        // SYNC is sync whatever the config says.
+        big_list(&mut server, 0, b"a");
+        let (sync0, freed0) = (
+            keyspace::lazyfree::sync_freed(),
+            keyspace::lazyfree::freed(),
+        );
+        assert_eq!(
+            server.flush(0, "flushall", &args(&[b"FLUSHALL", b"SYNC"])),
+            simple(b"OK")
+        );
+        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 1);
+        assert_eq!(keyspace::lazyfree::freed(), freed0);
+        // `user-flush no`: the default is sync, ASYNC still async. FLUSHDB too.
+        set_config(&mut server, b"lazyfree-lazy-user-flush", b"no");
+        big_list(&mut server, 0, b"a");
+        let (sync0, freed0) = (
+            keyspace::lazyfree::sync_freed(),
+            keyspace::lazyfree::freed(),
+        );
+        assert_eq!(
+            server.flush(0, "flushdb", &args(&[b"FLUSHDB"])),
+            simple(b"OK")
+        );
+        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 1);
+        assert_eq!(keyspace::lazyfree::freed(), freed0);
+        big_list(&mut server, 0, b"a");
+        let (sync0, freed0) = (
+            keyspace::lazyfree::sync_freed(),
+            keyspace::lazyfree::freed(),
+        );
+        assert_eq!(
+            server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"ASYNC"])),
+            simple(b"OK")
+        );
+        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 0);
+        drain_bio();
+        wait_freed(freed0, 1);
+    }
+
+    // Requirement: with a size-class allocator the server's global allocator is
+    // alloc-acct's `AccountedAllocator`, so `used_memory` counts the pending free until
+    // the bio thread releases it, then drops. (Without jemalloc/mimalloc there is no
+    // accounting; the freed counter is the observable there.)
+    #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+    #[test]
+    fn lazyfree_used_memory_drops_after_bio_free() {
+        let _serial = serial();
+        let mut server = Server::new();
+        big_list(&mut server, 0, b"big");
+        let used0 = alloc_acct::used_bytes();
+        assert!(used0 > 600_000, "the list must be accounted, got {used0}");
+        assert_eq!(server.del(0, &args(&[b"DEL", b"big"])), integer(1));
+        drain_bio();
+        wait_freed(keyspace::lazyfree::freed().saturating_sub(1), 1);
+        assert!(
+            alloc_acct::used_bytes() + 400_000 < used0,
+            "used_memory must drop once the bio thread frees the ~630 KiB list"
+        );
+    }
+
+    #[test]
+    fn info_reports_pending_and_freed_and_resetstat_clears() {
+        let _serial = serial();
+        let mut server = Server::new();
+        // The freed count is cumulative and process-global: reset it first.
+        assert_eq!(
+            server.config(&args(&[b"CONFIG", b"RESETSTAT"])),
+            simple(b"OK")
+        );
+        big_list(&mut server, 0, b"big");
+        let (sync0, freed0) = (
+            keyspace::lazyfree::sync_freed(),
+            keyspace::lazyfree::freed(),
+        );
+        assert_eq!(server.del(0, &args(&[b"UNLINK", b"big"])), integer(1));
+        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 0);
+        drain_bio();
+        // Poll the counter (the worker bumps it after settling `pending`).
+        wait_freed(freed0, 1);
+        assert_eq!(
+            info_field(&mut server, b"memory", "lazyfree_pending_objects"),
+            "0"
+        );
+        assert_eq!(info_field(&mut server, b"memory", "lazyfreed_objects"), "1");
+        assert_eq!(
+            server.config(&args(&[b"CONFIG", b"RESETSTAT"])),
+            simple(b"OK")
+        );
+        assert_eq!(info_field(&mut server, b"memory", "lazyfreed_objects"), "0");
     }
 }
