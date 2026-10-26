@@ -250,9 +250,7 @@ impl Server {
                 .config
                 .get(b"snapshot-clone-max-bytes".as_slice())
                 .and_then(|v| i64v(v))
-                .map_or(keyspace::DEFAULT_CLONE_MAX_BYTES, |v| {
-                    v.max(0) as usize
-                })
+                .map_or(keyspace::DEFAULT_CLONE_MAX_BYTES, |v| v.max(0) as usize)
                 .min(512 * 1024 * 1024);
             for &db in &dbs {
                 self.store
@@ -433,9 +431,7 @@ impl Server {
         let Some(db) = self.store.db(index) else {
             return false;
         };
-        db.snapshot_hard_blocked()
-            || db.snapshot_scan_finished()
-            || db.snapshot_backpressured()
+        db.snapshot_hard_blocked() || db.snapshot_scan_finished() || db.snapshot_backpressured()
     }
 
     /// True once the running snapshot has been aborted (by a destructive command, a write

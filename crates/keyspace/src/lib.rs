@@ -1,3 +1,5 @@
+#[cfg(all(test, not(feature = "snapshot-thread")))]
+mod default_view_tests;
 mod entry;
 pub mod list;
 #[cfg(all(test, feature = "snapshot-thread"))]
@@ -6,8 +8,6 @@ mod list_snapshot_tests;
 mod list_tests;
 #[cfg(all(test, loom))]
 mod loom_tests;
-#[cfg(all(test, not(feature = "snapshot-thread")))]
-mod default_view_tests;
 #[cfg(test)]
 mod object_tests;
 pub mod snapshot_stream;
@@ -1325,11 +1325,7 @@ impl Db {
     }
     /// [`Db::start_snapshot`] with an explicit `snapshot-clone-max-bytes` threshold: quicklists
     /// above it are attached as writer-streamed spine views (ADR-0008 step 4).
-    pub fn start_snapshot_with_clone_max(
-        &mut self,
-        sink: Box<dyn SnapshotSink>,
-        clone_max: usize,
-    ) {
+    pub fn start_snapshot_with_clone_max(&mut self, sink: Box<dyn SnapshotSink>, clone_max: usize) {
         assert!(self.snapshot.is_none());
         // A legacy snapshot mutates versions with plain stores and detaches raw values,
         // which would race a traversal thread.
@@ -1395,9 +1391,7 @@ impl Db {
                     && e.allocation_bytes() > s.clone_max
                 {
                     // SAFETY: the executor owns the entry; `has_live_view` only reads it.
-                    if unsafe { list::has_live_view(e.value_ptr()) }
-                        || s.sink.backpressured()
-                    {
+                    if unsafe { list::has_live_view(e.value_ptr()) } || s.sink.backpressured() {
                         return true;
                     }
                     Self::attach_legacy_view(s, self.db_index, e);
@@ -1617,10 +1611,11 @@ impl Db {
         }
         // Never park the event loop: while the over-cap slot is busy or writer-held views
         // are still open, the snapshot stays active and the server retries on the next tick.
-        if self.snapshot.as_ref().is_some_and(|s| {
-            s.sink.hard_blocked()
-                || s.open_views.load(Ordering::Acquire) != 0
-        }) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.sink.hard_blocked() || s.open_views.load(Ordering::Acquire) != 0)
+        {
             return None;
         }
         loop {
@@ -1633,10 +1628,11 @@ impl Db {
             {
                 return self.abort_snapshot();
             }
-            if self.snapshot.as_ref().is_some_and(|s| {
-                s.sink.hard_blocked()
-                    || s.open_views.load(Ordering::Acquire) != 0
-            }) {
+            if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.sink.hard_blocked() || s.open_views.load(Ordering::Acquire) != 0)
+            {
                 return None;
             }
             if !self.snapshot_step() {
@@ -1655,10 +1651,11 @@ impl Db {
         }
         // The last record may have filled the slot, or its view may still be queued in or
         // held by the writer: do not park, retry next tick.
-        if self.snapshot.as_ref().is_some_and(|s| {
-            s.sink.hard_blocked()
-                || s.open_views.load(Ordering::Acquire) != 0
-        }) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.sink.hard_blocked() || s.open_views.load(Ordering::Acquire) != 0)
+        {
             return None;
         }
         let mut s = self.snapshot.take()?;
