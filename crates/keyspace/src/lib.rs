@@ -1616,8 +1616,10 @@ impl Db {
     }
     /// Finish the traversal and commit the dump. Returns the sink when the snapshot is
     /// done (committed) or terminally failed/aborted, and `None` while an over-cap
-    /// record is still in flight or writer-held views are still open (retry on the next
-    /// tick) or when no snapshot is active.
+    /// record is still in flight, the writer is back-pressured, writer-held views are
+    /// still open, or a step made no progress (back-pressured leave-unvisited, a live
+    /// view of a previous snapshot, a busy over-cap slot): retry on the next tick, or
+    /// when no snapshot is active.
     /// Never blocks and never panics: the step functions only mark a terminally failed
     /// sink, so the snapshot is still here for this call (or `abort_snapshot`) to take.
     pub fn finish_snapshot(&mut self) -> Option<Box<dyn SnapshotSink>> {
@@ -1628,13 +1630,14 @@ impl Db {
         {
             return self.abort_snapshot();
         }
-        // Never park the event loop: while the over-cap slot is busy or writer-held views
-        // are still open, the snapshot stays active and the server retries on the next tick.
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| s.sink.hard_blocked() || s.open_views.load(Ordering::Acquire) != 0)
-        {
+        // Never park the event loop: while the over-cap slot is busy, the writer is
+        // back-pressured, or writer-held views are still open, the snapshot stays active
+        // and the server retries on the next tick.
+        if self.snapshot.as_ref().is_some_and(|s| {
+            s.sink.hard_blocked()
+                || s.sink.backpressured()
+                || s.open_views.load(Ordering::Acquire) != 0
+        }) {
             return None;
         }
         loop {
@@ -1647,15 +1650,31 @@ impl Db {
             {
                 return self.abort_snapshot();
             }
+            if self.snapshot.as_ref().is_some_and(|s| {
+                s.sink.hard_blocked()
+                    || s.sink.backpressured()
+                    || s.open_views.load(Ordering::Acquire) != 0
+            }) {
+                return None;
+            }
+            let before = self.snapshot.as_ref().map(|s| (s.cursor, s.finished));
+            if !self.snapshot_step() {
+                break;
+            }
+            // A step that failed the sink aborts at once instead of retrying below.
             if self
                 .snapshot
                 .as_ref()
-                .is_some_and(|s| s.sink.hard_blocked() || s.open_views.load(Ordering::Acquire) != 0)
+                .is_some_and(|s| s.sink.failed() || s.sink.aborted())
             {
-                return None;
+                return self.abort_snapshot();
             }
-            if !self.snapshot_step() {
-                break;
+            // A step with no advance (back-pressured leave-unvisited, a live view of a
+            // previous snapshot, a busy over-cap slot) made no progress: the next call
+            // would take the same path, so stay active and retry on the next tick
+            // instead of spinning on the caller's thread.
+            if self.snapshot.as_ref().map(|s| (s.cursor, s.finished)) == before {
+                return None;
             }
         }
         // The final drain can trip the hard cap (or the writer can fail) partway through.
@@ -1668,13 +1687,13 @@ impl Db {
         {
             return self.abort_snapshot();
         }
-        // The last record may have filled the slot, or its view may still be queued in or
-        // held by the writer: do not park, retry next tick.
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| s.sink.hard_blocked() || s.open_views.load(Ordering::Acquire) != 0)
-        {
+        // The last record may have filled the slot or back-pressured the writer, or its
+        // view may still be queued in or held by the writer: do not park, retry next tick.
+        if self.snapshot.as_ref().is_some_and(|s| {
+            s.sink.hard_blocked()
+                || s.sink.backpressured()
+                || s.open_views.load(Ordering::Acquire) != 0
+        }) {
             return None;
         }
         let mut s = self.snapshot.take()?;

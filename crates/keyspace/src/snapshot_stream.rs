@@ -473,13 +473,15 @@ impl Shared {
     pub fn is_aborted(&self) -> bool {
         self.aborted.load(Ordering::Acquire)
     }
-    fn enqueue(&self, chunk: Chunk) -> bool {
+    fn enqueue(&self, chunk: Chunk) -> Result<(), Chunk> {
         self.enqueue_checked(chunk, false, None)
     }
     /// `whole_record`: the chunk is one finished record whose encoder already built it in
     /// memory, so one record larger than the cap is admitted on its own (see `capped` and
     /// `over_cap`). A failed or aborted snapshot refuses instead of admitting. Returns
-    /// whether the chunk was admitted (N8: callers only count `records` on `true`).
+    /// `Ok` when the chunk was admitted (N8: callers only count `records` on `Ok`), and
+    /// the chunk back when it was refused, so the caller can hand a record to its owner
+    /// instead of dropping it silently.
     ///
     /// The over-cap slot is owned by an `OverCapSlot` token: `slot` must be `Some` exactly
     /// when `len > hard_cap`. A call that arrives over-cap without a token is a gate
@@ -488,16 +490,21 @@ impl Shared {
     /// mutex or the event loop. Because of RAII, a panic between acquire and enqueue drops
     /// the token and releases the slot.
     // port of valkey-9.1.2 rdb.c:rdbSaveRio (admission bound)
-    fn enqueue_checked(&self, chunk: Chunk, whole_record: bool, slot: Option<OverCapSlot>) -> bool {
+    fn enqueue_checked(
+        &self,
+        chunk: Chunk,
+        whole_record: bool,
+        slot: Option<OverCapSlot>,
+    ) -> Result<(), Chunk> {
         let len = chunk.bytes();
         if len > self.hard_cap && !whole_record {
             drop(slot);
             self.fail("snapshot hard buffer cap exceeded");
-            return false;
+            return Err(chunk);
         }
         if len > self.hard_cap {
             if self.is_failed() || self.aborted.load(Ordering::Acquire) {
-                return false;
+                return Err(chunk);
             }
             let Some(token) = slot else {
                 debug_assert!(
@@ -505,7 +512,7 @@ impl Shared {
                     "over-cap enqueue without a slot: acquire before encoding"
                 );
                 self.fail("snapshot over-cap record without slot");
-                return false;
+                return Err(chunk);
             };
             // Rebuild the queued chunk so the over-cap entry carries its token inside.
             let chunk = match chunk {
@@ -548,7 +555,7 @@ impl Shared {
             if was_empty || now >= WAKE_BYTES {
                 self.wake.notify_one();
             }
-            return true;
+            return Ok(());
         }
         // The record fits: a token passed by mistake is dropped here, releasing the slot
         // right away (fixes the CRITICAL reservation leak).
@@ -564,7 +571,7 @@ impl Shared {
         };
         if self.capped.load(Ordering::Acquire).saturating_add(len) > self.hard_cap {
             self.fail("snapshot hard buffer cap exceeded");
-            return false;
+            return Err(chunk);
         }
         self.capped.fetch_add(len, Ordering::Relaxed);
         if let Chunk::View { est, .. } = &chunk {
@@ -587,7 +594,7 @@ impl Shared {
         if was_empty || now >= WAKE_BYTES {
             self.wake.notify_one();
         }
-        true
+        Ok(())
     }
     fn complete(&self, success: bool) {
         if !success {
@@ -735,10 +742,13 @@ impl StreamSink {
         if self.pending.is_empty() {
             return !self.shared.is_failed();
         }
-        let admitted = self.shared.enqueue(Chunk::Bytes {
-            data: std::mem::take(&mut self.pending),
-            slot: None,
-        });
+        let admitted = self
+            .shared
+            .enqueue(Chunk::Bytes {
+                data: std::mem::take(&mut self.pending),
+                slot: None,
+            })
+            .is_ok();
         if admitted {
             let n = std::mem::take(&mut self.pending_records);
             if n != 0 {
@@ -876,15 +886,19 @@ impl StreamSink {
                 // whole record carrying the token. Without it an over-cap move is
                 // refused loudly, as before.
                 let whole = slot.is_some();
-                if !self.shared.enqueue_checked(
-                    Chunk::Moved {
-                        header: own_header,
-                        value: raw,
-                        slot: None,
-                    },
-                    whole,
-                    slot,
-                ) {
+                if self
+                    .shared
+                    .enqueue_checked(
+                        Chunk::Moved {
+                            header: own_header,
+                            value: raw,
+                            slot: None,
+                        },
+                        whole,
+                        slot,
+                    )
+                    .is_err()
+                {
                     return;
                 }
                 self.shared.records.fetch_add(1, Ordering::Relaxed);
@@ -970,15 +984,19 @@ impl StreamSink {
                 // A slot means the caller estimated over the cap (M-1): the move is one
                 // whole record carrying the token.
                 let whole = slot.is_some();
-                if self.shared.enqueue_checked(
-                    Chunk::Moved {
-                        header: own_header,
-                        value: raw,
-                        slot: None,
-                    },
-                    whole,
-                    slot,
-                ) {
+                if self
+                    .shared
+                    .enqueue_checked(
+                        Chunk::Moved {
+                            header: own_header,
+                            value: raw,
+                            slot: None,
+                        },
+                        whole,
+                        slot,
+                    )
+                    .is_ok()
+                {
                     self.shared.records.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -1030,7 +1048,7 @@ impl SnapshotSink for StreamSink {
             data: encoded,
             slot: None,
         };
-        if self.shared.enqueue_checked(chunk, true, slot) {
+        if self.shared.enqueue_checked(chunk, true, slot).is_ok() {
             self.shared.records.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1089,10 +1107,18 @@ impl SnapshotSink for StreamSink {
         self.select_db(record.db());
         self.flush_pending();
         let est = record.estimated_bytes();
-        if self.shared.enqueue(Chunk::View { record, est }) {
-            self.shared.records.fetch_add(1, Ordering::Relaxed);
+        // A refused view comes back instead of being dropped inside the queue: for a
+        // view `len == 0`, so the current accounting makes a refusal unreachable, but
+        // if it ever happens the record must fail loudly instead of vanishing from the
+        // dump while `Admitted` claims it was written.
+        match self.shared.enqueue(Chunk::View { record, est }) {
+            Ok(()) => {
+                self.shared.records.fetch_add(1, Ordering::Relaxed);
+                StreamedStatus::Admitted
+            }
+            Err(Chunk::View { record, .. }) => StreamedStatus::Failed(record),
+            Err(_) => unreachable!("a refused view comes back as a view"),
         }
-        StreamedStatus::Admitted
     }
     fn record_raw(
         &mut self,

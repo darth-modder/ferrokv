@@ -516,6 +516,99 @@ fn production_gates_admit_over_cap_objects_one_at_a_time() {
     let _ = std::fs::remove_file(path);
 }
 
+/// A sink that reports back-pressure on demand. `finish_snapshot` must return "still
+/// active" (`None`) while back-pressured instead of spinning on the no-progress step:
+/// the poll bound fails a spinning `finish_snapshot` instead of hanging the test.
+struct Backpressured {
+    polls: Rc<RefCell<usize>>,
+}
+impl SnapshotSink for Backpressured {
+    fn record(&mut self, _record: Record) {}
+    fn backpressured(&self) -> bool {
+        let mut polls = self.polls.borrow_mut();
+        *polls += 1;
+        assert!(*polls < 10_000, "finish_snapshot spun while back-pressured");
+        true
+    }
+}
+
+/// `finish_snapshot` returns "still active" while back-pressured: the traversal leaves the
+/// large list unvisited and the step makes no progress, so the finish must retry on the
+/// next tick, never spin on the caller's thread.
+#[test]
+fn finish_snapshot_returns_none_while_back_pressured() {
+    let _cfg = Config::set(-2, 0);
+    let mut db = Db::new();
+    big_list(&mut db, b"big", 15, 200);
+    db.start_snapshot_with_clone_max(
+        Box::new(Backpressured {
+            polls: Rc::new(RefCell::new(0)),
+        }),
+        4096,
+    );
+    // The traversal meets the large list while back-pressured: leave it unvisited.
+    assert!(db.snapshot_step(), "still active while back-pressured");
+    let started = std::time::Instant::now();
+    assert!(
+        db.finish_snapshot().is_none(),
+        "finish must stay still-active while back-pressured, not spin"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "finish parked instead of returning at once"
+    );
+    db.abort_snapshot();
+}
+
+/// `finish_snapshot` returns "still active" when a step makes no progress on a live view
+/// of a previous snapshot: the entry keeps its old tag (never overwritten, I1), the new
+/// run's open-view count stays 0, and the finish must retry on the next tick instead of
+/// spinning. The stale tag is built by hand (a foreign slot, kept alive outside any
+/// snapshot), so no writer thread or timing is involved.
+#[test]
+fn finish_snapshot_returns_none_on_a_live_view_of_a_previous_snapshot() {
+    use std::ptr::NonNull;
+    let _cfg = Config::set(-2, 0);
+    let mut db = Db::new();
+    big_list(&mut db, b"big", 15, 200);
+    assert_eq!(db.encoding(b"big"), Some(Encoding::Quicklist));
+    // A stale tag: a spine view attached outside any snapshot, owned here (its own
+    // counter, so the new run's `open_views` stays 0 while the tag is live).
+    let foreign = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ptr = {
+        let obj = db.object(b"big").expect("list");
+        obj.as_ptr()
+    };
+    // SAFETY: the entry is live and the test mutates nothing while the view is held.
+    let stale = unsafe {
+        crate::list::attach_view(
+            NonNull::new(ptr as *mut u8).expect("non-null"),
+            b"big",
+            None,
+            0,
+            &foreign,
+        )
+    };
+    assert_eq!(foreign.load(Ordering::Acquire), 1);
+    db.start_snapshot_with_clone_max(Box::new(VecSink(Vec::new())), 4096);
+    // The traversal meets the still-tagged list and leaves it unvisited.
+    assert!(db.snapshot_step(), "still active on a live foreign tag");
+    let started = std::time::Instant::now();
+    assert!(
+        db.finish_snapshot().is_none(),
+        "finish must stay still-active on a no-progress live view, not spin"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "finish parked instead of returning at once"
+    );
+    // Releasing the stale tag lets the next tick attach and commit.
+    drop(stale);
+    assert_eq!(foreign.load(Ordering::Acquire), 0);
+    while db.snapshot_step() {}
+    db.finish_snapshot().expect("snapshot finished");
+}
+
 /// A fixture for the abort tests: a large list, a real writer held inside the next view,
 /// and a snapshot whose traversal attached it. The writer handle stays usable across the
 /// abort (it is joined only in `settled`, with a bound), and the open-view count is
@@ -606,10 +699,7 @@ impl HeldView {
                 60
             }))
             .expect("the writer must return within the bound after abort");
-        assert!(
-            outcome.is_err(),
-            "an aborted snapshot reports an error"
-        );
+        assert!(outcome.is_err(), "an aborted snapshot reports an error");
         self.views_closed();
         assert_eq!(
             self.open_views.load(Ordering::Acquire),
