@@ -321,7 +321,20 @@ fn three_interleaved_snapshots_exactly_once() {
                 db.snapshot_step_budget(Duration::from_micros(50));
             }
         }
-        db.finish_snapshot().expect("snapshot finished");
+        // `finish_snapshot` is non-blocking: while the writer is back-pressured it
+        // stays active and returns `None` (the server retries on the next tick),
+        // so retry here instead of expecting it at once.
+        let started = std::time::Instant::now();
+        loop {
+            if db.finish_snapshot().is_some() {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "snapshot did not commit after the writer drained"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         handle.wait().expect("write complete");
         let records = load(&path).expect("load and check CRC");
         verify_exact(&records, &expected).expect("state at T, exactly once");
