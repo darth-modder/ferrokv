@@ -381,13 +381,20 @@ fn miri_two_thread_hard_blocked_reader_holds_no_sink_mutex_and_aborts_promptly()
     assert!(handle.hard_blocked(), "the handle sees the held slot");
     let view = db.start_thread_snapshot(control.clone());
     let reader = spawn(vec![view], control.clone(), None).unwrap();
-    // Let the reader reach its pre-encode gate for the 8 KiB string (it must wait there,
-    // without its own big buffer and without the sink mutex, until the slot frees).
-    std::thread::sleep(std::time::Duration::from_millis(if cfg!(miri) {
-        50
-    } else {
-        200
-    }));
+    // Wait until the reader parks at the over-cap gate for the 8 KiB string (it must
+    // wait there, without its own big buffer and without the sink mutex, until the
+    // slot frees). A fixed sleep cannot establish this: it samples a moment that may
+    // still catch the reader's brief pre-gate sink-lock section (`wait_output`), which
+    // fails `try_lock` with no bug (fix9: seeds 47, 54). A parked reader never takes
+    // the sink mutex again until the abort below, so the `try_lock` then succeeds.
+    let started = std::time::Instant::now();
+    while handle.test_gate_parks() == 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(120),
+            "the reader never parked at the over-cap gate"
+        );
+        std::thread::yield_now();
+    }
     assert!(
         !reader.is_scan_done(),
         "the reader must still be blocked on the held slot"
@@ -1050,12 +1057,17 @@ fn miri_two_thread_writer_failure_during_pending_acquire_fails_promptly() {
     }
     let view = db.start_thread_snapshot(control.clone());
     let reader = spawn(vec![view], control.clone(), None).unwrap();
-    // Let the reader reach its pending acquire (blocked on the held slot).
-    std::thread::sleep(std::time::Duration::from_millis(if cfg!(miri) {
-        50
-    } else {
-        200
-    }));
+    // Wait until the reader parks at its pending acquire (blocked on the held slot),
+    // so the writer failure below really hits a waiter (fix9: a fixed sleep cannot
+    // establish this).
+    let started = std::time::Instant::now();
+    while handle.test_gate_parks() == 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(120),
+            "the reader never parked at its pending acquire"
+        );
+        std::thread::yield_now();
+    }
     // Fail the writer while the reader waits: it must stop, not spin.
     handle.test_fail_writer();
     reader.stop();
@@ -1305,12 +1317,19 @@ fn miri_two_thread_kss_over_cap_emit_view_admits_through_slot() {
     assert!(handle.hard_blocked(), "the held token hard-blocks");
     let view = db.start_thread_snapshot(control.clone());
     let reader = spawn(vec![view], control.clone(), None).unwrap();
-    // Let the reader reach its pending acquire (blocked on the held slot).
-    std::thread::sleep(std::time::Duration::from_millis(if cfg!(miri) {
-        50
-    } else {
-        200
-    }));
+    // Wait until the reader parks at its pending acquire (blocked on the held slot).
+    // A fixed sleep cannot establish this: it samples a moment that may still catch
+    // the reader's brief pre-gate sink-lock section, which fails `try_lock` with no
+    // bug (fix9). A parked reader never takes the sink mutex again until `drop(slot)`
+    // below, so the `try_lock` then succeeds.
+    let start = std::time::Instant::now();
+    while handle.test_gate_parks() == 0 {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            "the reader never parked at the over-cap gate"
+        );
+        std::thread::yield_now();
+    }
     assert!(
         !reader.is_scan_done(),
         "the reader must wait for the held slot"
@@ -1321,8 +1340,7 @@ fn miri_two_thread_kss_over_cap_emit_view_admits_through_slot() {
     );
     drop(slot);
     // Wait until the reader enters the KSS encode (bounded; also exits if the record
-    // lands implausibly fast).
-    let start = std::time::Instant::now();
+    // lands implausibly fast). Reuses `start` from the gate wait above.
     while !control.in_kss_encode.load(Ordering::Acquire) && handle.recorded_keys() == 0 {
         assert!(
             start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),

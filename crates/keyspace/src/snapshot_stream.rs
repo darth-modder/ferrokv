@@ -324,6 +324,11 @@ struct Shared {
     /// of a streamed record, so a test can hold a view mid-write.
     #[cfg(feature = "test-hooks")]
     hold_in_view: std::sync::atomic::AtomicBool,
+    /// Test-only: counts entries into the over-cap gate park (`wait_not_hard_blocked`
+    /// actually waiting), so a test can wait until the reader is parked there instead
+    /// of sleeping a fixed time and assuming it has arrived.
+    #[cfg(feature = "test-hooks")]
+    gate_parks: AtomicUsize,
     hard_cap: usize,
     /// Bytes of queued chunks that count toward `hard_cap`: those no larger than the cap. The
     /// cap bounds how much *accumulates*; a single record bigger than the cap is already fully
@@ -371,6 +376,8 @@ impl Shared {
             if self.over_cap.load(Ordering::Acquire) == 0 {
                 return true;
             }
+            #[cfg(feature = "test-hooks")]
+            self.gate_parks.fetch_add(1, Ordering::Relaxed);
             let timed = self
                 .wake
                 .wait_timeout(queue, std::time::Duration::from_millis(10))
@@ -696,6 +703,12 @@ impl HardWaitHandle {
     /// Wakes any waiter promptly, without needing the sink mutex.
     pub fn abort(&self) {
         self.shared.abort_sink();
+    }
+    /// Test-only: how often any thread has parked on the over-cap gate.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_gate_parks(&self) -> usize {
+        self.shared.gate_parks.load(Ordering::Acquire)
     }
 }
 
@@ -1339,6 +1352,12 @@ impl StreamHandle {
     pub fn test_hold_in_view(&self, hold: bool) {
         self.shared.hold_in_view.store(hold, Ordering::Release);
     }
+    /// Test-only: how often any thread has parked on the over-cap gate.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_gate_parks(&self) -> usize {
+        self.shared.gate_parks.load(Ordering::Acquire)
+    }
     /// Test-only: back-pressure estimate of the streamed records not yet written.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
@@ -1636,6 +1655,8 @@ fn writer_format(
         aborted: std::sync::atomic::AtomicBool::new(false),
         #[cfg(feature = "test-hooks")]
         hold_in_view: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(feature = "test-hooks")]
+        gate_parks: AtomicUsize::new(0),
         hard_cap,
         capped: AtomicUsize::new(0),
         over_cap: AtomicUsize::new(0),
@@ -2165,6 +2186,8 @@ mod streamed_head_tests {
             aborted: std::sync::atomic::AtomicBool::new(aborted),
             #[cfg(feature = "test-hooks")]
             hold_in_view: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-hooks")]
+            gate_parks: AtomicUsize::new(0),
             hard_cap: 512 << 20,
             capped: AtomicUsize::new(0),
             over_cap: AtomicUsize::new(0),
