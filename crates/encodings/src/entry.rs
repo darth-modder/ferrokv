@@ -211,8 +211,10 @@ pub unsafe fn sds_alloc_ptr(s: *const u8) -> *const u8 {
 fn sds_write(buf: *mut u8, bufsize: usize, typ: i32, init: *const u8, initlen: usize) -> *mut u8 {
     assert!(bufsize >= sds_req_size(initlen, typ));
     let hdrlen = sds_hdr_size(typ);
+    // No `usable <= sdsTypeMaxSize(typ)` check: like C's `sdswrite`, `bufsize`
+    // is the allocator's usable size (a jemalloc size class), which routinely
+    // exceeds the type's max; C stores the truncated `alloc` and so do we.
     let usable = bufsize - hdrlen - 1;
-    assert!(usable <= sds_type_max_size(typ));
     // SAFETY: `buf` points to `bufsize` writable bytes (caller contract); header writes stay
     // inside the buffer and `init` holds `initlen` readable bytes.
     unsafe {
