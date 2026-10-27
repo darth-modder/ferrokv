@@ -576,6 +576,14 @@ pub(super) fn run() -> io::Result<()> {
             // outlives the process. Valkey does not drain here — its SHUTDOWN leaves
             // queued bio jobs behind — but an orderly drain keeps every handed-off
             // free (and its allocator accounting) complete at exit.
+            //
+            // The contract "nothing submits past this point" is established by the
+            // two lines below, in this order: `abort_snapshot_for_shutdown` aborts
+            // and joins the snapshot writer first, so any `discard_queued` submit
+            // from a failing writer happens-before the lazyfree drain, and no
+            // detached writer (`StreamHandle::drop`) is left that could submit
+            // afterwards. The event loop itself runs no more commands after this.
+            server.abort_snapshot_for_shutdown();
             keyspace::lazyfree::shutdown();
             return Ok(());
         }

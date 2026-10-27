@@ -446,6 +446,51 @@ impl Server {
         }
     }
 
+    /// Abort and join an active snapshot on the SHUTDOWN exit path, before
+    /// `keyspace::lazyfree::shutdown()`.
+    ///
+    /// A `StreamHandle` dropped while its writer is still running detaches the
+    /// thread (see `StreamHandle::drop`); a detached writer that later fails calls
+    /// `drain_remaining`, which submits views and large buffers to the bio thread.
+    /// Aborting and joining the writer here means every such submit happens-before
+    /// the lazyfree drain, so the "nothing submits past this point" contract in
+    /// `network.rs` holds: after this returns, no snapshot writer exists that could
+    /// submit. The outcome is discarded: the process is exiting, and a save that
+    /// fails on the way out is already reported through the writer path.
+    pub(super) fn abort_snapshot_for_shutdown(&mut self) {
+        let Some(mut run) = self.snapshot.take() else {
+            return;
+        };
+        #[cfg(feature = "snapshot-thread")]
+        {
+            for &db in &run.dbs {
+                self.store
+                    .db(db)
+                    .expect("database index")
+                    .abort_thread_snapshot();
+            }
+            if let Some(thread) = run.thread.take() {
+                thread.stop();
+                let _ = thread.join();
+            }
+        }
+        #[cfg(not(feature = "snapshot-thread"))]
+        {
+            for &db in &run.dbs {
+                self.store.db(db).expect("database index").abort_snapshot();
+            }
+            run.cancelled.set(true);
+            run.sink.borrow_mut().finish(false);
+        }
+        // The writer sees the abort/finish between two records, stops without
+        // replacing the dump, and its error path discharges the queued chunks
+        // (submitting views and large buffers to the bio thread) before `wait`
+        // returns — all happens-before `lazyfree::shutdown()`.
+        if let Some(handle) = run.handle.take() {
+            let _ = handle.wait();
+        }
+    }
+
     // port of valkey-9.1.2 rdb.c:saveCommand (wait for the active snapshot mode)
     pub(super) fn save_rdb(&mut self) -> io::Result<()> {
         self.start_bgsave()?;

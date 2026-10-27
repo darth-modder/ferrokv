@@ -441,7 +441,11 @@ impl Server {
                         }
                         // A MERGE overwrite replaces the old value through `dbSyncDelete`
                         // (async 0), so the old value always frees on the executor, whatever
-                        // `lazyfree-lazy-server-del` is set to.
+                        // `lazyfree-lazy-server-del` is set to. This holds for the default
+                        // build; under `snapshot-thread` with an active thread snapshot
+                        // `Db::remove_entry` retires the pre-image to the reader instead
+                        // (ADR-0007), which frees it off the executor without touching
+                        // this queue (see `lazyfree::pending`).
                         // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx
                         let db = self.store.db(dbid).expect("database index");
                         match value {
@@ -539,13 +543,28 @@ mod tests {
     /// (db, expire, key, value)
     type Entry<'a> = (u32, Option<i64>, &'a [u8], &'a [u8]);
 
+    /// A value an RDB test entry carries: a string or a list in the old `TYPE_LIST`
+    /// format (length followed by one string per element).
+    enum TestValue<'a> {
+        Str(&'a [u8]),
+        List(&'a [Vec<u8>]),
+    }
+
     fn rdb(entries: &[Entry<'_>]) -> Vec<u8> {
+        let mapped: Vec<(u32, Option<i64>, &[u8], TestValue<'_>)> = entries
+            .iter()
+            .map(|&(db, expire, key, value)| (db, expire, key, TestValue::Str(value)))
+            .collect();
+        rdb_values(&mapped)
+    }
+
+    fn rdb_values(entries: &[(u32, Option<i64>, &[u8], TestValue<'_>)]) -> Vec<u8> {
         let mut out = b"VALKEY080".to_vec();
         out.push(OPCODE_AUX);
         rdb_raw_string(&mut out, b"valkey-ver");
         rdb_raw_string(&mut out, b"9.1.2");
         let mut db = None;
-        for &(id, expire, key, value) in entries {
+        for &(id, expire, key, ref value) in entries {
             if db != Some(id) {
                 out.push(OPCODE_SELECTDB);
                 rdb_length(&mut out, id as usize);
@@ -558,9 +577,21 @@ mod tests {
                 out.push(OPCODE_EXPIRETIME_MS);
                 out.extend_from_slice(&ms.to_le_bytes());
             }
-            out.push(TYPE_STRING);
-            rdb_raw_string(&mut out, key);
-            rdb_raw_string(&mut out, value);
+            match value {
+                TestValue::Str(bytes) => {
+                    out.push(TYPE_STRING);
+                    rdb_raw_string(&mut out, key);
+                    rdb_raw_string(&mut out, bytes);
+                }
+                TestValue::List(elements) => {
+                    out.push(TYPE_LIST);
+                    rdb_raw_string(&mut out, key);
+                    rdb_length(&mut out, elements.len());
+                    for element in elements.iter() {
+                        rdb_raw_string(&mut out, element);
+                    }
+                }
+            }
         }
         out.push(OPCODE_EOF);
         let crc = crc64(0, &out);
@@ -602,10 +633,13 @@ mod tests {
 
     // A MERGE overwrite replaces the old value through `dbSyncDelete` (async 0): the
     // old value always frees on the executor, whatever `lazyfree-lazy-server-del` is
-    // set to — `lazyfreed_objects` never moves here.
+    // set to — `lazyfreed_objects` never moves here. (Default build; under
+    // `snapshot-thread` with an active thread snapshot the pre-image retires to the
+    // reader instead, per ADR-0007. These tests run no snapshot, so both builds
+    // assert the same synchronous free.)
     // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx
     #[test]
-    fn merge_overwrite_routing_follows_server_del() {
+    fn merge_overwrite_frees_synchronously() {
         use crate::notify::tests::{client, run};
         let _serial = keyspace::lazyfree::SERIAL
             .lock()
@@ -618,45 +652,57 @@ mod tests {
             let refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
             run(server, c, &refs);
         }
+        // A big replacement list in the old `TYPE_LIST` format (one string per
+        // element): 70 dense elements, so the loaded value is a quicklist and the
+        // `Loaded::List` arm (`set_owned_object`) is covered alongside `Loaded::Str`.
+        fn big_list_dump() -> Vec<u8> {
+            let elements: Vec<Vec<u8>> = (0..70).map(|i| vec![(i % 251) as u8; 9000]).collect();
+            rdb_values(&[(0, None, b"big".as_slice(), TestValue::List(&elements))])
+        }
         let options = LoadOptions {
             flush: false,
             allow_dup: true,
         };
-        // Both sides of the switch free synchronously on the executor.
+        // Both sides of the switch free synchronously on the executor, for both the
+        // string (`Loaded::Str`) and the list (`Loaded::List`) replacement.
         for server_del in [b"yes".as_slice(), b"no".as_slice()] {
-            let mut server = Server::new();
-            let mut c = client();
-            assert_eq!(
-                run(
-                    &mut server,
-                    &mut c,
-                    &[b"CONFIG", b"SET", b"lazyfree-lazy-server-del", server_del]
-                ),
-                b"+OK\r\n"
-            );
-            big_list(&mut server, &mut c);
-            let (sync0, pending0, freed0) = (
-                keyspace::lazyfree::sync_freed(),
-                keyspace::lazyfree::pending(),
-                keyspace::lazyfree::freed(),
-            );
-            server
-                .load_rdb(&rdb(&[(0, None, b"big", b"new")])[..], options)
-                .unwrap();
-            assert_eq!(
-                run(&mut server, &mut c, &[b"GET", b"big"]),
-                b"$3\r\nnew\r\n"
-            );
-            assert_eq!(
-                keyspace::lazyfree::sync_freed() - sync0,
-                1,
-                "the overwritten list freed on the executor (server-del {server_del:?})"
-            );
-            assert_eq!(
-                (keyspace::lazyfree::pending(), keyspace::lazyfree::freed()),
-                (pending0, freed0),
-                "nothing reached the bio thread (server-del {server_del:?})"
-            );
+            for (replacement, want_type) in [
+                (rdb(&[(0, None, b"big", b"new")]), b"+string\r\n".as_slice()),
+                (big_list_dump(), b"+list\r\n".as_slice()),
+            ] {
+                let mut server = Server::new();
+                let mut c = client();
+                assert_eq!(
+                    run(
+                        &mut server,
+                        &mut c,
+                        &[b"CONFIG", b"SET", b"lazyfree-lazy-server-del", server_del]
+                    ),
+                    b"+OK\r\n"
+                );
+                big_list(&mut server, &mut c);
+                let (sync0, pending0, freed0) = (
+                    keyspace::lazyfree::sync_freed(),
+                    keyspace::lazyfree::pending(),
+                    keyspace::lazyfree::freed(),
+                );
+                server.load_rdb(&replacement[..], options).unwrap();
+                assert_eq!(
+                    run(&mut server, &mut c, &[b"TYPE", b"big"]),
+                    want_type,
+                    "the replacement value is usable (server-del {server_del:?})"
+                );
+                assert_eq!(
+                    keyspace::lazyfree::sync_freed() - sync0,
+                    1,
+                    "the overwritten list freed on the executor (server-del {server_del:?})"
+                );
+                assert_eq!(
+                    (keyspace::lazyfree::pending(), keyspace::lazyfree::freed()),
+                    (pending0, freed0),
+                    "nothing reached the bio thread (server-del {server_del:?})"
+                );
+            }
         }
     }
 
