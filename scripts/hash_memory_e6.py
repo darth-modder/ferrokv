@@ -186,8 +186,8 @@ def dataset_size(nfields, flen, vlen):
 def e6_cell(c, ctl, name, target, flen, vlen):
     c.cmd('FLUSHALL')
     nfields = max(1000, target * 10 // (10 * (flen + vlen + 48)))
-    # sized fields and values
-    fields = [(('f' * flen + str(i))[:flen].encode(), ('v' * vlen + str(i))[:vlen].encode())
+    # unique tiny fields; values sized to vlen
+    fields = [(f'f{i}'.encode(), (('v' * vlen) + str(i))[:vlen].encode())
               for i in range(nfields)]
     first_field = fields[0][0]
     t0 = time.time()
