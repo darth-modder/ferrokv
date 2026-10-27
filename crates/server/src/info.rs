@@ -236,7 +236,10 @@ impl Server {
         // port of valkey-9.1.2 server.c:genValkeyInfoString (lazyfree): the pending count
         // is live (objects queued on the bio thread), the freed count is cumulative and
         // CONFIG RESETSTAT clears it. `used_memory` still counts pending frees: the
-        // allocator only releases them when the bio thread frees.
+        // allocator only releases them when the bio thread frees. Under the
+        // `snapshot-thread` build these counters do not count retired frees: deletes
+        // retire to the reader instead (ADR-0007), and the reader frees off the
+        // executor without touching this queue (see `lazyfree::pending`).
         let text = format!(
             "# Memory\r\nused_memory:0\r\nused_memory_human:0B\r\nused_memory_rss:0\r\nused_memory_rss_human:0B\r\nused_memory_peak:0\r\nused_memory_peak_human:0B\r\nused_memory_peak_perc:0.00%\r\nused_memory_overhead:0\r\nused_memory_startup:0\r\nused_memory_dataset:0\r\nused_memory_dataset_perc:0.00%\r\nallocator_allocated:0\r\nallocator_active:0\r\nallocator_resident:0\r\nallocator_muzzy:0\r\ntotal_system_memory:{total}\r\ntotal_system_memory_human:{}\r\nused_memory_lua:0\r\nused_memory_vm_eval:0\r\nused_memory_lua_human:0B\r\nused_memory_scripts_eval:0\r\nnumber_of_cached_scripts:0\r\nnumber_of_functions:0\r\nnumber_of_libraries:0\r\nused_memory_vm_functions:0\r\nused_memory_vm_total:0\r\nused_memory_vm_total_human:0B\r\nused_memory_functions:0\r\nused_memory_scripts:0\r\nused_memory_scripts_human:0B\r\nmaxmemory:{maxmemory}\r\nmaxmemory_human:{}\r\nmaxmemory_policy:{}\r\nallocator_frag_ratio:0.00\r\nallocator_frag_bytes:0\r\nallocator_rss_ratio:0.00\r\nallocator_rss_bytes:0\r\nrss_overhead_ratio:0.00\r\nrss_overhead_bytes:0\r\nmem_fragmentation_ratio:0.00\r\nmem_fragmentation_bytes:0\r\nmem_not_counted_for_evict:0\r\nmem_replication_backlog:0\r\nmem_total_replication_buffers:0\r\nmem_replicas_repl_buffer:0\r\nmem_clients_slaves:0\r\nmem_clients_normal:0\r\nmem_cluster_links:0\r\nmem_cluster_slot_import:0\r\nmem_cluster_slot_export:0\r\nmem_aof_buffer:0\r\nmem_allocator:{MEM_ALLOCATOR}\r\nmem_overhead_db_hashtable_rehashing:0\r\nactive_defrag_running:0\r\nlazyfree_pending_objects:{}\r\nlazyfreed_objects:{}\r\n",
             bytes_to_human(total),

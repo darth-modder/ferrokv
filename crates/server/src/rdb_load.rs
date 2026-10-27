@@ -439,24 +439,17 @@ impl Server {
                                 String::from_utf8_lossy(&key)
                             )));
                         }
-                        // Read before the mutable borrow below: the old value freed by a
-                        // MERGE overwrite goes through `freeObjAsync` when
-                        // `server.lazyfree_lazy_server_del` is set (db.c:dbSetValue).
-                        let allow_async = exists && self.config_is_yes(b"lazyfree-lazy-server-del");
+                        // A MERGE overwrite replaces the old value through `dbSyncDelete`
+                        // (async 0), so the old value always frees on the executor, whatever
+                        // `lazyfree-lazy-server-del` is set to.
+                        // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx
                         let db = self.store.db(dbid).expect("database index");
                         match value {
-                            // A MERGE overwrite replaces the old value: like every other
-                            // overwrite it goes through `freeObjAsync` when
-                            // `server.lazyfree_lazy_server_del` is set (db.c:dbSetValue).
                             Loaded::Str(bytes) => {
-                                db.set_allow_async(allow_async);
                                 db.set(&key, &bytes, expire);
-                                db.set_allow_async(false);
                             }
                             Loaded::List(object) => {
-                                db.set_allow_async(allow_async);
                                 db.set_owned_object(&key, object, expire);
-                                db.set_allow_async(false);
                             }
                             Loaded::Skip => unreachable!("skipped above"),
                         }
@@ -607,9 +600,10 @@ mod tests {
         assert!(server.fixture_types.is_empty() && server.native_collections.is_empty());
     }
 
-    // A MERGE overwrite replaces the old value through `dbDelete`: with the default
-    // `lazyfree-lazy-server-del yes` a large list goes to the bio thread (nothing freed
-    // on the executor), with `no` the executor frees it.
+    // A MERGE overwrite replaces the old value through `dbSyncDelete` (async 0): the
+    // old value always frees on the executor, whatever `lazyfree-lazy-server-del` is
+    // set to — `lazyfreed_objects` never moves here.
+    // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx
     #[test]
     fn merge_overwrite_routing_follows_server_del() {
         use crate::notify::tests::{client, run};
@@ -628,48 +622,42 @@ mod tests {
             flush: false,
             allow_dup: true,
         };
-        let mut server = Server::new();
-        let mut c = client();
-        big_list(&mut server, &mut c);
-        let (sync0, freed0) = (
-            keyspace::lazyfree::sync_freed(),
-            keyspace::lazyfree::freed(),
-        );
-        server
-            .load_rdb(&rdb(&[(0, None, b"big", b"new")])[..], options)
-            .unwrap();
-        assert_eq!(
-            run(&mut server, &mut c, &[b"GET", b"big"]),
-            b"$3\r\nnew\r\n"
-        );
-        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 0);
-        assert!(
-            keyspace::lazyfree::drain(std::time::Duration::from_secs(60)),
-            "bio thread did not drain"
-        );
-        assert!(
-            keyspace::lazyfree::wait_for_freed(freed0, 1, std::time::Duration::from_secs(60)),
-            "bio thread did not free the overwritten list"
-        );
-        // `server-del no`: the same overwrite frees on the executor.
-        big_list(&mut server, &mut c);
-        assert_eq!(
-            run(
-                &mut server,
-                &mut c,
-                &[b"CONFIG", b"SET", b"lazyfree-lazy-server-del", b"no"]
-            ),
-            b"+OK\r\n"
-        );
-        let sync0 = keyspace::lazyfree::sync_freed();
-        server
-            .load_rdb(&rdb(&[(0, None, b"big", b"new")])[..], options)
-            .unwrap();
-        assert_eq!(
-            run(&mut server, &mut c, &[b"GET", b"big"]),
-            b"$3\r\nnew\r\n"
-        );
-        assert_eq!(keyspace::lazyfree::sync_freed() - sync0, 1);
+        // Both sides of the switch free synchronously on the executor.
+        for server_del in [b"yes".as_slice(), b"no".as_slice()] {
+            let mut server = Server::new();
+            let mut c = client();
+            assert_eq!(
+                run(
+                    &mut server,
+                    &mut c,
+                    &[b"CONFIG", b"SET", b"lazyfree-lazy-server-del", server_del]
+                ),
+                b"+OK\r\n"
+            );
+            big_list(&mut server, &mut c);
+            let (sync0, pending0, freed0) = (
+                keyspace::lazyfree::sync_freed(),
+                keyspace::lazyfree::pending(),
+                keyspace::lazyfree::freed(),
+            );
+            server
+                .load_rdb(&rdb(&[(0, None, b"big", b"new")])[..], options)
+                .unwrap();
+            assert_eq!(
+                run(&mut server, &mut c, &[b"GET", b"big"]),
+                b"$3\r\nnew\r\n"
+            );
+            assert_eq!(
+                keyspace::lazyfree::sync_freed() - sync0,
+                1,
+                "the overwritten list freed on the executor (server-del {server_del:?})"
+            );
+            assert_eq!(
+                (keyspace::lazyfree::pending(), keyspace::lazyfree::freed()),
+                (pending0, freed0),
+                "nothing reached the bio thread (server-del {server_del:?})"
+            );
+        }
     }
 
     // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx (expiretime -1 is "no expire")

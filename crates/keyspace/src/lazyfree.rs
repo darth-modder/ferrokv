@@ -21,7 +21,9 @@
 //! the entry it never touches the value again, so the bio thread has exclusive ownership of
 //! the list object. The snapshot reader never reads the live list, only its spine copy and
 //! the slot's orphans; the registry lookup/push is mutex-protected. `Quicklist::drop` marks
-//! the list first (the backstop) and orphans shared leaves instead of freeing them.
+//! the list first (the backstop) and orphans shared leaves instead of freeing them: the
+//! ADR-0008 orphan protocol, which keeps shared leaves alive in the slot until the reader
+//! is done with them.
 //!
 //! Soundness of dropping a `ListView`/`ViewSlot` on this thread: the view (spine copy plus
 //! slot tag) is exclusively owned by the aborted snapshot's queue — the writer never took
@@ -38,6 +40,11 @@
 //! else references them) and the counters are atomics, so an orderly drain leaves
 //! nothing reachable. Tests join the worker through the same `shutdown` (usually via
 //! a `BioGuard` held for the test) so Miri sees no leaked thread.
+//!
+//! ADR-0007 rule 5 keeps collection code single-threaded on the executor; the one
+//! allowed cross-thread hand-off is the drop: once the executor unlinks a value it
+//! never touches it again, so this thread destroys a solely-owned object (never a
+//! shared one), touching only the allocator, the view-registry mutex and atomics.
 
 use crate::entry::EntryPtr;
 use crate::table::HashTable;
@@ -191,18 +198,26 @@ pub fn ensure_started() {
 /// un-drained work and submit nothing concurrently (the test `SERIAL` lock); after
 /// this returns no bio thread exists, which is what Miri's thread-leak check needs
 /// at process exit. Idempotent: with no worker it only flips and resets the flag.
+///
+/// The reset runs while still holding the `worker_cell` guard (which is also held
+/// across the join): a `submit` in the window blocks in `ensure_started` instead of
+/// spawning a worker that observes the stale `shutdown` flag and exits with jobs
+/// still queued. Unlike Valkey, whose shutdown leaves queued bio jobs behind, this
+/// shutdown drains the queue first (see `network.rs`: SHUTDOWN waits for the drain).
 pub fn shutdown() {
     let (lock, cvar) = queue();
+    // Held from the signal through the reset below, so a concurrent `submit` can
+    // never meet a worker that exits on the stale flag with jobs queued: its
+    // `ensure_started` blocks here until the flag is clear and the cell is empty,
+    // then spawns a fresh worker. The worker never takes this guard, so the join
+    // below cannot deadlock against it.
+    let mut worker = worker_cell().lock().unwrap_or_else(|e| e.into_inner());
     lock.lock().unwrap_or_else(|e| e.into_inner()).shutdown = true;
     cvar.notify_one();
     // The join result is dropped, never unwrapped: a worker panic is already
     // observable (its frees never land), and unwrapping here during a test unwind
     // would abort instead of reporting the test's own failure.
-    if let Some(handle) = worker_cell()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+    if let Some(handle) = worker.take() {
         let _ = handle.join();
     }
     lock.lock().unwrap_or_else(|e| e.into_inner()).shutdown = false;
@@ -235,9 +250,20 @@ impl Drop for BioGuard {
 }
 
 fn worker() {
-    let (lock, cvar) = queue();
     #[cfg(any(test, feature = "test-hooks"))]
     ON_BIO.with(|b| b.set(true));
+    // Valkey has no silent bio death: a fault in `bioProcessBackgroundJobs` (bio.c)
+    // takes the whole process down with it. A panicking Rust thread would instead die
+    // alone while `lazyfree_pending_objects` stays high and every later free strands
+    // the same way, so a panic in a destroy logs and aborts the process.
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(worker_loop)).is_err() {
+        eprintln!("bio_lazy_free worker panicked while freeing; aborting the process");
+        std::process::abort();
+    }
+}
+
+fn worker_loop() {
+    let (lock, cvar) = queue();
     loop {
         let job = {
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -652,6 +678,44 @@ mod tests {
         assert!(!db.contains(b"big"));
         assert_eq!(sync_freed() - sync0, 1, "the large value freed here");
         assert_eq!((pending(), freed()), (pending0, freed0));
+    }
+
+    /// The shutdown race: `shutdown` resets its flag while still holding the worker
+    /// guard, so a `submit` in the window blocks in `ensure_started` instead of
+    /// spawning a worker that observes the stale flag and exits with jobs queued.
+    /// Hammers `shutdown` against concurrent `submit`s (bounded, many iterations):
+    /// no job may be stranded — `pending` returns to 0 and every job is freed.
+    #[test]
+    fn shutdown_against_concurrent_submit_strands_no_job() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _shutdown = ShutdownOnDrop;
+        // Small under Miri (threads are slow there); full weight elsewhere.
+        let (submitters, jobs_each, hammers) = if cfg!(miri) { (2, 5, 5) } else { (4, 25, 50) };
+        let total = submitters * jobs_each;
+        let freed0 = freed();
+        std::thread::scope(|s| {
+            for _ in 0..submitters {
+                s.spawn(|| {
+                    for _ in 0..jobs_each {
+                        let mut db = Db::new();
+                        big_quicklist(&mut db, b"k", 70);
+                        db.set_allow_async(true);
+                        assert!(db.delete(b"k"));
+                        db.set_allow_async(false);
+                    }
+                });
+            }
+            for _ in 0..hammers {
+                shutdown();
+                ensure_started();
+            }
+        });
+        // A job enqueued after the last worker exited waits for a worker: respawn,
+        // then every submitted job must land.
+        ensure_started();
+        drain_bio();
+        wait_freed(freed0, total);
+        assert_eq!(pending(), 0, "no submitted job stranded");
     }
 
     /// Overwrites take the same path: with the hint (server-del) the old large value goes

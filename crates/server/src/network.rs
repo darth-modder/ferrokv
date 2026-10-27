@@ -573,7 +573,9 @@ pub(super) fn run() -> io::Result<()> {
             }
             // Join the bio thread after the queue drains (a later `submit` would
             // respawn it, but nothing submits past this point), so no thread
-            // outlives the process.
+            // outlives the process. Valkey does not drain here — its SHUTDOWN leaves
+            // queued bio jobs behind — but an orderly drain keeps every handed-off
+            // free (and its allocator accounting) complete at exit.
             keyspace::lazyfree::shutdown();
             return Ok(());
         }
