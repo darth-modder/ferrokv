@@ -316,6 +316,13 @@ pub fn seed_random(seed: u64) {
     RNG_STATE.store(seed, Ordering::Relaxed);
 }
 
+/// A `u32` draw from the sampling RNG, for callers (like listpack random-pair
+/// helpers) that need C `rand()`-shaped draws. Exact streams are not comparable
+/// with C (see the module docs); only sampling properties are.
+pub fn hashtable_random_u32() -> u32 {
+    random_u64() as u32
+}
+
 fn random_u64() -> u64 {
     // SplitMix64.
     let mut z = RNG_STATE

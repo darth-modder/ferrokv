@@ -569,8 +569,7 @@ fn entry_set_value_sds(e: *mut Entry, value: *mut u8) {
 }
 
 // port of valkey-9.1.2 sds.c:sdsnewlen
-fn sds_newlen(init: &[u8]) -> *mut u8 {
-    let mut typ = sds_req_type(init.len());
+fn sds_newlen(init: &[u8]) -> *mut u8 {    let mut typ = sds_req_type(init.len());
     if typ == SDS_TYPE_5 && init.is_empty() {
         typ = SDS_TYPE_8;
     }
@@ -589,6 +588,30 @@ fn sds_newlen(init: &[u8]) -> *mut u8 {
             typ = sds_req_type(bufsize - sds_hdr_size(typ) - 1);
         }
         sds_write(buf, bufsize, typ, init.as_ptr(), init.len())
+    }
+}
+
+/// A transient bare sds copy of `init` for hashtable probes: the table type's
+/// `hash_function`/`key_compare` see sds keys on both sides, exactly like C
+/// (where callers pass an `sds` field). The caller frees it with [`sds_free`]
+/// once the probe is done; it must never be stored in a table or an entry.
+pub fn sds_newlen_tmp(init: &[u8]) -> *mut u8 {
+    sds_newlen(init)
+}
+
+/// Frees a bare sds from [`sds_newlen_tmp`].
+///
+/// # Safety
+/// `s` is a live bare sds from [`sds_newlen_tmp`], not stored anywhere.
+pub unsafe fn sds_free_tmp(s: *mut u8) {
+    // SAFETY: by the contract; the layout mirrors `sds_newlen`'s allocation.
+    unsafe {
+        if s.is_null() {
+            return;
+        }
+        let base = sds_alloc_ptr(s);
+        let req = sds_req_size(sds_len(s), sds_type(s));
+        entry_free_block(base as *mut u8, entry_usable_size(base as *mut u8, request_size(req)));
     }
 }
 

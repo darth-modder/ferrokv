@@ -2,6 +2,7 @@
 mod default_view_tests;
 mod entry;
 pub mod lazyfree;
+pub mod hash;
 pub mod list;
 #[cfg(all(test, feature = "snapshot-thread"))]
 mod list_snapshot_tests;
@@ -312,6 +313,7 @@ impl Db {
     }
     fn new_for_index(db_index: u32) -> Self {
         list::ensure_registered();
+        hash::ensure_registered();
         Self {
             db_index,
             keys: HashTable::new(),

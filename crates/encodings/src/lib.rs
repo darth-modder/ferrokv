@@ -9,6 +9,7 @@ pub mod listpack;
 pub mod lzf;
 pub mod quicklist;
 pub mod ziplist;
+pub mod zipmap;
 
 // With a size-class allocator the listpack asks the allocator for the size class of its block
 // (`alloc_acct::block_usable_size`), which is only sound when that allocator really is the

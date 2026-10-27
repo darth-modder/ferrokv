@@ -463,11 +463,12 @@ fn worker_loop() {
 
 /// Port of valkey-9.1.2 lazyfree.c:`lazyfreeGetFreeEffort`: the number of allocations freeing
 /// the value must release, used to decide sync vs async. Strings are one allocation; lists
-/// report their quicklist node count; everything else this store holds is one allocation.
+/// report their quicklist node count; hashes their field count; everything else this store
+/// holds is one allocation.
 ///
-/// Valkey also reports hashtable sizes, skiplist lengths, stream nodes and module efforts.
-/// This store holds strings and lists only, so those arms do not exist here; a new type must
-/// add its arm (and stay above the threshold rule) when it lands.
+/// Valkey also reports skiplist lengths, stream nodes and module efforts.
+/// This store holds strings, lists and hashes only, so those arms do not exist here; a new
+/// type must add its arm (and stay above the threshold rule) when it lands.
 pub(crate) fn free_effort(entry: EntryPtr) -> usize {
     if entry.is_string() {
         return 1;
@@ -481,6 +482,11 @@ pub(crate) fn free_effort(entry: EntryPtr) -> usize {
     if crate::list::is_quicklist(ty, enc) {
         // SAFETY: the entry is live in its table and the node count is a read-only load.
         unsafe { crate::list::quicklist_node_count(value) }
+    } else if crate::hash::is_hash(ty, enc) && enc == crate::entry::Encoding::Hashtable {
+        // port of valkey-9.1.2 lazyfree.c:lazyfreeGetFreeEffort (OBJ_HASH):
+        // the field count. A listpack hash is one allocation.
+        // SAFETY: the entry is live in its table and the size is a read-only load.
+        unsafe { crate::hash::hashtable_field_count(value) }
     } else {
         1
     }
