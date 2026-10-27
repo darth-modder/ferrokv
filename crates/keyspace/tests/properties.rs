@@ -30,6 +30,9 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: CASES, max_shrink_iters: 0, failure_persistence: None, ..ProptestConfig::default() })]
     #[test]
     fn scan_guarantee(actions in prop::collection::vec(any::<u8>(), 24..48)) {
+        // Small values only, but hold a guard so this binary never ends with the
+        // bio thread alive under Miri.
+        let _bio = keyspace::lazyfree::BioGuard::new();
         let mut db = Db::new();
         for i in 0..16 { db.set(&key(i), b"stable", None); }
         for i in 16..112 { db.set(&key(i), b"temporary", None); }
@@ -64,6 +67,9 @@ proptest! {
 
     #[test]
     fn snapshot_exactly_once(actions in prop::collection::vec(any::<u8>(), 24..48)) {
+        // Aborts hand queued views to the bio thread; join it at test end so Miri
+        // sees no live thread.
+        let _bio = keyspace::lazyfree::BioGuard::new();
         let mut db = Db::new();
         for i in 0..113 { db.set(&key(i), format!("v{i}").as_bytes(), if i % 2 == 0 { Some(1000 + i as i64) } else { None }); }
         let mut expected: BTreeMap<_,_> = (0..113).map(|i| (key(i), (format!("v{i}").into_bytes(), if i % 2 == 0 { Some(1000 + i as i64) } else { None }))).collect();

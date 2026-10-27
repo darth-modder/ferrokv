@@ -571,6 +571,10 @@ pub(super) fn run() -> io::Result<()> {
             if let Some(aof) = &mut server.aof {
                 aof.shutdown(server.now_ms);
             }
+            // Join the bio thread after the queue drains (a later `submit` would
+            // respawn it, but nothing submits past this point), so no thread
+            // outlives the process.
+            keyspace::lazyfree::shutdown();
             return Ok(());
         }
         if (server.expire_time_limit_exit || server.expire_stale_ratio >= 0.25)

@@ -33,11 +33,11 @@
 //! slot's fields drop (`ListView` declares `_open` last), so a waiter for 0 never proceeds
 //! while the slot is still live.
 //!
-//! Shutdown: the worker is never joined on server exit; the queue is abandoned. That is
-//! sound because every job owns its entries/tables exclusively (nothing else references
-//! them) and the counters are atomics: pending jobs simply never run and the OS reclaims
-//! their memory, exactly as an orderly drain would leave nothing reachable. Tests join the
-//! worker through the test-only `shutdown` so Miri sees no leaked thread.
+//! Shutdown: the server joins the worker on its exit path (see `shutdown`), so no
+//! thread outlives the process; every job owns its entries/tables exclusively (nothing
+//! else references them) and the counters are atomics, so an orderly drain leaves
+//! nothing reachable. Tests join the worker through the same `shutdown` (usually via
+//! a `BioGuard` held for the test) so Miri sees no leaked thread.
 
 use crate::entry::EntryPtr;
 use crate::table::HashTable;
@@ -166,7 +166,7 @@ fn worker_cell() -> &'static std::sync::Mutex<Option<std::thread::JoinHandle<()>
     WORKER.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// Starts the background free thread (once per process; respawns it after a test-only
+/// Starts the background free thread (once per process; respawns it after a
 /// `shutdown`). Called at server start; the first `submit` also starts it, so a process
 /// that never frees async never spawns it (in particular, Miri runs with no async free
 /// have no extra thread to join).
@@ -184,11 +184,13 @@ pub fn ensure_started() {
     }
 }
 
-/// Test-only shutdown: drains the queue, joins the worker and resets the flag, so a later
-/// `ensure_started` respawns it. Callers must hold no un-drained work and submit nothing
-/// concurrently (the test `SERIAL` lock); after this returns no bio thread exists, which
-/// is what Miri's thread-leak check needs at process exit.
-#[cfg(any(test, feature = "test-hooks"))]
+/// Orderly shutdown: signals the worker, which drains the queue (every queued job
+/// still runs to completion) and exits, then joins it and resets the flag, so a later
+/// `ensure_started` respawns a fresh worker. The server calls it on its exit path;
+/// tests call it (usually via a `BioGuard`) before returning. Callers must hold no
+/// un-drained work and submit nothing concurrently (the test `SERIAL` lock); after
+/// this returns no bio thread exists, which is what Miri's thread-leak check needs
+/// at process exit. Idempotent: with no worker it only flips and resets the flag.
 pub fn shutdown() {
     let (lock, cvar) = queue();
     lock.lock().unwrap_or_else(|e| e.into_inner()).shutdown = true;
@@ -204,6 +206,32 @@ pub fn shutdown() {
         let _ = handle.join();
     }
     lock.lock().unwrap_or_else(|e| e.into_inner()).shutdown = false;
+}
+
+/// RAII shutdown for tests: hold one for the whole test and the bio thread is joined
+/// even on panic, so a test that submitted work (directly, or indirectly through an
+/// aborted snapshot's `discard_queued`) never leaves a thread for Miri's leak check.
+/// Hold it alongside the test's serial lock (`SERIAL`, `serial()`, or `Config`), and
+/// declare it after that lock so it drops (joins) first. Cheap and idempotent when
+/// the test never started the worker.
+pub struct BioGuard;
+
+impl BioGuard {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for BioGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for BioGuard {
+    fn drop(&mut self) {
+        shutdown();
+    }
 }
 
 fn worker() {
@@ -547,13 +575,9 @@ mod tests {
     }
 
     /// Joins the bio thread at test end, even on panic, so a test that submitted work
-    /// never leaves a thread for Miri's leak check. Every submitting test holds one.
-    struct ShutdownOnDrop;
-    impl Drop for ShutdownOnDrop {
-        fn drop(&mut self) {
-            shutdown();
-        }
-    }
+    /// never leaves a thread for Miri's leak check. Every submitting test holds one
+    /// alongside `SERIAL` (declared after it, so it drops first).
+    use super::BioGuard as ShutdownOnDrop;
 
     #[test]
     fn threshold_matches_valkey() {

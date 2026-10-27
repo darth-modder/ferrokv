@@ -97,6 +97,9 @@ fn push_big_string(db: &mut Db, key: &[u8]) {
 #[test]
 fn rdb_writer_frames_multiple_databases_and_checksum() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let path = artifact_path("rdb-framing");
     let mut counts = [(0, 0); 16];
     counts[0] = (1, 1);
@@ -135,6 +138,9 @@ fn rdb_writer_frames_multiple_databases_and_checksum() {
 
 #[test]
 fn rdb_length_boundaries_follow_valkey_encoding() {
+    // No snapshots here, but every test in this binary holds a guard so no binary
+    // ends with the bio thread alive under Miri.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     for (length, expected) in [
         (63, vec![63]),
         (64, vec![0x40, 64]),
@@ -151,6 +157,9 @@ fn rdb_length_boundaries_follow_valkey_encoding() {
 #[test]
 fn rdb_moved_record_keeps_prewrite_value_in_original_database() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let path = artifact_path("rdb-moved");
     let mut store = KvStore::new();
     let db = store.db(2).unwrap();
@@ -175,6 +184,9 @@ fn rdb_moved_record_keeps_prewrite_value_in_original_database() {
 #[test]
 fn rdb_writer_pin_failure_does_not_replace_a_good_file() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let path = artifact_path("rdb-pin-error");
     std::fs::write(&path, b"good").unwrap();
     let (mut sink, handle) = writer_rdb(&path, 1 << 20, [(0, 0); 16], Some(usize::MAX)).unwrap();
@@ -265,11 +277,17 @@ impl SnapshotSink for CountingSink {
 
 #[test]
 fn crc_jones_check() {
+    // No snapshots here, but every test in this binary holds a guard so no binary
+    // ends with the bio thread alive under Miri.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     assert_eq!(crc64(0, b"123456789"), 0xe9c6_d914_c4b8_d9ca);
 }
 
 #[test]
 fn crc_slicing8_matches_bytewise() {
+    // No snapshots here, but every test in this binary holds a guard so no binary
+    // ends with the bio thread alive under Miri.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     for len in 0..=200usize {
         let buf: Vec<u8> = (0..len)
@@ -300,6 +318,9 @@ fn crc_slicing8_matches_bytewise() {
 #[test]
 fn three_interleaved_snapshots_exactly_once() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let mut db = Db::new();
     let mut state = BTreeMap::new();
     for i in 0..N {
@@ -345,6 +366,9 @@ fn three_interleaved_snapshots_exactly_once() {
 #[test]
 fn flush_aborts_and_removes_partial_file() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let mut db = Db::new();
     db.set(b"key", b"value", None);
     let path = artifact_path("abort");
@@ -372,6 +396,9 @@ fn temp_leftovers(path: &Path) -> bool {
 #[test]
 fn structural_change_exactly_once() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let mut db = Db::new();
     db.set_policy(ResizePolicy::Forbid);
     db.set(b"seed", b"v", Some(1));
@@ -475,6 +502,9 @@ fn structural_change_exactly_once() {
 
 fn run_random_case(seed: u64) -> Result<(), TestCaseError> {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut rng = seed | 1;
     let mut db = Db::new();
@@ -694,6 +724,9 @@ impl SnapshotSink for FailingSink {
 
 #[test]
 fn executor_aborts_when_sink_failed() {
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let mut db = Db::new();
     for i in 0..64 {
         db.set(&key(i), b"v", None);
@@ -735,6 +768,9 @@ fn executor_aborts_when_sink_failed() {
 #[test]
 fn rename_failure_keeps_existing_dump_and_removes_temp() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let mut db = Db::new();
     for i in 0..256 {
         db.set(&key(i), b"v", None);
@@ -760,6 +796,9 @@ fn rename_failure_keeps_existing_dump_and_removes_temp() {
 #[test]
 fn snapshot_buffer_accounting_returns_to_baseline() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
 
     let mut db = Db::new();
@@ -793,6 +832,9 @@ fn snapshot_buffer_accounting_returns_to_baseline() {
 #[test]
 fn moved_raw_value_is_freed_on_abort() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     let large = vec![b'a'; 256 * 1024];
@@ -813,6 +855,9 @@ fn moved_raw_value_is_freed_on_abort() {
 #[test]
 fn moved_raw_value_completes_after_selectdb() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     db.set(b"small", b"first", None);
@@ -852,6 +897,9 @@ fn moved_raw_value_completes_after_selectdb() {
 #[test]
 fn over_cap_moved_value_admits_through_slot_and_frees() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     db.set(b"raw", &vec![b'a'; 256 * 1024], None);
@@ -894,6 +942,9 @@ fn over_cap_moved_value_admits_through_slot_and_frees() {
 #[test]
 fn failed_snapshot_never_replaces_good_dump() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
 
     let mut db = Db::new();
@@ -948,6 +999,9 @@ fn failed_snapshot_never_replaces_good_dump() {
 #[test]
 fn cap_trip_in_finish_flush_keeps_good_dump() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
 
     // Existing good dump.
@@ -988,6 +1042,9 @@ fn cap_trip_in_finish_flush_keeps_good_dump() {
 #[test]
 fn writer_failure_leaves_no_queued_accounting() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     let big = vec![b'z'; 4096];
@@ -1024,6 +1081,9 @@ fn writer_failure_leaves_no_queued_accounting() {
 #[test]
 fn concurrent_snapshots_same_path_do_not_interfere() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let path = artifact_path("same-path");
 
     // Writer A is held with a queued Moved chunk, so its writer thread is still live (and
@@ -1060,6 +1120,9 @@ fn concurrent_snapshots_same_path_do_not_interfere() {
 #[test]
 fn eexist_is_removed_and_retried() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let path = artifact_path("eexist-temp");
     // A stale file with the same pid+counter (constant container pid). A writer's own-pid
     // sweep would delete it first, so exercise the retry helper directly: without the
@@ -1075,6 +1138,9 @@ fn eexist_is_removed_and_retried() {
 #[test]
 fn writer_sweeps_its_own_stale_temp() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let path = artifact_path("own-sweep");
     let stale = test_next_temp_path(&path);
     std::fs::write(&stale, b"stale").expect("plant stale temp");
@@ -1098,6 +1164,9 @@ fn writer_sweeps_its_own_stale_temp() {
 #[test]
 fn full_sweep_removes_only_our_temp_scheme() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let path = artifact_path("sweep-temp");
     let mut stale = Vec::new();
     for i in 0..3 {
@@ -1164,6 +1233,9 @@ fn parse_items(path: &Path) -> Vec<Item> {
 #[test]
 fn moved_record_follows_selectdb_and_pending_records_in_order() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let mut db = Db::new();
     db.set(b"small", b"first", None);
     let old = vec![b'a'; 4096];
@@ -1200,6 +1272,9 @@ fn moved_record_follows_selectdb_and_pending_records_in_order() {
 
 #[test]
 fn sixteen_databases_are_addressable() {
+    // No snapshots here, but every test in this binary holds a guard so no binary
+    // ends with the bio thread alive under Miri.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let mut store = keyspace::KvStore::new();
     for index in 0..16 {
         assert!(store.db(index).is_some());
@@ -1210,6 +1285,9 @@ fn sixteen_databases_are_addressable() {
 #[test]
 fn drop_without_finish_or_abort_is_clean() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     let big = vec![b'z'; 4096];
@@ -1255,6 +1333,9 @@ fn drop_without_finish_or_abort_is_clean() {
 #[test]
 fn entry_bytes_returns_exactly_to_baseline() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let mut db = Db::new();
     let baseline = db.memory().entry;
     for i in 0..8 {
@@ -1279,6 +1360,9 @@ fn entry_bytes_returns_exactly_to_baseline() {
 #[test]
 fn integer_records_roundtrip_without_heap_framing() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let mut db = Db::new();
     let mut expected = ExpectedState::new();
     for (key, value) in [
@@ -1301,6 +1385,9 @@ fn integer_records_roundtrip_without_heap_framing() {
 #[test]
 fn small_raw_values_are_copied_and_large_ones_moved() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let mut db = Db::new();
     db.set_raw(b"small", &vec![b'a'; 300], None);
     db.set_raw(b"large", &vec![b'b'; 8192], None);
@@ -1325,6 +1412,9 @@ fn small_raw_values_are_copied_and_large_ones_moved() {
 #[test]
 fn writer_bytes_counter_matches_file_size() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let mut db = Db::new();
     for i in 0..500u32 {
         db.set(&key(i), &[b'v'; 100], None);
@@ -1445,6 +1535,9 @@ fn counts_for(keys: usize, expires: usize) -> [(usize, usize); 16] {
 #[test]
 fn streamed_records_are_framed_in_order_and_all_written_before_the_trailer() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let drops = Arc::new(AtomicUsize::new(0));
     let path = artifact_path("streamed-order");
     let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(5, 1), None).expect("writer");
@@ -1517,6 +1610,9 @@ fn streamed_records_are_framed_in_order_and_all_written_before_the_trailer() {
 #[test]
 fn a_queued_view_charges_back_pressure_but_no_memory() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let drops = Arc::new(AtomicUsize::new(0));
     let path = artifact_path("streamed-backpressure");
@@ -1567,6 +1663,9 @@ fn a_queued_view_charges_back_pressure_but_no_memory() {
 #[test]
 fn an_abort_stops_the_writer_between_pieces_and_drops_every_view() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let drops = Arc::new(AtomicUsize::new(0));
     let path = artifact_path("streamed-abort");
     let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(2, 0), None).expect("writer");
@@ -1617,6 +1716,9 @@ fn an_abort_stops_the_writer_between_pieces_and_drops_every_view() {
 #[test]
 fn an_abort_releases_a_writer_held_inside_a_view() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let drops = Arc::new(AtomicUsize::new(0));
     let path = artifact_path("streamed-hold-abort");
     let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(1, 0), None).expect("writer");
@@ -1642,6 +1744,9 @@ fn an_abort_releases_a_writer_held_inside_a_view() {
 #[test]
 fn an_aborted_view_writes_no_head_and_leaves_no_temp() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let drops = Arc::new(AtomicUsize::new(0));
     // Prefix size of an empty aborted dump: the writer writes the prefix, then removes it.
     let empty_path = artifact_path("streamed-abort-prefix");
@@ -1683,6 +1788,9 @@ fn an_aborted_view_writes_no_head_and_leaves_no_temp() {
 #[test]
 fn a_failing_streamed_body_is_not_committed() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     struct Failing {
         drops: Arc<AtomicUsize>,
     }
@@ -1751,6 +1859,9 @@ fn a_failing_streamed_body_is_not_committed() {
 #[test]
 fn a_panicking_view_releases_its_estimate() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     struct Panicker {
         est: usize,
         drops: Arc<AtomicUsize>,
@@ -1813,6 +1924,9 @@ fn a_panicking_view_releases_its_estimate() {
 #[test]
 fn a_writer_failure_inside_a_view_drops_it() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let drops = Arc::new(AtomicUsize::new(0));
     let path = artifact_path("streamed-fail");
     let (mut sink, handle) = writer_rdb(&path, 1 << 20, counts_for(1, 0), None).expect("writer");
@@ -1850,6 +1964,9 @@ fn a_writer_failure_inside_a_view_drops_it() {
 #[test]
 fn three_over_cap_records_commit_via_production_gates() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     for key in [b"big1".as_slice(), b"big2".as_slice(), b"big3".as_slice()] {
@@ -1954,6 +2071,9 @@ fn three_over_cap_records_commit_via_production_gates() {
 #[test]
 fn hard_gate_blocks_due_slice_without_encoding() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     for key in [b"big1".as_slice(), b"big2".as_slice()] {
@@ -2020,6 +2140,9 @@ fn hard_gate_blocks_due_slice_without_encoding() {
 #[test]
 fn a_single_whole_encoded_record_above_the_hard_cap_commits() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let path = artifact_path("record-above-cap-single");
     let (mut sink, handle) = writer_with_cap(&path, 1 << 20, 16 << 10).expect("writer");
@@ -2048,6 +2171,9 @@ fn a_single_whole_encoded_record_above_the_hard_cap_commits() {
 #[test]
 fn write_hook_gates_over_cap_strings_on_the_slot() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     // Smaller values under Miri (still over the 1024 cap and over MOVE_MIN_BYTES, so
     // the gated Bytes and Moved paths are both exercised).
@@ -2186,6 +2312,9 @@ fn write_hook_gates_over_cap_strings_on_the_slot() {
 #[test]
 fn finish_snapshot_after_failed_steps_reports_failure_without_panicking() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     db.set(b"k1", b"v1", None);
@@ -2219,6 +2348,9 @@ fn finish_snapshot_after_failed_steps_reports_failure_without_panicking() {
 #[test]
 fn aborted_sink_refuses_commit_on_finish_true() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut counts = [(0, 0); 16];
     counts[0] = (1, 0);
@@ -2247,6 +2379,9 @@ fn aborted_sink_refuses_commit_on_finish_true() {
 fn kss_record_streamed_distinguishes_busy_from_failed() {
     use keyspace::snapshot_stream::StreamedStatus;
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let drops = Arc::new(AtomicUsize::new(0));
     let path = artifact_path("streamed-busy-vs-failed");
     let (mut sink, handle) = writer_with_cap(&path, 1 << 20, 1024).expect("writer");
@@ -2285,6 +2420,9 @@ fn kss_record_streamed_distinguishes_busy_from_failed() {
 #[test]
 fn small_chunks_still_trip_the_cap_next_to_a_big_record() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let path = artifact_path("small-chunks-cap");
     // Small limit forces `pending` to flush in small chunks, so each flush is admitted
@@ -2321,6 +2459,9 @@ fn small_chunks_still_trip_the_cap_next_to_a_big_record() {
 #[test]
 fn production_rdb_admission_bounds_over_cap_records() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     for key in [b"big1".as_slice(), b"big2".as_slice()] {
@@ -2427,6 +2568,9 @@ fn production_rdb_admission_bounds_over_cap_records() {
 #[test]
 fn finish_snapshot_with_last_record_over_cap_returns_promptly() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     push_big_string(&mut db, b"big");
@@ -2499,6 +2643,9 @@ fn finish_snapshot_with_last_record_over_cap_returns_promptly() {
 #[test]
 fn miri_two_thread_over_cap_wait_admits_one_at_a_time() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let path = artifact_path("record-over-cap-two-thread");
     let (sink, handle) = keyspace::snapshot_stream::writer_rdb_thread_capped(
@@ -2589,6 +2736,9 @@ fn miri_two_thread_over_cap_wait_admits_one_at_a_time() {
 #[test]
 fn failed_sink_with_free_slot_reports_failed_not_busy() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let before = category_bytes(Category::SnapshotBuffer);
     let path = artifact_path("failed-free-slot");
     let (sink, handle) =
@@ -2685,6 +2835,9 @@ fn fix2_temp_names(path: &Path) -> Vec<PathBuf> {
 #[test]
 fn fix2_writer_sync_path_performs_no_fs_calls() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let dir = fix2_fresh_dir("nofs");
     let path = dir.join("dump.rdb");
     test_reset_sync_fs_ops();
@@ -2730,6 +2883,9 @@ fn fix2_writer_sync_path_performs_no_fs_calls() {
 #[test]
 fn fix2_writer_temp_create_failure_is_async() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let dir = fix2_fresh_dir("asyncfail");
     // The parent directory does not exist, so the exclusive create fails with NotFound
     // in the writer thread, never on the caller.
@@ -2766,6 +2922,9 @@ fn fix2_writer_temp_create_failure_is_async() {
 #[test]
 fn fix2_concurrent_writer_is_never_swept() {
     let _guard = serial();
+    // Aborts (and drops with an active snapshot) hand queued views and large
+    // buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = keyspace::lazyfree::BioGuard::new();
     let dir = fix2_fresh_dir("nosweep");
     let path = dir.join("dump.rdb");
     let (mut sink_a, handle_a) = writer(&path, 1024).expect("writer A");

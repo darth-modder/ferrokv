@@ -91,6 +91,9 @@ fn big_list(db: &mut Db, key: &[u8], nodes: usize, elem: usize) {
 #[test]
 fn snapshot_step_and_first_write_never_encode_a_large_list_whole() {
     let _cfg = Config::set(-2, 0);
+    // Aborted snapshots hand queued views/buffers to the bio thread; join it at
+    // test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let mut db = Db::new();
     big_list(&mut db, b"big", 15, 200);
     // The list must exceed the default threshold.
@@ -134,6 +137,9 @@ fn snapshot_step_and_first_write_never_encode_a_large_list_whole() {
 #[test]
 fn write_hooks_attach_views_instead_of_encoding_whole() {
     let _cfg = Config::set(-2, 0);
+    // Aborted snapshots hand queued views/buffers to the bio thread; join it at
+    // test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let mut db = Db::new();
     for key in [&b"del"[..], b"over", b"ren", b"exp"] {
         big_list(&mut db, key, 15, 200);
@@ -202,6 +208,9 @@ fn finish_with_writer(db: &mut Db) {
 #[test]
 fn miri_two_thread_executor_mutates_while_writer_streams_view() {
     let _cfg = Config::set(-2, 0);
+    // Aborted snapshots hand queued views/buffers to the bio thread; join it at
+    // test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let (count, elem, clone_max) = if cfg!(miri) {
         // Still a quicklist (over one 8 KiB fill--2 node) and over `clone_max`, but small.
         (120usize, 200usize, 1024usize)
@@ -314,6 +323,9 @@ fn miri_two_thread_executor_mutates_while_writer_streams_view() {
 #[test]
 fn snapshot_orphan_peak_resets_on_each_snapshot() {
     let _cfg = Config::set(-2, 0);
+    // Aborted snapshots hand queued views/buffers to the bio thread; join it at
+    // test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let mut db = Db::new();
     big_list(&mut db, b"big", 15, 200);
     // First snapshot: attach the view, then mutate the live list so unshare builds
@@ -402,6 +414,9 @@ fn production_gates_admit_over_cap_objects_one_at_a_time() {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     let _cfg = Config::set(-2, 0);
+    // Aborted snapshots hand queued views/buffers to the bio thread; join it at
+    // test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     tv::register();
     let before = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
@@ -538,6 +553,8 @@ impl SnapshotSink for Backpressured {
 #[test]
 fn finish_snapshot_returns_none_while_back_pressured() {
     let _cfg = Config::set(-2, 0);
+    // The abort below can leave a queued chunk for the bio thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let mut db = Db::new();
     big_list(&mut db, b"big", 15, 200);
     db.start_snapshot_with_clone_max(
@@ -569,6 +586,9 @@ fn finish_snapshot_returns_none_while_back_pressured() {
 fn finish_snapshot_returns_none_on_a_live_view_of_a_previous_snapshot() {
     use std::ptr::NonNull;
     let _cfg = Config::set(-2, 0);
+    // Aborted snapshots hand queued views/buffers to the bio thread; join it at
+    // test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let mut db = Db::new();
     big_list(&mut db, b"big", 15, 200);
     assert_eq!(db.encoding(b"big"), Some(Encoding::Quicklist));
@@ -719,6 +739,8 @@ impl HeldView {
 /// view is dropped by the abort; the held one is dropped by the writer between two nodes.
 #[test]
 fn miri_two_thread_abort_with_a_writer_held_view_closes_it() {
+    // The abort hands the queued view to the bio thread; join it at test end.
+    let _bio = crate::lazyfree::BioGuard::new();
     // (The fixture holds `Config`; taking it twice would deadlock the shared mutex.)
     let mut f = held_view_fixture("abort-held");
     // `abort_snapshot` never waits for the writer (it marks, drops and wakes), so this
@@ -736,6 +758,8 @@ fn miri_two_thread_abort_with_a_writer_held_view_closes_it() {
 /// FLUSHALL during a writer-held view: the same bounded abort through `Db::flush`.
 #[test]
 fn miri_two_thread_flush_during_a_writer_held_view() {
+    // The flush aborts first, so the queued view goes to the bio thread; join it.
+    let _bio = crate::lazyfree::BioGuard::new();
     // (The fixture holds `Config`; taking it twice would deadlock the shared mutex.)
     let mut f = held_view_fixture("flush-held");
     // As above: `flush` aborts without waiting for the writer.
@@ -759,6 +783,9 @@ fn digest_under_a_write_storm_matches_the_pre_image() {
     use std::time::{Duration, Instant};
     const EXPIRE_MS: i64 = 4_102_444_800_000;
     let _cfg = Config::set(-2, 1);
+    // Aborted snapshots hand queued views/buffers to the bio thread; join it at
+    // test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let orphans0 = qlist::orphan_bytes();
     let buffer0 = category_bytes(Category::SnapshotBuffer);
     let totals0 = qlist::orphan_totals();
@@ -1075,13 +1102,7 @@ fn lazyfree_unlink_large_list_while_writer_holds_view() {
     let _serial = crate::lazyfree::SERIAL
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    struct ShutdownOnDrop;
-    impl Drop for ShutdownOnDrop {
-        fn drop(&mut self) {
-            crate::lazyfree::shutdown();
-        }
-    }
-    let _shutdown = ShutdownOnDrop;
+    let _shutdown = crate::lazyfree::BioGuard::new();
     #[cfg(not(miri))]
     let _cfg = Config::set(-2, 0);
     #[cfg(miri)]
@@ -1218,13 +1239,7 @@ fn abort_queued_view_with_orphans_frees_on_bio_thread() {
     let _serial = crate::lazyfree::SERIAL
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    struct ShutdownOnDrop;
-    impl Drop for ShutdownOnDrop {
-        fn drop(&mut self) {
-            crate::lazyfree::shutdown();
-        }
-    }
-    let _shutdown = ShutdownOnDrop;
+    let _shutdown = crate::lazyfree::BioGuard::new();
     #[cfg(not(miri))]
     let _cfg = Config::set(-2, 0);
     #[cfg(miri)]
@@ -1334,13 +1349,7 @@ fn flush_async_with_writer_held_view_empties_and_frees_on_bio() {
     let _serial = crate::lazyfree::SERIAL
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    struct ShutdownOnDrop;
-    impl Drop for ShutdownOnDrop {
-        fn drop(&mut self) {
-            crate::lazyfree::shutdown();
-        }
-    }
-    let _shutdown = ShutdownOnDrop;
+    let _shutdown = crate::lazyfree::BioGuard::new();
     #[cfg(not(miri))]
     let _cfg = Config::set(-2, 0);
     #[cfg(miri)]

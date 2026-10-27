@@ -59,6 +59,9 @@ const fn sizes() -> (usize, usize, usize) {
 /// covers it, nothing near the record's size was ever buffered, and every slot and orphan is gone.
 fn dump_a_record_above_the_cap(claimant: Claimant) {
     let _cfg = Config::set(-2, 0);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let (count, elem, hard_cap) = sizes();
     let orphans0 = qlist::orphan_bytes();
     let buffer0 = category_bytes(Category::SnapshotBuffer);
@@ -175,6 +178,9 @@ fn dump_a_record_above_the_cap(claimant: Claimant) {
 fn orphans_hold_back_pressure_with_nothing_queued() {
     use crate::snapshot_stream::writer_rdb;
     let _cfg = Config::set(-2, 0);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let mut db = Db::new();
     let items: Vec<Vec<u8>> = (0..600).map(|i| vec![b'a' + (i % 20) as u8; 200]).collect();
     push_all(&mut db, b"a", &items, End::Tail);
@@ -228,6 +234,9 @@ fn orphans_hold_back_pressure_with_nothing_queued() {
 #[test]
 fn miri_two_thread_reader_reaches_scan_done_with_orphans_above_the_limit() {
     let _cfg = Config::set(-2, 0);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let orphans0 = qlist::orphan_bytes();
     let buffer0 = category_bytes(Category::SnapshotBuffer);
     let totals0 = qlist::orphan_totals();
@@ -337,6 +346,9 @@ fn miri_two_thread_reader_reaches_scan_done_with_orphans_above_the_limit() {
 #[test]
 fn miri_two_thread_hard_blocked_reader_holds_no_sink_mutex_and_aborts_promptly() {
     let _cfg = Config::set(-2, 0);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let buffer0 = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     // Large string (not a quicklist, so the large-encode path) far above the tiny hard cap.
@@ -443,12 +455,18 @@ fn miri_two_thread_hard_blocked_reader_holds_no_sink_mutex_and_aborts_promptly()
 /// The writer thread reads the view the reader claimed (Miri: the read path on a third thread).
 #[test]
 fn miri_two_thread_a_view_larger_than_the_hard_cap_streams_from_the_writer_reader_claims() {
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     dump_a_record_above_the_cap(Claimant::Reader);
 }
 
 /// As above for a view the executor attached and pushed to the reader.
 #[test]
 fn miri_two_thread_a_view_larger_than_the_hard_cap_streams_from_the_writer_executor_claims() {
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     dump_a_record_above_the_cap(Claimant::Executor);
 }
 
@@ -528,6 +546,9 @@ impl Fixture {
 #[test]
 fn miri_two_thread_abort_with_a_view_queued_in_the_writer_closes_it() {
     let _cfg = Config::set(-2, 0);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let mut f = fixture("abort-queued");
     let handle = f.handle.take().unwrap();
     handle.test_hold_writer(true);
@@ -571,6 +592,9 @@ fn miri_two_thread_abort_with_a_view_queued_in_the_writer_closes_it() {
 #[test]
 fn miri_two_thread_abort_with_a_view_held_by_the_writer_waits_for_it() {
     let _cfg = Config::set(-2, 0);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let mut f = fixture("abort-held");
     let handle = f.handle.take().unwrap();
     handle.test_hold_in_view(true);
@@ -614,6 +638,9 @@ fn miri_two_thread_abort_with_a_view_held_by_the_writer_waits_for_it() {
 fn miri_two_thread_abort_with_writer_held_view_after_reader_exit_waits() {
     use std::sync::atomic::Ordering;
     let _cfg = Config::set(-2, 0);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let mut f = fixture("abort-held-reader-gone");
     let handle = f.handle.take().unwrap();
     handle.test_hold_in_view(true);
@@ -656,6 +683,9 @@ fn miri_two_thread_abort_with_writer_held_view_after_reader_exit_waits() {
 #[test]
 fn miri_two_thread_finish_waits_for_the_writer_to_write_the_queued_view() {
     let _cfg = Config::set(-2, 0);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let mut f = fixture("finish-queued");
     let handle = f.handle.take().unwrap();
     let expected = encode_object_record(BlobFormat::Rdb, b"a", None, &mut |out| {
@@ -696,6 +726,9 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
     use std::time::{Duration, Instant};
     const EXPIRE_MS: i64 = 4_102_444_800_000;
     let _cfg = Config::set(-2, 1);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let orphans0 = qlist::orphan_bytes();
     let buffer0 = category_bytes(Category::SnapshotBuffer);
     let totals0 = qlist::orphan_totals();
@@ -982,6 +1015,9 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
 #[test]
 fn miri_two_thread_large_value_below_cap_completes_and_frees_the_slot() {
     let _cfg = Config::set(-2, 0);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let buffer0 = category_bytes(Category::SnapshotBuffer);
     let (big_len, small_count, hard_cap, clone_max) = if cfg!(miri) {
         (1024usize, 3usize, 4096usize, 256usize)
@@ -1036,6 +1072,9 @@ fn miri_two_thread_large_value_below_cap_completes_and_frees_the_slot() {
 #[test]
 fn miri_two_thread_writer_failure_during_pending_acquire_fails_promptly() {
     let _cfg = Config::set(-2, 0);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let buffer0 = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     let big_value = vec![b'v'; if cfg!(miri) { 512 } else { 8192 }];
@@ -1102,6 +1141,9 @@ fn miri_two_thread_writer_failure_during_pending_acquire_fails_promptly() {
 #[test]
 fn miri_two_thread_small_object_record_entry_holds_no_sink_mutex_while_waiting() {
     let _cfg = Config::set(-2, 0);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let buffer0 = category_bytes(Category::SnapshotBuffer);
     let mut db = Db::new();
     // Small lists: far below `clone_max`, so `record_entry` takes the small path and
@@ -1220,6 +1262,9 @@ fn miri_two_thread_small_object_record_entry_holds_no_sink_mutex_while_waiting()
 #[test]
 fn plain_sink_emit_view_uses_record_streamed_not_kss_encode() {
     let _cfg = Config::set(-2, 0);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     struct SharedRecords(std::sync::Arc<std::sync::Mutex<Vec<crate::Record>>>);
     impl SnapshotSink for SharedRecords {
         fn record(&mut self, record: crate::Record) {
@@ -1278,6 +1323,9 @@ fn plain_sink_emit_view_uses_record_streamed_not_kss_encode() {
 #[test]
 fn miri_two_thread_kss_over_cap_emit_view_admits_through_slot() {
     let _cfg = Config::set(-2, 0);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
     let buffer0 = category_bytes(Category::SnapshotBuffer);
     let orphans0 = qlist::orphan_bytes();
     let totals0 = qlist::orphan_totals();
