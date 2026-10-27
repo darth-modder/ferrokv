@@ -1447,3 +1447,328 @@ fn flush_async_with_writer_held_view_empties_and_frees_on_bio() {
     drop(db);
     let _ = std::fs::remove_file(&path);
 }
+
+/// A BGSAVE of a small (listpack) and a large (hashtable, above `clone_max`, on the
+/// record-before-write path) hash under a write storm: the dump must load in Valkey
+/// 9.1.2 with a matching DEBUG DIGEST of the pre-image. Mirrors
+/// `digest_under_a_write_storm_matches_the_pre_image` for the hash type.
+#[cfg(all(not(miri), target_os = "linux"))]
+#[test]
+fn hash_digest_under_a_write_storm_matches_the_pre_image() {
+    use crate::KvStore;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+    let _cfg = Config::set(-2, 1);
+    // Aborted snapshots hand queued views/buffers to the bio thread; join it at
+    // test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
+    // Deterministic fields: a small hash (listpack) and a large one (hashtable).
+    let small: Vec<(Vec<u8>, Vec<u8>)> = (0..8)
+        .map(|i| (format!("sf{i}").into_bytes(), format!("sv{i}").into_bytes()))
+        .collect();
+    let big: Vec<(Vec<u8>, Vec<u8>)> = (0..2000)
+        .map(|i| {
+            (
+                format!("f{i:04}").into_bytes(),
+                format!("v{i:04}").into_bytes(),
+            )
+        })
+        .collect();
+    // FerroKV: the pre-image data in database 0.
+    let mut store = KvStore::new();
+    {
+        let db = store.db(0).unwrap();
+        let mut w = db.hash_create(b"hsmall");
+        let (f, v): (Vec<&[u8]>, Vec<&[u8]>) = (
+            small.iter().map(|(f, _)| f.as_slice()).collect(),
+            small.iter().map(|(_, v)| v.as_slice()).collect(),
+        );
+        w.try_convert(&f, &v);
+        for (f, v) in &small {
+            w.set(f, v);
+        }
+        drop(w);
+        for chunk in big.chunks(200) {
+            let (f, v): (Vec<&[u8]>, Vec<&[u8]>) = (
+                chunk.iter().map(|(f, _)| f.as_slice()).collect(),
+                chunk.iter().map(|(_, v)| v.as_slice()).collect(),
+            );
+            if db.hash_write(b"hbig").unwrap().is_none() {
+                let mut w = db.hash_create(b"hbig");
+                w.try_convert(&f, &v);
+                for (f, v) in chunk {
+                    w.set(f, v);
+                }
+            } else {
+                let mut w = db.hash_write(b"hbig").unwrap().unwrap();
+                w.try_convert(&f, &v);
+                for (f, v) in chunk {
+                    w.set(f, v);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        store.db(0).unwrap().encoding(b"hsmall"),
+        Some(Encoding::Listpack)
+    );
+    assert_eq!(
+        store.db(0).unwrap().encoding(b"hbig"),
+        Some(Encoding::Hashtable)
+    );
+    let mut counts = [(0, 0); 16];
+    counts[0] = (2, 0);
+    let dump_path = artifact("hash-storm-digest");
+    let (sink, handle) =
+        writer_rdb_with_cap(&dump_path, 8 << 20, 512 << 20, counts, None).expect("writer");
+    store
+        .db(0)
+        .unwrap()
+        .start_snapshot_with_clone_max(sink, 4096);
+    // The storm: HSET new/overwrite fields, HDEL fields, on both hashes. Whatever runs
+    // first freezes the pre-image; every later write mutates the visited live hash.
+    let storm_round = |db: &mut Db, round: usize| {
+        let mut w = db.hash_write(b"hbig").unwrap().unwrap();
+        for i in 0..10 {
+            w.set(format!("new{round}-{i}").as_bytes(), b"x");
+            w.set(
+                format!("f{:04}", (round * 131 + i * 17) % 2000).as_bytes(),
+                b"overwritten",
+            );
+        }
+        for i in 0..5 {
+            w.delete(format!("f{:04}", (round * 57 + i * 31) % 2000).as_bytes());
+        }
+        drop(w);
+        let mut w = db.hash_write(b"hsmall").unwrap().unwrap();
+        w.set(format!("s{round}").as_bytes(), b"y");
+        if round % 3 == 0 {
+            w.delete(format!("sf{}", round % 8).as_bytes());
+        }
+        drop(w);
+    };
+    for round in 0..30usize {
+        storm_round(store.db(0).unwrap(), round);
+        let db = store.db(0).unwrap();
+        while db.snapshot_views_attached() == 0 && db.snapshot_step() {}
+        let _ = db.snapshot_step();
+    }
+    {
+        let db = store.db(0).unwrap();
+        while db.snapshot_step() {}
+        finish_with_writer(db);
+    }
+    handle.wait().expect("the dump commits");
+    assert!(
+        !store.db(0).unwrap().snapshot_views_pending(),
+        "no view is open once the dump commits"
+    );
+    // valkey-check-rdb from the read-only Valkey 9.1.2 reference.
+    let vsrc =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/valkey-9.1.2/src");
+    let check = vsrc.join("valkey-check-rdb");
+    assert!(check.exists(), "missing {}", check.display());
+    let out = Command::new(&check)
+        .arg(&dump_path)
+        .output()
+        .expect("run valkey-check-rdb");
+    assert!(
+        out.status.success(),
+        "valkey-check-rdb failed: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Minimal RESP client (only + - : $ replies; no arrays needed here).
+    struct Resp;
+    impl Resp {
+        fn read_line(s: &mut TcpStream) -> Vec<u8> {
+            let mut line = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                s.read_exact(&mut b).expect("read");
+                if b[0] == b'\n' {
+                    assert!(line.pop() == Some(b'\r'));
+                    return line;
+                }
+                line.push(b[0]);
+            }
+        }
+        fn cmd(s: &mut TcpStream, args: &[&[u8]]) -> String {
+            let mut req = format!("*{}\r\n", args.len()).into_bytes();
+            for a in args {
+                req.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
+                req.extend_from_slice(a);
+                req.extend_from_slice(b"\r\n");
+            }
+            s.write_all(&req).expect("write");
+            let line = Self::read_line(s);
+            match line[0] {
+                b'+' => String::from_utf8(line[1..].to_vec()).expect("utf8"),
+                b':' => String::from_utf8(line[1..].to_vec()).expect("utf8"),
+                b'$' => {
+                    let n: i64 = std::str::from_utf8(&line[1..])
+                        .expect("int")
+                        .parse()
+                        .expect("n");
+                    assert!(n >= 0, "unexpected nil reply");
+                    let mut buf = vec![0u8; n as usize + 2];
+                    s.read_exact(&mut buf).expect("bulk");
+                    assert!(buf.ends_with(b"\r\n"));
+                    buf.truncate(n as usize);
+                    String::from_utf8(buf).expect("utf8")
+                }
+                b'-' => panic!("server error: {}", String::from_utf8_lossy(&line[1..])),
+                _ => panic!("unexpected reply: {}", String::from_utf8_lossy(&line)),
+            }
+        }
+    }
+    fn free_port() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        l.local_addr().expect("addr").port()
+    }
+    // Kills only the PID it started, even when the test unwinds.
+    struct Guard(Option<Child>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    /// One attempt to boot a throwaway server: `None` when the child exits before answering
+    /// PING (a port the bind lost in the `free_port` TOCTOU race, or a bad binary), or when
+    /// a stranger answers (another test won the port; it answers PING too), so the
+    /// caller can retry on a fresh port instead of failing the test intermittently.
+    fn try_start_valkey(vsrc: &std::path::Path, port: u16, dir: &PathBuf) -> Option<Guard> {
+        std::fs::create_dir_all(dir).expect("dir");
+        let log = dir.join("log");
+        let mut child: Child = Command::new(vsrc.join("valkey-server"))
+            .args([
+                "--port",
+                &port.to_string(),
+                "--bind",
+                "127.0.0.1",
+                "--dir",
+                dir.to_str().expect("dir"),
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+                "--enable-debug-command",
+                "yes",
+                "--logfile",
+                log.to_str().expect("log"),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn valkey-server");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                let _ = child.wait();
+                return None;
+            }
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                s.set_read_timeout(Some(Duration::from_secs(20)))
+                    .expect("timeout");
+                if Resp::cmd(&mut s, &[b"PING"]) == "PONG" {
+                    // Another test's server can hold this port, and it answers PING
+                    // too: `INFO server` carries the process id, so only our child
+                    // matches. On a mismatch kill ours and retry on a fresh port.
+                    if Resp::cmd(&mut s, &[b"INFO", b"server"])
+                        .contains(&format!("process_id:{}", child.id()))
+                    {
+                        break;
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Some(Guard(Some(child)))
+    }
+    /// Boot a throwaway server on a fresh port, retrying the bind race (bounded: 10 tries).
+    fn start_valkey_retry(vsrc: &std::path::Path, dir: &PathBuf) -> (u16, Guard) {
+        for _ in 0..10 {
+            let port = free_port();
+            if let Some(guard) = try_start_valkey(vsrc, port, dir) {
+                return (port, guard);
+            }
+        }
+        panic!("valkey-server did not start after 10 ports");
+    }
+    let workdir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d4/test-files");
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tag = format!("{}-{n}-{nanos}", std::process::id());
+    let v1dir = workdir.join(format!("hash-storm-v1-{tag}"));
+    let v2dir = workdir.join(format!("hash-storm-v2-{tag}"));
+    let server_bin = vsrc.clone();
+    // V1 holds the pre-image data (reference DEBUG DIGEST).
+    let (port1, mut g1) = start_valkey_retry(&server_bin, &v1dir);
+    let digest1 = {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        Resp::cmd(&mut s, &[b"SELECT", b"0"]);
+        for chunk in small.chunks(4) {
+            let mut args: Vec<&[u8]> = vec![b"HSET", b"hsmall"];
+            for (f, v) in chunk {
+                args.push(f);
+                args.push(v);
+            }
+            Resp::cmd(&mut s, &args);
+        }
+        for chunk in big.chunks(200) {
+            let mut args: Vec<&[u8]> = vec![b"HSET", b"hbig"];
+            for (f, v) in chunk {
+                args.push(f);
+                args.push(v);
+            }
+            Resp::cmd(&mut s, &args);
+        }
+        Resp::cmd(&mut s, &[b"DEBUG", b"DIGEST"])
+    };
+    if let Some(mut c) = g1.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    // V2 loads the FerroKV dump.
+    std::fs::create_dir_all(&v2dir).expect("v2dir");
+    std::fs::copy(&dump_path, v2dir.join("dump.rdb")).expect("copy dump");
+    let (port2, mut g2) = start_valkey_retry(&server_bin, &v2dir);
+    let digest2 = {
+        let mut s = TcpStream::connect(("127.0.0.1", port2)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        Resp::cmd(&mut s, &[b"DEBUG", b"DIGEST"])
+    };
+    if let Some(mut c) = g2.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    assert_eq!(
+        digest2, digest1,
+        "Valkey loaded from the stormed hash dump must match the pre-image digest"
+    );
+    drop(store);
+    let _ = std::fs::remove_file(&dump_path);
+    let _ = std::fs::remove_dir_all(&v1dir);
+    let _ = std::fs::remove_dir_all(&v2dir);
+}

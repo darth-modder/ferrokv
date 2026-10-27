@@ -167,7 +167,10 @@ impl Drop for Proc {
 /// The shared logical dataset: a small hash (listpack on both sides) and a big
 /// hash (hashtable on both sides).
 fn write_dataset(p: &Proc) {
-    assert!(p.text(&["HSET", "hsmall", "a", "1", "b", "2"]).starts_with(":2"));
+    assert!(
+        p.text(&["HSET", "hsmall", "a", "1", "b", "2"])
+            .starts_with(":2")
+    );
     let mut args: Vec<String> = vec!["HSET".into(), "hbig".into()];
     for i in 0..600 {
         args.push(format!("f{i}"));
@@ -175,8 +178,14 @@ fn write_dataset(p: &Proc) {
     }
     let reply = p.text(&args.iter().map(String::as_str).collect::<Vec<_>>());
     assert!(reply.starts_with(":600"), "HSET hbig: {reply:?}");
-    assert_eq!(p.text(&["OBJECT", "ENCODING", "hsmall"]).trim(), "$8\r\nlistpack");
-    assert_eq!(p.text(&["OBJECT", "ENCODING", "hbig"]).trim(), "$9\r\nhashtable");
+    assert_eq!(
+        p.text(&["OBJECT", "ENCODING", "hsmall"]).trim(),
+        "$8\r\nlistpack"
+    );
+    assert_eq!(
+        p.text(&["OBJECT", "ENCODING", "hbig"]).trim(),
+        "$9\r\nhashtable"
+    );
 }
 
 fn digests(p: &Proc) -> (String, String) {
@@ -195,7 +204,10 @@ fn ferro_saves_hashes_valkey_loads_and_digests_match() {
     // valkey-check-rdb acceptance of FerroKV's file (sibling of valkey-server).
     let check = Path::new(&valkey).with_file_name("valkey-check-rdb");
     if check.exists() {
-        let out = Command::new(&check).arg(ferro.dir.join("dump.rdb")).output().unwrap();
+        let out = Command::new(&check)
+            .arg(ferro.dir.join("dump.rdb"))
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
             "valkey-check-rdb rejected the dump: {}",
@@ -205,16 +217,29 @@ fn ferro_saves_hashes_valkey_loads_and_digests_match() {
         eprintln!("no valkey-check-rdb next to VALKEY_SERVER: skipping acceptance");
     }
     let v = Proc::start(Path::new(&valkey), true, "xv", Some(&rdb));
-    assert_eq!(v.text(&["OBJECT", "ENCODING", "hsmall"]).trim(), "$8\r\nlistpack");
-    assert_eq!(v.text(&["OBJECT", "ENCODING", "hbig"]).trim(), "$9\r\nhashtable");
+    assert_eq!(
+        v.text(&["OBJECT", "ENCODING", "hsmall"]).trim(),
+        "$8\r\nlistpack"
+    );
+    assert_eq!(
+        v.text(&["OBJECT", "ENCODING", "hbig"]).trim(),
+        "$9\r\nhashtable"
+    );
     let (nf, df) = digests(&ferro);
     let (nv, dv) = digests(&v);
     eprintln!("dbsize ferro {nf:?} valkey {nv:?}; digest ferro {df:?} valkey {dv:?}");
     assert_eq!(nf, nv, "DBSIZE");
-    assert_ne!(dv, "+0000000000000000000000000000000000000000000000000000000000000000\r\n");
+    assert_ne!(
+        dv,
+        "+0000000000000000000000000000000000000000000000000000000000000000\r\n"
+    );
     assert_eq!(df, dv, "DEBUG DIGEST");
     // Spot-check values both ways (order-independent: single fields).
-    for (k, f, want) in [("hbig", "f0", "v0"), ("hbig", "f599", "v599"), ("hsmall", "a", "1")] {
+    for (k, f, want) in [
+        ("hbig", "f0", "v0"),
+        ("hbig", "f599", "v599"),
+        ("hsmall", "a", "1"),
+    ] {
         assert_eq!(ferro.text(&["HGET", k, f]), v.text(&["HGET", k, f]));
         assert!(ferro.text(&["HGET", k, f]).contains(want));
     }
@@ -229,14 +254,28 @@ fn valkey_saves_hashes_ferro_loads_and_digests_match() {
     let v = Proc::start(Path::new(&valkey), true, "vx", None);
     write_dataset(&v);
     let rdb = v.save_rdb();
-    let f = Proc::start(Path::new(env!("CARGO_BIN_EXE_server")), false, "fx", Some(&rdb));
-    assert_eq!(f.text(&["OBJECT", "ENCODING", "hsmall"]).trim(), "$8\r\nlistpack");
-    assert_eq!(f.text(&["OBJECT", "ENCODING", "hbig"]).trim(), "$9\r\nhashtable");
+    let f = Proc::start(
+        Path::new(env!("CARGO_BIN_EXE_server")),
+        false,
+        "fx",
+        Some(&rdb),
+    );
+    assert_eq!(
+        f.text(&["OBJECT", "ENCODING", "hsmall"]).trim(),
+        "$8\r\nlistpack"
+    );
+    assert_eq!(
+        f.text(&["OBJECT", "ENCODING", "hbig"]).trim(),
+        "$9\r\nhashtable"
+    );
     let (nv, dv) = digests(&v);
     let (nf, df) = digests(&f);
     eprintln!("dbsize valkey {nv:?} ferro {nf:?}; digest valkey {dv:?} ferro {df:?}");
     assert_eq!(nv, nf, "DBSIZE");
-    assert_ne!(dv, "+0000000000000000000000000000000000000000000000000000000000000000\r\n");
+    assert_ne!(
+        dv,
+        "+0000000000000000000000000000000000000000000000000000000000000000\r\n"
+    );
     assert_eq!(dv, df, "DEBUG DIGEST");
     assert_eq!(f.text(&["HLEN", "hbig"]).trim(), ":600");
     assert_eq!(f.text(&["HGET", "hbig", "f599"]).trim(), "$4\r\nv599");
@@ -266,7 +305,8 @@ fn hash_rdb_type_22_fails_like_valkey() {
         assert_eq!(f_reply, v_reply, "type 22 RESTORE must match Valkey");
     }
     assert_eq!(
-        f_reply, b"-ERR Bad data format\r\n".to_vec(),
+        f_reply,
+        b"-ERR Bad data format\r\n".to_vec(),
         "type 22 RESTORE"
     );
 }
