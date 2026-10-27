@@ -240,7 +240,11 @@ def e6_cells(ferro, valkey):
 
 
 def main():
-    ferro_bin, vsrc, outdir = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+    args = sys.argv[1:]
+    only = None
+    if args and args[0] in ('--memory-only', '--e6-only'):
+        only = args.pop(0)
+    ferro_bin, vsrc, outdir = Path(args[0]), Path(args[1]), Path(args[2])
     outdir.mkdir(parents=True, exist_ok=True)
     vbin = vsrc / 'valkey-server'
     assert vbin.exists(), f'missing {vbin}'
@@ -248,8 +252,8 @@ def main():
     vf = start(vbin, base, outdir / 'v')
     ff = start(ferro_bin, base + 1, outdir / 'f')
     try:
-        mem = memory_cells(base + 1, base)
-        e6 = e6_cells(base + 1, base)
+        mem = memory_cells(base + 1, base) if only != '--e6-only' else {}
+        e6 = e6_cells(base + 1, base) if only != '--memory-only' else {}
     finally:
         stop(ff)
         stop(vf)
