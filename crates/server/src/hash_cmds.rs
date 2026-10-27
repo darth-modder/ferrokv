@@ -261,7 +261,9 @@ impl Server {
     // port of valkey-9.1.2 t_hash.c:hmgetCommand
     pub(super) fn hash_mget(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         // Non-existing keys are empty hashes: a series of null bulks.
-        let reply = self.hash_read(db, &a[1], true, false, |h| {
+        // port of valkey-9.1.2 db.c:lookupKeyRead: the lookup counts a
+        // keyspace hit or miss like every other read.
+        let reply = self.hash_read(db, &a[1], true, true, |h| {
             let mut out = Vec::new();
             array_header(&mut out, a.len() - 2);
             for f in &a[2..] {
@@ -317,7 +319,11 @@ impl Server {
                     self.db_delete(db, &a[1], allow_async);
                     self.notify_keyspace_event(notify::DEL, &a[1], db);
                 }
-                self.hash_changed(db, &a[1], &[HDEL], deleted, || a.to_vec());
+                // port of valkey-9.1.2 t_hash.c:hdelCommand: signal, notify and
+                // dirty move only when something was deleted.
+                if deleted > 0 {
+                    self.hash_changed(db, &a[1], &[HDEL], deleted, || a.to_vec());
+                }
                 integer(deleted as i64)
             }
         }
@@ -382,7 +388,11 @@ impl Server {
                     self.db_delete(db, &a[1], allow_async);
                     self.notify_keyspace_event(notify::DEL, &a[1], db);
                 }
-                self.hash_changed(db, &a[1], &[HDEL], deleted, || a.to_vec());
+                // port of valkey-9.1.2 t_hash.c:hgetdelCommand: signal, notify
+                // and dirty move only when something was deleted.
+                if deleted > 0 {
+                    self.hash_changed(db, &a[1], &[HDEL], deleted, || a.to_vec());
+                }
                 out
             }
         }
@@ -502,8 +512,8 @@ impl Server {
         }
     }
 
-    // port of valkey-9.1.2 t_hash.c:hincrbyfloatCommand (no expiry, propagation
-    // stays the original HINCRBYFLOAT)
+    // port of valkey-9.1.2 t_hash.c:hincrbyfloatCommand (no expiry; the
+    // propagation rewrite to HSET with the final value is unconditional)
     pub(super) fn hash_incrbyfloat(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         let incr = match parse_valkey_long_double(&a[3]) {
             Some(x) => x,
@@ -546,7 +556,17 @@ impl Server {
             Ok(Some(Err(()))) => err(b"ERR hash value is not a float"),
             Ok(Some(Ok(None))) => err(b"ERR increment would produce NaN or Infinity"),
             Ok(Some(Ok(Some(text)))) => {
-                self.hash_changed(db, &a[1], &[HINCRBYFLOAT], 1, || a.to_vec());
+                // port of valkey-9.1.2 t_hash.c:hincrbyfloatCommand: always
+                // replicate as HSET with the final value, so float formatting
+                // never diverges on replicas or after an AOF restart.
+                self.hash_changed(db, &a[1], &[HINCRBYFLOAT], 1, || {
+                    vec![
+                        b"HSET".to_vec(),
+                        a[1].clone(),
+                        a[2].clone(),
+                        text.as_bytes().to_vec(),
+                    ]
+                });
                 bulk(text.as_bytes())
             }
         }
@@ -560,39 +580,47 @@ impl Server {
         let Some(cursor) = string2ull(&a[2]) else {
             return err(b"ERR invalid cursor");
         };
-        let pattern: Vec<u8> = b"*".to_vec();
-        let mut pattern = pattern;
-        let mut count = 10usize;
-        let mut novalues = false;
-        let mut i = 3;
-        while i < a.len() {
-            let more = a.len() - i >= 2;
-            if eq(&a[i], b"count") && more {
-                let Some(n) = std::str::from_utf8(&a[i + 1])
-                    .ok()
-                    .and_then(|text| text.parse::<i64>().ok())
-                    .filter(|n| n.to_string().as_bytes() == a[i + 1].as_slice())
-                else {
-                    return err(b"ERR value is not an integer or out of range");
-                };
-                if n < 1 {
+        // port of valkey-9.1.2 t_hash.c:hscanCommand: the cursor is parsed, then
+        // the key is looked up (`lookupKeyReadOrReply` + `checkType`), and only
+        // then are the options parsed (`scanGenericCommandWithOptions`). So a
+        // missing key answers an empty scan even with a trailing COUNT/MATCH, and
+        // a wrong type beats a bad option. The options therefore parse inside the
+        // lookup closure, which runs only for a live hash.
+        // port of valkey-9.1.2 db.c:lookupKeyRead: the lookup counts a keyspace
+        // hit or miss like every other read.
+        let reply = self.hash_read(db, &a[1], true, true, |h| {
+            let pattern: Vec<u8> = b"*".to_vec();
+            let mut pattern = pattern;
+            let mut count = 10usize;
+            let mut novalues = false;
+            let mut i = 3;
+            while i < a.len() {
+                let more = a.len() - i >= 2;
+                if eq(&a[i], b"count") && more {
+                    let Some(n) = std::str::from_utf8(&a[i + 1])
+                        .ok()
+                        .and_then(|text| text.parse::<i64>().ok())
+                        .filter(|n| n.to_string().as_bytes() == a[i + 1].as_slice())
+                    else {
+                        return err(b"ERR value is not an integer or out of range");
+                    };
+                    if n < 1 {
+                        return syntax();
+                    }
+                    count = n.min(usize::MAX as i64) as usize;
+                    i += 2;
+                } else if eq(&a[i], b"match") && more {
+                    pattern = a[i + 1].clone();
+                    i += 2;
+                } else if eq(&a[i], b"novalues") {
+                    novalues = true;
+                    i += 1;
+                } else {
                     return syntax();
                 }
-                count = n.min(usize::MAX as i64) as usize;
-                i += 2;
-            } else if eq(&a[i], b"match") && more {
-                pattern = a[i + 1].clone();
-                i += 2;
-            } else if eq(&a[i], b"novalues") {
-                novalues = true;
-                i += 1;
-            } else {
-                return syntax();
             }
-        }
-        let use_pattern = !(pattern.len() == 1 && pattern[0] == b'*');
-        // port of valkey-9.1.2 db.c:scanGenericCommandWithOptions (OBJ_HASH)
-        let reply = self.hash_read(db, &a[1], true, false, |h| {
+            let use_pattern = !(pattern.len() == 1 && pattern[0] == b'*');
+            // port of valkey-9.1.2 db.c:scanGenericCommandWithOptions (OBJ_HASH)
             let mut items: Vec<u8> = Vec::new();
             let mut n = 0usize;
             let mut next = 0u64;
@@ -645,7 +673,9 @@ impl Server {
                 _ => {}
             }
             let mut out = b"*2\r\n".to_vec();
-            out.extend_from_slice(format!(":{next}\r\n").as_bytes());
+            // port of valkey-9.1.2 db.c:scanGenericCommandWithOptions: the
+            // cursor is a bulk string (like SCAN), not an integer.
+            bulk_into(&mut out, next.to_string().as_bytes());
             out.extend_from_slice(format!("*{}\r\n", n * if novalues { 1 } else { 2 }).as_bytes());
             out.extend_from_slice(&items);
             out
@@ -653,7 +683,7 @@ impl Server {
         match reply {
             Err(()) => wrong(),
             // port of valkey-9.1.2 t_hash.c:hscanCommand (missing key: empty scan)
-            Ok(None) => b"*2\r\n:0\r\n*0\r\n".to_vec(),
+            Ok(None) => b"*2\r\n$1\r\n0\r\n*0\r\n".to_vec(),
             Ok(Some(reply)) => reply,
         }
     }
@@ -873,6 +903,10 @@ mod tests {
             exec(&mut s, &mut c, "HSET h"),
             "-ERR wrong number of arguments for 'hset' command\r\n"
         );
+        assert_eq!(
+            exec(&mut s, &mut c, "HSCAN s 0 FOO"),
+            "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+        );
     }
 
     #[test]
@@ -895,19 +929,30 @@ mod tests {
         assert_eq!(exec(&mut s, &mut c, "HGETALL missing"), "*0\r\n");
         assert_eq!(
             exec(&mut s, &mut c, "HSCAN h 0"),
-            "*2\r\n:0\r\n*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n"
+            "*2\r\n$1\r\n0\r\n*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n"
         );
         assert_eq!(
             exec(&mut s, &mut c, "HSCAN h 0 MATCH a*"),
-            "*2\r\n:0\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n"
+            "*2\r\n$1\r\n0\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n"
         );
         assert_eq!(
             exec(&mut s, &mut c, "HSCAN h 0 NOVALUES"),
-            "*2\r\n:0\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+            "*2\r\n$1\r\n0\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n"
         );
         assert_eq!(
             exec(&mut s, &mut c, "HSCAN missing 0"),
-            "*2\r\n:0\r\n*0\r\n"
+            "*2\r\n$1\r\n0\r\n*0\r\n"
+        );
+        // port of valkey-9.1.2 t_hash.c:hscanCommand: the lookup precedes the
+        // option parse, so a missing key answers an empty scan even with a
+        // trailing COUNT, and a wrong type beats a bad option.
+        assert_eq!(
+            exec(&mut s, &mut c, "HSCAN missing 0 COUNT"),
+            "*2\r\n$1\r\n0\r\n*0\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HSCAN missing 0 MATCH x*"),
+            "*2\r\n$1\r\n0\r\n*0\r\n"
         );
         assert_eq!(
             exec(&mut s, &mut c, "HSCAN h xx"),
