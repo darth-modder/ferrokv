@@ -144,6 +144,8 @@ pub(super) fn run() -> io::Result<()> {
     let mut snapshot_min_duty_pct = 5;
     let mut snapshot_writer_cpu = None;
     let mut snapshot_reader_cpu = None;
+    let mut hash_max_listpack_entries: Option<i64> = None;
+    let mut hash_max_listpack_value: Option<i64> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -306,6 +308,29 @@ pub(super) fn run() -> io::Result<()> {
                 ));
             }
             "--aof-use-rdb-preamble" => {}
+            // port of valkey-9.1.2 config.c (hash-max-listpack-entries/value, with
+            // their hash-max-ziplist-* aliases): startup overrides for the RDB
+            // load and conversion limits, applied to the keyspace below.
+            "--hash-max-listpack-entries" | "--hash-max-ziplist-entries" => {
+                let Some(value) = it.next().and_then(|v| v.parse::<i64>().ok()).filter(|v| *v >= 0)
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "hash-max-listpack-entries must be a non-negative integer",
+                    ));
+                };
+                hash_max_listpack_entries = Some(value);
+            }
+            "--hash-max-listpack-value" | "--hash-max-ziplist-value" => {
+                let Some(value) = it.next().and_then(|v| v.parse::<i64>().ok()).filter(|v| *v >= 0)
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "hash-max-listpack-value must be a non-negative integer",
+                    ));
+                };
+                hash_max_listpack_value = Some(value);
+            }
             _ => {}
         }
     }
@@ -337,6 +362,22 @@ pub(super) fn run() -> io::Result<()> {
     );
     server.snapshot_writer_cpu = snapshot_writer_cpu;
     server.snapshot_reader_cpu = snapshot_reader_cpu;
+    // Startup hash limits: the config map carries them for CONFIG GET, and the
+    // keyspace uses them for conversions and RDB loads from now on.
+    if let Some(n) = hash_max_listpack_entries {
+        server.config.insert(
+            b"hash-max-listpack-entries".to_vec(),
+            n.to_string().into_bytes(),
+        );
+        keyspace::hash::set_max_listpack_entries(n);
+    }
+    if let Some(n) = hash_max_listpack_value {
+        server.config.insert(
+            b"hash-max-listpack-value".to_vec(),
+            n.to_string().into_bytes(),
+        );
+        keyspace::hash::set_max_listpack_value(n);
+    }
     server.port = addr.port();
     server.capture_propagation = false;
     for (name, value) in [

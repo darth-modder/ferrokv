@@ -215,6 +215,36 @@ def scan_page(conn, reply, options=()):
     return cursor[1], values
 
 
+def hscan_all(conn, args):
+    """All field/value pairs of a hash, following HSCAN cursors to 0 (like
+    scan_all). Returns the set of pairs; duplicates across pages collapse."""
+    key, cursor = args[0], args[1] if len(args) > 1 else b"0"
+    opts = args[2:]
+    seen, out = set(), set()
+    for _ in range(10000):
+        cmd = [b"HSCAN", key, cursor, *opts]
+        r = conn.call(cmd)
+        if r[0] != b"*" or r[1] is None or len(r[1]) != 2:
+            raise ValueError("malformed HSCAN response")
+        cur, page = r[1]
+        if cur[0] not in (b"$", b":", b"+") or cur[1] is None or not cur[1].isdigit():
+            raise ValueError("malformed HSCAN cursor")
+        if page[0] != b"*" or page[1] is None or len(page[1]) % 2:
+            raise ValueError("malformed HSCAN page")
+        for i in range(0, len(page[1]), 2):
+            f, v = page[1][i], page[1][i + 1]
+            if f[0] != b"$" or f[1] is None or v[0] != b"$" or v[1] is None:
+                raise ValueError("malformed HSCAN pair")
+            out.add((atom(f), atom(v)))
+        cursor = cur[1]
+        if cursor == b"0":
+            return out
+        if cursor in seen:
+            raise ValueError("HSCAN cursor cycle")
+        seen.add(cursor)
+    raise ValueError("HSCAN never ended")
+
+
 def value(conn, kind, key):
     if kind == b"string":
         return conn.call([b"GET", key])
@@ -729,6 +759,11 @@ NAMES = (b"k%02d",)
 def command_case(name, rng, key, other, val, now):
     n = name.upper().encode()
     num = rng.choice(NUMBERS)
+    # Hash fields cycle through a small pool so multi-field hashes accumulate
+    # and updates collide; values reuse the shared length pool (up to 64 KiB,
+    # so conversions trigger) and the integer/float pools for INCR/INCRBYFLOAT.
+    hf = lambda: b"f%02d" % rng.randrange(16)
+    hval = val[:110]
     ttl = rng.choices((b"1", b"2", b"10", b"100", b"999", b"1000", b"60000", b"86400000"),
                       weights=(2, 2, 1, 5, 5, 5, 40, 40))[0]
     future = str(now + rng.choice((10000, 60000, 86400000, 259200000))).encode()
@@ -769,7 +804,17 @@ def command_case(name, rng, key, other, val, now):
         "FUNCTION": [n, rng.choice((b"LIST", b"FLUSH"))],
         "SADD": [n, key, val[:110]], "LPUSH": [n, key, val[:110]],
         "RPUSH": [n, key, val[:110]], "RPOP": [n, key], "LRANGE": [n, key, b"0", b"-1"],
-        "HSET": [n, key, b"field", val[:110]],
+        "HSET": [n, key, hf(), hval, *([hf(), hval] if rng.randrange(4) == 0 else [])],
+        "HMSET": [n, key, hf(), hval, *([hf(), hval] if rng.randrange(4) == 0 else [])],
+        "HSETNX": [n, key, hf(), hval],
+        "HGET": [n, key, hf()], "HSTRLEN": [n, key, hf()], "HEXISTS": [n, key, hf()],
+        "HMGET": [n, key, hf(), hf(), hf()], "HDEL": [n, key, hf(), hf()],
+        "HGETDEL": [n, key, b"FIELDS", b"2", hf(), hf()],
+        "HLEN": [n, key], "HKEYS": [n, key], "HVALS": [n, key], "HGETALL": [n, key],
+        "HSCAN": [n, key, rng.choice((b"0", b"0", b"1", b"7")),
+                  *rng.choice(([], [b"COUNT", b"1"], [b"COUNT", b"100"], [b"MATCH", b"f*"],
+                               [b"COUNT", b"10", b"MATCH", b"f0*"], [b"COUNT", b"0"]))],
+        "HINCRBY": [n, key, hf(), num], "HINCRBYFLOAT": [n, key, hf(), rng.choice(FLOATS)],
     }
     if name == "SET":
         return [n, key, val, *rng.choice(([], [b"NX"], [b"XX"], [b"GET"], [b"KEEPTTL"], [b"PXAT", future], [b"EXAT", sec], [b"IFEQ", b"v"], [b"NX", b"XX"], [b"PX", b"0"]))]
@@ -784,7 +829,7 @@ def command_case(name, rng, key, other, val, now):
     return simple[name]
 
 
-SURFACE = ["PING", "ECHO", "SET", "SETBIT", "GETBIT", "GET", "GETSET", "MGET", "MSET", "MSETNX", "MSETEX", "SETNX", "SETEX", "PSETEX", "APPEND", "STRLEN", "GETRANGE", "SUBSTR", "SETRANGE", "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT", "GETDEL", "GETEX", "DELIFEQ", "LCS", "DEL", "UNLINK", "EXISTS", "TYPE", "DBSIZE", "FLUSHDB", "FLUSHALL", "RENAME", "RENAMENX", "COPY", "MOVE", "SWAPDB", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "EXPIRETIME", "PEXPIRETIME", "TTL", "PTTL", "PERSIST", "KEYS", "RANDOMKEY", "SCAN", "OBJECT", "MEMORY", "DUMP", "RESTORE", "TIME", "CLIENT", "CONFIG", "INFO", "COMMAND", "FUNCTION", "SADD", "LPUSH", "RPUSH", "RPOP", "LRANGE", "HSET"]
+SURFACE = ["PING", "ECHO", "SET", "SETBIT", "GETBIT", "GET", "GETSET", "MGET", "MSET", "MSETNX", "MSETEX", "SETNX", "SETEX", "PSETEX", "APPEND", "STRLEN", "GETRANGE", "SUBSTR", "SETRANGE", "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT", "GETDEL", "GETEX", "DELIFEQ", "LCS", "DEL", "UNLINK", "EXISTS", "TYPE", "DBSIZE", "FLUSHDB", "FLUSHALL", "RENAME", "RENAMENX", "COPY", "MOVE", "SWAPDB", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "EXPIRETIME", "PEXPIRETIME", "TTL", "PTTL", "PERSIST", "KEYS", "RANDOMKEY", "SCAN", "OBJECT", "MEMORY", "DUMP", "RESTORE", "TIME", "CLIENT", "CONFIG", "INFO", "COMMAND", "FUNCTION", "SADD", "LPUSH", "RPUSH", "RPOP", "LRANGE", "HSET", "HMSET", "HSETNX", "HGET", "HMGET", "HDEL", "HGETDEL", "HLEN", "HSTRLEN", "HEXISTS", "HKEYS", "HVALS", "HGETALL", "HSCAN", "HINCRBY", "HINCRBYFLOAT"]
 
 FAMILIES = (
     ("PING", "ECHO", "SET", "SETBIT", "GETBIT", "GET", "GETSET", "MGET", "MSET", "MSETNX", "MSETEX", "SETNX", "SETEX", "PSETEX", "APPEND", "STRLEN", "GETRANGE", "SUBSTR", "SETRANGE", "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT", "GETDEL", "GETEX", "DELIFEQ", "LCS"),
@@ -793,8 +838,9 @@ FAMILIES = (
     ("OBJECT", "MEMORY", "DUMP", "RESTORE", "TIME", "CLIENT", "INFO", "COMMAND", "FUNCTION"),
     ("SADD", "LPUSH", "RPUSH", "RPOP", "LRANGE", "HSET"),
     ("FLUSHDB", "FLUSHALL", "SWAPDB", "CONFIG"),
+    ("HMSET", "HSETNX", "HGET", "HMGET", "HDEL", "HGETDEL", "HLEN", "HSTRLEN", "HEXISTS", "HKEYS", "HVALS", "HGETALL", "HSCAN", "HINCRBY", "HINCRBYFLOAT"),
 )
-FAMILY_WEIGHTS = (30, 18, 18, 14, 15, 5)
+FAMILY_WEIGHTS = (30, 18, 18, 14, 15, 5, 15)
 
 NESTED = {"OBJECT", "MEMORY", "CLIENT", "CONFIG", "COMMAND", "FUNCTION"}
 STUBS = {(b"COMMAND",), (b"COMMAND", b"DOCS"), (b"COMMAND", b"INFO"),
@@ -1323,6 +1369,31 @@ def same_special(cmd, a, b, left, right, brackets=None, id_history=None):
             opts = cmd[2:]
             if scan_all(left, opts) == scan_all(right, opts):
                 return True, "SCAN_page"
+        except (ValueError, IndexError, ConnectionError, socket.timeout):
+            pass
+    # Hash iteration order differs across processes (each seeds its hash table
+    # randomly), so the HGETALL family and HSCAN compare as sets, like KEYS.
+    if name in (b"HKEYS", b"HVALS") and a[0] == b"*" and b[0] == b"*":
+        try:
+            la, lb = [atom(x) for x in a[1]], [atom(x) for x in b[1]]
+            if len(la) == len(set(la)) and len(lb) == len(set(lb)) and set(la) == set(lb):
+                return True, name.decode() + "_order"
+        except (ValueError, TypeError):
+            pass
+    if name == b"HGETALL" and a[0] == b"*" and b[0] == b"*":
+        try:
+            if len(a[1]) % 2 or len(b[1]) % 2:
+                return False, None
+            pa = sorted((atom(a[1][i]), atom(a[1][i + 1])) for i in range(0, len(a[1]), 2))
+            pb = sorted((atom(b[1][i]), atom(b[1][i + 1])) for i in range(0, len(b[1]), 2))
+            if len(pa) == len(set(pa)) and pa == pb:
+                return True, "HGETALL_order"
+        except (ValueError, TypeError):
+            pass
+    if name == b"HSCAN" and len(cmd) >= 2:
+        try:
+            if hscan_all(left, cmd[1:]) == hscan_all(right, cmd[1:]):
+                return True, "HSCAN_page"
         except (ValueError, IndexError, ConnectionError, socket.timeout):
             pass
     if name == b"TIME" and brackets and time_reply_valid(a, brackets[0]) and time_reply_valid(b, brackets[1]):

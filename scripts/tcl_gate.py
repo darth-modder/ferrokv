@@ -14,6 +14,9 @@ UNITS = ["unit/type/string", "unit/type/incr", "unit/expire", "unit/keyspace"]
 # The list files run in their own invocation: DEBUG tests are included (the server is started
 # with --enable-debug-command yes) and RESP3 tests are denied (HELLO 3 is not implemented).
 LIST_UNITS = ["unit/type/list", "unit/type/list-2", "unit/type/list-3"]
+# The hash file runs in its own invocation (like the list files): DEBUG tests are
+# included and RESP3 tests are denied.
+HASH_UNITS = ["unit/type/hash"]
 
 
 def load_parser():
@@ -51,6 +54,31 @@ def run_corrupt_dump(ferro, tree, out, baseport, pr):
     with (dest / "raw.log").open("wb") as o:
         subprocess.run(cmd, cwd=tree, env=env, stdout=o, stderr=subprocess.STDOUT)
     return pr.parse(dest / "raw.log", default_unit="integration/corrupt-dump")
+
+
+def run_convert_hash(ferro, tree, out, baseport, pr):
+    """Runs the zipmap/ziplist hash conversion suites. Like corrupt-dump they start
+    their own servers (tag external:skip), so they run through the runner directly
+    with src/valkey-server replaced by a wrapper that starts FerroKV (which takes
+    --hash-max-listpack-entries/value, under either spelling, for the overrides)."""
+    bindir = out / "ferro-bin-convert"
+    bindir.mkdir(exist_ok=True)
+    for name in ("valkey-cli", "valkey-benchmark", "valkey-check-rdb", "valkey-check-aof"):
+        link = bindir / name
+        link.unlink(missing_ok=True)
+        link.symlink_to(tree / "src" / name)
+    wrapper = bindir / "valkey-server"
+    wrapper.write_text(f'#!/bin/sh\nexec python3 -I "{SUITE / "ferro-server-wrapper.py"}" "$@"\n')
+    wrapper.chmod(0o755)
+    dest = out / "tcl-convert-hash"
+    dest.mkdir(exist_ok=True)
+    env = dict(os.environ, FERRO_BIN=str(ferro), VALKEY_BIN_DIR=str(bindir))
+    cmd = ["timeout", "1500s", "./runtest", "--single", "integration/convert-ziplist-hash-on-load",
+           "--single", "integration/convert-zipmap-hash-on-load", "--clients", "1",
+           "--baseport", str(baseport), "--portcount", "40", "--verbose", "--dump-logs"]
+    with (dest / "raw.log").open("wb") as o:
+        subprocess.run(cmd, cwd=tree, env=env, stdout=o, stderr=subprocess.STDOUT)
+    return pr.parse(dest / "raw.log")
 
 
 def main():
@@ -133,15 +161,42 @@ def main():
             print("TCL GATE FAIL: no raw.log for unit/dump")
             return 1
         records += pr.parse(raw4)
+        # unit/type/hash against the same server (the file flushes the keyspace
+        # itself, like the list files).
+        dest5 = out / "tcl-hash"
+        cmd5 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest5)]
+        for u in HASH_UNITS:
+            cmd5 += ["--single", u]
+        cmd5 += ["--clients", "1", "--tags", "-resp3"]
+        with (out / "driver-hash.log").open("wb") as o:
+            subprocess.run(cmd5, env=env, stdout=o, stderr=subprocess.STDOUT)
+        raw5 = dest5 / "raw.log"
+        if not raw5.exists():
+            print("TCL GATE FAIL: no raw.log for unit/type/hash")
+            return 1
+        records += pr.parse(raw5)
         # integration/corrupt-dump starts its own servers (tag external:skip), so it runs
         # through the runner directly with src/valkey-server replaced by a wrapper that starts
         # FerroKV; its skipfile holds the hash, set, zset and stream payload tests.
         records += run_corrupt_dump(ferro, tree, out, port + 100, pr)
+        # The hash RDB-conversion suites start their own servers too (external:skip).
+        records += run_convert_hash(ferro, tree, out, port + 200, pr)
         regress, gained = evaluate(records, must, scope)
         for e, r in regress:
             print(f"TCL GATE REGRESSION: {r}\t{e[0]}\t{e[1]}\t{e[2]}")
         for e in gained:
             print(f"newly passing (add to must-pass.txt): {e[0]}\t{e[1]}\t{e[2]}")
+        # Hash tests are outside p0-6-scope.txt, so `gained` never lists them: report
+        # every newly passing hash/convert test the same way for registration.
+        must_set = set(must)
+        for r in records:
+            e = (r["unit"], r["occurrence"], r["test"])
+            if e not in must_set and r["result"] == "ok" and (
+                r["unit"] == "unit/type/hash"
+                or r["unit"] in ("integration/convert-ziplist-hash-on-load",
+                                 "integration/convert-zipmap-hash-on-load")
+            ):
+                print(f"newly passing (add to must-pass.txt): {e[0]}\t{e[1]}\t{e[2]}")
         print(f"tcl gate: {len(must) - len(regress)}/{len(must)} must-pass ok;", "FAIL" if regress else "PASS")
         return 1 if regress else 0
     finally:
