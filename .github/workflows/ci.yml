@@ -101,6 +101,12 @@ jobs:
         # --features jemalloc: the same feature set as the Build FerroKV step, so the deps are shared, and the
         # size-class allocator is the one that would show an oversized node.
         run: cargo test --release -p server --features jemalloc --test ziplist_rdb
+      - name: Hash RDB cross-check (types 16/4 both directions, type 22 refusal, DEBUG DIGEST against Valkey)
+        # FerroKV saves listpack and hashtable hashes, Valkey loads them and vice versa; DEBUG DIGEST
+        # must match both ways, and valkey-check-rdb must accept FerroKV's file.
+        env:
+          VALKEY_SERVER: ${{ github.workspace }}/valkey-${{ env.VALKEY_VERSION }}/src/valkey-server
+        run: cargo test --release -p server --features jemalloc --test hash_rdb
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
