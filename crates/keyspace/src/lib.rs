@@ -1269,6 +1269,27 @@ impl Db {
                 frozen = false;
             }
         }
+        // A large hashtable hash is not copied either: recording the pre-image visits
+        // it, so the reader skips it and the object itself can move (P1-2b fix1,
+        // MEDIUM). Without this the executor deep-copies the whole table here.
+        #[cfg(feature = "snapshot-thread")]
+        if frozen && ty == ObjType::Hash && enc == Encoding::Hashtable {
+            let snapshot = self
+                .thread_snapshot
+                .as_ref()
+                .expect("frozen implies a snapshot");
+            let (control, epoch) = (Arc::clone(&snapshot.control), snapshot.epoch);
+            if entry.allocation_bytes() > control.clone_max() {
+                if control.is_aborted() || !control.record_for_write(entry, self.db_index, epoch) {
+                    self.abort_thread_snapshot();
+                } else {
+                    // Recorded: the reader will skip it; the move path below releases
+                    // the read freeze.
+                    self.maybe_freeze_hash(entry);
+                }
+                frozen = false;
+            }
+        }
         let object = if frozen {
             // SAFETY: as in `dup_object`; the original stays with the entry for the reader.
             let copy = unsafe { value::ops_for(ty, enc).clone_value(entry.value_ptr()) };

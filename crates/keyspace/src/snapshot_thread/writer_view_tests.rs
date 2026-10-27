@@ -2254,3 +2254,102 @@ fn thread_hash_digest_under_a_read_storm_matches_the_pre_image() {
     let _ = std::fs::remove_dir_all(&v1dir);
     let _ = std::fs::remove_dir_all(&v2dir);
 }
+
+/// MEDIUM (P1-2b fix1): RENAME of a large unvisited hashtable hash during a thread
+/// snapshot must not deep-copy the table on the executor. The pre-image goes through
+/// the claim / record-before-write path like any other write, and the moved object is
+/// the original table (`HASH_TABLE_CLONES` does not move). The dump still records the
+/// pre-image once, and the renamed key holds every pair.
+#[test]
+fn thread_rename_large_hash_during_snapshot_does_not_clone() {
+    use crate::hash::HASH_TABLE_CLONES;
+    use std::sync::atomic::Ordering;
+    let _cfg = Config::set(-2, 2);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
+    let nfields = if cfg!(miri) { 300 } else { 2000 };
+    let mut db = Db::new();
+    let fields: Vec<Vec<u8>> = (0..nfields)
+        .map(|i| format!("f{i:05}").into_bytes())
+        .collect();
+    let values: Vec<Vec<u8>> = (0..nfields)
+        .map(|i| format!("v{i:05}").into_bytes())
+        .collect();
+    {
+        let mut w = db.hash_create(b"hbig");
+        let f: Vec<&[u8]> = fields.iter().map(|f| f.as_slice()).collect();
+        let v: Vec<&[u8]> = values.iter().map(|v| v.as_slice()).collect();
+        w.try_convert(&f, &v);
+        for (f, v) in fields.iter().zip(values.iter()) {
+            w.set(f, v);
+        }
+    }
+    assert_eq!(
+        db.encoding(b"hbig"),
+        Some(crate::Encoding::Hashtable),
+        "the test hash must be hashtable-encoded"
+    );
+    let mut counts = [(0, 0); 16];
+    counts[0] = (1, 0);
+    let dump_path = artifact("thread-hash-rename-no-clone");
+    let (sink, handle) =
+        writer_rdb_thread_capped(&dump_path, 8 << 20, 512 << 20, counts, None).expect("writer");
+    let control = ThreadControl::with_clone_max(sink, if cfg!(miri) { 256 } else { 4096 });
+    assert!(
+        matches!(
+            db.lookup_hash_unless_due(b"hbig", false, |_| false),
+            crate::hash::HashLookup::Hash(_)
+        ),
+        "precondition"
+    );
+    let view = db.start_thread_snapshot(control.clone());
+    let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // RENAME while the reader streams: the take must record, not clone.
+    let clones_before = HASH_TABLE_CLONES.load(Ordering::Relaxed);
+    let object = db.take_object(b"hbig").expect("hbig taken");
+    assert_eq!(
+        HASH_TABLE_CLONES.load(Ordering::Relaxed),
+        clones_before,
+        "RENAME of a large unvisited hash must not deep-copy the table"
+    );
+    db.set_owned_object(b"hbig2", object, None);
+    // The renamed key holds the whole pre-image; the source is gone.
+    match db.lookup_hash_unless_due(b"hbig2", false, |_| false) {
+        crate::hash::HashLookup::Hash(h) => {
+            assert_eq!(h.len(), nfields);
+            for (f, v) in fields.iter().zip(values.iter()) {
+                assert_eq!(h.get(f).map(|x| x.to_vec()), Some(v.clone()));
+            }
+        }
+        other => panic!("hbig2 must be a hash"),
+    }
+    assert!(matches!(
+        db.lookup_hash_unless_due(b"hbig", false, |_| false),
+        crate::hash::HashLookup::Missing
+    ));
+    db.end_thread_snapshot();
+    reader.stop();
+    reader.join().expect("snapshot completes");
+    assert!(!control.is_aborted(), "unexpected abort");
+    assert_eq!(handle.recorded_keys(), 1, "the pre-image is recorded once");
+    handle.wait().expect("the dump commits");
+    #[cfg(not(miri))]
+    {
+        // The dump is a valid RDB file (the pre-image under the old name).
+        let vsrc = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../reference/valkey-9.1.2/src");
+        let out = std::process::Command::new(vsrc.join("valkey-check-rdb"))
+            .arg(&dump_path)
+            .output()
+            .expect("run valkey-check-rdb");
+        assert!(
+            out.status.success(),
+            "valkey-check-rdb failed: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    drop(db);
+    let _ = std::fs::remove_file(&dump_path);
+}

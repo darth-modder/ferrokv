@@ -208,12 +208,17 @@ pub unsafe fn sds_alloc_ptr(s: *const u8) -> *const u8 {
 }
 
 // port of valkey-9.1.2 sds.c:sdswrite
+//
+// The usable size must not exceed the type's max (sds.c: `sdswrite` asserts
+// `usable <= sdsTypeMaxSize(type)` in every non-5 arm, and its doc comment says the
+// caller must size the type for it). `_sdsnewlen` guarantees it with
+// `adjustTypeIfNeeded`, which bumps the type when the allocator's usable size crosses
+// a boundary (only observable with size-class allocators); `entryConstruct` passes the
+// exact `sdsReqSize`, and the update paths reuse a size-class buffer of the same type.
+// A size-class buffer with a too-small type would silently write a truncated `alloc`.
 fn sds_write(buf: *mut u8, bufsize: usize, typ: i32, init: *const u8, initlen: usize) -> *mut u8 {
     assert!(bufsize >= sds_req_size(initlen, typ));
     let hdrlen = sds_hdr_size(typ);
-    // No `usable <= sdsTypeMaxSize(typ)` check: like C's `sdswrite`, `bufsize`
-    // is the allocator's usable size (a jemalloc size class), which routinely
-    // exceeds the type's max; C stores the truncated `alloc` and so do we.
     let usable = bufsize - hdrlen - 1;
     // SAFETY: `buf` points to `bufsize` writable bytes (caller contract); header writes stay
     // inside the buffer and `init` holds `initlen` readable bytes.
@@ -226,21 +231,25 @@ fn sds_write(buf: *mut u8, bufsize: usize, typ: i32, init: *const u8, initlen: u
             }
             SDS_TYPE_8 => {
                 *buf.add(0) = initlen as u8;
+                assert!(usable <= sds_type_max_size(typ));
                 *buf.add(1) = usable as u8;
                 *fp = typ as u8;
             }
             SDS_TYPE_16 => {
                 (buf as *mut u16).write_unaligned(initlen as u16);
+                assert!(usable <= sds_type_max_size(typ));
                 (buf.add(2) as *mut u16).write_unaligned(usable as u16);
                 *fp = typ as u8;
             }
             SDS_TYPE_32 => {
                 (buf as *mut u32).write_unaligned(initlen as u32);
+                assert!(usable <= sds_type_max_size(typ));
                 (buf.add(4) as *mut u32).write_unaligned(usable as u32);
                 *fp = typ as u8;
             }
             SDS_TYPE_64 => {
                 (buf as *mut u64).write_unaligned(initlen as u64);
+                assert!(usable <= sds_type_max_size(typ));
                 (buf.add(8) as *mut u64).write_unaligned(usable as u64);
                 *fp = typ as u8;
             }
