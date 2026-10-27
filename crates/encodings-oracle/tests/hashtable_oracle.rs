@@ -888,8 +888,9 @@ impl Tables {
                 // both sides (deletes while paused do not compact immediately;
                 // compactBucketChain runs at chain end on both sides).
                 let mut rit = rh::HashtableIterator::zeroed();
+                let rit_p = &mut rit as *mut rh::HashtableIterator;
                 // SAFETY: tables/entries are live under the oracle lock.
-                unsafe { rh::hashtable_init_iterator(&mut rit, self.r, rh::HASHTABLE_ITER_SAFE) };
+                unsafe { rh::hashtable_init_iterator(rit_p, self.r, rh::HASHTABLE_ITER_SAFE) };
                 unsafe { ht_test_step_iter_open(self.c, rh::HASHTABLE_ITER_SAFE) };
                 let mut count = 0usize;
                 loop {
@@ -897,7 +898,7 @@ impl Tables {
                     let cmore = unsafe { ht_test_step_iter_next() };
                     let mut re: *mut c_void = null_mut();
                     // SAFETY: tables/entries are live under the oracle lock.
-                    let rmore = unsafe { rh::hashtable_next(&mut rit, Some(&mut re)) };
+                    let rmore = unsafe { rh::hashtable_next(rit_p, Some(&mut re)) };
                     assert_eq!(rmore, cmore != 0, "del-iter lockstep");
                     if !rmore {
                         break;
@@ -921,7 +922,7 @@ impl Tables {
                         }
                     }
                 }
-                rh::hashtable_cleanup_iterator(&mut rit);
+                unsafe { rh::hashtable_cleanup_iterator(rit_p) };
                 unsafe { ht_test_step_iter_close() };
                 let mut ckeys = c_collected();
                 ckeys.sort();
@@ -1011,8 +1012,9 @@ impl Tables {
 fn r_inc_find(ht: *mut rh::Hashtable, key: *const c_void) -> bool {
     let mut st = rh::IncrementalFindState::uninit();
     // SAFETY: tables/entries are live under the oracle lock (see module docs).
+    // The state storage does not move until the search completes below.
     unsafe { rh::incremental_find_init(&mut st, ht, key) };
-    while rh::incremental_find_step(&mut st) {}
+    while unsafe { rh::incremental_find_step(&mut st as *mut _) } {}
     // SAFETY: tables/entries are live under the oracle lock (see module docs).
     unsafe { rh::incremental_find_get_result(&st, None) }
 }
@@ -1057,15 +1059,17 @@ proptest! {
             let n = unsafe { ht_test_iter(t.c, flags) };
             let ckeys = c_collected();
             let mut it = rh::HashtableIterator::zeroed();
+            let it_p = &mut it as *mut rh::HashtableIterator;
             // SAFETY: tables/entries are live under the oracle lock (see module docs).
-            unsafe { rh::hashtable_init_iterator(&mut it, t.r, flags) };
+            // The iterator storage does not move until cleanup below.
+            unsafe { rh::hashtable_init_iterator(it_p, t.r, flags) };
             let mut rkeys = Vec::new();
             let mut e: *mut c_void = null_mut();
             // SAFETY: tables/entries are live under the oracle lock (see module docs).
-            while unsafe { rh::hashtable_next(&mut it, Some(&mut e)) } {
+            while unsafe { rh::hashtable_next(it_p, Some(&mut e)) } {
                 rkeys.push(r_key_bytes_of_entry(e));
             }
-            rh::hashtable_cleanup_iterator(&mut it);
+            unsafe { rh::hashtable_cleanup_iterator(it_p) };
             assert_eq!(n, rkeys.len(), "iter count flags={flags}");
             let mut ckeys = ckeys;
             ckeys.sort();

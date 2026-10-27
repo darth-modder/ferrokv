@@ -2024,7 +2024,16 @@ pub unsafe fn incremental_find_init(
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableIncrementalFindStep
-pub fn incremental_find_step(state: &mut IncrementalFindState) -> bool {
+///
+/// # Safety
+/// `state` must point to live step state previously passed to
+/// [`incremental_find_init`] on a live table, with no table mutation between
+/// steps that moves buckets (no writes between init and completion). The state
+/// storage must not move or be freed until the search completes (`Found` /
+/// `NotFound`, i.e. the function returns `false`).
+pub unsafe fn incremental_find_step(state: *mut IncrementalFindState) -> bool {
+    // SAFETY: `state` points to live search state (caller contract).
+    let state = unsafe { &mut *state };
     loop {
         match state.state {
             FindState::CheckEntry => {
@@ -2320,33 +2329,54 @@ fn invalidate_all_safe_iterators(ht: *mut Hashtable) {
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableInitIterator
-pub unsafe fn hashtable_init_iterator(iter: &mut HashtableIterator, ht: *mut Hashtable, flags: u8) {
-    iter.inner.hashtable = ht;
-    iter.inner.table = 0;
-    iter.inner.index = -1;
-    iter.inner.flags = flags;
-    iter.inner.next_safe = ptr::null_mut();
-    iter.inner.bucket = ptr::null_mut();
-    iter.inner.pos_in_bucket = 0;
-    iter.inner.state = 0;
+///
+/// # Safety
+/// `iter` must point to live, valid `HashtableIterator` storage (stack or heap)
+/// that the caller keeps pinned until [`hashtable_cleanup_iterator`] runs: the
+/// iterator registers a raw pointer to itself in the table's safe-iterator list,
+/// so the storage must not be moved or freed before cleanup. `ht` must be a
+/// live table (or null, which makes iteration a no-op).
+pub unsafe fn hashtable_init_iterator(iter: *mut HashtableIterator, ht: *mut Hashtable, flags: u8) {
+    // SAFETY: `iter` points to live iterator storage (caller contract).
+    let inner = unsafe { &mut (*iter).inner };
+    inner.hashtable = ht;
+    inner.table = 0;
+    inner.index = -1;
+    inner.flags = flags;
+    inner.next_safe = ptr::null_mut();
+    inner.bucket = ptr::null_mut();
+    inner.pos_in_bucket = 0;
+    inner.state = 0;
     if flags & HASHTABLE_ITER_SAFE != 0 && !ht.is_null() {
-        track_safe_iterator(&mut iter.inner);
+        track_safe_iterator(inner);
     }
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableRetargetIterator
-pub unsafe fn hashtable_retarget_iterator(iter: &mut HashtableIterator, ht: *mut Hashtable) {
+///
+/// # Safety
+/// Same pinning contract as [`hashtable_init_iterator`]: `iter` must point to
+/// live iterator storage that stays put until cleanup.
+pub unsafe fn hashtable_retarget_iterator(iter: *mut HashtableIterator, ht: *mut Hashtable) {
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe {
-        let flags = iter.inner.flags;
+        let flags = (*iter).inner.flags;
         hashtable_cleanup_iterator(iter);
         hashtable_init_iterator(iter, ht, flags);
     }
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableCleanupIterator
-pub fn hashtable_cleanup_iterator(iter: &mut HashtableIterator) {
-    let it = &mut iter.inner;
+///
+/// # Safety
+/// `iter` must be storage previously passed to [`hashtable_init_iterator`] (or
+/// [`hashtable_create_iterator`]'s product) that has not moved since, and has
+/// not been cleaned up already. After this call the storage may be moved,
+/// reused or freed. Cleaning up an iterator whose table was released first is
+/// a no-op (release detaches live iterators).
+pub unsafe fn hashtable_cleanup_iterator(iter: *mut HashtableIterator) {
+    // SAFETY: `iter` points to pinned live iterator storage (caller contract).
+    let it = unsafe { &mut (*iter).inner };
     if it.hashtable.is_null() {
         return;
     }
@@ -2354,7 +2384,7 @@ pub fn hashtable_cleanup_iterator(iter: &mut HashtableIterator) {
         if is_safe(it) {
             resume_rehashing(it.hashtable);
         } else {
-            debug_assert!(it.state == fingerprint(it.hashtable));
+            assert!(it.state == fingerprint(it.hashtable));
         }
     }
     if is_safe(it) {
@@ -2378,7 +2408,7 @@ pub unsafe fn hashtable_create_iterator(ht: *mut Hashtable, flags: u8) -> *mut H
                 next_safe: ptr::null_mut(),
             },
         });
-        hashtable_init_iterator(&mut iter, ht, flags);
+        hashtable_init_iterator(&mut *iter as *mut HashtableIterator, ht, flags);
         Box::into_raw(iter)
     }
 }
@@ -2390,14 +2420,21 @@ pub unsafe fn hashtable_release_iterator(iter: *mut HashtableIterator) {
     }
     // SAFETY: `iter` came from `hashtable_create_iterator` (caller contract).
     unsafe {
-        hashtable_cleanup_iterator(&mut *iter);
+        hashtable_cleanup_iterator(iter);
         drop(Box::from_raw(iter));
     }
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableNext
-pub unsafe fn hashtable_next(iter: &mut HashtableIterator, elem: Option<&mut *mut c_void>) -> bool {
-    let it = &mut iter.inner;
+///
+/// # Safety
+/// `iter` must be pinned iterator storage with a live [`hashtable_init_iterator`]
+/// session (see its pinning contract). Between two `hashtable_next` calls the
+/// caller must not touch the table through an unsafe iterator session, and must
+/// not move or free `iter` before [`hashtable_cleanup_iterator`].
+pub unsafe fn hashtable_next(iter: *mut HashtableIterator, elem: Option<&mut *mut c_void>) -> bool {
+    // SAFETY: `iter` points to pinned live iterator storage (caller contract).
+    let it = unsafe { &mut (*iter).inner };
     if it.hashtable.is_null() {
         return false;
     }
@@ -2490,8 +2527,11 @@ pub unsafe fn hashtable_next(iter: &mut HashtableIterator, elem: Option<&mut *mu
             return true;
         }
     }
-    hashtable_cleanup_iterator(iter);
-    iter.inner.hashtable = ptr::null_mut();
+    // SAFETY: `iter` is pinned live storage whose session just ended (contract).
+    unsafe {
+        hashtable_cleanup_iterator(iter);
+        (*iter).inner.hashtable = ptr::null_mut();
+    }
     false
 }
 
@@ -2883,6 +2923,8 @@ pub unsafe fn hashtable_histogram(ht: *const Hashtable) -> String {
 
 impl HashtableIterator {
     /// Zeroed storage for a stack iterator; pass to [`hashtable_init_iterator`].
+    /// The storage must not be moved, reused or freed until after
+    /// [`hashtable_cleanup_iterator`] runs (see its safety contract).
     pub fn zeroed() -> Self {
         Self {
             inner: Iter {
@@ -3259,7 +3301,7 @@ mod tests {
                     hash: 0,
                 };
                 incremental_find_init(&mut st, ht, k);
-                while incremental_find_step(&mut st) {}
+                while incremental_find_step(&mut st as *mut _) {}
                 let mut f: *mut c_void = ptr::null_mut();
                 assert!(incremental_find_get_result(&st, Some(&mut f)));
                 assert_eq!(val(f), v);
@@ -3276,7 +3318,7 @@ mod tests {
                 hash: 0,
             };
             incremental_find_init(&mut st, ht, k);
-            while incremental_find_step(&mut st) {}
+            while incremental_find_step(&mut st as *mut _) {}
             assert!(!incremental_find_get_result(&st, None));
             drop(Box::from_raw(_b));
             hashtable_release(ht);
@@ -3343,16 +3385,87 @@ mod tests {
                 HASHTABLE_ITER_SAFE | HASHTABLE_ITER_SKIP_VALIDATION,
             ] {
                 let mut it = HashtableIterator::zeroed();
-                hashtable_init_iterator(&mut it, ht, flags);
+                let it_p = &mut it as *mut HashtableIterator;
+                hashtable_init_iterator(it_p, ht, flags);
                 let mut seen = HashSet::new();
                 let mut e: *mut c_void = ptr::null_mut();
-                while hashtable_next(&mut it, Some(&mut e)) {
+                while hashtable_next(it_p, Some(&mut e)) {
                     seen.insert(val(e));
                 }
                 assert_eq!(seen.len(), 150);
-                hashtable_cleanup_iterator(&mut it);
+                hashtable_cleanup_iterator(it_p);
             }
             hashtable_release(ht);
+        }
+    }
+
+    #[test]
+    fn two_nested_safe_iterators_see_all_entries() {
+        // M1: two live safe iterators over one table. Both register raw pointers
+        // to their own pinned stack storage; nesting must pause rehashing twice
+        // and untrack in either order without aliasing the storage.
+        // SAFETY: test-only; every pointer derives from a live test allocation,
+        // and neither iterator storage moves between init and cleanup.
+        unsafe {
+            let _g = lock_seed(&[0x11u8; 16]);
+            let mut ty = test_type();
+            let ht = hashtable_create(&mut ty);
+            for v in 0..150u64 {
+                hashtable_add(ht, mk(v));
+            }
+            hashtable_rehash_microseconds(ht, 1_000_000);
+            let mut outer = HashtableIterator::zeroed();
+            let outer_p = ptr::addr_of_mut!(outer);
+            hashtable_init_iterator(outer_p, ht, HASHTABLE_ITER_SAFE);
+            // Advance the outer iterator a few steps, then nest the inner one.
+            let mut e: *mut c_void = ptr::null_mut();
+            let mut outer_seen = HashSet::new();
+            for _ in 0..10 {
+                assert!(hashtable_next(outer_p, Some(&mut e)));
+                outer_seen.insert(val(e));
+            }
+            let mut inner = HashtableIterator::zeroed();
+            let inner_p = ptr::addr_of_mut!(inner);
+            hashtable_init_iterator(inner_p, ht, HASHTABLE_ITER_SAFE);
+            let mut inner_seen = HashSet::new();
+            while hashtable_next(inner_p, Some(&mut e)) {
+                inner_seen.insert(val(e));
+            }
+            assert_eq!(inner_seen.len(), 150);
+            hashtable_cleanup_iterator(inner_p);
+            while hashtable_next(outer_p, Some(&mut e)) {
+                outer_seen.insert(val(e));
+            }
+            assert_eq!(outer_seen.len(), 150);
+            hashtable_cleanup_iterator(outer_p);
+            hashtable_release(ht);
+        }
+    }
+
+    #[test]
+    fn release_with_live_safe_iterator_detaches_it() {
+        // M1: releasing the table while a safe iterator is live must detach the
+        // iterator (C's `invalidateAllSafeIterators`); a later cleanup is a
+        // no-op that must not touch the freed table. Run under Miri to catch
+        // any dangling dereference.
+        // SAFETY: test-only; the iterator storage outlives the table and does
+        // not move before cleanup.
+        unsafe {
+            let _g = lock_seed(&[0x11u8; 16]);
+            let mut ty = test_type();
+            let ht = hashtable_create(&mut ty);
+            for v in 0..50u64 {
+                hashtable_add(ht, mk(v));
+            }
+            let mut it = HashtableIterator::zeroed();
+            let it_p = ptr::addr_of_mut!(it);
+            hashtable_init_iterator(it_p, ht, HASHTABLE_ITER_SAFE);
+            let mut e: *mut c_void = ptr::null_mut();
+            assert!(hashtable_next(it_p, Some(&mut e)));
+            // Release with the iterator still registered: entries are freed,
+            // the iterator is detached, cleanup below must not dereference it.
+            hashtable_release(ht);
+            hashtable_cleanup_iterator(it_p);
         }
     }
 
