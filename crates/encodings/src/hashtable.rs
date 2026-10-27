@@ -2305,8 +2305,12 @@ pub unsafe fn hashtable_scan(
 // ---------------------------------------------------------------------------------------
 
 // port of valkey-9.1.2 hashtable.c:isSafe
-fn is_safe(it: &Iter) -> bool {
-    it.flags & HASHTABLE_ITER_SAFE != 0
+//
+// Takes a raw pointer (not a reference): iterator storage must never be
+// reborrowed as `&`/`&mut` while a session is live (see `hashtable_init_iterator`).
+fn is_safe(it: *mut Iter) -> bool {
+    // SAFETY: `it` points at live iterator storage (caller contract).
+    unsafe { (*it).flags & HASHTABLE_ITER_SAFE != 0 }
 }
 
 // port of valkey-9.1.2 hashtable.c:trackSafeIterator
@@ -2357,21 +2361,29 @@ fn invalidate_all_safe_iterators(ht: *mut Hashtable) {
 /// `iter` must point to live, valid `HashtableIterator` storage (stack or heap)
 /// that the caller keeps pinned until [`hashtable_cleanup_iterator`] runs: the
 /// iterator registers a raw pointer to itself in the table's safe-iterator list,
-/// so the storage must not be moved or freed before cleanup. `ht` must be a
-/// live table (or null, which makes iteration a no-op).
+/// so the storage must not be moved or freed before cleanup. Between this call
+/// and cleanup the caller must pass the same raw pointer to every session call
+/// and must not form `&`/`&mut` references to the storage: the session shares
+/// one raw-pointer lineage (the table may hold a copy of it), and a reborrow
+/// would invalidate the registered pointer under Stacked Borrows. `ht` must be
+/// a live table (or null, which makes iteration a no-op).
 pub unsafe fn hashtable_init_iterator(iter: *mut HashtableIterator, ht: *mut Hashtable, flags: u8) {
-    // SAFETY: `iter` points to live iterator storage (caller contract).
-    let inner = unsafe { &mut (*iter).inner };
-    inner.hashtable = ht;
-    inner.table = 0;
-    inner.index = -1;
-    inner.flags = flags;
-    inner.next_safe = ptr::null_mut();
-    inner.bucket = ptr::null_mut();
-    inner.pos_in_bucket = 0;
-    inner.state = 0;
-    if flags & HASHTABLE_ITER_SAFE != 0 && !ht.is_null() {
-        track_safe_iterator(inner);
+    // SAFETY: `iter` points to live iterator storage (caller contract); all
+    // accesses below go through this one raw pointer (no reborrows), so the
+    // pointer the table registers keeps a valid lineage for the session.
+    let inner = unsafe { ptr::addr_of_mut!((*iter).inner) };
+    unsafe {
+        (*inner).hashtable = ht;
+        (*inner).table = 0;
+        (*inner).index = -1;
+        (*inner).flags = flags;
+        (*inner).next_safe = ptr::null_mut();
+        (*inner).bucket = ptr::null_mut();
+        (*inner).pos_in_bucket = 0;
+        (*inner).state = 0;
+        if flags & HASHTABLE_ITER_SAFE != 0 && !ht.is_null() {
+            track_safe_iterator(inner);
+        }
     }
 }
 
@@ -2398,20 +2410,23 @@ pub unsafe fn hashtable_retarget_iterator(iter: *mut HashtableIterator, ht: *mut
 /// reused or freed. Cleaning up an iterator whose table was released first is
 /// a no-op (release detaches live iterators).
 pub unsafe fn hashtable_cleanup_iterator(iter: *mut HashtableIterator) {
-    // SAFETY: `iter` points to pinned live iterator storage (caller contract).
-    let it = unsafe { &mut (*iter).inner };
-    if it.hashtable.is_null() {
-        return;
-    }
-    if !(it.index == -1 && it.table == 0) {
-        if is_safe(it) {
-            resume_rehashing(it.hashtable);
-        } else {
-            assert!(it.state == fingerprint(it.hashtable));
+    // SAFETY: `iter` points to pinned live iterator storage (caller contract);
+    // raw-only access, like the rest of the session (see `hashtable_init_iterator`).
+    let it = unsafe { ptr::addr_of_mut!((*iter).inner) };
+    unsafe {
+        if (*it).hashtable.is_null() {
+            return;
         }
-    }
-    if is_safe(it) {
-        untrack_safe_iterator(it);
+        if !((*it).index == -1 && (*it).table == 0) {
+            if is_safe(it) {
+                resume_rehashing((*it).hashtable);
+            } else {
+                assert!((*it).state == fingerprint((*it).hashtable));
+            }
+        }
+        if is_safe(it) {
+            untrack_safe_iterator(it);
+        }
     }
 }
 
@@ -2456,74 +2471,75 @@ pub unsafe fn hashtable_release_iterator(iter: *mut HashtableIterator) {
 /// caller must not touch the table through an unsafe iterator session, and must
 /// not move or free `iter` before [`hashtable_cleanup_iterator`].
 pub unsafe fn hashtable_next(iter: *mut HashtableIterator, elem: Option<&mut *mut c_void>) -> bool {
-    // SAFETY: `iter` points to pinned live iterator storage (caller contract).
-    let it = unsafe { &mut (*iter).inner };
-    if it.hashtable.is_null() {
+    // SAFETY: `iter` points to pinned live iterator storage (caller contract);
+    // raw-only access for the whole session (see `hashtable_init_iterator`).
+    let it = unsafe { ptr::addr_of_mut!((*iter).inner) };
+    if unsafe { (*it).hashtable.is_null() } {
         return false;
     }
     // SAFETY: table blocks are live while iterated (safe iterators pause rehashing; unsafe
     // iterators forbid table access between calls, so nothing moves).
     unsafe {
         loop {
-            if it.index == -1 && it.table == 0 {
+            if (*it).index == -1 && (*it).table == 0 {
                 if is_safe(it) {
-                    pause_rehashing(it.hashtable);
-                    it.state = (*it.hashtable).used[it.table as usize] as u64;
+                    pause_rehashing((*it).hashtable);
+                    (*it).state = (*(*it).hashtable).used[(*it).table as usize] as u64;
                 } else {
-                    it.state = fingerprint(it.hashtable);
+                    (*it).state = fingerprint((*it).hashtable);
                 }
-                if (*it.hashtable).tables[0].is_null() {
+                if (*(*it).hashtable).tables[0].is_null() {
                     break;
                 }
-                it.index = 0;
-                if is_rehashing(it.hashtable) {
-                    it.index = (*it.hashtable).rehash_idx as i64;
+                (*it).index = 0;
+                if is_rehashing((*it).hashtable) {
+                    (*it).index = (*(*it).hashtable).rehash_idx as i64;
                 }
-                it.bucket = (*it.hashtable).tables[it.table as usize].add(it.index as usize);
-                it.pos_in_bucket = 0;
+                (*it).bucket = (*(*it).hashtable).tables[(*it).table as usize].add((*it).index as usize);
+                (*it).pos_in_bucket = 0;
             } else {
-                it.pos_in_bucket += 1;
-                if (*it.bucket).chained() && it.pos_in_bucket as usize >= ENTRIES_PER_BUCKET - 1 {
-                    it.pos_in_bucket = 0;
-                    it.bucket = (*it.bucket).child();
-                } else if it.pos_in_bucket as usize >= ENTRIES_PER_BUCKET {
+                (*it).pos_in_bucket += 1;
+                if (*(*it).bucket).chained() && (*it).pos_in_bucket as usize >= ENTRIES_PER_BUCKET - 1 {
+                    (*it).pos_in_bucket = 0;
+                    (*it).bucket = (*(*it).bucket).child();
+                } else if (*it).pos_in_bucket as usize >= ENTRIES_PER_BUCKET {
                     if is_safe(it) {
                         // FREEZE SEAM (ADR-0009 E5): C compacts here only when this iterator
                         // is the sole pause holder (`pause_rehash == 1`); a freeze nests a
                         // second pause, and `pause_compaction > 0` guards it explicitly.
-                        if (*it.hashtable).pause_rehash == 1
-                            && (*it.hashtable).pause_compaction == 0
-                            && (*it.hashtable).used[it.table as usize] < it.state as usize
+                        if (*(*it).hashtable).pause_rehash == 1
+                            && (*(*it).hashtable).pause_compaction == 0
+                            && (*(*it).hashtable).used[(*it).table as usize] < (*it).state as usize
                         {
                             compact_bucket_chain(
-                                it.hashtable,
-                                it.index as usize,
-                                it.table as usize,
+                                (*it).hashtable,
+                                (*it).index as usize,
+                                (*it).table as usize,
                             );
                         }
-                        it.state = (*it.hashtable).used[it.table as usize] as u64;
+                        (*it).state = (*(*it).hashtable).used[(*it).table as usize] as u64;
                     }
-                    it.pos_in_bucket = 0;
-                    it.index += 1;
-                    if (it.index as usize)
-                        >= num_buckets((*it.hashtable).bucket_exp[it.table as usize])
+                    (*it).pos_in_bucket = 0;
+                    (*it).index += 1;
+                    if ((*it).index as usize)
+                        >= num_buckets((*(*it).hashtable).bucket_exp[(*it).table as usize])
                     {
-                        if is_rehashing(it.hashtable) && it.table == 0 {
-                            it.index = 0;
-                            it.table += 1;
+                        if is_rehashing((*it).hashtable) && (*it).table == 0 {
+                            (*it).index = 0;
+                            (*it).table += 1;
                         } else {
                             break;
                         }
                     }
-                    it.bucket = (*it.hashtable).tables[it.table as usize].add(it.index as usize);
+                    (*it).bucket = (*(*it).hashtable).tables[(*it).table as usize].add((*it).index as usize);
                 }
             }
-            let b = it.bucket;
-            if it.pos_in_bucket == 0 && it.flags & HASHTABLE_ITER_PREFETCH_VALUES != 0 {
+            let b = (*it).bucket;
+            if (*it).pos_in_bucket == 0 && (*it).flags & HASHTABLE_ITER_PREFETCH_VALUES != 0 {
                 // Port of prefetchBucketValues: the prefetch hints are no-ops, but the
                 // type callback is still invoked (observable behavior).
                 if (*b).presence() != 0 {
-                    let t = (*it.hashtable).rtype;
+                    let t = (*(*it).hashtable).rtype;
                     if !t.is_null()
                         && let Some(f) = (*t).entry_prefetch_value
                     {
@@ -2536,16 +2552,16 @@ pub unsafe fn hashtable_next(iter: *mut HashtableIterator, elem: Option<&mut *mu
                     }
                 }
             }
-            if !(*b).filled(it.pos_in_bucket as usize) {
+            if !(*b).filled((*it).pos_in_bucket as usize) {
                 continue;
             }
-            if it.flags & HASHTABLE_ITER_SKIP_VALIDATION == 0
-                && !validate_if_needed(it.hashtable, (*b).entries[it.pos_in_bucket as usize])
+            if (*it).flags & HASHTABLE_ITER_SKIP_VALIDATION == 0
+                && !validate_if_needed((*it).hashtable, (*b).entries[(*it).pos_in_bucket as usize])
             {
                 continue;
             }
             if let Some(e) = elem {
-                *e = (*b).entries[it.pos_in_bucket as usize];
+                *e = (*b).entries[(*it).pos_in_bucket as usize];
             }
             return true;
         }
