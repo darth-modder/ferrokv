@@ -312,7 +312,10 @@ pub(super) fn run() -> io::Result<()> {
             // their hash-max-ziplist-* aliases): startup overrides for the RDB
             // load and conversion limits, applied to the keyspace below.
             "--hash-max-listpack-entries" | "--hash-max-ziplist-entries" => {
-                let Some(value) = it.next().and_then(|v| v.parse::<i64>().ok()).filter(|v| *v >= 0)
+                let Some(value) = it
+                    .next()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .filter(|v| *v >= 0)
                 else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -322,7 +325,10 @@ pub(super) fn run() -> io::Result<()> {
                 hash_max_listpack_entries = Some(value);
             }
             "--hash-max-listpack-value" | "--hash-max-ziplist-value" => {
-                let Some(value) = it.next().and_then(|v| v.parse::<i64>().ok()).filter(|v| *v >= 0)
+                let Some(value) = it
+                    .next()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .filter(|v| *v >= 0)
                 else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,

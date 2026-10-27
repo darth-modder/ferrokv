@@ -488,7 +488,10 @@ fn r_scan_del_step(ht: *mut rh::Hashtable, cursor: usize, out: &mut Vec<Vec<u8>>
             let ctx = &mut *(privdata as *mut Ctx);
             let k = r_key_bytes_of_entry(entry);
             let tk = tkey(&k);
-            assert!(rh::hashtable_delete(ctx.ht, &tk as *const TKey as *const c_void));
+            assert!(rh::hashtable_delete(
+                ctx.ht,
+                &tk as *const TKey as *const c_void
+            ));
             (*ctx.out).push(k);
         }
     }

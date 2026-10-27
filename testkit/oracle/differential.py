@@ -218,16 +218,20 @@ def scan_page(conn, reply, options=()):
 def hscan_all(conn, args):
     """All field/value pairs of a hash, following HSCAN cursors to 0 (like
     scan_all). Returns the set of pairs; duplicates across pages collapse."""
-    key, cursor = args[0], args[1] if len(args) > 1 else b"0"
+    key = args[0]
+    cursor = args[1] if len(args) > 1 else b"0"
     opts = args[2:]
     seen, out = set(), set()
     for _ in range(10000):
-        cmd = [b"HSCAN", key, cursor, *opts]
-        r = conn.call(cmd)
+        r = conn.call([b"HSCAN", key, cursor, *opts])
         if r[0] != b"*" or r[1] is None or len(r[1]) != 2:
             raise ValueError("malformed HSCAN response")
         cur, page = r[1]
-        if cur[0] not in (b"$", b":", b"+") or cur[1] is None or not cur[1].isdigit():
+        if cur[0] not in (b"$", b":", b"+") or cur[1] is None:
+            raise ValueError("malformed HSCAN cursor")
+        c = cur[1] if isinstance(cur[1], int) else (
+            int(cur[1]) if isinstance(cur[1], bytes) and cur[1].isdigit() else None)
+        if c is None:
             raise ValueError("malformed HSCAN cursor")
         if page[0] != b"*" or page[1] is None or len(page[1]) % 2:
             raise ValueError("malformed HSCAN page")
@@ -236,9 +240,9 @@ def hscan_all(conn, args):
             if f[0] != b"$" or f[1] is None or v[0] != b"$" or v[1] is None:
                 raise ValueError("malformed HSCAN pair")
             out.add((atom(f), atom(v)))
-        cursor = cur[1]
-        if cursor == b"0":
+        if c == 0:
             return out
+        cursor = str(c).encode()
         if cursor in seen:
             raise ValueError("HSCAN cursor cycle")
         seen.add(cursor)
