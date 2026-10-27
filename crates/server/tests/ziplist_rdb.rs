@@ -22,6 +22,20 @@ struct Proc {
 
 impl Proc {
     fn start(bin: &Path, valkey: bool, name: &str, rdb: &[u8]) -> Self {
+        // Same bind(0)-then-spawn race as in blocking.rs: another test's server can
+        // take the probed port, and plain `connect` would reach the stranger.
+        // Verify the listener is ours (`CONFIG GET dir` must name this test's
+        // unique `--dir`); on a mismatch, or when our child already exited (its
+        // bind lost, or the fixture refused to load), retry on a fresh port.
+        // Bounded: 10 tries.
+        for _ in 0..10 {
+            if let Some(p) = Self::try_start(bin, valkey, name, rdb) {
+                return p;
+            }
+        }
+        panic!("server did not start on an uncontested port after 10 tries");
+    }
+    fn try_start(bin: &Path, valkey: bool, name: &str, rdb: &[u8]) -> Option<Self> {
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -45,18 +59,30 @@ impl Proc {
             .unwrap();
         let mut p = Self { child, port, dir };
         let start = Instant::now();
-        // A server that cannot load the file exits instead of listening.
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            if let Some(st) = p.child.try_wait().unwrap() {
-                panic!("server exited at startup ({st})");
+        loop {
+            // A server that cannot load the file exits instead of listening; a child
+            // that lost the bind race exits the same way: report at once so the
+            // retry loop picks a new port without waiting out the deadline.
+            if let Ok(Some(_)) = p.child.try_wait() {
+                let _ = p.child.wait();
+                return None;
             }
-            assert!(
-                start.elapsed() < Duration::from_secs(30),
-                "server did not start"
-            );
+            if start.elapsed() > Duration::from_secs(30) {
+                return None;
+            }
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
-        p
+        // Connected — but possibly to another test's server that won the bind race.
+        // `CONFIG GET dir` names this test's unique `--dir` only on ours.
+        let want = p.dir.to_str().unwrap().to_owned();
+        if p.text(&["CONFIG", "GET", "dir"]).contains(&want) {
+            Some(p)
+        } else {
+            None // `p` drops here: kills and reaps the child, removes the dir.
+        }
     }
     fn call(&self, args: &[&[u8]]) -> Vec<u8> {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();

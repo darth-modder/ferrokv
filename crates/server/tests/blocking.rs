@@ -16,30 +16,65 @@ impl Server {
         Self::start_with(name, &[])
     }
     fn start_with(name: &str, extra: &[&str]) -> Self {
-        let port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("ferrokv-blocking-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_server"))
-            .args(["--port", &port.to_string(), "--dir"])
-            .arg(&dir)
-            .args(extra)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let start = Instant::now();
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(
-                start.elapsed() < Duration::from_secs(20),
-                "server did not start"
-            );
-            std::thread::sleep(Duration::from_millis(20));
+        // The port probe (`bind(0)` then drop) races parallel test servers: another
+        // test's server can take the port before ours binds, and then plain
+        // `connect` happily reaches the stranger (e.g. a `DBSIZE` from the wrong
+        // server). So after connecting, verify the listener is ours (`CONFIG GET
+        // dir` must name this test's unique `--dir`); on a mismatch, or when our
+        // child already exited (its bind lost), kill it and retry on a fresh port.
+        // Bounded: 10 tries.
+        for _ in 0..10 {
+            std::fs::create_dir_all(&dir).unwrap();
+            let port = {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            };
+            let child = Command::new(env!("CARGO_BIN_EXE_server"))
+                .args(["--port", &port.to_string(), "--dir"])
+                .arg(&dir)
+                .args(extra)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut server = Self {
+                child,
+                port,
+                dir: dir.clone(),
+            };
+            if server.is_ours(&dir) {
+                return server;
+            }
+            // Not ours (or never came up): `server` drops here, which kills and
+            // reaps the child and removes the dir; the next try recreates it.
         }
-        Self { child, port, dir }
+        panic!("server did not start on an uncontested port after 10 tries");
+    }
+    /// True when the listener on `self.port` is this test's server: it answers and
+    /// `CONFIG GET dir` names this test's unique `--dir`. False when our child
+    /// already exited (its bind lost the race) or a stranger answered.
+    fn is_ours(&mut self, dir: &std::path::Path) -> bool {
+        let want = dir.to_str().unwrap();
+        let start = Instant::now();
+        loop {
+            if self.child.try_wait().unwrap().is_some() {
+                return false;
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                return false;
+            }
+            let Ok(s) = TcpStream::connect(("127.0.0.1", self.port)) else {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            s.set_nodelay(true).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut c = Conn { s, buf: Vec::new() };
+            let reply = c.call(&["CONFIG", "GET", "dir"]);
+            return reply.contains(want);
+        }
     }
     fn client(&self) -> Conn {
         let s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();

@@ -962,7 +962,8 @@ fn digest_under_a_write_storm_matches_the_pre_image() {
         }
     }
     /// One attempt to boot a throwaway server: `None` when the child exits before answering
-    /// PING (a port the bind lost in the `free_port` TOCTOU race, or a bad binary), so the
+    /// PING (a port the bind lost in the `free_port` TOCTOU race, or a bad binary), or when
+    /// a stranger answers (another test won the port; it answers PING too), so the
     /// caller can retry on a fresh port instead of failing the test intermittently.
     fn try_start_valkey(vsrc: &std::path::Path, port: u16, dir: &PathBuf) -> Option<Guard> {
         std::fs::create_dir_all(dir).expect("dir");
@@ -1004,22 +1005,32 @@ fn digest_under_a_write_storm_matches_the_pre_image() {
                 s.set_read_timeout(Some(Duration::from_secs(20)))
                     .expect("timeout");
                 if Resp::cmd(&mut s, &[b"PING"]) == "PONG" {
-                    break;
+                    // Another test's server can hold this port, and it answers PING
+                    // too: `INFO server` carries the process id, so only our child
+                    // matches. On a mismatch kill ours and retry on a fresh port.
+                    if Resp::cmd(&mut s, &[b"INFO", b"server"])
+                        .contains(&format!("process_id:{}", child.id()))
+                    {
+                        break;
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
                 }
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         Some(Guard(Some(child)))
     }
-    /// Boot a throwaway server on a fresh port, retrying the bind race (bounded: 5 tries).
+    /// Boot a throwaway server on a fresh port, retrying the bind race (bounded: 10 tries).
     fn start_valkey_retry(vsrc: &std::path::Path, dir: &PathBuf) -> (u16, Guard) {
-        for _ in 0..5 {
+        for _ in 0..10 {
             let port = free_port();
             if let Some(guard) = try_start_valkey(vsrc, port, dir) {
                 return (port, guard);
             }
         }
-        panic!("valkey-server did not start after 5 ports");
+        panic!("valkey-server did not start after 10 ports");
     }
     let workdir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d4/test-files");

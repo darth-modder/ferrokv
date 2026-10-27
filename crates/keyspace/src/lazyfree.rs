@@ -123,7 +123,7 @@ pub(crate) fn note_sync_view() {
 
 /// Test hooks for the deterministic shutdown/submit race test below. The gates let
 /// the test park `shutdown` between the worker join and the flag reset, and park
-/// `submit` between its two operations, so the exact stranding interleaving runs
+/// `submit` before its push, so the exact stranding interleaving runs
 /// without sleeps. All parking is bounded (see `park_while`): a test that never
 /// releases a gate slows the test instead of hanging the suite.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -135,8 +135,9 @@ mod race_hooks {
     pub(super) static SHUTDOWN_PAUSE: AtomicBool = AtomicBool::new(false);
     /// Set while `shutdown` is parked, so the test can order a submit into the window.
     pub(super) static SHUTDOWN_PAUSED: AtomicBool = AtomicBool::new(false);
-    /// When set, `submit`/`submit_tables`/`enqueue` park between the push and
-    /// `ensure_started`.
+    /// When set, `submit`/`submit_tables`/`enqueue` park at the top of the submit
+    /// path, before the push. Lets the test order a submitter into the window where
+    /// `shutdown` has exited the worker but not yet reset the flag.
     pub(super) static SUBMIT_PAUSE: AtomicBool = AtomicBool::new(false);
     /// Set while a submitter is parked, so the test can order the shutdown around it.
     pub(super) static SUBMIT_PAUSED: AtomicBool = AtomicBool::new(false);
@@ -185,15 +186,15 @@ pub fn test_shutdown_paused() -> bool {
     SHUTDOWN_PAUSED.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Test hook: arm (`true`) or release (`false`) the `submit` park between its two
-/// operations. See `race_hooks`.
+/// Test hook: arm (`true`) or release (`false`) the `submit` park before its push.
+/// See `race_hooks`.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub fn test_pause_submit(pause: bool) {
     SUBMIT_PAUSE.store(pause, std::sync::atomic::Ordering::Release);
 }
 
-/// Test hook: whether a submitter is currently parked between its two operations.
+/// Test hook: whether a submitter is currently parked before its push.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub fn test_submit_paused() -> bool {
@@ -214,7 +215,7 @@ pub fn test_reset_race_gates() {
     race_hooks::reset_gates();
 }
 
-/// Parks a submitter between its two operations when the test armed the gate.
+/// Parks a submitter at the top of its submit path when the test armed the gate.
 #[cfg(any(test, feature = "test-hooks"))]
 fn submit_gate() {
     use std::sync::atomic::Ordering;
@@ -301,9 +302,12 @@ pub fn ensure_started() {
 /// (after joining the snapshot writer, so no new submit can arrive; see
 /// `Server::abort_snapshot_for_shutdown` and the contract in `network.rs`);
 /// tests call it (usually via a `BioGuard`) before returning. Callers must hold no
-/// un-drained work and submit nothing concurrently (the test `SERIAL` lock); after
-/// this returns no bio thread exists, which is what Miri's thread-leak check needs
-/// at process exit. Idempotent: with no worker it only flips and resets the flag.
+/// un-drained work. A racing submit never strands a job (see the ordering argument
+/// below), but it can spawn a fresh worker after this returns, so callers that rely
+/// on "no bio thread exists after this returns" — which is what Miri's thread-leak
+/// check needs at process exit — must also submit nothing concurrently (the test
+/// `SERIAL` lock). The server meets that half by joining the snapshot writer first.
+/// Idempotent: with no worker it only flips and resets the flag.
 ///
 /// Ordering argument (why no queued job is ever stranded): every submit path pushes
 /// its job under the queue lock *before* calling `ensure_started`, and
@@ -496,6 +500,11 @@ pub(crate) fn should_free_async(entry: EntryPtr) -> bool {
 /// ordering argument on `shutdown`): whatever the interleaving with a concurrent
 /// `shutdown`, the queued job always has a live worker or a pending spawn.
 pub(crate) fn submit(entry: EntryPtr) {
+    // Test hook for the deterministic race test: parks before the push, so the
+    // test can order a submit into the window where `shutdown` has exited the
+    // worker but not yet reset the flag.
+    #[cfg(any(test, feature = "test-hooks"))]
+    submit_gate();
     PENDING.fetch_add(1, Ordering::Release);
     let (lock, cvar) = queue();
     lock.lock()
@@ -503,10 +512,6 @@ pub(crate) fn submit(entry: EntryPtr) {
         .jobs
         .push_back(Job::Entry(entry));
     cvar.notify_one();
-    // Test hook for the deterministic race test: parks between the push and
-    // `ensure_started`.
-    #[cfg(any(test, feature = "test-hooks"))]
-    submit_gate();
     ensure_started();
 }
 
@@ -516,6 +521,8 @@ pub(crate) fn submit(entry: EntryPtr) {
 ///
 /// Push-then-ensure, like `submit` (see the ordering argument on `shutdown`).
 pub(crate) fn submit_tables(keys: HashTable, expires: HashTable, count: usize) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    submit_gate();
     PENDING.fetch_add(count, Ordering::Release);
     let (lock, cvar) = queue();
     lock.lock()
@@ -527,8 +534,6 @@ pub(crate) fn submit_tables(keys: HashTable, expires: HashTable, count: usize) {
             count,
         })));
     cvar.notify_one();
-    #[cfg(any(test, feature = "test-hooks"))]
-    submit_gate();
     ensure_started();
 }
 
@@ -556,14 +561,14 @@ pub(crate) fn submit_moved(value: crate::entry::RawValue) {
 /// drained by the live worker or makes its trailing `ensure_started` block until the
 /// flag is clear and spawn a fresh worker.
 fn enqueue(job: Job) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    submit_gate();
     let (lock, cvar) = queue();
     lock.lock()
         .unwrap_or_else(|e| e.into_inner())
         .jobs
         .push_back(job);
     cvar.notify_one();
-    #[cfg(any(test, feature = "test-hooks"))]
-    submit_gate();
     ensure_started();
 }
 
@@ -867,27 +872,29 @@ mod tests {
                 ensure_started();
             }
         });
-        // Every submit pushes before its `ensure_started`, so each queued job has a
-        // live worker or a pending spawn by the time its submitter joined; this final
-        // `ensure_started` only wakes a live worker for any job queued after the last
-        // hammer `shutdown` joined its worker. Then every submitted job must land.
-        ensure_started();
+        // Every submit pushes before its trailing `ensure_started`, so each queued
+        // job has a live worker or a pending spawn by the time its submitter joined.
+        // No `ensure_started()` call here on purpose: a regression that strands a
+        // job must fail this test instead of being drained by the test itself.
+        // Then every submitted job must land.
         drain_bio();
         wait_freed(freed0, total);
         assert_eq!(pending(), 0, "no submitted job stranded");
     }
 
-    /// The deterministic shutdown/submit race test. It parks one `submit` between
-    /// its push and its `ensure_started`, and parks `shutdown` between the worker
-    /// join and the flag reset, then runs the exact window the old order stranded:
-    /// the worker observes the flag with an empty queue and exits while a job is
-    /// queued with no live worker yet. The test asserts `pending() == 0` and the
-    /// freed count moved without calling `ensure_started()` itself, so on the
-    /// pre-fix order (submitter parked between `ensure_started` and the push) the
-    /// job is stranded and the test fails, while the enqueue-first order passes:
-    /// the push happens first and the trailing `ensure_started` blocks on the
-    /// `worker_cell` guard `shutdown` holds, spawning a fresh worker once the flag
-    /// is clear.
+    /// The deterministic shutdown/submit race test. It parks one `submit` before
+    /// its push, and parks `shutdown` between the worker join and the flag reset,
+    /// then runs the exact window the old order stranded: the worker observes the
+    /// flag with an empty queue and exits while the submitter is still parked, so
+    /// after release the push lands with no live worker and only the submit's
+    /// trailing `ensure_started` — which blocks on the `worker_cell` guard the
+    /// parked `shutdown` holds until the flag is clear — can respawn a worker to
+    /// drain it. The test never calls `ensure_started()` itself: it drains the queue,
+    /// polls for the freed count (`wait_freed`, since `pending` settles before `freed`
+    /// is visible and the respawned worker is only joined at test end) and asserts
+    /// `pending() == 0`, so reverting the enqueue-first reorder (the submitter's
+    /// `ensure_started` runs before the park, the push lands with no live worker and
+    /// none pending) strands the job and fails.
     #[test]
     fn shutdown_submit_interleaving_strands_no_job() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -918,9 +925,9 @@ mod tests {
         // A live worker the shutdown below will exit.
         ensure_started();
         let (exits0, freed0) = (test_worker_exits(), freed());
-        // Park one submitter between the push and `ensure_started`: the job is
-        // queued (on the pre-fix order the gate sat between `ensure_started` and
-        // the push instead, which is the interleaving that stranded the job).
+        // Park one submitter before its push (on the pre-fix order the gate sat
+        // between `ensure_started` and the push instead, which is the interleaving
+        // that stranded the job).
         test_pause_submit(true);
         let parked = std::thread::spawn(|| {
             let mut db = Db::new();
@@ -936,10 +943,11 @@ mod tests {
         let down = std::thread::spawn(shutdown);
         wait_for("shutdown to park", test_shutdown_paused);
         wait_for("worker to exit", || test_worker_exits() > exits0);
-        // Release the submitter: its trailing `ensure_started` blocks on the
-        // `worker_cell` guard the parked `shutdown` holds, then spawns a fresh
-        // worker once the flag is clear. (On the pre-fix order it pushed here with
-        // no live worker and none pending, stranding the job.)
+        // Release the submitter: it pushes, and its trailing `ensure_started`
+        // blocks on the `worker_cell` guard the parked `shutdown` holds, then
+        // spawns a fresh worker once the flag is clear. (On the pre-fix order the
+        // submitter's `ensure_started` already ran before the park, so the push
+        // lands here with no live worker and none pending, stranding the job.)
         test_pause_submit(false);
         wait_for("submitter to leave the gate", || !test_submit_paused());
         // Release `shutdown`: it resets the flag and returns.
@@ -957,7 +965,10 @@ mod tests {
             })),
             "job queued across the shutdown window never drained"
         );
-        assert_eq!(freed() - freed0, 1, "the racing job was freed");
+        // `drain` only settles `pending`; the worker bumps `freed` after it, with no
+        // join edge to this thread (the respawned worker is joined at test end), so
+        // poll for the visible count instead of asserting it at once.
+        wait_freed(freed0, 1);
         assert_eq!(pending(), 0, "no submitted job stranded");
     }
 
