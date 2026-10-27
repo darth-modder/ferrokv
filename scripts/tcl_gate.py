@@ -70,15 +70,22 @@ def run_convert_hash(ferro, tree, out, baseport, pr):
     wrapper = bindir / "valkey-server"
     wrapper.write_text(f'#!/bin/sh\nexec python3 -I "{SUITE / "ferro-server-wrapper.py"}" "$@"\n')
     wrapper.chmod(0o755)
-    dest = out / "tcl-convert-hash"
-    dest.mkdir(exist_ok=True)
     env = dict(os.environ, FERRO_BIN=str(ferro), VALKEY_BIN_DIR=str(bindir))
-    cmd = ["timeout", "1500s", "./runtest", "--single", "integration/convert-ziplist-hash-on-load",
-           "--single", "integration/convert-zipmap-hash-on-load", "--clients", "1",
-           "--baseport", str(baseport), "--portcount", "40", "--verbose", "--dump-logs"]
-    with (dest / "raw.log").open("wb") as o:
-        subprocess.run(cmd, cwd=tree, env=env, stdout=o, stderr=subprocess.STDOUT)
-    return pr.parse(dest / "raw.log")
+    records = []
+    # One invocation per suite so each raw log parses under its own unit name
+    # (parse-results only auto-attributes unit/ paths; integration suites need
+    # the explicit default, like integration/corrupt-dump above).
+    for unit in ("integration/convert-ziplist-hash-on-load",
+                 "integration/convert-zipmap-hash-on-load"):
+        dest = out / ("tcl-" + unit.split("/")[-1])
+        dest.mkdir(exist_ok=True)
+        cmd = ["timeout", "1500s", "./runtest", "--single", unit,
+               "--clients", "1", "--baseport", str(baseport), "--portcount", "40",
+               "--verbose", "--dump-logs"]
+        with (dest / "raw.log").open("wb") as o:
+            subprocess.run(cmd, cwd=tree, env=env, stdout=o, stderr=subprocess.STDOUT)
+        records += pr.parse(dest / "raw.log", default_unit=unit)
+    return records
 
 
 def main():
