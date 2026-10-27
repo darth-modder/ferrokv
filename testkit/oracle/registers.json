@@ -3,12 +3,12 @@
   "gate_config": {
     "differential": {"seeds": 20, "commands_per_seed": 5000, "seed_base": 50000},
     "replay": {"seeds": 10, "commands_per_seed": 5000, "seed_base": 10000},
-    "generator_hash": "fcca41ef24e7aa1f438c9015513a3ccdc551ccbbe143231daa100b0e69bce3a8"
+    "generator_hash": "977dfb7c6bcbf64aee19b5b8d76a8ed56f1511b51dc3fa7a607012955838fa53"
   },
   "known_open": {
     "differential": {
-      "_why": "p1-1c-2 (real lists), measured twice with this exact config (artifacts/p1-1c2/oracle1 and oracle2): INFO 353 and COVERAGE_FAILURE 323 both times. INFO was 418 at p0-7-complete (2354670): the list part of the P1-deferred cascade is gone, what remains is the hash and set fixtures. Every list label of p1_deferred is deleted too: MEMORY USAGE, DUMP and OBJECT ENCODING of a list match Valkey exactly now.",
-      "INFO": 353, "COVERAGE_FAILURE": 323
+      "_why": "p1-2b (hashes): HSCAN bulk cursor + lookup-first, HMGET/HSCAN keyspace stats and HINCRBYFLOAT-as-HSET propagation fixed; INFO falls 353 -> 254 (the rest is expiry avg_ttl timing and the pre-existing config|get gap). COVERAGE_FAILURE unchanged at 323.",
+      "INFO": 254, "COVERAGE_FAILURE": 323
     },
     "replay": {}
   },
@@ -18,8 +18,8 @@
     "per_bucket_max": 3,
     "total_max": 8
   },
-  "exemptions": ["CLIENT_LIST_volatile", "TIME_clock", "INFO_volatile", "RANDOMKEY_choice", "KEYS_order", "SCAN_page"],
+  "exemptions": ["CLIENT_LIST_volatile", "TIME_clock", "INFO_volatile", "RANDOMKEY_choice", "KEYS_order", "SCAN_page", "HSCAN_page"],
   "identity": ["server.executable", "server.ferrokv_version", "server.gcc_version", "server.redis_build_id", "server.redis_git_sha1", "server.rustc_version", "server.server_name", "server.redis_git_dirty", "memory.mem_allocator"],
   "expected_stubs": ["COMMAND DOCS", "COMMAND INFO", "COMMAND", "COMMAND COUNT", "FUNCTION LIST"],
-  "p1_deferred": ["MEMORY USAGE:set", "MEMORY USAGE:hash", "MEMORY USAGE:zset", "MEMORY USAGE:stream", "DUMP:set", "DUMP:hash", "DUMP:zset", "DUMP:stream", "OBJECT ENCODING:set", "OBJECT ENCODING:hash", "OBJECT ENCODING:zset", "OBJECT ENCODING:stream"]
+  "p1_deferred": ["MEMORY USAGE:set", "MEMORY USAGE:hash", "MEMORY USAGE:zset", "MEMORY USAGE:stream", "DUMP:set", "DUMP:hash", "DUMP:zset", "DUMP:stream", "OBJECT ENCODING:set", "OBJECT ENCODING:zset", "OBJECT ENCODING:stream"]
 }

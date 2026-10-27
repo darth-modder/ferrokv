@@ -227,12 +227,11 @@ def hscan_all(conn, args):
         if r[0] != b"*" or r[1] is None or len(r[1]) != 2:
             raise ValueError("malformed HSCAN response")
         cur, page = r[1]
-        if cur[0] not in (b"$", b":", b"+") or cur[1] is None:
+        # Like scan_all: the cursor is a bulk (or simple) string. An integer
+        # cursor is malformed, so a cursor-type regression stays a bucket.
+        if cur[0] not in (b"$", b"+") or cur[1] is None or not cur[1].isdigit():
             raise ValueError("malformed HSCAN cursor")
-        c = cur[1] if isinstance(cur[1], int) else (
-            int(cur[1]) if isinstance(cur[1], bytes) and cur[1].isdigit() else None)
-        if c is None:
-            raise ValueError("malformed HSCAN cursor")
+        c = int(cur[1])
         if page[0] != b"*" or page[1] is None or len(page[1]) % 2:
             raise ValueError("malformed HSCAN page")
         for i in range(0, len(page[1]), 2):
