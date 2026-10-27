@@ -171,9 +171,12 @@ mod tests {
         let mut bad = sample();
         bad.pop();
         assert!(!validate_and_iter(&bad, |_| true));
-        // Truncated field.
+        // Truncated field: the length byte claims 32 bytes, the blob holds 21.
+        // (Mutating a content byte instead would still parse: like C's
+        // `zipmapValidateIntegrity`, a desynchronised but in-bounds blob with
+        // a matching count header is a *different valid* zipmap.)
         let mut bad = sample();
-        bad[2] = 0x20;
+        bad[1] = 0x20;
         assert!(!validate_and_iter(&bad, |_| true));
         // Only end marker (empty map is invalid).
         assert!(!validate_and_iter(&[0x00, 0xff], |_| true));
