@@ -205,12 +205,17 @@ fn entry_layouts_and_updates_match_c() {
 fn entry_expiry_boundary_matches_c() {
     let _g = guard();
     // C timestampIsExpired is `now > when`: expiry == now is NOT expired.
+    // Any negative expiry (not just EXPIRY_NONE) means no expiration.
     for (expiry, now, expect) in [
         (4999i64, 5000i64, true),
         (5000, 5000, false),
         (5001, 5000, false),
         (0, 0, false),
         (0, 1, true),
+        (-1, 5000, false),
+        (-2, 5000, false),
+        (-100, 0, false),
+        (i64::MIN, i64::MAX, false),
     ] {
         let ctx = format!("expiry={expiry} now={now}");
         unsafe { ht_test_set_time(now) };

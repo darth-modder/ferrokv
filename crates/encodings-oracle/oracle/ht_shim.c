@@ -397,6 +397,31 @@ size_t ht_test_scan(hashtable *ht, size_t cursor) {
     return hashtableScan(ht, cursor, ht_col_cb, NULL);
 }
 
+/* M3: scan step whose callback deletes the emitted entry immediately, so the
+ * scan-site compaction paths (used < usedBefore) actually run. The deleted
+ * count is reported through ht_col_n; the caller's model is updated from the
+ * Rust side's emitted keys (both sides emit identically from lockstep tables). */
+static hashtable *ht_del_ht;
+static void ht_del_cb(void *privdata, void *entry) {
+    (void)privdata;
+    htTestEntry *t = (htTestEntry *)entry;
+    if (ht_col_n < HT_COLLECT_MAX) {
+        ht_col_lens[ht_col_n] = sdslen(t->key);
+        ht_col_n++;
+    }
+    sds k = sdsdup(t->key);
+    hashtableDelete(ht_del_ht, k);
+    sdsfree(k);
+}
+
+size_t ht_test_scan_del(hashtable *ht, size_t cursor) {
+    ht_col_n = 0;
+    ht_del_ht = ht;
+    size_t nc = hashtableScan(ht, cursor, ht_del_cb, NULL);
+    ht_del_ht = NULL;
+    return nc;
+}
+
 size_t ht_test_iter(hashtable *ht, uint8_t flags) {
     ht_col_n = 0;
     hashtableIterator *it = hashtableCreateIterator(ht, flags);

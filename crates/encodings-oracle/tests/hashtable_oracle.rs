@@ -99,6 +99,7 @@ unsafe extern "C" {
     fn ht_test_inc_step(state: *mut u64) -> bool;
     fn ht_test_inc_result(state: *mut u64) -> *mut c_void;
     fn ht_test_scan(ht: *mut c_void, cursor: usize) -> usize;
+    fn ht_test_scan_del(ht: *mut c_void, cursor: usize) -> usize;
     fn ht_test_iter(ht: *mut c_void, flags: u8) -> usize;
     fn ht_test_col_n() -> usize;
     fn ht_test_col_key(i: usize, len: *mut usize) -> *const u8;
@@ -474,6 +475,31 @@ fn r_scan_step(ht: *mut rh::Hashtable, cursor: usize, out: &mut Vec<Vec<u8>>) ->
     unsafe { rh::hashtable_scan(ht, cursor, cb, &mut ctx as *mut Ctx as *mut c_void) }
 }
 
+fn r_scan_del_step(ht: *mut rh::Hashtable, cursor: usize, out: &mut Vec<Vec<u8>>) -> usize {
+    // M3: the scan callback deletes every emitted entry, so the scan-site
+    // compaction paths (used < usedBefore) run on the steps that follow.
+    struct Ctx {
+        ht: *mut rh::Hashtable,
+        out: *mut Vec<Vec<u8>>,
+    }
+    fn cb(privdata: *mut c_void, entry: *mut c_void) {
+        // SAFETY: privdata is the live Ctx; entry is a live TEntry (deleted below).
+        unsafe {
+            let ctx = &mut *(privdata as *mut Ctx);
+            let k = r_key_bytes_of_entry(entry);
+            let tk = tkey(&k);
+            assert!(rh::hashtable_delete(ctx.ht, &tk as *const TKey as *const c_void));
+            (*ctx.out).push(k);
+        }
+    }
+    let mut ctx = Ctx {
+        ht,
+        out: out as *mut Vec<Vec<u8>>,
+    };
+    // SAFETY: tables/entries are live under the oracle lock; the Ctx outlives the call.
+    unsafe { rh::hashtable_scan(ht, cursor, cb, &mut ctx as *mut Ctx as *mut c_void) }
+}
+
 fn r_full_scan(ht: *mut rh::Hashtable) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
@@ -520,6 +546,7 @@ enum Op {
     Validate(bool),
     ScanStep,
     DeleteInScan,
+    DeleteInScanCb,
     DeleteInSafeIter,
     SetPolicy(u8),
     CanAbort(bool),
@@ -565,6 +592,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         any::<bool>().prop_map(Op::Validate),
         Just(Op::ScanStep),
         Just(Op::DeleteInScan),
+        Just(Op::DeleteInScanCb),
         Just(Op::DeleteInSafeIter),
         (0u8..3).prop_map(Op::SetPolicy),
         any::<bool>().prop_map(Op::CanAbort),
@@ -881,6 +909,31 @@ impl Tables {
                     }
                 }
                 assert_eq!(cur, 0, "del-scan terminated");
+                *cursor = 0;
+            }
+            Op::DeleteInScanCb => {
+                // M3: the scan callback itself deletes every emitted entry on
+                // both sides, so the 3 scan-site compaction paths run. Compare
+                // the cursor after every step, plus shapes (size, buckets,
+                // rehash_idx, mem, tracked, per-table used and child counts).
+                let mut cur = *cursor;
+                for _ in 0..10000 {
+                    let cc = unsafe { ht_test_scan_del(self.c, cur) };
+                    let mut remitted = Vec::new();
+                    let rc = r_scan_del_step(self.r, cur, &mut remitted);
+                    assert_eq!(rc, cc, "delcb-scan cursor");
+                    for k in &remitted {
+                        if self.has(k) {
+                            self.dec(k);
+                        }
+                    }
+                    self.check_shapes("delcb-scan");
+                    cur = rc;
+                    if cur == 0 {
+                        break;
+                    }
+                }
+                assert_eq!(cur, 0, "delcb-scan terminated");
                 *cursor = 0;
             }
             Op::DeleteInSafeIter => {

@@ -23,10 +23,10 @@ typedef struct stringRef {
 #define debugServerAssert(e) ((e) ? (void)0 : (abort(), (void)0))
 
 extern mstime_t commandTimeSnapshot;
-/* Port of valkey-9.1.2 expire.c:timestampIsExpired: expired iff now > when;
- * a negative timestamp means no expiration (entry.c checks EXPIRY_NONE first). */
-static inline int timestampIsExpired(mstime_t ts) {
-    return commandTimeSnapshot > ts;
+/* Verbatim port of valkey-9.1.2 expire.c:timestampIsExpired. */
+static inline int timestampIsExpired(mstime_t when) {
+    if (when < 0) return false; /* no expire */
+    return commandTimeSnapshot > when;
 }
 
 void dismissSds(sds s);

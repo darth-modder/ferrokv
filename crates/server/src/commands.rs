@@ -19,6 +19,24 @@ impl Server {
     pub(super) fn new() -> Self {
         // Starts the BIO_LAZY_FREE equivalent once per process (idempotent).
         keyspace::lazyfree::ensure_started();
+        // port of valkey-9.1.2 server.c:7489-7491 (getRandomBytes +
+        // hashtableSetHashFunctionSeed): a random per-process seed, so hash
+        // iteration order is not attacker-predictable (HashDoS protection).
+        // `RandomState::new` draws its keys from OS entropy per process.
+        encodings::hashtable::hashtable_set_hash_function_seed(&{
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
+            let mut seed = [0u8; 16];
+            for (i, salt) in [0x9E3779B97F4A7C15u64, 0xBF58476D1CE4E5B9u64]
+                .iter()
+                .enumerate()
+            {
+                let mut h = RandomState::new().build_hasher();
+                h.write_u64(*salt ^ (std::process::id() as u64).wrapping_mul(0x94D049BB133111EB));
+                seed[i * 8..(i + 1) * 8].copy_from_slice(&h.finish().to_le_bytes());
+            }
+            seed
+        });
         Self {
             store: KvStore::new(),
             clients: HashMap::new(),

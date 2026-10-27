@@ -212,6 +212,7 @@ fn sds_write(buf: *mut u8, bufsize: usize, typ: i32, init: *const u8, initlen: u
     assert!(bufsize >= sds_req_size(initlen, typ));
     let hdrlen = sds_hdr_size(typ);
     let usable = bufsize - hdrlen - 1;
+    assert!(usable <= sds_type_max_size(typ));
     // SAFETY: `buf` points to `bufsize` writable bytes (caller contract); header writes stay
     // inside the buffer and `init` holds `initlen` readable bytes.
     unsafe {
@@ -916,10 +917,13 @@ pub unsafe fn entry_is_expired(entry: *const Entry, now_ms: Mstime) -> bool {
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe {
         let expiry = entry_get_expiry(entry);
-        if expiry == EXPIRY_NONE {
+        // Matches C exactly: entry.c checks `== EXPIRY_NONE` first, then
+        // expire.c:timestampIsExpired returns false for any negative `when`
+        // (`if (when < 0) return false; /* no expire */`), and `now > when`
+        // otherwise (expiry == now is not expired).
+        if expiry < 0 {
             return false;
         }
-        // Matches C timestampIsExpired (`now > when`): expiry == now is not expired.
         now_ms > expiry
     }
 }

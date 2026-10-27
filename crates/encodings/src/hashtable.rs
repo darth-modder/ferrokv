@@ -1232,7 +1232,7 @@ fn resize(
         **mf = false;
     }
     // SAFETY: `ht` is live (caller contract).
-    debug_assert!(unsafe { !is_rehashing(ht) });
+    assert!(unsafe { !is_rehashing(ht) });
     if min_capacity == 0 {
         min_capacity = 1;
     }
@@ -1322,6 +1322,11 @@ fn abort_shrink_if_needed(ht: *mut Hashtable) -> bool {
     // SAFETY: `ht` is live (caller contract).
     unsafe {
         if !CAN_ABORT_SHRINK.load(Ordering::Relaxed) {
+            return false;
+        }
+        // FREEZE SEAM (ADR-0009 E5 / ADR-0010): the freeze must also block
+        // abort-shrink, which would swap tables under a snapshot reader.
+        if (*ht).pause_compaction > 0 {
             return false;
         }
         if !is_rehashing(ht) || (*ht).bucket_exp[1] >= (*ht).bucket_exp[0] {
@@ -1471,6 +1476,14 @@ pub unsafe fn hashtable_empty(ht: *mut Hashtable, callback: Option<fn(*mut Hasht
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableRelease
+///
+/// # Safety
+/// `ht` must be a live table whose registered type's metadata size is the same
+/// as at creation: the header is freed with `size_of::<Hashtable>()` plus the
+/// *current* type's metadata size, so changing the type to one with a different
+/// metadata size between [`hashtable_create`] and release would free the wrong
+/// size. C's `zfree` reads the size back from the allocator; this port passes
+/// it explicitly because the global allocator cannot report it on all builds.
 pub unsafe fn hashtable_release(ht: *mut Hashtable) {
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe {
@@ -1498,6 +1511,9 @@ pub unsafe fn hashtable_set_type(
     rtype: *mut HashtableType,
 ) -> *mut HashtableType {
     // SAFETY: `ht` is live (caller contract).
+    // NOTE: `ht` is freed at release with the *current* type's metadata size
+    // (see `hashtable_release`); only swap in a type with the same metadata
+    // size as the one the table was created with.
     unsafe {
         let old = (*ht).rtype;
         (*ht).rtype = rtype;
@@ -1857,7 +1873,7 @@ pub unsafe fn hashtable_insert_at_position(
         let b = pos.bucket;
         let p = pos.pos_in_bucket as usize;
         let t = pos.table_index as usize;
-        debug_assert!(!(*b).filled(p));
+        assert!(!(*b).filled(p));
         (*b).set_filled(p, true);
         (*b).entries[p] = entry;
         (*ht).used[t] += 1;
@@ -1990,7 +2006,7 @@ pub unsafe fn hashtable_two_phase_pop_delete(ht: *mut Hashtable, pos: &Hashtable
         let b = pos.bucket;
         let p = pos.pos_in_bucket as usize;
         let t = pos.table_index as usize;
-        debug_assert!((*b).filled(p));
+        assert!((*b).filled(p));
         (*b).set_filled(p, false);
         (*ht).used[t] -= 1;
         hashtable_pause_auto_shrink(ht);
