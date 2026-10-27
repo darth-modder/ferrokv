@@ -1809,3 +1809,448 @@ fn thread_hash_digest_under_a_write_storm_matches_the_pre_image() {
     let _ = std::fs::remove_dir_all(&v1dir);
     let _ = std::fs::remove_dir_all(&v2dir);
 }
+
+/// CRITICAL (P1-2b fix1): while the thread reader serialises a hashtable hash left
+/// mid-rehash, the executor must be able to run every hash read (HGET, HSCAN,
+/// HRANDFIELD, HGETALL, HLEN, MEMORY USAGE) without mutating the table. Executor
+/// reads freeze the table on first touch (`Db::maybe_freeze_hash`); without the
+/// freeze the read-triggered rehash step moves entries under the reader's unsafe
+/// iteration (Miri: data race; debug and release: the fingerprint assert in
+/// `hashtable_cleanup_iterator`; release also: missed/duplicated dump fields).
+#[test]
+fn miri_two_thread_hash_reader_vs_executor_reads() {
+    use crate::hash::HashLookup;
+    use std::collections::{HashMap, HashSet};
+    let _cfg = Config::set(-2, 1);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
+    let nfields = if cfg!(miri) { 300 } else { 3000 };
+    let mut db = Db::new();
+    let fields: Vec<Vec<u8>> = (0..nfields)
+        .map(|i| format!("f{i:05}").into_bytes())
+        .collect();
+    let values: Vec<Vec<u8>> = (0..nfields)
+        .map(|i| format!("v{i:05}").into_bytes())
+        .collect();
+    {
+        let mut w = db.hash_create(b"hbig");
+        let f: Vec<&[u8]> = fields.iter().map(|f| f.as_slice()).collect();
+        let v: Vec<&[u8]> = values.iter().map(|v| v.as_slice()).collect();
+        w.try_convert(&f, &v);
+        for (f, v) in fields.iter().zip(values.iter()) {
+            w.set(f, v);
+        }
+    }
+    assert_eq!(
+        db.encoding(b"hbig"),
+        Some(crate::Encoding::Hashtable),
+        "the test hash must be hashtable-encoded"
+    );
+    // The pre-image every read must keep returning, and the dump must contain.
+    let pre: HashMap<Vec<u8>, Vec<u8>> =
+        fields.iter().cloned().zip(values.iter().cloned()).collect();
+    // Grow the table so a rehash is in progress while the snapshot runs. Done through
+    // freeze/unfreeze (balanced, single-threaded setup): the table keeps rehashing with
+    // all pause counters back at zero.
+    let ht = {
+        let w = db.hash_write(b"hbig").unwrap().unwrap();
+        w.as_ref().table_ptr().expect("hashtable encoding")
+    };
+    unsafe {
+        encodings::hashtable::hashtable_freeze(ht);
+        assert!(encodings::hashtable::hashtable_expand(ht, nfields * 4));
+        encodings::hashtable::hashtable_unfreeze(ht);
+        assert!(
+            encodings::hashtable::is_rehashing(ht),
+            "the test hash must be mid-rehash"
+        );
+        assert_eq!(encodings::hashtable::hashtable_freeze_depth(ht), (0, 0, 0));
+    }
+    let mut counts = [(0, 0); 16];
+    counts[0] = (1, 0);
+    let dump_path = artifact("thread-hash-read-storm");
+    let (sink, handle) = writer_rdb_thread_capped(
+        &dump_path,
+        8 << 20,
+        if cfg!(miri) { 4 << 10 } else { 512 << 20 },
+        counts,
+        None,
+    )
+    .expect("writer");
+    let control = ThreadControl::with_clone_max(sink, if cfg!(miri) { 256 } else { 4096 });
+    let view = db.start_thread_snapshot(control.clone());
+    let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // The read storm: every hash read path, until the reader is done. Reads never
+    // change the logical content, so every reply must equal the pre-image.
+    let mut rounds = 0usize;
+    let started = std::time::Instant::now();
+    while !reader.is_scan_done() {
+        {
+            let HashLookup::Hash(h) = db.lookup_hash_unless_due(b"hbig", true, |_| false) else {
+                panic!("hbig must stay a hash");
+            };
+            // HGET (a strided sample each round; the full set is walked below).
+            for i in (0..nfields).step_by(37) {
+                let got = h.get(&fields[i]).expect("field present");
+                assert_eq!(got.to_vec(), values[i], "HGET must equal the pre-image");
+            }
+            // HSTRLEN / HEXISTS / HLEN.
+            assert!(h.exists(&fields[0]));
+            assert!(!h.exists(b"no-such-field"));
+            assert_eq!(h.value_len(&fields[1]), values[1].len());
+            assert_eq!(h.len(), nfields);
+            let _ = h.alloc_bytes();
+            let _ = h.memory_usage(0, 8);
+            // HSCAN: a full cursor walk must see every field exactly once.
+            let mut seen = HashSet::new();
+            let mut cur = 0usize;
+            while let Some((next, page)) = h.scan_page(cur) {
+                for (f, v) in &page {
+                    assert_eq!(pre.get(f), Some(v), "HSCAN must only emit pre-image pairs");
+                    assert!(seen.insert(f.clone()), "HSCAN must not duplicate a field");
+                }
+                cur = next as usize;
+                if cur == 0 {
+                    break;
+                }
+            }
+            assert_eq!(seen.len(), nfields, "HSCAN must not miss a field");
+            // HRANDFIELD: samples stay inside the pre-image.
+            for _ in 0..16 {
+                let (f, v) = h.random_pair().expect("non-empty hash");
+                assert_eq!(pre.get(&f), Some(&v));
+            }
+            // HGETALL: the whole content, exactly once each.
+            let mut all = HashSet::new();
+            h.for_each(|f, v| {
+                assert_eq!(pre.get(f), Some(&v.to_vec()));
+                assert!(all.insert(f.to_vec()));
+            });
+            assert_eq!(all.len(), nfields);
+        }
+        rounds += 1;
+        std::thread::yield_now();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 120 }),
+            "the reader never finished the scan"
+        );
+    }
+    assert!(rounds > 0, "the read storm never ran");
+    assert!(!control.is_aborted(), "unexpected abort");
+    db.end_thread_snapshot();
+    // Every freeze the reads took is released: rehash/shrink/compaction resume.
+    unsafe {
+        assert_eq!(encodings::hashtable::hashtable_freeze_depth(ht), (0, 0, 0));
+    }
+    reader.stop();
+    reader.join().expect("snapshot completes");
+    assert_eq!(handle.recorded_keys(), 1, "the hash is recorded once");
+    handle.wait().expect("the dump commits");
+    // The live content is untouched by the storm of reads.
+    let HashLookup::Hash(h) = db.lookup_hash_unless_due(b"hbig", false, |_| false) else {
+        panic!("hbig must stay a hash");
+    };
+    assert_eq!(h.len(), nfields);
+    for (f, v) in &pre {
+        assert_eq!(h.get(f).map(|x| x.to_vec()), Some(v.clone()));
+    }
+    drop(db);
+    let _ = std::fs::remove_file(&dump_path);
+}
+
+/// A thread-build BGSAVE of a hashtable hash left mid-rehash under a read storm: the
+/// executor runs HGET, HSCAN and HRANDFIELD on it while the reader streams. Reads must
+/// never mutate the table (P1-2b fix1), so the dump loads in Valkey 9.1.2 with a DEBUG
+/// DIGEST equal to the pre-image: no field missed or duplicated.
+#[cfg(all(not(miri), target_os = "linux"))]
+#[test]
+fn thread_hash_digest_under_a_read_storm_matches_the_pre_image() {
+    use crate::KvStore;
+    use crate::hash::HashLookup;
+    use std::collections::HashSet;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+    let _cfg = Config::set(-2, 1);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
+    let nfields = 3000usize;
+    let fields: Vec<Vec<u8>> = (0..nfields)
+        .map(|i| format!("f{i:05}").into_bytes())
+        .collect();
+    let values: Vec<Vec<u8>> = (0..nfields)
+        .map(|i| format!("v{i:05}").into_bytes())
+        .collect();
+    // FerroKV: the pre-image data in database 0.
+    let mut store = KvStore::new();
+    {
+        let db = store.db(0).unwrap();
+        let mut w = db.hash_create(b"hbig");
+        let f: Vec<&[u8]> = fields.iter().map(|f| f.as_slice()).collect();
+        let v: Vec<&[u8]> = values.iter().map(|v| v.as_slice()).collect();
+        w.try_convert(&f, &v);
+        for (f, v) in fields.iter().zip(values.iter()) {
+            w.set(f, v);
+        }
+    }
+    assert_eq!(
+        store.db(0).unwrap().encoding(b"hbig"),
+        Some(crate::Encoding::Hashtable)
+    );
+    // Grow the table so a rehash is in progress while the snapshot runs (balanced
+    // freeze/unfreeze, single-threaded setup; all pause counters back at zero).
+    {
+        let db = store.db(0).unwrap();
+        let w = db.hash_write(b"hbig").unwrap().unwrap();
+        let ht = w.as_ref().table_ptr().expect("hashtable encoding");
+        drop(w);
+        unsafe {
+            encodings::hashtable::hashtable_freeze(ht);
+            assert!(encodings::hashtable::hashtable_expand(ht, nfields * 4));
+            encodings::hashtable::hashtable_unfreeze(ht);
+            assert!(encodings::hashtable::is_rehashing(ht));
+        }
+    }
+    let mut counts = [(0, 0); 16];
+    counts[0] = (1, 0);
+    let dump_path = artifact("thread-hash-read-storm-digest");
+    let (sink, handle) =
+        writer_rdb_thread_capped(&dump_path, 8 << 20, 512 << 20, counts, None).expect("writer");
+    let control = ThreadControl::with_clone_max(sink, 4096);
+    // The pre-image set, built before the reader starts so the storm loop below cannot
+    // lose the race with a fast scan.
+    let pre: HashSet<(Vec<u8>, Vec<u8>)> =
+        fields.iter().cloned().zip(values.iter().cloned()).collect();
+    let views = vec![store.db(0).unwrap().start_thread_snapshot(control.clone())];
+    let reader = spawn(views, control.clone(), None).unwrap();
+    // The read storm: HGET, HSCAN and HRANDFIELD concurrently with the reader.
+    let mut rounds = 0usize;
+    let started = Instant::now();
+    while !reader.is_scan_done() {
+        {
+            let db = store.db(0).unwrap();
+            let HashLookup::Hash(h) = db.lookup_hash_unless_due(b"hbig", true, |_| false) else {
+                panic!("hbig must stay a hash");
+            };
+            for i in (0..nfields).step_by(61) {
+                let got = h.get(&fields[i]).expect("field present");
+                assert_eq!(got.to_vec(), values[i]);
+            }
+            let mut seen = HashSet::new();
+            let mut cur = 0usize;
+            while let Some((next, page)) = h.scan_page(cur) {
+                for (f, v) in &page {
+                    assert!(
+                        pre.contains(&(f.clone(), v.clone())),
+                        "HSCAN emits pre-image"
+                    );
+                    assert!(seen.insert(f.clone()), "HSCAN duplicates nothing");
+                }
+                cur = next as usize;
+                if cur == 0 {
+                    break;
+                }
+            }
+            assert_eq!(seen.len(), nfields, "HSCAN misses nothing");
+            for _ in 0..8 {
+                let (f, v) = h.random_pair().expect("non-empty hash");
+                assert!(pre.contains(&(f, v)));
+            }
+        }
+        rounds += 1;
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the reader never finished the scan"
+        );
+        std::thread::yield_now();
+    }
+    assert!(rounds > 0, "the read storm never ran");
+    assert!(!control.is_aborted(), "unexpected abort");
+    store.db(0).unwrap().end_thread_snapshot();
+    reader.stop();
+    reader.join().unwrap();
+    handle.wait().expect("the dump commits");
+    // Minimal RESP client (only + - : $ replies; no arrays needed here).
+    struct Resp;
+    impl Resp {
+        fn read_line(s: &mut TcpStream) -> Vec<u8> {
+            let mut line = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                s.read_exact(&mut b).expect("read");
+                if b[0] == b'\n' {
+                    assert!(line.pop() == Some(b'\r'));
+                    return line;
+                }
+                line.push(b[0]);
+            }
+        }
+        fn cmd(s: &mut TcpStream, args: &[&[u8]]) -> String {
+            let mut req = format!("*{}\r\n", args.len()).into_bytes();
+            for a in args {
+                req.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
+                req.extend_from_slice(a);
+                req.extend_from_slice(b"\r\n");
+            }
+            s.write_all(&req).expect("write");
+            let line = Self::read_line(s);
+            match line[0] {
+                b'+' => String::from_utf8(line[1..].to_vec()).expect("utf8"),
+                b':' => String::from_utf8(line[1..].to_vec()).expect("utf8"),
+                b'$' => {
+                    let n: i64 = std::str::from_utf8(&line[1..])
+                        .expect("int")
+                        .parse()
+                        .expect("n");
+                    assert!(n >= 0, "unexpected nil reply");
+                    let mut buf = vec![0u8; n as usize + 2];
+                    s.read_exact(&mut buf).expect("bulk");
+                    assert!(buf.ends_with(b"\r\n"));
+                    buf.truncate(n as usize);
+                    String::from_utf8(buf).expect("utf8")
+                }
+                b'-' => panic!("server error: {}", String::from_utf8_lossy(&line[1..])),
+                _ => panic!("unexpected reply: {}", String::from_utf8_lossy(&line)),
+            }
+        }
+    }
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port()
+    }
+    // Kills only the PID it started, even when the test unwinds.
+    struct Guard(Option<Child>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    fn try_start_valkey(vsrc: &std::path::Path, port: u16, dir: &PathBuf) -> Option<Guard> {
+        std::fs::create_dir_all(dir).expect("dir");
+        let log = dir.join("log");
+        let mut child: Child = Command::new(vsrc.join("valkey-server"))
+            .args([
+                "--port",
+                &port.to_string(),
+                "--bind",
+                "127.0.0.1",
+                "--dir",
+                dir.to_str().expect("dir"),
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+                "--enable-debug-command",
+                "yes",
+                "--logfile",
+                log.to_str().expect("log"),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn valkey-server");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                let _ = child.wait();
+                return None;
+            }
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                s.set_read_timeout(Some(Duration::from_secs(20)))
+                    .expect("timeout");
+                if Resp::cmd(&mut s, &[b"PING"]) == "PONG" {
+                    if Resp::cmd(&mut s, &[b"INFO", b"server"])
+                        .contains(&format!("process_id:{}", child.id()))
+                    {
+                        break;
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Some(Guard(Some(child)))
+    }
+    fn start_valkey_retry(vsrc: &PathBuf, dir: &PathBuf) -> (u16, Guard) {
+        for _ in 0..10 {
+            let port = free_port();
+            if let Some(guard) = try_start_valkey(vsrc, port, dir) {
+                return (port, guard);
+            }
+        }
+        panic!("valkey-server did not start after 10 ports");
+    }
+    let vsrc =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/valkey-9.1.2/src");
+    let workdir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d5b/test-files");
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tag = format!("{}-{n}-{nanos}", std::process::id());
+    let v1dir = workdir.join(format!("thread-hash-read-storm-v1-{tag}"));
+    let v2dir = workdir.join(format!("thread-hash-read-storm-v2-{tag}"));
+    let server_bin = vsrc.clone();
+    // V1 holds the pre-image data (reference DEBUG DIGEST).
+    let (port1, mut g1) = start_valkey_retry(&server_bin, &v1dir);
+    let digest1 = {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        Resp::cmd(&mut s, &[b"SELECT", b"0"]);
+        for chunk in fields.chunks(200).zip(values.chunks(200)) {
+            let mut args: Vec<&[u8]> = vec![b"HSET", b"hbig"];
+            for (f, v) in chunk.0.iter().zip(chunk.1.iter()) {
+                args.push(f);
+                args.push(v);
+            }
+            Resp::cmd(&mut s, &args);
+        }
+        Resp::cmd(&mut s, &[b"DEBUG", b"DIGEST"])
+    };
+    if let Some(mut c) = g1.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    // V2 loads the FerroKV dump.
+    std::fs::create_dir_all(&v2dir).expect("v2dir");
+    std::fs::copy(&dump_path, v2dir.join("dump.rdb")).expect("copy dump");
+    let (port2, mut g2) = start_valkey_retry(&server_bin, &v2dir);
+    let digest2 = {
+        let mut s = TcpStream::connect(("127.0.0.1", port2)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        Resp::cmd(&mut s, &[b"DEBUG", b"DIGEST"])
+    };
+    if let Some(mut c) = g2.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    assert_eq!(
+        digest2, digest1,
+        "Valkey loaded from the thread-build read-stormed hash dump must match the pre-image digest"
+    );
+    drop(store);
+    let _ = std::fs::remove_file(&dump_path);
+    let _ = std::fs::remove_dir_all(&v1dir);
+    let _ = std::fs::remove_dir_all(&v2dir);
+}

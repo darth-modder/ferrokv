@@ -298,6 +298,13 @@ pub struct Db {
     /// slot of the old one is done (ADR-0008).
     #[cfg(feature = "snapshot-thread")]
     last_control: Option<std::sync::Weak<snapshot_thread::ThreadControl>>,
+    /// Hashtable value tables the executor froze for the active thread snapshot
+    /// (P1-2b fix1): while a thread snapshot is active, executor reads must never
+    /// mutate a hash value table, so the first read of an unvisited hashtable hash
+    /// freezes it (`hashtable_freeze`) and records it here. Tables leave the set
+    /// when their entry is recorded/retired, or in `end_thread_snapshot`.
+    #[cfg(feature = "snapshot-thread")]
+    frozen_tables: std::collections::HashSet<*mut encodings::hashtable::Hashtable>,
     entry_bytes: usize,
     /// Whether the next frees may go to the bio thread. The executor sets this from the
     /// `lazyfree-lazy-*` config that owns each site (user-del for DEL, server-del for
@@ -322,6 +329,8 @@ impl Db {
             snapshot: None,
             #[cfg(feature = "snapshot-thread")]
             thread_snapshot: None,
+            #[cfg(feature = "snapshot-thread")]
+            frozen_tables: std::collections::HashSet::new(),
             #[cfg(feature = "snapshot-thread")]
             last_control: None,
             entry_bytes: 0,
@@ -425,6 +434,9 @@ impl Db {
             self.expires.pause -= 1;
             self.keys.set_policy(snapshot.prior_policy);
             self.expires.set_policy(snapshot.prior_policy);
+            // The reader is done (asserted above): release every executor-side table
+            // freeze, so rehash/shrink/compaction resume normally.
+            self.unfreeze_all_hash_tables();
         }
     }
     #[cfg(feature = "snapshot-thread")]
@@ -465,6 +477,9 @@ impl Db {
             entry.set_lru(lru_clock(), self.lru_needs_cas());
         }
         if !entry.is_string() {
+            // A thread snapshot may be streaming this table on the reader: reads must
+            // not mutate it (P1-2b fix1).
+            self.maybe_freeze_hash(entry);
             return Lookup::Object(entry.obj_type());
         }
         Lookup::Hit(entry.value())
@@ -751,6 +766,10 @@ impl Db {
             // A deletion or overwrite: the pre-image is not charged against the limit while
             // it is unvisited, so this never waits behind a large value.
             let recorded = old.version() >= epoch;
+            // The table leaves the keyspace with the retired entry: forget the read
+            // freeze (the reader serialises it read-only from the queue; unfreezing
+            // could resume a shrink under its iteration).
+            self.forget_retired_hash_table(old);
             // A visited list whose view is still open: drop the value here (O(nodes), the
             // shared leaves become orphans) and retire only the shell, so the retire limit
             // is not charged with a value the reader would free behind the view encode.
@@ -1013,6 +1032,99 @@ impl Db {
         0
     }
 
+    /// Executor-side freeze of a hashtable hash for an active thread snapshot (P1-2b
+    /// fix1, CRITICAL): while a thread snapshot is active, executor reads must never
+    /// mutate a hash value table, because the reader may be iterating that same table
+    /// (`HashtableOps::rdb_dump` walks it with an unsafe iterator). A `hashtable_find`
+    /// rehash step, an HSCAN/HRANDFIELD shrink or a compaction under the reader is a
+    /// data race (UB) and can miss or duplicate fields.
+    ///
+    /// The design rule is that executor reads never mutate a hashtable value: the first
+    /// executor read of an unvisited hashtable hash freezes it (`hashtable_freeze` =
+    /// `pause_rehash` + `pause_auto_shrink` + `pause_compaction`), which makes every
+    /// read path non-mutating by construction (find skips its rehash step, scan's
+    /// pause/resume pair stays balanced without shrinking, compaction sites are
+    /// skipped) and arms M2's abort-shrink guard. A visited hash needs no freeze: the
+    /// reader skips it, so visiting also releases an earlier freeze. Tables recorded
+    /// here are unfrozen when their entry is recorded/retired, or at snapshot end.
+    ///
+    /// Soundness: only the executor touches the three counters; the reader's paths
+    /// (`rdb_dump`, `hashtable_next`, `hashtable_size`, `hashtable_mem_usage`) never
+    /// read them, so the counter writes race with nothing. The fingerprint checked by
+    /// `hashtable_cleanup_iterator` covers only table pointers, sizes and bucket
+    /// counts, not the pause counters, so freezing never disturbs a live iteration.
+    /// In the default build (no concurrent reader) this is a no-op.
+    fn maybe_freeze_hash(&mut self, entry: EntryPtr) {
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(snapshot) = &self.thread_snapshot {
+            if entry.is_string()
+                || entry.obj_type() != ObjType::Hash
+                || entry.encoding() != Encoding::Hashtable
+            {
+                return;
+            }
+            // SAFETY: `entry` is live in this Db (`&mut self`); the value pointer is
+            // the live table.
+            let ht = entry.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable;
+            if entry.version() >= snapshot.epoch {
+                self.unfreeze_hash_table(ht);
+            } else if self.frozen_tables.insert(ht) {
+                // SAFETY: by the argument above; freezing only pauses future
+                // rehash/shrink/compaction, it moves no entry.
+                unsafe { encodings::hashtable::hashtable_freeze(ht) };
+            }
+        }
+        #[cfg(not(feature = "snapshot-thread"))]
+        let _ = entry;
+    }
+
+    /// Releases one executor-side freeze: the table is live in this Db and its entry
+    /// is visited, so the reader will never iterate it again and normal rehash/shrink
+    /// behaviour can resume. No-op for tables this snapshot did not freeze.
+    #[cfg(feature = "snapshot-thread")]
+    fn unfreeze_hash_table(&mut self, ht: *mut encodings::hashtable::Hashtable) {
+        if self.frozen_tables.remove(&ht) {
+            // SAFETY: frozen by `maybe_freeze_hash` on this same executor; the counter
+            // writes race nothing (see above), and the entry is visited so the reader
+            // skips it: a resumed shrink moves entries no reader looks at.
+            unsafe { encodings::hashtable::hashtable_unfreeze(ht) };
+        }
+    }
+
+    /// Drops a retired entry's table from the freeze set without unfreezing it: the
+    /// table is dead (the reader serialises it read-only from the retire queue and
+    /// then destroys it), so unfreezing could resume a shrink under the reader's
+    /// iteration. Shell retires that move the value to a new entry keep the table
+    /// tracked (the pointer stays valid and frozen).
+    #[cfg(feature = "snapshot-thread")]
+    fn forget_retired_hash_table(&mut self, entry: EntryPtr) {
+        if entry.is_string()
+            || entry.obj_type() != ObjType::Hash
+            || entry.encoding() != Encoding::Hashtable
+        {
+            return;
+        }
+        if self.thread_snapshot.is_none() {
+            return;
+        }
+        if let Some(ptr) = entry.value_ptr_opt() {
+            self.frozen_tables
+                .remove(&(ptr.as_ptr() as *mut encodings::hashtable::Hashtable));
+        }
+    }
+
+    /// Unfreezes every table this snapshot froze. The reader has finished its scan
+    /// (`end_thread_snapshot` asserts it), so no reader iteration is live; each table
+    /// is live in this Db or already forgotten at retire time.
+    #[cfg(feature = "snapshot-thread")]
+    fn unfreeze_all_hash_tables(&mut self) {
+        for ht in std::mem::take(&mut self.frozen_tables) {
+            // SAFETY: as in `unfreeze_hash_table`; the set holds only tables frozen by
+            // this snapshot that outlived it.
+            unsafe { encodings::hashtable::hashtable_unfreeze(ht) };
+        }
+    }
+
     /// Reads a value object without writing it. Under a snapshot an unvisited value is
     /// frozen, so the type must read it without mutating (no in-place decompression, no
     /// rehash step: ADR-0007 section 3).
@@ -1021,6 +1133,8 @@ impl Db {
         if entry.is_string() {
             return None;
         }
+        // As in `lookup_unless_due`: a thread-snapshot read must not mutate the table.
+        self.maybe_freeze_hash(entry);
         // SAFETY: `&mut self` keeps the table, and so the entry, untouched while the handle
         // lives; the entry is live because it was just found.
         Some(unsafe { entry.object() })
@@ -1164,6 +1278,9 @@ impl Db {
             // A legacy snapshot records the pre-image now; then nobody else reads the value.
             self.record_before_write(entry, false, false);
             self.mark_view_list(entry);
+            // The move path runs only on visited entries (the reader skips them), so a
+            // frozen table can resume here: the detached object leaves visited.
+            self.maybe_freeze_hash(entry);
             let before = entry.allocation_bytes();
             let ptr = entry.detach_value();
             self.entry_bytes -= before - entry.allocation_bytes();
@@ -1217,6 +1334,9 @@ impl Db {
                 return entry;
             }
             if entry.version() >= epoch {
+                // Visited: the reader will skip it, so release any read freeze (a
+                // concurrent reader-record may have frozen it after our last look).
+                self.maybe_freeze_hash(entry);
                 return entry;
             }
             if entry.allocation_bytes() <= control.clone_max() {
@@ -1224,6 +1344,9 @@ impl Db {
             }
             if !control.record_for_write(entry, self.db_index, epoch) {
                 self.abort_thread_snapshot();
+            } else {
+                // Recorded: the reader will skip it, so resume normal table behaviour.
+                self.maybe_freeze_hash(entry);
             }
             return entry;
         }
@@ -1249,6 +1372,9 @@ impl Db {
         // replacements and may record the pre-image synchronously when the queue is full.
         self.record_before_write(old, false, true);
         if old.version() >= epoch || self.thread_snapshot.is_none() {
+            // Recorded synchronously (now visited and writable in place), or the
+            // snapshot ended: release any read freeze in both cases.
+            self.maybe_freeze_hash(old);
             return old; // recorded synchronously: writable in place, or the snapshot ended
         }
         let (ty, enc) = (old.obj_type(), old.encoding());
@@ -1284,6 +1410,9 @@ impl Db {
         if old.expire().is_some() {
             self.expires.remove(key);
         }
+        // As in `remove_entry`: the old table retires with the entry, so forget the
+        // read freeze without resuming (the reader serialises it read-only).
+        self.forget_retired_hash_table(old);
         let reference = self.keys.find_ref(key).expect("entry still present");
         let db = self.db_index;
         reference.replace_with(new, || control.retire(old, old_bytes, true, db, epoch));

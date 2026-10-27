@@ -293,7 +293,16 @@ unsafe impl ValueOps for HashtableOps {
         // expiry): length, then field/value pairs through `rdbSaveRawString`.
         // Reads only (RDB save iterates with SKIP_VALIDATION in C; there is
         // nothing to skip without expiry).
-        // SAFETY: `value` is a live table that nothing mutates during the call.
+        // SAFETY: `value` is a live table no thread mutates during the call. In the
+        // default build there is no concurrent reader at all. In the thread build the
+        // caller won this entry's SNAP_CLAIM, so an executor write waits on the claim
+        // (or records the pre-image first) and never mutates under us; executor reads
+        // never mutate either, because the first executor read of an unvisited hash
+        // froze its table (`Db::maybe_freeze_hash`: rehash steps, shrink and
+        // compaction are paused by construction) and visited tables are never
+        // iterated. Freezing touches only pause counters the iteration never reads,
+        // and `hashtable_cleanup_iterator` fingerprints only structural fields, so a
+        // freeze/unfreeze cannot disturb this walk.
         unsafe {
             let ht = value.as_ptr() as *mut ht::Hashtable;
             rdb_length(out, ht::hashtable_size(ht));
@@ -907,6 +916,9 @@ impl Db {
         if entry.obj_type() != ObjType::Hash {
             return HashLookup::WrongType;
         }
+        // A thread snapshot may be streaming this table on the reader: reads must
+        // not mutate it (P1-2b fix1: freeze on first executor read).
+        self.maybe_freeze_hash(entry);
         // SAFETY: `&mut self` keeps the entry live and unmutated while the view lives.
         HashLookup::Hash(unsafe { HashRef::new(entry.encoding(), entry.value_ptr()) })
     }
@@ -941,6 +953,9 @@ impl Db {
         match self.keys.get(key) {
             None => Ok(None),
             Some(entry) if entry.obj_type() == ObjType::Hash => {
+                // As in `lookup_hash_unless_due`: a thread-snapshot read must not
+                // mutate the table.
+                self.maybe_freeze_hash(entry);
                 // SAFETY: as in `lookup_hash_unless_due`.
                 Ok(Some(unsafe {
                     HashRef::new(entry.encoding(), entry.value_ptr())
