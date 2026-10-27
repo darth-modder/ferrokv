@@ -70,21 +70,40 @@ fn replace_windows(tmp: &Path, dst: &Path) -> io::Result<()> {
     tmp.push(0);
     dst.push(0);
 
-    // SAFETY: each path is encoded into an owned UTF-16 vector with a trailing NUL, and both
-    // vectors remain alive and immutable for the duration of the call. MoveFileExW reads the
-    // buffers synchronously. A zero return is converted immediately to the OS error, while a
-    // nonzero return is success; no pointer or handle escapes this function.
-    let moved = unsafe {
-        MoveFileExW(
-            tmp.as_ptr(),
-            dst.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if moved == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    // Replacing onto a target that another handle still has open (here: a second
+    // writer renaming onto the same final path, whose destination handle or
+    // in-flight replace is briefly visible) can fail with ERROR_ACCESS_DENIED (5)
+    // or ERROR_SHARING_VIOLATION (32) even though the rename itself is valid.
+    // `MoveFileExW` documents no atomic retry, so the standard practice for file
+    // replacement on Windows is a bounded retry with short sleeps; any other error
+    // (missing source, directory destination, ...) returns at once.
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut attempt = 0;
+    loop {
+        // SAFETY: each path is encoded into an owned UTF-16 vector with a trailing NUL, and both
+        // vectors remain alive and immutable for the duration of the call. MoveFileExW reads the
+        // buffers synchronously. A zero return is converted immediately to the OS error, while a
+        // nonzero return is success; no pointer or handle escapes this function.
+        let moved = unsafe {
+            MoveFileExW(
+                tmp.as_ptr(),
+                dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        let retryable = error
+            .raw_os_error()
+            .is_some_and(|code| code == ERROR_ACCESS_DENIED || code == ERROR_SHARING_VIOLATION);
+        attempt += 1;
+        if !retryable || attempt > 8 {
+            return Err(error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5 * attempt));
     }
 }
 

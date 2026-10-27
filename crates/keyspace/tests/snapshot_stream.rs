@@ -2918,7 +2918,9 @@ fn fix2_writer_temp_create_failure_is_async() {
 
 /// A concurrent writer is never swept: while writer A's temp exists on disk, creating
 /// writer B (whose thread sweeps before its own first write) must leave A's temp alone,
-/// and both writers then commit.
+/// and both writers then commit. (On Windows the two commits race `MoveFileExW` onto
+/// the same final path, which can fail transiently with access/sharing violations when
+/// the other rename is in flight; `platform::durable_replace` retries those boundedly.)
 #[test]
 fn fix2_concurrent_writer_is_never_swept() {
     let _guard = serial();
