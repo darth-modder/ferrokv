@@ -2434,7 +2434,7 @@ pub unsafe fn hashtable_cleanup_iterator(iter: *mut HashtableIterator) {
 pub unsafe fn hashtable_create_iterator(ht: *mut Hashtable, flags: u8) -> *mut HashtableIterator {
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe {
-        let mut iter = Box::new(HashtableIterator {
+        let iter = Box::new(HashtableIterator {
             inner: Iter {
                 hashtable: ptr::null_mut(),
                 bucket: ptr::null_mut(),
@@ -2446,8 +2446,12 @@ pub unsafe fn hashtable_create_iterator(ht: *mut Hashtable, flags: u8) -> *mut H
                 next_safe: ptr::null_mut(),
             },
         });
-        hashtable_init_iterator(&mut *iter as *mut HashtableIterator, ht, flags);
-        Box::into_raw(iter)
+        // Init through the owned raw pointer (not a temporary `&mut` reborrow): for a
+        // SAFE iterator the table registers this pointer, and a reborrow would pop the
+        // lineage the table keeps (M1 completeness; the session is raw-only).
+        let raw = Box::into_raw(iter);
+        hashtable_init_iterator(raw, ht, flags);
+        raw
     }
 }
 

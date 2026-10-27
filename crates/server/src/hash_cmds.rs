@@ -313,16 +313,18 @@ impl Server {
             Err(()) => wrong(),
             Ok(None) => integer(0),
             Ok(Some((deleted, emptied))) => {
+                // port of valkey-9.1.2 t_hash.c:hdelCommand: signal, notify `hdel`
+                // and move dirty first; the `del` for an emptied key comes after,
+                // like C's `dbDelete` + `notifyKeyspaceEvent(del)` after `hdelCommand`
+                // emits `hdel`.
+                if deleted > 0 {
+                    self.hash_changed(db, &a[1], &[HDEL], deleted, || a.to_vec());
+                }
                 if deleted > 0 && emptied {
                     // An emptied key is a `dbDelete` (`server.lazyfree_lazy_server_del`).
                     let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
                     self.db_delete(db, &a[1], allow_async);
                     self.notify_keyspace_event(notify::DEL, &a[1], db);
-                }
-                // port of valkey-9.1.2 t_hash.c:hdelCommand: signal, notify and
-                // dirty move only when something was deleted.
-                if deleted > 0 {
-                    self.hash_changed(db, &a[1], &[HDEL], deleted, || a.to_vec());
                 }
                 integer(deleted as i64)
             }
@@ -383,15 +385,14 @@ impl Server {
                 out
             }
             Ok(Some((out, deleted, emptied))) => {
+                // As in `hash_del`: `hdel` before the `del` of an emptied key.
+                if deleted > 0 {
+                    self.hash_changed(db, &a[1], &[HDEL], deleted, || a.to_vec());
+                }
                 if deleted > 0 && emptied {
                     let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
                     self.db_delete(db, &a[1], allow_async);
                     self.notify_keyspace_event(notify::DEL, &a[1], db);
-                }
-                // port of valkey-9.1.2 t_hash.c:hgetdelCommand: signal, notify
-                // and dirty move only when something was deleted.
-                if deleted > 0 {
-                    self.hash_changed(db, &a[1], &[HDEL], deleted, || a.to_vec());
                 }
                 out
             }
