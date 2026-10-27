@@ -428,12 +428,8 @@ impl Server {
 
     // port of valkey-9.1.2 t_hash.c:genericHgetallCommand
     fn hash_getall(&mut self, db: u32, a: &[Vec<u8>], fields: bool, values: bool) -> Vec<u8> {
-        // HGETALL on a missing key is an empty map; HKEYS/HVALS an empty array.
-        let empty: Vec<u8> = if fields && values {
-            b"*0\r\n".to_vec()
-        } else {
-            b"*0\r\n".to_vec()
-        };
+        // HGETALL/HKEYS/HVALS on a missing key are all an empty array in RESP2.
+        let empty: Vec<u8> = b"*0\r\n".to_vec();
         let reply = self.hash_read(db, &a[1], true, true, |h| {
             let mut out = Vec::new();
             let n = h.len();
@@ -641,16 +637,12 @@ impl Server {
                 keyspace::Encoding::Hashtable => {
                     // port of valkey-9.1.2 db.c:scanGenericCommandWithOptions
                     // (OBJ_HASH): up to `count` sampled entries per call, over at
-                    // most `count * 10` pages. `sampled` counts every emitted
-                    // pair, matches only the ones passing MATCH.
-                    let maxiterations = count.saturating_mul(10).max(1);
-                    let mut iterations = 0;
+                    // most `count * 10 + 1` pages (`do { scan } while (cursor &&
+                    // maxiterations-- && sampled < count)` with post-decrement).
+                    let mut maxiterations = count.saturating_mul(10);
                     let mut sampled = 0;
                     let mut cur = cursor as usize;
-                    loop {
-                        let Some((next_cursor, page)) = h.scan_page(cur) else {
-                            break;
-                        };
+                    while let Some((next_cursor, page)) = h.scan_page(cur) {
                         cur = next_cursor as usize;
                         for (f, v) in &page {
                             sampled += 1;
@@ -663,8 +655,14 @@ impl Server {
                             }
                             n += 1;
                         }
-                        iterations += 1;
-                        if cur == 0 || iterations >= maxiterations || sampled >= count {
+                        if cur == 0 {
+                            break;
+                        }
+                        if maxiterations == 0 {
+                            break;
+                        }
+                        maxiterations -= 1;
+                        if sampled >= count {
                             break;
                         }
                     }
@@ -708,8 +706,8 @@ impl Server {
             };
             // port of valkey-9.1.2 t_hash.c:hrandfieldCommand
             // (`getRangeLongFromObjectOrReply` with `-LONG_MAX..LONG_MAX`):
-            // LONG_MIN parses but is out of range.
-            if l < -i64::MAX || l > i64::MAX {
+            // LONG_MIN parses but is out of range (the only i64 outside it).
+            if l == i64::MIN {
                 return err(format!(
                     "ERR value is out of range, value must between {} and {}",
                     -i64::MAX,
@@ -721,7 +719,7 @@ impl Server {
                 return syntax();
             }
             let withvalues = a.len() == 4;
-            if withvalues && (l < -i64::MAX / 2 || l > i64::MAX / 2) {
+            if withvalues && !(-i64::MAX / 2..=i64::MAX / 2).contains(&l) {
                 return err(b"ERR value is out of range");
             }
             return self.hash_randfield_count(db, &a[1], l, withvalues);

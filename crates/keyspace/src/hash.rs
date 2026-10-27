@@ -332,6 +332,10 @@ impl<'a> HashValue<'a> {
         }
     }
     /// The value's length in bytes (an integer as its decimal text).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// The value's length in bytes (an integer as its decimal text).
     pub fn len(&self) -> usize {
         match self {
             HashValue::Str(s) => s.len(),
@@ -1110,7 +1114,10 @@ pub type LoadResult = Result<Option<OwnedObject>, &'static str>;
 
 /// Appends one field/value pair to the listpack `zl`, like the load loop's
 /// `lpAppend` pair. Returns the (possibly moved) listpack, or null on OOM.
-pub fn lp_append_pair(zl: *mut u8, field: &[u8], value: &[u8]) -> *mut u8 {
+///
+/// # Safety
+/// `zl` is a live listpack owned by the caller.
+pub unsafe fn lp_append_pair(zl: *mut u8, field: &[u8], value: &[u8]) -> *mut u8 {
     // SAFETY: `zl` is a live listpack owned by the caller; inputs are borrowed.
     unsafe {
         let zl = lp::lp_append(zl, field);
@@ -1451,7 +1458,7 @@ impl HashBuilder {
     /// untrusted), else a listpack with a duplicate-search set.
     pub fn new(len: u64) -> Self {
         ensure_registered();
-        let want = len.min(u64::MAX);
+        let want = len;
         if want > max_listpack_entries() as u64 {
             // SAFETY: a fresh table of the hash type, owned by us.
             let table = unsafe {
@@ -1621,6 +1628,9 @@ impl Drop for HashBuilder {
 // Cursor scan pages and random sampling (HSCAN, HRANDFIELD listpack paths)
 // ---------------------------------------------------------------------------------------
 
+/// One HSCAN page: the next cursor plus the emitted field/value pairs.
+pub type ScanPage = (u64, Vec<(Vec<u8>, Vec<u8>)>);
+
 impl<'a> HashRef<'a> {
     /// One `hashtable_scan` page: the next cursor and every emitted field/value
     /// pair of this page (copies, integers as decimal text). Reads only.
@@ -1628,7 +1638,7 @@ impl<'a> HashRef<'a> {
     ///
     /// The server filters by MATCH after this returns and counts every emitted
     /// pair toward COUNT first, like `hashtableScanCallback` does.
-    pub fn scan_page(&self, cursor: usize) -> Option<(u64, Vec<(Vec<u8>, Vec<u8>)>)> {
+    pub fn scan_page(&self, cursor: usize) -> Option<ScanPage> {
         let table = self.table_ptr()?;
         // SAFETY: a live table, unmutated for the call.
         unsafe {

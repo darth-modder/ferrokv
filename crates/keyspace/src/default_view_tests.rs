@@ -1544,7 +1544,7 @@ fn hash_digest_under_a_write_storm_matches_the_pre_image() {
         drop(w);
         let mut w = db.hash_write(b"hsmall").unwrap().unwrap();
         w.set(format!("s{round}").as_bytes(), b"y");
-        if round % 3 == 0 {
+        if round.is_multiple_of(3) {
             w.delete(format!("sf{}", round % 8).as_bytes());
         }
         drop(w);

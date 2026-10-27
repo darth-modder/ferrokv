@@ -119,10 +119,10 @@ impl Proc {
         let path = self.dir.join("dump.rdb");
         let start = Instant::now();
         loop {
-            if let Ok(rdb) = std::fs::read(&path) {
-                if !rdb.is_empty() {
-                    return rdb;
-                }
+            if let Ok(rdb) = std::fs::read(&path)
+                && !rdb.is_empty()
+            {
+                return rdb;
             }
             assert!(start.elapsed() < Duration::from_secs(30), "no dump.rdb");
             std::thread::sleep(Duration::from_millis(50));
