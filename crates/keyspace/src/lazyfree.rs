@@ -121,6 +121,112 @@ pub(crate) fn note_sync_view() {
     SYNC_VIEWS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Test hooks for the deterministic shutdown/submit race test below. The gates let
+/// the test park `shutdown` between the worker join and the flag reset, and park
+/// `submit` between its two operations, so the exact stranding interleaving runs
+/// without sleeps. All parking is bounded (see `park_while`): a test that never
+/// releases a gate slows the test instead of hanging the suite.
+#[cfg(any(test, feature = "test-hooks"))]
+mod race_hooks {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// When set, `shutdown` parks between the worker join and the flag reset.
+    pub(super) static SHUTDOWN_PAUSE: AtomicBool = AtomicBool::new(false);
+    /// Set while `shutdown` is parked, so the test can order a submit into the window.
+    pub(super) static SHUTDOWN_PAUSED: AtomicBool = AtomicBool::new(false);
+    /// When set, `submit`/`submit_tables`/`enqueue` park between their two operations
+    /// (currently `ensure_started` then the push; after the enqueue-first fix the push
+    /// then `ensure_started`).
+    pub(super) static SUBMIT_PAUSE: AtomicBool = AtomicBool::new(false);
+    /// Set while a submitter is parked, so the test can order the shutdown around it.
+    pub(super) static SUBMIT_PAUSED: AtomicBool = AtomicBool::new(false);
+    /// Worker exits observed while the shutdown flag was set.
+    pub(super) static WORKER_EXITS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Parks while `gate` stays set, with a fail-safe deadline so a test that never
+    /// releases the gate ends in assertion failures instead of a hung suite.
+    pub(super) fn park_while(gate: &AtomicBool) {
+        let deadline = Instant::now()
+            + Duration::from_secs(if cfg!(miri) { 600 } else { 60 });
+        while gate.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Clears every gate. Tests call it first so a gate left armed by an aborted run
+    /// cannot park this one.
+    pub(super) fn reset_gates() {
+        SHUTDOWN_PAUSE.store(false, Ordering::Release);
+        SHUTDOWN_PAUSED.store(false, Ordering::Release);
+        SUBMIT_PAUSE.store(false, Ordering::Release);
+        SUBMIT_PAUSED.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+use race_hooks::{
+    SHUTDOWN_PAUSE, SHUTDOWN_PAUSED, SUBMIT_PAUSE, SUBMIT_PAUSED, WORKER_EXITS, park_while,
+};
+
+/// Test hook: arm (`true`) or release (`false`) the `shutdown` park between the worker
+/// join and the flag reset. See `race_hooks`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn test_pause_shutdown(pause: bool) {
+    SHUTDOWN_PAUSE.store(pause, std::sync::atomic::Ordering::Release);
+}
+
+/// Test hook: whether `shutdown` is currently parked between join and flag reset.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn test_shutdown_paused() -> bool {
+    SHUTDOWN_PAUSED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Test hook: arm (`true`) or release (`false`) the `submit` park between its two
+/// operations. See `race_hooks`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn test_pause_submit(pause: bool) {
+    SUBMIT_PAUSE.store(pause, std::sync::atomic::Ordering::Release);
+}
+
+/// Test hook: whether a submitter is currently parked between its two operations.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn test_submit_paused() -> bool {
+    SUBMIT_PAUSED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Test hook: worker exits observed while the shutdown flag was set.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn test_worker_exits() -> usize {
+    WORKER_EXITS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Test hook: clears every race gate. Tests call it first.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn test_reset_race_gates() {
+    race_hooks::reset_gates();
+}
+
+/// Parks a submitter between its two operations when the test armed the gate.
+#[cfg(any(test, feature = "test-hooks"))]
+fn submit_gate() {
+    use std::sync::atomic::Ordering;
+    if SUBMIT_PAUSE.load(Ordering::Acquire) {
+        SUBMIT_PAUSED.store(true, Ordering::Release);
+        park_while(&SUBMIT_PAUSE);
+        SUBMIT_PAUSED.store(false, Ordering::Release);
+    }
+}
+
 /// A value the executor unlinked and handed to the bio thread.
 enum Job {
     Entry(EntryPtr),
@@ -220,6 +326,18 @@ pub fn shutdown() {
     if let Some(handle) = worker.take() {
         let _ = handle.join();
     }
+    // Test hook for the deterministic race test: when armed, park here — after the
+    // worker exited, before the flag reset — holding the `worker_cell` guard, so the
+    // test can order a submit into exactly this window.
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        use std::sync::atomic::Ordering;
+        if SHUTDOWN_PAUSE.load(Ordering::Acquire) {
+            SHUTDOWN_PAUSED.store(true, Ordering::Release);
+            park_while(&SHUTDOWN_PAUSE);
+            SHUTDOWN_PAUSED.store(false, Ordering::Release);
+        }
+    }
     lock.lock().unwrap_or_else(|e| e.into_inner()).shutdown = false;
 }
 
@@ -272,7 +390,13 @@ fn worker_loop() {
             }
             match q.jobs.pop_front() {
                 Some(job) => job,
-                None if q.shutdown => return,
+                None if q.shutdown => {
+                    // Test hook for the deterministic race test: the worker observed the
+                    // flag with an empty queue and is exiting.
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    WORKER_EXITS.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    return;
+                }
                 None => continue,
             }
         };
@@ -358,6 +482,10 @@ pub(crate) fn should_free_async(entry: EntryPtr) -> bool {
 /// indexes and must never touch it again.
 pub(crate) fn submit(entry: EntryPtr) {
     ensure_started();
+    // Test hook for the deterministic race test: parks between `ensure_started` and
+    // the push, the exact window the enqueue-first fix closes.
+    #[cfg(any(test, feature = "test-hooks"))]
+    submit_gate();
     PENDING.fetch_add(1, Ordering::Release);
     let (lock, cvar) = queue();
     lock.lock()
@@ -372,6 +500,8 @@ pub(crate) fn submit(entry: EntryPtr) {
 /// and must never touch the old ones again.
 pub(crate) fn submit_tables(keys: HashTable, expires: HashTable, count: usize) {
     ensure_started();
+    #[cfg(any(test, feature = "test-hooks"))]
+    submit_gate();
     PENDING.fetch_add(count, Ordering::Release);
     let (lock, cvar) = queue();
     lock.lock()
@@ -405,6 +535,8 @@ pub(crate) fn submit_moved(value: crate::entry::RawValue) {
 
 fn enqueue(job: Job) {
     ensure_started();
+    #[cfg(any(test, feature = "test-hooks"))]
+    submit_gate();
     let (lock, cvar) = queue();
     lock.lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -718,8 +850,78 @@ mod tests {
         assert_eq!(pending(), 0, "no submitted job stranded");
     }
 
-    /// Overwrites take the same path: with the hint (server-del) the old large value goes
-    /// to the bio thread.
+    /// The deterministic shutdown/submit race test. It parks `shutdown` between the
+    /// worker join and the flag reset and parks one `submit` between its two
+    /// operations, then runs the exact stranding interleaving: the submitter
+    /// finishes `ensure_started`, the worker observes the stale flag with an empty
+    /// queue and exits, `shutdown` is still parked, the submitter pushes its job,
+    /// and `shutdown` resets the flag and returns. The job is then queued with no
+    /// live worker. The test asserts `pending() == 0` and the freed count moved
+    /// without calling `ensure_started()` again, so on the pre-fix order the job is
+    /// stranded and the test fails, while the enqueue-first order passes: the push
+    /// happens first and the trailing `ensure_started` blocks on the `worker_cell`
+    /// guard `shutdown` holds, spawning a fresh worker once the flag is clear.
+    #[test]
+    fn shutdown_submit_interleaving_strands_no_job() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _shutdown = ShutdownOnDrop;
+        test_reset_race_gates();
+        // Bounded poll for a gate/signal: fails the test instead of hanging it.
+        fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 });
+            while !done() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        // Clean slate: no worker, empty queue, no stranded job.
+        shutdown();
+        assert!(
+            drain(std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 })),
+            "bio thread did not drain"
+        );
+        // A live worker the shutdown below will exit.
+        ensure_started();
+        let (exits0, freed0) = (test_worker_exits(), freed());
+        // Park one submitter between its two operations: on the pre-fix order it has
+        // finished `ensure_started` and is parked before the push.
+        test_pause_submit(true);
+        let parked = std::thread::spawn(|| {
+            let mut db = Db::new();
+            big_quicklist(&mut db, b"k", 70);
+            db.set_allow_async(true);
+            assert!(db.delete(b"k"));
+            db.set_allow_async(false);
+        });
+        wait_for("submitter to park", test_submit_paused);
+        // Park `shutdown` between the join and the flag reset: the worker observed
+        // the stale flag with an empty queue and exited.
+        test_pause_shutdown(true);
+        let down = std::thread::spawn(shutdown);
+        wait_for("shutdown to park", test_shutdown_paused);
+        wait_for("worker to exit", || test_worker_exits() > exits0);
+        // Release the submitter: on the pre-fix order it now pushes with no live
+        // worker and none pending; the fix pushes first instead.
+        test_pause_submit(false);
+        wait_for("submitter to leave the gate", || !test_submit_paused());
+        // Release `shutdown`: it resets the flag and returns.
+        test_pause_shutdown(false);
+        wait_for("shutdown to leave the gate", || !test_shutdown_paused());
+        // Both threads must finish, with no help from the test: in particular the
+        // test never calls `ensure_started()` again here.
+        parked.join().expect("submitter thread");
+        down.join().expect("shutdown thread");
+        assert!(
+            drain(std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 })),
+            "job queued across the shutdown window never drained"
+        );
+        assert_eq!(freed() - freed0, 1, "the racing job was freed");
+        assert_eq!(pending(), 0, "no submitted job stranded");
+    }
     #[test]
     fn overwrite_with_hint_frees_old_value_on_bio_thread() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
