@@ -146,8 +146,7 @@ mod race_hooks {
     /// Parks while `gate` stays set, with a fail-safe deadline so a test that never
     /// releases the gate ends in assertion failures instead of a hung suite.
     pub(super) fn park_while(gate: &AtomicBool) {
-        let deadline = Instant::now()
-            + Duration::from_secs(if cfg!(miri) { 600 } else { 60 });
+        let deadline = Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 60 });
         while gate.load(Ordering::Acquire) {
             if Instant::now() >= deadline {
                 break;
@@ -909,7 +908,11 @@ mod tests {
         // Clean slate: no worker, empty queue, no stranded job.
         shutdown();
         assert!(
-            drain(std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 })),
+            drain(std::time::Duration::from_secs(if cfg!(miri) {
+                600
+            } else {
+                60
+            })),
             "bio thread did not drain"
         );
         // A live worker the shutdown below will exit.
@@ -947,7 +950,11 @@ mod tests {
         parked.join().expect("submitter thread");
         down.join().expect("shutdown thread");
         assert!(
-            drain(std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 })),
+            drain(std::time::Duration::from_secs(if cfg!(miri) {
+                600
+            } else {
+                60
+            })),
             "job queued across the shutdown window never drained"
         );
         assert_eq!(freed() - freed0, 1, "the racing job was freed");
