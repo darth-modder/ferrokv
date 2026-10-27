@@ -610,3 +610,92 @@ integration/corrupt-dump	1	corrupt payload: fuzzer findings - lzf decompression 
 integration/corrupt-dump	1	corrupt payload: fuzzer findings - quicklist ziplist tail followed by extra data which start with 0xff
 integration/corrupt-dump	1	corrupt payload: fuzzer findings - empty quicklist
 integration/corrupt-dump	1	corrupt payload: fuzzer findings - invalid access in ziplist tail prevlen decoding
+unit/type/hash	1	Hash commands against wrong type
+unit/type/hash	1	Hash fuzzing #1 - 10 fields
+unit/type/hash	1	Hash fuzzing #1 - 512 fields
+unit/type/hash	1	Hash fuzzing #2 - 10 fields
+unit/type/hash	1	Hash fuzzing #2 - 512 fields
+unit/type/hash	1	Hash ziplist of various encodings
+unit/type/hash	1	Hash ziplist of various encodings - sanitize dump
+unit/type/hash	1	Hash ziplist regression test for large keys
+unit/type/hash	1	HDEL and return value
+unit/type/hash	1	HDEL - hash becomes empty before deleting all specified fields
+unit/type/hash	1	HDEL - more than a single value
+unit/type/hash	1	HEXISTS
+unit/type/hash	1	HGET against non existing key
+unit/type/hash	1	HGET against the big hash
+unit/type/hash	1	HGET against the small hash
+unit/type/hash	1	HGETALL against non-existing key
+unit/type/hash	1	HGETALL - big hash
+unit/type/hash	1	HGETALL - small hash
+unit/type/hash	1	HGETDEL - check for syntax and type errors
+unit/type/hash	1	HGETDEL - hash becomes empty after deletion
+unit/type/hash	1	HGETDEL - mix of existing and non-existing fields
+unit/type/hash	1	HGETDEL - multiple fields
+unit/type/hash	1	HGETDEL - non-existing field
+unit/type/hash	1	HGETDEL - non-existing key
+unit/type/hash	1	HGETDEL - non-existing key and hash after the key is deleted
+unit/type/hash	1	HGETDEL - single field
+unit/type/hash	1	HGETDEL - wrong number of arguments
+unit/type/hash	1	HGETDEL - wrong type
+unit/type/hash	1	HINCRBY against hash key created by hincrby itself
+unit/type/hash	1	HINCRBY against hash key originally set with HSET
+unit/type/hash	1	HINCRBY against non existing database key
+unit/type/hash	1	HINCRBY against non existing hash key
+unit/type/hash	1	HINCRBY can detect overflows
+unit/type/hash	1	HINCRBY fails against hash value with spaces (left)
+unit/type/hash	1	HINCRBY fails against hash value with spaces (right)
+unit/type/hash	1	HINCRBYFLOAT against hash key created by hincrby itself
+unit/type/hash	1	HINCRBYFLOAT against hash key originally set with HSET
+unit/type/hash	1	HINCRBYFLOAT against non existing database key
+unit/type/hash	1	HINCRBYFLOAT against non existing hash key
+unit/type/hash	1	HINCRBYFLOAT does not allow NaN or Infinity
+unit/type/hash	1	HINCRBYFLOAT fails against hash value that contains a null-terminator in the middle
+unit/type/hash	1	HINCRBYFLOAT fails against hash value with spaces (left)
+unit/type/hash	1	HINCRBYFLOAT fails against hash value with spaces (right)
+unit/type/hash	1	HINCRBYFLOAT over 32bit value
+unit/type/hash	1	HINCRBYFLOAT over 32bit value with over 32bit increment
+unit/type/hash	1	HINCRBYFLOAT over hash-max-listpack-value encoded with a listpack
+unit/type/hash	1	HINCRBY HINCRBYFLOAT against non-integer increment value
+unit/type/hash	1	HINCRBY over 32bit value
+unit/type/hash	1	HINCRBY over 32bit value with over 32bit increment
+unit/type/hash	1	HKEYS - big hash
+unit/type/hash	1	HKEYS - small hash
+unit/type/hash	1	HMGET against non existing key and fields
+unit/type/hash	1	HMGET - big hash
+unit/type/hash	1	HMGET - small hash
+unit/type/hash	1	HMSET - big hash
+unit/type/hash	1	HMSET - small hash
+unit/type/hash	1	HRANDFIELD count of 0 is handled correctly
+unit/type/hash	1	HRANDFIELD count of 0 is handled correctly - emptyarray
+unit/type/hash	1	HRANDFIELD count overflow
+unit/type/hash	1	HRANDFIELD - hashtable
+unit/type/hash	1	HRANDFIELD - listpack
+unit/type/hash	1	HRANDFIELD with <count> against non existing key
+unit/type/hash	1	HRANDFIELD with <count> against non existing key - emptyarray
+unit/type/hash	1	HRANDFIELD with <count> - hashtable
+unit/type/hash	1	HRANDFIELD with <count> - listpack
+unit/type/hash	1	HSET/HLEN - Big hash creation
+unit/type/hash	1	HSET/HLEN - Small hash creation
+unit/type/hash	1	HSET/HMSET wrong number of args
+unit/type/hash	1	HSET in update and insert mode
+unit/type/hash	1	HSETNX target key exists - big hash
+unit/type/hash	1	HSETNX target key exists - small hash
+unit/type/hash	1	HSETNX target key missing - big hash
+unit/type/hash	1	HSETNX target key missing - small hash
+unit/type/hash	1	HSTRLEN against non existing field
+unit/type/hash	1	HSTRLEN against the big hash
+unit/type/hash	1	HSTRLEN against the small hash
+unit/type/hash	1	HSTRLEN corner cases
+unit/type/hash	1	HVALS - big hash
+unit/type/hash	1	HVALS - small hash
+unit/type/hash	1	Is a ziplist encoded Hash promoted on big payload?
+unit/type/hash	1	Is the big hash encoded with an hash table?
+unit/type/hash	1	Is the small hash encoded with a listpack?
+unit/type/hash	1	Stress test the hash ziplist -> hashtable encoding conversion
+unit/type/hash	1	Test HINCRBYFLOAT for correct float representation (issue #2846)
+integration/convert-ziplist-hash-on-load	1	RDB load ziplist hash: converts to listpack when RDB loading
+integration/convert-ziplist-hash-on-load	1	RDB load ziplist hash: converts to hash table when hash-max-ziplist-entries is exceeded
+integration/convert-zipmap-hash-on-load	1	RDB load zipmap hash: converts to listpack
+integration/convert-zipmap-hash-on-load	1	RDB load zipmap hash: converts to hash table when hash-max-ziplist-entries is exceeded
+integration/convert-zipmap-hash-on-load	1	RDB load zipmap hash: converts to hash table when hash-max-ziplist-value is exceeded
