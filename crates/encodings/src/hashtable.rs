@@ -2495,11 +2495,14 @@ pub unsafe fn hashtable_next(iter: *mut HashtableIterator, elem: Option<&mut *mu
                 if is_rehashing((*it).hashtable) {
                     (*it).index = (*(*it).hashtable).rehash_idx as i64;
                 }
-                (*it).bucket = (*(*it).hashtable).tables[(*it).table as usize].add((*it).index as usize);
+                (*it).bucket =
+                    (*(*it).hashtable).tables[(*it).table as usize].add((*it).index as usize);
                 (*it).pos_in_bucket = 0;
             } else {
                 (*it).pos_in_bucket += 1;
-                if (*(*it).bucket).chained() && (*it).pos_in_bucket as usize >= ENTRIES_PER_BUCKET - 1 {
+                if (*(*it).bucket).chained()
+                    && (*it).pos_in_bucket as usize >= ENTRIES_PER_BUCKET - 1
+                {
                     (*it).pos_in_bucket = 0;
                     (*it).bucket = (*(*it).bucket).child();
                 } else if (*it).pos_in_bucket as usize >= ENTRIES_PER_BUCKET {
@@ -2531,7 +2534,8 @@ pub unsafe fn hashtable_next(iter: *mut HashtableIterator, elem: Option<&mut *mu
                             break;
                         }
                     }
-                    (*it).bucket = (*(*it).hashtable).tables[(*it).table as usize].add((*it).index as usize);
+                    (*it).bucket =
+                        (*(*it).hashtable).tables[(*it).table as usize].add((*it).index as usize);
                 }
             }
             let b = (*it).bucket;
