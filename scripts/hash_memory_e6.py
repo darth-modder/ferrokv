@@ -140,32 +140,56 @@ MEM_CELLS = [
 ]
 
 
-def mem_cell(c, name, nfields, flen, vlen, nkeys=2000):
-    c.cmd('FLUSHALL')
-    base = used_memory(c)
-    fpfx, vpfx = b'f' * flen, b'v' * vlen
-    for k in range(nkeys):
-        args = [b'HSET', f'k{name}{k}'.encode()]
-        for i in range(nfields):
-            args += [fpfx + str(i).encode(), vpfx + str(i).encode()]
-        r = c.cmd(*args)
-        assert not err(r), (name, r)
-    used = used_memory(c)
-    return (used - base) / (nkeys * nfields)
-
-
-def memory_cells(ferro, valkey):
-    out = {}
-    cf, cv = C(ferro), C(valkey)
+def mem_cell(binpath, port, workdir, name, nfields, flen, vlen, nkeys=2000):
+    """One gate cell on a FRESH server process: FLUSHALL is async on both servers
+    (the lazyfree queue still holds the previous dataset when the next cell records
+    its baseline), so a shared process undercounts every cell after the first by
+    roughly previous_cell_bytes / current_fields (P1-2b review HIGH). The caller
+    gives each cell a fresh directory, so no dump is ever reloaded at startup.
+    Returns per-field bytes over a stable used_memory (two consecutive equal reads).
+    """
+    if workdir.exists():
+        shutil.rmtree(workdir)
+    proc = start(binpath, port, workdir)
     try:
-        for name, nf, fl, vl in MEM_CELLS:
-            f = mem_cell(cf, name, nf, fl, vl)
-            v = mem_cell(cv, name, nf, fl, vl)
-            out[name] = {'ferro': f, 'valkey': v, 'ratio': f / v if v else None}
-            print(f'mem {name}: ferro/field {f:.1f} valkey/field {v:.1f} ratio {f / v:.3f}', flush=True)
+        c = C(port)
+        try:
+            base = used_memory(c)
+            fpfx, vpfx = b'f' * flen, b'v' * vlen
+            for k in range(nkeys):
+                args = [b'HSET', f'k{name}{k}'.encode()]
+                for i in range(nfields):
+                    args += [fpfx + str(i).encode(), vpfx + str(i).encode()]
+                r = c.cmd(*args)
+                assert not err(r), (name, r)
+            # Settle: the allocator must report the same number twice in a row.
+            used = used_memory(c)
+            for _ in range(50):
+                time.sleep(0.1)
+                again = used_memory(c)
+                if again == used:
+                    break
+                used = again
+            return (used - base) / (nkeys * nfields)
+        finally:
+            c.close()
     finally:
-        cf.close()
-        cv.close()
+        stop(proc)
+
+
+def memory_cells(ferro_bin, valkey_bin, outdir, base):
+    out = {}
+    for ci, (name, nf, fl, vl) in enumerate(MEM_CELLS):
+        row = {}
+        for si, (label, binary) in enumerate((('ferro', ferro_bin), ('valkey', valkey_bin))):
+            port = base + 10 + ci * 2 + si
+            f = mem_cell(binary, port, outdir / f'mem-{name}-{label}', name, nf, fl, vl)
+            row[label] = f
+        v = row['valkey']
+        out[name] = {'ferro': row['ferro'], 'valkey': v,
+                     'ratio': row['ferro'] / v if v else None}
+        print(f"mem {name}: ferro/field {row['ferro']:.1f} "
+              f"valkey/field {v:.1f} ratio {row['ferro'] / v:.3f}", flush=True)
     return out
 
 
@@ -252,7 +276,7 @@ def main():
     vf = start(vbin, base, outdir / 'v')
     ff = start(ferro_bin, base + 1, outdir / 'f')
     try:
-        mem = memory_cells(base + 1, base) if only != '--e6-only' else {}
+        mem = memory_cells(ferro_bin, vbin, outdir, base) if only != '--e6-only' else {}
         e6 = e6_cells(base + 1, base) if only != '--memory-only' else {}
     finally:
         stop(ff)
