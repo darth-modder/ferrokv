@@ -162,12 +162,15 @@ def main():
             return 1
         records += pr.parse(raw4)
         # unit/type/hash against the same server (the file flushes the keyspace
-        # itself, like the list files).
+        # itself, like the list files). The hash skipfile holds the RESP3-only
+        # test (HELLO 3 is not implemented); expiry-family tests fail until
+        # step 4 (HSETEX/HGETEX/HEXPIRE) lands and are not registered.
         dest5 = out / "tcl-hash"
         cmd5 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest5)]
         for u in HASH_UNITS:
             cmd5 += ["--single", u]
-        cmd5 += ["--clients", "1", "--tags", "-resp3"]
+        cmd5 += ["--clients", "1", "--tags", "-resp3",
+                 "--skipfile", str(VER / "hash-skipfile.txt")]
         with (out / "driver-hash.log").open("wb") as o:
             subprocess.run(cmd5, env=env, stdout=o, stderr=subprocess.STDOUT)
         raw5 = dest5 / "raw.log"
