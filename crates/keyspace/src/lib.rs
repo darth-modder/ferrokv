@@ -1,8 +1,8 @@
 #[cfg(all(test, not(feature = "snapshot-thread")))]
 mod default_view_tests;
 mod entry;
-pub mod lazyfree;
 pub mod hash;
+pub mod lazyfree;
 pub mod list;
 #[cfg(all(test, feature = "snapshot-thread"))]
 mod list_snapshot_tests;

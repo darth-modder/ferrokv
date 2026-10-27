@@ -24,9 +24,14 @@ const OPCODE_SELECTDB: u8 = 254;
 const OPCODE_EOF: u8 = 255;
 const TYPE_STRING: u8 = 0;
 const TYPE_LIST: u8 = 1;
+const TYPE_HASH: u8 = 4;
+const TYPE_HASH_ZIPMAP: u8 = 9;
 const TYPE_LIST_ZIPLIST: u8 = 10;
+const TYPE_HASH_ZIPLIST: u8 = 13;
 const TYPE_LIST_QUICKLIST: u8 = 14;
+const TYPE_HASH_LISTPACK: u8 = 16;
 const TYPE_LIST_QUICKLIST_2: u8 = 18;
+const TYPE_HASH_2: u8 = 22;
 
 // port of valkey-9.1.2 rdb.h:RDB_VERSION and the foreign range
 const RDB_VERSION: u32 = 80;
@@ -63,6 +68,8 @@ pub(super) enum Loaded {
     Str(Vec<u8>),
     /// A list object, in the encoding `listTypeTryConversion(LIST_CONV_AUTO)` leaves it.
     List(keyspace::OwnedObject),
+    /// A hash object, listpack or hashtable.
+    Hash(keyspace::OwnedObject),
     /// An empty collection (`goto emptykey`): the key is skipped, not an error.
     Skip,
 }
@@ -174,9 +181,54 @@ fn load_object<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadEr
         TYPE_LIST | TYPE_LIST_ZIPLIST | TYPE_LIST_QUICKLIST | TYPE_LIST_QUICKLIST_2 => {
             load_list(code, input)
         }
+        TYPE_HASH | TYPE_HASH_LISTPACK | TYPE_HASH_ZIPMAP | TYPE_HASH_ZIPLIST => {
+            load_hash(code, input)
+        }
+        // port of valkey-9.1.2 rdb.c:rdbReportReadError ("Unknown RDB encoding
+        // type %d"): HASH_2 (volatile fields) is refused until step 4 lands it.
+        TYPE_HASH_2 => Err(LoadError::Failed(format!(
+            "Unknown RDB encoding type {code}"
+        ))),
         other => Err(LoadError::Failed(format!(
             "RDB type {other} cannot be loaded by this build yet"
         ))),
+    }
+}
+
+// port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_HASH, RDB_TYPE_HASH_LISTPACK,
+// RDB_TYPE_HASH_ZIPMAP, RDB_TYPE_HASH_ZIPLIST)
+fn load_hash<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadError> {
+    let corrupt = |what: &str| LoadError::Failed(what.to_string());
+    if code == TYPE_HASH_ZIPMAP || code == TYPE_HASH_ZIPLIST || code == TYPE_HASH_LISTPACK {
+        // The whole hash is one blob (a string): validated and converted.
+        let blob = input.string()?;
+        let loaded = if code == TYPE_HASH_ZIPMAP {
+            keyspace::hash::hash_from_zipmap_bytes(&blob)
+        } else if code == TYPE_HASH_ZIPLIST {
+            keyspace::hash::hash_from_ziplist_bytes(&blob)
+        } else {
+            keyspace::hash::hash_from_listpack_bytes(&blob)
+        };
+        return match loaded {
+            Ok(Some(object)) => Ok(Loaded::Hash(object)),
+            Ok(None) => Ok(Loaded::Skip),
+            Err(message) => Err(corrupt(message)),
+        };
+    }
+    // `rdbLoadLen(rdb, NULL)`: an encoded length is read as its 6-bit value.
+    let len = input.len()?.0;
+    if len == 0 {
+        return Ok(Loaded::Skip);
+    }
+    let mut builder = keyspace::hash::HashBuilder::new(len);
+    for _ in 0..len {
+        let field = input.string()?;
+        let value = input.string()?;
+        builder.push(field, value).map_err(corrupt)?;
+    }
+    match builder.finish().map_err(corrupt)? {
+        Some(object) => Ok(Loaded::Hash(object)),
+        None => Ok(Loaded::Skip),
     }
 }
 
@@ -452,7 +504,7 @@ impl Server {
                             Loaded::Str(bytes) => {
                                 db.set(&key, &bytes, expire);
                             }
-                            Loaded::List(object) => {
+                            Loaded::List(object) | Loaded::Hash(object) => {
                                 db.set_owned_object(&key, object, expire);
                             }
                             Loaded::Skip => unreachable!("skipped above"),

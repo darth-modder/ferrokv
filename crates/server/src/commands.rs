@@ -110,6 +110,7 @@ impl Server {
                 (b"snapshot-min-duty-pct".to_vec(), b"5".to_vec()),
                 (b"rdb-key-save-delay".to_vec(), b"0".to_vec()),
                 (b"hash-max-listpack-entries".to_vec(), b"512".to_vec()),
+                (b"hash-max-listpack-value".to_vec(), b"64".to_vec()),
                 (b"list-max-listpack-size".to_vec(), b"-2".to_vec()),
                 (b"list-compress-depth".to_vec(), b"0".to_vec()),
                 (b"save".to_vec(), Vec::new()),
@@ -810,7 +811,23 @@ impl Server {
             "blmove" => self.list_blmove(client, args),
             "brpoplpush" => self.list_brpoplpush(client, args),
             "blmpop" => self.list_blmpop(client, args),
-            "sadd" | "hset" => self.opaque(client.db, args, &name),
+            "sadd" => self.opaque(client.db, args, &name),
+            "hset" | "hmset" => self.hash_set(client.db, args, name.as_str()),
+            "hsetnx" => self.hash_setnx(client.db, args),
+            "hget" => self.hash_get(client.db, args),
+            "hmget" => self.hash_mget(client.db, args),
+            "hdel" => self.hash_del(client.db, args),
+            "hgetdel" => self.hash_getdel(client.db, args),
+            "hlen" => self.hash_len(client.db, args),
+            "hstrlen" => self.hash_strlen(client.db, args),
+            "hexists" => self.hash_exists(client.db, args),
+            "hkeys" => self.hash_keys(client.db, args),
+            "hvals" => self.hash_vals(client.db, args),
+            "hgetall" => self.hash_getall_cmd(client.db, args),
+            "hscan" => self.hash_scan(client.db, args),
+            "hrandfield" => self.hash_randfield(client.db, args),
+            "hincrby" => self.hash_incrby(client.db, args),
+            "hincrbyfloat" => self.hash_incrbyfloat(client.db, args),
             _ => unknown_command(args),
         };
         // port of valkey-9.1.2 server.c:call: a command that blocked its client is not counted
@@ -2888,6 +2905,9 @@ impl Server {
                     // made in floating point together with the object header.
                     if let Ok(Some(list)) = database.list_ref(&a[2]) {
                         size = list.memory_usage(size, samples);
+                    // port of valkey-9.1.2 object.c:objectComputeSize (OBJ_HASH)
+                    } else if let Ok(Some(hash)) = database.hash_ref(&a[2]) {
+                        size = hash.memory_usage(size, samples);
                     }
                     integer(size as i64)
                 }
@@ -3012,10 +3032,15 @@ impl Server {
         // a malformed string declares more bytes than the object body contains.
         let object_data = payload.as_slice();
         let mut loaded_object = None;
-        let (value, fixture_type) = if matches!(object_data.first(), Some(&1 | &10 | &14 | &18)) {
+        let (value, fixture_type) = if matches!(
+            object_data.first(),
+            Some(&1 | &10 | &14 | &18 | &4 | &9 | &13 | &16)
+        ) {
             // port of valkey-9.1.2 cluster.c:restoreCommand (rdbLoadObject)
             match rdb_load::load_dump_object(object_data) {
-                Ok(rdb_load::Loaded::List(object)) => loaded_object = Some(object),
+                Ok(rdb_load::Loaded::List(object)) | Ok(rdb_load::Loaded::Hash(object)) => {
+                    loaded_object = Some(object)
+                }
                 Err(rdb_load::LoadError::Failed(message)) => {
                     // port of valkey-9.1.2 rdb.c:rdbReportError (RESTORE context: logged at verbose)
                     self.log_verbose(&format!(
@@ -3614,7 +3639,7 @@ impl Server {
         }
     }
     // port of valkey-9.1.2 t_set.c:saddCommand
-    // port of valkey-9.1.2 t_hash.c:hsetCommand
+    // port of valkey-9.1.2 t_set.c:saddCommand
     pub(super) fn opaque(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
         // The list commands have their own handlers; unit tests reach them through here.
         #[cfg(test)]
@@ -3625,14 +3650,12 @@ impl Server {
             "lrange" if a.len() == 4 => return self.list_range(db, a),
             _ => {}
         }
-        if a.len() < 2
-            || (n == "sadd" && a.len() < 3)
-            || (n == "hset" && (a.len() < 4 || !a.len().is_multiple_of(2)))
-        {
+        debug_assert_eq!(n, "sadd");
+        if a.len() < 3 {
             return arity(n);
         }
         let _ = self.value_write(db, &a[1]);
-        // A key that holds a real object (a list) is of another type.
+        // A key that holds a real object (a hash) is of another type.
         if self
             .store
             .db(db)
@@ -3650,11 +3673,10 @@ impl Server {
         if old.is_none() {
             self.forget_native(db, &a[1]);
         }
-        let expected = if n == "sadd" { "set" } else { "hash" };
-        if old_kind.is_some_and(|kind| kind != expected) {
+        if old_kind.is_some_and(|kind| kind != "set") {
             return wrong();
         }
-        if n == "sadd" {
+        {
             let key = (db, a[1].clone());
             let initial = old
                 .as_deref()
@@ -3665,10 +3687,7 @@ impl Server {
             let NativeCollection::Set(members) = self
                 .native_collections
                 .entry(key)
-                .or_insert_with(|| NativeCollection::Set(initial))
-            else {
-                unreachable!("set type metadata matches native collection")
-            };
+                .or_insert_with(|| NativeCollection::Set(initial));
             let mut added = 0;
             for member in &a[2..] {
                 if members.insert(member.clone()) {
@@ -3682,39 +3701,9 @@ impl Server {
                     .db(db)
                     .unwrap()
                     .set_raw(&a[1], b"\0FKTYPE:native\0", expire);
-                self.fixture_types.insert((db, a[1].clone()), expected);
+                self.fixture_types.insert((db, a[1].clone()), "set");
                 self.propagate_with(|| a.to_vec());
             }
-            integer(added)
-        } else {
-            let key = (db, a[1].clone());
-            let mut initial = HashMap::new();
-            if let Some(old) = old.as_deref() {
-                for pair in decode_list(old).as_chunks::<2>().0 {
-                    initial.insert(pair[0].clone(), pair[1].clone());
-                }
-            }
-            let NativeCollection::Hash(fields) = self
-                .native_collections
-                .entry(key)
-                .or_insert_with(|| NativeCollection::Hash(initial))
-            else {
-                unreachable!("hash type metadata matches native collection")
-            };
-            let mut added = 0;
-            for pair in a[2..].as_chunks::<2>().0 {
-                if !fields.contains_key(&pair[0]) {
-                    added += 1;
-                }
-                fields.insert(pair[0].clone(), pair[1].clone());
-            }
-            let expire = self.store.db(db).unwrap().expire(&a[1]);
-            self.store
-                .db(db)
-                .unwrap()
-                .set_raw(&a[1], b"\0FKTYPE:native\0", expire);
-            self.fixture_types.insert((db, a[1].clone()), expected);
-            self.propagate_with(|| a.to_vec());
             integer(added)
         }
     }
@@ -4643,7 +4632,7 @@ mod lazy_expiry_tests {
         let mut server = Server::new();
         server.opaque(0, &args(&[b"LPUSH", b"l", b"a"]), "lpush");
         server.opaque(0, &args(&[b"SADD", b"s", b"a"]), "sadd");
-        server.opaque(0, &args(&[b"HSET", b"h", b"f", b"v"]), "hset");
+        server.hash_set(0, &args(&[b"HSET", b"h", b"f", b"v"]), "hset");
         assert_eq!(
             server.object(0, &args(&[b"OBJECT", b"REFCOUNT", b"l"])),
             integer(1)
@@ -5331,15 +5320,17 @@ mod lazy_expiry_tests {
                 "mset", "setex", "setnx", "msetnx", "rename", "copy", "restore",
             ] {
                 let mut server = Server::new();
-                let _ = server.opaque(
-                    0,
-                    &args(seed),
-                    match kind {
-                        "list" => "lpush",
-                        "set" => "sadd",
-                        _ => "hset",
-                    },
-                );
+                match kind {
+                    "list" => {
+                        let _ = server.opaque(0, &args(seed), "lpush");
+                    }
+                    "set" => {
+                        let _ = server.opaque(0, &args(seed), "sadd");
+                    }
+                    _ => {
+                        let _ = server.hash_set(0, &args(seed), "hset");
+                    }
+                };
                 match operation {
                     "mset" => {
                         server.mset(0, &args(&[b"MSET", b"k", b"value"]));
@@ -5445,11 +5436,11 @@ mod lazy_expiry_tests {
             integer(2)
         );
         assert_eq!(
-            s.opaque(0, &args(&[b"HSET", b"h", b"f", b"1"]), "hset"),
+            s.hash_set(0, &args(&[b"HSET", b"h", b"f", b"1"]), "hset"),
             integer(1)
         );
         assert_eq!(
-            s.opaque(0, &args(&[b"HSET", b"h", b"f", b"2"]), "hset"),
+            s.hash_set(0, &args(&[b"HSET", b"h", b"f", b"2"]), "hset"),
             integer(0)
         );
         // port of valkey-9.1.2 t_list.c:pushGenericCommand (reply is the new length)
@@ -5780,7 +5771,7 @@ mod lazy_expiry_tests {
                 "HSET",
                 vec!["HSET"],
                 Box::new(|s| {
-                    s.opaque(0, &args(&[b"HSET", b"k", b"f", b"v"]), "hset");
+                    s.hash_set(0, &args(&[b"HSET", b"k", b"f", b"v"]), "hset");
                 }),
             ),
         ];

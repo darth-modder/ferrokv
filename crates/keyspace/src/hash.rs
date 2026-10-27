@@ -385,13 +385,33 @@ impl<'a> HashRef<'a> {
         }
     }
 
+    /// The raw listpack of a listpack-encoded hash, for HRANDFIELD's random-pair
+    /// helpers (the server crate drives `lp_random_*` itself). `None` for tables.
+    pub fn table_listpack(&self) -> Option<*mut u8> {
+        match self.repr {
+            Repr::Listpack(p, _) => Some(p.as_ptr()),
+            Repr::Hashtable(..) => None,
+        }
+    }
+
+    /// The raw table of a hashtable-encoded hash, for HSCAN's cursor loop
+    /// (the server crate drives `hashtable_scan` itself). `None` for listpacks.
+    pub fn table_ptr(&self) -> Option<*mut ht::Hashtable> {
+        match self.repr {
+            Repr::Hashtable(p, _) => Some(p.as_ptr() as *mut ht::Hashtable),
+            Repr::Listpack(..) => None,
+        }
+    }
+
     // port of valkey-9.1.2 t_hash.c:hashTypeLength
     pub fn len(&self) -> usize {
         match self.repr {
             // SAFETY: a live listpack of even length.
             Repr::Listpack(p, _) => unsafe { lp::lp_length(p.as_ptr()) / 2 },
             // SAFETY: a live table.
-            Repr::Hashtable(p, _) => unsafe { ht::hashtable_size(p.as_ptr() as *mut ht::Hashtable) },
+            Repr::Hashtable(p, _) => unsafe {
+                ht::hashtable_size(p.as_ptr() as *mut ht::Hashtable)
+            },
         }
     }
 
@@ -448,7 +468,9 @@ impl<'a> HashRef<'a> {
                     if !ht::hashtable_find(ht, key.as_ptr(), Some(&mut found)) {
                         return None;
                     }
-                    Some(HashValue::Str(ent::entry_get_value_bytes(found as *const Entry)))
+                    Some(HashValue::Str(ent::entry_get_value_bytes(
+                        found as *const Entry,
+                    )))
                 }
             }
         }
@@ -534,8 +556,8 @@ impl<'a> HashRef<'a> {
                     ht::hashtable_cleanup_iterator(it_p);
                     if samples > 0 {
                         asize = (asize as f64
-                            + elesize as f64 / samples as f64
-                                * ht::hashtable_size(ht) as f64) as usize;
+                            + elesize as f64 / samples as f64 * ht::hashtable_size(ht) as f64)
+                            as usize;
                     }
                     asize
                 }
@@ -608,6 +630,30 @@ impl<'a> HashWrite<'a> {
         self.w.value().as_ptr() as *mut ht::Hashtable
     }
 
+    /// Whether `field` exists.
+    pub fn exists(&self, field: &[u8]) -> bool {
+        self.as_ref().exists(field)
+    }
+
+    /// Pauses the table's auto-shrink across a multi-delete loop (no-op for
+    /// listpacks). The caller resumes it unless the key was emptied.
+    pub fn pause_auto_shrink(&mut self) {
+        if self.w.enc() == Encoding::Hashtable {
+            self.w.assert_writable();
+            // SAFETY: the write handle owns a live table for the call.
+            unsafe { ht::hashtable_pause_auto_shrink(self.ht()) };
+        }
+    }
+
+    /// Resumes the table's auto-shrink (no-op for listpacks).
+    pub fn resume_auto_shrink(&mut self) {
+        if self.w.enc() == Encoding::Hashtable {
+            self.w.assert_writable();
+            // SAFETY: the write handle owns a live table for the call.
+            unsafe { ht::hashtable_resume_auto_shrink(self.ht()) };
+        }
+    }
+
     // port of valkey-9.1.2 t_hash.c:hashTypeTryConversion
     /// `hashTypeTryConversion(o, argv, start, end)`: converts the listpack to a
     /// hashtable when the new fields would exceed the listpack limits. Only
@@ -663,7 +709,11 @@ impl<'a> HashWrite<'a> {
                 let vptr = lp::lp_next(zl, fptr);
                 assert!(!vptr.is_null(), "listpack hash holds field/value pairs");
                 let (field, value) = (lp::lp_value(fptr), lp::lp_value(vptr));
-                let entry = ent::entry_create(&lp_value_bytes(&field), &lp_value_bytes(&value), ent::EXPIRY_NONE);
+                let entry = ent::entry_create(
+                    &lp_value_bytes(&field),
+                    &lp_value_bytes(&value),
+                    ent::EXPIRY_NONE,
+                );
                 if !ht::hashtable_add(table, entry as *mut c_void) {
                     ent::entry_free(entry);
                     ht::hashtable_release(table);
@@ -730,7 +780,12 @@ impl<'a> HashWrite<'a> {
             let key = tmp_key(field);
             let mut pos = ht::HashtablePosition::default();
             let mut existing: *mut c_void = ptr::null_mut();
-            if ht::hashtable_find_position_for_insert(ht, key.as_ptr(), &mut pos, Some(&mut existing)) {
+            if ht::hashtable_find_position_for_insert(
+                ht,
+                key.as_ptr(),
+                &mut pos,
+                Some(&mut existing),
+            ) {
                 let entry = ent::entry_create(field, value, ent::EXPIRY_NONE);
                 ht::hashtable_insert_at_position(ht, entry as *mut c_void, &pos);
                 entries_bytes_add(ht, ent::entry_mem_usage(entry as *const Entry) as i64);
@@ -740,8 +795,11 @@ impl<'a> HashWrite<'a> {
                 let old_usage = ent::entry_mem_usage(old as *const Entry);
                 let new_entry = ent::entry_update(old, Some(value), ent::EXPIRY_NONE);
                 if new_entry as *mut c_void != existing {
-                    let replaced =
-                        ht::hashtable_replace_reallocated_entry(ht, existing, new_entry as *mut c_void);
+                    let replaced = ht::hashtable_replace_reallocated_entry(
+                        ht,
+                        existing,
+                        new_entry as *mut c_void,
+                    );
                     assert!(replaced, "entry taken from its own table slot");
                 }
                 entries_bytes_add(
@@ -785,10 +843,7 @@ impl<'a> HashWrite<'a> {
                     if !ht::hashtable_pop(ht, key.as_ptr(), Some(&mut popped)) {
                         return false;
                     }
-                    entries_bytes_add(
-                        ht,
-                        -(ent::entry_mem_usage(popped as *const Entry) as i64),
-                    );
+                    entries_bytes_add(ht, -(ent::entry_mem_usage(popped as *const Entry) as i64));
                     ent::entry_free(popped as *mut Entry);
                     true
                 }
@@ -1373,5 +1428,274 @@ pub fn hash_from_ziplist_bytes(data: &[u8]) -> LoadResult {
             Encoding::Listpack,
             NonNull::new(zl).expect("built listpack is non-null"),
         )))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// RDB type 4 streaming loader (port of valkey-9.1.2 rdb.c:rdbLoadObject, HASH arm)
+// ---------------------------------------------------------------------------------------
+
+/// A hash under construction by the RDB loader: the key does not exist yet, so
+/// there is no Db, no expiry and no snapshot rule. Mirrors the C load loop,
+/// including the mid-load conversion and both duplicate-field errors.
+pub struct HashBuilder {
+    lp: *mut u8,
+    table: *mut ht::Hashtable,
+    dups: std::collections::HashSet<Vec<u8>>,
+    len: usize,
+}
+
+impl HashBuilder {
+    /// Starts the load of `len` pairs: a table right away when the count
+    /// exceeds the listpack limit (with a capped presize: the length is
+    /// untrusted), else a listpack with a duplicate-search set.
+    pub fn new(len: u64) -> Self {
+        ensure_registered();
+        let want = len.min(u64::MAX);
+        if want > max_listpack_entries() as u64 {
+            // SAFETY: a fresh table of the hash type, owned by us.
+            let table = unsafe {
+                let table = ht::hashtable_create(hash_table_type());
+                if table.is_null() {
+                    std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>());
+                }
+                // Cap the presize: `len` is untrusted, and the table grows
+                // incrementally as pairs arrive.
+                ht::hashtable_expand(table, (want.min(1 << 20)) as usize);
+                table
+            };
+            Self {
+                lp: ptr::null_mut(),
+                table,
+                dups: std::collections::HashSet::new(),
+                len: 0,
+            }
+        } else {
+            Self {
+                lp: lp::lp_new(0),
+                table: ptr::null_mut(),
+                dups: std::collections::HashSet::new(),
+                len: 0,
+            }
+        }
+    }
+
+    /// Adds one pair. Fails on duplicates (`"Duplicate hash fields"`) and on
+    /// allocation failure.
+    pub fn push(&mut self, field: Vec<u8>, value: Vec<u8>) -> Result<(), &'static str> {
+        if !self.table.is_null() {
+            // SAFETY: `self.table` is a live table owned by us.
+            unsafe {
+                let entry = ent::entry_create(&field, &value, ent::EXPIRY_NONE);
+                if !ht::hashtable_add(self.table, entry as *mut c_void) {
+                    ent::entry_free(entry);
+                    return Err("Duplicate hash fields");
+                }
+                entries_bytes_add(
+                    self.table,
+                    ent::entry_mem_usage(entry as *const Entry) as i64,
+                );
+            }
+            self.len += 1;
+            return Ok(());
+        }
+        // Listpack phase with a duplicate-search set (like C's dupSearchHashtable).
+        if !self.dups.insert(field.clone()) {
+            return Err("Duplicate hash fields");
+        }
+        // SAFETY: `self.lp` is a live listpack owned by us.
+        unsafe {
+            if field.len() > max_listpack_value()
+                || value.len() > max_listpack_value()
+                || !lp::lp_safe_to_add(self.lp, field.len() + value.len())
+            {
+                self.convert_to_table()?;
+                let entry = ent::entry_create(&field, &value, ent::EXPIRY_NONE);
+                if !ht::hashtable_add(self.table, entry as *mut c_void) {
+                    ent::entry_free(entry);
+                    return Err("Duplicate hash fields");
+                }
+                entries_bytes_add(
+                    self.table,
+                    ent::entry_mem_usage(entry as *const Entry) as i64,
+                );
+                self.len += 1;
+                return Ok(());
+            }
+            let mut zl = lp_append_pair(self.lp, &field, &value);
+            if zl.is_null() {
+                return Err("Out of memory loading a hash");
+            }
+            // `lp_append_pair` may move the block: keep the current pointer.
+            let _ = &mut zl;
+            self.lp = zl;
+            self.len += 1;
+            Ok(())
+        }
+    }
+
+    /// Mid-load conversion of the listpack (with its pairs) to a table.
+    fn convert_to_table(&mut self) -> Result<(), &'static str> {
+        // SAFETY: `self.lp` is a live listpack owned by us.
+        unsafe {
+            let table = ht::hashtable_create(hash_table_type());
+            if table.is_null() {
+                return Err("Out of memory loading a hash");
+            }
+            ht::hashtable_expand(table, self.len.max(1));
+            let mut total = 0u64;
+            let mut fptr = lp::lp_first(self.lp);
+            while !fptr.is_null() {
+                let vptr = lp::lp_next(self.lp, fptr);
+                let entry = ent::entry_create(
+                    &lp_value_bytes(&lp::lp_value(fptr)),
+                    &lp_value_bytes(&lp::lp_value(vptr)),
+                    ent::EXPIRY_NONE,
+                );
+                if !ht::hashtable_add(table, entry as *mut c_void) {
+                    ent::entry_free(entry);
+                    ht::hashtable_release(table);
+                    return Err("Duplicate hash fields");
+                }
+                total += ent::entry_mem_usage(entry as *const Entry) as u64;
+                fptr = lp::lp_next(self.lp, vptr);
+            }
+            *(ht::hashtable_metadata(table) as *mut u64) = total;
+            lp::lp_free(self.lp);
+            self.lp = ptr::null_mut();
+            self.table = table;
+            self.dups.clear();
+            Ok(())
+        }
+    }
+
+    /// Finishes the load: the ready object, or `None` for an empty key.
+    pub fn finish(mut self) -> LoadResult {
+        if !self.table.is_null() {
+            let table = std::mem::replace(&mut self.table, ptr::null_mut());
+            std::mem::forget(self);
+            // SAFETY: `table` is a live table owned by us.
+            return Ok(Some(unsafe {
+                OwnedObject::from_raw(
+                    ObjType::Hash,
+                    Encoding::Hashtable,
+                    NonNull::new(table as *mut u8).expect("built table is non-null"),
+                )
+            }));
+        }
+        let lp = std::mem::replace(&mut self.lp, ptr::null_mut());
+        std::mem::forget(self);
+        if lp.is_null() {
+            return Err("Out of memory loading a hash");
+        }
+        // SAFETY: `lp` is a live listpack owned by us.
+        unsafe {
+            if lp::lp_length(lp) == 0 {
+                lp::lp_free(lp);
+                return Ok(None);
+            }
+            Ok(Some(OwnedObject::from_raw(
+                ObjType::Hash,
+                Encoding::Listpack,
+                NonNull::new(lp).expect("built listpack is non-null"),
+            )))
+        }
+    }
+}
+
+impl Drop for HashBuilder {
+    fn drop(&mut self) {
+        // SAFETY: partial state owned by us (a forgotten builder skips this).
+        unsafe {
+            if !self.table.is_null() {
+                ht::hashtable_release(self.table);
+            }
+            if !self.lp.is_null() {
+                lp::lp_free(self.lp);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Cursor scan pages and random sampling (HSCAN, HRANDFIELD listpack paths)
+// ---------------------------------------------------------------------------------------
+
+impl<'a> HashRef<'a> {
+    /// One `hashtable_scan` page: the next cursor and every emitted field/value
+    /// pair of this page (copies, integers as decimal text). Reads only.
+    /// `None` for listpack hashes (the caller replies with the whole hash).
+    ///
+    /// The server filters by MATCH after this returns and counts every emitted
+    /// pair toward COUNT first, like `hashtableScanCallback` does.
+    pub fn scan_page(&self, cursor: usize) -> Option<(u64, Vec<(Vec<u8>, Vec<u8>)>)> {
+        let table = self.table_ptr()?;
+        // SAFETY: a live table, unmutated for the call.
+        unsafe {
+            struct Ctx {
+                out: Vec<(Vec<u8>, Vec<u8>)>,
+            }
+            fn cb(privdata: *mut c_void, entry: *mut c_void) {
+                // SAFETY: privdata is the live Ctx; entry is a live hash entry.
+                unsafe {
+                    let ctx = &mut *(privdata as *mut Ctx);
+                    let e = entry as *const Entry;
+                    ctx.out.push((
+                        ent::entry_get_field_bytes(e).to_vec(),
+                        ent::entry_get_value_bytes(e).to_vec(),
+                    ));
+                }
+            }
+            let mut ctx = Ctx { out: Vec::new() };
+            let next = ht::hashtable_scan(table, cursor, cb, &mut ctx as *mut Ctx as *mut c_void);
+            Some((next as u64, ctx.out))
+        }
+    }
+
+    /// `count` unique random pairs from a listpack hash (`lpRandomPairsUnique`).
+    /// `None` for hashtable hashes.
+    pub fn random_pairs_unique(&self, count: usize) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        let zl = self.table_listpack()?;
+        // SAFETY: a live non-empty listpack of pairs; draws use the shared
+        // sampling RNG (exact streams are not comparable with C, only the
+        // sampling properties are).
+        unsafe {
+            let mut keys = vec![ListpackEntry::default(); count];
+            let mut vals = vec![ListpackEntry::default(); count];
+            let got = lp::lp_random_pairs_unique(
+                zl,
+                count as u32,
+                &mut keys,
+                Some(&mut vals),
+                &mut || ht::hashtable_random_u32(),
+            );
+            Some(
+                keys[..got as usize]
+                    .iter()
+                    .zip(vals[..got as usize].iter())
+                    .map(|(f, v)| (listpack_entry_bytes(f), listpack_entry_bytes(v)))
+                    .collect(),
+            )
+        }
+    }
+
+    /// `count` random pairs with replacement from a listpack hash
+    /// (`lpRandomPairs`). `None` for hashtable hashes.
+    pub fn random_pairs_repeat(&self, count: usize) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        let zl = self.table_listpack()?;
+        // SAFETY: as above.
+        unsafe {
+            let mut keys = vec![ListpackEntry::default(); count];
+            let mut vals = vec![ListpackEntry::default(); count];
+            lp::lp_random_pairs(zl, count as u32, &mut keys, Some(&mut vals), &mut || {
+                ht::hashtable_random_u32()
+            });
+            Some(
+                keys.iter()
+                    .zip(vals.iter())
+                    .map(|(f, v)| (listpack_entry_bytes(f), listpack_entry_bytes(v)))
+                    .collect(),
+            )
+        }
     }
 }

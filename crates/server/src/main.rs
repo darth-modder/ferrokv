@@ -12,6 +12,7 @@ mod commands;
 mod config;
 mod digest;
 mod expiry;
+mod hash_cmds;
 mod info;
 mod list_cmds;
 mod network;
@@ -92,7 +93,6 @@ struct CommandStats {
 #[derive(Clone)]
 enum NativeCollection {
     Set(HashSet<Vec<u8>>),
-    Hash(HashMap<Vec<u8>, Vec<u8>>),
 }
 struct Server {
     store: KvStore,
@@ -1147,7 +1147,7 @@ mod tests {
             integer(1)
         );
         assert_eq!(
-            server.opaque(
+            server.hash_set(
                 0,
                 &args(&[b"HSET", b"fields", b"a", b"1", b"a", b"2", b"b", b"3"]),
                 "hset"
@@ -1159,7 +1159,7 @@ mod tests {
             integer(0)
         );
         assert_eq!(
-            server.opaque(0, &args(&[b"HSET", b"fields", b"a", b"updated"]), "hset"),
+            server.hash_set(0, &args(&[b"HSET", b"fields", b"a", b"updated"]), "hset"),
             integer(0)
         );
     }
@@ -1187,7 +1187,7 @@ mod tests {
             arity("lpush")
         );
         assert_eq!(
-            server.opaque(0, &args(&[b"HSET", b"hash", b"field"]), "hset"),
+            server.hash_set(0, &args(&[b"HSET", b"hash", b"field"]), "hset"),
             arity("hset")
         );
         assert_eq!(
@@ -1236,7 +1236,7 @@ mod tests {
             server.opaque(0, &args(&[b"LPUSH", b"members", b"x"]), "lpush"),
             wrong()
         );
-        server.opaque(0, &args(&[b"HSET", b"fields", b"a", b"1"]), "hset");
+        server.hash_set(0, &args(&[b"HSET", b"fields", b"a", b"1"]), "hset");
         assert_eq!(
             server.opaque(0, &args(&[b"SADD", b"fields", b"x"]), "sadd"),
             wrong()

@@ -569,7 +569,8 @@ fn entry_set_value_sds(e: *mut Entry, value: *mut u8) {
 }
 
 // port of valkey-9.1.2 sds.c:sdsnewlen
-fn sds_newlen(init: &[u8]) -> *mut u8 {    let mut typ = sds_req_type(init.len());
+fn sds_newlen(init: &[u8]) -> *mut u8 {
+    let mut typ = sds_req_type(init.len());
     if typ == SDS_TYPE_5 && init.is_empty() {
         typ = SDS_TYPE_8;
     }
@@ -611,7 +612,10 @@ pub unsafe fn sds_free_tmp(s: *mut u8) {
         }
         let base = sds_alloc_ptr(s);
         let req = sds_req_size(sds_len(s), sds_type(s));
-        entry_free_block(base as *mut u8, entry_usable_size(base as *mut u8, request_size(req)));
+        entry_free_block(
+            base as *mut u8,
+            entry_usable_size(base as *mut u8, request_size(req)),
+        );
     }
 }
 

@@ -259,6 +259,12 @@ const DEFS: &[Def] = &[
         immutable: false,
     },
     Def {
+        name: "hash-max-listpack-value",
+        alias: Some("hash-max-ziplist-value"),
+        kind: Kind::Int(0, i64::MAX),
+        immutable: false,
+    },
+    Def {
         name: "list-max-listpack-size",
         alias: Some("list-max-ziplist-size"),
         kind: Kind::Int(i32::MIN as i64, i32::MAX as i64),
@@ -580,6 +586,22 @@ impl Server {
             .and_then(|v| i64v(v))
         {
             self.snapshot_min_duty_pct = pct as u64;
+        }
+        // port of valkey-9.1.2 config.c:standardConfig (hash limits are plain ints
+        // read when a hash is created or converted): they apply to new hashes only.
+        if let Some(entries) = self
+            .config
+            .get(b"hash-max-listpack-entries".as_slice())
+            .and_then(|v| i64v(v))
+        {
+            keyspace::hash::set_max_listpack_entries(entries);
+        }
+        if let Some(value) = self
+            .config
+            .get(b"hash-max-listpack-value".as_slice())
+            .and_then(|v| i64v(v))
+        {
+            keyspace::hash::set_max_listpack_value(value);
         }
         // port of valkey-9.1.2 config.c:standardConfig (list-max-listpack-size and
         // list-compress-depth are plain ints read when a list is created or converted):

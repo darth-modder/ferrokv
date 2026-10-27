@@ -138,8 +138,8 @@ mod tests {
     // "\x02\x03foo\x03\x00bar\x05hello\x05\x00world\xff" (zipmap.c header comment).
     fn sample() -> Vec<u8> {
         vec![
-            0x02, 0x03, b'f', b'o', b'o', 0x03, 0x00, b'b', b'a', b'r', 0x05, b'h', b'e',
-            b'l', b'l', b'o', 0x05, 0x00, b'w', b'o', b'r', b'l', b'd', 0xff,
+            0x02, 0x03, b'f', b'o', b'o', 0x03, 0x00, b'b', b'a', b'r', 0x05, b'h', b'e', b'l',
+            b'l', b'o', 0x05, 0x00, b'w', b'o', b'r', b'l', b'd', 0xff,
         ]
     }
 
