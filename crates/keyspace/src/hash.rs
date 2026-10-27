@@ -1658,7 +1658,10 @@ impl<'a> HashRef<'a> {
         let zl = self.table_listpack()?;
         // SAFETY: a live non-empty listpack of pairs; draws use the shared
         // sampling RNG (exact streams are not comparable with C, only the
-        // sampling properties are).
+        // sampling properties are). `lpNextRandom` divides by `RAND_MAX`, so
+        // the draw is masked to C `rand()`'s `0..=RAND_MAX` range first: a
+        // full-range `u32` would push the quotient past 1.0 and skip to the
+        // end of the listpack (`lpRandomPairsUnique` returning short).
         unsafe {
             let mut keys = vec![ListpackEntry::default(); count];
             let mut vals = vec![ListpackEntry::default(); count];
@@ -1667,7 +1670,7 @@ impl<'a> HashRef<'a> {
                 count as u32,
                 &mut keys,
                 Some(&mut vals),
-                &mut || ht::hashtable_random_u32(),
+                &mut || ht::hashtable_random_u32() & lp::RAND_MAX,
             );
             Some(
                 keys[..got as usize]

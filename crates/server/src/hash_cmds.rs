@@ -706,8 +706,16 @@ impl Server {
                     return err(b"ERR value is not an integer or out of range");
                 }
             };
+            // port of valkey-9.1.2 t_hash.c:hrandfieldCommand
+            // (`getRangeLongFromObjectOrReply` with `-LONG_MAX..LONG_MAX`):
+            // LONG_MIN parses but is out of range.
             if l < -i64::MAX || l > i64::MAX {
-                return err(b"ERR value is not an integer or out of range");
+                return err(format!(
+                    "ERR value is out of range, value must between {} and {}",
+                    -i64::MAX,
+                    i64::MAX
+                )
+                .as_bytes());
             }
             if a.len() > 4 || (a.len() == 4 && !eq(&a[3], b"withvalues")) {
                 return syntax();
@@ -906,6 +914,50 @@ mod tests {
         assert_eq!(
             exec(&mut s, &mut c, "HSCAN s 0 FOO"),
             "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+        );
+    }
+
+    #[test]
+    fn hash_randfield_count_and_range() {
+        let mut s = Server::new();
+        let mut c = client();
+        assert_eq!(
+            exec(
+                &mut s,
+                &mut c,
+                "HSET h a 1 b 2 c 3 d 4 e 5 f 6 g 7 h 8 i 9 j 10"
+            ),
+            ":10\r\n"
+        );
+        // port of valkey-9.1.2 tests/unit/type/hash.tcl ("HRANDFIELD with
+        // <count> - listpack"): unique sampling of 8 of 10 returns 8 fields.
+        for _ in 0..20 {
+            let reply = exec(&mut s, &mut c, "HRANDFIELD h 8");
+            let fields: Vec<&str> = reply
+                .split("\r\n")
+                .skip(2)
+                .step_by(2)
+                .filter(|part| !part.is_empty() && !part.starts_with(['$', '*', ':']))
+                .collect();
+            assert_eq!(fields.len(), 8);
+        }
+        // port of valkey-9.1.2 t_hash.c:hrandfieldCommand (LONG_MIN parses but
+        // is out of the -LONG_MAX..LONG_MAX range).
+        assert_eq!(
+            exec(&mut s, &mut c, "HRANDFIELD h -9223372036854775808"),
+            "-ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807\r\n"
+        );
+        assert_eq!(
+            exec(
+                &mut s,
+                &mut c,
+                "HRANDFIELD h -9223372036854775808 withvalues"
+            ),
+            "-ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HRANDFIELD h x"),
+            "-ERR value is not an integer or out of range\r\n"
         );
     }
 
