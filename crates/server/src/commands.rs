@@ -52,6 +52,7 @@ impl Server {
             hits: 0,
             misses: 0,
             expired_keys: 0,
+            expired_fields: 0,
             stats: HashMap::default(),
             error_stats: HashMap::new(),
             propagated: Vec::new(),
@@ -380,6 +381,7 @@ impl Server {
             hits: self.hits,
             misses: self.misses,
             expired_keys: self.expired_keys,
+            expired_fields: self.expired_fields,
             stats: std::mem::take(&mut self.stats),
             error_stats: std::mem::take(&mut self.error_stats),
         }
@@ -391,6 +393,7 @@ impl Server {
         self.hits = saved.hits;
         self.misses = saved.misses;
         self.expired_keys = saved.expired_keys;
+        self.expired_fields = saved.expired_fields;
         self.stats = saved.stats;
         self.error_stats = saved.error_stats;
     }

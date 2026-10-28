@@ -80,6 +80,7 @@ struct SavedStats {
     hits: u64,
     misses: u64,
     expired_keys: u64,
+    expired_fields: u64,
     stats: HashMap<&'static str, CommandStats, command_table::NameBuildHasher>,
     error_stats: HashMap<Vec<u8>, u64>,
 }
@@ -108,6 +109,7 @@ struct Server {
     hits: u64,
     misses: u64,
     expired_keys: u64,
+    expired_fields: u64,
     stats: HashMap<&'static str, CommandStats, command_table::NameBuildHasher>,
     error_stats: HashMap<Vec<u8>, u64>,
     propagated: Vec<Vec<Vec<u8>>>,

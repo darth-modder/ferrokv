@@ -10,7 +10,10 @@
 use super::config::NOTIFY_HASH;
 use super::notify::Event;
 use super::*;
-use keyspace::hash::{HashLookup, HashRef, HashValue, HashWrite, HashWriteLookup};
+use keyspace::hash::{
+    ExpireFlag, HashLookup, HashRef, HashValue, HashWrite, HashWriteLookup, PersistResult,
+    SetExpireResult, with_hash_now,
+};
 use rustc_apfloat::{Float, Round};
 
 const HSET: Event = (NOTIFY_HASH, "hset");
@@ -82,7 +85,9 @@ impl Server {
         let (now, loading) = (self.now_ms, self.loading);
         let database = self.store.db(db).unwrap();
         let mut result = None;
-        let state = match database
+        // port of valkey-9.1.2 t_hash.c (validateEntry reads `commandTimeSnapshot`):
+        // field-expiry checks see this command's time.
+        let state = with_hash_now(now, || match database
             .lookup_hash_unless_due(key, touch, |t| !loading && expiry::is_due(t, now))
         {
             HashLookup::Hash(hash) => {
@@ -92,7 +97,7 @@ impl Server {
             HashLookup::Missing => 0,
             HashLookup::WrongType => 2,
             HashLookup::Due => 3,
-        };
+        });
         match state {
             1 => {
                 self.hits += u64::from(stats);
@@ -132,7 +137,7 @@ impl Server {
         let database = self.store.db(db).unwrap();
         let mut result = None;
         let mut f = Some(f);
-        let state = match database
+        let state = with_hash_now(now, || match database
             .lookup_hash_write_unless_due(key, |t| !loading && expiry::is_due(t, now))
         {
             HashWriteLookup::Hash(mut hash) => {
@@ -142,7 +147,7 @@ impl Server {
             HashWriteLookup::Missing => 0,
             HashWriteLookup::WrongType => 2,
             HashWriteLookup::Due => 3,
-        };
+        });
         match state {
             1 => Ok(result),
             2 => Err(()),
@@ -155,7 +160,7 @@ impl Server {
                     return Ok(None);
                 }
                 let mut hash = self.store.db(db).unwrap().hash_create(key);
-                let out = (f.take().expect("called once"))(&mut hash);
+                let out = with_hash_now(now, || (f.take().expect("called once"))(&mut hash));
                 drop(hash);
                 self.signal_key_as_ready(db, key);
                 self.notify_keyspace_event(NEW, key, db);
@@ -185,6 +190,28 @@ impl Server {
         }
     }
 
+} // end of the read/write-handle Server block
+
+// port of valkey-9.1.2 t_hash.c (the sync-path `hexpired`, NOTIFY_EXPIRED)
+const HEXPIRED: Event = (config::NOTIFY_EXPIRED, "hexpired");
+
+impl Server {
+    /// The tail every hash write shares (E3/E5): the DB volatile index follows
+    /// the hash's current tracking state (port of valkey-9.1.2
+    /// `dbUpdateObjectWithVolatileItemsTracking`), and overwritten expired
+    /// fields emit `hexpired` and count `stat_expiredfields` (NOTIFY_HASH in
+    /// the sync path, like t_hash.c:951-958).
+    fn hash_write_tail(&mut self, db: u32, key: &[u8], has_volatile: bool, expired: u64) {
+        self.store
+            .db(db)
+            .unwrap()
+            .update_volatile_tracking(key, has_volatile);
+        if expired > 0 {
+            self.expired_fields += expired;
+            self.notify_keyspace_event(HEXPIRED, key, db);
+        }
+    }
+
     // port of valkey-9.1.2 t_hash.c:hsetCommand (and the HMSET alias)
     pub(super) fn hash_set(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
         if a.len() % 2 == 1 {
@@ -196,16 +223,18 @@ impl Server {
             // port of valkey-9.1.2 t_hash.c:hashTypeTryConversion
             w.try_convert(&fields, &values);
             let mut created = 0;
+            let mut expired = 0u64;
             for (f, v) in fields.iter().zip(values.iter()) {
-                if w.set(f, v, keyspace::hash::EXPIRY_NONE, false).created {
-                    created += 1;
-                }
+                let out = w.set(f, v, keyspace::hash::EXPIRY_NONE, false);
+                created += usize::from(out.created);
+                expired += u64::from(out.expired_overwritten);
             }
-            (created, w.len())
+            (created, expired, w.has_volatile())
         });
         match created {
             Err(()) => wrong(),
-            Ok(Some((created, _))) => {
+            Ok(Some((created, expired, has_volatile))) => {
+                self.hash_write_tail(db, &a[1], has_volatile, expired);
                 self.hash_changed(db, &a[1], &[HSET], (a.len() - 2) as u64 / 2, || a.to_vec());
                 // port of valkey-9.1.2 t_hash.c:hsetCommand (HMSET replies +OK)
                 if n == "hmset" {
@@ -221,21 +250,30 @@ impl Server {
 
     // port of valkey-9.1.2 t_hash.c:hsetnxCommand
     pub(super) fn hash_setnx(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        let now = self.now_ms;
         let created = self.hash_write(db, &a[1], true, |w| {
-            if w.exists(&a[2]) {
-                return false;
+            // HSETNX on an expired field overwrites it: the lookup hides
+            // expiry (E1), so an expired field counts as absent, like C's
+            // `hashTypeExists` missing on an expired field.
+            if with_hash_now(now, || w.exists(&a[2])) {
+                return (false, 0u64, w.has_volatile());
             }
             // port of valkey-9.1.2 t_hash.c:hashTypeTryConversion (only new fields)
             w.try_convert(&[&a[2]], &[&a[3]]);
-            w.set(&a[2], &a[3], keyspace::hash::EXPIRY_NONE, false);
-            true
+            let out = w.set(&a[2], &a[3], keyspace::hash::EXPIRY_NONE, false);
+            (
+                out.created,
+                u64::from(out.expired_overwritten),
+                w.has_volatile(),
+            )
         });
         match created {
             Err(()) => wrong(),
-            Ok(Some(false)) => integer(0),
+            Ok(Some((false, _, _))) => integer(0),
             // Unreachable: `create` is true, and a missing key takes the set path.
             Ok(None) => integer(0),
-            Ok(Some(true)) => {
+            Ok(Some((true, expired, has_volatile))) => {
+                self.hash_write_tail(db, &a[1], has_volatile, expired);
                 self.hash_changed(db, &a[1], &[HSET], 1, || a.to_vec());
                 integer(1)
             }
@@ -288,16 +326,20 @@ impl Server {
         }
     }
 
-    // port of valkey-9.1.2 t_hash.c:hdelCommand (no expiry: no volatile tracking)
+    // port of valkey-9.1.2 t_hash.c:hdelCommand (E5: expired deletes report
+    // the lazy expiry; volatile tracking follows the hash)
     pub(super) fn hash_del(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         let deleted = self.hash_write(db, &a[1], false, |w| {
             // Auto-shrink stays paused across the loop (intermediate sizes
             // never shrink the table); resumed below unless the key is gone.
             w.pause_auto_shrink();
             let mut deleted = 0u64;
+            let mut expired = 0u64;
             for f in &a[2..] {
-                if w.delete(f).deleted {
+                let out = w.delete(f);
+                if out.deleted {
                     deleted += 1;
+                    expired += u64::from(out.expired_overwritten);
                     if w.is_empty() {
                         break;
                     }
@@ -307,16 +349,17 @@ impl Server {
             if !emptied {
                 w.resume_auto_shrink();
             }
-            (deleted, emptied)
+            (deleted, expired, emptied, w.has_volatile())
         });
         match deleted {
             Err(()) => wrong(),
             Ok(None) => integer(0),
-            Ok(Some((deleted, emptied))) => {
+            Ok(Some((deleted, expired, emptied, has_volatile))) => {
                 // port of valkey-9.1.2 t_hash.c:hdelCommand: signal, notify `hdel`
                 // and move dirty first; the `del` for an emptied key comes after,
                 // like C's `dbDelete` + `notifyKeyspaceEvent(del)` after `hdelCommand`
                 // emits `hdel`.
+                self.hash_write_tail(db, &a[1], has_volatile && !emptied, expired);
                 if deleted > 0 {
                     self.hash_changed(db, &a[1], &[HDEL], deleted, || a.to_vec());
                 }
@@ -331,7 +374,7 @@ impl Server {
         }
     }
 
-    // port of valkey-9.1.2 t_hash.c:hgetdelCommand (9.1; no expiry)
+    // port of valkey-9.1.2 t_hash.c:hgetdelCommand (9.1; E5: expiry-aware)
     pub(super) fn hash_getdel(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() < 4 || !eq(&a[2], b"fields") {
             return syntax();
@@ -352,6 +395,7 @@ impl Server {
             let mut out = Vec::new();
             array_header(&mut out, num_fields as usize);
             let mut deleted = 0u64;
+            let mut expired = 0u64;
             // C looks each field up before deleting it; fields after the key
             // emptied reply null.
             let mut alive = true;
@@ -361,8 +405,10 @@ impl Server {
                         Some(v) => value_into(&mut out, v),
                         None => out.extend_from_slice(b"$-1\r\n"),
                     }
-                    if w.delete(f).deleted {
+                    let d = w.delete(f);
+                    if d.deleted {
                         deleted += 1;
+                        expired += u64::from(d.expired_overwritten);
                         alive = !w.is_empty();
                     }
                 } else {
@@ -372,7 +418,7 @@ impl Server {
             if alive {
                 w.resume_auto_shrink();
             }
-            (out, deleted, !alive)
+            (out, deleted, expired, !alive, w.has_volatile())
         });
         match got {
             Err(()) => wrong(),
@@ -384,8 +430,9 @@ impl Server {
                 }
                 out
             }
-            Ok(Some((out, deleted, emptied))) => {
+            Ok(Some((out, deleted, expired, emptied, has_volatile))) => {
                 // As in `hash_del`: `hdel` before the `del` of an emptied key.
+                self.hash_write_tail(db, &a[1], has_volatile && !emptied, expired);
                 if deleted > 0 {
                     self.hash_changed(db, &a[1], &[HDEL], deleted, || a.to_vec());
                 }
@@ -469,8 +516,11 @@ impl Server {
 }
 
 impl Server {
-    // port of valkey-9.1.2 t_hash.c:hincrbyCommand (no expiry: EXPIRY_NONE
-    // throughout, propagation stays the original HINCRBY)
+    // port of valkey-9.1.2 t_hash.c:hincrbyCommand (E5: overwriting an expired
+    // field clears its expiry and reports the lazy expiry; propagation stays
+    // the original HINCRBY when the field had no expiry, and the HSET rewrite
+    // otherwise — here the HINCRBY form is kept and the field expiry is gone,
+    // like C's inline `hexpire` path at t_hash.c:1044)
     pub(super) fn hash_incrby(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         let incr = match long(&a[3]) {
             Ok(n) => n,
@@ -493,8 +543,13 @@ impl Server {
                 return Ok(None);
             }
             let new = old + incr;
-            w.set(&a[2], new.to_string().as_bytes(), keyspace::hash::EXPIRY_NONE, false);
-            Ok(Some(new))
+            let out = w.set(
+                &a[2],
+                new.to_string().as_bytes(),
+                keyspace::hash::EXPIRY_NONE,
+                false,
+            );
+            Ok(Some((new, out.expired_overwritten, w.has_volatile())))
         });
         match updated {
             Err(()) => wrong(),
@@ -502,14 +557,15 @@ impl Server {
             Ok(None) => wrong(),
             Ok(Some(Err(()))) => err(b"ERR hash value is not an integer"),
             Ok(Some(Ok(None))) => err(b"ERR increment or decrement would overflow"),
-            Ok(Some(Ok(Some(new)))) => {
+            Ok(Some(Ok(Some((new, expired, has_volatile))))) => {
+                self.hash_write_tail(db, &a[1], has_volatile, u64::from(expired));
                 self.hash_changed(db, &a[1], &[HINCRBY], 1, || a.to_vec());
                 integer(new)
             }
         }
     }
 
-    // port of valkey-9.1.2 t_hash.c:hincrbyfloatCommand (no expiry; the
+    // port of valkey-9.1.2 t_hash.c:hincrbyfloatCommand (E5: as above; the
     // propagation rewrite to HSET with the final value is unconditional)
     pub(super) fn hash_incrbyfloat(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         let incr = match parse_valkey_long_double(&a[3]) {
@@ -543,8 +599,8 @@ impl Server {
                 return Ok(None);
             }
             let text = format_long_double(new);
-            w.set(&a[2], text.as_bytes(), keyspace::hash::EXPIRY_NONE, false);
-            Ok(Some(text))
+            let out = w.set(&a[2], text.as_bytes(), keyspace::hash::EXPIRY_NONE, false);
+            Ok(Some((text, out.expired_overwritten, w.has_volatile())))
         });
         match updated {
             Err(()) => wrong(),
@@ -552,7 +608,8 @@ impl Server {
             Ok(None) => wrong(),
             Ok(Some(Err(()))) => err(b"ERR hash value is not a float"),
             Ok(Some(Ok(None))) => err(b"ERR increment would produce NaN or Infinity"),
-            Ok(Some(Ok(Some(text)))) => {
+            Ok(Some(Ok(Some((text, expired, has_volatile))))) => {
+                self.hash_write_tail(db, &a[1], has_volatile, u64::from(expired));
                 // port of valkey-9.1.2 t_hash.c:hincrbyfloatCommand: always
                 // replicate as HSET with the final value, so float formatting
                 // never diverges on replicas or after an AOF restart.

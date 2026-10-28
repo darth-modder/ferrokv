@@ -817,9 +817,10 @@ impl<'a> HashRef<'a> {
         self.get(field).map_or(0, |v| v.len())
     }
 
-    // port of valkey-9.1.2 t_hash.c:hashTypeRandomElement (no-expiry path)
-    /// A fair random field/value pair, or `None` on an empty hash. Reads never
-    /// reclaim (ADR-0009 E1): there is nothing expired to skip.
+    // port of valkey-9.1.2 t_hash.c:hashTypeRandomElement
+    /// A fair random field/value pair, or `None` on an empty hash. Expired
+    /// fields are skipped without deleting them (E1: reads never reclaim),
+    /// with C's 100-try retry budget.
     pub fn random_pair(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         match self.repr {
             Repr::Listpack(p, _) => {
@@ -845,15 +846,24 @@ impl<'a> HashRef<'a> {
                 // SAFETY: a live table.
                 unsafe {
                     let ht = p.as_ptr() as *mut ht::Hashtable;
-                    let mut found: *mut c_void = ptr::null_mut();
-                    if !ht::hashtable_fair_random_entry(ht, &mut found) {
-                        return None;
+                    // port of valkey-9.1.2 t_hash.c:hashTypeRandomElement: up
+                    // to 100 fair draws, skipping expired fields.
+                    for _ in 0..100 {
+                        let mut found: *mut c_void = ptr::null_mut();
+                        if !ht::hashtable_fair_random_entry(ht, &mut found) {
+                            return None;
+                        }
+                        let entry = found as *const Entry;
+                        let expiry = ent::entry_get_expiry(entry);
+                        if expiry != ent::EXPIRY_NONE && expiry <= hash_now() {
+                            continue;
+                        }
+                        return Some((
+                            ent::entry_get_field_bytes(entry).to_vec(),
+                            ent::entry_get_value_bytes(entry).to_vec(),
+                        ));
                     }
-                    let entry = found as *const Entry;
-                    Some((
-                        ent::entry_get_field_bytes(entry).to_vec(),
-                        ent::entry_get_value_bytes(entry).to_vec(),
-                    ))
+                    None
                 }
             }
         }
@@ -1711,6 +1721,17 @@ pub(crate) fn is_hash(ty: ObjType, enc: Encoding) -> bool {
     ty == ObjType::Hash && matches!(enc, Encoding::Listpack | Encoding::Hashtable)
 }
 
+/// Whether the value object is a hash that tracks field expiry (for the DB
+/// volatile index; port of valkey-9.1.2 t_hash.c:hashTypeHasVolatileFields on
+/// a whole object).
+pub(crate) fn object_has_volatile(ty: ObjType, enc: Encoding, value: NonNull<u8>) -> bool {
+    if !is_hash(ty, enc) || enc != Encoding::Hashtable {
+        return false;
+    }
+    // SAFETY: `value` is a live hashtable-encoded hash (caller contract).
+    unsafe { has_volatile_fields(value.as_ptr() as *mut ht::Hashtable) }
+}
+
 // ---------------------------------------------------------------------------------------
 // Pair iteration (HGETALL/HKEYS/HVALS, digests, COPY-free paths)
 // ---------------------------------------------------------------------------------------
@@ -2327,31 +2348,41 @@ impl Drop for HashBuilder {
 pub type ScanPage = (u64, Vec<(Vec<u8>, Vec<u8>)>);
 
 impl<'a> HashRef<'a> {
-    /// One `hashtable_scan` page: the next cursor and every emitted field/value
-    /// pair of this page (copies, integers as decimal text). Reads only.
+    /// One `hashtable_scan` page: the next cursor and every non-expired
+    /// field/value pair of this page (copies, integers as decimal text).
     /// `None` for listpack hashes (the caller replies with the whole hash).
     ///
     /// The server filters by MATCH after this returns and counts every emitted
-    /// pair toward COUNT first, like `hashtableScanCallback` does.
+    /// pair toward COUNT first, like `hashtableScanCallback` does. Expired
+    /// fields are hidden (E1), never reclaimed.
     pub fn scan_page(&self, cursor: usize) -> Option<ScanPage> {
         let table = self.table_ptr()?;
         // SAFETY: a live table, unmutated for the call.
         unsafe {
+            let now = hash_now();
             struct Ctx {
                 out: Vec<(Vec<u8>, Vec<u8>)>,
+                now: i64,
             }
             fn cb(privdata: *mut c_void, entry: *mut c_void) {
                 // SAFETY: privdata is the live Ctx; entry is a live hash entry.
                 unsafe {
                     let ctx = &mut *(privdata as *mut Ctx);
                     let e = entry as *const Entry;
+                    let expiry = ent::entry_get_expiry(e);
+                    if expiry != ent::EXPIRY_NONE && expiry <= ctx.now {
+                        return;
+                    }
                     ctx.out.push((
                         ent::entry_get_field_bytes(e).to_vec(),
                         ent::entry_get_value_bytes(e).to_vec(),
                     ));
                 }
             }
-            let mut ctx = Ctx { out: Vec::new() };
+            let mut ctx = Ctx {
+                out: Vec::new(),
+                now,
+            };
             let next = ht::hashtable_scan(table, cursor, cb, &mut ctx as *mut Ctx as *mut c_void);
             Some((next as u64, ctx.out))
         }

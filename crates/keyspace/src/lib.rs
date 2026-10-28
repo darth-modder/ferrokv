@@ -290,6 +290,10 @@ pub struct Db {
     db_index: u32,
     keys: HashTable,
     expires: HashTable,
+    /// Keys whose hash tracks field expiry (port of valkey-9.1.2
+    /// `serverDb.keys_with_volatile_items`). Keyed by key bytes (no pointer
+    /// re-pointing is needed on the clone-path swap, unlike C's robj index).
+    volatile_keys: std::collections::HashSet<Vec<u8>>,
     epoch: u32,
     snapshot: Option<Snapshot>,
     #[cfg(feature = "snapshot-thread")]
@@ -325,6 +329,7 @@ impl Db {
             db_index,
             keys: HashTable::new(),
             expires: HashTable::new(),
+            volatile_keys: std::collections::HashSet::new(),
             epoch: 0,
             snapshot: None,
             #[cfg(feature = "snapshot-thread")]
@@ -353,6 +358,49 @@ impl Db {
     }
     pub fn expire_count(&self) -> usize {
         self.expires.len()
+    }
+    // port of valkey-9.1.2 db.c:dbTrackKeyWithVolatileItems
+    /// Records that `key` holds a value with volatile (expiring sub-)items.
+    pub fn track_key_with_volatile_items(&mut self, key: &[u8]) {
+        self.volatile_keys.insert(key.to_vec());
+    }
+    // port of valkey-9.1.2 db.c:dbUntrackKeyWithVolatileItems
+    /// Records that `key` no longer holds volatile items (or is gone).
+    pub fn untrack_key_with_volatile_items(&mut self, key: &[u8]) {
+        self.volatile_keys.remove(key);
+    }
+    // port of valkey-9.1.2 db.c:dbUpdateObjectWithVolatileItemsTracking
+    /// Syncs the volatile index with the hash's current tracking state after a
+    /// write (every transition in the E3 list ends here). The index is keyed
+    /// by key bytes, so the clone-path swap needs no re-pointing (unlike C's
+    /// robj index at db.c:346-359): the key is unchanged by the swap.
+    pub fn update_volatile_tracking(&mut self, key: &[u8], has: bool) {
+        if has {
+            self.volatile_keys.insert(key.to_vec());
+        } else {
+            self.volatile_keys.remove(key);
+        }
+    }
+    /// The number of keys with volatile items (`INFO keyspace`
+    /// `keys_with_volatile_items`).
+    pub fn volatile_count(&self) -> usize {
+        self.volatile_keys.len()
+    }
+    /// Whether `key` is tracked in the volatile index.
+    pub fn has_volatile(&self, key: &[u8]) -> bool {
+        self.volatile_keys.contains(key)
+    }
+    /// Up to `max` tracked keys, in arbitrary order (active field expiry
+    /// samples this index, like `db->keys_with_volatile_items`).
+    pub fn sample_volatile_keys(&self, max: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for key in self.volatile_keys.iter() {
+            if out.len() >= max {
+                break;
+            }
+            out.push(key.clone());
+        }
+        out
     }
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
@@ -787,6 +835,7 @@ impl Db {
             if recorded {
                 control.wait_below_limit();
             }
+            self.volatile_keys.remove(key);
             return true;
         }
         let Some(old) = self.keys.remove(key) else {
@@ -795,6 +844,7 @@ impl Db {
         if old.expire().is_some() {
             self.expires.remove(key);
         }
+        self.volatile_keys.remove(key);
         self.entry_bytes -= old.allocation_bytes();
         // Port of valkey-9.1.2 db.c:dbGenericDelete's async arm (`freeObjAsync`): above
         // `LAZYFREE_THRESHOLD` the unlinked entry goes to the bio thread when the owning
@@ -1178,6 +1228,9 @@ impl Db {
         if expire.is_some() {
             self.expires.insert(e);
         }
+        // port of valkey-9.1.2 db.c:dbSetValue (db.c:376-383) and
+        // dbAddRDBLoad (db.c:290): the installed object decides the tracking.
+        self.update_volatile_tracking(key, hash::object_has_volatile(ty, enc, value));
         self.debug_check_expires();
     }
 
