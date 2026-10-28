@@ -1374,7 +1374,7 @@ impl<'a> HashWrite<'a> {
                     let mut popped: *mut c_void = ptr::null_mut();
                     let ok = ht::hashtable_pop(ht, key.as_ptr(), Some(&mut popped));
                     assert!(ok, "entry found but pop failed");
-                    debug_assert_eq!(popped, slot as *mut c_void);
+                    debug_assert_eq!(popped, slot);
                     entries_bytes_add(ht, -(ent::entry_mem_usage(popped as *const Entry) as i64));
                     if entry_expiry != ent::EXPIRY_NONE {
                         untrack_entry(ht, popped as *mut Entry);

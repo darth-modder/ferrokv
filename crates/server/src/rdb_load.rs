@@ -975,7 +975,7 @@ mod tests {
             assert!(load_dump_object(invalid).is_err());
         }
         // Deterministic mutations: truncation, flips, insertions.
-        let mut state = 0x1234_5678_9abc_defu64;
+        let mut state = 0x1234_5678_9abc_def0u64;
         let mut next = move || {
             state ^= state << 13;
             state ^= state >> 7;

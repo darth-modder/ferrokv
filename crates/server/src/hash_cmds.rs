@@ -1415,20 +1415,20 @@ impl Server {
         // The expiry the new fields carry (KEEPTTL keeps the old one instead).
         let mut when = keyspace::hash::EXPIRY_NONE;
         let mut set_expired = false;
-        if !opts.keepttl {
-            if let Some((raw, is_ms, is_abs)) = &opts.expire {
-                let basetime = if *is_abs { 0 } else { now };
-                match convert_expire_arg(raw, basetime, !is_ms, "hsetex") {
-                    Ok(w) => {
-                        // port of valkey-9.1.2 t_hash.c:checkAlreadyExpired
-                        if w <= now {
-                            set_expired = true;
-                        } else {
-                            when = w;
-                        }
+        if !opts.keepttl
+            && let Some((raw, is_ms, is_abs)) = &opts.expire
+        {
+            let basetime = if *is_abs { 0 } else { now };
+            match convert_expire_arg(raw, basetime, !is_ms, "hsetex") {
+                Ok(w) => {
+                    // port of valkey-9.1.2 t_hash.c:checkAlreadyExpired
+                    if w <= now {
+                        set_expired = true;
+                    } else {
+                        when = w;
                     }
-                    Err(reply) => return reply,
                 }
+                Err(reply) => return reply,
             }
         }
         // port of valkey-9.1.2 t_hash.c:hsetexCommand (wrong type first, then

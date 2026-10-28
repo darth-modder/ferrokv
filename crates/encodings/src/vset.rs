@@ -128,6 +128,9 @@ impl VSet {
 // port of valkey-9.1.2 vset.c:vsetAddEntry
 /// Adds `entry` (whose expiry `get` reports, never `EXPIRY_NONE`). Returns
 /// false when the entry was already tracked (pointer present).
+///
+/// # Safety
+/// `set` is a live VSet owned by the hash.
 pub unsafe fn vset_add(set: *mut VSet, get: GetExpiry, entry: *mut c_void) -> bool {
     // SAFETY: `set` is a live VSet owned by the hash (caller contract).
     let expiry = expiry_of(get, entry as *const c_void);
@@ -319,6 +322,9 @@ fn split_position(v: &[*mut c_void], get: GetExpiry) -> Option<(usize, Mstime)> 
 
 // port of valkey-9.1.2 vset.c:vsetRemoveEntryWithExpiry
 /// Removes `entry` known to expire at `expiry`. Returns whether it was present.
+///
+/// # Safety
+/// `set` is a live VSet owned by the hash.
 pub unsafe fn vset_remove_with_expiry(
     set: *mut VSet,
     get: GetExpiry,
@@ -363,6 +369,9 @@ pub unsafe fn vset_remove_with_expiry(
 }
 
 // port of valkey-9.1.2 vset.c:vsetRemoveEntry
+///
+/// # Safety
+/// `set` is a live VSet owned by the hash.
 pub unsafe fn vset_remove(set: *mut VSet, get: GetExpiry, entry: *mut c_void) -> bool {
     let expiry = expiry_of(get, entry as *const c_void);
     // SAFETY: forwarded contract.
@@ -428,6 +437,9 @@ fn rax_remove(
 // port of valkey-9.1.2 vset.c:vsetUpdateEntry
 /// Moves `old_entry` (expiring at `old_expiry`) to `new_entry` at `new_expiry`.
 /// Either pointer may be null (add-only / remove-only), like C.
+///
+/// # Safety
+/// `set` is a live VSet owned by the hash.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn vset_update(
     set: *mut VSet,
@@ -471,6 +483,9 @@ pub unsafe fn vset_update(
 /// Removes up to `max_count` entries expiring at or before `now`, oldest
 /// first. Removed pointers are pushed to `out` (the caller pops them from its
 /// hash table and frees them, like C's `expiryFunc`).
+///
+/// # Safety
+/// `set` is a live VSet owned by the hash.
 pub unsafe fn vset_remove_expired(
     set: *mut VSet,
     get: GetExpiry,
@@ -567,6 +582,9 @@ pub unsafe fn vset_remove_expired(
 }
 
 // port of valkey-9.1.2 vset.c:vsetEstimatedEarliestExpiry
+///
+/// # Safety
+/// `set` is a live VSet; only reads.
 pub unsafe fn vset_estimated_earliest_expiry(set: *const VSet, get: GetExpiry) -> Mstime {
     // SAFETY: `set` is a live VSet (caller contract); only reads.
     unsafe {
@@ -574,22 +592,24 @@ pub unsafe fn vset_estimated_earliest_expiry(set: *const VSet, get: GetExpiry) -
         if let Some(single) = s.single {
             return expiry_of(get, single as *const c_void);
         }
-        if let Some(v) = &s.vec {
-            if let Some(&first) = v.first() {
-                return expiry_of(get, first as *const c_void);
-            }
-            return -1;
+        if let Some(v) = &s.vec
+            && let Some(&first) = v.first()
+        {
+            return expiry_of(get, first as *const c_void);
         }
-        if let Some(rax) = &s.rax {
-            if let Some(&bts) = rax.keys().next() {
-                return bts;
-            }
+        if let Some(rax) = &s.rax
+            && let Some(&bts) = rax.keys().next()
+        {
+            return bts;
         }
         -1
     }
 }
 
 // port of valkey-9.1.2 vset.c:vsetMemUsage
+///
+/// # Safety
+/// `set` is a live VSet; only reads.
 pub unsafe fn vset_mem_usage(set: *const VSet) -> usize {
     // SAFETY: `set` is a live VSet (caller contract); only reads.
     unsafe {

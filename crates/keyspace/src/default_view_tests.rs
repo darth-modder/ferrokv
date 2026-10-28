@@ -1481,9 +1481,9 @@ fn big_volatile_hash_records_before_write_under_snapshot() {
             );
         }
         let volatile_now = w.has_volatile();
-        drop(w);
         assert!(volatile_now);
-        drop(db);
+    }
+    {
         // The server's write tail syncs the volatile index after every hash
         // command (`dbUpdateObjectWithVolatileItemsTracking`); raw keyspace
         // users do the same explicitly.
