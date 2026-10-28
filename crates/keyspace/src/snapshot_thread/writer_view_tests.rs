@@ -2337,6 +2337,16 @@ fn thread_rename_large_hash_during_snapshot_does_not_clone() {
         db.lookup_hash_unless_due(b"hbig", false, |_| false),
         crate::hash::HashLookup::Missing
     ));
+    // `end_thread_snapshot` requires a finished scan: under load the reader may still
+    // be streaming while the executor is already done renaming.
+    let started = std::time::Instant::now();
+    while !reader.is_scan_done() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(120),
+            "the reader never finished the scan"
+        );
+        std::thread::yield_now();
+    }
     db.end_thread_snapshot();
     reader.stop();
     reader.join().expect("snapshot completes");
