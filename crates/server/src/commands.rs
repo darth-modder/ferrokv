@@ -5953,6 +5953,83 @@ mod snapshot_kill_tests {
         assert!(server.snapshot.is_none(), "BGSAVE did not finish");
     }
 
+    /// E4: a volatile hash keeps its digest across BGSAVE, in both builds.
+    /// The save walks the table with SKIP_VALIDATION (rdb.c:997), so the
+    /// expired-but-unreclaimed field is stored; the loader skips it
+    /// (itemexpiry < now); DIGEST hides it on both sides (E1).
+    #[test]
+    fn volatile_hash_bgsave_digest_matches_preimage() {
+        use crate::notify::tests::client;
+        use crate::rdb_load::LoadOptions;
+        let mut server = Server::new();
+        let dir = std::env::temp_dir().join(format!(
+            "ferrokv-volatile-bgsave-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        server.snapshot_dir = dir.clone();
+        // Wall-clock expiries: the RDB loader skips against the real clock
+        // (`unix_ms`, like a restarting primary), so the fixture must live
+        // in real time too.
+        server.now_ms = unix_ms();
+        let mut c = client();
+        let hsetex = |s: &mut Server, c: &mut Client, parts: &[&[u8]]| {
+            s.execute(c, Command(args(parts)))
+        };
+        assert_eq!(
+            hsetex(
+                &mut server,
+                &mut c,
+                &[
+                    b"HSETEX",
+                    b"hv",
+                    b"EX",
+                    b"86400",
+                    b"FIELDS",
+                    b"2",
+                    b"a",
+                    b"1",
+                    b"b",
+                    b"2"
+                ]
+            ),
+            // A new key reports 1 no matter how many fields were set.
+            b":1\r\n".to_vec()
+        );
+        assert_eq!(
+            hsetex(
+                &mut server,
+                &mut c,
+                &[b"HSETEX", b"hv", b"PX", b"1", b"FIELDS", b"1", b"dead", b"gone"]
+            ),
+            b":1\r\n".to_vec()
+        );
+        // `dead` is expired-but-unreclaimed now (E1: hidden, never reclaimed
+        // by the read).
+        server.now_ms += 5_000;
+        let pre = server.dataset_digest().unwrap();
+        server.start_bgsave().unwrap();
+        run_bgsave_to_end(&mut server);
+        let bytes = std::fs::read(dir.join("dump.rdb")).unwrap();
+        let mut loaded = Server::new();
+        loaded.now_ms = server.now_ms;
+        loaded
+            .load_rdb(
+                &bytes[..],
+                LoadOptions {
+                    flush: true,
+                    allow_dup: false,
+                }
+            )
+            .unwrap();
+        assert_eq!(loaded.dataset_digest().unwrap(), pre);
+        assert_eq!(
+            loaded.execute(&mut c, Command(args(&[b"HEXISTS", b"hv", b"dead"]))),
+            b":0\r\n".to_vec()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// FLUSHALL, FLUSHDB and SWAPDB abort a running snapshot here; Valkey kills the child
     /// with SIGUSR1, which leaves `rdb_last_bgsave_status` (and the save counters) as they were.
     #[test]

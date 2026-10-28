@@ -1282,6 +1282,10 @@ impl<'a> HashWrite<'a> {
                 } else {
                     ignore_ttl(ht, true);
                 }
+                // port of valkey-9.1.2 t_hash.c:hashTypeSet (the closing
+                // `hashTypeIgnoreTTL(o, false)`): re-arm validation whenever
+                // the set still tracks expiry.
+                restore_ttl(ht);
                 SetOutcome {
                     created: true,
                     expired_overwritten: false,
@@ -1314,6 +1318,9 @@ impl<'a> HashWrite<'a> {
                     ent::entry_mem_usage(new_entry as *const Entry) as i64 - old_usage as i64,
                 );
                 track_update_entry(ht, old, new_entry, old_expiry, eff_expiry);
+                // port of valkey-9.1.2 t_hash.c:hashTypeSet (the closing
+                // `hashTypeIgnoreTTL(o, false)`).
+                restore_ttl(ht);
                 SetOutcome {
                     created: is_expired,
                     expired_overwritten: is_expired,
@@ -1371,9 +1378,11 @@ impl<'a> HashWrite<'a> {
                     entries_bytes_add(ht, -(ent::entry_mem_usage(popped as *const Entry) as i64));
                     if entry_expiry != ent::EXPIRY_NONE {
                         untrack_entry(ht, popped as *mut Entry);
-                    } else {
-                        restore_ttl(ht);
                     }
+                    // Re-arm validation whenever the set still tracks expiry
+                    // (`untrack` only resets the type when it empties, like
+                    // C's `hashTypeFreeVolatileSet`).
+                    restore_ttl(ht);
                     ent::entry_free(popped as *mut Entry);
                     DeleteOutcome {
                         deleted: true,
@@ -1474,6 +1483,10 @@ impl<'a> HashWrite<'a> {
                 ent::entry_mem_usage(new_entry as *const Entry) as i64 - old_usage as i64,
             );
             track_update_entry(ht, entry, new_entry, current, expiry);
+            // The probe ignored TTL; re-arm validation whenever the set
+            // still tracks expiry (like C's `hashTypeSetExpire`, whose callers
+            // restore the type around it).
+            restore_ttl(ht);
             SetExpireResult::Successful
         }
     }
@@ -1525,6 +1538,9 @@ impl<'a> HashWrite<'a> {
                 ent::entry_mem_usage(new_entry as *const Entry) as i64 - old_usage as i64,
             );
             untrack_entry(ht, new_entry);
+            // The probe ignored TTL; re-arm validation whenever the set
+            // still tracks expiry.
+            restore_ttl(ht);
             PersistResult::Successful
         }
     }
