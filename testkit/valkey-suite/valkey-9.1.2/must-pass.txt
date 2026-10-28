@@ -876,3 +876,11 @@ unit/hashexpire	1	HPERSIST - field does not exist
 unit/hashexpire	1	HPERSIST - key does not exist
 unit/hashexpire	1	HPERSIST - field exists but no expiration
 unit/hashexpire	1	HPERSIST - field exists with expiration
+unit/hashexpire	1	HPERSIST - multiple fields with mixed state
+unit/hashexpire	1	HPERSIST, then HEXPIRE, check new TTL is set
+unit/hashexpire	1	HRANDFIELD - CASE 1: negative count
+unit/hashexpire	1	HRANDFIELD - CASE 2: The number of requested elements is greater than the number of elements inside the hash
+unit/hashexpire	1	HRANDFIELD - CASE 3: The number of elements inside the hash is not greater than 3 times the number of requested elements
+unit/hashexpire	1	HRANDFIELD - CASE 4: The number of elements inside the hash is greater than 3 times the number of requested elements
+unit/hashexpire	1	HRANDFIELD - CASE 4: does not loop forever when valid fields fewer than count
+unit/hashexpire	1	HRANDFIELD - returns null response when all fields are expired
