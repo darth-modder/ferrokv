@@ -46,7 +46,8 @@ pub const RDB_TYPE_HASH_ZIPMAP: u8 = 9;
 pub const RDB_TYPE_HASH_ZIPLIST: u8 = 13;
 /// `RDB_TYPE_HASH_LISTPACK`.
 pub const RDB_TYPE_HASH_LISTPACK: u8 = 16;
-/// `RDB_TYPE_HASH_2` (volatile fields): refused by this build, with Valkey's message.
+/// `RDB_TYPE_HASH_2` (volatile fields, RDB version >= 80): saved when the
+/// hash tracks field expiry, loaded with per-field expiries and tracking.
 pub const RDB_TYPE_HASH_2: u8 = 22;
 
 static HASH_MAX_LISTPACK_ENTRIES: AtomicI64 = AtomicI64::new(512);
@@ -2181,8 +2182,21 @@ impl HashBuilder {
     /// untrusted), else a listpack with a duplicate-search set.
     pub fn new(len: u64) -> Self {
         ensure_registered();
+        Self::new_inner(len, false)
+    }
+
+    // port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_HASH_2): a hash with
+    // volatile fields uses a hashtable right from the start, whatever `len`
+    // is (`len > server.hash_max_listpack_entries || rdbtype == HASH_2`).
+    pub fn new_volatile(len: u64) -> Self {
+        ensure_registered();
+        Self::new_inner(len, true)
+    }
+
+    fn new_inner(len: u64, volatile: bool) -> Self {
+        ensure_registered();
         let want = len;
-        if want > max_listpack_entries() as u64 {
+        if volatile || want > max_listpack_entries() as u64 {
             // SAFETY: a fresh table of the hash type, owned by us.
             let table = unsafe {
                 let table = ht::hashtable_create(hash_table_type());
@@ -2208,6 +2222,40 @@ impl HashBuilder {
                 len: 0,
             }
         }
+    }
+
+    /// Adds one pair with its loaded `itemexpiry` (HASH_2 only; the builder
+    /// is in table mode from the start). `EXPIRY_NONE` (-1) means no expiry.
+    /// Fails on duplicates (`"Duplicate hash fields"`).
+    ///
+    /// The caller validates the range (`itemexpiry >= EXPIRY_NONE`) and
+    /// skips already-expired fields before calling (a primary skips
+    /// `itemexpiry < now`).
+    pub fn push_with_expiry(
+        &mut self,
+        field: Vec<u8>,
+        value: Vec<u8>,
+        itemexpiry: i64,
+    ) -> Result<(), &'static str> {
+        debug_assert!(!self.table.is_null(), "volatile loads start as tables");
+        // SAFETY: `self.table` is a live table owned by us.
+        unsafe {
+            let entry = ent::entry_create(&field, &value, itemexpiry);
+            if !ht::hashtable_add(self.table, entry as *mut c_void) {
+                ent::entry_free(entry);
+                return Err("Duplicate hash fields");
+            }
+            // port of valkey-9.1.2 rdb.c:rdbLoadObject (HASH_2 tracking)
+            if itemexpiry != ent::EXPIRY_NONE {
+                track_entry(self.table, entry);
+            }
+            entries_bytes_add(
+                self.table,
+                ent::entry_mem_usage(entry as *const Entry) as i64,
+            );
+        }
+        self.len += 1;
+        Ok(())
     }
 
     /// Adds one pair. Fails on duplicates (`"Duplicate hash fields"`) and on
@@ -2299,11 +2347,21 @@ impl HashBuilder {
         }
     }
 
-    /// Finishes the load: the ready object, or `None` for an empty key.
+    /// Finishes the load: the ready object, or `None` for an empty key
+    /// (including a HASH_2 whose every field was skipped as expired, which
+    /// the caller reports as `RDB_LOAD_ERR_ALL_ITEMS_EXPIRED`, like C's
+    /// `hashTypeLength(o) == 0` check in rdb.c).
     pub fn finish(mut self) -> LoadResult {
         if !self.table.is_null() {
             let table = std::mem::replace(&mut self.table, ptr::null_mut());
             std::mem::forget(self);
+            // SAFETY: `table` is a live table owned by us.
+            unsafe {
+                if ht::hashtable_size(table) == 0 {
+                    free_hash_table(table);
+                    return Ok(None);
+                }
+            }
             // SAFETY: `table` is a live table owned by us.
             return Ok(Some(unsafe {
                 OwnedObject::from_raw(

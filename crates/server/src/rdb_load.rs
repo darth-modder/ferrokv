@@ -72,6 +72,10 @@ pub(super) enum Loaded {
     Hash(keyspace::OwnedObject),
     /// An empty collection (`goto emptykey`): the key is skipped, not an error.
     Skip,
+    /// A hash whose every field was already expired at load
+    /// (`RDB_LOAD_ERR_ALL_ITEMS_EXPIRED`): the key is skipped and counted as
+    /// expired, not an error.
+    AllExpired,
 }
 
 struct Input<R> {
@@ -138,6 +142,13 @@ impl<R: Read> Input<R> {
         }
         Ok(len)
     }
+    // port of valkey-9.1.2 rdb.c:rdbLoadMillisecondTime (RDB >= 9 stores
+    // little-endian; every version this build accepts is >= 12).
+    fn millis(&mut self) -> Result<i64, LoadError> {
+        let mut b = [0u8; 8];
+        self.exact(&mut b)?;
+        Ok(i64::from_le_bytes(b))
+    }
     // port of valkey-9.1.2 rdb.c:rdbGenericLoadStringObject
     // port of valkey-9.1.2 rdb.c:rdbLoadIntegerObject
     // port of valkey-9.1.2 rdb.c:rdbLoadLzfStringObject
@@ -174,30 +185,32 @@ impl<R: Read> Input<R> {
 
 /// The one place that turns an RDB type code and its body into a value. The collection
 /// types add their arms here (listpack, quicklist, intset, hashtable, skiplist loaders).
+/// `now_ms` is the load time: HASH_2 fields already expired relative to it are
+/// skipped (a primary skips `itemexpiry < now`, like rdb.c). 0 keeps everything
+/// (used by DUMP-payload probes that only validate).
 // port of valkey-9.1.2 rdb.c:rdbLoadObject
-fn load_object<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadError> {
+fn load_object<R: Read>(
+    code: u8,
+    input: &mut Input<R>,
+    now_ms: i64,
+) -> Result<Loaded, LoadError> {
     match code {
         TYPE_STRING => Ok(Loaded::Str(input.string()?)),
         TYPE_LIST | TYPE_LIST_ZIPLIST | TYPE_LIST_QUICKLIST | TYPE_LIST_QUICKLIST_2 => {
             load_list(code, input)
         }
-        TYPE_HASH | TYPE_HASH_LISTPACK | TYPE_HASH_ZIPMAP | TYPE_HASH_ZIPLIST => {
-            load_hash(code, input)
+        TYPE_HASH | TYPE_HASH_LISTPACK | TYPE_HASH_ZIPMAP | TYPE_HASH_ZIPLIST | TYPE_HASH_2 => {
+            load_hash(code, input, now_ms)
         }
-        // port of valkey-9.1.2 rdb.c:rdbReportReadError ("Unknown RDB encoding
-        // type %d"): HASH_2 (volatile fields) is refused until step 4 lands it.
-        TYPE_HASH_2 => Err(LoadError::Failed(format!(
-            "Unknown RDB encoding type {code}"
-        ))),
         other => Err(LoadError::Failed(format!(
             "RDB type {other} cannot be loaded by this build yet"
         ))),
     }
 }
 
-// port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_HASH, RDB_TYPE_HASH_LISTPACK,
-// RDB_TYPE_HASH_ZIPMAP, RDB_TYPE_HASH_ZIPLIST)
-fn load_hash<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadError> {
+// port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_HASH, RDB_TYPE_HASH_2,
+// RDB_TYPE_HASH_LISTPACK, RDB_TYPE_HASH_ZIPMAP, RDB_TYPE_HASH_ZIPLIST)
+fn load_hash<R: Read>(code: u8, input: &mut Input<R>, now_ms: i64) -> Result<Loaded, LoadError> {
     let corrupt = |what: &str| LoadError::Failed(what.to_string());
     if code == TYPE_HASH_ZIPMAP || code == TYPE_HASH_ZIPLIST || code == TYPE_HASH_LISTPACK {
         // The whole hash is one blob (a string): validated and converted.
@@ -219,6 +232,39 @@ fn load_hash<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadErro
     let len = input.len()?.0;
     if len == 0 {
         return Ok(Loaded::Skip);
+    }
+    if code == TYPE_HASH_2 {
+        // port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_HASH_2): a
+        // hashtable from the start, per-field expiries, primary skips
+        // `itemexpiry < now`, empty-after-skipping is ALL_ITEMS_EXPIRED.
+        let mut builder = keyspace::hash::HashBuilder::new_volatile(len);
+        for _ in 0..len {
+            let field = input.string()?;
+            let value = input.string()?;
+            // port of valkey-9.1.2 rdb.c:rdbLoadMillisecondTime + the range
+            // check: anything below EXPIRY_NONE (-1) or a short read fails.
+            let itemexpiry = input.millis()?;
+            if itemexpiry < keyspace::hash::EXPIRY_NONE {
+                return Err(corrupt("Hash itemexpiry out of range."));
+            }
+            if itemexpiry != keyspace::hash::EXPIRY_NONE && now_ms != 0 && itemexpiry < now_ms
+            {
+                // A primary skips an already-expired field (and would feed
+                // HDEL to replicas under RDBFLAGS_FEED_REPL, a path this
+                // engine has no use for: every load here runs with
+                // rdbflags 0, so nothing is fed, like C).
+                continue;
+            }
+            builder
+                .push_with_expiry(field, value, itemexpiry)
+                .map_err(corrupt)?;
+        }
+        return match builder.finish().map_err(corrupt)? {
+            Some(object) => Ok(Loaded::Hash(object)),
+            // Empty after skipping: all items expired (or len was all
+            // skipped); an empty HASH_2 that skipped nothing is `emptykey`.
+            None => Ok(Loaded::AllExpired),
+        };
     }
     let mut builder = keyspace::hash::HashBuilder::new(len);
     for _ in 0..len {
@@ -305,13 +351,15 @@ fn load_list<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadErro
 
 /// Loads the object of a DUMP payload (type byte, body, footer) as `rdbLoadObject` does for
 /// RESTORE. The reader sees the whole payload, footer included, as Valkey's does.
+/// Expired HASH_2 fields are skipped against the current time, like C's
+/// RESTORE path (rdbflags 0, non-preamble, primary).
 pub(super) fn load_dump_object(payload: &[u8]) -> Result<Loaded, LoadError> {
     let mut input = Input {
         inner: payload,
         crc: 0,
     };
     let code = input.byte()?;
-    load_object(code, &mut input)
+    load_object(code, &mut input, unix_ms())
 }
 
 // port of valkey-9.1.2 rdb.h:rdbIsForeignVersion
@@ -470,9 +518,17 @@ impl Server {
                 }
                 _ => {
                     let key = input.string()?;
-                    let value = load_object(code, input)?;
+                    let value = load_object(code, input, now)?;
                     if matches!(value, Loaded::Skip) {
                         // An empty collection: skipped like Valkey's RDB_LOAD_ERR_EMPTY_KEY.
+                        expire = None;
+                        continue;
+                    }
+                    if matches!(value, Loaded::AllExpired) {
+                        // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx
+                        // (`RDB_LOAD_ERR_ALL_ITEMS_EXPIRED`):
+                        // `rdb_last_load_all_fields_expired++`.
+                        stats.expired += 1;
                         expire = None;
                         continue;
                     }
@@ -507,7 +563,7 @@ impl Server {
                             Loaded::List(object) | Loaded::Hash(object) => {
                                 db.set_owned_object(&key, object, expire);
                             }
-                            Loaded::Skip => unreachable!("skipped above"),
+                            Loaded::Skip | Loaded::AllExpired => unreachable!("skipped above"),
                         }
                         if exists {
                             // A MERGE overwrite replaces the key whatever it was: its fixture
@@ -806,6 +862,187 @@ mod tests {
         Server::new()
             .load_rdb(&ok[..], LoadOptions::default())
             .unwrap();
+    }
+
+    // port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_HASH_2): volatile
+    // hashes load with per-field expiries, primary-skips past ones, and an
+    // all-expired hash counts as expired without failing the load.
+    #[test]
+    fn hash2_loads_with_expiry_tracking_and_skips_expired() {
+        use keyspace::snapshot_stream::crc64;
+        let future = unix_ms() + 100_000;
+        // A full RDB file with one HASH_2 key: a live expiring field, a
+        // plain field and an already-expired one (skipped).
+        let mut object = Vec::new();
+        rdb_length(&mut object, 3);
+        for (f, v, exp) in [
+            (&b"live"[..], &b"1"[..], future),
+            (b"plain", b"2", -1),
+            (b"dead", b"3", 1000),
+        ] {
+            rdb_raw_string(&mut object, f);
+            rdb_raw_string(&mut object, v);
+            object.extend_from_slice(&exp.to_le_bytes());
+        }
+        let mut file = b"VALKEY080".to_vec();
+        file.push(OPCODE_SELECTDB);
+        file.push(0);
+        file.push(TYPE_HASH_2);
+        rdb_raw_string(&mut file, b"h");
+        file.extend_from_slice(&object);
+        file.push(OPCODE_EOF);
+        file.extend_from_slice(&crc64(0, &file).to_le_bytes());
+        let mut server = Server::new();
+        let stats = server.load_rdb(&file[..], LoadOptions::default()).unwrap();
+        assert_eq!(stats, LoadStats { loaded: 1, expired: 0 });
+        let db = server.store.db(0).unwrap();
+        // The expired field skipped; the live ones stayed, with tracking.
+        assert!(db.has_volatile(b"h"));
+        let h = db.hash_ref(b"h").unwrap().unwrap();
+        assert_eq!(
+            h.get(b"live").map(|v| v.to_vec()),
+            Some(b"1".to_vec())
+        );
+        assert_eq!(
+            h.get(b"plain").map(|v| v.to_vec()),
+            Some(b"2".to_vec())
+        );
+        assert!(h.get(b"dead").is_none());
+        assert_eq!(h.field_expiry(b"live"), Some(future));
+        assert_eq!(h.field_expiry(b"plain"), Some(-1));
+    }
+
+    // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx
+    // (RDB_LOAD_ERR_ALL_ITEMS_EXPIRED)
+    #[test]
+    fn hash2_all_expired_counts_as_expired_without_failing() {
+        use keyspace::snapshot_stream::crc64;
+        let mut body = vec![TYPE_HASH_2];
+        rdb_length(&mut body, 1);
+        rdb_raw_string(&mut body, b"f");
+        rdb_raw_string(&mut body, b"v");
+        body.extend_from_slice(&1000i64.to_le_bytes());
+        let mut file = b"VALKEY080".to_vec();
+        file.push(TYPE_HASH_2);
+        rdb_raw_string(&mut file, b"h");
+        file.extend_from_slice(&body[1..]);
+        file.push(OPCODE_EOF);
+        file.extend_from_slice(&crc64(0, &file).to_le_bytes());
+        let mut server = Server::new();
+        let stats = server.load_rdb(&file[..], LoadOptions::default()).unwrap();
+        assert_eq!(stats, LoadStats { loaded: 0, expired: 1 });
+        assert_eq!(server.store.db(0).unwrap().key_type(b"h"), None);
+    }
+
+    // port of the E5 hostile-RDB gate: corruptions of types 22, 4, 16, 9 and
+    // 13 never panic and never read out of bounds — only clean errors.
+    #[test]
+    fn hostile_hash_payloads_never_panic() {
+        use keyspace::snapshot_stream::crc64;
+        // Valid baselines: hand-encoded HASH_2 and HASH, a DUMPED listpack
+        // hash for type 16, and minimal blobs for the legacy types.
+        let mut h2 = vec![TYPE_HASH_2];
+        rdb_length(&mut h2, 2);
+        for (f, v, exp) in [(&b"f1"[..], &b"v1"[..], i64::MAX), (b"f2", b"v2", -1)] {
+            rdb_raw_string(&mut h2, f);
+            rdb_raw_string(&mut h2, v);
+            h2.extend_from_slice(&exp.to_le_bytes());
+        }
+        let mut h4 = vec![TYPE_HASH];
+        rdb_length(&mut h4, 2);
+        for (f, v) in [(b"f1".as_slice(), b"v1".as_slice()), (b"f2", b"v2")] {
+            rdb_raw_string(&mut h4, f);
+            rdb_raw_string(&mut h4, v);
+        }
+        // A real listpack payload, dumped from a live hash.
+        let mut live = Server::new();
+        run_for_dump(&mut live);
+        let h16 = dumped_payload(&mut live, b"h");
+        // Minimal legacy blobs (empty strings fail validation cleanly).
+        let mut h9 = vec![TYPE_HASH_ZIPMAP];
+        rdb_raw_string(&mut h9, b"");
+        let mut h13 = vec![TYPE_HASH_ZIPLIST];
+        rdb_raw_string(&mut h13, b"");
+        for valid in [&h2, &h4, &h16] {
+            assert!(
+                load_dump_object(valid).is_ok(),
+                "baseline type {} loads",
+                valid[0]
+            );
+        }
+        // The minimal legacy blobs fail validation, but cleanly (no panic).
+        for invalid in [&h9, &h13] {
+            assert!(load_dump_object(invalid).is_err());
+        }
+        // Deterministic mutations: truncation, flips, insertions.
+        let mut state = 0x1234_5678_9abc_defu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for valid in [&h2, &h4, &h16, &h9, &h13] {
+            for _ in 0..200 {
+                let mut payload = valid.clone();
+                match next() % 3 {
+                    0 => payload.truncate((next() as usize) % (payload.len() + 1)),
+                    1 => {
+                        for _ in 0..1 + next() % 3 {
+                            if payload.is_empty() {
+                                break;
+                            }
+                            let at = (next() as usize) % payload.len();
+                            payload[at] ^= 1 << ((next() % 8) as u8);
+                        }
+                    }
+                    _ => {
+                        let at = (next() as usize) % (payload.len() + 1);
+                        payload.insert(at, (next() & 0xff) as u8);
+                    }
+                }
+                // No panic, no OOB: any `Err` is a clean load failure.
+                let _ = load_dump_object(&payload);
+            }
+        }
+        // Targeted corruptions: a bad itemexpiry and duplicate fields.
+        let mut bad_expiry = h2.clone();
+        let last = bad_expiry.len() - 8;
+        bad_expiry[last..].copy_from_slice(&(-2i64).to_le_bytes());
+        assert!(load_dump_object(&bad_expiry).is_err());
+        let mut dup = vec![TYPE_HASH_2];
+        rdb_length(&mut dup, 2);
+        for _ in 0..2 {
+            rdb_raw_string(&mut dup, b"f");
+            rdb_raw_string(&mut dup, b"v");
+            dup.extend_from_slice(&(-1i64).to_le_bytes());
+        }
+        assert!(load_dump_object(&dup).is_err());
+        let _ = crc64;
+    }
+
+    /// HSETs a small hash and DUMPs it (a valid type 16 payload baseline).
+    fn run_for_dump(server: &mut Server) {
+        use crate::notify::tests::{client, run};
+        let mut c = client();
+        run(server, &mut c, &[b"HSET", b"h", b"f", b"v"]);
+    }
+
+    /// The DUMP payload body of `key` (bulk framing stripped).
+    fn dumped_payload(server: &mut Server, key: &[u8]) -> Vec<u8> {
+        use crate::notify::tests::{client, run};
+        let mut c = client();
+        let reply = run(server, &mut c, &[b"DUMP", key]);
+        assert_eq!(reply[0], b'$');
+        let end = reply
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("bulk header");
+        let len: usize = std::str::from_utf8(&reply[1..end])
+            .expect("bulk length")
+            .parse()
+            .expect("bulk length");
+        reply[end + 2..end + 2 + len].to_vec()
     }
 
     #[test]

@@ -1924,9 +1924,92 @@ mod tests {
         assert_eq!(s.store.db(0).unwrap().volatile_count(), 0);
     }
 
+    // port of valkey-9.1.2 rdb.c:rdbSaveObject/rdbLoadObject (HASH_2 round
+    // trip through DUMP/RESTORE, with load-time skipping of expired fields)
+    #[test]
+    fn hash2_dump_restore_roundtrip() {
+        use crate::notify::tests::run;
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        assert_eq!(exec(&mut s, &mut c, "HSET h f1 v1 f2 v2"), ":2\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 100000000000 FIELDS 1 f1"),
+            "*1\r\n:1\r\n"
+        );
+        // DUMP saves HASH_2 (type 22) now that the hash tracks expiry.
+        let parts: Vec<&[u8]> = [b"DUMP".as_slice(), b"h".as_slice()].to_vec();
+        let payload = run(&mut s, &mut c, &parts);
+        assert!(!payload.is_empty(), "DUMP replies with a payload");
+        // The reply is a bulk string: `$len\r\n<body>\r\n`.
+        fn bulk_body(reply: &[u8]) -> &[u8] {
+            assert_eq!(reply[0], b'$', "DUMP replies with a bulk string");
+            let end = reply
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .expect("bulk header");
+            let len: usize = std::str::from_utf8(&reply[1..end])
+                .expect("bulk length")
+                .parse()
+                .expect("bulk length");
+            &reply[end + 2..end + 2 + len]
+        }
+        let body = bulk_body(&payload);
+        assert_eq!(body[0], 22, "a volatile hash dumps as HASH_2");
+        // RESTORE into a new key keeps values and expiries.
+        let mut argv = vec![b"RESTORE".to_vec(), b"h2".to_vec(), b"0".to_vec(), body.to_vec()];
+        let refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+        assert_eq!(run(&mut s, &mut c, &refs), b"+OK\r\n".to_vec());
+        assert_eq!(
+            exec(&mut s, &mut c, "HGETALL h2"),
+            "*4\r\n$2\r\nf1\r\n$2\r\nv1\r\n$2\r\nf2\r\n$2\r\nv2\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HTTL h2 FIELDS 1 f1"),
+            "*1\r\n:100000000000\r\n"
+        );
+        // Hand-built HASH_2 payloads exercise the load-time skip against
+        // the wall clock (the server clock is fake in tests): f1 expired
+        // long ago, f2 live forever.
+        fn hash2_payload(pairs: &[(&[u8], &[u8], i64)]) -> Vec<u8> {
+            use keyspace::snapshot_stream::{crc64, rdb_length, rdb_raw_string};
+            let mut body = vec![22u8];
+            rdb_length(&mut body, pairs.len());
+            for (f, v, exp) in pairs {
+                rdb_raw_string(&mut body, f);
+                rdb_raw_string(&mut body, v);
+                body.extend_from_slice(&exp.to_le_bytes());
+            }
+            body.extend_from_slice(&80u16.to_le_bytes());
+            let crc = crc64(0, &body);
+            body.extend_from_slice(&crc.to_le_bytes());
+            body
+        }
+        // f1 (expired at load) is skipped; f2 loads with its expiry.
+        let body = hash2_payload(&[(b"f1", b"v1", 1000), (b"f2", b"v2", i64::MAX)]);
+        argv = vec![b"RESTORE".to_vec(), b"h3".to_vec(), b"0".to_vec(), body];
+        let refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+        assert_eq!(run(&mut s, &mut c, &refs), b"+OK\r\n".to_vec());
+        assert_eq!(exec(&mut s, &mut c, "HGET h3 f1"), "$-1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HGETALL h3"),
+            "*2\r\n$2\r\nf2\r\n$2\r\nv2\r\n"
+        );
+        // An all-expired payload restores as missing (Bad data format, like C).
+        let body = hash2_payload(&[(b"a", b"1", 1000)]);
+        argv = vec![b"RESTORE".to_vec(), b"h5".to_vec(), b"0".to_vec(), body];
+        let refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            String::from_utf8_lossy(&run(&mut s, &mut c, &refs)),
+            "-ERR Bad data format\r\n"
+        );
+        assert_eq!(exec(&mut s, &mut c, "EXISTS h5"), ":0\r\n");
+    }
+
     // port of valkey-9.1.2 t_hash.c:hsetexCommand + hgetexCommand
     #[test]
     fn hsetex_hgetex() {
+
         let mut s = Server::new();
         let mut c = client();
         s.now_ms = 1_000_000;

@@ -3168,7 +3168,7 @@ impl Server {
         let mut loaded_object = None;
         let (value, fixture_type) = if matches!(
             object_data.first(),
-            Some(&1 | &10 | &14 | &18 | &4 | &9 | &13 | &16)
+            Some(&1 | &10 | &14 | &18 | &4 | &9 | &13 | &16 | &22)
         ) {
             // port of valkey-9.1.2 cluster.c:restoreCommand (rdbLoadObject)
             match rdb_load::load_dump_object(object_data) {
