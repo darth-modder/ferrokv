@@ -876,27 +876,35 @@ impl<'a> HashRef<'a> {
                 }
             }
             Repr::Hashtable(p, _) => {
-                // SAFETY: a live table.
+                // SAFETY: a live table, unmutated for the call.
                 unsafe {
                     let ht = p.as_ptr() as *mut ht::Hashtable;
-                    // port of valkey-9.1.2 t_hash.c:hashTypeRandomElement: up
-                    // to 100 fair draws, skipping expired fields.
+                    // port of valkey-9.1.2 t_hash.c:hashTypeRandomElement:
+                    // the sampler runs with TTL ignored (otherwise the scan
+                    // below validates expired entries away and `seen` never
+                    // reaches `count`: an all-expired table hangs), and the
+                    // expiry test is the caller's `entryIsExpired` check, up
+                    // to 100 fair draws, skipping without deleting (E1).
+                    ignore_ttl(ht, true);
+                    let mut out = None;
                     for _ in 0..100 {
                         let mut found: *mut c_void = ptr::null_mut();
                         if !ht::hashtable_fair_random_entry(ht, &mut found) {
-                            return None;
+                            break;
                         }
                         let entry = found as *const Entry;
                         let expiry = ent::entry_get_expiry(entry);
                         if expiry != ent::EXPIRY_NONE && expiry <= hash_now() {
                             continue;
                         }
-                        return Some((
+                        out = Some((
                             ent::entry_get_field_bytes(entry).to_vec(),
                             ent::entry_get_value_bytes(entry).to_vec(),
                         ));
+                        break;
                     }
-                    None
+                    restore_ttl(ht);
+                    out
                 }
             }
         }

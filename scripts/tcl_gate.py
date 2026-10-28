@@ -17,6 +17,10 @@ LIST_UNITS = ["unit/type/list", "unit/type/list-2", "unit/type/list-3"]
 # The hash file runs in its own invocation (like the list files): DEBUG tests are
 # included and RESP3 tests are denied.
 HASH_UNITS = ["unit/type/hash"]
+# The field-expiry file runs in its own invocation too (E5 step 4): DEBUG tests
+# are included and RESP3 tests are denied; its skipfile holds the
+# keyspace-notification tests FerroKV does not emit yet.
+HEXPIRE_UNITS = ["unit/hashexpire"]
 
 
 def load_parser():
@@ -170,8 +174,7 @@ def main():
         records += pr.parse(raw4)
         # unit/type/hash against the same server (the file flushes the keyspace
         # itself, like the list files). The hash skipfile holds the RESP3-only
-        # test (HELLO 3 is not implemented); expiry-family tests fail until
-        # step 4 (HSETEX/HGETEX/HEXPIRE) lands and are not registered.
+        # test (HELLO 3 is not implemented).
         dest5 = out / "tcl-hash"
         cmd5 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest5)]
         for u in HASH_UNITS:
@@ -185,6 +188,22 @@ def main():
             print("TCL GATE FAIL: no raw.log for unit/type/hash")
             return 1
         records += pr.parse(raw5)
+        # unit/hashexpire against the same server (the file flushes the
+        # keyspace itself). The hashexpire skipfile holds the
+        # keyspace-notification tests FerroKV does not emit yet.
+        dest6 = out / "tcl-hashexpire"
+        cmd6 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest6)]
+        for u in HEXPIRE_UNITS:
+            cmd6 += ["--single", u]
+        cmd6 += ["--clients", "1", "--tags", "-resp3",
+                 "--skipfile", str(VER / "hashexpire-skipfile.txt")]
+        with (out / "driver-hashexpire.log").open("wb") as o:
+            subprocess.run(cmd6, env=env, stdout=o, stderr=subprocess.STDOUT)
+        raw6 = dest6 / "raw.log"
+        if not raw6.exists():
+            print("TCL GATE FAIL: no raw.log for unit/hashexpire")
+            return 1
+        records += pr.parse(raw6)
         # integration/corrupt-dump starts its own servers (tag external:skip), so it runs
         # through the runner directly with src/valkey-server replaced by a wrapper that starts
         # FerroKV; its skipfile holds the hash, set, zset and stream payload tests.
@@ -197,12 +216,13 @@ def main():
         for e in gained:
             print(f"newly passing (add to must-pass.txt): {e[0]}\t{e[1]}\t{e[2]}")
         # Hash tests are outside p0-6-scope.txt, so `gained` never lists them: report
-        # every newly passing hash/convert test the same way for registration.
+        # every newly passing hash/convert/expiry test the same way for registration.
         must_set = set(must)
         for r in records:
             e = (r["unit"], r["occurrence"], r["test"])
             if e not in must_set and r["result"] == "ok" and (
                 r["unit"] == "unit/type/hash"
+                or r["unit"] == "unit/hashexpire"
                 or r["unit"] in ("integration/convert-ziplist-hash-on-load",
                                  "integration/convert-zipmap-hash-on-load")
             ):

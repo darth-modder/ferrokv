@@ -479,17 +479,23 @@ impl Server {
         // HGETALL/HKEYS/HVALS on a missing key are all an empty array in RESP2.
         let empty: Vec<u8> = b"*0\r\n".to_vec();
         let reply = self.hash_read(db, &a[1], true, true, |h| {
-            let mut out = Vec::new();
-            let n = h.len();
-            array_header(&mut out, n * (fields as usize + values as usize));
+            // port of valkey-9.1.2 t_hash.c:genericHgetallCommand: the reply
+            // length is deferred (expired-but-unreclaimed fields are hidden
+            // by the validated walk, so `len()` over-counts them).
+            let mut body = Vec::new();
+            let mut n = 0usize;
             h.for_each(|f, v| {
+                n += 1;
                 if fields {
-                    bulk_into(&mut out, f);
+                    bulk_into(&mut body, f);
                 }
                 if values {
-                    value_into(&mut out, v);
+                    value_into(&mut body, v);
                 }
             });
+            let mut out = Vec::new();
+            array_header(&mut out, n * (fields as usize + values as usize));
+            out.extend_from_slice(&body);
             out
         });
         match reply {
@@ -805,14 +811,13 @@ impl Server {
                     return out;
                 }
                 if count >= size {
-                    // CASE 2: the whole hash, in iterator order.
-                    array_header(&mut out, size * if withvalues { 2 } else { 1 });
-                    h.for_each(|f, v| {
-                        bulk_into(&mut out, f);
-                        if withvalues {
-                            value_into(&mut out, v);
-                        }
-                    });
+                    // CASE 2: the whole hash, in iterator order. The length
+                    // is deferred: expired-but-unreclaimed fields are hidden
+                    // by the walk, so `size` over-counts them (C's
+                    // `set_deferred_response`).
+                    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                    h.for_each(|f, v| pairs.push((f.to_vec(), v.to_vec())));
+                    hash_randfield_reply(&pairs, withvalues, &mut out);
                     return out;
                 }
                 if h.encoding() == keyspace::Encoding::Listpack {
@@ -865,17 +870,18 @@ impl Server {
                     hash_randfield_reply(&pairs, withvalues, &mut out);
                     return out;
                 }
-                array_header(&mut out, count * if withvalues { 2 } else { 1 });
+                // Deferred length: `random_pair` gives up (None) once the
+                // 100-try budget finds only expired fields, so fewer than
+                // `count` pairs may come back (C's `set_deferred_response`).
+                let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
                 while count > 0 {
                     count -= 1;
                     let Some((f, v)) = h.random_pair() else {
                         break;
                     };
-                    bulk_into(&mut out, &f);
-                    if withvalues {
-                        bulk_into(&mut out, &v);
-                    }
+                    pairs.push((f, v));
                 }
+                hash_randfield_reply(&pairs, withvalues, &mut out);
                 out
             }
         });
