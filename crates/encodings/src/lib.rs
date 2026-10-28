@@ -8,6 +8,7 @@ pub mod hashtable;
 pub mod listpack;
 pub mod lzf;
 pub mod quicklist;
+pub mod vset;
 pub mod ziplist;
 pub mod zipmap;
 
