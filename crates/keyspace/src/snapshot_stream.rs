@@ -103,6 +103,13 @@ pub fn rdb_raw_string_dump(out: &mut Vec<u8>, value: &[u8], compress: bool) {
     rdb_raw_string(out, value);
 }
 
+// port of valkey-9.1.2 rdb.c:rdbSaveMillisecondTime
+/// Writes an expiry timestamp as 8 little-endian bytes (hash field expiries,
+/// stream IDs). The matching loader reads 8 bytes the same way (RDB >= 9).
+pub fn rdb_millisecond_time(out: &mut Vec<u8>, t: i64) {
+    out.extend_from_slice(&t.to_le_bytes());
+}
+
 // port of valkey-9.1.2 rdb.c:rdbSaveAuxField
 fn rdb_aux(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     out.push(0xfa);

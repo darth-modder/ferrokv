@@ -197,7 +197,7 @@ impl Server {
             w.try_convert(&fields, &values);
             let mut created = 0;
             for (f, v) in fields.iter().zip(values.iter()) {
-                if w.set(f, v) {
+                if w.set(f, v, keyspace::hash::EXPIRY_NONE, false).created {
                     created += 1;
                 }
             }
@@ -227,7 +227,7 @@ impl Server {
             }
             // port of valkey-9.1.2 t_hash.c:hashTypeTryConversion (only new fields)
             w.try_convert(&[&a[2]], &[&a[3]]);
-            w.set(&a[2], &a[3]);
+            w.set(&a[2], &a[3], keyspace::hash::EXPIRY_NONE, false);
             true
         });
         match created {
@@ -296,7 +296,7 @@ impl Server {
             w.pause_auto_shrink();
             let mut deleted = 0u64;
             for f in &a[2..] {
-                if w.delete(f) {
+                if w.delete(f).deleted {
                     deleted += 1;
                     if w.is_empty() {
                         break;
@@ -361,7 +361,7 @@ impl Server {
                         Some(v) => value_into(&mut out, v),
                         None => out.extend_from_slice(b"$-1\r\n"),
                     }
-                    if w.delete(f) {
+                    if w.delete(f).deleted {
                         deleted += 1;
                         alive = !w.is_empty();
                     }
@@ -493,7 +493,7 @@ impl Server {
                 return Ok(None);
             }
             let new = old + incr;
-            w.set(&a[2], new.to_string().as_bytes());
+            w.set(&a[2], new.to_string().as_bytes(), keyspace::hash::EXPIRY_NONE, false);
             Ok(Some(new))
         });
         match updated {
@@ -543,7 +543,7 @@ impl Server {
                 return Ok(None);
             }
             let text = format_long_double(new);
-            w.set(&a[2], text.as_bytes());
+            w.set(&a[2], text.as_bytes(), keyspace::hash::EXPIRY_NONE, false);
             Ok(Some(text))
         });
         match updated {

@@ -12,9 +12,12 @@
 //! * Write commands use [`HashWrite`], which can only be obtained through
 //!   [`Db::write_object`]'s snapshot rule (clone a small unvisited hash into a new entry,
 //!   record a large one under its SNAP_CLAIM before the first write).
-//! * There is **no field expiry** in this step (ADR-0009 E5 steps 1+3): every entry is
-//!   created with `EXPIRY_NONE`, the table type carries no `validateEntry` (like C's
-//!   `hashHashtableType`, as opposed to the volatile variant), and reads never reclaim.
+//! * **Field expiry** (ADR-0009 E5 step 4): any expiry forces the hashtable
+//!   encoding (there is no listpackex). The table type carries the volatile
+//!   `vset*` in its metadata slot and swaps between `hashHashtableType` (no
+//!   `validateEntry`) and `hashWithVolatileItemsHashtableType` (`validateEntry`
+//!   hides expired fields: E1 reads never reclaim) via `hashTypeIgnoreTTL`.
+//!   Reclaiming happens only in writes and active field expiry.
 //! * `hash-max-listpack-entries` and `hash-max-listpack-value` apply to hashes created
 //!   or converted after the change; a live hash keeps the limits it was built with only
 //!   in the sense that conversions never run backwards (a hash never converts back to
@@ -26,6 +29,9 @@ use crate::{Db, ObjWrite, WrongType};
 use encodings::entry::{self as ent, Entry};
 use encodings::hashtable as ht;
 use encodings::listpack::{self as lp, ListpackEntry};
+use encodings::vset::{self, VSet};
+pub use encodings::entry::EXPIRY_NONE;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
@@ -62,8 +68,38 @@ pub fn max_listpack_value() -> usize {
 }
 
 // ---------------------------------------------------------------------------------------
-// The collection table type (port of valkey-9.1.2 server.c:hashHashtableType)
+// The collection table types (port of valkey-9.1.2 server.c:hashHashtableType
+// and hashWithVolatileItemsHashtableType) plus the volatile set in metadata
+// (port of valkey-9.1.2 t_hash.c:hashTypeGetVolatileSet and friends)
 // ---------------------------------------------------------------------------------------
+
+thread_local! {
+    /// The current command time in ms for `validateEntry` (like Valkey's
+    /// `commandTimeSnapshot` global read by `entryIsExpired`). The server sets
+    /// it before every hash read/write; anywhere else it is 0, so nothing is
+    /// hidden (RDB save, clone, digests see every entry, like C's
+    /// `hashTypeIgnoreTTL(true)` / SKIP_VALIDATION walks).
+    static HASH_NOW_MS: Cell<i64> = const { Cell::new(0) };
+}
+
+/// Sets the command time seen by hash field-expiry checks. Returns a guard
+/// that restores the previous value on drop.
+pub fn with_hash_now<R>(now_ms: i64, f: impl FnOnce() -> R) -> R {
+    let prev = HASH_NOW_MS.with(|c| c.replace(now_ms));
+    let out = f();
+    HASH_NOW_MS.with(|c| c.set(prev));
+    out
+}
+
+fn hash_now() -> i64 {
+    HASH_NOW_MS.with(|c| c.get())
+}
+
+// port of valkey-9.1.2 t_hash.c:entryGetExpiryVsetFunc
+fn entry_get_expiry_vset(entry: *const c_void) -> i64 {
+    // SAFETY: the vset only holds live hash entries (hash layer contract).
+    unsafe { ent::entry_get_expiry(entry as *const Entry) }
+}
 
 fn hash_entry_get_key(entry: *const c_void) -> *const c_void {
     // SAFETY: entries stored in a hash table are live `Entry`s (vtable contract).
@@ -101,10 +137,30 @@ fn hash_entry_destructor(entry: *mut c_void) {
     unsafe { ent::entry_free(entry as *mut Entry) };
 }
 
-// The C metadata slot holds the volatile `vset*`; with no field expiry this
-// build counts the entries' bytes there instead (an O(1) `alloc_bytes`).
+fn hash_volatile_validate(_ht: *mut ht::Hashtable, entry: *mut c_void) -> bool {
+    // port of valkey-9.1.2 t_hash.c:hashHashtableTypeValidate (the volatile
+    // variant; the plain type has no `validateEntry`, i.e. IGNORE).
+    // SAFETY: the table only holds live entries (vtable contract).
+    let expiry = unsafe { ent::entry_get_expiry(entry as *const Entry) };
+    expiry == ent::EXPIRY_NONE || expiry > hash_now()
+}
+
+// The metadata slot: the volatile `vset*` plus the O(1) entries-bytes
+// counter. Both table types share this layout (like C, whose metadata is the
+// vset slot), so `hashtable_set_type` can swap them freely.
+#[repr(C)]
+struct HashMeta {
+    vset: *mut VSet,
+    bytes: u64,
+}
+
 fn hash_metadata_size() -> usize {
-    size_of::<u64>()
+    size_of::<HashMeta>()
+}
+
+// SAFETY: `ht` is a live hash table whose metadata is a `HashMeta`.
+unsafe fn meta(ht: *mut ht::Hashtable) -> *mut HashMeta {
+    unsafe { ht::hashtable_metadata(ht) as *mut HashMeta }
 }
 
 static HASH_TYPE_ONCE: Once = Once::new();
@@ -123,8 +179,24 @@ static mut HASH_TYPE: ht::HashtableType = ht::HashtableType {
     instant_rehashing: false,
 };
 
-/// The table type for hash values (no expiry: no `validateEntry`, like C's
-/// `hashHashtableType` rather than the volatile variant).
+static HASH_VOLATILE_ONCE: Once = Once::new();
+static mut HASH_VOLATILE_TYPE: ht::HashtableType = ht::HashtableType {
+    entry_get_key: None,
+    hash_function: None,
+    key_compare: None,
+    validate_entry: None,
+    entry_destructor: None,
+    entry_prefetch_value: None,
+    resize_allowed: None,
+    rehashing_started: None,
+    rehashing_completed: None,
+    track_mem_usage: None,
+    get_metadata_size: None,
+    instant_rehashing: false,
+};
+
+/// The table type for hash values without volatile fields: no `validateEntry`,
+/// like C's `hashHashtableType`.
 ///
 /// # Safety
 /// The returned pointer is a process-global vtable valid forever.
@@ -145,6 +217,178 @@ unsafe fn hash_table_type() -> *mut ht::HashtableType {
     ptr::addr_of_mut!(HASH_TYPE)
 }
 
+/// The table type for hash values with volatile fields: `validateEntry` hides
+/// expired fields (E1: reads never reclaim), like C's
+/// `hashWithVolatileItemsHashtableType`.
+///
+/// # Safety
+/// The returned pointer is a process-global vtable valid forever.
+unsafe fn hash_volatile_type() -> *mut ht::HashtableType {
+    HASH_VOLATILE_ONCE.call_once(|| {
+        // SAFETY: one-time initialization of plain-data before sharing.
+        unsafe {
+            HASH_VOLATILE_TYPE = ht::HashtableType {
+                entry_get_key: Some(hash_entry_get_key),
+                hash_function: Some(hash_hash),
+                key_compare: Some(hash_key_compare),
+                validate_entry: Some(hash_volatile_validate),
+                entry_destructor: Some(hash_entry_destructor),
+                get_metadata_size: Some(hash_metadata_size),
+                ..ht::HashtableType::default()
+            };
+        }
+    });
+    ptr::addr_of_mut!(HASH_VOLATILE_TYPE)
+}
+
+// port of valkey-9.1.2 t_hash.c:hashTypeIgnoreTTL
+/// Swaps the table between the plain and volatile types. Both share the
+/// metadata layout, so the swap never frees the wrong size.
+///
+/// # Safety
+/// `ht` is a live hash table owned by the caller.
+unsafe fn ignore_ttl(ht: *mut ht::Hashtable, ignore: bool) {
+    // SAFETY: by the contract; both types share `HashMeta`.
+    unsafe {
+        ht::hashtable_set_type(
+            ht,
+            if ignore {
+                hash_table_type()
+            } else {
+                hash_volatile_type()
+            },
+        );
+    }
+}
+
+// port of valkey-9.1.2 t_hash.c:hashTypeGetVolatileSet
+/// The volatile set of `ht`, or null when it has no volatile fields.
+///
+/// # Safety
+/// `ht` is a live hash table.
+unsafe fn volatile_set(ht: *mut ht::Hashtable) -> *mut VSet {
+    // SAFETY: by the contract; the metadata is a `HashMeta`.
+    unsafe { (*meta(ht)).vset }
+}
+
+// port of valkey-9.1.2 t_hash.c:hashTypeGetOrCreateVolatileSet
+/// The volatile set of `ht`, creating it when missing.
+///
+/// # Safety
+/// `ht` is a live hash table owned by the caller.
+unsafe fn volatile_set_or_create(ht: *mut ht::Hashtable) -> *mut VSet {
+    // SAFETY: by the contract.
+    unsafe {
+        let m = meta(ht);
+        if (*m).vset.is_null() {
+            (*m).vset = vset::vset_create();
+            ignore_ttl(ht, false);
+        }
+        (*m).vset
+    }
+}
+
+// port of valkey-9.1.2 t_hash.c:hashTypeHasVolatileFields
+/// Whether the hash has any tracked volatile field.
+///
+/// # Safety
+/// `ht` is a live hash table.
+pub(crate) unsafe fn has_volatile_fields(ht: *mut ht::Hashtable) -> bool {
+    // SAFETY: by the contract.
+    unsafe {
+        let set = volatile_set(ht);
+        !set.is_null() && !(*set).is_empty()
+    }
+}
+
+// port of valkey-9.1.2 t_hash.c:hashTypeFreeVolatileSet
+/// Releases the volatile set and resets the table type (the hash no longer
+/// tracks expiry).
+///
+/// # Safety
+/// `ht` is a live hash table owned by the caller.
+unsafe fn free_volatile_set(ht: *mut ht::Hashtable) {
+    // SAFETY: by the contract.
+    unsafe {
+        let m = meta(ht);
+        if !(*m).vset.is_null() {
+            vset::vset_free((*m).vset);
+            (*m).vset = ptr::null_mut();
+        }
+        ignore_ttl(ht, true);
+    }
+}
+
+// port of valkey-9.1.2 t_hash.c:hashTypeTrackEntry
+/// Tracks `entry` (which carries an expiry) in the volatile set.
+///
+/// # Safety
+/// `ht` is a live hash table and `entry` a live entry of it, both owned by
+/// the caller.
+unsafe fn track_entry(ht: *mut ht::Hashtable, entry: *mut Entry) {
+    // SAFETY: by the contract.
+    unsafe {
+        debug_assert!(ent::entry_get_expiry(entry as *const Entry) != ent::EXPIRY_NONE);
+        let set = volatile_set_or_create(ht);
+        vset::vset_add(set, entry_get_expiry_vset, entry as *mut c_void);
+    }
+}
+
+// port of valkey-9.1.2 t_hash.c:hashTypeUntrackEntry
+/// Stops tracking `entry` (which carried an expiry); frees the set when it
+/// empties.
+///
+/// # Safety
+/// As in [`track_entry`].
+unsafe fn untrack_entry(ht: *mut ht::Hashtable, entry: *mut Entry) {
+    // SAFETY: by the contract.
+    unsafe {
+        let set = volatile_set(ht);
+        if set.is_null() {
+            return;
+        }
+        vset::vset_remove(set, entry_get_expiry_vset, entry as *mut c_void);
+        if (*set).is_empty() {
+            free_volatile_set(ht);
+        }
+    }
+}
+
+// port of valkey-9.1.2 t_hash.c:hashTypeTrackUpdateEntry
+/// Re-tracks an entry whose pointer and/or expiry changed (`entry_update` may
+/// reallocate). Either expiry may be `EXPIRY_NONE`.
+///
+/// # Safety
+/// As in [`track_entry`]; `old_entry` may already be freed (only its pointer
+/// identity and `old_expiry` are used).
+#[allow(clippy::too_many_arguments)]
+unsafe fn track_update_entry(
+    ht: *mut ht::Hashtable,
+    old_entry: *mut Entry,
+    new_entry: *mut Entry,
+    old_expiry: i64,
+    new_expiry: i64,
+) {
+    // SAFETY: by the contract.
+    unsafe {
+        if old_expiry == ent::EXPIRY_NONE && new_expiry == ent::EXPIRY_NONE {
+            return;
+        }
+        let set = volatile_set_or_create(ht);
+        vset::vset_update(
+            set,
+            entry_get_expiry_vset,
+            old_entry as *mut c_void,
+            new_entry as *mut c_void,
+            old_expiry,
+            new_expiry,
+        );
+        if (*set).is_empty() {
+            free_volatile_set(ht);
+        }
+    }
+}
+
 /// A transient bare-sds lookup key: the table callbacks see sds on both sides,
 /// exactly like C (where callers pass an `sds` field).
 struct TmpKey(*mut u8);
@@ -163,17 +407,27 @@ impl TmpKey {
     }
 }
 
-// The metadata slot: total `entry_mem_usage` of every live entry.
+// The entries-bytes counter: total `entry_mem_usage` of every live entry.
 unsafe fn entries_bytes(ht: *mut ht::Hashtable) -> u64 {
-    // SAFETY: `ht` is a live hash table whose metadata slot is the counter.
-    unsafe { *(ht::hashtable_metadata(ht) as *const u64) }
+    // SAFETY: `ht` is a live hash table whose metadata is a `HashMeta`.
+    unsafe { (*meta(ht)).bytes }
 }
 unsafe fn entries_bytes_add(ht: *mut ht::Hashtable, delta: i64) {
     // SAFETY: as above; wrapping keeps the counter O(1) under concurrent reads
     // (all writes run on the executor).
     unsafe {
-        let slot = ht::hashtable_metadata(ht) as *mut u64;
-        *slot = (*slot).wrapping_add(delta as u64);
+        let slot = &mut (*meta(ht)).bytes;
+        *slot = slot.wrapping_add(delta as u64);
+    }
+}
+// Sets the entries-bytes counter (fresh tables built by copy/load).
+//
+// # Safety
+// `ht` is a live hash table owned by the caller.
+unsafe fn entries_bytes_set(ht: *mut ht::Hashtable, total: u64) {
+    // SAFETY: by the contract.
+    unsafe {
+        (*meta(ht)).bytes = total;
     }
 }
 
@@ -231,11 +485,21 @@ unsafe impl ValueOps for HashpackOps {
 }
 
 // Duplicate a whole hash table with the same type: fresh table, fresh entries,
-// counter rebuilt. Used by `clone_value` (snapshot clone path) and COPY.
+// volatile tracking rebuilt, counter rebuilt. Used by `clone_value`
+// (snapshot clone path) and COPY.
 unsafe fn dup_table(ht: *mut ht::Hashtable) -> *mut ht::Hashtable {
     // SAFETY: `ht` is a live hash table (caller contract).
     unsafe {
-        let fresh = ht::hashtable_create(hash_table_type());
+        // port of valkey-9.1.2 t_hash.c:hashTypeDup: the type follows the
+        // source (volatile when it tracks expiry); the walk skips validation
+        // (RDB save iterates with SKIP_VALIDATION in C), so expired entries
+        // copy with their expiry.
+        let volatile = has_volatile_fields(ht);
+        let fresh = ht::hashtable_create(if volatile {
+            hash_volatile_type()
+        } else {
+            hash_table_type()
+        });
         if fresh.is_null() {
             std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>());
         }
@@ -243,23 +507,27 @@ unsafe fn dup_table(ht: *mut ht::Hashtable) -> *mut ht::Hashtable {
         let mut total = 0u64;
         let mut it = ht::HashtableIterator::zeroed();
         let it_p = ptr::addr_of_mut!(it);
-        ht::hashtable_init_iterator(it_p, ht, 0);
+        ht::hashtable_init_iterator(it_p, ht, ht::HASHTABLE_ITER_SKIP_VALIDATION);
         let mut e: *mut c_void = ptr::null_mut();
         while ht::hashtable_next(it_p, Some(&mut e)) {
             let entry = e as *const Entry;
             let field = ent::entry_get_field_bytes(entry);
             let value = ent::entry_get_value_bytes(entry);
-            let copy = ent::entry_create(field, value, ent::EXPIRY_NONE);
+            let expiry = ent::entry_get_expiry(entry);
+            let copy = ent::entry_create(field, value, expiry);
             if !ht::hashtable_add(fresh, copy as *mut c_void) {
                 ent::entry_free(copy);
                 ht::hashtable_cleanup_iterator(it_p);
-                ht::hashtable_release(fresh);
+                free_hash_table(fresh);
                 std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>());
+            }
+            if expiry != ent::EXPIRY_NONE {
+                track_entry(fresh, copy);
             }
             total += ent::entry_mem_usage(copy as *const Entry) as u64;
         }
         ht::hashtable_cleanup_iterator(it_p);
-        *(ht::hashtable_metadata(fresh) as *mut u64) = total;
+        entries_bytes_set(fresh, total);
         fresh
     }
 }
@@ -275,13 +543,16 @@ unsafe impl ValueOps for HashtableOps {
     }
     unsafe fn free(&self, value: NonNull<u8>) {
         // SAFETY: `value` is a live table owned by the caller.
-        unsafe { ht::hashtable_release(value.as_ptr() as *mut ht::Hashtable) }
+        unsafe { free_hash_table(value.as_ptr() as *mut ht::Hashtable) }
     }
     unsafe fn alloc_bytes(&self, value: NonNull<u8>) -> usize {
         // SAFETY: `value` is a live table.
+        // port of valkey-9.1.2 object.c:objectComputeSize (OBJ_HASH,
+        // hashtable): the table usage, the entries counter and the volatile
+        // set (`vsetMemUsage`).
         unsafe {
             let ht = value.as_ptr() as *mut ht::Hashtable;
-            ht::hashtable_mem_usage(ht) + entries_bytes(ht) as usize
+            ht::hashtable_mem_usage(ht) + entries_bytes(ht) as usize + volatile_mem(ht)
         }
     }
     unsafe fn rdb_save(&self, value: NonNull<u8>, out: &mut Vec<u8>) -> u8 {
@@ -289,10 +560,11 @@ unsafe impl ValueOps for HashtableOps {
         unsafe { self.rdb_dump(value, out, false) }
     }
     unsafe fn rdb_dump(&self, value: NonNull<u8>, out: &mut Vec<u8>, compress: bool) -> u8 {
-        // port of valkey-9.1.2 rdb.c:rdbSaveObject (OBJ_HASH, hashtable, no
-        // expiry): length, then field/value pairs through `rdbSaveRawString`.
-        // Reads only (RDB save iterates with SKIP_VALIDATION in C; there is
-        // nothing to skip without expiry).
+        // port of valkey-9.1.2 rdb.c:rdbSaveObject (OBJ_HASH, hashtable):
+        // length, then field/value pairs through `rdbSaveRawString`, plus a
+        // per-field `rdbSaveMillisecondTime` when the hash has volatile fields
+        // (HASH_2, rdb.c:1014-1021). Reads with SKIP_VALIDATION (rdb.c:997),
+        // so expired-but-unreclaimed fields are saved like Valkey (E3).
         // SAFETY: `value` is a live table no thread mutates during the call. In the
         // default build there is no concurrent reader at all. In the thread build the
         // caller won this entry's SNAP_CLAIM, so an executor write waits on the claim
@@ -304,20 +576,65 @@ unsafe impl ValueOps for HashtableOps {
         // and `hashtable_cleanup_iterator` fingerprints only structural fields, so a
         // freeze/unfreeze cannot disturb this walk.
         unsafe {
+            use crate::snapshot_stream::rdb_millisecond_time;
             let ht = value.as_ptr() as *mut ht::Hashtable;
+            let volatile = has_volatile_fields(ht);
             rdb_length(out, ht::hashtable_size(ht));
             let mut it = ht::HashtableIterator::zeroed();
             let it_p = ptr::addr_of_mut!(it);
-            ht::hashtable_init_iterator(it_p, ht, 0);
+            ht::hashtable_init_iterator(it_p, ht, ht::HASHTABLE_ITER_SKIP_VALIDATION);
             let mut e: *mut c_void = ptr::null_mut();
             while ht::hashtable_next(it_p, Some(&mut e)) {
                 let entry = e as *const Entry;
                 rdb_raw_string_dump(out, ent::entry_get_field_bytes(entry), compress);
                 rdb_raw_string_dump(out, ent::entry_get_value_bytes(entry), compress);
+                if volatile {
+                    rdb_millisecond_time(out, ent::entry_get_expiry(entry));
+                }
             }
             ht::hashtable_cleanup_iterator(it_p);
         }
-        RDB_TYPE_HASH
+        if unsafe { has_volatile_fields(value.as_ptr() as *mut ht::Hashtable) } {
+            RDB_TYPE_HASH_2
+        } else {
+            RDB_TYPE_HASH
+        }
+    }
+}
+
+// port of valkey-9.1.2 object.c:freeHashObject (the volatile half:
+/// `hashTypeFreeVolatileSet` before `hashtableRelease`).
+/// Releases a hash table: the volatile set first, then the table itself.
+///
+/// # Safety
+/// `ht` is a live hash table owned by the caller (null is a no-op).
+unsafe fn free_hash_table(ht: *mut ht::Hashtable) {
+    // SAFETY: by the contract; the metadata slot is read before the header
+    // is freed (both types share the layout).
+    unsafe {
+        if ht.is_null() {
+            return;
+        }
+        let set = volatile_set(ht);
+        if !set.is_null() {
+            vset::vset_free(set);
+        }
+        ht::hashtable_release(ht);
+    }
+}
+/// The volatile set's memory, or 0 when the hash tracks no expiry.
+///
+/// # Safety
+/// `ht` is a live hash table.
+unsafe fn volatile_mem(ht: *mut ht::Hashtable) -> usize {
+    // SAFETY: by the contract; only reads.
+    unsafe {
+        let set = volatile_set(ht);
+        if set.is_null() {
+            0
+        } else {
+            vset::vset_mem_usage(set as *const VSet)
+        }
     }
 }
 
@@ -433,7 +750,7 @@ impl<'a> HashRef<'a> {
     }
 
     /// O(1) bytes held by the hash: the listpack block, or table usage plus
-    /// the entries counter.
+    /// the entries counter plus the volatile set (`vsetMemUsage`).
     pub fn alloc_bytes(&self) -> usize {
         match self.repr {
             // SAFETY: a live listpack.
@@ -441,7 +758,7 @@ impl<'a> HashRef<'a> {
             // SAFETY: a live table.
             Repr::Hashtable(p, _) => unsafe {
                 let ht = p.as_ptr() as *mut ht::Hashtable;
-                ht::hashtable_mem_usage(ht) + entries_bytes(ht) as usize
+                ht::hashtable_mem_usage(ht) + entries_bytes(ht) as usize + volatile_mem(ht)
             },
         }
     }
@@ -547,7 +864,8 @@ impl<'a> HashRef<'a> {
     /// (`zmalloc_size(o)`) is `base`, as Valkey would report it: the listpack
     /// block at its size class, or, for a hashtable, `hashtableMemUsage` plus
     /// the sampled average of `entryMemUsage` over `sample_size` entries times
-    /// the field count. (No volatile set exists in this build.)
+    /// the field count, plus `vsetMemUsage`. The sample walk hides expired
+    /// fields (E1), like every read.
     pub fn memory_usage(&self, base: usize, sample_size: usize) -> usize {
         match self.repr {
             // SAFETY: a live listpack.
@@ -556,7 +874,7 @@ impl<'a> HashRef<'a> {
                 // SAFETY: a live table; the heap iterator only reads.
                 unsafe {
                     let ht = p.as_ptr() as *mut ht::Hashtable;
-                    let mut asize = base + ht::hashtable_mem_usage(ht);
+                    let mut asize = base + ht::hashtable_mem_usage(ht) + volatile_mem(ht);
                     let (mut elesize, mut samples) = (0usize, 0usize);
                     let mut it = ht::HashtableIterator::zeroed();
                     let it_p = ptr::addr_of_mut!(it);
@@ -591,6 +909,95 @@ fn listpack_entry_bytes(e: &ListpackEntry) -> Vec<u8> {
 // ---------------------------------------------------------------------------------------
 // Write access
 // ---------------------------------------------------------------------------------------
+
+/// The outcome of [`HashWrite::set`]: like C's `hashTypeSet` return plus the
+/// `expired_overwritten` out-flag.
+pub struct SetOutcome {
+    /// True when the field is new (C returns 0) or overwrote an expired field.
+    pub created: bool,
+    /// True when an expired field was overwritten (lazy expiry: the caller
+    /// emits `hexpired` and counts `stat_expiredfields`).
+    pub expired_overwritten: bool,
+}
+
+/// The outcome of [`HashWrite::delete`].
+pub struct DeleteOutcome {
+    pub deleted: bool,
+    pub expired_overwritten: bool,
+}
+
+impl DeleteOutcome {
+    fn missing() -> Self {
+        Self {
+            deleted: false,
+            expired_overwritten: false,
+        }
+    }
+    fn deleted() -> Self {
+        Self {
+            deleted: true,
+            expired_overwritten: false,
+        }
+    }
+}
+
+/// The `NX|XX|GT|LT` condition of `hashTypeSetExpire` (`expire.h:EXPIRE_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpireFlag {
+    Nx,
+    Xx,
+    Gt,
+    Lt,
+}
+
+impl ExpireFlag {
+    pub fn parse(arg: &[u8]) -> Option<Self> {
+        if arg.eq_ignore_ascii_case(b"NX") {
+            Some(ExpireFlag::Nx)
+        } else if arg.eq_ignore_ascii_case(b"XX") {
+            Some(ExpireFlag::Xx)
+        } else if arg.eq_ignore_ascii_case(b"GT") {
+            Some(ExpireFlag::Gt)
+        } else if arg.eq_ignore_ascii_case(b"LT") {
+            Some(ExpireFlag::Lt)
+        } else {
+            None
+        }
+    }
+}
+
+/// The `hashTypeSetExpire` verdict (`t_hash.c:46-53`): `NonexistentKey` is -2,
+/// `Successful` 1, `FailedCondition` 0, `NoExpiry` -1, `ExpiredAsap` 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetExpireResult {
+    NotExist,
+    Successful,
+    FailedCondition,
+    NoExpiry,
+    ExpiredAsap,
+}
+
+/// The `hashTypePersist` verdict: -2 missing, -1 no expiry, 1 cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistResult {
+    NotExist,
+    NoExpiry,
+    Successful,
+}
+
+// port of valkey-9.1.2 t_hash.c:hashTypeIgnoreTTL(o, false), guarded
+/// Restores the volatile table type when the hash still tracks expiry.
+///
+/// # Safety
+/// `ht` is a live hash table owned by the caller.
+unsafe fn restore_ttl(ht: *mut ht::Hashtable) {
+    // SAFETY: by the contract; the metadata slot survives the type swap.
+    unsafe {
+        if !volatile_set(ht).is_null() {
+            ignore_ttl(ht, false);
+        }
+    }
+}
 
 /// Write access to a hash, valid for the life of the handle. Obtained only through
 /// [`Db::write_object`], so the snapshot rule has been applied.
@@ -729,13 +1136,13 @@ impl<'a> HashWrite<'a> {
                 );
                 if !ht::hashtable_add(table, entry as *mut c_void) {
                     ent::entry_free(entry);
-                    ht::hashtable_release(table);
+                    free_hash_table(table);
                     panic!("Listpack corruption detected");
                 }
                 total += ent::entry_mem_usage(entry as *const Entry) as u64;
                 fptr = lp::lp_next(zl, vptr);
             }
-            *(ht::hashtable_metadata(table) as *mut u64) = total;
+            entries_bytes_set(table, total);
             table
         };
         // SAFETY: `table` is a fresh table owned by us; `convert` frees the listpack.
@@ -747,19 +1154,27 @@ impl<'a> HashWrite<'a> {
         }
     }
 
-    // port of valkey-9.1.2 t_hash.c:hashTypeSet (no expiry: EXPIRY_NONE throughout,
-    // no volatile tracking, no expired-overwrite path)
-    /// Inserts or overwrites `field` with `value`. Returns true when the field
-    /// is new (C returns 0 on insert, 1 on update; this returns "created").
-    pub fn set(&mut self, field: &[u8], value: &[u8]) -> bool {
+    // port of valkey-9.1.2 t_hash.c:hashTypeSet
+    /// Inserts or overwrites `field` with `value` and `expiry`
+    /// (`EXPIRY_NONE` clears any expiry). `keep_expiry` keeps the old expiry
+    /// (`HASH_SET_KEEP_EXPIRY`, for HSETEX KEEPTTL). Any expiry forces the
+    /// hashtable encoding (there is no listpackex).
+    ///
+    /// Returns `(created, expired_overwritten)`: like C, overwriting an
+    /// expired field counts as a creation and reports the lazy expiry.
+    pub fn set(&mut self, field: &[u8], value: &[u8], expiry: i64, keep_expiry: bool) -> SetOutcome {
         self.w.assert_writable();
         if self.w.enc() == Encoding::Listpack
-            && (field.len() > max_listpack_value() || value.len() > max_listpack_value())
+            && (expiry != ent::EXPIRY_NONE
+                || field.len() > max_listpack_value()
+                || value.len() > max_listpack_value())
         {
             self.convert_to_hashtable();
         }
         if self.w.enc() == Encoding::Listpack {
             // SAFETY: a live listpack; pointers come from lp_first/find/next.
+            // Listpacks never carry expiry (any expiry converted above).
+            debug_assert_eq!(expiry, ent::EXPIRY_NONE);
             let updated = unsafe {
                 let mut zl = self.lp();
                 let mut update = false;
@@ -784,12 +1199,18 @@ impl<'a> HashWrite<'a> {
             if self.len() > max_listpack_entries() {
                 self.convert_to_hashtable();
             }
-            return !updated;
+            return SetOutcome {
+                created: !updated,
+                expired_overwritten: false,
+            };
         }
         // Hashtable path.
         // SAFETY: a live table; the temp key lives for the probe.
         unsafe {
             let ht = self.ht();
+            // Ignore the TTL during the lookup (like C's `hashTypeIgnoreTTL(o,
+            // true)`), so an expired entry can be found and overwritten.
+            ignore_ttl(ht, true);
             let key = tmp_key(field);
             let mut pos = ht::HashtablePosition::default();
             let mut existing: *mut c_void = ptr::null_mut();
@@ -799,14 +1220,34 @@ impl<'a> HashWrite<'a> {
                 &mut pos,
                 Some(&mut existing),
             ) {
-                let entry = ent::entry_create(field, value, ent::EXPIRY_NONE);
+                // port of valkey-9.1.2 t_hash.c:hashTypeSet (insert arm)
+                let entry = ent::entry_create(field, value, expiry);
                 ht::hashtable_insert_at_position(ht, entry as *mut c_void, &pos);
                 entries_bytes_add(ht, ent::entry_mem_usage(entry as *const Entry) as i64);
-                true
+                if expiry != ent::EXPIRY_NONE {
+                    track_entry(ht, entry);
+                } else {
+                    ignore_ttl(ht, true);
+                }
+                SetOutcome {
+                    created: true,
+                    expired_overwritten: false,
+                }
             } else {
+                // port of valkey-9.1.2 t_hash.c:hashTypeSet (update arm)
                 let old = existing as *mut Entry;
+                let old_expiry = ent::entry_get_expiry(old as *const Entry);
+                // port of valkey-9.1.2 t_hash.c:checkAlreadyExpired inline:
+                // an overwrite of an expired field counts as a creation.
+                let is_expired =
+                    old_expiry != ent::EXPIRY_NONE && old_expiry <= hash_now();
+                let eff_expiry = if !is_expired && keep_expiry {
+                    old_expiry
+                } else {
+                    expiry
+                };
                 let old_usage = ent::entry_mem_usage(old as *const Entry);
-                let new_entry = ent::entry_update(old, Some(value), ent::EXPIRY_NONE);
+                let new_entry = ent::entry_update(old, Some(value), eff_expiry);
                 if new_entry as *mut c_void != existing {
                     let replaced = ht::hashtable_replace_reallocated_entry(
                         ht,
@@ -819,48 +1260,287 @@ impl<'a> HashWrite<'a> {
                     ht,
                     ent::entry_mem_usage(new_entry as *const Entry) as i64 - old_usage as i64,
                 );
-                false
+                track_update_entry(ht, old, new_entry, old_expiry, eff_expiry);
+                SetOutcome {
+                    created: is_expired,
+                    expired_overwritten: is_expired,
+                }
             }
         }
     }
 
-    // port of valkey-9.1.2 t_hash.c:hashTypeDelete (no expiry: no untrack)
-    /// Deletes `field`. Returns true when something was deleted.
-    pub fn delete(&mut self, field: &[u8]) -> bool {
+    // port of valkey-9.1.2 t_hash.c:hashTypeDelete
+    /// Deletes `field`. Returns `(deleted, expired_overwritten)`: deleting an
+    /// already-expired field still deletes it, and reports the lazy expiry.
+    pub fn delete(&mut self, field: &[u8]) -> DeleteOutcome {
         self.w.assert_writable();
         match self.w.enc() {
             Encoding::Listpack => {
                 // SAFETY: a live listpack; pointers come from lp_first/find.
+                // Listpacks never carry expiry.
                 unsafe {
                     let mut zl = self.lp();
                     let first = lp::lp_first(zl);
                     if first.is_null() {
-                        return false;
+                        return DeleteOutcome::missing();
                     }
                     let mut fptr = lp::lp_find(zl, first, field, 1);
                     if fptr.is_null() {
-                        return false;
+                        return DeleteOutcome::missing();
                     }
                     // Delete both field and value.
                     zl = lp::lp_delete_range_with_entry(zl, &mut fptr, 2);
                     self.set_lp(zl);
                 }
-                true
+                DeleteOutcome::deleted()
             }
             _ => {
                 // SAFETY: a live table; the temp key lives for the probe.
                 unsafe {
                     let ht = self.ht();
+                    // See `set`: expose expired entries to the probe.
+                    ignore_ttl(ht, true);
                     let key = tmp_key(field);
-                    let mut popped: *mut c_void = ptr::null_mut();
-                    if !ht::hashtable_pop(ht, key.as_ptr(), Some(&mut popped)) {
-                        return false;
+                    let mut slot: *mut c_void = ptr::null_mut();
+                    let found = ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot));
+                    if !found {
+                        restore_ttl(ht);
+                        return DeleteOutcome::missing();
                     }
+                    let entry = slot as *mut Entry;
+                    let entry_expiry = ent::entry_get_expiry(entry as *const Entry);
+                    let expired =
+                        entry_expiry != ent::EXPIRY_NONE && entry_expiry <= hash_now();
+                    let mut popped: *mut c_void = ptr::null_mut();
+                    let ok = ht::hashtable_pop(ht, key.as_ptr(), Some(&mut popped));
+                    assert!(ok, "entry found but pop failed");
+                    debug_assert_eq!(popped, slot as *mut c_void);
                     entries_bytes_add(ht, -(ent::entry_mem_usage(popped as *const Entry) as i64));
+                    if entry_expiry != ent::EXPIRY_NONE {
+                        untrack_entry(ht, popped as *mut Entry);
+                    } else {
+                        restore_ttl(ht);
+                    }
                     ent::entry_free(popped as *mut Entry);
-                    true
+                    DeleteOutcome {
+                        deleted: true,
+                        expired_overwritten: expired,
+                    }
                 }
             }
+        }
+    }
+
+    /// Whether the hash tracks any field expiry (the DB volatile index follows
+    /// this; port of valkey-9.1.2 t_hash.c:hashTypeHasVolatileFields).
+    pub fn has_volatile(&self) -> bool {
+        if self.w.enc() != Encoding::Hashtable {
+            return false;
+        }
+        // SAFETY: the write handle owns a live table.
+        unsafe { has_volatile_fields(self.ht()) }
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hashTypeSetExpire
+    /// Sets the expiry of `field` to `expiry` under the `flag` condition
+    /// (`b"NX" | b"XX" | b"GT" | b"LT"`, like `expire.h:EXPIRE_*`). Any expiry
+    /// forces the hashtable encoding. A past expiry deletes the field at once
+    /// (`HASH_SET_EXPIRE_ASAP`).
+    pub fn set_expire(&mut self, field: &[u8], expiry: i64, flag: ExpireFlag) -> SetExpireResult {
+        self.w.assert_writable();
+        if self.w.enc() == Encoding::Listpack {
+            // SAFETY: a live listpack.
+            let found = unsafe {
+                let zl = self.lp();
+                let first = lp::lp_first(zl);
+                !first.is_null() && !lp::lp_find(zl, first, field, 1).is_null()
+            };
+            if !found {
+                return SetExpireResult::NotExist;
+            }
+            match flag {
+                // port of valkey-9.1.2 t_hash.c:hashTypeSetExpire (listpack
+                // arm): XX/GT fail on a field with no expiry; a past expiry
+                // deletes the field at once.
+                ExpireFlag::Xx | ExpireFlag::Gt => return SetExpireResult::FailedCondition,
+                ExpireFlag::Nx | ExpireFlag::Lt => {}
+            }
+            if expiry <= hash_now() {
+                let out = self.delete(field);
+                debug_assert!(out.deleted);
+                return SetExpireResult::ExpiredAsap;
+            }
+            self.convert_to_hashtable();
+        }
+        // Hashtable arm. Expose expired entries to the probe (C ignores TTL
+        // around the whole function body).
+        // SAFETY: a live table; the temp key lives for the probe.
+        unsafe {
+            let ht = self.ht();
+            ignore_ttl(ht, true);
+            let key = tmp_key(field);
+            let mut slot: *mut c_void = ptr::null_mut();
+            if !ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot)) {
+                restore_ttl(ht);
+                return SetExpireResult::NotExist;
+            }
+            let entry = slot as *mut Entry;
+            let current = ent::entry_get_expiry(entry as *const Entry);
+            // port of valkey-9.1.2 t_hash.c:hashTypeSetExpire (condition arm)
+            let failed = match flag {
+                ExpireFlag::Nx => current != ent::EXPIRY_NONE,
+                ExpireFlag::Xx => current == ent::EXPIRY_NONE,
+                ExpireFlag::Gt => current == ent::EXPIRY_NONE || expiry <= current,
+                ExpireFlag::Lt => current != ent::EXPIRY_NONE && expiry >= current,
+            };
+            if failed {
+                restore_ttl(ht);
+                return SetExpireResult::FailedCondition;
+            }
+            if expiry <= hash_now() {
+                // `HASH_SET_EXPIRE_ASAP`: delete at once (`delete` manages
+                // the type itself; drop the probe key first).
+                drop(key);
+                let out = self.delete(field);
+                debug_assert!(out.deleted);
+                return SetExpireResult::ExpiredAsap;
+            }
+            let old_usage = ent::entry_mem_usage(entry as *const Entry);
+            let new_entry = ent::entry_set_expiry(entry, expiry);
+            if new_entry as *mut c_void != slot {
+                let replaced = ht::hashtable_replace_reallocated_entry(
+                    ht,
+                    slot,
+                    new_entry as *mut c_void,
+                );
+                assert!(replaced, "entry taken from its own table slot");
+            }
+            entries_bytes_add(
+                ht,
+                ent::entry_mem_usage(new_entry as *const Entry) as i64 - old_usage as i64,
+            );
+            track_update_entry(ht, entry, new_entry, current, expiry);
+            SetExpireResult::Successful
+        }
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hashTypePersist
+    /// Clears the expiry of `field`. Listpack fields never carry expiry.
+    pub fn persist(&mut self, field: &[u8]) -> PersistResult {
+        self.w.assert_writable();
+        if self.w.enc() != Encoding::Hashtable {
+            // SAFETY: a live listpack.
+            let found = unsafe {
+                let zl = self.lp();
+                let first = lp::lp_first(zl);
+                !first.is_null() && !lp::lp_find(zl, first, field, 1).is_null()
+            };
+            if !found {
+                return PersistResult::NotExist;
+            }
+            return PersistResult::NoExpiry;
+        }
+        // SAFETY: a live table; the temp key lives for the probe.
+        unsafe {
+            let ht = self.ht();
+            ignore_ttl(ht, true);
+            let key = tmp_key(field);
+            let mut slot: *mut c_void = ptr::null_mut();
+            if !ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot)) {
+                restore_ttl(ht);
+                return PersistResult::NotExist;
+            }
+            let entry = slot as *mut Entry;
+            let current = ent::entry_get_expiry(entry as *const Entry);
+            if current == ent::EXPIRY_NONE {
+                restore_ttl(ht);
+                return PersistResult::NoExpiry;
+            }
+            let old_usage = ent::entry_mem_usage(entry as *const Entry);
+            let new_entry = ent::entry_set_expiry(entry, ent::EXPIRY_NONE);
+            if new_entry as *mut c_void != slot {
+                let replaced = ht::hashtable_replace_reallocated_entry(
+                    ht,
+                    slot,
+                    new_entry as *mut c_void,
+                );
+                assert!(replaced, "entry taken from its own table slot");
+            }
+            entries_bytes_add(
+                ht,
+                ent::entry_mem_usage(new_entry as *const Entry) as i64 - old_usage as i64,
+            );
+            untrack_entry(ht, new_entry);
+            PersistResult::Successful
+        }
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hashTypeGetExpiry
+    /// The expiry of `field`: `None` when the field is missing (or expired,
+    /// which reads hide); otherwise the timestamp or `EXPIRY_NONE`.
+    pub fn field_expiry(&self, field: &[u8]) -> Option<i64> {
+        if self.w.enc() != Encoding::Hashtable {
+            // SAFETY: a live listpack; listpack fields never carry expiry.
+            unsafe {
+                let zl = self.lp();
+                let first = lp::lp_first(zl);
+                if first.is_null() || lp::lp_find(zl, first, field, 1).is_null() {
+                    return None;
+                }
+            }
+            return Some(ent::EXPIRY_NONE);
+        }
+        // SAFETY: a live table; the temp key lives for the probe. The probe
+        // hides expired fields (E1), like every read.
+        unsafe {
+            let ht = self.ht();
+            let key = tmp_key(field);
+            let mut slot: *mut c_void = ptr::null_mut();
+            if !ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot)) {
+                return None;
+            }
+            Some(ent::entry_get_expiry(slot as *const Entry))
+        }
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hashTypeDeleteExpiredFields
+    /// Reclaims up to `max_count` expired fields (`vsetRemoveExpired` under
+    /// the caller's budget). Returns the reclaimed field names. Empties the
+    /// volatile set tracking when nothing tracked is left.
+    pub fn remove_expired(&mut self, now: i64, max_count: usize) -> Vec<Vec<u8>> {
+        self.w.assert_writable();
+        if self.w.enc() != Encoding::Hashtable {
+            return Vec::new();
+        }
+        // SAFETY: a live table owned by us.
+        unsafe {
+            let ht = self.ht();
+            let set = volatile_set(ht);
+            if set.is_null() {
+                return Vec::new();
+            }
+            ignore_ttl(ht, true);
+            let mut popped: Vec<*mut c_void> = Vec::new();
+            vset::vset_remove_expired(set, entry_get_expiry_vset, now, max_count, &mut popped);
+            let mut fields = Vec::with_capacity(popped.len());
+            for ptr in popped {
+                let entry = ptr as *const Entry;
+                fields.push(ent::entry_get_field_bytes(entry).to_vec());
+                let key = tmp_key(&fields[fields.len() - 1]);
+                let mut out: *mut c_void = ptr::null_mut();
+                let ok = ht::hashtable_pop(ht, key.as_ptr(), Some(&mut out));
+                debug_assert!(ok, "tracked entry missing from its table");
+                if ok {
+                    entries_bytes_add(ht, -(ent::entry_mem_usage(out as *const Entry) as i64));
+                    ent::entry_free(out as *mut Entry);
+                }
+            }
+            if (*set).is_empty() {
+                free_volatile_set(ht);
+            } else {
+                restore_ttl(ht);
+            }
+            fields
         }
     }
 }
@@ -1226,11 +1906,11 @@ pub fn hash_from_listpack_bytes(data: &[u8]) -> LoadResult {
             fptr = lp::lp_next(zl, vptr);
         }
         if dup {
-            ht::hashtable_release(table);
+            free_hash_table(table);
             lp::lp_free(zl);
             return Err("Duplicate hash fields");
         }
-        *(ht::hashtable_metadata(table) as *mut u64) = total;
+        entries_bytes_set(table, total);
         lp::lp_free(zl);
         Ok(Some(OwnedObject::from_raw(
             ObjType::Hash,
@@ -1319,14 +1999,14 @@ pub fn hash_from_zipmap_bytes(data: &[u8]) -> LoadResult {
                 );
                 if !ht::hashtable_add(table, entry as *mut c_void) {
                     ent::entry_free(entry);
-                    ht::hashtable_release(table);
+                    free_hash_table(table);
                     lp::lp_free(zl);
                     return Err("Duplicate hash fields");
                 }
                 total += ent::entry_mem_usage(entry as *const Entry) as u64;
                 fptr = lp::lp_next(zl, vptr);
             }
-            *(ht::hashtable_metadata(table) as *mut u64) = total;
+            entries_bytes_set(table, total);
             lp::lp_free(zl);
             return Ok(Some(OwnedObject::from_raw(
                 ObjType::Hash,
@@ -1430,14 +2110,14 @@ pub fn hash_from_ziplist_bytes(data: &[u8]) -> LoadResult {
                 );
                 if !ht::hashtable_add(table, entry as *mut c_void) {
                     ent::entry_free(entry);
-                    ht::hashtable_release(table);
+                    free_hash_table(table);
                     lp::lp_free(zl);
                     return Err("Duplicate hash fields");
                 }
                 total += ent::entry_mem_usage(entry as *const Entry) as u64;
                 fptr = lp::lp_next(zl, vptr);
             }
-            *(ht::hashtable_metadata(table) as *mut u64) = total;
+            entries_bytes_set(table, total);
             lp::lp_free(zl);
             return Ok(Some(OwnedObject::from_raw(
                 ObjType::Hash,
@@ -1576,13 +2256,13 @@ impl HashBuilder {
                 );
                 if !ht::hashtable_add(table, entry as *mut c_void) {
                     ent::entry_free(entry);
-                    ht::hashtable_release(table);
+                    free_hash_table(table);
                     return Err("Duplicate hash fields");
                 }
                 total += ent::entry_mem_usage(entry as *const Entry) as u64;
                 fptr = lp::lp_next(self.lp, vptr);
             }
-            *(ht::hashtable_metadata(table) as *mut u64) = total;
+            entries_bytes_set(table, total);
             lp::lp_free(self.lp);
             self.lp = ptr::null_mut();
             self.table = table;
@@ -1630,7 +2310,7 @@ impl Drop for HashBuilder {
         // SAFETY: partial state owned by us (a forgotten builder skips this).
         unsafe {
             if !self.table.is_null() {
-                ht::hashtable_release(self.table);
+                free_hash_table(self.table);
             }
             if !self.lp.is_null() {
                 lp::lp_free(self.lp);
