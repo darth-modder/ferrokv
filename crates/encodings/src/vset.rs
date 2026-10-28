@@ -455,8 +455,11 @@ pub unsafe fn vset_remove_with_expiry(
                 }
             }
             Tier::Vector => {
-                let v = vec_box(cur);
+                // Take ownership up front so the box is freed on every path
+                // below (re-boxed on stay, dropped on collapse to SINGLE).
+                let mut v = take_vec(cur);
                 let Some(pos) = v.iter().position(|&e| e == entry) else {
+                    *slot = install_vec(v);
                     return false;
                 };
                 v.swap_remove(pos);
@@ -465,11 +468,14 @@ pub unsafe fn vset_remove_with_expiry(
                 v.sort_by_key(|&e| expiry_of(get, e as *const c_void));
                 if v.len() <= 1 {
                     let only = v.pop();
+                    // `v` drops here, freeing a shrunken buffer if any.
                     *slot = match only {
                         // SAFETY: `only` came from this table's set (live entry).
                         Some(e) => install_single(e),
                         None => std::ptr::null_mut(),
                     };
+                } else {
+                    *slot = install_vec(v);
                 }
                 true
             }
@@ -641,9 +647,10 @@ pub unsafe fn vset_remove_expired(
             }
             return 0;
         }
-        // Top-level VECTOR: sorted, so a linear prefix expires.
+        // Top-level VECTOR: sorted, so a linear prefix expires. Take
+        // ownership up front so the box is freed on collapse to SINGLE.
         if tier_of(cur as *const c_void) == Tier::Vector {
-            let v = vec_box(cur);
+            let mut v = take_vec(cur);
             let mut n = 0usize;
             while n < v.len()
                 && out.len() + removed < max_count
@@ -658,11 +665,14 @@ pub unsafe fn vset_remove_expired(
             v.drain(..n);
             if v.len() <= 1 {
                 let only = v.pop();
+                // `v` drops here, freeing a shrunken buffer if any.
                 *slot = match only {
                     // SAFETY: `only` is this table's live entry.
                     Some(e) => install_single(e),
                     None => std::ptr::null_mut(),
                 };
+            } else {
+                *slot = install_vec(v);
             }
             return removed;
         }
