@@ -29,7 +29,7 @@ use crate::{Db, ObjWrite, WrongType};
 use encodings::entry::{self as ent, Entry};
 use encodings::hashtable as ht;
 use encodings::listpack::{self as lp, ListpackEntry};
-use encodings::vset::{self, VSet};
+use encodings::vset::{self};
 pub use encodings::entry::EXPIRY_NONE;
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -151,7 +151,10 @@ fn hash_volatile_validate(_ht: *mut ht::Hashtable, entry: *mut c_void) -> bool {
 // vset slot), so `hashtable_set_type` can swap them freely.
 #[repr(C)]
 struct HashMeta {
-    vset: *mut VSet,
+    /// Tagged vset pointer (C's `vset`, just `void *`): null = no volatile
+    /// fields, bit 0 = SINGLE entry pointer, 0x2 = boxed `Vec`, 0x6 = boxed
+    /// time-bucket map.
+    vset: *mut c_void,
     bytes: u64,
 }
 
@@ -263,29 +266,37 @@ unsafe fn ignore_ttl(ht: *mut ht::Hashtable, ignore: bool) {
 }
 
 // port of valkey-9.1.2 t_hash.c:hashTypeGetVolatileSet
-/// The volatile set of `ht`, or null when it has no volatile fields.
+/// The volatile set slot of `ht`: a tagged pointer, or null when it has no
+/// volatile fields (like C's `vset`, just `void *`).
 ///
 /// # Safety
 /// `ht` is a live hash table.
-unsafe fn volatile_set(ht: *mut ht::Hashtable) -> *mut VSet {
+unsafe fn volatile_set(ht: *mut ht::Hashtable) -> *mut c_void {
     // SAFETY: by the contract; the metadata is a `HashMeta`.
     unsafe { (*meta(ht)).vset }
 }
 
+/// The address of the volatile slot (for the mutating vset calls).
+///
+/// # Safety
+/// As in [`volatile_set`]; the caller holds the table.
+unsafe fn volatile_slot(ht: *mut ht::Hashtable) -> *mut *mut c_void {
+    // SAFETY: by the contract; the metadata word is a stable slot.
+    unsafe { &mut (*meta(ht)).vset }
+}
+
 // port of valkey-9.1.2 t_hash.c:hashTypeGetOrCreateVolatileSet
-/// The volatile set of `ht`, creating it when missing.
+/// Arms the volatile table type when the set is missing (no allocation: the
+/// SINGLE tier is the bare entry pointer, like C).
 ///
 /// # Safety
 /// `ht` is a live hash table owned by the caller.
-unsafe fn volatile_set_or_create(ht: *mut ht::Hashtable) -> *mut VSet {
+unsafe fn volatile_set_or_create(ht: *mut ht::Hashtable) {
     // SAFETY: by the contract.
     unsafe {
-        let m = meta(ht);
-        if (*m).vset.is_null() {
-            (*m).vset = vset::vset_create();
+        if volatile_set(ht).is_null() {
             ignore_ttl(ht, false);
         }
-        (*m).vset
     }
 }
 
@@ -297,8 +308,8 @@ unsafe fn volatile_set_or_create(ht: *mut ht::Hashtable) -> *mut VSet {
 pub(crate) unsafe fn has_volatile_fields(ht: *mut ht::Hashtable) -> bool {
     // SAFETY: by the contract.
     unsafe {
-        let set = volatile_set(ht);
-        !set.is_null() && !(*set).is_empty()
+        let slot = volatile_set(ht);
+        !slot.is_null() && !vset::slot_is_empty(slot)
     }
 }
 
@@ -311,11 +322,7 @@ pub(crate) unsafe fn has_volatile_fields(ht: *mut ht::Hashtable) -> bool {
 unsafe fn free_volatile_set(ht: *mut ht::Hashtable) {
     // SAFETY: by the contract.
     unsafe {
-        let m = meta(ht);
-        if !(*m).vset.is_null() {
-            vset::vset_free((*m).vset);
-            (*m).vset = ptr::null_mut();
-        }
+        vset::vset_free_payload(volatile_slot(ht));
         ignore_ttl(ht, true);
     }
 }
@@ -330,8 +337,12 @@ unsafe fn track_entry(ht: *mut ht::Hashtable, entry: *mut Entry) {
     // SAFETY: by the contract.
     unsafe {
         debug_assert!(ent::entry_get_expiry(entry as *const Entry) != ent::EXPIRY_NONE);
-        let set = volatile_set_or_create(ht);
-        vset::vset_add(set, entry_get_expiry_vset, entry as *mut c_void);
+        volatile_set_or_create(ht);
+        vset::vset_add(
+            volatile_slot(ht),
+            entry_get_expiry_vset,
+            entry as *mut c_void,
+        );
     }
 }
 
@@ -344,12 +355,15 @@ unsafe fn track_entry(ht: *mut ht::Hashtable, entry: *mut Entry) {
 unsafe fn untrack_entry(ht: *mut ht::Hashtable, entry: *mut Entry) {
     // SAFETY: by the contract.
     unsafe {
-        let set = volatile_set(ht);
-        if set.is_null() {
+        if volatile_set(ht).is_null() {
             return;
         }
-        vset::vset_remove(set, entry_get_expiry_vset, entry as *mut c_void);
-        if (*set).is_empty() {
+        vset::vset_remove(
+            volatile_slot(ht),
+            entry_get_expiry_vset,
+            entry as *mut c_void,
+        );
+        if vset::slot_is_empty(volatile_set(ht)) {
             free_volatile_set(ht);
         }
     }
@@ -375,16 +389,16 @@ unsafe fn track_update_entry(
         if old_expiry == ent::EXPIRY_NONE && new_expiry == ent::EXPIRY_NONE {
             return;
         }
-        let set = volatile_set_or_create(ht);
+        volatile_set_or_create(ht);
         vset::vset_update(
-            set,
+            volatile_slot(ht),
             entry_get_expiry_vset,
             old_entry as *mut c_void,
             new_entry as *mut c_void,
             old_expiry,
             new_expiry,
         );
-        if (*set).is_empty() {
+        if vset::slot_is_empty(volatile_set(ht)) {
             free_volatile_set(ht);
         }
     }
@@ -618,7 +632,7 @@ unsafe fn free_hash_table(ht: *mut ht::Hashtable) {
         }
         let set = volatile_set(ht);
         if !set.is_null() {
-            vset::vset_free(set);
+            vset::vset_free_payload(volatile_slot(ht));
         }
         ht::hashtable_release(ht);
     }
@@ -634,7 +648,7 @@ unsafe fn volatile_mem(ht: *mut ht::Hashtable) -> usize {
         if set.is_null() {
             0
         } else {
-            vset::vset_mem_usage(set as *const VSet)
+            vset::vset_mem_usage(set)
         }
     }
 }
@@ -1557,13 +1571,18 @@ impl<'a> HashWrite<'a> {
         // SAFETY: a live table owned by us.
         unsafe {
             let ht = self.ht();
-            let set = volatile_set(ht);
-            if set.is_null() {
+            if volatile_set(ht).is_null() {
                 return Vec::new();
             }
             ignore_ttl(ht, true);
             let mut popped: Vec<*mut c_void> = Vec::new();
-            vset::vset_remove_expired(set, entry_get_expiry_vset, now, max_count, &mut popped);
+            vset::vset_remove_expired(
+                volatile_slot(ht),
+                entry_get_expiry_vset,
+                now,
+                max_count,
+                &mut popped,
+            );
             let mut fields = Vec::with_capacity(popped.len());
             for ptr in popped {
                 let entry = ptr as *const Entry;
@@ -1577,7 +1596,7 @@ impl<'a> HashWrite<'a> {
                     ent::entry_free(out as *mut Entry);
                 }
             }
-            if (*set).is_empty() {
+            if vset::slot_is_empty(volatile_set(ht)) {
                 free_volatile_set(ht);
             } else {
                 restore_ttl(ht);

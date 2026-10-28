@@ -1,19 +1,27 @@
 //! Port of valkey-9.1.2 `vset.c`/`vset.h`: the volatile set that tracks
 //! hash fields with an expiry.
 //!
-//! Tiers (same thresholds as C): `NONE` (empty) → `SINGLE` (one entry, inline
-//! pointer) → `VECTOR` (sorted, at most 127) → `RAX` (ordered time buckets).
-//! Hashtable storage exists only inside RAX buckets whose entries cannot be
-//! split into smaller windows, exactly like C (`vsetMemUsage` panics on a
-//! top-level hashtable there and this port has none either).
+//! Tiers (same thresholds as C): `NONE` (empty) → `SINGLE` (one entry, the
+//! entry pointer itself) → `VECTOR` (sorted, at most 127) → `RAX` (ordered
+//! time buckets). Hashtable storage exists only inside RAX buckets whose
+//! entries cannot be split into smaller windows, exactly like C.
 //!
-//! Deviation from C (deliberate, behavioural): the RAX tier is a
-//! `BTreeMap<bucket_ts, Bucket>` instead of a `rax` tree. The observable
-//! behaviour is the same — buckets keyed by the window end
-//! (`get_max_bucket_ts`), ordered numerically like C's big-endian keys, with
-//! the same seek-first-greater rule — but there is no rax dependency in this
-//! crate. Per-field memory stays at or under Valkey because buckets are few
-//! (expiries coalesce into 16 ms–8192 ms windows).
+//! Storage (exactly like C, whose `vset` is just `void *`): the hash table's
+//! metadata slot holds a tagged pointer. Null means no volatile fields.
+//! Bit 0 set means SINGLE: the entry pointer itself (entry blocks are
+//! 8-aligned, so bit 0 is free and no allocation exists at this tier).
+//! Tag `0x2` means VECTOR: a boxed sorted `Vec` of entry pointers.
+//! Tag `0x6` means RAX: a boxed `BTreeMap` of time-window buckets (C uses a
+//! `rax` tree; the observable behaviour is the same — buckets keyed by the
+//! window end (`get_max_bucket_ts`), ordered numerically like C's big-endian
+//! keys, with the same seek-first-greater rule — but there is no rax
+//! dependency in this crate). Per-field memory stays at or under Valkey
+//! because buckets are few (expiries coalesce into 16 ms–8192 ms windows).
+//!
+//! Tags travel on the pointer with `map_addr` (provenance-preserving, so this
+//! stays sound under Miri's strict provenance); the tag bits are read with
+//! `addr`. Boxed payloads round-trip through `into_raw`/`from_raw` exactly
+//! once per install/remove, like C's `zmalloc`/`zfree`.
 //!
 //! The set stores raw entry pointers only; entries are owned by the hash
 //! table. Every `unsafe` block carries a `// SAFETY:` comment.
@@ -88,40 +96,141 @@ impl Bucket {
     }
 }
 
-/// The volatile set. Heap-allocated and pointer-stable; the hash table's
-/// metadata slot holds a `*mut VSet` (null = no volatile fields, like C's
-/// NULL vset).
-pub struct VSet {
-    single: Option<*mut c_void>,
-    vec: Option<Vec<*mut c_void>>,
-    rax: Option<BTreeMap<Mstime, Bucket>>,
+// Tags on the metadata slot pointer (C's `VSET_BUCKET_*`; entries and boxes
+// are 8-aligned, so the low three bits are free).
+const TAG_SINGLE: usize = 0x1;
+const TAG_VECTOR: usize = 0x2;
+const TAG_RAX: usize = 0x6;
+const TAG_MASK: usize = 0x7;
+
+/// The tier stored in `slot` (`NONE` when null).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tier {
+    None,
+    Single,
+    Vector,
+    Rax,
 }
 
-impl VSet {
-    fn new() -> Self {
-        Self {
-            single: None,
-            vec: None,
-            rax: None,
-        }
+fn tier_of(slot: *const c_void) -> Tier {
+    if slot.is_null() {
+        return Tier::None;
     }
-
-    fn tier_len(&self) -> usize {
-        if let Some(v) = &self.vec {
-            return v.len();
-        }
-        if let Some(s) = self.single {
-            let _ = s;
-            return 1;
-        }
-        if let Some(r) = &self.rax {
-            return r.values().map(Bucket::len).sum();
-        }
-        0
+    // Port of C's `vsetBucketType`: bit 0 set means SINGLE (entry pointers
+    // are field-sds data addresses, always odd); otherwise the tag is the
+    // low three bits (boxes are 8-aligned).
+    let bits = slot.addr() & TAG_MASK;
+    if bits & TAG_SINGLE != 0 {
+        return Tier::Single;
     }
+    match bits {
+        TAG_VECTOR => Tier::Vector,
+        TAG_RAX => Tier::Rax,
+        // Even untagged pointers are never stored; treat defensively as empty.
+        _ => Tier::None,
+    }
+}
 
-    pub fn is_empty(&self) -> bool {
-        self.tier_len() == 0
+/// The entry pointer of a SINGLE slot.
+///
+/// # Safety
+/// `slot` holds a SINGLE entry pointer.
+unsafe fn single_entry(slot: *const c_void) -> *mut c_void {
+    debug_assert_eq!(tier_of(slot), Tier::Single);
+    // SAFETY: caller contract. No unmasking: entry pointers are field-sds
+    // data addresses, whose header sizes (1/3/5/9/17) plus the even expiry
+    // offset keep bit 0 set (like C's "assuming sds"), so the stored pointer
+    // IS the entry (`map_addr` with `| 1` below is a no-op for them).
+    unsafe { slot as *mut c_void }
+}
+
+/// The boxed payload of a VECTOR slot.
+///
+/// # Safety
+/// `slot` holds a VECTOR-tagged box; the returned borrow is the only live
+/// access to that box.
+unsafe fn vec_box<'a>(slot: *mut c_void) -> &'a mut Vec<*mut c_void> {
+    debug_assert_eq!(tier_of(slot as *const c_void), Tier::Vector);
+    // SAFETY: caller contract; the box came from `Box::into_raw` and is
+    // reconstituted only by `take_vec_box` (ownership transfer) or borrowed
+    // here without freeing.
+    unsafe { &mut *(slot.map_addr(|a| a & !TAG_MASK) as *mut Vec<*mut c_void>) }
+}
+
+/// The boxed payload of a RAX slot.
+///
+/// # Safety
+/// As in [`vec_box`], for the map box.
+unsafe fn rax_box<'a>(slot: *mut c_void) -> &'a mut BTreeMap<Mstime, Bucket> {
+    debug_assert_eq!(tier_of(slot as *const c_void), Tier::Rax);
+    // SAFETY: caller contract; as in `vec_box`.
+    unsafe { &mut *(slot.map_addr(|a| a & !TAG_MASK) as *mut BTreeMap<Mstime, Bucket>) }
+}
+
+/// Install `entry` as the SINGLE tier (stored as-is: entry pointers are
+/// field-sds data addresses, always odd, so bit 0 already marks SINGLE).
+///
+/// # Safety
+/// `entry` is a live hash-table entry (an odd field-sds address).
+unsafe fn install_single(entry: *mut c_void) -> *mut c_void {
+    // SAFETY: caller contract (sds data addresses are odd).
+    debug_assert_eq!((entry as *const c_void).addr() & TAG_SINGLE, TAG_SINGLE);
+    // SAFETY: as above; `map_addr` preserves provenance (`| 1` is a no-op).
+    (entry as *const c_void).map_addr(|a| a | TAG_SINGLE) as *mut c_void
+}
+
+/// Install a boxed VECTOR payload, transferring ownership to the slot.
+fn install_vec(v: Vec<*mut c_void>) -> *mut c_void {
+    let raw = Box::into_raw(Box::new(v));
+    // SAFETY: `Box` is 8-aligned, so the tag bits are free; `map_addr`
+    // preserves the box provenance for the later `from_raw`.
+    (raw as *const c_void).map_addr(|a| a | TAG_VECTOR) as *mut c_void
+}
+
+/// Install a boxed RAX payload, transferring ownership to the slot.
+fn install_rax(rax: BTreeMap<Mstime, Bucket>) -> *mut c_void {
+    let raw = Box::into_raw(Box::new(rax));
+    // SAFETY: as in `install_vec`.
+    (raw as *const c_void).map_addr(|a| a | TAG_RAX) as *mut c_void
+}
+
+/// Take ownership of a VECTOR payload (the slot must be rewritten by the
+/// caller).
+///
+/// # Safety
+/// `slot` holds a VECTOR-tagged box with no other live access; the caller
+/// takes ownership and must not use the old box again.
+unsafe fn take_vec_box(slot: *mut c_void) -> Box<Vec<*mut c_void>> {
+    debug_assert_eq!(tier_of(slot as *const c_void), Tier::Vector);
+    // SAFETY: caller contract; pairs with `install_vec`'s `into_raw`.
+    unsafe { Box::from_raw(slot.map_addr(|a| a & !TAG_MASK) as *mut Vec<*mut c_void>) }
+}
+
+/// Take ownership of a RAX payload (the slot must be rewritten by the caller).
+///
+/// # Safety
+/// As in [`take_vec_box`], for the map box.
+unsafe fn take_rax_box(slot: *mut c_void) -> Box<BTreeMap<Mstime, Bucket>> {
+    debug_assert_eq!(tier_of(slot as *const c_void), Tier::Rax);
+    // SAFETY: caller contract; pairs with `install_rax`'s `into_raw`.
+    unsafe {
+        Box::from_raw(slot.map_addr(|a| a & !TAG_MASK) as *mut BTreeMap<Mstime, Bucket>)
+    }
+}
+
+/// Whether `slot` tracks nothing (null, or a payload that emptied).
+pub fn slot_is_empty(slot: *const c_void) -> bool {
+    match tier_of(slot) {
+        Tier::None => true,
+        Tier::Single => false,
+        Tier::Vector => {
+            // SAFETY: slot holds a live box, borrowed read-only.
+            unsafe { (*vec_box(slot as *mut c_void)).is_empty() }
+        }
+        Tier::Rax => {
+            // SAFETY: slot holds a live box, borrowed read-only.
+            unsafe { (*rax_box(slot as *mut c_void)).is_empty() }
+        }
     }
 }
 
@@ -130,66 +239,70 @@ impl VSet {
 /// false when the entry was already tracked (pointer present).
 ///
 /// # Safety
-/// `set` is a live VSet owned by the hash.
-pub unsafe fn vset_add(set: *mut VSet, get: GetExpiry, entry: *mut c_void) -> bool {
-    // SAFETY: `set` is a live VSet owned by the hash (caller contract).
+/// `slot` points to the hash table's live metadata slot; `entry` is a live
+/// 8-aligned hash entry owned by that table.
+pub unsafe fn vset_add(
+    slot: *mut *mut c_void,
+    get: GetExpiry,
+    entry: *mut c_void,
+) -> bool {
+    // SAFETY: `slot` is the table's live metadata word (caller contract).
     let expiry = expiry_of(get, entry as *const c_void);
     debug_assert!(expiry != EXPIRY_NONE);
     unsafe {
-        let s = &mut *set;
-        if s.vec.is_some() {
-            // Check capacity without holding the borrow across migration.
-            let full = s.vec.as_ref().is_some_and(|v| v.len() >= VECTOR_MAX);
-            if !full {
-                let v = s.vec.as_mut().expect("just checked");
-                if v.contains(&entry) {
+        let cur = *slot;
+        match tier_of(cur as *const c_void) {
+            Tier::None => {
+                *slot = install_single(entry);
+                true
+            }
+            Tier::Single => {
+                let single = single_entry(cur as *const c_void);
+                if single == entry {
                     return false;
                 }
-                let pos = v.partition_point(|&e| expiry_of(get, e as *const c_void) < expiry);
-                v.insert(pos, entry);
-                return true;
-            }
-            // Full: migrate to RAX like C's VECTOR->RAX path.
-            let old = std::mem::take(s.vec.as_mut().expect("just checked"));
-            s.vec = None;
-            // C checks whether the whole vector fits one max-window bucket.
-            let min_e = expiry_of(get, old[0] as *const c_void);
-            let max_e = expiry_of(get, old[old.len() - 1] as *const c_void);
-            let mut rax: BTreeMap<Mstime, Bucket> = BTreeMap::new();
-            if max_bucket_ts(min_e) == max_bucket_ts(max_e) {
-                rax.insert(max_bucket_ts(max_e), Bucket::Vec(old));
-            } else {
-                for e in old {
-                    insert_rax(&mut rax, get, e);
+                // SINGLE -> VECTOR(2, sorted).
+                let e0 = expiry_of(get, single as *const c_void);
+                let mut v = Vec::with_capacity(2);
+                if e0 <= expiry {
+                    v.push(single);
+                    v.push(entry);
+                } else {
+                    v.push(entry);
+                    v.push(single);
                 }
+                *slot = install_vec(v);
+                true
             }
-            s.rax = Some(rax);
-            return vset_add(set, get, entry);
-        }
-        if let Some(single) = s.single {
-            if single == entry {
-                return false;
+            Tier::Vector => {
+                let v = vec_box(cur);
+                if v.len() < VECTOR_MAX {
+                    if v.contains(&entry) {
+                        return false;
+                    }
+                    let pos = v.partition_point(|&e| expiry_of(get, e as *const c_void) < expiry);
+                    v.insert(pos, entry);
+                    return true;
+                }
+                // Full: migrate to RAX like C's VECTOR->RAX path, then insert
+                // into the fresh map. Ownership of the old box transfers here,
+                // so no borrow is live when the slot is rewritten.
+                let old: Vec<*mut c_void> = *take_vec_box(cur);
+                let min_e = expiry_of(get, old[0] as *const c_void);
+                let max_e = expiry_of(get, old[old.len() - 1] as *const c_void);
+                let mut rax: BTreeMap<Mstime, Bucket> = BTreeMap::new();
+                if max_bucket_ts(min_e) == max_bucket_ts(max_e) {
+                    rax.insert(max_bucket_ts(max_e), Bucket::Vec(old));
+                } else {
+                    for e in old {
+                        insert_rax(&mut rax, get, e);
+                    }
+                }
+                *slot = install_rax(rax);
+                insert_rax(rax_box(*slot), get, entry)
             }
-            // SINGLE -> VECTOR(2, sorted).
-            let e0 = expiry_of(get, single as *const c_void);
-            let mut v = Vec::with_capacity(2);
-            if e0 <= expiry {
-                v.push(single);
-                v.push(entry);
-            } else {
-                v.push(entry);
-                v.push(single);
-            }
-            s.single = None;
-            s.vec = Some(v);
-            return true;
+            Tier::Rax => insert_rax(rax_box(cur), get, entry),
         }
-        if let Some(rax) = s.rax.as_mut() {
-            return insert_rax(rax, get, entry);
-        }
-        // NONE -> SINGLE.
-        s.single = Some(entry);
-        true
     }
 }
 
@@ -324,58 +437,85 @@ fn split_position(v: &[*mut c_void], get: GetExpiry) -> Option<(usize, Mstime)> 
 /// Removes `entry` known to expire at `expiry`. Returns whether it was present.
 ///
 /// # Safety
-/// `set` is a live VSet owned by the hash.
+/// `slot` points to the hash table's live metadata slot.
 pub unsafe fn vset_remove_with_expiry(
-    set: *mut VSet,
+    slot: *mut *mut c_void,
     get: GetExpiry,
     entry: *mut c_void,
     expiry: Mstime,
 ) -> bool {
-    // SAFETY: `set` is a live VSet owned by the hash (caller contract).
+    // SAFETY: `slot` is the table's live metadata word (caller contract).
     unsafe {
-        let s = &mut *set;
-        if let Some(single) = s.single {
-            if single == entry {
-                s.single = None;
-                return true;
+        let cur = *slot;
+        match tier_of(cur as *const c_void) {
+            Tier::None => false,
+            Tier::Single => {
+                if single_entry(cur as *const c_void) == entry {
+                    *slot = std::ptr::null_mut();
+                    true
+                } else {
+                    false
+                }
             }
-            return false;
-        }
-        if s.vec.is_some() {
-            let pos = s
-                .vec
-                .as_ref()
-                .expect("just checked")
-                .iter()
-                .position(|&e| e == entry);
-            let Some(pos) = pos else { return false };
-            let v = s.vec.as_mut().expect("just checked");
-            v.swap_remove(pos);
-            // Keep sorted (swap_remove may break order; re-sort is O(n log
-            // n) but removals are rare).
-            v.sort_by_key(|&e| expiry_of(get, e as *const c_void));
-            if v.len() <= 1 {
-                let only = v.pop();
-                s.vec = None;
-                s.single = only;
+            Tier::Vector => {
+                let v = vec_box(cur);
+                let Some(pos) = v.iter().position(|&e| e == entry) else {
+                    return false;
+                };
+                v.swap_remove(pos);
+                // Keep sorted (swap_remove may break order; re-sort is O(n log
+                // n) but removals are rare).
+                v.sort_by_key(|&e| expiry_of(get, e as *const c_void));
+                if v.len() <= 1 {
+                    let only = v.pop();
+                    *slot = match only {
+                        // SAFETY: `only` came from this table's set (live entry).
+                        Some(e) => install_single(e),
+                        None => std::ptr::null_mut(),
+                    };
+                }
+                true
             }
-            return true;
+            Tier::Rax => {
+                // The map borrows end before any slot rewrite: removals take
+                // ownership-free borrows, and the collapse path re-adds the
+                // survivor through the top-level add below.
+                let removed;
+                let mut survivors: Vec<*mut c_void> = Vec::new();
+                {
+                    let rax = rax_box(cur);
+                    removed = rax_remove(rax, get, entry, expiry, &mut survivors);
+                }
+                if !removed {
+                    return false;
+                }
+                for e in survivors {
+                    vset_add(slot, get, e);
+                }
+                if slot_is_empty(*slot as *const c_void) {
+                    // The map emptied: free the box (C's `raxFree` when the
+                    // last bucket goes).
+                    let _ = take_rax_box(*slot);
+                    *slot = std::ptr::null_mut();
+                }
+                true
+            }
         }
-        if let Some(rax) = s.rax.as_mut() {
-            return rax_remove(rax, get, entry, expiry);
-        }
-        false
     }
 }
 
 // port of valkey-9.1.2 vset.c:vsetRemoveEntry
 ///
 /// # Safety
-/// `set` is a live VSet owned by the hash.
-pub unsafe fn vset_remove(set: *mut VSet, get: GetExpiry, entry: *mut c_void) -> bool {
+/// `slot` points to the hash table's live metadata slot.
+pub unsafe fn vset_remove(
+    slot: *mut *mut c_void,
+    get: GetExpiry,
+    entry: *mut c_void,
+) -> bool {
     let expiry = expiry_of(get, entry as *const c_void);
     // SAFETY: forwarded contract.
-    unsafe { vset_remove_with_expiry(set, get, entry, expiry) }
+    unsafe { vset_remove_with_expiry(slot, get, entry, expiry) }
 }
 
 fn rax_remove(
@@ -383,6 +523,7 @@ fn rax_remove(
     get: GetExpiry,
     entry: *mut c_void,
     expiry: Mstime,
+    survivors: &mut Vec<*mut c_void>,
 ) -> bool {
     let key = if expiry == i64::MAX {
         expiry
@@ -396,7 +537,6 @@ fn rax_remove(
         .filter(|&b| max_bucket_ts(expiry) >= b);
     let Some(bts) = bts else { return false };
     let mut drop_bucket = false;
-    let mut became_single: Option<*mut c_void> = None;
     {
         let bucket = rax.get_mut(&bts).expect("bucket just found");
         let removed = match bucket {
@@ -415,13 +555,15 @@ fn rax_remove(
         if !removed {
             return false;
         }
-        // C's shrinkRaxBucketIfPossible: single-bucket RAX with 1 element or
-        // a small sorted vector collapses.
+        // C's shrinkRaxBucketIfPossible collapses a single small bucket. A
+        // bucket left with one entry hands its survivor back so the caller
+        // re-tracks it at top level (dropping it here would lose expiry
+        // tracking for a live field).
         if bucket.is_empty() {
             drop_bucket = true;
         } else if bucket.len() == 1 {
             if let Bucket::Vec(v) = bucket {
-                became_single = Some(v[0]);
+                survivors.push(v[0]);
             }
             drop_bucket = true;
         }
@@ -429,7 +571,6 @@ fn rax_remove(
     if drop_bucket {
         rax.remove(&bts);
     }
-    let _ = became_single;
     let _ = get;
     true
 }
@@ -439,43 +580,43 @@ fn rax_remove(
 /// Either pointer may be null (add-only / remove-only), like C.
 ///
 /// # Safety
-/// `set` is a live VSet owned by the hash.
+/// `slot` points to the hash table's live metadata slot.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn vset_update(
-    set: *mut VSet,
+    slot: *mut *mut c_void,
     get: GetExpiry,
     old_entry: *mut c_void,
     new_entry: *mut c_void,
     old_expiry: Mstime,
     new_expiry: Mstime,
 ) -> bool {
-    // SAFETY: `set` is a live VSet owned by the hash (caller contract).
+    // SAFETY: `slot` is the table's live metadata word (caller contract).
     unsafe {
         if !old_entry.is_null() && !new_entry.is_null() && old_entry == new_entry {
             if old_expiry == new_expiry {
                 return true;
             }
             // Same pointer, new expiry: remove + re-add (resorts).
-            vset_remove_with_expiry(set, get, old_entry, old_expiry);
-            return vset_add(set, get, new_entry);
+            vset_remove_with_expiry(slot, get, old_entry, old_expiry);
+            return vset_add(slot, get, new_entry);
         }
         if !new_entry.is_null() && (old_entry.is_null() || old_expiry == EXPIRY_NONE) {
             if new_expiry == EXPIRY_NONE {
                 return true;
             }
-            return vset_add(set, get, new_entry);
+            return vset_add(slot, get, new_entry);
         }
         if !old_entry.is_null() && (new_entry.is_null() || new_expiry == EXPIRY_NONE) {
             if old_expiry == EXPIRY_NONE {
                 return true;
             }
-            return vset_remove_with_expiry(set, get, old_entry, old_expiry);
+            return vset_remove_with_expiry(slot, get, old_entry, old_expiry);
         }
         if old_entry.is_null() || new_entry.is_null() {
             return true;
         }
-        vset_remove_with_expiry(set, get, old_entry, old_expiry);
-        vset_add(set, get, new_entry)
+        vset_remove_with_expiry(slot, get, old_entry, old_expiry);
+        vset_add(slot, get, new_entry)
     }
 }
 
@@ -485,29 +626,31 @@ pub unsafe fn vset_update(
 /// hash table and frees them, like C's `expiryFunc`).
 ///
 /// # Safety
-/// `set` is a live VSet owned by the hash.
+/// `slot` points to the hash table's live metadata slot.
 pub unsafe fn vset_remove_expired(
-    set: *mut VSet,
+    slot: *mut *mut c_void,
     get: GetExpiry,
     now: Mstime,
     max_count: usize,
     out: &mut Vec<*mut c_void>,
 ) -> usize {
-    // SAFETY: `set` is a live VSet owned by the hash (caller contract).
+    // SAFETY: `slot` is the table's live metadata word (caller contract).
     unsafe {
-        let s = &mut *set;
+        let cur = *slot;
         let mut removed = 0usize;
         // SINGLE: expiry <= now -> NONE.
-        if let Some(single) = s.single {
+        if tier_of(cur as *const c_void) == Tier::Single {
+            let single = single_entry(cur as *const c_void);
             if expiry_of(get, single as *const c_void) <= now && out.len() < max_count {
                 out.push(single);
-                s.single = None;
+                *slot = std::ptr::null_mut();
                 return 1;
             }
             return 0;
         }
         // Top-level VECTOR: sorted, so a linear prefix expires.
-        if let Some(v) = s.vec.as_mut() {
+        if tier_of(cur as *const c_void) == Tier::Vector {
+            let v = vec_box(cur);
             let mut n = 0usize;
             while n < v.len()
                 && out.len() + removed < max_count
@@ -522,14 +665,18 @@ pub unsafe fn vset_remove_expired(
             v.drain(..n);
             if v.len() <= 1 {
                 let only = v.pop();
-                s.vec = None;
-                s.single = only;
+                *slot = match only {
+                    // SAFETY: `only` is this table's live entry.
+                    Some(e) => install_single(e),
+                    None => std::ptr::null_mut(),
+                };
             }
             return removed;
         }
         // RAX: earliest bucket first while its window end <= now... C trusts
         // the bucket key: a bucket whose key <= now is wholly expired.
-        if let Some(rax) = s.rax.as_mut() {
+        if tier_of(cur as *const c_void) == Tier::Rax {
+            let rax = rax_box(cur);
             while out.len() < max_count {
                 let first = rax.keys().next().copied();
                 let Some(bts) = first else { break };
@@ -573,7 +720,10 @@ pub unsafe fn vset_remove_expired(
                 }
             }
             if rax.is_empty() {
-                s.rax = None;
+                // The map emptied: free the box (slot goes back to NONE).
+                // The borrow above ends here; ownership transfers below.
+                let _ = take_rax_box(cur);
+                *slot = std::ptr::null_mut();
             }
             return removed;
         }
@@ -584,70 +734,76 @@ pub unsafe fn vset_remove_expired(
 // port of valkey-9.1.2 vset.c:vsetEstimatedEarliestExpiry
 ///
 /// # Safety
-/// `set` is a live VSet; only reads.
-pub unsafe fn vset_estimated_earliest_expiry(set: *const VSet, get: GetExpiry) -> Mstime {
-    // SAFETY: `set` is a live VSet (caller contract); only reads.
+/// `slot` holds a live tagged payload (or null); only reads.
+pub unsafe fn vset_estimated_earliest_expiry(slot: *const c_void, get: GetExpiry) -> Mstime {
+    // SAFETY: slot payloads are live (caller contract); only reads.
     unsafe {
-        let s = &*set;
-        if let Some(single) = s.single {
-            return expiry_of(get, single as *const c_void);
+        match tier_of(slot) {
+            Tier::None => -1,
+            Tier::Single => expiry_of(get, single_entry(slot)),
+            Tier::Vector => {
+                let v = &*vec_box(slot as *mut c_void);
+                match v.first() {
+                    Some(&first) => expiry_of(get, first as *const c_void),
+                    None => -1,
+                }
+            }
+            Tier::Rax => {
+                let rax = &*rax_box(slot as *mut c_void);
+                rax.keys().next().copied().unwrap_or(-1)
+            }
         }
-        if let Some(v) = &s.vec
-            && let Some(&first) = v.first()
-        {
-            return expiry_of(get, first as *const c_void);
-        }
-        if let Some(rax) = &s.rax
-            && let Some(&bts) = rax.keys().next()
-        {
-            return bts;
-        }
-        -1
     }
 }
 
 // port of valkey-9.1.2 vset.c:vsetMemUsage
 ///
 /// # Safety
-/// `set` is a live VSet; only reads.
-pub unsafe fn vset_mem_usage(set: *const VSet) -> usize {
-    // SAFETY: `set` is a live VSet (caller contract); only reads.
+/// `slot` holds a live tagged payload (or null); only reads.
+pub unsafe fn vset_mem_usage(slot: *const c_void) -> usize {
+    // SAFETY: slot payloads are live (caller contract); only reads.
     unsafe {
-        let s = &*set;
-        if s.single.is_some() {
-            return 0;
-        }
-        if let Some(v) = &s.vec {
-            return size_of::<Vec<*mut c_void>>() + v.capacity() * size_of::<*mut c_void>();
-        }
-        if let Some(rax) = &s.rax {
-            let mut total = size_of::<BTreeMap<Mstime, Bucket>>();
-            // BTreeMap nodes are heap-allocated; approximate per bucket.
-            for bucket in rax.values() {
-                total += 48 + bucket.mem_usage();
+        match tier_of(slot) {
+            // SINGLE is the bare entry pointer: no allocation (like C).
+            Tier::None | Tier::Single => 0,
+            Tier::Vector => {
+                let v = &*vec_box(slot as *mut c_void);
+                size_of::<Vec<*mut c_void>>() + v.capacity() * size_of::<*mut c_void>()
             }
-            return total;
+            Tier::Rax => {
+                let rax = &*rax_box(slot as *mut c_void);
+                let mut total = size_of::<BTreeMap<Mstime, Bucket>>();
+                // BTreeMap nodes are heap-allocated; approximate per bucket.
+                for bucket in rax.values() {
+                    total += 48 + bucket.mem_usage();
+                }
+                total
+            }
         }
-        0
     }
 }
 
-/// Creates an empty volatile set (C's `vsetInit` on a fresh `vset`).
-pub fn vset_create() -> *mut VSet {
-    Box::into_raw(Box::new(VSet::new()))
-}
-
-/// Frees the set itself (entries stay owned by the hash, like C's
-/// `vsetRelease` which frees buckets but not entries).
+/// Frees a VECTOR or RAX payload box and nulls the slot (entries stay owned
+/// by the hash, like C's `vsetRelease` which frees buckets but not entries).
+/// SINGLE and NONE hold no allocation.
 ///
 /// # Safety
-/// `set` is a live set from [`vset_create`], owned by the caller.
-pub unsafe fn vset_free(set: *mut VSet) {
-    // SAFETY: caller contract.
-    if !set.is_null() {
-        unsafe {
-            drop(Box::from_raw(set));
+/// `slot` points to the hash table's live metadata slot whose payload (if
+/// any) is owned by this table.
+pub unsafe fn vset_free_payload(slot: *mut *mut c_void) {
+    // SAFETY: caller contract; each box pairs with its `install_*`.
+    unsafe {
+        let cur = *slot;
+        match tier_of(cur as *const c_void) {
+            Tier::Vector => {
+                drop(take_vec_box(cur));
+            }
+            Tier::Rax => {
+                drop(take_rax_box(cur));
+            }
+            Tier::None | Tier::Single => {}
         }
+        *slot = std::ptr::null_mut();
     }
 }
 
@@ -660,66 +816,111 @@ mod tests {
         static EXPIRIES: Cell<*const Vec<Mstime>> = const { Cell::new(std::ptr::null()) };
     }
 
+    // Fake entries live at odd addresses (like real field-sds data
+    // pointers): a 16-byte box with the expiry written unaligned at +1.
+    fn box_expiry(v: Mstime) -> Box<[u8; 16]> {
+        let mut b = Box::new([0u8; 16]);
+        unsafe {
+            ((&mut *b as *mut [u8; 16]) as *mut u8)
+                .add(1)
+                .cast::<Mstime>()
+                .write_unaligned(v);
+        }
+        b
+    }
+    fn entry_ptr(b: &mut Box<[u8; 16]>) -> *mut c_void {
+        unsafe { ((&mut **b as *mut [u8; 16]) as *mut u8).add(1) as *mut c_void }
+    }
+    fn get(e: *const c_void) -> Mstime {
+        unsafe { (e as *const u8).cast::<Mstime>().read_unaligned() }
+    }
+    fn set_box_expiry(b: &mut Box<[u8; 16]>, v: Mstime) {
+        unsafe {
+            ((&mut **b as *mut [u8; 16]) as *mut u8)
+                .add(1)
+                .cast::<Mstime>()
+                .write_unaligned(v);
+        }
+    }
+
     #[test]
     fn tiers_and_order() {
-        // Entries are just boxed expiries; the getter reads them.
-        fn get(e: *const c_void) -> Mstime {
-            unsafe { *(e as *const Mstime) }
-        }
         unsafe {
-            let set = vset_create();
-            assert!((*set).is_empty());
-            let mut boxes: Vec<Box<Mstime>> =
-                vec![100, 50, 200, 10, 300].into_iter().map(Box::new).collect();
+            let mut slot: *mut c_void = std::ptr::null_mut();
+            let slot_p: *mut *mut c_void = &mut slot;
+            assert!(slot_is_empty(slot as *const c_void));
+            let mut boxes: Vec<Box<[u8; 16]>> =
+                vec![100, 50, 200, 10, 300].into_iter().map(box_expiry).collect();
             for b in &mut boxes {
-                let p = (&mut **b as *mut Mstime) as *mut c_void;
-                assert!(vset_add(set, get, p));
-                assert!(!vset_add(set, get, p));
+                let p = entry_ptr(b);
+                assert!(vset_add(slot_p, get, p));
+                assert!(!vset_add(slot_p, get, p));
             }
-            assert_eq!((*set).tier_len(), 5);
+            // 5 entries: still a vector.
+            assert_eq!(tier_of(slot as *const c_void), Tier::Vector);
             // Sorted: earliest first.
-            let v = (*set).vec.as_ref().expect("still a vector");
+            let v = vec_box(slot);
             let got: Vec<Mstime> = v.iter().map(|&e| get(e as *const c_void)).collect();
             assert_eq!(got, vec![10, 50, 100, 200, 300]);
             // Remove expired up to now=100.
             let mut out = Vec::new();
-            assert_eq!(vset_remove_expired(set, get, 100, 10, &mut out), 3);
+            assert_eq!(vset_remove_expired(slot_p, get, 100, 10, &mut out), 3);
             assert_eq!(out.len(), 3);
-            assert_eq!((*set).tier_len(), 2);
+            // 2 left: still a vector.
+            assert_eq!(tier_of(slot as *const c_void), Tier::Vector);
             // Update moves within the vector.
-            *boxes[2] = 5;
-            let p = (&mut *boxes[2] as *mut Mstime) as *mut c_void;
-            assert!(vset_update(set, get, p, p, 200, 5));
+            set_box_expiry(&mut boxes[2], 5);
+            let p = entry_ptr(&mut boxes[2]);
+            assert!(vset_update(slot_p, get, p, p, 200, 5));
             let mut out2 = Vec::new();
-            assert_eq!(vset_remove_expired(set, get, 5, 10, &mut out2), 1);
-            vset_free(set);
+            assert_eq!(vset_remove_expired(slot_p, get, 5, 10, &mut out2), 1);
+            vset_free_payload(slot_p);
+            assert!(slot.is_null());
             let _ = EXPIRIES;
         }
     }
 
     #[test]
-    fn grows_into_rax_buckets() {
-        fn get(e: *const c_void) -> Mstime {
-            unsafe { *(e as *const Mstime) }
-        }
+    fn single_needs_no_allocation() {
+        // The SINGLE tier is the bare entry pointer: no box, and the memory
+        // usage reports zero (like C).
         unsafe {
-            let set = vset_create();
-            let mut boxes: Vec<Box<Mstime>> = (0..300)
-                .map(|i| Box::new(1_000_000 + (i as i64) * 100))
+            let mut slot: *mut c_void = std::ptr::null_mut();
+            let slot_p: *mut *mut c_void = &mut slot;
+            let mut b = box_expiry(42);
+            let p = entry_ptr(&mut b);
+            assert!(vset_add(slot_p, get, p));
+            assert_eq!(tier_of(slot as *const c_void), Tier::Single);
+            assert_eq!(single_entry(slot as *const c_void), p);
+            assert_eq!(vset_mem_usage(slot as *const c_void), 0);
+            assert!(!slot_is_empty(slot as *const c_void));
+            assert_eq!(vset_estimated_earliest_expiry(slot as *const c_void, get), 42);
+            assert!(vset_remove(slot_p, get, p));
+            assert!(slot.is_null());
+            assert_eq!(vset_mem_usage(slot as *const c_void), 0);
+        }
+    }
+
+    #[test]
+    fn grows_into_rax_buckets() {
+        unsafe {
+            let mut slot: *mut c_void = std::ptr::null_mut();
+            let slot_p: *mut *mut c_void = &mut slot;
+            let mut boxes: Vec<Box<[u8; 16]>> = (0..300)
+                .map(|i| box_expiry(1_000_000 + (i as i64) * 100))
                 .collect();
             for b in &mut boxes {
-                let p = (&mut **b as *mut Mstime) as *mut c_void;
-                assert!(vset_add(set, get, p));
+                let p = entry_ptr(b);
+                assert!(vset_add(slot_p, get, p));
             }
-            assert!((*set).rax.is_some());
-            assert_eq!((*set).tier_len(), 300);
+            assert_eq!(tier_of(slot as *const c_void), Tier::Rax);
             // Everything expires eventually.
             let mut out = Vec::new();
-            let n = vset_remove_expired(set, get, i64::MAX, 10_000, &mut out);
+            let n = vset_remove_expired(slot_p, get, i64::MAX, 10_000, &mut out);
             assert_eq!(n, 300);
-            assert!((*set).is_empty());
-            assert!(vset_mem_usage(set) == 0);
-            vset_free(set);
+            assert!(slot.is_null());
+            assert_eq!(vset_mem_usage(slot as *const c_void), 0);
+            vset_free_payload(slot_p);
         }
     }
 }
