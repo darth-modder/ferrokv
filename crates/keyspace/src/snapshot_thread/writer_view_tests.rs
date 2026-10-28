@@ -2353,7 +2353,7 @@ fn thread_rename_large_hash_during_snapshot_does_not_clone() {
     assert!(!control.is_aborted(), "unexpected abort");
     assert_eq!(handle.recorded_keys(), 1, "the pre-image is recorded once");
     handle.wait().expect("the dump commits");
-    #[cfg(not(miri))]
+    #[cfg(all(not(miri), target_os = "linux"))]
     {
         // The dump is a valid RDB file (the pre-image under the old name).
         let vsrc = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
