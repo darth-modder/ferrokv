@@ -1825,7 +1825,9 @@ fn miri_two_thread_hash_reader_vs_executor_reads() {
     // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
     // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
     let _bio = crate::lazyfree::BioGuard::new();
-    let nfields = if cfg!(miri) { 300 } else { 3000 };
+    // Above `hash-max-listpack-entries` (512) even under Miri, so the hash is a
+    // hashtable and the reader walks a real table.
+    let nfields = if cfg!(miri) { 600 } else { 3000 };
     let mut db = Db::new();
     let fields: Vec<Vec<u8>> = (0..nfields)
         .map(|i| format!("f{i:05}").into_bytes())
@@ -2268,7 +2270,9 @@ fn thread_rename_large_hash_during_snapshot_does_not_clone() {
     // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
     // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
     let _bio = crate::lazyfree::BioGuard::new();
-    let nfields = if cfg!(miri) { 300 } else { 2000 };
+    // Above `hash-max-listpack-entries` (512) even under Miri, so the hash is a
+    // hashtable and the take moves a real table.
+    let nfields = if cfg!(miri) { 600 } else { 2000 };
     let mut db = Db::new();
     let fields: Vec<Vec<u8>> = (0..nfields)
         .map(|i| format!("f{i:05}").into_bytes())
