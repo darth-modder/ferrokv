@@ -58,6 +58,7 @@ impl Server {
             misses: 0,
             expired_keys: 0,
             expired_fields: 0,
+            expire_cycle_cpu_milliseconds: 0,
             stats: HashMap::default(),
             error_stats: HashMap::new(),
             propagated: Vec::new(),
@@ -76,6 +77,7 @@ impl Server {
             last_slow_expire: Instant::now(),
             last_fast_expire: Instant::now() - Duration::from_millis(2),
             expire_db_cursor: 0,
+            expire_fields_first: false,
             rehash_db_cursor: 0,
             expire_cursors: [0; DB_COUNT],
             expire_stale_ratio: 0.0,
@@ -387,6 +389,7 @@ impl Server {
             misses: self.misses,
             expired_keys: self.expired_keys,
             expired_fields: self.expired_fields,
+            expire_cycle_cpu_milliseconds: self.expire_cycle_cpu_milliseconds,
             stats: std::mem::take(&mut self.stats),
             error_stats: std::mem::take(&mut self.error_stats),
         }
@@ -399,6 +402,7 @@ impl Server {
         self.misses = saved.misses;
         self.expired_keys = saved.expired_keys;
         self.expired_fields = saved.expired_fields;
+        self.expire_cycle_cpu_milliseconds = saved.expire_cycle_cpu_milliseconds;
         self.stats = saved.stats;
         self.error_stats = saved.error_stats;
     }
@@ -457,6 +461,15 @@ impl Server {
         let started = Instant::now();
         let (mut sampled, mut expired_total) = (0usize, 0usize);
         self.expire_time_limit_exit = false;
+        // port of valkey-9.1.2 expire.c:activeExpireCycle (431-505): the KEYS
+        // and FIELDS jobs alternate priority each call.
+        let fields_first = self.expire_fields_first;
+        self.expire_fields_first = !fields_first;
+        if fields_first {
+            let (s, e) = self.expire_cycle_fields(now, &started, &budget);
+            sampled += s;
+            expired_total += e;
+        }
         let mut visited_dbs = 0;
         while visited_dbs < DB_COUNT {
             let i = self.expire_db_cursor;
@@ -511,11 +524,113 @@ impl Server {
                 continue;
             }
         }
+        if !fields_first && !self.expire_time_limit_exit {
+            let (s, e) = self.expire_cycle_fields(now, &started, &budget);
+            sampled += s;
+            expired_total += e;
+        }
         self.expire_stale_ratio = if sampled == 0 {
             0.0
         } else {
             expired_total as f64 / sampled as f64
         };
+        // port of valkey-9.1.2 expire.c:activeExpireCycle
+        // (`stat_expire_cycle_time_used`): the cycle's CPU time.
+        self.expire_cycle_cpu_milliseconds += started.elapsed().as_millis() as u64;
+    }
+
+    // port of valkey-9.1.2 expire.c:activeExpireCycleJob (JOB_TYPE_FIELDS) +
+    // db.c:dbReclaimExpiredFields: samples the volatile-key index and reclaims
+    // expired fields under the cycle budget. Runs inside an execution unit per
+    // key and signals the key, like C; the snapshot clone/claim path applies
+    // because reclamation goes through the normal write handle (E4).
+    fn expire_cycle_fields(
+        &mut self,
+        now: i64,
+        started: &Instant,
+        budget: &Duration,
+    ) -> (usize, usize) {
+        // port of valkey-9.1.2 expire.c:activeExpireCycleJob (FIELDS):
+        // `keys_per_loop` samples per DB, `max_entries` fields per key.
+        const KEYS_PER_LOOP: usize = 20;
+        const MAX_ENTRIES: usize = KEYS_PER_LOOP * 4;
+        let (mut sampled, mut expired_total) = (0usize, 0usize);
+        let loading = self.loading;
+        for db_index in 0..DB_COUNT {
+            if started.elapsed() >= *budget {
+                self.expire_time_limit_exit = true;
+                break;
+            }
+            let keys = self
+                .store
+                .db(db_index as u32)
+                .expect("database index")
+                .sample_volatile_keys(KEYS_PER_LOOP);
+            if keys.is_empty() {
+                continue;
+            }
+            for key in keys {
+                if started.elapsed() >= *budget {
+                    self.expire_time_limit_exit = true;
+                    break;
+                }
+                sampled += 1;
+                // E4: the write handle applies the snapshot rule (clone or
+                // claim) exactly like any other write.
+                let reclaimed = keyspace::hash::with_hash_now(now, || {
+                    use keyspace::hash::HashWriteLookup;
+                    let database = self.store.db(db_index as u32).expect("database index");
+                    match database.lookup_hash_write_unless_due(&key, |t| {
+                        !loading && expiry::is_due(t, now)
+                    }) {
+                        HashWriteLookup::Hash(mut w) => {
+                            let names = w.remove_expired(now, MAX_ENTRIES);
+                            let emptied = w.is_empty();
+                            let has = w.has_volatile();
+                            Some((names, emptied, has))
+                        }
+                        HashWriteLookup::Missing
+                        | HashWriteLookup::Due
+                        | HashWriteLookup::WrongType => None,
+                    }
+                });
+                let Some((names, emptied, has)) = reclaimed else {
+                    // Gone, key-expired or wrong type: drop the tracking.
+                    self.store
+                        .db(db_index as u32)
+                        .expect("database index")
+                        .untrack_key_with_volatile_items(&key);
+                    continue;
+                };
+                if names.is_empty() {
+                    // Nothing due: keep the tracking (fields may expire later).
+                    continue;
+                }
+                expired_total += names.len();
+                self.expired_fields += names.len() as u64;
+                self.store
+                    .db(db_index as u32)
+                    .expect("database index")
+                    .update_volatile_tracking(&key, has && !emptied);
+                // port of valkey-9.1.2 db.c:dbReclaimExpiredFields: one
+                // batched HDEL per batch, `hexpired` (NOTIFY_EXPIRED), and
+                // `del` + propagation when the hash emptied.
+                self.begin_execution_unit();
+                self.propagation_db = db_index as u32;
+                self.propagate_fields_deletion(&key, &names);
+                self.notify_keyspace_event(notify::ACTIVE_EXPIRED, &key, db_index as u32);
+                if emptied {
+                    let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-expire");
+                    self.db_delete(db_index as u32, &key, allow_async);
+                    self.forget_fixture(db_index as u32, &key);
+                    self.propagate_deletion(key.clone());
+                    self.notify_keyspace_event(notify::DEL, &key, db_index as u32);
+                }
+                self.signal_modified_key(db_index as u32, &key);
+                self.finish_execution_unit();
+            }
+        }
+        (sampled, expired_total)
     }
     // port of valkey-9.1.2 server.c:lookupCommand
     // port of valkey-9.1.2 server.c:commandCheckExistence

@@ -192,8 +192,8 @@ impl Server {
 
 } // end of the read/write-handle Server block
 
-// port of valkey-9.1.2 t_hash.c (the sync-path `hexpired`, NOTIFY_EXPIRED)
-const HEXPIRED: Event = (config::NOTIFY_EXPIRED, "hexpired");
+// port of valkey-9.1.2 t_hash.c (the sync-path `hexpired`, NOTIFY_HASH)
+const HEXPIRED_HASH: Event = (config::NOTIFY_HASH, "hexpired");
 
 impl Server {
     /// The tail every hash write shares (E3/E5): the DB volatile index follows
@@ -208,7 +208,7 @@ impl Server {
             .update_volatile_tracking(key, has_volatile);
         if expired > 0 {
             self.expired_fields += expired;
-            self.notify_keyspace_event(HEXPIRED, key, db);
+            self.notify_keyspace_event(HEXPIRED_HASH, key, db);
         }
     }
 
@@ -917,7 +917,6 @@ fn hash_randfield_subtract(h: &HashRef<'_>, count: usize, withvalues: bool, out:
 // Field expiry commands (port of valkey-9.1.2 t_hash.c:hexpireGeneric etc.)
 // ---------------------------------------------------------------------------------------
 
-const HSET_CMD: &[u8] = b"HSET";
 const HDEL_CMD: &[u8] = b"HDEL";
 const HPEXPIREAT_CMD: &[u8] = b"HPEXPIREAT";
 const HPERSIST_CMD: &[u8] = b"HPERSIST";
@@ -1074,7 +1073,7 @@ impl Server {
     // port of valkey-9.1.2 db.c:propagateFieldsDeletion
     /// Propagates one batched `HDEL key fields...` per 1024 fields (AOF and
     /// replicas alike), like `propagateFieldsDeletion`.
-    fn propagate_fields_deletion(&mut self, key: &[u8], fields: &[Vec<u8>]) {
+    pub(super) fn propagate_fields_deletion(&mut self, key: &[u8], fields: &[Vec<u8>]) {
         for chunk in fields.chunks(EXPIRE_BULK_LIMIT) {
             let mut argv = Vec::with_capacity(chunk.len() + 2);
             argv.push(HDEL_CMD.to_vec());
@@ -1180,7 +1179,7 @@ impl Server {
             // port of valkey-9.1.2 t_hash.c:hexpireGenericCommand (expired):
             // the command propagates as HDEL, with one `hexpired` event.
             self.propagate_fields_deletion(&a[1], &expired_names);
-            self.notify_keyspace_event(HEXPIRED, &a[1], db);
+            self.notify_keyspace_event(HEXPIRED_HASH, &a[1], db);
         } else if updated > 0 {
             // port of valkey-9.1.2 t_hash.c:hexpireGenericCommand (updated):
             // propagate as HPEXPIREAT with the absolute timestamp, unless the
@@ -1568,7 +1567,7 @@ impl Server {
             self.notify_keyspace_event(HEXPIRE_EVENT, &a[1], db);
         }
         if set_expired || expired > 0 {
-            self.notify_keyspace_event(HEXPIRED, &a[1], db);
+            self.notify_keyspace_event(HEXPIRED_HASH, &a[1], db);
         }
         self.hash_delete_if_empty(db, &a[1], emptied);
         integer(1)
@@ -1706,7 +1705,7 @@ impl Server {
             self.rdb_changes_since_last_save += changes;
             if mode == 0 {
                 self.propagate_fields_deletion(&a[1], &changed_names);
-                self.notify_keyspace_event(HEXPIRED, &a[1], db);
+                self.notify_keyspace_event(HEXPIRED_HASH, &a[1], db);
             } else if mode == 1 {
                 let argv = vec![
                     HPEXPIREAT_CMD.to_vec(),
@@ -1855,6 +1854,74 @@ mod tests {
             exec(&mut s, &mut c, "HEXPIRE h 5 NX XX FIELDS 1 g")
                 .starts_with("-ERR NX and XX")
         );
+    }
+
+    // port of valkey-9.1.2 expire.c:activeExpireCycleJob (FIELDS) +
+    // db.c:dbReclaimExpiredFields
+    #[test]
+    fn active_field_expiry_reclaims_and_propagates() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        assert_eq!(exec(&mut s, &mut c, "HSET h f1 v1 f2 v2 f3 v3"), ":3\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 10 FIELDS 2 f1 f2"),
+            "*2\r\n:1\r\n:1\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HSET gone a 1 b 2"),
+            ":2\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE gone 5 FIELDS 2 a b"),
+            "*2\r\n:1\r\n:1\r\n"
+        );
+        // Past both deadlines: the slow cycle reclaims everything due.
+        s.now_ms = 2_000_000;
+        s.propagated.clear();
+        s.expire_cycle(true);
+        assert_eq!(exec(&mut s, &mut c, "HGET h f1"), "$-1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HLEN h"), ":1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "EXISTS gone"), ":0\r\n");
+        assert_eq!(s.expired_fields, 4);
+        // One batched HDEL per key, in oldest-first order.
+        assert!(
+            s.propagated.iter().any(|cmd| cmd
+                == &vec![
+                    b"HDEL".to_vec(),
+                    b"h".to_vec(),
+                    b"f1".to_vec(),
+                    b"f2".to_vec()
+                ])
+        );
+        assert!(
+            s.propagated.iter().any(|cmd| cmd
+                == &vec![
+                    b"HDEL".to_vec(),
+                    b"gone".to_vec(),
+                    b"a".to_vec(),
+                    b"b".to_vec()
+                ])
+        );
+        // The emptied key propagates its deletion after the HDEL.
+        let hdel = s
+            .propagated
+            .iter()
+            .position(|cmd| cmd.first().is_some_and(|c| c == b"HDEL") && cmd[1] == b"gone")
+            .expect("HDEL gone");
+        // port of valkey-9.1.2 db.c:propagateDeletion: UNLINK when
+        // `lazyfree-lazy-expire` is yes (the default here, like the
+        // `lazy_and_active_expiry_propagate_unlink` test).
+        assert!(
+            s.propagated[hdel + 1]
+                == vec![b"UNLINK".to_vec(), b"gone".to_vec()],
+            "del follows the HDEL, like db.c:2085-2088: {:?}",
+            s.propagated
+        );
+        // INFO reports the reclaimed fields and the volatile index is clean.
+        let info = String::from_utf8_lossy(&s.info(false, &[b"INFO".to_vec()])).into_owned();
+        assert!(info.contains("\r\nexpired_fields:4\r\n"), "{info}");
+        assert_eq!(s.store.db(0).unwrap().volatile_count(), 0);
     }
 
     // port of valkey-9.1.2 t_hash.c:hsetexCommand + hgetexCommand

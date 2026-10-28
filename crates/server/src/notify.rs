@@ -14,6 +14,9 @@ pub(super) const EXPIRE: Event = (NOTIFY_GENERIC, "expire");
 pub(super) const PERSIST: Event = (NOTIFY_GENERIC, "persist");
 pub(super) const DEL: Event = (NOTIFY_GENERIC, "del");
 pub(super) const EXPIRED: Event = (NOTIFY_EXPIRED, "expired");
+// port of valkey-9.1.2 db.c:dbReclaimExpiredFields: the active path emits
+// `hexpired` with NOTIFY_EXPIRED (the sync hash paths use NOTIFY_HASH).
+pub(super) const ACTIVE_EXPIRED: Event = (NOTIFY_EXPIRED, "hexpired");
 
 impl Server {
     // port of valkey-9.1.2 notify.c:notifyKeyspaceEvent

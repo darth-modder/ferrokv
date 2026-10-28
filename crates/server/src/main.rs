@@ -81,6 +81,7 @@ struct SavedStats {
     misses: u64,
     expired_keys: u64,
     expired_fields: u64,
+    expire_cycle_cpu_milliseconds: u64,
     stats: HashMap<&'static str, CommandStats, command_table::NameBuildHasher>,
     error_stats: HashMap<Vec<u8>, u64>,
 }
@@ -110,6 +111,7 @@ struct Server {
     misses: u64,
     expired_keys: u64,
     expired_fields: u64,
+    expire_cycle_cpu_milliseconds: u64,
     stats: HashMap<&'static str, CommandStats, command_table::NameBuildHasher>,
     error_stats: HashMap<Vec<u8>, u64>,
     propagated: Vec<Vec<Vec<u8>>>,
@@ -129,6 +131,9 @@ struct Server {
     last_slow_expire: Instant,
     last_fast_expire: Instant,
     expire_db_cursor: usize,
+    /// Which job runs first in the next `expire_cycle` (port of valkey-9.1.2
+    /// expire.c:431-505: KEYS and FIELDS alternate priority).
+    expire_fields_first: bool,
     rehash_db_cursor: usize,
     expire_cursors: [usize; DB_COUNT],
     expire_stale_ratio: f64,
