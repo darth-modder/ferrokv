@@ -87,7 +87,9 @@ impl Bucket {
     fn mem_usage(&self) -> usize {
         match self {
             // C: pv->alloc; here capacity * 8 (pointer) — same order.
-            Bucket::Vec(v) => size_of::<Vec<*mut c_void>>() + v.capacity() * size_of::<*mut c_void>(),
+            Bucket::Vec(v) => {
+                size_of::<Vec<*mut c_void>>() + v.capacity() * size_of::<*mut c_void>()
+            }
             // C: hashtableMemUsage; approximate with entries * (8 + overhead).
             Bucket::Set(s) => {
                 size_of::<HashSet<*mut c_void>>() + s.capacity() * (size_of::<*mut c_void>() + 8)
@@ -141,7 +143,7 @@ unsafe fn single_entry(slot: *const c_void) -> *mut c_void {
     // data addresses, whose header sizes (1/3/5/9/17) plus the even expiry
     // offset keep bit 0 set (like C's "assuming sds"), so the stored pointer
     // IS the entry (`map_addr` with `| 1` below is a no-op for them).
-    unsafe { slot as *mut c_void }
+    slot as *mut c_void
 }
 
 /// The boxed payload of a VECTOR slot.
@@ -213,9 +215,7 @@ unsafe fn take_vec_box(slot: *mut c_void) -> Box<Vec<*mut c_void>> {
 unsafe fn take_rax_box(slot: *mut c_void) -> Box<BTreeMap<Mstime, Bucket>> {
     debug_assert_eq!(tier_of(slot as *const c_void), Tier::Rax);
     // SAFETY: caller contract; pairs with `install_rax`'s `into_raw`.
-    unsafe {
-        Box::from_raw(slot.map_addr(|a| a & !TAG_MASK) as *mut BTreeMap<Mstime, Bucket>)
-    }
+    unsafe { Box::from_raw(slot.map_addr(|a| a & !TAG_MASK) as *mut BTreeMap<Mstime, Bucket>) }
 }
 
 /// Whether `slot` tracks nothing (null, or a payload that emptied).
@@ -241,11 +241,7 @@ pub fn slot_is_empty(slot: *const c_void) -> bool {
 /// # Safety
 /// `slot` points to the hash table's live metadata slot; `entry` is a live
 /// 8-aligned hash entry owned by that table.
-pub unsafe fn vset_add(
-    slot: *mut *mut c_void,
-    get: GetExpiry,
-    entry: *mut c_void,
-) -> bool {
+pub unsafe fn vset_add(slot: *mut *mut c_void, get: GetExpiry, entry: *mut c_void) -> bool {
     // SAFETY: `slot` is the table's live metadata word (caller contract).
     let expiry = expiry_of(get, entry as *const c_void);
     debug_assert!(expiry != EXPIRY_NONE);
@@ -324,9 +320,7 @@ fn insert_rax(rax: &mut BTreeMap<Mstime, Bucket>, get: GetExpiry, entry: *mut c_
         .filter(|&b| max_bucket_ts(expiry) >= b);
     if let Some(bts) = bucket_ts {
         // Check-then-act without overlapping borrows (borrow ends before get_mut).
-        let present = rax
-            .get(&bts)
-            .is_some_and(|b| bucket_contains(b, entry));
+        let present = rax.get(&bts).is_some_and(|b| bucket_contains(b, entry));
         if present {
             return false;
         }
@@ -347,7 +341,12 @@ fn bucket_contains(bucket: &Bucket, entry: *mut c_void) -> bool {
     }
 }
 
-fn bucket_insert(bucket: &mut Bucket, bucket_ts: Mstime, get: GetExpiry, entry: *mut c_void) -> bool {
+fn bucket_insert(
+    bucket: &mut Bucket,
+    bucket_ts: Mstime,
+    get: GetExpiry,
+    entry: *mut c_void,
+) -> bool {
     match bucket {
         Bucket::Vec(v) => {
             if v.contains(&entry) {
@@ -370,8 +369,7 @@ fn bucket_insert(bucket: &mut Bucket, bucket_ts: Mstime, get: GetExpiry, entry: 
                 let expiry = expiry_of(get, entry as *const c_void);
                 let tail_min = expiry_of(get, tail[0] as *const c_void);
                 if expiry < tail_min {
-                    let pos =
-                        v.partition_point(|&e| expiry_of(get, e as *const c_void) < expiry);
+                    let pos = v.partition_point(|&e| expiry_of(get, e as *const c_void) < expiry);
                     v.insert(pos, entry);
                     // Put the tail back as a separate bucket handled by caller:
                     // merge back and let the RAX layer split by re-keying.
@@ -379,8 +377,7 @@ fn bucket_insert(bucket: &mut Bucket, bucket_ts: Mstime, get: GetExpiry, entry: 
                     v.sort_by_key(|&e| expiry_of(get, e as *const c_void));
                 } else {
                     let mut t = tail;
-                    let pos =
-                        t.partition_point(|&e| expiry_of(get, e as *const c_void) < expiry);
+                    let pos = t.partition_point(|&e| expiry_of(get, e as *const c_void) < expiry);
                     t.insert(pos, entry);
                     v.extend(t);
                 }
@@ -508,11 +505,7 @@ pub unsafe fn vset_remove_with_expiry(
 ///
 /// # Safety
 /// `slot` points to the hash table's live metadata slot.
-pub unsafe fn vset_remove(
-    slot: *mut *mut c_void,
-    get: GetExpiry,
-    entry: *mut c_void,
-) -> bool {
+pub unsafe fn vset_remove(slot: *mut *mut c_void, get: GetExpiry, entry: *mut c_void) -> bool {
     let expiry = expiry_of(get, entry as *const c_void);
     // SAFETY: forwarded contract.
     unsafe { vset_remove_with_expiry(slot, get, entry, expiry) }
@@ -849,8 +842,10 @@ mod tests {
             let mut slot: *mut c_void = std::ptr::null_mut();
             let slot_p: *mut *mut c_void = &mut slot;
             assert!(slot_is_empty(slot as *const c_void));
-            let mut boxes: Vec<Box<[u8; 16]>> =
-                vec![100, 50, 200, 10, 300].into_iter().map(box_expiry).collect();
+            let mut boxes: Vec<Box<[u8; 16]>> = vec![100, 50, 200, 10, 300]
+                .into_iter()
+                .map(box_expiry)
+                .collect();
             for b in &mut boxes {
                 let p = entry_ptr(b);
                 assert!(vset_add(slot_p, get, p));
@@ -894,7 +889,10 @@ mod tests {
             assert_eq!(single_entry(slot as *const c_void), p);
             assert_eq!(vset_mem_usage(slot as *const c_void), 0);
             assert!(!slot_is_empty(slot as *const c_void));
-            assert_eq!(vset_estimated_earliest_expiry(slot as *const c_void, get), 42);
+            assert_eq!(
+                vset_estimated_earliest_expiry(slot as *const c_void, get),
+                42
+            );
             assert!(vset_remove(slot_p, get, p));
             assert!(slot.is_null());
             assert_eq!(vset_mem_usage(slot as *const c_void), 0);

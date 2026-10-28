@@ -36,7 +36,9 @@ impl Server {
                     .enumerate()
                 {
                     let mut h = RandomState::new().build_hasher();
-                    h.write_u64(*salt ^ (std::process::id() as u64).wrapping_mul(0x94D049BB133111EB));
+                    h.write_u64(
+                        *salt ^ (std::process::id() as u64).wrapping_mul(0x94D049BB133111EB),
+                    );
                     seed[i * 8..(i + 1) * 8].copy_from_slice(&h.finish().to_le_bytes());
                 }
                 seed
@@ -580,9 +582,9 @@ impl Server {
                 let reclaimed = keyspace::hash::with_hash_now(now, || {
                     use keyspace::hash::HashWriteLookup;
                     let database = self.store.db(db_index as u32).expect("database index");
-                    match database.lookup_hash_write_unless_due(&key, |t| {
-                        !loading && expiry::is_due(t, now)
-                    }) {
+                    match database
+                        .lookup_hash_write_unless_due(&key, |t| !loading && expiry::is_due(t, now))
+                    {
                         HashWriteLookup::Hash(mut w) => {
                             let names = w.remove_expired(now, MAX_ENTRIES);
                             let emptied = w.is_empty();
@@ -5962,10 +5964,8 @@ mod snapshot_kill_tests {
         use crate::notify::tests::client;
         use crate::rdb_load::LoadOptions;
         let mut server = Server::new();
-        let dir = std::env::temp_dir().join(format!(
-            "ferrokv-volatile-bgsave-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ferrokv-volatile-bgsave-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         server.snapshot_dir = dir.clone();
         // Wall-clock expiries: the RDB loader skips against the real clock
@@ -5973,24 +5973,14 @@ mod snapshot_kill_tests {
         // in real time too.
         server.now_ms = unix_ms();
         let mut c = client();
-        let hsetex = |s: &mut Server, c: &mut Client, parts: &[&[u8]]| {
-            s.execute(c, Command(args(parts)))
-        };
+        let hsetex =
+            |s: &mut Server, c: &mut Client, parts: &[&[u8]]| s.execute(c, Command(args(parts)));
         assert_eq!(
             hsetex(
                 &mut server,
                 &mut c,
                 &[
-                    b"HSETEX",
-                    b"hv",
-                    b"EX",
-                    b"86400",
-                    b"FIELDS",
-                    b"2",
-                    b"a",
-                    b"1",
-                    b"b",
-                    b"2"
+                    b"HSETEX", b"hv", b"EX", b"86400", b"FIELDS", b"2", b"a", b"1", b"b", b"2"
                 ]
             ),
             // A new key reports 1 no matter how many fields were set.
@@ -6000,7 +5990,9 @@ mod snapshot_kill_tests {
             hsetex(
                 &mut server,
                 &mut c,
-                &[b"HSETEX", b"hv", b"PX", b"1", b"FIELDS", b"1", b"dead", b"gone"]
+                &[
+                    b"HSETEX", b"hv", b"PX", b"1", b"FIELDS", b"1", b"dead", b"gone"
+                ]
             ),
             b":1\r\n".to_vec()
         );
@@ -6019,7 +6011,7 @@ mod snapshot_kill_tests {
                 LoadOptions {
                     flush: true,
                     allow_dup: false,
-                }
+                },
             )
             .unwrap();
         assert_eq!(loaded.dataset_digest().unwrap(), pre);

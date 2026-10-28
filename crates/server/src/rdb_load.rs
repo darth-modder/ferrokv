@@ -189,11 +189,7 @@ impl<R: Read> Input<R> {
 /// skipped (a primary skips `itemexpiry < now`, like rdb.c). 0 keeps everything
 /// (used by DUMP-payload probes that only validate).
 // port of valkey-9.1.2 rdb.c:rdbLoadObject
-fn load_object<R: Read>(
-    code: u8,
-    input: &mut Input<R>,
-    now_ms: i64,
-) -> Result<Loaded, LoadError> {
+fn load_object<R: Read>(code: u8, input: &mut Input<R>, now_ms: i64) -> Result<Loaded, LoadError> {
     match code {
         TYPE_STRING => Ok(Loaded::Str(input.string()?)),
         TYPE_LIST | TYPE_LIST_ZIPLIST | TYPE_LIST_QUICKLIST | TYPE_LIST_QUICKLIST_2 => {
@@ -247,8 +243,7 @@ fn load_hash<R: Read>(code: u8, input: &mut Input<R>, now_ms: i64) -> Result<Loa
             if itemexpiry < keyspace::hash::EXPIRY_NONE {
                 return Err(corrupt("Hash itemexpiry out of range."));
             }
-            if itemexpiry != keyspace::hash::EXPIRY_NONE && now_ms != 0 && itemexpiry < now_ms
-            {
+            if itemexpiry != keyspace::hash::EXPIRY_NONE && now_ms != 0 && itemexpiry < now_ms {
                 // A primary skips an already-expired field (and would feed
                 // HDEL to replicas under RDBFLAGS_FEED_REPL, a path this
                 // engine has no use for: every load here runs with
@@ -894,19 +889,19 @@ mod tests {
         file.extend_from_slice(&crc64(0, &file).to_le_bytes());
         let mut server = Server::new();
         let stats = server.load_rdb(&file[..], LoadOptions::default()).unwrap();
-        assert_eq!(stats, LoadStats { loaded: 1, expired: 0 });
+        assert_eq!(
+            stats,
+            LoadStats {
+                loaded: 1,
+                expired: 0
+            }
+        );
         let db = server.store.db(0).unwrap();
         // The expired field skipped; the live ones stayed, with tracking.
         assert!(db.has_volatile(b"h"));
         let h = db.hash_ref(b"h").unwrap().unwrap();
-        assert_eq!(
-            h.get(b"live").map(|v| v.to_vec()),
-            Some(b"1".to_vec())
-        );
-        assert_eq!(
-            h.get(b"plain").map(|v| v.to_vec()),
-            Some(b"2".to_vec())
-        );
+        assert_eq!(h.get(b"live").map(|v| v.to_vec()), Some(b"1".to_vec()));
+        assert_eq!(h.get(b"plain").map(|v| v.to_vec()), Some(b"2".to_vec()));
         assert!(h.get(b"dead").is_none());
         assert_eq!(h.field_expiry(b"live"), Some(future));
         assert_eq!(h.field_expiry(b"plain"), Some(-1));
@@ -930,7 +925,13 @@ mod tests {
         file.extend_from_slice(&crc64(0, &file).to_le_bytes());
         let mut server = Server::new();
         let stats = server.load_rdb(&file[..], LoadOptions::default()).unwrap();
-        assert_eq!(stats, LoadStats { loaded: 0, expired: 1 });
+        assert_eq!(
+            stats,
+            LoadStats {
+                loaded: 0,
+                expired: 1
+            }
+        );
         assert_eq!(server.store.db(0).unwrap().key_type(b"h"), None);
     }
 

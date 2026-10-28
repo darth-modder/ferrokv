@@ -87,16 +87,18 @@ impl Server {
         let mut result = None;
         // port of valkey-9.1.2 t_hash.c (validateEntry reads `commandTimeSnapshot`):
         // field-expiry checks see this command's time.
-        let state = with_hash_now(now, || match database
-            .lookup_hash_unless_due(key, touch, |t| !loading && expiry::is_due(t, now))
-        {
-            HashLookup::Hash(hash) => {
-                result = Some(f(&hash));
-                1
+        let state = with_hash_now(now, || {
+            match database
+                .lookup_hash_unless_due(key, touch, |t| !loading && expiry::is_due(t, now))
+            {
+                HashLookup::Hash(hash) => {
+                    result = Some(f(&hash));
+                    1
+                }
+                HashLookup::Missing => 0,
+                HashLookup::WrongType => 2,
+                HashLookup::Due => 3,
             }
-            HashLookup::Missing => 0,
-            HashLookup::WrongType => 2,
-            HashLookup::Due => 3,
         });
         match state {
             1 => {
@@ -137,16 +139,17 @@ impl Server {
         let database = self.store.db(db).unwrap();
         let mut result = None;
         let mut f = Some(f);
-        let state = with_hash_now(now, || match database
-            .lookup_hash_write_unless_due(key, |t| !loading && expiry::is_due(t, now))
-        {
-            HashWriteLookup::Hash(mut hash) => {
-                result = Some((f.take().expect("called once"))(&mut hash));
-                1
+        let state = with_hash_now(now, || {
+            match database.lookup_hash_write_unless_due(key, |t| !loading && expiry::is_due(t, now))
+            {
+                HashWriteLookup::Hash(mut hash) => {
+                    result = Some((f.take().expect("called once"))(&mut hash));
+                    1
+                }
+                HashWriteLookup::Missing => 0,
+                HashWriteLookup::WrongType => 2,
+                HashWriteLookup::Due => 3,
             }
-            HashWriteLookup::Missing => 0,
-            HashWriteLookup::WrongType => 2,
-            HashWriteLookup::Due => 3,
         });
         match state {
             1 => Ok(result),
@@ -189,7 +192,6 @@ impl Server {
             self.propagate_uncounted(build);
         }
     }
-
 } // end of the read/write-handle Server block
 
 // port of valkey-9.1.2 t_hash.c (the sync-path `hexpired`, NOTIFY_HASH)
@@ -944,26 +946,31 @@ fn numfields_error() -> Vec<u8> {
 }
 
 // port of valkey-9.1.2 expire.c:convertExpireArgumentToUnixTime
-fn convert_expire_arg(param: &[u8], basetime: i64, seconds: bool, cmd: &str) -> Result<i64, Vec<u8>> {
+fn convert_expire_arg(
+    param: &[u8],
+    basetime: i64,
+    seconds: bool,
+    cmd: &str,
+) -> Result<i64, Vec<u8>> {
     let Some(mut when) = string2ll(param) else {
         return Err(err(b"ERR value is not an integer or out of range"));
     };
     if when < 0 {
         return Err(err(
-            format!("ERR invalid expire time in '{cmd}' command").as_bytes(),
+            format!("ERR invalid expire time in '{cmd}' command").as_bytes()
         ));
     }
     if seconds {
         if when > i64::MAX / 1000 {
             return Err(err(
-                format!("ERR invalid expire time in '{cmd}' command").as_bytes(),
+                format!("ERR invalid expire time in '{cmd}' command").as_bytes()
             ));
         }
         when *= 1000;
     }
     if when > i64::MAX - basetime {
         return Err(err(
-            format!("ERR invalid expire time in '{cmd}' command").as_bytes(),
+            format!("ERR invalid expire time in '{cmd}' command").as_bytes()
         ));
     }
     Ok(when + basetime)
@@ -990,9 +997,11 @@ fn parse_hexpire_flags(args: &[Vec<u8>]) -> Result<Option<ExpireFlag>, Vec<u8>> 
             flag = Some(ExpireFlag::Lt);
             lt = true;
         } else {
-            return Err(err(
-                format!("ERR Unsupported option {}", String::from_utf8_lossy(arg)).as_bytes(),
-            ));
+            return Err(err(format!(
+                "ERR Unsupported option {}",
+                String::from_utf8_lossy(arg)
+            )
+            .as_bytes()));
         }
         let _ = flag;
     }
@@ -1002,7 +1011,9 @@ fn parse_hexpire_flags(args: &[Vec<u8>]) -> Result<Option<ExpireFlag>, Vec<u8>> 
         ));
     }
     if gt && lt {
-        return Err(err(b"ERR GT and LT options at the same time are not compatible"));
+        return Err(err(
+            b"ERR GT and LT options at the same time are not compatible",
+        ));
     }
     Ok(flag)
 }
@@ -1051,19 +1062,27 @@ impl SetExOpts {
             } else if hget && eq(arg, b"persist") && opts.expire.is_none() && !opts.keepttl {
                 opts.persist = true;
             } else if eq(arg, b"ex") && !opts.keepttl && !opts.persist && opts.expire.is_none() {
-                let Some(next) = next else { return Err(syntax()) };
+                let Some(next) = next else {
+                    return Err(syntax());
+                };
                 opts.expire = Some((next.clone(), false, false));
                 i += 1;
             } else if eq(arg, b"px") && !opts.keepttl && !opts.persist && opts.expire.is_none() {
-                let Some(next) = next else { return Err(syntax()) };
+                let Some(next) = next else {
+                    return Err(syntax());
+                };
                 opts.expire = Some((next.clone(), true, false));
                 i += 1;
             } else if eq(arg, b"exat") && !opts.keepttl && !opts.persist && opts.expire.is_none() {
-                let Some(next) = next else { return Err(syntax()) };
+                let Some(next) = next else {
+                    return Err(syntax());
+                };
                 opts.expire = Some((next.clone(), false, true));
                 i += 1;
             } else if eq(arg, b"pxat") && !opts.keepttl && !opts.persist && opts.expire.is_none() {
-                let Some(next) = next else { return Err(syntax()) };
+                let Some(next) = next else {
+                    return Err(syntax());
+                };
                 opts.expire = Some((next.clone(), true, true));
                 i += 1;
             } else {
@@ -1329,11 +1348,7 @@ impl Server {
                             if ttl < 0 {
                                 ttl = 0;
                             }
-                            if millis {
-                                ttl
-                            } else {
-                                (ttl + 500) / 1000
-                            }
+                            if millis { ttl } else { (ttl + 500) / 1000 }
                         } else if millis {
                             exp
                         } else {
@@ -1407,7 +1422,9 @@ impl Server {
             Ok(n) => n,
             Err(reply) => return reply,
         };
-        if num_fields <= 0 || num_fields > i64::MAX / 2 || num_fields * 2 != (a.len() - (fi + 2)) as i64
+        if num_fields <= 0
+            || num_fields > i64::MAX / 2
+            || num_fields * 2 != (a.len() - (fi + 2)) as i64
         {
             return numfields_error();
         }
@@ -1505,7 +1522,8 @@ impl Server {
                 w.has_volatile(),
             )
         });
-        let (changes, expired, deleted_names, keepttl_names, emptied, has_volatile) = match outcome {
+        let (changes, expired, deleted_names, keepttl_names, emptied, has_volatile) = match outcome
+        {
             Err(()) => return wrong(),
             // Unreachable: `create` is true.
             Ok(None) => return wrong(),
@@ -1519,12 +1537,8 @@ impl Server {
             if !keepttl_names.is_empty() {
                 self.propagate_fields_deletion(&a[1], &keepttl_names);
             }
-            let rewrite = set_expired
-                || opts.nx
-                || opts.xx
-                || opts.fnx
-                || opts.fxx
-                || opts.expire.is_some();
+            let rewrite =
+                set_expired || opts.nx || opts.xx || opts.fnx || opts.fxx || opts.expire.is_some();
             if set_expired {
                 // port of valkey-9.1.2 t_hash.c:hsetexCommand: propagate HDEL.
                 let mut argv = Vec::with_capacity(deleted_names.len() + 2);
@@ -1794,20 +1808,14 @@ mod tests {
         assert_eq!(exec(&mut s, &mut c, "HLEN h"), ":2\r\n");
         // Expired-but-unreclaimed reads as missing everywhere, TTL included
         // (the probe hides it, like C's `hashtableFind` + validateEntry).
-        assert_eq!(
-            exec(&mut s, &mut c, "HTTL h FIELDS 1 f1"),
-            "*1\r\n:-2\r\n"
-        );
+        assert_eq!(exec(&mut s, &mut c, "HTTL h FIELDS 1 f1"), "*1\r\n:-2\r\n");
         // HPERSIST on an expired field: it is found (TTL ignored) and cleared.
         assert_eq!(
             exec(&mut s, &mut c, "HPERSIST h FIELDS 1 f1"),
             "*1\r\n:1\r\n"
         );
         assert_eq!(exec(&mut s, &mut c, "HGET h f1"), "$2\r\nv1\r\n");
-        assert_eq!(
-            exec(&mut s, &mut c, "HTTL h FIELDS 1 f1"),
-            "*1\r\n:-1\r\n"
-        );
+        assert_eq!(exec(&mut s, &mut c, "HTTL h FIELDS 1 f1"), "*1\r\n:-1\r\n");
         // HPERSIST with no expiry: -1; missing field: -2.
         assert_eq!(
             exec(&mut s, &mut c, "HPERSIST h FIELDS 2 f1 no"),
@@ -1863,10 +1871,7 @@ mod tests {
                 .any(|cmd| cmd == &vec![b"HDEL".to_vec(), b"h".to_vec(), b"f".to_vec()])
         );
         // Incompatible flags are rejected like C.
-        assert!(
-            exec(&mut s, &mut c, "HEXPIRE h 5 NX XX FIELDS 1 g")
-                .starts_with("-ERR NX and XX")
-        );
+        assert!(exec(&mut s, &mut c, "HEXPIRE h 5 NX XX FIELDS 1 g").starts_with("-ERR NX and XX"));
     }
 
     // port of valkey-9.1.2 expire.c:activeExpireCycleJob (FIELDS) +
@@ -1881,10 +1886,7 @@ mod tests {
             exec(&mut s, &mut c, "HEXPIRE h 10 FIELDS 2 f1 f2"),
             "*2\r\n:1\r\n:1\r\n"
         );
-        assert_eq!(
-            exec(&mut s, &mut c, "HSET gone a 1 b 2"),
-            ":2\r\n"
-        );
+        assert_eq!(exec(&mut s, &mut c, "HSET gone a 1 b 2"), ":2\r\n");
         assert_eq!(
             exec(&mut s, &mut c, "HEXPIRE gone 5 FIELDS 2 a b"),
             "*2\r\n:1\r\n:1\r\n"
@@ -1898,24 +1900,20 @@ mod tests {
         assert_eq!(exec(&mut s, &mut c, "EXISTS gone"), ":0\r\n");
         assert_eq!(s.expired_fields, 4);
         // One batched HDEL per key, in oldest-first order.
-        assert!(
-            s.propagated.iter().any(|cmd| cmd
-                == &vec![
-                    b"HDEL".to_vec(),
-                    b"h".to_vec(),
-                    b"f1".to_vec(),
-                    b"f2".to_vec()
-                ])
-        );
-        assert!(
-            s.propagated.iter().any(|cmd| cmd
-                == &vec![
-                    b"HDEL".to_vec(),
-                    b"gone".to_vec(),
-                    b"a".to_vec(),
-                    b"b".to_vec()
-                ])
-        );
+        assert!(s.propagated.iter().any(|cmd| cmd
+            == &vec![
+                b"HDEL".to_vec(),
+                b"h".to_vec(),
+                b"f1".to_vec(),
+                b"f2".to_vec()
+            ]));
+        assert!(s.propagated.iter().any(|cmd| cmd
+            == &vec![
+                b"HDEL".to_vec(),
+                b"gone".to_vec(),
+                b"a".to_vec(),
+                b"b".to_vec()
+            ]));
         // The emptied key propagates its deletion after the HDEL.
         let hdel = s
             .propagated
@@ -1926,8 +1924,7 @@ mod tests {
         // `lazyfree-lazy-expire` is yes (the default here, like the
         // `lazy_and_active_expiry_propagate_unlink` test).
         assert!(
-            s.propagated[hdel + 1]
-                == vec![b"UNLINK".to_vec(), b"gone".to_vec()],
+            s.propagated[hdel + 1] == vec![b"UNLINK".to_vec(), b"gone".to_vec()],
             "del follows the HDEL, like db.c:2085-2088: {:?}",
             s.propagated
         );
@@ -1970,7 +1967,12 @@ mod tests {
         let body = bulk_body(&payload);
         assert_eq!(body[0], 22, "a volatile hash dumps as HASH_2");
         // RESTORE into a new key keeps values and expiries.
-        let mut argv = vec![b"RESTORE".to_vec(), b"h2".to_vec(), b"0".to_vec(), body.to_vec()];
+        let mut argv = vec![
+            b"RESTORE".to_vec(),
+            b"h2".to_vec(),
+            b"0".to_vec(),
+            body.to_vec(),
+        ];
         let refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
         assert_eq!(run(&mut s, &mut c, &refs), b"+OK\r\n".to_vec());
         assert_eq!(
@@ -2029,7 +2031,12 @@ mod tests {
         assert_eq!(exec(&mut s, &mut c, "HSET h a 1 b 2"), ":2\r\n");
         s.capture_published = true;
         assert_eq!(
-            s.config(&[b"CONFIG".to_vec(), b"SET".to_vec(), b"notify-keyspace-events".to_vec(), b"Khg".to_vec()]),
+            s.config(&[
+                b"CONFIG".to_vec(),
+                b"SET".to_vec(),
+                b"notify-keyspace-events".to_vec(),
+                b"Khg".to_vec()
+            ]),
             b"+OK\r\n"
         );
         s.published.clear();
@@ -2060,18 +2067,12 @@ mod tests {
         let mut s = Server::new();
         let mut c = client();
         s.now_ms = 1_000_000;
-        assert_eq!(
-            exec(&mut s, &mut c, "HSETEX h PX 1 FIELDS 1 f v"),
-            ":1\r\n"
-        );
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 1 FIELDS 1 f v"), ":1\r\n");
         s.now_ms += 5_000;
         assert_eq!(exec(&mut s, &mut c, "HGETALL h"), "*0\r\n");
         assert_eq!(exec(&mut s, &mut c, "HKEYS h"), "*0\r\n");
         assert_eq!(exec(&mut s, &mut c, "HVALS h"), "*0\r\n");
-        assert_eq!(
-            exec(&mut s, &mut c, "HTTL h FIELDS 1 f"),
-            "*1\r\n:-2\r\n"
-        );
+        assert_eq!(exec(&mut s, &mut c, "HTTL h FIELDS 1 f"), "*1\r\n:-2\r\n");
         assert_eq!(exec(&mut s, &mut c, "HRANDFIELD h"), "$-1\r\n");
         assert_eq!(exec(&mut s, &mut c, "HRANDFIELD h 5"), "*0\r\n");
         assert_eq!(exec(&mut s, &mut c, "HRANDFIELD h -5"), "*0\r\n");
@@ -2084,11 +2085,7 @@ mod tests {
         let mut s = Server::new();
         let mut c = client();
         assert_eq!(
-            exec(
-                &mut s,
-                &mut c,
-                "CONFIG SET hash-max-listpack-entries 5"
-            ),
+            exec(&mut s, &mut c, "CONFIG SET hash-max-listpack-entries 5"),
             "+OK\r\n"
         );
         let mut argv = vec![b"HSET".to_vec(), b"h".to_vec()];
@@ -2101,7 +2098,10 @@ mod tests {
             String::from_utf8_lossy(&crate::notify::tests::run(&mut s, &mut c, &refs)),
             ":20\r\n"
         );
-        assert_eq!(exec(&mut s, &mut c, "OBJECT ENCODING h"), "$9\r\nhashtable\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "OBJECT ENCODING h"),
+            "$9\r\nhashtable\r\n"
+        );
         // Walk every page with COUNT 1; the loop must end at cursor 0.
         let mut cursor = "0".to_string();
         let mut seen = std::collections::HashSet::new();
@@ -2132,7 +2132,6 @@ mod tests {
     // port of valkey-9.1.2 t_hash.c:hsetexCommand + hgetexCommand
     #[test]
     fn hsetex_hgetex() {
-
         let mut s = Server::new();
         let mut c = client();
         s.now_ms = 1_000_000;
@@ -2141,43 +2140,25 @@ mod tests {
             exec(&mut s, &mut c, "HSETEX h EX 10 FIELDS 1 f v"),
             ":1\r\n"
         );
-        assert_eq!(
-            exec(&mut s, &mut c, "HTTL h FIELDS 1 f"),
-            "*1\r\n:10\r\n"
-        );
+        assert_eq!(exec(&mut s, &mut c, "HTTL h FIELDS 1 f"), "*1\r\n:10\r\n");
         // NX fails on an existing key; XX passes.
-        assert_eq!(
-            exec(&mut s, &mut c, "HSETEX h NX FIELDS 1 g w"),
-            ":0\r\n"
-        );
-        assert_eq!(
-            exec(&mut s, &mut c, "HSETEX h XX FIELDS 1 g w"),
-            ":1\r\n"
-        );
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h NX FIELDS 1 g w"), ":0\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h XX FIELDS 1 g w"), ":1\r\n");
         // KEEPTTL keeps the old expiry.
         assert_eq!(
             exec(&mut s, &mut c, "HSETEX h KEEPTTL FIELDS 1 f v2"),
             ":1\r\n"
         );
         assert_eq!(exec(&mut s, &mut c, "HGET h f"), "$2\r\nv2\r\n");
-        assert_eq!(
-            exec(&mut s, &mut c, "HTTL h FIELDS 1 f"),
-            "*1\r\n:10\r\n"
-        );
+        assert_eq!(exec(&mut s, &mut c, "HTTL h FIELDS 1 f"), "*1\r\n:10\r\n");
         // FNX fails when the field exists; FXX fails when it does not.
-        assert_eq!(
-            exec(&mut s, &mut c, "HSETEX h FNX FIELDS 1 f v"),
-            ":0\r\n"
-        );
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h FNX FIELDS 1 f v"), ":0\r\n");
         assert_eq!(
             exec(&mut s, &mut c, "HSETEX h FXX FIELDS 1 missing v"),
             ":0\r\n"
         );
         // A past expiry deletes at once and still replies 1.
-        assert_eq!(
-            exec(&mut s, &mut c, "HSETEX h EX 0 FIELDS 1 f v"),
-            ":1\r\n"
-        );
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h EX 0 FIELDS 1 f v"), ":1\r\n");
         assert_eq!(exec(&mut s, &mut c, "HEXISTS h f"), ":0\r\n");
         // HGETEX with PERSIST clears the expiry and propagates HPERSIST.
         assert_eq!(
@@ -2189,12 +2170,11 @@ mod tests {
             exec(&mut s, &mut c, "HGETEX h PERSIST FIELDS 1 p"),
             "*1\r\n$1\r\nv\r\n"
         );
-        assert_eq!(
-            exec(&mut s, &mut c, "HTTL h FIELDS 1 p"),
-            "*1\r\n:-1\r\n"
-        );
+        assert_eq!(exec(&mut s, &mut c, "HTTL h FIELDS 1 p"), "*1\r\n:-1\r\n");
         assert!(
-            s.propagated.iter().any(|cmd| cmd.first().is_some_and(|c| c == b"HPERSIST"))
+            s.propagated
+                .iter()
+                .any(|cmd| cmd.first().is_some_and(|c| c == b"HPERSIST"))
         );
         // HGETEX with EX sets the expiry and propagates HPEXPIREAT.
         s.propagated.clear();
@@ -2202,10 +2182,7 @@ mod tests {
             exec(&mut s, &mut c, "HGETEX h EX 50 FIELDS 1 p"),
             "*1\r\n$1\r\nv\r\n"
         );
-        assert_eq!(
-            exec(&mut s, &mut c, "HTTL h FIELDS 1 p"),
-            "*1\r\n:50\r\n"
-        );
+        assert_eq!(exec(&mut s, &mut c, "HTTL h FIELDS 1 p"), "*1\r\n:50\r\n");
         assert!(
             s.propagated
                 .iter()

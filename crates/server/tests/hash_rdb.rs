@@ -292,14 +292,23 @@ fn write_volatile_dataset(p: &Proc) -> i64 {
         args.push(format!("f{i}"));
         args.push(format!("v{i}"));
     }
-    assert!(p.text(&args.iter().map(String::as_str).collect::<Vec<_>>()).starts_with(":9"));
+    assert!(
+        p.text(&args.iter().map(String::as_str).collect::<Vec<_>>())
+            .starts_with(":9")
+    );
     assert!(p.text(&["HSET", "hvol", "fdead", "gone"]).starts_with(":1"));
     let far_future = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
         + 30 * 86_400_000;
-    let mut args: Vec<String> = vec!["HEXPIREAT".into(), "hvol".into(), far_future.to_string(), "FIELDS".into(), "10".into()];
+    let mut args: Vec<String> = vec![
+        "HEXPIREAT".into(),
+        "hvol".into(),
+        far_future.to_string(),
+        "FIELDS".into(),
+        "10".into(),
+    ];
     for i in 0..10 {
         args.push(format!("f{i}"));
     }
@@ -367,7 +376,10 @@ fn ferro_saves_volatile_hash_valkey_loads_and_digests_match() {
     assert_eq!(tf, tv, "HTTL");
     assert_eq!(lf, lv, "HLEN");
     assert_eq!(ef, ev, "HEXISTS fdead");
-    assert!(ef.contains("-2") || ef.contains(":0"), "dead field hidden: {ef:?}");
+    assert!(
+        ef.contains("-2") || ef.contains(":0"),
+        "dead field hidden: {ef:?}"
+    );
     assert!(lf.contains("10"), "ten live fields: {lf:?}");
 }
 

@@ -26,11 +26,11 @@ use crate::entry::{Encoding, ObjType};
 use crate::snapshot_stream::{rdb_length, rdb_raw_string_dump};
 use crate::value::{OwnedObject, ValueOps, register_value_ops};
 use crate::{Db, ObjWrite, WrongType};
+pub use encodings::entry::EXPIRY_NONE;
 use encodings::entry::{self as ent, Entry};
 use encodings::hashtable as ht;
 use encodings::listpack::{self as lp, ListpackEntry};
 use encodings::vset::{self};
-pub use encodings::entry::EXPIRY_NONE;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -146,16 +146,57 @@ fn hash_volatile_validate(_ht: *mut ht::Hashtable, entry: *mut c_void) -> bool {
     expiry == ent::EXPIRY_NONE || expiry > hash_now()
 }
 
-// The metadata slot: the volatile `vset*` plus the O(1) entries-bytes
-// counter. Both table types share this layout (like C, whose metadata is the
-// vset slot), so `hashtable_set_type` can swap them freely.
+// The metadata slot: the volatile `vset*`, the O(1) entries-bytes counter,
+// and the dense volatile-index position. Both table types share this layout
+// (like C, whose metadata is the vset slot), so `hashtable_set_type` can swap
+// them freely. Stays 16 bytes (C's metadata is one pointer): `bytes`
+// saturates at u32::MAX (only MEMORY USAGE on a >4 GiB hash is affected;
+// the E6 clone-cap threshold is far below it) to make room for the index.
 #[repr(C)]
 struct HashMeta {
     /// Tagged vset pointer (C's `vset`, just `void *`): null = no volatile
     /// fields, bit 0 = SINGLE entry pointer, 0x2 = boxed `Vec`, 0x6 = boxed
     /// time-bucket map.
     vset: *mut c_void,
-    bytes: u64,
+    bytes: u32,
+    /// Dense volatile-index position plus one (`VIDX_NONE` = untracked).
+    /// Plus-one so zeroed metadata (fresh tables) means untracked, with no
+    /// per-creation-site init; `dup_table` copies it along (same key).
+    vidx: u32,
+}
+
+/// Plus-one `vidx` meaning "not in the dense volatile index".
+const VIDX_NONE: u32 = 0;
+
+/// The dense volatile-index position of `ht`'s hash (`None` = untracked).
+/// Stored plus-one so zeroed metadata means untracked.
+///
+/// # Safety
+/// `ht` is a live hash table.
+pub(crate) unsafe fn volatile_index(ht: *mut ht::Hashtable) -> Option<usize> {
+    // SAFETY: by the contract; the metadata is a `HashMeta`.
+    unsafe {
+        let v = (*meta(ht)).vidx;
+        if v == VIDX_NONE {
+            None
+        } else {
+            Some((v - 1) as usize)
+        }
+    }
+}
+
+/// Sets the dense volatile-index position of `ht`'s hash (`None` = untracked).
+///
+/// # Safety
+/// `ht` is a live hash table owned by the caller; `idx` fits in u32.
+pub(crate) unsafe fn set_volatile_index(ht: *mut ht::Hashtable, idx: Option<usize>) {
+    // SAFETY: by the contract.
+    unsafe {
+        (*meta(ht)).vidx = match idx {
+            None => VIDX_NONE,
+            Some(i) => (i as u32) + 1,
+        };
+    }
 }
 
 fn hash_metadata_size() -> usize {
@@ -422,17 +463,22 @@ impl TmpKey {
     }
 }
 
-// The entries-bytes counter: total `entry_mem_usage` of every live entry.
+// The entries-bytes counter: total `entry_mem_usage` of every live entry
+// (saturates at u32::MAX; only MEMORY USAGE on a >4 GiB hash is affected).
 unsafe fn entries_bytes(ht: *mut ht::Hashtable) -> u64 {
     // SAFETY: `ht` is a live hash table whose metadata is a `HashMeta`.
-    unsafe { (*meta(ht)).bytes }
+    unsafe { u64::from((*meta(ht)).bytes) }
 }
 unsafe fn entries_bytes_add(ht: *mut ht::Hashtable, delta: i64) {
-    // SAFETY: as above; wrapping keeps the counter O(1) under concurrent reads
-    // (all writes run on the executor).
+    // SAFETY: as above; saturating keeps the counter O(1) under concurrent
+    // reads (all writes run on the executor).
     unsafe {
         let slot = &mut (*meta(ht)).bytes;
-        *slot = slot.wrapping_add(delta as u64);
+        if delta >= 0 {
+            *slot = slot.saturating_add(delta as u64 as u32);
+        } else {
+            *slot = slot.saturating_sub(delta.unsigned_abs() as u32);
+        }
     }
 }
 // Sets the entries-bytes counter (fresh tables built by copy/load).
@@ -442,7 +488,7 @@ unsafe fn entries_bytes_add(ht: *mut ht::Hashtable, delta: i64) {
 unsafe fn entries_bytes_set(ht: *mut ht::Hashtable, total: u64) {
     // SAFETY: by the contract.
     unsafe {
-        (*meta(ht)).bytes = total;
+        (*meta(ht)).bytes = total.min(u64::from(u32::MAX)) as u32;
     }
 }
 
@@ -543,6 +589,9 @@ unsafe fn dup_table(ht: *mut ht::Hashtable) -> *mut ht::Hashtable {
         }
         ht::hashtable_cleanup_iterator(it_p);
         entries_bytes_set(fresh, total);
+        // The clone represents the same key: carry the dense volatile-index
+        // position along (the dense slot keeps pointing at this key).
+        set_volatile_index(fresh, volatile_index(ht));
         fresh
     }
 }
@@ -1229,7 +1278,13 @@ impl<'a> HashWrite<'a> {
     ///
     /// Returns `(created, expired_overwritten)`: like C, overwriting an
     /// expired field counts as a creation and reports the lazy expiry.
-    pub fn set(&mut self, field: &[u8], value: &[u8], expiry: i64, keep_expiry: bool) -> SetOutcome {
+    pub fn set(
+        &mut self,
+        field: &[u8],
+        value: &[u8],
+        expiry: i64,
+        keep_expiry: bool,
+    ) -> SetOutcome {
         self.w.assert_writable();
         if self.w.enc() == Encoding::Listpack
             && (expiry != ent::EXPIRY_NONE
@@ -1310,8 +1365,7 @@ impl<'a> HashWrite<'a> {
                 let old_expiry = ent::entry_get_expiry(old as *const Entry);
                 // port of valkey-9.1.2 t_hash.c:checkAlreadyExpired inline:
                 // an overwrite of an expired field counts as a creation.
-                let is_expired =
-                    old_expiry != ent::EXPIRY_NONE && old_expiry <= hash_now();
+                let is_expired = old_expiry != ent::EXPIRY_NONE && old_expiry <= hash_now();
                 let eff_expiry = if !is_expired && keep_expiry {
                     old_expiry
                 } else {
@@ -1383,8 +1437,7 @@ impl<'a> HashWrite<'a> {
                     }
                     let entry = slot as *mut Entry;
                     let entry_expiry = ent::entry_get_expiry(entry as *const Entry);
-                    let expired =
-                        entry_expiry != ent::EXPIRY_NONE && entry_expiry <= hash_now();
+                    let expired = entry_expiry != ent::EXPIRY_NONE && entry_expiry <= hash_now();
                     let mut popped: *mut c_void = ptr::null_mut();
                     let ok = ht::hashtable_pop(ht, key.as_ptr(), Some(&mut popped));
                     assert!(ok, "entry found but pop failed");
@@ -1485,11 +1538,8 @@ impl<'a> HashWrite<'a> {
             let old_usage = ent::entry_mem_usage(entry as *const Entry);
             let new_entry = ent::entry_set_expiry(entry, expiry);
             if new_entry as *mut c_void != slot {
-                let replaced = ht::hashtable_replace_reallocated_entry(
-                    ht,
-                    slot,
-                    new_entry as *mut c_void,
-                );
+                let replaced =
+                    ht::hashtable_replace_reallocated_entry(ht, slot, new_entry as *mut c_void);
                 assert!(replaced, "entry taken from its own table slot");
             }
             entries_bytes_add(
@@ -1540,11 +1590,8 @@ impl<'a> HashWrite<'a> {
             let old_usage = ent::entry_mem_usage(entry as *const Entry);
             let new_entry = ent::entry_set_expiry(entry, ent::EXPIRY_NONE);
             if new_entry as *mut c_void != slot {
-                let replaced = ht::hashtable_replace_reallocated_entry(
-                    ht,
-                    slot,
-                    new_entry as *mut c_void,
-                );
+                let replaced =
+                    ht::hashtable_replace_reallocated_entry(ht, slot, new_entry as *mut c_void);
                 assert!(replaced, "entry taken from its own table slot");
             }
             entries_bytes_add(

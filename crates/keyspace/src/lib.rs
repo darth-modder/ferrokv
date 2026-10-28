@@ -286,14 +286,47 @@ pub enum Lookup {
     Object(ObjType),
 }
 
+/// A volatile-index key: short keys ride inline (no heap allocation), longer
+/// ones fall back to a boxed slice. Gate and real-world keys are short, so
+/// the common case costs one dense-vec slot and no heap block (C's
+/// `keys_with_volatile_items` entry shares the key object for the same
+/// reason; we copy at most 15 bytes instead of heap-allocating).
+#[derive(Clone, PartialEq, Eq)]
+enum VolKey {
+    Short([u8; 15], u8),
+    Long(Box<[u8]>),
+}
+
+impl VolKey {
+    fn of(key: &[u8]) -> Self {
+        if key.len() <= 15 {
+            let mut buf = [0u8; 15];
+            buf[..key.len()].copy_from_slice(key);
+            VolKey::Short(buf, key.len() as u8)
+        } else {
+            VolKey::Long(key.into())
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            VolKey::Short(buf, len) => &buf[..*len as usize],
+            VolKey::Long(boxed) => boxed,
+        }
+    }
+}
+
 pub struct Db {
     db_index: u32,
     keys: HashTable,
     expires: HashTable,
     /// Keys whose hash tracks field expiry (port of valkey-9.1.2
-    /// `serverDb.keys_with_volatile_items`). Keyed by key bytes (no pointer
-    /// re-pointing is needed on the clone-path swap, unlike C's robj index).
-    volatile_keys: std::collections::HashSet<Vec<u8>>,
+    /// `serverDb.keys_with_volatile_items`): a dense vec of key bytes (no
+    /// hash-table slack, no per-key heap for short keys). Each tracked hash
+    /// table's metadata holds its dense position (`vidx`), so removal is
+    /// O(1); the position travels with the table on the clone-path swap
+    /// (unlike C's robj index, nothing needs re-pointing).
+    volatile_keys: Vec<VolKey>,
     epoch: u32,
     snapshot: Option<Snapshot>,
     #[cfg(feature = "snapshot-thread")]
@@ -329,7 +362,7 @@ impl Db {
             db_index,
             keys: HashTable::new(),
             expires: HashTable::new(),
-            volatile_keys: std::collections::HashSet::new(),
+            volatile_keys: Vec::new(),
             epoch: 0,
             snapshot: None,
             #[cfg(feature = "snapshot-thread")]
@@ -362,23 +395,76 @@ impl Db {
     // port of valkey-9.1.2 db.c:dbTrackKeyWithVolatileItems
     /// Records that `key` holds a value with volatile (expiring sub-)items.
     pub fn track_key_with_volatile_items(&mut self, key: &[u8]) {
-        self.volatile_keys.insert(key.to_vec());
+        self.update_volatile_tracking(key, true);
     }
     // port of valkey-9.1.2 db.c:dbUntrackKeyWithVolatileItems
     /// Records that `key` no longer holds volatile items (or is gone).
     pub fn untrack_key_with_volatile_items(&mut self, key: &[u8]) {
-        self.volatile_keys.remove(key);
+        self.update_volatile_tracking(key, false);
+    }
+    /// The live hashtable of the hash at `key`, if the key holds one.
+    fn volatile_table(&mut self, key: &[u8]) -> Option<*mut encodings::hashtable::Hashtable> {
+        let e = self.keys.get(key)?;
+        if e.is_string() {
+            return None;
+        }
+        if e.obj_type() != ObjType::Hash || e.encoding() != Encoding::Hashtable {
+            return None;
+        }
+        // The table outlives the call (owned by this Db's keyspace).
+        Some(e.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable)
+    }
+    /// Removes the dense entry at `idx` (swap-remove), re-pointing the moved
+    /// key's table at its new position.
+    fn unindex(&mut self, idx: usize) {
+        let last = self.volatile_keys.len() - 1;
+        self.volatile_keys.swap_remove(idx);
+        if idx != last {
+            let moved = self.volatile_keys[idx].as_bytes().to_vec();
+            if let Some(ht) = self.volatile_table(&moved) {
+                // SAFETY: table live (just looked up); we own the store.
+                unsafe { hash::set_volatile_index(ht, Some(idx)) };
+            }
+            // A moved key whose table is gone stays stale until it is
+            // untracked or sampled (same laziness as the untrack-after-free
+            // path below); it holds owned bytes, so nothing dangles.
+        }
     }
     // port of valkey-9.1.2 db.c:dbUpdateObjectWithVolatileItemsTracking
     /// Syncs the volatile index with the hash's current tracking state after a
-    /// write (every transition in the E3 list ends here). The index is keyed
-    /// by key bytes, so the clone-path swap needs no re-pointing (unlike C's
-    /// robj index at db.c:346-359): the key is unchanged by the swap.
+    /// write (every transition in the E3 list ends here). The dense position
+    /// travels with the table on the clone-path swap (unlike C's robj index
+    /// at db.c:346-359): the key is unchanged by the swap.
     pub fn update_volatile_tracking(&mut self, key: &[u8], has: bool) {
-        if has {
-            self.volatile_keys.insert(key.to_vec());
-        } else {
-            self.volatile_keys.remove(key);
+        if let Some(ht) = self.volatile_table(key) {
+            // SAFETY: table live in this Db (just looked up); we own the store.
+            unsafe {
+                match (hash::volatile_index(ht), has) {
+                    (None, true) => {
+                        let idx = self.volatile_keys.len();
+                        self.volatile_keys.push(VolKey::of(key));
+                        hash::set_volatile_index(ht, Some(idx));
+                    }
+                    (Some(idx), true) => {
+                        // Rename fix-up: same table under a new key.
+                        if self.volatile_keys[idx].as_bytes() != key {
+                            self.volatile_keys[idx] = VolKey::of(key);
+                        }
+                    }
+                    (Some(idx), false) => {
+                        self.unindex(idx);
+                        hash::set_volatile_index(ht, None);
+                    }
+                    (None, false) => {}
+                }
+            }
+            return;
+        }
+        // Gone (or wrong type): slow-path scan so the index never leaks a
+        // dead key. Reached only when the table is already gone (the live
+        // paths above handle the rest); removals untrack while live.
+        if let Some(pos) = self.volatile_keys.iter().position(|k| k.as_bytes() == key) {
+            self.unindex(pos);
         }
     }
     /// The number of keys with volatile items (`INFO keyspace`
@@ -386,9 +472,10 @@ impl Db {
     pub fn volatile_count(&self) -> usize {
         self.volatile_keys.len()
     }
-    /// Whether `key` is tracked in the volatile index.
+    /// Whether `key` is tracked in the volatile index (test/debug helper;
+    /// the write paths use the table metadata directly).
     pub fn has_volatile(&self, key: &[u8]) -> bool {
-        self.volatile_keys.contains(key)
+        self.volatile_keys.iter().any(|k| k.as_bytes() == key)
     }
     /// Up to `max` tracked keys, in arbitrary order (active field expiry
     /// samples this index, like `db->keys_with_volatile_items`).
@@ -398,7 +485,7 @@ impl Db {
             if out.len() >= max {
                 break;
             }
-            out.push(key.clone());
+            out.push(key.as_bytes().to_vec());
         }
         out
     }
@@ -835,16 +922,21 @@ impl Db {
             if recorded {
                 control.wait_below_limit();
             }
-            self.volatile_keys.remove(key);
+            // Untrack while the table is still live (the dense index needs
+            // its metadata position); the retired entry keeps readable state
+            // for the snapshot reader, which never touches the index.
+            self.update_volatile_tracking(key, false);
             return true;
         }
+        // Untrack while the table is still live (the dense index needs its
+        // metadata position).
+        self.update_volatile_tracking(key, false);
         let Some(old) = self.keys.remove(key) else {
             return false;
         };
         if old.expire().is_some() {
             self.expires.remove(key);
         }
-        self.volatile_keys.remove(key);
         self.entry_bytes -= old.allocation_bytes();
         // Port of valkey-9.1.2 db.c:dbGenericDelete's async arm (`freeObjAsync`): above
         // `LAZYFREE_THRESHOLD` the unlinked entry goes to the bio thread when the owning

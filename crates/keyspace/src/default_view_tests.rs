@@ -1631,7 +1631,12 @@ fn hash_digest_under_a_write_storm_matches_the_pre_image() {
     let storm_round = |db: &mut Db, round: usize| {
         let mut w = db.hash_write(b"hbig").unwrap().unwrap();
         for i in 0..10 {
-            w.set(format!("new{round}-{i}").as_bytes(), b"x", encodings::entry::EXPIRY_NONE, false);
+            w.set(
+                format!("new{round}-{i}").as_bytes(),
+                b"x",
+                encodings::entry::EXPIRY_NONE,
+                false,
+            );
             w.set(
                 format!("f{:04}", (round * 131 + i * 17) % 2000).as_bytes(),
                 b"overwritten",
@@ -1644,7 +1649,12 @@ fn hash_digest_under_a_write_storm_matches_the_pre_image() {
         }
         drop(w);
         let mut w = db.hash_write(b"hsmall").unwrap().unwrap();
-        w.set(format!("s{round}").as_bytes(), b"y", encodings::entry::EXPIRY_NONE, false);
+        w.set(
+            format!("s{round}").as_bytes(),
+            b"y",
+            encodings::entry::EXPIRY_NONE,
+            false,
+        );
         if round.is_multiple_of(3) {
             w.delete(format!("sf{}", round % 8).as_bytes());
         }
