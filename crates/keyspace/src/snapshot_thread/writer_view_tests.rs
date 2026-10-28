@@ -2136,7 +2136,7 @@ fn thread_hash_digest_under_a_read_storm_matches_the_pre_image() {
             }
         }
     }
-    fn try_start_valkey(vsrc: &std::path::Path, port: u16, dir: &PathBuf) -> Option<Guard> {
+    fn try_start_valkey(vsrc: &std::path::Path, port: u16, dir: &std::path::Path) -> Option<Guard> {
         std::fs::create_dir_all(dir).expect("dir");
         let log = dir.join("log");
         let mut child: Child = Command::new(vsrc.join("valkey-server"))
@@ -2190,7 +2190,7 @@ fn thread_hash_digest_under_a_read_storm_matches_the_pre_image() {
         }
         Some(Guard(Some(child)))
     }
-    fn start_valkey_retry(vsrc: &PathBuf, dir: &PathBuf) -> (u16, Guard) {
+    fn start_valkey_retry(vsrc: &std::path::Path, dir: &std::path::Path) -> (u16, Guard) {
         for _ in 0..10 {
             let port = free_port();
             if let Some(guard) = try_start_valkey(vsrc, port, dir) {
@@ -2326,7 +2326,7 @@ fn thread_rename_large_hash_during_snapshot_does_not_clone() {
                 assert_eq!(h.get(f).map(|x| x.to_vec()), Some(v.clone()));
             }
         }
-        other => panic!("hbig2 must be a hash"),
+        _ => panic!("hbig2 must be a hash"),
     }
     assert!(matches!(
         db.lookup_hash_unless_due(b"hbig", false, |_| false),
