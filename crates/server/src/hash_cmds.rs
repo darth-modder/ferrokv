@@ -752,8 +752,8 @@ impl Server {
 // reads; MATCH filtering stays here with the server's glob.)
 
 impl Server {
-    // port of valkey-9.1.2 t_hash.c:hrandfieldCommand (no expiry: the retry
-    // loop never skips; E1 reads never reclaim)
+    // port of valkey-9.1.2 t_hash.c:hrandfieldCommand (E5: the 100-try retry
+    // skips expired fields without deleting them, in `HashRef::random_pair`)
     pub(super) fn hash_randfield(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         if a.len() >= 3 {
             let l = match long(&a[2]) {
@@ -913,6 +913,830 @@ fn hash_randfield_subtract(h: &HashRef<'_>, count: usize, withvalues: bool, out:
     hash_randfield_reply(&pairs, withvalues, out);
 }
 
+// ---------------------------------------------------------------------------------------
+// Field expiry commands (port of valkey-9.1.2 t_hash.c:hexpireGeneric etc.)
+// ---------------------------------------------------------------------------------------
+
+const HSET_CMD: &[u8] = b"HSET";
+const HDEL_CMD: &[u8] = b"HDEL";
+const HPEXPIREAT_CMD: &[u8] = b"HPEXPIREAT";
+const HPERSIST_CMD: &[u8] = b"HPERSIST";
+const HEXPIRE_EVENT: Event = (config::NOTIFY_HASH, "hexpire");
+const HPERSIST_EVENT: Event = (config::NOTIFY_HASH, "hpersist");
+
+/// `EXPIRE_BULK_LIMIT` of db.c: the HDEL propagation batch cap.
+const EXPIRE_BULK_LIMIT: usize = 1024;
+
+/// One integer element of an array reply (`:n\r\n`).
+fn int_elem(out: &mut Vec<u8>, n: i64) {
+    out.push(b':');
+    int_into(out, n);
+    out.extend_from_slice(b"\r\n");
+}
+
+fn numfields_error() -> Vec<u8> {
+    err(b"ERR numfields should be greater than 0 and match the provided number of fields")
+}
+
+// port of valkey-9.1.2 expire.c:convertExpireArgumentToUnixTime
+fn convert_expire_arg(param: &[u8], basetime: i64, seconds: bool, cmd: &str) -> Result<i64, Vec<u8>> {
+    let Some(mut when) = string2ll(param) else {
+        return Err(err(b"ERR value is not an integer or out of range"));
+    };
+    if when < 0 {
+        return Err(err(
+            format!("ERR invalid expire time in '{cmd}' command").as_bytes(),
+        ));
+    }
+    if seconds {
+        if when > i64::MAX / 1000 {
+            return Err(err(
+                format!("ERR invalid expire time in '{cmd}' command").as_bytes(),
+            ));
+        }
+        when *= 1000;
+    }
+    if when > i64::MAX - basetime {
+        return Err(err(
+            format!("ERR invalid expire time in '{cmd}' command").as_bytes(),
+        ));
+    }
+    Ok(when + basetime)
+}
+
+// port of valkey-9.1.2 expire.c:parseExtendedExpireArgumentsOrReply
+fn parse_hexpire_flags(args: &[Vec<u8>]) -> Result<Option<ExpireFlag>, Vec<u8>> {
+    let mut flag: Option<ExpireFlag> = None;
+    let mut nx = false;
+    let mut xx = false;
+    let mut gt = false;
+    let mut lt = false;
+    for arg in args {
+        if eq(arg, b"nx") {
+            flag = Some(ExpireFlag::Nx);
+            nx = true;
+        } else if eq(arg, b"xx") {
+            flag = Some(ExpireFlag::Xx);
+            xx = true;
+        } else if eq(arg, b"gt") {
+            flag = Some(ExpireFlag::Gt);
+            gt = true;
+        } else if eq(arg, b"lt") {
+            flag = Some(ExpireFlag::Lt);
+            lt = true;
+        } else {
+            return Err(err(
+                format!("ERR Unsupported option {}", String::from_utf8_lossy(arg)).as_bytes(),
+            ));
+        }
+        let _ = flag;
+    }
+    if (nx && xx) || (nx && gt) || (nx && lt) {
+        return Err(err(
+            b"ERR NX and XX, GT or LT options at the same time are not compatible",
+        ));
+    }
+    if gt && lt {
+        return Err(err(b"ERR GT and LT options at the same time are not compatible"));
+    }
+    Ok(flag)
+}
+
+/// The extended string/hash options (`parseExtendedCommandArgumentsOrReply`
+/// for `COMMAND_HSET` / `COMMAND_HGET`): NX/XX/FNX/FXX, KEEPTTL/PERSIST and
+/// one of EX/PX/EXAT/PXAT with its raw argument.
+struct SetExOpts {
+    nx: bool,
+    xx: bool,
+    fnx: bool,
+    fxx: bool,
+    keepttl: bool,
+    persist: bool,
+    expire: Option<(Vec<u8>, bool, bool)>,
+}
+
+impl SetExOpts {
+    /// Parses `args` (the options between the key and FIELDS), `hget` selects
+    /// the HGET option set (PERSIST instead of NX/XX/FNX/FXX/KEEPTTL).
+    // port of valkey-9.1.2 server.c:parseExtendedCommandArgumentsOrReply
+    fn parse(args: &[Vec<u8>], hget: bool) -> Result<Self, Vec<u8>> {
+        let mut opts = SetExOpts {
+            nx: false,
+            xx: false,
+            fnx: false,
+            fxx: false,
+            keepttl: false,
+            persist: false,
+            expire: None,
+        };
+        let mut i = 0;
+        while i < args.len() {
+            let arg = &args[i];
+            let next = args.get(i + 1);
+            if !hget && eq(arg, b"nx") && !opts.xx {
+                opts.nx = true;
+            } else if !hget && eq(arg, b"xx") && !opts.nx {
+                opts.xx = true;
+            } else if !hget && eq(arg, b"fnx") && !opts.fxx {
+                opts.fnx = true;
+            } else if !hget && eq(arg, b"fxx") && !opts.fnx {
+                opts.fxx = true;
+            } else if !hget && eq(arg, b"keepttl") && !opts.persist && opts.expire.is_none() {
+                opts.keepttl = true;
+            } else if hget && eq(arg, b"persist") && opts.expire.is_none() && !opts.keepttl {
+                opts.persist = true;
+            } else if eq(arg, b"ex") && !opts.keepttl && !opts.persist && opts.expire.is_none() {
+                let Some(next) = next else { return Err(syntax()) };
+                opts.expire = Some((next.clone(), false, false));
+                i += 1;
+            } else if eq(arg, b"px") && !opts.keepttl && !opts.persist && opts.expire.is_none() {
+                let Some(next) = next else { return Err(syntax()) };
+                opts.expire = Some((next.clone(), true, false));
+                i += 1;
+            } else if eq(arg, b"exat") && !opts.keepttl && !opts.persist && opts.expire.is_none() {
+                let Some(next) = next else { return Err(syntax()) };
+                opts.expire = Some((next.clone(), false, true));
+                i += 1;
+            } else if eq(arg, b"pxat") && !opts.keepttl && !opts.persist && opts.expire.is_none() {
+                let Some(next) = next else { return Err(syntax()) };
+                opts.expire = Some((next.clone(), true, true));
+                i += 1;
+            } else {
+                return Err(syntax());
+            }
+            i += 1;
+        }
+        Ok(opts)
+    }
+}
+
+impl Server {
+    // port of valkey-9.1.2 db.c:propagateFieldsDeletion
+    /// Propagates one batched `HDEL key fields...` per 1024 fields (AOF and
+    /// replicas alike), like `propagateFieldsDeletion`.
+    fn propagate_fields_deletion(&mut self, key: &[u8], fields: &[Vec<u8>]) {
+        for chunk in fields.chunks(EXPIRE_BULK_LIMIT) {
+            let mut argv = Vec::with_capacity(chunk.len() + 2);
+            argv.push(HDEL_CMD.to_vec());
+            argv.push(key.to_vec());
+            argv.extend(chunk.iter().cloned());
+            self.propagate_uncounted(|| argv);
+        }
+    }
+
+    /// Deletes the hash when a field-expiry command emptied it (like the
+    /// `dbDelete` + `del` tail of every expiry command).
+    fn hash_delete_if_empty(&mut self, db: u32, key: &[u8], emptied: bool) {
+        if emptied {
+            let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+            self.db_delete(db, key, allow_async);
+            self.notify_keyspace_event(notify::DEL, key, db);
+        }
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hexpireGenericCommand
+    fn hash_expire_generic(
+        &mut self,
+        db: u32,
+        a: &[Vec<u8>],
+        relative: bool,
+        seconds: bool,
+        cmd: &str,
+    ) -> Vec<u8> {
+        // port of valkey-9.1.2 t_hash.c:hexpireGenericCommand (FIELDS scan):
+        // the options live between argv[3] and FIELDS.
+        let mut fields_index = None;
+        for (i, arg) in a.iter().enumerate().skip(3) {
+            if i >= a.len() - 1 {
+                break;
+            }
+            if eq(arg, b"fields") {
+                fields_index = Some(i);
+                break;
+            }
+        }
+        let Some(fi) = fields_index else {
+            return numfields_error();
+        };
+        let flag = match parse_hexpire_flags(&a[3..fi]) {
+            Ok(flag) => flag,
+            Err(reply) => return reply,
+        };
+        let num_fields = match long(&a[fi + 1]) {
+            Ok(n) => n,
+            Err(reply) => return reply,
+        };
+        if num_fields <= 0 || num_fields as usize != a.len() - (fi + 2) {
+            return numfields_error();
+        }
+        // port of valkey-9.1.2 expire.c:convertExpireArgumentToUnixTime
+        let basetime = if relative { self.now_ms } else { 0 };
+        let when = match convert_expire_arg(&a[2], basetime, seconds, cmd) {
+            Ok(when) => when,
+            Err(reply) => return reply,
+        };
+        let flag = flag.unwrap_or(ExpireFlag::Always);
+        // A missing key replies -2 per field, like C's NULL-object loop.
+        let outcome = self.hash_write(db, &a[1], false, |w| {
+            let mut results = Vec::with_capacity(num_fields as usize);
+            let mut updated = 0u64;
+            let mut expired_names: Vec<Vec<u8>> = Vec::new();
+            for f in &a[fi + 2..] {
+                let (code, is_updated, expired_name) = match w.set_expire(f, when, flag) {
+                    SetExpireResult::Successful => (1, true, None),
+                    SetExpireResult::FailedCondition => (0, false, None),
+                    SetExpireResult::NotExist => (-2, false, None),
+                    SetExpireResult::ExpiredAsap => (2, false, Some(f.clone())),
+                    SetExpireResult::NoExpiry => (0, false, None),
+                };
+                results.push(code);
+                updated += u64::from(is_updated);
+                if let Some(name) = expired_name {
+                    expired_names.push(name);
+                }
+            }
+            let emptied = w.is_empty();
+            (results, updated, expired_names, emptied, w.has_volatile())
+        });
+        let (results, updated, expired_names, emptied, has_volatile) = match outcome {
+            Err(()) => return wrong(),
+            Ok(None) => {
+                let mut out = Vec::new();
+                array_header(&mut out, num_fields as usize);
+                for _ in 0..num_fields {
+                    int_elem(&mut out, -2);
+                }
+                return out;
+            }
+            Ok(Some(tuple)) => tuple,
+        };
+        let expired = expired_names.len() as u64;
+        // port of valkey-9.1.2 t_hash.c:hexpireGenericCommand (tail): the
+        // volatile tracking follows, dirty moves, and the key is signalled.
+        self.hash_write_tail(db, &a[1], has_volatile && !emptied, expired);
+        self.signal_modified_key(db, &a[1]);
+        self.rdb_changes_since_last_save += expired + updated;
+        if expired > 0 {
+            // port of valkey-9.1.2 t_hash.c:hexpireGenericCommand (expired):
+            // the command propagates as HDEL, with one `hexpired` event.
+            self.propagate_fields_deletion(&a[1], &expired_names);
+            self.notify_keyspace_event(HEXPIRED, &a[1], db);
+        } else if updated > 0 {
+            // port of valkey-9.1.2 t_hash.c:hexpireGenericCommand (updated):
+            // propagate as HPEXPIREAT with the absolute timestamp, unless the
+            // command already is HPEXPIREAT with milliseconds.
+            let keep_arg = !relative && !seconds;
+            let mut argv = Vec::with_capacity(a.len());
+            argv.push(HPEXPIREAT_CMD.to_vec());
+            argv.push(a[1].clone());
+            if keep_arg {
+                argv.push(a[2].clone());
+            } else {
+                argv.push(when.to_string().into_bytes());
+            }
+            argv.extend(a[3..].iter().cloned());
+            self.propagate_uncounted(|| argv);
+            self.notify_keyspace_event(HEXPIRE_EVENT, &a[1], db);
+        }
+        self.hash_delete_if_empty(db, &a[1], expired > 0 && emptied);
+        let mut out = Vec::new();
+        array_header(&mut out, results.len());
+        for code in results {
+            int_elem(&mut out, code);
+        }
+        out
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hexpireCommand
+    pub(super) fn hash_hexpire(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        self.hash_expire_generic(db, a, true, true, "hexpire")
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hpexpireCommand
+    pub(super) fn hash_hpexpire(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        self.hash_expire_generic(db, a, true, false, "hpexpire")
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hexpireatCommand
+    pub(super) fn hash_hexpireat(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        self.hash_expire_generic(db, a, false, true, "hexpireat")
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hpexpireatCommand
+    pub(super) fn hash_hpexpireat(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        self.hash_expire_generic(db, a, false, false, "hpexpireat")
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hpersistCommand
+    pub(super) fn hash_hpersist(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        if a.len() < 5 || !eq(&a[2], b"fields") {
+            return syntax();
+        }
+        let num_fields = match long(&a[3]) {
+            Ok(n) => n,
+            Err(reply) => return reply,
+        };
+        if num_fields <= 0 || num_fields as usize != a.len() - 4 {
+            return numfields_error();
+        }
+        let outcome = self.hash_write(db, &a[1], false, |w| {
+            let mut results = Vec::with_capacity(num_fields as usize);
+            let mut changes = 0u64;
+            for f in &a[4..] {
+                let code = match w.persist(f) {
+                    PersistResult::Successful => {
+                        changes += 1;
+                        1
+                    }
+                    PersistResult::NoExpiry => -1,
+                    PersistResult::NotExist => -2,
+                };
+                results.push(code);
+            }
+            let emptied = w.is_empty();
+            (results, changes, emptied, w.has_volatile())
+        });
+        let (results, changes, emptied, has_volatile) = match outcome {
+            Err(()) => return wrong(),
+            Ok(None) => {
+                let mut out = Vec::new();
+                array_header(&mut out, num_fields as usize);
+                for _ in 0..num_fields {
+                    int_elem(&mut out, -2);
+                }
+                return out;
+            }
+            Ok(Some(tuple)) => tuple,
+        };
+        self.hash_write_tail(db, &a[1], has_volatile && !emptied, 0);
+        if changes > 0 {
+            // port of valkey-9.1.2 t_hash.c:hpersistCommand: the command
+            // propagates as-is, with one `hpersist` event.
+            self.signal_modified_key(db, &a[1]);
+            self.notify_keyspace_event(HPERSIST_EVENT, &a[1], db);
+            self.rdb_changes_since_last_save += changes;
+            self.propagate_uncounted(|| a.to_vec());
+        }
+        let mut out = Vec::new();
+        array_header(&mut out, results.len());
+        for code in results {
+            int_elem(&mut out, code);
+        }
+        out
+    }
+
+    // port of valkey-9.1.2 t_hash.c:httlGenericCommand
+    fn hash_httl_generic(
+        &mut self,
+        db: u32,
+        a: &[Vec<u8>],
+        relative: bool,
+        millis: bool,
+    ) -> Vec<u8> {
+        if a.len() < 5 || !eq(&a[2], b"fields") {
+            return syntax();
+        }
+        let num_fields = match long(&a[3]) {
+            Ok(n) => n,
+            Err(reply) => return reply,
+        };
+        // port of valkey-9.1.2 t_hash.c:httlGenericCommand: the count mismatch
+        // is a syntax error here (unlike the numfields error elsewhere).
+        if num_fields <= 0 || num_fields as usize != a.len() - 4 {
+            return syntax();
+        }
+        let basetime = if relative { self.now_ms } else { 0 };
+        let reply = self.hash_read(db, &a[1], true, true, |h| {
+            let mut out = Vec::new();
+            array_header(&mut out, num_fields as usize);
+            for f in &a[4..] {
+                let code = match h.field_expiry(f) {
+                    None => -2,
+                    Some(exp) if exp == keyspace::hash::EXPIRY_NONE => -1,
+                    Some(exp) => {
+                        if relative {
+                            let mut ttl = exp - basetime;
+                            if ttl < 0 {
+                                ttl = 0;
+                            }
+                            if millis {
+                                ttl
+                            } else {
+                                (ttl + 500) / 1000
+                            }
+                        } else {
+                            exp
+                        }
+                    }
+                };
+                int_elem(&mut out, code);
+            }
+            out
+        });
+        match reply {
+            Err(()) => wrong(),
+            Ok(None) => {
+                let mut out = Vec::new();
+                array_header(&mut out, num_fields as usize);
+                for _ in 0..num_fields {
+                    int_elem(&mut out, -2);
+                }
+                out
+            }
+            Ok(Some(out)) => out,
+        }
+    }
+
+    // port of valkey-9.1.2 t_hash.c:httlCommand
+    pub(super) fn hash_httl(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        self.hash_httl_generic(db, a, true, false)
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hpttlCommand
+    pub(super) fn hash_hpttl(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        self.hash_httl_generic(db, a, true, true)
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hexpiretimeCommand
+    pub(super) fn hash_hexpiretime(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        self.hash_httl_generic(db, a, false, false)
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hpexpiretimeCommand
+    pub(super) fn hash_hpexpiretime(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        self.hash_httl_generic(db, a, false, true)
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hsetexCommand
+    pub(super) fn hash_setex(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        // The FIELDS scan starts at argv[0] in C (replicated, quirks and all):
+        // the first "fields" at or before the last argument wins.
+        let mut fi = None;
+        for (i, arg) in a.iter().enumerate() {
+            if i >= a.len() - 1 {
+                break;
+            }
+            if eq(arg, b"fields") {
+                fi = Some(i);
+                break;
+            }
+        }
+        let Some(fi) = fi else {
+            return numfields_error();
+        };
+        if fi < 2 {
+            return numfields_error();
+        }
+        let opts = match SetExOpts::parse(&a[2..fi], false) {
+            Ok(opts) => opts,
+            Err(reply) => return reply,
+        };
+        let num_fields = match long(&a[fi + 1]) {
+            Ok(n) => n,
+            Err(reply) => return reply,
+        };
+        if num_fields <= 0 || num_fields > i64::MAX / 2 || num_fields * 2 != (a.len() - (fi + 2)) as i64
+        {
+            return numfields_error();
+        }
+        let now = self.now_ms;
+        // The expiry the new fields carry (KEEPTTL keeps the old one instead).
+        let mut when = keyspace::hash::EXPIRY_NONE;
+        let mut set_expired = false;
+        if !opts.keepttl {
+            if let Some((raw, is_ms, is_abs)) = &opts.expire {
+                let basetime = if *is_abs { 0 } else { now };
+                match convert_expire_arg(raw, basetime, !is_ms, "hsetex") {
+                    Ok(w) => {
+                        // port of valkey-9.1.2 t_hash.c:checkAlreadyExpired
+                        if w <= now {
+                            set_expired = true;
+                        } else {
+                            when = w;
+                        }
+                    }
+                    Err(reply) => return reply,
+                }
+            }
+        }
+        // port of valkey-9.1.2 t_hash.c:hsetexCommand (wrong type first, then
+        // the NX/XX key gates, before any creation).
+        if matches!(
+            self.store.db(db).unwrap().key_type(&a[1]),
+            Some(t) if t != keyspace::ObjType::Hash
+        ) {
+            return wrong();
+        }
+        let exists = self.store.db(db).unwrap().key_type(&a[1]).is_some();
+        if (opts.nx && exists) || (opts.xx && !exists) {
+            return integer(0);
+        }
+        // The FNX/FXX field gates (expired fields count as missing, like
+        // `hashTypeExists`).
+        if opts.fnx || opts.fxx {
+            let fail = self.hash_read(db, &a[1], false, false, |h| {
+                let mut fail = false;
+                for pair in a[fi + 2..].chunks(2) {
+                    let present = h.exists(&pair[0]);
+                    if (opts.fnx && present) || (opts.fxx && !present) {
+                        fail = true;
+                        break;
+                    }
+                }
+                fail
+            });
+            match fail {
+                Err(()) => return wrong(),
+                Ok(Some(true)) => return integer(0),
+                Ok(_) => {}
+            }
+            if !exists && opts.fxx {
+                return integer(0);
+            }
+        }
+        let outcome = self.hash_write(db, &a[1], true, |w| {
+            let mut changes = 0u64;
+            let mut expired: u64 = 0;
+            let mut deleted_names: Vec<Vec<u8>> = Vec::new();
+            let mut keepttl_names: Vec<Vec<u8>> = Vec::new();
+            if set_expired {
+                // port of valkey-9.1.2 t_hash.c:hsetexCommand (set_expired):
+                // every field is deleted at once; each counts
+                // `stat_expiredfields`, like active expiry.
+                for pair in a[fi + 2..].chunks(2) {
+                    expired += 1;
+                    let out = w.delete(&pair[0]);
+                    if out.deleted {
+                        changes += 1;
+                        deleted_names.push(pair[0].clone());
+                    }
+                }
+            } else {
+                for pair in a[fi + 2..].chunks(2) {
+                    let out = w.set(&pair[0], &pair[1], when, opts.keepttl);
+                    changes += 1;
+                    if out.expired_overwritten {
+                        expired += 1;
+                        if opts.keepttl {
+                            keepttl_names.push(pair[0].clone());
+                        }
+                    }
+                }
+            }
+            let emptied = w.is_empty();
+            (
+                changes,
+                expired,
+                deleted_names,
+                keepttl_names,
+                emptied,
+                w.has_volatile(),
+            )
+        });
+        let (changes, expired, deleted_names, keepttl_names, emptied, has_volatile) = match outcome {
+            Err(()) => return wrong(),
+            // Unreachable: `create` is true.
+            Ok(None) => return wrong(),
+            Ok(Some(tuple)) => tuple,
+        };
+        self.hash_write_tail(db, &a[1], has_volatile && !emptied, expired);
+        if changes > 0 {
+            // port of valkey-9.1.2 t_hash.c:hsetexCommand (keepttl HDEL path):
+            // replicas cannot tell an overwritten-expired field from a live
+            // one, so its deletion propagates explicitly.
+            if !keepttl_names.is_empty() {
+                self.propagate_fields_deletion(&a[1], &keepttl_names);
+            }
+            let rewrite = set_expired
+                || opts.nx
+                || opts.xx
+                || opts.fnx
+                || opts.fxx
+                || opts.expire.is_some();
+            if set_expired {
+                // port of valkey-9.1.2 t_hash.c:hsetexCommand: propagate HDEL.
+                let mut argv = Vec::with_capacity(deleted_names.len() + 2);
+                argv.push(HDEL_CMD.to_vec());
+                argv.push(a[1].clone());
+                argv.extend(deleted_names.iter().cloned());
+                self.signal_modified_key(db, &a[1]);
+                self.rdb_changes_since_last_save += changes;
+                self.propagate_uncounted(|| argv);
+            } else if rewrite {
+                // The rewritten HSETEX: no NX/XX/FNX/FXX, and EX/PX/EXAT
+                // become an absolute PXAT.
+                let mut argv: Vec<Vec<u8>> = Vec::with_capacity(a.len());
+                argv.push(a[0].clone());
+                argv.push(a[1].clone());
+                let mut i = 2;
+                while i < fi {
+                    if eq(&a[i], b"nx")
+                        || eq(&a[i], b"xx")
+                        || eq(&a[i], b"fnx")
+                        || eq(&a[i], b"fxx")
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    if opts.expire.is_some()
+                        && (eq(&a[i], b"ex") || eq(&a[i], b"px") || eq(&a[i], b"exat"))
+                        && a.get(i + 1).is_some_and(|next| {
+                            opts.expire.as_ref().is_some_and(|(raw, _, _)| raw == next)
+                        })
+                    {
+                        argv.push(b"PXAT".to_vec());
+                        argv.push(when.to_string().into_bytes());
+                        i += 2;
+                        continue;
+                    }
+                    argv.push(a[i].clone());
+                    i += 1;
+                }
+                argv.extend(a[fi..].iter().cloned());
+                self.signal_modified_key(db, &a[1]);
+                self.rdb_changes_since_last_save += changes;
+                self.propagate_uncounted(|| argv);
+            } else {
+                self.hash_changed(db, &a[1], &[HSET], changes, || a.to_vec());
+            }
+        }
+        // port of valkey-9.1.2 t_hash.c:hsetexCommand (notifications): hset
+        // always fires; hexpire when an expire option was given; hexpired for
+        // past expiries and overwritten expired fields.
+        self.notify_keyspace_event(HSET, &a[1], db);
+        if opts.expire.is_some() {
+            self.notify_keyspace_event(HEXPIRE_EVENT, &a[1], db);
+        }
+        if set_expired || expired > 0 {
+            self.notify_keyspace_event(HEXPIRED, &a[1], db);
+        }
+        self.hash_delete_if_empty(db, &a[1], emptied);
+        integer(1)
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hgetexCommand
+    pub(super) fn hash_getex(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        let mut fi = None;
+        for (i, arg) in a.iter().enumerate() {
+            if i >= a.len() - 1 {
+                break;
+            }
+            if eq(arg, b"fields") {
+                fi = Some(i);
+                break;
+            }
+        }
+        let Some(fi) = fi else {
+            return numfields_error();
+        };
+        if fi < 2 {
+            return numfields_error();
+        }
+        let opts = match SetExOpts::parse(&a[2..fi], true) {
+            Ok(opts) => opts,
+            Err(reply) => return reply,
+        };
+        let num_fields = match long(&a[fi + 1]) {
+            Ok(n) => n,
+            Err(reply) => return reply,
+        };
+        if num_fields <= 0 || num_fields as usize != a.len() - (fi + 2) {
+            return numfields_error();
+        }
+        let now = self.now_ms;
+        let mut when = keyspace::hash::EXPIRY_NONE;
+        let mut set_expiry = false;
+        let mut set_expired = false;
+        if opts.persist {
+            // persist mode; `when` unused.
+        } else if let Some((raw, is_ms, is_abs)) = &opts.expire {
+            let basetime = if *is_abs { 0 } else { now };
+            match convert_expire_arg(raw, basetime, !is_ms, "hgetex") {
+                Ok(w) => {
+                    if w <= now {
+                        set_expired = true;
+                        when = 0;
+                    } else {
+                        set_expiry = true;
+                        when = w;
+                    }
+                }
+                Err(reply) => return reply,
+            }
+        }
+        // A bare HGETEX is a pure read (no snapshot write path, no dirty).
+        if !opts.persist && !set_expiry && !set_expired {
+            return match self.hash_read(db, &a[1], true, true, |h| {
+                let mut out = Vec::new();
+                array_header(&mut out, num_fields as usize);
+                for f in &a[fi + 2..] {
+                    match h.get(f) {
+                        Some(v) => value_into(&mut out, v),
+                        None => out.extend_from_slice(b"$-1\r\n"),
+                    }
+                }
+                out
+            }) {
+                Err(()) => wrong(),
+                Ok(None) => {
+                    let mut out = Vec::new();
+                    array_header(&mut out, num_fields as usize);
+                    for _ in 0..num_fields {
+                        out.extend_from_slice(b"$-1\r\n");
+                    }
+                    out
+                }
+                Ok(Some(out)) => out,
+            };
+        }
+        let mode = if set_expired {
+            0
+        } else if set_expiry {
+            1
+        } else {
+            2
+        };
+        let outcome = self.hash_write(db, &a[1], false, |w| {
+            let mut out = Vec::new();
+            array_header(&mut out, num_fields as usize);
+            let mut changed_names: Vec<Vec<u8>> = Vec::new();
+            let mut expired = 0u64;
+            for f in &a[fi + 2..] {
+                match w.as_ref().get(f) {
+                    Some(v) => value_into(&mut out, v),
+                    None => out.extend_from_slice(b"$-1\r\n"),
+                }
+                let changed = if mode == 0 {
+                    let d = w.delete(f);
+                    expired += u64::from(d.deleted);
+                    d.deleted
+                } else if mode == 1 {
+                    matches!(
+                        w.set_expire(f, when, ExpireFlag::Always),
+                        SetExpireResult::Successful
+                    )
+                } else {
+                    matches!(w.persist(f), PersistResult::Successful)
+                };
+                if changed {
+                    changed_names.push(f.clone());
+                }
+            }
+            let emptied = w.is_empty();
+            (out, changed_names, expired, emptied, w.has_volatile())
+        });
+        let (out, changed_names, expired, emptied, has_volatile) = match outcome {
+            Err(()) => return wrong(),
+            Ok(None) => {
+                let mut out = Vec::new();
+                array_header(&mut out, num_fields as usize);
+                for _ in 0..num_fields {
+                    out.extend_from_slice(b"$-1\r\n");
+                }
+                return out;
+            }
+            Ok(Some(tuple)) => tuple,
+        };
+        // HGETEX with expiry options never propagates as-is: HDEL,
+        // HPEXPIREAT or HPERSIST with only the changed fields.
+        self.hash_write_tail(db, &a[1], has_volatile && !emptied, expired);
+        if !changed_names.is_empty() {
+            let changes = changed_names.len() as u64;
+            self.signal_modified_key(db, &a[1]);
+            self.rdb_changes_since_last_save += changes;
+            if mode == 0 {
+                self.propagate_fields_deletion(&a[1], &changed_names);
+                self.notify_keyspace_event(HEXPIRED, &a[1], db);
+            } else if mode == 1 {
+                let argv = vec![
+                    HPEXPIREAT_CMD.to_vec(),
+                    a[1].clone(),
+                    when.to_string().into_bytes(),
+                    b"FIELDS".to_vec(),
+                    changes.to_string().into_bytes(),
+                ];
+                let mut argv = argv;
+                argv.extend(changed_names.iter().cloned());
+                self.propagate_uncounted(|| argv);
+                self.notify_keyspace_event(HEXPIRE_EVENT, &a[1], db);
+            } else {
+                let argv = vec![
+                    HPERSIST_CMD.to_vec(),
+                    a[1].clone(),
+                    b"FIELDS".to_vec(),
+                    changes.to_string().into_bytes(),
+                ];
+                let mut argv = argv;
+                argv.extend(changed_names.iter().cloned());
+                self.propagate_uncounted(|| argv);
+                self.notify_keyspace_event(HPERSIST_EVENT, &a[1], db);
+            }
+        }
+        self.hash_delete_if_empty(db, &a[1], !changed_names.is_empty() && emptied);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -921,6 +1745,211 @@ mod tests {
     fn exec(server: &mut Server, c: &mut Client, line: &str) -> String {
         let parts: Vec<&[u8]> = line.split(' ').map(str::as_bytes).collect();
         String::from_utf8_lossy(&run(server, c, &parts)).into_owned()
+    }
+
+    // port of valkey-9.1.2 tests/unit/type/hashexpire.tcl (HEXPIRE/HTTPL basics)
+    #[test]
+    fn hexpire_hpersist_httl_roundtrip() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        assert_eq!(exec(&mut s, &mut c, "HSET h f1 v1 f2 v2"), ":2\r\n");
+        // Missing key: -2 per field.
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE no 10 FIELDS 1 f"),
+            "*1\r\n:-2\r\n"
+        );
+        // Set: 1 per field; missing field: -2.
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 10 FIELDS 2 f1 no"),
+            "*2\r\n:1\r\n:-2\r\n"
+        );
+        // TTL in seconds, rounded like C ((ms + 500) / 1000).
+        assert_eq!(
+            exec(&mut s, &mut c, "HTTL h FIELDS 2 f1 f2"),
+            "*2\r\n:10\r\n:-1\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HPTTL h FIELDS 1 f1"),
+            "*1\r\n:10000\r\n"
+        );
+        // The field still reads before its deadline.
+        assert_eq!(exec(&mut s, &mut c, "HGET h f1"), "$2\r\nv1\r\n");
+        // Past the deadline the field hides (E1: no reclaim, HLEN still 2).
+        s.now_ms = 1_020_000;
+        assert_eq!(exec(&mut s, &mut c, "HGET h f1"), "$-1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HEXISTS h f1"), ":0\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HLEN h"), ":2\r\n");
+        // Expired-but-unreclaimed reads as missing everywhere, TTL included
+        // (the probe hides it, like C's `hashtableFind` + validateEntry).
+        assert_eq!(
+            exec(&mut s, &mut c, "HTTL h FIELDS 1 f1"),
+            "*1\r\n:-2\r\n"
+        );
+        // HPERSIST on an expired field: it is found (TTL ignored) and cleared.
+        assert_eq!(
+            exec(&mut s, &mut c, "HPERSIST h FIELDS 1 f1"),
+            "*1\r\n:1\r\n"
+        );
+        assert_eq!(exec(&mut s, &mut c, "HGET h f1"), "$2\r\nv1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HTTL h FIELDS 1 f1"),
+            "*1\r\n:-1\r\n"
+        );
+        // HPERSIST with no expiry: -1; missing field: -2.
+        assert_eq!(
+            exec(&mut s, &mut c, "HPERSIST h FIELDS 2 f1 no"),
+            "*2\r\n:-1\r\n:-2\r\n"
+        );
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hashTypeSetExpire (NX/XX/GT/LT + ASAP)
+    #[test]
+    fn hexpire_flags_and_asap() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        assert_eq!(exec(&mut s, &mut c, "HSET h f v"), ":1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 10 NX FIELDS 1 f"),
+            "*1\r\n:1\r\n"
+        );
+        // NX fails now that an expiry exists.
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 20 NX FIELDS 1 f"),
+            "*1\r\n:0\r\n"
+        );
+        // XX/GT/LT against the 10s expiry (deadline 1010000).
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 20 XX FIELDS 1 f"),
+            "*1\r\n:1\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 5 GT FIELDS 1 f"),
+            "*1\r\n:0\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 5 LT FIELDS 1 f"),
+            "*1\r\n:1\r\n"
+        );
+        // GT on a field with no expiry fails.
+        assert_eq!(exec(&mut s, &mut c, "HSET h g v"), ":1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 5 GT FIELDS 1 g"),
+            "*1\r\n:0\r\n"
+        );
+        // A past expiry deletes at once (2) and propagates HDEL.
+        s.propagated.clear();
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 0 FIELDS 1 f"),
+            "*1\r\n:2\r\n"
+        );
+        assert_eq!(exec(&mut s, &mut c, "HEXISTS h f"), ":0\r\n");
+        assert!(
+            s.propagated
+                .iter()
+                .any(|cmd| cmd == &vec![b"HDEL".to_vec(), b"h".to_vec(), b"f".to_vec()])
+        );
+        // Incompatible flags are rejected like C.
+        assert!(
+            exec(&mut s, &mut c, "HEXPIRE h 5 NX XX FIELDS 1 g")
+                .starts_with("-ERR NX and XX")
+        );
+    }
+
+    // port of valkey-9.1.2 t_hash.c:hsetexCommand + hgetexCommand
+    #[test]
+    fn hsetex_hgetex() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        // HSETEX with EX sets value + expiry.
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h EX 10 FIELDS 1 f v"),
+            ":1\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HTTL h FIELDS 1 f"),
+            "*1\r\n:10\r\n"
+        );
+        // NX fails on an existing key; XX passes.
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h NX FIELDS 1 g w"),
+            ":0\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h XX FIELDS 1 g w"),
+            ":1\r\n"
+        );
+        // KEEPTTL keeps the old expiry.
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h KEEPTTL FIELDS 1 f v2"),
+            ":1\r\n"
+        );
+        assert_eq!(exec(&mut s, &mut c, "HGET h f"), "$2\r\nv2\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HTTL h FIELDS 1 f"),
+            "*1\r\n:10\r\n"
+        );
+        // FNX fails when the field exists; FXX fails when it does not.
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h FNX FIELDS 1 f v"),
+            ":0\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h FXX FIELDS 1 missing v"),
+            ":0\r\n"
+        );
+        // A past expiry deletes at once and still replies 1.
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h EX 0 FIELDS 1 f v"),
+            ":1\r\n"
+        );
+        assert_eq!(exec(&mut s, &mut c, "HEXISTS h f"), ":0\r\n");
+        // HGETEX with PERSIST clears the expiry and propagates HPERSIST.
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h EX 100 FIELDS 1 p v"),
+            ":1\r\n"
+        );
+        s.propagated.clear();
+        assert_eq!(
+            exec(&mut s, &mut c, "HGETEX h PERSIST FIELDS 1 p"),
+            "*1\r\n$1\r\nv\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HTTL h FIELDS 1 p"),
+            "*1\r\n:-1\r\n"
+        );
+        assert!(
+            s.propagated.iter().any(|cmd| cmd.first().is_some_and(|c| c == b"HPERSIST"))
+        );
+        // HGETEX with EX sets the expiry and propagates HPEXPIREAT.
+        s.propagated.clear();
+        assert_eq!(
+            exec(&mut s, &mut c, "HGETEX h EX 50 FIELDS 1 p"),
+            "*1\r\n$1\r\nv\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HTTL h FIELDS 1 p"),
+            "*1\r\n:50\r\n"
+        );
+        assert!(
+            s.propagated
+                .iter()
+                .any(|cmd| cmd.first().is_some_and(|c| c == b"HPEXPIREAT"))
+        );
+        // HGETEX with a past expiry deletes and propagates HDEL.
+        s.propagated.clear();
+        assert_eq!(
+            exec(&mut s, &mut c, "HGETEX h EX 0 FIELDS 1 p"),
+            "*1\r\n$1\r\nv\r\n"
+        );
+        assert_eq!(exec(&mut s, &mut c, "HEXISTS h p"), ":0\r\n");
+        assert!(
+            s.propagated
+                .iter()
+                .any(|cmd| cmd.first().is_some_and(|c| c == b"HDEL"))
+        );
     }
 
     #[test]

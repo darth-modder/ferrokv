@@ -22,20 +22,25 @@ impl Server {
         // port of valkey-9.1.2 server.c:7489-7491 (getRandomBytes +
         // hashtableSetHashFunctionSeed): a random per-process seed, so hash
         // iteration order is not attacker-predictable (HashDoS protection).
-        // `RandomState::new` draws its keys from OS entropy per process.
-        encodings::hashtable::hashtable_set_hash_function_seed(&{
-            use std::collections::hash_map::RandomState;
-            use std::hash::{BuildHasher, Hasher};
-            let mut seed = [0u8; 16];
-            for (i, salt) in [0x9E3779B97F4A7C15u64, 0xBF58476D1CE4E5B9u64]
-                .iter()
-                .enumerate()
-            {
-                let mut h = RandomState::new().build_hasher();
-                h.write_u64(*salt ^ (std::process::id() as u64).wrapping_mul(0x94D049BB133111EB));
-                seed[i * 8..(i + 1) * 8].copy_from_slice(&h.finish().to_le_bytes());
-            }
-            seed
+        // Seeded once (LOW-1): reseeding on every `Server::new` races with
+        // tables another test thread already built, changing their hash
+        // function mid-test (misses, and aborts in parallel `cargo test`).
+        static SEED_ONCE: std::sync::Once = std::sync::Once::new();
+        SEED_ONCE.call_once(|| {
+            encodings::hashtable::hashtable_set_hash_function_seed(&{
+                use std::collections::hash_map::RandomState;
+                use std::hash::{BuildHasher, Hasher};
+                let mut seed = [0u8; 16];
+                for (i, salt) in [0x9E3779B97F4A7C15u64, 0xBF58476D1CE4E5B9u64]
+                    .iter()
+                    .enumerate()
+                {
+                    let mut h = RandomState::new().build_hasher();
+                    h.write_u64(*salt ^ (std::process::id() as u64).wrapping_mul(0x94D049BB133111EB));
+                    seed[i * 8..(i + 1) * 8].copy_from_slice(&h.finish().to_le_bytes());
+                }
+                seed
+            });
         });
         Self {
             store: KvStore::new(),
@@ -831,6 +836,17 @@ impl Server {
             "hrandfield" => self.hash_randfield(client.db, args),
             "hincrby" => self.hash_incrby(client.db, args),
             "hincrbyfloat" => self.hash_incrbyfloat(client.db, args),
+            "hexpire" => self.hash_hexpire(client.db, args),
+            "hpexpire" => self.hash_hpexpire(client.db, args),
+            "hexpireat" => self.hash_hexpireat(client.db, args),
+            "hpexpireat" => self.hash_hpexpireat(client.db, args),
+            "hpersist" => self.hash_hpersist(client.db, args),
+            "httl" => self.hash_httl(client.db, args),
+            "hpttl" => self.hash_hpttl(client.db, args),
+            "hexpiretime" => self.hash_hexpiretime(client.db, args),
+            "hpexpiretime" => self.hash_hpexpiretime(client.db, args),
+            "hsetex" => self.hash_setex(client.db, args),
+            "hgetex" => self.hash_getex(client.db, args),
             _ => unknown_command(args),
         };
         // port of valkey-9.1.2 server.c:call: a command that blocked its client is not counted

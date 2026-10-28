@@ -811,6 +811,38 @@ impl<'a> HashRef<'a> {
         self.get(field).is_some()
     }
 
+    // port of valkey-9.1.2 t_hash.c:hashTypeGetExpiry
+    /// The expiry of `field`: `None` when the field is missing (or expired,
+    /// which reads hide); otherwise the timestamp or `EXPIRY_NONE`.
+    pub fn field_expiry(&self, field: &[u8]) -> Option<i64> {
+        match self.repr {
+            Repr::Listpack(p, _) => {
+                // SAFETY: a live listpack; listpack fields never carry expiry.
+                unsafe {
+                    let zl = p.as_ptr();
+                    let first = lp::lp_first(zl);
+                    if first.is_null() || lp::lp_find(zl, first, field, 1).is_null() {
+                        return None;
+                    }
+                }
+                Some(ent::EXPIRY_NONE)
+            }
+            Repr::Hashtable(p, _) => {
+                // SAFETY: a live table; the temp key lives for the probe. The
+                // probe hides expired fields (E1), like every read.
+                unsafe {
+                    let ht = p.as_ptr() as *mut ht::Hashtable;
+                    let key = tmp_key(field);
+                    let mut slot: *mut c_void = ptr::null_mut();
+                    if !ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot)) {
+                        return None;
+                    }
+                    Some(ent::entry_get_expiry(slot as *const Entry))
+                }
+            }
+        }
+    }
+
     // port of valkey-9.1.2 t_hash.c:hashTypeGetValueLength
     /// The length of the value of `field` (0 when missing).
     pub fn value_len(&self, field: &[u8]) -> usize {
@@ -951,9 +983,11 @@ impl DeleteOutcome {
     }
 }
 
-/// The `NX|XX|GT|LT` condition of `hashTypeSetExpire` (`expire.h:EXPIRE_*`).
+/// The `NX|XX|GT|LT` condition of `hashTypeSetExpire` (`expire.h:EXPIRE_*`),
+/// plus the no-flag unconditional set (C passes flag 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpireFlag {
+    Always,
     Nx,
     Xx,
     Gt,
@@ -1373,7 +1407,7 @@ impl<'a> HashWrite<'a> {
                 // arm): XX/GT fail on a field with no expiry; a past expiry
                 // deletes the field at once.
                 ExpireFlag::Xx | ExpireFlag::Gt => return SetExpireResult::FailedCondition,
-                ExpireFlag::Nx | ExpireFlag::Lt => {}
+                ExpireFlag::Nx | ExpireFlag::Lt | ExpireFlag::Always => {}
             }
             if expiry <= hash_now() {
                 let out = self.delete(field);
@@ -1398,6 +1432,7 @@ impl<'a> HashWrite<'a> {
             let current = ent::entry_get_expiry(entry as *const Entry);
             // port of valkey-9.1.2 t_hash.c:hashTypeSetExpire (condition arm)
             let failed = match flag {
+                ExpireFlag::Always => false,
                 ExpireFlag::Nx => current != ent::EXPIRY_NONE,
                 ExpireFlag::Xx => current == ent::EXPIRY_NONE,
                 ExpireFlag::Gt => current == ent::EXPIRY_NONE || expiry <= current,
@@ -1482,34 +1517,6 @@ impl<'a> HashWrite<'a> {
             );
             untrack_entry(ht, new_entry);
             PersistResult::Successful
-        }
-    }
-
-    // port of valkey-9.1.2 t_hash.c:hashTypeGetExpiry
-    /// The expiry of `field`: `None` when the field is missing (or expired,
-    /// which reads hide); otherwise the timestamp or `EXPIRY_NONE`.
-    pub fn field_expiry(&self, field: &[u8]) -> Option<i64> {
-        if self.w.enc() != Encoding::Hashtable {
-            // SAFETY: a live listpack; listpack fields never carry expiry.
-            unsafe {
-                let zl = self.lp();
-                let first = lp::lp_first(zl);
-                if first.is_null() || lp::lp_find(zl, first, field, 1).is_null() {
-                    return None;
-                }
-            }
-            return Some(ent::EXPIRY_NONE);
-        }
-        // SAFETY: a live table; the temp key lives for the probe. The probe
-        // hides expired fields (E1), like every read.
-        unsafe {
-            let ht = self.ht();
-            let key = tmp_key(field);
-            let mut slot: *mut c_void = ptr::null_mut();
-            if !ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot)) {
-                return None;
-            }
-            Some(ent::entry_get_expiry(slot as *const Entry))
         }
     }
 
