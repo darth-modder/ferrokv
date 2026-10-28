@@ -721,15 +721,20 @@ fn free_entry(ht: *mut Hashtable, entry: *mut c_void) {
 // port of valkey-9.1.2 hashtable.c:hashtableFingerprint
 fn fingerprint(ht: *const Hashtable) -> u64 {
     // SAFETY: `ht` is live (caller contract).
+    //
+    // Raw field reads, not `&*ht`: the thread-snapshot reader fingerprints the table
+    // on every unsafe iteration while the executor may concurrently freeze or unfreeze
+    // it, and a shared reborrow of the whole struct conflicts with those counter
+    // writes under Stacked Borrows even though the bytes are disjoint (P1-2b fix1).
+    // Raw accesses to disjoint bytes race with nothing.
     unsafe {
-        let h = &*ht;
         let words = [
-            h.tables[0] as usize as u64,
-            h.bucket_exp[0] as u64,
-            h.used[0] as u64,
-            h.tables[1] as usize as u64,
-            h.bucket_exp[1] as u64,
-            h.used[1] as u64,
+            (*ht).tables[0] as usize as u64,
+            (*ht).bucket_exp[0] as u64,
+            (*ht).used[0] as u64,
+            (*ht).tables[1] as usize as u64,
+            (*ht).bucket_exp[1] as u64,
+            (*ht).used[1] as u64,
         ];
         let mut hash = 0u64;
         for w in words {
