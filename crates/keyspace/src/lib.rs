@@ -403,6 +403,9 @@ impl Db {
         self.update_volatile_tracking(key, false);
     }
     /// The live hashtable of the hash at `key`, if the key holds one.
+    /// A detached shell (its value moved out by `take_object`, not yet
+    /// removed) reads as absent: the scan fallback in
+    /// `update_volatile_tracking` still finds its key bytes.
     fn volatile_table(&mut self, key: &[u8]) -> Option<*mut encodings::hashtable::Hashtable> {
         let e = self.keys.get(key)?;
         if e.is_string() {
@@ -411,8 +414,11 @@ impl Db {
         if e.obj_type() != ObjType::Hash || e.encoding() != Encoding::Hashtable {
             return None;
         }
-        // The table outlives the call (owned by this Db's keyspace).
-        Some(e.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable)
+        // The table outlives the call (owned by this Db's keyspace). A
+        // detached shell (take_object moved the value out) has a null value
+        // pointer; `value_ptr` would panic, so use the nullable read.
+        e.value_ptr_opt()
+            .map(|p| p.as_ptr() as *mut encodings::hashtable::Hashtable)
     }
     /// Removes the dense entry at `idx` (swap-remove), re-pointing the moved
     /// key's table at its new position.
@@ -938,6 +944,10 @@ impl Db {
             } else {
                 bytes
             };
+            // Untrack while the table is still live (the dense index needs
+            // its metadata position); the retired entry keeps readable state
+            // for the snapshot reader, which never touches the index.
+            self.update_volatile_tracking(key, false);
             self.keys
                 .remove_with(key, |entry| {
                     control.retire(entry, retire_bytes, false, db, epoch)
@@ -947,10 +957,6 @@ impl Db {
             if recorded {
                 control.wait_below_limit();
             }
-            // Untrack while the table is still live (the dense index needs
-            // its metadata position); the retired entry keeps readable state
-            // for the snapshot reader, which never touches the index.
-            self.update_volatile_tracking(key, false);
             return true;
         }
         // Untrack while the table is still live (the dense index needs its
