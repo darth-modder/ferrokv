@@ -820,26 +820,27 @@ mod tests {
     }
 
     // Fake entries live at odd addresses (like real field-sds data
-    // pointers): a 16-byte box with the expiry written unaligned at +1.
-    fn box_expiry(v: Mstime) -> Box<[u8; 16]> {
-        let mut b = Box::new([0u8; 16]);
+    // pointers): an 8-aligned 16-byte box with the expiry written unaligned
+    // at +1 (the +1 offset of an even base is always odd).
+    fn box_expiry(v: Mstime) -> Box<[u64; 2]> {
+        let mut b = Box::new([0u64; 2]);
         unsafe {
-            ((&mut *b as *mut [u8; 16]) as *mut u8)
+            ((&mut *b as *mut [u64; 2]) as *mut u8)
                 .add(1)
                 .cast::<Mstime>()
                 .write_unaligned(v);
         }
         b
     }
-    fn entry_ptr(b: &mut Box<[u8; 16]>) -> *mut c_void {
-        unsafe { ((&mut **b as *mut [u8; 16]) as *mut u8).add(1) as *mut c_void }
+    fn entry_ptr(b: &mut Box<[u64; 2]>) -> *mut c_void {
+        unsafe { ((&mut **b as *mut [u64; 2]) as *mut u8).add(1) as *mut c_void }
     }
     fn get(e: *const c_void) -> Mstime {
         unsafe { (e as *const u8).cast::<Mstime>().read_unaligned() }
     }
-    fn set_box_expiry(b: &mut Box<[u8; 16]>, v: Mstime) {
+    fn set_box_expiry(b: &mut Box<[u64; 2]>, v: Mstime) {
         unsafe {
-            ((&mut **b as *mut [u8; 16]) as *mut u8)
+            ((&mut **b as *mut [u64; 2]) as *mut u8)
                 .add(1)
                 .cast::<Mstime>()
                 .write_unaligned(v);
@@ -852,7 +853,7 @@ mod tests {
             let mut slot: *mut c_void = std::ptr::null_mut();
             let slot_p: *mut *mut c_void = &mut slot;
             assert!(slot_is_empty(slot as *const c_void));
-            let mut boxes: Vec<Box<[u8; 16]>> = vec![100, 50, 200, 10, 300]
+            let mut boxes: Vec<Box<[u64; 2]>> = vec![100, 50, 200, 10, 300]
                 .into_iter()
                 .map(box_expiry)
                 .collect();
@@ -914,7 +915,7 @@ mod tests {
         unsafe {
             let mut slot: *mut c_void = std::ptr::null_mut();
             let slot_p: *mut *mut c_void = &mut slot;
-            let mut boxes: Vec<Box<[u8; 16]>> = (0..300)
+            let mut boxes: Vec<Box<[u64; 2]>> = (0..300)
                 .map(|i| box_expiry(1_000_000 + (i as i64) * 100))
                 .collect();
             for b in &mut boxes {
