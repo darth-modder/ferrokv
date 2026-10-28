@@ -264,21 +264,12 @@ unsafe fn dup_table(ht: *mut ht::Hashtable) -> *mut ht::Hashtable {
     }
 }
 
-/// Test hook: whole-table clones performed by [`HashtableOps::clone_value`]
-/// (snapshot clone path, COPY). Lets tests assert a path moved the original table
-/// instead of deep-copying it (P1-2b fix1, MEDIUM).
-#[cfg(test)]
-pub(crate) static HASH_TABLE_CLONES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 // SAFETY: the table header is behind the value pointer; every op routes through
 // the table API, entries are freed by the type destructor, and `alloc_bytes` is
 // the O(1) table-usage-plus-entries counter. The object is `Send`.
 unsafe impl ValueOps for HashtableOps {
     unsafe fn clone_value(&self, value: NonNull<u8>) -> NonNull<u8> {
         // SAFETY: `value` is a live hash table (trait contract); the dup only reads it.
-        #[cfg(test)]
-        HASH_TABLE_CLONES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let fresh = unsafe { dup_table(value.as_ptr() as *mut ht::Hashtable) };
         NonNull::new(fresh as *mut u8).expect("fresh hash table is non-null")
     }

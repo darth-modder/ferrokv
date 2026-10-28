@@ -2260,12 +2260,11 @@ fn thread_hash_digest_under_a_read_storm_matches_the_pre_image() {
 /// MEDIUM (P1-2b fix1): RENAME of a large unvisited hashtable hash during a thread
 /// snapshot must not deep-copy the table on the executor. The pre-image goes through
 /// the claim / record-before-write path like any other write, and the moved object is
-/// the original table (`HASH_TABLE_CLONES` does not move). The dump still records the
-/// pre-image once, and the renamed key holds every pair.
+/// the original table (pointer identity: a whole-table clone would hand over a fresh
+/// table pointer). The dump still records the pre-image once, and the renamed key
+/// holds every pair.
 #[test]
 fn thread_rename_large_hash_during_snapshot_does_not_clone() {
-    use crate::hash::HASH_TABLE_CLONES;
-    use std::sync::atomic::Ordering;
     let _cfg = Config::set(-2, 2);
     // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
     // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
@@ -2294,6 +2293,12 @@ fn thread_rename_large_hash_during_snapshot_does_not_clone() {
         Some(crate::Encoding::Hashtable),
         "the test hash must be hashtable-encoded"
     );
+    // The live table pointer, taken before the snapshot starts (starting one never
+    // moves values).
+    let live_table = {
+        let w = db.hash_write(b"hbig").unwrap().unwrap();
+        w.as_ref().table_ptr().expect("hashtable encoding")
+    };
     let mut counts = [(0, 0); 16];
     counts[0] = (1, 0);
     let dump_path = artifact("thread-hash-rename-no-clone");
@@ -2309,13 +2314,13 @@ fn thread_rename_large_hash_during_snapshot_does_not_clone() {
     );
     let view = db.start_thread_snapshot(control.clone());
     let reader = spawn(vec![view], control.clone(), None).unwrap();
-    // RENAME while the reader streams: the take must record, not clone.
-    let clones_before = HASH_TABLE_CLONES.load(Ordering::Relaxed);
+    // RENAME while the reader streams: the take must record, then move the original
+    // table (pointer identity proves no whole-table clone happened on the executor).
     let object = db.take_object(b"hbig").expect("hbig taken");
     assert_eq!(
-        HASH_TABLE_CLONES.load(Ordering::Relaxed),
-        clones_before,
-        "RENAME of a large unvisited hash must not deep-copy the table"
+        object.as_ptr().as_ptr(),
+        live_table as *mut u8,
+        "RENAME of a large unvisited hash must move the original table, not a clone"
     );
     db.set_owned_object(b"hbig2", object, None);
     // The renamed key holds the whole pre-image; the source is gone.
