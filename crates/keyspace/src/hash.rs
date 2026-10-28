@@ -1599,7 +1599,24 @@ impl<'a> HashWrite<'a> {
                 ht,
                 ent::entry_mem_usage(new_entry as *const Entry) as i64 - old_usage as i64,
             );
-            untrack_entry(ht, new_entry);
+            // Untrack by OLD pointer and OLD expiry: `entry_set_expiry` may
+            // have reallocated (freeing `entry`), and RAX buckets are keyed
+            // by expiry, so neither the new pointer (wrong bucket, and it
+            // carries no expiry) nor the new expiry (NONE, wrong bucket) can
+            // locate the tracked record. `track_update_entry` would re-add
+            // the entry in place; the explicit remove below does not.
+            if !volatile_set(ht).is_null() {
+                let removed = vset::vset_remove_with_expiry(
+                    volatile_slot(ht),
+                    entry_get_expiry_vset,
+                    slot,
+                    current,
+                );
+                debug_assert!(removed, "persisted field was tracked");
+                if vset::slot_is_empty(volatile_set(ht)) {
+                    free_volatile_set(ht);
+                }
+            }
             // The probe ignored TTL; re-arm validation whenever the set
             // still tracks expiry.
             restore_ttl(ht);

@@ -2403,4 +2403,165 @@ mod tests {
             "-ERR syntax error\r\n"
         );
     }
+
+    // port of valkey-9.1.2 t_hash.c:hsetexCommand propagation rewrites: the
+    // batched HDEL for past expiries is capped at EXPIRE_BULK_LIMIT (1024)
+    // fields per command (db.c:propagateFieldsDeletion).
+    #[test]
+    fn hash_propagate_fields_deletion_splits_at_bulk_limit() {
+        let mut s = Server::new();
+        s.capture_propagation = true;
+        let fields: Vec<Vec<u8>> = (0..1500).map(|i| format!("f{i:04}").into_bytes()).collect();
+        s.propagate_fields_deletion(b"k", &fields);
+        // One SELECT prefix plus two HDEL batches (1024 + 476).
+        assert_eq!(s.propagated.len(), 3, "SELECT + 2 batches");
+        assert_eq!(s.propagated[0], vec![b"SELECT".to_vec(), b"0".to_vec()]);
+        let first = &s.propagated[1];
+        assert_eq!(first[0], b"HDEL".to_vec());
+        assert_eq!(first[1], b"k".to_vec());
+        assert_eq!(first.len(), 2 + 1024, "first batch carries 1024 fields");
+        assert_eq!(first[2], b"f0000".to_vec());
+        assert_eq!(first[1025], b"f1023".to_vec());
+        let second = &s.propagated[2];
+        assert_eq!(second[0], b"HDEL".to_vec());
+        assert_eq!(second.len(), 2 + 476, "second batch carries the rest");
+        assert_eq!(second[2], b"f1024".to_vec());
+        assert_eq!(second[477], b"f1499".to_vec());
+    }
+
+    // End-to-end: the field-expiry propagation rewrites reach the AOF file,
+    // and a fresh server reloading that AOF observes the same logical state.
+    // Same bytes feed replicas (feed_propagation fans one command out).
+    #[test]
+    fn hash_field_expiry_rewrites_reach_aof_and_reload() {
+        use crate::aof::{Aof, FsyncPolicy, Options};
+        use crate::array;
+        let dir = std::env::temp_dir().join(format!("ferrokv-hexpire-aof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = Options {
+            dir: dir.clone(),
+            fsync: FsyncPolicy::Always,
+            ..Options::default()
+        };
+        let mut s = Server::new();
+        let mut c = client();
+        // Real wall clock: absolute expiries must stay in the future across
+        // the AOF reload below (the loader skips itemexpiry < now, like C).
+        s.now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        s.aof = Some(Aof::open(&options, &mut s).unwrap());
+        // Absolute HEXPIREAT propagates as HPEXPIREAT with absolute
+        // milliseconds (deterministic timestamp).
+        let abs_ms = (s.now_ms / 1000 + 3_600) * 1000;
+        let abs_s = abs_ms / 1000;
+        assert_eq!(exec(&mut s, &mut c, "HSET h f v"), ":1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, &format!("HEXPIREAT h {abs_s} FIELDS 1 f")),
+            "*1\r\n:1\r\n"
+        );
+        // Past-expiry HSETEX propagates an HDEL rewrite (the field must
+        // exist: deleting a missing field is a no-op and propagates nothing,
+        // like C's set_expired HDEL path).
+        assert_eq!(exec(&mut s, &mut c, "HSET h g w"), ":1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h EX 0 FIELDS 1 g w"), ":1\r\n");
+        // HGETEX PERSIST propagates HPERSIST; HGETEX EX propagates HPEXPIREAT.
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h EX 3600 FIELDS 1 p v"),
+            ":1\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HGETEX h PERSIST FIELDS 1 f"),
+            "*1\r\n$1\r\nv\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HGETEX h EX 3600 FIELDS 1 p"),
+            "*1\r\n$1\r\nv\r\n"
+        );
+        // Active expiry reclaims both expired fields in one batched HDEL.
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX z EX 1 FIELDS 2 a 1 b 2"),
+            ":1\r\n"
+        );
+        s.now_ms += 5_000;
+        s.expire_cycle(true);
+        assert_eq!(exec(&mut s, &mut c, "HLEN z"), ":0\r\n");
+        let now = s.now_ms;
+        s.aof.as_mut().unwrap().flush(true, now);
+        // Read back the INCR file and match each rewritten command by bytes.
+        let mut incr_paths = std::fs::read_dir(dir.join("appendonlydir"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.extension().is_some_and(|x| x == "aof")
+                    && p.file_name().unwrap().to_string_lossy().contains("incr")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(incr_paths.len(), 1, "one INCR file: {incr_paths:?}");
+        let bytes = std::fs::read(incr_paths.pop().unwrap()).unwrap();
+        let has = |cmd: &[Vec<u8>]| {
+            let wire = array(cmd);
+            bytes.windows(wire.len()).any(|w| w == wire.as_slice())
+        };
+        assert!(
+            has(&[
+                b"HPEXPIREAT".to_vec(),
+                b"h".to_vec(),
+                abs_ms.to_string().into_bytes(),
+                b"FIELDS".to_vec(),
+                b"1".to_vec(),
+                b"f".to_vec(),
+            ]),
+            "HEXPIREAT propagates as HPEXPIREAT with absolute ms"
+        );
+        assert!(
+            has(&[b"HDEL".to_vec(), b"h".to_vec(), b"g".to_vec()]),
+            "past-expiry HSETEX propagates HDEL"
+        );
+        assert!(
+            has(&[
+                b"HPERSIST".to_vec(),
+                b"h".to_vec(),
+                b"FIELDS".to_vec(),
+                b"1".to_vec(),
+                b"f".to_vec(),
+            ]),
+            "HGETEX PERSIST propagates HPERSIST"
+        );
+        assert!(
+            has(&[
+                b"HDEL".to_vec(),
+                b"z".to_vec(),
+                b"a".to_vec(),
+                b"b".to_vec()
+            ]),
+            "active expiry propagates one batched HDEL, oldest first"
+        );
+        // Reload the AOF into a fresh server: values, expiries, TTLs agree.
+        let mut r = Server::new();
+        r.now_ms = now;
+        let _aof = Aof::open(&options, &mut r).unwrap();
+        let mut c2 = client();
+        let run_str = |s: &mut Server, c: &mut Client, parts: &[&[u8]]| {
+            String::from_utf8_lossy(&run(s, c, parts)).into_owned()
+        };
+        assert_eq!(
+            run_str(&mut r, &mut c2, &[b"HGET", b"h", b"f"]),
+            "$1\r\nv\r\n"
+        );
+        assert_eq!(
+            run_str(&mut r, &mut c2, &[b"HGET", b"h", b"p"]),
+            "$1\r\nv\r\n"
+        );
+        assert_eq!(
+            run_str(&mut r, &mut c2, &[b"HTTL", b"h", b"FIELDS", b"1", b"p"]),
+            "*1\r\n:3595\r\n"
+        );
+        assert_eq!(run_str(&mut r, &mut c2, &[b"HLEN", b"z"]), ":0\r\n");
+        drop(_aof);
+        drop(r);
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
