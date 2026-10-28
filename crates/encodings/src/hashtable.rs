@@ -54,6 +54,12 @@ pub const HASHTABLE_BUCKET_SIZE: usize = 64;
 pub const ENTRIES_PER_BUCKET: usize = 7;
 /// `HASHTABLE_SCAN_EMIT_REF` of hashtable.h.
 pub const HASHTABLE_SCAN_EMIT_REF: i32 = 1 << 0;
+// No C equivalent: skips `validateEntry` for this scan only, without touching
+// the table type. The random sampler needs unvalidated enumeration (expired
+// entries are filtered by the caller, like C's `hashTypeRandomElement` under
+// `hashTypeIgnoreTTL`); swapping the shared type instead would race a
+// concurrent snapshot reader that validates while iterating.
+pub const HASHTABLE_SCAN_SKIP_VALIDATION: i32 = 1 << 1;
 /// `HASHTABLE_ITER_SAFE` of hashtable.h.
 pub const HASHTABLE_ITER_SAFE: u8 = 1 << 0;
 /// `HASHTABLE_ITER_PREFETCH_VALUES` of hashtable.h.
@@ -2169,6 +2175,7 @@ fn emit_chain(
     ht: *mut Hashtable,
     mut b: *mut Bucket,
     emit_ref: bool,
+    skip_validation: bool,
     func: ScanFn,
     privdata: *mut c_void,
     defrag: Option<DefragFn>,
@@ -2178,7 +2185,9 @@ fn emit_chain(
         loop {
             if (*b).presence() != 0 {
                 for pos in 0..ENTRIES_PER_BUCKET {
-                    if (*b).filled(pos) && validate_if_needed(ht, (*b).entries[pos]) {
+                    if (*b).filled(pos)
+                        && (skip_validation || validate_if_needed(ht, (*b).entries[pos]))
+                    {
                         let emit = if emit_ref {
                             &mut (*b).entries[pos] as *mut *mut c_void as *mut c_void
                         } else {
@@ -2221,6 +2230,7 @@ pub unsafe fn hashtable_scan_defrag(
     }
     pause_rehashing(ht);
     let emit_ref = flags & HASHTABLE_SCAN_EMIT_REF != 0;
+    let skip_validation = flags & HASHTABLE_SCAN_SKIP_VALIDATION != 0;
     // SAFETY: table blocks live (size > 0 implies table 0 live; table 1 live while rehashing).
     unsafe {
         if !is_rehashing(ht) {
@@ -2231,6 +2241,7 @@ pub unsafe fn hashtable_scan_defrag(
                 ht,
                 (*ht).tables[0].add(idx),
                 emit_ref,
+                skip_validation,
                 func,
                 privdata,
                 defrag,
@@ -2256,6 +2267,7 @@ pub unsafe fn hashtable_scan_defrag(
                     ht,
                     (*ht).tables[table_small].add(idx),
                     emit_ref,
+                    skip_validation,
                     func,
                     privdata,
                     defrag,
@@ -2274,6 +2286,7 @@ pub unsafe fn hashtable_scan_defrag(
                         ht,
                         (*ht).tables[table_large].add(idx),
                         emit_ref,
+                        skip_validation,
                         func,
                         privdata,
                         defrag,
@@ -2303,6 +2316,30 @@ pub unsafe fn hashtable_scan(
 ) -> usize {
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe { hashtable_scan_defrag(ht, cursor, func, privdata, None, 0) }
+}
+
+/// Validated-scan twin that skips `validateEntry`: emits every filled slot.
+/// For the random sampler only (expired entries are filtered by its caller,
+/// like C's `hashTypeRandomElement` under `hashTypeIgnoreTTL`). A dedicated
+/// per-call flag — not a shared table-type swap — so a concurrent snapshot
+/// reader validating while it iterates never observes a torn type.
+pub unsafe fn hashtable_scan_unvalidated(
+    ht: *mut Hashtable,
+    cursor: usize,
+    func: ScanFn,
+    privdata: *mut c_void,
+) -> usize {
+    // SAFETY: pointer arguments satisfy the shared contract in the module docs.
+    unsafe {
+        hashtable_scan_defrag(
+            ht,
+            cursor,
+            func,
+            privdata,
+            None,
+            HASHTABLE_SCAN_SKIP_VALIDATION,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2627,9 +2664,12 @@ fn sample_random_buckets(ht: *mut Hashtable, dst: *mut *mut c_void, mut count: u
         entries: dst,
     };
     while samples.seen < count {
-        // SAFETY: `ht` is live (caller contract).
+        // SAFETY: `ht` is live (caller contract). Unvalidated on purpose: the
+        // scan must enumerate filled slots even when every entry is expired
+        // (a validated scan would never advance `seen` and the loop would not
+        // terminate); callers filter expiries themselves, like C.
         unsafe {
-            hashtable_scan(
+            hashtable_scan_unvalidated(
                 ht,
                 random_size_t(),
                 sample_entries_scan_fn,
@@ -2691,8 +2731,9 @@ pub unsafe fn hashtable_sample_entries(
         };
         let mut cursor = random_size_t();
         while samples.seen < count {
-            // SAFETY: `ht` is live (caller contract).
-            cursor = hashtable_scan(
+            // SAFETY: `ht` is live (caller contract). Unvalidated like the
+            // sampler above: expiry filtering is the caller's job.
+            cursor = hashtable_scan_unvalidated(
                 ht,
                 cursor,
                 sample_entries_scan_fn,

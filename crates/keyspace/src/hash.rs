@@ -942,13 +942,15 @@ impl<'a> HashRef<'a> {
                 // SAFETY: a live table, unmutated for the call.
                 unsafe {
                     let ht = p.as_ptr() as *mut ht::Hashtable;
-                    // port of valkey-9.1.2 t_hash.c:hashTypeRandomElement:
-                    // the sampler runs with TTL ignored (otherwise the scan
-                    // below validates expired entries away and `seen` never
-                    // reaches `count`: an all-expired table hangs), and the
+                    // port of valkey-9.1.2 t_hash.c:hashTypeRandomElement: the
                     // expiry test is the caller's `entryIsExpired` check, up
-                    // to 100 fair draws, skipping without deleting (E1).
-                    ignore_ttl(ht, true);
+                    // to 100 fair draws, skipping expired entries without
+                    // deleting them (E1). The sampler itself enumerates
+                    // without validation (`hashtable_scan_unvalidated`, like
+                    // C's unvalidated scan under `hashTypeIgnoreTTL`), so an
+                    // all-expired table terminates instead of hanging — and no
+                    // shared type is swapped, so a concurrent snapshot reader
+                    // never observes a torn rtype.
                     let mut out = None;
                     for _ in 0..100 {
                         let mut found: *mut c_void = ptr::null_mut();
@@ -966,7 +968,6 @@ impl<'a> HashRef<'a> {
                         ));
                         break;
                     }
-                    restore_ttl(ht);
                     out
                 }
             }
