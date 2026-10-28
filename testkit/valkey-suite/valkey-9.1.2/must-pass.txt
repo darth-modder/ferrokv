@@ -699,3 +699,180 @@ integration/convert-ziplist-hash-on-load	1	RDB load ziplist hash: converts to ha
 integration/convert-zipmap-hash-on-load	1	RDB load zipmap hash: converts to listpack
 integration/convert-zipmap-hash-on-load	1	RDB load zipmap hash: converts to hash table when hash-max-ziplist-entries is exceeded
 integration/convert-zipmap-hash-on-load	1	RDB load zipmap hash: converts to hash table when hash-max-ziplist-value is exceeded
+unit/hashexpire	1	HGETEX EX expiry
+unit/hashexpire	1	HGETEX EX with mix of existing and non-existing fields
+unit/hashexpire	1	HGETEX EX on more then 1 field
+unit/hashexpire	1	HGETEX EX -> PERSIST
+unit/hashexpire	1	HGETEX EX on non-exist field
+unit/hashexpire	1	HGETEX EX on non-exist key
+unit/hashexpire	1	HGETEX EX with duplicate field names
+unit/hashexpire	1	HGETEX EX overwrites existing field TTL with bigger value
+unit/hashexpire	1	HGETEX EX overwrites existing field TTL with smaller value
+unit/hashexpire	1	HGETEX PX expiry
+unit/hashexpire	1	HGETEX PX with mix of existing and non-existing fields
+unit/hashexpire	1	HGETEX PX on more then 1 field
+unit/hashexpire	1	HGETEX PX -> PERSIST
+unit/hashexpire	1	HGETEX PX on non-exist field
+unit/hashexpire	1	HGETEX PX on non-exist key
+unit/hashexpire	1	HGETEX PX with duplicate field names
+unit/hashexpire	1	HGETEX PX overwrites existing field TTL with bigger value
+unit/hashexpire	1	HGETEX PX overwrites existing field TTL with smaller value
+unit/hashexpire	1	HGETEX EXAT expiry
+unit/hashexpire	1	HGETEX EXAT with mix of existing and non-existing fields
+unit/hashexpire	1	HGETEX EXAT on more then 1 field
+unit/hashexpire	1	HGETEX EXAT -> PERSIST
+unit/hashexpire	1	HGETEX EXAT on non-exist field
+unit/hashexpire	1	HGETEX EXAT on non-exist key
+unit/hashexpire	1	HGETEX EXAT with duplicate field names
+unit/hashexpire	1	HGETEX EXAT overwrites existing field TTL with bigger value
+unit/hashexpire	1	HGETEX EXAT overwrites existing field TTL with smaller value
+unit/hashexpire	1	HGETEX PXAT expiry
+unit/hashexpire	1	HGETEX PXAT with mix of existing and non-existing fields
+unit/hashexpire	1	HGETEX PXAT on more then 1 field
+unit/hashexpire	1	HGETEX PXAT -> PERSIST
+unit/hashexpire	1	HGETEX PXAT on non-exist field
+unit/hashexpire	1	HGETEX PXAT on non-exist key
+unit/hashexpire	1	HGETEX PXAT with duplicate field names
+unit/hashexpire	1	HGETEX PXAT overwrites existing field TTL with bigger value
+unit/hashexpire	1	HGETEX PXAT overwrites existing field TTL with smaller value
+unit/hashexpire	2	HGETEX EX overwrites existing field TTL with bigger value
+unit/hashexpire	2	HGETEX EX overwrites existing field TTL with smaller value
+unit/hashexpire	2	HGETEX PX overwrites existing field TTL with bigger value
+unit/hashexpire	2	HGETEX PX overwrites existing field TTL with smaller value
+unit/hashexpire	2	HGETEX EXAT overwrites existing field TTL with bigger value
+unit/hashexpire	2	HGETEX EXAT overwrites existing field TTL with smaller value
+unit/hashexpire	2	HGETEX PXAT overwrites existing field TTL with bigger value
+unit/hashexpire	2	HGETEX PXAT overwrites existing field TTL with smaller value
+unit/hashexpire	1	HGETEX - verify no change when field does not exist
+unit/hashexpire	1	HGETEX EX- multiple options used (EX + PX)
+unit/hashexpire	1	HGETEX EXAT- multiple options used (EXAT + PXAT)
+unit/hashexpire	1	HGETEX EX- missing TTL value
+unit/hashexpire	1	HGETEX EX- negative TTL
+unit/hashexpire	1	HGETEX EX- non-integer TTL
+unit/hashexpire	1	HGETEX EX- missing FIELDS keyword
+unit/hashexpire	1	HGETEX EX- wrong numfields count (too few fields)
+unit/hashexpire	1	HGETEX EX- wrong numfields count (too many fields)
+unit/hashexpire	1	HGETEX EX- key is wrong type (string instead of hash)
+unit/hashexpire	1	HGETEX EX with FIELDS 0
+unit/hashexpire	1	HGETEX EX with negative numfields
+unit/hashexpire	1	HGETEX EX with missing key
+unit/hashexpire	1	HGETEX PX- missing TTL value
+unit/hashexpire	1	HGETEX PX- negative TTL
+unit/hashexpire	1	HGETEX PX- non-integer TTL
+unit/hashexpire	1	HGETEX PX- missing FIELDS keyword
+unit/hashexpire	1	HGETEX PX- wrong numfields count (too few fields)
+unit/hashexpire	1	HGETEX PX- wrong numfields count (too many fields)
+unit/hashexpire	1	HGETEX PX- key is wrong type (string instead of hash)
+unit/hashexpire	1	HGETEX PX with FIELDS 0
+unit/hashexpire	1	HGETEX PX with negative numfields
+unit/hashexpire	1	HGETEX PX with missing key
+unit/hashexpire	1	HGETEX EXAT- missing TTL value
+unit/hashexpire	1	HGETEX EXAT- negative TTL
+unit/hashexpire	1	HGETEX EXAT- non-integer TTL
+unit/hashexpire	1	HGETEX EXAT- missing FIELDS keyword
+unit/hashexpire	1	HGETEX EXAT- wrong numfields count (too few fields)
+unit/hashexpire	1	HGETEX EXAT- wrong numfields count (too many fields)
+unit/hashexpire	1	HGETEX EXAT- key is wrong type (string instead of hash)
+unit/hashexpire	1	HGETEX EXAT with FIELDS 0
+unit/hashexpire	1	HGETEX EXAT with negative numfields
+unit/hashexpire	1	HGETEX EXAT with missing key
+unit/hashexpire	1	HGETEX PXAT- missing TTL value
+unit/hashexpire	1	HGETEX PXAT- negative TTL
+unit/hashexpire	1	HGETEX PXAT- non-integer TTL
+unit/hashexpire	1	HGETEX PXAT- missing FIELDS keyword
+unit/hashexpire	1	HGETEX PXAT- wrong numfields count (too few fields)
+unit/hashexpire	1	HGETEX PXAT- wrong numfields count (too many fields)
+unit/hashexpire	1	HGETEX PXAT- key is wrong type (string instead of hash)
+unit/hashexpire	1	HGETEX PXAT with FIELDS 0
+unit/hashexpire	1	HGETEX PXAT with negative numfields
+unit/hashexpire	1	HGETEX PXAT with missing key
+unit/hashexpire	1	HSETEX KEEPTTL - preserves existing TTL of field
+unit/hashexpire	1	HSETEX EX - FIELDS 0 returns error
+unit/hashexpire	1	HSETEX EX - test negative ttl
+unit/hashexpire	1	HSETEX EX - test non-numeric ttl
+unit/hashexpire	1	HSETEX EX - overwrite field resets TTL
+unit/hashexpire	1	HSETEX EX - test mix of expiring and persistent fields
+unit/hashexpire	1	HSETEX EX - test missing TTL
+unit/hashexpire	1	HSETEX EX - mismatched field/value count
+unit/hashexpire	1	HSETEX PX - test negative ttl
+unit/hashexpire	1	HSETEX PX - test non-numeric ttl
+unit/hashexpire	1	HSETEX PX - overwrite field resets TTL
+unit/hashexpire	1	HSETEX PX - test zero ttl expires immediately
+unit/hashexpire	1	HSETEX PX - test mix of expiring and persistent fields
+unit/hashexpire	1	HSETEX PX - test missing TTL
+unit/hashexpire	1	HSETEX PX - mismatched field/value count
+unit/hashexpire	1	HSETEX NX - non-existing key creates the key
+unit/hashexpire	1	HSETEX NX - existing key blocked
+unit/hashexpire	1	HSETEX XX - existing key updates fields
+unit/hashexpire	1	HSETEX XX - non-existing key blocked
+unit/hashexpire	1	HSETEX EX FNX - set only if none of the fields exist
+unit/hashexpire	1	HSETEX EX FXX - set only if all fields exist
+unit/hashexpire	1	HSETEX PX FNX - partial conflict returns 0
+unit/hashexpire	1	HSETEX PX FXX - one field missing returns 0
+unit/hashexpire	1	HSETEX EX - FNX and FXX conflict error
+unit/hashexpire	1	HSETEX EX - FXX does not create object in case key does not exist
+unit/hashexpire	1	HSETEX EX NX FNX - set only if key missing and fields missing
+unit/hashexpire	1	HSETEX EX NX FXX - key missing blocks all
+unit/hashexpire	1	HSETEX EX XX FNX - set only if key exists and fields missing
+unit/hashexpire	1	HSETEX EX XX FXX - set only if key exists and all fields exist
+unit/hashexpire	1	HSETEX is not replicating validation arguments
+unit/hashexpire	1	HEXPIRE - set TTL on existing field
+unit/hashexpire	1	HEXPIRE - TTL 0 deletes field
+unit/hashexpire	1	HEXPIRE - negative TTL returns error
+unit/hashexpire	1	HEXPIRE - wrong type key returns error
+unit/hashexpire	1	HEXPIRE NX - only set when field has no TTL
+unit/hashexpire	1	HEXPIRE XX - only set when field has TTL
+unit/hashexpire	1	HEXPIRE GT - only set if new TTL > existing TTL
+unit/hashexpire	1	HEXPIRE GT - Do not expire items when expiration in the past
+unit/hashexpire	1	HEXPIRE LT - only set if new TTL < existing TTL
+unit/hashexpire	1	HEXPIRE - refresh TTL with new value
+unit/hashexpire	1	HEXPIRE on a non-existent field (should not create field)
+unit/hashexpire	1	HEXPIRE - conflicting conditions error
+unit/hashexpire	1	HEXPIRE - missing FIELDS error
+unit/hashexpire	1	HEXPIRE - no fields after FIELDS keyword
+unit/hashexpire	1	HEXPIRE - non-integer TTL error
+unit/hashexpire	1	HEXPIRE - non-existing key returns -2
+unit/hashexpire	1	HEXPIRE EX - set TTL on multiple fields
+unit/hashexpire	1	HEXPIRE returns -2 on non-existing key
+unit/hashexpire	1	HEXPIRE - GT condition fails when field has no TTL
+unit/hashexpire	1	HEXPIRE - LT condition succeeds when field has no TTL
+unit/hashexpire	1	HTTL - persistent field returns -1
+unit/hashexpire	1	HTTL - non-existent field returns -2
+unit/hashexpire	1	HTTL - non-existent key returns -2
+unit/hashexpire	1	HTTL/HPTTL/HEXPIRETIME/HPEXPIRETIME - check for syntax and type errors
+unit/hashexpire	1	HEXPIREAT - set absolute expiry on field
+unit/hashexpire	1	HEXPIREAT - timestamp in past deletes field immediately
+unit/hashexpire	1	HEXPIREAT - set TTL on multiple fields (existing + non-existing)
+unit/hashexpire	1	HEXPIREAT NX - only set when field has no TTL
+unit/hashexpire	1	HEXPIREAT XX - only set when field has TTL
+unit/hashexpire	1	HEXPIREAT GT - only set if new expiry > existing
+unit/hashexpire	1	HEXPIREAT LT - only set if new expiry < existing
+unit/hashexpire	1	HEXPIREAT - refresh TTL with new future timestamp
+unit/hashexpire	1	HEXPIREAT - TTL is accurate via HEXPIRETIME
+unit/hashexpire	1	HEXPIREAT - conflicting options error
+unit/hashexpire	1	HEXPIREAT - missing FIELDS keyword
+unit/hashexpire	1	HEXPIREAT - no fields after FIELDS
+unit/hashexpire	1	HEXPIREAT - non-integer timestamp
+unit/hashexpire	1	HEXPIREAT - non-existing key returns -2
+unit/hashexpire	1	HEXPIRETIME - returns expiry timestamp for single field with TTL
+unit/hashexpire	1	HEXPIRETIME - field has no TTL returns -1
+unit/hashexpire	1	HEXPIRETIME - field does not exist returns -2
+unit/hashexpire	1	HEXPIRETIME - key does not exist returns -2
+unit/hashexpire	1	HEXPIRETIME - multiple fields mixed cases
+unit/hashexpire	1	HEXPIRETIME - no FIELDS keyword
+unit/hashexpire	1	HEXPIRETIME - FIELDS 0
+unit/hashexpire	1	HEXPIRETIME - wrong FIELDS count
+unit/hashexpire	1	HEXPIRETIME - wrong type key
+unit/hashexpire	1	HPEXPIREAT - set absolute expiry with ms precision
+unit/hashexpire	1	HPEXPIREAT - past timestamp deletes field immediately
+unit/hashexpire	1	HPEXPIREAT - non-existent key returns -2
+unit/hashexpire	1	HPEXPIREAT - mixed fields
+unit/hashexpire	1	HPEXPIREAT - GT and LT options with success and failure cases
+unit/hashexpire	1	HPEXPIREAT - invalid inputs
+unit/hashexpire	1	HPEXPIRETIME - check with multiple fields
+unit/hashexpire	1	HPERSIST - wrong type key returns error
+unit/hashexpire	1	HPERSIST - check for syntax and type errors
+unit/hashexpire	1	HPERSIST - field does not exist
+unit/hashexpire	1	HPERSIST - key does not exist
+unit/hashexpire	1	HPERSIST - field exists but no expiration
+unit/hashexpire	1	HPERSIST - field exists with expiration
