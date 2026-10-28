@@ -154,7 +154,7 @@ unsafe fn single_entry(slot: *const c_void) -> *mut c_void {
 unsafe fn vec_box<'a>(slot: *mut c_void) -> &'a mut Vec<*mut c_void> {
     debug_assert_eq!(tier_of(slot as *const c_void), Tier::Vector);
     // SAFETY: caller contract; the box came from `Box::into_raw` and is
-    // reconstituted only by `take_vec_box` (ownership transfer) or borrowed
+    // reconstituted only by `take_vec` (ownership transfer) or borrowed
     // here without freeing.
     unsafe { &mut *(slot.map_addr(|a| a & !TAG_MASK) as *mut Vec<*mut c_void>) }
 }
@@ -195,29 +195,29 @@ fn install_rax(rax: BTreeMap<Mstime, Bucket>) -> *mut c_void {
     // SAFETY: as in `install_vec`.
     (raw as *const c_void).map_addr(|a| a | TAG_RAX) as *mut c_void
 }
-
 /// Take ownership of a VECTOR payload (the slot must be rewritten by the
-/// caller).
+/// caller). Moves the `Vec` out, freeing the box shell.
 ///
 /// # Safety
 /// `slot` holds a VECTOR-tagged box with no other live access; the caller
 /// takes ownership and must not use the old box again.
-unsafe fn take_vec_box(slot: *mut c_void) -> Box<Vec<*mut c_void>> {
+unsafe fn take_vec(slot: *mut c_void) -> Vec<*mut c_void> {
     debug_assert_eq!(tier_of(slot as *const c_void), Tier::Vector);
-    // SAFETY: caller contract; pairs with `install_vec`'s `into_raw`.
-    unsafe { Box::from_raw(slot.map_addr(|a| a & !TAG_MASK) as *mut Vec<*mut c_void>) }
+    // SAFETY: caller contract; pairs with `install_vec`'s `into_raw`. Moving
+    // the Vec out frees the 24-byte shell; the buffer moves with it.
+    unsafe { *Box::from_raw(slot.map_addr(|a| a & !TAG_MASK) as *mut Vec<*mut c_void>) }
 }
 
 /// Take ownership of a RAX payload (the slot must be rewritten by the caller).
+/// Moves the map out, freeing the box shell.
 ///
 /// # Safety
-/// As in [`take_vec_box`], for the map box.
-unsafe fn take_rax_box(slot: *mut c_void) -> Box<BTreeMap<Mstime, Bucket>> {
+/// As in [`take_vec`], for the map box.
+unsafe fn take_rax(slot: *mut c_void) -> BTreeMap<Mstime, Bucket> {
     debug_assert_eq!(tier_of(slot as *const c_void), Tier::Rax);
     // SAFETY: caller contract; pairs with `install_rax`'s `into_raw`.
-    unsafe { Box::from_raw(slot.map_addr(|a| a & !TAG_MASK) as *mut BTreeMap<Mstime, Bucket>) }
+    unsafe { *Box::from_raw(slot.map_addr(|a| a & !TAG_MASK) as *mut BTreeMap<Mstime, Bucket>) }
 }
-
 /// Whether `slot` tracks nothing (null, or a payload that emptied).
 pub fn slot_is_empty(slot: *const c_void) -> bool {
     match tier_of(slot) {
@@ -283,7 +283,7 @@ pub unsafe fn vset_add(slot: *mut *mut c_void, get: GetExpiry, entry: *mut c_voi
                 // Full: migrate to RAX like C's VECTOR->RAX path, then insert
                 // into the fresh map. Ownership of the old box transfers here,
                 // so no borrow is live when the slot is rewritten.
-                let old: Vec<*mut c_void> = *take_vec_box(cur);
+                let old: Vec<*mut c_void> = take_vec(cur);
                 let min_e = expiry_of(get, old[0] as *const c_void);
                 let max_e = expiry_of(get, old[old.len() - 1] as *const c_void);
                 let mut rax: BTreeMap<Mstime, Bucket> = BTreeMap::new();
@@ -492,7 +492,7 @@ pub unsafe fn vset_remove_with_expiry(
                 if slot_is_empty(*slot as *const c_void) {
                     // The map emptied: free the box (C's `raxFree` when the
                     // last bucket goes).
-                    let _ = take_rax_box(*slot);
+                    drop(take_rax(*slot));
                     *slot = std::ptr::null_mut();
                 }
                 true
@@ -715,7 +715,7 @@ pub unsafe fn vset_remove_expired(
             if rax.is_empty() {
                 // The map emptied: free the box (slot goes back to NONE).
                 // The borrow above ends here; ownership transfers below.
-                let _ = take_rax_box(cur);
+                drop(take_rax(cur));
                 *slot = std::ptr::null_mut();
             }
             return removed;
@@ -789,10 +789,10 @@ pub unsafe fn vset_free_payload(slot: *mut *mut c_void) {
         let cur = *slot;
         match tier_of(cur as *const c_void) {
             Tier::Vector => {
-                drop(take_vec_box(cur));
+                drop(take_vec(cur));
             }
             Tier::Rax => {
-                drop(take_rax_box(cur));
+                drop(take_rax(cur));
             }
             Tier::None | Tier::Single => {}
         }

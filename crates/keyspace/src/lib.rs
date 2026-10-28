@@ -457,10 +457,8 @@ impl Db {
                             // with an update that clears it): re-sync by
                             // scan, then apply `has`.
                             hash::set_volatile_index(ht, None);
-                            if let Some(pos) = self
-                                .volatile_keys
-                                .iter()
-                                .position(|k| k.as_bytes() == key)
+                            if let Some(pos) =
+                                self.volatile_keys.iter().position(|k| k.as_bytes() == key)
                             {
                                 if has {
                                     hash::set_volatile_index(ht, Some(pos));
