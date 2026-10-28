@@ -441,19 +441,36 @@ impl Db {
             unsafe {
                 match (hash::volatile_index(ht), has) {
                     (None, true) => {
-                        let idx = self.volatile_keys.len();
-                        self.volatile_keys.push(VolKey::of(key));
-                        hash::set_volatile_index(ht, Some(idx));
+                        self.index_push(ht, key);
                     }
-                    (Some(idx), true) => {
-                        // Rename fix-up: same table under a new key.
-                        if self.volatile_keys[idx].as_bytes() != key {
-                            self.volatile_keys[idx] = VolKey::of(key);
+                    (Some(idx), _) => {
+                        if idx < self.volatile_keys.len()
+                            && self.volatile_keys[idx].as_bytes() == key
+                        {
+                            // Position verified: already indexed.
+                            if !has {
+                                self.unindex(idx);
+                                hash::set_volatile_index(ht, None);
+                            }
+                        } else {
+                            // Stale position (defensive; every free pairs
+                            // with an update that clears it): re-sync by
+                            // scan, then apply `has`.
+                            hash::set_volatile_index(ht, None);
+                            if let Some(pos) = self
+                                .volatile_keys
+                                .iter()
+                                .position(|k| k.as_bytes() == key)
+                            {
+                                if has {
+                                    hash::set_volatile_index(ht, Some(pos));
+                                } else {
+                                    self.unindex(pos);
+                                }
+                            } else if has {
+                                self.index_push(ht, key);
+                            }
                         }
-                    }
-                    (Some(idx), false) => {
-                        self.unindex(idx);
-                        hash::set_volatile_index(ht, None);
                     }
                     (None, false) => {}
                 }
@@ -466,6 +483,16 @@ impl Db {
         if let Some(pos) = self.volatile_keys.iter().position(|k| k.as_bytes() == key) {
             self.unindex(pos);
         }
+    }
+    /// Pushes `key` to the dense index and records the position in its table.
+    ///
+    /// # Safety
+    /// `ht` is the live table of `key` (just looked up); we own the store.
+    unsafe fn index_push(&mut self, ht: *mut encodings::hashtable::Hashtable, key: &[u8]) {
+        let idx = self.volatile_keys.len();
+        self.volatile_keys.push(VolKey::of(key));
+        // SAFETY: caller contract.
+        unsafe { hash::set_volatile_index(ht, Some(idx)) };
     }
     /// The number of keys with volatile items (`INFO keyspace`
     /// `keys_with_volatile_items`).
