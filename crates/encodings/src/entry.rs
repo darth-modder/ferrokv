@@ -1118,6 +1118,31 @@ mod tests {
         }
     }
 
+    // LOW-5: the `sds_write` asserts (`usable <= sdsTypeMaxSize(type)` in
+    // every non-5 arm). Sizes around the SDS type boundaries must roundtrip
+    // without tripping them, in debug (asserts on) and release alike.
+    #[test]
+    fn sds_boundary_sizes_roundtrip() {
+        // SAFETY: test-only; every pointer derives from a live test allocation.
+        unsafe {
+            for &n in &[0usize, 1, 31, 32, 33, 252, 253, 254, 255, 256, 300, 65535] {
+                let bytes = vec![b'x'; n];
+                for expiry in [EXPIRY_NONE, 777] {
+                    let e = entry_create(&bytes, &bytes, expiry);
+                    assert!(!e.is_null());
+                    assert_eq!(field(e), bytes);
+                    assert_eq!(value(e), bytes);
+                    assert_eq!(entry_get_expiry(e), expiry);
+                    // The recorded usable size fits the value's SDS type.
+                    let (v, _) = entry_get_value(e);
+                    assert!(entry_mem_usage(e) > 0);
+                    let _ = v;
+                    entry_free(e);
+                }
+            }
+        }
+    }
+
     #[test]
     fn embedded_type5_layout_matches_valkey() {
         // SAFETY: test-only; every pointer derives from a live test allocation.

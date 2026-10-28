@@ -3234,6 +3234,38 @@ mod tests {
         }
     }
 
+    // LOW-5: the SAFE iterator lineage (P1-2b fix1-3: `create_iterator` inits
+    // through the owned raw pointer, so the table registers the exact pointer
+    // it returns; a `&mut` reborrow would pop that lineage).
+    #[test]
+    fn safe_iterator_registers_the_returned_pointer() {
+        // SAFETY: test-only; every pointer derives from a live test allocation.
+        unsafe {
+            let _g = lock_seed(&[0x5Au8; 16]);
+            let mut ty = test_type();
+            let ht = hashtable_create(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let it = hashtable_create_iterator(ht, HASHTABLE_ITER_SAFE);
+            assert!(!it.is_null());
+            // The table's safe-iterator list head is exactly the returned
+            // pointer (same lineage, no reborrow in between).
+            assert_eq!((*ht).safe_iterators as *const u8, it as *const u8);
+            // The session walks live entries while tracked.
+            let mut e: *mut c_void = ptr::null_mut();
+            let mut count = 0;
+            while hashtable_next(it, Some(&mut e)) {
+                assert!(val(e) < 10);
+                count += 1;
+            }
+            assert_eq!(count, 10);
+            hashtable_release_iterator(it);
+            assert!((*ht).safe_iterators.is_null());
+            hashtable_release(ht);
+        }
+    }
+
     #[test]
     fn hash_seed_getter_returns_a_copy() {
         let _g = lock_seed(&[0x11u8; 16]);

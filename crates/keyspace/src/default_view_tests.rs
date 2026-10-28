@@ -1452,6 +1452,105 @@ fn flush_async_with_writer_held_view_empties_and_frees_on_bio() {
 /// record-before-write path) hash under a write storm: the dump must load in Valkey
 /// 9.1.2 with a matching DEBUG DIGEST of the pre-image. Mirrors
 /// `digest_under_a_write_storm_matches_the_pre_image` for the hash type.
+// LOW-5: a default-build hash larger than the snapshot hard cap. The
+// record-before-write path (E6) must survive writes to an over-cap volatile
+// hash mid-snapshot, and the dump must carry HASH_2.
+#[cfg(all(not(miri), target_os = "linux"))]
+#[test]
+fn big_volatile_hash_records_before_write_under_snapshot() {
+    use crate::KvStore;
+    use crate::hash::{EXPIRY_NONE, ExpireFlag};
+    use std::process::Command;
+    let _bio = crate::lazyfree::BioGuard::new();
+    let mut store = KvStore::new();
+    {
+        let db = store.db(0).unwrap();
+        let mut w = db.hash_create(b"big");
+        // ~1500 fields x ~100 B values: well over the 64 KiB clone cap.
+        for i in 0..1500 {
+            let f = format!("f{i:04}").into_bytes();
+            let v = vec![b'v'; 100];
+            w.set(&f, &v, EXPIRY_NONE, false);
+        }
+        // Every third field carries a far-future expiry (volatile tracking).
+        for i in (0..1500).step_by(3) {
+            let f = format!("f{i:04}").into_bytes();
+            assert_eq!(
+                w.set_expire(&f, 9_999_999_999_999, ExpireFlag::Always),
+                crate::hash::SetExpireResult::Successful
+            );
+        }
+        let volatile_now = w.has_volatile();
+        drop(w);
+        assert!(volatile_now);
+        drop(db);
+        // The server's write tail syncs the volatile index after every hash
+        // command (`dbUpdateObjectWithVolatileItemsTracking`); raw keyspace
+        // users do the same explicitly.
+        let has = store
+            .db(0)
+            .unwrap()
+            .hash_write(b"big")
+            .unwrap()
+            .unwrap()
+            .has_volatile();
+        store.db(0).unwrap().update_volatile_tracking(b"big", has);
+        let db = store.db(0).unwrap();
+        assert!(db.has_volatile(b"big"));
+        let bytes = db.hash_ref(b"big").unwrap().unwrap().alloc_bytes();
+        assert!(
+            bytes > 64 * 1024,
+            "the hash must exceed the clone cap, got {bytes}"
+        );
+    }
+    let dump_path = artifact("hash-big-volatile");
+    let (sink, handle) =
+        writer_rdb_with_cap(&dump_path, 8 << 20, 512 << 20, counts_for(1), None).expect("writer");
+    {
+        let db = store.db(0).unwrap();
+        db.start_snapshot_with_clone_max(sink, 4096);
+        // Writes to the unvisited over-cap hash take record-before-write.
+        let mut w = db.hash_write(b"big").unwrap().unwrap();
+        for i in 0..10 {
+            w.set(format!("new{i}").as_bytes(), b"x", EXPIRY_NONE, false);
+        }
+        for i in 0..5 {
+            w.delete(format!("f{i:04}").as_bytes());
+        }
+        drop(w);
+        while db.snapshot_step() {}
+        finish_with_writer(db);
+    }
+    handle.wait().expect("the dump commits");
+    // The live hash reflects every write; volatile tracking survived.
+    {
+        let db = store.db(0).unwrap();
+        let h = db.hash_ref(b"big").unwrap().unwrap();
+        for i in 0..10 {
+            assert!(h.exists(format!("new{i}").as_bytes()));
+        }
+        for i in 0..5 {
+            assert!(!h.exists(format!("f{i:04}").as_bytes()));
+        }
+        assert!(db.has_volatile(b"big"));
+    }
+    // valkey-check-rdb from the read-only Valkey 9.1.2 reference.
+    let vsrc =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/valkey-9.1.2/src");
+    let check = vsrc.join("valkey-check-rdb");
+    assert!(check.exists(), "missing {}", check.display());
+    let out = Command::new(&check)
+        .arg(&dump_path)
+        .output()
+        .expect("run valkey-check-rdb");
+    assert!(
+        out.status.success(),
+        "valkey-check-rdb failed: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[cfg(all(not(miri), target_os = "linux"))]
 #[test]
 fn hash_digest_under_a_write_storm_matches_the_pre_image() {

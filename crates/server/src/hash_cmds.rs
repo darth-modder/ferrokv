@@ -2006,6 +2006,89 @@ mod tests {
         assert_eq!(exec(&mut s, &mut c, "EXISTS h5"), ":0\r\n");
     }
 
+    // LOW-5: the HDEL→DEL notify order (P1-2b fix1-3 changed the code; this
+    // pins `hdel` before `del`).
+    #[test]
+    fn hdel_emptied_key_notifies_hdel_before_del() {
+        use crate::notify::tests::run;
+        let mut s = Server::new();
+        let mut c = client();
+        assert_eq!(exec(&mut s, &mut c, "HSET h a 1 b 2"), ":2\r\n");
+        s.capture_published = true;
+        assert_eq!(
+            s.config(&[b"CONFIG".to_vec(), b"SET".to_vec(), b"notify-keyspace-events".to_vec(), b"Khg".to_vec()]),
+            b"+OK\r\n"
+        );
+        s.published.clear();
+        assert_eq!(exec(&mut s, &mut c, "HDEL h a b"), ":2\r\n");
+        let kinds: Vec<(&[u8], &[u8])> = s
+            .published
+            .iter()
+            .map(|(ch, msg)| (ch.as_slice(), msg.as_slice()))
+            .collect();
+        // "Khg" enables the keyspace channel only: `hdel` precedes `del`.
+        assert_eq!(
+            kinds,
+            vec![
+                (b"__keyspace@0__:h".as_slice(), b"hdel".as_slice()),
+                (b"__keyspace@0__:h".as_slice(), b"del".as_slice()),
+            ]
+        );
+        let _ = run;
+    }
+
+    // LOW-5: the HSCAN post-decrement (the loop runs `maxiterations--`
+    // pages): COUNT 1 pages over a hashtable hash terminate and cover all.
+    #[test]
+    fn hscan_count_one_pages_cover_hashtable_hash() {
+        let mut s = Server::new();
+        let mut c = client();
+        assert_eq!(
+            exec(
+                &mut s,
+                &mut c,
+                "CONFIG SET hash-max-listpack-entries 5"
+            ),
+            "+OK\r\n"
+        );
+        let mut argv = vec![b"HSET".to_vec(), b"h".to_vec()];
+        for i in 0..20 {
+            argv.push(format!("f{i:02}").into_bytes());
+            argv.push(format!("v{i:02}").into_bytes());
+        }
+        let refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            String::from_utf8_lossy(&crate::notify::tests::run(&mut s, &mut c, &refs)),
+            ":20\r\n"
+        );
+        assert_eq!(exec(&mut s, &mut c, "OBJECT ENCODING h"), "$9\r\nhashtable\r\n");
+        // Walk every page with COUNT 1; the loop must end at cursor 0.
+        let mut cursor = "0".to_string();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..100 {
+            let reply = exec(&mut s, &mut c, &format!("HSCAN h {cursor} COUNT 1"));
+            // Reply: `*2 $len <next> *<2n> ($len <field> $len <value>)...`.
+            let lines: Vec<&str> = reply.split("\r\n").collect();
+            cursor = lines[2].to_string();
+            // Bulk strings alternate field/value from here; fields first.
+            let mut i = 4;
+            let mut field = true;
+            while i < lines.len() && lines[i].starts_with('$') {
+                let len: usize = lines[i][1..].parse().expect("bulk length");
+                if field {
+                    seen.insert(lines[i + 1][..len.min(lines[i + 1].len())].to_string());
+                }
+                field = !field;
+                i += 2;
+            }
+            if cursor == "0" {
+                break;
+            }
+        }
+        assert_eq!(cursor, "0", "HSCAN terminates");
+        assert_eq!(seen.len(), 20, "every field is visited");
+    }
+
     // port of valkey-9.1.2 t_hash.c:hsetexCommand + hgetexCommand
     #[test]
     fn hsetex_hgetex() {
