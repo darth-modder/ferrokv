@@ -281,11 +281,29 @@ fn valkey_saves_hashes_ferro_loads_and_digests_match() {
     assert_eq!(f.text(&["HGET", "hbig", "f599"]).trim(), "$4\r\nv599");
 }
 
+/// One shared far-future absolute expiry (ms) for both sides of a cross-load
+/// comparison. It must be shared: two independent `SystemTime::now()` calls
+/// differ by tens of ms, and HEXPIREAT stores absolute expiries, so HTTL
+/// comparisons across independently-created datasets would be racy.
+fn far_future_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 30 * 86_400_000
+}
+
 /// Volatile dataset: a hashtable hash where most fields carry a far-future
 /// absolute expiry and one field is already expired (lazy-expired, hidden but
 /// unreclaimed on the source). Absolute expiries survive the RDB round trip
 /// unchanged, so both sides must agree on DIGEST, HTTL and HLEN.
 fn write_volatile_dataset(p: &Proc) -> i64 {
+    let far_future = far_future_ms();
+    write_volatile_dataset_at(p, far_future);
+    far_future
+}
+
+fn write_volatile_dataset_at(p: &Proc, far_future: i64) {
     assert!(p.text(&["HSET", "hvol", "f0", "v0"]).starts_with(":1"));
     let mut args: Vec<String> = vec!["HSET".into(), "hvol".into()];
     for i in 1..10 {
@@ -297,11 +315,6 @@ fn write_volatile_dataset(p: &Proc) -> i64 {
             .starts_with(":9")
     );
     assert!(p.text(&["HSET", "hvol", "fdead", "gone"]).starts_with(":1"));
-    let far_future = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-        + 30 * 86_400_000;
     let mut args: Vec<String> = vec![
         "HEXPIREAT".into(),
         "hvol".into(),
@@ -320,7 +333,6 @@ fn write_volatile_dataset(p: &Proc) -> i64 {
         p.text(&["OBJECT", "ENCODING", "hvol"]).trim(),
         "$9\r\nhashtable"
     );
-    far_future
 }
 
 /// The bulk-string payload of `DUMP key` (RESP framing stripped).
@@ -426,7 +438,11 @@ fn hash_rdb_type_22_restores_like_valkey() {
     // HASH_2 (E5 step 4): the DUMP of a volatile hash is a type-22 payload and
     // RESTORE accepts it. Replies, HTTL and DIGEST-VALUE must match Valkey's.
     let ferro = Proc::start(Path::new(env!("CARGO_BIN_EXE_server")), false, "x22", None);
-    write_volatile_dataset(&ferro);
+    // One shared absolute expiry for both datasets: cross-comparing HTTL of
+    // independently-created datasets would be racy (each SystemTime::now()
+    // differs by tens of ms, and HEXPIREAT stores absolute time).
+    let far_future = far_future_ms();
+    write_volatile_dataset_at(&ferro, far_future);
     let payload = dump_payload(&ferro, "hvol");
     assert_eq!(payload[0], 22, "expected a HASH_2 dump");
     ferro.text(&["DEBUG", "SET-SKIP-CHECKSUM-VALIDATION", "1"]);
@@ -434,7 +450,7 @@ fn hash_rdb_type_22_restores_like_valkey() {
     assert_eq!(f_reply, b"+OK\r\n".to_vec(), "RESTORE type 22");
     if let Ok(valkey) = std::env::var("VALKEY_SERVER") {
         let v = Proc::start(Path::new(&valkey), true, "v22", None);
-        write_volatile_dataset(&v);
+        write_volatile_dataset_at(&v, far_future);
         let v_payload = dump_payload(&v, "hvol");
         assert_eq!(v_payload[0], 22, "Valkey DUMP must be HASH_2 too");
         v.text(&["DEBUG", "SET-SKIP-CHECKSUM-VALIDATION", "1"]);
@@ -450,10 +466,20 @@ fn hash_rdb_type_22_restores_like_valkey() {
             v.text(&["DEBUG", "DIGEST-VALUE", "k22f"]),
             "cross-restored digest"
         );
-        assert_eq!(
-            ferro.text(&["HTTL", "k22v", "FIELDS", "1", "f0"]),
-            v.text(&["HTTL", "k22f", "FIELDS", "1", "f0"]),
-            "cross-restored HTTL"
+        // Same absolute expiry on both sides; allow ±1s for the command-RTT
+        // gap straddling the (t + 500) / 1000 rounding edge.
+        fn httl_seconds(reply: &str) -> i64 {
+            // Reply shape: "*1\r\n:<n>\r\n".
+            reply
+                .rfind(':')
+                .and_then(|i| reply[i + 1..].trim().parse().ok())
+                .unwrap_or(-999_999)
+        }
+        let f_ttl = httl_seconds(&ferro.text(&["HTTL", "k22v", "FIELDS", "1", "f0"]));
+        let v_ttl = httl_seconds(&v.text(&["HTTL", "k22f", "FIELDS", "1", "f0"]));
+        assert!(
+            (f_ttl - v_ttl).abs() <= 1,
+            "cross-restored HTTL within 1s: ferro={f_ttl} valkey={v_ttl}"
         );
     }
 }
