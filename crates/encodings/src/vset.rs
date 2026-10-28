@@ -833,7 +833,10 @@ mod tests {
         b
     }
     fn entry_ptr(b: &mut Box<[u64; 2]>) -> *mut c_void {
-        unsafe { ((&mut **b as *mut [u64; 2]) as *mut u8).add(1) as *mut c_void }
+        let p =
+            unsafe { ((&mut **b as *mut [u64; 2]) as *mut u8).add(1) as *mut c_void };
+        eprintln!("TMP entry_ptr={p:?} odd={}", (p as *const c_void).addr() & 1);
+        p
     }
     fn get(e: *const c_void) -> Mstime {
         unsafe { (e as *const u8).cast::<Mstime>().read_unaligned() }
