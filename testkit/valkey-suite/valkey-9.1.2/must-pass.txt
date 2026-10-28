@@ -884,3 +884,14 @@ unit/hashexpire	1	HRANDFIELD - CASE 3: The number of elements inside the hash is
 unit/hashexpire	1	HRANDFIELD - CASE 4: The number of elements inside the hash is greater than 3 times the number of requested elements
 unit/hashexpire	1	HRANDFIELD - CASE 4: does not loop forever when valid fields fewer than count
 unit/hashexpire	1	HRANDFIELD - returns null response when all fields are expired
+unit/hashexpire	1	COPY Preserves TTLs
+unit/hashexpire	1	HDEL on field with TTL, then re-add and check TTL is gone
+unit/hashexpire	1	HGETALL skips expired fields
+unit/hashexpire	1	HSCAN skips expired fields
+unit/hashexpire	1	HSET - overwrite expired field without TTL clears expiration
+unit/hashexpire	1	HSET - overwrite unexpired field removes TTL
+unit/hashexpire	1	Hash Encoding Transitions with TTL - Add TTL to Existing Fields
+unit/hashexpire	1	Hash Encoding Transitions with TTL - Create New Fields with TTL
+unit/hashexpire	1	MOVE preserves field TTLs
+unit/hashexpire	1	RENAME Preserves Field TTLs
+unit/hashexpire	1	RESTORE Preserves Field TTLs
