@@ -1,0 +1,13 @@
+/HGETEX .* generates hexpire keyspace notification
+/HGETEX .* with multiple fields generates single notification
+/HGETEX .* on non-existent field generates no notification
+/HGETEX PERSIST generates hpersist keyspace notification
+/HGETEX .* 0/past time works correctly with 1 field
+/HSETEX .* 0/past time works correctly with 2 fields
+/HEXPIRE on a non-existent field \(should not issue notifications\)
+/HSETEX .* 0/past time works correctly with 1 field
+/expired_fields metric tracks multiple field expirations with keyspace notifications
+/HGETEX .* keyspace notifications for active expiry
+/HGETEX keyspace notification when key deleted with active expiry
+/HSETEX .* - keyspace notifications fired on field expiry
+/HSETEX - keyspace notifications include del event when hash key removed

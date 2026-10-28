@@ -1313,6 +1313,11 @@ impl Server {
                     None => -2,
                     Some(exp) if exp == keyspace::hash::EXPIRY_NONE => -1,
                     Some(exp) => {
+                        // port of valkey-9.1.2 t_hash.c:httlGenericCommand:
+                        // relative TTLs clamp at 0; absolute `*EXPIRETIME`
+                        // variants return the timestamp (seconds for
+                        // HEXPIRETIME, milliseconds for HPEXPIRETIME), with
+                        // the same (t + 500) / 1000 rounding as C.
                         if relative {
                             let mut ttl = exp - basetime;
                             if ttl < 0 {
@@ -1323,8 +1328,10 @@ impl Server {
                             } else {
                                 (ttl + 500) / 1000
                             }
-                        } else {
+                        } else if millis {
                             exp
+                        } else {
+                            (exp + 500) / 1000
                         }
                     }
                 };
