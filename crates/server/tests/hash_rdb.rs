@@ -281,32 +281,167 @@ fn valkey_saves_hashes_ferro_loads_and_digests_match() {
     assert_eq!(f.text(&["HGET", "hbig", "f599"]).trim(), "$4\r\nv599");
 }
 
-#[test]
-fn hash_rdb_type_22_fails_like_valkey() {
-    // No HASH_2 in this step: a type-22 payload must fail cleanly with Valkey's
-    // message ("Bad data format", the `rdbLoadObject` NULL path of RESTORE), not
-    // with a crash or a silent skip. The checksum is skipped on both sides so the
-    // flipped type byte reaches the loader.
-    let ferro = Proc::start(Path::new(env!("CARGO_BIN_EXE_server")), false, "x22", None);
-    assert!(ferro.text(&["HSET", "hs", "a", "1"]).starts_with(":1"));
-    let dump = ferro.call(&[b"DUMP", b"hs"]);
-    // Strip the RESP header: `$<len>\r\n<payload>\r\n`.
+/// Volatile dataset: a hashtable hash where most fields carry a far-future
+/// absolute expiry and one field is already expired (lazy-expired, hidden but
+/// unreclaimed on the source). Absolute expiries survive the RDB round trip
+/// unchanged, so both sides must agree on DIGEST, HTTL and HLEN.
+fn write_volatile_dataset(p: &Proc) -> i64 {
+    assert!(p.text(&["HSET", "hvol", "f0", "v0"]).starts_with(":1"));
+    let mut args: Vec<String> = vec!["HSET".into(), "hvol".into()];
+    for i in 1..10 {
+        args.push(format!("f{i}"));
+        args.push(format!("v{i}"));
+    }
+    assert!(p.text(&args.iter().map(String::as_str).collect::<Vec<_>>()).starts_with(":9"));
+    assert!(p.text(&["HSET", "hvol", "fdead", "gone"]).starts_with(":1"));
+    let far_future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 30 * 86_400_000;
+    let mut args: Vec<String> = vec!["HEXPIREAT".into(), "hvol".into(), far_future.to_string(), "FIELDS".into(), "10".into()];
+    for i in 0..10 {
+        args.push(format!("f{i}"));
+    }
+    let reply = p.text(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(reply.starts_with("*10"), "HEXPIREAT far-future: {reply:?}");
+    let reply = p.text(&["HEXPIREAT", "hvol", "1", "FIELDS", "1", "fdead"]);
+    assert!(reply.starts_with("*1"), "HEXPIREAT past: {reply:?}");
+    assert_eq!(
+        p.text(&["OBJECT", "ENCODING", "hvol"]).trim(),
+        "$9\r\nhashtable"
+    );
+    far_future
+}
+
+/// The bulk-string payload of `DUMP key` (RESP framing stripped).
+fn dump_payload(p: &Proc, key: &str) -> Vec<u8> {
+    let dump = p.call(&[b"DUMP", key.as_bytes()]);
     let hdr_end = dump.iter().position(|&b| b == b'\n').unwrap() + 1;
-    let mut payload = dump[hdr_end..dump.len() - 2].to_vec();
-    assert_eq!(payload[0], 16, "expected a HASH_LISTPACK dump");
-    payload[0] = 22;
+    dump[hdr_end..dump.len() - 2].to_vec()
+}
+
+fn volatile_digests(p: &Proc) -> (String, String, String, String) {
+    (
+        p.text(&["DEBUG", "DIGEST"]),
+        p.text(&["HTTL", "hvol", "FIELDS", "2", "f0", "fdead"]),
+        p.text(&["HLEN", "hvol"]),
+        p.text(&["HEXISTS", "hvol", "fdead"]),
+    )
+}
+
+#[test]
+fn ferro_saves_volatile_hash_valkey_loads_and_digests_match() {
+    let Ok(valkey) = std::env::var("VALKEY_SERVER") else {
+        eprintln!("VALKEY_SERVER not set: skipping the Valkey cross-check");
+        return;
+    };
+    let ferro = Proc::start(Path::new(env!("CARGO_BIN_EXE_server")), false, "vf", None);
+    write_volatile_dataset(&ferro);
+    // The DUMP of a volatile hash is a HASH_2 (type 22) payload (rdb.c:1014-1020).
+    assert_eq!(dump_payload(&ferro, "hvol")[0], 22, "DUMP must be HASH_2");
+    let rdb = ferro.save_rdb();
+    let check = Path::new(&valkey).with_file_name("valkey-check-rdb");
+    if check.exists() {
+        let out = Command::new(&check)
+            .arg(ferro.dir.join("dump.rdb"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "valkey-check-rdb rejected the HASH_2 dump: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    } else {
+        eprintln!("no valkey-check-rdb next to VALKEY_SERVER: skipping acceptance");
+    }
+    let v = Proc::start(Path::new(&valkey), true, "vv", Some(&rdb));
+    assert_eq!(
+        v.text(&["OBJECT", "ENCODING", "hvol"]).trim(),
+        "$9\r\nhashtable"
+    );
+    let (df, tf, lf, ef) = volatile_digests(&ferro);
+    let (dv, tv, lv, ev) = volatile_digests(&v);
+    eprintln!("digest ferro {df:?} valkey {dv:?}; httl {tf:?} vs {tv:?}; hlen {lf:?} vs {lv:?}");
+    assert_eq!(df, dv, "DEBUG DIGEST");
+    assert_eq!(tf, tv, "HTTL");
+    assert_eq!(lf, lv, "HLEN");
+    assert_eq!(ef, ev, "HEXISTS fdead");
+    assert!(ef.contains("-2") || ef.contains(":0"), "dead field hidden: {ef:?}");
+    assert!(lf.contains("10"), "ten live fields: {lf:?}");
+}
+
+#[test]
+fn valkey_saves_volatile_hash_ferro_loads_and_digests_match() {
+    let Ok(valkey) = std::env::var("VALKEY_SERVER") else {
+        eprintln!("VALKEY_SERVER not set: skipping the Valkey cross-check");
+        return;
+    };
+    let v = Proc::start(Path::new(&valkey), true, "vxv", None);
+    write_volatile_dataset(&v);
+    let rdb = v.save_rdb();
+    let f = Proc::start(
+        Path::new(env!("CARGO_BIN_EXE_server")),
+        false,
+        "vxf",
+        Some(&rdb),
+    );
+    assert_eq!(
+        f.text(&["OBJECT", "ENCODING", "hvol"]).trim(),
+        "$9\r\nhashtable"
+    );
+    let (nv, dv, tv, lv) = (
+        v.text(&["DBSIZE"]),
+        v.text(&["DEBUG", "DIGEST"]),
+        v.text(&["HTTL", "hvol", "FIELDS", "2", "f0", "fdead"]),
+        v.text(&["HLEN", "hvol"]),
+    );
+    let (nf, df, tf, lf) = (
+        f.text(&["DBSIZE"]),
+        f.text(&["DEBUG", "DIGEST"]),
+        f.text(&["HTTL", "hvol", "FIELDS", "2", "f0", "fdead"]),
+        f.text(&["HLEN", "hvol"]),
+    );
+    eprintln!("digest valkey {dv:?} ferro {df:?}; httl {tv:?} vs {tf:?}");
+    assert_eq!(nv, nf, "DBSIZE");
+    assert_eq!(dv, df, "DEBUG DIGEST");
+    assert_eq!(tv, tf, "HTTL");
+    assert_eq!(lv, lf, "HLEN");
+}
+
+#[test]
+fn hash_rdb_type_22_restores_like_valkey() {
+    // HASH_2 (E5 step 4): the DUMP of a volatile hash is a type-22 payload and
+    // RESTORE accepts it. Replies, HTTL and DIGEST-VALUE must match Valkey's.
+    let ferro = Proc::start(Path::new(env!("CARGO_BIN_EXE_server")), false, "x22", None);
+    write_volatile_dataset(&ferro);
+    let payload = dump_payload(&ferro, "hvol");
+    assert_eq!(payload[0], 22, "expected a HASH_2 dump");
     ferro.text(&["DEBUG", "SET-SKIP-CHECKSUM-VALIDATION", "1"]);
     let f_reply = ferro.call(&[b"RESTORE", b"k22", b"0", &payload]);
+    assert_eq!(f_reply, b"+OK\r\n".to_vec(), "RESTORE type 22");
     if let Ok(valkey) = std::env::var("VALKEY_SERVER") {
         let v = Proc::start(Path::new(&valkey), true, "v22", None);
+        write_volatile_dataset(&v);
+        let v_payload = dump_payload(&v, "hvol");
+        assert_eq!(v_payload[0], 22, "Valkey DUMP must be HASH_2 too");
         v.text(&["DEBUG", "SET-SKIP-CHECKSUM-VALIDATION", "1"]);
-        let v_reply = v.call(&[b"RESTORE", b"k22", b"0", &payload]);
-        eprintln!("RESTORE type 22 valkey {v_reply:?} ferro {f_reply:?}");
-        assert_eq!(f_reply, v_reply, "type 22 RESTORE must match Valkey");
+        let v_reply = v.call(&[b"RESTORE", b"k22", b"0", &v_payload]);
+        eprintln!("RESTORE type 22 ferro {f_reply:?} valkey {v_reply:?}");
+        assert_eq!(v_reply, b"+OK\r\n".to_vec(), "Valkey RESTORE type 22");
+        // Cross-RESTORE: each side loads the other's payload to the same digest.
+        let f_reply2 = ferro.call(&[b"RESTORE", b"k22v", b"0", &v_payload]);
+        let v_reply2 = v.call(&[b"RESTORE", b"k22f", b"0", &payload]);
+        assert_eq!(f_reply2, v_reply2, "cross RESTORE must match");
+        assert_eq!(
+            ferro.text(&["DEBUG", "DIGEST-VALUE", "k22v"]),
+            v.text(&["DEBUG", "DIGEST-VALUE", "k22f"]),
+            "cross-restored digest"
+        );
+        assert_eq!(
+            ferro.text(&["HTTL", "k22v", "FIELDS", "1", "f0"]),
+            v.text(&["HTTL", "k22f", "FIELDS", "1", "f0"]),
+            "cross-restored HTTL"
+        );
     }
-    assert_eq!(
-        f_reply,
-        b"-ERR Bad data format\r\n".to_vec(),
-        "type 22 RESTORE"
-    );
 }

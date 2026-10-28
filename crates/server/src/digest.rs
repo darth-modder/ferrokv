@@ -94,7 +94,15 @@ impl Server {
             }
             Some(keyspace::ObjType::Hash) => {
                 let hash = database.hash_ref(key).ok().flatten().expect("a hash");
-                xor_hash_digest(&mut digest, &hash, has_expire);
+                // port of valkey-9.1.2 debug.c:xorObjectDigest (OBJ_HASH): the
+                // iterator is validated, so expired-but-unreclaimed fields are
+                // hidden (E1). The thread-local command time is unset on the
+                // DEBUG path, so set it explicitly; otherwise every positive
+                // expiry reads as live and the digest diverges from Valkey.
+                let now = self.now_ms;
+                keyspace::hash::with_hash_now(now, || {
+                    xor_hash_digest(&mut digest, &hash, has_expire)
+                });
             }
             Some(keyspace::ObjType::String) => {
                 let value = database.get_string(key).map_err(|_| NotString)?;
@@ -130,7 +138,12 @@ impl Server {
                 if let Ok(Some(list)) = db.list_ref(&key) {
                     xor_list_digest(&mut digest, &list, has_expire);
                 } else if let Ok(Some(hash)) = db.hash_ref(&key) {
-                    xor_hash_digest(&mut digest, &hash, has_expire);
+                    // Same validated-iterator rule as `digest_value`: hide
+                    // expired-but-unreclaimed fields (E1), like Valkey.
+                    let now = self.now_ms;
+                    keyspace::hash::with_hash_now(now, || {
+                        xor_hash_digest(&mut digest, &hash, has_expire)
+                    });
                 } else {
                     let value = db
                         .get_string(&key)
