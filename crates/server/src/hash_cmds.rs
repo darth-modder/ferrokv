@@ -2050,6 +2050,33 @@ mod tests {
         let _ = run;
     }
 
+    // Expired-but-unreclaimed fields are hidden with exact reply lengths
+    // (the Tcl `HRANDFIELD - returns null response when all fields are
+    // expired` failure): HGETALL/HKEYS/HVALS defer the array length instead
+    // of counting `len()`, and HRANDFIELD samples with TTL ignored so an
+    // all-expired table cannot hang the sampler.
+    #[test]
+    fn expired_fields_hidden_with_exact_lengths() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h PX 1 FIELDS 1 f v"),
+            ":1\r\n"
+        );
+        s.now_ms += 5_000;
+        assert_eq!(exec(&mut s, &mut c, "HGETALL h"), "*0\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HKEYS h"), "*0\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HVALS h"), "*0\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HTTL h FIELDS 1 f"),
+            "*1\r\n:-2\r\n"
+        );
+        assert_eq!(exec(&mut s, &mut c, "HRANDFIELD h"), "$-1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HRANDFIELD h 5"), "*0\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HRANDFIELD h -5"), "*0\r\n");
+    }
+
     // LOW-5: the HSCAN post-decrement (the loop runs `maxiterations--`
     // pages): COUNT 1 pages over a hashtable hash terminate and cover all.
     #[test]
