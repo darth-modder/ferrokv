@@ -142,8 +142,10 @@ fn hash_volatile_validate(_ht: *mut ht::Hashtable, entry: *mut c_void) -> bool {
     // port of valkey-9.1.2 t_hash.c:hashHashtableTypeValidate (the volatile
     // variant; the plain type has no `validateEntry`, i.e. IGNORE).
     // SAFETY: the table only holds live entries (vtable contract).
+    // port of valkey-9.1.2 entry.c:timestampIsExpired (`now > when`): an
+    // expiry equal to now is live.
     let expiry = unsafe { ent::entry_get_expiry(entry as *const Entry) };
-    expiry == ent::EXPIRY_NONE || expiry > hash_now()
+    expiry == ent::EXPIRY_NONE || expiry >= hash_now()
 }
 
 // The metadata slot: the volatile `vset*`, the O(1) entries-bytes counter,
@@ -959,7 +961,9 @@ impl<'a> HashRef<'a> {
                         }
                         let entry = found as *const Entry;
                         let expiry = ent::entry_get_expiry(entry);
-                        if expiry != ent::EXPIRY_NONE && expiry <= hash_now() {
+                        // port of valkey-9.1.2 entry.c:timestampIsExpired
+                        // (`now > when`): an expiry equal to now is live.
+                        if expiry != ent::EXPIRY_NONE && expiry < hash_now() {
                             continue;
                         }
                         out = Some((
@@ -2563,11 +2567,13 @@ impl<'a> HashRef<'a> {
             }
             fn cb(privdata: *mut c_void, entry: *mut c_void) {
                 // SAFETY: privdata is the live Ctx; entry is a live hash entry.
+                // port of valkey-9.1.2 entry.c:timestampIsExpired (`now >
+                // when`): an expiry equal to now is live.
                 unsafe {
                     let ctx = &mut *(privdata as *mut Ctx);
                     let e = entry as *const Entry;
                     let expiry = ent::entry_get_expiry(e);
-                    if expiry != ent::EXPIRY_NONE && expiry <= ctx.now {
+                    if expiry != ent::EXPIRY_NONE && expiry < ctx.now {
                         return;
                     }
                     ctx.out.push((

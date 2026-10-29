@@ -2313,6 +2313,30 @@ mod tests {
         assert_eq!(exec(&mut s, &mut c, "HGET s f"), "$1\r\nv\r\n");
     }
 
+    // MEDIUM #10: an expiry equal to now reads as live (C's
+    // `timestampIsExpired`: `now > when`), on every read path including
+    // HSCAN and HRANDFIELD.
+    #[test]
+    fn expiry_equal_to_now_reads_as_live() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 100 FIELDS 1 f v"), ":1\r\n");
+        s.now_ms += 100;
+        assert_eq!(exec(&mut s, &mut c, "HGET h f"), "$1\r\nv\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HEXISTS h f"), ":1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HTTL h FIELDS 1 f"), "*1\r\n:0\r\n");
+        assert!(
+            exec(&mut s, &mut c, "HSCAN h 0").contains("$1\r\nf\r\n"),
+            "HSCAN hides an expiry equal to now"
+        );
+        assert_eq!(exec(&mut s, &mut c, "HRANDFIELD h"), "$1\r\nf\r\n");
+        // One millisecond later the field is expired everywhere.
+        s.now_ms += 1;
+        assert_eq!(exec(&mut s, &mut c, "HGET h f"), "$-1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HRANDFIELD h"), "$-1\r\n");
+    }
+
     // LOW-5: the HDEL→DEL notify order (P1-2b fix1-3 changed the code; this
     // pins `hdel` before `del`).
     #[test]
