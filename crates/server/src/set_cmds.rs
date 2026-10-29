@@ -1273,7 +1273,7 @@ mod tests {
             b"$8\r\nlistpack\r\n"
         );
         // SMEMBERS shows all four.
-        let mut got = run(&mut s, &mut c, &[b"SMEMBERS", b"i"]);
+        let got = run(&mut s, &mut c, &[b"SMEMBERS", b"i"]);
         assert!(got.starts_with(b"*4\r\n"), "{got:?}");
         // Strings start a listpack.
         assert_eq!(
@@ -1297,7 +1297,6 @@ mod tests {
         s.store.db(0).unwrap().set(b"str", b"v", None);
         assert_eq!(run(&mut s, &mut c, &[b"SADD", b"str", b"v"]), wrong());
         assert_eq!(run(&mut s, &mut c, &[b"SADD", b"only"]), arity("sadd"));
-        let _ = got;
     }
 
     #[test]

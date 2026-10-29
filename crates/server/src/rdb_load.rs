@@ -1078,6 +1078,20 @@ mod tests {
         run(server, &mut c, &[b"HSET", b"h", b"f", b"v"]);
     }
 
+    /// SADDs small sets of every encoding and DUMPs them (valid type 2/11/20
+    /// payload baselines).
+    fn run_for_set_dump(server: &mut Server) {
+        use crate::notify::tests::{client, run};
+        let mut c = client();
+        // Intset (type 11): integers only.
+        run(server, &mut c, &[b"SADD", b"si", b"3", b"1", b"2"]);
+        // Listpack (type 20): strings.
+        run(server, &mut c, &[b"SADD", b"sl", b"b", b"a"]);
+        // Hashtable (type 2): over the listpack value limit.
+        let big = vec![b'x'; 65];
+        run(server, &mut c, &[b"SADD", b"sh", b"a", &big]);
+    }
+
     /// The DUMP payload body of `key` (bulk framing stripped).
     fn dumped_payload(server: &mut Server, key: &[u8]) -> Vec<u8> {
         use crate::notify::tests::{client, run};
@@ -1095,9 +1109,88 @@ mod tests {
         reply[end + 2..end + 2 + len].to_vec()
     }
 
+    // port of the E5 hostile-RDB gate, set arms: corruptions of types 2, 11
+    // and 20 never panic and never read out of bounds — only clean errors
+    // (duplicate members, bad intset/listpack blobs, truncation).
     #[test]
-    fn loads_strings_expires_databases_and_checks_the_crc() {
-        let future = unix_ms() + 100_000;
+    fn hostile_set_payloads_never_panic() {
+        // Valid baselines: a hand-encoded type 2, and DUMPED intset (11) and
+        // listpack (20) sets from live keys.
+        let mut s2 = vec![TYPE_SET];
+        rdb_length(&mut s2, 2);
+        for m in [b"a".as_slice(), b"b".as_slice()] {
+            rdb_raw_string(&mut s2, m);
+        }
+        let mut live = Server::new();
+        run_for_set_dump(&mut live);
+        let s11 = dumped_payload(&mut live, b"si");
+        let s20 = dumped_payload(&mut live, b"sl");
+        let sh = dumped_payload(&mut live, b"sh");
+        assert_eq!(s11[0], TYPE_SET_INTSET);
+        assert_eq!(s20[0], TYPE_SET_LISTPACK);
+        assert_eq!(sh[0], TYPE_SET);
+        for valid in [&s2, &s11, &s20, &sh] {
+            assert!(
+                load_dump_object(valid).is_ok(),
+                "baseline type {} loads",
+                valid[0]
+            );
+        }
+        // Deterministic mutations: truncation, flips, insertions.
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for valid in [&s2, &s11, &s20, &sh] {
+            for _ in 0..200 {
+                let mut payload = valid.clone();
+                match next() % 3 {
+                    0 => payload.truncate((next() as usize) % (payload.len() + 1)),
+                    1 => {
+                        for _ in 0..1 + next() % 3 {
+                            if payload.is_empty() {
+                                break;
+                            }
+                            let at = (next() as usize) % payload.len();
+                            payload[at] ^= 1 << ((next() % 8) as u8);
+                        }
+                    }
+                    _ => {
+                        let at = (next() as usize) % (payload.len() + 1);
+                        payload.insert(at, (next() & 0xff) as u8);
+                    }
+                }
+                // No panic, no OOB: any `Err` is a clean load failure.
+                let _ = load_dump_object(&payload);
+            }
+        }
+        // Targeted corruptions: duplicate members, bad intset header, dup
+        // listpack members, empty intset blob.
+        let mut dup = vec![TYPE_SET];
+        rdb_length(&mut dup, 2);
+        for _ in 0..2 {
+            rdb_raw_string(&mut dup, b"same");
+        }
+        assert!(load_dump_object(&dup).is_err());
+        let bad_enc = [TYPE_SET_INTSET, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+        assert!(load_dump_object(&bad_enc).is_err());
+        let empty_is = [TYPE_SET_INTSET, 2, 0, 0, 0, 0, 0, 0, 0];
+        assert!(load_dump_object(&empty_is).is_err());
+        // An empty listpack is an empty key, not an error (`lpNew(0)` is
+        // 7 bytes: u32 total 7, u16 count 0, 0xFF).
+        let mut empty_lp = vec![TYPE_SET_LISTPACK];
+        rdb_raw_string(&mut empty_lp, &[7, 0, 0, 0, 0, 0, 0xFF]);
+        assert!(matches!(
+            load_dump_object(&empty_lp),
+            Ok(Loaded::Skip)
+        ));
+    }
+
+    #[test]
+    fn loads_strings_expires_databases_and_checks_the_crc() {        let future = unix_ms() + 100_000;
         let bytes = rdb(&[
             (0, None, b"a", b"1"),
             (0, Some(future), b"b", b"hello"),
