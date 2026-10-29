@@ -1266,6 +1266,8 @@ impl Server {
         if expired > 0 {
             // port of valkey-9.1.2 t_hash.c:hexpireGenericCommand (expired):
             // the command propagates as HDEL, with one `hexpired` event.
+            // Each ASAP field counts `stat_expiredfields` (t_hash.c:1952).
+            self.expired_fields += expired;
             self.propagate_fields_deletion(&a[1], &expired_names);
             self.notify_keyspace_event(HEXPIRED_HASH, &a[1], db);
         } else if updated > 0 {
@@ -1973,6 +1975,93 @@ mod tests {
         );
         // Incompatible flags are rejected like C.
         assert!(exec(&mut s, &mut c, "HEXPIRE h 5 NX XX FIELDS 1 g").starts_with("-ERR NX and XX"));
+    }
+
+    // NEW-1: HEXPIRE/HPEXPIRE/HEXPIREAT/HPEXPIREAT with a past time (ASAP)
+    // counts `stat_expiredfields` per field (t_hash.c:1952).
+    #[test]
+    fn hexpire_asap_counts_expired_fields() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        assert_eq!(exec(&mut s, &mut c, "HSET h a 1"), ":1\r\n");
+        let before = s.expired_fields;
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 0 FIELDS 1 a"),
+            "*1\r\n:2\r\n"
+        );
+        assert_eq!(s.expired_fields, before + 1);
+        let info = String::from_utf8_lossy(&s.info(false, &[b"INFO".to_vec()])).into_owned();
+        assert!(info.contains("\r\nexpired_fields:1\r\n"), "{info}");
+        // N ASAP fields count N.
+        assert_eq!(exec(&mut s, &mut c, "HSET m a 1 b 2 c 3"), ":3\r\n");
+        let before = s.expired_fields;
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE m 0 FIELDS 3 a b c"),
+            "*3\r\n:2\r\n:2\r\n:2\r\n"
+        );
+        assert_eq!(s.expired_fields, before + 3);
+        // The other three spellings count too.
+        assert_eq!(exec(&mut s, &mut c, "HSET v a 1 b 1 c 1 d 1"), ":4\r\n");
+        let before = s.expired_fields;
+        assert_eq!(
+            exec(&mut s, &mut c, "HPEXPIRE v 0 FIELDS 1 a"),
+            "*1\r\n:2\r\n"
+        );
+        assert_eq!(s.expired_fields, before + 1);
+        let before = s.expired_fields;
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIREAT v 1 FIELDS 1 b"),
+            "*1\r\n:2\r\n"
+        );
+        assert_eq!(s.expired_fields, before + 1);
+        let before = s.expired_fields;
+        assert_eq!(
+            exec(&mut s, &mut c, "HPEXPIREAT v 1 FIELDS 1 c"),
+            "*1\r\n:2\r\n"
+        );
+        assert_eq!(s.expired_fields, before + 1);
+        // A future expiry counts nothing.
+        let before = s.expired_fields;
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE v 100 FIELDS 1 d"),
+            "*1\r\n:1\r\n"
+        );
+        assert_eq!(s.expired_fields, before);
+    }
+
+    // NEW-1: the HSETEX past-expiry path counts `stat_expiredfields` per
+    // field, like the HEXPIRE ASAP path above.
+    #[test]
+    fn hsetex_past_expiry_counts_expired_fields() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        assert_eq!(exec(&mut s, &mut c, "HSET h a 1 b 2"), ":2\r\n");
+        let before = s.expired_fields;
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h PX 0 FIELDS 2 a b v w"),
+            ":1\r\n"
+        );
+        assert_eq!(s.expired_fields, before + 2);
+        assert_eq!(exec(&mut s, &mut c, "HEXISTS h a"), ":0\r\n");
+    }
+
+    // NEW-1: HGETEX with a past expiry counts `stat_expiredfields` per
+    // deleted field.
+    #[test]
+    fn hgetex_past_expiry_counts_expired_fields() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        assert_eq!(exec(&mut s, &mut c, "HSET h a 1 b 2"), ":2\r\n");
+        let before = s.expired_fields;
+        assert_eq!(
+            exec(&mut s, &mut c, "HGETEX h EX 0 FIELDS 2 a b"),
+            "*2\r\n$1\r\n1\r\n$1\r\n2\r\n"
+        );
+        assert_eq!(s.expired_fields, before + 2);
+        assert_eq!(exec(&mut s, &mut c, "HEXISTS h a"), ":0\r\n");
     }
 
     // port of valkey-9.1.2 expire.c:activeExpireCycleJob (FIELDS) +
