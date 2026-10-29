@@ -2395,6 +2395,36 @@ mod tests {
         );
     }
 
+    // NEW-2: the FIELDS job holds `db->expiry[FIELDS].cursor` when a key
+    // reclaimed exactly the per-key budget (expire.c:173,343-344), so the
+    // same region is revisited instead of rotating past leftover fields.
+    #[test]
+    fn active_expiry_holds_cursor_on_full_batch() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        // One hash with a hundred fields expiring together, tracked first.
+        let mut line = String::from("HSETEX big PX 1000 FIELDS 100");
+        for i in 0..100 {
+            line.push_str(&format!(" f{i} v"));
+        }
+        assert_eq!(exec(&mut s, &mut c, &line), ":1\r\n");
+        for i in 0..20 {
+            let line = format!("HSETEX h{i} PX 1000000 FIELDS 1 f v");
+            assert_eq!(exec(&mut s, &mut c, &line), ":1\r\n");
+        }
+        s.now_ms += 2_000;
+        s.expire_cycle(true);
+        // Exactly the per-key budget (80) reclaimed: the cursor holds.
+        assert_eq!(exec(&mut s, &mut c, "HLEN big"), ":20\r\n");
+        assert_eq!(s.expire_fields_cursors[0], 0);
+        s.expire_cycle(true);
+        // The remainder drains on revisit, then the cursor advances.
+        assert_eq!(exec(&mut s, &mut c, "HLEN big"), ":0\r\n");
+        assert_eq!(s.expire_fields_cursors[0], 20);
+        assert_eq!(s.expired_fields, 100);
+    }
+
     // MEDIUM #7: HSETEX NX/XX/FNX/FXX respect key-level expiry (C's
     // `lookupKeyWrite` expires the key first): XX fails and NX proceeds on
     // a due key, and a due non-hash key reads as missing, not WRONGTYPE.

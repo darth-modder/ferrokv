@@ -564,15 +564,21 @@ impl Server {
                 self.expire_time_limit_exit = true;
                 break;
             }
+            let cursor_before = self.expire_fields_cursors[db_index];
             let (keys, next) = self
                 .store
                 .db(db_index as u32)
                 .expect("database index")
-                .sample_volatile_keys(self.expire_fields_cursors[db_index], KEYS_PER_LOOP);
+                .sample_volatile_keys(cursor_before, KEYS_PER_LOOP);
             self.expire_fields_cursors[db_index] = next;
             if keys.is_empty() {
                 continue;
             }
+            // port of valkey-9.1.2 expire.c:activeExpireCycleJob
+            // (`has_more_expired_entries`, expire.c:173,343-344): a key that
+            // reclaimed exactly the per-key budget may hold more expired
+            // fields, so the cursor holds instead of advancing past it.
+            let mut has_more = false;
             for key in keys {
                 if started.elapsed() >= *budget {
                     self.expire_time_limit_exit = true;
@@ -615,6 +621,7 @@ impl Server {
                 // stale ratio stays a fraction.
                 expired_total += 1;
                 self.expired_fields += names.len() as u64;
+                has_more |= names.len() == MAX_ENTRIES;
                 self.store
                     .db(db_index as u32)
                     .expect("database index")
@@ -635,6 +642,9 @@ impl Server {
                 }
                 self.signal_modified_key(db_index as u32, &key);
                 self.finish_execution_unit();
+            }
+            if has_more {
+                self.expire_fields_cursors[db_index] = cursor_before;
             }
         }
         (sampled, expired_total)
