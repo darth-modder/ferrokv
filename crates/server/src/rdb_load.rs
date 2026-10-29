@@ -191,7 +191,7 @@ impl<R: Read> Input<R> {
 /// types add their arms here (listpack, quicklist, intset, hashtable, skiplist loaders).
 /// `now_ms` is the load time: HASH_2 fields already expired relative to it are
 /// skipped (a primary skips `itemexpiry < now`, like rdb.c). 0 keeps everything
-/// (used by DUMP-payload probes that only validate).
+/// (used by RESTORE and by DUMP-payload probes that only validate).
 // port of valkey-9.1.2 rdb.c:rdbLoadObject
 fn load_object<R: Read>(code: u8, input: &mut Input<R>, now_ms: i64) -> Result<Loaded, LoadError> {
     match code {

@@ -462,7 +462,14 @@ impl Db {
             // Gone, string, listpack, non-hash, or a detached shell: O(1)
             // return. Debug-only leak check (size-gated like
             // `debug_check_expires`, so the large-index test stays fast).
+            // It is still a linear scan, so it bumps the scan counter: any
+            // reintroduced hot-path scan must do the same, or the HIGH 1
+            // regression test stays tautological.
             if cfg!(debug_assertions) && self.volatile_keys.len() <= 1024 {
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    self.volatile_scans += 1;
+                }
                 debug_assert!(
                     self.volatile_keys.iter().all(|k| k.as_bytes() != key),
                     "volatile index leaked a dead key"
@@ -524,7 +531,8 @@ impl Db {
         self.volatile_keys.len()
     }
     /// Whether `key` is tracked in the volatile index (test/debug helper;
-    /// the write paths use the table metadata directly).
+    /// the write paths use the table metadata directly). It scans, but it is
+    /// not a hot-path scan, so it does not bump `volatile_scans`.
     pub fn has_volatile(&self, key: &[u8]) -> bool {
         self.volatile_keys.iter().any(|k| k.as_bytes() == key)
     }
