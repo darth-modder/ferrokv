@@ -275,9 +275,11 @@ impl Server {
             return arity(n);
         }
         // port of valkey-9.1.2 t_set.c:smoveCommand (`srcset == dstset`): the
-        // same key in the same DB is a no-op answering membership.
+        // same key in the same DB is a no-op answering membership. Both
+        // lookups are `lookupKeyWrite`, which moves no hit/miss counters, so
+        // the stats stay off here (only the LRU word is refreshed).
         if a[1] == a[2] {
-            return match self.set_read(db, &a[1], true, true, |s| s.contains(&a[3])) {
+            return match self.set_read(db, &a[1], true, false, |s| s.contains(&a[3])) {
                 Err(()) => wrong(),
                 Ok(None) => integer(0),
                 Ok(Some(true)) => integer(1),
