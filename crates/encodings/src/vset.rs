@@ -357,11 +357,7 @@ fn insert_rax(rax: &mut BTreeMap<Mstime, Bucket>, get: GetExpiry, entry: *mut c_
 /// like C; a bucket spanning a larger window than needed moves to its true
 /// max window, otherwise the 16 ms split point divides it in two. Returns
 /// true when the map changed and the caller must retry the insert.
-fn split_rax_bucket(
-    rax: &mut BTreeMap<Mstime, Bucket>,
-    bts: Mstime,
-    get: GetExpiry,
-) -> bool {
+fn split_rax_bucket(rax: &mut BTreeMap<Mstime, Bucket>, bts: Mstime, get: GetExpiry) -> bool {
     let Some(Bucket::Vec(mut v)) = rax.remove(&bts) else {
         return false;
     };
@@ -664,10 +660,7 @@ unsafe fn shrink_rax(slot: *mut *mut c_void, get: GetExpiry) {
                 return;
             }
             let (_, bucket) = rax.iter().next().expect("len 1 map has a bucket");
-            match bucket {
-                Bucket::Vec(v) if v.len() < VECTOR_MAX => true,
-                _ => false,
-            }
+            matches!(bucket, Bucket::Vec(v) if v.len() < VECTOR_MAX)
         };
         if !collapse {
             return;
@@ -774,8 +767,7 @@ pub unsafe fn vset_remove_expired(
             // remaining budget expires, oldest first (the vector is sorted).
             let budget = max_count.saturating_sub(out.len());
             let mut n = 0usize;
-            while n < v.len() && n < budget && expiry_of(get, v[n] as *const c_void) <= now
-            {
+            while n < v.len() && n < budget && expiry_of(get, v[n] as *const c_void) <= now {
                 n += 1;
             }
             for &e in v.iter().take(n) {
@@ -1111,8 +1103,7 @@ mod tests {
             let slot_p: *mut *mut c_void = &mut slot;
             // Same expiry: unsplittable, so the 128th insert converts the
             // full vector into a pointer set (C's HT tier).
-            let mut boxes: Vec<Box<[u64; 2]>> =
-                (0..128).map(|_| box_expiry(50_000)).collect();
+            let mut boxes: Vec<Box<[u64; 2]>> = (0..128).map(|_| box_expiry(50_000)).collect();
             let mut ptrs: Vec<*mut c_void> = Vec::new();
             for b in &mut boxes {
                 let p = entry_ptr(b);
@@ -1177,7 +1168,10 @@ mod tests {
             }
             assert_eq!(tier_of(slot as *const c_void), Tier::Vector);
             let mut out = Vec::new();
-            assert_eq!(vset_remove_expired(slot_p, get, i64::MAX, 10_000, &mut out), 65);
+            assert_eq!(
+                vset_remove_expired(slot_p, get, i64::MAX, 10_000, &mut out),
+                65
+            );
             assert_eq!(out.len(), 65);
             for &p in &ptrs[..65] {
                 assert!(out.contains(&p), "survivor lost in RAX->VECTOR");

@@ -164,7 +164,12 @@ fn both() -> Option<(Proc, Proc)> {
 
 fn assert_same(ferro: &Proc, real: &Proc, args: &[&str]) {
     let (f, r) = (ferro.text(args), real.text(args));
-    assert_eq!(f, r, "parity for {}: ferro={f:?} valkey={r:?}", args.join(" "));
+    assert_eq!(
+        f,
+        r,
+        "parity for {}: ferro={f:?} valkey={r:?}",
+        args.join(" ")
+    );
 }
 
 /// HPERSIST and the HEXPIRE family return -2 for a lazy-expired field and
@@ -176,7 +181,11 @@ fn lazy_expired_fields_are_missing_on_both() {
         return;
     };
     for p in [&ferro, &real] {
-        assert_eq!(p.text(&["HSETEX", "h", "PX", "50", "FIELDS", "1", "f", "v"]).trim(), ":1");
+        assert_eq!(
+            p.text(&["HSETEX", "h", "PX", "50", "FIELDS", "1", "f", "v"])
+                .trim(),
+            ":1"
+        );
     }
     // Definitely expired on both clocks before any read.
     std::thread::sleep(Duration::from_millis(300));
@@ -192,7 +201,10 @@ fn lazy_expired_fields_are_missing_on_both() {
     ] {
         assert_same(&ferro, &real, &args);
     }
-    assert_eq!(ferro.text(&["HPERSIST", "h", "FIELDS", "1", "f"]).trim(), "*1\r\n:-2");
+    assert_eq!(
+        ferro.text(&["HPERSIST", "h", "FIELDS", "1", "f"]).trim(),
+        "*1\r\n:-2"
+    );
     assert_eq!(ferro.text(&["HDEL", "h", "f"]).trim(), ":0");
 }
 
@@ -205,7 +217,11 @@ fn hincrby_keeps_live_ttl_on_both() {
     };
     for p in [&ferro, &real] {
         assert_eq!(p.text(&["HSET", "h", "f", "1"]).trim(), ":1");
-        assert_eq!(p.text(&["HEXPIRE", "h", "100000", "FIELDS", "1", "f"]).trim(), "*1\r\n:1");
+        assert_eq!(
+            p.text(&["HEXPIRE", "h", "100000", "FIELDS", "1", "f"])
+                .trim(),
+            "*1\r\n:1"
+        );
     }
     assert_same(&ferro, &real, &["HINCRBY", "h", "f", "1"]);
     assert_same(&ferro, &real, &["HINCRBYFLOAT", "h", "f", "1.5"]);

@@ -5364,10 +5364,7 @@ mod lazy_expiry_tests {
         let mut server = Server::new();
         server.now_ms = 1_000_000;
         let usage = |server: &mut Server| -> i64 {
-            let reply = server.memory(
-                0,
-                &args(&[b"MEMORY", b"USAGE", b"h", b"SAMPLES", b"0"]),
-            );
+            let reply = server.memory(0, &args(&[b"MEMORY", b"USAGE", b"h", b"SAMPLES", b"0"]));
             assert!(reply.starts_with(b":") && reply.ends_with(b"\r\n"));
             std::str::from_utf8(&reply[1..reply.len() - 2])
                 .unwrap()
@@ -5376,7 +5373,16 @@ mod lazy_expiry_tests {
         };
         server.hash_setex(
             0,
-            &args(&[b"HSETEX", b"h", b"PX", b"100000000", b"FIELDS", b"1", b"a", b"v"]),
+            &args(&[
+                b"HSETEX",
+                b"h",
+                b"PX",
+                b"100000000",
+                b"FIELDS",
+                b"1",
+                b"a",
+                b"v",
+            ]),
         );
         server.hash_setex(
             0,

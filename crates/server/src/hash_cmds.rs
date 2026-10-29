@@ -597,12 +597,7 @@ impl Server {
                 } else if volatile_before {
                     let value = new.to_string().into_bytes();
                     self.hash_changed(db, &a[1], &[HINCRBY], 1, || {
-                        vec![
-                            b"HSET".to_vec(),
-                            a[1].clone(),
-                            a[2].clone(),
-                            value,
-                        ]
+                        vec![b"HSET".to_vec(), a[1].clone(), a[2].clone(), value]
                     });
                 } else {
                     self.hash_changed(db, &a[1], &[HINCRBY], 1, || a.to_vec());
@@ -652,7 +647,12 @@ impl Server {
             }
             let text = format_long_double(new);
             let out = w.set(&a[2], text.as_bytes(), expiry, false);
-            Ok(Some((text, out.expired_overwritten, w.has_volatile(), expiry)))
+            Ok(Some((
+                text,
+                out.expired_overwritten,
+                w.has_volatile(),
+                expiry,
+            )))
         });
         match updated {
             Err(()) => wrong(),
@@ -2183,23 +2183,26 @@ mod tests {
         assert_eq!(keyevents(&s), vec!["hexpired:h", "del:h"]);
         // HSETEX in the past: `hset`, `hexpire`, `hexpired`, then `del`.
         s.published.clear();
-        assert_eq!(
-            exec(&mut s, &mut c, "HSETEX h EX 0 FIELDS 1 f v"),
-            ":1\r\n"
-        );
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h EX 0 FIELDS 1 f v"), ":1\r\n");
         assert_eq!(
             keyevents(&s),
             vec!["hset:h", "hexpire:h", "hexpired:h", "del:h"]
         );
         // HSET overwriting a lazy-expired field: one `hexpired`, then `hset`.
-        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 100 FIELDS 1 f v"), ":1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h PX 100 FIELDS 1 f v"),
+            ":1\r\n"
+        );
         s.now_ms += 200;
         s.published.clear();
         assert_eq!(exec(&mut s, &mut c, "HSET h f v2"), ":1\r\n");
         assert_eq!(keyevents(&s), vec!["hexpired:h", "hset:h"]);
         // HSETEX KEEPTTL overwriting a lazy-expired field: still exactly one
         // `hexpired`, then `hset`.
-        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 100 FIELDS 1 f v"), ":1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h PX 100 FIELDS 1 f v"),
+            ":1\r\n"
+        );
         s.now_ms += 200;
         s.published.clear();
         assert_eq!(
@@ -2227,7 +2230,10 @@ mod tests {
         );
         assert_eq!(keyevents(&s), vec!["hpersist:h"]);
         // HDEL on a live field: `hdel`. HDEL on a lazy-expired field: nothing.
-        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 100 FIELDS 1 e v"), ":1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h PX 100 FIELDS 1 e v"),
+            ":1\r\n"
+        );
         s.now_ms += 200;
         s.published.clear();
         assert_eq!(exec(&mut s, &mut c, "HDEL h e"), ":0\r\n");
@@ -2321,7 +2327,10 @@ mod tests {
         let mut s = Server::new();
         let mut c = client();
         s.now_ms = 1_000_000;
-        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 100 FIELDS 1 f v"), ":1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h PX 100 FIELDS 1 f v"),
+            ":1\r\n"
+        );
         s.now_ms += 100;
         assert_eq!(exec(&mut s, &mut c, "HGET h f"), "$1\r\nv\r\n");
         assert_eq!(exec(&mut s, &mut c, "HEXISTS h f"), ":1\r\n");
@@ -2404,7 +2413,10 @@ mod tests {
         let mut s = Server::new();
         let mut c = client();
         s.now_ms = 1_000_000;
-        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 10 FIELDS 1 f v"), ":1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h PX 10 FIELDS 1 f v"),
+            ":1\r\n"
+        );
         s.now_ms += 20;
         let before = s.expired_fields;
         // HPERSIST: -2, no resurrection.
@@ -2427,11 +2439,20 @@ mod tests {
         // HDEL: 0, no expiry accounting.
         assert_eq!(exec(&mut s, &mut c, "HDEL h f"), ":0\r\n");
         assert_eq!(s.expired_fields, before);
-        assert_eq!(exec(&mut s, &mut c, "HGETDEL h FIELDS 1 f"), "*1\r\n$-1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HGETDEL h FIELDS 1 f"),
+            "*1\r\n$-1\r\n"
+        );
         assert_eq!(s.expired_fields, before);
         // A live field still works through the same commands.
-        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 100000 FIELDS 1 g w"), ":1\r\n");
-        assert_eq!(exec(&mut s, &mut c, "HPERSIST h FIELDS 1 g"), "*1\r\n:1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h PX 100000 FIELDS 1 g w"),
+            ":1\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HPERSIST h FIELDS 1 g"),
+            "*1\r\n:1\r\n"
+        );
         assert_eq!(
             exec(&mut s, &mut c, "HEXPIRE h 100 FIELDS 1 g"),
             "*1\r\n:1\r\n"
@@ -2477,7 +2498,10 @@ mod tests {
         assert_eq!(last[0], b"HINCRBY".to_vec());
         // HINCRBYFLOAT keeps the TTL too and always rewrites the command.
         s.propagated.clear();
-        assert_eq!(exec(&mut s, &mut c, "HINCRBYFLOAT h f 1.5"), "$3\r\n3.5\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HINCRBYFLOAT h f 1.5"),
+            "$3\r\n3.5\r\n"
+        );
         let ttl: i64 = exec(&mut s, &mut c, "HPTTL h FIELDS 1 f")
             .trim_start_matches("*1\r\n:")
             .trim_end_matches("\r\n")
@@ -2487,7 +2511,10 @@ mod tests {
         let last = s.propagated.last().expect("propagated command");
         assert_eq!(last[0], b"HSETEX".to_vec());
         // An expired field restarts from zero with no TTL (C's read misses).
-        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 10 FIELDS 1 e 1"), ":1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h PX 10 FIELDS 1 e 1"),
+            ":1\r\n"
+        );
         s.now_ms += 20;
         assert_eq!(exec(&mut s, &mut c, "HINCRBY h e 1"), ":1\r\n");
         assert_eq!(exec(&mut s, &mut c, "HPTTL h FIELDS 1 e"), "*1\r\n:-1\r\n");
