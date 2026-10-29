@@ -899,3 +899,120 @@ unit/hashexpire	1	HINCRBY - on expired field
 unit/hashexpire	1	HINCRBYFLOAT - on expired field
 unit/hashexpire	1	HDEL - expired field is removed without triggering expiry logic
 unit/hashexpire	1	expired_fields metric increments by one when single hash field expires
+unit/type/set	1	SADD, SCARD, SISMEMBER, SMISMEMBER, SMEMBERS basics - listpack
+unit/type/set	1	SADD, SCARD, SISMEMBER, SMISMEMBER, SMEMBERS basics - hashtable
+unit/type/set	1	SADD, SCARD, SISMEMBER, SMISMEMBER, SMEMBERS basics - intset
+unit/type/set	1	SMISMEMBER SMEMBERS SCARD against non set
+unit/type/set	1	SMISMEMBER SMEMBERS SCARD against non existing key
+unit/type/set	1	SADD against non set
+unit/type/set	1	SADD a non-integer against a small intset
+unit/type/set	1	SADD a non-integer against a large intset
+unit/type/set	1	SADD an integer larger than 64 bits
+unit/type/set	1	SADD an integer larger than 64 bits to a large intset
+unit/type/set	1	SADD overflows the maximum allowed integers in an intset - single
+unit/type/set	1	SADD overflows the maximum allowed elements in a listpack - single
+unit/type/set	1	SADD overflows the maximum allowed integers in an intset - multiple
+unit/type/set	1	SADD overflows the maximum allowed elements in a listpack - multiple
+unit/type/set	1	SADD overflows the maximum allowed integers in an intset - single_multiple
+unit/type/set	1	SADD overflows the maximum allowed elements in a listpack - single_multiple
+unit/type/set	1	Variadic SADD
+unit/type/set	1	Set encoding after DEBUG RELOAD
+unit/type/set	1	SREM basics - $type
+unit/type/set	2	SREM basics - $type
+unit/type/set	1	SREM basics - intset
+unit/type/set	1	SREM with multiple arguments
+unit/type/set	1	SREM variadic version with more args needed to destroy the key
+unit/type/set	1	SINTERCARD with illegal arguments
+unit/type/set	1	SINTERCARD against non-set should throw error
+unit/type/set	1	SINTERCARD against non-existing key
+unit/type/set	1	Generated sets must be encoded correctly - regular
+unit/type/set	1	SINTER with two sets - regular
+unit/type/set	1	SINTERCARD with two sets - regular
+unit/type/set	1	SINTERSTORE with two sets - regular
+unit/type/set	1	SINTERSTORE with two sets, after a DEBUG RELOAD - regular
+unit/type/set	1	SUNION with two sets - regular
+unit/type/set	1	SUNIONSTORE with two sets - regular
+unit/type/set	1	SINTER against three sets - regular
+unit/type/set	1	SINTERCARD against three sets - regular
+unit/type/set	1	SINTERSTORE with three sets - regular
+unit/type/set	1	SUNION with non existing keys - regular
+unit/type/set	1	SDIFF with two sets - regular
+unit/type/set	1	SDIFF with three sets - regular
+unit/type/set	1	SDIFFSTORE with three sets - regular
+unit/type/set	1	SINTER/SUNION/SDIFF with three same sets - regular
+unit/type/set	1	Generated sets must be encoded correctly - intset
+unit/type/set	1	SINTER with two sets - intset
+unit/type/set	1	SINTERCARD with two sets - intset
+unit/type/set	1	SINTERSTORE with two sets - intset
+unit/type/set	1	SINTERSTORE with two sets, after a DEBUG RELOAD - intset
+unit/type/set	1	SUNION with two sets - intset
+unit/type/set	1	SUNIONSTORE with two sets - intset
+unit/type/set	1	SINTER against three sets - intset
+unit/type/set	1	SINTERCARD against three sets - intset
+unit/type/set	1	SINTERSTORE with three sets - intset
+unit/type/set	1	SUNION with non existing keys - intset
+unit/type/set	1	SDIFF with two sets - intset
+unit/type/set	1	SDIFF with three sets - intset
+unit/type/set	1	SDIFFSTORE with three sets - intset
+unit/type/set	1	SINTER/SUNION/SDIFF with three same sets - intset
+unit/type/set	1	SINTERSTORE with two listpack sets where result is intset
+unit/type/set	1	SINTERSTORE with two hashtable sets where result is intset
+unit/type/set	1	SUNION hashtable and listpack
+unit/type/set	1	SDIFF with first set empty
+unit/type/set	1	SDIFF with same set two times
+unit/type/set	1	SDIFF fuzzing
+unit/type/set	1	SDIFF against non-set should throw error
+unit/type/set	1	SDIFF should handle non existing key as empty
+unit/type/set	1	SDIFFSTORE against non-set should throw error
+unit/type/set	1	SDIFFSTORE should handle non existing key as empty
+unit/type/set	1	SINTER against non-set should throw error
+unit/type/set	1	SINTER should handle non existing key as empty
+unit/type/set	1	SINTER with same integer elements but different encoding
+unit/type/set	1	SINTERSTORE against non-set should throw error
+unit/type/set	1	SINTERSTORE against non existing keys should delete dstkey
+unit/type/set	1	SUNION against non-set should throw error
+unit/type/set	1	SUNION should handle non existing key as empty
+unit/type/set	1	SUNIONSTORE against non-set should throw error
+unit/type/set	1	SUNIONSTORE should handle non existing key as empty
+unit/type/set	1	SUNIONSTORE against non existing keys should delete dstkey
+unit/type/set	1	SPOP basics - listpack
+unit/type/set	1	SPOP with <count>=1 - listpack
+unit/type/set	1	SRANDMEMBER - listpack
+unit/type/set	1	SPOP basics - intset
+unit/type/set	1	SPOP with <count>=1 - intset
+unit/type/set	1	SRANDMEMBER - intset
+unit/type/set	1	SPOP integer from listpack set
+unit/type/set	1	SPOP with <count> - listpack
+unit/type/set	1	SPOP with <count> - intset
+unit/type/set	1	SPOP with <count> - hashtable
+unit/type/set	1	SPOP using integers, testing Knuth's and Floyd's algorithm
+unit/type/set	1	SPOP using integers with Knuth's algorithm
+unit/type/set	1	SPOP new implementation: code path #1 intset
+unit/type/set	1	SPOP new implementation: code path #2 intset
+unit/type/set	1	SPOP new implementation: code path #3 intset
+unit/type/set	1	SPOP new implementation: code path #1 listpack
+unit/type/set	1	SPOP new implementation: code path #2 listpack
+unit/type/set	1	SPOP new implementation: code path #3 listpack
+unit/type/set	1	SPOP new implementation: code path #1 propagate as DEL or UNLINK
+unit/type/set	1	SRANDMEMBER count of 0 is handled correctly
+unit/type/set	1	SRANDMEMBER with <count> against non existing key
+unit/type/set	1	SRANDMEMBER count overflow
+unit/type/set	1	SRANDMEMBER count of 0 is handled correctly - emptyarray
+unit/type/set	1	SRANDMEMBER with <count> against non existing key - emptyarray
+unit/type/set	1	SRANDMEMBER with <count> - listpack
+unit/type/set	1	SRANDMEMBER with <count> - intset
+unit/type/set	1	SRANDMEMBER with <count> - hashtable
+unit/type/set	1	SRANDMEMBER histogram distribution - listpack
+unit/type/set	1	SRANDMEMBER histogram distribution - intset
+unit/type/set	1	SRANDMEMBER histogram distribution - hashtable
+unit/type/set	1	SMOVE basics - from regular set to intset
+unit/type/set	1	SMOVE basics - from intset to regular set
+unit/type/set	1	SMOVE non existing key
+unit/type/set	1	SMOVE non existing src set
+unit/type/set	1	SMOVE from regular set to non existing destination set
+unit/type/set	1	SMOVE from intset to non existing destination set
+unit/type/set	1	SMOVE wrong src key type
+unit/type/set	1	SMOVE wrong dst key type
+unit/type/set	1	SMOVE with identical source and destination
+unit/type/set	1	SMOVE only notify dstset when the addition is successful
+unit/type/set	1	intsets implementation stress testing
