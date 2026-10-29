@@ -248,13 +248,47 @@ def hscan_all(conn, args):
     raise ValueError("HSCAN never ended")
 
 
+def sscan_all(conn, args):
+    """All members of a set, following SSCAN cursors to 0 (like hscan_all).
+    Returns the set of members; duplicates across pages collapse."""
+    key = args[0]
+    cursor = args[1] if len(args) > 1 else b"0"
+    opts = args[2:]
+    seen, out = set(), set()
+    for _ in range(10000):
+        r = conn.call([b"SSCAN", key, cursor, *opts])
+        if r[0] != b"*" or r[1] is None or len(r[1]) != 2:
+            raise ValueError("malformed SSCAN response")
+        cur, page = r[1]
+        if cur[0] not in (b"$", b"+") or cur[1] is None or not cur[1].isdigit():
+            raise ValueError("malformed SSCAN cursor")
+        c = int(cur[1])
+        if page[0] != b"*" or page[1] is None:
+            raise ValueError("malformed SSCAN page")
+        for item in page[1]:
+            if item[0] != b"$" or item[1] is None:
+                raise ValueError("malformed SSCAN member")
+            out.add(atom(item))
+        if c == 0:
+            return out
+        cursor = str(c).encode()
+        if cursor in seen:
+            raise ValueError("SSCAN cursor cycle")
+        seen.add(cursor)
+    raise ValueError("SSCAN never ended")
+
+
 def value(conn, kind, key):
     if kind == b"string":
         return conn.call([b"GET", key])
     if kind == b"list":
         return conn.call([b"LRANGE", key, b"0", b"-1"])
-    # FerroKV has neither SMEMBERS nor HGETALL; these fixtures are checked
-    # against a generator model and their TYPE/EXISTS/WRONGTYPE replies.
+    if kind == b"set":
+        # FerroKV has SMEMBERS since P1-3a; members compare sorted (hash tables
+        # seed per process, so raw order differs across servers).
+        return sorted(atom(x) for x in conn.call([b"SMEMBERS", key])[1])
+    # FerroKV has neither HGETALL (hashes compare via a generator model and
+    # their TYPE/EXISTS/WRONGTYPE replies); other types likewise.
     return None
 
 
@@ -807,6 +841,17 @@ def command_case(name, rng, key, other, val, now):
         "FUNCTION": [n, rng.choice((b"LIST", b"FLUSH"))],
         "SADD": [n, key, val[:110]], "LPUSH": [n, key, val[:110]],
         "RPUSH": [n, key, val[:110]], "RPOP": [n, key], "LRANGE": [n, key, b"0", b"-1"],
+        "SREM": [n, key, val[:110]], "SISMEMBER": [n, key, val[:110]],
+        "SMISMEMBER": [n, key, val[:110], val[:110]], "SCARD": [n, key],
+        "SMOVE": [n, key, other, val[:110]], "SMEMBERS": [n, key],
+        "SINTER": [n, key, other], "SUNION": [n, key, other], "SDIFF": [n, key, other],
+        "SINTERCARD": [n, b"2", key, other,
+                       *rng.choice(([], [b"LIMIT", b"1"], [b"LIMIT", b"100"]))],
+        "SINTERSTORE": [n, key, key, other], "SUNIONSTORE": [n, key, key, other],
+        "SDIFFSTORE": [n, key, key, other],
+        "SSCAN": [n, key, rng.choice((b"0", b"0", b"1", b"7")),
+                  *rng.choice(([], [b"COUNT", b"1"], [b"COUNT", b"100"], [b"MATCH", b"m*"],
+                               [b"COUNT", b"10", b"MATCH", b"m0*"], [b"COUNT", b"0"]))],
         "HSET": [n, key, hf(), hval, *([hf(), hval] if rng.randrange(4) == 0 else [])],
         "HMSET": [n, key, hf(), hval, *([hf(), hval] if rng.randrange(4) == 0 else [])],
         "HSETNX": [n, key, hf(), hval],
@@ -832,14 +877,16 @@ def command_case(name, rng, key, other, val, now):
     return simple[name]
 
 
-SURFACE = ["PING", "ECHO", "SET", "SETBIT", "GETBIT", "GET", "GETSET", "MGET", "MSET", "MSETNX", "MSETEX", "SETNX", "SETEX", "PSETEX", "APPEND", "STRLEN", "GETRANGE", "SUBSTR", "SETRANGE", "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT", "GETDEL", "GETEX", "DELIFEQ", "LCS", "DEL", "UNLINK", "EXISTS", "TYPE", "DBSIZE", "FLUSHDB", "FLUSHALL", "RENAME", "RENAMENX", "COPY", "MOVE", "SWAPDB", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "EXPIRETIME", "PEXPIRETIME", "TTL", "PTTL", "PERSIST", "KEYS", "RANDOMKEY", "SCAN", "OBJECT", "MEMORY", "DUMP", "RESTORE", "TIME", "CLIENT", "CONFIG", "INFO", "COMMAND", "FUNCTION", "SADD", "LPUSH", "RPUSH", "RPOP", "LRANGE", "HSET", "HMSET", "HSETNX", "HGET", "HMGET", "HDEL", "HGETDEL", "HLEN", "HSTRLEN", "HEXISTS", "HKEYS", "HVALS", "HGETALL", "HSCAN", "HINCRBY", "HINCRBYFLOAT"]
+SURFACE = ["PING", "ECHO", "SET", "SETBIT", "GETBIT", "GET", "GETSET", "MGET", "MSET", "MSETNX", "MSETEX", "SETNX", "SETEX", "PSETEX", "APPEND", "STRLEN", "GETRANGE", "SUBSTR", "SETRANGE", "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT", "GETDEL", "GETEX", "DELIFEQ", "LCS", "DEL", "UNLINK", "EXISTS", "TYPE", "DBSIZE", "FLUSHDB", "FLUSHALL", "RENAME", "RENAMENX", "COPY", "MOVE", "SWAPDB", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "EXPIRETIME", "PEXPIRETIME", "TTL", "PTTL", "PERSIST", "KEYS", "RANDOMKEY", "SCAN", "OBJECT", "MEMORY", "DUMP", "RESTORE", "TIME", "CLIENT", "CONFIG", "INFO", "COMMAND", "FUNCTION", "SADD", "SREM", "SISMEMBER", "SMISMEMBER", "SCARD", "SMOVE", "SMEMBERS", "SINTER", "SINTERCARD", "SINTERSTORE", "SUNION", "SUNIONSTORE", "SDIFF", "SDIFFSTORE", "SSCAN", "LPUSH", "RPUSH", "RPOP", "LRANGE", "HSET", "HMSET", "HSETNX", "HGET", "HMGET", "HDEL", "HGETDEL", "HLEN", "HSTRLEN", "HEXISTS", "HKEYS", "HVALS", "HGETALL", "HSCAN", "HINCRBY", "HINCRBYFLOAT"]
 
 FAMILIES = (
     ("PING", "ECHO", "SET", "SETBIT", "GETBIT", "GET", "GETSET", "MGET", "MSET", "MSETNX", "MSETEX", "SETNX", "SETEX", "PSETEX", "APPEND", "STRLEN", "GETRANGE", "SUBSTR", "SETRANGE", "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT", "GETDEL", "GETEX", "DELIFEQ", "LCS"),
     ("DEL", "UNLINK", "EXISTS", "TYPE", "DBSIZE", "RENAME", "RENAMENX", "COPY", "MOVE", "KEYS", "RANDOMKEY", "SCAN"),
     ("EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "EXPIRETIME", "PEXPIRETIME", "TTL", "PTTL", "PERSIST"),
     ("OBJECT", "MEMORY", "DUMP", "RESTORE", "TIME", "CLIENT", "INFO", "COMMAND", "FUNCTION"),
-    ("SADD", "LPUSH", "RPUSH", "RPOP", "LRANGE", "HSET"),
+    ("SADD", "SREM", "SISMEMBER", "SMISMEMBER", "SCARD", "SMOVE", "SMEMBERS",
+     "SINTER", "SINTERCARD", "SINTERSTORE", "SUNION", "SUNIONSTORE", "SDIFF", "SDIFFSTORE",
+     "SSCAN", "LPUSH", "RPUSH", "RPOP", "LRANGE", "HSET"),
     ("FLUSHDB", "FLUSHALL", "SWAPDB", "CONFIG"),
     ("HMSET", "HSETNX", "HGET", "HMGET", "HDEL", "HGETDEL", "HLEN", "HSTRLEN", "HEXISTS", "HKEYS", "HVALS", "HGETALL", "HSCAN", "HINCRBY", "HINCRBYFLOAT"),
 )
@@ -1392,6 +1439,22 @@ def same_special(cmd, a, b, left, right, brackets=None, id_history=None):
             if len(pa) == len(set(pa)) and pa == pb:
                 return True, "HGETALL_order"
         except (ValueError, TypeError):
+            pass
+    # Set iteration order differs across processes (each seeds its hash table
+    # randomly), so the member-listing replies compare as sets. STOREs reply
+    # with integer counts and stay exact.
+    if name in (b"SMEMBERS", b"SINTER", b"SUNION", b"SDIFF") and a[0] == b"*" and b[0] == b"*":
+        try:
+            la, lb = [atom(x) for x in a[1]], [atom(x) for x in b[1]]
+            if len(la) == len(set(la)) and len(lb) == len(set(lb)) and set(la) == set(lb):
+                return True, name.decode() + "_order"
+        except (ValueError, TypeError):
+            pass
+    if name == b"SSCAN" and len(cmd) >= 2:
+        try:
+            if sscan_all(left, cmd[1:]) == sscan_all(right, cmd[1:]):
+                return True, "SSCAN_page"
+        except (ValueError, IndexError, ConnectionError, socket.timeout):
             pass
     if name == b"HSCAN" and len(cmd) >= 2:
         try:
