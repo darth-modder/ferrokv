@@ -705,7 +705,8 @@ impl<'a> SetRef<'a> {
                 unsafe {
                     let ctx = &mut *(privdata as *mut Ctx);
                     let e = entry as *const u8;
-                    ctx.out.push(std::slice::from_raw_parts(e, ent::sds_len(e)).to_vec());
+                    ctx.out
+                        .push(std::slice::from_raw_parts(e, ent::sds_len(e)).to_vec());
                 }
             }
             let mut ctx = Ctx { out: Vec::new() };
@@ -724,9 +725,7 @@ impl<'a> SetRef<'a> {
         match self.repr {
             // SAFETY: live blocks.
             Repr::Listpack(p, _) => base + crate::size_class(unsafe { lp::lp_bytes(p.as_ptr()) }),
-            Repr::Intset(p, _) => {
-                base + crate::size_class(unsafe { ist::is_blob_len(p.as_ptr()) })
-            }
+            Repr::Intset(p, _) => base + crate::size_class(unsafe { ist::is_blob_len(p.as_ptr()) }),
             Repr::Hashtable(p, _) => {
                 // SAFETY: a live table; the heap iterator only reads.
                 unsafe {
@@ -1444,7 +1443,9 @@ impl Db {
                 // mutate the table.
                 self.maybe_freeze_set(entry);
                 // SAFETY: as in `lookup_set_unless_due`.
-                Ok(Some(unsafe { SetRef::new(entry.encoding(), entry.value_ptr()) }))
+                Ok(Some(unsafe {
+                    SetRef::new(entry.encoding(), entry.value_ptr())
+                }))
             }
             Some(_) => Err(WrongType),
         }
@@ -2083,5 +2084,3 @@ mod tests {
         }
     }
 }
-
-

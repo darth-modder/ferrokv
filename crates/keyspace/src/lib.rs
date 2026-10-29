@@ -4,7 +4,6 @@ mod entry;
 pub mod hash;
 pub mod lazyfree;
 pub mod list;
-pub mod set;
 #[cfg(all(test, feature = "snapshot-thread"))]
 mod list_snapshot_tests;
 #[cfg(test)]
@@ -13,6 +12,7 @@ mod list_tests;
 mod loom_tests;
 #[cfg(test)]
 mod object_tests;
+pub mod set;
 pub mod snapshot_stream;
 #[cfg(feature = "snapshot-thread")]
 pub mod snapshot_thread;
