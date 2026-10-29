@@ -163,7 +163,8 @@ struct HashMeta {
     bytes: u32,
     /// Dense volatile-index position plus one (`VIDX_NONE` = untracked).
     /// Plus-one so zeroed metadata (fresh tables) means untracked, with no
-    /// per-creation-site init; `dup_table` copies it along (same key).
+    /// per-creation-site init; only the same-key clone swap carries it
+    /// across (`clone_into_new_entry`), never `dup_table` copies.
     vidx: u32,
 }
 
@@ -549,7 +550,11 @@ unsafe impl ValueOps for HashpackOps {
 
 // Duplicate a whole hash table with the same type: fresh table, fresh entries,
 // volatile tracking rebuilt, counter rebuilt. Used by `clone_value`
-// (snapshot clone path) and COPY.
+// (COPY, the frozen-`take_object` copy). The fresh table starts untracked
+// (`vidx` NONE, like zeroed metadata): the installing key re-tracks it
+// (`set_object`), so a copy never aliases the source's dense position. Only
+// the same-key clone swap (`clone_into_new_entry`) carries the position
+// across explicitly.
 unsafe fn dup_table(ht: *mut ht::Hashtable) -> *mut ht::Hashtable {
     // SAFETY: `ht` is a live hash table (caller contract).
     unsafe {
@@ -591,9 +596,6 @@ unsafe fn dup_table(ht: *mut ht::Hashtable) -> *mut ht::Hashtable {
         }
         ht::hashtable_cleanup_iterator(it_p);
         entries_bytes_set(fresh, total);
-        // The clone represents the same key: carry the dense volatile-index
-        // position along (the dense slot keeps pointing at this key).
-        set_volatile_index(fresh, volatile_index(ht));
         fresh
     }
 }

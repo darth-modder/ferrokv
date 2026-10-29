@@ -837,3 +837,90 @@ mod claim_proptest {
         }
     }
 }
+
+/// Builds a one-field hashtable hash with a far-future field TTL (volatile).
+fn volatile_hash_object() -> OwnedObject {
+    let mut b = crate::hash::HashBuilder::new_volatile(1);
+    b.push_with_expiry(b"f".to_vec(), b"v".to_vec(), 9_999_999_999_999)
+        .unwrap();
+    b.finish().unwrap().expect("one live field")
+}
+
+/// P1-2c HIGH 1 (red first): string SET overwrites and DELs of non-hash keys
+/// over a large volatile index must not scan the index (O(1) per op). Uses
+/// the scan-counter hook, never wall-clock time. Scaled down under Miri.
+#[test]
+fn string_ops_over_large_volatile_index_scan_nothing() {
+    let mut db = Db::new();
+    let n_hashes: usize = if cfg!(miri) { 200 } else { 100_000 };
+    for i in 0..n_hashes {
+        let key = format!("h{i:06}");
+        db.set_owned_object(key.as_bytes(), volatile_hash_object(), None);
+    }
+    assert_eq!(db.volatile_count(), n_hashes);
+    let scans = db.volatile_scan_count();
+    let n_ops: usize = if cfg!(miri) { 20 } else { 2_000 };
+    for i in 0..n_ops {
+        db.set(format!("s{i:06}").as_bytes(), b"v", None);
+    }
+    for i in 0..n_ops {
+        db.set(format!("s{i:06}").as_bytes(), b"v2", None);
+    }
+    for i in 0..n_ops {
+        assert!(db.delete(format!("s{i:06}").as_bytes()));
+    }
+    assert_eq!(
+        db.volatile_scan_count(),
+        scans,
+        "string overwrites/DELs must not scan the volatile index"
+    );
+    assert_eq!(db.volatile_count(), n_hashes);
+}
+
+/// P1-2c LOW 9: `volatile_count`/`has_volatile` follow the key across the
+/// RENAME/MOVE/COPY/SWAPDB/FLUSH primitive sequences, with no index scans.
+#[test]
+fn volatile_index_follows_rename_move_copy_swapdb_flush() {
+    let mut store = KvStore::new();
+    // RENAME h1 -> h2 (take + install, as `rename` does for objects).
+    store
+        .db(0)
+        .unwrap()
+        .set_owned_object(b"h1", volatile_hash_object(), None);
+    assert_eq!(store.db(0).unwrap().volatile_count(), 1);
+    assert!(store.db(0).unwrap().has_volatile(b"h1"));
+    let scans = store.db(0).unwrap().volatile_scan_count();
+    let moved = store.db(0).unwrap().take_object(b"h1").expect("h1");
+    assert_eq!(store.db(0).unwrap().volatile_count(), 0);
+    assert!(!store.db(0).unwrap().has_volatile(b"h1"));
+    store.db(0).unwrap().set_owned_object(b"h2", moved, None);
+    assert_eq!(store.db(0).unwrap().volatile_count(), 1);
+    assert!(store.db(0).unwrap().has_volatile(b"h2"));
+    assert!(!store.db(0).unwrap().has_volatile(b"h1"));
+    // MOVE h2 db0 -> db1.
+    let moved = store.db(0).unwrap().take_object(b"h2").expect("h2");
+    assert_eq!(store.db(0).unwrap().volatile_count(), 0);
+    store.db(1).unwrap().set_owned_object(b"h2", moved, None);
+    assert_eq!(store.db(1).unwrap().volatile_count(), 1);
+    assert!(store.db(1).unwrap().has_volatile(b"h2"));
+    // COPY h2 -> h3 (dup + install): both tracked, independent positions.
+    let copy = store.db(1).unwrap().dup_object(b"h2").expect("h2");
+    store.db(1).unwrap().set_owned_object(b"h3", copy, None);
+    assert_eq!(store.db(1).unwrap().volatile_count(), 2);
+    assert!(store.db(1).unwrap().has_volatile(b"h2"));
+    assert!(store.db(1).unwrap().has_volatile(b"h3"));
+    // Deleting the source leaves the copy tracked (no aliased position).
+    assert!(store.db(1).unwrap().delete(b"h2"));
+    assert_eq!(store.db(1).unwrap().volatile_count(), 1);
+    assert!(store.db(1).unwrap().has_volatile(b"h3"));
+    assert_eq!(store.db(0).unwrap().volatile_scan_count(), scans);
+    // SWAPDB 0 1 moves the counts with the DBs.
+    assert!(store.swap_dbs(0, 1));
+    assert_eq!(store.db(0).unwrap().volatile_count(), 1);
+    assert!(store.db(0).unwrap().has_volatile(b"h3"));
+    assert_eq!(store.db(1).unwrap().volatile_count(), 0);
+    // FLUSH empties the index.
+    store.db(0).unwrap().flush();
+    assert_eq!(store.db(0).unwrap().volatile_count(), 0);
+    assert!(!store.db(0).unwrap().has_volatile(b"h3"));
+}

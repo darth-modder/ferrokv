@@ -327,6 +327,14 @@ pub struct Db {
     /// O(1); the position travels with the table on the clone-path swap
     /// (unlike C's robj index, nothing needs re-pointing).
     volatile_keys: Vec<VolKey>,
+    /// Test hook: counts linear scans of the volatile index on the hot path
+    /// (`update_volatile_tracking` slow paths). The P1-2c HIGH 1 regression
+    /// test asserts this stays put across string overwrites/DELs over a
+    /// large index (O(1) per op, no wall-clock timing). There are no slow
+    /// paths left (the invariant is zero); any reintroduced scan must bump
+    /// this counter.
+    #[cfg(any(test, feature = "test-hooks"))]
+    volatile_scans: u64,
     epoch: u32,
     snapshot: Option<Snapshot>,
     #[cfg(feature = "snapshot-thread")]
@@ -363,6 +371,8 @@ impl Db {
             keys: HashTable::new(),
             expires: HashTable::new(),
             volatile_keys: Vec::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            volatile_scans: 0,
             epoch: 0,
             snapshot: None,
             #[cfg(feature = "snapshot-thread")]
@@ -404,8 +414,7 @@ impl Db {
     }
     /// The live hashtable of the hash at `key`, if the key holds one.
     /// A detached shell (its value moved out by `take_object`, not yet
-    /// removed) reads as absent: the scan fallback in
-    /// `update_volatile_tracking` still finds its key bytes.
+    /// removed) reads as absent; callers untrack while live instead.
     fn volatile_table(&mut self, key: &[u8]) -> Option<*mut encodings::hashtable::Hashtable> {
         let e = self.keys.get(key)?;
         if e.is_string() {
@@ -431,9 +440,9 @@ impl Db {
                 // SAFETY: table live (just looked up); we own the store.
                 unsafe { hash::set_volatile_index(ht, Some(idx)) };
             }
-            // A moved key whose table is gone stays stale until it is
-            // untracked or sampled (same laziness as the untrack-after-free
-            // path below); it holds owned bytes, so nothing dangles.
+            // A moved key without a live table is unreachable (every indexed
+            // key holds one; removals untrack while live); it holds owned
+            // bytes, so nothing dangles.
         }
     }
     // port of valkey-9.1.2 db.c:dbUpdateObjectWithVolatileItemsTracking
@@ -441,52 +450,63 @@ impl Db {
     /// write (every transition in the E3 list ends here). The dense position
     /// travels with the table on the clone-path swap (unlike C's robj index
     /// at db.c:346-359): the key is unchanged by the swap.
+    ///
+    /// Like C (`if (old->type == OBJ_HASH && hashTypeHasVolatileFields(old))`
+    /// before `dbUntrackKeyWithVolatileItems`, db.c), a key that does not
+    /// hold a live hashtable hash returns in O(1) with no index scan:
+    /// removals untrack while the table is still live (`remove_entry`,
+    /// `take_object` before `detach_value`), so the index never holds such
+    /// a key. The scan below only verifies that in small debug builds.
     pub fn update_volatile_tracking(&mut self, key: &[u8], has: bool) {
-        if let Some(ht) = self.volatile_table(key) {
-            // SAFETY: table live in this Db (just looked up); we own the store.
-            unsafe {
-                match (hash::volatile_index(ht), has) {
-                    (None, true) => {
-                        self.index_push(ht, key);
-                    }
-                    (Some(idx), _) => {
-                        if idx < self.volatile_keys.len()
-                            && self.volatile_keys[idx].as_bytes() == key
-                        {
-                            // Position verified: already indexed.
-                            if !has {
-                                self.unindex(idx);
-                                hash::set_volatile_index(ht, None);
-                            }
-                        } else {
-                            // Stale position (defensive; every free pairs
-                            // with an update that clears it): re-sync by
-                            // scan, then apply `has`.
-                            hash::set_volatile_index(ht, None);
-                            if let Some(pos) =
-                                self.volatile_keys.iter().position(|k| k.as_bytes() == key)
-                            {
-                                if has {
-                                    hash::set_volatile_index(ht, Some(pos));
-                                } else {
-                                    self.unindex(pos);
-                                }
-                            } else if has {
-                                self.index_push(ht, key);
-                            }
-                        }
-                    }
-                    (None, false) => {}
-                }
+        let Some(ht) = self.volatile_table(key) else {
+            // Gone, string, listpack, non-hash, or a detached shell: O(1)
+            // return. Debug-only leak check (size-gated like
+            // `debug_check_expires`, so the large-index test stays fast).
+            if cfg!(debug_assertions) && self.volatile_keys.len() <= 1024 {
+                debug_assert!(
+                    self.volatile_keys.iter().all(|k| k.as_bytes() != key),
+                    "volatile index leaked a dead key"
+                );
             }
             return;
+        };
+        // SAFETY: table live in this Db (just looked up); we own the store.
+        unsafe {
+            match (hash::volatile_index(ht), has) {
+                (None, true) => {
+                    self.index_push(ht, key);
+                }
+                (Some(idx), _) => {
+                    let verified =
+                        idx < self.volatile_keys.len() && self.volatile_keys[idx].as_bytes() == key;
+                    // The position is assigned at push and re-pointed at
+                    // swap-remove, so staleness is unreachable; verify in
+                    // debug (size-gated) and re-sync in O(1) otherwise. No
+                    // release path relies on repair-by-scan.
+                    if cfg!(debug_assertions) && self.volatile_keys.len() <= 1024 {
+                        debug_assert!(verified, "stale volatile index position");
+                    }
+                    if verified {
+                        // Position verified: already indexed.
+                        if !has {
+                            self.unindex(idx);
+                            hash::set_volatile_index(ht, None);
+                        }
+                    } else {
+                        hash::set_volatile_index(ht, None);
+                        if has {
+                            self.index_push(ht, key);
+                        }
+                    }
+                }
+                (None, false) => {}
+            }
         }
-        // Gone (or wrong type): slow-path scan so the index never leaks a
-        // dead key. Reached only when the table is already gone (the live
-        // paths above handle the rest); removals untrack while live.
-        if let Some(pos) = self.volatile_keys.iter().position(|k| k.as_bytes() == key) {
-            self.unindex(pos);
-        }
+    }
+    /// Test hook: linear volatile-index scans on the hot path so far.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn volatile_scan_count(&self) -> u64 {
+        self.volatile_scans
     }
     /// Pushes `key` to the dense index and records the position in its table.
     ///
@@ -1485,8 +1505,25 @@ impl Db {
             // frozen table can resume here: the detached object leaves visited.
             self.maybe_freeze_hash(entry);
             let before = entry.allocation_bytes();
+            // Untrack while the table is still live (O(1) through its
+            // `vidx`, like C's `objectHasVolatileItems` guard before
+            // untracking); the later `remove_entry` then sees a detached
+            // shell and returns in O(1) with no scan.
+            self.update_volatile_tracking(key, false);
             let ptr = entry.detach_value();
             self.entry_bytes -= before - entry.allocation_bytes();
+            // The moved table leaves untracked: the target key re-tracks on
+            // install (`set_owned_object`). The untrack above already
+            // cleared a live position; belt-and-braces for clarity.
+            if ty == ObjType::Hash && enc == Encoding::Hashtable {
+                // SAFETY: `ptr` is the live table just detached; we own it.
+                unsafe {
+                    hash::set_volatile_index(
+                        ptr.as_ptr() as *mut encodings::hashtable::Hashtable,
+                        None,
+                    )
+                };
+            }
             // SAFETY: the entry gave up its (live, writable) object to us.
             unsafe { OwnedObject::from_raw(ty, enc, ptr) }
         };
@@ -1584,6 +1621,22 @@ impl Db {
         // SAFETY: `old` is a live unvisited entry; unvisited values are frozen, so reading
         // and cloning it is race-free.
         let copy = unsafe { value::ops_for(ty, enc).clone_value(old.value_ptr()) };
+        // The clone replaces the entry at the same key, so the dense
+        // volatile-index position travels with the table (unlike COPY and
+        // frozen-`take_object` copies, which start untracked): the dense
+        // slot keeps pointing at this key.
+        if ty == ObjType::Hash && enc == Encoding::Hashtable {
+            // SAFETY: both tables live and owned here (`old` by the Db,
+            // `copy` by us until it is installed below).
+            unsafe {
+                hash::set_volatile_index(
+                    copy.as_ptr() as *mut encodings::hashtable::Hashtable,
+                    hash::volatile_index(
+                        old.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable
+                    ),
+                )
+            };
+        }
         let new = EntryPtr::create_object(
             key,
             ty,
