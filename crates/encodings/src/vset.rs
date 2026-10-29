@@ -784,6 +784,11 @@ pub unsafe fn vset_remove_expired(
                     None => std::ptr::null_mut(),
                 };
             } else {
+                // port of valkey-9.1.2 vset.c `pvShrinkToFit`: a
+                // partially drained vector keeps no slack.
+                if n > 0 {
+                    v.shrink_to_fit();
+                }
                 *slot = install_vec(v);
             }
             return removed;
@@ -818,13 +823,17 @@ pub unsafe fn vset_remove_expired(
                             out.push(e);
                             removed += 1;
                         }
-                        v.drain(..n);
-                        if v.is_empty() {
-                            // Bucket drained: continue to the next bucket.
-                            continue;
-                        }
-                        rax.insert(bts, Bucket::Vec(v));
-                        break;
+                    v.drain(..n);
+                    if v.is_empty() {
+                        // Bucket drained: continue to the next bucket.
+                        continue;
+                    }
+                    // port of valkey-9.1.2 vset.c `pvShrinkToFit`.
+                    if n > 0 {
+                        v.shrink_to_fit();
+                    }
+                    rax.insert(bts, Bucket::Vec(v));
+                    break;
                     }
                     Bucket::Set(st) => {
                         // Port of C's `vsetBucketRemoveExpired_HASHTABLE`:
@@ -1018,6 +1027,51 @@ mod tests {
             assert_eq!(vset_remove_expired(slot_p, get, 5, 10, &mut out2), 1);
             vset_free_payload(slot_p);
             assert!(slot.is_null());
+            let _ = EXPIRIES;
+        }
+    }
+
+    // NEW-3: a partially drained vector keeps no slack (port of C's
+    // `pvSplit` + `pvShrinkToFit`): memory usage follows the remainder.
+    #[test]
+    fn partial_drain_shrinks_vector_capacity() {
+        unsafe {
+            // Top-level VECTOR tier.
+            let mut slot: *mut c_void = std::ptr::null_mut();
+            let slot_p: *mut *mut c_void = &mut slot;
+            let mut boxes: Vec<Box<[u64; 2]>> =
+                (0..10).map(|i| box_expiry(10 + i * 10)).collect();
+            for b in &mut boxes {
+                let p = entry_ptr(b);
+                assert!(vset_add(slot_p, get, p));
+            }
+            assert_eq!(tier_of(slot as *const c_void), Tier::Vector);
+            let before = vset_mem_usage(slot as *const c_void);
+            let mut out = Vec::new();
+            assert_eq!(vset_remove_expired(slot_p, get, 50, 100, &mut out), 5);
+            assert_eq!(
+                vset_mem_usage(slot as *const c_void),
+                size_of::<Vec<*mut c_void>>() + 5 * size_of::<*mut c_void>()
+            );
+            assert!(vset_mem_usage(slot as *const c_void) < before);
+            vset_free_payload(slot_p);
+            // RAX bucket tier: one window, over budget.
+            let mut slot: *mut c_void = std::ptr::null_mut();
+            let slot_p: *mut *mut c_void = &mut slot;
+            let base: Mstime = 81920;
+            let now = base + BUCKET_MAX;
+            let mut boxes: Vec<Box<[u64; 2]>> =
+                (0..200).map(|i| box_expiry(base + i * 20)).collect();
+            for b in &mut boxes {
+                let p = entry_ptr(b);
+                assert!(vset_add(slot_p, get, p));
+            }
+            assert_eq!(tier_of(slot as *const c_void), Tier::Rax);
+            let before = vset_mem_usage(slot as *const c_void);
+            let mut out = Vec::new();
+            assert_eq!(vset_remove_expired(slot_p, get, now, 80, &mut out), 80);
+            assert!(vset_mem_usage(slot as *const c_void) < before);
+            vset_free_payload(slot_p);
             let _ = EXPIRIES;
         }
     }
