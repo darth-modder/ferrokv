@@ -158,10 +158,14 @@ proptest! {
                 assert_eq!(rust_trace_take(), c_trace(), "alloc trace differs after {op:?}");
                 assert_eq!(rs::is_len(r), intsetLen(c), "length differs after {op:?}");
                 // Spot-check find agreement on the touched value and a probe.
-                if let Op::Add(v) | Op::Remove(v) = op {
-                    assert_eq!(rs::is_find(r, v), intsetFind(c, v) != 0);
-                    assert_eq!(rs::is_find(r, v.wrapping_add(1)), intsetFind(c, v.wrapping_add(1)) != 0);
-                }
+                let v = match op {
+                    Op::Add(v) | Op::Remove(v) => v,
+                };
+                assert_eq!(rs::is_find(r, v), intsetFind(c, v) != 0);
+                assert_eq!(
+                    rs::is_find(r, v.wrapping_add(1)),
+                    intsetFind(c, v.wrapping_add(1)) != 0
+                );
             }
             // Full walk agreement.
             let n = rs::is_len(r);
