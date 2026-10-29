@@ -175,9 +175,16 @@ unsafe fn rax_box<'a>(slot: *mut c_void) -> &'a mut BTreeMap<Mstime, Bucket> {
 /// # Safety
 /// `entry` is a live hash-table entry (an odd field-sds address).
 unsafe fn install_single(entry: *mut c_void) -> *mut c_void {
-    // SAFETY: caller contract (sds data addresses are odd).
-    debug_assert_eq!((entry as *const c_void).addr() & TAG_SINGLE, TAG_SINGLE);
-    // SAFETY: as above; `map_addr` preserves provenance (`| 1` is a no-op).
+    // Release-mode assert (not debug-only): an even pointer here would
+    // mistier as None/Vector/Rax and corrupt the set, so violation must
+    // panic in every build. Entry addresses stay odd because the sds header
+    // sizes (1/3/5/9/17) plus the even expiry offset keep bit 0 set.
+    assert_eq!(
+        (entry as *const c_void).addr() & TAG_SINGLE,
+        TAG_SINGLE,
+        "SINGLE-tier entry pointer must be odd"
+    );
+    // SAFETY: asserted above; `map_addr` preserves provenance (`| 1` is a no-op).
     (entry as *const c_void).map_addr(|a| a | TAG_SINGLE) as *mut c_void
 }
 

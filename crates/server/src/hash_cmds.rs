@@ -256,11 +256,17 @@ impl Server {
     pub(super) fn hash_setnx(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         let now = self.now_ms;
         let created = self.hash_write(db, &a[1], true, |w| {
+            // Port of t_hash.c:hsetnxCommand: the HSET-vs-HSETNX propagation
+            // decision reads `hashTypeHasVolatileFields` from *before* the
+            // set (a replica cannot trust HSETNX when the source had volatile
+            // fields, even if the set itself cleared the last one); the
+            // write tail below syncs the index with the state after it.
+            let volatile_before = w.has_volatile();
             // HSETNX on an expired field overwrites it: the lookup hides
             // expiry (E1), so an expired field counts as absent, like C's
             // `hashTypeExists` missing on an expired field.
             if with_hash_now(now, || w.exists(&a[2])) {
-                return (false, 0u64, w.has_volatile());
+                return (false, 0u64, volatile_before, volatile_before);
             }
             // port of valkey-9.1.2 t_hash.c:hashTypeTryConversion (only new fields)
             w.try_convert(&[&a[2]], &[&a[3]]);
@@ -268,21 +274,22 @@ impl Server {
             (
                 out.created,
                 u64::from(out.expired_overwritten),
+                volatile_before,
                 w.has_volatile(),
             )
         });
         match created {
             Err(()) => wrong(),
-            Ok(Some((false, _, _))) => integer(0),
+            Ok(Some((false, _, _, _))) => integer(0),
             // Unreachable: `create` is true, and a missing key takes the set path.
             Ok(None) => integer(0),
-            Ok(Some((true, expired, has_volatile))) => {
-                self.hash_write_tail(db, &a[1], has_volatile, expired);
+            Ok(Some((true, expired, volatile_before, volatile_after))) => {
+                self.hash_write_tail(db, &a[1], volatile_after, expired);
                 // port of valkey-9.1.2 t_hash.c:hsetnxCommand (replication):
                 // with volatile fields the command propagates as HSET with
                 // the final value, since the replica cannot know the field's
                 // expiry state (an HSETNX there could wrongly no-op).
-                if has_volatile {
+                if volatile_before {
                     let value = a[3].clone();
                     self.hash_changed(db, &a[1], &[HSET], 1, || {
                         vec![b"HSET".to_vec(), a[1].clone(), a[2].clone(), value]
@@ -2849,6 +2856,30 @@ mod tests {
             ]
         );
         assert_eq!(exec(&mut s, &mut c, "HGET h b"), "$1\r\n2\r\n");
+        // LOW 5: the propagation decision reads volatility from *before* the
+        // set. Overwriting a lazy-expired last volatile field clears the
+        // tracking, but the command still propagates as HSET (t_hash.c
+        // captures `has_volatile_fields` before `hashTypeSet`).
+        assert_eq!(exec(&mut s, &mut c, "HSET solo f 1"), ":1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE solo 1 FIELDS 1 f"),
+            "*1\r\n:1\r\n"
+        );
+        s.now_ms = 2_000_000;
+        s.propagated.clear();
+        assert_eq!(exec(&mut s, &mut c, "HSETNX solo f 2"), ":1\r\n");
+        let last = s.propagated.last().expect("propagated command");
+        assert_eq!(
+            last,
+            &vec![
+                b"HSET".to_vec(),
+                b"solo".to_vec(),
+                b"f".to_vec(),
+                b"2".to_vec()
+            ]
+        );
+        assert_eq!(exec(&mut s, &mut c, "HGET solo f"), "$1\r\n2\r\n");
+        assert!(!s.store.db(0).unwrap().has_volatile(b"solo"));
     }
 
     #[test]

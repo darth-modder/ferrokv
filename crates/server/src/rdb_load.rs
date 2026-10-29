@@ -53,6 +53,10 @@ pub(super) struct LoadOptions {
 pub(super) struct LoadStats {
     pub loaded: u64,
     pub expired: u64,
+    /// Hashes skipped because every field was already expired (port of
+    /// valkey-9.1.2 rdb.c `rdb_last_load_all_fields_expired`, a separate
+    /// counter from expired keys).
+    pub all_fields_expired: u64,
 }
 
 #[derive(Debug)]
@@ -523,7 +527,7 @@ impl Server {
                         // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx
                         // (`RDB_LOAD_ERR_ALL_ITEMS_EXPIRED`):
                         // `rdb_last_load_all_fields_expired++`.
-                        stats.expired += 1;
+                        stats.all_fields_expired += 1;
                         expire = None;
                         continue;
                     }
@@ -610,11 +614,15 @@ impl Server {
         ) {
             Ok(stats) => {
                 self.rdb_last_load = stats;
+                // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx (the
+                // `Done loading RDB` log, with the separate all-fields-expired
+                // count).
                 eprintln!(
-                    "DB loaded from disk: {:.3} seconds ({} keys, {} expired)",
+                    "DB loaded from disk: {:.3} seconds ({} keys, {} expired, {} all fields expired)",
                     started.elapsed().as_secs_f64(),
                     stats.loaded,
-                    stats.expired
+                    stats.expired,
+                    stats.all_fields_expired
                 );
                 Ok(())
             }
@@ -819,7 +827,8 @@ mod tests {
             stats,
             LoadStats {
                 loaded: 1,
-                expired: 0
+                expired: 0,
+                all_fields_expired: 0,
             }
         );
         assert_eq!(server.store.db(0).unwrap().get(b"k"), Some(b"v".to_vec()));
@@ -860,8 +869,8 @@ mod tests {
     }
 
     // port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_HASH_2): volatile
-    // hashes load with per-field expiries, primary-skips past ones, and an
-    // all-expired hash counts as expired without failing the load.
+    // hashes load with per-field expiries and primary-skips past ones (an
+    // all-expired hash counts in its own stat, rdb.c:3523).
     #[test]
     fn hash2_loads_with_expiry_tracking_and_skips_expired() {
         use keyspace::snapshot_stream::crc64;
@@ -893,7 +902,8 @@ mod tests {
             stats,
             LoadStats {
                 loaded: 1,
-                expired: 0
+                expired: 0,
+                all_fields_expired: 0,
             }
         );
         let db = server.store.db(0).unwrap();
@@ -910,7 +920,7 @@ mod tests {
     // port of valkey-9.1.2 rdb.c:rdbLoadRioWithLoadingCtx
     // (RDB_LOAD_ERR_ALL_ITEMS_EXPIRED)
     #[test]
-    fn hash2_all_expired_counts_as_expired_without_failing() {
+    fn hash2_all_expired_counts_separately_without_failing() {
         use keyspace::snapshot_stream::crc64;
         let mut body = vec![TYPE_HASH_2];
         rdb_length(&mut body, 1);
@@ -929,7 +939,8 @@ mod tests {
             stats,
             LoadStats {
                 loaded: 0,
-                expired: 1
+                expired: 0,
+                all_fields_expired: 1,
             }
         );
         assert_eq!(server.store.db(0).unwrap().key_type(b"h"), None);
@@ -1061,7 +1072,8 @@ mod tests {
             stats,
             LoadStats {
                 loaded: 3,
-                expired: 1
+                expired: 1,
+                all_fields_expired: 0,
             }
         );
         assert_eq!(server.store.db(0).unwrap().get(b"a"), Some(b"1".to_vec()));
