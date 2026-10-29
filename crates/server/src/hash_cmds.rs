@@ -1256,10 +1256,13 @@ impl Server {
         };
         let expired = expired_names.len() as u64;
         // port of valkey-9.1.2 t_hash.c:hexpireGenericCommand (tail): the
-        // volatile tracking follows, dirty moves, and the key is signalled.
-        self.hash_write_tail(db, &a[1], has_volatile && !emptied, expired);
-        self.signal_modified_key(db, &a[1]);
-        self.rdb_changes_since_last_save += expired + updated;
+        // volatile tracking follows; exactly one of `hexpired` (with an HDEL
+        // propagation) or `hexpire` (with an HPEXPIREAT propagation) fires,
+        // like C; then dirty moves and the key is signalled.
+        self.store
+            .db(db)
+            .unwrap()
+            .update_volatile_tracking(&a[1], has_volatile && !emptied);
         if expired > 0 {
             // port of valkey-9.1.2 t_hash.c:hexpireGenericCommand (expired):
             // the command propagates as HDEL, with one `hexpired` event.
@@ -1281,6 +1284,12 @@ impl Server {
             argv.extend(a[3..].iter().cloned());
             self.propagate_uncounted(|| argv);
             self.notify_keyspace_event(HEXPIRE_EVENT, &a[1], db);
+        }
+        // port of valkey-9.1.2 t_hash.c:hexpireGenericCommand: dirty moves
+        // and the key is signalled only when something changed.
+        if expired > 0 || updated > 0 {
+            self.rdb_changes_since_last_save += expired + updated;
+            self.signal_modified_key(db, &a[1]);
         }
         self.hash_delete_if_empty(db, &a[1], expired > 0 && emptied);
         let mut out = Vec::new();
@@ -1355,9 +1364,9 @@ impl Server {
         self.hash_write_tail(db, &a[1], has_volatile && !emptied, 0);
         if changes > 0 {
             // port of valkey-9.1.2 t_hash.c:hpersistCommand: the command
-            // propagates as-is, with one `hpersist` event.
-            self.signal_modified_key(db, &a[1]);
+            // propagates as-is, with one `hpersist` event before the signal.
             self.notify_keyspace_event(HPERSIST_EVENT, &a[1], db);
+            self.signal_modified_key(db, &a[1]);
             self.rdb_changes_since_last_save += changes;
             self.propagate_uncounted(|| a.to_vec());
         }
@@ -1589,7 +1598,18 @@ impl Server {
             Ok(None) => return wrong(),
             Ok(Some(tuple)) => tuple,
         };
-        self.hash_write_tail(db, &a[1], has_volatile && !emptied, expired);
+        // port of valkey-9.1.2 t_hash.c:hsetexCommand: the DB volatile index
+        // follows; an overwritten expired field counts `stat_expiredfields`
+        // and emits one `hexpired` (NOTIFY_HASH), before any propagation.
+        // The past-expiry path reports its own `hexpired` at the end instead.
+        self.store
+            .db(db)
+            .unwrap()
+            .update_volatile_tracking(&a[1], has_volatile && !emptied);
+        self.expired_fields += expired;
+        if !set_expired && expired > 0 {
+            self.notify_keyspace_event(HEXPIRED_HASH, &a[1], db);
+        }
         if changes > 0 {
             // port of valkey-9.1.2 t_hash.c:hsetexCommand (keepttl HDEL path):
             // replicas cannot tell an overwritten-expired field from a live
@@ -1643,17 +1663,23 @@ impl Server {
                 self.rdb_changes_since_last_save += changes;
                 self.propagate_uncounted(|| argv);
             } else {
-                self.hash_changed(db, &a[1], &[HSET], changes, || a.to_vec());
+                // port of valkey-9.1.2 t_hash.c:hsetexCommand (as-is
+                // propagation): the `hset` event fires once below with the
+                // other notifications.
+                self.signal_modified_key(db, &a[1]);
+                self.rdb_changes_since_last_save += changes;
+                self.propagate_uncounted(|| a.to_vec());
             }
         }
         // port of valkey-9.1.2 t_hash.c:hsetexCommand (notifications): hset
-        // always fires; hexpire when an expire option was given; hexpired for
-        // past expiries and overwritten expired fields.
+        // always fires; hexpire when an expire option was given; one
+        // `hexpired` for past expiries (the overwritten-expired one fired
+        // above, before the propagation).
         self.notify_keyspace_event(HSET, &a[1], db);
         if opts.expire.is_some() {
             self.notify_keyspace_event(HEXPIRE_EVENT, &a[1], db);
         }
-        if set_expired || expired > 0 {
+        if set_expired {
             self.notify_keyspace_event(HEXPIRED_HASH, &a[1], db);
         }
         self.hash_delete_if_empty(db, &a[1], emptied);
@@ -1785,12 +1811,18 @@ impl Server {
         };
         // HGETEX with expiry options never propagates as-is: HDEL,
         // HPEXPIREAT or HPERSIST with only the changed fields.
-        self.hash_write_tail(db, &a[1], has_volatile && !emptied, expired);
+        // port of valkey-9.1.2 t_hash.c:hgetexCommand: the volatile tracking
+        // follows; the rewrite propagates first, then exactly one of
+        // `hexpired` / `hexpire` / `hpersist` fires, like C.
+        self.store
+            .db(db)
+            .unwrap()
+            .update_volatile_tracking(&a[1], has_volatile && !emptied);
         if !changed_names.is_empty() {
             let changes = changed_names.len() as u64;
-            self.signal_modified_key(db, &a[1]);
-            self.rdb_changes_since_last_save += changes;
             if mode == 0 {
+                // C counts `stat_expiredfields` per deleted field here.
+                self.expired_fields += expired;
                 self.propagate_fields_deletion(&a[1], &changed_names);
                 self.notify_keyspace_event(HEXPIRED_HASH, &a[1], db);
             } else if mode == 1 {
@@ -1817,6 +1849,8 @@ impl Server {
                 self.propagate_uncounted(|| argv);
                 self.notify_keyspace_event(HPERSIST_EVENT, &a[1], db);
             }
+            self.rdb_changes_since_last_save += changes;
+            self.signal_modified_key(db, &a[1]);
         }
         self.hash_delete_if_empty(db, &a[1], !changed_names.is_empty() && emptied);
         out
@@ -2081,6 +2115,121 @@ mod tests {
             "-ERR Bad data format\r\n"
         );
         assert_eq!(exec(&mut s, &mut c, "EXISTS h5"), ":0\r\n");
+    }
+
+    // MEDIUM #5: the field-expiry notification stream matches Valkey event
+    // for event and in order: exactly one `hexpired`/`hexpire`/`hpersist`
+    // per command, with `hdel`/`del` where applicable. Port of the
+    // notification expectations in hashexpire.tcl (which need PSUBSCRIBE to
+    // run against a live server; here the captured keyevent channel stands
+    // in).
+    #[test]
+    fn field_expiry_notifications_fire_once_in_valkey_order() {
+        fn keyevents(s: &Server) -> Vec<String> {
+            s.published
+                .iter()
+                .filter(|(channel, _)| channel.starts_with(b"__keyevent@0__:"))
+                .map(|(channel, key)| {
+                    format!(
+                        "{}:{}",
+                        String::from_utf8_lossy(&channel[b"__keyevent@0__:".len()..]),
+                        String::from_utf8_lossy(key)
+                    )
+                })
+                .collect()
+        }
+        fn enable(s: &mut Server) {
+            s.capture_published = true;
+            assert_eq!(
+                s.config(&[
+                    b"CONFIG".to_vec(),
+                    b"SET".to_vec(),
+                    b"notify-keyspace-events".to_vec(),
+                    b"KEA".to_vec()
+                ]),
+                b"+OK\r\n"
+            );
+        }
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        enable(&mut s);
+        // HEXPIRE setting a TTL: one `hexpire`.
+        assert_eq!(exec(&mut s, &mut c, "HSET h f v"), ":1\r\n");
+        s.published.clear();
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 100 FIELDS 1 f"),
+            "*1\r\n:1\r\n"
+        );
+        assert_eq!(keyevents(&s), vec!["hexpire:h"]);
+        // HEXPIRE on a missing field: nothing.
+        s.published.clear();
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 100 FIELDS 1 missing"),
+            "*1\r\n:-2\r\n"
+        );
+        assert_eq!(keyevents(&s), Vec::<String>::new());
+        // HEXPIRE in the past: `hexpired`, then `del` for the emptied key.
+        s.published.clear();
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 0 FIELDS 1 f"),
+            "*1\r\n:2\r\n"
+        );
+        assert_eq!(keyevents(&s), vec!["hexpired:h", "del:h"]);
+        // HSETEX in the past: `hset`, `hexpire`, `hexpired`, then `del`.
+        s.published.clear();
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h EX 0 FIELDS 1 f v"),
+            ":1\r\n"
+        );
+        assert_eq!(
+            keyevents(&s),
+            vec!["hset:h", "hexpire:h", "hexpired:h", "del:h"]
+        );
+        // HSET overwriting a lazy-expired field: one `hexpired`, then `hset`.
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 100 FIELDS 1 f v"), ":1\r\n");
+        s.now_ms += 200;
+        s.published.clear();
+        assert_eq!(exec(&mut s, &mut c, "HSET h f v2"), ":1\r\n");
+        assert_eq!(keyevents(&s), vec!["hexpired:h", "hset:h"]);
+        // HSETEX KEEPTTL overwriting a lazy-expired field: still exactly one
+        // `hexpired`, then `hset`.
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 100 FIELDS 1 f v"), ":1\r\n");
+        s.now_ms += 200;
+        s.published.clear();
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h KEEPTTL FIELDS 1 f v2"),
+            ":1\r\n"
+        );
+        assert_eq!(keyevents(&s), vec!["hexpired:h", "hset:h"]);
+        // HGETEX in the past: `hexpired`, then `del`.
+        assert_eq!(exec(&mut s, &mut c, "HSET gx g v"), ":1\r\n");
+        s.published.clear();
+        assert_eq!(
+            exec(&mut s, &mut c, "HGETEX gx EX 0 FIELDS 1 g"),
+            "*1\r\n$1\r\nv\r\n"
+        );
+        assert_eq!(keyevents(&s), vec!["hexpired:gx", "del:gx"]);
+        // HGETEX PERSIST: one `hpersist`.
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX h PX 100000 FIELDS 1 g v"),
+            ":1\r\n"
+        );
+        s.published.clear();
+        assert_eq!(
+            exec(&mut s, &mut c, "HGETEX h PERSIST FIELDS 1 g"),
+            "*1\r\n$1\r\nv\r\n"
+        );
+        assert_eq!(keyevents(&s), vec!["hpersist:h"]);
+        // HDEL on a live field: `hdel`. HDEL on a lazy-expired field: nothing.
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 100 FIELDS 1 e v"), ":1\r\n");
+        s.now_ms += 200;
+        s.published.clear();
+        assert_eq!(exec(&mut s, &mut c, "HDEL h e"), ":0\r\n");
+        assert_eq!(keyevents(&s), Vec::<String>::new());
+        s.published.clear();
+        assert_eq!(exec(&mut s, &mut c, "HDEL h g"), ":1\r\n");
+        assert_eq!(keyevents(&s), vec!["hdel:h"]);
     }
 
     // LOW-5: the HDEL→DEL notify order (P1-2b fix1-3 changed the code; this
