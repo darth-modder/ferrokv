@@ -324,13 +324,105 @@ fn insert_rax(rax: &mut BTreeMap<Mstime, Bucket>, get: GetExpiry, entry: *mut c_
         if present {
             return false;
         }
-        // Split-or-convert decisions need the bucket; do them inline here.
+        // A full vector bucket splits (or repositions) first, like C's
+        // `insertToBucket_RAX` → `splitBucketIfPossible` path.
+        let full = matches!(rax.get(&bts), Some(Bucket::Vec(v)) if v.len() >= VECTOR_MAX);
+        if full {
+            if split_rax_bucket(rax, bts, get) {
+                return insert_rax(rax, get, entry);
+            }
+            // Unsplittable: convert to the pointer set (C's HT tier).
+            let bucket = rax.get_mut(&bts).expect("bucket just found");
+            if let Bucket::Vec(v) = bucket {
+                let taken = std::mem::take(v);
+                let mut set: HashSet<*mut c_void> = HashSet::with_capacity(taken.len() + 1);
+                for e in taken {
+                    set.insert(e);
+                }
+                set.insert(entry);
+                *bucket = Bucket::Set(set);
+                return true;
+            }
+        }
         let bucket = rax.get_mut(&bts).expect("bucket just found");
-        return bucket_insert(bucket, bts, get, entry);
+        return bucket_insert(bucket, get, entry);
     }
     // No candidate: a new bucket keyed by the max window.
     rax.insert(max_bucket_ts(expiry), Bucket::Vec(vec![entry]));
     true
+}
+
+// port of valkey-9.1.2 vset.c:splitBucketIfPossible
+/// Splits (or repositions) the full vector bucket at `bts`: sorted first,
+/// like C; a bucket spanning a larger window than needed moves to its true
+/// max window, otherwise the 16 ms split point divides it in two. Returns
+/// true when the map changed and the caller must retry the insert.
+fn split_rax_bucket(
+    rax: &mut BTreeMap<Mstime, Bucket>,
+    bts: Mstime,
+    get: GetExpiry,
+) -> bool {
+    let Some(Bucket::Vec(mut v)) = rax.remove(&bts) else {
+        return false;
+    };
+    // C sorts the vector before deciding.
+    v.sort_by_key(|&e| expiry_of(get, e as *const c_void));
+    if v.len() < 2 {
+        rax.insert(bts, Bucket::Vec(v));
+        return false;
+    }
+    let lo = bucket_ts(expiry_of(get, v[0] as *const c_void));
+    let hi = bucket_ts(expiry_of(get, v[v.len() - 1] as *const c_void));
+    if hi < bts {
+        // The bucket spans a larger window than needed: reposition it.
+        merge_bucket_vec(rax, hi, v, get);
+        true
+    } else if lo != hi {
+        let Some((at, split_ts)) = split_position(&v, get) else {
+            rax.insert(bts, Bucket::Vec(v));
+            return false;
+        };
+        if split_ts == bts {
+            rax.insert(bts, Bucket::Vec(v));
+            return false;
+        }
+        let tail = v.split_off(at);
+        // C keeps the tail under the old key and files the head at the
+        // split window.
+        rax.insert(bts, Bucket::Vec(tail));
+        merge_bucket_vec(rax, split_ts, v, get);
+        true
+    } else {
+        // Unsplittable: the caller converts to the pointer set.
+        rax.insert(bts, Bucket::Vec(v));
+        false
+    }
+}
+
+/// Files a split-off head vector under `key`, merging with a bucket that
+/// may already sit there (same window, created concurrently).
+fn merge_bucket_vec(
+    rax: &mut BTreeMap<Mstime, Bucket>,
+    key: Mstime,
+    mut v: Vec<*mut c_void>,
+    get: GetExpiry,
+) {
+    match rax.remove(&key) {
+        None => {
+            rax.insert(key, Bucket::Vec(v));
+        }
+        Some(Bucket::Vec(mut w)) => {
+            w.append(&mut v);
+            w.sort_by_key(|&e| expiry_of(get, e as *const c_void));
+            rax.insert(key, Bucket::Vec(w));
+        }
+        Some(Bucket::Set(mut s)) => {
+            for e in v.drain(..) {
+                s.insert(e);
+            }
+            rax.insert(key, Bucket::Set(s));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -341,12 +433,7 @@ fn bucket_contains(bucket: &Bucket, entry: *mut c_void) -> bool {
     }
 }
 
-fn bucket_insert(
-    bucket: &mut Bucket,
-    bucket_ts: Mstime,
-    get: GetExpiry,
-    entry: *mut c_void,
-) -> bool {
+fn bucket_insert(bucket: &mut Bucket, get: GetExpiry, entry: *mut c_void) -> bool {
     match bucket {
         Bucket::Vec(v) => {
             if v.contains(&entry) {
@@ -358,35 +445,12 @@ fn bucket_insert(
                 v.insert(pos, entry);
                 return true;
             }
-            // Full: C's splitBucketIfPossible, else HT.
-            if let Some((at, _)) = split_position(v, get) {
-                let _ = bucket_ts;
-                // Split now; the caller re-inserts. Signal via growing then
-                // splitting here directly.
-                let tail = v.split_off(at);
-                // Rebuild: head stays sorted, tail sorted; insert entry into
-                // the right half by expiry.
-                let expiry = expiry_of(get, entry as *const c_void);
-                let tail_min = expiry_of(get, tail[0] as *const c_void);
-                if expiry < tail_min {
-                    let pos = v.partition_point(|&e| expiry_of(get, e as *const c_void) < expiry);
-                    v.insert(pos, entry);
-                    // Put the tail back as a separate bucket handled by caller:
-                    // merge back and let the RAX layer split by re-keying.
-                    v.extend(tail);
-                    v.sort_by_key(|&e| expiry_of(get, e as *const c_void));
-                } else {
-                    let mut t = tail;
-                    let pos = t.partition_point(|&e| expiry_of(get, e as *const c_void) < expiry);
-                    t.insert(pos, entry);
-                    v.extend(t);
-                }
-                // Re-key split: handled by caller rebalancing below.
-                return true;
-            }
-            // Unsplittable: convert to the pointer set (C's HT tier).
-            let mut set: HashSet<*mut c_void> = HashSet::with_capacity(v.len() + 1);
-            for &e in v.iter() {
+            // Full: the RAX caller splits first and only falls through here
+            // when the bucket is unsplittable, so convert to the pointer set
+            // (C's HT tier).
+            let taken = std::mem::take(v);
+            let mut set: HashSet<*mut c_void> = HashSet::with_capacity(taken.len() + 1);
+            for e in taken {
                 set.insert(e);
             }
             set.insert(entry);
@@ -706,10 +770,11 @@ pub unsafe fn vset_remove_expired(
         // ownership up front so the box is freed on collapse to SINGLE.
         if tier_of(cur as *const c_void) == Tier::Vector {
             let mut v = take_vec(cur);
+            // Port of C's `vsetBucketRemoveExpired_VECTOR`: at most the
+            // remaining budget expires, oldest first (the vector is sorted).
+            let budget = max_count.saturating_sub(out.len());
             let mut n = 0usize;
-            while n < v.len()
-                && out.len() + removed < max_count
-                && expiry_of(get, v[n] as *const c_void) <= now
+            while n < v.len() && n < budget && expiry_of(get, v[n] as *const c_void) <= now
             {
                 n += 1;
             }
@@ -1117,6 +1182,68 @@ mod tests {
             for &p in &ptrs[..65] {
                 assert!(out.contains(&p), "survivor lost in RAX->VECTOR");
             }
+            assert!(slot.is_null());
+            vset_free_payload(slot_p);
+            let _ = EXPIRIES;
+        }
+    }
+
+    // MEDIUM #9: the top-level VECTOR honors `max_count` exactly (C's
+    // `vsetBucketRemoveExpired_VECTOR` drains at most the remaining budget).
+    #[test]
+    fn top_vector_respects_max_count() {
+        unsafe {
+            let mut slot: *mut c_void = std::ptr::null_mut();
+            let slot_p: *mut *mut c_void = &mut slot;
+            let mut boxes: Vec<Box<[u64; 2]>> =
+                (0..100).map(|i| box_expiry(10_000 + i as i64)).collect();
+            for b in &mut boxes {
+                assert!(vset_add(slot_p, get, entry_ptr(b)));
+            }
+            assert_eq!(tier_of(slot as *const c_void), Tier::Vector);
+            let mut out = Vec::new();
+            assert_eq!(vset_remove_expired(slot_p, get, i64::MAX, 80, &mut out), 80);
+            assert_eq!(out.len(), 80);
+            let mut rest = Vec::new();
+            assert_eq!(
+                vset_remove_expired(slot_p, get, i64::MAX, 10_000, &mut rest),
+                20
+            );
+            assert!(slot.is_null());
+            vset_free_payload(slot_p);
+            let _ = EXPIRIES;
+        }
+    }
+
+    // MEDIUM #8: RAX buckets split like C's `splitBucketIfPossible`, so
+    // every vector bucket stays bounded under many expiries.
+    #[test]
+    fn rax_buckets_stay_bounded_under_many_expiries() {
+        unsafe {
+            let mut slot: *mut c_void = std::ptr::null_mut();
+            let slot_p: *mut *mut c_void = &mut slot;
+            // One 8192 ms window, 20 ms steps: several 16 ms windows, so the
+            // full vector must split instead of growing without bound.
+            let base: Mstime = 81920;
+            let mut boxes: Vec<Box<[u64; 2]>> =
+                (0..300).map(|i| box_expiry(base + i * 20)).collect();
+            for b in &mut boxes {
+                let p = entry_ptr(b);
+                assert!(vset_add(slot_p, get, p));
+            }
+            assert_eq!(tier_of(slot as *const c_void), Tier::Rax);
+            let rax = rax_box(slot);
+            let biggest = rax.values().map(Bucket::len).max().unwrap_or(0);
+            assert!(
+                biggest <= VECTOR_MAX,
+                "every RAX bucket stays bounded, biggest is {biggest}"
+            );
+            // Nothing was lost in the splits.
+            let mut out = Vec::new();
+            assert_eq!(
+                vset_remove_expired(slot_p, get, i64::MAX, 10_000, &mut out),
+                300
+            );
             assert!(slot.is_null());
             vset_free_payload(slot_p);
             let _ = EXPIRIES;
