@@ -1239,3 +1239,432 @@ impl Server {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notify::tests::{client, run};
+
+    fn sadd(server: &mut Server, c: &mut Client, parts: &[&[u8]]) -> Vec<u8> {
+        run(server, c, parts)
+    }
+
+    #[test]
+    fn sadd_picks_encodings_and_dedups() {
+        let mut s = Server::new();
+        let mut c = client();
+        // Integers start an intset.
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"i", b"3", b"1", b"2"]),
+            b":3\r\n"
+        );
+        assert_eq!(
+            run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"i"]),
+            b"$6\r\nintset\r\n"
+        );
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"i", b"2", b"1"]),
+            b":0\r\n"
+        );
+        // A non-integer converts intset(3) to listpack.
+        assert_eq!(sadd(&mut s, &mut c, &[b"SADD", b"i", b"x"]), b":1\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"i"]),
+            b"$8\r\nlistpack\r\n"
+        );
+        // SMEMBERS shows all four.
+        let mut got = run(&mut s, &mut c, &[b"SMEMBERS", b"i"]);
+        assert!(got.starts_with(b"*4\r\n"), "{got:?}");
+        // Strings start a listpack.
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"s", b"b", b"a"]),
+            b":2\r\n"
+        );
+        assert_eq!(
+            run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"s"]),
+            b"$8\r\nlistpack\r\n"
+        );
+        // An over-long member converts to a hashtable.
+        let big = vec![b'x'; 65];
+        assert_eq!(run(&mut s, &mut c, &[b"SADD", b"s", &big]), b":1\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"s"]),
+            b"$9\r\nhashtable\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"TYPE", b"s"]), b"+set\r\n");
+        // Wrong type and arity.
+        assert_eq!(run(&mut s, &mut c, &[b"SADD", b"s", b"y", b"z"]), b":2\r\n");
+        s.store.db(0).unwrap().set(b"str", b"v", None);
+        assert_eq!(run(&mut s, &mut c, &[b"SADD", b"str", b"v"]), wrong());
+        assert_eq!(run(&mut s, &mut c, &[b"SADD", b"only"]), arity("sadd"));
+        let _ = got;
+    }
+
+    #[test]
+    fn srem_empties_deletes_and_notifies() {
+        let mut s = Server::new();
+        let mut c = client();
+        assert_eq!(run(&mut s, &mut c, &[b"SREM", b"missing", b"a"]), b":0\r\n");
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"k", b"a", b"b"]),
+            b":2\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"SREM", b"k", b"nope"]), b":0\r\n");
+        assert_eq!(run(&mut s, &mut c, &[b"SREM", b"k", b"a", b"b"]), b":2\r\n");
+        assert_eq!(run(&mut s, &mut c, &[b"EXISTS", b"k"]), b":0\r\n");
+        // The last SREM propagated, and the emptying DEL too.
+        assert!(s.propagated.iter().any(|p| p[0] == b"SREM"));
+        s.store.db(0).unwrap().set(b"str", b"v", None);
+        assert_eq!(run(&mut s, &mut c, &[b"SREM", b"str", b"v"]), wrong());
+    }
+
+    #[test]
+    fn smove_moves_and_same_key_is_membership() {
+        let mut s = Server::new();
+        let mut c = client();
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SMOVE", b"a", b"b", b"x"]),
+            b":0\r\n"
+        );
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"a", b"x", b"y"]),
+            b":2\r\n"
+        );
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SMOVE", b"a", b"b", b"x"]),
+            b":1\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"SISMEMBER", b"a", b"x"]), b":0\r\n");
+        assert_eq!(run(&mut s, &mut c, &[b"SISMEMBER", b"b", b"x"]), b":1\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SMOVE", b"a", b"a", b"y"]),
+            b":1\r\n"
+        );
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SMOVE", b"a", b"a", b"z"]),
+            b":0\r\n"
+        );
+        // Moving the last member deletes the source.
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SMOVE", b"a", b"b", b"y"]),
+            b":1\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"EXISTS", b"a"]), b":0\r\n");
+        assert_eq!(run(&mut s, &mut c, &[b"SMOVE", b"a", b"b"]), arity("smove"));
+    }
+
+    #[test]
+    fn membership_and_card() {
+        let mut s = Server::new();
+        let mut c = client();
+        assert_eq!(run(&mut s, &mut c, &[b"SCARD", b"missing"]), b":0\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SISMEMBER", b"missing", b"a"]),
+            b":0\r\n"
+        );
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SMISMEMBER", b"missing", b"a", b"b"]),
+            b"*2\r\n:0\r\n:0\r\n"
+        );
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"k", b"a", b"1"]),
+            b":2\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"SCARD", b"k"]), b":2\r\n");
+        assert_eq!(run(&mut s, &mut c, &[b"SISMEMBER", b"k", b"1"]), b":1\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SMISMEMBER", b"k", b"a", b"no", b"1"]),
+            b"*3\r\n:1\r\n:0\r\n:1\r\n"
+        );
+        s.store.db(0).unwrap().set(b"str", b"v", None);
+        assert_eq!(run(&mut s, &mut c, &[b"SISMEMBER", b"str", b"v"]), wrong());
+        assert_eq!(run(&mut s, &mut c, &[b"SMISMEMBER", b"str", b"v"]), wrong());
+        assert_eq!(run(&mut s, &mut c, &[b"SCARD", b"str"]), wrong());
+    }
+
+    #[test]
+    fn spop_single_and_count_propagate_as_srem() {
+        let mut s = Server::new();
+        let mut c = client();
+        assert_eq!(run(&mut s, &mut c, &[b"SPOP", b"missing"]), b"$-1\r\n");
+        assert_eq!(sadd(&mut s, &mut c, &[b"SADD", b"k", b"only"]), b":1\r\n");
+        s.propagated.clear();
+        assert_eq!(run(&mut s, &mut c, &[b"SPOP", b"k"]), b"$4\r\nonly\r\n");
+        assert_eq!(run(&mut s, &mut c, &[b"EXISTS", b"k"]), b":0\r\n");
+        // Single SPOP propagates one SREM.
+        assert_eq!(
+            s.propagated.last().unwrap(),
+            &vec![b"SREM".to_vec(), b"k".to_vec(), b"only".to_vec()]
+        );
+        // Count form: all members, key deleted, DEL propagated.
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"j", b"a", b"b", b"c"]),
+            b":3\r\n"
+        );
+        s.propagated.clear();
+        let out = run(&mut s, &mut c, &[b"SPOP", b"j", b"5"]);
+        assert!(out.starts_with(b"*3\r\n"), "{out:?}");
+        assert_eq!(run(&mut s, &mut c, &[b"EXISTS", b"j"]), b":0\r\n");
+        assert!(
+            s.propagated
+                .iter()
+                .any(|p| p[0] == b"DEL" || p[0] == b"UNLINK")
+        );
+        // Count form: partial, SREM batches propagated, original SPOP not.
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"p", b"1", b"2", b"3", b"4"]),
+            b":4\r\n"
+        );
+        s.propagated.clear();
+        let out = run(&mut s, &mut c, &[b"SPOP", b"p", b"2"]);
+        assert!(out.starts_with(b"*2\r\n"), "{out:?}");
+        assert_eq!(run(&mut s, &mut c, &[b"SCARD", b"p"]), b":2\r\n");
+        assert!(s.propagated.iter().all(|p| p[0] == b"SREM"));
+        assert_eq!(run(&mut s, &mut c, &[b"SPOP", b"p", b"0"]), b"*0\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SPOP", b"p", b"-1"]),
+            err(b"ERR value is out of range, must be positive")
+        );
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SPOP", b"p", b"nan"]),
+            err(b"ERR value is not an integer or out of range")
+        );
+    }
+
+    #[test]
+    fn srandmember_cases() {
+        let mut s = Server::new();
+        let mut c = client();
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SRANDMEMBER", b"missing"]),
+            b"$-1\r\n"
+        );
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SRANDMEMBER", b"missing", b"3"]),
+            b"*0\r\n"
+        );
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"k", b"a", b"b", b"c"]),
+            b":3\r\n"
+        );
+        // Single draw is a member.
+        let one = run(&mut s, &mut c, &[b"SRANDMEMBER", b"k"]);
+        assert!(one == b"$1\r\na\r\n" || one == b"$1\r\nb\r\n" || one == b"$1\r\nc\r\n");
+        // Count >= size returns the whole set.
+        let all = run(&mut s, &mut c, &[b"SRANDMEMBER", b"k", b"9"]);
+        assert!(all.starts_with(b"*3\r\n"), "{all:?}");
+        // Zero count.
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SRANDMEMBER", b"k", b"0"]),
+            b"*0\r\n"
+        );
+        // Negative count: draws with replacement.
+        let rep = run(&mut s, &mut c, &[b"SRANDMEMBER", b"k", b"-4"]);
+        assert!(rep.starts_with(b"*4\r\n"), "{rep:?}");
+        // Unique sample.
+        let two = run(&mut s, &mut c, &[b"SRANDMEMBER", b"k", b"2"]);
+        assert!(two.starts_with(b"*2\r\n"), "{two:?}");
+        // Bad count.
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SRANDMEMBER", b"k", b"nan"]),
+            err(b"ERR value is not an integer or out of range")
+        );
+    }
+
+    #[test]
+    fn sinter_union_diff_and_stores() {
+        let mut s = Server::new();
+        let mut c = client();
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"a", b"1", b"2", b"3"]),
+            b":3\r\n"
+        );
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"b", b"2", b"3", b"4"]),
+            b":3\r\n"
+        );
+        // SINTER.
+        let inter = run(&mut s, &mut c, &[b"SINTER", b"a", b"b"]);
+        assert!(inter.starts_with(b"*2\r\n"), "{inter:?}");
+        // SMEMBERS (SINTER over one key).
+        let members = run(&mut s, &mut c, &[b"SMEMBERS", b"a"]);
+        assert!(members.starts_with(b"*3\r\n"), "{members:?}");
+        // SUNION.
+        let union = run(&mut s, &mut c, &[b"SUNION", b"a", b"b"]);
+        assert!(union.starts_with(b"*4\r\n"), "{union:?}");
+        // SDIFF.
+        let diff = run(&mut s, &mut c, &[b"SDIFF", b"a", b"b"]);
+        assert!(diff.starts_with(b"*1\r\n$1\r\n1\r\n"), "{diff:?}");
+        // Missing inputs behave as empty sets.
+        assert_eq!(run(&mut s, &mut c, &[b"SINTER", b"a", b"nope"]), b"*0\r\n");
+        let union = run(&mut s, &mut c, &[b"SUNION", b"a", b"nope"]);
+        assert!(union.starts_with(b"*3\r\n"), "{union:?}");
+        assert_eq!(run(&mut s, &mut c, &[b"SDIFF", b"nope", b"a"]), b"*0\r\n");
+        // SINTERCARD with and without LIMIT.
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SINTERCARD", b"2", b"a", b"b"]),
+            b":2\r\n"
+        );
+        assert_eq!(
+            run(
+                &mut s,
+                &mut c,
+                &[b"SINTERCARD", b"2", b"a", b"b", b"LIMIT", b"1"]
+            ),
+            b":1\r\n"
+        );
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SINTERCARD", b"0", b"a"]),
+            err(b"ERR numkeys should be greater than 0")
+        );
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SINTERCARD", b"3", b"a", b"b"]),
+            err(b"ERR Number of keys can't be greater than number of args")
+        );
+        // Stores.
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SINTERSTORE", b"dst", b"a", b"b"]),
+            b":2\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"SCARD", b"dst"]), b":2\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SUNIONSTORE", b"dst", b"a", b"b"]),
+            b":4\r\n"
+        );
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SDIFFSTORE", b"dst", b"a", b"b"]),
+            b":1\r\n"
+        );
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SMEMBERS", b"dst"]),
+            b"*1\r\n$1\r\n1\r\n"
+        );
+        // A store over an empty intersection deletes the destination.
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SINTERSTORE", b"dst", b"a", b"nope"]),
+            b":0\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"EXISTS", b"dst"]), b":0\r\n");
+        // Wrong type aborts.
+        s.store.db(0).unwrap().set(b"str", b"v", None);
+        assert_eq!(run(&mut s, &mut c, &[b"SINTER", b"a", b"str"]), wrong());
+        assert_eq!(run(&mut s, &mut c, &[b"SUNION", b"str"]), wrong());
+    }
+
+    #[test]
+    fn sscan_pages_match_and_count() {
+        let mut s = Server::new();
+        let mut c = client();
+        // Missing key: an empty scan.
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SSCAN", b"missing", b"0"]),
+            b"*2\r\n$1\r\n0\r\n*0\r\n".to_vec()
+        );
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"k", b"a", b"b", b"c"]),
+            b":3\r\n"
+        );
+        // Intset and listpack sets answer in one page.
+        let page = run(&mut s, &mut c, &[b"SSCAN", b"k", b"0"]);
+        assert!(page.starts_with(b"*2\r\n$1\r\n0\r\n*3\r\n"), "{page:?}");
+        // MATCH filters.
+        let page = run(&mut s, &mut c, &[b"SSCAN", b"k", b"0", b"MATCH", b"b*"]);
+        assert!(page.starts_with(b"*2\r\n$1\r\n0\r\n*1\r\n"), "{page:?}");
+        // Bad cursor and bad option.
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SSCAN", b"k", b"nope"]),
+            err(b"ERR invalid cursor")
+        );
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SSCAN", b"k", b"0", b"BOGUS", b"x"]),
+            syntax()
+        );
+        // Push past the listpack limit for a hashtable scan with COUNT.
+        for i in 0..200 {
+            let m = format!("m{i:03}");
+            assert_eq!(
+                run(&mut s, &mut c, &[b"SADD", b"big", m.as_bytes()]),
+                b":1\r\n"
+            );
+        }
+        let mut cursor = b"0".to_vec();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = run(
+                &mut s,
+                &mut c,
+                &[b"SSCAN", b"big", &cursor, b"COUNT", b"50"],
+            );
+            let text = String::from_utf8_lossy(&page).into_owned();
+            let mut lines = text.lines();
+            assert_eq!(lines.next(), Some("*2"));
+            cursor = lines
+                .next()
+                .and_then(|l| l.strip_prefix('$'))
+                .and_then(|_| lines.next())
+                .unwrap_or("0")
+                .as_bytes()
+                .to_vec();
+            for line in lines.skip(2).step_by(2) {
+                seen.insert(line.to_string());
+            }
+            if cursor == b"0" {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 200);
+        s.store.db(0).unwrap().set(b"str", b"v", None);
+        assert_eq!(run(&mut s, &mut c, &[b"SSCAN", b"str", b"0"]), wrong());
+    }
+
+    #[test]
+    fn dump_restore_copy_rename_roundtrip() {
+        let mut s = Server::new();
+        let mut c = client();
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"k", b"1", b"2", b"x"]),
+            b":3\r\n"
+        );
+        let dump = run(&mut s, &mut c, &[b"DUMP", b"k"]);
+        assert!(!dump.is_empty());
+        // The reply is a bulk string: `$len\r\n<body>\r\n`.
+        fn bulk_body(reply: &[u8]) -> &[u8] {
+            assert_eq!(reply[0], b'$', "DUMP replies with a bulk string");
+            let end = reply
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .expect("bulk header");
+            let len: usize = std::str::from_utf8(&reply[1..end])
+                .expect("bulk length")
+                .parse()
+                .expect("bulk length");
+            &reply[end + 2..end + 2 + len]
+        }
+        let body = bulk_body(&dump).to_vec();
+        assert_eq!(body[0], 20, "a listpack set dumps as SET_LISTPACK");
+        assert_eq!(run(&mut s, &mut c, &[b"DEL", b"k"]), b":1\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"RESTORE", b"k", b"0", &body]),
+            b"+OK\r\n"
+        );
+        let members = run(&mut s, &mut c, &[b"SMEMBERS", b"k"]);
+        assert!(members.starts_with(b"*3\r\n"), "{members:?}");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"k"]),
+            b"$8\r\nlistpack\r\n"
+        );
+        // COPY keeps the encoding; RENAME/MOVE move it.
+        assert_eq!(run(&mut s, &mut c, &[b"COPY", b"k", b"k2"]), b":1\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"k2"]),
+            b"$8\r\nlistpack\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"RENAME", b"k", b"k3"]), b"+OK\r\n");
+        assert_eq!(run(&mut s, &mut c, &[b"MOVE", b"k3", b"1"]), b":1\r\n");
+        assert_eq!(run(&mut s, &mut c, &[b"EXISTS", b"k3"]), b":0\r\n");
+        assert_eq!(
+            s.store.db(1).unwrap().key_type(b"k3"),
+            Some(keyspace::ObjType::Set)
+        );
+    }
+}
