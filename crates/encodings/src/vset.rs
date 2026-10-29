@@ -689,36 +689,57 @@ pub unsafe fn vset_remove_expired(
                 let bucket = rax.remove(&bts).expect("bucket just found");
                 match bucket {
                     Bucket::Vec(v) => {
-                        for e in v {
-                            if out.len() >= max_count {
-                                // Budget hit mid-bucket: stash the rest back.
-                                break;
-                            }
-                            // Only entries actually <= now expire (a bucket
-                            // window may straddle `now`).
-                            if expiry_of(get, e as *const c_void) <= now {
-                                out.push(e);
-                                removed += 1;
-                            } else {
-                                // Put back: reinsert leftovers into a fresh
-                                // bucket keyed by their own window.
-                                insert_rax(rax, get, e);
-                            }
+                        // Port of C's `vsetBucketRemoveExpired_VECTOR` with
+                        // `max_count - count`: the sorted prefix expires;
+                        // the remainder (live suffix or over-budget) stays
+                        // under its key (C's `raxSetData` + break).
+                        let budget = max_count - out.len();
+                        let mut v = v;
+                        let mut n = 0usize;
+                        while n < v.len()
+                            && n < budget
+                            && expiry_of(get, v[n] as *const c_void) <= now
+                        {
+                            n += 1;
                         }
+                        for &e in v.iter().take(n) {
+                            out.push(e);
+                            removed += 1;
+                        }
+                        v.drain(..n);
+                        if v.is_empty() {
+                            // Bucket drained: continue to the next bucket.
+                            continue;
+                        }
+                        rax.insert(bts, Bucket::Vec(v));
+                        break;
                     }
                     Bucket::Set(st) => {
+                        // Port of C's `vsetBucketRemoveExpired_HASHTABLE`:
+                        // up to the remaining budget expires; the rest stays
+                        // tracked (a lone survivor downgrades to a vector,
+                        // like C's SINGLE downgrade).
+                        let budget = max_count - out.len();
+                        let mut kept: Vec<*mut c_void> = Vec::new();
+                        let mut n = 0usize;
                         for e in st {
-                            if out.len() >= max_count {
-                                insert_rax(rax, get, e);
-                                continue;
-                            }
-                            if expiry_of(get, e as *const c_void) <= now {
+                            if n < budget && expiry_of(get, e as *const c_void) <= now {
                                 out.push(e);
                                 removed += 1;
+                                n += 1;
                             } else {
-                                insert_rax(rax, get, e);
+                                kept.push(e);
                             }
                         }
+                        if kept.is_empty() {
+                            continue;
+                        }
+                        if kept.len() == 1 {
+                            rax.insert(bts, Bucket::Vec(kept));
+                        } else {
+                            rax.insert(bts, Bucket::Set(kept.into_iter().collect()));
+                        }
+                        break;
                     }
                 }
             }
@@ -907,6 +928,53 @@ mod tests {
             assert!(vset_remove(slot_p, get, p));
             assert!(slot.is_null());
             assert_eq!(vset_mem_usage(slot as *const c_void), 0);
+        }
+    }
+
+    // CRITICAL #1: a RAX bucket holding more entries than the per-key
+    // budget must not lose the rest when the budget is hit. Port of C's
+    // `vsetBucketRemoveExpired_RAX` partial-bucket path: the remainder stays
+    // tracked and drains on later cycles, and live fields stay present.
+    #[test]
+    fn rax_partial_bucket_survives_budget() {
+        unsafe {
+            let mut slot: *mut c_void = std::ptr::null_mut();
+            let slot_p: *mut *mut c_void = &mut slot;
+            // One 8192 ms window, 20 ms steps: several 16 ms windows, so the
+            // migration folds the vector into a single RAX bucket; plus
+            // live fields in a later window. C only processes a bucket
+            // whose key (window end) is <= now, so `now` is the window end.
+            let base: Mstime = 81920;
+            let now = base + BUCKET_MAX;
+            let mut boxes: Vec<Box<[u64; 2]>> = (0..200)
+                .map(|i| box_expiry(base + i * 20))
+                .chain((0..50).map(|i| box_expiry(200_000 + i * 20)))
+                .collect();
+            for b in &mut boxes {
+                let p = entry_ptr(b);
+                assert!(vset_add(slot_p, get, p));
+            }
+            assert_eq!(tier_of(slot as *const c_void), Tier::Rax);
+            let mut out = Vec::new();
+            assert_eq!(vset_remove_expired(slot_p, get, now, 80, &mut out), 80);
+            assert_eq!(out.len(), 80);
+            // The rest (120 expired + 50 live) is still tracked: a later
+            // cycle reclaims the expired remainder, and the live fields go
+            // only when their time comes.
+            let mut rest = Vec::new();
+            assert_eq!(
+                vset_remove_expired(slot_p, get, now, 10_000, &mut rest),
+                120
+            );
+            assert_eq!(rest.len(), 120);
+            let mut live = Vec::new();
+            assert_eq!(
+                vset_remove_expired(slot_p, get, i64::MAX, 10_000, &mut live),
+                50
+            );
+            assert!(slot.is_null());
+            vset_free_payload(slot_p);
+            let _ = EXPIRIES;
         }
     }
 
