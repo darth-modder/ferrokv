@@ -500,6 +500,8 @@ pub unsafe fn vset_remove_with_expiry(
                     // last bucket goes).
                     drop(take_rax(*slot));
                     *slot = std::ptr::null_mut();
+                } else {
+                    shrink_rax(slot, get);
                 }
                 true
             }
@@ -557,12 +559,17 @@ fn rax_remove(
         // C's shrinkRaxBucketIfPossible collapses a single small bucket. A
         // bucket left with one entry hands its survivor back so the caller
         // re-tracks it at top level (dropping it here would lose expiry
-        // tracking for a live field).
+        // tracking for a live field). C's `removeFromBucket_HASHTABLE`
+        // downgrades an HT of size 1 to SINGLE and keeps it.
         if bucket.is_empty() {
             drop_bucket = true;
         } else if bucket.len() == 1 {
-            if let Bucket::Vec(v) = bucket {
-                survivors.push(v[0]);
+            match bucket {
+                Bucket::Vec(v) => survivors.push(v[0]),
+                Bucket::Set(s) => {
+                    let sole = *s.iter().next().expect("len 1 set has a survivor");
+                    survivors.push(sole);
+                }
             }
             drop_bucket = true;
         }
@@ -572,6 +579,54 @@ fn rax_remove(
     }
     let _ = get;
     true
+}
+
+// port of valkey-9.1.2 vset.c:shrinkRaxBucketIfPossible
+/// Collapses a RAX holding a single small vector bucket back to the
+/// top-level SINGLE (one entry) or VECTOR tier, like C. A full vector or a
+/// pointer-set bucket stays RAX (C never converts its only HT bucket).
+///
+/// # Safety
+/// `slot` points to the hash table's live metadata slot.
+unsafe fn shrink_rax(slot: *mut *mut c_void, get: GetExpiry) {
+    // SAFETY: `slot` is the table's live metadata word (caller contract).
+    unsafe {
+        if tier_of(*slot as *const c_void) != Tier::Rax {
+            return;
+        }
+        let collapse = {
+            let rax = rax_box(*slot);
+            if rax.len() != 1 {
+                return;
+            }
+            let (_, bucket) = rax.iter().next().expect("len 1 map has a bucket");
+            match bucket {
+                Bucket::Vec(v) if v.len() < VECTOR_MAX => true,
+                _ => false,
+            }
+        };
+        if !collapse {
+            return;
+        }
+        let mut rax = take_rax(*slot);
+        let (_, bucket) = rax.pop_first().expect("len 1 map has a bucket");
+        let Bucket::Vec(mut v) = bucket else {
+            *slot = install_rax(rax);
+            return;
+        };
+        // C sorts the surviving vector before making it the top bucket.
+        v.sort_by_key(|&e| expiry_of(get, e as *const c_void));
+        // `rax` drops here (now empty); the box shell is freed.
+        drop(rax);
+        *slot = match v.len() {
+            0 => std::ptr::null_mut(),
+            1 => {
+                // SAFETY: the survivor came from this table's set (live entry).
+                install_single(v[0])
+            }
+            _ => install_vec(v),
+        };
+    }
 }
 
 // port of valkey-9.1.2 vset.c:vsetUpdateEntry
@@ -743,11 +798,14 @@ pub unsafe fn vset_remove_expired(
                     }
                 }
             }
-            if rax.is_empty() {
+            let empty = rax.is_empty();
+            // The borrow ends here; ownership transfers below.
+            if empty {
                 // The map emptied: free the box (slot goes back to NONE).
-                // The borrow above ends here; ownership transfers below.
                 drop(take_rax(cur));
                 *slot = std::ptr::null_mut();
+            } else {
+                shrink_rax(slot, get);
             }
             return removed;
         }
@@ -972,6 +1030,93 @@ mod tests {
                 vset_remove_expired(slot_p, get, i64::MAX, 10_000, &mut live),
                 50
             );
+            assert!(slot.is_null());
+            vset_free_payload(slot_p);
+            let _ = EXPIRIES;
+        }
+    }
+
+    // HIGH #2: a pointer-set bucket shrinking 2->1 keeps its survivor
+    // (C's `removeFromBucket_HASHTABLE` downgrades to SINGLE), and every
+    // tier transition works both ways with survivors intact.
+    #[test]
+    fn set_shrink_keeps_the_survivor() {
+        unsafe {
+            let mut slot: *mut c_void = std::ptr::null_mut();
+            let slot_p: *mut *mut c_void = &mut slot;
+            // Same expiry: unsplittable, so the 128th insert converts the
+            // full vector into a pointer set (C's HT tier).
+            let mut boxes: Vec<Box<[u64; 2]>> =
+                (0..128).map(|_| box_expiry(50_000)).collect();
+            let mut ptrs: Vec<*mut c_void> = Vec::new();
+            for b in &mut boxes {
+                let p = entry_ptr(b);
+                ptrs.push(p);
+                assert!(vset_add(slot_p, get, p));
+            }
+            assert_eq!(tier_of(slot as *const c_void), Tier::Rax);
+            // Remove all but the last: every removal hits, and the survivor
+            // stays tracked (collapsing back to SINGLE at the end).
+            for &p in &ptrs[..127] {
+                assert!(vset_remove(slot_p, get, p), "tracked entry must remove");
+            }
+            assert_eq!(tier_of(slot as *const c_void), Tier::Single);
+            assert_eq!(single_entry(slot as *const c_void), ptrs[127]);
+            // The survivor still expires on schedule.
+            let mut out = Vec::new();
+            assert_eq!(vset_remove_expired(slot_p, get, 50_000, 1000, &mut out), 1);
+            assert_eq!(out, vec![ptrs[127]]);
+            assert!(slot.is_null());
+            vset_free_payload(slot_p);
+            let _ = EXPIRIES;
+        }
+    }
+
+    #[test]
+    fn tier_transitions_round_trip() {
+        unsafe {
+            let mut slot: *mut c_void = std::ptr::null_mut();
+            let slot_p: *mut *mut c_void = &mut slot;
+            // NONE -> SINGLE -> VECTOR -> SINGLE -> NONE.
+            let mut a = box_expiry(100);
+            let mut b = box_expiry(200);
+            let mut c = box_expiry(300);
+            let (pa, pb, pc) = (entry_ptr(&mut a), entry_ptr(&mut b), entry_ptr(&mut c));
+            assert!(vset_add(slot_p, get, pa));
+            assert_eq!(tier_of(slot as *const c_void), Tier::Single);
+            assert!(vset_add(slot_p, get, pb));
+            assert!(vset_add(slot_p, get, pc));
+            assert_eq!(tier_of(slot as *const c_void), Tier::Vector);
+            assert!(vset_remove(slot_p, get, pa));
+            assert!(vset_remove(slot_p, get, pb));
+            assert_eq!(tier_of(slot as *const c_void), Tier::Single);
+            assert_eq!(single_entry(slot as *const c_void), pc);
+            assert!(vset_remove(slot_p, get, pc));
+            assert!(slot.is_null());
+            // VECTOR -> RAX (two 8192 ms windows) -> VECTOR -> SINGLE -> NONE.
+            let mut boxes: Vec<Box<[u64; 2]>> = (0..65)
+                .map(|i| box_expiry(8192 + i * 100))
+                .chain((0..65).map(|i| box_expiry(16384 + i * 100)))
+                .collect();
+            let mut ptrs: Vec<*mut c_void> = Vec::new();
+            for bx in &mut boxes {
+                let p = entry_ptr(bx);
+                ptrs.push(p);
+                assert!(vset_add(slot_p, get, p));
+            }
+            assert_eq!(tier_of(slot as *const c_void), Tier::Rax);
+            // Drop the whole later window: one bucket stays and the set
+            // collapses to a top-level VECTOR with every survivor intact.
+            for &p in &ptrs[65..] {
+                assert!(vset_remove(slot_p, get, p));
+            }
+            assert_eq!(tier_of(slot as *const c_void), Tier::Vector);
+            let mut out = Vec::new();
+            assert_eq!(vset_remove_expired(slot_p, get, i64::MAX, 10_000, &mut out), 65);
+            assert_eq!(out.len(), 65);
+            for &p in &ptrs[..65] {
+                assert!(out.contains(&p), "survivor lost in RAX->VECTOR");
+            }
             assert!(slot.is_null());
             vset_free_payload(slot_p);
             let _ = EXPIRIES;
