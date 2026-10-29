@@ -1,0 +1,1241 @@
+//! The set commands of `t_set.c` over the keyspace's real set type
+//! (`keyspace::set`): replies, error messages, keyspace events and dirty counts.
+//!
+//! Read commands go through [`Server::set_read`], which only hands out a [`SetRef`].
+//! Write commands go through [`Server::set_write`], which applies the snapshot rule
+//! before the closure runs.
+use super::config::NOTIFY_SET;
+use super::notify::Event;
+use super::*;
+use keyspace::set::{LoadedSet, SetItem, SetLookup, SetRef, SetWrite, SetWriteLookup};
+
+const SADD: Event = (NOTIFY_SET, "sadd");
+const SREM: Event = (NOTIFY_SET, "srem");
+const SPOP: Event = (NOTIFY_SET, "spop");
+const SINTERSTORE: Event = (NOTIFY_SET, "sinterstore");
+const SUNIONSTORE: Event = (NOTIFY_SET, "sunionstore");
+const SDIFFSTORE: Event = (NOTIFY_SET, "sdiffstore");
+const NEW: Event = (config::NOTIFY_NEW, "new");
+
+fn bulk_into(out: &mut Vec<u8>, s: &[u8]) {
+    out.push(b'$');
+    int_into(out, s.len() as i64);
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(s);
+    out.extend_from_slice(b"\r\n");
+}
+
+fn int_into(out: &mut Vec<u8>, n: i64) {
+    let mut buf = [0u8; 20];
+    let mut at = buf.len();
+    let mut v = n.unsigned_abs();
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        at -= 1;
+        buf[at] = b'-';
+    }
+    out.extend_from_slice(&buf[at..]);
+}
+
+fn array_header(out: &mut Vec<u8>, n: usize) {
+    out.push(b'*');
+    int_into(out, n as i64);
+    out.extend_from_slice(b"\r\n");
+}
+
+// port of valkey-9.1.2 object.c:getPositiveLongFromObjectOrReply (SPOP count)
+fn positive_long(arg: &[u8]) -> Result<u64, Vec<u8>> {
+    match string2ll(arg) {
+        None => Err(err(b"ERR value is not an integer or out of range")),
+        Some(n) if n < 0 => Err(err(b"ERR value is out of range, must be positive")),
+        Some(n) => Ok(n as u64),
+    }
+}
+
+// port of valkey-9.1.2 object.c:getRangeLongFromObjectOrReply (SRANDMEMBER count)
+fn range_long(arg: &[u8]) -> Result<i64, Vec<u8>> {
+    match string2ll(arg) {
+        None => Err(err(b"ERR value is not an integer or out of range")),
+        Some(n) if n < -i64::MAX || n > i64::MAX => Err(err(
+            b"ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807",
+        )),
+        Some(n) => Ok(n),
+    }
+}
+
+impl Server {
+    // port of valkey-9.1.2 db.c:lookupKeyRead (hits and misses, expiry)
+    /// `lookupKeyRead` + `checkType` for a set command. `Err(())` is a wrong type,
+    /// `Ok(None)` a missing key, and `Ok(Some(r))` is `f` applied to the set.
+    pub(super) fn set_read<R>(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        touch: bool,
+        stats: bool,
+        f: impl FnOnce(&SetRef<'_>) -> R,
+    ) -> Result<Option<R>, ()> {
+        let (now, loading) = (self.now_ms, self.loading);
+        let database = self.store.db(db).unwrap();
+        let mut result = None;
+        let state = match database
+            .lookup_set_unless_due(key, touch, |t| !loading && expiry::is_due(t, now))
+        {
+            SetLookup::Set(set) => {
+                result = Some(f(&set));
+                1
+            }
+            SetLookup::Missing => 0,
+            SetLookup::WrongType => 2,
+            SetLookup::Due => 3,
+        };
+        match state {
+            1 => {
+                self.hits += u64::from(stats);
+                Ok(result)
+            }
+            2 => {
+                self.hits += u64::from(stats);
+                Err(())
+            }
+            3 => {
+                self.expire_if_needed(db, key);
+                self.misses += u64::from(stats);
+                self.forget_fixture(db, key);
+                Ok(None)
+            }
+            _ => {
+                self.misses += u64::from(stats);
+                self.forget_fixture(db, key);
+                Ok(None)
+            }
+        }
+    }
+
+    // port of valkey-9.1.2 db.c:lookupKeyWrite
+    /// `lookupKeyWrite` + `checkType` for a set command that writes (no hit or miss
+    /// statistics). `Ok(None)` is a missing key.
+    /// The closure sees the set with the snapshot rule applied.
+    pub(super) fn set_write<R>(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        f: impl FnOnce(&mut SetWrite<'_>) -> R,
+    ) -> Result<Option<R>, ()> {
+        let (now, loading) = (self.now_ms, self.loading);
+        let database = self.store.db(db).unwrap();
+        let mut result = None;
+        let mut f = Some(f);
+        let state = match database
+            .lookup_set_write_unless_due(key, |t| !loading && expiry::is_due(t, now))
+        {
+            SetWriteLookup::Set(mut set) => {
+                result = Some((f.take().expect("called once"))(&mut set));
+                1
+            }
+            SetWriteLookup::Missing => 0,
+            SetWriteLookup::WrongType => 2,
+            SetWriteLookup::Due => 3,
+        };
+        match state {
+            1 => Ok(result),
+            2 => Err(()),
+            _ => {
+                if state == 3 {
+                    self.expire_if_needed(db, key);
+                }
+                self.forget_fixture(db, key);
+                Ok(None)
+            }
+        }
+    }
+
+    /// The reporting every set write ends with: the key is signalled, the events fire in
+    /// order, `dirty` moves by the changed member count, and the command is propagated when
+    /// something changed (`call()` propagates a command whose dirty count moved).
+    fn set_changed(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        events: &[Event],
+        dirty: u64,
+        build: impl FnOnce() -> Vec<Vec<u8>>,
+    ) {
+        self.signal_modified_key(db, key);
+        for &event in events {
+            self.notify_keyspace_event(event, key, db);
+        }
+        self.rdb_changes_since_last_save += dirty;
+        if dirty > 0 {
+            self.propagate_uncounted(build);
+        }
+    }
+
+    // port of valkey-9.1.2 t_set.c:saddCommand
+    pub(super) fn set_add(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() < 3 {
+            return arity(n);
+        }
+        // port of valkey-9.1.2 t_set.c:setTypeCreate + dbAdd for a missing key
+        // (the encoding is chosen from the first member and the member count).
+        let hint = a.len() - 2;
+        let added = self.set_write(db, &a[1], |w| {
+            // port of valkey-9.1.2 t_set.c:setTypeMaybeConvert
+            w.maybe_convert_for_add(hint);
+            let mut added = 0u64;
+            for m in &a[2..] {
+                added += u64::from(w.add(m));
+            }
+            added
+        });
+        match added {
+            Err(()) => wrong(),
+            Ok(Some(added)) => {
+                if added > 0 {
+                    self.set_changed(db, &a[1], &[SADD], added, || a.to_vec());
+                }
+                integer(added as i64)
+            }
+            Ok(None) => {
+                let mut w = self
+                    .store
+                    .db(db)
+                    .unwrap()
+                    .set_create_for_add(&a[1], &a[2], hint);
+                let mut added = 0u64;
+                for m in &a[2..] {
+                    added += u64::from(w.add(m));
+                }
+                drop(w);
+                self.forget_fixture(db, &a[1]);
+                self.signal_key_as_ready(db, &a[1]);
+                self.notify_keyspace_event(NEW, &a[1], db);
+                self.set_changed(db, &a[1], &[SADD], added, || a.to_vec());
+                integer(added as i64)
+            }
+        }
+    }
+
+    // port of valkey-9.1.2 t_set.c:sremCommand
+    pub(super) fn set_rem(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() < 3 {
+            return arity(n);
+        }
+        let deleted = self.set_write(db, &a[1], |w| {
+            // Auto-shrink stays paused across the loop (intermediate sizes
+            // never shrink the table); resumed below unless the key is gone.
+            w.pause_auto_shrink();
+            let mut deleted = 0u64;
+            for m in &a[2..] {
+                if w.remove(m) {
+                    deleted += 1;
+                    if w.is_empty() {
+                        break;
+                    }
+                }
+            }
+            let emptied = w.is_empty();
+            if !emptied {
+                w.resume_auto_shrink();
+            }
+            (deleted, emptied)
+        });
+        match deleted {
+            Err(()) => wrong(),
+            Ok(None) => integer(0),
+            Ok(Some((deleted, emptied))) => {
+                // port of valkey-9.1.2 t_set.c:sremCommand: signal, notify
+                // `srem` and move dirty first; the `del` for an emptied key
+                // comes after, like C's `dbDelete` + `notifyKeyspaceEvent(del)`
+                // after the `srem` event.
+                if deleted > 0 {
+                    self.set_changed(db, &a[1], &[SREM], deleted, || a.to_vec());
+                }
+                if deleted > 0 && emptied {
+                    // An emptied key is a `dbDelete` (`server.lazyfree_lazy_server_del`).
+                    let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+                    self.db_delete(db, &a[1], allow_async);
+                    self.notify_keyspace_event(notify::DEL, &a[1], db);
+                }
+                integer(deleted as i64)
+            }
+        }
+    }
+
+    // port of valkey-9.1.2 t_set.c:smoveCommand
+    pub(super) fn set_move(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() != 4 {
+            return arity(n);
+        }
+        // port of valkey-9.1.2 t_set.c:smoveCommand (`srcset == dstset`): the
+        // same key in the same DB is a no-op answering membership.
+        if a[1] == a[2] {
+            return match self.set_read(db, &a[1], true, true, |s| s.contains(&a[3])) {
+                Err(()) => wrong(),
+                Ok(None) => integer(0),
+                Ok(Some(true)) => integer(1),
+                Ok(Some(false)) => integer(0),
+            };
+        }
+        // port of valkey-9.1.2 t_set.c:smoveCommand: both types are checked
+        // before the source is mutated.
+        if self
+            .store
+            .db(db)
+            .unwrap()
+            .key_type(&a[1])
+            .is_some_and(|t| t != keyspace::ObjType::Set)
+        {
+            return wrong();
+        }
+        if self
+            .store
+            .db(db)
+            .unwrap()
+            .key_type(&a[2])
+            .is_some_and(|t| t != keyspace::ObjType::Set)
+        {
+            return wrong();
+        }
+        let removed = self.set_write(db, &a[1], |w| {
+            let removed = w.remove(&a[3]);
+            (removed, w.is_empty())
+        });
+        let (removed, emptied) = match removed {
+            Err(()) => return wrong(),
+            Ok(None) => return integer(0),
+            Ok(Some((false, _))) => return integer(0),
+            Ok(Some((true, emptied))) => (true, emptied),
+        };
+        let _ = removed;
+        self.signal_modified_key(db, &a[1]);
+        self.notify_keyspace_event(SREM, &a[1], db);
+        if emptied {
+            let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+            self.db_delete(db, &a[1], allow_async);
+            self.notify_keyspace_event(notify::DEL, &a[1], db);
+        }
+        // port of valkey-9.1.2 t_set.c:smoveCommand (destination half).
+        let added = match self.set_write(db, &a[2], |w| w.add(&a[3])) {
+            Err(()) => return wrong(),
+            Ok(Some(added)) => added,
+            Ok(None) => {
+                let mut w = self
+                    .store
+                    .db(db)
+                    .unwrap()
+                    .set_create_for_add(&a[2], &a[3], 1);
+                let added = w.add(&a[3]);
+                drop(w);
+                self.forget_fixture(db, &a[2]);
+                self.signal_key_as_ready(db, &a[2]);
+                self.notify_keyspace_event(NEW, &a[2], db);
+                added
+            }
+        };
+        self.rdb_changes_since_last_save += 1;
+        if added {
+            self.rdb_changes_since_last_save += 1;
+            self.signal_modified_key(db, &a[2]);
+            self.notify_keyspace_event(SADD, &a[2], db);
+        }
+        self.propagate_uncounted(|| a.to_vec());
+        integer(1)
+    }
+
+    // port of valkey-9.1.2 t_set.c:sismemberCommand
+    pub(super) fn set_is_member(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() != 3 {
+            return arity(n);
+        }
+        match self.set_read(db, &a[1], true, true, |s| s.contains(&a[2])) {
+            Err(()) => wrong(),
+            Ok(None) => integer(0),
+            Ok(Some(true)) => integer(1),
+            Ok(Some(false)) => integer(0),
+        }
+    }
+
+    // port of valkey-9.1.2 t_set.c:smismemberCommand
+    pub(super) fn set_mis_member(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() < 3 {
+            return arity(n);
+        }
+        // port of valkey-9.1.2 t_set.c:smismemberCommand: a missing key is an
+        // empty set (a run of zeros); a present non-set is an error.
+        match self.set_read(db, &a[1], true, true, |s| {
+            a[2..].iter().map(|m| s.contains(m)).collect::<Vec<_>>()
+        }) {
+            Err(()) => wrong(),
+            Ok(None) => {
+                let mut out = Vec::with_capacity(a.len());
+                array_header(&mut out, a.len() - 2);
+                for _ in &a[2..] {
+                    out.extend_from_slice(b":0\r\n");
+                }
+                out
+            }
+            Ok(Some(found)) => {
+                let mut out = Vec::with_capacity(a.len());
+                array_header(&mut out, found.len());
+                for b in found {
+                    out.extend_from_slice(if b { b":1\r\n" } else { b":0\r\n" });
+                }
+                out
+            }
+        }
+    }
+
+    // port of valkey-9.1.2 t_set.c:scardCommand
+    pub(super) fn set_card(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() != 2 {
+            return arity(n);
+        }
+        match self.set_read(db, &a[1], true, true, |s| s.len()) {
+            Err(()) => wrong(),
+            Ok(None) => integer(0),
+            Ok(Some(len)) => integer(len as i64),
+        }
+    }
+
+    // port of valkey-9.1.2 t_set.c:spopCommand
+    pub(super) fn set_pop(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() < 2 {
+            return arity(n);
+        }
+        if a.len() == 3 {
+            return self.set_pop_count(db, a);
+        } else if a.len() > 3 {
+            return syntax();
+        }
+        let popped = self.set_write(db, &a[1], |w| {
+            let popped = w.pop_random();
+            (popped, w.is_empty())
+        });
+        match popped {
+            Err(()) => wrong(),
+            Ok(None) => null(),
+            Ok(Some((None, _))) => null(),
+            Ok(Some((Some(ele), emptied))) => {
+                // port of valkey-9.1.2 t_set.c:spopCommand: notify `spop`,
+                // propagate the rewrite as one SREM, reply, then delete an
+                // emptied key (`del` event after), signal and dirty++.
+                self.notify_keyspace_event(SPOP, &a[1], db);
+                let key = a[1].clone();
+                let ele2 = ele.clone();
+                self.propagate_uncounted(move || vec![b"SREM".to_vec(), key, ele2]);
+                if emptied {
+                    let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+                    self.db_delete(db, &a[1], allow_async);
+                    self.notify_keyspace_event(notify::DEL, &a[1], db);
+                }
+                self.signal_modified_key(db, &a[1]);
+                self.rdb_changes_since_last_save += 1;
+                bulk(&ele)
+            }
+        }
+    }
+
+    // port of valkey-9.1.2 t_set.c:spopWithCountCommand
+    fn set_pop_count(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        let count = match positive_long(&a[2]) {
+            Ok(count) => count,
+            Err(reply) => return reply,
+        };
+        // port of valkey-9.1.2 t_set.c:spopWithCountCommand: a missing key
+        // answers an empty set.
+        let size = match self.set_read(db, &a[1], false, false, |s| s.len()) {
+            Err(()) => return wrong(),
+            Ok(None) => return b"*0\r\n".to_vec(),
+            Ok(Some(size)) => size,
+        };
+        if count == 0 {
+            return b"*0\r\n".to_vec();
+        }
+        // Every path notifies `spop` and moves dirty by the popped count.
+        self.notify_keyspace_event(SPOP, &a[1], db);
+        self.rdb_changes_since_last_save += count.min(size as u64);
+        // CASE 1: the whole set goes: reply it all (like SUNION over one key),
+        // delete the key and propagate the rewrite as DEL/UNLINK.
+        if count >= size as u64 {
+            let members = match self.set_read(db, &a[1], false, false, |s| s.members()) {
+                Err(()) => return wrong(),
+                Ok(None) => Vec::new(),
+                Ok(Some(members)) => members,
+            };
+            let mut out = Vec::new();
+            array_header(&mut out, members.len());
+            for m in &members {
+                bulk_into(&mut out, m);
+            }
+            let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+            self.db_delete(db, &a[1], allow_async);
+            self.notify_keyspace_event(notify::DEL, &a[1], db);
+            let del: Vec<u8> = if self.lazyfree_enabled(b"lazyfree-lazy-server-del") {
+                b"UNLINK".to_vec()
+            } else {
+                b"DEL".to_vec()
+            };
+            let key = a[1].clone();
+            self.propagate_uncounted(move || vec![del, key]);
+            self.signal_modified_key(db, &a[1]);
+            return out;
+        }
+        // CASES 2 and 3: fewer than `size` members go, as SREM rewrites in
+        // batches of 1024 (alsoPropagate). The C strategies pick the removal
+        // order by encoding; every order here is a fair random draw, so one
+        // uniform loop of single pops is observationally identical (random
+        // reply order, identical SREM batches) without the encoding-specific
+        // traversals.
+        let mut out = Vec::new();
+        array_header(&mut out, count as usize);
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(1024);
+        for _ in 0..count {
+            let ele = match self.set_write(db, &a[1], |w| w.pop_random()) {
+                Err(()) => return wrong(),
+                Ok(None) | Ok(Some(None)) => break,
+                Ok(Some(Some(ele))) => ele,
+            };
+            bulk_into(&mut out, &ele);
+            batch.push(ele);
+            if batch.len() == 1024 {
+                let key = a[1].clone();
+                let members = std::mem::replace(&mut batch, Vec::with_capacity(1024));
+                self.propagate_uncounted(move || {
+                    let mut argv = Vec::with_capacity(members.len() + 2);
+                    argv.push(b"SREM".to_vec());
+                    argv.push(key);
+                    argv.extend(members);
+                    argv
+                });
+            }
+        }
+        if !batch.is_empty() {
+            let key = a[1].clone();
+            self.propagate_uncounted(move || {
+                let mut argv = Vec::with_capacity(batch.len() + 2);
+                argv.push(b"SREM".to_vec());
+                argv.push(key);
+                argv.extend(batch);
+                argv
+            });
+        }
+        // port of valkey-9.1.2 t_set.c:spopWithCountCommand (tail):
+        // `preventCommandPropagation` (the original SPOP never propagates) and
+        // `signalModifiedKey`.
+        self.signal_modified_key(db, &a[1]);
+        out
+    }
+
+    // port of valkey-9.1.2 t_set.c:srandmemberCommand
+    pub(super) fn set_rand_member(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() < 2 {
+            return arity(n);
+        }
+        if a.len() == 3 {
+            return self.set_rand_member_count(db, a);
+        } else if a.len() > 3 {
+            return syntax();
+        }
+        match self.set_read(db, &a[1], true, true, |s| {
+            s.random_item().map(|m| m.bytes())
+        }) {
+            Err(()) => wrong(),
+            Ok(None) => null(),
+            Ok(Some(None)) => null(),
+            Ok(Some(Some(ele))) => bulk(&ele),
+        }
+    }
+
+    // port of valkey-9.1.2 t_set.c:srandmemberWithCountCommand
+    fn set_rand_member_count(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        let count_arg = match range_long(&a[2]) {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let (uniq, count) = if count_arg >= 0 {
+            (true, count_arg as u64 as usize)
+        } else {
+            (false, count_arg.unsigned_abs() as usize)
+        };
+        // port of valkey-9.1.2 t_set.c:srandmemberWithCountCommand: a missing
+        // key answers an empty array.
+        let loaded = match self.set_read(db, &a[1], true, true, |s| s.loaded()) {
+            Err(()) => return wrong(),
+            Ok(None) => return b"*0\r\n".to_vec(),
+            Ok(Some(loaded)) => loaded,
+        };
+        let size = loaded.items.len();
+        if count == 0 {
+            return b"*0\r\n".to_vec();
+        }
+        // CASE 1: with replacement, or a single draw: N random draws.
+        if !uniq || count == 1 {
+            // For reads the borrowed view cannot be held across draws here;
+            // redraw from a fresh read per element (each draw is fair).
+            let mut out = Vec::new();
+            array_header(&mut out, count);
+            for _ in 0..count {
+                let ele = match self.set_read(db, &a[1], false, false, |s| {
+                    s.random_item().map(|m| m.bytes())
+                }) {
+                    Err(()) => return wrong(),
+                    Ok(None) | Ok(Some(None)) => break,
+                    Ok(Some(Some(ele))) => ele,
+                };
+                bulk_into(&mut out, &ele);
+            }
+            return out;
+        }
+        // CASE 2: at least as many requested as held: the whole set.
+        if count >= size {
+            let mut out = Vec::new();
+            array_header(&mut out, size);
+            for m in &loaded.items {
+                bulk_into(&mut out, &m.bytes());
+            }
+            return out;
+        }
+        // CASE 2.5 (listpack only): sampling unique elements in storage order
+        // via one `lpNextRandom` traversal.
+        if loaded.encoding == keyspace::Encoding::Listpack {
+            let emitted =
+                match self.set_read(db, &a[1], false, false, |s| s.random_sample_unique(count)) {
+                    Err(()) => return wrong(),
+                    Ok(None) => return b"*0\r\n".to_vec(),
+                    Ok(Some(None)) => return b"*0\r\n".to_vec(),
+                    Ok(Some(Some(emitted))) => emitted,
+                };
+            let mut reply = Vec::new();
+            array_header(&mut reply, emitted.len());
+            for ele in &emitted {
+                bulk_into(&mut reply, ele);
+            }
+            return reply;
+        }
+        // CASES 3 and 4: an auxiliary set of candidates. CASE 3 (small set
+        // relative to the request) fills from all members and removes random
+        // ones; CASE 4 samples until full. Reply order differs from C (which
+        // emits temp-hashtable bucket order); both orders are unspecified.
+        use std::collections::HashSet;
+        let mut picked: Vec<Vec<u8>> = Vec::with_capacity(count);
+        let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(count * 2);
+        if (count as u64) * 3 > size as u64 {
+            for m in &loaded.items {
+                picked.push(m.bytes());
+            }
+            // Partial Fisher-Yates: first `count` slots are a fair sample.
+            let mut i = 0;
+            while i < count {
+                let j = i + (encodings::hashtable::hashtable_random_u32() as usize % (size - i));
+                picked.swap(i, j);
+                i += 1;
+            }
+            picked.truncate(count);
+        } else {
+            while picked.len() < count {
+                let ele = match self.set_read(db, &a[1], false, false, |s| {
+                    s.random_item().map(|m| m.bytes())
+                }) {
+                    Err(()) => return wrong(),
+                    Ok(None) | Ok(Some(None)) => break,
+                    Ok(Some(Some(ele))) => ele,
+                };
+                if seen.insert(ele.clone()) {
+                    picked.push(ele);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        array_header(&mut out, picked.len());
+        for ele in &picked {
+            bulk_into(&mut out, ele);
+        }
+        out
+    }
+
+    /// Loads every input of a multi-key set command: missing keys are empty
+    /// sets, a present non-set aborts with an error.
+    fn load_input_sets(&mut self, db: u32, keys: &[Vec<u8>]) -> Result<Vec<Option<LoadedSet>>, ()> {
+        let mut sets = Vec::with_capacity(keys.len());
+        for key in keys {
+            match self.set_read(db, key, true, true, |s| s.loaded()) {
+                Err(()) => return Err(()),
+                Ok(None) => sets.push(None),
+                Ok(Some(loaded)) => sets.push(Some(loaded)),
+            }
+        }
+        Ok(sets)
+    }
+
+    // port of valkey-9.1.2 t_set.c:sinterGenericCommand
+    #[allow(clippy::too_many_arguments)]
+    fn sinter_generic(
+        &mut self,
+        db: u32,
+        keys: &[Vec<u8>],
+        dst: Option<&[u8]>,
+        cardinality_only: bool,
+        limit: u64,
+    ) -> Vec<u8> {
+        let sets = match self.load_input_sets(db, keys) {
+            Err(()) => return wrong(),
+            Ok(sets) => sets,
+        };
+        // An empty input (missing key) short-circuits, like C's `empty > 0`.
+        if sets.iter().any(Option::is_none) {
+            if let Some(dstkey) = dst {
+                let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+                if self.db_delete(db, dstkey, allow_async) {
+                    self.signal_modified_key(db, dstkey);
+                    self.notify_keyspace_event(notify::DEL, dstkey, db);
+                    self.rdb_changes_since_last_save += 1;
+                }
+                return integer(0);
+            } else if cardinality_only {
+                return integer(0);
+            } else {
+                return b"*0\r\n".to_vec();
+            }
+        }
+        let present: Vec<&LoadedSet> = sets.iter().map(|s| s.as_ref().expect("no miss")).collect();
+        // Sort smallest first (C's `qsortCompareSetsByCardinality`), keeping
+        // each set with its key: inputs identical to the first are skipped by
+        // key equality below (C compares `robj` pointers).
+        let mut order: Vec<usize> = (0..present.len()).collect();
+        order.sort_by_key(|&i| present[i].items.len());
+        let first = present[order[0]];
+        let first_key = &keys[order[0]];
+        let first_is_ht = first.encoding == keyspace::Encoding::Hashtable;
+        // Candidate membership in the others (C's `setTypeIsMemberAux` loop).
+        let is_member = |item: &SetItem, other: &LoadedSet| -> bool {
+            match item {
+                SetItem::Int(n) => other.items.iter().any(|m| match m {
+                    SetItem::Int(o) => o == n,
+                    SetItem::Str(s) => string2ll(s).is_some_and(|o| o == *n),
+                }),
+                SetItem::Str(s) => other.items.iter().any(|m| match m {
+                    SetItem::Int(o) => string2ll(s).is_some_and(|p| p == *o),
+                    SetItem::Str(o) => o == s,
+                }),
+            }
+        };
+        let mut result: Vec<SetItem> = Vec::new();
+        let mut only_integers = true;
+        'outer: for item in &first.items {
+            for &i in &order[1..] {
+                if &keys[i] == first_key {
+                    continue;
+                }
+                if !is_member(item, present[i]) {
+                    continue 'outer;
+                }
+            }
+            if cardinality_only {
+                result.push(item.clone());
+                if limit != 0 && result.len() as u64 >= limit {
+                    break;
+                }
+            } else if dst.is_none() {
+                result.push(item.clone());
+            } else {
+                // port of valkey-9.1.2 t_set.c:sinterGenericCommand (STORE add):
+                // integers stay integers; a hashtable-sourced numeric string
+                // becomes an integer, anything else clears `only_integers`.
+                match item {
+                    SetItem::Int(n) => result.push(SetItem::Int(*n)),
+                    SetItem::Str(s) if only_integers && first_is_ht && string2ll(s).is_some() => {
+                        result.push(SetItem::Int(string2ll(s).expect("checked")));
+                    }
+                    SetItem::Str(s) => {
+                        only_integers = false;
+                        result.push(SetItem::Str(s.clone()));
+                    }
+                }
+            }
+        }
+        if cardinality_only {
+            return integer(result.len() as i64);
+        }
+        if dst.is_none() {
+            // Non-store replies emit the candidates (C iterates the first set).
+            let mut out = Vec::new();
+            array_header(&mut out, result.len());
+            for item in &result {
+                bulk_into(&mut out, &item.bytes());
+            }
+            return out;
+        }
+        // STORE path: install the result under `dst`.
+        let dstkey = dst.expect("store");
+        if result.is_empty() {
+            let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+            if self.db_delete(db, dstkey, allow_async) {
+                self.rdb_changes_since_last_save += 1;
+                self.signal_modified_key(db, dstkey);
+                self.notify_keyspace_event(notify::DEL, dstkey, db);
+            }
+            return integer(0);
+        }
+        if only_integers {
+            result.sort_by_key(|m| match m {
+                SetItem::Int(n) => *n,
+                SetItem::Str(_) => i64::MAX,
+            });
+        }
+        let existed = self.store.db(db).unwrap().key_type(dstkey).is_some();
+        let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+        self.db_delete(db, dstkey, allow_async);
+        // The result encoding follows C's `dstset` choice (intset when the
+        // smallest input is an intset, listpack sized like it, else listpack):
+        // `SetWrite::add` converts on overflow exactly like `setTypeAddAux`.
+        let mut w = match first.encoding {
+            keyspace::Encoding::Intset => self.store.db(db).unwrap().set_create_intset(dstkey),
+            _ => self.store.db(db).unwrap().set_create_listpack(dstkey),
+        };
+        for item in &result {
+            match item {
+                SetItem::Int(n) => {
+                    w.add_int(*n);
+                }
+                SetItem::Str(s) => {
+                    w.add(s);
+                }
+            }
+        }
+        if only_integers {
+            w.maybe_convert_to_intset();
+        }
+        let size = w.len();
+        drop(w);
+        self.forget_fixture(db, dstkey);
+        if !existed {
+            self.signal_key_as_ready(db, dstkey);
+            self.notify_keyspace_event(NEW, dstkey, db);
+        }
+        self.signal_modified_key(db, dstkey);
+        self.notify_keyspace_event(SINTERSTORE, dstkey, db);
+        self.rdb_changes_since_last_save += 1;
+        self.propagate_uncounted(|| {
+            let mut argv = Vec::with_capacity(keys.len() + 2);
+            argv.push(b"SINTERSTORE".to_vec());
+            argv.push(dstkey.to_vec());
+            argv.extend(keys.iter().cloned());
+            argv
+        });
+        integer(size as i64)
+    }
+
+    // port of valkey-9.1.2 t_set.c:sinterCommand (+ SMEMBERS, which is SINTER
+    // over one key: commands/smembers.json maps SMEMBERS to sinterCommand)
+    pub(super) fn set_inter(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() < 2 {
+            return arity(n);
+        }
+        self.sinter_generic(db, &a[1..], None, false, 0)
+    }
+
+    // port of valkey-9.1.2 t_set.c:sinterCardCommand
+    pub(super) fn set_inter_card(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() < 3 {
+            return arity(n);
+        }
+        let numkeys = match string2ll(&a[1]) {
+            Some(v) if v >= 1 => v as usize,
+            _ => return err(b"ERR numkeys should be greater than 0"),
+        };
+        if numkeys > a.len() - 2 {
+            return err(b"ERR Number of keys can't be greater than number of args");
+        }
+        let mut limit = 0u64;
+        let mut j = 2 + numkeys;
+        while j < a.len() {
+            let more = a.len() - j >= 2;
+            if eq(&a[j], b"limit") && more {
+                j += 1;
+                match string2ll(&a[j]) {
+                    Some(v) if v >= 0 => limit = v as u64,
+                    _ => return err(b"ERR LIMIT can't be negative"),
+                }
+                j += 1;
+            } else {
+                return syntax();
+            }
+        }
+        self.sinter_generic(db, &a[2..2 + numkeys], None, true, limit)
+    }
+
+    // port of valkey-9.1.2 t_set.c:sinterstoreCommand
+    pub(super) fn set_inter_store(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() < 3 {
+            return arity(n);
+        }
+        self.sinter_generic(db, &a[2..], Some(&a[1]), false, 0)
+    }
+
+    // port of valkey-9.1.2 t_set.c:sunionDiffGenericCommand (SET_OP_UNION = 0,
+    // SET_OP_DIFF = 1)
+    fn union_diff_generic(
+        &mut self,
+        db: u32,
+        keys: &[Vec<u8>],
+        dst: Option<&[u8]>,
+        op_diff: bool,
+    ) -> Vec<u8> {
+        let sets = match self.load_input_sets(db, keys) {
+            Err(()) => return wrong(),
+            Ok(sets) => sets,
+        };
+        let present: Vec<Option<&LoadedSet>> = sets.iter().map(|s| s.as_ref()).collect();
+        // C's `dstset_encoding`: intset unless a listpack/hashtable input exists
+        // (and this is not a store: stores always start intset).
+        let mut dst_is_intset = true;
+        if dst.is_none() {
+            for s in present.iter().flatten() {
+                if s.encoding != keyspace::Encoding::Intset {
+                    dst_is_intset = false;
+                    break;
+                }
+            }
+        }
+        // C's `sameset`: an input after the first identical to the first.
+        let sameset = keys.len() > 1 && keys[1..].iter().any(|k| k == &keys[0]);
+        // C's DIFF algorithm choice.
+        let mut diff_algo = 1;
+        if op_diff && present[0].is_some() && !sameset {
+            let mut algo_one_work = 0usize;
+            let mut algo_two_work = 0usize;
+            for s in present.iter().flatten() {
+                algo_one_work += present[0].expect("checked").items.len();
+                algo_two_work += s.items.len();
+            }
+            algo_one_work /= 2;
+            diff_algo = if algo_one_work <= algo_two_work { 1 } else { 2 };
+        }
+        // Collect the result members (with kinds, for the encoding choice).
+        let mut result: Vec<SetItem> = Vec::new();
+        if !op_diff {
+            // UNION: every member of every present set.
+            use std::collections::HashSet;
+            let mut seen: HashSet<Vec<u8>> = HashSet::new();
+            for s in present.iter().flatten() {
+                for m in &s.items {
+                    if seen.insert(m.bytes()) {
+                        result.push(m.clone());
+                    }
+                }
+            }
+        } else if sameset {
+            // An input repeats the first: the difference is empty.
+        } else if present[0].is_none() {
+            // A missing first set differences to nothing.
+        } else if diff_algo == 1 {
+            // DIFF algorithm 1: keep first-set members absent from all others.
+            // (C sorts sets[1..] by decreasing size first; the outcome is the
+            // same, only the probe order differs.)
+            let first = present[0].expect("checked");
+            'outer: for m in &first.items {
+                for (j, other) in present[1..].iter().enumerate() {
+                    let Some(other) = other else { continue };
+                    if keys[j + 1] == keys[0] {
+                        break;
+                    }
+                    let found = match m {
+                        SetItem::Int(n) => other.items.iter().any(|x| match x {
+                            SetItem::Int(o) => o == n,
+                            SetItem::Str(s) => string2ll(s).is_some_and(|o| o == *n),
+                        }),
+                        SetItem::Str(s) => other.items.iter().any(|x| match x {
+                            SetItem::Int(o) => string2ll(s).is_some_and(|p| p == *o),
+                            SetItem::Str(o) => o == s,
+                        }),
+                    };
+                    if found {
+                        continue 'outer;
+                    }
+                }
+                result.push(m.clone());
+            }
+        } else {
+            // DIFF algorithm 2: add the first set, remove the rest.
+            use std::collections::HashSet;
+            let first = present[0].expect("checked");
+            let mut kept: Vec<SetItem> = Vec::new();
+            let mut live: HashSet<Vec<u8>> = HashSet::new();
+            for m in &first.items {
+                if live.insert(m.bytes()) {
+                    kept.push(m.clone());
+                }
+            }
+            for other in present[1..].iter().flatten() {
+                for m in &other.items {
+                    if live.remove(&m.bytes()) {
+                        // dropped below
+                    }
+                }
+                if live.is_empty() {
+                    break;
+                }
+            }
+            kept.retain(|m| live.contains(&m.bytes()));
+            result = kept;
+        }
+        let cardinality = result.len();
+        if dst.is_none() {
+            // Non-store replies: integers were collected as ints; C iterates
+            // the built set (intset sorted, listpack insertion, hashtable
+            // bucket order). Hashtable bucket order is unspecified, so emit
+            // insertion order for those; sort numerically for intset results.
+            if dst_is_intset {
+                result.sort_by_key(|m| match m {
+                    SetItem::Int(n) => *n,
+                    SetItem::Str(s) => string2ll(s).unwrap_or(i64::MAX),
+                });
+            }
+            let mut out = Vec::new();
+            array_header(&mut out, cardinality);
+            for m in &result {
+                bulk_into(&mut out, &m.bytes());
+            }
+            return out;
+        }
+        // STORE path.
+        let dstkey = dst.expect("store");
+        let event = if op_diff { SDIFFSTORE } else { SUNIONSTORE };
+        if result.is_empty() {
+            let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+            if self.db_delete(db, dstkey, allow_async) {
+                self.rdb_changes_since_last_save += 1;
+                self.signal_modified_key(db, dstkey);
+                self.notify_keyspace_event(notify::DEL, dstkey, db);
+            }
+            return integer(0);
+        }
+        let existed = self.store.db(db).unwrap().key_type(dstkey).is_some();
+        let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+        self.db_delete(db, dstkey, allow_async);
+        // C starts the store set as intset, or as a plain hashtable when
+        // `dstset_encoding` is hashtable: `SetWrite::add` converts on overflow
+        // exactly like `setTypeAddAux`.
+        let verb: &[u8] = if op_diff {
+            b"SDIFFSTORE"
+        } else {
+            b"SUNIONSTORE"
+        };
+        if dst_is_intset {
+            let mut w = self.store.db(db).unwrap().set_create_intset(dstkey);
+            for m in &result {
+                match m {
+                    SetItem::Int(n) => {
+                        w.add_int(*n);
+                    }
+                    SetItem::Str(s) => {
+                        w.add(s);
+                    }
+                }
+            }
+            let size = w.len();
+            drop(w);
+            self.finish_store(db, dstkey, existed, event, keys, verb, size)
+        } else {
+            self.store.db(db).unwrap().set_owned_object(
+                dstkey,
+                keyspace::set::new_hashtable_set(0),
+                None,
+            );
+            let mut w = self
+                .store
+                .db(db)
+                .unwrap()
+                .set_write(dstkey)
+                .expect("set")
+                .expect("set");
+            for m in &result {
+                match m {
+                    SetItem::Int(n) => {
+                        w.add(&n.to_string().into_bytes());
+                    }
+                    SetItem::Str(s) => {
+                        w.add(s);
+                    }
+                }
+            }
+            let size = w.len();
+            drop(w);
+            self.finish_store(db, dstkey, existed, event, keys, verb, size)
+        }
+    }
+
+    /// The tail shared by the STORE commands: fixture bookkeeping, NEW on
+    /// create, signal, notify, dirty and propagation of the original command.
+    fn finish_store(
+        &mut self,
+        db: u32,
+        dstkey: &[u8],
+        existed: bool,
+        event: Event,
+        keys: &[Vec<u8>],
+        verb: &[u8],
+        size: usize,
+    ) -> Vec<u8> {
+        self.forget_fixture(db, dstkey);
+        if !existed {
+            self.signal_key_as_ready(db, dstkey);
+            self.notify_keyspace_event(NEW, dstkey, db);
+        }
+        self.signal_modified_key(db, dstkey);
+        self.notify_keyspace_event(event, dstkey, db);
+        self.rdb_changes_since_last_save += 1;
+        let verb = verb.to_vec();
+        let dst = dstkey.to_vec();
+        let keys = keys.to_vec();
+        self.propagate_uncounted(move || {
+            let mut argv = Vec::with_capacity(keys.len() + 2);
+            argv.push(verb);
+            argv.push(dst);
+            argv.extend(keys);
+            argv
+        });
+        integer(size as i64)
+    }
+
+    // port of valkey-9.1.2 t_set.c:sunionCommand
+    pub(super) fn set_union(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() < 2 {
+            return arity(n);
+        }
+        self.union_diff_generic(db, &a[1..], None, false)
+    }
+
+    // port of valkey-9.1.2 t_set.c:sunionstoreCommand
+    pub(super) fn set_union_store(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() < 3 {
+            return arity(n);
+        }
+        self.union_diff_generic(db, &a[2..], Some(&a[1]), false)
+    }
+
+    // port of valkey-9.1.2 t_set.c:sdiffCommand
+    pub(super) fn set_diff(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() < 2 {
+            return arity(n);
+        }
+        self.union_diff_generic(db, &a[1..], None, true)
+    }
+
+    // port of valkey-9.1.2 t_set.c:sdiffstoreCommand
+    pub(super) fn set_diff_store(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
+        if a.len() < 3 {
+            return arity(n);
+        }
+        self.union_diff_generic(db, &a[2..], Some(&a[1]), true)
+    }
+
+    // port of valkey-9.1.2 t_set.c:sscanCommand + db.c:scanGenericCommandWithOptions
+    pub(super) fn set_scan(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
+        if a.len() < 3 {
+            return arity("sscan");
+        }
+        let Some(cursor) = string2ull(&a[2]) else {
+            return err(b"ERR invalid cursor");
+        };
+        // port of valkey-9.1.2 t_set.c:sscanCommand: the cursor is parsed, then
+        // the key is looked up, and only then are the options parsed. So a
+        // missing key answers an empty scan even with trailing options, and a
+        // wrong type beats a bad option.
+        let reply = self.set_read(db, &a[1], true, true, |s| {
+            let pattern: Vec<u8> = b"*".to_vec();
+            let mut pattern = pattern;
+            let mut count = 10usize;
+            let mut i = 3;
+            while i < a.len() {
+                let more = a.len() - i >= 2;
+                if eq(&a[i], b"count") && more {
+                    let Some(n) = std::str::from_utf8(&a[i + 1])
+                        .ok()
+                        .and_then(|text| text.parse::<i64>().ok())
+                        .filter(|n| n.to_string().as_bytes() == a[i + 1].as_slice())
+                    else {
+                        return err(b"ERR value is not an integer or out of range");
+                    };
+                    if n < 1 {
+                        return syntax();
+                    }
+                    count = n.min(usize::MAX as i64) as usize;
+                    i += 2;
+                } else if eq(&a[i], b"match") && more {
+                    pattern = a[i + 1].clone();
+                    i += 2;
+                } else {
+                    return syntax();
+                }
+            }
+            let use_pattern = !(pattern.len() == 1 && pattern[0] == b'*');
+            let mut items: Vec<u8> = Vec::new();
+            let mut n = 0usize;
+            let mut next = 0u64;
+            match s.encoding() {
+                keyspace::Encoding::Intset | keyspace::Encoding::Listpack => {
+                    // Small sets reply with everything in a single call.
+                    s.for_each(|m| {
+                        let bytes = m.bytes();
+                        if use_pattern && !glob(&pattern, &bytes) {
+                            return;
+                        }
+                        bulk_into(&mut items, &bytes);
+                        n += 1;
+                    });
+                }
+                keyspace::Encoding::Hashtable => {
+                    // port of valkey-9.1.2 db.c:scanGenericCommandWithOptions
+                    // (OBJ_SET): up to `count` sampled entries per call, over at
+                    // most `count * 10 + 1` pages.
+                    let mut maxiterations = count.saturating_mul(10);
+                    let mut sampled = 0;
+                    let mut cur = cursor as usize;
+                    while let Some((next_cursor, page)) = s.scan_page(cur) {
+                        cur = next_cursor as usize;
+                        for ele in &page {
+                            sampled += 1;
+                            if use_pattern && !glob(&pattern, ele) {
+                                continue;
+                            }
+                            bulk_into(&mut items, ele);
+                            n += 1;
+                        }
+                        if cur == 0 {
+                            break;
+                        }
+                        if maxiterations == 0 {
+                            break;
+                        }
+                        maxiterations -= 1;
+                        if sampled >= count {
+                            break;
+                        }
+                    }
+                    next = cur as u64;
+                }
+                _ => {}
+            }
+            let mut out = b"*2\r\n".to_vec();
+            bulk_into(&mut out, next.to_string().as_bytes());
+            out.extend_from_slice(format!("*{}\r\n", n).as_bytes());
+            out.extend_from_slice(&items);
+            out
+        });
+        match reply {
+            Err(()) => wrong(),
+            // port of valkey-9.1.2 t_set.c:sscanCommand (missing key: empty scan)
+            Ok(None) => b"*2\r\n$1\r\n0\r\n*0\r\n".to_vec(),
+            Ok(Some(reply)) => reply,
+        }
+    }
+}

@@ -690,6 +690,40 @@ impl<'a> SetRef<'a> {
         }
     }
 
+    /// `count` unique random members from a listpack set in storage order (the
+    /// SRANDMEMBER CASE 2.5 `lpNextRandom` traversal). `None` for other encodings.
+    pub fn random_sample_unique(&self, count: usize) -> Option<Vec<Vec<u8>>> {
+        let zl = self.table_listpack()?;
+        // SAFETY: a live listpack, unmutated for the call. Draws use the shared
+        // sampling RNG masked to C `rand()`'s range (as in the hash helpers).
+        unsafe {
+            let mut p = lp::lp_first(zl);
+            let mut index = 0u32;
+            let mut remaining = count as u32;
+            let mut out = Vec::with_capacity(count);
+            while remaining > 0 {
+                p = lp::lp_next_random(zl, p, &mut index, remaining, false, &mut || {
+                    ht::hashtable_random_u32() & lp::RAND_MAX
+                });
+                if p.is_null() {
+                    break;
+                }
+                let mut slen = 0u32;
+                let mut lval = 0i64;
+                let sp = lp::lp_get_value(p, &mut slen, &mut lval);
+                if sp.is_null() {
+                    out.push(lval.to_string().into_bytes());
+                } else {
+                    out.push(std::slice::from_raw_parts(sp, slen as usize).to_vec());
+                }
+                p = lp::lp_next(zl, p);
+                index += 1;
+                remaining -= 1;
+            }
+            Some(out)
+        }
+    }
+
     /// One `hashtable_scan` page: the next cursor and every member of this
     /// page (copies). `None` for intset/listpack sets (the caller replies with
     /// the whole set).
@@ -755,6 +789,57 @@ impl<'a> SetRef<'a> {
 
 /// One SSCAN page: the next cursor plus the emitted members.
 pub type ScanPage = (u64, Vec<Vec<u8>>);
+
+/// An owned set member with its storage kind (for multi-key commands, which
+/// load their inputs before computing: kinds drive the result encodings, like
+/// C's `setTypeNext` str/int split).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetItem {
+    Str(Vec<u8>),
+    Int(i64),
+}
+
+impl SetItem {
+    /// The member bytes (integers as decimal text, like C's `setTypeNextObject`).
+    pub fn bytes(&self) -> Vec<u8> {
+        match self {
+            SetItem::Str(s) => s.clone(),
+            SetItem::Int(n) => n.to_string().into_bytes(),
+        }
+    }
+
+    pub fn is_int(&self) -> bool {
+        matches!(self, SetItem::Int(_))
+    }
+}
+
+impl<'a> From<Member<'a>> for SetItem {
+    fn from(m: Member<'a>) -> Self {
+        match m {
+            Member::Str(s) => SetItem::Str(s.to_vec()),
+            Member::Int(n) => SetItem::Int(n),
+        }
+    }
+}
+
+/// One loaded input of a multi-key set command: the encoding plus every member
+/// in storage order with its kind (mirrors C iterating `sets[]`).
+pub struct LoadedSet {
+    pub encoding: Encoding,
+    pub items: Vec<SetItem>,
+}
+
+impl<'a> SetRef<'a> {
+    /// Loads the whole set (for SINTER/SUNION/SDIFF/SRANDMEMBER inputs).
+    pub fn loaded(&self) -> LoadedSet {
+        let mut items = Vec::with_capacity(self.len());
+        self.for_each(|m| items.push(SetItem::from(m)));
+        LoadedSet {
+            encoding: self.encoding(),
+            items,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------------------
 // Write access

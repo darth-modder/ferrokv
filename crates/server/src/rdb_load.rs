@@ -24,13 +24,16 @@ const OPCODE_SELECTDB: u8 = 254;
 const OPCODE_EOF: u8 = 255;
 const TYPE_STRING: u8 = 0;
 const TYPE_LIST: u8 = 1;
+const TYPE_SET: u8 = 2;
 const TYPE_HASH: u8 = 4;
 const TYPE_HASH_ZIPMAP: u8 = 9;
 const TYPE_LIST_ZIPLIST: u8 = 10;
+const TYPE_SET_INTSET: u8 = 11;
 const TYPE_HASH_ZIPLIST: u8 = 13;
 const TYPE_LIST_QUICKLIST: u8 = 14;
 const TYPE_HASH_LISTPACK: u8 = 16;
 const TYPE_LIST_QUICKLIST_2: u8 = 18;
+const TYPE_SET_LISTPACK: u8 = 20;
 const TYPE_HASH_2: u8 = 22;
 
 // port of valkey-9.1.2 rdb.h:RDB_VERSION and the foreign range
@@ -74,6 +77,8 @@ pub(super) enum Loaded {
     List(keyspace::OwnedObject),
     /// A hash object, listpack or hashtable.
     Hash(keyspace::OwnedObject),
+    /// A set object, intset, listpack or hashtable.
+    Set(keyspace::OwnedObject),
     /// An empty collection (`goto emptykey`): the key is skipped, not an error.
     Skip,
     /// A hash whose every field was already expired at load
@@ -202,6 +207,7 @@ fn load_object<R: Read>(code: u8, input: &mut Input<R>, now_ms: i64) -> Result<L
         TYPE_HASH | TYPE_HASH_LISTPACK | TYPE_HASH_ZIPMAP | TYPE_HASH_ZIPLIST | TYPE_HASH_2 => {
             load_hash(code, input, now_ms)
         }
+        TYPE_SET | TYPE_SET_INTSET | TYPE_SET_LISTPACK => load_set(code, input),
         other => Err(LoadError::Failed(format!(
             "RDB type {other} cannot be loaded by this build yet"
         ))),
@@ -273,6 +279,40 @@ fn load_hash<R: Read>(code: u8, input: &mut Input<R>, now_ms: i64) -> Result<Loa
     }
     match builder.finish().map_err(corrupt)? {
         Some(object) => Ok(Loaded::Hash(object)),
+        None => Ok(Loaded::Skip),
+    }
+}
+
+// port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_SET, RDB_TYPE_SET_INTSET,
+// RDB_TYPE_SET_LISTPACK)
+fn load_set<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadError> {
+    let corrupt = |what: &str| LoadError::Failed(what.to_string());
+    if code == TYPE_SET_INTSET || code == TYPE_SET_LISTPACK {
+        // The whole set is one blob (a string): validated and converted.
+        let blob = input.string()?;
+        let loaded = if code == TYPE_SET_INTSET {
+            keyspace::set::set_from_intset_bytes(&blob)
+        } else {
+            keyspace::set::set_from_listpack_bytes(&blob)
+        };
+        return match loaded {
+            Ok(Some(object)) => Ok(Loaded::Set(object)),
+            Ok(None) => Ok(Loaded::Skip),
+            Err(message) => Err(corrupt(message)),
+        };
+    }
+    // `rdbLoadLen(rdb, NULL)`: an encoded length is read as its 6-bit value.
+    let len = input.len()?.0;
+    if len == 0 {
+        return Ok(Loaded::Skip);
+    }
+    let mut builder = keyspace::set::SetBuilder::new(len);
+    for _ in 0..len {
+        let member = input.string()?;
+        builder.push(member).map_err(corrupt)?;
+    }
+    match builder.finish().map_err(corrupt)? {
+        Some(object) => Ok(Loaded::Set(object)),
         None => Ok(Loaded::Skip),
     }
 }
@@ -436,7 +476,6 @@ impl Server {
             // port of valkey-9.1.2 db.c:emptyData: the per-key type metadata of the fixture
             // collections goes with the keys it described.
             self.fixture_types.clear();
-            self.native_collections.clear();
         }
         let was_loading = std::mem::replace(&mut self.loading, true);
         let result = self.load_rdb_body(&mut input, options, redis_magic, version);
@@ -559,16 +598,15 @@ impl Server {
                             Loaded::Str(bytes) => {
                                 db.set(&key, &bytes, expire);
                             }
-                            Loaded::List(object) | Loaded::Hash(object) => {
+                            Loaded::List(object) | Loaded::Hash(object) | Loaded::Set(object) => {
                                 db.set_owned_object(&key, object, expire);
                             }
                             Loaded::Skip | Loaded::AllExpired => unreachable!("skipped above"),
                         }
                         if exists {
                             // A MERGE overwrite replaces the key whatever it was: its fixture
-                            // type and native collection no longer describe it.
+                            // type no longer describes it.
                             self.forget_fixture(dbid, &key);
-                            self.forget_native(dbid, &key);
                         }
                         stats.loaded += 1;
                     }
@@ -739,7 +777,7 @@ mod tests {
         server.load_rdb(&merge[..], options).unwrap();
         assert_eq!(run(&mut server, &mut c, &[b"TYPE", b"m"]), b"+string\r\n");
         assert_eq!(run(&mut server, &mut c, &[b"GET", b"m"]), b"$3\r\nstr\r\n");
-        assert!(server.fixture_types.is_empty() && server.native_collections.is_empty());
+        assert!(server.fixture_types.is_empty());
     }
 
     // A MERGE overwrite replaces the old value through `dbSyncDelete` (async 0): the

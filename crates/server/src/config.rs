@@ -282,6 +282,24 @@ const DEFS: &[Def] = &[
         kind: Kind::Int(0, i64::MAX),
         immutable: false,
     },
+    Def {
+        name: "set-max-intset-entries",
+        alias: None,
+        kind: Kind::Int(0, i64::MAX),
+        immutable: false,
+    },
+    Def {
+        name: "set-max-listpack-entries",
+        alias: None,
+        kind: Kind::Int(0, i64::MAX),
+        immutable: false,
+    },
+    Def {
+        name: "set-max-listpack-value",
+        alias: None,
+        kind: Kind::Int(0, i64::MAX),
+        immutable: false,
+    },
 ];
 
 // port of valkey-9.1.2 config.c:lookupConfig
@@ -602,6 +620,29 @@ impl Server {
             .and_then(|v| i64v(v))
         {
             keyspace::hash::set_max_listpack_value(value);
+        }
+        // port of valkey-9.1.2 config.c:standardConfig (set limits are plain ints
+        // read when a set is created or converted): they apply to new sets only.
+        if let Some(entries) = self
+            .config
+            .get(b"set-max-intset-entries".as_slice())
+            .and_then(|v| i64v(v))
+        {
+            keyspace::set::set_max_intset_entries(entries);
+        }
+        if let Some(entries) = self
+            .config
+            .get(b"set-max-listpack-entries".as_slice())
+            .and_then(|v| i64v(v))
+        {
+            keyspace::set::set_max_listpack_entries(entries);
+        }
+        if let Some(value) = self
+            .config
+            .get(b"set-max-listpack-value".as_slice())
+            .and_then(|v| i64v(v))
+        {
+            keyspace::set::set_max_listpack_value(value);
         }
         // port of valkey-9.1.2 config.c:standardConfig (list-max-listpack-size and
         // list-compress-depth are plain ints read when a list is created or converted):

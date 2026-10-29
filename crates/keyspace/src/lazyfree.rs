@@ -467,7 +467,7 @@ fn worker_loop() {
 /// holds is one allocation.
 ///
 /// Valkey also reports skiplist lengths, stream nodes and module efforts.
-/// This store holds strings, lists and hashes only, so those arms do not exist here; a new
+/// This store holds strings, lists, hashes and sets only, so those arms do not exist here; a new
 /// type must add its arm (and stay above the threshold rule) when it lands.
 pub(crate) fn free_effort(entry: EntryPtr) -> usize {
     if entry.is_string() {
@@ -487,6 +487,11 @@ pub(crate) fn free_effort(entry: EntryPtr) -> usize {
         // the field count. A listpack hash is one allocation.
         // SAFETY: the entry is live in its table and the size is a read-only load.
         unsafe { crate::hash::hashtable_field_count(value) }
+    } else if crate::set::is_set(ty, enc) && enc == crate::entry::Encoding::Hashtable {
+        // port of valkey-9.1.2 lazyfree.c:lazyfreeGetFreeEffort (OBJ_SET):
+        // the member count. An intset or listpack set is one allocation.
+        // SAFETY: the entry is live in its table and the size is a read-only load.
+        unsafe { crate::set::hashtable_member_count(value) }
     } else {
         1
     }

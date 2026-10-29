@@ -21,6 +21,7 @@ mod propagation;
 mod protocol;
 mod rdb_load;
 mod sds_model;
+mod set_cmds;
 mod sha1;
 mod snapshot;
 mod watch;
@@ -38,7 +39,7 @@ use resp::{Command, Decoder};
 use rustc_apfloat::ieee::X87DoubleExtended;
 use rustc_apfloat::{Category, Float, Round};
 use sds_model::Sds;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -92,10 +93,6 @@ struct CommandStats {
     rejected: u64,
     failed: u64,
 }
-#[derive(Clone)]
-enum NativeCollection {
-    Set(HashSet<Vec<u8>>),
-}
 struct Server {
     store: KvStore,
     clients: HashMap<usize, Client>,
@@ -147,7 +144,6 @@ struct Server {
     skip_checksum_validation: bool,
     config: HashMap<Vec<u8>, Vec<u8>>,
     fixture_types: HashMap<(u32, Vec<u8>), &'static str>,
-    native_collections: HashMap<(u32, Vec<u8>), NativeCollection>,
     aof: Option<aof::Aof>,
     loading: bool,
     snapshot: Option<snapshot::SnapshotRun>,
@@ -633,32 +629,6 @@ fn encode_list(items: &[Vec<u8>]) -> Vec<u8> {
     }
     out
 }
-fn decode_list(value: &[u8]) -> Vec<Vec<u8>> {
-    let Some(payload) = value.strip_prefix(b"\0FKTYPE:list\0") else {
-        return Vec::new();
-    };
-    let mut items = Vec::new();
-    let mut pos = 0;
-    while pos < payload.len() {
-        let Some(length_bytes) = payload.get(pos..pos.saturating_add(8)) else {
-            return Vec::new();
-        };
-        let Ok(length_bytes) = <[u8; 8]>::try_from(length_bytes) else {
-            return Vec::new();
-        };
-        let Ok(length) = usize::try_from(u64::from_le_bytes(length_bytes)) else {
-            return Vec::new();
-        };
-        pos += 8;
-        let Some(end) = pos.checked_add(length).filter(|end| *end <= payload.len()) else {
-            return Vec::new();
-        };
-        items.push(payload[pos..end].to_vec());
-        pos = end;
-    }
-    items
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1154,7 +1124,7 @@ mod tests {
         let mut server = Server::new();
 
         assert_eq!(
-            server.opaque(0, &args(&[b"SADD", b"members", b"a", b"a", b"a"]), "sadd"),
+            server.set_add(0, &args(&[b"SADD", b"members", b"a", b"a", b"a"]), "sadd"),
             integer(1)
         );
         assert_eq!(
@@ -1166,7 +1136,7 @@ mod tests {
             integer(2)
         );
         assert_eq!(
-            server.opaque(0, &args(&[b"SADD", b"members", b"a"]), "sadd"),
+            server.set_add(0, &args(&[b"SADD", b"members", b"a"]), "sadd"),
             integer(0)
         );
         assert_eq!(
@@ -1202,7 +1172,7 @@ mod tests {
             arity("hset")
         );
         assert_eq!(
-            server.opaque(0, &args(&[b"SADD", b"set"]), "sadd"),
+            server.set_add(0, &args(&[b"SADD", b"set"]), "sadd"),
             arity("sadd")
         );
     }
@@ -1242,14 +1212,14 @@ mod tests {
             null()
         );
 
-        server.opaque(0, &args(&[b"SADD", b"members", b"a"]), "sadd");
+        server.set_add(0, &args(&[b"SADD", b"members", b"a"]), "sadd");
         assert_eq!(
             server.opaque(0, &args(&[b"LPUSH", b"members", b"x"]), "lpush"),
             wrong()
         );
         server.hash_set(0, &args(&[b"HSET", b"fields", b"a", b"1"]), "hset");
         assert_eq!(
-            server.opaque(0, &args(&[b"SADD", b"fields", b"x"]), "sadd"),
+            server.set_add(0, &args(&[b"SADD", b"fields", b"x"]), "sadd"),
             wrong()
         );
     }

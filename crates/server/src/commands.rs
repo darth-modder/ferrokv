@@ -122,13 +122,15 @@ impl Server {
                 (b"rdb-key-save-delay".to_vec(), b"0".to_vec()),
                 (b"hash-max-listpack-entries".to_vec(), b"512".to_vec()),
                 (b"hash-max-listpack-value".to_vec(), b"64".to_vec()),
+                (b"set-max-intset-entries".to_vec(), b"512".to_vec()),
+                (b"set-max-listpack-entries".to_vec(), b"128".to_vec()),
+                (b"set-max-listpack-value".to_vec(), b"64".to_vec()),
                 (b"list-max-listpack-size".to_vec(), b"-2".to_vec()),
                 (b"list-compress-depth".to_vec(), b"0".to_vec()),
                 (b"save".to_vec(), Vec::new()),
                 (b"zset-max-listpack-entries".to_vec(), b"128".to_vec()),
             ]),
             fixture_types: HashMap::new(),
-            native_collections: HashMap::new(),
             aof: None,
             loading: false,
             snapshot: None,
@@ -170,12 +172,6 @@ impl Server {
             return None;
         }
         self.fixture_types.remove(&(db, key.to_vec()))
-    }
-    pub(super) fn forget_native(&mut self, db: u32, key: &[u8]) -> Option<NativeCollection> {
-        if self.native_collections.is_empty() {
-            return None;
-        }
-        self.native_collections.remove(&(db, key.to_vec()))
     }
     /// The type name TYPE reports for an existing key: a fixture's, or the keyspace's.
     pub(super) fn type_name(&mut self, db: u32, key: &[u8]) -> &'static str {
@@ -951,7 +947,22 @@ impl Server {
             "blmove" => self.list_blmove(client, args),
             "brpoplpush" => self.list_brpoplpush(client, args),
             "blmpop" => self.list_blmpop(client, args),
-            "sadd" => self.opaque(client.db, args, &name),
+            "sadd" => self.set_add(client.db, args, name.as_str()),
+            "srem" => self.set_rem(client.db, args, name.as_str()),
+            "smove" => self.set_move(client.db, args, name.as_str()),
+            "sismember" => self.set_is_member(client.db, args, name.as_str()),
+            "smismember" => self.set_mis_member(client.db, args, name.as_str()),
+            "scard" => self.set_card(client.db, args, name.as_str()),
+            "smembers" | "sinter" => self.set_inter(client.db, args, name.as_str()),
+            "sintercard" => self.set_inter_card(client.db, args, name.as_str()),
+            "sinterstore" => self.set_inter_store(client.db, args, name.as_str()),
+            "sunion" => self.set_union(client.db, args, name.as_str()),
+            "sunionstore" => self.set_union_store(client.db, args, name.as_str()),
+            "sdiff" => self.set_diff(client.db, args, name.as_str()),
+            "sdiffstore" => self.set_diff_store(client.db, args, name.as_str()),
+            "spop" => self.set_pop(client.db, args, name.as_str()),
+            "srandmember" => self.set_rand_member(client.db, args, name.as_str()),
+            "sscan" => self.set_scan(client.db, args),
             "hset" | "hmset" => self.hash_set(client.db, args, name.as_str()),
             "hsetnx" => self.hash_setnx(client.db, args),
             "hget" => self.hash_get(client.db, args),
@@ -1309,7 +1320,6 @@ impl Server {
         };
         if v.is_none() {
             self.forget_fixture(db, k);
-            self.forget_native(db, k);
         }
         if !write {
             if v.is_some() {
@@ -1348,7 +1358,6 @@ impl Server {
             let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-expire");
             self.db_delete(db, k, allow_async);
             self.forget_fixture(db, k);
-            self.forget_native(db, k);
             self.expired_keys += 1;
             self.propagation_db = db;
             self.key_deleted(db, k.to_vec(), notify::EXPIRED, false);
@@ -1584,7 +1593,6 @@ impl Server {
         // `freeObjAsync` when `server.lazyfree_lazy_server_del` is set.
         let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
         self.db_set_string(db, key, value, ttl, StrKind::Auto, sds, allow_async);
-        self.forget_native(db, key);
     }
     // How the object of a string key is rebuilt when it is copied to another key
     // (object.c:objectSetKeyAndExpire, object.c:dupStringObject).
@@ -1606,7 +1614,6 @@ impl Server {
         kind: StrKind,
         sds: Option<SdsState>,
     ) {
-        self.forget_native(db, key);
         // The overwrite half of RENAME/COPY/MOVE: `dbDelete` of the destination, which uses
         // `server.lazyfree_lazy_server_del`.
         let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
@@ -2321,9 +2328,6 @@ impl Server {
         self.fixture_types.retain(|(fixture_db, _), _| {
             (*fixture_db as usize) < start || (*fixture_db as usize) >= end
         });
-        self.native_collections.retain(|(fixture_db, _), _| {
-            (*fixture_db as usize) < start || (*fixture_db as usize) >= end
-        });
         let mut propagated = vec![n.to_ascii_uppercase().into_bytes()];
         if a.len() == 2 {
             propagated.push(a[1].to_ascii_uppercase());
@@ -2373,7 +2377,6 @@ impl Server {
                 .take_object(&a[1])
                 .expect("object");
             self.forget_fixture(db, &a[2]);
-            self.forget_native(db, &a[2]);
             // dbDelete(dst) before dbAdd(dst): the new key does not inherit the old entry's
             // allocation (an expire slot reserved by it).
             self.db_delete(db, &a[2], allow_async);
@@ -2393,16 +2396,12 @@ impl Server {
         let kind = self.string_kind(db, &a[1]);
         // The value object itself moves to the new key, so its sds is kept.
         let sds = self.store.db(db).unwrap().sds_state(&a[1]);
-        let native = self.forget_native(db, &a[1]);
         self.forget_fixture(db, &a[2]);
         self.place_string(db, &a[2], &v, ttl, kind, sds);
         self.db_delete(db, &a[1], allow_async);
         self.forget_fixture(db, &a[1]);
         if let Some(kind) = source_kind {
             self.fixture_types.insert((db, a[2].clone()), kind);
-        }
-        if let Some(value) = native {
-            self.native_collections.insert((db, a[2].clone()), value);
         }
         // port of valkey-9.1.2 db.c:renameGenericCommand
         self.signal_modified_key(db, &a[1]);
@@ -2468,7 +2467,6 @@ impl Server {
                 .dup_object(&a[1])
                 .expect("object");
             self.forget_fixture(dest, &a[2]);
-            self.forget_native(dest, &a[2]);
             // COPY ... REPLACE deletes the destination's old value (`dbDelete`).
             self.db_delete(
                 dest,
@@ -2488,14 +2486,10 @@ impl Server {
         }
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
         let kind = self.string_kind(db, &a[1]);
-        let native = self.native_collections.get(&(db, a[1].clone())).cloned();
         self.forget_fixture(dest, &a[2]);
         self.place_string(dest, &a[2], &v, ttl, kind, None);
         if let Some(kind) = source_kind {
             self.fixture_types.insert((dest, a[2].clone()), kind);
-        }
-        if let Some(value) = native {
-            self.native_collections.insert((dest, a[2].clone()), value);
         }
         self.propagation_db = db;
         // port of valkey-9.1.2 db.c:copyCommand
@@ -2569,7 +2563,6 @@ impl Server {
         let ttl = self.store.db(db).unwrap().expire(&a[1]);
         let kind = self.string_kind(db, &a[1]);
         let sds = self.store.db(db).unwrap().sds_state(&a[1]);
-        let native = self.forget_native(db, &a[1]);
         self.place_string(to as u32, &a[1], &v, ttl, kind, sds);
         // MOVE's removal of the source entry is a `dbDelete` (`server-del`).
         self.db_delete(
@@ -2579,10 +2572,6 @@ impl Server {
         );
         if let Some(kind) = self.forget_fixture(db, &a[1]) {
             self.fixture_types.insert((to as u32, a[1].clone()), kind);
-        }
-        if let Some(value) = native {
-            self.native_collections
-                .insert((to as u32, a[1].clone()), value);
         }
         integer(1)
     }
@@ -2611,17 +2600,6 @@ impl Server {
         // port of valkey-9.1.2 db.c:dbSwapDatabases (scanDatabaseForReadyKeys)
         self.scan_database_for_ready_keys(x as u32);
         self.scan_database_for_ready_keys(y as u32);
-        let native = self.native_collections.drain().collect::<Vec<_>>();
-        for ((db, key), value) in native {
-            let target = if db == x as u32 {
-                y as u32
-            } else if db == y as u32 {
-                x as u32
-            } else {
-                db
-            };
-            self.native_collections.insert((target, key), value);
-        }
         let mut moved = Vec::new();
         self.fixture_types.retain(|(db, key), kind| {
             if *db == x as u32 || *db == y as u32 {
@@ -3063,6 +3041,11 @@ impl Server {
                         size = keyspace::hash::with_hash_now(self.now_ms, || {
                             hash.memory_usage(size, samples)
                         });
+                    // port of valkey-9.1.2 object.c:objectComputeSize (OBJ_SET):
+                    // the block at its size class, or the table usage plus the
+                    // sampled average member size times the member count.
+                    } else if let Ok(Some(set)) = database.set_ref(&a[2]) {
+                        size = set.memory_usage(size, samples);
                     }
                     integer(size as i64)
                 }
@@ -3189,13 +3172,13 @@ impl Server {
         let mut loaded_object = None;
         let (value, fixture_type) = if matches!(
             object_data.first(),
-            Some(&1 | &10 | &14 | &18 | &4 | &9 | &13 | &16 | &22)
+            Some(&1 | &10 | &14 | &18 | &4 | &9 | &13 | &16 | &22 | &2 | &11 | &20)
         ) {
             // port of valkey-9.1.2 cluster.c:restoreCommand (rdbLoadObject)
             match rdb_load::load_dump_object(object_data) {
-                Ok(rdb_load::Loaded::List(object)) | Ok(rdb_load::Loaded::Hash(object)) => {
-                    loaded_object = Some(object)
-                }
+                Ok(rdb_load::Loaded::List(object))
+                | Ok(rdb_load::Loaded::Hash(object))
+                | Ok(rdb_load::Loaded::Set(object)) => loaded_object = Some(object),
                 Err(rdb_load::LoadError::Failed(message)) => {
                     // port of valkey-9.1.2 rdb.c:rdbReportError (RESTORE context: logged at verbose)
                     self.log_verbose(&format!(
@@ -3206,15 +3189,6 @@ impl Server {
                 _ => return err(b"ERR Bad data format"),
             }
             (Vec::new(), None)
-        } else if object_data.first() == Some(&2) {
-            let mut pos = 1;
-            let Some(count) = rdb_read_length(object_data, &mut pos) else {
-                return err(b"ERR Bad data format");
-            };
-            if count > (object_data.len().saturating_sub(pos)) / 2 {
-                return err(b"ERR Bad data format");
-            }
-            (Vec::new(), Some("set"))
         } else if let Some(value) = rdb_load_string(object_data) {
             (value, None)
         } else {
@@ -3226,7 +3200,6 @@ impl Server {
         // The previous value is deleted before the new object is added (REPLACE):
         // `dbDelete`, owned by `server.lazyfree_lazy_server_del`.
         if let Some(object) = loaded_object {
-            self.forget_native(db, &a[1]);
             self.forget_fixture(db, &a[1]);
             let expire = if ttl > 0 { Some(ttl) } else { None };
             self.db_delete(
@@ -3793,11 +3766,10 @@ impl Server {
             }
         }
     }
-    // port of valkey-9.1.2 t_set.c:saddCommand
-    // port of valkey-9.1.2 t_set.c:saddCommand
+    // The list commands have their own handlers; unit tests reach them through
+    // here (sets and hashes moved to their real types).
+    #[cfg(test)]
     pub(super) fn opaque(&mut self, db: u32, a: &[Vec<u8>], n: &str) -> Vec<u8> {
-        // The list commands have their own handlers; unit tests reach them through here.
-        #[cfg(test)]
         match n {
             "lpush" | "rpush" if a.len() < 3 => return arity(n),
             "lpush" | "rpush" => return self.list_push(db, a, n == "lpush", false),
@@ -3805,62 +3777,7 @@ impl Server {
             "lrange" if a.len() == 4 => return self.list_range(db, a),
             _ => {}
         }
-        debug_assert_eq!(n, "sadd");
-        if a.len() < 3 {
-            return arity(n);
-        }
-        let _ = self.value_write(db, &a[1]);
-        // A key that holds a real object (a hash) is of another type.
-        if self
-            .store
-            .db(db)
-            .unwrap()
-            .key_type(&a[1])
-            .is_some_and(|t| t != keyspace::ObjType::String)
-        {
-            return wrong();
-        }
-        let old = self.store.db(db).unwrap().get(&a[1]);
-        let old_kind = self.fixture_types.get(&(db, a[1].clone())).copied();
-        if old.is_some() && old_kind.is_none() {
-            return wrong();
-        }
-        if old.is_none() {
-            self.forget_native(db, &a[1]);
-        }
-        if old_kind.is_some_and(|kind| kind != "set") {
-            return wrong();
-        }
-        {
-            let key = (db, a[1].clone());
-            let initial = old
-                .as_deref()
-                .map(decode_list)
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            let NativeCollection::Set(members) = self
-                .native_collections
-                .entry(key)
-                .or_insert_with(|| NativeCollection::Set(initial));
-            let mut added = 0;
-            for member in &a[2..] {
-                if members.insert(member.clone()) {
-                    added += 1;
-                }
-            }
-            if added > 0 {
-                // port of valkey-9.1.2 t_set.c:saddCommand
-                let expire = self.store.db(db).unwrap().expire(&a[1]);
-                self.store
-                    .db(db)
-                    .unwrap()
-                    .set_raw(&a[1], b"\0FKTYPE:native\0", expire);
-                self.fixture_types.insert((db, a[1].clone()), "set");
-                self.propagate_with(|| a.to_vec());
-            }
-            integer(added)
-        }
+        panic!("opaque keeps only the list test shims; {n} has a real handler")
     }
 }
 
@@ -4131,7 +4048,7 @@ mod lazy_expiry_tests {
         );
         assert!(
             server
-                .lookup_command(&args(&[b"SUNION", b"k"]), &mut "")
+                .lookup_command(&args(&[b"ZADD", b"k"]), &mut "")
                 .is_err()
         );
     }
@@ -4421,7 +4338,7 @@ mod lazy_expiry_tests {
         let mut server = Server::new();
         server.store.db(0).unwrap().set(b"k", b"v", None);
         assert_eq!(
-            server.opaque(0, &args(&[b"SADD", b"k"]), "sadd"),
+            server.set_add(0, &args(&[b"SADD", b"k"]), "sadd"),
             arity("sadd")
         );
         assert_eq!(server.del(0, &args(&[b"UNLINK"])), arity("unlink"));
@@ -4505,7 +4422,7 @@ mod lazy_expiry_tests {
 
         let mut failed = Server::new();
         assert_eq!(
-            failed.opaque(0, &args(&[b"SADD", b"k"]), "sadd"),
+            failed.set_add(0, &args(&[b"SADD", b"k"]), "sadd"),
             arity("sadd")
         );
         assert!(failed.propagated.is_empty());
@@ -4786,7 +4703,7 @@ mod lazy_expiry_tests {
     fn object_queries_report_fixture_objects_and_memory_usage_sizes() {
         let mut server = Server::new();
         server.opaque(0, &args(&[b"LPUSH", b"l", b"a"]), "lpush");
-        server.opaque(0, &args(&[b"SADD", b"s", b"a"]), "sadd");
+        server.set_add(0, &args(&[b"SADD", b"s", b"a"]), "sadd");
         server.hash_set(0, &args(&[b"HSET", b"h", b"f", b"v"]), "hset");
         assert_eq!(
             server.object(0, &args(&[b"OBJECT", b"REFCOUNT", b"l"])),
@@ -4964,7 +4881,7 @@ mod lazy_expiry_tests {
         let mut server = Server::new();
         server.now_ms = 100;
         assert_eq!(
-            server.opaque(0, &args(&[b"SADD", b"k", b"member"]), "sadd"),
+            server.set_add(0, &args(&[b"SADD", b"k", b"member"]), "sadd"),
             integer(1)
         );
         assert_eq!(
@@ -5024,12 +4941,12 @@ mod lazy_expiry_tests {
     fn duplicate_sadd_does_not_propagate() {
         let mut server = Server::new();
         assert_eq!(
-            server.opaque(0, &args(&[b"SADD", b"k", b"member"]), "sadd"),
+            server.set_add(0, &args(&[b"SADD", b"k", b"member"]), "sadd"),
             integer(1)
         );
         server.propagated.clear();
         assert_eq!(
-            server.opaque(0, &args(&[b"SADD", b"k", b"member"]), "sadd"),
+            server.set_add(0, &args(&[b"SADD", b"k", b"member"]), "sadd"),
             integer(0)
         );
         assert!(server.propagated.is_empty());
@@ -5530,7 +5447,7 @@ mod lazy_expiry_tests {
                         let _ = server.opaque(0, &args(seed), "lpush");
                     }
                     "set" => {
-                        let _ = server.opaque(0, &args(seed), "sadd");
+                        let _ = server.set_add(0, &args(seed), "sadd");
                     }
                     _ => {
                         let _ = server.hash_set(0, &args(seed), "hset");
@@ -5637,7 +5554,7 @@ mod lazy_expiry_tests {
             array(&[b"19999".to_vec(), b"19998".to_vec()])
         );
         assert_eq!(
-            s.opaque(0, &args(&[b"SADD", b"s", b"a", b"a", b"b"]), "sadd"),
+            s.set_add(0, &args(&[b"SADD", b"s", b"a", b"a", b"b"]), "sadd"),
             integer(2)
         );
         assert_eq!(
@@ -5945,7 +5862,7 @@ mod lazy_expiry_tests {
                 "SADD",
                 vec!["SADD"],
                 Box::new(|s| {
-                    s.opaque(0, &args(&[b"SADD", b"k", b"v"]), "sadd");
+                    s.set_add(0, &args(&[b"SADD", b"k", b"v"]), "sadd");
                 }),
             ),
             (

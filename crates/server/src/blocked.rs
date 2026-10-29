@@ -9,7 +9,7 @@
 //! loop (`blockedBeforeSleep`).
 use super::list_cmds::list_key_is_list;
 use super::*;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 /// `c->bstate` of a client blocked on keys.
 pub(super) struct Blocked {

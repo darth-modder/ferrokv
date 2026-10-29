@@ -6,6 +6,7 @@
 //! client that is running the command (it is out of the client table while it runs), so the
 //! watch lists live here keyed by client id, and `CLIENT_DIRTY_CAS` is a set of client ids.
 use super::*;
+use std::collections::HashSet;
 
 /// One client watching a key (`watchedKey`).
 struct Watcher {

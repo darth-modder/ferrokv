@@ -36,6 +36,9 @@ pub(super) fn xor_string_digest(digest: &mut [u8; 20], value: &[u8], has_expire:
 /// The OBJ_LIST type number `xorObjectDigest` mixes in.
 const OBJ_LIST: u32 = 1;
 
+/// The OBJ_SET type number `xorObjectDigest` mixes in.
+const OBJ_SET: u32 = 2;
+
 /// The OBJ_HASH type number `xorObjectDigest` mixes in.
 const OBJ_HASH: u32 = 4;
 
@@ -52,6 +55,24 @@ pub(super) fn xor_hash_digest(
         mix_digest(&mut pair, f);
         mix_digest(&mut pair, &v.to_vec());
         xor_digest(digest, &pair);
+    });
+    if has_expire {
+        xor_digest(digest, b"!!expire!!");
+    }
+}
+
+// port of valkey-9.1.2 debug.c:xorObjectDigest (OBJ_SET)
+pub(super) fn xor_set_digest(
+    digest: &mut [u8; 20],
+    set: &keyspace::set::SetRef<'_>,
+    has_expire: bool,
+) {
+    // port of valkey-9.1.2 debug.c:xorObjectDigest (OBJ_SET): the type, then
+    // one xor per member (integers as decimal text, like `setTypeNextObject`).
+    // Xor is order-independent, so any iteration order digests the same.
+    mix_digest(digest, &OBJ_SET.to_be_bytes());
+    set.for_each(|m| {
+        xor_digest(digest, &m.bytes());
     });
     if has_expire {
         xor_digest(digest, b"!!expire!!");
@@ -104,6 +125,10 @@ impl Server {
                     xor_hash_digest(&mut digest, &hash, has_expire)
                 });
             }
+            Some(keyspace::ObjType::Set) => {
+                let set = database.set_ref(key).ok().flatten().expect("a set");
+                xor_set_digest(&mut digest, &set, has_expire);
+            }
             Some(keyspace::ObjType::String) => {
                 let value = database.get_string(key).map_err(|_| NotString)?;
                 xor_string_digest(&mut digest, &value.expect("a string"), has_expire);
@@ -137,6 +162,8 @@ impl Server {
                 let has_expire = db.expire(&key).is_some();
                 if let Ok(Some(list)) = db.list_ref(&key) {
                     xor_list_digest(&mut digest, &list, has_expire);
+                } else if let Ok(Some(set)) = db.set_ref(&key) {
+                    xor_set_digest(&mut digest, &set, has_expire);
                 } else if let Ok(Some(hash)) = db.hash_ref(&key) {
                     // Same validated-iterator rule as `digest_value`: hide
                     // expired-but-unreclaimed fields (E1), like Valkey.
