@@ -12,7 +12,7 @@ use super::notify::Event;
 use super::*;
 use keyspace::hash::{
     ExpireFlag, HashLookup, HashRef, HashValue, HashWrite, HashWriteLookup, PersistResult,
-    SetExpireResult, with_hash_now,
+    SetExpireResult, with_hash_context, with_hash_now,
 };
 use rustc_apfloat::{Float, Round};
 
@@ -86,8 +86,9 @@ impl Server {
         let database = self.store.db(db).unwrap();
         let mut result = None;
         // port of valkey-9.1.2 t_hash.c (validateEntry reads `commandTimeSnapshot`):
-        // field-expiry checks see this command's time.
-        let state = with_hash_now(now, || {
+        // field-expiry checks see this command's time, and `checkAlreadyExpired`
+        // sees the loading flag (expire.c `!server.loading`).
+        let state = with_hash_context(now, loading, || {
             match database
                 .lookup_hash_unless_due(key, touch, |t| !loading && expiry::is_due(t, now))
             {
@@ -139,7 +140,7 @@ impl Server {
         let database = self.store.db(db).unwrap();
         let mut result = None;
         let mut f = Some(f);
-        let state = with_hash_now(now, || {
+        let state = with_hash_context(now, loading, || {
             match database.lookup_hash_write_unless_due(key, |t| !loading && expiry::is_due(t, now))
             {
                 HashWriteLookup::Hash(mut hash) => {
@@ -163,7 +164,8 @@ impl Server {
                     return Ok(None);
                 }
                 let mut hash = self.store.db(db).unwrap().hash_create(key);
-                let out = with_hash_now(now, || (f.take().expect("called once"))(&mut hash));
+                let out =
+                    with_hash_context(now, loading, || (f.take().expect("called once"))(&mut hash));
                 drop(hash);
                 self.signal_key_as_ready(db, key);
                 self.notify_keyspace_event(NEW, key, db);
@@ -1511,6 +1513,7 @@ impl Server {
             return numfields_error();
         }
         let now = self.now_ms;
+        let loading = self.loading;
         // The expiry the new fields carry (KEEPTTL keeps the old one instead).
         let mut when = keyspace::hash::EXPIRY_NONE;
         let mut set_expired = false;
@@ -1521,7 +1524,9 @@ impl Server {
             match convert_expire_arg(raw, basetime, !is_ms, "hsetex") {
                 Ok(w) => {
                     // port of valkey-9.1.2 t_hash.c:checkAlreadyExpired
-                    if w <= now {
+                    // (`when <= now && !loading`): while loading a past
+                    // deadline is kept (hidden), never executed as a delete.
+                    if w <= now && !loading {
                         set_expired = true;
                     } else {
                         when = w;
@@ -1734,6 +1739,7 @@ impl Server {
             return numfields_error();
         }
         let now = self.now_ms;
+        let loading = self.loading;
         let mut when = keyspace::hash::EXPIRY_NONE;
         let mut set_expiry = false;
         let mut set_expired = false;
@@ -1743,7 +1749,10 @@ impl Server {
             let basetime = if *is_abs { 0 } else { now };
             match convert_expire_arg(raw, basetime, !is_ms, "hgetex") {
                 Ok(w) => {
-                    if w <= now {
+                    // port of valkey-9.1.2 t_hash.c:checkAlreadyExpired:
+                    // while loading a past deadline is applied (hidden),
+                    // never executed as a delete.
+                    if w <= now && !loading {
                         set_expired = true;
                         when = 0;
                     } else {

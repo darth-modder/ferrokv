@@ -1379,4 +1379,48 @@ mod tests {
         assert!(aof.thread.is_none());
         fs::remove_dir_all(options.dir).unwrap();
     }
+
+    // P1-2c MEDIUM 3 (red first): field-level `checkAlreadyExpired` respects
+    // `!loading`. AOF holds `HPEXPIREAT h 5000` (the absolute propagation of
+    // `HPEXPIRE h 5000`) then `HSETEX h KEEPTTL`; replayed after T, f must
+    // keep its past expiry (hidden, then reclaimed), never resurrected
+    // without a TTL.
+    #[test]
+    fn loading_keeps_past_field_expiry_through_hsetex_keepttl() {
+        use crate::Client;
+        use crate::notify::tests::{client, run};
+        fn exec(s: &mut Server, c: &mut Client, line: &str) -> String {
+            let parts: Vec<&[u8]> = line.split(' ').map(str::as_bytes).collect();
+            String::from_utf8_lossy(&run(s, c, &parts)).into_owned()
+        }
+        let options = options();
+        write_incr(
+            &options,
+            &[
+                cmd(&["HSET", "h", "f", "v"]),
+                cmd(&["HPEXPIREAT", "h", "5000", "FIELDS", "1", "f"]),
+                cmd(&["HSETEX", "h", "KEEPTTL", "FIELDS", "1", "f", "v2"]),
+            ],
+        );
+        // Restart after T and replay.
+        let mut restored = Server::new();
+        restored.now_ms = 10_000;
+        let _aof = Aof::open(&options, &mut restored).unwrap();
+        assert!(!restored.loading);
+        let mut c = client();
+        // f keeps its past expiry: hidden, with no live TTL to read.
+        assert_eq!(exec(&mut restored, &mut c, "HGET h f"), "$-1\r\n");
+        assert_eq!(exec(&mut restored, &mut c, "HEXISTS h f"), ":0\r\n");
+        assert_eq!(
+            exec(&mut restored, &mut c, "HTTL h FIELDS 1 f"),
+            "*1\r\n:-2\r\n"
+        );
+        assert_eq!(exec(&mut restored, &mut c, "HLEN h"), ":1\r\n");
+        // Later reclaim agrees: the slow cycle reaps the hidden field and the
+        // emptied key goes away; the field was never visible without a TTL.
+        restored.expire_cycle(true);
+        assert_eq!(exec(&mut restored, &mut c, "EXISTS h"), ":0\r\n");
+        assert_eq!(restored.expired_fields, 1);
+        fs::remove_dir_all(options.dir).unwrap();
+    }
 }

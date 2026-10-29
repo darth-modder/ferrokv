@@ -81,6 +81,11 @@ thread_local! {
     /// hidden (RDB save, clone, digests see every entry, like C's
     /// `hashTypeIgnoreTTL(true)` / SKIP_VALIDATION walks).
     static HASH_NOW_MS: Cell<i64> = const { Cell::new(0) };
+    /// Whether the dataset is loading (AOF/RDB replay). Port of expire.c
+    /// `checkAlreadyExpired`'s `!server.loading` term: while loading, a past
+    /// deadline is stored, never executed as a delete, so a later replay of
+    /// the same stream sees the same hidden field.
+    static HASH_LOADING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Sets the command time seen by hash field-expiry checks. Returns a guard
@@ -94,6 +99,26 @@ pub fn with_hash_now<R>(now_ms: i64, f: impl FnOnce() -> R) -> R {
 
 fn hash_now() -> i64 {
     HASH_NOW_MS.with(|c| c.get())
+}
+
+/// Whether the dataset is loading (port of expire.c `checkAlreadyExpired`'s
+/// `!server.loading` term, set by the server around hash reads/writes).
+fn hash_loading() -> bool {
+    HASH_LOADING.with(|c| c.get())
+}
+
+/// Runs `f` with the loading flag set (nestable; restores on return). The
+/// server wraps every hash read/write with it during AOF/RDB replay.
+pub fn with_hash_loading<R>(loading: bool, f: impl FnOnce() -> R) -> R {
+    let prev = HASH_LOADING.with(|c| c.replace(loading));
+    let out = f();
+    HASH_LOADING.with(|c| c.set(prev));
+    out
+}
+
+/// Runs `f` with both the command time and the loading flag set (nestable).
+pub fn with_hash_context<R>(now_ms: i64, loading: bool, f: impl FnOnce() -> R) -> R {
+    with_hash_now(now_ms, || with_hash_loading(loading, f))
 }
 
 // port of valkey-9.1.2 t_hash.c:entryGetExpiryVsetFunc
@@ -1371,8 +1396,11 @@ impl<'a> HashWrite<'a> {
                 let old = existing as *mut Entry;
                 let old_expiry = ent::entry_get_expiry(old as *const Entry);
                 // port of valkey-9.1.2 t_hash.c:checkAlreadyExpired inline:
-                // an overwrite of an expired field counts as a creation.
-                let is_expired = old_expiry != ent::EXPIRY_NONE && old_expiry <= hash_now();
+                // an overwrite of an expired field counts as a creation, but
+                // never while loading (expire.c `!server.loading`): the past
+                // expiry is kept, hidden, for the replay to agree on.
+                let is_expired =
+                    !hash_loading() && old_expiry != ent::EXPIRY_NONE && old_expiry <= hash_now();
                 let eff_expiry = if !is_expired && keep_expiry {
                     old_expiry
                 } else {
@@ -1504,7 +1532,9 @@ impl<'a> HashWrite<'a> {
     /// Sets the expiry of `field` to `expiry` under the `flag` condition
     /// (`b"NX" | b"XX" | b"GT" | b"LT"`, like `expire.h:EXPIRE_*`). Any expiry
     /// forces the hashtable encoding. A past expiry deletes the field at once
-    /// (`HASH_SET_EXPIRE_ASAP`).
+    /// (`HASH_SET_EXPIRE_ASAP`), unless loading (expire.c `!server.loading`):
+    /// then the past deadline is stored, hidden, like C's
+    /// `hashTypeSetExpire` with `checkAlreadyExpired` false.
     pub fn set_expire(&mut self, field: &[u8], expiry: i64, flag: ExpireFlag) -> SetExpireResult {
         self.w.assert_writable();
         if self.w.enc() == Encoding::Listpack {
@@ -1524,7 +1554,7 @@ impl<'a> HashWrite<'a> {
                 ExpireFlag::Xx | ExpireFlag::Gt => return SetExpireResult::FailedCondition,
                 ExpireFlag::Nx | ExpireFlag::Lt | ExpireFlag::Always => {}
             }
-            if expiry <= hash_now() {
+            if !hash_loading() && expiry <= hash_now() {
                 let out = self.delete(field);
                 debug_assert!(out.deleted);
                 return SetExpireResult::ExpiredAsap;
@@ -1557,7 +1587,7 @@ impl<'a> HashWrite<'a> {
                 restore_ttl(ht);
                 return SetExpireResult::FailedCondition;
             }
-            if expiry <= hash_now() {
+            if !hash_loading() && expiry <= hash_now() {
                 // `HASH_SET_EXPIRE_ASAP`: delete at once (`delete` manages
                 // the type itself; drop the probe key first).
                 drop(key);
