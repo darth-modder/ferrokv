@@ -4,6 +4,7 @@ mod entry;
 pub mod hash;
 pub mod lazyfree;
 pub mod list;
+pub mod set;
 #[cfg(all(test, feature = "snapshot-thread"))]
 mod list_snapshot_tests;
 #[cfg(test)]
@@ -366,6 +367,7 @@ impl Db {
     fn new_for_index(db_index: u32) -> Self {
         list::ensure_registered();
         hash::ensure_registered();
+        set::ensure_registered();
         Self {
             db_index,
             keys: HashTable::new(),
@@ -1266,6 +1268,34 @@ impl Db {
         if let Some(snapshot) = &self.thread_snapshot {
             if entry.is_string()
                 || entry.obj_type() != ObjType::Hash
+                || entry.encoding() != Encoding::Hashtable
+            {
+                return;
+            }
+            // SAFETY: `entry` is live in this Db (`&mut self`); the value pointer is
+            // the live table.
+            let ht = entry.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable;
+            if entry.version() >= snapshot.epoch {
+                self.unfreeze_hash_table(ht);
+            } else if self.frozen_tables.insert(ht) {
+                // SAFETY: by the argument above; freezing only pauses future
+                // rehash/shrink/compaction, it moves no entry.
+                unsafe { encodings::hashtable::hashtable_freeze(ht) };
+            }
+        }
+        #[cfg(not(feature = "snapshot-thread"))]
+        let _ = entry;
+    }
+
+    /// As [`Db::maybe_freeze_hash`] for a set table: a thread snapshot may be
+    /// streaming it on the reader, so executor reads must not mutate it
+    /// (rehash/shrink/compaction pause). No-op for other encodings and in the
+    /// default build.
+    fn maybe_freeze_set(&mut self, entry: EntryPtr) {
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(snapshot) = &self.thread_snapshot {
+            if entry.is_string()
+                || entry.obj_type() != ObjType::Set
                 || entry.encoding() != Encoding::Hashtable
             {
                 return;
