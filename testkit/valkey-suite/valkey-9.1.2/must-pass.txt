@@ -895,3 +895,7 @@ unit/hashexpire	1	Hash Encoding Transitions with TTL - Create New Fields with TT
 unit/hashexpire	1	MOVE preserves field TTLs
 unit/hashexpire	1	RENAME Preserves Field TTLs
 unit/hashexpire	1	RESTORE Preserves Field TTLs
+unit/hashexpire	1	HINCRBY - on expired field
+unit/hashexpire	1	HINCRBYFLOAT - on expired field
+unit/hashexpire	1	HDEL - expired field is removed without triggering expiry logic
+unit/hashexpire	1	expired_fields metric increments by one when single hash field expires
