@@ -1016,3 +1016,10 @@ unit/type/set	1	SMOVE wrong dst key type
 unit/type/set	1	SMOVE with identical source and destination
 unit/type/set	1	SMOVE only notify dstset when the addition is successful
 unit/type/set	1	intsets implementation stress testing
+unit/keyspace	1	COPY basic usage for $type set
+unit/keyspace	2	COPY basic usage for $type set
+unit/keyspace	3	COPY basic usage for $type set
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - leak in rdbloading due to dup entry in set
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - empty intset
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - empty set listpack
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - set with duplicate elements causes sdiff to hang
