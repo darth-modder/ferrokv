@@ -3046,9 +3046,13 @@ impl Server {
                     // made in floating point together with the object header.
                     if let Ok(Some(list)) = database.list_ref(&a[2]) {
                         size = list.memory_usage(size, samples);
-                    // port of valkey-9.1.2 object.c:objectComputeSize (OBJ_HASH)
+                    // port of valkey-9.1.2 object.c:objectComputeSize (OBJ_HASH):
+                    // the sample walk validates against the command time
+                    // (expired-but-unreclaimed fields are skipped), like C.
                     } else if let Ok(Some(hash)) = database.hash_ref(&a[2]) {
-                        size = hash.memory_usage(size, samples);
+                        size = keyspace::hash::with_hash_now(self.now_ms, || {
+                            hash.memory_usage(size, samples)
+                        });
                     }
                     integer(size as i64)
                 }
@@ -5349,6 +5353,50 @@ mod lazy_expiry_tests {
         assert_eq!(
             server.memory(0, &args(&[b"MEMORY", b"USAGE", b"m", b"FOO"])),
             syntax()
+        );
+    }
+
+    // MEDIUM #11: MEMORY USAGE samples hash fields against the command
+    // time, like C's `objectComputeSize`: an expired-but-unreclaimed field
+    // leaves the sample, so the reported size drops once it expires.
+    #[test]
+    fn memory_usage_sampling_skips_expired_hash_fields() {
+        let mut server = Server::new();
+        server.now_ms = 1_000_000;
+        let usage = |server: &mut Server| -> i64 {
+            let reply = server.memory(
+                0,
+                &args(&[b"MEMORY", b"USAGE", b"h", b"SAMPLES", b"0"]),
+            );
+            assert!(reply.starts_with(b":") && reply.ends_with(b"\r\n"));
+            std::str::from_utf8(&reply[1..reply.len() - 2])
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        server.hash_setex(
+            0,
+            &args(&[b"HSETEX", b"h", b"PX", b"100000000", b"FIELDS", b"1", b"a", b"v"]),
+        );
+        server.hash_setex(
+            0,
+            &args(&[
+                b"HSETEX",
+                b"h",
+                b"PX",
+                b"1",
+                b"FIELDS",
+                b"1",
+                b"b",
+                &vec![b'x'; 2000],
+            ]),
+        );
+        let before = usage(&mut server);
+        server.now_ms += 100;
+        let after = usage(&mut server);
+        assert!(
+            after < before,
+            "expired field must leave the MEMORY sample: {after} < {before}"
         );
     }
 
