@@ -235,3 +235,39 @@ fn hincrby_keeps_live_ttl_on_both() {
         assert!(ttl > 0, "live TTL survives HINCRBY/HINCRBYFLOAT: {ttl}");
     }
 }
+
+/// HEXPIRE with a past time (ASAP) counts expired fields on both servers
+/// (t_hash.c:1952 `server.stat_expiredfields++` per field).
+#[test]
+fn asap_hexpire_counts_expired_fields_on_both() {
+    let Some((ferro, real)) = both() else {
+        eprintln!("no valkey-server binary: skipping the parity cross-check");
+        return;
+    };
+    fn expired(p: &Proc) -> i64 {
+        p.text(&["INFO", "stats"])
+            .lines()
+            .find_map(|l| {
+                let l = l.trim();
+                let (_, v) = l.split_once(':')?;
+                (l.starts_with("expired_fields") || l.starts_with("expired_subkeys"))
+                    .then(|| v.trim().parse().ok())?
+            })
+            .expect("expired-fields counter in INFO stats")
+    }
+    for p in [&ferro, &real] {
+        assert_eq!(
+            p.text(&["HSET", "h", "a", "1", "b", "2", "c", "3"]).trim(),
+            ":3"
+        );
+    }
+    for (args, n) in [
+        (vec!["HEXPIRE", "h", "0", "FIELDS", "1", "a"], 1),
+        (vec!["HEXPIRE", "h", "0", "FIELDS", "2", "b", "c"], 2),
+    ] {
+        let (fb, rb) = (expired(&ferro), expired(&real));
+        assert_same(&ferro, &real, &args);
+        assert_eq!(expired(&ferro) - fb, n, "ferrokv ASAP counts {n}");
+        assert_eq!(expired(&real) - rb, n, "valkey ASAP counts {n}");
+    }
+}
