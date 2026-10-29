@@ -17,6 +17,10 @@ LIST_UNITS = ["unit/type/list", "unit/type/list-2", "unit/type/list-3"]
 # The hash file runs in its own invocation (like the list files): DEBUG tests are
 # included and RESP3 tests are denied.
 HASH_UNITS = ["unit/type/hash"]
+# The set file runs in its own invocation too (P1-3a): DEBUG tests are
+# included and RESP3 tests are denied; its skipfile holds the tests FerroKV
+# does not cover yet.
+SET_UNITS = ["unit/type/set"]
 # The field-expiry file runs in its own invocation too (E5 step 4): DEBUG tests
 # are included and RESP3 tests are denied; its skipfile holds the
 # keyspace-notification tests FerroKV does not emit yet.
@@ -204,6 +208,22 @@ def main():
             print("TCL GATE FAIL: no raw.log for unit/hashexpire")
             return 1
         records += pr.parse(raw6)
+        # unit/type/set against the same server (the file flushes the
+        # keyspace itself). The set skipfile holds the tests FerroKV does not
+        # cover yet.
+        dest7 = out / "tcl-set"
+        cmd7 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest7)]
+        for u in SET_UNITS:
+            cmd7 += ["--single", u]
+        cmd7 += ["--clients", "1", "--tags", "-resp3",
+                 "--skipfile", str(VER / "set-skipfile.txt")]
+        with (out / "driver-set.log").open("wb") as o:
+            subprocess.run(cmd7, env=env, stdout=o, stderr=subprocess.STDOUT)
+        raw7 = dest7 / "raw.log"
+        if not raw7.exists():
+            print("TCL GATE FAIL: no raw.log for unit/type/set")
+            return 1
+        records += pr.parse(raw7)
         # integration/corrupt-dump starts its own servers (tag external:skip), so it runs
         # through the runner directly with src/valkey-server replaced by a wrapper that starts
         # FerroKV; its skipfile holds the hash, set, zset and stream payload tests.
@@ -222,6 +242,7 @@ def main():
             e = (r["unit"], r["occurrence"], r["test"])
             if e not in must_set and r["result"] == "ok" and (
                 r["unit"] == "unit/type/hash"
+                or r["unit"] == "unit/type/set"
                 or r["unit"] == "unit/hashexpire"
                 or r["unit"] in ("integration/convert-ziplist-hash-on-load",
                                  "integration/convert-zipmap-hash-on-load")

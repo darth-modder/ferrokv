@@ -15,8 +15,6 @@ corrupt payload: fuzzer findings - NPD in streamIteratorGetID
 corrupt payload: fuzzer findings - listpack NPD on invalid stream
 corrupt payload: fuzzer findings - hash crash
 corrupt payload: fuzzer findings - uneven entry count in hash
-corrupt payload: fuzzer findings - leak in rdbloading due to dup entry in set
-corrupt payload: fuzzer findings - empty intset
 corrupt payload: fuzzer findings - zset ziplist entry lensize is 0
 corrupt payload: fuzzer findings - valgrind - bad rdbLoadDoubleValue
 corrupt payload: fuzzer findings - stream bad lp_count
@@ -54,8 +52,6 @@ corrupt payload: stream listpack with negative deleted count
 corrupt payload: stream listpack live and deleted counts do not match the records
 corrupt payload: fuzzer findings - streamLastValidID panic
 corrupt payload: fuzzer findings - valgrind fishy value warning
-corrupt payload: fuzzer findings - empty set listpack
-corrupt payload: fuzzer findings - set with duplicate elements causes sdiff to hang
 corrupt payload: stream with duplicate consumer PEL entry
 corrupt payload: listpack invalid size header
 corrupt payload: listpack too long entry prev len
