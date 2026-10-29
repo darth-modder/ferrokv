@@ -82,6 +82,7 @@ impl Server {
             expire_fields_first: false,
             rehash_db_cursor: 0,
             expire_cursors: [0; DB_COUNT],
+            expire_fields_cursors: [0; DB_COUNT],
             expire_stale_ratio: 0.0,
             expire_time_limit_exit: false,
             active_expire_enabled: true,
@@ -563,11 +564,12 @@ impl Server {
                 self.expire_time_limit_exit = true;
                 break;
             }
-            let keys = self
+            let (keys, next) = self
                 .store
                 .db(db_index as u32)
                 .expect("database index")
-                .sample_volatile_keys(KEYS_PER_LOOP);
+                .sample_volatile_keys(self.expire_fields_cursors[db_index], KEYS_PER_LOOP);
+            self.expire_fields_cursors[db_index] = next;
             if keys.is_empty() {
                 continue;
             }
@@ -608,7 +610,10 @@ impl Server {
                     // Nothing due: keep the tracking (fields may expire later).
                     continue;
                 }
-                expired_total += names.len();
+                // port of valkey-9.1.2 expire.c:fieldExpireScanCallback: the
+                // job counts keys with expired fields (never fields), so the
+                // stale ratio stays a fraction.
+                expired_total += 1;
                 self.expired_fields += names.len() as u64;
                 self.store
                     .db(db_index as u32)

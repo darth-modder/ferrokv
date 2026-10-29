@@ -2232,6 +2232,58 @@ mod tests {
         assert_eq!(keyevents(&s), vec!["hdel:h"]);
     }
 
+    // MEDIUM #6: the FIELDS job rotates through the volatile index (port
+    // of `db->expiry[FIELDS].cursor`), so keys past the first prefix get
+    // expired; and the stale ratio counts keys, never fields.
+    #[test]
+    fn active_expiry_rotates_past_the_first_prefix() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        // Twenty hashes whose fields expire far in the future: sampled every
+        // cycle, never due, never untracked.
+        for i in 0..20 {
+            let line = format!("HSETEX h{i} PX 1000000 FIELDS 1 f v");
+            assert_eq!(exec(&mut s, &mut c, &line), ":1\r\n");
+        }
+        // One hash tracked after them whose field is already due.
+        assert_eq!(
+            exec(&mut s, &mut c, "HSETEX late PX 1 FIELDS 1 f v"),
+            ":1\r\n"
+        );
+        s.now_ms += 100;
+        // A fixed prefix would sample the same twenty keys forever; the
+        // cursor reaches `late` on the second cycle.
+        for _ in 0..3 {
+            s.expire_cycle(true);
+        }
+        assert_eq!(exec(&mut s, &mut c, "HGET late f"), "$-1\r\n");
+        assert_eq!(s.expired_fields, 1);
+        // The long-TTL hashes are untouched.
+        assert_eq!(exec(&mut s, &mut c, "HGET h0 f"), "$1\r\nv\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HGET h19 f"), "$1\r\nv\r\n");
+    }
+
+    #[test]
+    fn active_expiry_stale_ratio_counts_keys_not_fields() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        // One hash with a hundred fields expiring together.
+        let mut line = String::from("HSETEX big PX 1000000 FIELDS 100");
+        for i in 0..100 {
+            line.push_str(&format!(" f{i} v"));
+        }
+        assert_eq!(exec(&mut s, &mut c, &line), ":1\r\n");
+        s.now_ms += 2_000_000;
+        s.expire_cycle(true);
+        assert!(
+            s.expire_stale_ratio <= 1.0,
+            "stale ratio counts keys, got {}",
+            s.expire_stale_ratio
+        );
+    }
+
     // LOW-5: the HDEL→DEL notify order (P1-2b fix1-3 changed the code; this
     // pins `hdel` before `del`).
     #[test]

@@ -136,6 +136,10 @@ struct Server {
     expire_fields_first: bool,
     rehash_db_cursor: usize,
     expire_cursors: [usize; DB_COUNT],
+    /// Per-DB scan positions into the volatile-key index (port of
+    /// valkey-9.1.2 `db->expiry[FIELDS].cursor`): the FIELDS job resumes
+    /// where the previous cycle stopped instead of re-sampling a prefix.
+    expire_fields_cursors: [usize; DB_COUNT],
     expire_stale_ratio: f64,
     expire_time_limit_exit: bool,
     active_expire_enabled: bool,

@@ -508,17 +508,23 @@ impl Db {
     pub fn has_volatile(&self, key: &[u8]) -> bool {
         self.volatile_keys.iter().any(|k| k.as_bytes() == key)
     }
-    /// Up to `max` tracked keys, in arbitrary order (active field expiry
-    /// samples this index, like `db->keys_with_volatile_items`).
-    pub fn sample_volatile_keys(&self, max: usize) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        for key in self.volatile_keys.iter() {
-            if out.len() >= max {
-                break;
-            }
-            out.push(key.as_bytes().to_vec());
+    /// Up to `max` tracked keys starting at `cursor` (wrapping around),
+    /// like the FIELDS job's scan from `db->expiry[FIELDS].cursor` over
+    /// `db->keys_with_volatile_items`. Returns the keys and the next cursor
+    /// (0 after a full pass, like C's cursor wrapping to 0).
+    pub fn sample_volatile_keys(&self, cursor: usize, max: usize) -> (Vec<Vec<u8>>, usize) {
+        let len = self.volatile_keys.len();
+        if len == 0 || max == 0 {
+            return (Vec::new(), 0);
         }
-        out
+        let start = cursor % len;
+        let n = max.min(len);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(self.volatile_keys[(start + i) % len].as_bytes().to_vec());
+        }
+        let next = if start + n >= len { 0 } else { start + n };
+        (out, next)
     }
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
