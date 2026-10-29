@@ -2136,13 +2136,15 @@ mod tests {
     fn hostile_blobs_rejected() {
         // Bad intset blob.
         assert!(set_from_intset_bytes(&[0u8; 4]).is_err());
-        // Dup listpack blob.
-        let mut lp = lp::lp_new(0);
+        // SAFETY: all blocks below are live and owned by the test.
         unsafe {
+            // Dup listpack blob.
+            let mut lp = lp::lp_new(0);
             lp = lp::lp_append(lp, b"a");
             lp = lp::lp_append(lp, b"a");
             let bytes = lp::lp_as_slice(lp).to_vec();
             assert!(set_from_listpack_bytes(&bytes).is_err());
+            lp::lp_free(lp);
             // Empty listpack loads as None.
             lp = lp::lp_new(0);
             let bytes = lp::lp_as_slice(lp).to_vec();
