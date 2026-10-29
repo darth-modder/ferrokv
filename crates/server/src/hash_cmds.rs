@@ -1490,12 +1490,12 @@ impl Server {
             let mut keepttl_names: Vec<Vec<u8>> = Vec::new();
             if set_expired {
                 // port of valkey-9.1.2 t_hash.c:hsetexCommand (set_expired):
-                // every field is deleted at once; each counts
-                // `stat_expiredfields`, like active expiry.
+                // every field is deleted at once under IgnoreTTL (even a
+                // lazy-expired one); each counts `stat_expiredfields`, like
+                // active expiry.
                 for pair in a[fi + 2..].chunks(2) {
                     expired += 1;
-                    let out = w.delete(&pair[0]);
-                    if out.deleted {
+                    if w.delete_ignoring_ttl(&pair[0]) {
                         changes += 1;
                         deleted_names.push(pair[0].clone());
                     }
@@ -1809,17 +1809,19 @@ mod tests {
         // Expired-but-unreclaimed reads as missing everywhere, TTL included
         // (the probe hides it, like C's `hashtableFind` + validateEntry).
         assert_eq!(exec(&mut s, &mut c, "HTTL h FIELDS 1 f1"), "*1\r\n:-2\r\n");
-        // HPERSIST on an expired field: it is found (TTL ignored) and cleared.
+        // HPERSIST on an expired field: -2, never resurrected (C's
+        // `hashtableFindRef` validates).
         assert_eq!(
             exec(&mut s, &mut c, "HPERSIST h FIELDS 1 f1"),
-            "*1\r\n:1\r\n"
+            "*1\r\n:-2\r\n"
         );
-        assert_eq!(exec(&mut s, &mut c, "HGET h f1"), "$2\r\nv1\r\n");
-        assert_eq!(exec(&mut s, &mut c, "HTTL h FIELDS 1 f1"), "*1\r\n:-1\r\n");
-        // HPERSIST with no expiry: -1; missing field: -2.
+        assert_eq!(exec(&mut s, &mut c, "HGET h f1"), "$-1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HTTL h FIELDS 1 f1"), "*1\r\n:-2\r\n");
+        // HPERSIST on the expired field: -2; with no expiry: -1;
+        // missing field: -2.
         assert_eq!(
-            exec(&mut s, &mut c, "HPERSIST h FIELDS 2 f1 no"),
-            "*2\r\n:-1\r\n:-2\r\n"
+            exec(&mut s, &mut c, "HPERSIST h FIELDS 3 f1 f2 no"),
+            "*3\r\n:-2\r\n:-1\r\n:-2\r\n"
         );
     }
 
@@ -2076,6 +2078,51 @@ mod tests {
         assert_eq!(exec(&mut s, &mut c, "HRANDFIELD h"), "$-1\r\n");
         assert_eq!(exec(&mut s, &mut c, "HRANDFIELD h 5"), "*0\r\n");
         assert_eq!(exec(&mut s, &mut c, "HRANDFIELD h -5"), "*0\r\n");
+    }
+
+    // HIGH #3: HPERSIST and the HEXPIRE family return -2 for a
+    // lazy-expired field and never resurrect it (C's `hashtableFindRef`
+    // validates); HDEL on an expired field deletes nothing and counts
+    // nothing. Port of hashexpire.tcl "HDEL - expired field is removed
+    // without triggering expiry logic".
+    #[test]
+    fn lazy_expired_fields_are_missing_for_expire_and_persist() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 10 FIELDS 1 f v"), ":1\r\n");
+        s.now_ms += 20;
+        let before = s.expired_fields;
+        // HPERSIST: -2, no resurrection.
+        assert_eq!(
+            exec(&mut s, &mut c, "HPERSIST h FIELDS 1 f"),
+            "*1\r\n:-2\r\n"
+        );
+        assert_eq!(exec(&mut s, &mut c, "HGET h f"), "$-1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HPTTL h FIELDS 1 f"), "*1\r\n:-2\r\n");
+        // HEXPIRE family: -2, no resurrection.
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 100 FIELDS 1 f"),
+            "*1\r\n:-2\r\n"
+        );
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 100 XX FIELDS 1 f"),
+            "*1\r\n:-2\r\n"
+        );
+        assert_eq!(exec(&mut s, &mut c, "HGET h f"), "$-1\r\n");
+        // HDEL: 0, no expiry accounting.
+        assert_eq!(exec(&mut s, &mut c, "HDEL h f"), ":0\r\n");
+        assert_eq!(s.expired_fields, before);
+        assert_eq!(exec(&mut s, &mut c, "HGETDEL h FIELDS 1 f"), "*1\r\n$-1\r\n");
+        assert_eq!(s.expired_fields, before);
+        // A live field still works through the same commands.
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 100000 FIELDS 1 g w"), ":1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HPERSIST h FIELDS 1 g"), "*1\r\n:1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 100 FIELDS 1 g"),
+            "*1\r\n:1\r\n"
+        );
+        assert_eq!(exec(&mut s, &mut c, "HDEL h g"), ":1\r\n");
     }
 
     // LOW-5: the HSCAN post-decrement (the loop runs `maxiterations--`

@@ -1399,8 +1399,10 @@ impl<'a> HashWrite<'a> {
     }
 
     // port of valkey-9.1.2 t_hash.c:hashTypeDelete
-    /// Deletes `field`. Returns `(deleted, expired_overwritten)`: deleting an
-    /// already-expired field still deletes it, and reports the lazy expiry.
+    /// Deletes `field`. Like C's `hashtablePop` (whose probe validates),
+    /// a lazy-expired field is invisible: it is neither deleted nor counted.
+    /// Use [`delete_ignoring_ttl`](Self::delete_ignoring_ttl) for the HSETEX
+    /// past-expiry path, where C deletes under `hashTypeIgnoreTTL(o, true)`.
     pub fn delete(&mut self, field: &[u8]) -> DeleteOutcome {
         self.w.assert_writable();
         match self.w.enc() {
@@ -1423,40 +1425,61 @@ impl<'a> HashWrite<'a> {
                 }
                 DeleteOutcome::deleted()
             }
-            _ => {
-                // SAFETY: a live table; the temp key lives for the probe.
-                unsafe {
-                    let ht = self.ht();
-                    // See `set`: expose expired entries to the probe.
-                    ignore_ttl(ht, true);
-                    let key = tmp_key(field);
-                    let mut slot: *mut c_void = ptr::null_mut();
-                    let found = ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot));
-                    if !found {
-                        restore_ttl(ht);
-                        return DeleteOutcome::missing();
-                    }
-                    let entry = slot as *mut Entry;
-                    let entry_expiry = ent::entry_get_expiry(entry as *const Entry);
-                    let expired = entry_expiry != ent::EXPIRY_NONE && entry_expiry <= hash_now();
-                    let mut popped: *mut c_void = ptr::null_mut();
-                    let ok = ht::hashtable_pop(ht, key.as_ptr(), Some(&mut popped));
-                    assert!(ok, "entry found but pop failed");
-                    debug_assert_eq!(popped, slot);
-                    entries_bytes_add(ht, -(ent::entry_mem_usage(popped as *const Entry) as i64));
-                    if entry_expiry != ent::EXPIRY_NONE {
-                        untrack_entry(ht, popped as *mut Entry);
-                    }
-                    // Re-arm validation whenever the set still tracks expiry
-                    // (`untrack` only resets the type when it empties, like
-                    // C's `hashTypeFreeVolatileSet`).
-                    restore_ttl(ht);
-                    ent::entry_free(popped as *mut Entry);
-                    DeleteOutcome {
-                        deleted: true,
-                        expired_overwritten: expired,
-                    }
-                }
+            _ => self.pop_hashtable(field, false),
+        }
+    }
+
+    /// Deletes `field` with the TTL check disabled (C's
+    /// `hashTypeIgnoreTTL(o, true)` + `hashTypeDelete` + `hashTypeIgnoreTTL(o,
+    /// false)` in the HSETEX past-expiry loop): even a lazy-expired field is
+    /// removed. Returns whether anything was deleted.
+    pub fn delete_ignoring_ttl(&mut self, field: &[u8]) -> bool {
+        self.w.assert_writable();
+        if self.w.enc() == Encoding::Listpack {
+            return self.delete(field).deleted;
+        }
+        self.pop_hashtable(field, true).deleted
+    }
+
+    /// The hashtable arm shared by [`delete`](Self::delete) (validating
+    /// probe, like C's `hashtablePop`) and
+    /// [`delete_ignoring_ttl`](Self::delete_ignoring_ttl) (TTL exposed, like
+    /// C's HSETEX past-expiry loop).
+    fn pop_hashtable(&mut self, field: &[u8], ignore_ttl_flag: bool) -> DeleteOutcome {
+        // SAFETY: a live table; the temp key lives for the probe.
+        unsafe {
+            let ht = self.ht();
+            if ignore_ttl_flag {
+                // See `set`: expose expired entries to the probe.
+                ignore_ttl(ht, true);
+            }
+            let key = tmp_key(field);
+            let mut slot: *mut c_void = ptr::null_mut();
+            let found = ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot));
+            if !found {
+                restore_ttl(ht);
+                return DeleteOutcome::missing();
+            }
+            let entry = slot as *mut Entry;
+            let entry_expiry = ent::entry_get_expiry(entry as *const Entry);
+            let expired = entry_expiry != ent::EXPIRY_NONE && entry_expiry <= hash_now();
+            let mut popped: *mut c_void = ptr::null_mut();
+            let ok = ht::hashtable_pop(ht, key.as_ptr(), Some(&mut popped));
+            assert!(ok, "entry found but pop failed");
+            debug_assert_eq!(popped, slot);
+            entries_bytes_add(ht, -(ent::entry_mem_usage(popped as *const Entry) as i64));
+            if entry_expiry != ent::EXPIRY_NONE {
+                untrack_entry(ht, popped as *mut Entry);
+            }
+            // Re-arm validation whenever the set still tracks expiry
+            // (`untrack` only resets the type when it empties, like
+            // C's `hashTypeFreeVolatileSet`).
+            restore_ttl(ht);
+            ent::entry_free(popped as *mut Entry);
+            DeleteOutcome {
+                deleted: true,
+                // Only the TTL-ignoring path can observe an expired entry.
+                expired_overwritten: ignore_ttl_flag && expired,
             }
         }
     }
@@ -1502,12 +1525,12 @@ impl<'a> HashWrite<'a> {
             }
             self.convert_to_hashtable();
         }
-        // Hashtable arm. Expose expired entries to the probe (C ignores TTL
-        // around the whole function body).
+        // Hashtable arm. The probe validates (C's `hashtableFindRef` hides
+        // lazy-expired fields), so an expired field reads as missing (-2)
+        // and is never resurrected.
         // SAFETY: a live table; the temp key lives for the probe.
         unsafe {
             let ht = self.ht();
-            ignore_ttl(ht, true);
             let key = tmp_key(field);
             let mut slot: *mut c_void = ptr::null_mut();
             if !ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot)) {
@@ -1573,9 +1596,10 @@ impl<'a> HashWrite<'a> {
             return PersistResult::NoExpiry;
         }
         // SAFETY: a live table; the temp key lives for the probe.
+        // Like `set_expire`, the probe validates, so a lazy-expired field
+        // reads as missing (-2) instead of being resurrected.
         unsafe {
             let ht = self.ht();
-            ignore_ttl(ht, true);
             let key = tmp_key(field);
             let mut slot: *mut c_void = ptr::null_mut();
             if !ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot)) {
