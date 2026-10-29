@@ -2136,7 +2136,8 @@ mod tests {
     }
 
     // port of valkey-9.1.2 rdb.c:rdbSaveObject/rdbLoadObject (HASH_2 round
-    // trip through DUMP/RESTORE, with load-time skipping of expired fields)
+    // trip through DUMP/RESTORE; RESTORE passes now=0 like cluster.c, so no
+    // expired field is skipped)
     #[test]
     fn hash2_dump_restore_roundtrip() {
         use crate::notify::tests::run;
@@ -2201,25 +2202,30 @@ mod tests {
             body.extend_from_slice(&crc.to_le_bytes());
             body
         }
-        // f1 (expired at load) is skipped; f2 loads with its expiry.
+        // RESTORE passes now=0 (cluster.c:272), so no field is skipped:
+        // f1 (expiry 1000, long past) loads hidden with its past expiry.
         let body = hash2_payload(&[(b"f1", b"v1", 1000), (b"f2", b"v2", i64::MAX)]);
         argv = vec![b"RESTORE".to_vec(), b"h3".to_vec(), b"0".to_vec(), body];
         let refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
         assert_eq!(run(&mut s, &mut c, &refs), b"+OK\r\n".to_vec());
         assert_eq!(exec(&mut s, &mut c, "HGET h3 f1"), "$-1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HEXISTS h3 f1"), ":0\r\n");
         assert_eq!(
             exec(&mut s, &mut c, "HGETALL h3"),
             "*2\r\n$2\r\nf2\r\n$2\r\nv2\r\n"
         );
-        // An all-expired payload restores as missing (Bad data format, like C).
+        // Hidden but present: HTTL -2, HLEN still counts it (as Valkey does;
+        // see the restore parity test against the real binary).
+        assert_eq!(exec(&mut s, &mut c, "HTTL h3 FIELDS 1 f1"), "*1\r\n:-2\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HLEN h3"), ":2\r\n");
+        // An all-expired payload restores OK with every field hidden.
         let body = hash2_payload(&[(b"a", b"1", 1000)]);
         argv = vec![b"RESTORE".to_vec(), b"h5".to_vec(), b"0".to_vec(), body];
         let refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
-        assert_eq!(
-            String::from_utf8_lossy(&run(&mut s, &mut c, &refs)),
-            "-ERR Bad data format\r\n"
-        );
-        assert_eq!(exec(&mut s, &mut c, "EXISTS h5"), ":0\r\n");
+        assert_eq!(run(&mut s, &mut c, &refs), b"+OK\r\n".to_vec());
+        assert_eq!(exec(&mut s, &mut c, "EXISTS h5"), ":1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HGET h5 a"), "$-1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HLEN h5"), ":1\r\n");
     }
 
     // MEDIUM #5: the field-expiry notification stream matches Valkey event

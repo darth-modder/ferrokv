@@ -346,15 +346,15 @@ fn load_list<R: Read>(code: u8, input: &mut Input<R>) -> Result<Loaded, LoadErro
 
 /// Loads the object of a DUMP payload (type byte, body, footer) as `rdbLoadObject` does for
 /// RESTORE. The reader sees the whole payload, footer included, as Valkey's does.
-/// Expired HASH_2 fields are skipped against the current time, like C's
-/// RESTORE path (rdbflags 0, non-preamble, primary).
+/// `now` is 0, like C's RESTORE path (cluster.c `rdbLoadObject(..., RDBFLAGS_NONE, 0)`):
+/// no HASH_2 field is skipped, expired or not; past-expiry fields load hidden.
 pub(super) fn load_dump_object(payload: &[u8]) -> Result<Loaded, LoadError> {
     let mut input = Input {
         inner: payload,
         crc: 0,
     };
     let code = input.byte()?;
-    load_object(code, &mut input, unix_ms())
+    load_object(code, &mut input, 0)
 }
 
 // port of valkey-9.1.2 rdb.h:rdbIsForeignVersion

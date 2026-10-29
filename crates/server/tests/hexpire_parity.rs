@@ -271,3 +271,140 @@ fn asap_hexpire_counts_expired_fields_on_both() {
         assert_eq!(expired(&real) - rb, n, "valkey ASAP counts {n}");
     }
 }
+
+/// P1-2c MEDIUM 2: DUMP of a hash with an expired-but-unreclaimed field, then
+/// RESTORE, matches Valkey: RESTORE is OK (cluster.c passes now=0, nothing
+/// skipped), the field stays hidden, and HLEN/HTTL/later reclaim agree.
+#[test]
+fn restore_keeps_expired_unreclaimed_fields_on_both() {
+    let Some((ferro, real)) = both() else {
+        eprintln!("no valkey-server binary: skipping the parity cross-check");
+        return;
+    };
+    /// Bulk-string body of a `$len\r\n<body>\r\n` reply.
+    fn bulk_body(reply: &[u8]) -> Vec<u8> {
+        assert_eq!(reply[0], b'$', "DUMP replies with a bulk string");
+        let end = reply
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("bulk header");
+        let len: usize = std::str::from_utf8(&reply[1..end])
+            .unwrap()
+            .parse()
+            .unwrap();
+        reply[end + 2..end + 2 + len].to_vec()
+    }
+    // f1 expires quickly and is never touched again (active expiry is off,
+    // so it sits expired-but-unreclaimed); f2 lives.
+    for p in [&ferro, &real] {
+        assert_eq!(p.text(&["HSET", "h", "f1", "v1", "f2", "v2"]).trim(), ":2");
+        assert_eq!(
+            p.text(&["HPEXPIRE", "h", "200", "FIELDS", "1", "f1"])
+                .trim(),
+            "*1\r\n:1"
+        );
+    }
+    std::thread::sleep(Duration::from_millis(1000));
+    // Cross-check both directions: each server's DUMP restores on both.
+    for (src, name) in [(&ferro, "ferro"), (&real, "valkey")] {
+        let payload = bulk_body(&src.call(&[b"DUMP", b"h"]));
+        assert_eq!(payload[0], 22, "{name} dumps a volatile hash as HASH_2");
+        for dst in [&ferro, &real] {
+            let key = format!("h2_{name}");
+            let kb = key.as_bytes();
+            let r = dst.call(&[b"RESTORE", kb, b"0", &payload]);
+            assert_eq!(
+                String::from_utf8_lossy(&r),
+                "+OK\r\n",
+                "RESTORE {name} payload"
+            );
+        }
+    }
+    for key in ["h2_ferro", "h2_valkey"] {
+        for args in [
+            vec!["HGET", key, "f1"],
+            vec!["HEXISTS", key, "f1"],
+            vec!["HGET", key, "f2"],
+            vec!["HLEN", key],
+            vec!["HKEYS", key],
+            vec!["HGETALL", key],
+            vec!["HTTL", key, "FIELDS", "1", "f1"],
+            vec!["HTTL", key, "FIELDS", "1", "f2"],
+            vec!["HPTTL", key, "FIELDS", "1", "f1"],
+            vec!["EXISTS", key],
+        ] {
+            assert_same(&ferro, &real, &args);
+        }
+    }
+    // The restored past-expiry field is hidden but present: HTTL -2, and
+    // HLEN still counts it (like Valkey) until reclaim.
+    assert_eq!(
+        ferro
+            .text(&["HTTL", "h2_ferro", "FIELDS", "1", "f1"])
+            .trim(),
+        "*1\r\n:-2"
+    );
+    assert_eq!(ferro.text(&["HLEN", "h2_ferro"]).trim(), ":2");
+    // Later reclaim agrees: with active expiry back on, f1 is reaped on both.
+    for p in [&ferro, &real] {
+        assert_eq!(p.text(&["DEBUG", "SET-ACTIVE-EXPIRE", "1"]).trim(), "+OK");
+    }
+    std::thread::sleep(Duration::from_millis(2000));
+    for key in ["h2_ferro", "h2_valkey"] {
+        for args in [vec!["HLEN", key], vec!["HGETALL", key], vec!["EXISTS", key]] {
+            assert_same(&ferro, &real, &args);
+        }
+    }
+    assert_eq!(ferro.text(&["HLEN", "h2_ferro"]).trim(), ":1");
+}
+
+/// P1-2c MEDIUM 2: an all-fields-expired DUMP restores as OK (not Bad data
+/// format) with the field hidden, and the key goes away on reclaim, on both.
+#[test]
+fn restore_all_expired_hash_is_ok_on_both() {
+    let Some((ferro, real)) = both() else {
+        eprintln!("no valkey-server binary: skipping the parity cross-check");
+        return;
+    };
+    fn bulk_body(reply: &[u8]) -> Vec<u8> {
+        let end = reply
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("bulk header");
+        let len: usize = std::str::from_utf8(&reply[1..end])
+            .unwrap()
+            .parse()
+            .unwrap();
+        reply[end + 2..end + 2 + len].to_vec()
+    }
+    for p in [&ferro, &real] {
+        assert_eq!(p.text(&["HSET", "solo", "f", "v"]).trim(), ":1");
+        assert_eq!(
+            p.text(&["HPEXPIRE", "solo", "200", "FIELDS", "1", "f"])
+                .trim(),
+            "*1\r\n:1"
+        );
+    }
+    std::thread::sleep(Duration::from_millis(1000));
+    let payload = bulk_body(&ferro.call(&[b"DUMP", b"solo"]));
+    for p in [&ferro, &real] {
+        let r = p.call(&[b"RESTORE", b"solo2", b"0", &payload]);
+        assert_eq!(String::from_utf8_lossy(&r), "+OK\r\n");
+    }
+    for args in [
+        vec!["HGET", "solo2", "f"],
+        vec!["HLEN", "solo2"],
+        vec!["EXISTS", "solo2"],
+        vec!["HTTL", "solo2", "FIELDS", "1", "f"],
+    ] {
+        assert_same(&ferro, &real, &args);
+    }
+    for p in [&ferro, &real] {
+        assert_eq!(p.text(&["DEBUG", "SET-ACTIVE-EXPIRE", "1"]).trim(), "+OK");
+    }
+    std::thread::sleep(Duration::from_millis(2000));
+    for args in [vec!["EXISTS", "solo2"], vec!["HLEN", "solo2"]] {
+        assert_same(&ferro, &real, &args);
+    }
+    assert_eq!(ferro.text(&["EXISTS", "solo2"]).trim(), ":0");
+}
