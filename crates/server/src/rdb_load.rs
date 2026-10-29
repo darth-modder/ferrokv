@@ -1183,14 +1183,12 @@ mod tests {
         // 7 bytes: u32 total 7, u16 count 0, 0xFF).
         let mut empty_lp = vec![TYPE_SET_LISTPACK];
         rdb_raw_string(&mut empty_lp, &[7, 0, 0, 0, 0, 0, 0xFF]);
-        assert!(matches!(
-            load_dump_object(&empty_lp),
-            Ok(Loaded::Skip)
-        ));
+        assert!(matches!(load_dump_object(&empty_lp), Ok(Loaded::Skip)));
     }
 
     #[test]
-    fn loads_strings_expires_databases_and_checks_the_crc() {        let future = unix_ms() + 100_000;
+    fn loads_strings_expires_databases_and_checks_the_crc() {
+        let future = unix_ms() + 100_000;
         let bytes = rdb(&[
             (0, None, b"a", b"1"),
             (0, Some(future), b"b", b"hello"),

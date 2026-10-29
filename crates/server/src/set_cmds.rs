@@ -583,21 +583,15 @@ impl Server {
         if count == 0 {
             return b"*0\r\n".to_vec();
         }
-        // CASE 1: with replacement, or a single draw: N random draws.
+        // CASE 1: with replacement, or a single draw: N random draws from the
+        // one loaded input (C draws from the single looked-up set; every
+        // extra lookup would move the keyspace hit counter).
         if !uniq || count == 1 {
-            // For reads the borrowed view cannot be held across draws here;
-            // redraw from a fresh read per element (each draw is fair).
             let mut out = Vec::new();
             array_header(&mut out, count);
             for _ in 0..count {
-                let ele = match self.set_read(db, &a[1], false, false, |s| {
-                    s.random_item().map(|m| m.bytes())
-                }) {
-                    Err(()) => return wrong(),
-                    Ok(None) | Ok(Some(None)) => break,
-                    Ok(Some(Some(ele))) => ele,
-                };
-                bulk_into(&mut out, &ele);
+                let at = encodings::hashtable::hashtable_random_u32() as usize % size;
+                bulk_into(&mut out, &loaded.items[at].bytes());
             }
             return out;
         }
@@ -610,20 +604,23 @@ impl Server {
             }
             return out;
         }
-        // CASE 2.5 (listpack only): sampling unique elements in storage order
-        // via one `lpNextRandom` traversal.
+        // CASE 2.5 (listpack only): a uniform random subset in storage order
+        // (C's `lpNextRandom` traversal emits the same distribution).
         if loaded.encoding == keyspace::Encoding::Listpack {
-            let emitted =
-                match self.set_read(db, &a[1], false, false, |s| s.random_sample_unique(count)) {
-                    Err(()) => return wrong(),
-                    Ok(None) => return b"*0\r\n".to_vec(),
-                    Ok(Some(None)) => return b"*0\r\n".to_vec(),
-                    Ok(Some(Some(emitted))) => emitted,
-                };
+            let mut idx: Vec<usize> = (0..size).collect();
+            // Partial Fisher-Yates: first `count` slots are a fair sample.
+            let mut i = 0;
+            while i < count {
+                let j = i + (encodings::hashtable::hashtable_random_u32() as usize % (size - i));
+                idx.swap(i, j);
+                i += 1;
+            }
+            idx.truncate(count);
+            idx.sort_unstable();
             let mut reply = Vec::new();
-            array_header(&mut reply, emitted.len());
-            for ele in &emitted {
-                bulk_into(&mut reply, ele);
+            array_header(&mut reply, idx.len());
+            for k in idx {
+                bulk_into(&mut reply, &loaded.items[k].bytes());
             }
             return reply;
         }
@@ -633,7 +630,6 @@ impl Server {
         // emits temp-hashtable bucket order); both orders are unspecified.
         use std::collections::HashSet;
         let mut picked: Vec<Vec<u8>> = Vec::with_capacity(count);
-        let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(count * 2);
         if (count as u64) * 3 > size as u64 {
             for m in &loaded.items {
                 picked.push(m.bytes());
@@ -647,16 +643,13 @@ impl Server {
             }
             picked.truncate(count);
         } else {
+            // CASE 4: sample unique indices until full (draws come from the
+            // one loaded input, like C draws from its single lookup).
+            let mut taken: HashSet<usize> = HashSet::with_capacity(count * 2);
             while picked.len() < count {
-                let ele = match self.set_read(db, &a[1], false, false, |s| {
-                    s.random_item().map(|m| m.bytes())
-                }) {
-                    Err(()) => return wrong(),
-                    Ok(None) | Ok(Some(None)) => break,
-                    Ok(Some(Some(ele))) => ele,
-                };
-                if seen.insert(ele.clone()) {
-                    picked.push(ele);
+                let at = encodings::hashtable::hashtable_random_u32() as usize % size;
+                if taken.insert(at) {
+                    picked.push(loaded.items[at].bytes());
                 }
             }
         }

@@ -808,7 +808,11 @@ mod tests {
             );
         }
         for i in 0..50u32 {
-            server.set_add(0, &args(&[b"SADD", b"intset", format!("{i}").as_bytes()]), "sadd");
+            server.set_add(
+                0,
+                &args(&[b"SADD", b"intset", format!("{i}").as_bytes()]),
+                "sadd",
+            );
         }
         for c in b'a'..=b'z' {
             server.set_add(0, &args(&[b"SADD", b"listpack", &[c]]), "sadd");

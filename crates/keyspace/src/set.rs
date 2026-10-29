@@ -690,40 +690,6 @@ impl<'a> SetRef<'a> {
         }
     }
 
-    /// `count` unique random members from a listpack set in storage order (the
-    /// SRANDMEMBER CASE 2.5 `lpNextRandom` traversal). `None` for other encodings.
-    pub fn random_sample_unique(&self, count: usize) -> Option<Vec<Vec<u8>>> {
-        let zl = self.table_listpack()?;
-        // SAFETY: a live listpack, unmutated for the call. Draws use the shared
-        // sampling RNG masked to C `rand()`'s range (as in the hash helpers).
-        unsafe {
-            let mut p = lp::lp_first(zl);
-            let mut index = 0u32;
-            let mut remaining = count as u32;
-            let mut out = Vec::with_capacity(count);
-            while remaining > 0 {
-                p = lp::lp_next_random(zl, p, &mut index, remaining, false, &mut || {
-                    ht::hashtable_random_u32() & lp::RAND_MAX
-                });
-                if p.is_null() {
-                    break;
-                }
-                let mut slen = 0u32;
-                let mut lval = 0i64;
-                let sp = lp::lp_get_value(p, &mut slen, &mut lval);
-                if sp.is_null() {
-                    out.push(lval.to_string().into_bytes());
-                } else {
-                    out.push(std::slice::from_raw_parts(sp, slen as usize).to_vec());
-                }
-                p = lp::lp_next(zl, p);
-                index += 1;
-                remaining -= 1;
-            }
-            Some(out)
-        }
-    }
-
     /// One `hashtable_scan` page: the next cursor and every member of this
     /// page (copies). `None` for intset/listpack sets (the caller replies with
     /// the whole set).
