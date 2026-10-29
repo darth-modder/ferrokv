@@ -1517,6 +1517,11 @@ impl Server {
                 Err(reply) => return reply,
             }
         }
+        // port of valkey-9.1.2 t_hash.c:hsetexCommand (lookupKeyWrite): a key
+        // whose TTL has passed is expired first (deleted, propagated and
+        // notified, like any write lookup), so the wrong-type check and the
+        // NX/XX/FNX/FXX gates see the post-expiry state.
+        self.expire_if_needed(db, &a[1]);
         // port of valkey-9.1.2 t_hash.c:hsetexCommand (wrong type first, then
         // the NX/XX key gates, before any creation).
         if matches!(
@@ -2282,6 +2287,30 @@ mod tests {
             "stale ratio counts keys, got {}",
             s.expire_stale_ratio
         );
+    }
+
+    // MEDIUM #7: HSETEX NX/XX/FNX/FXX respect key-level expiry (C's
+    // `lookupKeyWrite` expires the key first): XX fails and NX proceeds on
+    // a due key, and a due non-hash key reads as missing, not WRONGTYPE.
+    #[test]
+    fn hsetex_nx_xx_respect_key_expiry() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        assert_eq!(exec(&mut s, &mut c, "HSET h f v"), ":1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "PEXPIRE h 10"), ":1\r\n");
+        s.now_ms += 20;
+        // The key is due: XX fails, NX proceeds on a fresh key.
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h XX FIELDS 1 g w"), ":0\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h NX FIELDS 1 g w"), ":1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HGET h g"), "$1\r\nw\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HEXISTS h f"), ":0\r\n");
+        // A due non-hash key is missing, not a wrong type.
+        assert_eq!(exec(&mut s, &mut c, "SET s v"), "+OK\r\n");
+        assert_eq!(exec(&mut s, &mut c, "PEXPIRE s 10"), ":1\r\n");
+        s.now_ms += 20;
+        assert_eq!(exec(&mut s, &mut c, "HSETEX s NX FIELDS 1 f v"), ":1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HGET s f"), "$1\r\nv\r\n");
     }
 
     // LOW-5: the HDEL→DEL notify order (P1-2b fix1-3 changed the code; this
