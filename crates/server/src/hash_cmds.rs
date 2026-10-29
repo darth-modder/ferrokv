@@ -535,6 +535,14 @@ impl Server {
             Err(_) => return err(b"ERR value is not an integer or out of range"),
         };
         let updated = self.hash_write(db, &a[1], true, |w| {
+            // port of valkey-9.1.2 t_hash.c:hincrbyCommand: the read hides a
+            // lazy-expired field (value starts from 0, TTL cleared), while a
+            // live field keeps its expiry through the set below.
+            let volatile_before = w.has_volatile();
+            let expiry = w
+                .as_ref()
+                .field_expiry(&a[2])
+                .unwrap_or(keyspace::hash::EXPIRY_NONE);
             let mut old = 0i64;
             if let Some(v) = w.as_ref().get(&a[2]) {
                 match v {
@@ -551,13 +559,14 @@ impl Server {
                 return Ok(None);
             }
             let new = old + incr;
-            let out = w.set(
-                &a[2],
-                new.to_string().as_bytes(),
-                keyspace::hash::EXPIRY_NONE,
-                false,
-            );
-            Ok(Some((new, out.expired_overwritten, w.has_volatile())))
+            let out = w.set(&a[2], new.to_string().as_bytes(), expiry, false);
+            Ok(Some((
+                new,
+                out.expired_overwritten,
+                w.has_volatile(),
+                volatile_before,
+                expiry,
+            )))
         });
         match updated {
             Err(()) => wrong(),
@@ -565,9 +574,39 @@ impl Server {
             Ok(None) => wrong(),
             Ok(Some(Err(()))) => err(b"ERR hash value is not an integer"),
             Ok(Some(Ok(None))) => err(b"ERR increment or decrement would overflow"),
-            Ok(Some(Ok(Some((new, expired, has_volatile))))) => {
+            Ok(Some(Ok(Some((new, expired, has_volatile, volatile_before, expiry))))) => {
                 self.hash_write_tail(db, &a[1], has_volatile, u64::from(expired));
-                self.hash_changed(db, &a[1], &[HINCRBY], 1, || a.to_vec());
+                // port of valkey-9.1.2 t_hash.c:hincrbyCommand (replication):
+                // with volatile fields the command propagates as HSET or
+                // HSETEX PXAT with the final value, since the replica cannot
+                // know the field's expiry state.
+                if volatile_before && expiry != keyspace::hash::EXPIRY_NONE {
+                    let value = new.to_string().into_bytes();
+                    self.hash_changed(db, &a[1], &[HINCRBY], 1, || {
+                        vec![
+                            b"HSETEX".to_vec(),
+                            a[1].clone(),
+                            b"PXAT".to_vec(),
+                            expiry.to_string().into_bytes(),
+                            b"FIELDS".to_vec(),
+                            b"1".to_vec(),
+                            a[2].clone(),
+                            value,
+                        ]
+                    });
+                } else if volatile_before {
+                    let value = new.to_string().into_bytes();
+                    self.hash_changed(db, &a[1], &[HINCRBY], 1, || {
+                        vec![
+                            b"HSET".to_vec(),
+                            a[1].clone(),
+                            a[2].clone(),
+                            value,
+                        ]
+                    });
+                } else {
+                    self.hash_changed(db, &a[1], &[HINCRBY], 1, || a.to_vec());
+                }
                 integer(new)
             }
         }
@@ -587,6 +626,11 @@ impl Server {
             return err(b"ERR value is NaN or Infinity");
         }
         let updated = self.hash_write(db, &a[1], true, |w| {
+            // As in `hash_incrby`: a live field keeps its expiry.
+            let expiry = w
+                .as_ref()
+                .field_expiry(&a[2])
+                .unwrap_or(keyspace::hash::EXPIRY_NONE);
             let mut old = rustc_apfloat::ieee::X87DoubleExtended::from_i128(0).value;
             if let Some(v) = w.as_ref().get(&a[2]) {
                 match v {
@@ -607,8 +651,8 @@ impl Server {
                 return Ok(None);
             }
             let text = format_long_double(new);
-            let out = w.set(&a[2], text.as_bytes(), keyspace::hash::EXPIRY_NONE, false);
-            Ok(Some((text, out.expired_overwritten, w.has_volatile())))
+            let out = w.set(&a[2], text.as_bytes(), expiry, false);
+            Ok(Some((text, out.expired_overwritten, w.has_volatile(), expiry)))
         });
         match updated {
             Err(()) => wrong(),
@@ -616,19 +660,35 @@ impl Server {
             Ok(None) => wrong(),
             Ok(Some(Err(()))) => err(b"ERR hash value is not a float"),
             Ok(Some(Ok(None))) => err(b"ERR increment would produce NaN or Infinity"),
-            Ok(Some(Ok(Some((text, expired, has_volatile))))) => {
+            Ok(Some(Ok(Some((text, expired, has_volatile, expiry))))) => {
                 self.hash_write_tail(db, &a[1], has_volatile, u64::from(expired));
                 // port of valkey-9.1.2 t_hash.c:hincrbyfloatCommand: always
-                // replicate as HSET with the final value, so float formatting
-                // never diverges on replicas or after an AOF restart.
-                self.hash_changed(db, &a[1], &[HINCRBYFLOAT], 1, || {
-                    vec![
-                        b"HSET".to_vec(),
-                        a[1].clone(),
-                        a[2].clone(),
-                        text.as_bytes().to_vec(),
-                    ]
-                });
+                // replicate as HSET or HSETEX PXAT with the final value, so
+                // float formatting never diverges on replicas or after an
+                // AOF restart, and the replica keeps the field's expiry.
+                if expiry != keyspace::hash::EXPIRY_NONE {
+                    self.hash_changed(db, &a[1], &[HINCRBYFLOAT], 1, || {
+                        vec![
+                            b"HSETEX".to_vec(),
+                            a[1].clone(),
+                            b"PXAT".to_vec(),
+                            expiry.to_string().into_bytes(),
+                            b"FIELDS".to_vec(),
+                            b"1".to_vec(),
+                            a[2].clone(),
+                            text.as_bytes().to_vec(),
+                        ]
+                    });
+                } else {
+                    self.hash_changed(db, &a[1], &[HINCRBYFLOAT], 1, || {
+                        vec![
+                            b"HSET".to_vec(),
+                            a[1].clone(),
+                            a[2].clone(),
+                            text.as_bytes().to_vec(),
+                        ]
+                    });
+                }
                 bulk(text.as_bytes())
             }
         }
@@ -2123,6 +2183,60 @@ mod tests {
             "*1\r\n:1\r\n"
         );
         assert_eq!(exec(&mut s, &mut c, "HDEL h g"), ":1\r\n");
+    }
+
+    // HIGH #4: HINCRBY/HINCRBYFLOAT keep a live field's TTL (like C's
+    // `hashTypeSet` with the read-back expiry) and propagate HSETEX PXAT
+    // when the hash has volatile fields. Port of the second halves of
+    // hashexpire.tcl "HINCRBY - on expired field" / "HINCRBYFLOAT - on
+    // expired field".
+    #[test]
+    fn hincrby_keeps_live_ttl_and_propagates_hsetex() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        assert_eq!(exec(&mut s, &mut c, "HSET h f 1"), ":1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 100000 FIELDS 1 f"),
+            "*1\r\n:1\r\n"
+        );
+        s.propagated.clear();
+        assert_eq!(exec(&mut s, &mut c, "HINCRBY h f 1"), ":2\r\n");
+        // The live TTL survives the increment.
+        let ttl: i64 = exec(&mut s, &mut c, "HPTTL h FIELDS 1 f")
+            .trim_start_matches("*1\r\n:")
+            .trim_end_matches("\r\n")
+            .parse()
+            .expect("integer ttl");
+        assert!(ttl > 0, "HINCRBY must keep the live TTL, got {ttl}");
+        // With volatile fields the increment propagates as HSETEX PXAT.
+        let last = s.propagated.last().expect("propagated command");
+        assert_eq!(last[0], b"HSETEX".to_vec());
+        assert_eq!(last[2], b"PXAT".to_vec());
+        assert_eq!(exec(&mut s, &mut c, "HGET h f"), "$1\r\n2\r\n");
+        // Without volatile fields the original command propagates.
+        s.propagated.clear();
+        assert_eq!(exec(&mut s, &mut c, "HSET p g 1"), ":1\r\n");
+        s.propagated.clear();
+        assert_eq!(exec(&mut s, &mut c, "HINCRBY p g 1"), ":2\r\n");
+        let last = s.propagated.last().expect("propagated command");
+        assert_eq!(last[0], b"HINCRBY".to_vec());
+        // HINCRBYFLOAT keeps the TTL too and always rewrites the command.
+        s.propagated.clear();
+        assert_eq!(exec(&mut s, &mut c, "HINCRBYFLOAT h f 1.5"), "$3\r\n3.5\r\n");
+        let ttl: i64 = exec(&mut s, &mut c, "HPTTL h FIELDS 1 f")
+            .trim_start_matches("*1\r\n:")
+            .trim_end_matches("\r\n")
+            .parse()
+            .expect("integer ttl");
+        assert!(ttl > 0, "HINCRBYFLOAT must keep the live TTL, got {ttl}");
+        let last = s.propagated.last().expect("propagated command");
+        assert_eq!(last[0], b"HSETEX".to_vec());
+        // An expired field restarts from zero with no TTL (C's read misses).
+        assert_eq!(exec(&mut s, &mut c, "HSETEX h PX 10 FIELDS 1 e 1"), ":1\r\n");
+        s.now_ms += 20;
+        assert_eq!(exec(&mut s, &mut c, "HINCRBY h e 1"), ":1\r\n");
+        assert_eq!(exec(&mut s, &mut c, "HPTTL h FIELDS 1 e"), "*1\r\n:-1\r\n");
     }
 
     // LOW-5: the HSCAN post-decrement (the loop runs `maxiterations--`
