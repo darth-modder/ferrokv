@@ -823,17 +823,17 @@ pub unsafe fn vset_remove_expired(
                             out.push(e);
                             removed += 1;
                         }
-                    v.drain(..n);
-                    if v.is_empty() {
-                        // Bucket drained: continue to the next bucket.
-                        continue;
-                    }
-                    // port of valkey-9.1.2 vset.c `pvShrinkToFit`.
-                    if n > 0 {
-                        v.shrink_to_fit();
-                    }
-                    rax.insert(bts, Bucket::Vec(v));
-                    break;
+                        v.drain(..n);
+                        if v.is_empty() {
+                            // Bucket drained: continue to the next bucket.
+                            continue;
+                        }
+                        // port of valkey-9.1.2 vset.c `pvShrinkToFit`.
+                        if n > 0 {
+                            v.shrink_to_fit();
+                        }
+                        rax.insert(bts, Bucket::Vec(v));
+                        break;
                     }
                     Bucket::Set(st) => {
                         // Port of C's `vsetBucketRemoveExpired_HASHTABLE`:
@@ -1039,8 +1039,7 @@ mod tests {
             // Top-level VECTOR tier.
             let mut slot: *mut c_void = std::ptr::null_mut();
             let slot_p: *mut *mut c_void = &mut slot;
-            let mut boxes: Vec<Box<[u64; 2]>> =
-                (0..10).map(|i| box_expiry(10 + i * 10)).collect();
+            let mut boxes: Vec<Box<[u64; 2]>> = (0..10).map(|i| box_expiry(10 + i * 10)).collect();
             for b in &mut boxes {
                 let p = entry_ptr(b);
                 assert!(vset_add(slot_p, get, p));
