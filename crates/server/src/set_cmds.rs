@@ -284,15 +284,20 @@ impl Server {
                 Ok(Some(false)) => integer(0),
             };
         }
-        // port of valkey-9.1.2 t_set.c:smoveCommand: both types are checked
-        // before the source is mutated.
-        if self
-            .store
-            .db(db)
-            .unwrap()
-            .key_type(&a[1])
-            .is_some_and(|t| t != keyspace::ObjType::Set)
-        {
+        // port of valkey-9.1.2 t_set.c:smoveCommand (lookup order): both
+        // lookups expire due keys first (`lookupKeyWrite`); a missing or due
+        // source answers 0 before any type check, and a due destination is
+        // deleted before its type is checked. In particular a missing source
+        // answers 0 even for a wrong-type destination.
+        if self.expire_if_needed(db, &a[1]) {
+            return integer(0);
+        }
+        self.expire_if_needed(db, &a[2]);
+        let src_kind = self.store.db(db).unwrap().key_type(&a[1]);
+        if src_kind.is_none() {
+            return integer(0);
+        }
+        if src_kind.is_some_and(|t| t != keyspace::ObjType::Set) {
             return wrong();
         }
         if self
