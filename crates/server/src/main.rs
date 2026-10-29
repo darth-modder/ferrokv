@@ -786,6 +786,81 @@ mod tests {
     }
 
     #[test]
+    fn bgsave_storm_over_sets_keeps_prewrite_digest() {
+        // A BGSAVE storm over all three set encodings: the dump must hold the
+        // pre-image (clone path for small sets, record-before-write for the
+        // large hashtable set), so a fresh load digests exactly like the
+        // dataset did when the save started. Only pre-existing keys are
+        // written mid-save; creating keys mid-save is excluded (a new key may
+        // legitimately land on either side of the scan cursor).
+        let mut server = Server::new();
+        let dir = std::env::temp_dir().join(format!("ferrokv-set-storm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        server.snapshot_dir = dir.clone();
+        // Many small keys (multi-tick traversal at the default 20 us slice)
+        // plus one large hashtable set (record-before-write) and one intset
+        // and one listpack key for the clone path.
+        for i in 0..500u32 {
+            server.set_add(
+                0,
+                &args(&[b"SADD", format!("small{i}").as_bytes(), b"a", b"b"]),
+                "sadd",
+            );
+        }
+        for i in 0..50u32 {
+            server.set_add(0, &args(&[b"SADD", b"intset", format!("{i}").as_bytes()]), "sadd");
+        }
+        for c in b'a'..=b'z' {
+            server.set_add(0, &args(&[b"SADD", b"listpack", &[c]]), "sadd");
+        }
+        for i in 0..2000u32 {
+            server.set_add(
+                0,
+                &args(&[b"SADD", b"big", format!("m{i:05}").as_bytes()]),
+                "sadd",
+            );
+        }
+        let before = server.dataset_digest().unwrap();
+        server.start_bgsave().unwrap();
+        // Storm, part 1: write before the first tick, while the save is
+        // active but nothing is visited yet. Every write below must take the
+        // pre-image path (clone for the small sets, record-before-write for
+        // the big hashtable set), whatever the build.
+        for i in 0..100u32 {
+            let tag = format!("pre{i:03}");
+            server.set_add(0, &args(&[b"SADD", b"intset", tag.as_bytes()]), "sadd");
+            server.set_add(0, &args(&[b"SADD", b"listpack", tag.as_bytes()]), "sadd");
+            server.set_add(0, &args(&[b"SADD", b"big", tag.as_bytes()]), "sadd");
+        }
+        // Storm, part 2: tick the saver and keep writing while it is active.
+        let mut round = 0u32;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while server.snapshot.is_some() {
+            assert!(std::time::Instant::now() < deadline, "BGSAVE storm stuck");
+            server.snapshot_tick(false);
+            let tag = format!("storm{round:04}");
+            server.set_add(0, &args(&[b"SADD", b"intset", tag.as_bytes()]), "sadd");
+            server.set_add(0, &args(&[b"SADD", b"listpack", tag.as_bytes()]), "sadd");
+            server.set_add(0, &args(&[b"SADD", b"big", tag.as_bytes()]), "sadd");
+            round += 1;
+            assert!(round < 100_000, "BGSAVE storm never finished");
+        }
+        assert!(server.rdb_last_bgsave_ok);
+        assert!(round > 0, "the storm must overlap an active save");
+        let bytes = std::fs::read(dir.join("dump.rdb")).unwrap();
+        let mut fresh = Server::new();
+        fresh
+            .load_rdb(&bytes[..], rdb_load::LoadOptions::default())
+            .unwrap();
+        assert_eq!(
+            fresh.dataset_digest().unwrap(),
+            before,
+            "the storm dump must digest like the pre-image"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn snapshot_floor_is_time_based_and_defaults_to_five_percent() {
         assert!(snapshot::floor_due(4, 100, 5));
         assert!(!snapshot::floor_due(5, 100, 5));
