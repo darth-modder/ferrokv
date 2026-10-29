@@ -261,7 +261,7 @@ unsafe fn free_set_table(ht: *mut ht::Hashtable) {
 unsafe impl ValueOps for SetIntsetOps {
     unsafe fn clone_value(&self, value: NonNull<u8>) -> NonNull<u8> {
         // SAFETY: `value` is a live intset (trait contract); the dup only reads it.
-        let copy = ist::is_dup(value.as_ptr());
+        let copy = unsafe { ist::is_dup(value.as_ptr()) };
         NonNull::new(copy)
             .unwrap_or_else(|| std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>()))
     }
@@ -973,7 +973,7 @@ impl<'a> SetWrite<'a> {
                 // port of valkey-9.1.2 t_set.c:setTypeConvertAndExpand
                 // (listpack arm): `estcap` is two bytes per member, or the
                 // repeated-integer estimate when converting from an intset.
-                let estcap = if from == Encoding::Intset && self.len() > 0 {
+                let estcap = if from == Encoding::Intset && !self.is_empty() {
                     // SAFETY: a live intset.
                     unsafe {
                         let (lo, hi) = (ist::is_min(self.is()), ist::is_max(self.is()));

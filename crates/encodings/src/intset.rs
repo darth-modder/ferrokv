@@ -381,8 +381,9 @@ unsafe fn is_move_tail(is: *mut u8, from: u32, to: u32) {
 
 // port of valkey-9.1.2 intset.c:intsetAdd. Returns the (possibly moved) block; null on
 // OOM (old block still live). `*success` is 1 when the value was added.
-//
-// SAFETY: `is` is a live block of this module.
+///
+/// # Safety
+/// `is` is a live block of this module.
 pub unsafe fn is_add(mut is: *mut u8, value: i64, success: &mut u8) -> *mut u8 {
     // SAFETY: by the contract.
     unsafe {
@@ -416,8 +417,9 @@ pub unsafe fn is_add(mut is: *mut u8, value: i64, success: &mut u8) -> *mut u8 {
 
 // port of valkey-9.1.2 intset.c:intsetRemove. Returns the (possibly moved) block; null on
 // OOM (old block still live, only when shrinking fails to allocate).
-//
-// SAFETY: `is` is a live block of this module.
+///
+/// # Safety
+/// `is` is a live block of this module.
 pub unsafe fn is_remove(mut is: *mut u8, value: i64, success: &mut i32) -> *mut u8 {
     // SAFETY: by the contract.
     unsafe {
@@ -451,16 +453,18 @@ pub unsafe fn is_remove(mut is: *mut u8, value: i64, success: &mut i32) -> *mut 
 }
 
 // port of valkey-9.1.2 intset.c:intsetFind
-//
-// SAFETY: `is` is a live block.
+///
+/// # Safety
+/// `is` is a live block.
 pub unsafe fn is_find(is: *const u8, value: i64) -> bool {
     // SAFETY: by the contract.
     unsafe { value_encoding(value) <= get_encoding(is) && is_search(is, value, None) }
 }
 
 // port of valkey-9.1.2 intset.c:intsetRandom
-//
-// SAFETY: `is` is a live non-empty block.
+///
+/// # Safety
+/// `is` is a live non-empty block.
 pub unsafe fn is_random(is: *const u8) -> i64 {
     // SAFETY: by the contract; length > 0 (C asserts).
     unsafe {
@@ -474,8 +478,9 @@ pub unsafe fn is_random(is: *const u8) -> i64 {
 }
 
 // port of valkey-9.1.2 intset.c:intsetMax
-//
-// SAFETY: `is` is a live non-empty block.
+///
+/// # Safety
+/// `is` is a live non-empty block.
 pub unsafe fn is_max(is: *const u8) -> i64 {
     // SAFETY: by the contract.
     unsafe {
@@ -486,16 +491,18 @@ pub unsafe fn is_max(is: *const u8) -> i64 {
 }
 
 // port of valkey-9.1.2 intset.c:intsetMin
-//
-// SAFETY: `is` is a live non-empty block.
+///
+/// # Safety
+/// `is` is a live non-empty block.
 pub unsafe fn is_min(is: *const u8) -> i64 {
     // SAFETY: by the contract.
     unsafe { get_at(is, 0) }
 }
 
 // port of valkey-9.1.2 intset.c:intsetGet. 1 in range, 0 out of range.
-//
-// SAFETY: `is` is a live block; `value` is writable.
+///
+/// # Safety
+/// `is` is a live block; `value` is writable.
 pub unsafe fn is_get(is: *const u8, pos: u32, value: *mut i64) -> u8 {
     // SAFETY: by the contract.
     unsafe {
@@ -509,24 +516,27 @@ pub unsafe fn is_get(is: *const u8, pos: u32, value: *mut i64) -> u8 {
 }
 
 // port of valkey-9.1.2 intset.c:intsetLen
-//
-// SAFETY: `is` is a live block.
+///
+/// # Safety
+/// `is` is a live block.
 pub unsafe fn is_len(is: *const u8) -> u32 {
     // SAFETY: by the contract.
     unsafe { get_length(is) }
 }
 
 // port of valkey-9.1.2 intset.c:intsetBlobLen
-//
-// SAFETY: `is` is a live block.
+///
+/// # Safety
+/// `is` is a live block.
 pub unsafe fn is_blob_len(is: *const u8) -> usize {
     // SAFETY: by the contract.
     unsafe { INTSET_HDR_SIZE + get_length(is) as usize * get_encoding(is) as usize }
 }
 
 // port of valkey-9.1.2 intset.c:intsetValidateIntegrity (`deep` checks order + dups).
-//
-// SAFETY: `p..p+size` is readable.
+///
+/// # Safety
+/// `p..p+size` is readable.
 pub unsafe fn is_validate_integrity(p: *const u8, size: usize, deep: i32) -> bool {
     // SAFETY: by the contract; header read first after the size gate.
     unsafe {
@@ -565,6 +575,9 @@ pub unsafe fn is_validate_integrity(p: *const u8, size: usize, deep: i32) -> boo
 }
 
 /// `intsetFree`. Null is ignored.
+///
+/// # Safety
+/// `is` is null or a live block of this module owned by the caller.
 pub unsafe fn is_free(is: *mut u8) {
     if is.is_null() {
         return;
@@ -578,7 +591,10 @@ pub unsafe fn is_free(is: *mut u8) {
 }
 
 // port of valkey-9.1.2 intset.c:intsetDup. Null (OOM) when the input is null.
-pub fn is_dup(is: *const u8) -> *mut u8 {
+///
+/// # Safety
+/// `is` is null or a live block.
+pub unsafe fn is_dup(is: *const u8) -> *mut u8 {
     if is.is_null() {
         return is_new();
     }
@@ -595,6 +611,9 @@ pub fn is_dup(is: *const u8) -> *mut u8 {
 }
 
 /// O(1) bytes held by the allocation (usable size), for memory accounting.
+///
+/// # Safety
+/// `is` is a live block.
 pub unsafe fn is_alloc_bytes(is: *const u8) -> usize {
     // SAFETY: live block of this module.
     unsafe {

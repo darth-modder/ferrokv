@@ -63,7 +63,8 @@ fn positive_long(arg: &[u8]) -> Result<u64, Vec<u8>> {
 fn range_long(arg: &[u8]) -> Result<i64, Vec<u8>> {
     match string2ll(arg) {
         None => Err(err(b"ERR value is not an integer or out of range")),
-        Some(n) if n < -i64::MAX || n > i64::MAX => Err(err(
+        // C's range is -LONG_MAX..LONG_MAX: LONG_MIN is out of range.
+        Some(i64::MIN) => Err(err(
             b"ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807",
         )),
         Some(n) => Ok(n),
@@ -1075,6 +1076,7 @@ impl Server {
 
     /// The tail shared by the STORE commands: fixture bookkeeping, NEW on
     /// create, signal, notify, dirty and propagation of the original command.
+    #[allow(clippy::too_many_arguments)]
     fn finish_store(
         &mut self,
         db: u32,
