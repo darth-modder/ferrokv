@@ -5,6 +5,7 @@
 //! `realloc`, exactly as Valkey does. Every `unsafe` block carries a `// SAFETY:` comment.
 pub mod entry;
 pub mod hashtable;
+pub mod intset;
 pub mod listpack;
 pub mod lzf;
 pub mod quicklist;
