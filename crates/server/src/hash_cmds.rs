@@ -276,7 +276,18 @@ impl Server {
             Ok(None) => integer(0),
             Ok(Some((true, expired, has_volatile))) => {
                 self.hash_write_tail(db, &a[1], has_volatile, expired);
-                self.hash_changed(db, &a[1], &[HSET], 1, || a.to_vec());
+                // port of valkey-9.1.2 t_hash.c:hsetnxCommand (replication):
+                // with volatile fields the command propagates as HSET with
+                // the final value, since the replica cannot know the field's
+                // expiry state (an HSETNX there could wrongly no-op).
+                if has_volatile {
+                    let value = a[3].clone();
+                    self.hash_changed(db, &a[1], &[HSET], 1, || {
+                        vec![b"HSET".to_vec(), a[1].clone(), a[2].clone(), value]
+                    });
+                } else {
+                    self.hash_changed(db, &a[1], &[HSET], 1, || a.to_vec());
+                }
                 integer(1)
             }
         }
@@ -2758,6 +2769,41 @@ mod tests {
         assert_eq!(exec(&mut s, &mut c, "HDEL h f2 f3"), ":2\r\n");
         assert_eq!(exec(&mut s, &mut c, "TYPE h"), "+none\r\n");
         assert_eq!(exec(&mut s, &mut c, "HDEL missing f"), ":0\r\n");
+    }
+
+    // HSETNX propagates as HSET when the hash has volatile fields
+    // (t_hash.c:1276-1279): a replica cannot trust HSETNX there, since its
+    // copy of the field may carry a different expiry.
+    #[test]
+    fn hsetnx_propagates_hset_when_volatile() {
+        let mut s = Server::new();
+        let mut c = client();
+        s.now_ms = 1_000_000;
+        // No volatile fields: HSETNX propagates as-is.
+        assert_eq!(exec(&mut s, &mut c, "HSET p g 1"), ":1\r\n");
+        s.propagated.clear();
+        assert_eq!(exec(&mut s, &mut c, "HSETNX p h 2"), ":1\r\n");
+        let last = s.propagated.last().expect("propagated command");
+        assert_eq!(last[0], b"HSETNX".to_vec());
+        // With volatile fields the same command propagates as HSET.
+        assert_eq!(exec(&mut s, &mut c, "HSET h a 1"), ":1\r\n");
+        assert_eq!(
+            exec(&mut s, &mut c, "HEXPIRE h 100000 FIELDS 1 a"),
+            "*1\r\n:1\r\n"
+        );
+        s.propagated.clear();
+        assert_eq!(exec(&mut s, &mut c, "HSETNX h b 2"), ":1\r\n");
+        let last = s.propagated.last().expect("propagated command");
+        assert_eq!(
+            last,
+            &vec![
+                b"HSET".to_vec(),
+                b"h".to_vec(),
+                b"b".to_vec(),
+                b"2".to_vec()
+            ]
+        );
+        assert_eq!(exec(&mut s, &mut c, "HGET h b"), "$1\r\n2\r\n");
     }
 
     #[test]
