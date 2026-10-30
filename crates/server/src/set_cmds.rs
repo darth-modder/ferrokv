@@ -619,7 +619,10 @@ impl Server {
         };
         let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
         self.db_delete(db, key, allow_async);
-        self.store.db(db).unwrap().set_owned_object(key, fresh, expire);
+        self.store
+            .db(db)
+            .unwrap()
+            .set_owned_object(key, fresh, expire);
         if self
             .set_write(db, key, |w| {
                 for m in &survivors {
@@ -1205,7 +1208,11 @@ impl Server {
                 // original STORE command propagates (replicas/AOF drop dst).
                 let dst = dstkey.to_vec();
                 let keys = keys.to_vec();
-                let verb: &[u8] = if op_diff { b"SDIFFSTORE" } else { b"SUNIONSTORE" };
+                let verb: &[u8] = if op_diff {
+                    b"SDIFFSTORE"
+                } else {
+                    b"SUNIONSTORE"
+                };
                 let verb = verb.to_vec();
                 self.propagate_uncounted(move || {
                     let mut argv = Vec::with_capacity(keys.len() + 2);
@@ -1665,10 +1672,7 @@ mod tests {
         assert_eq!(run(&mut s, &mut c, &[b"TTL", b"h"]), b":100\r\n");
         // The popped members propagate as SREMs, never as SPOP.
         assert!(s.propagated.iter().all(|p| p[0] == b"SREM"));
-        assert_eq!(
-            s.propagated.iter().map(|p| p.len() - 2).sum::<usize>(),
-            180
-        );
+        assert_eq!(s.propagated.iter().map(|p| p.len() - 2).sum::<usize>(), 180);
         // An intset source rebuilds into an intset.
         let mut args = vec![b"SADD".as_slice(), b"i"];
         let owned: Vec<Vec<u8>> = (1..=200).map(|i| i.to_string().into_bytes()).collect();
@@ -1880,10 +1884,7 @@ mod tests {
         // Each empty-result STORE below must propagate its original argv (like
         // C's dirty-moved `call()`), so replicas/AOF delete the destination.
         // SINTERSTORE with a missing input.
-        assert_eq!(
-            sadd(&mut s, &mut c, &[b"SADD", b"d1", b"x"]),
-            b":1\r\n"
-        );
+        assert_eq!(sadd(&mut s, &mut c, &[b"SADD", b"d1", b"x"]), b":1\r\n");
         s.propagated.clear();
         assert_eq!(
             run(&mut s, &mut c, &[b"SINTERSTORE", b"d1", b"a", b"nope"]),
@@ -1892,13 +1893,15 @@ mod tests {
         assert_eq!(run(&mut s, &mut c, &[b"EXISTS", b"d1"]), b":0\r\n");
         assert_eq!(
             s.propagated.last().unwrap(),
-            &vec![b"SINTERSTORE".to_vec(), b"d1".to_vec(), b"a".to_vec(), b"nope".to_vec()]
+            &vec![
+                b"SINTERSTORE".to_vec(),
+                b"d1".to_vec(),
+                b"a".to_vec(),
+                b"nope".to_vec()
+            ]
         );
         // SINTERSTORE with an empty (disjoint) result.
-        assert_eq!(
-            sadd(&mut s, &mut c, &[b"SADD", b"d2", b"x"]),
-            b":1\r\n"
-        );
+        assert_eq!(sadd(&mut s, &mut c, &[b"SADD", b"d2", b"x"]), b":1\r\n");
         s.propagated.clear();
         assert_eq!(
             run(&mut s, &mut c, &[b"SINTERSTORE", b"d2", b"a", b"b"]),
@@ -1907,20 +1910,18 @@ mod tests {
         assert_eq!(run(&mut s, &mut c, &[b"EXISTS", b"d2"]), b":0\r\n");
         assert_eq!(
             s.propagated.last().unwrap(),
-            &vec![b"SINTERSTORE".to_vec(), b"d2".to_vec(), b"a".to_vec(), b"b".to_vec()]
+            &vec![
+                b"SINTERSTORE".to_vec(),
+                b"d2".to_vec(),
+                b"a".to_vec(),
+                b"b".to_vec()
+            ]
         );
         // SUNIONSTORE over missing inputs.
-        assert_eq!(
-            sadd(&mut s, &mut c, &[b"SADD", b"d3", b"x"]),
-            b":1\r\n"
-        );
+        assert_eq!(sadd(&mut s, &mut c, &[b"SADD", b"d3", b"x"]), b":1\r\n");
         s.propagated.clear();
         assert_eq!(
-            run(
-                &mut s,
-                &mut c,
-                &[b"SUNIONSTORE", b"d3", b"nope1", b"nope2"]
-            ),
+            run(&mut s, &mut c, &[b"SUNIONSTORE", b"d3", b"nope1", b"nope2"]),
             b":0\r\n"
         );
         assert_eq!(run(&mut s, &mut c, &[b"EXISTS", b"d3"]), b":0\r\n");
@@ -1934,10 +1935,7 @@ mod tests {
             ]
         );
         // SDIFFSTORE with an empty result (first key missing).
-        assert_eq!(
-            sadd(&mut s, &mut c, &[b"SADD", b"d4", b"x"]),
-            b":1\r\n"
-        );
+        assert_eq!(sadd(&mut s, &mut c, &[b"SADD", b"d4", b"x"]), b":1\r\n");
         s.propagated.clear();
         assert_eq!(
             run(&mut s, &mut c, &[b"SDIFFSTORE", b"d4", b"nope", b"a"]),
