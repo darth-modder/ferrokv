@@ -110,7 +110,7 @@ fn set_entry_destructor(entry: *mut c_void) {
     unsafe { ent::sds_free_tmp(entry as *mut u8) };
 }
 
-/// The metadata slot: the O(1) members-bytes counter. Stays 8 bytes.
+/// The metadata slot: the O(1) members-bytes counter. Stays 4 bytes.
 #[repr(C)]
 struct SetMeta {
     /// Total `sds_alloc` of every live member (saturates at u32::MAX).
@@ -1785,10 +1785,11 @@ pub struct SetBuilder {
 impl SetBuilder {
     /// Starts the load of `len` members: an intset-backed build when the count
     /// fits, else a table right away (with a capped presize: the length is
-    /// untrusted).
+    /// untrusted). Like C (`rdbLoadObject`, RDB_TYPE_SET), the intset choice
+    /// is capped at 1 GiB entries even for huge configured limits.
     pub fn new(len: u64) -> Self {
         ensure_registered();
-        if len > max_intset_entries() as u64 {
+        if len > intset_max_entries() as u64 {
             // SAFETY: a fresh table of the set type, owned by us.
             let table = unsafe {
                 let table = ht::hashtable_create(set_table_type());
@@ -1826,6 +1827,11 @@ impl SetBuilder {
     /// Adds one member. Fails on duplicates (`"Duplicate set members detected"`)
     /// and on allocation failure.
     pub fn push(&mut self, member: Vec<u8>) -> Result<(), &'static str> {
+        // Port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_SET): the length
+        // totals cover every member, integers included (the later listpack-fit
+        // checks consult them).
+        self.sumelelen += member.len();
+        self.maxelelen = self.maxelelen.max(member.len());
         if !self.table.is_null() {
             // SAFETY: `self.table` is a live table owned by us.
             unsafe {
@@ -1859,8 +1865,6 @@ impl SetBuilder {
             // port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_SET): a
             // non-integer member of an intset-backed load converts to a
             // listpack when the whole set fits, else to a hashtable.
-            self.sumelelen += member.len();
-            self.maxelelen = self.maxelelen.max(member.len());
             if self.len_of_intset() < max_listpack_entries()
                 && self.maxelelen <= max_listpack_value()
                 && unsafe { lp::lp_safe_to_add(ptr::null_mut(), self.sumelelen) }
@@ -2078,9 +2082,46 @@ impl Drop for SetBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     fn empty_db() -> Db {
         Db::new()
+    }
+
+    /// Serialises tests that retune the set thresholds (process-global, like
+    /// `list_tests::Config`) and restores them on drop.
+    struct Thresholds {
+        _guard: std::sync::MutexGuard<'static, ()>,
+        saved_value: usize,
+        saved_entries: usize,
+        saved_intset: usize,
+    }
+    static THRESHOLDS: Mutex<()> = Mutex::new(());
+    impl Thresholds {
+        fn set(value: i64, entries: i64, intset: i64) -> Self {
+            let guard = THRESHOLDS.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = (
+                max_listpack_value(),
+                max_listpack_entries(),
+                max_intset_entries(),
+            );
+            set_max_listpack_value(value);
+            set_max_listpack_entries(entries);
+            set_max_intset_entries(intset);
+            Self {
+                _guard: guard,
+                saved_value: saved.0,
+                saved_entries: saved.1,
+                saved_intset: saved.2,
+            }
+        }
+    }
+    impl Drop for Thresholds {
+        fn drop(&mut self) {
+            set_max_listpack_value(self.saved_value as i64);
+            set_max_listpack_entries(self.saved_entries as i64);
+            set_max_intset_entries(self.saved_intset as i64);
+        }
     }
 
     #[test]
@@ -2156,6 +2197,36 @@ mod tests {
         // Empty build finishes as None.
         let b = SetBuilder::new(0);
         assert!(b.finish().unwrap().is_none());
+    }
+
+    #[test]
+    fn builder_length_totals_cover_integer_members() {
+        // Port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_SET): the length
+        // totals cover every member, integers included. The 5-byte integer
+        // already exceeds a `set-max-listpack-value` of 3, so the non-integer
+        // member forces a table in C; excluding integers (the old code) fits
+        // the listpack instead.
+        let _cfg = Thresholds::set(3, 1 << 20, 1 << 20);
+        let mut b = SetBuilder::new(10);
+        b.push(b"12345".to_vec()).unwrap();
+        b.push(b"abc".to_vec()).unwrap();
+        let obj = b.finish().unwrap().unwrap();
+        assert_eq!(obj.enc(), Encoding::Hashtable);
+        drop(obj);
+    }
+
+    #[test]
+    fn builder_intset_choice_is_capped_at_1gib() {
+        // Port of valkey-9.1.2 rdb.c:rdbLoadObject (RDB_TYPE_SET): the intset
+        // choice caps at `1 << 30` entries even when the configured limit is
+        // higher. A declared length above the cap builds a table right away,
+        // so the first member lands in a hashtable, not an intset.
+        let _cfg = Thresholds::set(64, 128, (1 << 30) + 5);
+        let mut b = SetBuilder::new((1 << 30) + 1);
+        b.push(b"1".to_vec()).unwrap();
+        let obj = b.finish().unwrap().unwrap();
+        assert_eq!(obj.enc(), Encoding::Hashtable);
+        drop(obj);
     }
 
     #[test]

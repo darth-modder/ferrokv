@@ -323,7 +323,10 @@ unsafe fn is_search(is: *const u8, value: i64, pos: Option<&mut u32>) -> bool {
 // port of valkey-9.1.2 intset.c:intsetUpgradeAndAdd
 //
 // SAFETY: `is` is a live block of this module with usable size `old_usable`;
-// `value` needs a wider encoding than the block's. Null on OOM (old block live).
+// `value` needs a wider encoding than the block's. Null on OOM: the old block
+// is not freed, but its header already carries the new (wider) encoding while
+// its data is still narrow (C writes the encoding first too), so it is no
+// longer a usable set — callers only propagate the failure, never reuse it.
 unsafe fn is_upgrade_and_add(is: *mut u8, old_usable: usize, value: i64) -> *mut u8 {
     // SAFETY: by the contract.
     unsafe {
@@ -441,10 +444,12 @@ pub unsafe fn is_remove(mut is: *mut u8, value: i64, success: &mut i32) -> *mut 
                 if !is.is_null() {
                     set_length(is, len - 1);
                 }
-                // On OOM `is` is null and the old block (still length `len`) is
-                // live: restore nothing (the tail was already moved, but the
-                // length still covers it, so the set is unchanged logically).
-                // C has the same behavior (realloc failure keeps old block).
+                // On OOM `is` is null and the old block (still length `len`)
+                // is live, but it is not a valid set anymore: the tail was
+                // already moved, so the last slot duplicates its predecessor
+                // while the length still covers it. C fails the same way
+                // (realloc failure keeps the moved old block); callers only
+                // propagate the failure, never reuse the block.
                 return is;
             }
         }
