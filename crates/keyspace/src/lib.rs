@@ -344,6 +344,12 @@ pub struct Db {
     /// `volatile_scans` itself.
     #[cfg(any(test, feature = "test-hooks"))]
     volatile_early_returns: u64,
+    /// Test hook: live lazy set-membership probes (`Db::set_is_member`) so
+    /// far. The P1-3a MEDIUM 8 regression test asserts SINTER/SINTERCARD
+    /// probe the other inputs instead of materialising them: reintroducing
+    /// the copy-every-input path leaves this at zero and fails the test.
+    #[cfg(any(test, feature = "test-hooks"))]
+    set_probe_count: u64,
     epoch: u32,
     snapshot: Option<Snapshot>,
     #[cfg(feature = "snapshot-thread")]
@@ -385,6 +391,8 @@ impl Db {
             volatile_scans: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             volatile_early_returns: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            set_probe_count: 0,
             epoch: 0,
             snapshot: None,
             #[cfg(feature = "snapshot-thread")]

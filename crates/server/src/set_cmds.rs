@@ -764,18 +764,35 @@ impl Server {
         out
     }
 
-    /// Loads every input of a multi-key set command: missing keys are empty
-    /// sets, a present non-set aborts with an error.
-    fn load_input_sets(&mut self, db: u32, keys: &[Vec<u8>]) -> Result<Vec<Option<LoadedSet>>, ()> {
-        let mut sets = Vec::with_capacity(keys.len());
+    /// One input's shape for a multi-key set command: its encoding and member
+    /// count, without copying any members (C looks the inputs up once and
+    /// streams them; only the smallest input is ever materialised here).
+    fn input_shapes(
+        &mut self,
+        db: u32,
+        keys: &[Vec<u8>],
+    ) -> Result<Vec<Option<(keyspace::Encoding, usize)>>, ()> {
+        let mut shapes = Vec::with_capacity(keys.len());
         for key in keys {
-            match self.set_read(db, key, true, true, |s| s.loaded()) {
+            match self.set_read(db, key, true, true, |s| (s.encoding(), s.len())) {
                 Err(()) => return Err(()),
-                Ok(None) => sets.push(None),
-                Ok(Some(loaded)) => sets.push(Some(loaded)),
+                Ok(None) => shapes.push(None),
+                Ok(Some(shape)) => shapes.push(Some(shape)),
             }
         }
-        Ok(sets)
+        Ok(shapes)
+    }
+
+    /// C's `setTypeIsMemberAux` on one other input, without copying it: the
+    /// probe hits the live table (`Db::set_is_member`). A wrong type aborts
+    /// like C's `checkType`.
+    fn is_member_of(&mut self, db: u32, key: &[u8], item: &SetItem) -> Result<bool, ()> {
+        let (now, loading) = (self.now_ms, self.loading);
+        let database = self.store.db(db).unwrap();
+        match database.set_is_member(key, item, |t| !loading && expiry::is_due(t, now)) {
+            Err(_) => Err(()),
+            Ok(present) => Ok(present),
+        }
     }
 
     // port of valkey-9.1.2 t_set.c:sinterGenericCommand
@@ -788,12 +805,15 @@ impl Server {
         cardinality_only: bool,
         limit: u64,
     ) -> Vec<u8> {
-        let sets = match self.load_input_sets(db, keys) {
+        // Every input is looked up once for its shape; the smallest input is
+        // streamed and the rest are probed live, never materialised (C's lazy
+        // intersection ordered by cardinality).
+        let shapes = match self.input_shapes(db, keys) {
             Err(()) => return wrong(),
-            Ok(sets) => sets,
+            Ok(shapes) => shapes,
         };
         // An empty input (missing key) short-circuits, like C's `empty > 0`.
-        if sets.iter().any(Option::is_none) {
+        if shapes.iter().any(Option::is_none) {
             if let Some(dstkey) = dst {
                 let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
                 if self.db_delete(db, dstkey, allow_async) {
@@ -820,37 +840,37 @@ impl Server {
                 return b"*0\r\n".to_vec();
             }
         }
-        let present: Vec<&LoadedSet> = sets.iter().map(|s| s.as_ref().expect("no miss")).collect();
-        // Sort smallest first (C's `qsortCompareSetsByCardinality`), keeping
-        // each set with its key: inputs identical to the first are skipped by
-        // key equality below (C compares `robj` pointers).
-        let mut order: Vec<usize> = (0..present.len()).collect();
-        order.sort_by_key(|&i| present[i].items.len());
-        let first = present[order[0]];
-        let first_key = &keys[order[0]];
-        let first_is_ht = first.encoding == keyspace::Encoding::Hashtable;
-        // Candidate membership in the others (C's `setTypeIsMemberAux` loop).
-        let is_member = |item: &SetItem, other: &LoadedSet| -> bool {
-            match item {
-                SetItem::Int(n) => other.items.iter().any(|m| match m {
-                    SetItem::Int(o) => o == n,
-                    SetItem::Str(s) => string2ll(s).is_some_and(|o| o == *n),
-                }),
-                SetItem::Str(s) => other.items.iter().any(|m| match m {
-                    SetItem::Int(o) => string2ll(s).is_some_and(|p| p == *o),
-                    SetItem::Str(o) => o == s,
-                }),
-            }
+        // Sort smallest first (C's `qsortCompareSetsByCardinality`); the
+        // smallest input is streamed below and the rest are probed live, so
+        // only it is materialised. Inputs identical to the first are skipped
+        // by key equality below (C compares `robj` pointers).
+        let mut order: Vec<usize> = (0..shapes.len()).collect();
+        order.sort_by_key(|&i| shapes[i].expect("no miss").1);
+        let first_idx = order[0];
+        let first_key = &keys[first_idx];
+        let (first_enc, _) = shapes[first_idx].expect("no miss");
+        let first_is_ht = first_enc == keyspace::Encoding::Hashtable;
+        // The smallest input, loaded once (C iterates `sets[0]`); every other
+        // input stays on its live table and is probed per candidate.
+        let first = match self.set_read(db, first_key, false, false, |s| s.loaded()) {
+            Err(()) => return wrong(),
+            Ok(None) => LoadedSet {
+                encoding: first_enc,
+                items: Vec::new(),
+            },
+            Ok(Some(loaded)) => loaded,
         };
         let mut result: Vec<SetItem> = Vec::new();
         let mut only_integers = true;
         'outer: for item in &first.items {
             for &i in &order[1..] {
-                if &keys[i] == first_key {
+                if keys[i].as_slice() == first_key {
                     continue;
                 }
-                if !is_member(item, present[i]) {
-                    continue 'outer;
+                match self.is_member_of(db, &keys[i], item) {
+                    Err(()) => return wrong(),
+                    Ok(false) => continue 'outer,
+                    Ok(true) => {}
                 }
             }
             if cardinality_only {
@@ -1015,17 +1035,19 @@ impl Server {
         dst: Option<&[u8]>,
         op_diff: bool,
     ) -> Vec<u8> {
-        let sets = match self.load_input_sets(db, keys) {
+        // Every input is looked up once for its shape (C's `lookupKeyRead`
+        // loop); members stream input by input below, so only one input is
+        // ever materialised at a time — never every input at once.
+        let shapes = match self.input_shapes(db, keys) {
             Err(()) => return wrong(),
-            Ok(sets) => sets,
+            Ok(shapes) => shapes,
         };
-        let present: Vec<Option<&LoadedSet>> = sets.iter().map(|s| s.as_ref()).collect();
         // C's `dstset_encoding`: intset unless a listpack/hashtable input exists
         // (and this is not a store: stores always start intset).
         let mut dst_is_intset = true;
         if dst.is_none() {
-            for s in present.iter().flatten() {
-                if s.encoding != keyspace::Encoding::Intset {
+            for s in shapes.iter().flatten() {
+                if s.0 != keyspace::Encoding::Intset {
                     dst_is_intset = false;
                     break;
                 }
@@ -1035,12 +1057,12 @@ impl Server {
         let sameset = keys.len() > 1 && keys[1..].iter().any(|k| k == &keys[0]);
         // C's DIFF algorithm choice.
         let mut diff_algo = 1;
-        if op_diff && present[0].is_some() && !sameset {
+        if op_diff && shapes[0].is_some() && !sameset {
             let mut algo_one_work = 0usize;
             let mut algo_two_work = 0usize;
-            for s in present.iter().flatten() {
-                algo_one_work += present[0].expect("checked").items.len();
-                algo_two_work += s.items.len();
+            for s in shapes.iter().flatten() {
+                algo_one_work += shapes[0].expect("checked").1;
+                algo_two_work += s.1;
             }
             algo_one_work /= 2;
             diff_algo = if algo_one_work <= algo_two_work { 1 } else { 2 };
@@ -1048,51 +1070,78 @@ impl Server {
         // Collect the result members (with kinds, for the encoding choice).
         let mut result: Vec<SetItem> = Vec::new();
         if !op_diff {
-            // UNION: every member of every present set.
+            // UNION: every member of every present set, streamed one input at
+            // a time; first-seen wins (byte dedup matches C's temp set).
             use std::collections::HashSet;
             let mut seen: HashSet<Vec<u8>> = HashSet::new();
-            for s in present.iter().flatten() {
-                for m in &s.items {
-                    if seen.insert(m.bytes()) {
-                        result.push(m.clone());
-                    }
+            for key in keys {
+                let (now, loading) = (self.now_ms, self.loading);
+                if self
+                    .store
+                    .db(db)
+                    .unwrap()
+                    .set_for_each(
+                        key,
+                        |t| !loading && expiry::is_due(t, now),
+                        |m| {
+                            if seen.insert(m.bytes()) {
+                                result.push(SetItem::from(m));
+                            }
+                        },
+                    )
+                    .is_err()
+                {
+                    return wrong();
                 }
             }
         } else if sameset {
             // An input repeats the first: the difference is empty.
-        } else if present[0].is_none() {
+        } else if shapes[0].is_none() {
             // A missing first set differences to nothing.
         } else if diff_algo == 1 {
             // DIFF algorithm 1: keep first-set members absent from all others.
-            // (C sorts sets[1..] by decreasing size first; the outcome is the
-            // same, only the probe order differs.)
-            let first = present[0].expect("checked");
+            // C probes the others in decreasing size order; only the first
+            // input is materialised, the rest are probed live.
+            let mut others: Vec<usize> = (1..keys.len()).collect();
+            others.sort_by_key(|&i| std::cmp::Reverse(shapes[i].map_or(0, |s| s.1)));
+            let first = match self.set_read(db, &keys[0], false, false, |s| s.loaded()) {
+                Err(()) => return wrong(),
+                Ok(None) => LoadedSet {
+                    encoding: keyspace::Encoding::Listpack,
+                    items: Vec::new(),
+                },
+                Ok(Some(loaded)) => loaded,
+            };
             'outer: for m in &first.items {
-                for (j, other) in present[1..].iter().enumerate() {
-                    let Some(other) = other else { continue };
-                    if keys[j + 1] == keys[0] {
-                        break;
+                // C's inner loop (`sets[j] == sets[0]` breaks, a missing input
+                // is skipped, any hit drops the member).
+                for &j in &others {
+                    if shapes[j].is_none() {
+                        continue;
                     }
-                    let found = match m {
-                        SetItem::Int(n) => other.items.iter().any(|x| match x {
-                            SetItem::Int(o) => o == n,
-                            SetItem::Str(s) => string2ll(s).is_some_and(|o| o == *n),
-                        }),
-                        SetItem::Str(s) => other.items.iter().any(|x| match x {
-                            SetItem::Int(o) => string2ll(s).is_some_and(|p| p == *o),
-                            SetItem::Str(o) => o == s,
-                        }),
-                    };
-                    if found {
+                    if keys[j] == keys[0] {
                         continue 'outer;
+                    }
+                    match self.is_member_of(db, &keys[j], m) {
+                        Err(()) => return wrong(),
+                        Ok(true) => continue 'outer,
+                        Ok(false) => {}
                     }
                 }
                 result.push(m.clone());
             }
         } else {
-            // DIFF algorithm 2: add the first set, remove the rest.
+            // DIFF algorithm 2: add the first set, remove the rest (streamed
+            // one input at a time, with early exit when nothing is live).
             use std::collections::HashSet;
-            let first = present[0].expect("checked");
+            let first = match self.set_read(db, &keys[0], false, false, |s| s.loaded()) {
+                Err(()) => return wrong(),
+                Ok(None) => LoadedSet {
+                    encoding: keyspace::Encoding::Listpack,
+                    items: Vec::new(),
+                },
+                Ok(Some(loaded)) => loaded,
+            };
             let mut kept: Vec<SetItem> = Vec::new();
             let mut live: HashSet<Vec<u8>> = HashSet::new();
             for m in &first.items {
@@ -1100,14 +1149,25 @@ impl Server {
                     kept.push(m.clone());
                 }
             }
-            for other in present[1..].iter().flatten() {
-                for m in &other.items {
-                    if live.remove(&m.bytes()) {
-                        // dropped below
-                    }
-                }
+            for key in &keys[1..] {
                 if live.is_empty() {
                     break;
+                }
+                let (now, loading) = (self.now_ms, self.loading);
+                if self
+                    .store
+                    .db(db)
+                    .unwrap()
+                    .set_for_each(
+                        key,
+                        |t| !loading && expiry::is_due(t, now),
+                        |m| {
+                            live.remove(&m.bytes());
+                        },
+                    )
+                    .is_err()
+                {
+                    return wrong();
                 }
             }
             kept.retain(|m| live.contains(&m.bytes()));
@@ -1626,6 +1686,66 @@ mod tests {
             run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"i"]),
             b"$6\r\nintset\r\n"
         );
+    }
+
+    #[test]
+    fn sinter_probes_live_inputs_instead_of_copying_them() {
+        let mut s = Server::new();
+        let mut c = client();
+        // Two disjoint 1000-member hashtable sets: SINTER must stream the
+        // smallest and probe the other live (one probe per candidate), not
+        // copy both inputs and scan the copies.
+        for i in 0..1000 {
+            let a = format!("a{i:04}");
+            let b = format!("b{i:04}");
+            assert_eq!(
+                run(&mut s, &mut c, &[b"SADD", b"x", a.as_bytes()]),
+                b":1\r\n"
+            );
+            assert_eq!(
+                run(&mut s, &mut c, &[b"SADD", b"y", b.as_bytes()]),
+                b":1\r\n"
+            );
+        }
+        assert_eq!(
+            run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"x"]),
+            b"$9\r\nhashtable\r\n"
+        );
+        let before = s.store.db(0).unwrap().set_probe_count();
+        assert_eq!(run(&mut s, &mut c, &[b"SINTER", b"x", b"y"]), b"*0\r\n");
+        // Every candidate of the smallest input probes the other input once
+        // and misses: exactly 1000 live probes, zero copied inputs.
+        assert_eq!(s.store.db(0).unwrap().set_probe_count() - before, 1000);
+        let before = s.store.db(0).unwrap().set_probe_count();
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SINTERCARD", b"2", b"x", b"y"]),
+            b":0\r\n"
+        );
+        assert_eq!(s.store.db(0).unwrap().set_probe_count() - before, 1000);
+        // Identical inputs with LIMIT 1: the first probe hits and the count
+        // stops early (C's `limit && cardinality >= limit` break) instead of
+        // loading everything first.
+        for i in 0..500 {
+            let m = format!("m{i:04}");
+            assert_eq!(
+                run(&mut s, &mut c, &[b"SADD", b"p", m.as_bytes()]),
+                b":1\r\n"
+            );
+            assert_eq!(
+                run(&mut s, &mut c, &[b"SADD", b"q", m.as_bytes()]),
+                b":1\r\n"
+            );
+        }
+        let before = s.store.db(0).unwrap().set_probe_count();
+        assert_eq!(
+            run(
+                &mut s,
+                &mut c,
+                &[b"SINTERCARD", b"2", b"p", b"q", b"LIMIT", b"1"]
+            ),
+            b":1\r\n"
+        );
+        assert_eq!(s.store.db(0).unwrap().set_probe_count() - before, 1);
     }
 
     #[test]

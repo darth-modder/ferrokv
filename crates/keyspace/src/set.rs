@@ -1460,6 +1460,66 @@ impl Db {
         SetLookup::Set(unsafe { SetRef::new(entry.encoding(), entry.value_ptr()) })
     }
 
+    /// Port of valkey-9.1.2 t_set.c:setTypeIsMemberAux for one known-kind member
+    /// against the live set at `key`: an integer probes an intset directly and
+    /// every other encoding by canonical decimal text; a string probes
+    /// byte-exact (listpack, hashtable) or by integer value (intset). Missing
+    /// (or due) keys read as absent, other types are an error, and no members
+    /// are copied: the lazy SINTER/SDIFF/SINTERCARD probe path (C iterates the
+    /// smallest set and probes the rest instead of materialising every input).
+    pub fn set_is_member(
+        &mut self,
+        key: &[u8],
+        item: &SetItem,
+        is_due: impl FnOnce(i64) -> bool,
+    ) -> Result<bool, WrongType> {
+        match self.lookup_set_unless_due(key, false, is_due) {
+            SetLookup::Missing | SetLookup::Due => Ok(false),
+            SetLookup::WrongType => Err(WrongType),
+            SetLookup::Set(s) => {
+                let hit = match item {
+                    SetItem::Int(n) => match s.encoding() {
+                        Encoding::Intset => s.contains_int(*n),
+                        _ => s.contains(n.to_string().as_bytes()),
+                    },
+                    SetItem::Str(m) => s.contains(m),
+                };
+                // `s` is dead here; the counter bump is the only write.
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    self.set_probe_count += 1;
+                }
+                Ok(hit)
+            }
+        }
+    }
+
+    /// Test hook: live lazy membership probes (`set_is_member`) so far.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_probe_count(&self) -> u64 {
+        self.set_probe_count
+    }
+
+    /// Streams every member of the set at `key` through `f` in storage order,
+    /// without copying the input: the lazy SUNION / SDIFF-algorithm-2 path (C
+    /// iterates each input once into the temp set). Missing (or due) keys
+    /// yield nothing, other types are an error.
+    pub fn set_for_each(
+        &mut self,
+        key: &[u8],
+        is_due: impl FnOnce(i64) -> bool,
+        mut f: impl FnMut(Member<'_>),
+    ) -> Result<bool, WrongType> {
+        match self.lookup_set_unless_due(key, false, is_due) {
+            SetLookup::Missing | SetLookup::Due => Ok(false),
+            SetLookup::WrongType => Err(WrongType),
+            SetLookup::Set(s) => {
+                s.for_each(&mut f);
+                Ok(true)
+            }
+        }
+    }
+
     /// As [`Db::lookup_set_unless_due`] for a command that will write: the set comes back
     /// as a write handle, with the snapshot rule applied (cloned or recorded when a snapshot
     /// has not visited it yet). The LRU word is refreshed (`lookupKeyWrite`).
