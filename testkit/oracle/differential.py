@@ -918,10 +918,40 @@ def p1_deferred_label(cmd, valkey_type):
 
 
 def command_name(cmd):
-    name = cmd[0].decode("ascii", "replace").upper()
+    name = cmd[0].upper().decode("ascii", "replace")
     if name in NESTED and len(cmd) > 1:
         return name + " " + cmd[1].decode("ascii", "replace").upper()
     return name
+
+
+# P1-3a fix2: the PEXPIREAT GT/LT millisecond race. A conditional PEXPIREAT
+# whose argv deadline lands within ~1 ms of the key's live expiry replies 0 on
+# one side and 1 on the other: the two servers sample "now" milliseconds
+# apart (and truncate to ms), so the deadline can sit exactly on the expiry on
+# one server but past it on the other. Reproduced outside the harness in all
+# three pairings with the generator's own shape (SETEX rk 60, then PEXPIREAT
+# rk <sampled-now+60s> GT): FerroKV-vs-Valkey, Valkey-vs-Valkey and
+# FerroKV-vs-FerroKV all diverge :1 vs :0 with PTTLs a millisecond apart
+# (60000 vs 59999); the LT mirror (deadline sampled before SETEX) diverges :0
+# vs :1 the same way. The argv deadline is time-invariant against the tracked
+# expiry, so the harness's own deadline model (kept from before this command)
+# proves the adjacency: a GT/LT 0-vs-1 split whose deadline is further than
+# the window from the tracked expiry stays in PEXPIREAT and fails loud.
+def pexpireat_ms_race(cmd, a, b, model, window_ms=100):
+    if cmd[0].upper() != b"PEXPIREAT" or len(cmd) < 4 or model is None:
+        return None
+    if not ({x.upper() for x in cmd[3:]} & {b"GT", b"LT"}):
+        return None
+    if not (a[0] == b[0] == b":" and {a[1], b[1]} == {0, 1}):
+        return None
+    try:
+        deadline = int(cmd[2])
+        (l0, l1), (r0, r1) = model
+    except (ValueError, TypeError):
+        return None
+    if min(abs(deadline - x) for x in (l0, l1, r0, r1)) <= window_ms:
+        return "PEXPIREAT_GT_LT_MS"
+    return None
 
 
 def size_bucket(cmd):
@@ -1722,7 +1752,7 @@ def report(seed, index, db, cmd, a, b, left, right, summary, exemptions, expecte
                 p1_examples[label].append(entry)
             log.write(json.dumps(entry) + "\n")
             return
-        bucket = command_name(cmd)
+        bucket = pexpireat_ms_race(cmd, a, b, model) or command_name(cmd)
         summary[bucket] += 1
         entry = {"generator_hash": GENERATOR_HASH, "seed": None if hidden else seed, "index": index, "db": db,
                  "bucket": bucket, "command": None if hidden else encoded(cmd),
