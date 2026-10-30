@@ -680,8 +680,10 @@ impl Db {
         }
         if !entry.is_string() {
             // A thread snapshot may be streaming this table on the reader: reads must
-            // not mutate it (P1-2b fix1).
+            // not mutate it (P1-2b fix1). Both hashtable types freeze here; each
+            // helper is a no-op for the other type and encoding.
             self.maybe_freeze_hash(entry);
+            self.maybe_freeze_set(entry);
             return Lookup::Object(entry.obj_type());
         }
         Lookup::Hit(entry.value())
@@ -1267,7 +1269,7 @@ impl Db {
         #[cfg(feature = "snapshot-thread")]
         if let Some(snapshot) = &self.thread_snapshot {
             if entry.is_string()
-                || entry.obj_type() != ObjType::Hash
+                || (entry.obj_type() != ObjType::Hash && entry.obj_type() != ObjType::Set)
                 || entry.encoding() != Encoding::Hashtable
             {
                 return;
@@ -1332,11 +1334,13 @@ impl Db {
     /// table is dead (the reader serialises it read-only from the retire queue and
     /// then destroys it), so unfreezing could resume a shrink under the reader's
     /// iteration. Shell retires that move the value to a new entry keep the table
-    /// tracked (the pointer stays valid and frozen).
+    /// tracked (the pointer stays valid and frozen). Covers hashtable hashes and
+    /// hashtable sets alike: a frozen set table left here would be unfrozen after
+    /// the reader freed it (use-after-free at snapshot end).
     #[cfg(feature = "snapshot-thread")]
     fn forget_retired_hash_table(&mut self, entry: EntryPtr) {
         if entry.is_string()
-            || entry.obj_type() != ObjType::Hash
+            || (entry.obj_type() != ObjType::Hash && entry.obj_type() != ObjType::Set)
             || entry.encoding() != Encoding::Hashtable
         {
             return;
@@ -1362,6 +1366,22 @@ impl Db {
         }
     }
 
+    /// Test-only: how many executor-frozen tables are currently tracked. A retire
+    /// (DEL/overwrite/`swap_entry`) must forget its table, so after one the count
+    /// drops; anything left here at snapshot end is unfrozen, which is a
+    /// use-after-free when the table already died with its retired entry.
+    #[cfg(test)]
+    pub(crate) fn frozen_table_count(&self) -> usize {
+        #[cfg(feature = "snapshot-thread")]
+        {
+            self.frozen_tables.len()
+        }
+        #[cfg(not(feature = "snapshot-thread"))]
+        {
+            0
+        }
+    }
+
     /// Reads a value object without writing it. Under a snapshot an unvisited value is
     /// frozen, so the type must read it without mutating (no in-place decompression, no
     /// rehash step: ADR-0007 section 3).
@@ -1372,6 +1392,7 @@ impl Db {
         }
         // As in `lookup_unless_due`: a thread-snapshot read must not mutate the table.
         self.maybe_freeze_hash(entry);
+        self.maybe_freeze_set(entry);
         // SAFETY: `&mut self` keeps the table, and so the entry, untouched while the handle
         // lives; the entry is live because it was just found.
         Some(unsafe { entry.object() })
@@ -1564,6 +1585,7 @@ impl Db {
             // The move path runs only on visited entries (the reader skips them), so a
             // frozen table can resume here: the detached object leaves visited.
             self.maybe_freeze_hash(entry);
+            self.maybe_freeze_set(entry);
             let before = entry.allocation_bytes();
             // Untrack while the table is still live (O(1) through its
             // `vidx`, like C's `objectHasVolatileItems` guard before
@@ -1637,6 +1659,7 @@ impl Db {
                 // Visited: the reader will skip it, so release any read freeze (a
                 // concurrent reader-record may have frozen it after our last look).
                 self.maybe_freeze_hash(entry);
+                self.maybe_freeze_set(entry);
                 return entry;
             }
             if entry.allocation_bytes() <= control.clone_max() {
@@ -1647,6 +1670,7 @@ impl Db {
             } else {
                 // Recorded: the reader will skip it, so resume normal table behaviour.
                 self.maybe_freeze_hash(entry);
+                self.maybe_freeze_set(entry);
             }
             return entry;
         }
@@ -1675,6 +1699,7 @@ impl Db {
             // Recorded synchronously (now visited and writable in place), or the
             // snapshot ended: release any read freeze in both cases.
             self.maybe_freeze_hash(old);
+            self.maybe_freeze_set(old);
             return old; // recorded synchronously: writable in place, or the snapshot ended
         }
         let (ty, enc) = (old.obj_type(), old.encoding());

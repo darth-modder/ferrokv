@@ -1973,6 +1973,87 @@ fn miri_two_thread_hash_reader_vs_executor_reads() {
     let _ = std::fs::remove_file(&dump_path);
 }
 
+/// CRITICAL (P1-3a fix1): a thread-build BGSAVE that retires a frozen large
+/// hashtable set (DEL after a read froze its table) must forget the table at
+/// retire time. Before the fix the dead table stayed in `frozen_tables` and the
+/// snapshot end unfroze freed memory (Miri: heap-use-after-free); the
+/// deterministic part of this test asserts the freeze set is empty right after
+/// the DEL on every build.
+#[test]
+fn miri_two_thread_set_reader_vs_executor_delete() {
+    use crate::set::SetLookup;
+    let _cfg = Config::set(-2, 1);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
+    // Above `set-max-listpack-entries` (128) even under Miri, so the set is a
+    // hashtable and reads freeze a real table.
+    let nmembers = if cfg!(miri) { 600 } else { 3000 };
+    let mut db = Db::new();
+    let members: Vec<Vec<u8>> = (0..nmembers)
+        .map(|i| format!("m{i:05}x").into_bytes())
+        .collect();
+    {
+        let mut w = db.set_create_for_add(b"sbig", &members[0], nmembers);
+        for m in members.iter() {
+            w.add(m);
+        }
+    }
+    assert_eq!(
+        db.encoding(b"sbig"),
+        Some(crate::Encoding::Hashtable),
+        "the test set must be hashtable-encoded"
+    );
+    let dump_path = artifact("thread-set-delete");
+    let mut counts = [(0, 0); 16];
+    counts[0] = (1, 0);
+    let (sink, handle) = writer_rdb_thread_capped(
+        &dump_path,
+        8 << 20,
+        if cfg!(miri) { 4 << 10 } else { 512 << 20 },
+        counts,
+        None,
+    )
+    .expect("writer");
+    let control = ThreadControl::with_clone_max(sink, if cfg!(miri) { 256 } else { 4096 });
+    let view = db.start_thread_snapshot(control.clone());
+    let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // The executor read freezes the set table (SISMEMBER equivalent)...
+    {
+        let SetLookup::Set(s) = db.lookup_set_unless_due(b"sbig", true, |_| false) else {
+            panic!("sbig must stay a set");
+        };
+        assert!(s.contains(&members[0]));
+        assert!(!s.contains(b"no-such-member"));
+    }
+    assert_eq!(db.frozen_table_count(), 1, "the read must freeze the table");
+    // ...then the DEL retires the entry: the dead table must leave the freeze set.
+    assert!(db.delete(b"sbig"));
+    assert_eq!(
+        db.frozen_table_count(),
+        0,
+        "a retired set table must be forgotten, or the snapshot end unfreezes freed memory"
+    );
+    // Wait for the scan, then stop and join the reader so its final drain has
+    // destroyed the retired entry before the snapshot ends (deterministic UAF
+    // without the fix, under Miri).
+    let started = std::time::Instant::now();
+    while !reader.is_scan_done() {
+        std::thread::yield_now();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 120 }),
+            "the reader never finished the scan"
+        );
+    }
+    assert!(!control.is_aborted(), "unexpected abort");
+    reader.stop();
+    reader.join().expect("snapshot completes");
+    db.end_thread_snapshot();
+    assert_eq!(db.frozen_table_count(), 0);
+    handle.wait().expect("the dump commits");
+    drop(db);
+    let _ = std::fs::remove_file(&dump_path);
+}
 /// A thread-build BGSAVE of a hashtable hash left mid-rehash under a read storm: the
 /// executor runs HGET, HSCAN and HRANDFIELD on it while the reader streams. Reads must
 /// never mutate the table (P1-2b fix1), so the dump loads in Valkey 9.1.2 with a DEBUG
