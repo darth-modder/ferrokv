@@ -19,7 +19,7 @@
 //!   change. A live list keeps the fill and compress depth it was built with (a quicklist
 //!   carries them in its header), as in Valkey.
 use crate::entry::{Encoding, ObjType};
-use crate::snapshot_stream::{rdb_length, rdb_lzf_blob, rdb_raw_string_dump};
+use crate::snapshot_stream::{rdb_compression, rdb_length, rdb_lzf_blob, rdb_raw_string_dump};
 use crate::value::{OwnedObject, ValueOps, register_value_ops};
 use crate::{Db, ObjWrite, WrongType};
 use encodings::listpack::{self as lp, Where};
@@ -102,8 +102,10 @@ unsafe impl ValueOps for ListpackOps {
         unsafe { lp::lp_alloc_bytes(value.as_ptr()) }
     }
     unsafe fn rdb_save(&self, value: NonNull<u8>, out: &mut Vec<u8>) -> u8 {
-        // SAFETY: forwarded contract.
-        unsafe { self.rdb_dump(value, out, false) }
+        // SAFETY: forwarded contract. The file path honours the live
+        // `rdbcompression` like C's `rdbSaveObject` (unlike DUMP there is no
+        // per-call flag, so the live setting is read here).
+        unsafe { self.rdb_dump(value, out, rdb_compression()) }
     }
     unsafe fn rdb_dump(&self, value: NonNull<u8>, out: &mut Vec<u8>, compress: bool) -> u8 {
         // port of valkey-9.1.2 rdb.c:rdbSaveObject (a listpack list is saved as a fake
@@ -136,8 +138,8 @@ unsafe impl ValueOps for QuicklistOps {
         unsafe { Quicklist::borrow_raw(value.as_ptr()) }.alloc_bytes()
     }
     unsafe fn rdb_save(&self, value: NonNull<u8>, out: &mut Vec<u8>) -> u8 {
-        // SAFETY: forwarded contract.
-        unsafe { self.rdb_dump(value, out, false) }
+        // SAFETY: forwarded contract (live `rdbcompression`, as above).
+        unsafe { self.rdb_dump(value, out, rdb_compression()) }
     }
     unsafe fn rdb_dump(&self, value: NonNull<u8>, out: &mut Vec<u8>, compress: bool) -> u8 {
         // port of valkey-9.1.2 rdb.c:rdbSaveObject
@@ -365,7 +367,7 @@ impl crate::StreamedRecord for ListView {
         // stays open until `self` is dropped, so this holds on whichever thread calls.
         for node in unsafe { self.slot.nodes() } {
             scratch.clear();
-            rdb_save_node(&mut scratch, &node, false);
+            rdb_save_node(&mut scratch, &node, rdb_compression());
             emit(&scratch)?;
         }
         Ok(())

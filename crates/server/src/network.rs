@@ -206,6 +206,10 @@ pub(super) fn run() -> io::Result<()> {
                         "rdbcompression only supports no",
                     ));
                 }
+                // Only `no` differs from the compiled-in default (`yes`): store
+                // it so CONFIG GET and the RDB file encoder see it (previously
+                // the flag was validated and then dropped).
+                protected_options.push(("rdbcompression".to_string(), "no".to_string()));
             }
             "--rdbchecksum" => {
                 if !it.next().is_some_and(|v| v.eq_ignore_ascii_case("yes")) {

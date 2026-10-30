@@ -32,7 +32,7 @@ const MAXMEMORY_POLICIES: &[&str] = &[
     "noeviction",
 ];
 const APPENDFSYNC_POLICIES: &[&str] = &["always", "everysec", "no"];
-const RDB_COMPRESSION: &[&str] = &["no"];
+const RDB_COMPRESSION: &[&str] = &["yes", "no"];
 const RDB_CHECKSUM: &[&str] = &["yes"];
 const RDB_VERSION_CHECK: &[&str] = &["strict", "relaxed"];
 const LOG_LEVELS: &[&str] = &["debug", "verbose", "notice", "warning", "nothing"];
@@ -675,6 +675,15 @@ impl Server {
         {
             aof.set_policy(policy);
         }
+        // port of valkey-9.1.2 config.c:standardConfig (rdbcompression is read by
+        // `rdbSaveRawString` on every save): keep the file encoder's flag in
+        // sync, so CONFIG SET takes effect on the next SAVE/BGSAVE (the save
+        // entry point re-syncs as well, covering startup flags).
+        keyspace::snapshot_stream::set_rdb_compression(
+            self.config
+                .get(b"rdbcompression".as_slice())
+                .is_none_or(|v| eq(v, b"yes")),
+        );
         simple(b"OK")
     }
 

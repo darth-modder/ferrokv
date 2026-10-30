@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, remove_file};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -44,6 +44,29 @@ fn rdb_length_bytes(length: usize) -> ([u8; 9], usize) {
         out[1..9].copy_from_slice(&(length as u64).to_be_bytes());
         (out, 9)
     }
+}
+
+// port of valkey-9.1.2 rdb.c:rdbSaveRawString (the `server.rdb_compression` half)
+// Live `rdbcompression` for the RDB file path. C reads the global
+// `server.rdb_compression` inside `rdbSaveRawString` on every record; the
+// `rdb_dump` (DUMP) path already takes it as a parameter, but the file path
+// (`ValueOps::rdb_save`) has no parameter, so it reads this flag instead. The
+// server syncs it from the live config when a save starts and on every
+// CONFIG SET; the default is on, like C. Unit tests that need a fixed value
+// set it explicitly (integration tests run in separate processes).
+static RDB_COMPRESSION: AtomicBool = AtomicBool::new(true);
+
+/// Records the live `rdbcompression` setting for subsequent RDB file encodes
+/// (see `RDB_COMPRESSION`). The server calls this at save start and after
+/// every CONFIG SET.
+pub fn set_rdb_compression(on: bool) {
+    RDB_COMPRESSION.store(on, Ordering::Relaxed);
+}
+
+/// The live `rdbcompression` setting for RDB file encodes: compress blobs
+/// above 20 bytes when set, like C's `rdbSaveRawString`.
+pub(crate) fn rdb_compression() -> bool {
+    RDB_COMPRESSION.load(Ordering::Relaxed)
 }
 
 // port of valkey-9.1.2 rdb.c:rdbSaveRawString (compression disabled)

@@ -192,6 +192,16 @@ impl Server {
         // the save starts, after the active-child check and before the fork, so a save that
         // is later killed or fails still counts)
         self.rdb_saves += 1;
+        // The RDB file encoder reads the live `rdbcompression` like C's
+        // `rdbSaveRawString` reads `server.rdb_compression` (C snapshots it
+        // by forking; here the flag is synced at save start and on every
+        // CONFIG SET, so a mid-save SET only affects later records — every
+        // record still decodes and the digest is unaffected).
+        keyspace::snapshot_stream::set_rdb_compression(
+            self.config
+                .get(b"rdbcompression".as_slice())
+                .is_none_or(|v| eq(v, b"yes")),
+        );
         let path = self.rdb_path();
         let mut counts = [(0, 0); DB_COUNT];
         let mut dbs = Vec::new();

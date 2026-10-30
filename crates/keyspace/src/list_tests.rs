@@ -189,15 +189,28 @@ fn rdb_body_of_a_quicklist_writes_compressed_nodes_from_their_lzf_form() {
         .unwrap();
     assert!(info.nodes >= 4 && info.compressed);
     let obj = db.object(b"l").unwrap();
+    // The file path honours the live `rdbcompression` like C's
+    // `rdbSaveObject`: with it off the raw end nodes stay raw, with it on
+    // they compress exactly like DUMP with compression on.
+    crate::snapshot_stream::set_rdb_compression(false);
+    let mut plain = Vec::new();
+    assert_eq!(obj.rdb_save(&mut plain), RDB_TYPE_LIST_QUICKLIST_2);
+    crate::snapshot_stream::set_rdb_compression(true);
     let mut body = Vec::new();
     assert_eq!(obj.rdb_save(&mut body), RDB_TYPE_LIST_QUICKLIST_2);
     // The interior nodes were saved as LZF blobs (0xC3), much smaller than the raw nodes.
     assert!(body.len() < 9 * 4000 / 2, "body {} bytes", body.len());
     assert!(body.contains(&0xc3));
-    // The dump form with compression on also shrinks the raw end nodes.
+    assert!(
+        plain.len() > body.len(),
+        "plain {} body {}",
+        plain.len(),
+        body.len()
+    );
+    // The dump form with compression on matches the file form with it on.
     let mut dump = Vec::new();
     obj.rdb_dump(&mut dump, true);
-    assert!(dump.len() < body.len());
+    assert_eq!(dump, body);
 }
 
 #[test]

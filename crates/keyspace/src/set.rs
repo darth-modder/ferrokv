@@ -17,7 +17,7 @@
 //!   calls it: SINTERSTORE/SDIFFSTORE/SUNIONSTORE results and SPOP case 3).
 
 use crate::entry::{Encoding, ObjType};
-use crate::snapshot_stream::{rdb_length, rdb_raw_string_dump};
+use crate::snapshot_stream::{rdb_compression, rdb_length, rdb_raw_string_dump};
 use crate::value::{OwnedObject, ValueOps, register_value_ops};
 use crate::{Db, ObjWrite, WrongType};
 use encodings::entry as ent;
@@ -299,8 +299,10 @@ unsafe impl ValueOps for SetIntsetOps {
         unsafe { ist::is_alloc_bytes(value.as_ptr()) }
     }
     unsafe fn rdb_save(&self, value: NonNull<u8>, out: &mut Vec<u8>) -> u8 {
-        // SAFETY: forwarded contract.
-        unsafe { self.rdb_dump(value, out, false) }
+        // SAFETY: forwarded contract. The file path honours the live
+        // `rdbcompression` like C's `rdbSaveObject` (unlike DUMP there is no
+        // per-call flag, so the live setting is read here).
+        unsafe { self.rdb_dump(value, out, rdb_compression()) }
     }
     unsafe fn rdb_dump(&self, value: NonNull<u8>, out: &mut Vec<u8>, compress: bool) -> u8 {
         // port of valkey-9.1.2 rdb.c:rdbSaveObject (OBJ_SET, intset): the
@@ -330,8 +332,8 @@ unsafe impl ValueOps for SetListpackOps {
         unsafe { lp::lp_alloc_bytes(value.as_ptr()) }
     }
     unsafe fn rdb_save(&self, value: NonNull<u8>, out: &mut Vec<u8>) -> u8 {
-        // SAFETY: forwarded contract.
-        unsafe { self.rdb_dump(value, out, false) }
+        // SAFETY: forwarded contract (live `rdbcompression`, as above).
+        unsafe { self.rdb_dump(value, out, rdb_compression()) }
     }
     unsafe fn rdb_dump(&self, value: NonNull<u8>, out: &mut Vec<u8>, compress: bool) -> u8 {
         // port of valkey-9.1.2 rdb.c:rdbSaveObject (OBJ_SET, listpack): the
@@ -400,8 +402,8 @@ unsafe impl ValueOps for SetHashtableOps {
         }
     }
     unsafe fn rdb_save(&self, value: NonNull<u8>, out: &mut Vec<u8>) -> u8 {
-        // SAFETY: forwarded contract.
-        unsafe { self.rdb_dump(value, out, false) }
+        // SAFETY: forwarded contract (live `rdbcompression`, as above).
+        unsafe { self.rdb_dump(value, out, rdb_compression()) }
     }
     unsafe fn rdb_dump(&self, value: NonNull<u8>, out: &mut Vec<u8>, compress: bool) -> u8 {
         // port of valkey-9.1.2 rdb.c:rdbSaveObject (OBJ_SET, hashtable):
