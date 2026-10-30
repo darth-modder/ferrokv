@@ -336,6 +336,14 @@ pub struct Db {
     /// this counter.
     #[cfg(any(test, feature = "test-hooks"))]
     volatile_scans: u64,
+    /// Test hook: counts O(1) early returns from `update_volatile_tracking`
+    /// (the key holds no live hashtable hash). The HIGH 1 regression test
+    /// asserts every string overwrite/DEL over a large index takes this path:
+    /// reintroducing the O(M) scan in place of the early return drops this
+    /// count and fails the test, even though such a scan would not bump
+    /// `volatile_scans` itself.
+    #[cfg(any(test, feature = "test-hooks"))]
+    volatile_early_returns: u64,
     epoch: u32,
     snapshot: Option<Snapshot>,
     #[cfg(feature = "snapshot-thread")]
@@ -375,6 +383,8 @@ impl Db {
             volatile_keys: Vec::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             volatile_scans: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            volatile_early_returns: 0,
             epoch: 0,
             snapshot: None,
             #[cfg(feature = "snapshot-thread")]
@@ -467,6 +477,10 @@ impl Db {
             // It is still a linear scan, so it bumps the scan counter: any
             // reintroduced hot-path scan must do the same, or the HIGH 1
             // regression test stays tautological.
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                self.volatile_early_returns += 1;
+            }
             if cfg!(debug_assertions) && self.volatile_keys.len() <= 1024 {
                 #[cfg(any(test, feature = "test-hooks"))]
                 {
@@ -516,6 +530,11 @@ impl Db {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn volatile_scan_count(&self) -> u64 {
         self.volatile_scans
+    }
+    /// Test hook: O(1) early returns from `update_volatile_tracking` so far.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn volatile_early_return_count(&self) -> u64 {
+        self.volatile_early_returns
     }
     /// Pushes `key` to the dense index and records the position in its table.
     ///

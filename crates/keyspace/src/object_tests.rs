@@ -859,6 +859,7 @@ fn string_ops_over_large_volatile_index_scan_nothing() {
     }
     assert_eq!(db.volatile_count(), n_hashes);
     let scans = db.volatile_scan_count();
+    let early = db.volatile_early_return_count();
     let n_ops: usize = if cfg!(miri) { 20 } else { 2_000 };
     for i in 0..n_ops {
         db.set(format!("s{i:06}").as_bytes(), b"v", None);
@@ -873,6 +874,15 @@ fn string_ops_over_large_volatile_index_scan_nothing() {
         db.volatile_scan_count(),
         scans,
         "string overwrites/DELs must not scan the volatile index"
+    );
+    // Every overwrite and DEL takes the O(1) early return (fresh SETs never
+    // consult the index: there is nothing to untrack). A reintroduced O(M)
+    // scan in place of the early return drops this count even though it would
+    // not bump the scan counter on a large index, so this fails first.
+    assert_eq!(
+        db.volatile_early_return_count() - early,
+        2 * n_ops as u64,
+        "every string overwrite/DEL must take the O(1) early return"
     );
     assert_eq!(db.volatile_count(), n_hashes);
 }
