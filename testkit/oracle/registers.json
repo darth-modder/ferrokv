@@ -13,13 +13,13 @@
     "replay": {}
   },
   "timing_flaky": {
-    "_why": "Second-granularity clock races (an idle or expire time that crosses a second between the two servers) show up as single hits, and each leaves a MINIMIZATION_FAILURE because the diff does not reproduce. Seen at 2354670: OBJECT IDLETIME 1, EXPIRETIME 1, CLIENT LIST 1, PEXPIRETIME 1, MINIMIZATION_FAILURE 2-3. Tolerated only for these names, per-bucket and in total.",
-    "names": ["PEXPIRETIME", "EXPIRETIME", "OBJECT IDLETIME", "CLIENT LIST", "TTL", "PTTL", "MINIMIZATION_FAILURE"],
+    "_why": "Second-granularity clock races (an idle or expire time that crosses a second between the two servers) show up as single hits, and each leaves a MINIMIZATION_FAILURE because the diff does not reproduce. Seen at 2354670: OBJECT IDLETIME 1, EXPIRETIME 1, CLIENT LIST 1, PEXPIRETIME 1, MINIMIZATION_FAILURE 2-3. P1-3a fix1 adds PEXPIREAT: an expire time crossing a millisecond between the two servers (PEXPIREAT key <seed_now+60s> LT/GT evaluated against a SETEX/PEXPIRE-derived expiry sampled ms apart on each server; p1-3a fix1 report has the sequence and the C-equivalence proof, minimizer: no stable A/A-clean reproduction). Tolerated only for these names, per-bucket and in total.",
+    "names": ["PEXPIRETIME", "EXPIRETIME", "OBJECT IDLETIME", "CLIENT LIST", "TTL", "PTTL", "MINIMIZATION_FAILURE", "PEXPIREAT"],
     "per_bucket_max": 3,
     "total_max": 8
   },
   "exemptions": ["CLIENT_LIST_volatile", "TIME_clock", "INFO_volatile", "RANDOMKEY_choice", "KEYS_order", "SCAN_page", "HSCAN_page"],
   "identity": ["server.executable", "server.ferrokv_version", "server.gcc_version", "server.redis_build_id", "server.redis_git_sha1", "server.rustc_version", "server.server_name", "server.redis_git_dirty", "memory.mem_allocator"],
   "expected_stubs": ["COMMAND DOCS", "COMMAND INFO", "COMMAND", "COMMAND COUNT", "FUNCTION LIST"],
-  "p1_deferred": ["MEMORY USAGE:set", "MEMORY USAGE:hash", "MEMORY USAGE:zset", "MEMORY USAGE:stream", "DUMP:set", "DUMP:hash", "DUMP:zset", "DUMP:stream", "OBJECT ENCODING:set", "OBJECT ENCODING:zset", "OBJECT ENCODING:stream"]
+  "p1_deferred": ["MEMORY USAGE:hash", "MEMORY USAGE:zset", "MEMORY USAGE:stream", "DUMP:hash", "DUMP:zset", "DUMP:stream", "OBJECT ENCODING:zset", "OBJECT ENCODING:stream"]
 }
