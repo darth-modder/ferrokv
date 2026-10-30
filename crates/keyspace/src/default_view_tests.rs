@@ -221,8 +221,23 @@ fn miri_two_thread_executor_mutates_while_writer_streams_view() {
     let buffer0 = category_bytes(Category::SnapshotBuffer);
     let totals0 = qlist::orphan_totals();
     let mut db = Db::new();
+    // Deterministic incompressible filler: the RDB file path compresses
+    // packed blobs when `rdbcompression` is on (like C), so a repetitive
+    // fixture would shrink below `clone_max` and the view-path assertion
+    // would be vacuous. xorshift64* by index is incompressible yet
+    // reproducible.
     let items: Vec<Vec<u8>> = (0..count)
-        .map(|i| vec![b'a' + (i % 20) as u8; elem])
+        .map(|i| {
+            let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5C9);
+            (0..elem)
+                .map(|_| {
+                    x ^= x >> 12;
+                    x ^= x << 25;
+                    x ^= x >> 27;
+                    x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_be_bytes()[0]
+                })
+                .collect()
+        })
         .collect();
     push_all(&mut db, b"big", &items, End::Tail);
     drop(items);
@@ -1128,7 +1143,22 @@ fn lazyfree_unlink_large_list_while_writer_holds_view() {
     let totals0 = qlist::orphan_totals();
     let freed0 = crate::lazyfree::freed();
     let mut db = Db::new();
-    let items: Vec<Vec<u8>> = (0..nodes).map(|i| vec![(i % 251) as u8; elem]).collect();
+    // Deterministic incompressible filler (see above): a repetitive fixture
+    // would shrink below `clone_max` once the file path compresses, and the
+    // view-path assertion would be vacuous.
+    let items: Vec<Vec<u8>> = (0..nodes)
+        .map(|i| {
+            let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5C9);
+            (0..elem)
+                .map(|_| {
+                    x ^= x >> 12;
+                    x ^= x << 25;
+                    x ^= x >> 27;
+                    x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_be_bytes()[0]
+                })
+                .collect()
+        })
+        .collect();
     push_all(&mut db, b"big", &items, End::Tail);
     drop(items);
     assert_eq!(db.encoding(b"big"), Some(Encoding::Quicklist));
