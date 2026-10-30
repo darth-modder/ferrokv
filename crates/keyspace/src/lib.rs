@@ -1397,16 +1397,9 @@ impl Db {
     /// (DEL/overwrite/`swap_entry`) must forget its table, so after one the count
     /// drops; anything left here at snapshot end is unfrozen, which is a
     /// use-after-free when the table already died with its retired entry.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "snapshot-thread"))]
     pub(crate) fn frozen_table_count(&self) -> usize {
-        #[cfg(feature = "snapshot-thread")]
-        {
-            self.frozen_tables.len()
-        }
-        #[cfg(not(feature = "snapshot-thread"))]
-        {
-            0
-        }
+        self.frozen_tables.len()
     }
 
     /// Reads a value object without writing it. Under a snapshot an unvisited value is
