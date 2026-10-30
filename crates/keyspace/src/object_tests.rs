@@ -927,13 +927,15 @@ fn volatile_index_follows_rename_move_copy_swapdb_flush() {
     // The two `take_object` calls above leave detached shells whose
     // `remove_entry` hits the O(1) early return; over this small index (the
     // <=1024 gate holds) debug builds run the leak-check scan there, which
-    // the counter counts. Nothing else above may scan.
+    // uses its own counter, never the hot-path scan counter. Nothing above
+    // may scan the hot path.
     let leak_checks = if cfg!(debug_assertions) { 2 } else { 0 };
-    assert_eq!(
-        store.db(0).unwrap().volatile_scan_count(),
-        scans + leak_checks
-    );
+    assert_eq!(store.db(0).unwrap().volatile_scan_count(), scans);
     assert_eq!(store.db(1).unwrap().volatile_scan_count(), scans_db1);
+    assert_eq!(
+        store.db(0).unwrap().volatile_debug_check_count(),
+        leak_checks
+    );
     // SWAPDB 0 1 moves the counts with the DBs.
     assert!(store.swap_dbs(0, 1));
     assert_eq!(store.db(0).unwrap().volatile_count(), 1);

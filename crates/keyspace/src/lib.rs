@@ -344,6 +344,14 @@ pub struct Db {
     /// `volatile_scans` itself.
     #[cfg(any(test, feature = "test-hooks"))]
     volatile_early_returns: u64,
+    /// Test hook: counts the debug-only leak-check scans in
+    /// `update_volatile_tracking` (the `<= 1024 keys` path). These run only
+    /// under `debug_assertions` on small indexes and are not hot-path scans,
+    /// so they use this counter instead of `volatile_scans`: sharing one
+    /// counter made the HIGH 1 regression test fail under Miri, where the
+    /// index is scaled down into the gated range.
+    #[cfg(any(test, feature = "test-hooks"))]
+    volatile_debug_checks: u64,
     /// Test hook: live lazy set-membership probes (`Db::set_is_member`) so
     /// far. The P1-3a MEDIUM 8 regression test asserts SINTER/SINTERCARD
     /// probe the other inputs instead of materialising them: reintroducing
@@ -391,6 +399,8 @@ impl Db {
             volatile_scans: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             volatile_early_returns: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            volatile_debug_checks: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             set_probe_count: 0,
             epoch: 0,
@@ -482,9 +492,11 @@ impl Db {
             // Gone, string, listpack, non-hash, or a detached shell: O(1)
             // return. Debug-only leak check (size-gated like
             // `debug_check_expires`, so the large-index test stays fast).
-            // It is still a linear scan, so it bumps the scan counter: any
-            // reintroduced hot-path scan must do the same, or the HIGH 1
-            // regression test stays tautological.
+            // It is still a linear scan, so it uses its own counter
+            // (`volatile_debug_checks`): sharing `volatile_scans` would make
+            // the HIGH 1 regression test fail under Miri, where the index is
+            // scaled into the gated range. A reintroduced hot-path scan must
+            // bump `volatile_scans` itself, which this check never touches.
             #[cfg(any(test, feature = "test-hooks"))]
             {
                 self.volatile_early_returns += 1;
@@ -492,7 +504,7 @@ impl Db {
             if cfg!(debug_assertions) && self.volatile_keys.len() <= 1024 {
                 #[cfg(any(test, feature = "test-hooks"))]
                 {
-                    self.volatile_scans += 1;
+                    self.volatile_debug_checks += 1;
                 }
                 debug_assert!(
                     self.volatile_keys.iter().all(|k| k.as_bytes() != key),
@@ -543,6 +555,11 @@ impl Db {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn volatile_early_return_count(&self) -> u64 {
         self.volatile_early_returns
+    }
+    /// Test hook: debug-only leak-check scans so far (not hot-path scans).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn volatile_debug_check_count(&self) -> u64 {
+        self.volatile_debug_checks
     }
     /// Pushes `key` to the dense index and records the position in its table.
     ///
