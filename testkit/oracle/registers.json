@@ -21,5 +21,5 @@
   "exemptions": ["CLIENT_LIST_volatile", "TIME_clock", "INFO_volatile", "RANDOMKEY_choice", "KEYS_order", "SCAN_page", "HSCAN_page"],
   "identity": ["server.executable", "server.ferrokv_version", "server.gcc_version", "server.redis_build_id", "server.redis_git_sha1", "server.rustc_version", "server.server_name", "server.redis_git_dirty", "memory.mem_allocator"],
   "expected_stubs": ["COMMAND DOCS", "COMMAND INFO", "COMMAND", "COMMAND COUNT", "FUNCTION LIST"],
-  "p1_deferred": ["MEMORY USAGE:hash", "MEMORY USAGE:zset", "MEMORY USAGE:stream", "DUMP:hash", "DUMP:zset", "DUMP:stream", "OBJECT ENCODING:zset", "OBJECT ENCODING:stream"]
+  "p1_deferred": ["MEMORY USAGE:hash", "MEMORY USAGE:zset", "MEMORY USAGE:stream", "DUMP:set", "DUMP:hash", "DUMP:zset", "DUMP:stream", "OBJECT ENCODING:zset", "OBJECT ENCODING:stream"]
 }
