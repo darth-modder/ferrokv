@@ -698,6 +698,18 @@ impl Server {
                     self.signal_modified_key(db, dstkey);
                     self.notify_keyspace_event(notify::DEL, dstkey, db);
                     self.rdb_changes_since_last_save += 1;
+                    // Port of valkey-9.1.2 t_set.c:sinterGenericCommand: C's
+                    // `server.dirty++` propagates the original command, so
+                    // replicas/AOF delete the destination too.
+                    let dst = dstkey.to_vec();
+                    let keys = keys.to_vec();
+                    self.propagate_uncounted(move || {
+                        let mut argv = Vec::with_capacity(keys.len() + 2);
+                        argv.push(b"SINTERSTORE".to_vec());
+                        argv.push(dst);
+                        argv.extend(keys);
+                        argv
+                    });
                 }
                 return integer(0);
             } else if cardinality_only {
@@ -782,6 +794,17 @@ impl Server {
                 self.rdb_changes_since_last_save += 1;
                 self.signal_modified_key(db, dstkey);
                 self.notify_keyspace_event(notify::DEL, dstkey, db);
+                // As above: the delete dirtied the key, so the original
+                // SINTERSTORE propagates (replicas/AOF drop the destination).
+                let dst = dstkey.to_vec();
+                let keys = keys.to_vec();
+                self.propagate_uncounted(move || {
+                    let mut argv = Vec::with_capacity(keys.len() + 2);
+                    argv.push(b"SINTERSTORE".to_vec());
+                    argv.push(dst);
+                    argv.extend(keys);
+                    argv
+                });
             }
             return integer(0);
         }
@@ -1016,6 +1039,19 @@ impl Server {
                 self.rdb_changes_since_last_save += 1;
                 self.signal_modified_key(db, dstkey);
                 self.notify_keyspace_event(notify::DEL, dstkey, db);
+                // As in `sinter_generic`: the delete dirtied the key, so the
+                // original STORE command propagates (replicas/AOF drop dst).
+                let dst = dstkey.to_vec();
+                let keys = keys.to_vec();
+                let verb: &[u8] = if op_diff { b"SDIFFSTORE" } else { b"SUNIONSTORE" };
+                let verb = verb.to_vec();
+                self.propagate_uncounted(move || {
+                    let mut argv = Vec::with_capacity(keys.len() + 2);
+                    argv.push(verb);
+                    argv.push(dst);
+                    argv.extend(keys);
+                    argv
+                });
             }
             return integer(0);
         }
@@ -1550,6 +1586,100 @@ mod tests {
         s.store.db(0).unwrap().set(b"str", b"v", None);
         assert_eq!(run(&mut s, &mut c, &[b"SINTER", b"a", b"str"]), wrong());
         assert_eq!(run(&mut s, &mut c, &[b"SUNION", b"str"]), wrong());
+    }
+
+    #[test]
+    fn empty_stores_propagate_the_original_command() {
+        let mut s = Server::new();
+        let mut c = client();
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"a", b"1", b"2"]),
+            b":2\r\n"
+        );
+        assert_eq!(sadd(&mut s, &mut c, &[b"SADD", b"b", b"3"]), b":1\r\n");
+        // Each empty-result STORE below must propagate its original argv (like
+        // C's dirty-moved `call()`), so replicas/AOF delete the destination.
+        // SINTERSTORE with a missing input.
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"d1", b"x"]),
+            b":1\r\n"
+        );
+        s.propagated.clear();
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SINTERSTORE", b"d1", b"a", b"nope"]),
+            b":0\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"EXISTS", b"d1"]), b":0\r\n");
+        assert_eq!(
+            s.propagated.last().unwrap(),
+            &vec![b"SINTERSTORE".to_vec(), b"d1".to_vec(), b"a".to_vec(), b"nope".to_vec()]
+        );
+        // SINTERSTORE with an empty (disjoint) result.
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"d2", b"x"]),
+            b":1\r\n"
+        );
+        s.propagated.clear();
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SINTERSTORE", b"d2", b"a", b"b"]),
+            b":0\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"EXISTS", b"d2"]), b":0\r\n");
+        assert_eq!(
+            s.propagated.last().unwrap(),
+            &vec![b"SINTERSTORE".to_vec(), b"d2".to_vec(), b"a".to_vec(), b"b".to_vec()]
+        );
+        // SUNIONSTORE over missing inputs.
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"d3", b"x"]),
+            b":1\r\n"
+        );
+        s.propagated.clear();
+        assert_eq!(
+            run(
+                &mut s,
+                &mut c,
+                &[b"SUNIONSTORE", b"d3", b"nope1", b"nope2"]
+            ),
+            b":0\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"EXISTS", b"d3"]), b":0\r\n");
+        assert_eq!(
+            s.propagated.last().unwrap(),
+            &vec![
+                b"SUNIONSTORE".to_vec(),
+                b"d3".to_vec(),
+                b"nope1".to_vec(),
+                b"nope2".to_vec()
+            ]
+        );
+        // SDIFFSTORE with an empty result (first key missing).
+        assert_eq!(
+            sadd(&mut s, &mut c, &[b"SADD", b"d4", b"x"]),
+            b":1\r\n"
+        );
+        s.propagated.clear();
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SDIFFSTORE", b"d4", b"nope", b"a"]),
+            b":0\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"EXISTS", b"d4"]), b":0\r\n");
+        assert_eq!(
+            s.propagated.last().unwrap(),
+            &vec![
+                b"SDIFFSTORE".to_vec(),
+                b"d4".to_vec(),
+                b"nope".to_vec(),
+                b"a".to_vec()
+            ]
+        );
+        // No destination to delete, no propagation: the key never existed.
+        s.propagated.clear();
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SINTERSTORE", b"fresh", b"a", b"nope"]),
+            b":0\r\n"
+        );
+        assert!(s.propagated.is_empty(), "{:?}", s.propagated);
     }
 
     #[test]
