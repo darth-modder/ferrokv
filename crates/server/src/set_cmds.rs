@@ -502,6 +502,17 @@ impl Server {
         // uniform loop of single pops is observationally identical (random
         // reply order, identical SREM batches) without the encoding-specific
         // traversals.
+        //
+        // CASE 3 (`remaining * 5 <= count`, C's `SPOP_MOVE_STRATEGY_MUL`):
+        // most of the set goes. C moves the `remaining` survivors into a
+        // fresh set (listpack, or intset when the source is an intset),
+        // replies the rest and installs the fresh set as the value
+        // (`dbReplaceValue`, keeping the TTL). A hashtable source converts
+        // back down, exactly as C's rebuild does.
+        let remaining = size as u64 - count;
+        if remaining.wrapping_mul(5) <= count {
+            return self.set_pop_rebuild(db, &a[1], remaining as usize, count as usize);
+        }
         let mut out = Vec::new();
         array_header(&mut out, count as usize);
         let mut batch: Vec<Vec<u8>> = Vec::with_capacity(1024);
@@ -539,6 +550,97 @@ impl Server {
         // `preventCommandPropagation` (the original SPOP never propagates) and
         // `signalModifiedKey`.
         self.signal_modified_key(db, &a[1]);
+        out
+    }
+
+    // port of valkey-9.1.2 t_set.c:spopWithCountCommand (CASE 3: `remaining * 5
+    // <= count`): most of the set goes. The `remaining` survivors move into a
+    // fresh set (listpack, or intset when the source is an intset, like C's
+    // `newset`), the rest is replied, and the fresh set is installed as the
+    // value (`dbReplaceValue`: the TTL survives the swap). Every path here
+    // notifies `spop` and moves dirty by the popped count in the caller.
+    fn set_pop_rebuild(&mut self, db: u32, key: &[u8], remaining: usize, count: usize) -> Vec<u8> {
+        let enc = match self.set_read(db, key, false, false, |s| s.encoding()) {
+            Err(()) => return wrong(),
+            Ok(None) => return b"*0\r\n".to_vec(),
+            Ok(Some(enc)) => enc,
+        };
+        let expire = self.store.db(db).unwrap().expire(key);
+        // Random draws move the survivors out of the old set.
+        let mut survivors: Vec<Vec<u8>> = Vec::with_capacity(remaining);
+        for _ in 0..remaining {
+            match self.set_write(db, key, |w| w.pop_random()) {
+                Err(()) => return wrong(),
+                Ok(None) | Ok(Some(None)) => break,
+                Ok(Some(Some(ele))) => survivors.push(ele),
+            }
+        }
+        // The rest is the reply (C iterates the old set; storage order here).
+        // It propagates as SREM batches, exactly like cases 1 and 2.
+        let rest = match self.set_read(db, key, false, false, |s| s.members()) {
+            Err(()) => return wrong(),
+            Ok(None) => Vec::new(),
+            Ok(Some(members)) => members,
+        };
+        debug_assert_eq!(rest.len(), count);
+        let mut out = Vec::new();
+        array_header(&mut out, rest.len());
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(1024);
+        for m in &rest {
+            bulk_into(&mut out, m);
+            batch.push(m.clone());
+            if batch.len() == 1024 {
+                let key = key.to_vec();
+                let members = std::mem::replace(&mut batch, Vec::with_capacity(1024));
+                self.propagate_uncounted(move || {
+                    let mut argv = Vec::with_capacity(members.len() + 2);
+                    argv.push(b"SREM".to_vec());
+                    argv.push(key);
+                    argv.extend(members);
+                    argv
+                });
+            }
+        }
+        if !batch.is_empty() {
+            let key = key.to_vec();
+            self.propagate_uncounted(move || {
+                let mut argv = Vec::with_capacity(batch.len() + 2);
+                argv.push(b"SREM".to_vec());
+                argv.push(key);
+                argv.extend(batch);
+                argv
+            });
+        }
+        // Install the survivors as a fresh set; the TTL survives the swap.
+        let fresh = if enc == keyspace::Encoding::Intset {
+            keyspace::set::new_intset_set()
+        } else {
+            keyspace::set::new_listpack_set()
+        };
+        let allow_async = self.lazyfree_enabled(b"lazyfree-lazy-server-del");
+        self.db_delete(db, key, allow_async);
+        self.store.db(db).unwrap().set_owned_object(key, fresh, expire);
+        if self
+            .set_write(db, key, |w| {
+                for m in &survivors {
+                    match string2ll(m) {
+                        Some(v) if enc == keyspace::Encoding::Intset => {
+                            w.add_int(v);
+                        }
+                        _ => {
+                            w.add(m);
+                        }
+                    }
+                }
+            })
+            .is_err()
+        {
+            return wrong();
+        }
+        // port of valkey-9.1.2 t_set.c:spopWithCountCommand (tail):
+        // `preventCommandPropagation` (the original SPOP never propagates) and
+        // `signalModifiedKey`.
+        self.signal_modified_key(db, key);
         out
     }
 
@@ -1468,6 +1570,61 @@ mod tests {
         assert_eq!(
             run(&mut s, &mut c, &[b"SPOP", b"p", b"nan"]),
             err(b"ERR value is not an integer or out of range")
+        );
+    }
+
+    #[test]
+    fn spop_count_case_3_rebuilds_and_converts_down() {
+        let mut s = Server::new();
+        let mut c = client();
+        // 200 short string members force a hashtable encoding. SPOP 180
+        // leaves 20 survivors (`20 * 5 <= 180`): C's case 3 rebuilds them
+        // into a fresh listpack, keeping the TTL.
+        for i in 0..200 {
+            let m = format!("m{i:03}");
+            assert_eq!(
+                run(&mut s, &mut c, &[b"SADD", b"h", m.as_bytes()]),
+                b":1\r\n"
+            );
+        }
+        assert_eq!(
+            run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"h"]),
+            b"$9\r\nhashtable\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"EXPIRE", b"h", b"100"]), b":1\r\n");
+        s.propagated.clear();
+        let out = run(&mut s, &mut c, &[b"SPOP", b"h", b"180"]);
+        assert!(out.starts_with(b"*180\r\n"), "{out:?}");
+        assert_eq!(run(&mut s, &mut c, &[b"SCARD", b"h"]), b":20\r\n");
+        // The survivors converted back down, exactly like C's rebuild.
+        assert_eq!(
+            run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"h"]),
+            b"$8\r\nlistpack\r\n"
+        );
+        // The TTL survives the swap (`dbReplaceValue` keeps the entry).
+        assert_eq!(run(&mut s, &mut c, &[b"TTL", b"h"]), b":100\r\n");
+        // The popped members propagate as SREMs, never as SPOP.
+        assert!(s.propagated.iter().all(|p| p[0] == b"SREM"));
+        assert_eq!(
+            s.propagated.iter().map(|p| p.len() - 2).sum::<usize>(),
+            180
+        );
+        // An intset source rebuilds into an intset.
+        let mut args = vec![b"SADD".as_slice(), b"i"];
+        let owned: Vec<Vec<u8>> = (1..=200).map(|i| i.to_string().into_bytes()).collect();
+        let refs: Vec<&[u8]> = owned.iter().map(|v| v.as_slice()).collect();
+        args.extend(refs);
+        assert_eq!(sadd(&mut s, &mut c, &args), b":200\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"i"]),
+            b"$6\r\nintset\r\n"
+        );
+        let out = run(&mut s, &mut c, &[b"SPOP", b"i", b"190"]);
+        assert!(out.starts_with(b"*190\r\n"), "{out:?}");
+        assert_eq!(run(&mut s, &mut c, &[b"SCARD", b"i"]), b":10\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"i"]),
+            b"$6\r\nintset\r\n"
         );
     }
 
