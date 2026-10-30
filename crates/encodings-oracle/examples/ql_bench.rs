@@ -36,3 +36,8 @@ fn main() {
         println!("fill {fill} depth {depth}: push {bp:.1} ns/op, pop {bq:.1} ns/op");
     }
 }
+
+// Size-class allocators: the quicklist queries the block's size class, so AccountedAllocator
+// must be the global allocator.
+#[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+alloc_acct::install_global_allocator!();

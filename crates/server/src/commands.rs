@@ -1,6 +1,6 @@
 // Copyright (c) 2006-2020, Redis Ltd. All rights reserved.
 // Copyright (c) 2024-present, Valkey contributors. All rights reserved.
-use super::config::{NOTIFY_GENERIC, NOTIFY_STRING};
+use super::config::{NOTIFY_GENERIC, NOTIFY_NEW, NOTIFY_STRING};
 use super::*;
 
 // port of valkey-9.1.2 object.c:objectComputeSize (strings)
@@ -2480,6 +2480,9 @@ impl Server {
             self.signal_key_as_ready(dest, &a[2]);
             self.propagation_db = db;
             self.signal_modified_key(dest, &a[2]);
+            // port of valkey-9.1.2 db.c:copyCommand via `dbAdd`: the new key
+            // fires `new` even on REPLACE (the old value was deleted first).
+            self.notify_keyspace_event((NOTIFY_NEW, "new"), &a[2], dest);
             self.notify_keyspace_event((NOTIFY_GENERIC, "copy_to"), &a[2], dest);
             self.propagate_with(|| a.to_vec());
             return integer(1);
@@ -2494,6 +2497,8 @@ impl Server {
         self.propagation_db = db;
         // port of valkey-9.1.2 db.c:copyCommand
         self.signal_modified_key(dest, &a[2]);
+        // As above: `dbAdd` fires `new` even on REPLACE.
+        self.notify_keyspace_event((NOTIFY_NEW, "new"), &a[2], dest);
         self.notify_keyspace_event((NOTIFY_GENERIC, "copy_to"), &a[2], dest);
         self.propagate_with(|| a.to_vec());
         integer(1)
@@ -5129,6 +5134,64 @@ mod lazy_expiry_tests {
         assert_eq!(
             server.propagated.last().unwrap(),
             &args(&[b"COPY", b"src", b"dst", b"DB", b"5", b"REPLACE"])
+        );
+    }
+
+    #[test]
+    fn copy_fires_new_like_dbadd_even_on_replace() {
+        // port of valkey-9.1.2 db.c:copyCommand via `dbAddInternal`: the new
+        // key fires `new` (before `copy_to`), even on REPLACE where the old
+        // value was deleted first.
+        let mut server = Server::new();
+        server.capture_published = true;
+        let set = |server: &mut Server, parts: &[&[u8]]| {
+            let mut all = vec![b"CONFIG".to_vec(), b"SET".to_vec()];
+            all.extend(parts.iter().map(|p| p.to_vec()));
+            server.config(&all)
+        };
+        assert_eq!(
+            set(&mut server, &[b"notify-keyspace-events", b"KEg$lshzxetn"]),
+            simple(b"OK")
+        );
+        server.store.db(0).unwrap().set(b"str", b"v", None);
+        server.store.db(0).unwrap().set_owned_object(
+            b"obj",
+            keyspace::set::new_hashtable_set(0),
+            None,
+        );
+        assert_eq!(
+            server.copy(0, &args(&[b"COPY", b"str", b"fresh"])),
+            integer(1)
+        );
+        assert_eq!(
+            server.copy(0, &args(&[b"COPY", b"obj", b"dst"])),
+            integer(1)
+        );
+        assert_eq!(
+            server.copy(0, &args(&[b"COPY", b"str", b"dst", b"REPLACE"])),
+            integer(1)
+        );
+        let events: Vec<(&[u8], &[u8])> = server
+            .published
+            .iter()
+            .map(|(c, m)| (c.as_slice(), m.as_slice()))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (b"__keyspace@0__:fresh".as_slice(), b"new".as_slice()),
+                (b"__keyevent@0__:new".as_slice(), b"fresh".as_slice()),
+                (b"__keyspace@0__:fresh".as_slice(), b"copy_to".as_slice()),
+                (b"__keyevent@0__:copy_to".as_slice(), b"fresh".as_slice()),
+                (b"__keyspace@0__:dst".as_slice(), b"new".as_slice()),
+                (b"__keyevent@0__:new".as_slice(), b"dst".as_slice()),
+                (b"__keyspace@0__:dst".as_slice(), b"copy_to".as_slice()),
+                (b"__keyevent@0__:copy_to".as_slice(), b"dst".as_slice()),
+                (b"__keyspace@0__:dst".as_slice(), b"new".as_slice()),
+                (b"__keyevent@0__:new".as_slice(), b"dst".as_slice()),
+                (b"__keyspace@0__:dst".as_slice(), b"copy_to".as_slice()),
+                (b"__keyevent@0__:copy_to".as_slice(), b"dst".as_slice()),
+            ]
         );
     }
 

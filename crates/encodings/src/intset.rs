@@ -445,11 +445,13 @@ pub unsafe fn is_remove(mut is: *mut u8, value: i64, success: &mut i32) -> *mut 
                     set_length(is, len - 1);
                 }
                 // On OOM `is` is null and the old block (still length `len`)
-                // is live, but it is not a valid set anymore: the tail was
-                // already moved, so the last slot duplicates its predecessor
-                // while the length still covers it. C fails the same way
-                // (realloc failure keeps the moved old block); callers only
-                // propagate the failure, never reuse the block.
+                // is live, but it is not a valid set anymore: when the removed
+                // slot was not the last one the tail was already moved, so the
+                // last slot duplicates its predecessor while the length still
+                // covers it (removing the last slot moves nothing, but the
+                // length is equally stale). C fails the same way (realloc
+                // failure keeps the moved old block); callers only propagate
+                // the failure, never reuse the block.
                 return is;
             }
         }

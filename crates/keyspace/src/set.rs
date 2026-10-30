@@ -46,6 +46,14 @@ pub fn set_max_intset_entries(n: i64) {
     SET_MAX_INTSET_ENTRIES.store(n, Ordering::Relaxed);
 }
 pub fn max_intset_entries() -> usize {
+    // P1-3a fix2: tests retune the thresholds per-thread (see `Thresholds`
+    // below) instead of mutating the process globals, so tests that run
+    // concurrently in one `cargo test` process can never observe each other's
+    // values. The override costs nothing in production (compiled out).
+    #[cfg(test)]
+    if let Some((intset, _, _)) = TEST_THRESHOLDS.with(|c| c.get()) {
+        return intset;
+    }
     SET_MAX_INTSET_ENTRIES.load(Ordering::Relaxed).max(0) as usize
 }
 /// `server.set_max_listpack_entries`.
@@ -53,6 +61,10 @@ pub fn set_max_listpack_entries(n: i64) {
     SET_MAX_LISTPACK_ENTRIES.store(n, Ordering::Relaxed);
 }
 pub fn max_listpack_entries() -> usize {
+    #[cfg(test)]
+    if let Some((_, entries, _)) = TEST_THRESHOLDS.with(|c| c.get()) {
+        return entries;
+    }
     SET_MAX_LISTPACK_ENTRIES.load(Ordering::Relaxed).max(0) as usize
 }
 /// `server.set_max_listpack_value`.
@@ -60,7 +72,20 @@ pub fn set_max_listpack_value(n: i64) {
     SET_MAX_LISTPACK_VALUE.store(n, Ordering::Relaxed);
 }
 pub fn max_listpack_value() -> usize {
+    #[cfg(test)]
+    if let Some((_, _, value)) = TEST_THRESHOLDS.with(|c| c.get()) {
+        return value;
+    }
     SET_MAX_LISTPACK_VALUE.load(Ordering::Relaxed).max(0) as usize
+}
+
+#[cfg(test)]
+thread_local! {
+    // Per-test set thresholds: a thread-local override read by the `max_*`
+    // getters above (test builds only). `Thresholds::set` installs it instead
+    // of touching the process globals, so no test can race another.
+    static TEST_THRESHOLDS: std::cell::Cell<Option<(usize, usize, usize)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 // port of valkey-9.1.2 t_set.c:intsetMaxEntries
@@ -2083,45 +2108,33 @@ impl Drop for SetBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     fn empty_db() -> Db {
         Db::new()
     }
 
-    /// Serialises tests that retune the set thresholds (process-global, like
-    /// `list_tests::Config`) and restores them on drop.
+    /// Installs per-test set thresholds (intset entries, listpack entries,
+    /// listpack value) for the calling thread only, restoring the previous
+    /// override on drop. Unlike mutating the process globals under a mutex,
+    /// this cannot race with other tests in a single-process `cargo test`
+    /// run: threads that never install an override keep reading the globals.
     struct Thresholds {
-        _guard: std::sync::MutexGuard<'static, ()>,
-        saved_value: usize,
-        saved_entries: usize,
-        saved_intset: usize,
+        saved: Option<(usize, usize, usize)>,
     }
-    static THRESHOLDS: Mutex<()> = Mutex::new(());
     impl Thresholds {
         fn set(value: i64, entries: i64, intset: i64) -> Self {
-            let guard = THRESHOLDS.lock().unwrap_or_else(|e| e.into_inner());
-            let saved = (
-                max_listpack_value(),
-                max_listpack_entries(),
-                max_intset_entries(),
+            let next = (
+                intset.max(0) as usize,
+                entries.max(0) as usize,
+                value.max(0) as usize,
             );
-            set_max_listpack_value(value);
-            set_max_listpack_entries(entries);
-            set_max_intset_entries(intset);
-            Self {
-                _guard: guard,
-                saved_value: saved.0,
-                saved_entries: saved.1,
-                saved_intset: saved.2,
-            }
+            let saved = TEST_THRESHOLDS.with(|c| c.replace(Some(next)));
+            Self { saved }
         }
     }
     impl Drop for Thresholds {
         fn drop(&mut self) {
-            set_max_listpack_value(self.saved_value as i64);
-            set_max_listpack_entries(self.saved_entries as i64);
-            set_max_intset_entries(self.saved_intset as i64);
+            TEST_THRESHOLDS.with(|c| c.set(self.saved));
         }
     }
 

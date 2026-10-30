@@ -2054,6 +2054,188 @@ fn miri_two_thread_set_reader_vs_executor_delete() {
     drop(db);
     let _ = std::fs::remove_file(&dump_path);
 }
+
+/// P1-3a fix2 (DeepSeek §2 caveat): the set retire paths beyond DEL. Five
+/// hashtable sets are frozen by reads under one thread snapshot; each retire
+/// path below must drop the dead table from the freeze set (or keep a live
+/// table tracked), or the snapshot end unfreezes freed memory (Miri:
+/// heap-use-after-free). The deterministic part asserts the freeze count after
+/// every step on every build:
+/// overwrite (`set_owned_object` → `remove_entry`), `take_object`'s clone
+/// branch (frozen → clone + `remove_entry`) and move branch (visited → detach,
+/// releasing the read freeze first), the small-clone path
+/// (`clone_into_new_entry` → `swap_entry`), and the expire shell rebuild
+/// (`set_object_expire` retires only the detached shell: the table moves live
+/// into the new shell). The small set is a hand-built empty hashtable table
+/// with a few members (a few hundred bytes, far below the 4096 clone_max on
+/// every build), so its write must take the clone path, never the record one.
+#[test]
+fn miri_two_thread_set_reader_vs_executor_retire_paths() {
+    use crate::set::SetLookup;
+    let _cfg = Config::set(-2, 1);
+    // `handle.wait` drains a failed writer (`drain_remaining`), which hands queued
+    // views/buffers to the bio thread; join it at test end so Miri sees no live thread.
+    let _bio = crate::lazyfree::BioGuard::new();
+    // Above `set-max-listpack-entries` (128) even under Miri, so the big sets
+    // are hashtable and reads freeze real tables.
+    let nmembers: usize = if cfg!(miri) { 600 } else { 3000 };
+    let mut db = Db::new();
+    let members: Vec<Vec<u8>> = (0..nmembers)
+        .map(|i| format!("m{i:05}x").into_bytes())
+        .collect();
+    for key in [b"k_over".as_slice(), b"k_take", b"k_move", b"k_shell"] {
+        let mut w = db.set_create_for_add(key, &members[0], nmembers);
+        for m in members.iter() {
+            w.add(m);
+        }
+    }
+    db.set_owned_object(b"ksmall", crate::set::new_hashtable_set(0), None);
+    {
+        let mut w = db.set_write(b"ksmall").unwrap().unwrap();
+        for m in [b"a".as_slice(), b"b", b"c"] {
+            assert!(w.add(m));
+        }
+    }
+    for key in [
+        b"k_over".as_slice(),
+        b"k_take",
+        b"k_move",
+        b"k_shell",
+        b"ksmall",
+    ] {
+        assert_eq!(
+            db.encoding(key),
+            Some(crate::Encoding::Hashtable),
+            "every retire-path set must be hashtable-encoded"
+        );
+    }
+    let dump_path = artifact("thread-set-retire-paths");
+    let mut counts = [(0, 0); 16];
+    counts[0] = (1, 0);
+    let (sink, handle) = writer_rdb_thread_capped(
+        &dump_path,
+        8 << 20,
+        if cfg!(miri) { 4 << 10 } else { 512 << 20 },
+        counts,
+        None,
+    )
+    .expect("writer");
+    let control = ThreadControl::with_clone_max(sink, 4096);
+    let view = db.start_thread_snapshot(control.clone());
+    let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // Executor reads freeze all five tables.
+    for key in [b"k_over".as_slice(), b"k_take", b"k_move", b"k_shell"] {
+        let SetLookup::Set(s) = db.lookup_set_unless_due(key, true, |_| false) else {
+            panic!("{key:?} must stay a set");
+        };
+        assert!(s.contains(&members[0]));
+    }
+    {
+        let SetLookup::Set(s) = db.lookup_set_unless_due(b"ksmall", true, |_| false) else {
+            panic!("ksmall must stay a set");
+        };
+        assert!(s.contains(b"b"));
+    }
+    assert_eq!(
+        db.frozen_table_count(),
+        5,
+        "the reads must freeze the tables"
+    );
+    // Overwrite: the old table retires with the entry and must be forgotten.
+    db.set_owned_object(b"k_over", crate::set::new_hashtable_set(0), None);
+    assert_eq!(
+        db.frozen_table_count(),
+        4,
+        "an overwritten set table must be forgotten"
+    );
+    assert_eq!(db.encoding(b"k_over"), Some(crate::Encoding::Hashtable));
+    // `take_object` on a frozen set clones and retires the entry: forgotten.
+    let taken = db.take_object(b"k_take").expect("k_take");
+    assert_eq!(
+        db.frozen_table_count(),
+        3,
+        "a taken (cloned) set table must be forgotten"
+    );
+    assert!(db.encoding(b"k_take").is_none(), "take removes the key");
+    // Visit k_move with a large write (record path releases the read freeze),
+    // then take it: the move branch detaches the live table.
+    {
+        let mut w = db.set_write(b"k_move").unwrap().unwrap();
+        assert!(w.add(b"fresh-member"));
+    }
+    assert_eq!(
+        db.frozen_table_count(),
+        2,
+        "a recorded set table must be unfrozen"
+    );
+    let taken_move = db.take_object(b"k_move").expect("k_move");
+    assert_eq!(
+        db.frozen_table_count(),
+        2,
+        "a taken (moved) set table must stay untracked"
+    );
+    // Small write: the clone path retires the old entry, forgetting its table.
+    {
+        let mut w = db.set_write(b"ksmall").unwrap().unwrap();
+        assert!(w.add(b"d"));
+    }
+    assert_eq!(
+        db.frozen_table_count(),
+        1,
+        "a small-cloned set table must be forgotten"
+    );
+    {
+        let SetLookup::Set(s) = db.lookup_set_unless_due(b"ksmall", true, |_| false) else {
+            panic!("ksmall must stay a set");
+        };
+        assert!(s.contains(b"d"));
+    }
+    // Expire on a frozen set: the table is recorded (unfrozen) and stays live
+    // in the entry (rebuilt shell or in place); members and expiry survive.
+    let far_future = 9_999_999_999_999i64;
+    assert!(db.set_expire(b"k_shell", Some(far_future)));
+    assert_eq!(
+        db.frozen_table_count(),
+        0,
+        "an expired set table must be unfrozen and live"
+    );
+    assert_eq!(db.expire(b"k_shell"), Some(far_future));
+    {
+        let SetLookup::Set(s) = db.lookup_set_unless_due(b"k_shell", true, |_| false) else {
+            panic!("k_shell must stay a set");
+        };
+        assert!(s.contains(&members[nmembers - 1]));
+    }
+    // The taken tables are fully functional copies/moves (readable in a fresh Db).
+    for (taken, name) in [(taken, "k_take"), (taken_move, "k_move")] {
+        let mut db2 = Db::new();
+        db2.set_owned_object(name.as_bytes(), taken, None);
+        let SetLookup::Set(s) = db2.lookup_set_unless_due(name.as_bytes(), true, |_| false) else {
+            panic!("{name} must arrive as a set");
+        };
+        assert!(s.contains(&members[0]));
+        assert!(s.contains(&members[nmembers - 1]));
+    }
+    // Wait for the scan, then stop and join the reader so its final drain has
+    // destroyed the retired entries before the snapshot ends (deterministic UAF
+    // without the fix, under Miri).
+    let started = std::time::Instant::now();
+    while !reader.is_scan_done() {
+        std::thread::yield_now();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 120 }),
+            "the reader never finished the scan"
+        );
+    }
+    assert!(!control.is_aborted(), "unexpected abort");
+    reader.stop();
+    reader.join().expect("snapshot completes");
+    db.end_thread_snapshot();
+    assert_eq!(db.frozen_table_count(), 0);
+    handle.wait().expect("the dump commits");
+    drop(db);
+    let _ = std::fs::remove_file(&dump_path);
+}
 /// A thread-build BGSAVE of a hashtable hash left mid-rehash under a read storm: the
 /// executor runs HGET, HSCAN and HRANDFIELD on it while the reader streams. Reads must
 /// never mutate the table (P1-2b fix1), so the dump loads in Valkey 9.1.2 with a DEBUG

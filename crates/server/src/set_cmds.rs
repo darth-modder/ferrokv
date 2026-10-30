@@ -583,6 +583,10 @@ impl Server {
             Ok(Some(members)) => members,
         };
         debug_assert_eq!(rest.len(), count);
+        // Unreachable today (the popped count plus the survivors always cover
+        // the set), but a short reply must never be silently returned: fail
+        // loud in release too.
+        assert_eq!(rest.len(), count);
         let mut out = Vec::new();
         array_header(&mut out, rest.len());
         let mut batch: Vec<Vec<u8>> = Vec::with_capacity(1024);
@@ -1229,54 +1233,29 @@ impl Server {
         self.db_delete(db, dstkey, allow_async);
         // C starts the store set as intset, or as a plain hashtable when
         // `dstset_encoding` is hashtable: `SetWrite::add` converts on overflow
-        // exactly like `setTypeAddAux`.
+        // exactly like `setTypeAddAux`. Stores always start intset here (the
+        // hashtable-start choice above only applies to non-store replies), so
+        // there is no hashtable-start arm.
         let verb: &[u8] = if op_diff {
             b"SDIFFSTORE"
         } else {
             b"SUNIONSTORE"
         };
-        if dst_is_intset {
-            let mut w = self.store.db(db).unwrap().set_create_intset(dstkey);
-            for m in &result {
-                match m {
-                    SetItem::Int(n) => {
-                        w.add_int(*n);
-                    }
-                    SetItem::Str(s) => {
-                        w.add(s);
-                    }
+        debug_assert!(dst_is_intset, "stores always start intset");
+        let mut w = self.store.db(db).unwrap().set_create_intset(dstkey);
+        for m in &result {
+            match m {
+                SetItem::Int(n) => {
+                    w.add_int(*n);
+                }
+                SetItem::Str(s) => {
+                    w.add(s);
                 }
             }
-            let size = w.len();
-            drop(w);
-            self.finish_store(db, dstkey, existed, event, keys, verb, size)
-        } else {
-            self.store.db(db).unwrap().set_owned_object(
-                dstkey,
-                keyspace::set::new_hashtable_set(0),
-                None,
-            );
-            let mut w = self
-                .store
-                .db(db)
-                .unwrap()
-                .set_write(dstkey)
-                .expect("set")
-                .expect("set");
-            for m in &result {
-                match m {
-                    SetItem::Int(n) => {
-                        w.add(&n.to_string().into_bytes());
-                    }
-                    SetItem::Str(s) => {
-                        w.add(s);
-                    }
-                }
-            }
-            let size = w.len();
-            drop(w);
-            self.finish_store(db, dstkey, existed, event, keys, verb, size)
         }
+        let size = w.len();
+        drop(w);
+        self.finish_store(db, dstkey, existed, event, keys, verb, size)
     }
 
     /// The tail shared by the STORE commands: fixture bookkeeping, NEW on
