@@ -954,6 +954,35 @@ def pexpireat_ms_race(cmd, a, b, model, window_ms=100):
     return None
 
 
+# P1-3a fix3: DUMP of a hashtable-encoded set is nondeterministic across
+# processes: dict iteration order follows the per-process hash seed, so two
+# servers holding the same members emit different bytes (Valkey-vs-Valkey A/A
+# control in the registers note: two 9.1.2 instances, 600 members, both
+# hashtable, equal-length DUMPs that differ). Narrow: only a DUMP whose key is
+# a hashtable-encoded set on BOTH sides, with differing bulk-string replies,
+# is exempted as DUMP_set_order (returned like a same_special exemption).
+# Anything else — a missing key, another type or encoding, or the two sides
+# disagreeing — returns not-equal with no exemption and keeps the plain DUMP
+# bucket, which fails loud.
+def dump_set_order(cmd, a, b, left, right):
+    if cmd[0].upper() != b"DUMP" or len(cmd) != 2:
+        return False, None
+    if a[0] != b"$" or b[0] != b"$" or a[1] is None or b[1] is None or a == b:
+        return False, None
+    try:
+        key = cmd[1]
+        v_type, f_type = left.call([b"TYPE", key]), right.call([b"TYPE", key])
+        if atom(v_type) != b"set" or atom(f_type) != b"set":
+            return False, None
+        v_enc = left.call([b"OBJECT", b"ENCODING", key])
+        f_enc = right.call([b"OBJECT", b"ENCODING", key])
+        if atom(v_enc) != b"hashtable" or atom(f_enc) != b"hashtable":
+            return False, None
+    except (ValueError, TypeError, ConnectionError, socket.timeout):
+        return False, None
+    return True, "DUMP_set_order"
+
+
 def size_bucket(cmd):
     n = max(map(len, cmd[1:]), default=0)
     return next((i for i, limit in enumerate((0, 110, 4096, 32769, 65537)) if n <= limit), 4)
@@ -1083,6 +1112,31 @@ def comparator_selftests():
                  [b"LRANGE", b"k", b"0", b"-1"], [b"TYPE", b"k"], [b"OBJECT", b"REFCOUNT", b"k"],
                  [b"OBJECT", b"IDLETIME", b"k"], [b"EXPIRE", b"k", b"5"], [b"MEMORY", b"DOCTOR"]):
         assert p1_deferred_label(hard, b"list") is None
+    # DUMP of a hashtable-encoded set is exempt on seed order only: both
+    # sides hashtable sets with differing bytes. Equal bytes, another type
+    # or encoding on either side, or a missing key all stay loud.
+    class DumpFake:
+        def __init__(self, typ, enc):
+            self.typ, self.enc = typ, enc
+        def call(self, command):
+            if command[0] == b"TYPE":
+                return (b"+", self.typ)
+            if command[:2] == [b"OBJECT", b"ENCODING"]:
+                return (b"$", self.enc)
+            raise AssertionError(command)
+    both_ht = DumpFake(b"set", b"hashtable")
+    assert dump_set_order([b"DUMP", b"k"], (b"$", b"aaa"), (b"$", b"bbb"), both_ht, both_ht) == (True, "DUMP_set_order")
+    assert dump_set_order([b"DUMP", b"k"], (b"$", b"aaa"), (b"$", b"aaa"), both_ht, both_ht) == (False, None)
+    assert dump_set_order([b"DUMP", b"k"], (b"$", b"aaa"), (b"$", b"bbb"),
+                          DumpFake(b"set", b"listpack"), both_ht) == (False, None)
+    assert dump_set_order([b"DUMP", b"k"], (b"$", b"aaa"), (b"$", b"bbb"),
+                          both_ht, DumpFake(b"set", b"intset")) == (False, None)
+    assert dump_set_order([b"DUMP", b"k"], (b"$", b"aaa"), (b"$", b"bbb"),
+                          DumpFake(b"string", b"hashtable"), both_ht) == (False, None)
+    assert dump_set_order([b"DUMP", b"k"], (b"$", b"aaa"), (b"$", b"bbb"),
+                          DumpFake(b"none", b"none"), DumpFake(b"none", b"none")) == (False, None)
+    assert dump_set_order([b"DUMP", b"k"], (b"$", None), (b"$", b"bbb"), both_ht, both_ht) == (False, None)
+    assert dump_set_order([b"MEMORY", b"USAGE", b"k"], (b"$", b"1"), (b"$", b"2"), both_ht, both_ht) == (False, None)
     return {"p1_deferred": "pass", "string_byte": "pass", "array_byte": "pass", "deadline_ms": "pass",
             "error_byte": "pass", "keyset_byte": "pass", "renderer": "pass", "crc64": "pass",
             "info": "pass", "client_list": "pass", "config_get": "pass", "ttl": "pass",
@@ -1742,6 +1796,19 @@ def report(seed, index, db, cmd, a, b, left, right, summary, exemptions, expecte
             # point, so INFO counters and CLIENT LIST cmd= stay comparable. Only Valkey's reply is used.
             kind = type_probe(left, right, cmd[key_at])
             label = p1_deferred_label(cmd, kind[1]) if kind[0] == b"+" else None
+            if label == "DUMP:set":
+                # Hashtable-encoded sets serialize in per-process hash-seed
+                # order, so their DUMP bytes differ even Valkey-vs-Valkey
+                # (A/A control in the registers note): exempt only that
+                # narrow case. Any other DUMP:set divergence (packed
+                # encodings are deterministic) keeps label None, i.e. the
+                # plain DUMP bucket, which fails loud.
+                label = None
+                set_equal, set_exemption = dump_set_order(cmd, a, b, left, right)
+                if set_exemption is not None:
+                    exemptions[set_exemption] += 1
+                if set_equal:
+                    return
         if label:
             p1_deferred[label] += 1
             entry = {"generator_hash": GENERATOR_HASH, "seed": None if hidden else seed, "index": index, "db": db,

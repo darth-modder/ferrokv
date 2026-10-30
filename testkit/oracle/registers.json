@@ -1,10 +1,10 @@
 {
   "_doc": "Versioned oracle registers for the CI gate (scripts/oracle_check.py). A run FAILS when a bucket in buckets/ is not listed in known_open, or exceeds its ceiling. exemptions, identity, expected_stubs and p1_deferred are the pre-registered classes (SPEC.md): any NAME in them is accepted, but a class that is not listed here is rejected. When a P1 type lands, LOWER the ceilings (and delete p1_deferred labels the type now matches exactly) in the same commit; never raise one without an architect-approved reason in the commit message.",
-  "gate_config": {
-    "differential": {"seeds": 20, "commands_per_seed": 5000, "seed_base": 50000},
-    "replay": {"seeds": 10, "commands_per_seed": 5000, "seed_base": 10000},
-    "generator_hash": "a0cae3935427da33aec92b0fa8d3a523c62d1ad4a45959b8a3b429e74ab66165"
-  },
+    "gate_config": {
+      "differential": {"seeds": 20, "commands_per_seed": 5000, "seed_base": 50000},
+      "replay": {"seeds": 10, "commands_per_seed": 5000, "seed_base": 10000},
+      "generator_hash": "6b0a2b0f9949bdbfb5406385fa2722b8473e7bb8588f7c1e277565a4e4290994"
+    },
   "known_open": {
     "differential": {
       "_why": "p1-2b (hashes): HSCAN bulk cursor + lookup-first, HMGET/HSCAN keyspace stats and HINCRBYFLOAT-as-HSET propagation fixed; INFO falls 353 -> 254 (the rest is expiry avg_ttl timing and the pre-existing config|get gap). COVERAGE_FAILURE unchanged at 323.",
@@ -18,7 +18,8 @@
     "per_bucket_max": 3,
     "total_max": 8
   },
-  "exemptions": ["CLIENT_LIST_volatile", "TIME_clock", "INFO_volatile", "RANDOMKEY_choice", "KEYS_order", "SCAN_page", "HSCAN_page"],
+    "exemptions": ["CLIENT_LIST_volatile", "TIME_clock", "INFO_volatile", "RANDOMKEY_choice", "KEYS_order", "SCAN_page", "HSCAN_page", "DUMP_set_order"],
+    "DUMP_set_order_why": "Valkey-vs-Valkey A/A: SADD the same 600 members (m-0000-xxxx..m-0599-xxxx) on two Valkey 9.1.2 instances; both report OBJECT ENCODING hashtable and both DUMPs are 7222 bytes, but the bytes differ (dict iteration follows the per-process hash seed). Both payloads RESTORE with SCARD 600. So DUMP of a hashtable-encoded set can never be byte-compared, even C-vs-C; the narrow exemption covers only DUMP keys that are hashtable-encoded sets on BOTH sides (differential.py dump_set_order), and the Rust test dump_hashtable_set_restore_matches_digest RESTOREs FerroKV's DUMP of such a set into Valkey and requires DEBUG DIGEST equality.",
   "identity": ["server.executable", "server.ferrokv_version", "server.gcc_version", "server.redis_build_id", "server.redis_git_sha1", "server.rustc_version", "server.server_name", "server.redis_git_dirty", "memory.mem_allocator"],
   "expected_stubs": ["COMMAND DOCS", "COMMAND INFO", "COMMAND", "COMMAND COUNT", "FUNCTION LIST"],
   "p1_deferred": ["MEMORY USAGE:hash", "MEMORY USAGE:zset", "MEMORY USAGE:stream", "DUMP:hash", "DUMP:zset", "DUMP:stream", "OBJECT ENCODING:zset", "OBJECT ENCODING:stream"]
