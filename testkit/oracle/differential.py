@@ -924,20 +924,23 @@ def command_name(cmd):
     return name
 
 
-# P1-3a fix2: the PEXPIREAT GT/LT millisecond race. A conditional PEXPIREAT
+# P1-3a fix3: the PEXPIREAT GT/LT millisecond race. A conditional PEXPIREAT
 # whose argv deadline lands within ~1 ms of the key's live expiry replies 0 on
 # one side and 1 on the other: the two servers sample "now" milliseconds
-# apart (and truncate to ms), so the deadline can sit exactly on the expiry on
-# one server but past it on the other. Reproduced outside the harness in all
-# three pairings with the generator's own shape (SETEX rk 60, then PEXPIREAT
-# rk <sampled-now+60s> GT): FerroKV-vs-Valkey, Valkey-vs-Valkey and
-# FerroKV-vs-FerroKV all diverge :1 vs :0 with PTTLs a millisecond apart
+# apart on the same host (and truncate to ms), so the deadline can sit exactly
+# on the expiry on one server but past it on the other. Reproduced outside the
+# harness in all three pairings with the generator's own shape (SETEX rk 60,
+# then PEXPIREAT rk <sampled-now+60s> GT): FerroKV-vs-Valkey, Valkey-vs-Valkey
+# and FerroKV-vs-FerroKV all diverge :1 vs :0 with PTTLs a millisecond apart
 # (60000 vs 59999); the LT mirror (deadline sampled before SETEX) diverges :0
-# vs :1 the same way. The argv deadline is time-invariant against the tracked
-# expiry, so the harness's own deadline model (kept from before this command)
-# proves the adjacency: a GT/LT 0-vs-1 split whose deadline is further than
-# the window from the tracked expiry stays in PEXPIREAT and fails loud.
-def pexpireat_ms_race(cmd, a, b, model, window_ms=100):
+# vs :1 the same way. The tolerated window is 5 ms around the tracked expiry:
+# that covers the observed ~1 ms race with margin for same-host scheduling
+# jitter, while anything further out stays in PEXPIREAT and fails loud. The
+# argv deadline is time-invariant against the tracked expiry, so the harness's
+# own deadline model (kept from before this command) proves the adjacency: a
+# GT/LT 0-vs-1 split whose deadline is further than the window from the
+# tracked expiry stays in PEXPIREAT and fails loud.
+def pexpireat_ms_race(cmd, a, b, model, window_ms=5):
     if cmd[0].upper() != b"PEXPIREAT" or len(cmd) < 4 or model is None:
         return None
     if not ({x.upper() for x in cmd[3:]} & {b"GT", b"LT"}):
@@ -1137,6 +1140,22 @@ def comparator_selftests():
                           DumpFake(b"none", b"none"), DumpFake(b"none", b"none")) == (False, None)
     assert dump_set_order([b"DUMP", b"k"], (b"$", None), (b"$", b"bbb"), both_ht, both_ht) == (False, None)
     assert dump_set_order([b"MEMORY", b"USAGE", b"k"], (b"$", b"1"), (b"$", b"2"), both_ht, both_ht) == (False, None)
+    # PEXPIREAT_GT_LT_MS pins the <= boundary at 5 ms: a GT 0-vs-1 split
+    # whose deadline is exactly 5 ms from the tracked expiry is tolerated, 6
+    # ms is not (a `<` instead of `<=` would fail the first line, a wider
+    # window the second). Non-GT/LT flags and non-0/1 splits never match.
+    race = lambda dl, ms: pexpireat_ms_race([b"PEXPIREAT", b"k", str(dl).encode(), b"GT"],
+                                            (b":", 1), (b":", 0), ((ms, ms), (ms, ms)))
+    assert race(1000, 995) == "PEXPIREAT_GT_LT_MS"
+    assert race(1001, 995) is None
+    assert race(995, 1000) == "PEXPIREAT_GT_LT_MS"
+    assert race(994, 1000) is None
+    assert pexpireat_ms_race([b"PEXPIREAT", b"k", b"1000"],
+                             (b":", 1), (b":", 0), ((995, 995), (995, 995))) is None
+    assert pexpireat_ms_race([b"PEXPIREAT", b"k", b"1000", b"GT"],
+                             (b":", 1), (b":", 1), ((995, 995), (995, 995))) is None
+    assert pexpireat_ms_race([b"PEXPIREAT", b"k", b"1000", b"LT"],
+                             (b":", 0), (b":", 1), ((995, 995), (995, 995))) == "PEXPIREAT_GT_LT_MS"
     return {"p1_deferred": "pass", "string_byte": "pass", "array_byte": "pass", "deadline_ms": "pass",
             "error_byte": "pass", "keyset_byte": "pass", "renderer": "pass", "crc64": "pass",
             "info": "pass", "client_list": "pass", "config_get": "pass", "ttl": "pass",
