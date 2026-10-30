@@ -3,7 +3,7 @@
   "gate_config": {
     "differential": {"seeds": 20, "commands_per_seed": 5000, "seed_base": 50000},
     "replay": {"seeds": 10, "commands_per_seed": 5000, "seed_base": 10000},
-    "generator_hash": "b9c084ace24e4aa19b669e72ca77dc3d982b0eae6950e7ca8684f9f72ee3a609"
+    "generator_hash": "a0cae3935427da33aec92b0fa8d3a523c62d1ad4a45959b8a3b429e74ab66165"
   },
   "known_open": {
     "differential": {
