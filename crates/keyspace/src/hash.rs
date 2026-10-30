@@ -563,12 +563,11 @@ unsafe impl ValueOps for HashpackOps {
     }
     unsafe fn rdb_dump(&self, value: NonNull<u8>, out: &mut Vec<u8>, compress: bool) -> u8 {
         // port of valkey-9.1.2 rdb.c:rdbSaveObject (OBJ_HASH, listpack): the
-        // whole listpack is one raw string. `compress` is ignored (C never
-        // compresses here: no rdbSaveRawString path on save).
+        // whole listpack is one raw string, compressed like any other when
+        // DUMP asks (`rdbSaveRawString` with `rdbcompression`, rdb.c:933-941).
         // SAFETY: `value` is a live listpack that nothing mutates during the call.
         let bytes = unsafe { lp::lp_as_slice(value.as_ptr()) };
-        let _ = compress;
-        crate::snapshot_stream::rdb_raw_string(out, bytes);
+        rdb_raw_string_dump(out, bytes, compress);
         RDB_TYPE_HASH_LISTPACK
     }
 }

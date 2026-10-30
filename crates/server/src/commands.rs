@@ -112,7 +112,7 @@ impl Server {
                 (b"dir".to_vec(), Vec::new()),
                 (b"enable-protected-configs".to_vec(), b"no".to_vec()),
                 (b"enable-debug-command".to_vec(), b"no".to_vec()),
-                (b"rdbcompression".to_vec(), b"no".to_vec()),
+                (b"rdbcompression".to_vec(), b"yes".to_vec()),
                 (b"rdbchecksum".to_vec(), b"yes".to_vec()),
                 (b"rdb-version-check".to_vec(), b"strict".to_vec()),
                 (b"loglevel".to_vec(), b"notice".to_vec()),
@@ -3083,10 +3083,14 @@ impl Server {
         match self.value(db, &a[1]) {
             Err(()) if self.is_object(db, &a[1]) => {
                 // port of valkey-9.1.2 cluster.c:createDumpPayload (rdbSaveObjectType and
-                // rdbSaveObject, with rdbcompression on)
+                // rdbSaveObject, with `server.rdb_compression` as C reads it).
+                let compress = self
+                    .config
+                    .get(b"rdbcompression".as_slice())
+                    .is_some_and(|v| eq(v, b"yes"));
                 let object = self.store.db(db).unwrap().object(&a[1]).expect("object");
                 let mut payload = vec![0];
-                let code = object.rdb_dump(&mut payload, true);
+                let code = object.rdb_dump(&mut payload, compress);
                 payload[0] = code;
                 // `rdb_dump` appends the body after the type byte placeholder.
                 bulk(&finish_dump_payload(payload))

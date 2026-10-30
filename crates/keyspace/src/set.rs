@@ -279,11 +279,11 @@ unsafe impl ValueOps for SetIntsetOps {
     }
     unsafe fn rdb_dump(&self, value: NonNull<u8>, out: &mut Vec<u8>, compress: bool) -> u8 {
         // port of valkey-9.1.2 rdb.c:rdbSaveObject (OBJ_SET, intset): the
-        // block is one raw string.
+        // block is one raw string, compressed like any other when DUMP asks
+        // (`rdbSaveRawString` with `rdbcompression`, rdb.c:933-941).
         // SAFETY: `value` is a live intset that nothing mutates during the call.
         let bytes = unsafe { ist::is_as_slice(value.as_ptr()) };
-        crate::snapshot_stream::rdb_raw_string(out, bytes);
-        let _ = compress;
+        crate::snapshot_stream::rdb_raw_string_dump(out, bytes, compress);
         RDB_TYPE_SET_INTSET
     }
 }
@@ -308,12 +308,13 @@ unsafe impl ValueOps for SetListpackOps {
         // SAFETY: forwarded contract.
         unsafe { self.rdb_dump(value, out, false) }
     }
-    unsafe fn rdb_dump(&self, value: NonNull<u8>, out: &mut Vec<u8>, _compress: bool) -> u8 {
+    unsafe fn rdb_dump(&self, value: NonNull<u8>, out: &mut Vec<u8>, compress: bool) -> u8 {
         // port of valkey-9.1.2 rdb.c:rdbSaveObject (OBJ_SET, listpack): the
-        // whole listpack is one raw string.
+        // whole listpack is one raw string, compressed like any other when
+        // DUMP asks (`rdbSaveRawString` with `rdbcompression`, rdb.c:933-941).
         // SAFETY: `value` is a live listpack that nothing mutates during the call.
         let bytes = unsafe { lp::lp_as_slice(value.as_ptr()) };
-        crate::snapshot_stream::rdb_raw_string(out, bytes);
+        crate::snapshot_stream::rdb_raw_string_dump(out, bytes, compress);
         RDB_TYPE_SET_LISTPACK
     }
 }
