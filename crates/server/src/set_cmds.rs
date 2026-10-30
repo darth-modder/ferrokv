@@ -1206,7 +1206,10 @@ impl Server {
                     if n < 1 {
                         return syntax();
                     }
-                    count = n.min(usize::MAX as i64) as usize;
+                    // Port of valkey-9.1.2 db.c:parseScanOptionsOrReply
+                    // (`COUNT < 1` is a syntax error there too); `n` fits in
+                    // `usize` on 64-bit, as C's `(unsigned long)count`.
+                    count = n as usize;
                     i += 2;
                 } else if eq(&a[i], b"match") && more {
                     pattern = a[i + 1].clone();
@@ -1746,6 +1749,64 @@ mod tests {
         assert_eq!(seen.len(), 200);
         s.store.db(0).unwrap().set(b"str", b"v", None);
         assert_eq!(run(&mut s, &mut c, &[b"SSCAN", b"str", b"0"]), wrong());
+    }
+
+    #[test]
+    fn sscan_count_bounds_hashtable_pages() {
+        let mut s = Server::new();
+        let mut c = client();
+        // 200 members force a hashtable encoding; COUNT 1 must bound each
+        // page (C's `sampled < count` stop), not return the whole set.
+        for i in 0..200 {
+            let m = format!("m{i:03}");
+            assert_eq!(
+                run(&mut s, &mut c, &[b"SADD", b"big", m.as_bytes()]),
+                b":1\r\n"
+            );
+        }
+        fn page(text: &str) -> (String, Vec<String>) {
+            let mut lines = text.lines();
+            assert_eq!(lines.next(), Some("*2"));
+            let cursor = lines
+                .next()
+                .and_then(|l| l.strip_prefix('$'))
+                .and_then(|_| lines.next())
+                .unwrap_or("0")
+                .to_string();
+            let mut members = Vec::new();
+            let mut lines = lines.skip(1);
+            while let (Some(len), Some(member)) = (lines.next(), lines.next()) {
+                assert!(len.starts_with('$'), "{len:?}");
+                members.push(member.to_string());
+            }
+            (cursor, members)
+        }
+        let mut cursor = "0".to_string();
+        let mut calls = 0;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let reply = run(
+                &mut s,
+                &mut c,
+                &[b"SSCAN", b"big", cursor.as_bytes(), b"COUNT", b"1"],
+            );
+            let (next, members) = page(&String::from_utf8_lossy(&reply));
+            // A COUNT 1 page is one bucket's worth of members, never the
+            // whole 200-member set (before the fix COUNT parsed as
+            // `usize::MAX` and the first reply held everything).
+            assert!(members.len() < 200, "COUNT 1 page holds {}", members.len());
+            for m in members {
+                seen.insert(m);
+            }
+            calls += 1;
+            cursor = next;
+            assert!(calls < 1000, "SSCAN COUNT 1 must terminate");
+            if cursor == "0" {
+                break;
+            }
+        }
+        assert!(calls > 1, "COUNT 1 must page, not finish in one call");
+        assert_eq!(seen.len(), 200);
     }
 
     #[test]
