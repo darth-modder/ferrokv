@@ -287,6 +287,103 @@ pub enum Lookup {
     Object(ObjType),
 }
 
+/// The dense volatile index with its HIGH 1 regression instrumentation.
+///
+/// All iteration over the index goes through [`VolatileKeys::iter`] (hot-path
+/// scans, counted once per visited element) or
+/// [`VolatileKeys::iter_uncounted`] (the debug-only leak check and test
+/// helpers, never counted). There is no raw `Vec` access: a reintroduced O(M)
+/// hot-path scan must use `iter`, so the tripwire test observes its element
+/// visits. `iter` deliberately has no committed callers — it exists for the
+/// scan that must never come back — and is exercised by
+/// `volatile_scan_counter_counts_element_visits`.
+mod volatile_index {
+    use super::VolKey;
+    #[cfg(any(test, feature = "test-hooks"))]
+    use std::cell::Cell;
+    use std::ops::Index;
+    use std::slice::Iter;
+
+    pub(super) struct VolatileKeys {
+        vec: Vec<VolKey>,
+        /// Test hook: live element visits over the volatile index on the hot
+        /// path. Bumped inside the counting iterator (one per `next()`), never
+        /// by a standalone increment at a call site, so the guard test fails
+        /// for a real scan and only for a real scan.
+        #[cfg(any(test, feature = "test-hooks"))]
+        scans: Cell<u64>,
+    }
+
+    impl VolatileKeys {
+        pub(super) fn new() -> Self {
+            Self {
+                vec: Vec::new(),
+                #[cfg(any(test, feature = "test-hooks"))]
+                scans: Cell::new(0),
+            }
+        }
+        pub(super) fn len(&self) -> usize {
+            self.vec.len()
+        }
+        pub(super) fn push(&mut self, key: VolKey) {
+            self.vec.push(key);
+        }
+        pub(super) fn swap_remove(&mut self, idx: usize) -> VolKey {
+            self.vec.swap_remove(idx)
+        }
+        /// Counting iteration: every yielded element bumps the scan counter.
+        /// Any O(M) lookup over the index written through this method is
+        /// observed element by element. Test hook: the committed code holds
+        /// no hot-path scans, so this exists for the scan that must never
+        /// come back (and for the tripwire self-test, which is the only
+        /// committed caller).
+        #[cfg(any(test, feature = "test-hooks"))]
+        #[allow(dead_code)]
+        pub(super) fn iter(&self) -> CountedIter<'_> {
+            CountedIter {
+                inner: self.vec.iter(),
+                scans: &self.scans,
+            }
+        }
+        /// Uncounted iteration for the debug-only leak check (which has its
+        /// own per-call counter) and for test helpers such as `has_volatile`:
+        /// not a hot-path scan, so it must not move the tripwire.
+        pub(super) fn iter_uncounted(&self) -> Iter<'_, VolKey> {
+            self.vec.iter()
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        pub(super) fn scan_count(&self) -> u64 {
+            self.scans.get()
+        }
+    }
+
+    impl Index<usize> for VolatileKeys {
+        type Output = VolKey;
+        fn index(&self, idx: usize) -> &VolKey {
+            &self.vec[idx]
+        }
+    }
+
+    /// `slice::Iter` that bumps `scans` once per visited element.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(super) struct CountedIter<'a> {
+        inner: Iter<'a, VolKey>,
+        scans: &'a Cell<u64>,
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    impl<'a> Iterator for CountedIter<'a> {
+        type Item = &'a VolKey;
+        fn next(&mut self) -> Option<Self::Item> {
+            let next = self.inner.next()?;
+            self.scans.set(self.scans.get() + 1);
+            Some(next)
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            self.inner.size_hint()
+        }
+    }
+}
 /// A volatile-index key: short keys ride inline (no heap allocation), longer
 /// ones fall back to a boxed slice. Gate and real-world keys are short, so
 /// the common case costs one dense-vec slot and no heap block (C's
@@ -326,22 +423,15 @@ pub struct Db {
     /// hash-table slack, no per-key heap for short keys). Each tracked hash
     /// table's metadata holds its dense position (`vidx`), so removal is
     /// O(1); the position travels with the table on the clone-path swap
-    /// (unlike C's robj index, nothing needs re-pointing).
-    volatile_keys: Vec<VolKey>,
-    /// Test hook: counts linear scans of the volatile index on the hot path
-    /// (`update_volatile_tracking` slow paths). The P1-2c HIGH 1 regression
-    /// test asserts this stays put across string overwrites/DELs over a
-    /// large index (O(1) per op, no wall-clock timing). There are no slow
-    /// paths left (the invariant is zero); any reintroduced scan must bump
-    /// this counter.
-    #[cfg(any(test, feature = "test-hooks"))]
-    volatile_scans: u64,
+    /// (unlike C's robj index, nothing needs re-pointing). Iteration is only
+    /// through the counting/uncounted accessors (see `volatile_index`), so a
+    /// reintroduced O(M) scan is observed per element by `volatile_scan_count`.
+    volatile_keys: volatile_index::VolatileKeys,
     /// Test hook: counts O(1) early returns from `update_volatile_tracking`
     /// (the key holds no live hashtable hash). The HIGH 1 regression test
     /// asserts every string overwrite/DEL over a large index takes this path:
     /// reintroducing the O(M) scan in place of the early return drops this
-    /// count and fails the test, even though such a scan would not bump
-    /// `volatile_scans` itself.
+    /// count and fails the test, on top of the per-element scan count.
     #[cfg(any(test, feature = "test-hooks"))]
     volatile_early_returns: u64,
     /// Test hook: counts the debug-only leak-check scans in
@@ -394,9 +484,7 @@ impl Db {
             db_index,
             keys: HashTable::new(),
             expires: HashTable::new(),
-            volatile_keys: Vec::new(),
-            #[cfg(any(test, feature = "test-hooks"))]
-            volatile_scans: 0,
+            volatile_keys: volatile_index::VolatileKeys::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             volatile_early_returns: 0,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -492,11 +580,11 @@ impl Db {
             // Gone, string, listpack, non-hash, or a detached shell: O(1)
             // return. Debug-only leak check (size-gated like
             // `debug_check_expires`, so the large-index test stays fast).
-            // It is still a linear scan, so it uses its own counter
-            // (`volatile_debug_checks`): sharing `volatile_scans` would make
-            // the HIGH 1 regression test fail under Miri, where the index is
-            // scaled into the gated range. A reintroduced hot-path scan must
-            // bump `volatile_scans` itself, which this check never touches.
+            // It is still a linear scan, so it uses the uncounted iterator
+            // plus its own per-call counter (`volatile_debug_checks`): the
+            // hot-path tripwire counts per visited element, and sharing it
+            // would make the HIGH 1 regression test fail under Miri, where
+            // the index is scaled into the gated range.
             #[cfg(any(test, feature = "test-hooks"))]
             {
                 self.volatile_early_returns += 1;
@@ -507,7 +595,9 @@ impl Db {
                     self.volatile_debug_checks += 1;
                 }
                 debug_assert!(
-                    self.volatile_keys.iter().all(|k| k.as_bytes() != key),
+                    self.volatile_keys
+                        .iter_uncounted()
+                        .all(|k| k.as_bytes() != key),
                     "volatile index leaked a dead key"
                 );
             }
@@ -546,10 +636,13 @@ impl Db {
             }
         }
     }
-    /// Test hook: linear volatile-index scans on the hot path so far.
+    /// Test hook: live element visits over the volatile index on the hot path
+    /// so far. The counter is bumped inside the counting iterator (one per
+    /// visited element), so a reintroduced O(M) scan shows up here exactly by
+    /// its visit count; string overwrites/DELs visit zero elements.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn volatile_scan_count(&self) -> u64 {
-        self.volatile_scans
+        self.volatile_keys.scan_count()
     }
     /// Test hook: O(1) early returns from `update_volatile_tracking` so far.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -578,9 +671,12 @@ impl Db {
     }
     /// Whether `key` is tracked in the volatile index (test/debug helper;
     /// the write paths use the table metadata directly). It scans, but it is
-    /// not a hot-path scan, so it does not bump `volatile_scans`.
+    /// not a hot-path scan, so it uses the uncounted iterator and never moves
+    /// the tripwire.
     pub fn has_volatile(&self, key: &[u8]) -> bool {
-        self.volatile_keys.iter().any(|k| k.as_bytes() == key)
+        self.volatile_keys
+            .iter_uncounted()
+            .any(|k| k.as_bytes() == key)
     }
     /// Up to `max` tracked keys starting at `cursor` (wrapping around),
     /// like the FIELDS job's scan from `db->expiry[FIELDS].cursor` over

@@ -846,8 +846,42 @@ fn volatile_hash_object() -> OwnedObject {
     b.finish().unwrap().expect("one live field")
 }
 
+/// P1-2c HIGH 1 (tripwire self-test): the scan counter counts live element
+/// visits, not call-site increments. A `position()` over the index that stops
+/// at slot 1 visits exactly 2 elements; the uncounted iterator used by the
+/// debug check and helpers moves the counter not at all.
+#[test]
+fn volatile_scan_counter_counts_element_visits() {
+    let mut db = Db::new();
+    for key in [b"h1".as_slice(), b"h2".as_slice(), b"h3".as_slice()] {
+        db.set_owned_object(key, volatile_hash_object(), None);
+    }
+    assert_eq!(db.volatile_count(), 3);
+    let scans = db.volatile_scan_count();
+    assert_eq!(
+        db.volatile_keys.iter().position(|k| k.as_bytes() == b"h2"),
+        Some(1)
+    );
+    assert_eq!(
+        db.volatile_scan_count() - scans,
+        2,
+        "a position() stopping at slot 1 must count exactly its 2 visited elements"
+    );
+    let scans = db.volatile_scan_count();
+    assert!(
+        db.volatile_keys
+            .iter_uncounted()
+            .any(|k| k.as_bytes() == b"h2")
+    );
+    assert_eq!(
+        db.volatile_scan_count(),
+        scans,
+        "the uncounted iterator must leave the tripwire alone"
+    );
+}
+
 /// P1-2c HIGH 1 (red first): string SET overwrites and DELs of non-hash keys
-/// over a large volatile index must not scan the index (O(1) per op). Uses
+/// over a large volatile index must not visit the index (O(1) per op). Uses
 /// the scan-counter hook, never wall-clock time. Scaled down under Miri.
 #[test]
 fn string_ops_over_large_volatile_index_scan_nothing() {
