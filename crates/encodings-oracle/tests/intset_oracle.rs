@@ -17,6 +17,11 @@ use std::sync::Mutex;
 
 extern crate encodings_oracle;
 
+// Size-class allocators (jemalloc/mimalloc features): the intset queries the block's size
+// class, so AccountedAllocator must be this binary's global allocator.
+#[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
+alloc_acct::install_global_allocator!();
+
 static LOCK: Mutex<()> = Mutex::new(());
 
 thread_local! {

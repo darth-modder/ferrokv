@@ -6,6 +6,12 @@
 
 extern crate encodings_oracle;
 
+// Size-class allocator builds: every oracle test binary installs the accounted global
+// allocator (this target is read-only and never queries size classes, but uniformity
+// keeps feature-unified builds from mixing allocators).
+#[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
+alloc_acct::install_global_allocator!();
+
 use encodings::ziplist::{self, Entry};
 use proptest::prelude::*;
 
