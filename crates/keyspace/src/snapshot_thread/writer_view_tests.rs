@@ -54,6 +54,22 @@ const fn sizes() -> (usize, usize, usize) {
     }
 }
 
+/// Deterministic incompressible element: the RDB file path compresses packed
+/// blobs when `rdbcompression` is on (like C), so a repetitive fixture would
+/// shrink below the hard cap and the over-cap size assertions would be
+/// vacuous. xorshift64* by index is incompressible yet reproducible.
+fn incompressible_element(i: usize, elem: usize) -> Vec<u8> {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5C9);
+    (0..elem)
+        .map(|_| {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_be_bytes()[0]
+        })
+        .collect()
+}
+
 /// A dump of one list whose RDB record is larger than the hard cap, while the executor rewrites
 /// the list: the record in the file equals the pre-image record built the old way, the checksum
 /// covers it, nothing near the record's size was ever buffered, and every slot and orphan is gone.
@@ -68,7 +84,7 @@ fn dump_a_record_above_the_cap(claimant: Claimant) {
     let totals0 = qlist::orphan_totals();
     let mut db = Db::new();
     let items: Vec<Vec<u8>> = (0..count)
-        .map(|i| vec![b'a' + (i % 20) as u8; elem])
+        .map(|i| incompressible_element(i, elem))
         .collect();
     push_all(&mut db, b"big", &items, End::Tail);
     drop(items);
@@ -1343,7 +1359,7 @@ fn miri_two_thread_kss_over_cap_emit_view_admits_through_slot() {
     let mut db = Db::new();
     let (count, elem, hard_cap) = sizes();
     let items: Vec<Vec<u8>> = (0..count)
-        .map(|i| vec![b'a' + (i % 20) as u8; elem])
+        .map(|i| incompressible_element(i, elem))
         .collect();
     push_all(&mut db, b"big", &items, End::Tail);
     drop(items);
