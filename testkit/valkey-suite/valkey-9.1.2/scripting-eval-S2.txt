@@ -1,0 +1,5 @@
+Dynamic reset of lua engine with insecure API config change
+Dynamic reset of lua engine with insecure API config change - command line yes
+Dynamic reset of lua engine with insecure API config change - default yes
+MGET: mget shouldn't be propagated in Lua
+SCRIPTING FLUSH ASYNC

@@ -1,0 +1,12 @@
+SHUTDOWN NOSAVE can kill a timedout script anyway
+Timedout read-only scripts can be killed by SCRIPT KILL
+Timedout read-only scripts can be killed by SCRIPT KILL even when use pcall
+Timedout script does not cause a false dead client
+Timedout script link is still usable after Lua returns
+Timedout scripts and unblocked command
+Timedout scripts that modified data can't be killed by SCRIPT KILL
+unit/multi EXEC and script timeout
+unit/multi MULTI and script timeout
+unit/multi MULTI-EXEC body and script timeout
+unit/multi exec with write commands and state change
+unit/multi just EXEC and script timeout

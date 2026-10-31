@@ -1,0 +1,151 @@
+Binary code loading failed
+CLUSTER RESET can not be invoke from within a script
+Call Redis command with many args from Lua (issue #1764)
+Consistent eval error reporting
+Correct handling of reused argv (issue #1939)
+Don't stop the dirty scripts when an OOM occurs midway through execution
+EVAL - Able to parse trailing comments
+EVAL - Are the KEYS and ARGV arrays populated correctly?
+EVAL - Does Lua interpreter replies to our requests?
+EVAL - Is the Lua client using the currently selected DB?
+EVAL - JSON numeric decoding
+EVAL - JSON smoke test
+EVAL - JSON string decoding
+EVAL - Lua error reply -> Redis protocol type conversion
+EVAL - Lua false boolean -> Redis protocol type conversion
+EVAL - Lua integer -> Redis protocol type conversion
+EVAL - Lua number -> Redis integer conversion
+EVAL - Lua status code reply -> Redis protocol type conversion
+EVAL - Lua string -> Redis protocol type conversion
+EVAL - Lua table -> Redis protocol type conversion
+EVAL - Lua true boolean -> Redis protocol type conversion
+EVAL - No arguments to redis.call/pcall is considered an error
+EVAL - Numerical sanity check from bitop
+EVAL - Redis bulk -> Lua type conversion
+EVAL - Redis error reply -> Lua type conversion
+EVAL - Redis integer -> Lua type conversion
+EVAL - Redis multi bulk -> Lua type conversion
+EVAL - Redis nil bulk reply -> Lua type conversion
+EVAL - Redis status reply -> Lua type conversion
+EVAL - Return _G
+EVAL - Return table with a metatable that call server
+EVAL - Return table with a metatable that raise error
+EVAL - SELECT inside Lua should not affect the caller
+EVAL - SELECT inside script affects subsequent commands in same script
+EVAL - Scripts can run non-deterministic commands
+EVAL - Scripts do not block on XREAD with BLOCK option
+EVAL - Scripts do not block on XREAD with BLOCK option -- non empty stream
+EVAL - Scripts do not block on XREADGROUP with BLOCK option
+EVAL - Scripts do not block on XREADGROUP with BLOCK option -- non empty stream
+EVAL - Scripts do not block on blmove command
+EVAL - Scripts do not block on blpop command
+EVAL - Scripts do not block on brpop command
+EVAL - Scripts do not block on brpoplpush command
+EVAL - Scripts do not block on bzpopmax command
+EVAL - Scripts do not block on bzpopmin command
+EVAL - Scripts do not block on wait
+EVAL - Scripts do not block on waitaof
+EVAL - Scripts support NULL byte
+EVAL - Test table unpack with invalid indexes
+EVAL - Verify minimal bitop functionality
+EVAL - cmsgpack can pack and unpack circular references?
+EVAL - cmsgpack can pack double?
+EVAL - cmsgpack can pack negative int64?
+EVAL - cmsgpack pack/unpack smoke test
+EVAL - explicit error() call handling
+EVAL - is Lua able to call Redis API?
+EVAL - redis.call variant raises a Lua error on Redis cmd error (1)
+EVAL does not leak in the Lua stack
+EVALSHA - Can we call a SHA1 if already defined?
+EVALSHA - Can we call a SHA1 in uppercase?
+EVALSHA - Do we get an error on invalid SHA1?
+EVALSHA - Do we get an error on non defined SHA1?
+EVALSHA_RO - Can we call a SHA1 if already defined?
+EVAL_RO - Cannot run write commands
+EVAL_RO - Successful case
+EXPIRE: We can call scripts rewriting client->argv from Lua
+Functions in the Redis namespace are able to report errors
+Globals protection reading an undeclared global variable
+Globals protection setting an undeclared global*
+INCRBYFLOAT: We can call scripts expanding client->argv from Lua
+LUA error function API sanitation
+LUA redis.error_reply API
+LUA redis.error_reply API sanitation
+LUA redis.error_reply API with empty string
+LUA redis.status_reply API
+LUA test pcall
+LUA test pcall with error
+LUA test pcall with non string/integer arg
+LUA test trim string as expected
+Lua-emitted errors carry the ERR prefix (issue #3663)
+Measures elapsed time os.clock()
+Number conversion precision test (issue #1118)
+Prohibit dangerous lua methods in sandbox
+RESTORE expired keys with expiration time
+SCRIPT EXISTS - can detect already defined scripts?
+SCRIPT LOAD - is able to register scripts in the scripting cache
+SCRIPT SHOW - is able to dump scripts from the scripting cache
+SCRIPT SHOW - script not exist return noscript error
+SCRIPT SHOW - wrong sha1 length or invalid sha1 char return noscript error
+SCRIPTING FLUSH - is able to clear the scripts cache?
+SORT BY <constant> output gets ordered for scripting
+SORT BY <constant> with GET gets ordered for scripting
+SORT is normally not alpha re-ordered for the scripting engine
+SPOP: We can call scripts rewriting client->argv from Lua
+Script - disallow write on OOM
+Script block the time during execution
+Script block the time in some expiration related commands
+Script check unpack with massive arguments
+Script del key with expiration set
+Script delete the expired key
+Script read key with expiration set
+Script return recursive object
+Scripting engine PRNG can be seeded correctly
+Scripts can handle commands with incorrect arity
+Shebang support for lua engine
+Stop the non-dirty scripts when an OOM occurs midway through execution
+String containing number precision test (regression of issue #1118)
+TIME command using cached time
+Test an example script DECR_IF_GT
+Test dofile are not available
+Test loadfile are not available
+Test print are not available
+Try trick global protection 1
+Try trick global protection 2
+Try trick global protection 3
+Try trick global protection 4
+Try trick readonly table on basic types metatable
+Try trick readonly table on bit table
+Try trick readonly table on cmsgpack table
+Try trick readonly table on json table
+Try trick readonly table on valkey table
+Unknown shebang flag
+Unknown shebang option
+Verify execution of prohibit dangerous Lua methods will fail
+Verify negative arg count is error instead of crash (issue #1842)
+allow-oom shebang flag
+allow-stale shebang flag
+lua bit.tohex bug
+no-writes shebang flag
+random numbers are random now
+redis.sha1hex() implementation
+reject script do not cause a Lua stack leak
+test RESP2/2 big number protocol parsing
+test RESP2/2 double protocol parsing
+test RESP2/2 false protocol parsing
+test RESP2/2 malformed big number protocol parsing
+test RESP2/2 map protocol parsing
+test RESP2/2 null protocol parsing
+test RESP2/2 set protocol parsing
+test RESP2/2 true protocol parsing
+test RESP2/2 verbatim protocol parsing
+test RESP3/2 big number protocol parsing
+test RESP3/2 double protocol parsing
+test RESP3/2 false protocol parsing
+test RESP3/2 malformed big number protocol parsing
+test RESP3/2 map protocol parsing
+test RESP3/2 null protocol parsing
+test RESP3/2 set protocol parsing
+test RESP3/2 true protocol parsing
+test RESP3/2 verbatim protocol parsing
+test resp3 attribute protocol parsing
