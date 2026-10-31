@@ -24,6 +24,13 @@ pub(super) struct Blocked {
     postponed: bool,
 }
 
+impl Blocked {
+    /// Whether this block is a CLIENT PAUSE postponement.
+    pub(super) fn is_postponed(&self) -> bool {
+        self.postponed
+    }
+}
+
 /// The blocking-related fields of a client.
 #[derive(Default)]
 pub(super) struct ClientBlocking {

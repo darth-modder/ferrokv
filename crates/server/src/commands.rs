@@ -6481,3 +6481,216 @@ mod lazyfree_tests {
         assert_eq!(info_field(&mut server, b"memory", "lazyfreed_objects"), "0");
     }
 }
+
+#[cfg(test)]
+mod lua_1a_tests {
+    use super::*;
+    use crate::command_flags::{CMD_WRITE, COMMAND_FLAGS};
+    use crate::command_table::COMMAND_NAMES;
+
+    fn args(parts: &[&[u8]]) -> Vec<Vec<u8>> {
+        parts.iter().map(|part| part.to_vec()).collect()
+    }
+
+    fn test_client(id: u64, local: bool) -> Client {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_accepted, _) = listener.accept().unwrap();
+        Client {
+            socket: Some(socket),
+            decoder: Decoder::default(),
+            db: 0,
+            output: Vec::new(),
+            written: 0,
+            held: Vec::new(),
+            id,
+            name: None,
+            connected_at: 0,
+            last_interaction: 0,
+            resp: 2,
+            lib_name: None,
+            lib_ver: None,
+            commands_processed: 0,
+            last_command: "",
+            replica: false,
+            close_after_reply: false,
+            transaction: None,
+            transaction_dirty: false,
+            multi_state: false,
+            mstate_flags: 0,
+            mstate_inv_flags: 0,
+            is_local: local,
+            blocking: crate::blocked::ClientBlocking::with_token(id as usize),
+        }
+    }
+
+    /// Drive one command through a client registered in `server.clients`.
+    fn run(server: &mut Server, id: usize, parts: &[&[u8]]) -> Vec<u8> {
+        let mut client = server.clients.remove(&id).expect("test client");
+        let out = server.process_command(&mut client, Command(args(parts)));
+        server.clients.insert(id, client);
+        out
+    }
+
+    fn register(server: &mut Server, id: usize, local: bool) {
+        server
+            .clients
+            .insert(id, test_client(id as u64, local));
+    }
+
+    // ROUTED = the dispatch bases (COMMAND_NAMES plus DEBUG) and their subcommands.
+    #[test]
+    fn routed_matches_dispatch_for_every_table_entry() {
+        for (full, base, _, _) in COMMAND_FLAGS {
+            let routed_base =
+                *base == "debug" || COMMAND_NAMES.contains(base);
+            let expected = routed_base && (*full == *base || full.starts_with(&format!("{base}|")));
+            assert_eq!(
+                lookup_routed(full.as_bytes()).is_some(),
+                expected,
+                "ROUTED for {full}"
+            );
+        }
+        // Dispatch bases route; the scripting verbs and the unrouted types do not.
+        for base in COMMAND_NAMES.iter().chain(std::iter::once(&"debug")) {
+            assert!(lookup_routed(base.as_bytes()).is_some());
+        }
+        for known_unrouted in [
+            "eval", "evalsha", "eval_ro", "evalsha_ro", "script",
+            "zadd", "cluster", "subscribe", "acl", "xadd", "sort_ro", "wait",
+        ] {
+            assert!(
+                lookup_routed(known_unrouted.as_bytes()).is_none(),
+                "{known_unrouted} must not route"
+            );
+            let mut server = Server::new();
+            let mut client = test_client(1, true);
+            let reply = server.process_command(
+                &mut client,
+                Command(args(&[known_unrouted.as_bytes(), b"x"])),
+            );
+            assert!(
+                reply.starts_with(b"-ERR unknown command"),
+                "{known_unrouted}: {reply:?}"
+            );
+        }
+    }
+
+    // The generated WRITE bit is the dispatcher's is_write for every routed command.
+    #[test]
+    fn write_flag_matches_is_write_for_every_routed_command() {
+        for (full, _, arity, flags) in COMMAND_FLAGS {
+            let Some(info) = lookup_routed(full.as_bytes()) else {
+                continue;
+            };
+            assert_eq!(
+                (*flags & CMD_WRITE) != 0,
+                info.is_write,
+                "WRITE for {full}"
+            );
+            assert_eq!(*arity, info.arity, "arity for {full}");
+        }
+    }
+
+    // caller_local is read at the top of process_command: the DEBUG protection
+    // follows the client of the current command, not the previous one.
+    #[test]
+    fn debug_protection_follows_each_client() {
+        let mut server = Server::new();
+        server
+            .config
+            .insert(b"enable-debug-command".to_vec(), b"local".to_vec());
+        let mut local = test_client(1, true);
+        let mut remote = test_client(2, false);
+        let sleep = &[b"DEBUG".as_slice(), b"SLEEP".as_slice(), b"0".as_slice()];
+        assert_eq!(
+            server.process_command(&mut local, Command(args(sleep))),
+            simple(b"OK")
+        );
+        let denied = server.process_command(&mut remote, Command(args(sleep)));
+        assert!(denied.starts_with(b"-ERR DEBUG command not allowed"));
+        assert_eq!(
+            server.process_command(&mut local, Command(args(sleep))),
+            simple(b"OK")
+        );
+    }
+
+    // MULTI; SELECT 1; SET k v; EXEC propagates the whole unit with the SELECT.
+    #[test]
+    fn multi_select_set_exec_propagates() {
+        let mut server = Server::new();
+        let mut client = test_client(1, true);
+        assert_eq!(
+            server.process_command(&mut client, Command(args(&[b"MULTI"]))),
+            simple(b"OK")
+        );
+        assert_eq!(
+            server.process_command(&mut client, Command(args(&[b"SELECT", b"1"]))),
+            simple(b"QUEUED")
+        );
+        assert_eq!(
+            server.process_command(
+                &mut client,
+                Command(args(&[b"SET", b"k", b"v"]))
+            ),
+            simple(b"QUEUED")
+        );
+        assert_eq!(
+            server.process_command(&mut client, Command(args(&[b"EXEC"]))),
+            b"*2\r\n+OK\r\n+OK\r\n"
+        );
+        assert_eq!(server.store.db(1).unwrap().get(b"k"), Some(b"v".to_vec()));
+        assert_eq!(
+            server.propagated,
+            vec![
+                args(&[b"MULTI"]),
+                args(&[b"SELECT", b"1"]),
+                args(&[b"SET", b"k", b"v"]),
+                args(&[b"EXEC"]),
+            ]
+        );
+    }
+
+    // The one declared 1a delta (M8): with a queued WRITE under CLIENT PAUSE WRITE,
+    // EXEC is postponed instead of running.
+    #[test]
+    fn m8_exec_postponed_under_write_pause_with_queued_flush() {
+        let mut server = Server::new();
+        server.update_cached_time();
+        register(&mut server, 7, true);
+        register(&mut server, 8, true);
+        assert_eq!(run(&mut server, 7, &[b"MULTI"]), simple(b"OK"));
+        assert_eq!(
+            run(&mut server, 7, &[b"FUNCTION", b"FLUSH"]),
+            simple(b"QUEUED")
+        );
+        {
+            let client = server.clients.get(&7).unwrap();
+            assert_ne!(client.mstate_flags & CMD_WRITE, 0);
+        }
+        // The pause comes from outside the MULTI: CLIENT PAUSE inside MULTI queues.
+        assert_eq!(
+            run(&mut server, 8, &[b"CLIENT", b"PAUSE", b"100000", b"WRITE"]),
+            simple(b"OK")
+        );
+        assert!(run(&mut server, 7, &[b"EXEC"]).is_empty());
+        {
+            let client = server.clients.get(&7).unwrap();
+            assert!(client.blocking.state.as_ref().is_some_and(|s| s.is_postponed()));
+        }
+        // A MULTI with no write still runs under the write pause (negative control).
+        assert_eq!(run(&mut server, 8, &[b"MULTI"]), simple(b"OK"));
+        assert_eq!(run(&mut server, 8, &[b"PING"]), simple(b"QUEUED"));
+        assert_eq!(run(&mut server, 8, &[b"EXEC"]), b"*1\r\n+PONG\r\n");
+        // Unpausing runs the postponed EXEC to completion.
+        assert_eq!(
+            run(&mut server, 8, &[b"CLIENT", b"UNPAUSE"]),
+            simple(b"OK")
+        );
+        let pending = server.clients.get_mut(&7).unwrap().blocking.pending.take();
+        let mut client = server.clients.remove(&7).unwrap();
+        let out = server.process_command(&mut client, pending.expect("postponed EXEC"));
+        server.clients.insert(7, client);
+        assert_eq!(out, b"*1\r\n+OK\r\n");
+    }
+}
