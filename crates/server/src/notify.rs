@@ -169,7 +169,7 @@ pub(super) mod tests {
     }
 
     pub(crate) fn run(server: &mut Server, client: &mut Client, parts: &[&[u8]]) -> Vec<u8> {
-        server.execute(client, Command(parts.iter().map(|p| p.to_vec()).collect()))
+        server.process_command(client, Command(parts.iter().map(|p| p.to_vec()).collect()))
     }
 
     pub(crate) fn client() -> Client {
@@ -197,6 +197,8 @@ pub(super) mod tests {
             transaction: None,
             transaction_dirty: false,
             multi_state: false,
+            mstate_flags: 0,
+            mstate_inv_flags: 0,
             is_local: true,
             blocking: Default::default(),
         }

@@ -455,6 +455,8 @@ impl Server {
     }
 
     /// A CLIENT PAUSE is in effect (as far as the last check of the clock knows).
+    /// 1a: only `pause_applies` reads the pause state; the 1b BUSY/interrupt paths reuse this.
+    #[allow(dead_code)]
     pub(super) fn blocked_pause_active(&self) -> bool {
         self.blocked.pause_end != 0
     }
@@ -589,7 +591,7 @@ impl Server {
         };
         if let Some(state) = self.unblock_client(&mut c, false) {
             c.blocking.reexecuting = true;
-            let reply = self.execute(&mut c, Command(state.command));
+            let reply = self.process_command(&mut c, Command(state.command));
             c.blocking.reexecuting = false;
             self.add_reply(&mut c, reply);
             if c.blocking.state.is_none() {

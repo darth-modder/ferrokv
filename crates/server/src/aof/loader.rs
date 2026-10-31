@@ -60,6 +60,8 @@ pub(super) fn create_aof_client() -> io::Result<Client> {
         transaction: None,
         transaction_dirty: false,
         multi_state: false,
+        mstate_flags: 0,
+        mstate_inv_flags: 0,
         is_local: false,
         blocking: crate::blocked::ClientBlocking::for_internal_client(),
     })
@@ -375,7 +377,7 @@ pub(super) fn load_single(
             }
             // Run the command in the context of a fake client. Replies of
             // executed handlers (e.g. "no such key") are ignored, as in C.
-            let _ = server.execute(&mut client, Command(argv));
+            let _ = server.process_command(&mut client, Command(argv));
             if load_truncated {
                 valid_up_to = fp.pos;
             }

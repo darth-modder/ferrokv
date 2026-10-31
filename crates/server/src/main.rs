@@ -27,7 +27,8 @@ mod sha1;
 mod snapshot;
 mod watch;
 
-use command_table::{CommandInfo, CommandName, lookup_command_info};
+use command_flags::{CMD_MAY_REPLICATE, CMD_WRITE};
+use command_table::{CommandInfo, CommandName, lookup_routed};
 use keyspace::KvStore;
 use keyspace::{Encoding, SdsState, StrKind};
 use mio::net::{TcpListener, TcpStream};
@@ -70,6 +71,11 @@ struct Client {
     transaction_dirty: bool,
     // MULTI allocates the client's multi state once; it then stays (with a zero count).
     multi_state: bool,
+    /// Accumulated command flags of the queued MULTI commands
+    /// (port of valkey-9.1.2 multi.c:queueMultiCommand `mstate.cmd_flags`).
+    mstate_flags: u32,
+    /// Accumulated inverse flags (`mstate.cmd_inv_flags`): `|= !eff` per queued command.
+    mstate_inv_flags: u32,
     // The peer is a loopback address, decided once at accept (connIsLocal); false with no socket.
     is_local: bool,
     /// Blocking-operation state of the client (`c->bstate` and the blocked flags).

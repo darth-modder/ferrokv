@@ -417,10 +417,18 @@ impl Server {
         let errno = self.aof.as_mut()?.disk_error()?;
         let is_exec = eq(&args[0], b"exec");
         let mut is_write = command_is_write;
-        if is_exec && let Some(queued) = &client.transaction {
-            is_write = queued
-                .iter()
-                .any(|c| aof::command_flags(&c.0).unwrap_or(false));
+        if is_exec && client.transaction.is_some() {
+            // port of valkey-9.1.2 server.c:processCommand (EXEC reads mstate.cmd_flags).
+            is_write = client.mstate_flags & CMD_WRITE != 0;
+            debug_assert_eq!(
+                is_write,
+                client.transaction.as_ref().is_some_and(|queued| {
+                    queued
+                        .iter()
+                        .any(|c| aof::command_flags(&c.0).unwrap_or(false))
+                }),
+                "mstate WRITE accumulation disagrees with the loader table scan"
+            );
         }
         if !(is_write || eq(&args[0], b"ping")) {
             return None;
@@ -435,6 +443,8 @@ impl Server {
         }
         if is_exec {
             client.transaction = None;
+            client.mstate_flags = 0;
+            client.mstate_inv_flags = 0;
             client.transaction_dirty = false;
             return Some(err(format!(
                 "EXECABORT Transaction discarded because of: {message}"
@@ -667,7 +677,7 @@ impl Server {
             })
         };
         let base_len = lowered(&args[0], &mut buffer);
-        let Some(base_info) = base_len.and_then(|len| lookup_command_info(&buffer[..len])) else {
+        let Some(base_info) = base_len.and_then(|len| lookup_routed(&buffer[..len])) else {
             return Err(unknown_command(args));
         };
         let info = if base_info.container && args.len() >= 2 {
@@ -679,7 +689,7 @@ impl Server {
                     full[base_info.base.len()] = b'|';
                     let start = base_info.base.len() + 1;
                     lowered(&args[1], &mut full[start..full_len])?;
-                    lookup_command_info(&full[..full_len])
+                    lookup_routed(&full[..full_len])
                 })
                 .flatten();
             let Some(found) = found else {
@@ -708,7 +718,7 @@ impl Server {
         }
         Ok(info)
     }
-    pub(super) fn execute(&mut self, client: &mut Client, command: Command) -> Vec<u8> {
+    pub(super) fn process_command(&mut self, client: &mut Client, command: Command) -> Vec<u8> {
         let Some(cmd) = command.0.first() else {
             return err(b"ERR empty command");
         };
@@ -734,6 +744,8 @@ impl Server {
                 // port of valkey-9.1.2 server.c:rejectCommand
                 self.record_error_reply(&reply);
                 if eq(&args[0], b"exec") && client.transaction.take().is_some() {
+                    client.mstate_flags = 0;
+                    client.mstate_inv_flags = 0;
                     client.transaction_dirty = false;
                     self.reset_watch(client);
                     return err(format!(
@@ -748,25 +760,27 @@ impl Server {
                 return reply;
             }
         };
-        if let Some(rejected) = self.reject_if_disk_error(client, args, info.is_write) {
+        // port of valkey-9.1.2 server.c:processCommand (getCommandFlags: EXEC reads the
+        // accumulated MULTI flags with the table flags; the eval/fcall adjustments arrive
+        // in 1b).
+        let is_exec = info.base == "exec" && client.transaction.is_some();
+        let mut combined_flags = info.flags;
+        // 1b reads the inverse flags for the deny-stale/deny-loading checks.
+        let mut _combined_inv_flags = !info.flags;
+        if is_exec {
+            combined_flags |= client.mstate_flags;
+            _combined_inv_flags |= client.mstate_inv_flags;
+        }
+        if let Some(rejected) =
+            self.reject_if_disk_error(client, args, combined_flags & CMD_WRITE != 0)
+        {
             self.record_error_reply(&rejected);
             self.stats.entry(info.full).or_default().rejected += 1;
             self.total_commands += 1;
             return rejected;
         }
         // port of valkey-9.1.2 server.c:processCommand (CLIENT PAUSE postpones the command)
-        let may_replicate = info.is_write
-            // Only needed to decide on a pause: skip the lowercasing of every queued name.
-            || (self.blocked_pause_active()
-                && info.base == "exec"
-                && client.transaction.as_ref().is_some_and(|queued| {
-                    queued.iter().any(|q| {
-                        q.0.first().is_some_and(|name| {
-                            lookup_command_info(&name.to_ascii_lowercase())
-                                .is_some_and(|i| i.is_write)
-                        })
-                    })
-                }));
+        let may_replicate = combined_flags & (CMD_WRITE | CMD_MAY_REPLICATE) != 0;
         if self.pause_applies(client, may_replicate) {
             self.postpone_client(client, args);
             return Vec::new();
@@ -784,7 +798,7 @@ impl Server {
         // TOUCH, leave the LRU/LFU word of the keys they read or write alone.
         keyspace::set_no_touch(client.blocking.no_touch && info.base != "touch");
         // port of valkey-9.1.2 multi.c:queueMultiCommand
-        let (name, fullname) = (CommandName(info.base), info.full);
+        let name = CommandName(info.base);
         // port of valkey-9.1.2 server.c:processCommand (CMD_NO_MULTI)
         if matches!(name.as_str(), "watch" | "multi") && client.transaction.is_some() {
             client.transaction_dirty = true;
@@ -801,12 +815,30 @@ impl Server {
             && let Some(queued) = client.transaction.as_mut()
         {
             queued.push(command);
+            // port of valkey-9.1.2 multi.c:queueMultiCommand
+            client.mstate_flags |= info.flags;
+            client.mstate_inv_flags |= !info.flags;
             return simple(b"QUEUED");
         }
         // port of valkey-9.1.2 server.c:call
+        self.call(client, info, args)
+    }
+
+    // port of valkey-9.1.2 server.c:call
+    // 1a: the caller and the executing client are the same client, so `call`
+    // takes a single client. The (current, client) split arrives with script
+    // inner calls in 1b-ii, with the M1 accounting (§2.1).
+    fn call(&mut self, client: &mut Client, info: &'static CommandInfo, args: &[Vec<u8>]) -> Vec<u8> {
+        let saved_propagation_db = self.propagation_db;
+        let saved_caller_local = self.caller_local;
+        let saved_no_touch = keyspace::no_touch();
+        self.propagation_db = client.db;
+        self.caller_local = client.is_local;
+        keyspace::set_no_touch(client.blocking.no_touch && info.base != "touch");
         self.prev_err_count = self.total_error_replies;
         self.begin_execution_unit();
         let began = Instant::now();
+        let name = CommandName(info.base);
         let out = match name.as_str() {
             // port of valkey-9.1.2 server.c:pingCommand
             "ping" => {
@@ -992,6 +1024,9 @@ impl Server {
             "hgetex" => self.hash_getex(client.db, args),
             _ => unknown_command(args),
         };
+        self.propagation_db = saved_propagation_db;
+        self.caller_local = saved_caller_local;
+        keyspace::set_no_touch(saved_no_touch);
         // port of valkey-9.1.2 server.c:call: a command that blocked its client is not counted
         // (calls, commands_processed, total commands); it is when it is served or times out.
         if client.blocking.state.is_some() {
@@ -1003,13 +1038,13 @@ impl Server {
         // port of valkey-9.1.2 server.c:incrCommandStatsOnError
         let failed = self.total_error_replies > self.prev_err_count;
         self.prev_err_count = self.total_error_replies;
-        if fullname == "function|flush" && out.starts_with(b"+") {
+        if info.full == "function|flush" && out.starts_with(b"+") {
             // The scripting engine reset behind functionReset() runs one more
             // counted command in Valkey 9.1.2 (observed with the oracle).
             self.total_commands += 1;
         }
         self.total_commands += 1;
-        let stat = self.stats.entry(fullname).or_default();
+        let stat = self.stats.entry(info.full).or_default();
         stat.calls += 1;
         stat.usec += began.elapsed().as_micros() as u64;
         if failed {
@@ -1027,6 +1062,8 @@ impl Server {
             return err(b"ERR MULTI calls can not be nested");
         }
         client.transaction = Some(Vec::new());
+        client.mstate_flags = 0;
+        client.mstate_inv_flags = 0;
         client.multi_state = true;
         simple(b"OK")
     }
@@ -1038,6 +1075,8 @@ impl Server {
         let Some(queued) = client.transaction.take() else {
             return err(b"ERR EXEC without MULTI");
         };
+        client.mstate_flags = 0;
+        client.mstate_inv_flags = 0;
         // port of valkey-9.1.2 multi.c:execCommand (CLIENT_DIRTY_EXEC)
         if std::mem::take(&mut client.transaction_dirty) {
             self.reset_watch(client);
@@ -1056,7 +1095,7 @@ impl Server {
         client.blocking.deny_blocking = true;
         let mut replies = format!("*{}\r\n", queued.len()).into_bytes();
         for queued_command in queued {
-            replies.extend(self.execute(client, queued_command));
+            replies.extend(self.process_command(client, queued_command));
         }
         client.blocking.deny_blocking = old_deny_blocking;
         // c->cmd is restored to EXEC once the queued commands ran.
@@ -1069,6 +1108,8 @@ impl Server {
             return arity("discard");
         }
         if client.transaction.take().is_some() {
+            client.mstate_flags = 0;
+            client.mstate_inv_flags = 0;
             client.transaction_dirty = false;
             self.reset_watch(client);
             simple(b"OK")
@@ -3896,6 +3937,8 @@ mod lazy_expiry_tests {
             transaction: None,
             transaction_dirty: false,
             multi_state: false,
+            mstate_flags: 0,
+            mstate_inv_flags: 0,
             is_local: true,
             blocking: Default::default(),
         }
@@ -3916,7 +3959,7 @@ mod lazy_expiry_tests {
                 args(&[b"GETSET", b"k", b"x"]),
                 args(&[b"DEL", b"k"]),
             ] {
-                let reply = server.execute(&mut client, Command(command));
+                let reply = server.process_command(&mut client, Command(command));
                 assert!(reply == simple(b"OK") || reply == bulk(b"w") || reply == integer(1));
             }
         }
@@ -3925,7 +3968,7 @@ mod lazy_expiry_tests {
         assert_eq!(capturing.propagated.len(), 5);
         assert_eq!(quiet.store.db(0).unwrap().get(b"k"), None);
         quiet.replica_count = 1;
-        quiet.execute(&mut client, Command(args(&[b"SET", b"k", b"v"])));
+        quiet.process_command(&mut client, Command(args(&[b"SET", b"k", b"v"])));
         assert!(quiet.has_propagation_consumer());
     }
 
@@ -3934,16 +3977,16 @@ mod lazy_expiry_tests {
         let mut server = Server::new();
         let mut client = transaction_client();
         assert_eq!(
-            server.execute(&mut client, Command(args(&[b"MULTI"]))),
+            server.process_command(&mut client, Command(args(&[b"MULTI"]))),
             simple(b"OK")
         );
         assert_eq!(
-            server.execute(&mut client, Command(args(&[b"SET", b"k", b"v"]))),
+            server.process_command(&mut client, Command(args(&[b"SET", b"k", b"v"]))),
             simple(b"QUEUED")
         );
         assert_eq!(server.store.db(0).unwrap().get(b"k"), None);
         assert_eq!(
-            server.execute(&mut client, Command(args(&[b"EXEC"]))),
+            server.process_command(&mut client, Command(args(&[b"EXEC"]))),
             b"*1\r\n+OK\r\n"
         );
         assert_eq!(server.store.db(0).unwrap().get(b"k"), Some(b"v".to_vec()));
@@ -4544,6 +4587,8 @@ mod lazy_expiry_tests {
             transaction: None,
             transaction_dirty: false,
             multi_state: false,
+            mstate_flags: 0,
+            mstate_inv_flags: 0,
             is_local: true,
             blocking: Default::default(),
         };
@@ -4572,6 +4617,8 @@ mod lazy_expiry_tests {
             transaction: None,
             transaction_dirty: false,
             multi_state: false,
+            mstate_flags: 0,
+            mstate_inv_flags: 0,
             is_local: true,
             blocking: Default::default(),
         };
@@ -5646,7 +5693,7 @@ mod lazy_expiry_tests {
         s.now_ms = 5_000;
         s.now_us = 5_000_123;
         let mut c = transaction_client();
-        s.execute(&mut c, Command(args(&[b"PING"])));
+        s.process_command(&mut c, Command(args(&[b"PING"])));
         assert_eq!(s.now_ms, 5_000);
         s.update_cached_time();
         assert!(s.now_ms > 1_000_000_000_000);
@@ -6027,7 +6074,7 @@ mod snapshot_kill_tests {
         server.now_ms = unix_ms();
         let mut c = client();
         let hsetex =
-            |s: &mut Server, c: &mut Client, parts: &[&[u8]]| s.execute(c, Command(args(parts)));
+            |s: &mut Server, c: &mut Client, parts: &[&[u8]]| s.process_command(c, Command(args(parts)));
         assert_eq!(
             hsetex(
                 &mut server,
@@ -6069,7 +6116,7 @@ mod snapshot_kill_tests {
             .unwrap();
         assert_eq!(loaded.dataset_digest().unwrap(), pre);
         assert_eq!(
-            loaded.execute(&mut c, Command(args(&[b"HEXISTS", b"hv", b"dead"]))),
+            loaded.process_command(&mut c, Command(args(&[b"HEXISTS", b"hv", b"dead"]))),
             b":0\r\n".to_vec()
         );
         std::fs::remove_dir_all(dir).unwrap();

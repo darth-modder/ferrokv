@@ -423,11 +423,6 @@ fn command_map() -> &'static HashMap<&'static [u8], CommandInfo, NameBuildHasher
 /// Look up a command by its lower-case full name; commands that are not routed are not found.
 /// port of valkey-9.1.2 server.c:lookupCommand (the dispatch-table half).
 pub(super) fn lookup_routed(name: &[u8]) -> Option<&'static CommandInfo> {
-    lookup_command_info(name)
-}
-
-/// Look up a command by its lower-case full name; commands that are not routed are not found.
-pub(super) fn lookup_command_info(name: &[u8]) -> Option<&'static CommandInfo> {
     command_map().get(name).filter(|info| info.routed)
 }
 

@@ -865,7 +865,7 @@ mod tests {
     }
 
     fn execute_line(server: &mut Server, client: &mut crate::Client, parts: &[&str]) -> Vec<u8> {
-        server.execute(client, resp::Command(cmd(parts)))
+        server.process_command(client, resp::Command(cmd(parts)))
     }
 
     // H1: the loader must accept every argc the server itself accepts and

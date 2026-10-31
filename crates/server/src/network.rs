@@ -76,7 +76,7 @@ fn run_commands(server: &mut Server, c: &mut Client) -> bool {
         };
         match next {
             Ok(Some(cmd)) => {
-                let r = server.execute(c, cmd);
+                let r = server.process_command(c, cmd);
                 if !can_buffer_reply(c.output.len(), r.len(), OUTPUT_BUFFER_LIMIT) {
                     return true;
                 }
@@ -486,6 +486,8 @@ pub(super) fn run() -> io::Result<()> {
                                     transaction: None,
                                     transaction_dirty: false,
                                     multi_state: false,
+            mstate_flags: 0,
+            mstate_inv_flags: 0,
                                     is_local: peer.ip().is_loopback(),
                                     blocking: super::blocked::ClientBlocking::with_token(id),
                                 },

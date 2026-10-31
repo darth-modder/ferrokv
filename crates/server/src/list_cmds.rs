@@ -1648,7 +1648,7 @@ mod tests {
         ) {
             let started = std::time::Instant::now();
             for i in 0..n {
-                s.execute(c, resp::Command(f(i)));
+                s.process_command(c, resp::Command(f(i)));
             }
             let ns = started.elapsed().as_nanos() as f64 / n as f64;
             println!("{name}: {ns:.0} ns/op");
@@ -1673,7 +1673,7 @@ mod tests {
             vec![b"RPOP".to_vec(), key.clone()]
         });
         for _ in 0..100_000 {
-            s.execute(
+            s.process_command(
                 &mut c,
                 resp::Command(vec![b"LPUSH".to_vec(), b"big".to_vec(), data.clone()]),
             );
