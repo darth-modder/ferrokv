@@ -849,7 +849,12 @@ impl Server {
     // 1a: the caller and the executing client are the same client, so `call`
     // takes a single client. The (current, client) split arrives with script
     // inner calls in 1b-ii, with the M1 accounting (§2.1).
-    fn call(&mut self, client: &mut Client, info: &'static CommandInfo, args: &[Vec<u8>]) -> Vec<u8> {
+    fn call(
+        &mut self,
+        client: &mut Client,
+        info: &'static CommandInfo,
+        args: &[Vec<u8>],
+    ) -> Vec<u8> {
         let saved_propagation_db = self.propagation_db;
         let saved_caller_local = self.caller_local;
         let saved_no_touch = keyspace::no_touch();
@@ -6094,8 +6099,9 @@ mod snapshot_kill_tests {
         // in real time too.
         server.now_ms = unix_ms();
         let mut c = client();
-        let hsetex =
-            |s: &mut Server, c: &mut Client, parts: &[&[u8]]| s.process_command(c, Command(args(parts)));
+        let hsetex = |s: &mut Server, c: &mut Client, parts: &[&[u8]]| {
+            s.process_command(c, Command(args(parts)))
+        };
         assert_eq!(
             hsetex(
                 &mut server,
@@ -6533,17 +6539,14 @@ mod lua_1a_tests {
     }
 
     fn register(server: &mut Server, id: usize, local: bool) {
-        server
-            .clients
-            .insert(id, test_client(id as u64, local));
+        server.clients.insert(id, test_client(id as u64, local));
     }
 
     // ROUTED = the dispatch bases (COMMAND_NAMES plus DEBUG) and their subcommands.
     #[test]
     fn routed_matches_dispatch_for_every_table_entry() {
         for (full, base, _, _) in COMMAND_FLAGS {
-            let routed_base =
-                *base == "debug" || COMMAND_NAMES.contains(base);
+            let routed_base = *base == "debug" || COMMAND_NAMES.contains(base);
             let expected = routed_base && (*full == *base || full.starts_with(&format!("{base}|")));
             assert_eq!(
                 lookup_routed(full.as_bytes()).is_some(),
@@ -6556,8 +6559,18 @@ mod lua_1a_tests {
             assert!(lookup_routed(base.as_bytes()).is_some());
         }
         for known_unrouted in [
-            "eval", "evalsha", "eval_ro", "evalsha_ro", "script",
-            "zadd", "cluster", "subscribe", "acl", "xadd", "sort_ro", "wait",
+            "eval",
+            "evalsha",
+            "eval_ro",
+            "evalsha_ro",
+            "script",
+            "zadd",
+            "cluster",
+            "subscribe",
+            "acl",
+            "xadd",
+            "sort_ro",
+            "wait",
         ] {
             assert!(
                 lookup_routed(known_unrouted.as_bytes()).is_none(),
@@ -6583,11 +6596,7 @@ mod lua_1a_tests {
             let Some(info) = lookup_routed(full.as_bytes()) else {
                 continue;
             };
-            assert_eq!(
-                (*flags & CMD_WRITE) != 0,
-                info.is_write,
-                "WRITE for {full}"
-            );
+            assert_eq!((*flags & CMD_WRITE) != 0, info.is_write, "WRITE for {full}");
             assert_eq!(*arity, info.arity, "arity for {full}");
         }
     }
@@ -6629,10 +6638,7 @@ mod lua_1a_tests {
             simple(b"QUEUED")
         );
         assert_eq!(
-            server.process_command(
-                &mut client,
-                Command(args(&[b"SET", b"k", b"v"]))
-            ),
+            server.process_command(&mut client, Command(args(&[b"SET", b"k", b"v"]))),
             simple(b"QUEUED")
         );
         assert_eq!(
@@ -6676,17 +6682,20 @@ mod lua_1a_tests {
         assert!(run(&mut server, 7, &[b"EXEC"]).is_empty());
         {
             let client = server.clients.get(&7).unwrap();
-            assert!(client.blocking.state.as_ref().is_some_and(|s| s.is_postponed()));
+            assert!(
+                client
+                    .blocking
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| s.is_postponed())
+            );
         }
         // A MULTI with no write still runs under the write pause (negative control).
         assert_eq!(run(&mut server, 8, &[b"MULTI"]), simple(b"OK"));
         assert_eq!(run(&mut server, 8, &[b"PING"]), simple(b"QUEUED"));
         assert_eq!(run(&mut server, 8, &[b"EXEC"]), b"*1\r\n+PONG\r\n");
         // Unpausing runs the postponed EXEC to completion.
-        assert_eq!(
-            run(&mut server, 8, &[b"CLIENT", b"UNPAUSE"]),
-            simple(b"OK")
-        );
+        assert_eq!(run(&mut server, 8, &[b"CLIENT", b"UNPAUSE"]), simple(b"OK"));
         let pending = server.clients.get_mut(&7).unwrap().blocking.pending.take();
         let mut client = server.clients.remove(&7).unwrap();
         let out = server.process_command(&mut client, pending.expect("postponed EXEC"));

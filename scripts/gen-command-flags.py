@@ -12,6 +12,7 @@ import argparse
 import glob
 import json
 import os
+import subprocess
 
 FLAGS = [
     "ADMIN",
@@ -100,6 +101,15 @@ def main() -> None:
     with open(args.out, "w") as handle:
         handle.write("\n".join(lines) + "\n")
     print(f"wrote {len(entries)} entries to {args.out}")
+    # Keep the checked-in file rustfmt-clean (the table lines exceed the width).
+    try:
+        subprocess.run(
+            ["cargo", "fmt", "--", args.out], check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        print("cargo fmt applied")
+    except (OSError, subprocess.CalledProcessError):
+        print("warning: cargo fmt not applied; run it manually")
 
 
 if __name__ == "__main__":
