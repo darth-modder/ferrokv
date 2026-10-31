@@ -7,6 +7,7 @@ use num_bigint::BigInt;
 mod aof;
 mod blocked;
 mod client_list;
+mod command_flags;
 mod command_table;
 mod commands;
 mod config;

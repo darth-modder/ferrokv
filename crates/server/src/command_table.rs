@@ -379,6 +379,8 @@ pub(super) struct CommandInfo {
     pub(super) base: &'static str,
     pub(super) arity: i32,
     pub(super) is_write: bool,
+    /// Flags from the generated 9.1.2 table (command_flags.rs); 0 when unknown.
+    pub(super) flags: u32,
     /// The command has subcommands (client, config, object, memory, function, command).
     pub(super) container: bool,
     /// Top-level commands only: the command is routed to a handler.
@@ -403,6 +405,9 @@ fn command_map() -> &'static HashMap<&'static [u8], CommandInfo, NameBuildHasher
                         base,
                         arity,
                         is_write: crate::aof::command_is_write(full),
+                        flags: crate::command_flags::lookup_valkey(full.as_bytes())
+                            .map(|(_, _, flags)| flags)
+                            .unwrap_or(0),
                         container: !full.contains('|') && containers.contains(full),
                         // DEBUG is routed although it is not one of the P0 commands in COMMAND_NAMES.
                         routed: full.contains('|')
@@ -413,6 +418,12 @@ fn command_map() -> &'static HashMap<&'static [u8], CommandInfo, NameBuildHasher
             })
             .collect()
     })
+}
+
+/// Look up a command by its lower-case full name; commands that are not routed are not found.
+/// port of valkey-9.1.2 server.c:lookupCommand (the dispatch-table half).
+pub(super) fn lookup_routed(name: &[u8]) -> Option<&'static CommandInfo> {
+    lookup_command_info(name)
 }
 
 /// Look up a command by its lower-case full name; commands that are not routed are not found.
