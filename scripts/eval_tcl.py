@@ -185,6 +185,18 @@ def self_test():
         raise SystemExit('accepted a bad exclusion line')
     except ValueError:
         pass
+    # Integration raw logs need the directory-derived default unit, as in
+    # main(): parse-results.py only auto-attributes unit/ suites.
+    idir = d / 'tcl-convert-ziplist-hash-on-load'
+    idir.mkdir()
+    (idir / 'raw.log').write_text(
+        'Testing integration/convert-ziplist-hash-on-load\n'
+        '[ok]: RDB load ziplist hash: converts to listpack (1 ms)\n')
+    pr = load_parser()
+    got = pr.parse(idir / 'raw.log', default_unit='integration/convert-ziplist-hash-on-load')
+    assert len(got) == 1 and got[0]['unit'] == 'integration/convert-ziplist-hash-on-load', got
+    plain = pr.parse(idir / 'raw.log')
+    assert len(plain) == 1 and plain[0]['unit'] == '', plain
     recs = [
         {'unit': 'unit/type/set', 'test': 'Some test', 'result': 'skip',
          'scope': 'test', 'detail': 'x', 'occurrence': 1},
@@ -229,7 +241,15 @@ def main():
     tcl_out, excl_dir = Path(a.tcl_out), Path(a.exclusions)
     records = []
     for raw in sorted(tcl_out.glob('tcl*/raw.log')):
-        records += pr.parse(raw)
+        # parse-results.py only auto-attributes unit/ suites from the log's
+        # own "Testing ..." lines; the integration suites tcl_gate.py runs
+        # in their own invocations need the explicit default, mirroring
+        # tcl_gate.py's run_corrupt_dump/run_convert_hash callers.
+        stem = raw.parent.name
+        default = ''
+        if stem.startswith('tcl-convert-') or stem == 'tcl-corrupt-dump':
+            default = 'integration/' + stem.removeprefix('tcl-')
+        records += pr.parse(raw, default_unit=default)
     suites = TYPE_SUITES[a.type] + SHARED_SUITES
     by_suite = evaluate(records, suites, excl_dir, a.valkey_tree)
     by_suite['NOT_COVERED'] = {
