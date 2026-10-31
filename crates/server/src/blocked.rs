@@ -26,6 +26,7 @@ pub(super) struct Blocked {
 
 impl Blocked {
     /// Whether this block is a CLIENT PAUSE postponement.
+    #[cfg(test)]
     pub(super) fn is_postponed(&self) -> bool {
         self.postponed
     }
