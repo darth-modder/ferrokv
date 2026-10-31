@@ -8,3 +8,7 @@ appendonlydir/
 __pycache__/
 *.pyc
 /target-loom/
+
+# .NET smoke harness build outputs
+testkit/dotnet-smoke/**/bin/
+testkit/dotnet-smoke/**/obj/
