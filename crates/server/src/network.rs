@@ -110,6 +110,35 @@ fn run_commands(server: &mut Server, c: &mut Client) -> bool {
     }
 }
 
+/// Read one ready client to `WouldBlock` and run its commands.
+/// port of valkey-9.1.2 networking.c:readQueryFromClient (the readable half).
+fn read_and_run(server: &mut Server, c: &mut Client) -> bool {
+    let mut buf = [0; READ_BUFFER_SIZE];
+    loop {
+        match read_once(
+            c.socket.as_mut().expect("network clients have sockets"),
+            &mut buf,
+        ) {
+            Ok(0) => return true,
+            Ok(n) => {
+                if c.decoder.push_commands(&buf[..n]).is_err() {
+                    return true;
+                }
+                if run_commands(server, c) {
+                    return true;
+                }
+                if c.close_after_reply {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 /// Processes the buffered input of clients that were just unblocked.
 ///
 /// port of valkey-9.1.2 blocked.c:processUnblockedClients
@@ -504,40 +533,11 @@ pub(super) fn run() -> io::Result<()> {
             let Some(mut c) = server.clients.remove(&token.0) else {
                 continue;
             };
-            let mut close = false;
-            if rd && !c.close_after_reply {
-                let mut buf = [0; READ_BUFFER_SIZE];
-                loop {
-                    match read_once(
-                        c.socket.as_mut().expect("network clients have sockets"),
-                        &mut buf,
-                    ) {
-                        Ok(0) => {
-                            close = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            if c.decoder.push_commands(&buf[..n]).is_err() {
-                                close = true;
-                                break;
-                            }
-                            if run_commands(&mut server, &mut c) {
-                                close = true;
-                                break;
-                            }
-                            if close || c.close_after_reply {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => {
-                            close = true;
-                            break;
-                        }
-                    }
-                }
-            }
+            let close = if rd && !c.close_after_reply {
+                read_and_run(&mut server, &mut c)
+            } else {
+                false
+            };
             if close {
                 client_interests.remove(&token.0);
                 if c.replica {
@@ -620,24 +620,7 @@ pub(super) fn run() -> io::Result<()> {
             server.clients.insert(token.0, c);
         }
         if server.shutdown {
-            // port of valkey-9.1.2 server.c:prepareForShutdown
-            if let Some(aof) = &mut server.aof {
-                aof.shutdown(server.now_ms);
-            }
-            // Join the bio thread after the queue drains (a later `submit` would
-            // respawn it, but nothing submits past this point), so no thread
-            // outlives the process. Valkey does not drain here — its SHUTDOWN leaves
-            // queued bio jobs behind — but an orderly drain keeps every handed-off
-            // free (and its allocator accounting) complete at exit.
-            //
-            // The contract "nothing submits past this point" is established by the
-            // two lines below, in this order: `abort_snapshot_for_shutdown` aborts
-            // and joins the snapshot writer first, so any `discard_queued` submit
-            // from a failing writer happens-before the lazyfree drain, and no
-            // detached writer (`StreamHandle::drop`) is left that could submit
-            // afterwards. The event loop itself runs no more commands after this.
-            server.abort_snapshot_for_shutdown();
-            keyspace::lazyfree::shutdown();
+            server.finish_shutdown();
             return Ok(());
         }
         if (server.expire_time_limit_exit || server.expire_stale_ratio >= 0.25)

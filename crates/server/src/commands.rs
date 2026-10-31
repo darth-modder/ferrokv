@@ -374,6 +374,27 @@ impl Server {
         }
         self.propagated.clear();
     }
+    // port of valkey-9.1.2 server.c:prepareForShutdown (the synchronous half;
+    // step 3 calls it from the SHUTDOWN-while-busy path too).
+    pub(super) fn finish_shutdown(&mut self) {
+        if let Some(aof) = &mut self.aof {
+            aof.shutdown(self.now_ms);
+        }
+        // Join the bio thread after the queue drains (a later `submit` would
+        // respawn it, but nothing submits past this point), so no thread
+        // outlives the process. Valkey does not drain here — its SHUTDOWN leaves
+        // queued bio jobs behind — but an orderly drain keeps every handed-off
+        // free (and its allocator accounting) complete at exit.
+        //
+        // The contract "nothing submits past this point" is established by the
+        // two lines below, in this order: `abort_snapshot_for_shutdown` aborts
+        // and joins the snapshot writer first, so any `discard_queued` submit
+        // from a failing writer happens-before the lazyfree drain, and no
+        // detached writer (`StreamHandle::drop`) is left that could submit
+        // afterwards. The event loop itself runs no more commands after this.
+        self.abort_snapshot_for_shutdown();
+        keyspace::lazyfree::shutdown();
+    }
     // Offset-tagged release: a reply produced now depends on every AOF byte
     // fed so far and is released when the durable offset reaches the tag.
     pub(super) fn reply_tag(&self) -> u64 {
