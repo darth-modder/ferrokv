@@ -3,6 +3,9 @@
 Usage: tcl_gate.py FERRO_BIN VALKEY_TREE OUT_DIR [PORT]
 Runs the scoped units from p0-6-scope.txt through testkit/valkey-suite/run-external.sh against a fresh FerroKV.
 Exit 1 if any must-pass test is not ok. Tests that newly pass are listed (promote them into must-pass.txt).
+Skipfiles are generated per invocation from the exclusion files
+(testkit/valkey-suite/valkey-9.1.2/exclusions/*.txt) via gen_skipfile.py, so
+the runtime skips are exactly what the gate evaluates (Phase 1 exit gates (a)).
 """
 import importlib.util, os, pathlib, socket, subprocess, sys, time
 
@@ -34,6 +37,19 @@ def load_parser():
     return m
 
 
+def exclusion_skipfile(out, stem, *names):
+    """A runtest --skipfile generated from exclusion files into OUT_DIR (never
+    the repo), so runtime skips == evaluated exclusions. The old
+    *-skipfile.txt files stay on disk for history but are no longer read."""
+    spec = importlib.util.spec_from_file_location(
+        "gen_skipfile", REPO / "scripts" / "gen_skipfile.py")
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    p = out / f"skip-{stem}.txt"
+    gen.write_skipfile(p, [VER / "exclusions" / (n + ".txt") for n in names])
+    return p
+
+
 def evaluate(records, must, scope):
     outcomes = {(r["unit"], r["occurrence"], r["test"]): r["result"] for r in records}
     regress = [(e, outcomes.get(e, "missing")) for e in must if outcomes.get(e) != "ok"]
@@ -58,7 +74,7 @@ def run_corrupt_dump(ferro, tree, out, baseport, pr):
     env = dict(os.environ, FERRO_BIN=str(ferro), VALKEY_BIN_DIR=str(bindir))
     cmd = ["timeout", "1500s", "./runtest", "--single", "integration/corrupt-dump", "--clients", "1",
            "--baseport", str(baseport), "--portcount", "40", "--verbose", "--dump-logs",
-           "--skipfile", str(VER / "corrupt-dump-skipfile.txt")]
+           "--skipfile", str(exclusion_skipfile(out, "corrupt-dump", "corrupt-dump"))]
     with (dest / "raw.log").open("wb") as o:
         subprocess.run(cmd, cwd=tree, env=env, stdout=o, stderr=subprocess.STDOUT)
     return pr.parse(dest / "raw.log", default_unit="integration/corrupt-dump")
@@ -125,7 +141,7 @@ def main():
         cmd = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest)]
         for u in UNITS:
             cmd += ["--single", u]
-        cmd += ["--clients", "2", "--tags", "-needs:debug", "--skipfile", str(VER / "p0-6-skipfile.txt")]
+        cmd += ["--clients", "2", "--tags", "-needs:debug", "--skipfile", str(exclusion_skipfile(out, "main", "keyspace", "expire", "string"))]
         env = dict(os.environ, VALKEY_TREE=str(tree), RUN_TIMEOUT="55m")
         with (out / "driver.log").open("wb") as o:
             subprocess.run(cmd, env=env, stdout=o, stderr=subprocess.STDOUT)
@@ -155,7 +171,7 @@ def main():
         dest3 = out / "tcl-multi"
         cmd3 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest3),
                 "--single", "unit/multi", "--clients", "1", "--tags", "-needs:repl -needs:config-maxmemory",
-                "--skipfile", str(VER / "multi-skipfile.txt")]
+                "--skipfile", str(exclusion_skipfile(out, "multi", "multi"))]
         with (out / "driver-multi.log").open("wb") as o:
             subprocess.run(cmd3, env=env, stdout=o, stderr=subprocess.STDOUT)
         raw3 = dest3 / "raw.log"
@@ -168,7 +184,7 @@ def main():
         # lacks (RESTORE IDLETIME/FREQ, expired RESTORE propagation, streams).
         dest4 = out / "tcl-dump"
         cmd4 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest4),
-                "--single", "unit/dump", "--clients", "1", "--skipfile", str(VER / "dump-skipfile.txt")]
+                "--single", "unit/dump", "--clients", "1", "--skipfile", str(exclusion_skipfile(out, "dump", "dump"))]
         with (out / "driver-dump.log").open("wb") as o:
             subprocess.run(cmd4, env=env, stdout=o, stderr=subprocess.STDOUT)
         raw4 = dest4 / "raw.log"
@@ -184,7 +200,7 @@ def main():
         for u in HASH_UNITS:
             cmd5 += ["--single", u]
         cmd5 += ["--clients", "1", "--tags", "-resp3",
-                 "--skipfile", str(VER / "hash-skipfile.txt")]
+                 "--skipfile", str(exclusion_skipfile(out, "hash", "hash"))]
         with (out / "driver-hash.log").open("wb") as o:
             subprocess.run(cmd5, env=env, stdout=o, stderr=subprocess.STDOUT)
         raw5 = dest5 / "raw.log"
@@ -200,7 +216,7 @@ def main():
         for u in HEXPIRE_UNITS:
             cmd6 += ["--single", u]
         cmd6 += ["--clients", "1", "--tags", "-resp3",
-                 "--skipfile", str(VER / "hashexpire-skipfile.txt")]
+                 "--skipfile", str(exclusion_skipfile(out, "hashexpire", "hashexpire"))]
         with (out / "driver-hashexpire.log").open("wb") as o:
             subprocess.run(cmd6, env=env, stdout=o, stderr=subprocess.STDOUT)
         raw6 = dest6 / "raw.log"
@@ -216,7 +232,7 @@ def main():
         for u in SET_UNITS:
             cmd7 += ["--single", u]
         cmd7 += ["--clients", "1", "--tags", "-resp3",
-                 "--skipfile", str(VER / "set-skipfile.txt")]
+                 "--skipfile", str(exclusion_skipfile(out, "set", "set"))]
         with (out / "driver-set.log").open("wb") as o:
             subprocess.run(cmd7, env=env, stdout=o, stderr=subprocess.STDOUT)
         raw7 = dest7 / "raw.log"

@@ -1,0 +1,8 @@
+COPY basic usage for list - quicklist | COPY for quicklist encoding (verify on PC: COPY exists, unskip and inspect the failure) | post-P1:copy
+COPY basic usage for list - listpack | COPY for listpack encoding (verify on PC: COPY exists, unskip and inspect the failure) | post-P1:copy
+COPY basic usage for listpack sorted set | zset commands (missing type) | P1:zset
+COPY basic usage for skiplist sorted set | zset commands (missing type) | P1:zset
+COPY basic usage for listpack hash | COPY for listpack hash encoding (verify on PC: COPY exists, unskip and inspect the failure) | post-P1:copy
+COPY basic usage for hashtable hash | COPY for hashtable hash encoding (verify on PC: COPY exists, unskip and inspect the failure) | post-P1:copy
+COPY basic usage for stream | streams (missing type) | P1b:streams
+COPY basic usage for stream-cgroups | streams (missing type) | P1b:streams

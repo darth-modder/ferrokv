@@ -77,19 +77,18 @@ def load_parser():
     return m
 
 
-def read_exclusions(path):
-    """[(test, feature, ticket)] — the gate's one-line-per-test format."""
-    out = []
-    if path is None or not path.exists():
-        return out
-    for ln, line in enumerate(path.read_text().splitlines(), 1):
-        if not line.strip():
-            continue
-        parts = [p.strip() for p in line.split('|')]
-        if len(parts) != 3 or not all(parts):
-            raise ValueError(f'{path}:{ln}: expected <test> | <missing feature> | <ticket/ADR>')
-        out.append(tuple(parts))
-    return out
+# The exclusion-file reader is shared with the skipfile generator so the
+# format has one definition (scripts/gen_skipfile.py, loaded by path: -I
+# runs do not put the script directory on sys.path).
+def _load_gen():
+    spec = importlib.util.spec_from_file_location(
+        'gen_skipfile', Path(__file__).resolve().parent / 'gen_skipfile.py')
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+read_exclusions = _load_gen().read_exclusions
 
 
 def suite_size(unit, tree):
@@ -111,22 +110,29 @@ def evaluate(records, suites, excl_dir, tree):
     pr_suites = {}
     for unit in suites:
         recs = [r for r in records if r['unit'] == unit]
-        excl = read_exclusions(excl_dir / EXCLUSION_FILE[unit]) if unit in EXCLUSION_FILE else []
+        excl_path = excl_dir / EXCLUSION_FILE[unit] if unit in EXCLUSION_FILE else None
+        excl = read_exclusions(excl_path) if excl_path is not None and excl_path.exists() else []
         by_name = {}
         for t, f, k in excl:
             by_name.setdefault(t, []).append((f, k))
         size, size_src = suite_size(unit, tree)
         excluded_names = set(by_name)
-        passed, failed, xskip, hskip = [], [], [], []
+        passed, failed, xskip, hskip, stale_pass = [], [], [], [], []
         for r in recs:
-            if r['scope'] == 'block' or (r['result'] == 'skip' and r['test'] not in excluded_names):
+            if r['scope'] == 'block':
                 hskip.append(r)
-            elif r['test'] in excluded_names:
+            elif r['result'] in ('err', 'exception', 'timeout'):
+                # A failing test is always a failure, even when named in the
+                # exclusion file (a stale exclusion hides nothing).
+                failed.append(r)
+            elif r['test'] in excluded_names and r['result'] == 'skip':
                 xskip.append(r)
             elif r['result'] == 'ok':
                 passed.append(r)
+                if r['test'] in excluded_names:
+                    stale_pass.append(r['test'])
             else:
-                failed.append(r)
+                hskip.append(r)
         # Excluded names that never appeared in the run (fully skipped by the
         # runner's skipfile, so no record exists) still count as excluded.
         seen = {r['test'] for r in recs}
@@ -155,6 +161,8 @@ def evaluate(records, suites, excl_dir, tree):
         pr_suites[unit] = {
             'records': len(recs), 'pass': len(passed),
             'fail': [(r['test'], r['result'], r['detail'][:200]) for r in failed],
+            'fail_stale_excluded': sorted({r['test'] for r in failed} & excluded_names),
+            'pass_despite_excluded': sorted(set(stale_pass)),
             'excluded_skip': len(xskip), 'harness_skip': len(hskip),
             'exclusion_names': nexcl, 'excluded_silent': silent,
             'suite_size': size, 'suite_size_src': size_src,
@@ -184,11 +192,17 @@ def self_test():
          'scope': 'test', 'detail': 'x', 'occurrence': 1},
         {'unit': 'unit/type/set', 'test': 'Broken test', 'result': 'err',
          'scope': 'test', 'detail': 'boom', 'occurrence': 1},
+        {'unit': 'unit/type/set', 'test': 'Stale fail', 'result': 'err',
+         'scope': 'test', 'detail': 'boom', 'occurrence': 1},
+        {'unit': 'unit/type/set', 'test': 'Stale pass', 'result': 'ok',
+         'scope': 'test', 'detail': 'x', 'occurrence': 1},
     ]
-    (d / 'set.txt').write_text('Some test | RESP3 | Phase-1b\n')
+    (d / 'set.txt').write_text('Some test | RESP3 | Phase-1b\nStale fail | RESP3 | P1:RESP3\nStale pass | RESP3 | P1:RESP3\n')
     got = evaluate(recs, ['unit/type/set'], d, None)
     s = got['unit/type/set']
-    assert s['pass'] == 1 and len(s['fail']) == 1 and s['verdict'] == 'FAIL', s
+    assert s['pass'] == 2 and len(s['fail']) == 2 and s['verdict'] == 'FAIL', s
+    assert s['fail_stale_excluded'] == ['Stale fail'], s
+    assert s['pass_despite_excluded'] == ['Stale pass'], s
     assert s['suite_size'] == 119 and s['suite_size_src'].startswith('summary.md'), s
     assert s['expires_at_phase1_close'][0][0] == 'Some test', s
     (d / 'set.txt').write_text('Some test | RESP3 | Phase-1b\nBroken test | crash on load (bug) | #2\n')
@@ -243,6 +257,10 @@ def main():
                      f"({s['excluded_pct']}%) [{s['suite_size_src']}]")
         for t, r, det in s['fail'][:10]:
             lines.append(f"- FAIL {r}: {t} ({det})")
+        for t in s['fail_stale_excluded']:
+            lines.append(f"- FAIL despite exclusion (stale exclusion): {t}")
+        for t in s['pass_despite_excluded'][:10]:
+            lines.append(f"- passes despite exclusion (drop the line): {t}")
         for t, f, k in s['bug_lines']:
             lines.append(f"- BUG-EXCLUSION: {t} | {f} | {k}")
         for t, f, k in s['expires_at_phase1_close']:

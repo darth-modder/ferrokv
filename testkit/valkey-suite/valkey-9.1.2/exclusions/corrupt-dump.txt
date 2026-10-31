@@ -1,0 +1,59 @@
+corrupt payload: hash with valid zip list header, invalid entry len | RDB corrupt-payload validation (hash listpack) | post-P1:rdb-validation
+corrupt payload: zipmap value length integer overflow | RDB corrupt-payload validation (hash zipmap) | post-P1:rdb-validation
+corrupt payload: invalid zlbytes header | RDB corrupt-payload validation (hash ziplist) | post-P1:rdb-validation
+corrupt payload: valid zipped hash header, dup records | RDB corrupt-payload validation (hash ziplist) | post-P1:rdb-validation
+corrupt payload: load corrupted rdb with no CRC - #3505 | RDB corrupt-payload validation (checksum bypass) | post-P1:rdb-validation
+corrupt payload: load corrupted rdb with empty keys | RDB corrupt-payload validation | post-P1:rdb-validation
+corrupt payload: stream with duplicate consumers | streams (missing type) | P1b:streams
+corrupt payload: hash ziplist with duplicate records | RDB corrupt-payload validation (hash ziplist) | post-P1:rdb-validation
+corrupt payload: hash listpack with duplicate records | RDB corrupt-payload validation (hash listpack) | post-P1:rdb-validation
+corrupt payload: hash listpack with duplicate records - convert | RDB corrupt-payload validation (hash listpack) | post-P1:rdb-validation
+corrupt payload: hash ziplist uneven record count | RDB corrupt-payload validation (hash ziplist) | post-P1:rdb-validation
+corrupt payload: hash duplicate records | RDB corrupt-payload validation (hash) | post-P1:rdb-validation
+corrupt payload: hash empty zipmap | RDB corrupt-payload validation (hash zipmap) | post-P1:rdb-validation
+corrupt payload: fuzzer findings - NPD in streamIteratorGetID | streams (missing type) | P1b:streams
+corrupt payload: fuzzer findings - listpack NPD on invalid stream | streams (missing type) | P1b:streams
+corrupt payload: fuzzer findings - hash crash | RDB corrupt-payload validation (hash; verify crash-mode on PC) | post-P1:rdb-validation
+corrupt payload: fuzzer findings - uneven entry count in hash | RDB corrupt-payload validation (hash) | post-P1:rdb-validation
+corrupt payload: fuzzer findings - zset ziplist entry lensize is 0 | zset commands (missing type) | P1:zset
+corrupt payload: fuzzer findings - valgrind - bad rdbLoadDoubleValue | RDB corrupt-payload validation | post-P1:rdb-validation
+corrupt payload: fuzzer findings - stream bad lp_count | streams (missing type) | P1b:streams
+corrupt payload: fuzzer findings - stream integrity check issue | streams (missing type) | P1b:streams
+corrupt payload: fuzzer findings - infinite loop | RDB corrupt-payload validation (verify hang-mode on PC) | post-P1:rdb-validation
+corrupt payload: fuzzer findings - hash ziplist too long entry len | RDB corrupt-payload validation (hash ziplist) | post-P1:rdb-validation
+corrupt payload: OOM in rdbGenericLoadStringObject | graceful OOM handling | post-P1:oom-hardening
+corrupt payload: fuzzer findings - OOM in dictExpand | graceful OOM handling | post-P1:oom-hardening
+corrupt payload: fuzzer findings - zset ziplist invalid tail offset | zset commands (missing type) | P1:zset
+corrupt payload: fuzzer findings - negative reply length | RDB corrupt-payload validation | post-P1:rdb-validation
+corrupt payload: fuzzer findings - valgrind negative malloc | RDB corrupt-payload validation | post-P1:rdb-validation
+corrupt payload: fuzzer findings - valgrind invalid read | RDB corrupt-payload validation | post-P1:rdb-validation
+corrupt payload: fuzzer findings - empty hash ziplist | RDB corrupt-payload validation (hash ziplist) | post-P1:rdb-validation
+corrupt payload: fuzzer findings - stream with no records | streams (missing type) | P1b:streams
+corrupt payload: fuzzer findings - dict init to huge size | graceful OOM handling (verify allocation-mode on PC) | post-P1:oom-hardening
+corrupt payload: fuzzer findings - huge string | graceful OOM handling | post-P1:oom-hardening
+corrupt payload: fuzzer findings - stream PEL without consumer | streams (missing type) | P1b:streams
+corrupt payload: fuzzer findings - stream listpack valgrind issue | streams (missing type) | P1b:streams
+corrupt payload: fuzzer findings - stream with bad lpFirst | streams (missing type) | P1b:streams
+corrupt payload: fuzzer findings - stream listpack lpPrev valgrind issue | streams (missing type) | P1b:streams
+corrupt payload: fuzzer findings - stream with non-integer entry id | streams (missing type) | P1b:streams
+corrupt payload: fuzzer findings - empty zset | zset commands (missing type) | P1:zset
+corrupt payload: fuzzer findings - hash with len of 0 | RDB corrupt-payload validation (hash) | post-P1:rdb-validation
+corrupt payload: fuzzer findings - hash listpack first element too long entry len | RDB corrupt-payload validation (hash listpack) | post-P1:rdb-validation
+corrupt payload: fuzzer findings - stream double free listpack when insert dup node to rax returns 0 | streams (missing type) | P1b:streams
+corrupt payload: fuzzer findings - LCS OOM | graceful OOM handling | post-P1:oom-hardening
+corrupt payload: fuzzer findings - gcc asan reports false leak on assert | RDB corrupt-payload validation (harness-only ASAN artifact) | post-P1:rdb-validation
+corrupt payload: fuzzer findings - lpFind invalid access | RDB corrupt-payload validation (listpack) | post-P1:rdb-validation
+corrupt payload: fuzzer findings - zset zslInsert with a NAN score | zset commands (missing type) | P1:zset
+corrupt payload: zset listpack with NAN score | zset commands (missing type) | P1:zset
+corrupt payload: stream length inconsistent with valid entries | streams (missing type) | P1b:streams
+corrupt payload: zset ziplist with NAN score | zset commands (missing type) | P1:zset
+corrupt payload: stream listpack with negative field count | streams (missing type) | P1b:streams
+corrupt payload: stream listpack with negative deleted count | streams (missing type) | P1b:streams
+corrupt payload: stream listpack live and deleted counts do not match the records | streams (missing type) | P1b:streams
+corrupt payload: fuzzer findings - streamLastValidID panic | streams (missing type) | P1b:streams
+corrupt payload: fuzzer findings - valgrind fishy value warning | RDB corrupt-payload validation | post-P1:rdb-validation
+corrupt payload: stream with duplicate consumer PEL entry | streams (missing type) | P1b:streams
+corrupt payload: listpack invalid size header | RDB corrupt-payload validation (listpack) | post-P1:rdb-validation
+corrupt payload: listpack too long entry prev len | RDB corrupt-payload validation (listpack) | post-P1:rdb-validation
+corrupt payload: fuzzer findings - encoded entry header reach outside the allocation | RDB corrupt-payload validation (listpack) | post-P1:rdb-validation
+corrupt payload: fuzzer findings - invalid read in lzf_decompress | RDB corrupt-payload validation (LZF) | post-P1:rdb-validation

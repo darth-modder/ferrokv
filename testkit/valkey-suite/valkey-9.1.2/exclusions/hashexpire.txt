@@ -1,0 +1,37 @@
+HGETEX EX generates hexpire keyspace notification | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX PX generates hexpire keyspace notification | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX EXAT generates hexpire keyspace notification | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX PXAT generates hexpire keyspace notification | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX EX with multiple fields generates single notification | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX PX with multiple fields generates single notification | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX EXAT with multiple fields generates single notification | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX PXAT with multiple fields generates single notification | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX EX on non-existent field generates no notification | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX PX on non-existent field generates no notification | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX EXAT on non-existent field generates no notification | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX PXAT on non-existent field generates no notification | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX PERSIST generates hpersist keyspace notification | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX EX 0/past time works correctly with 1 field | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
+HGETEX PX 0/past time works correctly with 1 field | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
+HGETEX EXAT 0/past time works correctly with 1 field | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
+HGETEX PXAT 0/past time works correctly with 1 field | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
+HSETEX EX 0/past time works correctly with 2 fields | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
+HSETEX PX 0/past time works correctly with 2 fields | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
+HSETEX EXAT 0/past time works correctly with 2 fields | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
+HSETEX PXAT 0/past time works correctly with 2 fields | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
+HEXPIRE on a non-existent field (should not issue notifications) | keyspace notifications (pub/sub delivery) | P1:pubsub
+HSETEX HEXPIRE 0/past time works correctly with 1 field | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
+HSETEX HPEXPIRE 0/past time works correctly with 1 field | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
+HSETEX HEXPIREAT 0/past time works correctly with 1 field | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
+HSETEX HPEXPIREAT 0/past time works correctly with 1 field | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
+expired_fields metric tracks multiple field expirations with keyspace notifications | keyspace notifications (pub/sub delivery) plus INFO expired_fields metric | P1:pubsub
+HGETEX EX keyspace notifications for active expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX PX keyspace notifications for active expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX EXAT keyspace notifications for active expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX PXAT keyspace notifications for active expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
+HGETEX keyspace notification when key deleted with active expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
+HSETEX EX - keyspace notifications fired on field expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
+HSETEX PX - keyspace notifications fired on field expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
+HSETEX EXAT - keyspace notifications fired on field expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
+HSETEX PXAT - keyspace notifications fired on field expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
+HSETEX - keyspace notifications include del event when hash key removed | keyspace notifications (pub/sub delivery) | P1:pubsub

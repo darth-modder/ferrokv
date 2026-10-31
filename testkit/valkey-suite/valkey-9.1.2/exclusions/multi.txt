@@ -1,0 +1,29 @@
+MULTI where commands alter argc/argv | MULTI+SPOP interaction (verify on PC: SPOP exists, unskip and inspect the failure) | post-P1:multi-strictness
+MULTI and script timeout | scripting (EVAL, SCRIPT KILL) | P1b:lua
+EXEC and script timeout | scripting (EVAL, SCRIPT KILL) | P1b:lua
+MULTI-EXEC body and script timeout | scripting (EVAL, SCRIPT KILL) | P1b:lua
+just EXEC and script timeout | scripting (EVAL, SCRIPT KILL) | P1b:lua
+MULTI / EXEC is not propagated (single write command) | replication stream | post-P1:replication
+MULTI / EXEC is propagated correctly (multiple commands) | replication stream | post-P1:replication
+MULTI / EXEC is propagated correctly (multiple commands with SELECT) | replication stream | post-P1:replication
+MULTI / EXEC is propagated correctly (empty transaction) | replication stream | post-P1:replication
+MULTI / EXEC is propagated correctly (read-only commands) | replication stream | post-P1:replication
+MULTI / EXEC is propagated correctly (write command, no effect) | replication stream | post-P1:replication
+MULTI / EXEC with REPLICAOF | replication (REPLICAOF) | post-P1:replication
+exec with write commands and state change | replication (min-replicas-to-write, REPLICAOF) | post-P1:replication
+exec with read commands and stale replica state change | replication (REPLICAOF) | post-P1:replication
+MULTI propagation of PUBLISH | replication stream | post-P1:replication
+MULTI propagation of SCRIPT LOAD | replication stream plus scripting | post-P1:replication
+MULTI propagation of EVAL | replication stream plus scripting | post-P1:replication
+MULTI propagation of SCRIPT FLUSH | replication stream plus scripting | post-P1:replication
+MULTI propagation of XREADGROUP | replication stream plus streams | post-P1:replication
+DISCARD should not fail during OOM | maxmemory (OOM simulation) | P1b:eviction
+EXEC with only read commands should not be rejected when OOM | maxmemory (OOM simulation) | P1b:eviction
+EXEC with at least one use-memory command should fail | maxmemory (OOM simulation) | P1b:eviction
+Blocking commands ignores the timeout | blocking commands, streams and zset in test setup | P1b:streams
+MULTI with SAVE | MULTI CMD_NO_MULTI guard for SAVE | post-P1:multi-strictness
+MULTI with SHUTDOWN | MULTI CMD_NO_MULTI guard for SHUTDOWN | post-P1:multi-strictness
+MULTI with config error | CONFIG maxmemory validation (eviction) | P1b:eviction
+MULTI is rejected when CLIENT REPLY is ON/OFF/SKIP | CLIENT REPLY command plus MULTI guards | post-P1:multi-strictness
+CLIENT REPLY OFF/SKIP: multi command | CLIENT REPLY command | post-P1:multi-strictness
+AUTH errored inside MULTI will add the reply | AUTH/ACL | v1:acl
