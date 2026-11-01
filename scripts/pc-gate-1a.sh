@@ -8,8 +8,7 @@ GATE="$1"; SRC="$2"
 mkdir -p "$GATE"
 log() { echo "$@" | tee -a "$GATE/gate.log"; }
 record() { printf '%s\t%s\n' "$1" "$2" >> "$GATE/stage-status.tsv"; }
-: > "$GATE/stage-status.tsv" 2>/dev/null || true
-touch "$GATE/stage-status.tsv"
+: >> "$GATE/stage-status.tsv" 2>/dev/null || touch "$GATE/stage-status.tsv"
 log "gate start $(date -u) src=$SRC"
 stage_done() { grep -q "^$1[[:space:]]" "$GATE/stage-status.tsv" 2>/dev/null; }
 SRC="$(realpath "$SRC")"
