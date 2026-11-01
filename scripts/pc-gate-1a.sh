@@ -8,8 +8,10 @@ GATE="$1"; SRC="$2"
 mkdir -p "$GATE"
 log() { echo "$@" | tee -a "$GATE/gate.log"; }
 record() { printf '%s\t%s\n' "$1" "$2" >> "$GATE/stage-status.tsv"; }
-: > "$GATE/stage-status.tsv"
+: > "$GATE/stage-status.tsv" 2>/dev/null || true
+touch "$GATE/stage-status.tsv"
 log "gate start $(date -u) src=$SRC"
+stage_done() { grep -q "^$1[[:space:]]" "$GATE/stage-status.tsv" 2>/dev/null; }
 SRC="$(realpath "$SRC")"
 if [ -d "$SRC/../reference/valkey-9.1.2" ]; then
   REF="$SRC/../reference/valkey-9.1.2"
@@ -33,6 +35,9 @@ cd "$SRC"
 # 1. check.sh remainder (the full gate's first stages are green in
 #    step0-1a-pclogs/check-sh3.log on fix1 code; this completes it verbatim,
 #    stopping at the first failure like check.sh itself).
+if stage_done check-tail; then
+  log "check-tail already green, skipping"
+else
 set -euo pipefail
 step() { echo; echo "=== $* ==="; }
 MIRI_TIMEOUT="${MIRI_TIMEOUT:-3600}"
@@ -45,13 +50,18 @@ fi
 set +e
 log "check.sh remainder exit $rc"
 record "check-tail" "$rc"
+fi
 
 # 2. Release binary for the Tcl/oracle stages.
+if stage_done build-release-1a; then
+  log "ferro-1a already built, skipping"
+else
 cargo build --release -p server >> "$GATE/build-release.log" 2>&1
 rc=$?
 cp "$CARGO_TARGET_DIR/release/server" "$GATE/ferro-1a" 2>/dev/null || cp target/release/server "$GATE/ferro-1a"
 log "ferro-1a build exit $rc: $(ls -la "$GATE/ferro-1a" 2>/dev/null)"
 record "build-release-1a" "$rc"
+fi
 [ -x "$GATE/ferro-main" ] && log "ferro-main present" || log "ferro-main MISSING (stage 0 failed?)"
 
 # 3. Full Tcl must-pass gate on 1a.
@@ -83,8 +93,12 @@ run_suite() {
     --exit-code "$GATE/ext-$tag/exit-code.txt" > "$GATE/ext-$tag.tsv" 2>/dev/null || true
   return "$rc"
 }
+if stage_done extras-1a; then
+  log "extras-1a already done, skipping"
+else
 run_suite "$GATE/ferro-1a" "1a" 17310; log "extras 1a exit $?"; record "extras-1a" "$?"
-if [ -x "$GATE/ferro-main" ]; then
+fi
+if [ -x "$GATE/ferro-main" ] && ! stage_done extras-main; then
   run_suite "$GATE/ferro-main" "main" 17320; log "extras main exit $?"; record "extras-main" "$?"
   python3 - "$GATE/ext-1a.tsv" "$GATE/ext-main.tsv" > "$GATE/ext-diff.txt" 2>&1 <<'EOF' || true
 import sys
@@ -105,11 +119,19 @@ fi
 
 # 5. Oracle + full differential on 1a, then on main.
 export ORACLE_PORT_BASE=17100
+if stage_done oracle-1a; then
+  log "oracle-1a already done, skipping"
+else
 scripts/oracle-gate.sh "$GATE/ferro-1a" "$REF" "$GATE/oracle-1a" >> "$GATE/oracle-1a.log" 2>&1
 log "oracle 1a exit $?"; record "oracle-1a" "$?"
+fi
 export ORACLE_PORT_BASE=17200
+if stage_done oracle-main; then
+  log "oracle-main already done, skipping"
+else
 scripts/oracle-gate.sh "$GATE/ferro-main" "$REF" "$GATE/oracle-main" >> "$GATE/oracle-main.log" 2>&1
 log "oracle main exit $?"; record "oracle-main" "$?"
+fi
 
 log "gate done $(date -u)"
 echo DONE > "$GATE/DONE"
