@@ -5,7 +5,9 @@ Runs the scoped units from p0-6-scope.txt through testkit/valkey-suite/run-exter
 Exit 1 if any must-pass test is not ok. Tests that newly pass are listed (promote them into must-pass.txt).
 Skipfiles are generated per invocation from the exclusion files
 (testkit/valkey-suite/valkey-9.1.2/exclusions/*.txt) via gen_skipfile.py, so
-the runtime skips are exactly what the gate evaluates (Phase 1 exit gates (a)).
+the runtime skips from exclusions are exactly what the gate evaluates as
+excluded. Any other skip (harness or tag denial) is not an exclusion: the
+evaluator reports it as missing/INCOMPLETE or a failure (gate (a) C1).
 """
 import importlib.util, os, pathlib, socket, subprocess, sys, time
 
@@ -141,7 +143,7 @@ def main():
         cmd = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest)]
         for u in UNITS:
             cmd += ["--single", u]
-        cmd += ["--clients", "2", "--tags", "-needs:debug", "--skipfile", str(exclusion_skipfile(out, "main", "keyspace", "expire", "string"))]
+        cmd += ["--clients", "2", "--skipfile", str(exclusion_skipfile(out, "main", "keyspace", "expire", "string"))]
         env = dict(os.environ, VALKEY_TREE=str(tree), RUN_TIMEOUT="55m")
         with (out / "driver.log").open("wb") as o:
             subprocess.run(cmd, env=env, stdout=o, stderr=subprocess.STDOUT)
@@ -165,12 +167,14 @@ def main():
             return 1
         records += pr.parse(raw2)
         # unit/multi runs in its own invocation: its skipfile holds only the tests that need
-        # commands or features FerroKV does not have (SPOP, SCRIPT, replication streams,
-        # maxmemory, SAVE/SHUTDOWN/BGREWRITEAOF inside MULTI, CLIENT REPLY, AUTH); a test
-        # that calls a missing command aborts the whole file, so they cannot just fail.
+        # commands or features FerroKV does not have (SCRIPT, CLIENT REPLY, AUTH,
+        # maxmemory guards, SAVE/SHUTDOWN inside MULTI); a test that calls a
+        # missing command aborts the whole file, so they cannot just fail.
+        # No --tags denials: replica and replication-stream tests run and any
+        # failure is an honest baseline FAIL (gate (a) C2).
         dest3 = out / "tcl-multi"
         cmd3 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest3),
-                "--single", "unit/multi", "--clients", "1", "--tags", "-needs:repl -needs:config-maxmemory",
+                "--single", "unit/multi", "--clients", "1",
                 "--skipfile", str(exclusion_skipfile(out, "multi", "multi"))]
         with (out / "driver-multi.log").open("wb") as o:
             subprocess.run(cmd3, env=env, stdout=o, stderr=subprocess.STDOUT)
@@ -181,7 +185,8 @@ def main():
         records += pr.parse(raw3)
         # unit/dump against the same server (DEBUG set-skip-checksum-validation and
         # rdb-version-check are implemented); its skipfile holds the tests of features FerroKV
-        # lacks (RESTORE IDLETIME/FREQ, expired RESTORE propagation, streams).
+        # lacks (RESTORE IDLETIME/FREQ, streams). Expired-RESTORE propagation
+        # runs unskipped (gate (a) C2); failures are honest baseline FAILs.
         dest4 = out / "tcl-dump"
         cmd4 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest4),
                 "--single", "unit/dump", "--clients", "1", "--skipfile", str(exclusion_skipfile(out, "dump", "dump"))]

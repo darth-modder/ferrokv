@@ -40,7 +40,7 @@ def write_skipfile(out, excl_files):
     for f in excl_files:
         p = Path(f)
         if not p.exists():
-            continue
+            raise ValueError(f'missing exclusion file: {p} (not skipped silently)')
         for name, _feature, _ticket in read_exclusions(p):
             lines.append(skip_line(name))
     Path(out).write_text('\n'.join(lines) + ('\n' if lines else ''))
@@ -68,9 +68,13 @@ def self_test():
     import tempfile
     d = Path(tempfile.mkdtemp())
     (d / 'a.txt').write_text('Some test | RESP3 | P1:RESP3\n')
-    assert write_skipfile(d / 'skip.txt', [d / 'a.txt', d / 'missing.txt']) == \
-        ['/^Some test$']
+    assert write_skipfile(d / 'skip.txt', [d / 'a.txt']) == ['/^Some test$']
     assert (d / 'skip.txt').read_text() == '/^Some test$\n'
+    try:
+        write_skipfile(d / 'skip.txt', [d / 'a.txt', d / 'missing.txt'])
+        raise SystemExit('accepted a missing exclusion file')
+    except ValueError:
+        pass
     try:
         (d / 'bad.txt').write_text('no pipes\n')
         write_skipfile(d / 'skip.txt', [d / 'bad.txt'])
