@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Derive the scripting-eval applicable list and the S1/S2/S3 splits from a
-Valkey 9.1.2 control run of unit/scripting (run-external.sh --single unit/scripting).
+"""Classify the mechanical is_eval {1} control run into the ADR-0011
+scripting-eval applicable list, S1/S2/S3 and the named-exclusion list.
 
-S1 = step 1b-ii scope (core EVAL: lookup, script_call, prepare_for_run, AOF verbs).
-S2 = step 2 scope (FLUSH ASYNC, insecure-API reset, script propagation).
-S3 = step 3 scope (timed-out/busy scripts, SCRIPT KILL, SHUTDOWN kill)
-     plus the five unit/multi script-timeout tests cited by ADR-0011 §7.1.
-Named exclusions (not in any S list): server ACL, replica topology, RESP3
-clients (HELLO 3; FerroKV answers NOPROTO). Harness-skip artifacts are dropped:
-they are not tests.
+Every record in the input run is an is_eval=1 (EVAL) test: the runner file was
+patched to `foreach is_eval {1 1} {` by scripts/derive-scripting-eval.sh
+(sha256 recorded in the list headers). Both script_compatibility_api passes
+run and are deduplicated by name.
 
-Usage: derive-scripting-eval.py RAW.LOG EXIT-CODE.TXT OUTDIR
-Writes OUTDIR/scripting-eval-{applicable,S1,S2,S3,excluded}.txt (checked in).
+Named exclusions (architect ruling, fix round 1): client-RESP3 (HELLO 3),
+Lua-RESP3 (redis.setresp(3)), XREAD, OOM, SORT, ACL, replicas.
+S3 = timed-out/busy scripts + the five unit/multi script-timeout tests.
+S2 = FLUSH ASYNC, insecure-API reset (incl. the two restart-only variants,
+which skip on external runners), script propagation.
+
+Usage: derive-scripting-eval.py RAW.LOG EXIT-CODE.TXT OUTDIR TCL_SHA
 """
 from __future__ import annotations
 
@@ -42,67 +44,107 @@ S2_NAMES = {
     "MGET: mget shouldn't be propagated in Lua",
 }
 # The two startup-override variants skip on external runners (they need a
-# server restart), so the control run never emits them; they are step-2 scope
-# by feature and are appended explicitly.
+# server restart), so the control run never emits them; step-2 scope by
+# feature, appended explicitly.
 S2_EXTRA = {
     "Dynamic reset of lua engine with insecure API config change - default yes",
     "Dynamic reset of lua engine with insecure API config change - command line yes",
 }
-EXCLUDED = {
-    # Needs server ACL users (FerroKV has no ACL).
-    "Script ACL check": "acl",
-    # Need replica topology / min-replicas (no replication).
-    "not enough good replicas": "replicas",
-    "not enough good replicas state change during long script": "replicas",
+# reason -> exact test names (client/Lua RESP3 need HELLO 3 / setresp(3)).
+EXCLUDED: dict[str, set[str]] = {
+    "acl": {
+        "Script ACL check",
+    },
+    "replicas": {
+        "not enough good replicas",
+        "not enough good replicas state change during long script",
+    },
+    "oom": {
+        "Script - disallow write on OOM",
+        "Don't stop the dirty scripts when an OOM occurs midway through execution",
+        "Stop the non-dirty scripts when an OOM occurs midway through execution",
+    },
+    "sort": {
+        "SORT BY <constant> output gets ordered for scripting",
+        "SORT BY <constant> with GET gets ordered for scripting",
+        "SORT is normally not alpha re-ordered for the scripting engine",
+    },
+    "xread": {
+        "EVAL - Scripts do not block on XREAD with BLOCK option",
+        "EVAL - Scripts do not block on XREAD with BLOCK option -- non empty stream",
+        "EVAL - Scripts do not block on XREADGROUP with BLOCK option",
+        "EVAL - Scripts do not block on XREADGROUP with BLOCK option -- non empty stream",
+    },
 }
 RESP3_CLIENT_PREFIXES = ("test RESP2/3", "test RESP3/3")
 RESP3_CLIENT_NAMES = {"Script with RESP3 map"}
+LUA_RESP3_PREFIXES = ("test RESP3/2",)
+LUA_RESP3_NAMES = {"test resp3 attribute protocol parsing"}
 
 
 def main() -> None:
-    raw, exit_code, outdir = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+    raw, exit_code, outdir, tcl_sha = (
+        Path(sys.argv[1]),
+        Path(sys.argv[2]),
+        Path(sys.argv[3]),
+        sys.argv[4],
+    )
+    parse_results = Path(__file__).resolve().parent / "parse-results.py"
     proc = subprocess.run(
-        [sys.executable, "testkit/valkey-suite/parse-results.py", str(raw),
-         "--exit-code", str(exit_code)],
-        capture_output=True, text=True, check=True,
+        [sys.executable, str(parse_results), str(raw), "--exit-code", str(exit_code)],
+        capture_output=True,
+        text=True,
+        check=True,
     )
     rows = [line.rstrip("\n").split("\t") for line in proc.stdout.splitlines() if line]
-    names = [r[2] for r in rows]
-    first = names[0]
-    bounds = [0] + [i for i, n in enumerate(names) if i > 0 and n == first] + [len(names)]
-    assert len(bounds) == 5, f"expected 4 is_eval/api blocks, got {bounds}"
-    # foreach order: (0,server) (0,redis) (1,server) (1,redis).
-    eval_names = sorted(set(names[bounds[2]:bounds[3]]) | set(names[bounds[3]:bounds[4]]))
-    applicable, skipped, resp3 = [], [], []
-    for name in eval_names:
-        if name.startswith("(harness skip block"):
-            skipped.append(name)
-        elif name.startswith(RESP3_CLIENT_PREFIXES) or name in RESP3_CLIENT_NAMES:
-            resp3.append(name)
+    names = sorted({r[2] for r in rows if not r[2].startswith("(harness skip block")})
+    skipped_artifacts = sorted({r[2] for r in rows if r[2].startswith("(harness skip block")})
+    excluded: dict[str, str] = {}
+    for name in EXCLUDED:
+        for test in EXCLUDED[name]:
+            excluded[test] = name
+    candidates, resp3_client, lua_resp3 = [], [], []
+    for name in names:
+        if name.startswith(RESP3_CLIENT_PREFIXES) or name in RESP3_CLIENT_NAMES:
+            resp3_client.append(name)
+            excluded[name] = "resp3-client"
+        elif name.startswith(LUA_RESP3_PREFIXES) or name in LUA_RESP3_NAMES:
+            lua_resp3.append(name)
+            excluded[name] = "lua-resp3"
         else:
-            applicable.append(name)
-    s1, s2, s3 = [], [], []
-    for name in applicable:
-        if name in S3_NAMES:
-            s3.append(name)
-        elif name in S2_NAMES:
-            s2.append(name)
-        elif name in EXCLUDED:
-            pass
-        else:
-            s1.append(name)
-    s2 = sorted(set(s2) | S2_EXTRA)
-    s3_multi = sorted(S3_MULTI)
-    excluded = sorted(f"{n} [{EXCLUDED[n]}]" for n in applicable if n in EXCLUDED)
-    excluded += sorted(f"{n} [resp3-client]" for n in resp3)
+            candidates.append(name)
+    # Every classified name must be accounted for exactly once.
+    seen = set(candidates) | set(excluded)
+    assert len(seen) == len(names), "unclassified names remain"
+    for test in list(S3_NAMES) + list(S2_NAMES) + [t for s in EXCLUDED.values() for t in s]:
+        assert test in names or test in S2_EXTRA, f"anchor vanished from control: {test}"
+    s1 = [n for n in candidates if n not in S3_NAMES and n not in S2_NAMES and n not in excluded]
+    s2 = sorted((set(candidates) & S2_NAMES) | S2_EXTRA)
+    s3 = sorted(set(candidates) & S3_NAMES)
+    # Gate-applicable: the sub-suite minus the named exclusions.
+    gate_applicable = [n for n in candidates if n not in excluded]
+    assert len(gate_applicable) == len(s1) + len(s2) - len(S2_EXTRA) + len(s3)
+    header = (
+        f"# ADR-0011 scripting-eval lists. Control: unit/scripting with line 1 "
+        f"rewritten to `foreach is_eval {{1 1}} {{` (every entry is is_eval=1).\n"
+        f"# scripting.tcl sha256={tcl_sha}\n"
+    )
     outdir.mkdir(parents=True, exist_ok=True)
-    (outdir / "scripting-eval-applicable.txt").write_text("\n".join(applicable) + "\n")
-    (outdir / "scripting-eval-S1.txt").write_text("\n".join(s1) + "\n")
-    (outdir / "scripting-eval-S2.txt").write_text("\n".join(s2) + "\n")
-    (outdir / "scripting-eval-S3.txt").write_text("\n".join(s3 + s3_multi) + "\n")
-    (outdir / "scripting-eval-excluded.txt").write_text("\n".join(excluded) + "\n")
-    print(f"applicable={len(applicable)} S1={len(s1)} S2={len(s2)} "
-          f"S3={len(s3)}+{len(s3_multi)}multi excluded={len(excluded)} skipped_artifacts={len(skipped)}")
+    (outdir / "scripting-eval-applicable.txt").write_text(header + "\n".join(gate_applicable) + "\n")
+    (outdir / "scripting-eval-S1.txt").write_text(header + "\n".join(s1) + "\n")
+    (outdir / "scripting-eval-S2.txt").write_text(header + "\n".join(s2) + "\n")
+    (outdir / "scripting-eval-S3.txt").write_text(header + "\n".join(s3 + sorted(S3_MULTI)) + "\n")
+    (outdir / "scripting-eval-excluded.txt").write_text(
+        header + "\n".join(f"{n} [{excluded[n]}]" for n in sorted(excluded)) + "\n"
+    )
+    total_excl = len(excluded)
+    sub_suite = len(gate_applicable) + total_excl
+    print(
+        f"applicable={len(gate_applicable)} S1={len(s1)} S2={len(s2)} "
+        f"S3={len(s3)}+{len(S3_MULTI)}multi excluded={total_excl} "
+        f"({total_excl / sub_suite * 100:.1f}% of {sub_suite} sub-suite entries) "
+        f"skipped_artifacts={len(skipped_artifacts)}"
+    )
 
 
 if __name__ == "__main__":

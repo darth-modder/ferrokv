@@ -1,3 +1,5 @@
+# ADR-0011 scripting-eval lists. Control: unit/scripting with line 1 rewritten to `foreach is_eval {1 1} {` (every entry is is_eval=1).
+# scripting.tcl sha256=f1a409082d42f58fc801c2b58a75fb35b24db4afcd6f39141750352092e57812
 SHUTDOWN NOSAVE can kill a timedout script anyway
 Timedout read-only scripts can be killed by SCRIPT KILL
 Timedout read-only scripts can be killed by SCRIPT KILL even when use pcall

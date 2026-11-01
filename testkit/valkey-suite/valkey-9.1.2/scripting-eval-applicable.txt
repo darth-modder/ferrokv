@@ -1,9 +1,10 @@
+# ADR-0011 scripting-eval lists. Control: unit/scripting with line 1 rewritten to `foreach is_eval {1 1} {` (every entry is is_eval=1).
+# scripting.tcl sha256=f1a409082d42f58fc801c2b58a75fb35b24db4afcd6f39141750352092e57812
 Binary code loading failed
 CLUSTER RESET can not be invoke from within a script
 Call Redis command with many args from Lua (issue #1764)
 Consistent eval error reporting
 Correct handling of reused argv (issue #1939)
-Don't stop the dirty scripts when an OOM occurs midway through execution
 Dynamic reset of lua engine with insecure API config change
 EVAL - Able to parse trailing comments
 EVAL - Are the KEYS and ARGV arrays populated correctly?
@@ -34,10 +35,6 @@ EVAL - Return table with a metatable that raise error
 EVAL - SELECT inside Lua should not affect the caller
 EVAL - SELECT inside script affects subsequent commands in same script
 EVAL - Scripts can run non-deterministic commands
-EVAL - Scripts do not block on XREAD with BLOCK option
-EVAL - Scripts do not block on XREAD with BLOCK option -- non empty stream
-EVAL - Scripts do not block on XREADGROUP with BLOCK option
-EVAL - Scripts do not block on XREADGROUP with BLOCK option -- non empty stream
 EVAL - Scripts do not block on blmove command
 EVAL - Scripts do not block on blpop command
 EVAL - Scripts do not block on brpop command
@@ -92,12 +89,7 @@ SCRIPT SHOW - wrong sha1 length or invalid sha1 char return noscript error
 SCRIPTING FLUSH - is able to clear the scripts cache?
 SCRIPTING FLUSH ASYNC
 SHUTDOWN NOSAVE can kill a timedout script anyway
-SORT BY <constant> output gets ordered for scripting
-SORT BY <constant> with GET gets ordered for scripting
-SORT is normally not alpha re-ordered for the scripting engine
 SPOP: We can call scripts rewriting client->argv from Lua
-Script - disallow write on OOM
-Script ACL check
 Script block the time during execution
 Script block the time in some expiration related commands
 Script check unpack with massive arguments
@@ -108,7 +100,6 @@ Script return recursive object
 Scripting engine PRNG can be seeded correctly
 Scripts can handle commands with incorrect arity
 Shebang support for lua engine
-Stop the non-dirty scripts when an OOM occurs midway through execution
 String containing number precision test (regression of issue #1118)
 TIME command using cached time
 Test an example script DECR_IF_GT
@@ -138,8 +129,6 @@ allow-oom shebang flag
 allow-stale shebang flag
 lua bit.tohex bug
 no-writes shebang flag
-not enough good replicas
-not enough good replicas state change during long script
 random numbers are random now
 redis.sha1hex() implementation
 reject script do not cause a Lua stack leak
@@ -152,13 +141,3 @@ test RESP2/2 null protocol parsing
 test RESP2/2 set protocol parsing
 test RESP2/2 true protocol parsing
 test RESP2/2 verbatim protocol parsing
-test RESP3/2 big number protocol parsing
-test RESP3/2 double protocol parsing
-test RESP3/2 false protocol parsing
-test RESP3/2 malformed big number protocol parsing
-test RESP3/2 map protocol parsing
-test RESP3/2 null protocol parsing
-test RESP3/2 set protocol parsing
-test RESP3/2 true protocol parsing
-test RESP3/2 verbatim protocol parsing
-test resp3 attribute protocol parsing
