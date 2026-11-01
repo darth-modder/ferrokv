@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# PC-side fix-round-1 gate driver for lua-1a. Runs DETACHED on the PC under
+# BENCH.lock (the launcher returns immediately; poll GATE/gate.log and GATE/DONE).
+# usage (on the PC): pc-gate-1a.sh GATEDIR SRCDIR
+#   GATEDIR persists under _work/lua-1a-gate; SRCDIR is the copied engine worktree.
+set -u
+GATE="$1"; SRC="$2"
+mkdir -p "$GATE"
+log() { echo "$@" | tee -a "$GATE/gate.log"; }
+record() { printf '%s\t%s\n' "$1" "$2" >> "$GATE/stage-status.tsv"; }
+: > "$GATE/stage-status.tsv"
+log "gate start $(date -u) src=$SRC"
+SRC="$(realpath "$SRC")"
+if [ -d "$SRC/../reference/valkey-9.1.2" ]; then
+  REF="$SRC/../reference/valkey-9.1.2"
+else
+  REF=/mnt/d/Stuff/Code/git/valkey-project/_work/../reference/valkey-9.1.2
+fi
+log "reference: $REF"
+
+# 0. Valkey tree binaries (shared; build only if missing).
+if [ ! -x "$REF/src/valkey-server" ]; then
+  log "building reference tree"
+  (cd "$REF" && make -j12 > "$GATE/ref-make.log" 2>&1)
+  record "ref-make" "$?"
+else
+  log "reference binaries present"
+  record "ref-make" "skipped"
+fi
+
+cd "$SRC"
+
+# 1. check.sh remainder (the full gate's first stages are green in
+#    step0-1a-pclogs/check-sh3.log on fix1 code; this completes it verbatim,
+#    stopping at the first failure like check.sh itself).
+set -euo pipefail
+step() { echo; echo "=== $* ==="; }
+MIRI_TIMEOUT="${MIRI_TIMEOUT:-3600}"
+MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
+if eval "$(sed -n '68,$p' scripts/check.sh)" >> "$GATE/check-tail.log" 2>&1; then
+  rc=0
+else
+  rc=$?
+fi
+set +e
+log "check.sh remainder exit $rc"
+record "check-tail" "$rc"
+
+# 2. Release binary for the Tcl/oracle stages.
+cargo build --release -p server >> "$GATE/build-release.log" 2>&1
+rc=$?
+cp "$CARGO_TARGET_DIR/release/server" "$GATE/ferro-1a" 2>/dev/null || cp target/release/server "$GATE/ferro-1a"
+log "ferro-1a build exit $rc: $(ls -la "$GATE/ferro-1a" 2>/dev/null)"
+record "build-release-1a" "$rc"
+[ -x "$GATE/ferro-main" ] && log "ferro-main present" || log "ferro-main MISSING (stage 0 failed?)"
+
+# 3. Full Tcl must-pass gate on 1a.
+python3 scripts/tcl_gate.py "$GATE/ferro-1a" "$REF" "$GATE/tcl-1a" 17200 >> "$GATE/tcl-1a.log" 2>&1
+log "tcl_gate 1a exit $?"
+record "tcl-1a" "$?"
+tail -5 "$GATE/tcl-1a.log" >> "$GATE/gate.log" || true
+
+# 4. Extras on 1a AND main: pause, introspection, introspection-2, multi, scripting.
+run_suite() {
+  local bin="$1" tag="$2" port="$3" rundir="$GATE/ext-$tag-run"
+  mkdir -p "$rundir"
+  "$bin" --port "$port" --enable-debug-command yes --dir "$rundir" > "$rundir/server.log" 2>&1 &
+  local pid=$!
+  local i
+  for i in $(seq 1 100); do
+    "$REF/src/valkey-cli" -p "$port" ping > /dev/null 2>&1 && break
+    sleep 0.3
+  done
+  VALKEY_TREE="$REF" RUN_TIMEOUT=25m bash testkit/valkey-suite/run-external.sh 127.0.0.1 "$port" \
+    "$GATE/ext-$tag" --single unit/pause --single unit/introspection \
+    --single unit/introspection-2 --single unit/multi \
+    --skipfile testkit/valkey-suite/valkey-9.1.2/multi-skipfile.txt \
+    --single unit/scripting --clients 2 >> "$GATE/ext-$tag.log" 2>&1
+  local rc=$?
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  python3 testkit/valkey-suite/parse-results.py "$GATE/ext-$tag/raw.log" \
+    --exit-code "$GATE/ext-$tag/exit-code.txt" > "$GATE/ext-$tag.tsv" 2>/dev/null || true
+  return "$rc"
+}
+run_suite "$GATE/ferro-1a" "1a" 17310; log "extras 1a exit $?"; record "extras-1a" "$?"
+if [ -x "$GATE/ferro-main" ]; then
+  run_suite "$GATE/ferro-main" "main" 17320; log "extras main exit $?"; record "extras-main" "$?"
+  python3 - "$GATE/ext-1a.tsv" "$GATE/ext-main.tsv" > "$GATE/ext-diff.txt" 2>&1 <<'EOF' || true
+import sys
+def fails(p):
+    out = set()
+    for line in open(p):
+        c = line.rstrip("\n").split("\t")
+        if len(c) > 3 and c[3] not in ("ok", "skip"):
+            out.add((c[0], c[2], c[3]))
+    return out
+a, b = fails(sys.argv[1]), fails(sys.argv[2])
+print(f"1a-only failures: {sorted(a - b)}")
+print(f"main-only failures: {sorted(b - a)}")
+print("IDENTICAL" if a == b else "DIFFERENT")
+EOF
+  log "extras diff: $(tail -3 "$GATE/ext-diff.txt" | tr '\n' ' ')"
+fi
+
+# 5. Oracle + full differential on 1a, then on main.
+export ORACLE_PORT_BASE=17100
+scripts/oracle-gate.sh "$GATE/ferro-1a" "$REF" "$GATE/oracle-1a" >> "$GATE/oracle-1a.log" 2>&1
+log "oracle 1a exit $?"; record "oracle-1a" "$?"
+export ORACLE_PORT_BASE=17200
+scripts/oracle-gate.sh "$GATE/ferro-main" "$REF" "$GATE/oracle-main" >> "$GATE/oracle-main.log" 2>&1
+log "oracle main exit $?"; record "oracle-main" "$?"
+
+log "gate done $(date -u)"
+echo DONE > "$GATE/DONE"
