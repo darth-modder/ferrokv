@@ -54,6 +54,7 @@ def main() -> None:
     parser.add_argument("--commands", default=default_commands)
     parser.add_argument("--out", default=default_out)
     args = parser.parse_args()
+    args.out = os.path.abspath(args.out)
 
     entries: dict[str, tuple[str, int, list[str]]] = {}
     for path in sorted(glob.glob(os.path.join(args.commands, "*.json"))):
