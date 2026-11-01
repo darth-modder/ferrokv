@@ -868,6 +868,55 @@ mod tests {
         server.process_command(client, resp::Command(cmd(parts)))
     }
 
+    // M2: queue a write while the AOF is healthy, inject the write error,
+    // then EXEC. The abort reason must be the disk error (mstate held the
+    // queued WRITE), and the transaction state must be cleared.
+    #[test]
+    fn disk_error_exec_sees_queued_write_flags() {
+        let (mut server, aof, _disk, _room, _options) =
+            faulty(FsyncPolicy::Everysec, Some(0), usize::MAX, true);
+        server.aof = Some(aof);
+        let mut client = loader::create_aof_client().unwrap();
+        client.id = 7;
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["SET", "a", "1"]),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["MULTI"]),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["SET", "b", "1"]),
+            b"+QUEUED\r\n"
+        );
+        assert_ne!(client.mstate_flags & crate::command_flags::CMD_WRITE, 0);
+        // Inject the write error without touching the transaction.
+        server.durability();
+        let aborted = execute_line(&mut server, &mut client, &["EXEC"]);
+        assert!(
+            aborted.starts_with(
+                b"-EXECABORT Transaction discarded because of: MISCONF Errors writing to the AOF file: "
+            ),
+            "{aborted:?}"
+        );
+        assert!(client.transaction.is_none());
+        assert_eq!(client.mstate_flags, 0);
+        // Negative control: a read-only transaction still executes.
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["MULTI"]),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["GET", "a"]),
+            b"+QUEUED\r\n"
+        );
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["EXEC"]),
+            b"*1\r\n$1\r\n1\r\n"
+        );
+    }
+
     // H1: the loader must accept every argc the server itself accepts and
     // writes (networking.c allows INT_MAX; aof.c has no cap of its own).
     #[test]

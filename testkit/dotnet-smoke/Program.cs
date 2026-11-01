@@ -60,14 +60,14 @@ await Attempt("set-absolute/pttl", async () =>
 {
     cache.Set("k-abs", val, new DistributedCacheEntryOptions().SetAbsoluteExpiration(TimeSpan.FromSeconds(60)));
     var pttl = await PttlMs("k-abs");
-    return (pttl is >= 58000 and <= 62000, $"pttl_ms={pttl}");
+    return (pttl is >= 59000 and <= 61000, $"pttl_ms={pttl}");
 });
 await Attempt("set-sliding/refresh", async () =>
 {
     cache.Set("k-slide", val, new DistributedCacheEntryOptions().SetSlidingExpiration(TimeSpan.FromSeconds(60)));
     cache.Refresh("k-slide");
     var pttl = await PttlMs("k-slide");
-    return (pttl is >= 58000 and <= 62000, $"pttl_ms={pttl}");
+    return (pttl is >= 59000 and <= 61000, $"pttl_ms={pttl}");
 });
 await Attempt("remove/get-null", async () =>
 {
@@ -85,14 +85,14 @@ await Attempt("setasync-absolute/pttl", async () =>
 {
     await cache.SetAsync("k-aabs", val, new DistributedCacheEntryOptions().SetAbsoluteExpiration(TimeSpan.FromSeconds(60)));
     var pttl = await PttlMs("k-aabs");
-    return (pttl is >= 58000 and <= 62000, $"pttl_ms={pttl}");
+    return (pttl is >= 59000 and <= 61000, $"pttl_ms={pttl}");
 });
 await Attempt("setasync-sliding/refreshasync", async () =>
 {
     await cache.SetAsync("k-aslide", val, new DistributedCacheEntryOptions().SetSlidingExpiration(TimeSpan.FromSeconds(60)));
     await cache.RefreshAsync("k-aslide");
     var pttl = await PttlMs("k-aslide");
-    return (pttl is >= 58000 and <= 62000, $"pttl_ms={pttl}");
+    return (pttl is >= 59000 and <= 61000, $"pttl_ms={pttl}");
 });
 await Attempt("removeasync/get-null", async () =>
 {

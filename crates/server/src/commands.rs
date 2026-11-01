@@ -6499,7 +6499,7 @@ mod lazyfree_tests {
 mod lua_1a_tests {
     use super::*;
     use crate::command_flags::{CMD_WRITE, COMMAND_FLAGS};
-    use crate::command_table::COMMAND_NAMES;
+    use crate::command_table::{COMMAND_ARITY, COMMAND_NAMES};
 
     fn args(parts: &[&[u8]]) -> Vec<Vec<u8>> {
         parts.iter().map(|part| part.to_vec()).collect()
@@ -6595,9 +6595,21 @@ mod lua_1a_tests {
         }
     }
 
-    // The generated WRITE bit is the dispatcher's is_write for every routed command.
+    // M3: iterate the dispatcher's own table, so a routed command missing
+    // from the generated table cannot slip through with flags = 0.
     #[test]
     fn write_flag_matches_is_write_for_every_routed_command() {
+        use crate::command_flags::lookup_valkey;
+        for (full, arity) in COMMAND_ARITY {
+            let Some((_, valkey_arity, flags)) = lookup_valkey(full.as_bytes()) else {
+                panic!("routed command {full} missing from the generated table");
+            };
+            let info = lookup_routed(full.as_bytes()).expect("routed");
+            assert_eq!((flags & CMD_WRITE) != 0, info.is_write, "WRITE for {full}");
+            assert_eq!(valkey_arity, info.arity, "arity for {full}");
+            assert_eq!(*arity, info.arity, "COMMAND_ARITY for {full}");
+        }
+        // Reverse check: every generated entry that routes agrees too.
         for (full, _, arity, flags) in COMMAND_FLAGS {
             let Some(info) = lookup_routed(full.as_bytes()) else {
                 continue;
@@ -6663,49 +6675,99 @@ mod lua_1a_tests {
         );
     }
 
-    // The one declared 1a delta (M8): with a queued WRITE under CLIENT PAUSE WRITE,
-    // EXEC is postponed instead of running.
+    // The declared 1a deltas: with a queued WRITE under CLIENT PAUSE WRITE,
+    // EXEC is postponed instead of running. That covers M8
+    // (MULTI; FUNCTION FLUSH; EXEC) and its widening (H2): every FUNCTION
+    // write subcommand (FLUSH, LOAD, DELETE, RESTORE) postpones, like Valkey.
     #[test]
-    fn m8_exec_postponed_under_write_pause_with_queued_flush() {
+    fn m8_h2_exec_postponed_under_write_pause_with_queued_function_writes() {
+        // (subcommand argv, expected EXEC element after the unpause)
+        let f = b"FUNCTION".as_slice();
+        for (argv, element) in [
+            (vec![f, b"FLUSH".as_slice()], b"+OK\r\n".as_slice()),
+            (
+                vec![f, b"LOAD".as_slice(), b"code".as_slice()],
+                b"-ERR unknown subcommand 'LOAD'. Try FUNCTION HELP.\r\n".as_slice(),
+            ),
+            (
+                vec![f, b"DELETE".as_slice(), b"lib".as_slice()],
+                b"-ERR unknown subcommand 'DELETE'. Try FUNCTION HELP.\r\n".as_slice(),
+            ),
+            (
+                vec![f, b"RESTORE".as_slice(), b"dump".as_slice()],
+                b"-ERR unknown subcommand 'RESTORE'. Try FUNCTION HELP.\r\n".as_slice(),
+            ),
+        ] {
+            let mut server = Server::new();
+            server.update_cached_time();
+            register(&mut server, 7, true);
+            register(&mut server, 8, true);
+            assert_eq!(run(&mut server, 7, &[b"MULTI"]), simple(b"OK"));
+            assert_eq!(run(&mut server, 7, &argv), simple(b"QUEUED"));
+            {
+                let client = server.clients.get(&7).unwrap();
+                assert_ne!(client.mstate_flags & CMD_WRITE, 0, "{argv:?}");
+            }
+            // The pause comes from outside the MULTI: CLIENT PAUSE inside MULTI queues.
+            assert_eq!(
+                run(&mut server, 8, &[b"CLIENT", b"PAUSE", b"100000", b"WRITE"]),
+                simple(b"OK")
+            );
+            assert!(run(&mut server, 7, &[b"EXEC"]).is_empty(), "{argv:?}");
+            {
+                let client = server.clients.get(&7).unwrap();
+                assert!(
+                    client
+                        .blocking
+                        .state
+                        .as_ref()
+                        .is_some_and(|s| s.is_postponed())
+                );
+            }
+            // A MULTI with no write still runs under the write pause (negative control).
+            assert_eq!(run(&mut server, 8, &[b"MULTI"]), simple(b"OK"));
+            assert_eq!(run(&mut server, 8, &[b"PING"]), simple(b"QUEUED"));
+            assert_eq!(run(&mut server, 8, &[b"EXEC"]), b"*1\r\n+PONG\r\n");
+            // Unpausing runs the postponed EXEC to completion.
+            assert_eq!(run(&mut server, 8, &[b"CLIENT", b"UNPAUSE"]), simple(b"OK"));
+            let pending = server.clients.get_mut(&7).unwrap().blocking.pending.take();
+            let mut client = server.clients.remove(&7).unwrap();
+            let out = server.process_command(&mut client, pending.expect("postponed EXEC"));
+            server.clients.insert(7, client);
+            let mut expected = b"*1\r\n".to_vec();
+            expected.extend_from_slice(element);
+            assert_eq!(out, expected, "{argv:?}");
+        }
+    }
+
+    // Delta #2 (M1): an EXEC after a queue-time error is not postponed by the
+    // pre-error queued flags; like Valkey it fails fast with EXECABORT.
+    #[test]
+    fn m1_exec_after_queue_error_not_postponed_by_cleared_flags() {
         let mut server = Server::new();
         server.update_cached_time();
         register(&mut server, 7, true);
         register(&mut server, 8, true);
         assert_eq!(run(&mut server, 7, &[b"MULTI"]), simple(b"OK"));
         assert_eq!(
-            run(&mut server, 7, &[b"FUNCTION", b"FLUSH"]),
+            run(&mut server, 7, &[b"SET", b"k", b"v"]),
             simple(b"QUEUED")
         );
+        assert!(run(&mut server, 7, &[b"BOGUSCMD"])[..].starts_with(b"-ERR unknown command"));
         {
             let client = server.clients.get(&7).unwrap();
-            assert_ne!(client.mstate_flags & CMD_WRITE, 0);
+            assert!(client.transaction_dirty);
+            assert_eq!(client.mstate_flags, 0);
         }
-        // The pause comes from outside the MULTI: CLIENT PAUSE inside MULTI queues.
         assert_eq!(
             run(&mut server, 8, &[b"CLIENT", b"PAUSE", b"100000", b"WRITE"]),
             simple(b"OK")
         );
-        assert!(run(&mut server, 7, &[b"EXEC"]).is_empty());
-        {
-            let client = server.clients.get(&7).unwrap();
-            assert!(
-                client
-                    .blocking
-                    .state
-                    .as_ref()
-                    .is_some_and(|s| s.is_postponed())
-            );
-        }
-        // A MULTI with no write still runs under the write pause (negative control).
-        assert_eq!(run(&mut server, 8, &[b"MULTI"]), simple(b"OK"));
-        assert_eq!(run(&mut server, 8, &[b"PING"]), simple(b"QUEUED"));
-        assert_eq!(run(&mut server, 8, &[b"EXEC"]), b"*1\r\n+PONG\r\n");
-        // Unpausing runs the postponed EXEC to completion.
-        assert_eq!(run(&mut server, 8, &[b"CLIENT", b"UNPAUSE"]), simple(b"OK"));
-        let pending = server.clients.get_mut(&7).unwrap().blocking.pending.take();
-        let mut client = server.clients.remove(&7).unwrap();
-        let out = server.process_command(&mut client, pending.expect("postponed EXEC"));
-        server.clients.insert(7, client);
-        assert_eq!(out, b"*1\r\n+OK\r\n");
+        let out = run(&mut server, 7, &[b"EXEC"]);
+        assert!(
+            out[..].starts_with(b"-EXECABORT Transaction discarded because of previous errors."),
+            "{out:?}"
+        );
+        assert!(run(&mut server, 8, &[b"CLIENT", b"UNPAUSE"]) == simple(b"OK"));
     }
 }
