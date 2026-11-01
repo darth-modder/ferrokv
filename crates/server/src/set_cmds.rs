@@ -1896,7 +1896,10 @@ mod tests {
         // Single-draw SRANDMEMBER answers one bulk string (never an array).
         assert_eq!(reply[0], b'$', "{reply:?}");
         let end = reply.iter().position(|&b| b == b'\n').unwrap() + 1;
-        let len: usize = std::str::from_utf8(&reply[1..end - 2]).unwrap().parse().unwrap();
+        let len: usize = std::str::from_utf8(&reply[1..end - 2])
+            .unwrap()
+            .parse()
+            .unwrap();
         let body = &reply[end..];
         assert_eq!(body.len(), len + 2, "{reply:?}");
         body[..len].to_vec()
@@ -1908,12 +1911,18 @@ mod tests {
         let mut p = reply;
         assert_eq!(p[0], b'*');
         let end = p.iter().position(|&b| b == b'\n').unwrap() + 1;
-        let n: usize = std::str::from_utf8(&p[1..end - 2]).unwrap().parse().unwrap();
+        let n: usize = std::str::from_utf8(&p[1..end - 2])
+            .unwrap()
+            .parse()
+            .unwrap();
         p = &p[end..];
         for _ in 0..n {
             assert_eq!(p[0], b'$');
             let end = p.iter().position(|&b| b == b'\n').unwrap() + 1;
-            let len: usize = std::str::from_utf8(&p[1..end - 2]).unwrap().parse().unwrap();
+            let len: usize = std::str::from_utf8(&p[1..end - 2])
+                .unwrap()
+                .parse()
+                .unwrap();
             p = &p[end..];
             out.push(p[..len].to_vec());
             p = &p[len + 2..];
@@ -1945,7 +1954,10 @@ mod tests {
         assert_eq!(loaded_members(), 0);
         // Zero count: empty array, one lookup, nothing copied.
         reset_loaded_members();
-        assert_eq!(run(&mut s, &mut c, &[b"SRANDMEMBER", b"lp", b"0"]), b"*0\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SRANDMEMBER", b"lp", b"0"]),
+            b"*0\r\n"
+        );
         assert_eq!(loaded_members(), 0);
         // Case 2 (count >= size): the whole set.
         let all = run(&mut s, &mut c, &[b"SRANDMEMBER", b"lp", b"200"]);
@@ -1959,7 +1971,10 @@ mod tests {
         assert_eq!(got.len(), 7, "case 2.5 must be distinct: {some:?}");
         assert!(got.iter().all(|m| owned.contains(m)), "{some:?}");
         // Missing key and wrong type behave like C.
-        assert_eq!(run(&mut s, &mut c, &[b"SRANDMEMBER", b"nope", b"-3"]), b"*0\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SRANDMEMBER", b"nope", b"-3"]),
+            b"*0\r\n"
+        );
         assert_eq!(run(&mut s, &mut c, &[b"SET", b"str", b"v"]), b"+OK\r\n");
         assert!(run(&mut s, &mut c, &[b"SRANDMEMBER", b"str", b"-3"]).starts_with(b"-WRONGTYPE"));
     }
