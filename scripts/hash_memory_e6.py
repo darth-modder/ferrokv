@@ -11,8 +11,24 @@ and ~1 GB hashes with tiny and 100 B fields. Numbers are recorded, not gated.
 Usage: hash_memory_e6.py FERRO_BIN VALKEY_SRC_DIR OUT_DIR
 Standard library only; run with python3 -I.
 """
-import json, os, re, shutil, socket, subprocess, sys, time
+import json, os, re, socket, subprocess, sys, time
 from pathlib import Path
+
+
+def ensure_fresh_outside_repo(outdir):
+    """H10: OUT must resolve outside the engine checkout and be fresh."""
+    here = Path(__file__).resolve().parent.parent
+    try:
+        top = Path(subprocess.run(
+            ['git', '-C', str(here), 'rev-parse', '--show-toplevel'],
+            capture_output=True, text=True, check=True).stdout.strip())
+    except (subprocess.CalledProcessError, OSError):
+        top = here
+    rp = Path(outdir).resolve()
+    if rp == top or top in rp.parents:
+        sys.exit(f'refusing OUT inside the repo (H10): {outdir}')
+    if rp.exists() and any(rp.iterdir()):
+        sys.exit(f'refusing to reuse non-empty OUT (H10: fresh dir per run): {outdir}')
 
 
 def enc(*a):
@@ -153,9 +169,11 @@ def mem_cell(binpath, port, workdir, name, nfields, flen, vlen, nkeys=2000, ttl=
     hashtable hash with a volatile set, so the per-field bytes include the
     entry expiry, the volatile-set tiers and the metadata slot (E5 step 4).
     Returns per-field bytes over a stable used_memory (two consecutive equal reads).
+    H10: the caller passes a fresh workdir every run; an existing one is an
+    error, never cleaned.
     """
     if workdir.exists():
-        shutil.rmtree(workdir)
+        raise RuntimeError(f'refusing to reuse workdir (H10: fresh dir per run): {workdir}')
     proc = start(binpath, port, workdir)
     try:
         c = C(port)
@@ -284,6 +302,7 @@ def main():
     if args and args[0] in ('--memory-only', '--e6-only'):
         only = args.pop(0)
     ferro_bin, vsrc, outdir = Path(args[0]), Path(args[1]), Path(args[2])
+    ensure_fresh_outside_repo(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     vbin = vsrc / 'valkey-server'
     assert vbin.exists(), f'missing {vbin}'

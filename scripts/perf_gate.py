@@ -13,7 +13,7 @@ continues a run from the records already in the output directory.
 Run it through scripts/perf-gate.sh (flock, process group, cleanup trap).
 Protocol: vault Benchmark Protocol; method follows artifacts/p0-6b/perf3/ryzen/run_matrix2.py.
 """
-import argparse, hashlib, json, os, pathlib, random, re, shutil, signal, socket, statistics, subprocess, sys, time
+import argparse, hashlib, json, os, pathlib, random, re, signal, socket, statistics, subprocess, sys, time
 
 SPIN = "import time;t=time.perf_counter();x=0\nfor i in range(4000000):x+=i\nprint(time.perf_counter()-t)"
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -321,10 +321,12 @@ class Gate:
             return int(c["n"] * self.a.scale)
         ops = []
         for eng in ("valkey", "ferro"):
-            d = self.a.work / c["name"] / "pilot" / eng
             n = int(min(c["n"], 20000))
             best = None
             for rnd in range(3):
+                # Fresh dir per pilot round (H10: never clean); an old
+                # appendonly file in a reused dir would replay on restart.
+                d = self.a.work / c["name"] / "pilot" / eng / f"r{rnd}"
                 p = self.start(eng, c["policy"], d)
                 try:
                     base = self.prepare(c, max(n, 1), d) if c.get("preload") else ["-p", self.port, "-c", self.d["clients"], "-r", self.d["keyspace"], "-d", self.d["datasize"]]
@@ -334,8 +336,6 @@ class Gate:
                     best, _, _ = parse_bench(x.stdout)
                 finally:
                     self.stop(p)
-                    for f in d.glob("append*"):
-                        shutil.rmtree(f, ignore_errors=True)
                 if el >= 1.0 or n >= c["n"] * 50:
                     break
                 n = sized_n(best, 2.0, 1.0)  # too short to trust: one longer pilot of about 2 s
@@ -345,6 +345,8 @@ class Gate:
         return n
 
     def one(self, eng, c, rep, att, n):
+        # Attempt dirs are unique per (rep, att, engine) and never cleaned
+        # (H10); an old appendonly file in a reused dir would replay.
         d = self.a.work / c["name"] / f"rep{rep}-a{att}" / eng
         p = self.start(eng, c["policy"], d)
         try:
@@ -359,8 +361,6 @@ class Gate:
             return dict(engine=eng, ops=ops, p50=p50, p99=p99, spin=(s0 + s1) / 2, mhz=(m0 + m1) / 2, load=l, log=str(d / "bench.log"), n=n)
         finally:
             self.stop(p)
-            for f in d.glob("append*"):
-                shutil.rmtree(f, ignore_errors=True)
 
     def main(self):
         records = []
@@ -376,9 +376,6 @@ class Gate:
             err = resume_error(json.loads(kf.read_text()) if kf.exists() else None, ident, rf.exists() or pf.exists())
             if err:
                 sys.exit(err)
-        elif rf.exists() or pf.exists():
-            for f in (rf, pf):
-                f.unlink(missing_ok=True)
         kf.write_text(json.dumps(ident, indent=1))
         if self.a.resume:
             if rf.exists():
@@ -475,8 +472,18 @@ def main():
     a.client_cpus = a.client_cpus or ("4,6" if ncpu >= 8 else "1,3")
     sha = a.sha or subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short=7", "HEAD"], capture_output=True, text=True).stdout.strip() or "unknown"
     root = pathlib.Path(a.out_root or os.environ.get("PERF_GATE_OUT") or REPO.parent / "artifacts" / "perf-gate").resolve()
+    try:
+        top = pathlib.Path(subprocess.run(
+            ["git", "-C", str(REPO), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=True).stdout.strip())
+    except (subprocess.CalledProcessError, OSError):
+        top = REPO
     a.out = root / sha
+    if a.out == top or top in a.out.parents:
+        sys.exit(f"refusing OUT inside the repo (H10): {a.out}")
     a.work = a.out / "work"
+    if not a.resume and a.out.exists() and any(a.out.iterdir()):
+        sys.exit(f"refusing to reuse non-empty OUT (H10: fresh dir per run): {a.out} (use --resume to continue it)")
     a.out.mkdir(parents=True, exist_ok=True)
     ferro_sha = hashlib.sha256(pathlib.Path(a.ferro).read_bytes()).hexdigest() if a.ferro else "n/a"
     if a.reanalyse:
@@ -487,7 +494,7 @@ def main():
         vver = re.search(r"v=(\S+)", run([pathlib.Path(a.valkey_src) / "valkey-server", "--version"], 10).stdout)
         a.work.mkdir(parents=True, exist_ok=True)
         records = Gate(a, cells, spec["defaults"]).main()
-        shutil.rmtree(a.work, ignore_errors=True)
+        # The work tree stays under the per-run OUT (H10: never cleaned).
     rows = analyse(records, cells, a.threshold, a.min_reps, baseline)
     meta = dict(sha=sha, ferro_sha256=ferro_sha, valkey_version=("9.1.2" if a.reanalyse else vver.group(1) if vver else "?"),
                 host=os.uname().nodename, reps=a.reps, server_cpus=a.server_cpus, client_cpus=a.client_cpus,

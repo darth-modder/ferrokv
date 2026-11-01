@@ -8,9 +8,25 @@ DEBUG DIGEST must equal the digest taken before BGSAVE. Latency gates apply only
 Valkey's own max is under 5 ms; the others are gated relative to Valkey. The exit status is 1 when
 any check fails or any cell is skipped or missing.
 """
-import argparse, json, os, shutil, socket, subprocess, sys, threading, time
+import argparse, json, os, socket, subprocess, sys, threading, time
 sys.setswitchinterval(1e-4)  # the default 5 ms GIL slice would be noise in a 5 ms gate
 from pathlib import Path
+
+
+def ensure_fresh_outside_repo(path):
+    """H10: work/out dirs must resolve outside the engine checkout and be fresh."""
+    here = Path(__file__).resolve().parent.parent
+    try:
+        top = Path(subprocess.run(
+            ['git', '-C', str(here), 'rev-parse', '--show-toplevel'],
+            capture_output=True, text=True, check=True).stdout.strip())
+    except (subprocess.CalledProcessError, OSError):
+        top = here
+    rp = Path(path).resolve()
+    if rp == top or top in rp.parents:
+        sys.exit(f'refusing work/out dir inside the repo (H10): {path}')
+    if rp.exists() and any(rp.iterdir()):
+        sys.exit(f'refusing to reuse non-empty dir (H10: fresh dir per run): {path}')
 ROOT = Path(__file__).resolve().parents[2]
 CELLS = ['lpush_rpush', 'pops', 'lset_linsert_lrem_ltrim', 'storm', 'rename', 'move', 'expire_persist',
          'del', 'slow_writer', 'plain_nodes', 'compressed']
@@ -90,8 +106,12 @@ def stop(p, port):
     try: p.wait(30)
     except Exception: p.kill(); p.wait()
 def run(a, cell, kind, label, binp, rep, port):
+    # H10: rep dirs are unique per (cell, label, rep) within a fresh workdir
+    # and never cleaned; an old dump.rdb in a reused dir would reload.
     d = Path(a.workdir) / f'{cell}-{label}-r{rep}'
-    shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)
+    if d.exists():
+        raise RuntimeError(f'refusing to reuse run dir (H10: fresh dir per run): {d}')
+    d.mkdir(parents=True)
     p, c = start(a, kind, binp, d, port)
     rec = {'cell': cell, 'server': label, 'rep': rep, 'problems': []}
     try:
@@ -168,7 +188,9 @@ def run(a, cell, kind, label, binp, rep, port):
         if a.digest_check:
             # The dump itself: load it into a fresh server of the same kind, compare its digest with d0.
             fd = Path(a.workdir) / f'{cell}-{label}-r{rep}-load'
-            shutil.rmtree(fd, ignore_errors=True); fd.mkdir(parents=True)
+            if fd.exists():
+                raise RuntimeError(f'refusing to reuse run dir (H10: fresh dir per run): {fd}')
+            fd.mkdir(parents=True)
             shutil.copy(d / 'dump.rdb', fd / 'dump.rdb')
             fp, fc = start(a, kind, binp, fd, port + 2000)
             try:
@@ -196,6 +218,11 @@ def main():
     a = ap.parse_args()
     cells = CELLS if a.cells == 'all' else a.cells.split(',')
     assert all(c in CELLS for c in cells), f'unknown cell; valid: {CELLS}'
+    ensure_fresh_outside_repo(a.workdir)
+    if a.out:
+        ensure_fresh_outside_repo(Path(a.out).parent)
+        if Path(a.out).exists():
+            sys.exit(f'refusing to overwrite previous output (H10: fresh dir per run): {a.out}')
     servers = [('valkey', 'valkey', None)] + [('ferro', *s.split('=', 1)) for s in a.ferro]
     recs = []; port = a.port_base
     for cell in cells:
