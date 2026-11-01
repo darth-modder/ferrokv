@@ -31,12 +31,19 @@ the built-in `-t` form prints a preparatory LPUSH first.
 ## Hash and set cells
 
 - Hashes: `hset`, `hget`, `hincrby`, `hgetall` (small 1-field hash), `hdel`
-  on `myhash:__rand_int__` / field `field`.
+  (10 fields) on `myhash:__rand_int__`. `hdel` preloads fields `f1`..`f10`
+  and deletes all ten, so first touches are real deletes on both engines
+  by construction.
 - Sets: `sadd`, `sismember`, `smembers` (small 1-member set), `spop`,
-  `srandmember` (single draw) on `myset:__rand_int__`. `sismember`,
-  `smembers` and `srandmember` preload the fixed member `member` so probes
-  hit; `sadd`/`spop` use `__data__` so inserts/pops stay real, with
-  boosted `preload_n` for `spop` like the list pops.
+  `srandmember` (counts +10/-10 over a 20-member set) on
+  `myset:__rand_int__`. The `srandmember` cells preload members
+  `m01`..`m20` and bench `SRANDMEMBER key 10` (unique sample) and
+  `SRANDMEMBER key -10` (with replacement), exercising the O(count)
+  draw paths including the listpack `lpRandomEntries` case; the old
+  single-draw cells only measured the already-O(1) draw.
+  `sismember`/`smembers` preload the fixed member `member` so probes hit;
+  `sadd`/`spop` use `__data__` so inserts/pops stay real, with boosted
+  `preload_n` for `spop` like the list pops.
 - Every command ships at P1/P16 x off/everysec. Reads' everysec cells are
   the AOF-noise control, as with string GET.
 
