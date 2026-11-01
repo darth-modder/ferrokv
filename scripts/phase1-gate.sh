@@ -286,10 +286,12 @@ if skip_p f; then VERD[f]=SKIPPED; NOTE[f]="skipped by --skip";
 elif reuse_sec mutation && reuse_sec miri && reuse_sec loom; then :;
 else
   log "(f) cargo-mutants over keyspace+server+encodings (H4)"
-  mkdir -p "$SEC/mutation"
-  python3 -I "$REPO/scripts/mutation_gate.py" "$SEC/mutation" --floor "$MUT_FLOOR" --min-mutants "$MUT_MIN" > "$SEC/mutation/mutation.log" 2>&1
-  echo "mutation_gate rc=$? (see sections/mutation/mutation.log)"
-  write_identity mutation
+  # NOTE: the runner log goes beside the section dir, not inside it:
+  # mutation_gate.py refuses a non-empty OUT (H10), and the shell redirect
+  # would create mutation.log before that check runs.
+  python3 -I "$REPO/scripts/mutation_gate.py" "$SEC/mutation" --floor "$MUT_FLOOR" --min-mutants "$MUT_MIN" > "$SEC/mutation.log" 2>&1
+  echo "mutation_gate rc=$? (see sections/mutation.log)"
+  if [[ -d "$SEC/mutation" ]]; then write_identity mutation; fi
   log "(f) miri (encodings unit tests)"
   mkdir -p "$SEC/miri"
   MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" \
