@@ -48,7 +48,7 @@ MIRI_TIMEOUT=${MIRI_TIMEOUT:-3600}
 MUT_FLOOR=${MUT_FLOOR:-0.90}
 MUT_MIN=${MUT_MIN:-100}
 
-TOP=$(git -C "$REPO" rev-parse --show-toplevel)
+TOP=$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null || echo "$REPO")
 case "$(realpath -m "$OUT")" in
   "$TOP"|"$TOP"/*) echo "refusing OUT inside the repo (H10): $OUT" >&2; exit 2;;
 esac
@@ -67,7 +67,7 @@ SEC="$OUT/sections"
 mkdir -p "$SEC"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-SHA=$(git -C "$REPO" rev-parse --short HEAD)
+SHA=${GATE_SHA:-$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)}
 DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 HOST=$(hostname)
 
