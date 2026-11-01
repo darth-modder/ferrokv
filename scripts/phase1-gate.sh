@@ -14,7 +14,7 @@
 #   PHASE1_NO_LOCK=1 (pass NO_LOCK=1 to perf-gate.sh: set when the caller already
 #   holds BENCH.lock, e.g. under pc-run, where a nested flock would deadlock),
 #   MIRI_TIMEOUT (3600), PERF_GATE_TIMEOUT (perf-gate.sh default 14400),
-#   MUT_TIMEOUT/MUT_JOBS (cargo-mutants per-mutant timeout / jobs for section (f)).
+#   MUT_TIMEOUT (cargo-mutants per-command timeout for section (f)).
 #
 # Exit 0 only when every section passes. A failing baseline still writes the
 # complete report: expect failures, report them honestly, never loosen the gate.
