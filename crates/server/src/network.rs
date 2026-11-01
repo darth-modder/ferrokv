@@ -516,8 +516,7 @@ pub(super) fn run() -> io::Result<()> {
                                     transaction_dirty: false,
                                     multi_state: false,
                                     mstate_flags: 0,
-                                    mstate_inv_flags: 0,
-                                    is_local: peer.ip().is_loopback(),
+                                                            is_local: peer.ip().is_loopback(),
                                     blocking: super::blocked::ClientBlocking::with_token(id),
                                 },
                             );

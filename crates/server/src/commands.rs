@@ -460,12 +460,11 @@ impl Server {
         );
         // rejectCommandSds: flagTransaction, and EXEC aborts the transaction.
         if client.transaction.is_some() && !is_exec {
-            client.transaction_dirty = true;
+            Self::flag_transaction_dirty(client);
         }
         if is_exec {
             client.transaction = None;
             client.mstate_flags = 0;
-            client.mstate_inv_flags = 0;
             client.transaction_dirty = false;
             return Some(err(format!(
                 "EXECABORT Transaction discarded because of: {message}"
@@ -739,6 +738,16 @@ impl Server {
         }
         Ok(info)
     }
+    // port of valkey-9.1.2 multi.c:flagTransaction (dirty half): mark the
+    // transaction aborted and clear the accumulated MULTI flags, so EXEC
+    // pause/disk-error decisions no longer see the never-to-run commands.
+    // 1a delta #2 (M1): main kept the queued flags, so an EXEC after a
+    // queue-time error was postponed/denied on flags Valkey clears; now it
+    // fails fast with EXECABORT like Valkey.
+    fn flag_transaction_dirty(client: &mut Client) {
+        client.transaction_dirty = true;
+        client.mstate_flags = 0;
+    }
     pub(super) fn process_command(&mut self, client: &mut Client, command: Command) -> Vec<u8> {
         let Some(cmd) = command.0.first() else {
             return err(b"ERR empty command");
@@ -766,7 +775,6 @@ impl Server {
                 self.record_error_reply(&reply);
                 if eq(&args[0], b"exec") && client.transaction.take().is_some() {
                     client.mstate_flags = 0;
-                    client.mstate_inv_flags = 0;
                     client.transaction_dirty = false;
                     self.reset_watch(client);
                     return err(format!(
@@ -776,7 +784,7 @@ impl Server {
                     .as_bytes());
                 }
                 if client.transaction.is_some() {
-                    client.transaction_dirty = true;
+                    Self::flag_transaction_dirty(client);
                 }
                 return reply;
             }
@@ -786,11 +794,8 @@ impl Server {
         // in 1b).
         let is_exec = info.base == "exec" && client.transaction.is_some();
         let mut combined_flags = info.flags;
-        // 1b reads the inverse flags for the deny-stale/deny-loading checks.
-        let mut _combined_inv_flags = !info.flags;
         if is_exec {
             combined_flags |= client.mstate_flags;
-            _combined_inv_flags |= client.mstate_inv_flags;
         }
         if let Some(rejected) =
             self.reject_if_disk_error(client, args, combined_flags & CMD_WRITE != 0)
@@ -822,7 +827,7 @@ impl Server {
         let name = CommandName(info.base);
         // port of valkey-9.1.2 server.c:processCommand (CMD_NO_MULTI)
         if matches!(name.as_str(), "watch" | "multi") && client.transaction.is_some() {
-            client.transaction_dirty = true;
+            Self::flag_transaction_dirty(client);
             let reply = err(format!(
                 "ERR Command '{}' not allowed inside a transaction",
                 info.full
@@ -836,9 +841,11 @@ impl Server {
             && let Some(queued) = client.transaction.as_mut()
         {
             queued.push(command);
-            // port of valkey-9.1.2 multi.c:queueMultiCommand
-            client.mstate_flags |= info.flags;
-            client.mstate_inv_flags |= !info.flags;
+            if !client.transaction_dirty {
+                // port of valkey-9.1.2 multi.c:queueMultiCommand: no
+                // accumulation once dirty_cas/dirty_exec is set.
+                client.mstate_flags |= info.flags;
+            }
             return simple(b"QUEUED");
         }
         // port of valkey-9.1.2 server.c:call
@@ -846,9 +853,15 @@ impl Server {
     }
 
     // port of valkey-9.1.2 server.c:call
-    // 1a: the caller and the executing client are the same client, so `call`
-    // takes a single client. The (current, client) split arrives with script
-    // inner calls in 1b-ii, with the M1 accounting (§2.1).
+    // 1a: the caller and the executing client are the same client.
+    // Explicit deviation note (M6): the ADR §2.1 shape is
+    // `call(current, client, …)`, but with one top-level client the two
+    // `&mut Client` parameters cannot both borrow it, and this crate is
+    // `forbid(unsafe_code)`, so the split form is uncallable in 1a. `call`
+    // therefore takes the single client (which *is* `current`: the M1
+    // no_touch source and the top-level increment site agree with that) and
+    // 1b-ii introduces the second parameter together with the script client,
+    // when caller and executor are different objects.
     fn call(
         &mut self,
         client: &mut Client,
@@ -1089,7 +1102,6 @@ impl Server {
         }
         client.transaction = Some(Vec::new());
         client.mstate_flags = 0;
-        client.mstate_inv_flags = 0;
         client.multi_state = true;
         simple(b"OK")
     }
@@ -1102,7 +1114,6 @@ impl Server {
             return err(b"ERR EXEC without MULTI");
         };
         client.mstate_flags = 0;
-        client.mstate_inv_flags = 0;
         // port of valkey-9.1.2 multi.c:execCommand (CLIENT_DIRTY_EXEC)
         if std::mem::take(&mut client.transaction_dirty) {
             self.reset_watch(client);
@@ -1135,7 +1146,6 @@ impl Server {
         }
         if client.transaction.take().is_some() {
             client.mstate_flags = 0;
-            client.mstate_inv_flags = 0;
             client.transaction_dirty = false;
             self.reset_watch(client);
             simple(b"OK")
@@ -3964,7 +3974,6 @@ mod lazy_expiry_tests {
             transaction_dirty: false,
             multi_state: false,
             mstate_flags: 0,
-            mstate_inv_flags: 0,
             is_local: true,
             blocking: Default::default(),
         }
@@ -4614,7 +4623,6 @@ mod lazy_expiry_tests {
             transaction_dirty: false,
             multi_state: false,
             mstate_flags: 0,
-            mstate_inv_flags: 0,
             is_local: true,
             blocking: Default::default(),
         };
@@ -4644,7 +4652,6 @@ mod lazy_expiry_tests {
             transaction_dirty: false,
             multi_state: false,
             mstate_flags: 0,
-            mstate_inv_flags: 0,
             is_local: true,
             blocking: Default::default(),
         };
@@ -6524,7 +6531,6 @@ mod lua_1a_tests {
             transaction_dirty: false,
             multi_state: false,
             mstate_flags: 0,
-            mstate_inv_flags: 0,
             is_local: local,
             blocking: crate::blocked::ClientBlocking::with_token(id as usize),
         }

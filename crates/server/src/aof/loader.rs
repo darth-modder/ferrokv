@@ -61,7 +61,6 @@ pub(super) fn create_aof_client() -> io::Result<Client> {
         transaction_dirty: false,
         multi_state: false,
         mstate_flags: 0,
-        mstate_inv_flags: 0,
         is_local: false,
         blocking: crate::blocked::ClientBlocking::for_internal_client(),
     })

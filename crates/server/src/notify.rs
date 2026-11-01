@@ -198,7 +198,6 @@ pub(super) mod tests {
             transaction_dirty: false,
             multi_state: false,
             mstate_flags: 0,
-            mstate_inv_flags: 0,
             is_local: true,
             blocking: Default::default(),
         }

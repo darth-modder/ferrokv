@@ -74,8 +74,6 @@ struct Client {
     /// Accumulated command flags of the queued MULTI commands
     /// (port of valkey-9.1.2 multi.c:queueMultiCommand `mstate.cmd_flags`).
     mstate_flags: u32,
-    /// Accumulated inverse flags (`mstate.cmd_inv_flags`): `|= !eff` per queued command.
-    mstate_inv_flags: u32,
     // The peer is a loopback address, decided once at accept (connIsLocal); false with no socket.
     is_local: bool,
     /// Blocking-operation state of the client (`c->bstate` and the blocked flags).
