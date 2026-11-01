@@ -33,23 +33,34 @@ fi
 cd "$SRC"
 
 # 1. check.sh remainder (the full gate's first stages are green in
-#    step0-1a-pclogs/check-sh3.log on fix1 code; this completes it verbatim,
-#    stopping at the first failure like check.sh itself).
+#    step0-1a-pclogs/check-sh3.log on fix1 code; this completes it verbatim).
+#    The eval runs in a subshell with check.sh's own `set -euo pipefail`, so
+#    the first failure aborts the tail exactly like check.sh itself (an earlier
+#    revision masked a miri failure here by evaluating without errexit).
 if stage_done check-tail; then
-  log "check-tail already green, skipping"
+  log "check-tail already recorded, skipping"
 else
-set -euo pipefail
-step() { echo; echo "=== $* ==="; }
-MIRI_TIMEOUT="${MIRI_TIMEOUT:-3600}"
-MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
-if eval "$(sed -n '68,$p' scripts/check.sh)" >> "$GATE/check-tail.log" 2>&1; then
-  rc=0
-else
-  rc=$?
-fi
-set +e
+( set -euo pipefail
+  step() { echo; echo "=== $* ==="; }
+  MIRI_TIMEOUT="${MIRI_TIMEOUT:-3600}"
+  MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
+  eval "$(sed -n '68,$p' scripts/check.sh)" >> "$GATE/check-tail.log" 2>&1
+)
+rc=$?
 log "check.sh remainder exit $rc"
 record "check-tail" "$rc"
+fi
+
+# 1b. Rerun of the single failed miri invocation (snapshot-thread two-thread,
+#    64 seeds; seed 56 failed once under load in the run above; keyspace is
+#    untouched by fix1). Green here + the red run above = load flake.
+if stage_done miri-rerun; then
+  log "miri-rerun already recorded, skipping"
+else
+MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" \
+  timeout "${MIRI_TIMEOUT:-3600}" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread >> "$GATE/miri-rerun.log" 2>&1
+rc=$?
+log "miri rerun exit $rc"; record "miri-rerun" "$rc"
 fi
 
 # 2. Release binary for the Tcl/oracle stages. CI builds with jemalloc
