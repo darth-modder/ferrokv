@@ -1,21 +1,30 @@
 #!/usr/bin/env python3
 """Shadow replay gate for ADR-0011 step 1a: run the same deterministic command
-stream against two FerroKV binaries (main vs 1a) and compare byte for byte.
+streams against two FerroKV binaries (main vs 1a) and compare byte for byte.
 
-Stream: the differential generator's mix (testkit/oracle/differential.py
-generate(), filtered to clock/order-independent commands, TTLs rewritten to
-3600s) plus hand-written MULTI/EXEC, CLIENT, CONFIG, DEBUG and error blocks.
+Main stream: the differential generator's mix (testkit/oracle/differential.py
+generate()), filtered by an ALLOWLIST of deterministic verbs (M5) plus
+hand-written MULTI/EXEC, CLIENT, CONFIG, DEBUG and error blocks.
+Compares: per-command replies (canonicalised only for CLIENT LIST/INFO and
+KEYS order), INFO commandstats/errorstats/stats, CLIENT LIST (tot-cmds exact,
+volatile fields normalised), and the SYNC-captured propagation stream (exact).
 
-Compares: per-command replies (canonicalised for order-insensitive commands),
-INFO commandstats/errorstats/stats, CLIENT LIST (tot-cmds exact, volatile
-fields normalised), and the SYNC-captured propagation stream (exact).
+Sub-cases (each with its own snapshots):
+  A. RESETSTAT: INFO snapshots before/after, so the stats comparison covers
+     the pre-reset stream too (H3).
+  B. PAUSE (two connections): real CLIENT PAUSE ... WRITE with MULTI/EXEC
+     from the first connection. Produces the DECLARED deltas (H2 + M1 dirty
+     clear), each listed in the output; everything else must be identical.
+  C. AOF: servers started with --appendonly yes --appendfsync always; the
+     appendonly.aof bytes are compared, then both servers restart and a GET
+     proves recovery. Disk-error *injection* has no command interface, so the
+     injected-error EXEC branch is covered white-box (M2 unit test) instead.
 
 Usage: shadow.py --main-bin BIN --test-bin BIN --out DIR [--seed S] [--count N]
 """
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import socket
 import subprocess
@@ -33,34 +42,39 @@ from differential import (  # noqa: E402
     wire,
 )
 
-# Verbs dropped: wall-clock reads (TIME, TTL family, LASTSAVE, OBJECT IDLETIME),
-# random sampling (RANDOMKEY, SPOP, SRANDMEMBER, HRANDFIELD), cursor scans over
-# hash order (SCAN, HSCAN, SSCAN), blocking reads, pub/sub state changes,
-# connection-killing/reply-suppressing CLIENT modes, memory-size replies, and
-# every expiry-setting command (absolute PXAT/EXAT stamps and RDB payload
-# expiries are wall clock; expiry paths stay covered by the differential).
-DROP_VERBS = {
-    b"TIME", b"RANDOMKEY", b"LASTSAVE", b"WAIT", b"WAITAOF",
-    b"SPOP", b"SRANDMEMBER", b"HRANDFIELD",
-    b"BLPOP", b"BRPOP", b"BLMOVE", b"BRPOPLPUSH", b"BLMPOP",
-    b"TTL", b"PTTL", b"EXPIRETIME", b"PEXPIRETIME",
-    b"SCAN", b"HSCAN", b"SSCAN",
-    b"SUBSCRIBE", b"PSUBSCRIBE", b"UNSUBSCRIBE", b"PUNSUBSCRIBE",
-    b"PUBLISH", b"SPUBLISH", b"SSUBSCRIBE", b"SUNSUBSCRIBE",
-    b"MEMORY", b"LOLWUT",
-    b"SETEX", b"PSETEX", b"MSETEX",
-    b"EXPIRE", b"PEXPIRE", b"EXPIREAT", b"PEXPIREAT",
+# M5: allowlist of deterministic verbs. No expiry-setting/reading verbs (wall
+# clock / absolute stamps), no random sampling, no cursor scans over hash
+# order, no blocking reads, no pub/sub state changes, no connection-killing or
+# reply-suppressing CLIENT modes, no memory-size replies.
+ALLOW = {
+    b"PING", b"ECHO", b"SET", b"SETBIT", b"GETBIT", b"GET", b"GETSET",
+    b"MGET", b"MSET", b"MSETNX", b"SETNX", b"APPEND", b"STRLEN",
+    b"GETRANGE", b"SUBSTR", b"SETRANGE", b"INCR", b"DECR", b"INCRBY",
+    b"DECRBY", b"INCRBYFLOAT", b"GETDEL", b"DELIFEQ", b"LCS", b"DEL",
+    b"UNLINK", b"EXISTS", b"TYPE", b"DBSIZE", b"FLUSHDB", b"FLUSHALL",
+    b"RENAME", b"RENAMENX", b"COPY", b"MOVE", b"SWAPDB", b"PERSIST",
+    b"KEYS", b"OBJECT", b"DUMP", b"RESTORE", b"CLIENT", b"CONFIG",
+    b"INFO", b"COMMAND", b"FUNCTION", b"SADD", b"SREM", b"SISMEMBER",
+    b"SMISMEMBER", b"SCARD", b"SMOVE", b"SMEMBERS", b"SINTER",
+    b"SINTERCARD", b"SINTERSTORE", b"SUNION", b"SUNIONSTORE", b"SDIFF",
+    b"SDIFFSTORE", b"LPUSH", b"RPUSH", b"RPOP", b"LRANGE", b"HSET",
+    b"HMSET", b"HSETNX", b"HGET", b"HMGET", b"HDEL", b"HGETDEL", b"HLEN",
+    b"HSTRLEN", b"HEXISTS", b"HKEYS", b"HVALS", b"HGETALL", b"HINCRBY",
+    b"HINCRBYFLOAT", b"SELECT", b"DEBUG", b"WAIT",
 }
-# Expiry options that disqualify SET/GETEX (KEEPTTL is expiry-free and stays).
-EXPIRY_OPTS = {b"EX", b"PX", b"EXAT", b"PXAT"}
 DROP_CLIENT_SUBS = {b"KILL", b"REPLY", b"TRACKING", b"CACHING"}
-ORDER_FREE = {b"KEYS", b"HKEYS", b"HVALS", b"HGETALL", b"SMEMBERS", b"SINTER", b"SUNION", b"SDIFF"}
+# Only KEYS iterates hash order (single-threaded replay is otherwise ordered).
+ORDER_FREE = {b"KEYS"}
+# Expiry options disqualify SET/GETEX (absolute stamps / future expiries).
+EXPIRY_OPTS = {b"EX", b"PX", b"EXAT", b"PXAT"}
+DEBUG_ALLOW = {b"SLEEP", b"DIGEST", b"DIGEST-VALUE", b"OBJECT", b"ENCODING"}
+
 
 def keep(cmd):
     if not cmd:
         return False
     verb = cmd[0].upper()
-    if verb in DROP_VERBS:
+    if verb not in ALLOW:
         return False
     if verb in (b"SET", b"GETEX") and any(
         isinstance(p, bytes) and p.upper() in EXPIRY_OPTS for p in cmd
@@ -68,19 +82,21 @@ def keep(cmd):
         return False
     if verb == b"OBJECT" and len(cmd) > 1 and cmd[1].upper() == b"IDLETIME":
         return False
+    if verb == b"DEBUG" and (len(cmd) < 2 or cmd[1].upper() not in DEBUG_ALLOW):
+        return False
     if verb == b"CLIENT" and len(cmd) > 1 and cmd[1].upper() in DROP_CLIENT_SUBS:
-        return False
-    if verb == b"INFO" and len(cmd) > 1 and cmd[1].upper() == b"SERVER":
-        # INFO server carries uptime/start time; the stats section covers counters.
-        return False
-    if verb == b"INFO" and len(cmd) == 1:
-        # Bare INFO includes the volatile server section (truncated form).
         return False
     if verb == b"CLIENT" and len(cmd) > 2 and cmd[1].upper() == b"PAUSE":
         try:
             return int(cmd[2]) == 0
         except ValueError:
             return False
+    if verb == b"INFO" and len(cmd) > 1 and cmd[1].upper() == b"SERVER":
+        # INFO server carries uptime/start time; stats covers counters.
+        return False
+    if verb == b"INFO" and len(cmd) == 1:
+        # Bare INFO includes the volatile server section (truncated form).
+        return False
     return True
 
 
@@ -97,13 +113,11 @@ def extra_blocks():
         [b"CLIENT", b"GETREDIR"], [b"CLIENT", b"TRACKINGINFO"],
         [b"CLIENT", b"NO-TOUCH", b"ON"], [b"CLIENT", b"NO-TOUCH", b"OFF"],
         [b"CLIENT", b"SETINFO", b"lib-name", b"shadow"],
-        [b"CLIENT", b"CACHING", b"YES"],
         [b"CLIENT", b"HELP"], [b"CLIENT", b"UNBLOCK", b"999999"],
         [b"CLIENT", b"PAUSE", b"0"], [b"CLIENT", b"UNPAUSE"],
         [b"CONFIG", b"GET", b"maxmemory"], [b"CONFIG", b"GET", b"hz"],
         [b"CONFIG", b"GET", b"m*"], [b"CONFIG", b"GET", b"no-such-option"],
         [b"CONFIG", b"SET", b"hz", b"11"], [b"CONFIG", b"SET", b"hz", b"10"],
-        [b"CONFIG", b"RESETSTAT"],
         [b"DEBUG", b"SLEEP", b"0"], [b"DEBUG", b"DIGEST"],
         [b"FOO"], [b"CLIENT", b"BOGUS"], [b"GET", b"a", b"b"],
         [b"SET", b"onlykey"], [b"INCR", b"m1"], [b"LPOP", b"m1"],
@@ -119,21 +133,17 @@ def build_stream(seed, count):
     stream = []
     for setup in fixture_commands():
         stream.append((0, setup))
-    gen_count = 0
     for _conn, db, cmd, _invalid, _meta in generate(seed, count, now):
         if keep(cmd):
             stream.append((db, cmd))
-            gen_count += 1
     for cmd in extra_blocks():
         stream.append((0, cmd))
     return stream
 
 
 def canon_reply(verb, raw, cmd=None):
-    """Canonical form for order- or time-volatile replies; raw bytes otherwise."""
-    if cmd == [b"CLIENT", b"ID"] and re.fullmatch(rb":\d+\r\n", raw):
-        return b":N\r\n"
-    if verb == b"CLIENT":
+    """Canonical form only for CLIENT LIST/INFO and KEYS; raw otherwise (M4)."""
+    if verb == b"CLIENT" and cmd is not None and len(cmd) > 1 and cmd[1] in (b"LIST", b"INFO"):
         try:
             (mark, val), _ = parse(raw)
         except (EOFError, ValueError):
@@ -156,21 +166,17 @@ def canon_reply(verb, raw, cmd=None):
         if item[0] != b"$" or not isinstance(item[1], bytes):
             return raw
         items.append(item[1])
-    if verb == b"HGETALL":
-        if len(items) % 2:
-            return raw
-        pairs = sorted(zip(items[::2], items[1::2]))
-        flat = [x for pair in pairs for x in pair]
-    else:
-        flat = sorted(items)
+    flat = sorted(items)
     return b"*%d\r\n" % len(flat) + b"".join(b"$%d\r\n%s\r\n" % (len(x), x) for x in flat)
 
 
-def start_server(binary, port, rundir):
+def start_server(binary, port, rundir, extra=()):
+    rundir = Path(rundir)
     rundir.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
-        [str(binary), "--port", str(port), "--dir", str(rundir)],
+        [str(binary), "--port", str(port), "--dir", str(rundir), *extra],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
     deadline = time.time() + 30
     while time.time() < deadline:
@@ -221,61 +227,32 @@ class SyncTap:
         self.sock.close()
 
 
-def run_suite(binary, port, rundir, stream, cli_id_fixup=True):
-    proc = start_server(binary, port, rundir)
-    try:
-        tap = SyncTap(port)
-        conn = Conn(port)
-        # Resolve our own client id for CLIENT INFO.
-        own_id = None
-        replies = []
-        cur_db = 0
-        for db, cmd in stream:
-            if cmd[:2] == [b"CLIENT", b"INFO"] and cmd[2:] == [b"__SELF__"]:
-                if own_id is None:
-                    own_id = atom(conn.call([b"CLIENT", b"ID"]))
-                cmd = [b"CLIENT", b"INFO", str(own_id).encode()]
-            if db != cur_db:
-                conn.call([b"SELECT", str(db).encode()])
-                cur_db = db
-            replies.append((db, cmd, conn.call(cmd)))
-        info = {}
-        for section in (b"commandstats", b"errorstats", b"stats"):
-            mark, val = conn.call([b"INFO", section])
-            if mark == b"$":
-                info[section.decode()] = val or b""
-            else:
-                info[section.decode()] = b"".join(
-                    v if isinstance(v, bytes) else b"" for _m, v in val
-                )
-        raw = conn.call([b"CLIENT", b"LIST"])
-        if isinstance(raw, bytes):
-            client_list = raw
+def snapshot_info(conn):
+    out = {}
+    for section in (b"commandstats", b"errorstats", b"stats"):
+        mark, val = conn.call([b"INFO", section])
+        if mark == b"$":
+            out[section.decode()] = val or b""
         else:
-            mark, val = raw
-            if mark == b"$":
-                client_list = val or b""
-            else:
-                client_list = b"".join(
-                    v if isinstance(v, bytes) else b"" for _m, v in val
-                )
-        conn.close()
-        time.sleep(0.3)
-        propagated = tap.drain()
-        tap.close()
-        return replies, info, client_list, propagated
-    finally:
-        proc.kill()
-        proc.wait()
+            out[section.decode()] = b"".join(
+                v if isinstance(v, bytes) else b"" for _m, v in val
+            )
+    return out
+
+
+def snapshot_list(conn):
+    raw = conn.call([b"CLIENT", b"LIST"])
+    if isinstance(raw, bytes):
+        return raw
+    mark, val = raw
+    if mark == b"$":
+        return val or b""
+    return b"".join(v if isinstance(v, bytes) else b"" for _m, v in val)
 
 
 US_EQ = re.compile(rb"usec=\d+")
-# Absolute expiries in the propagation stream (the server rewrites EX to PXAT
-# with now_ms, like Valkey): wall clock, normalised to a placeholder.
-ABS_EXPIRY = re.compile(rb"((?:PXAT|EXAT|PEXPIREAT|EXPIREAT)\r\n\$1[0-3]\r\n)\d{10,13}")
 US_PER = re.compile(rb"usec_per_call=[\d.]+")
 CPU_MS = re.compile(rb"expire_cycle_cpu_milliseconds:\d+")
-WS = re.compile(rb"\s+")
 
 
 def norm_info_commandstats(raw):
@@ -312,38 +289,6 @@ def tot_cmds(rows):
     return sorted(re.search(rb"tot-cmds=(\d+)", r).group(1) for r in rows)
 
 
-def compare_run(a, b):
-    diffs = []
-    ra, ia, ca, pa = a
-    rb, ib, cb, pb = b
-    if len(ra) != len(rb):
-        return [f"reply count {len(ra)} != {len(rb)}"]
-    for i, ((dba, ca_, rxa), (dbb, cb_, rxb)) in enumerate(zip(ra, rb)):
-        if dba != dbb or ca_ != cb_:
-            diffs.append(f"cmd {i}: stream diverged {ca_} != {cb_}")
-            continue
-        xa = canon_reply(bytes(ca_[0]).upper(), bytes(rxa) if isinstance(rxa, (bytes, bytearray)) else wire_frame(rxa), [bytes(p).upper() if isinstance(p, (bytes, bytearray)) else p for p in ca_])
-        xb = canon_reply(bytes(cb_[0]).upper(), bytes(rxb) if isinstance(rxb, (bytes, bytearray)) else wire_frame(rxb), [bytes(p).upper() if isinstance(p, (bytes, bytearray)) else p for p in cb_])
-        if xa != xb:
-            diffs.append(f"cmd {i} {ca_}: {xa[:120]!r} != {xb[:120]!r}")
-    if norm_info_commandstats(bytes(ia["commandstats"])) != norm_info_commandstats(bytes(ib["commandstats"])):
-        diffs.append("INFO commandstats differ")
-    if norm_info_errorstats(bytes(ia["errorstats"])) != norm_info_errorstats(bytes(ib["errorstats"])):
-        diffs.append("INFO errorstats differ")
-    if norm_info_stats(bytes(ia["stats"])) != norm_info_stats(bytes(ib["stats"])):
-        diffs.append("INFO stats differ")
-    na, nb = norm_client_list(bytes(ca)), norm_client_list(bytes(cb))
-    if tot_cmds(na) != tot_cmds(nb):
-        diffs.append(f"CLIENT LIST tot-cmds differ: {tot_cmds(na)} != {tot_cmds(nb)}")
-    if na != nb:
-        diffs.append("CLIENT LIST rows differ")
-    fa = [ABS_EXPIRY.sub(rb"\1T", wire_frame(f)) if not isinstance(f, bytes) else ABS_EXPIRY.sub(rb"\1T", f) for f in pa]
-    fb = [ABS_EXPIRY.sub(rb"\1T", wire_frame(f)) if not isinstance(f, bytes) else ABS_EXPIRY.sub(rb"\1T", f) for f in pb]
-    if fa != fb:
-        diffs.append(f"propagation stream differs ({len(fa)} vs {len(fb)} frames)")
-    return diffs
-
-
 def wire_frame(parsed):
     """Re-serialise a parsed frame for comparison."""
     mark, val = parsed
@@ -360,6 +305,267 @@ def wire_frame(parsed):
     raise ValueError(mark)
 
 
+def run_stream(conn, stream):
+    """Run (db, cmd) pairs on one connection; CLIENT INFO __SELF__ resolves."""
+    replies = []
+    cur_db = 0
+    own_id = None
+    for db, cmd in stream:
+        if cmd[:2] == [b"CLIENT", b"INFO"] and cmd[2:] == [b"__SELF__"]:
+            if own_id is None:
+                own_id = atom(conn.call([b"CLIENT", b"ID"]))
+            cmd = [b"CLIENT", b"INFO", str(own_id).encode()]
+        if db != cur_db:
+            conn.call([b"SELECT", str(db).encode()])
+            cur_db = db
+        replies.append((db, cmd, conn.call(cmd)))
+    return replies
+
+
+def save_run(outdir, replies, client_list, propagated):
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    with open(outdir / "replies.bin", "wb") as fh:
+        for _db, cmd, reply in replies:
+            fh.write(b"CMD " + b" ".join(cmd) + b"\n")
+            fh.write(wire_frame(reply))
+    (outdir / "client-list.txt").write_bytes(bytes(client_list))
+    frames = [wire_frame(f) for f in propagated]
+    (outdir / "sync-stream.bin").write_bytes(b"".join(frames))
+    (outdir / "sync-frames.txt").write_text(f"{len(frames)} frames\n")
+
+
+def run_main_case(binary, port, rundir, stream, outdir):
+    proc = start_server(binary, port, rundir)
+    try:
+        tap = SyncTap(port)
+        conn = Conn(port)
+        info_before = snapshot_info(conn)
+        replies = run_stream(conn, stream)
+        info_after = snapshot_info(conn)
+        client_list = snapshot_list(conn)
+        conn.close()
+        time.sleep(0.3)
+        propagated = tap.drain()
+        tap.close()
+        save_run(outdir, replies, client_list, propagated)
+        for tag, body in (("before", info_before), ("after", info_after)):
+            for section, text in body.items():
+                (Path(outdir) / f"info-{tag}-{section}.txt").write_bytes(bytes(text))
+        return (replies, info_before, info_after, client_list, propagated)
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def read_timeout(conn, secs=2.0):
+    conn.sock.settimeout(secs)
+    try:
+        while True:
+            try:
+                value, end = parse(conn.buf)
+                del conn.buf[:end]
+                return value
+            except EOFError:
+                data = conn.sock.recv(262144)
+                if not data:
+                    raise ConnectionError("peer closed")
+                conn.buf.extend(data)
+    except socket.timeout:
+        return None
+    finally:
+        conn.sock.settimeout(10)
+
+
+def run_pause_case(binary, port, rundir, outdir):
+    """Two-connection CLIENT PAUSE choreography.
+
+    Steps are (tag, cmd, kind, reply) with kind "immediate" or "postponed";
+    postponed steps carry the reply that arrived after UNPAUSE. The H2
+    subcommand loops run first, then the M1 dirty-transaction case.
+    """
+    proc = start_server(binary, port, rundir)
+    try:
+        c1 = Conn(port)
+        c2 = Conn(port)
+        steps = []
+
+        def try_exec():
+            c1.sock.sendall(wire([b"EXEC"]))
+            r = read_timeout(c1, 2.0)
+            if r is None:  # postponed: unpause, then the EXEC result arrives
+                c2.call([b"CLIENT", b"UNPAUSE"])
+                return ("postponed", read_timeout(c1, 5.0))
+            c2.call([b"CLIENT", b"UNPAUSE"])
+            return ("immediate", r)
+
+        # H2: FUNCTION write subcommands inside MULTI under PAUSE WRITE.
+        for sub in ([b"FUNCTION", b"FLUSH"],
+                    [b"FUNCTION", b"LOAD", b"code"],
+                    [b"FUNCTION", b"DELETE", b"lib"],
+                    [b"FUNCTION", b"RESTORE", b"dump"]):
+            c1.call([b"MULTI"])
+            c1.call(sub)
+            c2.call([b"CLIENT", b"PAUSE", b"5000", b"WRITE"])
+            kind, reply = try_exec()
+            steps.append(("pause-h2", sub, kind, reply))
+        # M1 delta #2: queue-time error clears the flags; EXEC fails fast.
+        c1.call([b"MULTI"])
+        c1.call([b"SET", b"pk", b"v"])
+        c1.call([b"BOGUSCMD"])
+        c2.call([b"CLIENT", b"PAUSE", b"5000", b"WRITE"])
+        kind, reply = try_exec()
+        steps.append(("pause-m1", [b"EXEC"], kind, reply))
+        c1.close()
+        c2.close()
+        Path(outdir).mkdir(parents=True, exist_ok=True)
+        with open(Path(outdir) / "pause-transcript.txt", "w") as fh:
+            for tag, cmd, kind, reply in steps:
+                fh.write(f"{tag} {b' '.join(cmd).decode(errors='replace')} "
+                         f"[{kind}] => {reply!r}\n")
+        return steps
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def run_resetstat_case(binary, port, rundir, outdir):
+    proc = start_server(binary, port, rundir)
+    try:
+        conn = Conn(port)
+        snaps = {}
+        snaps["initial"] = snapshot_info(conn)
+        conn.call([b"SET", b"rk", b"v"])
+        conn.call([b"GET", b"rk"])
+        conn.call([b"BOGUS"])
+        snaps["pre-reset"] = snapshot_info(conn)
+        conn.call([b"CONFIG", b"RESETSTAT"])
+        snaps["post-reset"] = snapshot_info(conn)
+        conn.call([b"PING"])
+        snaps["final"] = snapshot_info(conn)
+        conn.close()
+        outdir = Path(outdir)
+        outdir.mkdir(parents=True, exist_ok=True)
+        for tag, body in snaps.items():
+            for section, text in body.items():
+                (outdir / f"info-{tag}-{section}.txt").write_bytes(bytes(text))
+        return snaps
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def run_aof_case(binary, port, rundir, outdir):
+    rundir = Path(rundir)
+    proc = start_server(binary, port, rundir,
+                        extra=(b"--appendonly", b"yes", b"--appendfsync", b"always"))
+    try:
+        conn = Conn(port)
+        stream = [(0, cmd) for cmd in (
+            [b"SET", b"ak", b"v"], [b"HSET", b"ah", b"f", b"v"],
+            [b"MULTI"], [b"SET", b"am", b"1"], [b"EXEC"],
+        )]
+        replies = run_stream(conn, stream)
+        conn.close()
+        time.sleep(0.5)
+        aofs = sorted(rundir.rglob("appendonly.aof*"))
+        assert aofs, f"no AOF file under {rundir}"
+        blob = b"".join(p.read_bytes() for p in aofs if p.is_file())
+        outdir = Path(outdir)
+        outdir.mkdir(parents=True, exist_ok=True)
+        (outdir / "aof.bin").write_bytes(blob)
+        (outdir / "replies.bin").write_bytes(b"".join(wire_frame(r) for _, _, r in replies))
+    finally:
+        proc.kill()
+        proc.wait()
+    # Restart on the same dir: recovery must replay the AOF identically.
+    proc = start_server(binary, port, rundir,
+                        extra=(b"--appendonly", b"yes", b"--appendfsync", b"always"))
+    try:
+        conn = Conn(port)
+        got = conn.call([b"GET", b"ak"])
+        gotm = conn.call([b"GET", b"am"])
+        goth = conn.call([b"HGETALL", b"ah"])
+        conn.close()
+        (outdir / "after-restart.txt").write_text(f"{got!r} {gotm!r} {goth!r}\n")
+        return blob, (got, gotm, goth)
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+DELTAS_DECLARED = [
+    "delta-1 (H2): MULTI + FUNCTION write subcommand (FLUSH/LOAD/DELETE/RESTORE) + EXEC under CLIENT PAUSE WRITE is postponed; main runs it immediately.",
+    "delta-2 (M1): MULTI + write + queue-time error + EXEC under CLIENT PAUSE WRITE fails fast with EXECABORT; main postpones on the uncleared flags.",
+]
+
+
+def compare_replies(a, b):
+    diffs = []
+    if len(a) != len(b):
+        return [f"reply count {len(a)} != {len(b)}"]
+    for i, ((dba, ca, rxa), (dbb, cb, rxb)) in enumerate(zip(a, b)):
+        if dba != dbb or ca != cb:
+            diffs.append(f"cmd {i}: stream diverged {ca} != {cb}")
+            continue
+        xa = canon_reply(bytes(ca[0]).upper(), wire_frame(rxa), list(ca))
+        xb = canon_reply(bytes(cb[0]).upper(), wire_frame(rxb), list(cb))
+        if xa != xb:
+            diffs.append(f"cmd {i} {ca}: {xa[:160]!r} != {xb[:160]!r}")
+    return diffs
+
+
+def compare_info(a, b):
+    diffs = []
+    for section, norm in (("commandstats", norm_info_commandstats),
+                          ("errorstats", norm_info_errorstats),
+                          ("stats", norm_info_stats)):
+        if norm(bytes(a[section])) != norm(bytes(b[section])):
+            diffs.append(f"INFO {section} differ")
+    return diffs
+
+
+def compare_list(a, b):
+    na, nb = norm_client_list(bytes(a)), norm_client_list(bytes(b))
+    diffs = []
+    if tot_cmds(na) != tot_cmds(nb):
+        diffs.append(f"CLIENT LIST tot-cmds differ: {tot_cmds(na)} != {tot_cmds(nb)}")
+    if na != nb:
+        diffs.append("CLIENT LIST rows differ")
+    return diffs
+
+
+def compare_pause(a_steps, b_steps):
+    """Pause transcripts: kinds may differ only as the declared deltas.
+
+    a_steps = main, b_steps = test. Returns (diffs, delta_records).
+    Expected: H2 steps main=immediate/test=postponed; M1 step
+    main=postponed/test=immediate. Anything else is unexpected.
+    """
+    diffs, records = [], []
+    if len(a_steps) != len(b_steps):
+        return [f"pause transcript length {len(a_steps)} != {len(b_steps)}"], records
+    for i, ((ta, ca, ka, ra), (tb, cb, kb, rb)) in enumerate(zip(a_steps, b_steps)):
+        if ta != tb or ca != cb:
+            diffs.append(f"pause step {i}: choreography diverged")
+            continue
+        xa = wire_frame(ra) if not isinstance(ra, bytes) else ra
+        xb = wire_frame(rb) if not isinstance(rb, bytes) else rb
+        if ka == kb:
+            if xa != xb:
+                diffs.append(f"pause step {i} {ta} {ca}: {xa[:160]!r} != {xb[:160]!r}")
+            continue
+        want = ("immediate", "postponed") if ta == "pause-h2" else ("postponed", "immediate")
+        if (ka, kb) != want:
+            diffs.append(f"pause step {i} {ta}: unexpected kinds {ka} vs {kb}")
+            continue
+        delta = "delta-1 (H2)" if ta == "pause-h2" else "delta-2 (M1)"
+        records.append(f"{delta} at pause step {i} {ta} {ca}: main[{ka}]={xa[:120]!r} test[{kb}]={xb[:120]!r}")
+        if rb is None or (kb == "postponed" and rb is None):
+            diffs.append(f"pause step {i} {ta}: missing test reply after unpause")
+    return diffs, records
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--main-bin", required=True)
@@ -372,10 +578,9 @@ def main():
     args = ap.parse_args()
 
     out = Path(args.out)
-    (out / "main").mkdir(parents=True, exist_ok=True)
-    (out / "test").mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     stream = build_stream(args.seed, args.count)
-    (out / "stream.txt").write_text(f"{len(stream)} commands seed={args.seed}\n")
+    (out / "stream-info.txt").write_text(f"{len(stream)} commands seed={args.seed}\n")
     with open(out / "commands.txt", "w") as fh:
         for db, cmd in stream:
             fh.write(f"db={db} {' '.join(p.decode(errors='replace') for p in cmd)}\n")
@@ -383,27 +588,69 @@ def main():
     results = {}
     for tag, binary, port in (("main", args.main_bin, args.main_port),
                               ("test", args.test_bin, args.test_port)):
-        replies, info, client_list, propagated = run_suite(
-            binary, port, out / tag / "run", stream)
-        with open(out / tag / "replies.bin", "wb") as fh:
-            for _db, cmd, reply in replies:
-                fh.write(b"CMD " + b" ".join(cmd) + b"\n")
-                fh.write(wire_frame(reply) if not isinstance(reply, bytes) else reply)
-        for section, body in info.items():
-            (out / tag / f"info-{section}.txt").write_bytes(bytes(body))
-        (out / tag / "client-list.txt").write_bytes(bytes(client_list))
-        frames = [wire_frame(f) for f in propagated]
-        (out / tag / "sync-stream.bin").write_bytes(b"".join(frames))
-        (out / tag / "sync-frames.txt").write_text(f"{len(frames)} frames\n")
-        results[tag] = (replies, info, client_list, propagated)
-        print(f"{tag}: {len(replies)} replies, {len(frames)} sync frames", flush=True)
-    diffs = compare_run(results["main"], results["test"])
-    (out / "diff.txt").write_text(
-        "IDENTICAL\n" if not diffs else "\n".join(diffs) + "\n")
-    print("IDENTICAL" if not diffs else f"{len(diffs)} diffs", flush=True)
-    for line in diffs[:20]:
-        print(" -", line[:300], flush=True)
-    return 1 if diffs else 0
+        base = out / tag
+        replies, ib, ia, cl, prop = run_main_case(
+            binary, port, base / "run-main", stream, base / "case-main")
+        save_run(base / "case-main", replies, cl, prop)
+        pause_steps = run_pause_case(binary, port + 10, base / "run-pause", base / "case-pause")
+        reset_snaps = run_resetstat_case(binary, port + 20, base / "run-reset", base / "case-reset")
+        aof_blob, aof_restart = run_aof_case(binary, port + 30, base / "run-aof", base / "case-aof")
+        results[tag] = {
+            "replies": replies, "info_before": ib, "info_after": ia,
+            "list": cl, "prop": prop, "pause": pause_steps,
+            "reset": reset_snaps, "aof": aof_blob, "aof_restart": aof_restart,
+        }
+        print(f"{tag}: {len(replies)} replies, {len(prop)} sync frames, "
+              f"{len(pause_steps)} pause steps, aof {len(aof_blob)} bytes", flush=True)
+
+    m, t = results["main"], results["test"]
+    diffs = []
+    diffs += ["main: " + d for d in compare_replies(m["replies"], t["replies"])]
+    diffs += ["main-before: " + d for d in compare_info(m["info_before"], t["info_before"])]
+    diffs += ["main-after: " + d for d in compare_info(m["info_after"], t["info_after"])]
+    diffs += ["main-list: " + d for d in compare_list(m["list"], t["list"])]
+    fa = [wire_frame(f) for f in m["prop"]]
+    fb = [wire_frame(f) for f in t["prop"]]
+    if fa != fb:
+        diffs.append(f"propagation stream differs ({len(fa)} vs {len(fb)} frames)")
+    for tag in ("initial", "pre-reset", "post-reset", "final"):
+        dd = compare_info(
+            {s: m["reset"][tag][s] for s in ("commandstats", "errorstats", "stats")},
+            {s: t["reset"][tag][s] for s in ("commandstats", "errorstats", "stats")},
+        )
+        diffs += [f"reset-{tag}: " + d for d in dd]
+    pause_diffs, records = compare_pause(m["pause"], t["pause"])
+    diffs += ["pause: " + d for d in pause_diffs]
+    if m["aof"] != t["aof"]:
+        diffs.append(f"AOF bytes differ ({len(m['aof'])} vs {len(t['aof'])})")
+    if m["aof_restart"] != t["aof_restart"]:
+        diffs.append(f"AOF restart reads differ: {m['aof_restart']!r} != {t['aof_restart']!r}")
+    with open(out / "diff.txt", "w") as fh:
+        fh.write("DECLARED DELTAS (allowed):\n")
+        for line in DELTAS_DECLARED:
+            fh.write(f"- {line}\n")
+        fh.write("OBSERVED DELTA INSTANCES:\n")
+        for line in records:
+            fh.write(f"- {line}\n")
+        if diffs:
+            fh.write("UNEXPECTED DIFFS:\n")
+            for line in diffs:
+                fh.write(f"- {line}\n")
+        else:
+            fh.write("NO UNEXPECTED DIFFS\n")
+    print("DECLARED DELTAS:", flush=True)
+    for line in DELTAS_DECLARED:
+        print(f" - {line}", flush=True)
+    print("OBSERVED:", flush=True)
+    for line in records:
+        print(f" - {line[:220]}", flush=True)
+    if diffs:
+        print(f"{len(diffs)} UNEXPECTED diffs:", flush=True)
+        for line in diffs[:20]:
+            print(f" - {line[:300]}", flush=True)
+        return 1
+    print("NO UNEXPECTED DIFFS", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
