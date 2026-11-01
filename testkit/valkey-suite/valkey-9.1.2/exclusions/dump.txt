@@ -1,4 +1,3 @@
 RESTORE can set LRU | maxmemory-policy eviction (IDLETIME) | P1b:eviction
 RESTORE can set LFU | maxmemory-policy eviction (FREQ) | P1b:eviction
-RESTORE should not store key that are already expired, with REPLACE will propagate it as DEL or UNLINK | replication-stream propagation of DEL/UNLINK | post-P1:replication
 RESTORE rejects stream with shared NACK across consumers | streams (XADD/XGROUP in test setup) | P1b:streams

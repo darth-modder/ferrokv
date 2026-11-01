@@ -25,13 +25,4 @@ HSETEX HPEXPIRE 0/past time works correctly with 1 field | keyspace notification
 HSETEX HEXPIREAT 0/past time works correctly with 1 field | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
 HSETEX HPEXPIREAT 0/past time works correctly with 1 field | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
 expired_fields metric tracks multiple field expirations with keyspace notifications | keyspace notifications (pub/sub delivery) plus INFO expired_fields metric | P1:pubsub
-HGETEX EX keyspace notifications for active expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
-HGETEX PX keyspace notifications for active expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
-HGETEX EXAT keyspace notifications for active expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
-HGETEX PXAT keyspace notifications for active expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
-HGETEX keyspace notification when key deleted with active expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
-HSETEX EX - keyspace notifications fired on field expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
-HSETEX PX - keyspace notifications fired on field expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
-HSETEX EXAT - keyspace notifications fired on field expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
-HSETEX PXAT - keyspace notifications fired on field expiry | keyspace notifications (pub/sub delivery) | P1:pubsub
-HSETEX - keyspace notifications include del event when hash key removed | keyspace notifications (pub/sub delivery) | P1:pubsub
+Key TTL expires before field TTL: entire hash should be deleted timeunit: s, | keyspace notifications (pub/sub delivery; subscribes with PSUBSCRIBE) | P1:pubsub
