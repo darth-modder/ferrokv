@@ -55,23 +55,23 @@ fi
 # 2. Release binary for the Tcl/oracle stages. CI builds with jemalloc
 # (AccountedAllocator is the global allocator, so INFO used_memory is real;
 # the list tests read it).
-if stage_done build-release-1a; then
+if stage_done build-release-1a-jem; then
   log "ferro-1a already built, skipping"
 else
 cargo build --release -p server --features jemalloc >> "$GATE/build-release.log" 2>&1
 rc=$?
 cp "$CARGO_TARGET_DIR/release/server" "$GATE/ferro-1a" 2>/dev/null || cp target/release/server "$GATE/ferro-1a"
 log "ferro-1a build exit $rc: $(ls -la "$GATE/ferro-1a" 2>/dev/null)"
-record "build-release-1a" "$rc"
+record "build-release-1a-jem" "$rc"
 fi
 [ -x "$GATE/ferro-main" ] && log "ferro-main present" || log "ferro-main MISSING (stage 0 failed?)"
 
 # 3. Full Tcl must-pass gate on 1a.
-python3 scripts/tcl_gate.py "$GATE/ferro-1a" "$REF" "$GATE/tcl-1a" 17200 >> "$GATE/tcl-1a.log" 2>&1
+python3 scripts/tcl_gate.py "$GATE/ferro-1a" "$REF" "$GATE/tcl-1a-jem" 17200 >> "$GATE/tcl-1a-jem.log" 2>&1
 rc=$?
 log "tcl_gate 1a exit $rc"
-record "tcl-1a" "$rc"
-tail -5 "$GATE/tcl-1a.log" >> "$GATE/gate.log" || true
+record "tcl-1a-jem" "$rc"
+tail -5 "$GATE/tcl-1a-jem.log" >> "$GATE/gate.log" || true
 
 # 3b. RDB cross-checks (the "ziplist" part of the gate): Redis 6.2 dump load
 # and hash RDB round-trips, DEBUG DIGEST against Valkey, jemalloc build.
