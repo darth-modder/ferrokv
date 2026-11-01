@@ -829,7 +829,7 @@ impl<'a> SetRef<'a> {
         let mut items = Vec::with_capacity(self.len());
         self.for_each(|m| items.push(SetItem::from(m)));
         #[cfg(any(test, feature = "test-hooks"))]
-        SET_LOADED_MEMBERS.fetch_add(items.len() as u64, Ordering::Relaxed);
+        SET_LOADED_MEMBERS.with(|c| c.set(c.get() + items.len() as u64));
         LoadedSet {
             encoding: self.encoding(),
             items,
@@ -841,10 +841,14 @@ impl<'a> SetRef<'a> {
 /// [`SetRef::loaded`] (one owned copy, one heap allocation for `Str`
 /// members). The fixed SRANDMEMBER cases 1 and 4 never call `loaded`, so a
 /// `SRANDMEMBER key -1` on a 100k-member set leaves this at zero; the old
-/// code added 100k. Test-only (also on with `test-hooks` so the server
-/// crate's unit tests can read it).
+/// code added 100k. Thread-local so parallel tests that call `loaded`
+/// (SINTER/SUNION/...) on other threads never move this test's counter.
+/// Test-only (also on with `test-hooks` so the server crate's unit tests
+/// can read it).
 #[cfg(any(test, feature = "test-hooks"))]
-pub static SET_LOADED_MEMBERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    pub static SET_LOADED_MEMBERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 // ---------------------------------------------------------------------------------------
 // Write access
