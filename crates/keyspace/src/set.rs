@@ -837,14 +837,14 @@ impl<'a> SetRef<'a> {
     }
 }
 
-/// Step counter for the SRANDMEMBER O(n) gate: every member materialised by
-/// [`SetRef::loaded`] (one owned copy, one heap allocation for `Str`
-/// members). The fixed SRANDMEMBER cases 1 and 4 never call `loaded`, so a
-/// `SRANDMEMBER key -1` on a 100k-member set leaves this at zero; the old
-/// code added 100k. Thread-local so parallel tests that call `loaded`
-/// (SINTER/SUNION/...) on other threads never move this test's counter.
-/// Test-only (also on with `test-hooks` so the server crate's unit tests
-/// can read it).
+// Step counter for the SRANDMEMBER O(n) gate: every member materialised by
+// SetRef::loaded (one owned copy, one heap allocation for `Str` members).
+// The fixed SRANDMEMBER cases 1 and 4 never call `loaded`, so a
+// `SRANDMEMBER key -1` on a 100k-member set leaves this at zero; the old
+// code added 100k. Thread-local so parallel tests that call `loaded`
+// (SINTER/SUNION/...) on other threads never move this test's counter.
+// Test-only (also on with `test-hooks` so the server crate's unit tests
+// can read it).
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     pub static SET_LOADED_MEMBERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
