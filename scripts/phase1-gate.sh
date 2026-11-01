@@ -304,6 +304,7 @@ else
   mkdir -p "$SEC/loom"
   bash "$REPO/scripts/loom.sh" > "$SEC/loom/loom.log" 2>&1
   echo "loom rc=$? (see sections/loom/loom.log)"
+  write_identity loom
 fi
 if [[ "${VERD[f]:-}" != SKIPPED ]]; then
   F_EVAL=$(python3 -I - "$SEC/mutation/mutation-eval.json" <<'EOF'
