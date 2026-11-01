@@ -42,7 +42,8 @@ cleanup() {
   [[ -n "$pids" ]] && kill -KILL $pids 2>/dev/null
   kill_recorded KILL
   [[ -n "$harness_pid" ]] && kill -KILL -- "-$harness_pid" 2>/dev/null
-  rm -rf "$PERF_GATE_PIDDIR"
+  # H10: the per-run PID dir is left in place (never cleaned); its files are
+  # the record of which server groups this run stopped.
   true
 }
 trap cleanup EXIT

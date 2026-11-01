@@ -7,16 +7,20 @@
 #   run of the same commit instead of re-running them. --skip STEPS (e.g. "f"
 #   or "d,e") skips sections entirely (reported as SKIPPED, fails the gate).
 #
-# Env: FERRO_BIN (else built: cargo build --release -p server --features jemalloc),
+# Env: FERRO_BIN (else built: cargo build --release -p server --features jemalloc;
+#   a failed build aborts the run, H8),
 #   VALKEY_TREE (default /home/tarzan/valkey-project/reference/valkey-9.1.2),
 #   TCL_PORT (17200), ORACLE_PORT_BASE (17100), PERF_ARGS (extra perf_gate.py args),
 #   PHASE1_NO_LOCK=1 (pass NO_LOCK=1 to perf-gate.sh: set when the caller already
 #   holds BENCH.lock, e.g. under pc-run, where a nested flock would deadlock),
-#   MIRI_TIMEOUT (3600), PERF_GATE_TIMEOUT (perf-gate.sh default 14400).
+#   MIRI_TIMEOUT (3600), PERF_GATE_TIMEOUT (perf-gate.sh default 14400),
+#   MUT_TIMEOUT/MUT_JOBS (cargo-mutants per-mutant timeout / jobs for section (f)).
 #
 # Exit 0 only when every section passes. A failing baseline still writes the
 # complete report: expect failures, report them honestly, never loosen the gate.
-set -uo pipefail
+# No errexit after the setup phase (H3): every section rc is captured and the
+# report is always written, even when sections fail.
+set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 TYPE=${1:?usage: phase1-gate.sh hash\|set OUT_DIR [--reuse PREV_OUT] [--skip STEPS]}
@@ -37,17 +41,27 @@ VSRC=$VTREE/src
 TCL_PORT=${TCL_PORT:-17200}
 export ORACLE_PORT_BASE=${ORACLE_PORT_BASE:-17100}
 MIRI_TIMEOUT=${MIRI_TIMEOUT:-3600}
-# Mutation floor: combined applicable non-equivalent kill rate of
-# scripts/mutants.py (listpack) and scripts/mutants-ht.py (hashtable/entry),
-# the encodings hashes and sets are built on. Measured 2026-10-31 on the PC:
-# listpack 8/8 applicable killed (1 equivalent survived as expected, 1 stale
-# SKIPPED pattern `merge: count saturates...` with 0 occurrences — pre-existing
-# script drift, reported separately, not counted); hashtable/entry 4/4 in the
-# completed prefix, full run pending. Floor 1.00 = every applicable
-# non-equivalent mutant killed.
-MUT_FLOOR=${MUT_FLOOR:-1.00}
+# Mutation floor (H4): >= 90% of non-equivalent mutants killed AND an absolute
+# minimum of 100 mutants, over the crates the feature touches (keyspace +
+# server + encodings, scoped to the changed modules). Absolute numbers are
+# recorded; SKIPPED/missing/baseline-error is ERROR, never PASS.
+MUT_FLOOR=${MUT_FLOOR:-0.90}
+MUT_MIN=${MUT_MIN:-100}
 
+TOP=$(git -C "$REPO" rev-parse --show-toplevel)
+case "$(realpath -m "$OUT")" in
+  "$TOP"|"$TOP"/*) echo "refusing OUT inside the repo (H10): $OUT" >&2; exit 2;;
+esac
+if [[ -n "$REUSE" ]]; then
+  case "$(realpath -m "$REUSE")" in
+    "$TOP"|"$TOP"/*) echo "refusing --reuse inside the repo (H10): $REUSE" >&2; exit 2;;
+  esac
+  [[ -d "$REUSE" ]] || { echo "no such --reuse dir: $REUSE" >&2; exit 2; }
+fi
 mkdir -p "$OUT"
+if [[ -n "$(ls -A "$OUT")" ]]; then
+  echo "refusing to reuse non-empty OUT (H10: fresh dir per run): $OUT" >&2; exit 2
+fi
 OUT=$(cd "$OUT" && pwd)
 SEC="$OUT/sections"
 mkdir -p "$SEC"
@@ -60,26 +74,62 @@ HOST=$(hostname)
 log() { echo "[phase1-gate:$TYPE] $*"; }
 skip_p() { [[ ",$SKIP," == *",$1,"* ]]; }
 
-# --- ferro binary ---
+# --- ferro binary (a failed build aborts the run, H8) ---
 if [[ -z "${FERRO_BIN:-}" ]]; then
   log "building ferro (release, jemalloc)"
-  ( cd "$REPO" && cargo build --release -p server --features jemalloc > "$SEC/build.log" 2>&1 )
-  echo "build rc=$? (see sections/build.log)"
+  if ( cd "$REPO" && cargo build --release -p server --features jemalloc > "$SEC/build.log" 2>&1 ); then
+    echo "build rc=0 (see sections/build.log)"
+  else
+    echo "build FAILED (see sections/build.log)" >&2
+    exit 2
+  fi
   FERRO_BIN=$(cd "$REPO" && ls -d "${CARGO_TARGET_DIR:-$REPO/target}/release/server")
 fi
+[[ -x "$FERRO_BIN" ]] || { echo "ferro binary missing: $FERRO_BIN" >&2; exit 2; }
 FERRO_SHA=$(sha256sum "$FERRO_BIN" | cut -d' ' -f1)
 VVER=$("$VSRC/valkey-server" --version 2>/dev/null | grep -o 'v=[^ ]*' || echo "v=?")
 log "sha=$SHA ferro=$FERRO_SHA valkey=$VVER host=$HOST"
 
+# No errexit from here on (H3): every rc below is captured explicitly.
+set +e
+
 declare -A VERD=() NOTE=()
 
-reuse_sec() { # $1 = section dir name; copies from REUSE when set
-  if [[ -n "$REUSE" && -d "$REUSE/sections/$1" ]]; then
-    rm -rf "$SEC/$1"; cp -r "$REUSE/sections/$1" "$SEC/$1"
-    log "reused $1 from $REUSE"
-    return 0
+write_identity() { # $1 = section dir name
+  python3 -I - "$SHA" "$FERRO_SHA" "$SEC/$1/run-identity.json" <<'EOF'
+import json, sys
+json.dump({"sha": sys.argv[1], "ferro_sha256": sys.argv[2]}, open(sys.argv[3], "w"), indent=1)
+EOF
+}
+
+reuse_sec() { # $1 = section dir name; copies from REUSE when identity matches (H8)
+  if [[ -z "$REUSE" || ! -d "$REUSE/sections/$1" ]]; then
+    return 1
   fi
-  return 1
+  if [[ -e "$SEC/$1" ]]; then
+    echo "refusing to reuse into existing section dir (H10): $SEC/$1" >&2
+    return 1
+  fi
+  if [[ ! -f "$REUSE/sections/$1/run-identity.json" ]]; then
+    log "no identity in $REUSE/sections/$1, running fresh"
+    return 1
+  fi
+  ID_OK=$(python3 -I - "$SHA" "$FERRO_SHA" "$REUSE/sections/$1/run-identity.json" <<'EOF'
+import json, sys
+try:
+    old = json.load(open(sys.argv[3]))
+except OSError:
+    print("no"); sys.exit(0)
+print("yes" if old.get("sha") == sys.argv[1] and old.get("ferro_sha256") == sys.argv[2] else "no")
+EOF
+)
+  if [[ "$ID_OK" != yes ]]; then
+    log "identity mismatch for $1 ($REUSE vs sha=$SHA), running fresh"
+    return 1
+  fi
+  cp -r "$REUSE/sections/$1" "$SEC/$1"
+  log "reused $1 from $REUSE (identity verified)"
+  return 0
 }
 
 # --- (a) Tcl ---
@@ -89,17 +139,32 @@ else
   log "(a) tcl_gate.py"
   python3 -I "$REPO/scripts/tcl_gate.py" "$FERRO_BIN" "$VTREE" "$SEC/tcl" "$TCL_PORT" > "$SEC/tcl.log" 2>&1
   echo "tcl_gate rc=$? (see sections/tcl.log)"
+  write_identity tcl
 fi
 if [[ "${VERD[a]:-}" != SKIPPED ]]; then
   if [[ -d "$SEC/tcl" ]]; then
-    set +e
     python3 -I "$REPO/scripts/eval_tcl.py" --type "$TYPE" --tcl-out "$SEC/tcl" \
       --exclusions "$REPO/testkit/valkey-suite/valkey-9.1.2/exclusions" \
-      --valkey-tree "$VTREE" --out "$SEC/tcl-eval" > "$SEC/tcl-eval.md" 2>&1
-    echo "(a) eval rc=$? (gate (a) is expected to FAIL: scan/rdb/aof uncovered)"
-    set -e
-    VERD[a]=FAIL
-    NOTE[a]="see sections/tcl-eval.md and tcl-eval/tcl_eval.json"
+      --out "$SEC/tcl-eval" > "$SEC/tcl-eval.md" 2>&1
+    echo "(a) eval rc=$? (see sections/tcl-eval.md)"
+    A_VERD=$(python3 -I - "$SEC/tcl-eval/tcl_eval.json" <<'EOF'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1]))["tcl_verdict"])
+except (OSError, KeyError):
+    print("ERROR")
+EOF
+)
+    A_NOTE=$(python3 -I - "$SEC/tcl-eval/tcl_eval.json" <<'EOF'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1]))["tcl_note"])
+except (OSError, KeyError):
+    print("no tcl_eval.json")
+EOF
+)
+    VERD[a]=$A_VERD
+    NOTE[a]="$A_NOTE; see sections/tcl-eval.md and tcl-eval/tcl_eval.json"
   else
     VERD[a]=ERROR; NOTE[a]="no tcl output"
   fi
@@ -112,6 +177,7 @@ else
   log "(b) oracle-gate.sh"
   bash "$REPO/scripts/oracle-gate.sh" "$FERRO_BIN" "$VSRC" "$SEC/oracle" > "$SEC/oracle.log" 2>&1
   echo "oracle_gate rc=$? (see sections/oracle.log)"
+  write_identity oracle
 fi
 if [[ "${VERD[b]:-}" != SKIPPED ]]; then
   if [[ -f "$SEC/oracle/diff/differential-summary.json" ]]; then
@@ -178,15 +244,31 @@ else
 import json, sys
 g = json.load(open(sys.argv[1]))
 for r in g["rows"]:
-    print(r["cell"], r.get("verdict"), r.get("ratio"), r.get("reps_accepted"), "/", r.get("reps_total"))
+    flag = " borderline" if r.get("borderline") else ""
+    print(r["cell"], r.get("verdict"), r.get("ratio"), r.get("reps_accepted"), "/", r.get("reps_total"), flag)
 print("exit", g.get("exit"))
 EOF
-    VERD[d]=FAIL
-    grep -q "^exit 0" "$SEC/perf-eval.txt" 2>/dev/null && VERD[d]=PASS
+    # H11: the row set must equal the type's cells in bench/cells.json.
+    ROWS_OK=$(python3 -I - "$GJ" "$REPO/bench/cells.json" "$TYPE" <<'EOF'
+import json, sys
+gj, cells, typ = sys.argv[1], sys.argv[2], sys.argv[3]
+rows = sorted(r["cell"] for r in json.load(open(gj))["rows"])
+want = sorted(c["name"] for c in json.load(open(cells))["cells"] if typ in c.get("tags", []))
+print("yes" if rows == want else f"no: rows={rows} want={want}")
+EOF
+)
+    if [[ "$ROWS_OK" != yes ]]; then
+      VERD[d]=ERROR
+      NOTE[d]="row set != expected $TYPE cells (H11): $ROWS_OK"
+    else
+      VERD[d]=FAIL
+      grep -q "^exit 0" "$SEC/perf-eval.txt" 2>/dev/null && VERD[d]=PASS
+      NOTE[d]="see sections/perf.log and sections/perf-eval.txt"
+    fi
   else
     VERD[d]=ERROR
+    NOTE[d]="no perf gate.json"
   fi
-  NOTE[d]="see sections/perf.log and sections/perf-eval.txt"
 fi
 
 # --- (e) BGSAVE cells ---
@@ -194,74 +276,62 @@ if skip_p e; then VERD[e]=SKIPPED; NOTE[e]="skipped by --skip";
 else
   log "(e) bgsave_gate.py --type $TYPE"
   python3 -I "$REPO/scripts/bgsave_gate.py" "$FERRO_BIN" "$VSRC" "$SEC/bgsave" --type "$TYPE" > "$SEC/bgsave.log" 2>&1
-  echo "bgsave rc=$? (stall WAIVED until ADR-0010; see sections/bgsave.log)"
+  echo "bgsave rc=$? (stall WAIVED until ADR-0010; memory clauses NOT-APPLICABLE; see sections/bgsave.log)"
   if grep -q "bgsave gate: PASS" "$SEC/bgsave.log" 2>/dev/null; then VERD[e]=PASS; else VERD[e]=FAIL; fi
-  NOTE[e]="see sections/bgsave.log (stall WAIVED)"
+  NOTE[e]="see sections/bgsave.log (stall WAIVED; memory clauses NOT-APPLICABLE-UNTIL-ADR-0010)"
 fi
 
-# --- (f) safety/process: Miri, loom, mutation score ---
+# --- (f) safety/process: cargo-mutants (H4), Miri keyspace (H5), loom ---
 if skip_p f; then VERD[f]=SKIPPED; NOTE[f]="skipped by --skip";
 elif reuse_sec mutation && reuse_sec miri && reuse_sec loom; then :;
 else
-  log "(f) mutants (listpack + hashtable/entry)"
-  LP_CASES=${LP_PROPTEST_CASES:-3000} HT_CASES=${HT_PROPTEST_CASES:-40}
+  log "(f) cargo-mutants over keyspace+server+encodings (H4)"
   mkdir -p "$SEC/mutation"
-  LP_PROPTEST_CASES=$LP_CASES python3 -I "$REPO/scripts/mutants.py" "$SEC/mutation/lp.log" > "$SEC/mutation/lp.stdout" 2>&1
-  echo "mutants.py rc=$? (see sections/mutation/lp.log)"
-  HT_PROPTEST_CASES=$HT_CASES python3 -I "$REPO/scripts/mutants-ht.py" "$SEC/mutation/ht.log" > "$SEC/mutation/ht.stdout" 2>&1
-  echo "mutants-ht.py rc=$? (see sections/mutation/ht.log)"
+  python3 -I "$REPO/scripts/mutation_gate.py" "$SEC/mutation" --floor "$MUT_FLOOR" --min-mutants "$MUT_MIN" > "$SEC/mutation/mutation.log" 2>&1
+  echo "mutation_gate rc=$? (see sections/mutation/mutation.log)"
+  write_identity mutation
   log "(f) miri (encodings unit tests)"
   mkdir -p "$SEC/miri"
   MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" \
     cargo +nightly miri test -p encodings --lib > "$SEC/miri/encodings.log" 2>&1
-  echo "miri rc=$? (see sections/miri/encodings.log)"
+  echo "miri encodings rc=$? (see sections/miri/encodings.log)"
+  log "(f) miri (keyspace --lib; H5: server has no unsafe code, forbid(unsafe_code))"
+  MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" \
+    cargo +nightly miri test -p keyspace --lib > "$SEC/miri/keyspace.log" 2>&1
+  echo "miri keyspace rc=$? (see sections/miri/keyspace.log)"
+  write_identity miri
   log "(f) loom"
   mkdir -p "$SEC/loom"
   bash "$REPO/scripts/loom.sh" > "$SEC/loom/loom.log" 2>&1
   echo "loom rc=$? (see sections/loom/loom.log)"
 fi
 if [[ "${VERD[f]:-}" != SKIPPED ]]; then
-  MUT_SCORE=$(python3 -I - "$SEC" <<'EOF'
-import re, sys
-sec = sys.argv[1]
-killed = total = 0
-drift = []
-for f in ("lp.log", "ht.log"):
-    try:
-        txt = open(f"{sec}/{f}").read()
-    except OSError:
-        print(f"MISSING {f}"); continue
-    for ln in txt.splitlines():
-        if ln.startswith("KILLED"):
-            killed += 1; total += 1
-        elif ln.startswith("UNEXPECTED"):
-            total += 1
-        elif ln.startswith("SKIPPED"):
-            drift.append(f"{f}: {ln}")
-        # SURVIVED non-equivalent would also count; equivalent ones say so.
-        elif ln.startswith("SURVIVED") and "equivalent" not in ln:
-            total += 1
-print(f"SCORE {killed}/{total}")
-for d in drift:
-    print(f"DRIFT {d}")
+  F_EVAL=$(python3 -I - "$SEC/mutation/mutation-eval.json" <<'EOF'
+import json, sys
+try:
+    r = json.load(open(sys.argv[1]))
+    print(r.get("verdict", "ERROR"), "|", r.get("note", "no note"),
+          "|", r.get("tested", "?"), r.get("caught", "?"), r.get("non_equivalent", "?"))
+except (OSError, ValueError, KeyError):
+    print("ERROR | no mutation-eval.json | ? ? ?")
 EOF
 )
-  echo "$MUT_SCORE" | tee "$SEC/mutation-eval.txt"
-  MIRI_RC=2; grep -q "test result: ok" "$SEC/miri/encodings.log" 2>/dev/null && MIRI_RC=0
+  echo "mutation: $F_EVAL" | tee "$SEC/mutation-eval.txt"
+  MIRI_ENC=1; grep -q "test result: ok" "$SEC/miri/encodings.log" 2>/dev/null && MIRI_ENC=0
+  MIRI_KS=1; grep -q "test result: ok" "$SEC/miri/keyspace.log" 2>/dev/null && MIRI_KS=0
   LOOM_RC=1; grep -q "loom: ALL PASSED" "$SEC/loom/loom.log" 2>/dev/null && LOOM_RC=0
-  echo "miri_parsed=$MIRI_RC loom_parsed=$LOOM_RC" | tee -a "$SEC/mutation-eval.txt"
-  SCORE_OK=1
-  python3 -I - "$MUT_FLOOR" "$SEC/mutation-eval.txt" <<'EOF'
-import sys
-floor = float(sys.argv[1])
-txt = open(sys.argv[2]).read()
-m = [l for l in txt.splitlines() if l.startswith("SCORE")]
-k, t = map(int, m[0].split()[1].split("/"))
-sys.exit(0 if t > 0 and k / t >= floor else 1)
-EOF
-  SCORE_OK=$?
-  if [[ $SCORE_OK == 0 && $MIRI_RC == 0 && $LOOM_RC == 0 ]]; then VERD[f]=PASS; else VERD[f]=FAIL; fi
-  NOTE[f]="mutation floor $MUT_FLOOR (combined applicable non-equiv kill); miri encodings --lib + loom.sh; keyspace-miri not run (follow-up); see sections/mutation-eval.txt"
+  echo "miri_encodings=$MIRI_ENC miri_keyspace=$MIRI_KS loom=$LOOM_RC" | tee -a "$SEC/mutation-eval.txt"
+  MUT_V=$(echo "$F_EVAL" | cut -d'|' -f1 | tr -d ' ')
+  if [[ ! -f "$SEC/mutation/mutation-eval.json" || ! -f "$SEC/miri/encodings.log" || ! -f "$SEC/miri/keyspace.log" || ! -f "$SEC/loom/loom.log" ]]; then
+    VERD[f]=ERROR
+    NOTE[f]="missing (f) section output (a missing miri run is ERROR, never PASS); see sections/mutation-eval.txt"
+  elif [[ "$MUT_V" == PASS && $MIRI_ENC == 0 && $MIRI_KS == 0 && $LOOM_RC == 0 ]]; then
+    VERD[f]=PASS
+    NOTE[f]="mutation $F_EVAL (floor $MUT_FLOOR, min $MUT_MIN); miri encodings+keyspace --lib; loom.sh; server has no unsafe code (forbid(unsafe_code)); see sections/mutation-eval.txt"
+  else
+    VERD[f]=FAIL
+    NOTE[f]="mutation $F_EVAL (floor $MUT_FLOOR, min $MUT_MIN); miri enc=$MIRI_ENC keyspace=$MIRI_KS loom=$LOOM_RC; see sections/mutation-eval.txt"
+  fi
 fi
 
 # --- report ---
