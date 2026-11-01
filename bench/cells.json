@@ -1,1515 +1,1515 @@
 {
-  "_doc": "Perf-gate cells. A new type adds its cells here (see the commented example in bench/README.md). Fields: name, bench (valkey-benchmark command and args after the options; __rand_int__ and __data__ are the tool's placeholders), preload (optional: same form, run once with --sequential and -n preload_n before the timed run), P (pipeline), policy (off | everysec), n (requests; use enough for >= 10 s per run), tags (selected with --tags). Optional per-cell preload_n overrides the default (list pops need at least n elements). The list cells are valkey-benchmark's own list tests (benchmark.c: lpush, rpush, lpop, rpop, lrange_100, lrange_600) spelled as explicit commands, because the gate reads the first 'requests per second' line and the built-in -t form prints a preparatory LPUSH first. Hash cells (hset/hget/hincrby/hgetall/hdel with 10 fields) and set cells (sadd/sismember/smembers/spop/srandmember +/-10 over 20 members) follow the list-cell pattern: explicit valkey-benchmark commands, single-key shapes for field/member commands (myhash/myset with keyspace randomization), preloads for reads, boosted preload_n for spop (random members accumulate so pops stay real; hdel deletes 10 preloaded fields so first touches are real deletes). Every command ships at P1/P16 x off/everysec (reads' everysec is the AOF-noise control, as with string GET). bgsave_cells are measured by scripts/bgsave_gate.py, not perf_gate.py.",
-  "defaults": {
-    "clients": 50,
-    "keyspace": 1000000,
-    "datasize": 16,
-    "preload_n": 1000000
+ "_doc": "Perf-gate cells. A new type adds its cells here (see the commented example in bench/README.md). Fields: name, bench (valkey-benchmark command and args after the options; __rand_int__ and __data__ are the tool's placeholders), preload (optional: same form, run once with --sequential and -n preload_n before the timed run), P (pipeline), policy (off | everysec), n (requests; use enough for >= 10 s per run), tags (selected with --tags). Optional per-cell preload_n overrides the default (list pops need at least n elements). The list cells are valkey-benchmark's own list tests (benchmark.c: lpush, rpush, lpop, rpop, lrange_100, lrange_600) spelled as explicit commands, because the gate reads the first 'requests per second' line and the built-in -t form prints a preparatory LPUSH first. Hash cells (hset/hget/hincrby/hgetall/hdel with 10 fields) and set cells (sadd/sismember/smembers/spop/srandmember +/-10 over 20 members) follow the list-cell pattern: explicit valkey-benchmark commands, single-key shapes for field/member commands (myhash/myset with keyspace randomization), preloads for reads, boosted preload_n for spop (random members accumulate so pops stay real; hdel deletes 10 preloaded fields so first touches are real deletes). Every command ships at P1/P16 x off/everysec (reads' everysec is the AOF-noise control, as with string GET). bgsave_cells are measured by scripts/bgsave_gate.py, not perf_gate.py.",
+ "defaults": {
+  "clients": 50,
+  "keyspace": 1000000,
+  "datasize": 16,
+  "preload_n": 1000000
+ },
+ "cells": [
+  {
+   "name": "set-off-p1",
+   "bench": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "string",
+    "core"
+   ]
   },
-  "cells": [
-    {
-      "name": "hset-everysec-p1",
-      "bench": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "__data__"
-      ],
-      "P": 1,
-      "policy": "everysec",
-      "n": 1500000,
-      "tags": [
-        "hash",
-        "core"
-      ]
-    },
-    {
-      "name": "hset-everysec-p16",
-      "bench": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "__data__"
-      ],
-      "P": 16,
-      "policy": "everysec",
-      "n": 12000000,
-      "tags": [
-        "hash",
-        "core"
-      ]
-    },
-    {
-      "name": "hset-off-p1",
-      "bench": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "__data__"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "hash",
-        "core"
-      ]
-    },
-    {
-      "name": "hset-off-p16",
-      "bench": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "__data__"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "hash",
-        "core"
-      ]
-    },
-    {
-      "name": "hget-everysec-p1",
-      "bench": [
-        "HGET",
-        "myhash:__rand_int__",
-        "field"
-      ],
-      "P": 1,
-      "policy": "everysec",
-      "n": 1500000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "__data__"
-      ]
-    },
-    {
-      "name": "hget-everysec-p16",
-      "bench": [
-        "HGET",
-        "myhash:__rand_int__",
-        "field"
-      ],
-      "P": 16,
-      "policy": "everysec",
-      "n": 12000000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "__data__"
-      ]
-    },
-    {
-      "name": "hget-off-p1",
-      "bench": [
-        "HGET",
-        "myhash:__rand_int__",
-        "field"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "__data__"
-      ]
-    },
-    {
-      "name": "hget-off-p16",
-      "bench": [
-        "HGET",
-        "myhash:__rand_int__",
-        "field"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "__data__"
-      ]
-    },
-    {
-      "name": "hgetall-everysec-p1",
-      "bench": [
-        "HGETALL",
-        "myhash:__rand_int__"
-      ],
-      "P": 1,
-      "policy": "everysec",
-      "n": 1500000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "__data__"
-      ]
-    },
-    {
-      "name": "hgetall-everysec-p16",
-      "bench": [
-        "HGETALL",
-        "myhash:__rand_int__"
-      ],
-      "P": 16,
-      "policy": "everysec",
-      "n": 12000000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "__data__"
-      ]
-    },
-    {
-      "name": "hgetall-off-p1",
-      "bench": [
-        "HGETALL",
-        "myhash:__rand_int__"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "__data__"
-      ]
-    },
-    {
-      "name": "hgetall-off-p16",
-      "bench": [
-        "HGETALL",
-        "myhash:__rand_int__"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "__data__"
-      ]
-    },
-    {
-      "name": "hincrby-everysec-p1",
-      "bench": [
-        "HINCRBY",
-        "myhash:__rand_int__",
-        "field",
-        "1"
-      ],
-      "P": 1,
-      "policy": "everysec",
-      "n": 1500000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "1"
-      ]
-    },
-    {
-      "name": "hincrby-everysec-p16",
-      "bench": [
-        "HINCRBY",
-        "myhash:__rand_int__",
-        "field",
-        "1"
-      ],
-      "P": 16,
-      "policy": "everysec",
-      "n": 12000000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "1"
-      ]
-    },
-    {
-      "name": "hincrby-off-p1",
-      "bench": [
-        "HINCRBY",
-        "myhash:__rand_int__",
-        "field",
-        "1"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "1"
-      ]
-    },
-    {
-      "name": "hincrby-off-p16",
-      "bench": [
-        "HINCRBY",
-        "myhash:__rand_int__",
-        "field",
-        "1"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "field",
-        "1"
-      ]
-    },
-    {
-      "name": "hdel-everysec-p1",
-      "bench": [
-        "HDEL",
-        "myhash:__rand_int__",
-        "f1",
-        "f2",
-        "f3",
-        "f4",
-        "f5",
-        "f6",
-        "f7",
-        "f8",
-        "f9",
-        "f10"
-      ],
-      "P": 1,
-      "policy": "everysec",
-      "n": 1500000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "f1",
-        "__data__",
-        "f2",
-        "__data__",
-        "f3",
-        "__data__",
-        "f4",
-        "__data__",
-        "f5",
-        "__data__",
-        "f6",
-        "__data__",
-        "f7",
-        "__data__",
-        "f8",
-        "__data__",
-        "f9",
-        "__data__",
-        "f10",
-        "__data__"
-      ]
-    },
-    {
-      "name": "hdel-everysec-p16",
-      "bench": [
-        "HDEL",
-        "myhash:__rand_int__",
-        "f1",
-        "f2",
-        "f3",
-        "f4",
-        "f5",
-        "f6",
-        "f7",
-        "f8",
-        "f9",
-        "f10"
-      ],
-      "P": 16,
-      "policy": "everysec",
-      "n": 12000000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "f1",
-        "__data__",
-        "f2",
-        "__data__",
-        "f3",
-        "__data__",
-        "f4",
-        "__data__",
-        "f5",
-        "__data__",
-        "f6",
-        "__data__",
-        "f7",
-        "__data__",
-        "f8",
-        "__data__",
-        "f9",
-        "__data__",
-        "f10",
-        "__data__"
-      ]
-    },
-    {
-      "name": "hdel-off-p1",
-      "bench": [
-        "HDEL",
-        "myhash:__rand_int__",
-        "f1",
-        "f2",
-        "f3",
-        "f4",
-        "f5",
-        "f6",
-        "f7",
-        "f8",
-        "f9",
-        "f10"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "f1",
-        "__data__",
-        "f2",
-        "__data__",
-        "f3",
-        "__data__",
-        "f4",
-        "__data__",
-        "f5",
-        "__data__",
-        "f6",
-        "__data__",
-        "f7",
-        "__data__",
-        "f8",
-        "__data__",
-        "f9",
-        "__data__",
-        "f10",
-        "__data__"
-      ]
-    },
-    {
-      "name": "hdel-off-p16",
-      "bench": [
-        "HDEL",
-        "myhash:__rand_int__",
-        "f1",
-        "f2",
-        "f3",
-        "f4",
-        "f5",
-        "f6",
-        "f7",
-        "f8",
-        "f9",
-        "f10"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "hash",
-        "core"
-      ],
-      "preload": [
-        "HSET",
-        "myhash:__rand_int__",
-        "f1",
-        "__data__",
-        "f2",
-        "__data__",
-        "f3",
-        "__data__",
-        "f4",
-        "__data__",
-        "f5",
-        "__data__",
-        "f6",
-        "__data__",
-        "f7",
-        "__data__",
-        "f8",
-        "__data__",
-        "f9",
-        "__data__",
-        "f10",
-        "__data__"
-      ]
-    },
-    {
-      "name": "sadd-everysec-p1",
-      "bench": [
-        "SADD",
-        "myset:__rand_int__",
-        "__data__"
-      ],
-      "P": 1,
-      "policy": "everysec",
-      "n": 1500000,
-      "tags": [
-        "set",
-        "core"
-      ]
-    },
-    {
-      "name": "sadd-everysec-p16",
-      "bench": [
-        "SADD",
-        "myset:__rand_int__",
-        "__data__"
-      ],
-      "P": 16,
-      "policy": "everysec",
-      "n": 12000000,
-      "tags": [
-        "set",
-        "core"
-      ]
-    },
-    {
-      "name": "sadd-off-p1",
-      "bench": [
-        "SADD",
-        "myset:__rand_int__",
-        "__data__"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "set",
-        "core"
-      ]
-    },
-    {
-      "name": "sadd-off-p16",
-      "bench": [
-        "SADD",
-        "myset:__rand_int__",
-        "__data__"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "set",
-        "core"
-      ]
-    },
-    {
-      "name": "sismember-everysec-p1",
-      "bench": [
-        "SISMEMBER",
-        "myset:__rand_int__",
-        "member"
-      ],
-      "P": 1,
-      "policy": "everysec",
-      "n": 1500000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "member"
-      ]
-    },
-    {
-      "name": "sismember-everysec-p16",
-      "bench": [
-        "SISMEMBER",
-        "myset:__rand_int__",
-        "member"
-      ],
-      "P": 16,
-      "policy": "everysec",
-      "n": 12000000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "member"
-      ]
-    },
-    {
-      "name": "sismember-off-p1",
-      "bench": [
-        "SISMEMBER",
-        "myset:__rand_int__",
-        "member"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "member"
-      ]
-    },
-    {
-      "name": "sismember-off-p16",
-      "bench": [
-        "SISMEMBER",
-        "myset:__rand_int__",
-        "member"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "member"
-      ]
-    },
-    {
-      "name": "smembers-everysec-p1",
-      "bench": [
-        "SMEMBERS",
-        "myset:__rand_int__"
-      ],
-      "P": 1,
-      "policy": "everysec",
-      "n": 1500000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "member"
-      ]
-    },
-    {
-      "name": "smembers-everysec-p16",
-      "bench": [
-        "SMEMBERS",
-        "myset:__rand_int__"
-      ],
-      "P": 16,
-      "policy": "everysec",
-      "n": 12000000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "member"
-      ]
-    },
-    {
-      "name": "smembers-off-p1",
-      "bench": [
-        "SMEMBERS",
-        "myset:__rand_int__"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "member"
-      ]
-    },
-    {
-      "name": "smembers-off-p16",
-      "bench": [
-        "SMEMBERS",
-        "myset:__rand_int__"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "member"
-      ]
-    },
-    {
-      "name": "spop-everysec-p1",
-      "bench": [
-        "SPOP",
-        "myset:__rand_int__"
-      ],
-      "P": 1,
-      "policy": "everysec",
-      "n": 1500000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "__data__"
-      ],
-      "preload_n": 2000000
-    },
-    {
-      "name": "spop-everysec-p16",
-      "bench": [
-        "SPOP",
-        "myset:__rand_int__"
-      ],
-      "P": 16,
-      "policy": "everysec",
-      "n": 12000000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "__data__"
-      ],
-      "preload_n": 12500000
-    },
-    {
-      "name": "spop-off-p1",
-      "bench": [
-        "SPOP",
-        "myset:__rand_int__"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "__data__"
-      ],
-      "preload_n": 2000000
-    },
-    {
-      "name": "spop-off-p16",
-      "bench": [
-        "SPOP",
-        "myset:__rand_int__"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "__data__"
-      ],
-      "preload_n": 12500000
-    },
-    {
-      "name": "srandmember-neg10-everysec-p1",
-      "bench": [
-        "SRANDMEMBER",
-        "myset:__rand_int__",
-        "-10"
-      ],
-      "P": 1,
-      "policy": "everysec",
-      "n": 1500000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "m01",
-        "m02",
-        "m03",
-        "m04",
-        "m05",
-        "m06",
-        "m07",
-        "m08",
-        "m09",
-        "m10",
-        "m11",
-        "m12",
-        "m13",
-        "m14",
-        "m15",
-        "m16",
-        "m17",
-        "m18",
-        "m19",
-        "m20"
-      ]
-    },
-    {
-      "name": "srandmember-neg10-everysec-p16",
-      "bench": [
-        "SRANDMEMBER",
-        "myset:__rand_int__",
-        "-10"
-      ],
-      "P": 16,
-      "policy": "everysec",
-      "n": 12000000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "m01",
-        "m02",
-        "m03",
-        "m04",
-        "m05",
-        "m06",
-        "m07",
-        "m08",
-        "m09",
-        "m10",
-        "m11",
-        "m12",
-        "m13",
-        "m14",
-        "m15",
-        "m16",
-        "m17",
-        "m18",
-        "m19",
-        "m20"
-      ]
-    },
-    {
-      "name": "srandmember-neg10-off-p1",
-      "bench": [
-        "SRANDMEMBER",
-        "myset:__rand_int__",
-        "-10"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "m01",
-        "m02",
-        "m03",
-        "m04",
-        "m05",
-        "m06",
-        "m07",
-        "m08",
-        "m09",
-        "m10",
-        "m11",
-        "m12",
-        "m13",
-        "m14",
-        "m15",
-        "m16",
-        "m17",
-        "m18",
-        "m19",
-        "m20"
-      ]
-    },
-    {
-      "name": "srandmember-neg10-off-p16",
-      "bench": [
-        "SRANDMEMBER",
-        "myset:__rand_int__",
-        "-10"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "m01",
-        "m02",
-        "m03",
-        "m04",
-        "m05",
-        "m06",
-        "m07",
-        "m08",
-        "m09",
-        "m10",
-        "m11",
-        "m12",
-        "m13",
-        "m14",
-        "m15",
-        "m16",
-        "m17",
-        "m18",
-        "m19",
-        "m20"
-      ]
-    },
-    {
-      "name": "srandmember-pos10-everysec-p1",
-      "bench": [
-        "SRANDMEMBER",
-        "myset:__rand_int__",
-        "10"
-      ],
-      "P": 1,
-      "policy": "everysec",
-      "n": 1500000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "m01",
-        "m02",
-        "m03",
-        "m04",
-        "m05",
-        "m06",
-        "m07",
-        "m08",
-        "m09",
-        "m10",
-        "m11",
-        "m12",
-        "m13",
-        "m14",
-        "m15",
-        "m16",
-        "m17",
-        "m18",
-        "m19",
-        "m20"
-      ]
-    },
-    {
-      "name": "srandmember-pos10-everysec-p16",
-      "bench": [
-        "SRANDMEMBER",
-        "myset:__rand_int__",
-        "10"
-      ],
-      "P": 16,
-      "policy": "everysec",
-      "n": 12000000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "m01",
-        "m02",
-        "m03",
-        "m04",
-        "m05",
-        "m06",
-        "m07",
-        "m08",
-        "m09",
-        "m10",
-        "m11",
-        "m12",
-        "m13",
-        "m14",
-        "m15",
-        "m16",
-        "m17",
-        "m18",
-        "m19",
-        "m20"
-      ]
-    },
-    {
-      "name": "srandmember-pos10-off-p1",
-      "bench": [
-        "SRANDMEMBER",
-        "myset:__rand_int__",
-        "10"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "m01",
-        "m02",
-        "m03",
-        "m04",
-        "m05",
-        "m06",
-        "m07",
-        "m08",
-        "m09",
-        "m10",
-        "m11",
-        "m12",
-        "m13",
-        "m14",
-        "m15",
-        "m16",
-        "m17",
-        "m18",
-        "m19",
-        "m20"
-      ]
-    },
-    {
-      "name": "srandmember-pos10-off-p16",
-      "bench": [
-        "SRANDMEMBER",
-        "myset:__rand_int__",
-        "10"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "set",
-        "core"
-      ],
-      "preload": [
-        "SADD",
-        "myset:__rand_int__",
-        "m01",
-        "m02",
-        "m03",
-        "m04",
-        "m05",
-        "m06",
-        "m07",
-        "m08",
-        "m09",
-        "m10",
-        "m11",
-        "m12",
-        "m13",
-        "m14",
-        "m15",
-        "m16",
-        "m17",
-        "m18",
-        "m19",
-        "m20"
-      ]
-    },
-    {
-      "name": "get-everysec-p1",
-      "bench": [
-        "GET",
-        "key:__rand_int__"
-      ],
-      "preload": [
-        "SET",
-        "key:__rand_int__",
-        "__data__"
-      ],
-      "P": 1,
-      "policy": "everysec",
-      "n": 1500000,
-      "tags": [
-        "string",
-        "core"
-      ]
-    },
-    {
-      "name": "get-everysec-p16",
-      "bench": [
-        "GET",
-        "key:__rand_int__"
-      ],
-      "preload": [
-        "SET",
-        "key:__rand_int__",
-        "__data__"
-      ],
-      "P": 16,
-      "policy": "everysec",
-      "n": 12000000,
-      "tags": [
-        "string",
-        "core"
-      ]
-    },
-    {
-      "name": "get-off-p1",
-      "bench": [
-        "GET",
-        "key:__rand_int__"
-      ],
-      "preload": [
-        "SET",
-        "key:__rand_int__",
-        "__data__"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "string",
-        "core"
-      ]
-    },
-    {
-      "name": "get-off-p16",
-      "bench": [
-        "GET",
-        "key:__rand_int__"
-      ],
-      "preload": [
-        "SET",
-        "key:__rand_int__",
-        "__data__"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "string",
-        "core"
-      ]
-    },
-    {
-      "name": "lpop-off-p1",
-      "bench": [
-        "LPOP",
-        "mylist"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "list",
-        "core"
-      ],
-      "preload": [
-        "LPUSH",
-        "mylist",
-        "__data__"
-      ],
-      "preload_n": 2000000
-    },
-    {
-      "name": "lpop-off-p16",
-      "bench": [
-        "LPOP",
-        "mylist"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "list",
-        "core"
-      ],
-      "preload": [
-        "LPUSH",
-        "mylist",
-        "__data__"
-      ],
-      "preload_n": 12500000
-    },
-    {
-      "name": "lpush-off-p1",
-      "bench": [
-        "LPUSH",
-        "mylist",
-        "__data__"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "list",
-        "core"
-      ]
-    },
-    {
-      "name": "lpush-off-p16",
-      "bench": [
-        "LPUSH",
-        "mylist",
-        "__data__"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "list",
-        "core"
-      ]
-    },
-    {
-      "name": "lrange_100-off-p1",
-      "bench": [
-        "LRANGE",
-        "mylist",
-        "0",
-        "99"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "list",
-        "core"
-      ],
-      "preload": [
-        "LPUSH",
-        "mylist",
-        "__data__"
-      ],
-      "preload_n": 100000
-    },
-    {
-      "name": "lrange_100-off-p16",
-      "bench": [
-        "LRANGE",
-        "mylist",
-        "0",
-        "99"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 3000000,
-      "tags": [
-        "list",
-        "core"
-      ],
-      "preload": [
-        "LPUSH",
-        "mylist",
-        "__data__"
-      ],
-      "preload_n": 100000
-    },
-    {
-      "name": "lrange_600-off-p1",
-      "bench": [
-        "LRANGE",
-        "mylist",
-        "0",
-        "599"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 300000,
-      "tags": [
-        "list",
-        "core"
-      ],
-      "preload": [
-        "LPUSH",
-        "mylist",
-        "__data__"
-      ],
-      "preload_n": 100000
-    },
-    {
-      "name": "lrange_600-off-p16",
-      "bench": [
-        "LRANGE",
-        "mylist",
-        "0",
-        "599"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 600000,
-      "tags": [
-        "list",
-        "core"
-      ],
-      "preload": [
-        "LPUSH",
-        "mylist",
-        "__data__"
-      ],
-      "preload_n": 100000
-    },
-    {
-      "name": "rpop-off-p1",
-      "bench": [
-        "RPOP",
-        "mylist"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "list",
-        "core"
-      ],
-      "preload": [
-        "LPUSH",
-        "mylist",
-        "__data__"
-      ],
-      "preload_n": 2000000
-    },
-    {
-      "name": "rpop-off-p16",
-      "bench": [
-        "RPOP",
-        "mylist"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "list",
-        "core"
-      ],
-      "preload": [
-        "LPUSH",
-        "mylist",
-        "__data__"
-      ],
-      "preload_n": 12500000
-    },
-    {
-      "name": "rpush-off-p1",
-      "bench": [
-        "RPUSH",
-        "mylist",
-        "__data__"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "list",
-        "core"
-      ]
-    },
-    {
-      "name": "rpush-off-p16",
-      "bench": [
-        "RPUSH",
-        "mylist",
-        "__data__"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "list",
-        "core"
-      ]
-    },
-    {
-      "name": "set-everysec-p1",
-      "bench": [
-        "SET",
-        "key:__rand_int__",
-        "__data__"
-      ],
-      "P": 1,
-      "policy": "everysec",
-      "n": 1500000,
-      "tags": [
-        "string",
-        "core"
-      ]
-    },
-    {
-      "name": "set-everysec-p16",
-      "bench": [
-        "SET",
-        "key:__rand_int__",
-        "__data__"
-      ],
-      "P": 16,
-      "policy": "everysec",
-      "n": 12000000,
-      "tags": [
-        "string",
-        "core"
-      ]
-    },
-    {
-      "name": "set-off-p1",
-      "bench": [
-        "SET",
-        "key:__rand_int__",
-        "__data__"
-      ],
-      "P": 1,
-      "policy": "off",
-      "n": 1500000,
-      "tags": [
-        "string",
-        "core"
-      ]
-    },
-    {
-      "name": "set-off-p16",
-      "bench": [
-        "SET",
-        "key:__rand_int__",
-        "__data__"
-      ],
-      "P": 16,
-      "policy": "off",
-      "n": 12000000,
-      "tags": [
-        "string",
-        "core"
-      ]
-    }
-  ],
-  "bgsave_cells": [
-    {
-      "name": "bgsave-hash",
-      "type": "hash",
-      "target_bytes": 1073741824,
-      "write_fraction": 0.1,
-      "tags": [
-        "hash",
-        "bgsave"
-      ],
-      "_doc": "1 GB of hashes (4000 keys x ~256KB: 16 fields x 16KB values); during the save rewrite write_fraction of the keys once each; record read p99 vs idle baseline, write throughput ratio, and the first-write stall (WAIVED per type until ADR-0010)."
-    },
-    {
-      "name": "bgsave-set",
-      "type": "set",
-      "target_bytes": 1073741824,
-      "write_fraction": 0.1,
-      "tags": [
-        "set",
-        "bgsave"
-      ],
-      "_doc": "1 GB of sets (4000 keys x ~256KB: 16 members x 16KB); same measurement as bgsave-hash."
-    }
-  ]
+  {
+   "name": "set-everysec-p1",
+   "bench": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "get-off-p1",
+   "bench": [
+    "GET",
+    "key:__rand_int__"
+   ],
+   "preload": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "get-everysec-p1",
+   "bench": [
+    "GET",
+    "key:__rand_int__"
+   ],
+   "preload": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "set-off-p16",
+   "bench": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "set-everysec-p16",
+   "bench": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "get-off-p16",
+   "bench": [
+    "GET",
+    "key:__rand_int__"
+   ],
+   "preload": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "get-everysec-p16",
+   "bench": [
+    "GET",
+    "key:__rand_int__"
+   ],
+   "preload": [
+    "SET",
+    "key:__rand_int__",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "string",
+    "core"
+   ]
+  },
+  {
+   "name": "lpush-off-p1",
+   "bench": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "list",
+    "core"
+   ]
+  },
+  {
+   "name": "lpush-off-p16",
+   "bench": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "list",
+    "core"
+   ]
+  },
+  {
+   "name": "rpush-off-p1",
+   "bench": [
+    "RPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "list",
+    "core"
+   ]
+  },
+  {
+   "name": "rpush-off-p16",
+   "bench": [
+    "RPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "list",
+    "core"
+   ]
+  },
+  {
+   "name": "lpop-off-p1",
+   "bench": [
+    "LPOP",
+    "mylist"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 2000000
+  },
+  {
+   "name": "lpop-off-p16",
+   "bench": [
+    "LPOP",
+    "mylist"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 12500000
+  },
+  {
+   "name": "rpop-off-p1",
+   "bench": [
+    "RPOP",
+    "mylist"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 2000000
+  },
+  {
+   "name": "rpop-off-p16",
+   "bench": [
+    "RPOP",
+    "mylist"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 12500000
+  },
+  {
+   "name": "lrange_100-off-p1",
+   "bench": [
+    "LRANGE",
+    "mylist",
+    "0",
+    "99"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 100000
+  },
+  {
+   "name": "lrange_100-off-p16",
+   "bench": [
+    "LRANGE",
+    "mylist",
+    "0",
+    "99"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 3000000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 100000
+  },
+  {
+   "name": "lrange_600-off-p1",
+   "bench": [
+    "LRANGE",
+    "mylist",
+    "0",
+    "599"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 300000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 100000
+  },
+  {
+   "name": "lrange_600-off-p16",
+   "bench": [
+    "LRANGE",
+    "mylist",
+    "0",
+    "599"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 600000,
+   "tags": [
+    "list",
+    "core"
+   ],
+   "preload": [
+    "LPUSH",
+    "mylist",
+    "__data__"
+   ],
+   "preload_n": 100000
+  },
+  {
+   "name": "hset-off-p1",
+   "bench": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "hash",
+    "core"
+   ]
+  },
+  {
+   "name": "hset-everysec-p1",
+   "bench": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "hash",
+    "core"
+   ]
+  },
+  {
+   "name": "hset-off-p16",
+   "bench": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "hash",
+    "core"
+   ]
+  },
+  {
+   "name": "hset-everysec-p16",
+   "bench": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "hash",
+    "core"
+   ]
+  },
+  {
+   "name": "hget-off-p1",
+   "bench": [
+    "HGET",
+    "myhash:__rand_int__",
+    "field"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "__data__"
+   ]
+  },
+  {
+   "name": "hget-everysec-p1",
+   "bench": [
+    "HGET",
+    "myhash:__rand_int__",
+    "field"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "__data__"
+   ]
+  },
+  {
+   "name": "hget-off-p16",
+   "bench": [
+    "HGET",
+    "myhash:__rand_int__",
+    "field"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "__data__"
+   ]
+  },
+  {
+   "name": "hget-everysec-p16",
+   "bench": [
+    "HGET",
+    "myhash:__rand_int__",
+    "field"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "__data__"
+   ]
+  },
+  {
+   "name": "hincrby-off-p1",
+   "bench": [
+    "HINCRBY",
+    "myhash:__rand_int__",
+    "field",
+    "1"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "1"
+   ]
+  },
+  {
+   "name": "hincrby-everysec-p1",
+   "bench": [
+    "HINCRBY",
+    "myhash:__rand_int__",
+    "field",
+    "1"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "1"
+   ]
+  },
+  {
+   "name": "hincrby-off-p16",
+   "bench": [
+    "HINCRBY",
+    "myhash:__rand_int__",
+    "field",
+    "1"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "1"
+   ]
+  },
+  {
+   "name": "hincrby-everysec-p16",
+   "bench": [
+    "HINCRBY",
+    "myhash:__rand_int__",
+    "field",
+    "1"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "1"
+   ]
+  },
+  {
+   "name": "hgetall-off-p1",
+   "bench": [
+    "HGETALL",
+    "myhash:__rand_int__"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "__data__"
+   ]
+  },
+  {
+   "name": "hgetall-everysec-p1",
+   "bench": [
+    "HGETALL",
+    "myhash:__rand_int__"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "__data__"
+   ]
+  },
+  {
+   "name": "hgetall-off-p16",
+   "bench": [
+    "HGETALL",
+    "myhash:__rand_int__"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "__data__"
+   ]
+  },
+  {
+   "name": "hgetall-everysec-p16",
+   "bench": [
+    "HGETALL",
+    "myhash:__rand_int__"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "field",
+    "__data__"
+   ]
+  },
+  {
+   "name": "hdel-off-p1",
+   "bench": [
+    "HDEL",
+    "myhash:__rand_int__",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "f1",
+    "__data__",
+    "f2",
+    "__data__",
+    "f3",
+    "__data__",
+    "f4",
+    "__data__",
+    "f5",
+    "__data__",
+    "f6",
+    "__data__",
+    "f7",
+    "__data__",
+    "f8",
+    "__data__",
+    "f9",
+    "__data__",
+    "f10",
+    "__data__"
+   ]
+  },
+  {
+   "name": "hdel-everysec-p1",
+   "bench": [
+    "HDEL",
+    "myhash:__rand_int__",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "f1",
+    "__data__",
+    "f2",
+    "__data__",
+    "f3",
+    "__data__",
+    "f4",
+    "__data__",
+    "f5",
+    "__data__",
+    "f6",
+    "__data__",
+    "f7",
+    "__data__",
+    "f8",
+    "__data__",
+    "f9",
+    "__data__",
+    "f10",
+    "__data__"
+   ]
+  },
+  {
+   "name": "hdel-off-p16",
+   "bench": [
+    "HDEL",
+    "myhash:__rand_int__",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "f1",
+    "__data__",
+    "f2",
+    "__data__",
+    "f3",
+    "__data__",
+    "f4",
+    "__data__",
+    "f5",
+    "__data__",
+    "f6",
+    "__data__",
+    "f7",
+    "__data__",
+    "f8",
+    "__data__",
+    "f9",
+    "__data__",
+    "f10",
+    "__data__"
+   ]
+  },
+  {
+   "name": "hdel-everysec-p16",
+   "bench": [
+    "HDEL",
+    "myhash:__rand_int__",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "hash",
+    "core"
+   ],
+   "preload": [
+    "HSET",
+    "myhash:__rand_int__",
+    "f1",
+    "__data__",
+    "f2",
+    "__data__",
+    "f3",
+    "__data__",
+    "f4",
+    "__data__",
+    "f5",
+    "__data__",
+    "f6",
+    "__data__",
+    "f7",
+    "__data__",
+    "f8",
+    "__data__",
+    "f9",
+    "__data__",
+    "f10",
+    "__data__"
+   ]
+  },
+  {
+   "name": "sadd-off-p1",
+   "bench": [
+    "SADD",
+    "myset:__rand_int__",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "set",
+    "core"
+   ]
+  },
+  {
+   "name": "sadd-everysec-p1",
+   "bench": [
+    "SADD",
+    "myset:__rand_int__",
+    "__data__"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "set",
+    "core"
+   ]
+  },
+  {
+   "name": "sadd-off-p16",
+   "bench": [
+    "SADD",
+    "myset:__rand_int__",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "set",
+    "core"
+   ]
+  },
+  {
+   "name": "sadd-everysec-p16",
+   "bench": [
+    "SADD",
+    "myset:__rand_int__",
+    "__data__"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "set",
+    "core"
+   ]
+  },
+  {
+   "name": "sismember-off-p1",
+   "bench": [
+    "SISMEMBER",
+    "myset:__rand_int__",
+    "member"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "member"
+   ]
+  },
+  {
+   "name": "sismember-everysec-p1",
+   "bench": [
+    "SISMEMBER",
+    "myset:__rand_int__",
+    "member"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "member"
+   ]
+  },
+  {
+   "name": "sismember-off-p16",
+   "bench": [
+    "SISMEMBER",
+    "myset:__rand_int__",
+    "member"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "member"
+   ]
+  },
+  {
+   "name": "sismember-everysec-p16",
+   "bench": [
+    "SISMEMBER",
+    "myset:__rand_int__",
+    "member"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "member"
+   ]
+  },
+  {
+   "name": "smembers-off-p1",
+   "bench": [
+    "SMEMBERS",
+    "myset:__rand_int__"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "member"
+   ]
+  },
+  {
+   "name": "smembers-everysec-p1",
+   "bench": [
+    "SMEMBERS",
+    "myset:__rand_int__"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "member"
+   ]
+  },
+  {
+   "name": "smembers-off-p16",
+   "bench": [
+    "SMEMBERS",
+    "myset:__rand_int__"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "member"
+   ]
+  },
+  {
+   "name": "smembers-everysec-p16",
+   "bench": [
+    "SMEMBERS",
+    "myset:__rand_int__"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "member"
+   ]
+  },
+  {
+   "name": "spop-off-p1",
+   "bench": [
+    "SPOP",
+    "myset:__rand_int__"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "__data__"
+   ],
+   "preload_n": 2000000
+  },
+  {
+   "name": "spop-everysec-p1",
+   "bench": [
+    "SPOP",
+    "myset:__rand_int__"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "__data__"
+   ],
+   "preload_n": 2000000
+  },
+  {
+   "name": "spop-off-p16",
+   "bench": [
+    "SPOP",
+    "myset:__rand_int__"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "__data__"
+   ],
+   "preload_n": 12500000
+  },
+  {
+   "name": "spop-everysec-p16",
+   "bench": [
+    "SPOP",
+    "myset:__rand_int__"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "__data__"
+   ],
+   "preload_n": 12500000
+  },
+  {
+   "name": "srandmember-pos10-off-p1",
+   "bench": [
+    "SRANDMEMBER",
+    "myset:__rand_int__",
+    "10"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "m01",
+    "m02",
+    "m03",
+    "m04",
+    "m05",
+    "m06",
+    "m07",
+    "m08",
+    "m09",
+    "m10",
+    "m11",
+    "m12",
+    "m13",
+    "m14",
+    "m15",
+    "m16",
+    "m17",
+    "m18",
+    "m19",
+    "m20"
+   ]
+  },
+  {
+   "name": "srandmember-neg10-off-p1",
+   "bench": [
+    "SRANDMEMBER",
+    "myset:__rand_int__",
+    "-10"
+   ],
+   "P": 1,
+   "policy": "off",
+   "n": 1500000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "m01",
+    "m02",
+    "m03",
+    "m04",
+    "m05",
+    "m06",
+    "m07",
+    "m08",
+    "m09",
+    "m10",
+    "m11",
+    "m12",
+    "m13",
+    "m14",
+    "m15",
+    "m16",
+    "m17",
+    "m18",
+    "m19",
+    "m20"
+   ]
+  },
+  {
+   "name": "srandmember-pos10-everysec-p1",
+   "bench": [
+    "SRANDMEMBER",
+    "myset:__rand_int__",
+    "10"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "m01",
+    "m02",
+    "m03",
+    "m04",
+    "m05",
+    "m06",
+    "m07",
+    "m08",
+    "m09",
+    "m10",
+    "m11",
+    "m12",
+    "m13",
+    "m14",
+    "m15",
+    "m16",
+    "m17",
+    "m18",
+    "m19",
+    "m20"
+   ]
+  },
+  {
+   "name": "srandmember-neg10-everysec-p1",
+   "bench": [
+    "SRANDMEMBER",
+    "myset:__rand_int__",
+    "-10"
+   ],
+   "P": 1,
+   "policy": "everysec",
+   "n": 1500000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "m01",
+    "m02",
+    "m03",
+    "m04",
+    "m05",
+    "m06",
+    "m07",
+    "m08",
+    "m09",
+    "m10",
+    "m11",
+    "m12",
+    "m13",
+    "m14",
+    "m15",
+    "m16",
+    "m17",
+    "m18",
+    "m19",
+    "m20"
+   ]
+  },
+  {
+   "name": "srandmember-pos10-off-p16",
+   "bench": [
+    "SRANDMEMBER",
+    "myset:__rand_int__",
+    "10"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "m01",
+    "m02",
+    "m03",
+    "m04",
+    "m05",
+    "m06",
+    "m07",
+    "m08",
+    "m09",
+    "m10",
+    "m11",
+    "m12",
+    "m13",
+    "m14",
+    "m15",
+    "m16",
+    "m17",
+    "m18",
+    "m19",
+    "m20"
+   ]
+  },
+  {
+   "name": "srandmember-neg10-off-p16",
+   "bench": [
+    "SRANDMEMBER",
+    "myset:__rand_int__",
+    "-10"
+   ],
+   "P": 16,
+   "policy": "off",
+   "n": 12000000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "m01",
+    "m02",
+    "m03",
+    "m04",
+    "m05",
+    "m06",
+    "m07",
+    "m08",
+    "m09",
+    "m10",
+    "m11",
+    "m12",
+    "m13",
+    "m14",
+    "m15",
+    "m16",
+    "m17",
+    "m18",
+    "m19",
+    "m20"
+   ]
+  },
+  {
+   "name": "srandmember-pos10-everysec-p16",
+   "bench": [
+    "SRANDMEMBER",
+    "myset:__rand_int__",
+    "10"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "m01",
+    "m02",
+    "m03",
+    "m04",
+    "m05",
+    "m06",
+    "m07",
+    "m08",
+    "m09",
+    "m10",
+    "m11",
+    "m12",
+    "m13",
+    "m14",
+    "m15",
+    "m16",
+    "m17",
+    "m18",
+    "m19",
+    "m20"
+   ]
+  },
+  {
+   "name": "srandmember-neg10-everysec-p16",
+   "bench": [
+    "SRANDMEMBER",
+    "myset:__rand_int__",
+    "-10"
+   ],
+   "P": 16,
+   "policy": "everysec",
+   "n": 12000000,
+   "tags": [
+    "set",
+    "core"
+   ],
+   "preload": [
+    "SADD",
+    "myset:__rand_int__",
+    "m01",
+    "m02",
+    "m03",
+    "m04",
+    "m05",
+    "m06",
+    "m07",
+    "m08",
+    "m09",
+    "m10",
+    "m11",
+    "m12",
+    "m13",
+    "m14",
+    "m15",
+    "m16",
+    "m17",
+    "m18",
+    "m19",
+    "m20"
+   ]
+  }
+ ],
+ "bgsave_cells": [
+  {
+   "name": "bgsave-hash",
+   "type": "hash",
+   "target_bytes": 1073741824,
+   "write_fraction": 0.1,
+   "tags": [
+    "hash",
+    "bgsave"
+   ],
+   "_doc": "1 GB of hashes (4000 keys x ~256KB: 16 fields x 16KB values); during the save rewrite write_fraction of the keys once each; record read p99 vs idle baseline, write throughput ratio, and the first-write stall (WAIVED per type until ADR-0010)."
+  },
+  {
+   "name": "bgsave-set",
+   "type": "set",
+   "target_bytes": 1073741824,
+   "write_fraction": 0.1,
+   "tags": [
+    "set",
+    "bgsave"
+   ],
+   "_doc": "1 GB of sets (4000 keys x ~256KB: 16 members x 16KB); same measurement as bgsave-hash."
+  }
+ ]
 }
