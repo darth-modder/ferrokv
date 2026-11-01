@@ -52,11 +52,13 @@ log "check.sh remainder exit $rc"
 record "check-tail" "$rc"
 fi
 
-# 2. Release binary for the Tcl/oracle stages.
+# 2. Release binary for the Tcl/oracle stages. CI builds with jemalloc
+# (AccountedAllocator is the global allocator, so INFO used_memory is real;
+# the list tests read it).
 if stage_done build-release-1a; then
   log "ferro-1a already built, skipping"
 else
-cargo build --release -p server >> "$GATE/build-release.log" 2>&1
+cargo build --release -p server --features jemalloc >> "$GATE/build-release.log" 2>&1
 rc=$?
 cp "$CARGO_TARGET_DIR/release/server" "$GATE/ferro-1a" 2>/dev/null || cp target/release/server "$GATE/ferro-1a"
 log "ferro-1a build exit $rc: $(ls -la "$GATE/ferro-1a" 2>/dev/null)"
@@ -66,9 +68,19 @@ fi
 
 # 3. Full Tcl must-pass gate on 1a.
 python3 scripts/tcl_gate.py "$GATE/ferro-1a" "$REF" "$GATE/tcl-1a" 17200 >> "$GATE/tcl-1a.log" 2>&1
-log "tcl_gate 1a exit $?"
-record "tcl-1a" "$?"
+rc=$?
+log "tcl_gate 1a exit $rc"
+record "tcl-1a" "$rc"
 tail -5 "$GATE/tcl-1a.log" >> "$GATE/gate.log" || true
+
+# 3b. RDB cross-checks (the "ziplist" part of the gate): Redis 6.2 dump load
+# and hash RDB round-trips, DEBUG DIGEST against Valkey, jemalloc build.
+VALKEY_SERVER="$REF/src/valkey-server" timeout 1500 cargo test --release -p server --features jemalloc --test ziplist_rdb >> "$GATE/ziplist.log" 2>&1
+rc=$?
+log "ziplist_rdb exit $rc"; record "ziplist" "$rc"
+VALKEY_SERVER="$REF/src/valkey-server" timeout 1500 cargo test --release -p server --features jemalloc --test hash_rdb >> "$GATE/hash-rdb.log" 2>&1
+rc=$?
+log "hash_rdb exit $rc"; record "hash-rdb" "$rc"
 
 # 4. Extras on 1a AND main: pause, introspection, introspection-2, multi, scripting.
 run_suite() {
@@ -96,10 +108,10 @@ run_suite() {
 if stage_done extras-1a; then
   log "extras-1a already done, skipping"
 else
-run_suite "$GATE/ferro-1a" "1a" 17310; log "extras 1a exit $?"; record "extras-1a" "$?"
+run_suite "$GATE/ferro-1a" "1a" 17310; rc=$?; log "extras 1a exit $rc"; record "extras-1a" "$rc"
 fi
 if [ -x "$GATE/ferro-main" ] && ! stage_done extras-main; then
-  run_suite "$GATE/ferro-main" "main" 17320; log "extras main exit $?"; record "extras-main" "$?"
+  run_suite "$GATE/ferro-main" "main" 17320; rc=$?; log "extras main exit $rc"; record "extras-main" "$rc"
   python3 - "$GATE/ext-1a.tsv" "$GATE/ext-main.tsv" > "$GATE/ext-diff.txt" 2>&1 <<'EOF' || true
 import sys
 def fails(p):
