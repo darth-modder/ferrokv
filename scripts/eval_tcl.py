@@ -2,18 +2,29 @@
 """Evaluate Phase 1 gate (a) for one type from a tcl_gate.py output directory.
 
 Reads every tcl*/raw.log under TCL_OUT via testkit/valkey-suite/parse-results.py,
-applies testkit/valkey-suite/valkey-9.1.2/exclusions/<suite>.txt, and reports
-per-suite pass/fail/skip per suite and per test, enforcing:
-  - every applicable (non-excluded, non-harness-skipped) test must be ok,
-  - an exclusion file may cover at most 10% of its suite,
-  - zero known-bug exclusions (the reason field is scanned for bug words),
-  - Phase 1 features (RESP3, pub/sub, MULTI/WATCH) are flagged as
-    "expires at Phase 1 close".
+loads the control applicable list
+(testkit/valkey-suite/valkey-9.1.2/applicable-debug.txt, one
+`unit<TAB>occurrence<TAB>name` row per control run), and applies
+testkit/valkey-suite/valkey-9.1.2/exclusions/<suite>.txt. Verdict rules
+(gate C1/C3, findings M4-M8):
 
-Usage: eval_tcl.py --type hash|set --tcl-out DIR --exclusions DIR
-         [--valkey-tree DIR] [--out DIR] [--self-test]
-Exits 0 when the type's suites pass, 1 otherwise. Always writes JSON (and
-prints markdown) so a failing baseline is still a complete report.
+- every applicable occurrence must be `ok` or be covered by an exclusion
+  line (coverage counts occurrences, denominator = applicable occurrences);
+- a record with err/exception/timeout, a harness/tag skip of an applicable
+  test that is not excluded, a bug-class or replication-class exclusion
+  line, an expiring (Phase 1 scope) line, an orphan exclusion line, or
+  coverage > 10% makes the suite FAIL;
+- an applicable occurrence with no record, or skipped for a pure harness
+  reason (external server, large memory, other server, harness block),
+  makes the suite INCOMPLETE;
+- otherwise the suite PASSes. Gate (a) PASSes only when every suite —
+  including unit/scan and the rdb/aof integration suites — PASSes
+  (H1: data-driven, never hardcoded).
+
+Usage: eval_tcl.py --type hash|set --tcl-out DIR --exclusions DIR [--out DIR]
+    [--self-test]
+Exits 0 when the type's gate (a) passes, 1 otherwise. Always writes JSON
+(and prints markdown) so a failing baseline is still a complete report.
 """
 import argparse
 import importlib.util
@@ -24,11 +35,13 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 SUITE = REPO / 'testkit/valkey-suite'
+VER = SUITE / 'valkey-9.1.2'
 
 # Type suites first, then the shared suites whose whole-suite numbers stand in
 # for the type-relevant tests (tcl_gate.py has no per-test type slicing; the
 # report says so). unit/scan and the rdb/aof integration suites are NOT run by
-# tcl_gate.py and are reported as NOT COVERED.
+# tcl_gate.py; they are evaluated as NOT COVERED (data-driven INCOMPLETE)
+# until the runner covers them.
 TYPE_SUITES = {
     'hash': ['unit/type/hash', 'unit/hashexpire',
              'integration/convert-ziplist-hash-on-load',
@@ -40,38 +53,34 @@ NOT_COVERED = ['unit/scan', 'integration/rdb', 'integration/aof']
 EXCLUSION_FILE = {
     'unit/type/hash': 'hash.txt',
     'unit/hashexpire': 'hashexpire.txt',
-    'integration/convert-ziplist-hash-on-load': 'convert-hash.txt',
-    'integration/convert-zipmap-hash-on-load': 'convert-hash.txt',
     'unit/type/set': 'set.txt',
     'unit/keyspace': 'keyspace.txt',
     'unit/expire': 'expire.txt',
     'unit/dump': 'dump.txt',
 }
-# e-debug individual tests seen (pass + skip) from
-# testkit/valkey-suite/valkey-9.1.2/summary.md: the suite-size denominator for
-# the 10% rule when the Valkey tree is unavailable for a direct count.
-SUMMARY_SIZES = {
-    'unit/type/hash': 85, 'unit/hashexpire': 244, 'unit/type/set': 119,
-    'unit/keyspace': 60, 'unit/expire': 78, 'unit/dump': 31, 'unit/scan': 25,
-}
-TCL_FILE = {
-    'unit/type/hash': 'tests/unit/type/hash.tcl',
-    'unit/hashexpire': 'tests/unit/hashexpire.tcl',
-    'unit/type/set': 'tests/unit/set.tcl',
-    'unit/keyspace': 'tests/unit/keyspace.tcl',
-    'unit/expire': 'tests/unit/expire.tcl',
-    'unit/dump': 'tests/unit/dump.tcl',
-    'unit/scan': 'tests/unit/scan.tcl',
-    'integration/convert-ziplist-hash-on-load':
-        'tests/integration/convert-ziplist-hash-on-load.tcl',
-    'integration/convert-zipmap-hash-on-load':
-        'tests/integration/convert-zipmap-hash-on-load.tcl',
-}
+APPLICABLE = VER / 'applicable-debug.txt'
+
 BUG_WORDS = re.compile(
-    r'bug|wrong|crash|incorrect|broken|fail|diverge|regress|panic|corrupt|leak|hang|assert',
+    r'\b(bug|wrong|crash|incorrect|broken|fail|diverge|regress|panic|corrupt|leak|hang|assert)\b',
     re.I)
-# Features inside the Phase 1 scope: these exclusions expire at Phase 1 close.
-P1_FEATURES = re.compile(r'resp3|pub.?sub|multi|watch', re.I)
+# Reasons that name a missing feature even though they contain a bug word.
+BENIGN_REASONS = ('RDB corrupt-payload validation',)
+# Exclusion lines whose reason mentions replication/propagation are rejected,
+# except the replica-side tests kept by gate (a) C2.
+REPLICATION_WORDS = re.compile(r'replicat|propagat', re.I)
+REPLICA_OK = frozenset({
+    'MULTI / EXEC with REPLICAOF',
+    'exec with write commands and state change',
+    'exec with read commands and stale replica state change',
+})
+# Phase 1 scope (exit gates page): an exclusion line in this set is reported
+# as expiring and FAILs the Phase 1 gate (C3). Lua is NOT in the set.
+P1_EXPIRE_TICKET = re.compile(r'^P1:')
+P1_EXPIRE_FEATURE = re.compile(r'\b(resp3|pub.?sub|multi(?!-strictness)|watch(?!dog)|zset)\b', re.I)
+# Harness conditions: the harness could not run the test at all (as opposed
+# to a tag denial the gate chose, or a failure). Missing/INCOMPLETE, not FAIL.
+HARNESS_REASONS = ('Not supported on external server', 'large memory flag not provided',
+                   'Other server path not provided')
 
 
 def load_parser():
@@ -95,83 +104,175 @@ def _load_gen():
 read_exclusions = _load_gen().read_exclusions
 
 
-def suite_size(unit, tree):
-    """(size, source): direct `test {` count from the Valkey tree when
-    available, else the summary.md e-debug census, else None."""
-    if tree is not None and unit in TCL_FILE:
-        p = Path(tree) / TCL_FILE[unit]
-        if p.exists():
-            n = sum(1 for ln in p.read_text(errors='replace').splitlines()
-                    if re.match(r'^\s*test\s*\{', ln))
-            if n:
-                return n, f'{TCL_FILE[unit]} test-block count'
-    if unit in SUMMARY_SIZES:
-        return SUMMARY_SIZES[unit], 'summary.md e-debug census (pass+skip)'
-    return None, 'unknown (no tree, no census)'
+def load_applicable(path):
+    """{unit: [(occurrence, name)]} from the control applicable list."""
+    out = {}
+    for ln, line in enumerate(Path(path).read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        fields = line.split('\t')
+        if len(fields) != 3:
+            raise ValueError(f'{path}:{ln}: expected unit<TAB>occurrence<TAB>name')
+        unit, occ, name = fields[0], int(fields[1]), fields[2]
+        out.setdefault(unit, []).append((occ, name))
+    return out
 
 
-def evaluate(records, suites, excl_dir, tree):
+def is_expiring(feature, ticket):
+    return bool(P1_EXPIRE_TICKET.match(ticket) or P1_EXPIRE_FEATURE.search(feature))
+
+
+def is_bug(reason):
+    return bool(BUG_WORDS.search(reason)) and not reason.startswith(BENIGN_REASONS)
+
+
+def is_replication_violation(test, reason):
+    return bool(REPLICATION_WORDS.search(reason)) and test not in REPLICA_OK
+
+
+def evaluate(records, suites, excl_dir, applicable):
     pr_suites = {}
+    by_unit_name = {}
+    for r in records:
+        by_unit_name.setdefault((r['unit'], r['test']), []).append(r)
     for unit in suites:
-        recs = [r for r in records if r['unit'] == unit]
-        excl_path = excl_dir / EXCLUSION_FILE[unit] if unit in EXCLUSION_FILE else None
-        excl = read_exclusions(excl_path) if excl_path is not None and excl_path.exists() else []
+        appl = applicable.get(unit, [])
+        excl_name = EXCLUSION_FILE.get(unit)
+        if excl_name is not None:
+            excl_path = excl_dir / excl_name
+            if not excl_path.exists():
+                raise ValueError(f'missing exclusion file for {unit}: {excl_path} (M7: not skipped silently)')
+            excl = read_exclusions(excl_path)
+        else:
+            excl = []
         by_name = {}
         for t, f, k in excl:
             by_name.setdefault(t, []).append((f, k))
-        size, size_src = suite_size(unit, tree)
         excluded_names = set(by_name)
-        passed, failed, xskip, hskip, stale_pass = [], [], [], [], []
-        for r in recs:
-            if r['scope'] == 'block':
-                hskip.append(r)
-            elif r['result'] in ('err', 'exception', 'timeout'):
-                # A failing test is always a failure, even when named in the
-                # exclusion file (a stale exclusion hides nothing).
-                failed.append(r)
-            elif r['test'] in excluded_names and r['result'] == 'skip':
-                xskip.append(r)
-            elif r['result'] == 'ok':
-                passed.append(r)
-                if r['test'] in excluded_names:
-                    stale_pass.append(r['test'])
-            else:
-                hskip.append(r)
-        # Excluded names that never appeared in the run (fully skipped by the
-        # runner's skipfile, so no record exists) still count as excluded.
-        seen = {r['test'] for r in recs}
-        silent = sorted(n for n in excluded_names if n not in seen)
-        nexcl = len(excluded_names)
-        pct = (100.0 * nexcl / size) if size else None
-        bug_lines = [(t, f, k) for t, fs in by_name.items() for f, k in fs if BUG_WORDS.search(f)]
-        expiring = [(t, f, k) for t, fs in by_name.items() for f, k in fs if P1_FEATURES.search(f)]
+
+        ctl_occs = {}
+        for occ, name in appl:
+            ctl_occs.setdefault(name, []).append(occ)
+        # M5: every exclusion line must match an applicable occurrence or a
+        # run record; otherwise it names nothing and is rejected.
+        orphans = sorted(t for t in excluded_names
+                         if t not in ctl_occs and (unit, t) not in by_unit_name)
+        # Coverage counts occurrences (M5): excluded applicable occurrences
+        # over all applicable occurrences (M4: control denominator).
+        nexcl_occ = sum(len(occs) for name, occs in ctl_occs.items() if name in excluded_names)
+        nappl_occ = sum(len(occs) for occs in ctl_occs.values())
+        pct = (100.0 * nexcl_occ / nappl_occ) if nappl_occ else None
+
+        passed, failed, xskip, hskip = [], [], [], []
+        missing, extra_ok, extra_skip, extra_fail = [], [], [], []
+        stale_fail, stale_pass = [], []
+        ctl_names = set(ctl_occs)
+        run_names = {t for (u, t) in by_unit_name if u == unit}
+        for name in sorted(ctl_names | run_names):
+            recs = sorted(by_unit_name.get((unit, name), []), key=lambda r: r['occurrence'])
+            if name in excluded_names:
+                xskip.extend(r for r in recs if r['result'] == 'skip')
+                hskip.extend(r for r in recs if r['result'] not in ('skip', 'ok')
+                            and r['result'] not in ('err', 'exception', 'timeout'))
+                for r in recs:
+                    if r['result'] in ('err', 'exception', 'timeout'):
+                        failed.append(r)
+                        stale_fail.append(name)
+                    elif r['result'] == 'ok':
+                        passed.append(r)
+                        stale_pass.append(name)
+                continue
+            if name not in ctl_occs:
+                # Newer than the control census: ok is bonus, err is honest.
+                for r in recs:
+                    if r['result'] == 'ok':
+                        extra_ok.append(r)
+                    elif r['result'] in ('err', 'exception', 'timeout'):
+                        failed.append(r)
+                        extra_fail.append(name)
+                    else:
+                        extra_skip.append(r)
+                continue
+            want = sorted(ctl_occs[name])
+            have_ok = sorted(r['occurrence'] for r in recs if r['result'] == 'ok')
+            have_bad = [r for r in recs if r['result'] in ('err', 'exception', 'timeout')]
+            have_skip = [r for r in recs if r['result'] == 'skip' or r['scope'] == 'block']
+            have_any = {r['occurrence'] for r in recs}
+            missing_occs = sorted(set(want) - have_any)
+            if have_bad:
+                failed.extend(have_bad)
+            if missing_occs:
+                if not have_skip:
+                    missing.append((name, missing_occs))
+                else:
+                    # Some occurrences skipped: a pure harness skip leaves
+                    # the occurrences missing (INCOMPLETE); a gate-chosen
+                    # tag denial fails the covered occurrence and leaves
+                    # the rest missing.
+                    harness = all(
+                        r['scope'] == 'block'
+                        or r.get('tag') in ('external:skip', 'large-memory', 'needs:other-server')
+                        or r.get('reason') in HARNESS_REASONS
+                        or r['detail'] in HARNESS_REASONS for r in have_skip)
+                    if harness:
+                        hskip.extend(have_skip)
+                    else:
+                        failed.extend(have_skip)
+                    missing.append((name, missing_occs))
+            passed.extend(r for r in recs if r['result'] == 'ok')
+
+        bug_lines = [(t, f, k) for t, fs in by_name.items() for f, k in fs if is_bug(f)]
+        repl_lines = [(t, f, k) for t, fs in by_name.items() for f, k in fs
+                      if is_replication_violation(t, f)]
+        expiring = [(t, f, k) for t, fs in by_name.items() for f, k in fs if is_expiring(f, k)]
         verdict = 'PASS'
         reasons = []
-        if failed:
+        if failed or extra_fail:
             verdict = 'FAIL'
-            reasons.append(f"{len(failed)} applicable test(s) not ok")
+            reasons.append(f"{len(failed)} applicable test occurrence(s) not ok")
         if bug_lines:
             verdict = 'FAIL'
             reasons.append(f"{len(bug_lines)} exclusion line(s) name a bug, not a missing feature")
-        if size is None:
-            verdict = 'INCOMPLETE' if verdict == 'PASS' else verdict
-            reasons.append('suite size unknown: 10% rule unenforceable')
-        elif pct is not None and pct > 10.0:
+        if repl_lines:
             verdict = 'FAIL'
-            reasons.append(f'exclusions cover {pct:.1f}% of the suite (> 10%)')
-        if not recs:
-            verdict = 'INCOMPLETE' if verdict == 'PASS' else verdict
-            reasons.append('suite did not run (no records)')
+            reasons.append(f"{len(repl_lines)} exclusion line(s) mention replication/propagation outside the 3 replica-side tests")
+        if expiring:
+            verdict = 'FAIL'
+            reasons.append(f"{len(expiring)} exclusion line(s) expire at Phase 1 close (Phase 1 scope)")
+        if orphans:
+            verdict = 'FAIL'
+            reasons.append(f"{len(orphans)} exclusion line(s) match no applicable test and no run record")
+        if pct is not None and pct > 10.0:
+            verdict = 'FAIL'
+            reasons.append(f'exclusions cover {pct:.1f}% of applicable occurrences (> 10%)')
+        if verdict == 'PASS' and (missing or hskip):
+            verdict = 'INCOMPLETE'
+            bits = []
+            if missing:
+                n = sum(len(o) for _, o in missing)
+                bits.append(f'{n} applicable occurrence(s) with no record')
+            if hskip:
+                bits.append(f'{len(hskip)} applicable occurrence(s) skipped by the harness')
+            reasons.append('; '.join(bits))
+        if verdict == 'PASS' and not nappl_occ and not run_names:
+            verdict = 'INCOMPLETE'
+            reasons.append('suite did not run (no records, no applicable list)')
         pr_suites[unit] = {
-            'records': len(recs), 'pass': len(passed),
+            'records': sum(len(v) for (u, _), v in by_unit_name.items() if u == unit),
+            'pass': len(passed) + len(extra_ok),
             'fail': [(r['test'], r['result'], r['detail'][:200]) for r in failed],
-            'fail_stale_excluded': sorted({r['test'] for r in failed} & excluded_names),
+            'fail_stale_excluded': sorted(set(stale_fail)),
             'pass_despite_excluded': sorted(set(stale_pass)),
             'excluded_skip': len(xskip), 'harness_skip': len(hskip),
-            'exclusion_names': nexcl, 'excluded_silent': silent,
-            'suite_size': size, 'suite_size_src': size_src,
+            'missing': [(t, o) for t, o in missing],
+            'extra_ok': len(extra_ok), 'extra_skip': len(extra_skip),
+            'exclusion_names': len(excluded_names),
+            'excluded_occurrences': nexcl_occ,
+            'applicable_occurrences': nappl_occ,
             'excluded_pct': round(pct, 2) if pct is not None else None,
-            'bug_lines': bug_lines, 'expires_at_phase1_close': expiring,
+            'bug_lines': bug_lines, 'replication_lines': repl_lines,
+            'expires_at_phase1_close': expiring,
+            'orphan_lines': orphans,
             'verdict': verdict, 'reasons': reasons,
         }
     return pr_suites
@@ -201,30 +302,70 @@ def self_test():
     assert len(got) == 1 and got[0]['unit'] == 'integration/convert-ziplist-hash-on-load', got
     plain = pr.parse(idir / 'raw.log')
     assert len(plain) == 1 and plain[0]['unit'] == '', plain
-    recs = [
-        {'unit': 'unit/type/set', 'test': 'Some test', 'result': 'skip',
-         'scope': 'test', 'detail': 'x', 'occurrence': 1},
-        {'unit': 'unit/type/set', 'test': 'Real test', 'result': 'ok',
-         'scope': 'test', 'detail': 'x', 'occurrence': 1},
-        {'unit': 'unit/type/set', 'test': 'Broken test', 'result': 'err',
-         'scope': 'test', 'detail': 'boom', 'occurrence': 1},
-        {'unit': 'unit/type/set', 'test': 'Stale fail', 'result': 'err',
-         'scope': 'test', 'detail': 'boom', 'occurrence': 1},
-        {'unit': 'unit/type/set', 'test': 'Stale pass', 'result': 'ok',
-         'scope': 'test', 'detail': 'x', 'occurrence': 1},
-    ]
-    (d / 'set.txt').write_text('Some test | RESP3 | Phase-1b\nStale fail | RESP3 | P1:RESP3\nStale pass | RESP3 | P1:RESP3\n')
-    got = evaluate(recs, ['unit/type/set'], d, None)
-    s = got['unit/type/set']
-    assert s['pass'] == 2 and len(s['fail']) == 2 and s['verdict'] == 'FAIL', s
-    assert s['fail_stale_excluded'] == ['Stale fail'], s
-    assert s['pass_despite_excluded'] == ['Stale pass'], s
-    assert s['suite_size'] == 119 and s['suite_size_src'].startswith('summary.md'), s
-    assert s['expires_at_phase1_close'][0][0] == 'Some test', s
-    (d / 'set.txt').write_text('Some test | RESP3 | Phase-1b\nBroken test | crash on load (bug) | #2\n')
-    got = evaluate(recs, ['unit/type/set'], d, None)
-    assert got['unit/type/set']['verdict'] == 'FAIL'
-    assert len(got['unit/type/set']['bug_lines']) == 1
+
+    # H1 fixture: an all-green run over every suite (including NOT_COVERED)
+    # must evaluate to PASS, proving the verdict path is data-driven.
+    allo = TYPE_SUITES['hash'] + TYPE_SUITES['set'] + SHARED_SUITES + NOT_COVERED
+    applicable = {}
+    recs = []
+    occ = 1
+    for unit in allo:
+        applicable[unit] = [(occ, f'{unit} green test')]
+        recs.append({'unit': unit, 'test': f'{unit} green test', 'result': 'ok',
+                     'scope': 'test', 'detail': 'x', 'reason': '', 'tag': '',
+                     'occurrence': occ})
+    exdir = d / 'excl'
+    exdir.mkdir()
+    for fn in set(EXCLUSION_FILE.values()):
+        (exdir / fn).write_text('')
+    out = evaluate(recs, allo, exdir, applicable)
+    assert all(s['verdict'] == 'PASS' for s in out.values()), out
+    assert all(s['reasons'] == [] for s in out.values()), out
+
+    # C1: every applicable occurrence must be ok or excluded.
+    applicable = {'unit/type/set': [(1, 'Real test'), (1, 'Skipped test'), (2, 'Skipped test'),
+                                    (1, 'Missing test'), (1, 'Err test')]}
+
+    def rec(test, result, occurrence=1, scope='test', reason='', tag='', detail='x'):
+        return {'unit': 'unit/type/set', 'test': test, 'result': result,
+                'scope': scope, 'detail': detail, 'reason': reason, 'tag': tag,
+                'occurrence': occurrence}
+    recs = [rec('Real test', 'ok'),
+            rec('Skipped test', 'skip', occurrence=1),
+            rec('Err test', 'err', detail='boom')]
+    (exdir / 'set.txt').write_text('')
+    out = evaluate(recs, ['unit/type/set'], exdir, applicable)
+    s = out['unit/type/set']
+    assert s['verdict'] == 'FAIL', s  # err record fails the suite
+    assert s['missing'] == [('Missing test', [1]), ('Skipped test', [2])], s
+    # Excluding the skipped name covers all its occurrences (M5).
+    (exdir / 'set.txt').write_text('Skipped test | streams (missing type) | P1b:streams\n')
+    out = evaluate(recs, ['unit/type/set'], exdir, applicable)
+    s = out['unit/type/set']
+    assert [t for t, _ in s['missing']] == ['Missing test'], s
+    assert s['excluded_occurrences'] == 2 and s['applicable_occurrences'] == 5, s
+    assert s['excluded_pct'] == 40.0, s
+    # An orphan exclusion line fails the suite (M5).
+    (exdir / 'set.txt').write_text('Skipped test | streams (missing type) | P1b:streams\nNo such test | streams | P1b:streams\n')
+    out = evaluate(recs, ['unit/type/set'], exdir, applicable)
+    assert out['unit/type/set']['verdict'] == 'FAIL', out
+    assert out['unit/type/set']['orphan_lines'] == ['No such test'], out
+    # A bug-class reason fails the suite (word boundaries: 'failure' is fine).
+    (exdir / 'set.txt').write_text('Skipped test | copy failed here (bug) | #9\n')
+    out = evaluate(recs, ['unit/type/set'], exdir, applicable)
+    assert len(out['unit/type/set']['bug_lines']) == 1, out
+    (exdir / 'set.txt').write_text('Skipped test | inspect the failure | post-P1:copy\n')
+    out = evaluate(recs, ['unit/type/set'], exdir, applicable)
+    assert out['unit/type/set']['bug_lines'] == [], out
+    # A replication reason outside the 3 replica-side tests fails (C2).
+    (exdir / 'set.txt').write_text('Skipped test | replication stream | post-P1:replication\n')
+    out = evaluate(recs, ['unit/type/set'], exdir, applicable)
+    assert len(out['unit/type/set']['replication_lines']) == 1, out
+    # A Phase 1 scope reason expires and fails the Phase 1 gate (C3).
+    (exdir / 'set.txt').write_text('Skipped test | zset commands (missing type) | P1:zset\n')
+    out = evaluate(recs, ['unit/type/set'], exdir, applicable)
+    s = out['unit/type/set']
+    assert len(s['expires_at_phase1_close']) == 1 and s['verdict'] == 'FAIL', s
     print('self-test ok')
 
 
@@ -233,7 +374,6 @@ def main():
     ap.add_argument('--type', required=False, default=None, choices=('hash', 'set'))
     ap.add_argument('--tcl-out', required=False, default=None)
     ap.add_argument('--exclusions', required=False, default=None)
-    ap.add_argument('--valkey-tree', default=None)
     ap.add_argument('--out', default=None)
     ap.add_argument('--self-test', action='store_true')
     a = ap.parse_args()
@@ -254,41 +394,56 @@ def main():
         if stem.startswith('tcl-convert-') or stem == 'tcl-corrupt-dump':
             default = 'integration/' + stem.removeprefix('tcl-')
         records += pr.parse(raw, default_unit=default)
+    applicable = load_applicable(APPLICABLE)
     suites = TYPE_SUITES[a.type] + SHARED_SUITES
-    by_suite = evaluate(records, suites, excl_dir, a.valkey_tree)
+    by_suite = evaluate(records, suites, excl_dir, applicable)
     by_suite['NOT_COVERED'] = {
         'suites': NOT_COVERED,
-        'note': 'tcl_gate.py does not run unit/scan or the rdb/aof integration suites; '
-                'gate (a) cannot pass for the type until they are covered.',
+        'note': 'overall (a) counts these suites once tcl_gate.py runs them; '
+                'until then they stay INCOMPLETE here.',
     }
+    by_suite['NOT_COVERED'].update(evaluate(records, NOT_COVERED, excl_dir, applicable))
     verdict = 'PASS'
-    if any(s.get('verdict') == 'FAIL' for s in by_suite.values() if isinstance(s, dict) and 'verdict' in s):
+    flat = [s for s in by_suite.values() if isinstance(s, dict) and 'verdict' in s]
+    flat += [s for s in by_suite['NOT_COVERED'].values() if isinstance(s, dict) and 'verdict' in s]
+    if any(s['verdict'] == 'FAIL' for s in flat):
         verdict = 'FAIL'
-    elif any(s.get('verdict') == 'INCOMPLETE' for s in by_suite.values() if isinstance(s, dict) and 'verdict' in s):
+    elif any(s['verdict'] == 'INCOMPLETE' for s in flat):
         verdict = 'INCOMPLETE'
-    # unit/scan and the rdb/aof integration suites are not run by tcl_gate.py,
-    # so gate (a) cannot pass yet even when every run suite is green.
-    out = {'type': a.type, 'suites': by_suite, 'tcl_verdict': 'FAIL',
-           'tcl_note': ('suite verdicts: ' + verdict + '; gate (a) FAILs until unit/scan '
-                        'and the rdb/aof integration suites are covered')}
+    out = {'type': a.type, 'suites': by_suite, 'tcl_verdict': verdict,
+           'tcl_note': 'suite verdicts: ' + verdict}
     lines = [f"# Tcl gate (a): {a.type}", '']
-    for unit in suites:
-        s = by_suite[unit]
+    for unit in suites + NOT_COVERED:
+        s = by_suite[unit] if unit in by_suite else None
+        if s is None:
+            s = by_suite['NOT_COVERED'][unit]
         lines.append(f"## {unit}: {s['verdict']}")
         lines.append(f"- records {s['records']}: pass {s['pass']}, fail {len(s['fail'])}, "
                      f"excluded-skip {s['excluded_skip']}, harness-skip {s['harness_skip']}")
-        lines.append(f"- exclusions {s['exclusion_names']}/{s['suite_size']} "
-                     f"({s['excluded_pct']}%) [{s['suite_size_src']}]")
+        if s['applicable_occurrences']:
+            lines.append(f"- exclusions {s['exclusion_names']} names, "
+                         f"{s['excluded_occurrences']}/{s['applicable_occurrences']} occurrences "
+                         f"({s['excluded_pct']}%)")
+        else:
+            lines.append('- no control applicable list (records-only evaluation)')
         for t, r, det in s['fail'][:10]:
             lines.append(f"- FAIL {r}: {t} ({det})")
+        for t, o in s['missing'][:10]:
+            lines.append(f"- MISSING occurrence(s) {o}: {t}")
         for t in s['fail_stale_excluded']:
             lines.append(f"- FAIL despite exclusion (stale exclusion): {t}")
         for t in s['pass_despite_excluded'][:10]:
             lines.append(f"- passes despite exclusion (drop the line): {t}")
         for t, f, k in s['bug_lines']:
-            lines.append(f"- BUG-EXCLUSION: {t} | {f} | {k}")
+            lines.append(f"- BUG-EXCLUSION (fails gate): {t} | {f} | {k}")
+        for t, f, k in s['replication_lines']:
+            lines.append(f"- REPLICATION-EXCLUSION (fails gate): {t} | {f} | {k}")
         for t, f, k in s['expires_at_phase1_close']:
-            lines.append(f"- expires at Phase 1 close: {t} | {f} | {k}")
+            lines.append(f"- expires at Phase 1 close (fails gate): {t} | {f} | {k}")
+        for t in s['orphan_lines'][:10]:
+            lines.append(f"- ORPHAN exclusion line (fails gate): {t}")
+        if s['extra_ok'] or s['extra_skip']:
+            lines.append(f"- extra run records beyond the applicable list: {s['extra_ok']} ok, {s['extra_skip']} skip")
         if s['reasons']:
             lines.append('- ' + '; '.join(s['reasons']))
         lines.append('')
@@ -300,7 +455,7 @@ def main():
         (o / 'tcl_eval.json').write_text(json.dumps(out, indent=1))
         (o / 'tcl_eval.md').write_text(md)
     print(md)
-    return 1  # gate (a) cannot pass before scan/rdb/aof coverage exists
+    return 0 if verdict == 'PASS' else 1
 
 
 if __name__ == '__main__':
