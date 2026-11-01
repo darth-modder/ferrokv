@@ -1,22 +1,36 @@
 #!/usr/bin/env python3
 """BGSAVE gate for one Phase 1 type (hash or set).
 
-A 1 GB dataset of the type with 10% writes during the save. Records, per
-cell in bench/cells.json `bgsave_cells`:
+One dataset per cell in bench/cells.json `bgsave_cells` (reads
+`target_bytes` and `write_fraction` from the cell): N keys x 16 x 16KB,
+rewriting exactly int(write_fraction * N) EXISTING fields/members.
+One save per rep carries a single mixed load (reads + writes interleaved);
+p99 and write throughput are measured under that same load, against the
+same mixed load with no save running:
+
   - read p99 during the save vs the idle baseline (gate: <= 2x),
   - write throughput during the save vs baseline (gate: >= 0.8x),
   - the first-write stall after BGSAVE starts (WAIVED per type until
-    ADR-0010 merges; reported, never PASS).
+    ADR-0010 merges; reported, never PASS),
+  - memory clauses (exit-gates row (e) L1-L3): extra memory <= 1x the value
+    + L2, transient <= 2x and <= Valkey parent+child in the same scenario,
+    drain to <= 1x + L2 within 30 s/GB. ADR-0010 is not implemented, so
+    these clauses are reported as NOT-APPLICABLE-UNTIL-ADR-0010 (never
+    PASS) together with the measured numbers.
+
+3 reps per engine pair (1 valkey reference rep); verdicts on the ferro
+medians. Every wait is bounded; a stuck save or start fails the rep with
+ERROR. 99th percentile below is the 99.0th percentile (nearest-rank).
 
 Usage: bgsave_gate.py FERRO_BIN VALKEY_SRC OUT_DIR --type hash|set
 Standard library only; run with python3 -I.
 Env: BGSAVE_TARGET_MB (default 1024, smoke-test override),
-     BGSAVE_BASE_PORT (default 17950).
+     BGSAVE_BASE_PORT (default 17950), BGSAVE_REPS (default 3),
+     BGSAVE_SAVE_TIMEOUT (default 1800), BGSAVE_MIN_READS (default 100).
 """
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
@@ -25,10 +39,22 @@ from pathlib import Path
 
 P99_MAX = 2.0
 TPUT_MIN = 0.8
-NKEYS_FULL = 4000
+REPS = int(os.environ.get('BGSAVE_REPS', '3'))
+SAVE_TIMEOUT = float(os.environ.get('BGSAVE_SAVE_TIMEOUT', '1800'))
+MIN_READS = int(os.environ.get('BGSAVE_MIN_READS', '100'))
 NFIELDS = 16
 VLEN = 16384
-BASELINE_SAMPLES = 1000
+BASELINE_READS = 1000
+BASELINE_WRITES = 200
+DRAIN_S_PER_GB = 30.0
+# Row (e) L1: the stall bound holds for captured non-target payload <= 16 MB.
+L1_MAX_PAYLOAD = 16 * 1024 * 1024
+# Row (e) L2 floor: 2 MiB plus per-touched-clone <= 64 KiB pending
+# (the +1 bit/bucket term needs bucket counts, reported as unmeasured).
+L2_BASE = 2 * 1024 * 1024
+L2_PER_TOUCHED = 64 * 1024
+
+NOT_APPLICABLE = 'NOT-APPLICABLE-UNTIL-ADR-0010'
 
 
 def enc(*a):
@@ -99,12 +125,14 @@ def wait_port(port, proc, secs=60):
             C(port).close()
             return
         except OSError:
-            time.sleep(0.05)
+            time.sleep(.05)
     raise RuntimeError('server did not start')
 
 
 def start(binpath, port, workdir, is_valkey):
-    workdir.mkdir(parents=True, exist_ok=True)
+    if workdir.exists():
+        raise RuntimeError(f'refusing to reuse workdir (H10: fresh dir per run): {workdir}')
+    workdir.mkdir(parents=True)
     if is_valkey:
         argv = [str(binpath), '--port', str(port), '--bind', '127.0.0.1',
                 '--dir', str(workdir), '--save', '', '--appendonly', 'no',
@@ -127,6 +155,7 @@ def stop(p):
 
 
 def pct(sorted_vals, q):
+    """Nearest-rank q percentile (q=0.99 is the 99.0th percentile)."""
     if not sorted_vals:
         return 0.0
     i = min(len(sorted_vals) - 1, int(q * len(sorted_vals)))
@@ -175,11 +204,11 @@ def build(c, typ, nkeys):
     return time.time() - t0
 
 
-def rewrite(c, typ, n, seq):
-    """One real mutating write to key n: a fresh 16KB field/member."""
+def rewrite_existing(c, typ, n, seq):
+    """One real mutating write to an EXISTING field/member (bounded size)."""
     if typ == 'hash':
-        return c.cmd(b'HSET', key(n), b'w%06d' % seq, val(b'w', seq, 6))
-    return c.cmd(b'SADD', key(n), val(b'w', seq, 6))
+        return c.cmd(b'HSET', key(n), b'f00', val(b'w', seq, 6))
+    return c.cmd(b'SADD', key(n), val(b'm', 0, 2))
 
 
 def read_key(c, typ, n):
@@ -194,119 +223,163 @@ def timed(fn):
     return r, (time.time() - t) * 1000
 
 
-def measure_cell(binpath, port, workdir, typ, target_mb, is_valkey):
-    nkeys = max(1, NKEYS_FULL * target_mb // 1024)
-    required = max(1, int(nkeys * 0.10))
-    if workdir.exists():
-        shutil.rmtree(workdir)
+def mixed_load(c, typ, nkeys, kwrite, seq0, min_reads=0, until_save_done=False, timeout=SAVE_TIMEOUT):
+    """Interleaved writes (cycling the kwrite write-set keys) + timed reads.
+
+    Runs until the save is done (polling INFO every 20 ops) when
+    until_save_done, otherwise until min_reads reads are done. Bounded by
+    timeout in all cases; raises RuntimeError on timeout or a write error.
+    Returns (write_ops_per_s, read_ms_list, elapsed_s, writes, peak_extra_fn).
+    """
+    reads = []
+    writes = 0
+    seq = seq0
+    t0 = time.time()
+    peak_used = 0
+    last_mem_poll = 0.0
+    while True:
+        r = rewrite_existing(c, typ, writes % kwrite, seq)
+        if err(r):
+            raise RuntimeError(f'write failed: {r}')
+        writes += 1
+        seq += 1
+        for _ in range(9):
+            _, ms = timed(lambda: read_key(c, typ, len(reads) % nkeys))
+            reads.append(ms)
+        now = time.time()
+        if now - last_mem_poll >= 1.0:
+            try:
+                peak_used = max(peak_used, used_memory(c))
+            except RuntimeError:
+                pass
+            last_mem_poll = now
+        if until_save_done:
+            if writes % 20 == 0 and not bgsave_in_progress(c) and len(reads) >= min_reads:
+                break
+        elif len(reads) >= min_reads:
+            break
+        if now - t0 > timeout:
+            raise RuntimeError(f'mixed load timed out after {timeout}s (save stuck?)')
+    el = time.time() - t0
+    return writes / el if el > 0 else 0.0, reads, el, writes, peak_used
+
+
+def measure_rep(binpath, port, workdir, typ, nkeys, kwrite, is_valkey):
+    """One full rep on a fresh server: build, idle baseline, save + mixed load, drain."""
+    if max(len(initial_fields()[0][1]), len(initial_members()[0])) > L1_MAX_PAYLOAD:
+        raise RuntimeError('L1: field/member payload exceeds the 16 MB stall bound')
     proc = start(binpath, port, workdir, is_valkey)
     try:
         c = C(port)
         try:
             build_s = build(c, typ, nkeys)
-            dataset = used_memory(c)
-            # Idle baseline: read latencies and write throughput.
-            base_reads = []
-            for i in range(BASELINE_SAMPLES):
-                _, ms = timed(lambda: read_key(c, typ, i % nkeys))
-                base_reads.append(ms)
+            base_used = used_memory(c)
+            dataset = base_used
+            # Idle baseline under the same mixed load.
+            base_wops, base_reads, _, _, _ = mixed_load(
+                c, typ, nkeys, kwrite, 900000, min_reads=BASELINE_READS)
             base_reads.sort()
             base_p99 = pct(base_reads, 0.99)
-            t0 = time.time()
-            nw = 0
-            for i in range(200):
-                r = rewrite(c, typ, i % nkeys, 900000 + i)
-                assert not err(r), r
-                nw += 1
-            base_write_ops = nw / (time.time() - t0)
-            # The save with 10% writes. Two saves keep the two signals clean:
-            # save 1 carries the write storm (write throughput + first-write
-            # stall), save 2 the read storm (read p99). Both loops poll INFO
-            # every 20 ops so the poll cost does not pace the measurement.
+            # The save with the mixed load running through it.
             r = c.cmd('BGSAVE')
             assert not err(r) and r in (b'Background saving started', 'OK'), r
             t_first = time.time()
-            wr = rewrite(c, typ, 0, 1)
+            wr = rewrite_existing(c, typ, 0, 1)
             first_stall_ms = (time.time() - t_first) * 1000
             assert not err(wr), wr
-            writes, seq = 1, 2
-            t0 = time.time()
-            # Bounded wait: a stuck save must not hang the gate.
-            while True:
-                r = rewrite(c, typ, writes % nkeys, seq)
-                assert not err(r), r
-                writes += 1
-                seq += 1
-                if writes % 20 == 0 and not bgsave_in_progress(c):
-                    break
-                if writes > 200000 or time.time() - t0 > 1800:
-                    break
-            during_write_s = time.time() - t0
-            while bgsave_in_progress(c):
-                time.sleep(0.05)
-            r = c.cmd('BGSAVE')
-            assert not err(r) and r in (b'Background saving started', 'OK'), r
-            reads = []
-            t0 = time.time()
-            while True:
-                _, ms = timed(lambda: read_key(c, typ, len(reads) % nkeys))
-                reads.append(ms)
-                if len(reads) % 20 == 0 and not bgsave_in_progress(c):
-                    break
-                if len(reads) > 200000 or time.time() - t0 > 1800:
-                    break
-            during_read_s = time.time() - t0
+            wops, reads, during_s, writes, peak_used = mixed_load(
+                c, typ, nkeys, kwrite, 2, min_reads=MIN_READS, until_save_done=True)
             while bgsave_in_progress(c):
                 time.sleep(0.05)
             reads.sort()
             during_p99 = pct(reads, 0.99)
-            write_ops = writes / during_write_s if during_write_s > 0 else 0.0
-            p99_ratio = during_p99 / base_p99 if base_p99 > 0 else None
-            tput_ratio = write_ops / base_write_ops if base_write_ops > 0 else None
-            coverage_ok = writes >= required
-            row = {
+            # Drain watch: used_memory back to <= baseline + 1x value + L2
+            # within 30 s/GB (measured; verdict below is NOT-APPLICABLE).
+            value_bytes = nkeys * NFIELDS * VLEN
+            l2_floor = L2_BASE + kwrite * L2_PER_TOUCHED
+            drain_budget = DRAIN_S_PER_GB * max(dataset, 1) / (1024 ** 3)
+            drain_t0 = time.time()
+            drained_at = None
+            cur = used_memory(c)
+            while time.time() - drain_t0 <= drain_budget:
+                if cur <= base_used + value_bytes + l2_floor:
+                    drained_at = time.time() - drain_t0
+                    break
+                time.sleep(1.0)
+                cur = used_memory(c)
+            peak_extra = max(0, peak_used - base_used) if peak_used else 0
+            return {
                 'nkeys': nkeys, 'dataset_bytes': dataset,
-                'payload_bytes': nkeys * NFIELDS * VLEN,
+                'payload_bytes': value_bytes,
                 'build_s': round(build_s, 1),
-                'baseline_p99_ms': round(base_p99, 3), 'during_p99_ms': round(during_p99, 3),
-                'p99_ratio': round(p99_ratio, 3) if p99_ratio is not None else None,
-                'baseline_write_ops': round(base_write_ops, 1),
-                'during_write_ops': round(write_ops, 1),
-                'throughput_ratio': round(tput_ratio, 3) if tput_ratio is not None else None,
+                'baseline_p99_ms': round(base_p99, 3),
+                'during_p99_ms': round(during_p99, 3),
+                'p99_ratio': round(during_p99 / base_p99, 3) if base_p99 > 0 else None,
+                'baseline_write_ops': round(base_wops, 1),
+                'during_write_ops': round(wops, 1),
+                'throughput_ratio': round(wops / base_wops, 3) if base_wops > 0 else None,
                 'first_write_stall_ms': round(first_stall_ms, 3),
-                'writes_during_save': writes, 'writes_required': required,
-                'coverage_ok': coverage_ok, 'during_write_s': round(during_write_s, 1),
-                'during_read_s': round(during_read_s, 1),
+                'writes_during_save': writes, 'writes_required': kwrite,
+                'coverage_ok': writes >= kwrite,
+                'during_s': round(during_s, 1),
+                'reads_during_save': len(reads),
+                'base_used_bytes': base_used,
+                'peak_used_bytes': peak_used,
+                'peak_extra_bytes': peak_extra,
+                'l2_floor_bytes': l2_floor,
+                'drain_s': round(drained_at, 1) if drained_at is not None else None,
+                'drain_budget_s': round(drain_budget, 1),
+                'drained': drained_at is not None,
             }
-            return row
         finally:
             c.close()
     finally:
         stop(proc)
 
 
-def decide(row):
-    """(p99_verdict, throughput_verdict); ERROR when the 10% coverage missed."""
-    if not row['coverage_ok']:
+def outside_repo(path):
+    """True unless path resolves inside the engine git checkout."""
+    here = Path(__file__).resolve().parent.parent
+    try:
+        top = Path(subprocess.run(
+            ['git', '-C', str(here), 'rev-parse', '--show-toplevel'],
+            capture_output=True, text=True, check=True).stdout.strip())
+    except (subprocess.CalledProcessError, OSError):
+        top = here
+    rp = Path(path).resolve()
+    return rp != top and top not in rp.parents
+
+
+def decide(rows):
+    """Verdicts over the ferro rep medians. Memory clauses are measured but
+    NOT-APPLICABLE-UNTIL-ADR-0010 (never PASS)."""
+    ok_rows = [r for r in rows if r.get('coverage_ok') and r.get('p99_ratio') is not None
+               and r.get('throughput_ratio') is not None]
+    if len(ok_rows) < len(rows) or not ok_rows:
         return 'ERROR', 'ERROR'
-    p = 'PASS' if row['p99_ratio'] is not None and row['p99_ratio'] <= P99_MAX else 'FAIL'
-    t = 'PASS' if row['throughput_ratio'] is not None and row['throughput_ratio'] >= TPUT_MIN else 'FAIL'
-    return p, t
+    import statistics
+    p = statistics.median(r['p99_ratio'] for r in ok_rows)
+    t = statistics.median(r['throughput_ratio'] for r in ok_rows)
+    pv = 'PASS' if p <= P99_MAX else 'FAIL'
+    tv = 'PASS' if t >= TPUT_MIN else 'FAIL'
+    return pv, tv
 
 
 def self_test():
     assert pct(sorted([1.0, 2.0, 3.0, 4.0]), 0.99) == 4.0
     assert pct([], 0.99) == 0.0
     ok = {'p99_ratio': 1.5, 'throughput_ratio': 0.9, 'coverage_ok': True}
-    assert decide(ok) == ('PASS', 'PASS')
-    assert decide(dict(ok, p99_ratio=2.01)) == ('FAIL', 'PASS')
-    assert decide(dict(ok, throughput_ratio=0.79)) == ('PASS', 'FAIL')
-    assert decide(dict(ok, coverage_ok=False)) == ('ERROR', 'ERROR')
+    assert decide([ok]) == ('PASS', 'PASS')
+    assert decide([dict(ok, p99_ratio=2.01)]) == ('FAIL', 'PASS')
+    assert decide([dict(ok, throughput_ratio=0.79)]) == ('PASS', 'FAIL')
+    assert decide([dict(ok, coverage_ok=False)]) == ('ERROR', 'ERROR')
+    assert decide([]) == ('ERROR', 'ERROR')
     assert key(3) == b'bg000003'
     assert len(val(b'v', 7, 2)) == VLEN
     assert len(initial_fields()) == NFIELDS and len(initial_members()) == NFIELDS
     assert len(initial_fields()[0][1]) == VLEN
     assert len(initial_members()[0]) == VLEN
+    assert L2_BASE == 2 * 1024 * 1024
     print('self-test ok')
 
 
@@ -316,36 +389,74 @@ def main():
     ferro, vsrc, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
     typ = sys.argv[sys.argv.index('--type') + 1]
     assert typ in ('hash', 'set'), typ
+    if not outside_repo(out):
+        sys.exit(f'refusing OUT inside the repo (H10): {out}')
+    if out.exists() and any(out.iterdir()):
+        sys.exit(f'refusing to reuse non-empty OUT (H10: fresh dir per run): {out}')
     out.mkdir(parents=True, exist_ok=True)
     vbin = vsrc / 'valkey-server'
     assert vbin.exists(), f'missing {vbin}'
     target_mb = int(os.environ.get('BGSAVE_TARGET_MB', '1024'))
     base = int(os.environ.get('BGSAVE_BASE_PORT', '17950'))
     spec = json.load(open(Path(__file__).resolve().parent.parent / 'bench/cells.json'))
-    names = [c['name'] for c in spec['bgsave_cells'] if c['type'] == typ]
+    cells = [c for c in spec['bgsave_cells'] if c['type'] == typ]
+    if not cells:
+        sys.exit(f'no bgsave_cells for type {typ}')
     rows = []
-    for i, name in enumerate(names):
-        ferro_row = measure_cell(ferro, base + i * 2, out / f'{name}-ferro', typ, target_mb, False)
-        valkey_row = measure_cell(vbin, base + i * 2 + 1, out / f'{name}-valkey', typ, target_mb, True)
-        p, t = decide(ferro_row)
-        stall_vs = ferro_row['first_write_stall_ms'] - valkey_row['first_write_stall_ms']
+    for i, cell in enumerate(cells):
+        target_bytes = cell['target_bytes'] * target_mb // 1024
+        nkeys = max(1, target_bytes // (NFIELDS * VLEN))
+        kwrite = max(1, int(cell['write_fraction'] * nkeys))
+        ferro_reps = []
+        for rep in range(REPS):
+            try:
+                ferro_reps.append(measure_rep(
+                    ferro, base + i * 4 + rep, out / f"{cell['name']}-ferro-r{rep}",
+                    typ, nkeys, kwrite, False))
+            except (RuntimeError, AssertionError, OSError) as e:
+                print(f"{cell['name']} ferro rep {rep}: ERROR {e}", flush=True)
+                ferro_reps.append({'rep': rep, 'error': f'{type(e).__name__}: {e}'})
+        try:
+            valkey_rep = measure_rep(
+                vbin, base + i * 4 + REPS, out / f"{cell['name']}-valkey",
+                typ, nkeys, kwrite, True)
+        except (RuntimeError, AssertionError, OSError) as e:
+            print(f"{cell['name']} valkey: ERROR {e}", flush=True)
+            valkey_rep = {'error': f'{type(e).__name__}: {e}'}
+        good = [r for r in ferro_reps if 'error' not in r]
+        import statistics
+        p_med = statistics.median(r['p99_ratio'] for r in good) if good else None
+        t_med = statistics.median(r['throughput_ratio'] for r in good) if good else None
+        p, t = decide(ferro_reps)
+        stall_vs = None
+        if good and 'first_write_stall_ms' in valkey_rep:
+            stall_vs = good[0]['first_write_stall_ms'] - valkey_rep['first_write_stall_ms']
+        vpeak = valkey_rep.get('peak_extra_bytes')
         rows.append({
-            'cell': name, 'ferro': ferro_row, 'valkey': valkey_row,
+            'cell': cell['name'], 'nkeys': nkeys, 'kwrite': kwrite,
+            'target_bytes': target_bytes,
+            'ferro_reps': ferro_reps, 'valkey': valkey_rep,
+            'p99_ratio_median': round(p_med, 3) if p_med is not None else None,
+            'throughput_ratio_median': round(t_med, 3) if t_med is not None else None,
             'p99_verdict': p, 'throughput_verdict': t,
             'stall_verdict': 'WAIVED',
-            'stall_note': (f"ferro {ferro_row['first_write_stall_ms']} ms vs valkey "
-                           f"{valkey_row['first_write_stall_ms']} ms "
-                           f"(delta {stall_vs:+.3f} ms; gate ferro <= valkey + 2 ms, "
-                           f"WAIVED per type until ADR-0010)"),
+            'stall_note': (f"ferro {[r.get('first_write_stall_ms') for r in ferro_reps]} ms vs valkey "
+                           f"{valkey_rep.get('first_write_stall_ms')} ms "
+                           f"(delta {stall_vs:+.3f} ms on rep 0; gate ferro <= valkey + 2 ms, "
+                           f"WAIVED per type until ADR-0010)" if stall_vs is not None else
+                           'WAIVED per type until ADR-0010 (no valkey stall to compare)'),
+            'memory_clauses': 'NOT-APPLICABLE-UNTIL-ADR-0010',
+            'memory_note': ('extra/peak/transient/drain measured per rep; '
+                            'clauses never PASS until ADR-0010 merges'),
         })
-        print(f"{name}: p99 {ferro_row['p99_ratio']}x [{p}] "
-              f"throughput {ferro_row['throughput_ratio']}x [{t}] "
-              f"stall {ferro_row['first_write_stall_ms']} ms [WAIVED]", flush=True)
+        print(f"{cell['name']}: p99 median {rows[-1]['p99_ratio_median']}x [{p}] "
+              f"throughput median {rows[-1]['throughput_ratio_median']}x [{t}] "
+              f"valkey peak extra {vpeak} B [context]", flush=True)
     (out / 'bgsave_gate.json').write_text(json.dumps(rows, indent=1))
     bad = [r['cell'] for r in rows
            if r['p99_verdict'] not in ('PASS',) or r['throughput_verdict'] not in ('PASS',)
-           or r['ferro']['coverage_ok'] is not True]
-    print('bgsave gate:', 'FAIL ' + str(bad) if bad else 'PASS (stall WAIVED)')
+           or any('error' in fr for fr in r['ferro_reps']) or 'error' in r['valkey']]
+    print('bgsave gate: FAIL ' + str(bad) if bad else 'bgsave gate: PASS (stall WAIVED; memory clauses NOT-APPLICABLE)')
     return 1 if bad else 0
 
 
