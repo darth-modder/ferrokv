@@ -84,7 +84,8 @@ log "hash_rdb exit $rc"; record "hash-rdb" "$rc"
 
 # 4. Extras on 1a AND main: pause, introspection, introspection-2, multi, scripting.
 run_suite() {
-  local bin="$1" tag="$2" port="$3" rundir="$GATE/ext-$tag-run"
+  local bin="$1" tag="$2" port="$3"
+  local rundir="$GATE/ext-$tag-run"
   mkdir -p "$rundir"
   "$bin" --port "$port" --enable-debug-command yes --dir "$rundir" > "$rundir/server.log" 2>&1 &
   local pid=$!
