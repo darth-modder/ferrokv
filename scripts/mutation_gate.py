@@ -24,19 +24,21 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 
+# -f takes globs (a slash-containing glob matches the entire path), so the
+# scope entries are plain relative paths, not regexes.
 GROUPS = [
     ('keyspace-set',
-     [r'crates/keyspace/src/set\.rs$'],
+     ['crates/keyspace/src/set.rs'],
      ['--release', '-p', 'keyspace', '--lib'],
      '1/6'),
     ('server-set_cmds',
-     [r'crates/server/src/set_cmds\.rs$'],
+     ['crates/server/src/set_cmds.rs'],
      ['--release', '-p', 'server', '--bin', 'server'],
      '1/6'),
     ('encodings-structs',
-     [r'crates/encodings/src/listpack\.rs$',
-      r'crates/encodings/src/hashtable\.rs$',
-      r'crates/encodings/src/entry\.rs$'],
+     ['crates/encodings/src/listpack.rs',
+      'crates/encodings/src/hashtable.rs',
+      'crates/encodings/src/entry.rs'],
      ['--release', '-p', 'encodings', '-p', 'encodings-oracle',
       '-E', 'not test(fuzz_one_million_ops) & not test(huge_entry)'],
      '1/12'),
