@@ -57,11 +57,15 @@ SUMMARY_SIZES = {
 TCL_FILE = {
     'unit/type/hash': 'tests/unit/type/hash.tcl',
     'unit/hashexpire': 'tests/unit/hashexpire.tcl',
-    'unit/type/set': 'tests/unit/type/set.tcl',
+    'unit/type/set': 'tests/unit/set.tcl',
     'unit/keyspace': 'tests/unit/keyspace.tcl',
     'unit/expire': 'tests/unit/expire.tcl',
     'unit/dump': 'tests/unit/dump.tcl',
     'unit/scan': 'tests/unit/scan.tcl',
+    'integration/convert-ziplist-hash-on-load':
+        'tests/integration/convert-ziplist-hash-on-load.tcl',
+    'integration/convert-zipmap-hash-on-load':
+        'tests/integration/convert-zipmap-hash-on-load.tcl',
 }
 BUG_WORDS = re.compile(
     r'bug|wrong|crash|incorrect|broken|fail|diverge|regress|panic|corrupt|leak|hang|assert',
