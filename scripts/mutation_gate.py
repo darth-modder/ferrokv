@@ -48,17 +48,36 @@ SUMMARY_TESTED = re.compile(r'(\d+)\s+mutants?\s+tested')
 SUMMARY_PART = re.compile(r'(\d+)\s+(caught|missed|unviable|timeout|skipped)\b')
 
 
+def run_baseline(gdir, test_args):
+    """Run the unmutated baseline directly (up to 2 attempts: a twice-failing
+    baseline is a real ERROR, a once-failing one may be load flake)."""
+    cmd = ['cargo', 'nextest', 'run'] + test_args
+    for attempt in (1, 2):
+        print('+ [baseline try %d] %s' % (attempt, ' '.join(cmd)), flush=True)
+        p = subprocess.run(cmd, cwd=str(REPO), stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True)
+        (gdir / f'baseline-attempt{attempt}.log').write_text(p.stdout)
+        print(p.stdout[-800:])
+        if p.returncode == 0:
+            return True
+    return False
+
+
 def run_group(out, name, patterns, test_args, shard):
     """Run one cargo-mutants group; returns (summary_dict, raw_stdout)."""
     gdir = out / name
     gdir.mkdir(parents=True, exist_ok=True)
+    # Baseline first, by hand: a twice-failing baseline is a real ERROR.
+    # cargo-mutants then runs with --baseline skip (its own baseline would
+    # abort the whole group on any load flake).
+    if not run_baseline(gdir, test_args):
+        return {'error': 'baseline failed twice (see baseline-attempt*.log)'}, ''
     # --in-place: mutate in the worktree (a fresh pc-run copy per gate run)
     # so tests that need the untracked reference/ symlink keep working; the
     # default scratch copy lacks it and the baseline fails. The tree must be
     # clean (checked below) so every mutation is restored on completion.
-    # Note: --in-place forbids -j/--jobs, so build parallelism is left to
-    # cargo-mutants' own jobserver.
     cmd = (['cargo', 'mutants', '--test-tool', 'nextest', '--in-place',
+            '--baseline', 'skip',
             '--shard', shard, '--sharding', 'round-robin',
             '--timeout', os.environ.get('MUT_TIMEOUT', '1200')]
            + [a for pat in patterns for a in ('-f', pat)]
