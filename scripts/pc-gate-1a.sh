@@ -31,24 +31,35 @@ fi
 
 cd "$SRC"
 
-# 1. check.sh remainder (the full gate's first stages are green in
+# 1. check.sh remainder (lines 68-92: the full gate's first stages are green in
 #    step0-1a-pclogs/check-sh3.log on fix1 code; this completes it verbatim).
-#    The eval runs in a subshell with check.sh's own `set -euo pipefail`, so
-#    the first failure aborts the tail exactly like check.sh itself (an earlier
-#    revision masked a miri failure here by evaluating without errexit).
-if stage_done check-tail; then
-  log "check-tail already recorded, skipping"
-else
-( set -euo pipefail
-  step() { echo; echo "=== $* ==="; }
-  MIRI_TIMEOUT="${MIRI_TIMEOUT:-3600}"
-  MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
-  eval "$(sed -n '68,$p' scripts/check.sh)" >> "$GATE/check-tail.log" 2>&1
-)
-rc=$?
-log "check.sh remainder exit $rc"
-record "check-tail" "$rc"
-fi
+#    Split into per-step resumable stages (the PC reboots every few hours and a
+#    monolithic check-tail never survives): each stage runs the exact check.sh
+#    commands for its step, with the same MIRI_TIMEOUT/MIRIFLAGS defaults.
+ck_run() { # ck_run <stage> <cmd...>: run check.sh-equivalent step, resumable
+  local stage="$1"; shift
+  if stage_done "$stage"; then
+    log "$stage already recorded, skipping"
+  else
+  ( set -euo pipefail
+    MIRI_TIMEOUT="${MIRI_TIMEOUT:-3600}"
+    MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
+    export MIRI_TIMEOUT MIRIFLAGS
+    "$@" >> "$GATE/$stage.log" 2>&1
+  )
+  rc=$?
+  log "$stage exit $rc"
+  record "$stage" "$rc"
+  fi
+}
+ck_run ck-miri-keyspace bash -c 'echo; echo "=== miri (keyspace) ==="; MIRIFLAGS="$MIRIFLAGS" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace'
+ck_run ck-miri-snap-lib bash -c 'echo; echo "=== miri (keyspace, snapshot-thread --lib) ==="; MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread --lib'
+ck_run ck-miri-snap-properties bash -c 'echo; echo "=== miri (keyspace, snapshot-thread --test properties) ==="; MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread --test properties'
+ck_run ck-miri-snap-stream bash -c 'echo; echo "=== miri (keyspace, snapshot-thread --test snapshot_stream) ==="; MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread --test snapshot_stream'
+ck_run ck-miri-snap-doc bash -c 'echo; echo "=== miri (keyspace, snapshot-thread --doc) ==="; MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread --doc'
+ck_run ck-miri-two-thread bash -c 'echo; echo "=== miri (keyspace, snapshot-thread two-thread tests, 64 seeds) ==="; MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread'
+ck_run ck-loom bash -c 'echo; echo "=== loom (green run and every RED must fail) ==="; scripts/loom.sh'
+ck_run ck-miri-encodings bash -c 'echo; echo "=== miri (encodings unit tests) ==="; MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p encodings --lib'
 
 # 1b. Rerun of the single failed miri invocation (snapshot-thread two-thread,
 #    64 seeds; seed 56 failed once under load in the run above; keyspace is
