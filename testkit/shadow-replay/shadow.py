@@ -84,6 +84,31 @@ def keep(cmd):
         return False
     if verb == b"DEBUG" and (len(cmd) < 2 or cmd[1].upper() not in DEBUG_ALLOW):
         return False
+    # M5: RESTORE is deterministic only with TTL 0 and without
+    # ABSTTL/IDLETIME/FREQ (absolute stamps / lazy policies).
+    if verb == b"RESTORE":
+        upper = [p.upper() if isinstance(p, bytes) else p for p in cmd]
+        if any(o in upper for o in (b"ABSTTL", b"IDLETIME", b"FREQ")):
+            return False
+        try:
+            if int(cmd[2]) != 0:
+                return False
+        except (ValueError, IndexError):
+            return False
+    # M5: CONFIG GET only reads; CONFIG SET is limited to options with no
+    # observable replay effect (hz timing source, keyspace notifications,
+    # lazyfree policy). Anything else could silently diverge the two sides.
+    if verb == b"CONFIG" and len(cmd) > 1 and cmd[1].upper() == b"SET":
+        opt = cmd[2].lower() if len(cmd) > 2 and isinstance(cmd[2], bytes) else None
+        if len(cmd) != 4 or opt not in (
+            b"hz", b"notify-keyspace-events", b"lazyfree-lazy-expire",
+        ):
+            return False
+    # M5: FUNCTION LIST/FLUSH only; LOAD/DELETE/RESTORE change script state.
+    if verb == b"FUNCTION" and (
+        len(cmd) < 2 or cmd[1].upper() not in (b"LIST", b"FLUSH")
+    ):
+        return False
     if verb == b"CLIENT" and len(cmd) > 1 and cmd[1].upper() in DROP_CLIENT_SUBS:
         return False
     if verb == b"CLIENT" and len(cmd) > 2 and cmd[1].upper() == b"PAUSE":
@@ -96,6 +121,10 @@ def keep(cmd):
         return False
     if verb == b"INFO" and len(cmd) == 1:
         # Bare INFO includes the volatile server section (truncated form).
+        return False
+    if verb == b"INFO" and len(cmd) > 1 and cmd[1].upper() == b"STATS":
+        # L-4: INFO stats carries timing-derived fields; compared raw in the
+        # stream it can flake (the snapshot path normalises it instead).
         return False
     return True
 
@@ -382,7 +411,8 @@ def run_pause_case(binary, port, rundir, outdir):
 
     Steps are (tag, cmd, kind, reply) with kind "immediate" or "postponed";
     postponed steps carry the reply that arrived after UNPAUSE. The H2
-    subcommand loops run first, then the M1 dirty-transaction case.
+    subcommand loops run first, then the M1 dirty-transaction case, then the
+    H-2 watch-dirty (dirty_cas) case.
     """
     proc = start_server(binary, port, rundir)
     try:
@@ -416,6 +446,16 @@ def run_pause_case(binary, port, rundir, outdir):
         c2.call([b"CLIENT", b"PAUSE", b"5000", b"WRITE"])
         kind, reply = try_exec()
         steps.append(("pause-m1", [b"EXEC"], kind, reply))
+        # H-2 delta #2 (dirty_cas): a CAS-dirty transaction drops the queued
+        # write, so EXEC is not postponed by it (null array immediately);
+        # main accumulates the WRITE and postpones.
+        c1.call([b"WATCH", b"pk2"])
+        c2.call([b"SET", b"pk2", b"v"])
+        c1.call([b"MULTI"])
+        c1.call([b"SET", b"x", b"v"])
+        c2.call([b"CLIENT", b"PAUSE", b"5000", b"WRITE"])
+        kind, reply = try_exec()
+        steps.append(("pause-watch-dirty", [b"EXEC"], kind, reply))
         c1.close()
         c2.close()
         Path(outdir).mkdir(parents=True, exist_ok=True)
@@ -497,6 +537,7 @@ def run_aof_case(binary, port, rundir, outdir):
 DELTAS_DECLARED = [
     "delta-1 (H2): MULTI + FUNCTION write subcommand (FLUSH/LOAD/DELETE/RESTORE) + EXEC under CLIENT PAUSE WRITE is postponed; main runs it immediately.",
     "delta-2 (M1): MULTI + write + queue-time error + EXEC under CLIENT PAUSE WRITE fails fast with EXECABORT; main postpones on the uncleared flags.",
+    "delta-2 (H-2): MULTI + write queued while CAS-dirty (WATCH touched) + EXEC under CLIENT PAUSE WRITE runs immediately with a null array; main postpones on the accumulated WRITE.",
 ]
 
 
@@ -539,8 +580,8 @@ def compare_pause(a_steps, b_steps):
     """Pause transcripts: kinds may differ only as the declared deltas.
 
     a_steps = main, b_steps = test. Returns (diffs, delta_records).
-    Expected: H2 steps main=immediate/test=postponed; M1 step
-    main=postponed/test=immediate. Anything else is unexpected.
+    Expected: H2 steps main=immediate/test=postponed; M1 and watch-dirty
+    steps main=postponed/test=immediate. Anything else is unexpected.
     """
     diffs, records = [], []
     if len(a_steps) != len(b_steps):
@@ -555,14 +596,21 @@ def compare_pause(a_steps, b_steps):
             if xa != xb:
                 diffs.append(f"pause step {i} {ta} {ca}: {xa[:160]!r} != {xb[:160]!r}")
             continue
-        want = ("immediate", "postponed") if ta == "pause-h2" else ("postponed", "immediate")
+        want = ("postponed", "immediate") if ta in ("pause-m1", "pause-watch-dirty") else ("immediate", "postponed")
         if (ka, kb) != want:
             diffs.append(f"pause step {i} {ta}: unexpected kinds {ka} vs {kb}")
             continue
-        delta = "delta-1 (H2)" if ta == "pause-h2" else "delta-2 (M1)"
+        if ta == "pause-h2":
+            delta = "delta-1 (H2)"
+        elif ta == "pause-m1":
+            delta = "delta-2 (M1)"
+        else:
+            delta = "delta-2 (H-2 dirty_cas)"
         records.append(f"{delta} at pause step {i} {ta} {ca}: main[{ka}]={xa[:120]!r} test[{kb}]={xb[:120]!r}")
         if rb is None or (kb == "postponed" and rb is None):
             diffs.append(f"pause step {i} {ta}: missing test reply after unpause")
+        elif xa != xb:
+            diffs.append(f"pause step {i} {ta}: delta replies differ: {xa[:160]!r} != {xb[:160]!r}")
     return diffs, records
 
 
