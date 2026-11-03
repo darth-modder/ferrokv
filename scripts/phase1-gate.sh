@@ -448,6 +448,12 @@ EOF
     VERD[f]=FAIL
     NOTE[f]="mutation $F_EVAL (floor $MUT_FLOOR, min $MUT_MIN); miri enc=$MIRI_ENC keyspace=$MIRI_KS loom=$LOOM_RC; see sections/mutation-eval.txt"
   fi
+  # H1: (f) can never PASS until the N7 scope ruling lands (P1-G2):
+  # cap the verdict below PASS, mirroring the (e) cap above.
+  if [[ "${VERD[f]}" == PASS ]]; then
+    VERD[f]=FAIL
+    NOTE[f]="${NOTE[f]}; pre-N7 scope (P1-G2 pending)"
+  fi
 fi
 
 # --- report ---
