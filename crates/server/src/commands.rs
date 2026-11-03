@@ -3,6 +3,24 @@
 use super::config::{NOTIFY_GENERIC, NOTIFY_NEW, NOTIFY_STRING};
 use super::*;
 
+/// ADR §2.1 `current`: the client whose command is executing at the top level
+/// (the caller for script inner calls; `client` itself in 1a). 1a carries a
+/// Copy of exactly the `current`-sourced state `call` reads (db.c:104-110);
+/// the `&mut Client` half of the split arrives in 1b-ii with the script
+/// client.
+#[derive(Clone, Copy)]
+struct Current {
+    no_touch: bool,
+}
+
+impl Current {
+    fn of(client: &Client) -> Self {
+        Self {
+            no_touch: client.blocking.no_touch,
+        }
+    }
+}
+
 // port of valkey-9.1.2 object.c:objectComputeSize (strings)
 fn object_compute_size(layout: &keyspace::ObjectLayout) -> usize {
     let mut size = jemalloc_size_class(layout.object_size);
@@ -848,22 +866,23 @@ impl Server {
             }
             return simple(b"QUEUED");
         }
-        // port of valkey-9.1.2 server.c:call
-        self.call(client, info, args)
+        // port of valkey-9.1.2 server.c:call (M6): ADR §2.1 `call(current,
+        // client, …)`. 1a has one top-level client, so `current` is a Copy of
+        // exactly the `current`-sourced state `call` reads (db.c:104-110:
+        // NO-TOUCH comes from the current client plus the executing
+        // command); the `&mut Client` half of the split, with its
+        // `current.commands_processed += 1` for inner calls (server.c:4070-4074),
+        // arrives in 1b-ii together with the script client, when caller and
+        // executor are different objects (two `&mut` borrows of one client are
+        // uncallable and this crate is `forbid(unsafe_code)`).
+        let current = Current::of(client);
+        self.call(current, client, info, args)
     }
 
     // port of valkey-9.1.2 server.c:call
-    // 1a: the caller and the executing client are the same client.
-    // Explicit deviation note (M6): the ADR §2.1 shape is
-    // `call(current, client, …)`, but with one top-level client the two
-    // `&mut Client` parameters cannot both borrow it, and this crate is
-    // `forbid(unsafe_code)`, so the split form is uncallable in 1a. `call`
-    // therefore takes the single client (which *is* `current`: the M1
-    // no_touch source and the top-level increment site agree with that) and
-    // 1b-ii introduces the second parameter together with the script client,
-    // when caller and executor are different objects.
     fn call(
         &mut self,
+        current: Current,
         client: &mut Client,
         info: &'static CommandInfo,
         args: &[Vec<u8>],
@@ -873,7 +892,7 @@ impl Server {
         let saved_no_touch = keyspace::no_touch();
         self.propagation_db = client.db;
         self.caller_local = client.is_local;
-        keyspace::set_no_touch(client.blocking.no_touch && info.base != "touch");
+        keyspace::set_no_touch(current.no_touch && info.base != "touch");
         self.prev_err_count = self.total_error_replies;
         self.begin_execution_unit();
         let began = Instant::now();
