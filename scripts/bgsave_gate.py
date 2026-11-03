@@ -503,10 +503,12 @@ def main():
     (out / 'bgsave_gate.json').write_text(json.dumps(rows, indent=1))
     # H-C: (e) can never PASS while the L1-L3 memory clauses are
     # NOT-APPLICABLE-UNTIL-ADR-0010. A clean p99/throughput cell is FAIL
-    # (not PASS); any errored rep is ERROR (and reports no medians).
+    # (not PASS); any errored ferro rep is ERROR (and reports no medians).
+    # N12: Valkey reps are context only (the ratios use the same-engine
+    # idle baseline), so a failed Valkey rep is noted, never ERROR.
     errors = [r['cell'] for r in rows
               if r['p99_verdict'] == 'ERROR' or r['throughput_verdict'] == 'ERROR'
-              or any('error' in fr for fr in r['ferro_reps']) or 'error' in r['valkey']]
+              or any('error' in fr for fr in r['ferro_reps'])]
     bad = [r['cell'] for r in rows if r['cell'] not in errors
            and (r['p99_verdict'] != 'PASS' or r['throughput_verdict'] != 'PASS')]
     if errors:

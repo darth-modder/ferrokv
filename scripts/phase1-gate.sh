@@ -99,12 +99,16 @@ fi
 [[ -x "$FERRO_BIN" ]] || { echo "ferro binary missing: $FERRO_BIN" >&2; exit 2; }
 FERRO_SHA=$(sha256sum "$FERRO_BIN" | cut -d' ' -f1)
 VVER=$("$VSRC/valkey-server" --version 2>/dev/null | grep -o 'v=[^ ]*' || echo "v=?")
-# M-C: the reuse identity covers every section input: the gate commit, the
-# ferro binary, the Valkey tree, cells.json, the TYPE, and the mutation
+# M-C/N9: the reuse identity covers every section input: the gate commit,
+# the ferro binary, the Valkey tree, cells.json, the TYPE, the mutation
 # floor/min (a reused (f) is re-evaluated from its counts against the
-# current floor, never trusted from the stored verdict).
+# current floor, never trusted from the stored verdict), plus the sha256
+# of the evaluator/runner scripts and the exclusion files (an operator-set
+# GATE_SHA alone must not bless stale section outputs).
 VALKEY_SHA=$(git -C "$VTREE" rev-parse --short HEAD 2>/dev/null || echo "nongit-$VVER")
 CELLS_SHA=$(sha256sum "$REPO/bench/cells.json" | cut -d' ' -f1)
+EVAL_SHA=$(sha256sum "$REPO/scripts/eval_tcl.py" "$REPO/scripts/tcl_gate.py" "$REPO/scripts/gen_skipfile.py" | sha256sum | cut -d' ' -f1)
+EXCL_SHA=$(cat "$REPO"/testkit/valkey-suite/valkey-9.1.2/exclusions/*.txt | sha256sum | cut -d' ' -f1)
 log "sha=$SHA ferro=$FERRO_SHA valkey=$VVER($VALKEY_SHA) cells=$CELLS_SHA host=$HOST"
 
 # No errexit from here on (H3): every rc below is captured explicitly.
@@ -113,12 +117,13 @@ set +e
 declare -A VERD=() NOTE=()
 
 write_identity() { # $1 = section dir name
-  python3 -I - "$SHA" "$FERRO_SHA" "$VALKEY_SHA" "$CELLS_SHA" "$TYPE" "$MUT_FLOOR" "$MUT_MIN" "$SEC/$1/run-identity.json" <<'EOF'
+  python3 -I - "$SHA" "$FERRO_SHA" "$VALKEY_SHA" "$CELLS_SHA" "$TYPE" "$MUT_FLOOR" "$MUT_MIN" "$EVAL_SHA" "$EXCL_SHA" "$SEC/$1/run-identity.json" <<'EOF'
 import json, sys
 json.dump({"sha": sys.argv[1], "ferro_sha256": sys.argv[2], "valkey": sys.argv[3],
            "cells_sha256": sys.argv[4], "type": sys.argv[5],
-           "mut_floor": float(sys.argv[6]), "mut_min": int(sys.argv[7])},
-          open(sys.argv[8], "w"), indent=1)
+           "mut_floor": float(sys.argv[6]), "mut_min": int(sys.argv[7]),
+           "eval_sha256": sys.argv[8], "excl_sha256": sys.argv[9]},
+          open(sys.argv[10], "w"), indent=1)
 EOF
 }
 
@@ -134,13 +139,14 @@ reuse_sec() { # $1 = section dir name; copies from REUSE when identity matches (
     log "no identity in $REUSE/sections/$1, running fresh"
     return 1
   fi
-  ID_OK=$(python3 -I - "$SHA" "$FERRO_SHA" "$VALKEY_SHA" "$CELLS_SHA" "$TYPE" "$MUT_FLOOR" "$MUT_MIN" "$REUSE/sections/$1/run-identity.json" <<'EOF'
+  ID_OK=$(python3 -I - "$SHA" "$FERRO_SHA" "$VALKEY_SHA" "$CELLS_SHA" "$TYPE" "$MUT_FLOOR" "$MUT_MIN" "$EVAL_SHA" "$EXCL_SHA" "$REUSE/sections/$1/run-identity.json" <<'EOF'
 import json, sys
 want = {"sha": sys.argv[1], "ferro_sha256": sys.argv[2], "valkey": sys.argv[3],
         "cells_sha256": sys.argv[4], "type": sys.argv[5],
-        "mut_floor": float(sys.argv[6]), "mut_min": int(sys.argv[7])}
+        "mut_floor": float(sys.argv[6]), "mut_min": int(sys.argv[7]),
+        "eval_sha256": sys.argv[8], "excl_sha256": sys.argv[9]}
 try:
-    old = json.load(open(sys.argv[8]))
+    old = json.load(open(sys.argv[10]))
 except OSError:
     print("no"); sys.exit(0)
 print("yes" if all(old.get(k) == v for k, v in want.items()) else "no")
@@ -169,8 +175,12 @@ fi
 if [[ "${VERD[a]:-}" != SKIPPED ]]; then
   if [[ -d "$SEC/tcl" ]]; then
     # A reused section carries its tcl_gate rc with it (M-C identity).
+    # N10: no rc file means the gate never recorded a result — ERROR,
+    # never a silent default 0.
     if [[ -f "$SEC/tcl/tcl_gate.rc" ]]; then
       TCL_GATE_RC=$(cat "$SEC/tcl/tcl_gate.rc")
+    else
+      TCL_GATE_RC="missing"
     fi
     python3 -I "$REPO/scripts/eval_tcl.py" --type "$TYPE" --tcl-out "$SEC/tcl" \
       --exclusions "$REPO/testkit/valkey-suite/valkey-9.1.2/exclusions" \
@@ -196,7 +206,11 @@ EOF
     NOTE[a]="$A_NOTE; see sections/tcl-eval.md and tcl-eval/tcl_eval.json"
     # M-A: fold the tcl_gate.py rc into the verdict: must-pass regressions
     # (and missing raw logs) fail the gate even if the evaluator passes.
-    if [[ "${TCL_GATE_RC:-0}" != 0 ]]; then
+    # N10: a missing rc file is ERROR, never a pass.
+    if [[ "${TCL_GATE_RC:-missing}" == missing ]]; then
+      VERD[a]=ERROR
+      NOTE[a]="${NOTE[a]}; tcl_gate.py rc missing (no recorded result)"
+    elif [[ "$TCL_GATE_RC" != 0 ]]; then
       NOTE[a]="${NOTE[a]}; tcl_gate.py rc=${TCL_GATE_RC} (regressions or missing output)"
       if [[ "${VERD[a]}" == PASS ]]; then
         VERD[a]=FAIL
@@ -268,6 +282,12 @@ fi
 
 # --- (d) perf cells ---
 if skip_p d; then VERD[d]=SKIPPED; NOTE[d]="skipped by --skip";
+elif [[ "${PERF_ARGS:-}" == *--reanalyse* || "${PERF_ARGS:-}" == *--resume* ]]; then
+  # N11: --reanalyse certifies stored records without running benchmarks
+  # (the H11 row-set check does not stop it) and --resume mixes stored
+  # records from another binary/sizing into this verdict. Both are refused.
+  VERD[d]=ERROR; NOTE[d]="PERF_ARGS must not contain --reanalyse or --resume (run fresh): ${PERF_ARGS}"
+  echo "(d) refused PERF_ARGS with --reanalyse/--resume" | tee "$SEC/perf.log"
 else
   log "(d) perf-gate cells --tags $TYPE"
   export PERF_GATE_OUT="$SEC/perf"

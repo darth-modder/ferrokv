@@ -79,7 +79,7 @@ REPLICA_OK = frozenset({
 # Phase 1 scope (exit gates page): an exclusion line in this set is reported
 # as expiring and FAILs the Phase 1 gate (C3). Lua is NOT in the set.
 P1_EXPIRE_TICKET = re.compile(r'^P1:')
-P1_EXPIRE_FEATURE = re.compile(r'\b(resp3|pub.?sub|multi(?!-strictness|\+|\s+(cmd_no_multi|guards?\b))|watch(?!dog)|zset)\b', re.I)
+P1_EXPIRE_FEATURE = re.compile(r'\b(resp3|pub.?sub|multi\b(?!\s*\+)(?!\s+cmd_no_multi\b)(?!\s+guards?\b)(?!-strictness)|watch(?!dog)|zset)\b', re.I)
 # Harness conditions: the harness could not run the test at all (as opposed
 # to a tag denial the gate chose, or a failure). Missing/INCOMPLETE, not FAIL.
 HARNESS_REASONS = ('Not supported on external server', 'large memory flag not provided',
