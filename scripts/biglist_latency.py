@@ -8,7 +8,7 @@ DEBUG DIGEST must equal the digest taken before BGSAVE. Latency gates apply only
 Valkey's own max is under 5 ms; the others are gated relative to Valkey. The exit status is 1 when
 any check fails or any cell is skipped or missing.
 """
-import argparse, json, os, socket, subprocess, sys, threading, time
+import argparse, json, os, shutil, socket, subprocess, sys, threading, time
 sys.setswitchinterval(1e-4)  # the default 5 ms GIL slice would be noise in a 5 ms gate
 from pathlib import Path
 
