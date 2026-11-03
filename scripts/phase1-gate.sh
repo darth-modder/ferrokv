@@ -62,7 +62,8 @@ MUT_MIN=${MUT_MIN:-100}
 # H3: gate parameters cannot be loosened silently: refuse a lowered
 # mutation floor/min and non-pinning/port PERF_ARGS before doing any work.
 python3 -I "$REPO/scripts/gate_params.py" --check-mutation "$MUT_FLOOR" "$MUT_MIN" || exit 2
-python3 -I "$REPO/scripts/gate_params.py" --check-perf-args="${PERF_ARGS:-}" || exit 2
+# shellcheck disable=SC2086
+python3 -I "$REPO/scripts/gate_params.py" --check-perf-args -- ${PERF_ARGS:-} || exit 2
 
 TOP=$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null || echo "$REPO")
 case "$(realpath -m "$OUT")" in
