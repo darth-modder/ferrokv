@@ -5,7 +5,7 @@ use super::*;
 
 /// ADR §2.1 `current`: the client whose command is executing at the top level
 /// (the caller for script inner calls; `client` itself in 1a). 1a carries a
-/// Copy of exactly the `current`-sourced state `call` reads (db.c:104-110);
+/// Copy of exactly the `current`-sourced state `call` reads (db.c:lookupKey);
 /// the `&mut Client` half of the split arrives in 1b-ii with the script
 /// client.
 #[derive(Clone, Copy)]
@@ -893,10 +893,10 @@ impl Server {
         }
         // port of valkey-9.1.2 server.c:call (M6): ADR §2.1 `call(current,
         // client, …)`. 1a has one top-level client, so `current` is a Copy of
-        // exactly the `current`-sourced state `call` reads (db.c:104-110:
+        // exactly the `current`-sourced state `call` reads (db.c:lookupKey:
         // NO-TOUCH comes from the current client plus the executing
         // command); the `&mut Client` half of the split, with its
-        // `current.commands_processed += 1` for inner calls (server.c:4070-4074),
+        // `current.commands_processed += 1` for inner calls (server.c:call),
         // arrives in 1b-ii together with the script client, when caller and
         // executor are different objects (two `&mut` borrows of one client are
         // uncallable and this crate is `forbid(unsafe_code)`).
