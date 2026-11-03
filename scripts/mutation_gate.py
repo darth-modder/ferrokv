@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Mutation gate (H4): cargo-mutants over the crates the feature touches.
+"""Mutation gate (H4/H-A): cargo-mutants over the crates the feature touches.
 
-Groups (files, test command, shard) default to the changed modules plus the
-encodings structures sets are built on, with fast covering tests so the gate
-fits the time. Each group runs cargo-mutants from the repo root; its
-mutants.out/ is moved under OUT_DIR/<group>/ (never left in the repo).
+Groups (files, test command) default to the type's own modules (set:
+keyspace/src/set.rs + server/src/set_cmds.rs; hash: keyspace/src/hash.rs +
+server/src/hash_cmds.rs) plus the encodings structures sets/hashes are
+built on (listpack/hashtable/entry), with fast covering tests so the gate
+fits the time. No sharding: every mutant in scope runs (H-A). Each group
+runs cargo-mutants from the repo root; its mutants.out/ is moved under
+OUT_DIR/<group>/ (never left in the repo).
 Floor: >= 90% of non-equivalent mutants killed AND an absolute minimum of
-100 mutants per type gate. Baseline failure, skipped mutants, any timeout,
-missing output, or fewer than 100 mutants => ERROR (never PASS). Absolute
-numbers are recorded.
+100 non-equivalent mutants per type gate (M-G). Baseline failure, skipped
+mutants, any timeout, a non-zero cargo-mutants rc, a summary/txt count
+mismatch, missing output, or fewer than 100 non-equivalent mutants =>
+ERROR (never PASS). Absolute numbers are recorded, both the full in-scope
+count (mutants.out outcome files) and the summary tested count.
 
-Usage: mutation_gate.py OUT_DIR [--min-mutants N] [--floor F]
+Usage: mutation_gate.py OUT_DIR --type hash|set [--min-mutants N] [--floor F]
 Env: MUT_TIMEOUT (per-cargo-command cap, default 1200).
 Standard library only; run with python3 -I. Exits 0 iff the floor is met.
 """
@@ -26,26 +31,24 @@ REPO = Path(__file__).resolve().parent.parent
 
 # -f takes globs (a slash-containing glob matches the entire path), so the
 # scope entries are plain relative paths, not regexes.
-GROUPS = [
-    ('keyspace-set',
-     ['crates/keyspace/src/set.rs'],
-     ['--release', '-p', 'keyspace', '--lib'],
-     '1/6'),
-    ('server-set_cmds',
-     ['crates/server/src/set_cmds.rs'],
-     ['--release', '-p', 'server', '--bin', 'server'],
-     '1/6'),
-    ('encodings-structs',
-     ['crates/encodings/src/listpack.rs',
-      'crates/encodings/src/hashtable.rs',
-      'crates/encodings/src/entry.rs'],
-     ['--release', '-p', 'encodings', '-p', 'encodings-oracle',
-      '-E', 'not test(fuzz_one_million_ops) & not test(huge_entry)'],
-     '1/12'),
-]
+ENCODINGS_FILES = ['crates/encodings/src/listpack.rs',
+                   'crates/encodings/src/hashtable.rs',
+                   'crates/encodings/src/entry.rs']
+ENCODINGS_TESTS = ['--release', '-p', 'encodings', '-p', 'encodings-oracle',
+                   '-E', 'not test(fuzz_one_million_ops) & not test(huge_entry)']
+TYPE_SCOPE = {
+    'set': [('keyspace-set', ['crates/keyspace/src/set.rs'],
+             ['--release', '-p', 'keyspace', '--lib']),
+            ('server-set_cmds', ['crates/server/src/set_cmds.rs'],
+             ['--release', '-p', 'server', '--bin', 'server'])],
+    'hash': [('keyspace-hash', ['crates/keyspace/src/hash.rs'],
+              ['--release', '-p', 'keyspace', '--lib']),
+             ('server-hash_cmds', ['crates/server/src/hash_cmds.rs'],
+              ['--release', '-p', 'server', '--bin', 'server'])],
+}
 
 SUMMARY_TESTED = re.compile(r'(\d+)\s+mutants?\s+tested')
-SUMMARY_PART = re.compile(r'(\d+)\s+(caught|missed|unviable|timeout|skipped)\b')
+SUMMARY_PART = re.compile(r'(\d+)\s+(caught|missed|unviable|timeouts?|skipped)\b')
 
 
 def run_baseline(gdir, test_args):
@@ -63,8 +66,8 @@ def run_baseline(gdir, test_args):
     return False
 
 
-def run_group(out, name, patterns, test_args, shard):
-    """Run one cargo-mutants group; returns (summary_dict, raw_stdout)."""
+def run_group(out, name, patterns, test_args):
+    """Run one cargo-mutants group (all mutants in scope, no sharding); returns (summary_dict, raw_stdout)."""
     gdir = out / name
     gdir.mkdir(parents=True, exist_ok=True)
     # Baseline first, by hand: a twice-failing baseline is a real ERROR.
@@ -78,7 +81,6 @@ def run_group(out, name, patterns, test_args, shard):
     # clean (checked below) so every mutation is restored on completion.
     cmd = (['cargo', 'mutants', '--test-tool', 'nextest', '--in-place',
             '--baseline', 'skip',
-            '--shard', shard, '--sharding', 'round-robin',
             '--timeout', os.environ.get('MUT_TIMEOUT', '1200')]
            + [a for pat in patterns for a in ('-f', pat)]
            + ['--'] + test_args)
@@ -103,12 +105,15 @@ def run_group(out, name, patterns, test_args, shard):
 
 
 def parse_summary(text):
-    """(tested, {caught, missed, unviable, timeout, skipped}) or (None, {})."""
+    """(tested, {caught, missed, unviable, timeout, skipped}) or (None, {}).
+    cargo-mutants prints "1 timeouts"/"2 timeouts" (plural even for one),
+    so both singular and plural map to "timeout" (H-B)."""
     m = SUMMARY_TESTED.search(text)
     if not m:
         return None, {}
     parts = {}
     for num, kind in SUMMARY_PART.findall(text):
+        kind = 'timeout' if kind.startswith('timeout') else kind
         parts[kind] = parts.get(kind, 0) + int(num)
     return int(m.group(1)), parts
 
@@ -123,9 +128,35 @@ def count_txts(mutants_out):
     return counts
 
 
+def judge(tested, parts, min_mutants, floor, rc_ok, txt_ok):
+    """Verdict over one gate run. Any timeout is ERROR (H-B); the absolute
+    minimum applies to non-equivalent mutants (tested - unviable) (M-G);
+    a non-zero cargo-mutants rc or a summary/txt mismatch is ERROR (M-G)."""
+    caught = parts.get('caught', 0)
+    unviable = parts.get('unviable', 0)
+    timeout = parts.get('timeout', 0)
+    skipped = parts.get('skipped', 0)
+    non_equiv = tested - unviable
+    rate = (caught / non_equiv) if non_equiv else 0.0
+    if not rc_ok:
+        return 'ERROR', 'cargo-mutants exited non-zero (see mutation.log)', rate, non_equiv
+    if not txt_ok:
+        return 'ERROR', 'summary/txt outcome counts disagree (see mutants.out)', rate, non_equiv
+    if skipped:
+        return 'ERROR', f'{skipped} skipped mutant(s)', rate, non_equiv
+    if timeout:
+        return 'ERROR', f'{timeout} timed-out mutant(s): not killed in budget', rate, non_equiv
+    if non_equiv < min_mutants:
+        return 'ERROR', f'only {non_equiv} non-equivalent mutants (< {min_mutants} absolute minimum)', rate, non_equiv
+    if rate >= floor:
+        return 'PASS', f'{caught}/{non_equiv} = {rate:.3f} >= {floor}', rate, non_equiv
+    return 'FAIL', f'{caught}/{non_equiv} = {rate:.3f} < floor {floor}', rate, non_equiv
+
+
 def main():
     ap = __import__('argparse').ArgumentParser()
     ap.add_argument('out', nargs='?')
+    ap.add_argument('--type', choices=('hash', 'set'), default=None)
     ap.add_argument('--min-mutants', type=int, default=100)
     ap.add_argument('--floor', type=float, default=0.90)
     ap.add_argument('--self-test', action='store_true')
@@ -135,11 +166,30 @@ def main():
         assert (t, parts) == (158, {'missed': 60, 'caught': 89, 'unviable': 9}), (t, parts)
         t, parts = parse_summary('8 mutants tested in 2m: 4 missed, 4 caught')
         assert (t, parts) == (8, {'missed': 4, 'caught': 4}), (t, parts)
+        # H-B: singular and plural timeouts both parse, and any timeout
+        # is ERROR even when the kill rate clears the floor.
+        t, parts = parse_summary('10 mutants tested in 1m: 9 caught, 1 timeout')
+        assert (t, parts) == (10, {'caught': 9, 'timeout': 1}), (t, parts)
+        t, parts = parse_summary('10 mutants tested in 1m: 8 caught, 2 timeouts')
+        assert (t, parts) == (10, {'caught': 8, 'timeout': 2}), (t, parts)
+        t, parts = parse_summary('208 mutants tested in 60m: 121 caught, 73 missed, 7 unviable, 7 timeouts')
+        assert (t, parts) == (208, {'caught': 121, 'missed': 73, 'unviable': 7, 'timeout': 7}), (t, parts)
         assert parse_summary('no mutants here') == (None, {})
+        v, n, _, _ = judge(10, {'caught': 9, 'timeout': 1}, 100, 0.90, True, True)
+        assert (v, n) == ('ERROR', '1 timed-out mutant(s): not killed in budget'), (v, n)
+        v, n, _, _ = judge(208, {'caught': 200, 'missed': 1, 'unviable': 7}, 100, 0.90, False, True)
+        assert v == 'ERROR' and 'non-zero' in n, (v, n)
+        v, n, _, ne = judge(108, {'caught': 100, 'missed': 1, 'unviable': 7}, 100, 0.90, True, True)
+        assert v == 'PASS' and ne == 101, (v, n, ne)
+        v, n, _, ne = judge(106, {'caught': 100, 'missed': 0, 'unviable': 7}, 100, 0.90, True, True)
+        assert v == 'ERROR' and 'non-equivalent' in n and ne == 99, (v, n, ne)
         print('self-test ok')
         return 0
     if not a.out:
         ap.error('OUT_DIR is required')
+    if not a.type:
+        ap.error('--type hash|set is required (scope is per-type: H-A)')
+    groups_spec = TYPE_SCOPE[a.type] + [('encodings-structs', ENCODINGS_FILES, ENCODINGS_TESTS)]
     out = Path(a.out)
     if out.exists() and any(out.iterdir()):
         sys.exit(f'refusing to reuse non-empty OUT (H10: fresh dir per run): {out}')
@@ -148,11 +198,12 @@ def main():
                            capture_output=True, text=True).stdout.strip()
     if dirty:
         sys.exit(f'refusing --in-place run on a dirty tree: {dirty[:400]}')
-    tested = caught = missed = unviable = timeout = skipped = 0
+    tested = caught = missed = unviable = timeout = skipped = full = 0
     groups = {}
     failed = False
-    for name, patterns, test_args, shard in GROUPS:
-        result, text = run_group(out, name, patterns, test_args, shard)
+    rc_ok = True
+    for name, patterns, test_args in groups_spec:
+        result, text = run_group(out, name, patterns, test_args)
         print(text[-1500:])
         groups[name] = result
         if 'error' in result:
@@ -162,6 +213,8 @@ def main():
         if s is None:
             failed = True
             continue
+        if result.get('rc', 1) != 0:
+            rc_ok = False
         tested += s
         for k in ('caught', 'missed', 'unviable', 'timeout', 'skipped'):
             v = parts.get(k, 0)
@@ -175,30 +228,42 @@ def main():
                 timeout += v
             else:
                 skipped += v
+        # H-A: the full in-scope count is the independent mutants.out
+        # outcome-file inventory; the summary tested count is recorded
+        # alongside it. Without sharding the two agree.
+        txt = result.get('txt_counts', {})
+        g_full = sum(txt.values()) if txt else s
+        full += g_full
+        result['full'] = g_full
     non_equiv = tested - unviable
     rate = (caught / non_equiv) if non_equiv else 0.0
-    verdict, note = 'ERROR', 'incomplete run'
+    # M-G: the .txt inventory cross-checks the parsed summary whenever the
+    # outcome files exist.
+    txt_ok = True
+    any_txt = any((g.get('txt_counts') or {}) for g in groups.values() if 'error' not in g)
+    if any_txt:
+        for kind, want in (('caught', caught), ('missed', missed), ('unviable', unviable),
+                           ('timeout', timeout), ('skipped', skipped)):
+            have = sum((g.get('txt_counts', {}) or {}).get(kind, 0)
+                       for g in groups.values() if 'error' not in g)
+            if have != want:
+                txt_ok = False
+    verdict, note, _, _ = judge(tested, {'caught': caught, 'missed': missed,
+                                         'unviable': unviable, 'timeout': timeout,
+                                         'skipped': skipped},
+                                a.min_mutants, a.floor, rc_ok, txt_ok)
     if failed:
-        pass
-    elif tested < a.min_mutants:
-        note = f'only {tested} mutants (< {a.min_mutants} absolute minimum)'
-    elif skipped:
-        note = f'{skipped} skipped mutant(s)'
-    elif timeout:
-        note = f'{timeout} timed-out mutant(s): test did not catch them in budget'
-    elif rate >= a.floor:
-        verdict = 'PASS'
-        note = f'{caught}/{non_equiv} = {rate:.3f} >= {a.floor}'
-    else:
-        verdict = 'FAIL'
-        note = f'{caught}/{non_equiv} = {rate:.3f} < floor {a.floor}'
+        verdict, note = 'ERROR', 'incomplete run'
     result = {'groups': {k: {'tested': v.get('summary', (None, {}))[0],
+                             'full': v.get('full'),
                              'parts': v.get('summary', (None, {}))[1],
+                             'txt_counts': v.get('txt_counts'),
                              'rc': v.get('rc')} for k, v in groups.items()},
+              'full': full,
               'tested': tested, 'caught': caught, 'missed': missed,
               'unviable': unviable, 'timeout': timeout, 'skipped': skipped,
               'non_equivalent': non_equiv, 'kill_rate': round(rate, 4),
-              'floor': a.floor, 'min_mutants': a.min_mutants,
+              'floor': a.floor, 'min_mutants': a.min_mutants, 'type': a.type,
               'verdict': verdict, 'note': note}
     (out / 'mutation-eval.json').write_text(json.dumps(result, indent=1))
     print(f'mutation gate: {verdict} ({note})')
