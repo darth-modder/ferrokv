@@ -76,7 +76,7 @@ APPLICABLE = VER / 'applicable-debug.txt'
 APPLICABLE_INT = VER / 'applicable-integration-debug.txt'
 
 BUG_WORDS = re.compile(
-    r'\b(bug|wrong|crash|incorrect|broken|fail|diverge|regress|panic|corrupt|leak|hang|assert)\b',
+    r'\b(bug|wrong|crash|incorrect|broken|fail\w*|diverge|regress|panic|corrupt|leak|hang|assert|unskip|inspect|verify on PC)\b',
     re.I)
 # Reasons that name a missing feature even though they contain a bug word.
 BENIGN_REASONS = ('RDB corrupt-payload validation',)
@@ -91,7 +91,7 @@ REPLICA_OK = frozenset({
 # Phase 1 scope (exit gates page): an exclusion line in this set is reported
 # as expiring and FAILs the Phase 1 gate (C3). Lua is NOT in the set.
 P1_EXPIRE_TICKET = re.compile(r'^P1:')
-P1_EXPIRE_FEATURE = re.compile(r'\b(resp3|pub.?sub|multi\b(?!\s*\+)(?!\s+cmd_no_multi\b)(?!\s+guards?\b)(?!-strictness)|watch(?!dog)|zset)\b', re.I)
+P1_EXPIRE_FEATURE = re.compile(r'\b(resp3|pub.?sub|multi|watch(?!dog)|zset)\b', re.I)
 # Harness conditions: the harness could not run the test at all (as opposed
 # to a tag denial the gate chose, or a failure). Missing/INCOMPLETE, not FAIL.
 HARNESS_REASONS = ('Not supported on external server', 'large memory flag not provided',
@@ -382,13 +382,20 @@ def self_test():
     out = evaluate(recs, ['unit/type/set'], exdir, applicable)
     assert out['unit/type/set']['verdict'] == 'FAIL', out
     assert out['unit/type/set']['orphan_lines'] == ['No such test'], out
-    # A bug-class reason fails the suite (word boundaries: 'failure' is fine).
+    # A bug-class reason fails the suite ('failure', 'inspect', 'unskip'
+    # and 'verify on PC' all count: they describe a failure to look at).
     (exdir / 'set.txt').write_text('Skipped test | copy failed here (bug) | #9\n')
     out = evaluate(recs, ['unit/type/set'], exdir, applicable)
     assert len(out['unit/type/set']['bug_lines']) == 1, out
     (exdir / 'set.txt').write_text('Skipped test | inspect the failure | post-P1:copy\n')
     out = evaluate(recs, ['unit/type/set'], exdir, applicable)
-    assert out['unit/type/set']['bug_lines'] == [], out
+    assert len(out['unit/type/set']['bug_lines']) == 1, out
+    # H2: the SPOP/COPY "verify on PC ... unskip and inspect" lines are
+    # bug-class, and the MULTI guard lines expire at Phase 1 close.
+    assert is_bug('MULTI+SPOP interaction (verify on PC: SPOP exists, unskip and inspect the failure)')
+    assert is_bug('COPY for listpack hash encoding (verify on PC: COPY exists, unskip and inspect the failure)')
+    assert is_expiring('MULTI CMD_NO_MULTI guard for SAVE', 'post-P1:multi-strictness')
+    assert is_expiring('CLIENT REPLY command plus MULTI guards', 'post-P1:multi-strictness')
     # A replication reason outside the 3 replica-side tests fails (C2).
     (exdir / 'set.txt').write_text('Skipped test | replication stream | post-P1:replication\n')
     out = evaluate(recs, ['unit/type/set'], exdir, applicable)
