@@ -719,9 +719,7 @@ impl Server {
             // `random_item` would be O(count x n) (`lp_seek` walks O(n/2)
             // per draw).
             if !uniq || count == 1 {
-                if s.encoding() == keyspace::Encoding::Listpack
-                    && count <= u32::MAX as usize
-                {
+                if s.encoding() == keyspace::Encoding::Listpack && count <= u32::MAX as usize {
                     // Chunked draws with replacement (M-E): each
                     // `random_entries_repeat` chunk bounds both auxiliary
                     // buffers (the entries vec and the picks sort) to one
@@ -2009,7 +2007,10 @@ mod tests {
         let rep = run(&mut s, &mut c, &[b"SRANDMEMBER", b"lpbig", b"-2500"]);
         let got = reply_members(&rep);
         assert_eq!(got.len(), 2500, "chunked case 1 must return count members");
-        assert!(got.iter().all(|m| owned.contains(m)), "members with replacement");
+        assert!(
+            got.iter().all(|m| owned.contains(m)),
+            "members with replacement"
+        );
         assert_eq!(loaded_members(), 0, "chunked case 1 copied the set");
         // A huge negative count stays bounded (auxiliary buffers are one
         // chunk; only the reply itself grows, like C).
