@@ -186,6 +186,9 @@ def self_test():
     # H9: any errored attempt makes the cell ERROR, even with clean reps.
     assert exit_code(analyse(mk([0.8] * 5) + bad, cells, 0.95, 3)) == 3
     assert exit_code(analyse(mk([1.0] * 5) + bad, cells, 0.95, 3)) == 3
+    # Meta pins real data: reps is min reps_accepted, not the request.
+    assert min(r["reps_accepted"] for r in analyse(mk([1.0] * 5), cells, 0.95, 3)) == 5
+    assert min(r["reps_accepted"] for r in analyse(mk([1.0] * 5)[:2], cells, 0.95, 3)) == 2
     assert sized_n(1000.0, 25, 1.0) == 25000 and sized_n(1.0, 25, 1.0) == MIN_N and sized_n(1e12, 25, 1.0) == MAX_N
     try:
         parse_bench("garbage")
@@ -496,8 +499,9 @@ def main():
         records = Gate(a, cells, spec["defaults"]).main()
         # The work tree stays under the per-run OUT (H10: never cleaned).
     rows = analyse(records, cells, a.threshold, a.min_reps, baseline)
+    measured = min((r.get("reps_accepted", 0) for r in rows), default=a.reps)
     meta = dict(sha=sha, ferro_sha256=ferro_sha, valkey_version=("9.1.2" if a.reanalyse else vver.group(1) if vver else "?"),
-                host=os.uname().nodename, reps=a.reps, server_cpus=a.server_cpus, client_cpus=a.client_cpus,
+                host=os.uname().nodename, reps=measured, server_cpus=a.server_cpus, client_cpus=a.client_cpus,
                 threshold=a.threshold, spin_tol=a.spin_tol, load_at_end=load(), date=time.strftime("%Y-%m-%dT%H:%M:%S"))
     (a.out / "gate.json").write_text(json.dumps(dict(meta=meta, rows=rows, exit=exit_code(rows)), indent=1))
     md = markdown(meta, rows, a.threshold)
