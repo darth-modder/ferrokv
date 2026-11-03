@@ -1,0 +1,6 @@
+import-source can be closed when import-mode is off | import mode (bulk import support) | post-P1:import-mode
+Import mode should forbid active expiration | import mode (bulk import support) | post-P1:import-mode
+Client can visit expired key in import-source state | import mode (bulk import support) | post-P1:import-mode
+Negative ttl will not cause server to crash when import mode is on | import mode (bulk import support) | post-P1:import-mode
+RESET clears the import-source flag | import mode (bulk import support) | post-P1:import-mode
+RESET drops import-source expiration semantics | import mode (bulk import support) | post-P1:import-mode

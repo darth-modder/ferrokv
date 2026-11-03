@@ -691,7 +691,9 @@ impl<'a> SetRef<'a> {
     }
 
     /// `count` random members with replacement from a listpack set
-    /// (`lpRandomEntries`). `None` for other encodings.
+    /// (`lpRandomEntries`). `None` for other encodings. Callers pass
+    /// chunked counts (at most SRANDMEMBER_RANDOM_SAMPLE_LIMIT) so the
+    /// auxiliary picks buffer inside stays bounded (M-E).
     pub fn random_entries_repeat(&self, count: usize) -> Option<Vec<Member<'_>>> {
         let zl = self.table_listpack()?;
         // SAFETY: a live non-empty listpack; draws use the shared sampling RNG
@@ -828,11 +830,26 @@ impl<'a> SetRef<'a> {
     pub fn loaded(&self) -> LoadedSet {
         let mut items = Vec::with_capacity(self.len());
         self.for_each(|m| items.push(SetItem::from(m)));
+        #[cfg(any(test, feature = "test-hooks"))]
+        SET_LOADED_MEMBERS.with(|c| c.set(c.get() + items.len() as u64));
         LoadedSet {
             encoding: self.encoding(),
             items,
         }
     }
+}
+
+// Step counter for the SRANDMEMBER O(n) gate: every member materialised by
+// SetRef::loaded (one owned copy, one heap allocation for `Str` members).
+// The fixed SRANDMEMBER cases 1 and 4 never call `loaded`, so a
+// `SRANDMEMBER key -1` on a 100k-member set leaves this at zero; the old
+// code added 100k. Thread-local so parallel tests that call `loaded`
+// (SINTER/SUNION/...) on other threads never move this test's counter.
+// Test-only (also on with `test-hooks` so the server crate's unit tests
+// can read it).
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    pub static SET_LOADED_MEMBERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2282,5 +2299,37 @@ mod tests {
             assert_eq!(copy.enc(), db.set_ref(b"s").unwrap().unwrap().encoding());
             drop(copy);
         }
+    }
+
+    #[test]
+    fn random_entries_repeat_listpack() {
+        // M-E/LOW: exercises the unsafe `lp_random_entries` path from
+        // keyspace (the server suite cannot run under Miri because the
+        // server forbids unsafe code; keyspace --lib does). The count
+        // crosses the chunk boundary the server chunks at.
+        let mut db = empty_db();
+        {
+            let mut w = db.set_create_listpack(b"s");
+            for m in [b"a".as_slice(), b"b", b"c", b"d", b"e"] {
+                assert!(w.add(m));
+            }
+        }
+        let s = db.set_ref(b"s").unwrap().expect("listpack set");
+        assert_eq!(s.encoding(), Encoding::Listpack);
+        let got = s.random_entries_repeat(2500).expect("listpack set");
+        assert_eq!(got.len(), 2500);
+        let want: Vec<Vec<u8>> = [b"a", b"b", b"c", b"d", b"e"]
+            .iter()
+            .map(|m| m.to_vec())
+            .collect();
+        assert!(got.iter().all(|m| want.contains(&m.bytes())));
+        // Non-listpack sets answer None.
+        let mut db2 = empty_db();
+        {
+            let mut w = db2.set_create_for_add(b"i", b"7", 1);
+            w.add(b"8");
+        }
+        let s2 = db2.set_ref(b"i").unwrap().expect("intset set");
+        assert!(s2.random_entries_repeat(3).is_none());
     }
 }

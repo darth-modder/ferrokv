@@ -1,0 +1,18 @@
+MULTI where commands alter argc/argv | MULTI+SPOP interaction (verify on PC: SPOP exists, unskip and inspect the failure) | post-P1:multi-strictness
+MULTI and script timeout | scripting (EVAL, SCRIPT KILL) | P1b:lua
+EXEC and script timeout | scripting (EVAL, SCRIPT KILL) | P1b:lua
+MULTI-EXEC body and script timeout | scripting (EVAL, SCRIPT KILL) | P1b:lua
+just EXEC and script timeout | scripting (EVAL, SCRIPT KILL) | P1b:lua
+MULTI / EXEC with REPLICAOF | replication (P4) | post-P1:replication
+exec with write commands and state change | replication (P4) | post-P1:replication
+exec with read commands and stale replica state change | replication (P4) | post-P1:replication
+DISCARD should not fail during OOM | maxmemory (OOM simulation) | P1b:eviction
+EXEC with only read commands should not be rejected when OOM | maxmemory (OOM simulation) | P1b:eviction
+EXEC with at least one use-memory command should fail | maxmemory (OOM simulation) | P1b:eviction
+Blocking commands ignores the timeout | blocking commands, streams and zset in test setup | P1b:streams
+MULTI with SAVE | MULTI CMD_NO_MULTI guard for SAVE | post-P1:multi-strictness
+MULTI with SHUTDOWN | MULTI CMD_NO_MULTI guard for SHUTDOWN | post-P1:multi-strictness
+MULTI with config error | CONFIG maxmemory validation (eviction) | P1b:eviction
+MULTI is rejected when CLIENT REPLY is ON/OFF/SKIP | CLIENT REPLY command plus MULTI guards | post-P1:multi-strictness
+CLIENT REPLY OFF/SKIP: multi command | CLIENT REPLY command | post-P1:multi-strictness
+AUTH errored inside MULTI will add the reply | AUTH/ACL | v1:acl

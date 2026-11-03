@@ -17,6 +17,10 @@ const SUNIONSTORE: Event = (NOTIFY_SET, "sunionstore");
 const SDIFFSTORE: Event = (NOTIFY_SET, "sdiffstore");
 const NEW: Event = (config::NOTIFY_NEW, "new");
 
+// Port of valkey-9.1.2 t_set.c:SRANDFIELD_RANDOM_SAMPLE_LIMIT: listpack
+// case 1 draws at most this many entries per `lpRandomEntries` call.
+const SRANDMEMBER_RANDOM_SAMPLE_LIMIT: usize = 1000;
+
 fn bulk_into(out: &mut Vec<u8>, s: &[u8]) {
     out.push(b'$');
     int_into(out, s.len() as i64);
@@ -682,93 +686,153 @@ impl Server {
         } else {
             (false, count_arg.unsigned_abs() as usize)
         };
-        // port of valkey-9.1.2 t_set.c:srandmemberWithCountCommand: a missing
-        // key answers an empty array.
-        let loaded = match self.set_read(db, &a[1], true, true, |s| s.loaded()) {
-            Err(()) => return wrong(),
-            Ok(None) => return b"*0\r\n".to_vec(),
-            Ok(Some(loaded)) => loaded,
-        };
-        let size = loaded.items.len();
+        // A zero count still does the single lookup (hit/miss/wrongtype like
+        // C) but copies nothing.
         if count == 0 {
-            return b"*0\r\n".to_vec();
+            return match self.set_read(db, &a[1], true, true, |_| ()) {
+                Err(()) => wrong(),
+                Ok(None) => b"*0\r\n".to_vec(),
+                Ok(Some(())) => b"*0\r\n".to_vec(),
+            };
         }
-        // CASE 1: with replacement, or a single draw: N random draws from the
-        // one loaded input (C draws from the single looked-up set; every
-        // extra lookup would move the keyspace hit counter).
-        if !uniq || count == 1 {
-            let mut out = Vec::new();
-            array_header(&mut out, count);
-            for _ in 0..count {
-                let at = encodings::hashtable::hashtable_random_u32() as usize % size;
-                bulk_into(&mut out, &loaded.items[at].bytes());
+        // Port of valkey-9.1.2 t_set.c:srandmemberWithCountCommand: one lookup
+        // (one keyspace hit), every draw inside the closure. Cases 1 (with
+        // replacement, or a single draw) and 4 (sparse unique sample) are
+        // O(count): hashtable/intset draw O(1) each via `random_item`, and
+        // the listpack case 1 draws through chunked `lpRandomEntries` calls
+        // (per-draw `lp_seek` would be O(count x n)); cases 2, 2.5 and 3
+        // are O(n) like C and may load the whole input. A missing key
+        // answers an empty array.
+        match self.set_read(db, &a[1], true, true, |s| {
+            let size = s.len();
+            if size == 0 {
+                let mut out = Vec::new();
+                array_header(&mut out, 0);
+                return out;
             }
-            return out;
-        }
-        // CASE 2: at least as many requested as held: the whole set.
-        if count >= size {
-            let mut out = Vec::new();
-            array_header(&mut out, size);
-            for m in &loaded.items {
-                bulk_into(&mut out, &m.bytes());
+            // CASE 1: with replacement, or a single draw. Hashtable and
+            // intset draws are O(1) each via `random_item` (C draws from
+            // its single looked-up set). The listpack path draws through
+            // `lpRandomEntries` in SRANDMEMBER_RANDOM_SAMPLE_LIMIT chunks
+            // like C (t_set.c): no O(count) auxiliary buffer remains, only
+            // the O(count) reply itself, which C also builds. Per-draw
+            // `random_item` would be O(count x n) (`lp_seek` walks O(n/2)
+            // per draw).
+            if !uniq || count == 1 {
+                if s.encoding() == keyspace::Encoding::Listpack
+                    && count <= u32::MAX as usize
+                {
+                    // Chunked draws with replacement (M-E): each
+                    // `random_entries_repeat` chunk bounds both auxiliary
+                    // buffers (the entries vec and the picks sort) to one
+                    // chunk, so a huge negative count stays bounded.
+                    let mut out = Vec::new();
+                    array_header(&mut out, count);
+                    let mut remaining = count;
+                    while remaining > 0 {
+                        let chunk = remaining.min(SRANDMEMBER_RANDOM_SAMPLE_LIMIT);
+                        remaining -= chunk;
+                        let Some(items) = s.random_entries_repeat(chunk) else {
+                            break;
+                        };
+                        for m in &items {
+                            bulk_into(&mut out, &m.bytes());
+                        }
+                    }
+                    return out;
+                }
+                let mut out = Vec::new();
+                array_header(&mut out, count);
+                for _ in 0..count {
+                    if let Some(m) = s.random_item() {
+                        bulk_into(&mut out, &m.bytes());
+                    }
+                }
+                return out;
             }
-            return out;
-        }
-        // CASE 2.5 (listpack only): a uniform random subset in storage order
-        // (C's `lpNextRandom` traversal emits the same distribution).
-        if loaded.encoding == keyspace::Encoding::Listpack {
-            let mut idx: Vec<usize> = (0..size).collect();
-            // Partial Fisher-Yates: first `count` slots are a fair sample.
-            let mut i = 0;
-            while i < count {
-                let j = i + (encodings::hashtable::hashtable_random_u32() as usize % (size - i));
-                idx.swap(i, j);
-                i += 1;
+            // CASE 2: at least as many requested as held: the whole set.
+            if count >= size {
+                let mut out = Vec::new();
+                array_header(&mut out, size);
+                s.for_each(|m| bulk_into(&mut out, &m.bytes()));
+                return out;
             }
-            idx.truncate(count);
-            idx.sort_unstable();
-            let mut reply = Vec::new();
-            array_header(&mut reply, idx.len());
-            for k in idx {
-                bulk_into(&mut reply, &loaded.items[k].bytes());
+            // CASE 2.5 (listpack only): a uniform random subset in storage order
+            // (C's `lpNextRandom` traversal emits the same distribution).
+            // O(n) like C: load the input once inside this same lookup.
+            if s.encoding() == keyspace::Encoding::Listpack {
+                let loaded = s.loaded();
+                let mut idx: Vec<usize> = (0..size).collect();
+                // Partial Fisher-Yates: first `count` slots are a fair sample.
+                let mut i = 0;
+                while i < count {
+                    let j =
+                        i + (encodings::hashtable::hashtable_random_u32() as usize % (size - i));
+                    idx.swap(i, j);
+                    i += 1;
+                }
+                idx.truncate(count);
+                idx.sort_unstable();
+                let mut reply = Vec::new();
+                array_header(&mut reply, idx.len());
+                for k in idx {
+                    bulk_into(&mut reply, &loaded.items[k].bytes());
+                }
+                return reply;
             }
-            return reply;
-        }
-        // CASES 3 and 4: an auxiliary set of candidates. CASE 3 (small set
-        // relative to the request) fills from all members and removes random
-        // ones; CASE 4 samples until full. Reply order differs from C (which
-        // emits temp-hashtable bucket order); both orders are unspecified.
-        use std::collections::HashSet;
-        let mut picked: Vec<Vec<u8>> = Vec::with_capacity(count);
-        if (count as u64) * 3 > size as u64 {
-            for m in &loaded.items {
-                picked.push(m.bytes());
+            // CASE 3 (small set relative to the request): O(n) like C, which
+            // fills a temp dict from all members and removes random ones.
+            use std::collections::HashSet;
+            if (count as u64) * 3 > size as u64 {
+                let loaded = s.loaded();
+                let mut picked: Vec<Vec<u8>> = Vec::with_capacity(count);
+                for m in &loaded.items {
+                    picked.push(m.bytes());
+                }
+                // Partial Fisher-Yates: first `count` slots are a fair sample.
+                let mut i = 0;
+                while i < count {
+                    let j =
+                        i + (encodings::hashtable::hashtable_random_u32() as usize % (size - i));
+                    picked.swap(i, j);
+                    i += 1;
+                }
+                picked.truncate(count);
+                let mut out = Vec::new();
+                array_header(&mut out, picked.len());
+                for ele in &picked {
+                    bulk_into(&mut out, ele);
+                }
+                return out;
             }
-            // Partial Fisher-Yates: first `count` slots are a fair sample.
-            let mut i = 0;
-            while i < count {
-                let j = i + (encodings::hashtable::hashtable_random_u32() as usize % (size - i));
-                picked.swap(i, j);
-                i += 1;
-            }
-            picked.truncate(count);
-        } else {
-            // CASE 4: sample unique indices until full (draws come from the
-            // one loaded input, like C draws from its single lookup).
-            let mut taken: HashSet<usize> = HashSet::with_capacity(count * 2);
+            // CASE 4: sparse unique sample, O(count): rejection-sample live
+            // members until `count` distinct byte strings are held (C samples
+            // its single lookup into a temp dict the same way). Reply order
+            // differs from C (temp-hashtable bucket order); both are unspecified.
+            let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(count * 2);
+            let mut picked: Vec<Vec<u8>> = Vec::with_capacity(count);
             while picked.len() < count {
-                let at = encodings::hashtable::hashtable_random_u32() as usize % size;
-                if taken.insert(at) {
-                    picked.push(loaded.items[at].bytes());
+                match s.random_item() {
+                    None => break,
+                    Some(m) => {
+                        let b = m.bytes();
+                        if seen.insert(b.clone()) {
+                            picked.push(b);
+                        }
+                    }
                 }
             }
+            let mut out = Vec::new();
+            array_header(&mut out, picked.len());
+            for ele in &picked {
+                bulk_into(&mut out, ele);
+            }
+            out
+        }) {
+            Err(()) => wrong(),
+            Ok(None) => b"*0\r\n".to_vec(),
+            Ok(Some(reply)) => reply,
         }
-        let mut out = Vec::new();
-        array_header(&mut out, picked.len());
-        for ele in &picked {
-            bulk_into(&mut out, ele);
-        }
-        out
     }
 
     /// One input's shape for a multi-key set command: its encoding and member
@@ -1769,6 +1833,216 @@ mod tests {
             run(&mut s, &mut c, &[b"SRANDMEMBER", b"k", b"nan"]),
             err(b"ERR value is not an integer or out of range")
         );
+    }
+
+    fn loaded_members() -> u64 {
+        keyspace::set::SET_LOADED_MEMBERS.with(|c| c.get())
+    }
+
+    fn reset_loaded_members() {
+        keyspace::set::SET_LOADED_MEMBERS.with(|c| c.set(0))
+    }
+
+    #[test]
+    fn srandmember_negative_count_does_not_copy_set() {
+        let mut s = Server::new();
+        let mut c = client();
+        // 100k short members force a hashtable encoding; every member is one
+        // heap copy under the old `s.loaded()` path.
+        for chunk in 0..1000 {
+            let owned: Vec<Vec<u8>> = (0..100)
+                .map(|i| format!("m{:05}-{:03}", chunk * 100 + i, i).into_bytes())
+                .collect();
+            let mut args: Vec<&[u8]> = vec![b"SADD", b"big"];
+            args.extend(owned.iter().map(|v| v.as_slice()));
+            assert_eq!(sadd(&mut s, &mut c, &args), b":100\r\n");
+        }
+        assert_eq!(
+            run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"big"]),
+            b"$9\r\nhashtable\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"SCARD", b"big"]), b":100000\r\n");
+        // Case 1 (with replacement): one draw copies zero members and costs
+        // one keyspace hit, not one hit plus a 100k-member copy.
+        reset_loaded_members();
+        let hits = s.hits;
+        let one = run(&mut s, &mut c, &[b"SRANDMEMBER", b"big", b"-1"]);
+        assert!(one.starts_with(b"*1\r\n"), "{one:?}");
+        assert_eq!(
+            loaded_members(),
+            0,
+            "SRANDMEMBER -1 copied the set through loaded()"
+        );
+        assert_eq!(s.hits - hits, 1, "SRANDMEMBER -1 must cost one hit");
+        // Case 1 with a larger count is still O(count).
+        reset_loaded_members();
+        let rep = run(&mut s, &mut c, &[b"SRANDMEMBER", b"big", b"-100"]);
+        assert!(rep.starts_with(b"*100\r\n"), "{rep:?}");
+        assert_eq!(
+            loaded_members(),
+            0,
+            "SRANDMEMBER -100 copied the set through loaded()"
+        );
+        // Case 4 (sparse unique sample: 10*3 <= 100000) is O(count) too.
+        reset_loaded_members();
+        let ten = run(&mut s, &mut c, &[b"SRANDMEMBER", b"big", b"10"]);
+        assert!(ten.starts_with(b"*10\r\n"), "{ten:?}");
+        assert_eq!(
+            loaded_members(),
+            0,
+            "SRANDMEMBER 10 (case 4) copied the set through loaded()"
+        );
+    }
+
+    /// Build a small listpack set of `n` short members; asserts the encoding
+    /// so the case selection below is the listpack one. Returns the members.
+    fn make_listpack_set(s: &mut Server, c: &mut Client, name: &[u8], n: usize) -> Vec<Vec<u8>> {
+        let owned: Vec<Vec<u8>> = (0..n).map(|i| format!("m{i:03}").into_bytes()).collect();
+        let mut args: Vec<&[u8]> = vec![b"SADD", name];
+        args.extend(owned.iter().map(|v| v.as_slice()));
+        let added = run(s, c, &args);
+        assert_eq!(added, format!(":{n}\r\n").as_bytes(), "{name:?} sadd");
+        assert_eq!(
+            run(s, c, &[b"OBJECT", b"ENCODING", name]),
+            b"$8\r\nlistpack\r\n",
+            "{name:?} must stay listpack"
+        );
+        owned
+    }
+
+    fn reply_one(reply: &[u8]) -> Vec<u8> {
+        // Single-draw SRANDMEMBER answers one bulk string (never an array).
+        assert_eq!(reply[0], b'$', "{reply:?}");
+        let end = reply.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let len: usize = std::str::from_utf8(&reply[1..end - 2])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let body = &reply[end..];
+        assert_eq!(body.len(), len + 2, "{reply:?}");
+        body[..len].to_vec()
+    }
+
+    fn reply_members(reply: &[u8]) -> Vec<Vec<u8>> {
+        // Minimal RESP array-of-bulk-strings parser for test replies.
+        let mut out = Vec::new();
+        let mut p = reply;
+        assert_eq!(p[0], b'*');
+        let end = p.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let n: usize = std::str::from_utf8(&p[1..end - 2])
+            .unwrap()
+            .parse()
+            .unwrap();
+        p = &p[end..];
+        for _ in 0..n {
+            assert_eq!(p[0], b'$');
+            let end = p.iter().position(|&b| b == b'\n').unwrap() + 1;
+            let len: usize = std::str::from_utf8(&p[1..end - 2])
+                .unwrap()
+                .parse()
+                .unwrap();
+            p = &p[end..];
+            out.push(p[..len].to_vec());
+            p = &p[len + 2..];
+        }
+        assert!(p.is_empty(), "{reply:?}");
+        out
+    }
+
+    #[test]
+    fn srandmember_listpack_case1_is_ocount_without_copy() {
+        // M1/M3: listpack case 1 (negative count) must not copy the set and
+        // must return `count` members with replacement.
+        let mut s = Server::new();
+        let mut c = client();
+        let owned = make_listpack_set(&mut s, &mut c, b"lp", 100);
+        reset_loaded_members();
+        let hits = s.hits;
+        let rep = run(&mut s, &mut c, &[b"SRANDMEMBER", b"lp", b"-10"]);
+        let got = reply_members(&rep);
+        assert_eq!(got.len(), 10, "{rep:?}");
+        assert!(got.iter().all(|m| owned.contains(m)), "{rep:?}");
+        assert_eq!(loaded_members(), 0, "listpack case 1 copied the set");
+        assert_eq!(s.hits - hits, 1, "must cost one hit");
+        // Single draw (no count): one member as a bulk string, no copy.
+        reset_loaded_members();
+        let one = run(&mut s, &mut c, &[b"SRANDMEMBER", b"lp"]);
+        let got = reply_one(&one);
+        assert!(owned.contains(&got), "{one:?}");
+        assert_eq!(loaded_members(), 0);
+        // Zero count: empty array, one lookup, nothing copied.
+        reset_loaded_members();
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SRANDMEMBER", b"lp", b"0"]),
+            b"*0\r\n"
+        );
+        assert_eq!(loaded_members(), 0);
+        // Case 2 (count >= size): the whole set.
+        let all = run(&mut s, &mut c, &[b"SRANDMEMBER", b"lp", b"200"]);
+        assert_eq!(reply_members(&all).len(), 100, "{all:?}");
+        // Case 2.5 (listpack unique sample): `count` distinct members.
+        let some = run(&mut s, &mut c, &[b"SRANDMEMBER", b"lp", b"7"]);
+        let mut got = reply_members(&some);
+        assert_eq!(got.len(), 7, "{some:?}");
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), 7, "case 2.5 must be distinct: {some:?}");
+        assert!(got.iter().all(|m| owned.contains(m)), "{some:?}");
+        // Missing key and wrong type behave like C.
+        assert_eq!(
+            run(&mut s, &mut c, &[b"SRANDMEMBER", b"nope", b"-3"]),
+            b"*0\r\n"
+        );
+        assert_eq!(run(&mut s, &mut c, &[b"SET", b"str", b"v"]), b"+OK\r\n");
+        assert!(run(&mut s, &mut c, &[b"SRANDMEMBER", b"str", b"-3"]).starts_with(b"-WRONGTYPE"));
+    }
+
+    #[test]
+    fn srandmember_listpack_case1_chunks() {
+        // M-E: a negative count past SRANDMEMBER_RANDOM_SAMPLE_LIMIT draws
+        // in chunks: the reply holds `count` members with replacement while
+        // the auxiliary buffers never exceed one chunk.
+        let mut s = Server::new();
+        let mut c = client();
+        let owned = make_listpack_set(&mut s, &mut c, b"lpbig", 5);
+        reset_loaded_members();
+        let rep = run(&mut s, &mut c, &[b"SRANDMEMBER", b"lpbig", b"-2500"]);
+        let got = reply_members(&rep);
+        assert_eq!(got.len(), 2500, "chunked case 1 must return count members");
+        assert!(got.iter().all(|m| owned.contains(m)), "members with replacement");
+        assert_eq!(loaded_members(), 0, "chunked case 1 copied the set");
+        // A huge negative count stays bounded (auxiliary buffers are one
+        // chunk; only the reply itself grows, like C).
+        let rep = run(&mut s, &mut c, &[b"SRANDMEMBER", b"lpbig", b"-100000"]);
+        let got = reply_members(&rep);
+        assert_eq!(got.len(), 100000);
+        assert!(got.iter().all(|m| owned.contains(m)));
+        assert_eq!(loaded_members(), 0);
+    }
+
+    #[test]
+    fn srandmember_intset_cases_without_copy() {
+        // M3: intset coverage — case 1 draws are O(1) with no copy.
+        let mut s = Server::new();
+        let mut c = client();
+        let mut args: Vec<&[u8]> = vec![b"SADD", b"ints"];
+        let owned: Vec<Vec<u8>> = (1..=50).map(|i| i.to_string().into_bytes()).collect();
+        args.extend(owned.iter().map(|v| v.as_slice()));
+        assert_eq!(run(&mut s, &mut c, &args), b":50\r\n");
+        assert_eq!(
+            run(&mut s, &mut c, &[b"OBJECT", b"ENCODING", b"ints"]),
+            b"$6\r\nintset\r\n"
+        );
+        reset_loaded_members();
+        let rep = run(&mut s, &mut c, &[b"SRANDMEMBER", b"ints", b"-5"]);
+        let got = reply_members(&rep);
+        assert_eq!(got.len(), 5, "{rep:?}");
+        assert!(got.iter().all(|m| owned.contains(m)), "{rep:?}");
+        assert_eq!(loaded_members(), 0, "intset case 1 copied the set");
+        let one = run(&mut s, &mut c, &[b"SRANDMEMBER", b"ints"]);
+        assert!(owned.contains(&reply_one(&one)), "{one:?}");
+        let all = run(&mut s, &mut c, &[b"SRANDMEMBER", b"ints", b"99"]);
+        assert_eq!(reply_members(&all).len(), 50, "{all:?}");
     }
 
     #[test]
