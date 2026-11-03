@@ -385,7 +385,7 @@ try:
     typ = r.get("type")
     if typ not in TYPE_SCOPE:
         raise ValueError(f"unknown type {typ!r}")
-    expected = sorted(n for n, _, _ in TYPE_SCOPE[typ]) + ["encodings-structs"]
+    expected = sorted([n for n, _, _ in TYPE_SCOPE[typ]] + ["encodings-structs"])
     groups = r.get("groups") or {}
     if sorted(groups.keys()) != expected:
         raise ValueError(f"groups {sorted(groups.keys())} != expected {expected}")
