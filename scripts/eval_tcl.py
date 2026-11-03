@@ -48,7 +48,8 @@ TYPE_SUITES = {
              'integration/convert-zipmap-hash-on-load'],
     'set': ['unit/type/set'],
 }
-SHARED_SUITES = ['unit/keyspace', 'unit/expire', 'unit/dump']
+SHARED_SUITES = ['unit/keyspace', 'unit/expire', 'unit/dump', 'unit/multi',
+                 'integration/corrupt-dump']
 NOT_COVERED = ['unit/scan', 'integration/rdb', 'integration/aof']
 EXCLUSION_FILE = {
     'unit/type/hash': 'hash.txt',
@@ -57,6 +58,8 @@ EXCLUSION_FILE = {
     'unit/keyspace': 'keyspace.txt',
     'unit/expire': 'expire.txt',
     'unit/dump': 'dump.txt',
+    'unit/multi': 'multi.txt',
+    'integration/corrupt-dump': 'corrupt-dump.txt',
 }
 APPLICABLE = VER / 'applicable-debug.txt'
 
@@ -76,7 +79,7 @@ REPLICA_OK = frozenset({
 # Phase 1 scope (exit gates page): an exclusion line in this set is reported
 # as expiring and FAILs the Phase 1 gate (C3). Lua is NOT in the set.
 P1_EXPIRE_TICKET = re.compile(r'^P1:')
-P1_EXPIRE_FEATURE = re.compile(r'\b(resp3|pub.?sub|multi(?!-strictness)|watch(?!dog)|zset)\b', re.I)
+P1_EXPIRE_FEATURE = re.compile(r'\b(resp3|pub.?sub|multi(?!-strictness|\+|\s+(cmd_no_multi|guards?\b))|watch(?!dog)|zset)\b', re.I)
 # Harness conditions: the harness could not run the test at all (as opposed
 # to a tag denial the gate chose, or a failure). Missing/INCOMPLETE, not FAIL.
 HARNESS_REASONS = ('Not supported on external server', 'large memory flag not provided',
@@ -201,24 +204,23 @@ def evaluate(records, suites, excl_dir, applicable):
             missing_occs = sorted(set(want) - have_any)
             if have_bad:
                 failed.extend(have_bad)
-            if missing_occs:
-                if not have_skip:
-                    missing.append((name, missing_occs))
+            if have_skip:
+                # C-1: every wanted occurrence must be ok. Any present
+                # skip/block record over an applicable test fails the
+                # covered occurrence even when no occurrence is missing:
+                # a pure harness skip leaves it INCOMPLETE, a gate-chosen
+                # tag denial FAILs it.
+                harness = all(
+                    r['scope'] == 'block'
+                    or r.get('tag') in ('external:skip', 'large-memory', 'needs:other-server')
+                    or r.get('reason') in HARNESS_REASONS
+                    or r['detail'] in HARNESS_REASONS for r in have_skip)
+                if harness:
+                    hskip.extend(have_skip)
                 else:
-                    # Some occurrences skipped: a pure harness skip leaves
-                    # the occurrences missing (INCOMPLETE); a gate-chosen
-                    # tag denial fails the covered occurrence and leaves
-                    # the rest missing.
-                    harness = all(
-                        r['scope'] == 'block'
-                        or r.get('tag') in ('external:skip', 'large-memory', 'needs:other-server')
-                        or r.get('reason') in HARNESS_REASONS
-                        or r['detail'] in HARNESS_REASONS for r in have_skip)
-                    if harness:
-                        hskip.extend(have_skip)
-                    else:
-                        failed.extend(have_skip)
-                    missing.append((name, missing_occs))
+                    failed.extend(have_skip)
+            if missing_occs:
+                missing.append((name, missing_occs))
             passed.extend(r for r in recs if r['result'] == 'ok')
 
         bug_lines = [(t, f, k) for t, fs in by_name.items() for f, k in fs if is_bug(f)]
@@ -366,6 +368,26 @@ def self_test():
     out = evaluate(recs, ['unit/type/set'], exdir, applicable)
     s = out['unit/type/set']
     assert len(s['expires_at_phase1_close']) == 1 and s['verdict'] == 'FAIL', s
+    # C-1: a same-occurrence skip of an applicable test is never a PASS:
+    # a tag-denial skip FAILs, a harness skip is INCOMPLETE.
+    for tag, reason, want_verdict in (
+            ('', 'denied by tag', 'FAIL'),
+            ('external:skip', '', 'INCOMPLETE')):
+        a1 = {'unit/type/set': [(1, 'X')]}
+        r1 = [rec('X', 'skip', occurrence=1, tag=tag, reason=reason)]
+        (exdir / 'set.txt').write_text('')
+        o1 = evaluate(r1, ['unit/type/set'], exdir, a1)
+        assert o1['unit/type/set']['verdict'] == want_verdict, (tag, o1)
+    # M-A: multi.txt carries no replication/propagation exclusion outside
+    # the 3 replica-side P4 lines (the evaluator's REPLICA_OK set).
+    multi_excl = REPO / 'testkit/valkey-suite/valkey-9.1.2/exclusions/multi.txt'
+    if multi_excl.exists():
+        repl_tests = {t for t, f, k in read_exclusions(multi_excl)
+                      if is_replication_violation(t, f)}
+        assert not repl_tests, repl_tests
+        p4 = [t for t, f, k in read_exclusions(multi_excl)
+              if REPLICATION_WORDS.search(f)]
+        assert sorted(p4) == sorted(REPLICA_OK), p4
     print('self-test ok')
 
 
