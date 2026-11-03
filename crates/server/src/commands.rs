@@ -459,19 +459,27 @@ impl Server {
         if is_exec && client.transaction.is_some() {
             // port of valkey-9.1.2 server.c:processCommand (EXEC reads mstate.cmd_flags).
             is_write = client.mstate_flags & CMD_WRITE != 0;
-            // 1a delta #2 (H-1): once the transaction is dirty the accumulated
-            // flags are cleared while the queued commands stay, so the scan
-            // can no longer agree with the flags; only assert on clean ones.
-            if !client.transaction_dirty {
-                debug_assert_eq!(
-                    is_write,
-                    client.transaction.as_ref().is_some_and(|queued| {
-                        queued
-                            .iter()
-                            .any(|c| aof::command_flags(&c.0).unwrap_or(false))
-                    }),
-                    "mstate WRITE accumulation disagrees with the loader table scan"
-                );
+            // A CAS-dirty transaction keeps its queued commands in 1a (the
+            // touching client cannot reach the queued vec), so the flags
+            // still describe the queue; a dirty_exec transaction was reset
+            // by flagTransaction, so both sides are empty. Either way the
+            // scan agrees with the flags.
+            debug_assert_eq!(
+                is_write,
+                client.transaction.as_ref().is_some_and(|queued| {
+                    queued
+                        .iter()
+                        .any(|c| aof::command_flags(&c.0).unwrap_or(false))
+                }),
+                "mstate WRITE accumulation disagrees with the loader table scan"
+            );
+            // A CAS-dirty EXEC is not denied by the disk error: Valkey
+            // cleared the MULTI state at touch time (count = 0, flags = 0),
+            // so EXEC is read-only there and falls through to the null
+            // array below. 1a cannot clear at touch time, so clear the
+            // EXEC's write-ness here instead.
+            if self.watch_dirty_flag(client) {
+                is_write = false;
             }
         }
         if !(is_write || eq(&args[0], b"ping")) {
@@ -765,14 +773,18 @@ impl Server {
         Ok(info)
     }
     // port of valkey-9.1.2 multi.c:flagTransaction (dirty half): mark the
-    // transaction aborted and clear the accumulated MULTI flags, so EXEC
-    // pause/disk-error decisions no longer see the never-to-run commands.
+    // transaction aborted and reset the MULTI state (count = 0) via
+    // resetClientMultiState, so EXEC pause/disk-error decisions no longer
+    // see the never-to-run commands.
     // 1a delta #2 (M1): main kept the queued flags, so an EXEC after a
     // queue-time error was postponed/denied on flags Valkey clears; now it
     // fails fast with EXECABORT like Valkey.
     fn flag_transaction_dirty(client: &mut Client) {
         client.transaction_dirty = true;
         client.mstate_flags = 0;
+        if let Some(queued) = client.transaction.as_mut() {
+            queued.clear();
+        }
     }
     pub(super) fn process_command(&mut self, client: &mut Client, command: Command) -> Vec<u8> {
         let Some(cmd) = command.0.first() else {
@@ -6797,6 +6809,7 @@ mod lua_1a_tests {
             let client = server.clients.get(&7).unwrap();
             assert!(client.transaction_dirty);
             assert_eq!(client.mstate_flags, 0);
+            assert!(client.transaction.as_ref().is_some_and(Vec::is_empty));
         }
         assert_eq!(
             run(&mut server, 8, &[b"CLIENT", b"PAUSE", b"100000", b"WRITE"]),
@@ -6808,6 +6821,56 @@ mod lua_1a_tests {
             "{out:?}"
         );
         assert!(run(&mut server, 8, &[b"CLIENT", b"UNPAUSE"]) == simple(b"OK"));
+    }
+
+    // M-1: flagTransaction resets the MULTI state (count = 0), so CLIENT
+    // LIST shows multi=0 after a queue-time error. A CAS-dirty transaction
+    // keeps what was queued before the touch, so it shows that count.
+    #[test]
+    fn m1_client_list_multi_cleared_by_queue_error_kept_by_cas_dirty() {
+        let mut server = Server::new();
+        server.update_cached_time();
+        register(&mut server, 7, true);
+        register(&mut server, 8, true);
+        assert_eq!(run(&mut server, 7, &[b"MULTI"]), simple(b"OK"));
+        assert_eq!(
+            run(&mut server, 7, &[b"SET", b"k", b"v"]),
+            simple(b"QUEUED")
+        );
+        assert!(run(&mut server, 7, &[b"BOGUSCMD"])[..].starts_with(b"-ERR unknown command"));
+        {
+            let client = server.clients.get(&7).unwrap();
+            assert!(client.transaction_dirty);
+            assert!(client.transaction.as_ref().is_some_and(Vec::is_empty));
+        }
+        let raw = run(&mut server, 8, &[b"CLIENT", b"LIST"]);
+        let line = String::from_utf8_lossy(&raw)
+            .lines()
+            .find(|l| l.contains("id=7 "))
+            .expect("client 7 listed")
+            .to_owned();
+        assert!(line.contains("multi=0 "), "{line}");
+        assert_eq!(run(&mut server, 7, &[b"DISCARD"]), simple(b"OK"));
+        assert_eq!(run(&mut server, 7, &[b"WATCH", b"k"]), simple(b"OK"));
+        assert_eq!(run(&mut server, 7, &[b"MULTI"]), simple(b"OK"));
+        assert_eq!(
+            run(&mut server, 7, &[b"SET", b"x", b"v"]),
+            simple(b"QUEUED")
+        );
+        assert_eq!(run(&mut server, 8, &[b"SET", b"k", b"v2"]), simple(b"OK"));
+        assert!(server.watch_dirty_flag(server.clients.get(&7).unwrap()));
+        {
+            let client = server.clients.get(&7).unwrap();
+            assert_eq!(client.transaction.as_ref().map(Vec::len), Some(1));
+        }
+        let raw = run(&mut server, 8, &[b"CLIENT", b"LIST"]);
+        let line = String::from_utf8_lossy(&raw)
+            .lines()
+            .find(|l| l.contains("id=7 "))
+            .expect("client 7 listed")
+            .to_owned();
+        assert!(line.contains("multi=1 "), "{line}");
+        assert_eq!(run(&mut server, 7, &[b"EXEC"]), b"*-1\r\n".to_vec());
     }
 
     // Delta #2 (H-2): a CAS-dirty transaction drops queued commands like
