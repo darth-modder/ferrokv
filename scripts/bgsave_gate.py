@@ -4,9 +4,11 @@
 One dataset per cell in bench/cells.json `bgsave_cells` (reads
 `target_bytes` and `write_fraction` from the cell): N keys x 16 x 16KB,
 rewriting exactly int(write_fraction * N) EXISTING fields/members, each on
-a distinct key: hash rewrites a different existing field (cycling f00..f15)
-with a different value of the same size; set removes one existing member
-and adds a different member of the same size, so the bytes actually change.
+a distinct key (the first-stall write to key 0 is write 1 of the kwrite
+counted writes; no key is written twice): hash rewrites a different
+existing field (cycling f00..f15) with a different value of the same size;
+set removes one existing member and adds a different member of the same
+size, so the bytes actually change.
 One save per rep carries a single mixed load (reads + writes interleaved);
 p99 and write throughput are measured under that same load, against the
 same mixed load on the same engine with no save running (the baseline is
@@ -15,16 +17,20 @@ denominator):
 
   - read p99 during the save vs the idle baseline (gate: every
     non-errored rep <= 2x),
-  - write throughput during the save vs baseline (gate: every non-errored
-    rep >= 0.8x),
+  - write throughput over the write phase on both sides (N4: kwrite /
+    time-to-complete-the-writes, so the save tail cannot bias the ratio;
+    gate: every non-errored rep >= 0.8x),
   - the first-write stall after BGSAVE starts (WAIVED per type until
     ADR-0010 merges; reported, never PASS),
   - memory clauses (exit-gates row (e) L1-L3): extra memory <= 1x the value
     + L2, transient <= 2x and <= Valkey parent+child in the same scenario,
-    drain to <= 1x + L2 within 30 s/GB. ADR-0010 is not implemented, so
-    these clauses are reported as NOT-APPLICABLE-UNTIL-ADR-0010 and gate
-    (e) can never PASS (H-C): it is FAIL (or ERROR), never PASS, until the
-    clauses are measured and passed.
+    drain to <= baseline + L2 (extra <= L2, N5) within 30 s/GB,
+    with used_memory sampled every 100 ms around the save.
+    ADR-0010 is not implemented, so the gate verdict for these clauses is
+    reported as NOT-APPLICABLE-UNTIL-ADR-0010 and gate (e) can never PASS
+    (H-C): it is FAIL (or ERROR), never PASS, until the clauses are
+    measured and passed — but every clause gets an explicit measured
+    per-rep/per-cell verdict in the JSON (N5).
 
 3 reps per engine pair (one Valkey reference rep per rep, recorded as
 context). Every wait is bounded; a stuck save or start fails the rep with
@@ -240,39 +246,47 @@ def timed(fn):
     return r, (time.time() - t) * 1000
 
 
-def mixed_load(c, typ, nkeys, kwrite, seq0, min_reads=0, until_save_done=False, timeout=SAVE_TIMEOUT):
+def mixed_load(c, typ, nkeys, kwrite, seq0, min_reads=0, until_save_done=False, timeout=SAVE_TIMEOUT,
+               start_key=0):
     """Interleaved writes (exactly kwrite distinct-key writes, keys
-    0..kwrite-1, one write each) + timed reads.
+    start_key..start_key+kwrite-1, one write each) + timed reads.
 
     Runs until the save is done (polling INFO every op batch) when
     until_save_done, otherwise until min_reads reads are done. Bounded by
     timeout in all cases; raises RuntimeError on timeout or a write error.
     If the save finishes before all kwrite writes have landed, late=True:
     those writes were not "during the save" (lengthen the dataset or
-    workload instead of relaxing the rule). Returns (write_ops_per_s,
-    read_ms_list, elapsed_s, writes, peak_extra_fn, late).
+    workload instead of relaxing the rule). Returns (write_ops_per_s over
+    the whole window, write_ops_per_s over the write phase only, i.e.
+    kwrite / time-to-complete-the-writes (N4), read_ms_list, elapsed_s,
+    writes, write_phase_s, peak_used, late).
     """
     reads = []
     writes = 0
     late = False
     seq = seq0
     t0 = time.time()
+    write_done_s = None
     peak_used = 0
     last_mem_poll = 0.0
     while True:
         if writes < kwrite:
             if until_save_done and not bgsave_in_progress(c):
                 late = True
-            r = rewrite_existing(c, typ, writes, seq)
+            r = rewrite_existing(c, typ, start_key + writes, seq)
             if err(r):
                 raise RuntimeError(f'write failed: {r}')
             writes += 1
             seq += 1
+            if writes >= kwrite:
+                write_done_s = time.time() - t0
         for _ in range(9):
             _, ms = timed(lambda: read_key(c, typ, len(reads) % nkeys))
             reads.append(ms)
         now = time.time()
-        if now - last_mem_poll >= 1.0:
+        # N5: sample used_memory every 100 ms around the save so the
+        # transient peak is not missed by a 1 s poll.
+        if now - last_mem_poll >= 0.1:
             try:
                 peak_used = max(peak_used, used_memory(c))
             except RuntimeError:
@@ -287,7 +301,10 @@ def mixed_load(c, typ, nkeys, kwrite, seq0, min_reads=0, until_save_done=False, 
         if now - t0 > timeout:
             raise RuntimeError(f'mixed load timed out after {timeout}s (save stuck?)')
     el = time.time() - t0
-    return writes / el if el > 0 else 0.0, reads, el, writes, peak_used, late
+    if write_done_s is None:
+        write_done_s = el
+    wops_write = (writes / write_done_s) if write_done_s > 0 and writes else 0.0
+    return writes / el if el > 0 else 0.0, wops_write, reads, el, writes, write_done_s, peak_used, late
 
 
 def measure_rep(binpath, port, workdir, typ, nkeys, kwrite, is_valkey):
@@ -302,20 +319,41 @@ def measure_rep(binpath, port, workdir, typ, nkeys, kwrite, is_valkey):
             base_used = used_memory(c)
             dataset = base_used
             # Idle baseline: the same mixed load on the same engine with no
-            # save running. The Valkey rep below is context only.
-            base_wops, base_reads, _, _, _, _ = mixed_load(
+            # save running. The Valkey rep below is context only. The
+            # throughput comparison uses the write-phase rate on both sides
+            # (N4): kwrite writes with 9 interleaved reads each, so the save
+            # tail after the writes land cannot bias the ratio.
+            _, base_wops_write, base_reads, _, _, _, _, _ = mixed_load(
                 c, typ, nkeys, kwrite, 900000, min_reads=BASELINE_READS)
             base_reads.sort()
             base_p99 = pct(base_reads, 0.99)
-            # The save with the mixed load running through it.
+            # The save with the mixed load running through it. The
+            # first-stall write to key 0 IS write 1 of the kwrite counted
+            # writes (N4: no key-0 double write); mixed_load covers keys
+            # 1..kwrite-1.
             r = c.cmd('BGSAVE')
             assert not err(r) and r in (b'Background saving started', 'OK'), r
             t_first = time.time()
             wr = rewrite_existing(c, typ, 0, 1)
             first_stall_ms = (time.time() - t_first) * 1000
             assert not err(wr), wr
-            wops, reads, during_s, writes, peak_used, late = mixed_load(
-                c, typ, nkeys, kwrite, 2, min_reads=MIN_READS, until_save_done=True)
+            rest = kwrite - 1
+            if rest > 0:
+                _, wops_write, reads, during_s, writes, write_s, peak_used, late = mixed_load(
+                    c, typ, nkeys, rest, 2, min_reads=MIN_READS,
+                    until_save_done=True, start_key=1)
+                writes_total = writes + 1
+                write_s_total = first_stall_ms / 1000.0 + write_s
+            else:
+                # Degenerate kwrite <= 1: the stall write is the whole write
+                # phase; still run the read/save-wait tail for p99 + drain.
+                _, _, reads, during_s, _, _, peak_used, late = mixed_load(
+                    c, typ, nkeys, 0, 2, min_reads=MIN_READS,
+                    until_save_done=True, start_key=1)
+                writes_total = 1
+                write_s_total = first_stall_ms / 1000.0
+                late = late or not bgsave_in_progress(c)
+            wops_write_total = (kwrite / write_s_total) if write_s_total > 0 else 0.0
             deadline = time.time() + SAVE_TIMEOUT
             while bgsave_in_progress(c):
                 if time.time() > deadline:
@@ -323,8 +361,9 @@ def measure_rep(binpath, port, workdir, typ, nkeys, kwrite, is_valkey):
                 time.sleep(0.05)
             reads.sort()
             during_p99 = pct(reads, 0.99)
-            # Drain watch: used_memory back to <= baseline + 1x value + L2
-            # within 30 s/GB (measured; verdict below is NOT-APPLICABLE).
+            # Drain watch: used_memory back to <= baseline + L2 (extra <= L2,
+            # N5) within 30 s/GB, polled every 100 ms (measured; the verdict
+            # below stays NOT-APPLICABLE until ADR-0010).
             value_bytes = nkeys * NFIELDS * VLEN
             l2_floor = L2_BASE + kwrite * L2_PER_TOUCHED
             drain_budget = DRAIN_S_PER_GB * max(dataset, 1) / (1024 ** 3)
@@ -332,12 +371,16 @@ def measure_rep(binpath, port, workdir, typ, nkeys, kwrite, is_valkey):
             drained_at = None
             cur = used_memory(c)
             while time.time() - drain_t0 <= drain_budget:
-                if cur <= base_used + value_bytes + l2_floor:
+                if cur <= base_used + l2_floor:
                     drained_at = time.time() - drain_t0
                     break
-                time.sleep(1.0)
+                time.sleep(0.1)
                 cur = used_memory(c)
             peak_extra = max(0, peak_used - base_used) if peak_used else 0
+            # N5: explicit per-clause verdicts per rep (measured; the gate
+            # verdict below stays NOT-APPLICABLE until ADR-0010 merges).
+            extra_ok = peak_extra <= value_bytes + l2_floor
+            transient_2x_ok = (peak_used <= 2 * base_used) if peak_used else False
             return {
                 'nkeys': nkeys, 'dataset_bytes': dataset,
                 'payload_bytes': value_bytes,
@@ -345,19 +388,22 @@ def measure_rep(binpath, port, workdir, typ, nkeys, kwrite, is_valkey):
                 'baseline_p99_ms': round(base_p99, 3),
                 'during_p99_ms': round(during_p99, 3),
                 'p99_ratio': round(during_p99 / base_p99, 3) if base_p99 > 0 else None,
-                'baseline_write_ops': round(base_wops, 1),
-                'during_write_ops': round(wops, 1),
-                'throughput_ratio': round(wops / base_wops, 3) if base_wops > 0 else None,
+                'baseline_write_ops': round(base_wops_write, 1),
+                'during_write_ops': round(wops_write_total, 1),
+                'throughput_ratio': round(wops_write_total / base_wops_write, 3) if base_wops_write > 0 else None,
+                'write_phase_s': round(write_s_total, 3),
                 'first_write_stall_ms': round(first_stall_ms, 3),
-                'writes_during_save': writes, 'writes_required': kwrite,
+                'writes_during_save': writes_total, 'writes_required': kwrite,
                 'writes_late': late,
-                'coverage_ok': writes >= kwrite and not late,
+                'coverage_ok': writes_total >= kwrite and not late,
                 'during_s': round(during_s, 1),
                 'reads_during_save': len(reads),
                 'base_used_bytes': base_used,
                 'peak_used_bytes': peak_used,
                 'peak_extra_bytes': peak_extra,
                 'l2_floor_bytes': l2_floor,
+                'extra_ok': extra_ok,
+                'transient_2x_ok': transient_2x_ok,
                 'drain_s': round(drained_at, 1) if drained_at is not None else None,
                 'drain_budget_s': round(drain_budget, 1),
                 'drained': drained_at is not None,
@@ -480,6 +526,26 @@ def main():
         ferro_ok = [r for r in ferro_reps if 'error' not in r]
         if ferro_ok and 'first_write_stall_ms' in valkey_rep:
             stall_vs = ferro_ok[0]['first_write_stall_ms'] - valkey_rep['first_write_stall_ms']
+        # N5: explicit per-clause measured verdicts. The gate verdict for
+        # the memory clauses stays NOT-APPLICABLE until ADR-0010 (H-C), but
+        # each clause is evaluated here so the JSON shows exactly which
+        # clause would pass/fail. Drain target is baseline + L2 (extra <=
+        # L2, N5), not baseline + 1x value + L2.
+        ferro_measured = [r for r in ferro_reps if 'error' not in r]
+        valkey_measured = [r for r in valkey_reps if 'error' not in r]
+        if ferro_measured:
+            extra_v = 'PASS' if all(r.get('extra_ok') for r in ferro_measured) else 'FAIL'
+            trans2_v = 'PASS' if all(r.get('transient_2x_ok') for r in ferro_measured) else 'FAIL'
+            drain_v = 'PASS' if all(r.get('drained') for r in ferro_measured) else 'FAIL'
+        else:
+            extra_v = trans2_v = drain_v = 'ERROR'
+        if ferro_measured and valkey_measured:
+            transV_v = ('PASS' if max(r.get('peak_extra_bytes', 0) for r in ferro_measured)
+                         <= max(r.get('peak_extra_bytes', 0) for r in valkey_measured) else 'FAIL')
+        elif ferro_measured:
+            transV_v = 'ERROR'
+        else:
+            transV_v = 'ERROR'
         rows.append({
             'cell': cell['name'], 'nkeys': nkeys, 'kwrite': kwrite,
             'target_bytes': target_bytes,
@@ -494,8 +560,15 @@ def main():
                            f"WAIVED per type until ADR-0010)" if stall_vs is not None else
                            'WAIVED per type until ADR-0010 (no valkey stall to compare)'),
             'memory_clauses': 'NOT-APPLICABLE-UNTIL-ADR-0010',
-            'memory_note': ('extra/peak/transient/drain measured per rep; '
-                            'clauses never PASS until ADR-0010 merges'),
+            'memory_clause_verdicts': {
+                'extra_le_value_plus_l2': extra_v,
+                'transient_le_2x': trans2_v,
+                'transient_le_valkey': transV_v,
+                'drain_to_base_plus_l2': drain_v,
+            },
+            'memory_note': ('per-rep extra/transient/drain measured (see memory_clause_verdicts); '
+                            'gate verdict NOT-APPLICABLE until ADR-0010 merges, '
+                            'so (e) never PASSes on these clauses'),
         })
         print(f"{cell['name']}: p99 median {rows[-1]['p99_ratio_median']}x worst {p_worst}x [{p}] "
               f"throughput median {rows[-1]['throughput_ratio_median']}x worst {t_worst}x [{t}] "
