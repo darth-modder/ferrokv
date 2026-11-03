@@ -917,6 +917,45 @@ mod tests {
         );
     }
 
+    // H-1: a dirty transaction under an AOF write error. The queued WRITE is
+    // still in `client.transaction` while delta #2 has cleared `mstate_flags`,
+    // so EXEC must abort for the previous queue-time error, not MISCONF (and
+    // the guarded debug_assert must not fire in this debug/test build).
+    #[test]
+    fn disk_error_exec_after_queue_error_reports_previous_errors() {
+        let (mut server, aof, _disk, _room, _options) =
+            faulty(FsyncPolicy::Everysec, Some(0), usize::MAX, true);
+        server.aof = Some(aof);
+        let mut client = loader::create_aof_client().unwrap();
+        client.id = 7;
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["SET", "a", "1"]),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["MULTI"]),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["SET", "b", "1"]),
+            b"+QUEUED\r\n"
+        );
+        assert!(!execute_line(&mut server, &mut client, &["BOGUSCMD"]).is_empty());
+        assert!(client.transaction_dirty);
+        assert_eq!(client.mstate_flags, 0);
+        // Inject the write error without touching the transaction.
+        server.durability();
+        let aborted = execute_line(&mut server, &mut client, &["EXEC"]);
+        assert!(
+            aborted.starts_with(
+                b"-EXECABORT Transaction discarded because of previous errors."
+            ),
+            "{aborted:?}"
+        );
+        assert!(client.transaction.is_none());
+        assert_eq!(client.mstate_flags, 0);
+    }
+
     // H1: the loader must accept every argc the server itself accepts and
     // writes (networking.c allows INT_MAX; aof.c has no cap of its own).
     #[test]

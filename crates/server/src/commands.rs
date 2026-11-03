@@ -459,15 +459,20 @@ impl Server {
         if is_exec && client.transaction.is_some() {
             // port of valkey-9.1.2 server.c:processCommand (EXEC reads mstate.cmd_flags).
             is_write = client.mstate_flags & CMD_WRITE != 0;
-            debug_assert_eq!(
-                is_write,
-                client.transaction.as_ref().is_some_and(|queued| {
-                    queued
-                        .iter()
-                        .any(|c| aof::command_flags(&c.0).unwrap_or(false))
-                }),
-                "mstate WRITE accumulation disagrees with the loader table scan"
-            );
+            // 1a delta #2 (H-1): once the transaction is dirty the accumulated
+            // flags are cleared while the queued commands stay, so the scan
+            // can no longer agree with the flags; only assert on clean ones.
+            if !client.transaction_dirty {
+                debug_assert_eq!(
+                    is_write,
+                    client.transaction.as_ref().is_some_and(|queued| {
+                        queued
+                            .iter()
+                            .any(|c| aof::command_flags(&c.0).unwrap_or(false))
+                    }),
+                    "mstate WRITE accumulation disagrees with the loader table scan"
+                );
+            }
         }
         if !(is_write || eq(&args[0], b"ping")) {
             return None;
