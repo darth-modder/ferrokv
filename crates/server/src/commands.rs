@@ -861,14 +861,20 @@ impl Server {
             return reply;
         }
         if !matches!(name.as_str(), "multi" | "exec" | "discard")
-            && let Some(queued) = client.transaction.as_mut()
+            && client.transaction.is_some()
         {
-            queued.push(command);
-            if !client.transaction_dirty {
-                // port of valkey-9.1.2 multi.c:queueMultiCommand: no
-                // accumulation once dirty_cas/dirty_exec is set.
-                client.mstate_flags |= info.flags;
+            // port of valkey-9.1.2 multi.c:queueMultiCommand: once dirty_cas
+            // or dirty_exec is set the command is dropped (the +QUEUED reply
+            // stays) and no MULTI flags accumulate. 1a delta #2.
+            if client.transaction_dirty || self.watch_dirty_flag(client) {
+                return simple(b"QUEUED");
             }
+            client
+                .transaction
+                .as_mut()
+                .expect("transaction checked above")
+                .push(command);
+            client.mstate_flags |= info.flags;
             return simple(b"QUEUED");
         }
         // port of valkey-9.1.2 server.c:call (M6): ADR §2.1 `call(current,
@@ -6792,6 +6798,40 @@ mod lua_1a_tests {
             out[..].starts_with(b"-EXECABORT Transaction discarded because of previous errors."),
             "{out:?}"
         );
+        assert!(run(&mut server, 8, &[b"CLIENT", b"UNPAUSE"]) == simple(b"OK"));
+    }
+
+    // Delta #2 (H-2): a CAS-dirty transaction drops queued commands like
+    // Valkey's queueMultiCommand (dirty_cas), so no WRITE accumulates and a
+    // later EXEC is not postponed by the dropped write.
+    #[test]
+    fn h2_cas_dirty_transaction_drops_queued_writes() {
+        let mut server = Server::new();
+        server.update_cached_time();
+        register(&mut server, 7, true);
+        register(&mut server, 8, true);
+        assert_eq!(run(&mut server, 7, &[b"WATCH", b"k"]), simple(b"OK"));
+        assert_eq!(
+            run(&mut server, 8, &[b"SET", b"k", b"v"]),
+            simple(b"OK")
+        );
+        assert!(server.watch_dirty_flag(server.clients.get(&7).unwrap()));
+        assert_eq!(run(&mut server, 7, &[b"MULTI"]), simple(b"OK"));
+        assert_eq!(
+            run(&mut server, 7, &[b"SET", b"x", b"v"]),
+            simple(b"QUEUED")
+        );
+        {
+            let client = server.clients.get(&7).unwrap();
+            assert_eq!(client.mstate_flags, 0);
+            assert!(client.transaction.as_ref().is_some_and(Vec::is_empty));
+        }
+        assert_eq!(
+            run(&mut server, 8, &[b"CLIENT", b"PAUSE", b"100000", b"WRITE"]),
+            simple(b"OK")
+        );
+        // No WRITE accumulated, so EXEC runs now and reports the dirty CAS.
+        assert_eq!(run(&mut server, 7, &[b"EXEC"]), b"*-1\r\n".to_vec());
         assert!(run(&mut server, 8, &[b"CLIENT", b"UNPAUSE"]) == simple(b"OK"));
     }
 }
