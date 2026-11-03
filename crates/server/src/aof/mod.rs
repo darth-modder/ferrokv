@@ -917,10 +917,9 @@ mod tests {
         );
     }
 
-    // H-1: a dirty transaction under an AOF write error. The queued WRITE is
-    // still in `client.transaction` while delta #2 has cleared `mstate_flags`,
-    // so EXEC must abort for the previous queue-time error, not MISCONF (and
-    // the guarded debug_assert must not fire in this debug/test build).
+    // H-1: a dirty transaction under an AOF write error. Delta #2 (M-1) has
+    // reset the MULTI state (count = 0, flags = 0), so EXEC must abort for
+    // the previous queue-time error, not MISCONF.
     #[test]
     fn disk_error_exec_after_queue_error_reports_previous_errors() {
         let (mut server, aof, _disk, _room, _options) =
@@ -952,6 +951,54 @@ mod tests {
         );
         assert!(client.transaction.is_none());
         assert_eq!(client.mstate_flags, 0);
+    }
+
+    // L-1: a CAS-dirty EXEC under an AOF write error. Valkey cleared the
+    // MULTI state at touch time, so EXEC is read-only and falls through to
+    // the null array; main denies it with EXECABORT MISCONF. 1a keeps the
+    // queued commands (the toucher cannot reach the queue), so the EXEC's
+    // write-ness is cleared at the disk-error check instead.
+    #[test]
+    fn disk_error_exec_after_cas_dirty_returns_null_array() {
+        let (mut server, aof, _disk, _room, _options) =
+            faulty(FsyncPolicy::Everysec, Some(0), usize::MAX, true);
+        server.aof = Some(aof);
+        let mut client = loader::create_aof_client().unwrap();
+        client.id = 7;
+        let mut other = loader::create_aof_client().unwrap();
+        other.id = 8;
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["WATCH", "k"]),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["MULTI"]),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["SET", "b", "1"]),
+            b"+QUEUED\r\n"
+        );
+        // The touch dirties the CAS after the write was queued.
+        assert_eq!(
+            execute_line(&mut server, &mut other, &["SET", "k", "v"]),
+            b"+OK\r\n"
+        );
+        assert!(server.watch_dirty_flag(&client));
+        // A write queued after the CAS went dirty is dropped (+QUEUED kept),
+        // while the pre-touch write and its flags stay.
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["SET", "c", "1"]),
+            b"+QUEUED\r\n"
+        );
+        assert_eq!(client.transaction.as_ref().map(Vec::len), Some(1));
+        assert_ne!(client.mstate_flags & crate::command_flags::CMD_WRITE, 0);
+        // Inject the write error without touching the transaction.
+        server.durability();
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["EXEC"]),
+            b"*-1\r\n"
+        );
     }
 
     // L-3 (delta-3): the disk-error EXEC abort unwatches, like Valkey's
