@@ -6,15 +6,18 @@ Exit 1 if any must-pass test is not ok. Tests that newly pass are listed (promot
 Skipfiles are generated per invocation from the exclusion files
 (testkit/valkey-suite/valkey-9.1.2/exclusions/*.txt) via gen_skipfile.py, so
 the runtime skips from exclusions are exactly what the gate evaluates as
-excluded. Any other skip (harness or tag denial) is not an exclusion: the
-evaluator reports it as missing/INCOMPLETE or a failure (gate (a) C1).
+excluded. Any other skip of an applicable test is not an exclusion: a
+gate-chosen tag denial FAILs the suite, a pure harness skip leaves it
+INCOMPLETE (gate (a) C1: every wanted occurrence of a non-excluded
+applicable test must be ok).
+Each unit runs in its own invocation (M-D), so one file aborting cannot
+hide the suites that never ran.
 """
 import importlib.util, os, pathlib, socket, subprocess, sys, time
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SUITE = REPO / "testkit/valkey-suite"
 VER = SUITE / "valkey-9.1.2"
-UNITS = ["unit/type/string", "unit/type/incr", "unit/expire", "unit/keyspace"]
 # unit/dump and integration/corrupt-dump run in their own invocations (see main).
 # The list files run in their own invocation: DEBUG tests are included (the server is started
 # with --enable-debug-command yes) and RESP3 tests are denied (HELLO 3 is not implemented).
@@ -139,19 +142,32 @@ def main():
                 time.sleep(.05)
         else:
             sys.exit("server did not start")
-        dest = out / "tcl"
-        cmd = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest)]
-        for u in UNITS:
-            cmd += ["--single", u]
-        cmd += ["--clients", "2", "--skipfile", str(exclusion_skipfile(out, "main", "keyspace", "expire", "string"))]
         env = dict(os.environ, VALKEY_TREE=str(tree), RUN_TIMEOUT="55m")
-        with (out / "driver.log").open("wb") as o:
-            subprocess.run(cmd, env=env, stdout=o, stderr=subprocess.STDOUT)
-        raw = dest / "raw.log"
-        if not raw.exists():
-            print("TCL GATE FAIL: no raw.log")
-            return 1
-        records = pr.parse(raw)
+        records = []
+        # One invocation per unit (M-D): a client exception aborting one
+        # file (e.g. unit/expire on CONFIG SET appendonly) must not prevent
+        # the other suites from running. Each invocation gets the skipfile
+        # of its own suite only, so runtime skips stay exactly the evaluated
+        # exclusions.
+        for dest_name, units, skip_names in [
+                ('tcl-string', ['unit/type/string'], ['string']),
+                ('tcl-incr', ['unit/type/incr'], []),
+                ('tcl-expire', ['unit/expire'], ['expire']),
+                ('tcl-keyspace', ['unit/keyspace'], ['keyspace'])]:
+            dest = out / dest_name
+            cmd = ['timeout', '3600s', str(SUITE / 'run-external.sh'), '127.0.0.1', str(port), str(dest)]
+            for u in units:
+                cmd += ['--single', u]
+            cmd += ['--clients', '2']
+            if skip_names:
+                cmd += ['--skipfile', str(exclusion_skipfile(out, dest_name, *skip_names))]
+            with (out / f'driver-{dest_name}.log').open('wb') as o:
+                subprocess.run(cmd, env=env, stdout=o, stderr=subprocess.STDOUT)
+            raw = dest / 'raw.log'
+            if not raw.exists():
+                print(f'TCL GATE FAIL: no raw.log for {units}')
+                return 1
+            records += pr.parse(raw)
         # The list files (a second invocation against the same server; the keyspace is
         # flushed by the tests themselves).
         dest2 = out / "tcl-lists"
