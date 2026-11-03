@@ -10,10 +10,13 @@ runs cargo-mutants from the repo root; its mutants.out/ is moved under
 OUT_DIR/<group>/ (never left in the repo).
 Floor: >= 90% of non-equivalent mutants killed AND an absolute minimum of
 100 non-equivalent mutants per type gate (M-G). Baseline failure, skipped
-mutants, any timeout, a non-zero cargo-mutants rc, a summary/txt count
-mismatch, missing output, or fewer than 100 non-equivalent mutants =>
-ERROR (never PASS). Absolute numbers are recorded, both the full in-scope
-count (mutants.out outcome files) and the summary tested count.
+mutants, any timeout, a summary/txt count mismatch, missing output,
+full != tested or a missing group (N7), fewer than 100 non-equivalent
+mutants, or an rc/summary cross-check mismatch => ERROR (never PASS).
+cargo-mutants exits 2 for missed and 3 for timeout (N3), so a non-zero rc
+with missed/timeout mutants is the normal FAIL path, not ERROR.
+Absolute numbers are recorded, both the full in-scope count (mutants.out
+outcome files) and the summary tested count.
 
 Usage: mutation_gate.py OUT_DIR --type hash|set [--min-mutants N] [--floor F]
 Env: MUT_TIMEOUT (per-cargo-command cap, default 1200).
@@ -128,20 +131,26 @@ def count_txts(mutants_out):
     return counts
 
 
-def judge(tested, parts, min_mutants, floor, rc_ok, txt_ok):
-    """Verdict over one gate run. Any timeout is ERROR (H-B); the absolute
-    minimum applies to non-equivalent mutants (tested - unviable) (M-G);
-    a non-zero cargo-mutants rc or a summary/txt mismatch is ERROR (M-G)."""
+def judge(tested, parts, min_mutants, floor, rc, txt_ok):
+    """Verdict over one gate run. Classification is from parts (N3):
+    skipped/timeout => ERROR, then the absolute minimum on non-equivalent
+    mutants (tested - unviable) (M-G), then the kill rate => PASS/FAIL.
+    cargo-mutants exits 2 for missed and 3 for timeout, so rc is only a
+    cross-check: rc == 0 must coincide with missed == 0 and timeout == 0,
+    else ERROR. A summary/txt mismatch is ERROR (M-G)."""
     caught = parts.get('caught', 0)
+    missed = parts.get('missed', 0)
     unviable = parts.get('unviable', 0)
     timeout = parts.get('timeout', 0)
     skipped = parts.get('skipped', 0)
     non_equiv = tested - unviable
     rate = (caught / non_equiv) if non_equiv else 0.0
-    if not rc_ok:
-        return 'ERROR', 'cargo-mutants exited non-zero (see mutation.log)', rate, non_equiv
     if not txt_ok:
         return 'ERROR', 'summary/txt outcome counts disagree (see mutants.out)', rate, non_equiv
+    expect_zero = (missed == 0 and timeout == 0)
+    if (rc == 0) != expect_zero:
+        return 'ERROR', (f'rc {rc} disagrees with summary '
+                         f'(missed={missed} timeout={timeout}; see mutation.log)'), rate, non_equiv
     if skipped:
         return 'ERROR', f'{skipped} skipped mutant(s)', rate, non_equiv
     if timeout:
@@ -165,7 +174,7 @@ def main():
         t, parts = parse_summary('158 mutants tested in 21m: 60 missed, 89 caught, 9 unviable')
         assert (t, parts) == (158, {'missed': 60, 'caught': 89, 'unviable': 9}), (t, parts)
         t, parts = parse_summary('8 mutants tested in 2m: 4 missed, 4 caught')
-        assert (t, parts) == (8, {'missed': 4, 'caught': 4}), (t, parts)
+        assert (t, parts) == (8, {'caught': 4, 'missed': 4}), (t, parts)
         # H-B: singular and plural timeouts both parse, and any timeout
         # is ERROR even when the kill rate clears the floor.
         t, parts = parse_summary('10 mutants tested in 1m: 9 caught, 1 timeout')
@@ -175,13 +184,26 @@ def main():
         t, parts = parse_summary('208 mutants tested in 60m: 121 caught, 73 missed, 7 unviable, 7 timeouts')
         assert (t, parts) == (208, {'caught': 121, 'missed': 73, 'unviable': 7, 'timeout': 7}), (t, parts)
         assert parse_summary('no mutants here') == (None, {})
-        v, n, _, _ = judge(10, {'caught': 9, 'timeout': 1}, 100, 0.90, True, True)
+        # N3: rc is only a cross-check (exit 2 = missed, 3 = timeout).
+        # A sub-floor run with rc=2 is FAIL, not ERROR.
+        v, n, _, _ = judge(10, {'caught': 9, 'timeout': 1}, 100, 0.90, 3, True)
         assert (v, n) == ('ERROR', '1 timed-out mutant(s): not killed in budget'), (v, n)
-        v, n, _, _ = judge(208, {'caught': 200, 'missed': 1, 'unviable': 7}, 100, 0.90, False, True)
-        assert v == 'ERROR' and 'non-zero' in n, (v, n)
-        v, n, _, ne = judge(108, {'caught': 100, 'missed': 1, 'unviable': 7}, 100, 0.90, True, True)
+        v, n, _, _ = judge(108, {'caught': 60, 'missed': 41, 'unviable': 7}, 100, 0.90, 2, True)
+        assert v == 'FAIL' and '0.594' in n, (v, n)
+        v, n, _, _ = judge(108, {'caught': 101, 'unviable': 7}, 100, 0.90, 0, True)
+        assert v == 'PASS', (v, n)
+        # rc disagreeing with the summary is ERROR.
+        v, n, _, _ = judge(108, {'caught': 60, 'missed': 41, 'unviable': 7}, 100, 0.90, 0, True)
+        assert v == 'ERROR' and 'disagrees' in n, (v, n)
+        v, n, _, _ = judge(108, {'caught': 101, 'unviable': 7}, 100, 0.90, 2, True)
+        assert v == 'ERROR' and 'disagrees' in n, (v, n)
+        v, n, _, _ = judge(10, {'caught': 9, 'skipped': 1}, 100, 0.90, 0, True)
+        assert v == 'ERROR' and 'skipped' in n, (v, n)
+        v, n, _, _ = judge(208, {'caught': 200, 'missed': 1, 'unviable': 7}, 100, 0.90, 2, False)
+        assert v == 'ERROR' and 'txt' in n, (v, n)
+        v, n, _, ne = judge(108, {'caught': 100, 'missed': 1, 'unviable': 7}, 100, 0.90, 2, True)
         assert v == 'PASS' and ne == 101, (v, n, ne)
-        v, n, _, ne = judge(106, {'caught': 100, 'missed': 0, 'unviable': 7}, 100, 0.90, True, True)
+        v, n, _, ne = judge(106, {'caught': 100, 'missed': 0, 'unviable': 7}, 100, 0.90, 0, True)
         assert v == 'ERROR' and 'non-equivalent' in n and ne == 99, (v, n, ne)
         print('self-test ok')
         return 0
@@ -201,11 +223,19 @@ def main():
     tested = caught = missed = unviable = timeout = skipped = full = 0
     groups = {}
     failed = False
-    rc_ok = True
+    rcs = []
     for name, patterns, test_args in groups_spec:
         result, text = run_group(out, name, patterns, test_args)
         print(text[-1500:])
         groups[name] = result
+        # N13: re-check the tree after each group; a leaked --in-place
+        # mutation between groups is an ERROR, not a silent pass.
+        dirty_after = subprocess.run(['git', '-C', str(REPO), 'status', '--porcelain'],
+                                     capture_output=True, text=True).stdout.strip()
+        if dirty_after:
+            groups[name] = {'error': f'tree dirty after group {name}: {dirty_after[:400]}'}
+            failed = True
+            continue
         if 'error' in result:
             failed = True
             continue
@@ -213,8 +243,10 @@ def main():
         if s is None:
             failed = True
             continue
-        if result.get('rc', 1) != 0:
-            rc_ok = False
+        if result.get('rc') is None:
+            failed = True
+            continue
+        rcs.append(result['rc'])
         tested += s
         for k in ('caught', 'missed', 'unviable', 'timeout', 'skipped'):
             v = parts.get(k, 0)
@@ -248,12 +280,26 @@ def main():
                        for g in groups.values() if 'error' not in g)
             if have != want:
                 txt_ok = False
+    # N7: every expected group must be present with a parsed summary, and
+    # the independent mutants.out inventory must equal the summary count.
+    # Until the architect's scope ruling arrives the scope stays per-type;
+    # the enforcement is full == tested with the current scope.
+    expected = [n for n, _, _ in groups_spec]
+    agg_rc = 0 if (rcs and all(c == 0 for c in rcs) and len(rcs) == len(expected)) else 1
+    fail_note = 'incomplete run' if failed else ''
+    if not failed:
+        if sorted(groups.keys()) != sorted(expected):
+            failed = True
+            fail_note = f'missing groups: expected {sorted(expected)}, have {sorted(groups.keys())}'
+        elif full != tested:
+            failed = True
+            fail_note = f'full {full} != tested {tested} (scope changed or partial run?)'
     verdict, note, _, _ = judge(tested, {'caught': caught, 'missed': missed,
                                          'unviable': unviable, 'timeout': timeout,
                                          'skipped': skipped},
-                                a.min_mutants, a.floor, rc_ok, txt_ok)
+                                a.min_mutants, a.floor, agg_rc, txt_ok)
     if failed:
-        verdict, note = 'ERROR', 'incomplete run'
+        verdict, note = 'ERROR', fail_note
     result = {'groups': {k: {'tested': v.get('summary', (None, {}))[0],
                              'full': v.get('full'),
                              'parts': v.get('summary', (None, {}))[1],

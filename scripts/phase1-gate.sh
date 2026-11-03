@@ -368,41 +368,48 @@ else
   fi
 fi
 if [[ "${VERD[f]:-}" != SKIPPED ]]; then
-  # M-C: a reused (f) is re-evaluated from its stored counts against the
-  # CURRENT floor/min, never trusted from the stored verdict.
-  F_EVAL=$(python3 -I - "$SEC/mutation/mutation-eval.json" "$MUT_FLOOR" "$MUT_MIN" <<'EOF'
+  # M-C/N1: a reused (f) is re-evaluated from its stored counts against the
+  # CURRENT floor/min, never trusted from the stored verdict — and the
+  # stored completeness is enforced: verdict in {PASS,FAIL}, every group
+  # with non-null tested/parts, and full == tested, else ERROR. The verdict
+  # itself comes from mutation_gate.judge, not a copy of it.
+  F_EVAL=$(python3 -I - "$SEC/mutation/mutation-eval.json" "$MUT_FLOOR" "$MUT_MIN" "$REPO/scripts" <<'EOF'
 import json, sys
+sys.path.insert(0, sys.argv[4])
+from mutation_gate import judge, TYPE_SCOPE
 try:
     r = json.load(open(sys.argv[1]))
     floor, mmin = float(sys.argv[2]), int(sys.argv[3])
-    tested = r.get("tested", 0)
+    if r.get("verdict") not in ("PASS", "FAIL"):
+        raise ValueError(f"stored verdict {r.get('verdict')!r} is not PASS/FAIL (run incomplete?)")
+    typ = r.get("type")
+    if typ not in TYPE_SCOPE:
+        raise ValueError(f"unknown type {typ!r}")
+    expected = sorted(n for n, _, _ in TYPE_SCOPE[typ]) + ["encodings-structs"]
+    groups = r.get("groups") or {}
+    if sorted(groups.keys()) != expected:
+        raise ValueError(f"groups {sorted(groups.keys())} != expected {expected}")
+    for name, g in groups.items():
+        if g.get("tested") is None or g.get("parts") is None:
+            raise ValueError(f"group {name} has null tested/parts (run incomplete?)")
+        if g.get("rc") is None:
+            raise ValueError(f"group {name} has no rc (run incomplete?)")
+    if r.get("full") is None or r.get("tested") is None or r["full"] != r["tested"]:
+        raise ValueError(f"full {r.get('full')} != tested {r.get('tested')}")
+    tested = r["tested"]
     parts = {k: r.get(k, 0) for k in ("caught", "missed", "unviable", "timeout", "skipped")}
-    non_equiv = tested - parts["unviable"]
-    rate = (parts["caught"] / non_equiv) if non_equiv else 0.0
-    rcs = [g.get("rc", 1) for g in r.get("groups", {}).values()]
+    rcs = [g["rc"] for g in groups.values()]
     txt_ok = True
-    any_txt = any(g.get("txt_counts") for g in r.get("groups", {}).values())
+    any_txt = any(g.get("txt_counts") for g in groups.values())
     if any_txt:
         for k in ("caught", "missed", "unviable", "timeout", "skipped"):
-            if sum((g.get("txt_counts") or {}).get(k, 0) for g in r.get("groups", {}).values()) != parts[k]:
+            if sum((g.get("txt_counts") or {}).get(k, 0) for g in groups.values()) != parts[k]:
                 txt_ok = False
-    if any(c != 0 for c in rcs):
-        v, n = "ERROR", "cargo-mutants rc != 0"
-    elif not txt_ok:
-        v, n = "ERROR", "summary/txt counts disagree"
-    elif parts["skipped"]:
-        v, n = "ERROR", f"{parts['skipped']} skipped mutant(s)"
-    elif parts["timeout"]:
-        v, n = "ERROR", f"{parts['timeout']} timed-out mutant(s)"
-    elif non_equiv < mmin:
-        v, n = "ERROR", f"only {non_equiv} non-equivalent mutants (< {mmin})"
-    elif rate >= floor:
-        v, n = "PASS", f"{parts['caught']}/{non_equiv} = {rate:.3f} >= {floor}"
-    else:
-        v, n = "FAIL", f"{parts['caught']}/{non_equiv} = {rate:.3f} < floor {floor}"
+    agg_rc = 0 if all(c == 0 for c in rcs) else 1
+    v, n, _, non_equiv = judge(tested, parts, mmin, floor, agg_rc, txt_ok)
     print(v, "|", n, "|", tested, parts["caught"], non_equiv)
 except (OSError, ValueError, KeyError) as e:
-    print(f"ERROR | no mutation-eval.json ({e}) | ? ? ?")
+    print(f"ERROR | no/incomplete mutation-eval.json ({e}) | ? ? ?")
 EOF
 )
   echo "mutation: $F_EVAL" | tee "$SEC/mutation-eval.txt"
