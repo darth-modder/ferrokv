@@ -103,10 +103,13 @@ def main() -> None:
         handle.write("\n".join(lines) + "\n")
     print(f"wrote {len(entries)} entries to {args.out}")
     # Keep the checked-in file rustfmt-clean (the table lines exceed the width).
+    # cwd = the workspace root so `cargo fmt` works regardless of where the
+    # script is invoked from.
     try:
         subprocess.run(
             ["cargo", "fmt", "--", args.out], check=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=os.path.join(here, ".."),
         )
         print("cargo fmt applied")
     except (OSError, subprocess.CalledProcessError):
