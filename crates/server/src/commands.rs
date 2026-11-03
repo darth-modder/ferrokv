@@ -863,20 +863,21 @@ impl Server {
             self.stats.entry(info.full).or_default().rejected += 1;
             return reply;
         }
-        if !matches!(name.as_str(), "multi" | "exec" | "discard") && client.transaction.is_some() {
-            // port of valkey-9.1.2 multi.c:queueMultiCommand: once dirty_cas
-            // or dirty_exec is set the command is dropped (the +QUEUED reply
-            // stays) and no MULTI flags accumulate. 1a delta #2.
-            if client.transaction_dirty || self.watch_dirty_flag(client) {
+        if !matches!(name.as_str(), "multi" | "exec" | "discard") {
+            if client.transaction.is_some()
+                && (client.transaction_dirty || self.watch_dirty_flag(client))
+            {
+                // port of valkey-9.1.2 multi.c:queueMultiCommand: once
+                // dirty_cas or dirty_exec is set the command is dropped (the
+                // +QUEUED reply stays) and no MULTI flags accumulate. 1a
+                // delta #2.
                 return simple(b"QUEUED");
             }
-            client
-                .transaction
-                .as_mut()
-                .expect("transaction checked above")
-                .push(command);
-            client.mstate_flags |= info.flags;
-            return simple(b"QUEUED");
+            if let Some(queued) = client.transaction.as_mut() {
+                queued.push(command);
+                client.mstate_flags |= info.flags;
+                return simple(b"QUEUED");
+            }
         }
         // port of valkey-9.1.2 server.c:call (M6): ADR §2.1 `call(current,
         // client, …)`. 1a has one top-level client, so `current` is a Copy of
