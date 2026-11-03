@@ -1095,6 +1095,13 @@ impl Server {
         };
         self.propagation_db = saved_propagation_db;
         self.caller_local = saved_caller_local;
+        // M-3: restoring here is intentional (the ADR §2.1 save and restore
+        // behaviour). Post-EXEC globals therefore equal the EXEC-entry
+        // values — never a queued command's leftovers — pinned by
+        // m3_exec_restores_propagation_db_and_no_touch. The next
+        // top-level process_command resets both anyway, and
+        // finish_execution_unit reads the already-captured pending state, so
+        // this is unobservable today.
         keyspace::set_no_touch(saved_no_touch);
         // port of valkey-9.1.2 server.c:call: a command that blocked its client is not counted
         // (calls, commands_processed, total commands); it is when it is served or times out.
@@ -6833,5 +6840,44 @@ mod lua_1a_tests {
         // No WRITE accumulated, so EXEC runs now and reports the dirty CAS.
         assert_eq!(run(&mut server, 7, &[b"EXEC"]), b"*-1\r\n".to_vec());
         assert!(run(&mut server, 8, &[b"CLIENT", b"UNPAUSE"]) == simple(b"OK"));
+    }
+
+    // M-3: `call` restores propagation_db/no_touch on return (the ADR §2.1
+    // save and restore behaviour), so a queued SELECT or CLIENT NO-TOUCH does
+    // not leak mid-command globals past EXEC. Pinned as intentional: the next
+    // top-level process_command resets both, and finish_execution_unit reads
+    // the already-captured pending state, so this is unobservable today.
+    #[test]
+    fn m3_exec_restores_propagation_db_and_no_touch() {
+        let mut server = Server::new();
+        server.update_cached_time();
+        register(&mut server, 7, true);
+        assert_eq!(run(&mut server, 7, &[b"MULTI"]), simple(b"OK"));
+        assert_eq!(run(&mut server, 7, &[b"SELECT", b"1"]), simple(b"QUEUED"));
+        assert_eq!(
+            run(&mut server, 7, &[b"CLIENT", b"NO-TOUCH", b"ON"]),
+            simple(b"QUEUED")
+        );
+        assert_eq!(
+            run(&mut server, 7, &[b"EXEC"]),
+            b"*2\r\n+OK\r\n+OK\r\n".to_vec()
+        );
+        // The queued commands took effect on the client, but the globals
+        // hold the EXEC-entry values: EXEC itself runs inside `call`, whose
+        // epilogue restores what EXEC's process_command entry set (db 0,
+        // no_touch off) over whatever the queued commands left. That is the
+        // ADR §2.1 save/restore behaviour, pinned here as intentional.
+        assert_eq!(server.propagation_db, 0);
+        assert!(!keyspace::no_touch());
+        let client = server.clients.get(&7).unwrap();
+        assert_eq!(client.db, 1);
+        assert!(client.blocking.no_touch);
+        // A write through the re-selected, NO-TOUCH client still works after
+        // EXEC, and the next top-level command sets the globals afresh.
+        assert_eq!(
+            run(&mut server, 7, &[b"SET", b"k", b"v"]),
+            simple(b"OK")
+        );
+        assert_eq!(server.propagation_db, 1);
     }
 }
