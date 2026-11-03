@@ -477,8 +477,9 @@ def main():
         p_worst = round(summary['p99_worst'], 3) if summary else None
         t_worst = round(summary['throughput_worst'], 3) if summary else None
         stall_vs = None
-        if good and 'first_write_stall_ms' in valkey_rep:
-            stall_vs = good[0]['first_write_stall_ms'] - valkey_rep['first_write_stall_ms']
+        ferro_ok = [r for r in ferro_reps if 'error' not in r]
+        if ferro_ok and 'first_write_stall_ms' in valkey_rep:
+            stall_vs = ferro_ok[0]['first_write_stall_ms'] - valkey_rep['first_write_stall_ms']
         vpeak = valkey_rep.get('peak_extra_bytes')
         rows.append({
             'cell': cell['name'], 'nkeys': nkeys, 'kwrite': kwrite,
