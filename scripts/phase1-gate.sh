@@ -163,10 +163,15 @@ else
   python3 -I "$REPO/scripts/tcl_gate.py" "$FERRO_BIN" "$VTREE" "$SEC/tcl" "$TCL_PORT" > "$SEC/tcl.log" 2>&1
   TCL_GATE_RC=$?
   echo "tcl_gate rc=$TCL_GATE_RC (see sections/tcl.log)"
+  echo "$TCL_GATE_RC" > "$SEC/tcl/tcl_gate.rc"
   write_identity tcl
 fi
 if [[ "${VERD[a]:-}" != SKIPPED ]]; then
   if [[ -d "$SEC/tcl" ]]; then
+    # A reused section carries its tcl_gate rc with it (M-C identity).
+    if [[ -f "$SEC/tcl/tcl_gate.rc" ]]; then
+      TCL_GATE_RC=$(cat "$SEC/tcl/tcl_gate.rc")
+    fi
     python3 -I "$REPO/scripts/eval_tcl.py" --type "$TYPE" --tcl-out "$SEC/tcl" \
       --exclusions "$REPO/testkit/valkey-suite/valkey-9.1.2/exclusions" \
       --out "$SEC/tcl-eval" > "$SEC/tcl-eval.md" 2>&1
