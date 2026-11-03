@@ -1,0 +1,156 @@
+integration/corrupt-dump	1	corrupt payload: #3080 - quicklist
+integration/corrupt-dump	1	corrupt payload: #3080 - ziplist
+integration/corrupt-dump	1	corrupt payload: #7445 - with sanitize
+integration/corrupt-dump	1	corrupt payload: OOM in rdbGenericLoadStringObject
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - LCS OOM
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - NPD in quicklistIndex
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - NPD in streamIteratorGetID
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - OOM in dictExpand
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - dict init to huge size
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - empty hash ziplist
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - empty intset
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - empty quicklist
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - empty set listpack
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - empty zset
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - encoded entry header reach outside the allocation
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - gcc asan reports false leak on assert
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - hash crash
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - hash listpack first element too long entry len
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - hash with len of 0
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - hash ziplist too long entry len
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - huge string
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - infinite loop
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - invalid access in ziplist tail prevlen decoding
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - invalid read in lzf_decompress
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - invalid ziplist encoding
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - leak in rdbloading due to dup entry in set
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - listpack NPD on invalid stream
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - lpFind invalid access
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - lzf decompression fails, avoid valgrind invalid read
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - negative reply length
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - quicklist ziplist tail followed by extra data which start with 0xff
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - set with duplicate elements causes sdiff to hang
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - stream PEL without consumer
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - stream bad lp_count
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - stream double free listpack when insert dup node to rax returns 0
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - stream integrity check issue
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - stream listpack lpPrev valgrind issue
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - stream listpack valgrind issue
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - stream with bad lpFirst
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - stream with no records
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - stream with non-integer entry id
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - streamLastValidID panic
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - uneven entry count in hash
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - valgrind - bad rdbLoadDoubleValue
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - valgrind fishy value warning
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - valgrind invalid read
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - valgrind negative malloc
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - valgrind ziplist prev too big
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - valgrind ziplist prevlen reaches outside the ziplist
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - zset ziplist entry lensize is 0
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - zset ziplist invalid tail offset
+integration/corrupt-dump	1	corrupt payload: fuzzer findings - zset zslInsert with a NAN score
+integration/corrupt-dump	1	corrupt payload: hash duplicate records
+integration/corrupt-dump	1	corrupt payload: hash empty zipmap
+integration/corrupt-dump	1	corrupt payload: hash listpack with duplicate records
+integration/corrupt-dump	1	corrupt payload: hash listpack with duplicate records - convert
+integration/corrupt-dump	1	corrupt payload: hash with valid zip list header, invalid entry len
+integration/corrupt-dump	1	corrupt payload: hash ziplist uneven record count
+integration/corrupt-dump	1	corrupt payload: hash ziplist with duplicate records
+integration/corrupt-dump	1	corrupt payload: invalid zlbytes header
+integration/corrupt-dump	1	corrupt payload: listpack invalid size header
+integration/corrupt-dump	1	corrupt payload: listpack too long entry len
+integration/corrupt-dump	1	corrupt payload: listpack too long entry prev len
+integration/corrupt-dump	1	corrupt payload: listpack very long entry len
+integration/corrupt-dump	1	corrupt payload: load corrupted rdb with empty keys
+integration/corrupt-dump	1	corrupt payload: load corrupted rdb with no CRC - #3505
+integration/corrupt-dump	1	corrupt payload: quicklist big ziplist prev len
+integration/corrupt-dump	1	corrupt payload: quicklist encoded_len is 0
+integration/corrupt-dump	1	corrupt payload: quicklist listpack entry start with EOF
+integration/corrupt-dump	1	corrupt payload: quicklist small ziplist prev len
+integration/corrupt-dump	1	corrupt payload: quicklist with empty ziplist
+integration/corrupt-dump	1	corrupt payload: quicklist ziplist wrong count
+integration/corrupt-dump	1	corrupt payload: stream length inconsistent with valid entries
+integration/corrupt-dump	1	corrupt payload: stream listpack live and deleted counts do not match the records
+integration/corrupt-dump	1	corrupt payload: stream listpack with negative deleted count
+integration/corrupt-dump	1	corrupt payload: stream listpack with negative field count
+integration/corrupt-dump	1	corrupt payload: stream with duplicate consumer PEL entry
+integration/corrupt-dump	1	corrupt payload: stream with duplicate consumers
+integration/corrupt-dump	1	corrupt payload: valid zipped hash header, dup records
+integration/corrupt-dump	1	corrupt payload: zipmap value length integer overflow
+integration/corrupt-dump	1	corrupt payload: zset listpack with NAN score
+integration/corrupt-dump	1	corrupt payload: zset ziplist with NAN score
+integration/convert-ziplist-hash-on-load	1	RDB load ziplist hash: converts to hash table when hash-max-ziplist-entries is exceeded
+integration/convert-ziplist-hash-on-load	1	RDB load ziplist hash: converts to listpack when RDB loading
+integration/convert-zipmap-hash-on-load	1	RDB load zipmap hash: converts to hash table when hash-max-ziplist-entries is exceeded
+integration/convert-zipmap-hash-on-load	1	RDB load zipmap hash: converts to hash table when hash-max-ziplist-value is exceeded
+integration/convert-zipmap-hash-on-load	1	RDB load zipmap hash: converts to listpack
+integration/rdb	1	RDB Load from incompatible version preserves data
+integration/rdb	1	RDB encoding loading test
+integration/rdb	1	RDB foreign version loading with unknown types, relaxed version check
+integration/rdb	1	RDB foreign version loading, relaxed version check
+integration/rdb	1	RDB future version loading with unknown types, relaxed version check
+integration/rdb	1	RDB future version loading, relaxed version check
+integration/rdb	1	RDB future version loading, strict version check
+integration/rdb	1	Server should not start if RDB file can't be open
+integration/rdb	1	Server should not start if RDB is corrupted
+integration/rdb	1	Server started empty with empty RDB file
+integration/rdb	1	Server started empty with non-existing RDB file
+integration/rdb	1	Test FLUSHALL aborts bgsave
+integration/rdb	1	Test RDB load info
+integration/rdb	1	Test RDB stream encoding
+integration/rdb	1	Test child sending info
+integration/rdb	1	bgsave cancel aborts save
+integration/rdb	1	bgsave cancel schedulled request
+integration/rdb	1	bgsave resets the change counter
+integration/rdb	1	client freed during loading
+integration/rdb	1	failed bgsave prevents writes
+integration/rdb	1	script won't load anymore if it's in rdb
+integration/rdb	1	test old version rdb file
+integration/aof	1	AOF fsync always barrier issue
+integration/aof	1	AOF with MULTI/EXEC is fully loaded when the default user is disabled
+integration/aof	1	AOF+EXPIRE: List should be empty
+integration/aof	1	AOF+EXPIRE: Server should have been started
+integration/aof	1	AOF+LMPOP/BLMPOP: after pop elements from the list
+integration/aof	1	AOF+LMPOP/BLMPOP: pop elements from the list
+integration/aof	1	AOF+SPOP: Server should have been started
+integration/aof	2	AOF+SPOP: Server should have been started
+integration/aof	1	AOF+SPOP: Set should have 1 member
+integration/aof	2	AOF+SPOP: Set should have 1 member
+integration/aof	1	AOF+ZMPOP/BZMPOP: after pop elements from the zset
+integration/aof	1	AOF+ZMPOP/BZMPOP: pop elements from the zset
+integration/aof	1	Append a new command after loading an incomplete AOF
+integration/aof	1	Bad format: Server should have logged an error
+integration/aof	1	EVAL can process writes from AOF in read-only replicas
+integration/aof	1	EVAL timeout with slow verbatim Lua script from AOF
+integration/aof	1	FLUSHDB / FLUSHALL should persist in AOF
+integration/aof	1	Fixed AOF: Keyspace should contain values that were parseable
+integration/aof	1	Fixed AOF: Server should have been started
+integration/aof	1	GETEX should not append to AOF
+integration/aof	1	Generate timestamp annotations in AOF
+integration/aof	1	Server should not try to convert DEL into EXPIREAT for EXPIRE -1
+integration/aof	1	Short read + command: Server should start
+integration/aof	1	Short read in MULTI: Discard incomplete transaction and preserve subsequent writes across restart
+integration/aof	1	Short read: Server should have logged an error
+integration/aof	1	Short read: Server should start if load-truncated is yes
+integration/aof	1	Short read: Utility should be able to fix the AOF
+integration/aof	1	Short read: Utility should confirm the AOF is not valid
+integration/aof	1	Short read: Utility should show the abnormal line num in AOF
+integration/aof	1	Successfully load AOF which has timestamp annotations inside
+integration/aof	1	Test cluster slots / cluster shards in aof won't crash
+integration/aof	1	Test command check in aof won't crash
+integration/aof	1	Test valkey-check-aof for Multi Part AOF contains a format error
+integration/aof	1	Test valkey-check-aof for Multi Part AOF with rdb-preamble AOF base
+integration/aof	1	Test valkey-check-aof for Multi Part AOF with resp AOF base
+integration/aof	1	Test valkey-check-aof for old style rdb-preamble AOF
+integration/aof	1	Test valkey-check-aof for old style resp AOF
+integration/aof	1	Test valkey-check-aof for old style resp AOF - has data in the same format as manifest
+integration/aof	1	Test valkey-check-aof only truncates the last file for Multi Part AOF in fix mode
+integration/aof	1	Test valkey-check-aof only truncates the last file for Multi Part AOF in truncate-to-timestamp mode
+integration/aof	1	Truncate AOF to specific timestamp
+integration/aof	1	Truncated AOF loaded: we expect foo to be equal to 5
+integration/aof	1	Truncated AOF loaded: we expect foo to be equal to 6 now
+integration/aof	1	Turning appendonly on and off within a transaction
+integration/aof	1	Unfinished MULTI: Server should have logged an error
+integration/aof	1	Unfinished MULTI: Server should start if load-truncated is yes
+integration/aof	1	Unknown command: Server should have logged an error

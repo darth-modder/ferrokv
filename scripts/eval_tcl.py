@@ -2,14 +2,17 @@
 """Evaluate Phase 1 gate (a) for one type from a tcl_gate.py output directory.
 
 Reads every tcl*/raw.log under TCL_OUT via testkit/valkey-suite/parse-results.py,
-loads the control applicable list
-(testkit/valkey-suite/valkey-9.1.2/applicable-debug.txt, one
-`unit<TAB>occurrence<TAB>name` row per control run), and applies
-testkit/valkey-suite/valkey-9.1.2/exclusions/<suite>.txt. Verdict rules
-(gate C1/C3, findings M4-M8):
+loads the control applicable lists
+(testkit/valkey-suite/valkey-9.1.2/applicable-debug.txt for unit suites
+plus applicable-integration-debug.txt for the integration suites —
+each a `unit<TAB>occurrence<TAB>name` row per Valkey control run, N2/N6),
+and applies testkit/valkey-suite/valkey-9.1.2/exclusions/<suite>.txt.
+Verdict rules (gate C1/C3, findings M4-M8):
 
 - every applicable occurrence must be `ok` or be covered by an exclusion
   line (coverage counts occurrences, denominator = applicable occurrences);
+- a suite in the Phase 1 set with no control census FAILs and never
+  PASSes (N2);
 - a record with err/exception/timeout, a harness/tag skip of an applicable
   test that is not excluded, a bug-class or replication-class exclusion
   line, an expiring (Phase 1 scope) line, an orphan exclusion line, or
@@ -59,9 +62,18 @@ EXCLUSION_FILE = {
     'unit/expire': 'expire.txt',
     'unit/dump': 'dump.txt',
     'unit/multi': 'multi.txt',
+    'unit/scan': 'scan.txt',
     'integration/corrupt-dump': 'corrupt-dump.txt',
+    'integration/convert-ziplist-hash-on-load': 'convert-ziplist-hash-on-load.txt',
+    'integration/convert-zipmap-hash-on-load': 'convert-zipmap-hash-on-load.txt',
+    'integration/rdb': 'rdb.txt',
+    'integration/aof': 'aof.txt',
 }
 APPLICABLE = VER / 'applicable-debug.txt'
+# Control census for the integration suites tcl_gate.py runs with their own
+# servers (N2/N6): produced by a Valkey control run like any other suite
+# (unit rows stay in applicable-debug.txt).
+APPLICABLE_INT = VER / 'applicable-integration-debug.txt'
 
 BUG_WORDS = re.compile(
     r'\b(bug|wrong|crash|incorrect|broken|fail|diverge|regress|panic|corrupt|leak|hang|assert)\b',
@@ -118,6 +130,17 @@ def load_applicable(path):
             raise ValueError(f'{path}:{ln}: expected unit<TAB>occurrence<TAB>name')
         unit, occ, name = fields[0], int(fields[1]), fields[2]
         out.setdefault(unit, []).append((occ, name))
+    return out
+
+
+def load_all_applicable():
+    """Unit rows plus the integration census (N2/N6). A missing integration
+    census file is not silently empty: the suites then have no census and
+    FAIL per the no-census rule in evaluate()."""
+    out = load_applicable(APPLICABLE)
+    if APPLICABLE_INT.exists():
+        for unit, occs in load_applicable(APPLICABLE_INT).items():
+            out.setdefault(unit, []).extend(occs)
     return out
 
 
@@ -259,6 +282,13 @@ def evaluate(records, suites, excl_dir, applicable):
         if verdict == 'PASS' and not nappl_occ and not run_names:
             verdict = 'INCOMPLETE'
             reasons.append('suite did not run (no records, no applicable list)')
+        # N2: a suite in the Phase 1 set with no control census FAILs; it
+        # never PASSes (without a census the <=10% rule cannot be applied
+        # and "fully ran" is unverifiable).
+        if not appl:
+            if verdict != 'FAIL':
+                verdict = 'FAIL'
+            reasons.append('no control census for this suite (N2: never PASSes without one)')
         pr_suites[unit] = {
             'records': sum(len(v) for (u, _), v in by_unit_name.items() if u == unit),
             'pass': len(passed) + len(extra_ok),
@@ -378,6 +408,16 @@ def self_test():
         (exdir / 'set.txt').write_text('')
         o1 = evaluate(r1, ['unit/type/set'], exdir, a1)
         assert o1['unit/type/set']['verdict'] == want_verdict, (tag, o1)
+    # N2: a suite with no control census FAILs and never PASSes — even
+    # with an all-ok run log (the <=10% rule cannot be applied).
+    a2 = {'unit/type/set': [(1, 'Real test')]}
+    r2 = [rec('Real test', 'ok')]
+    o2 = evaluate(r2, ['unit/type/set'], exdir, {})
+    assert o2['unit/type/set']['verdict'] == 'FAIL', o2
+    assert any('no control census' in x for x in o2['unit/type/set']['reasons']), o2
+    # ... and with no records at all (not INCOMPLETE).
+    o2b = evaluate([], ['unit/type/set'], exdir, {})
+    assert o2b['unit/type/set']['verdict'] == 'FAIL', o2b
     # M-A: multi.txt carries no replication/propagation exclusion outside
     # the 3 replica-side P4 lines (the evaluator's REPLICA_OK set).
     multi_excl = REPO / 'testkit/valkey-suite/valkey-9.1.2/exclusions/multi.txt'
@@ -404,6 +444,7 @@ def main():
     if not (a.type and a.tcl_out and a.exclusions):
         ap.error('--type, --tcl-out and --exclusions are required')
     pr = load_parser()
+    applicable = load_all_applicable()
     tcl_out, excl_dir = Path(a.tcl_out), Path(a.exclusions)
     records = []
     for raw in sorted(tcl_out.glob('tcl*/raw.log')):
@@ -413,10 +454,9 @@ def main():
         # tcl_gate.py's run_corrupt_dump/run_convert_hash callers.
         stem = raw.parent.name
         default = ''
-        if stem.startswith('tcl-convert-') or stem == 'tcl-corrupt-dump':
+        if stem.startswith('tcl-convert-') or stem in ('tcl-corrupt-dump', 'tcl-rdb', 'tcl-aof'):
             default = 'integration/' + stem.removeprefix('tcl-')
         records += pr.parse(raw, default_unit=default)
-    applicable = load_applicable(APPLICABLE)
     suites = TYPE_SUITES[a.type] + SHARED_SUITES
     by_suite = evaluate(records, suites, excl_dir, applicable)
     by_suite['NOT_COVERED'] = {

@@ -19,6 +19,8 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 SUITE = REPO / "testkit/valkey-suite"
 VER = SUITE / "valkey-9.1.2"
 # unit/dump and integration/corrupt-dump run in their own invocations (see main).
+# unit/scan runs in its own invocation too (N6); integration/rdb and
+# integration/aof run through the runner directly like corrupt-dump (N6).
 # The list files run in their own invocation: DEBUG tests are included (the server is started
 # with --enable-debug-command yes) and RESP3 tests are denied (HELLO 3 is not implemented).
 LIST_UNITS = ["unit/type/list", "unit/type/list-2", "unit/type/list-3"]
@@ -33,6 +35,12 @@ SET_UNITS = ["unit/type/set"]
 # are included and RESP3 tests are denied; its skipfile holds the
 # keyspace-notification tests FerroKV does not emit yet.
 HEXPIRE_UNITS = ["unit/hashexpire"]
+# unit/scan runs in its own invocation (N6): DEBUG tests are included and
+# RESP3 tests are denied, like the other type-adjacent files.
+SCAN_UNITS = ["unit/scan"]
+# The RDB/AOF integration suites start their own servers (like corrupt-dump),
+# so they run through the runner directly (N6).
+RDB_AOF_UNITS = ["integration/rdb", "integration/aof"]
 
 
 def load_parser():
@@ -63,9 +71,10 @@ def evaluate(records, must, scope):
     return regress, gained
 
 
-def run_corrupt_dump(ferro, tree, out, baseport, pr):
-    """Runs integration/corrupt-dump.tcl with FerroKV as the server under test."""
-    bindir = out / "ferro-bin"
+def _ferro_bindir(tree, out, stem):
+    """A bin dir with the real Valkey CLIs and a valkey-server wrapper that
+    starts FerroKV (for suites that start their own servers)."""
+    bindir = out / stem
     bindir.mkdir(exist_ok=True)
     for name in ("valkey-cli", "valkey-benchmark", "valkey-check-rdb", "valkey-check-aof"):
         link = bindir / name
@@ -74,15 +83,32 @@ def run_corrupt_dump(ferro, tree, out, baseport, pr):
     wrapper = bindir / "valkey-server"
     wrapper.write_text(f'#!/bin/sh\nexec python3 -I "{SUITE / "ferro-server-wrapper.py"}" "$@"\n')
     wrapper.chmod(0o755)
-    dest = out / "tcl-corrupt-dump"
+    return bindir
+
+
+def run_integration(ferro, tree, out, baseport, pr, unit, *skip_names):
+    """Runs one integration/<suite> with FerroKV as the server under test.
+    One invocation per suite so each raw log parses under its own unit name
+    (parse-results only auto-attributes unit/ paths; integration suites need
+    the explicit default)."""
+    bindir = _ferro_bindir(tree, out, "ferro-bin-" + unit.split("/")[-1])
+    dest = out / ("tcl-" + unit.split("/")[-1])
     dest.mkdir(exist_ok=True)
     env = dict(os.environ, FERRO_BIN=str(ferro), VALKEY_BIN_DIR=str(bindir))
-    cmd = ["timeout", "1500s", "./runtest", "--single", "integration/corrupt-dump", "--clients", "1",
-           "--baseport", str(baseport), "--portcount", "40", "--verbose", "--dump-logs",
-           "--skipfile", str(exclusion_skipfile(out, "corrupt-dump", "corrupt-dump"))]
+    cmd = ["timeout", "1500s", "./runtest", "--single", unit,
+           "--clients", "1", "--baseport", str(baseport), "--portcount", "40",
+           "--verbose", "--dump-logs"]
+    if skip_names:
+        cmd += ["--skipfile", str(exclusion_skipfile(out, unit.split("/")[-1], *skip_names))]
     with (dest / "raw.log").open("wb") as o:
         subprocess.run(cmd, cwd=tree, env=env, stdout=o, stderr=subprocess.STDOUT)
-    return pr.parse(dest / "raw.log", default_unit="integration/corrupt-dump")
+    return pr.parse(dest / "raw.log", default_unit=unit)
+
+
+def run_corrupt_dump(ferro, tree, out, baseport, pr):
+    """Runs integration/corrupt-dump.tcl with FerroKV as the server under test."""
+    return run_integration(ferro, tree, out, baseport, pr,
+                           "integration/corrupt-dump", "corrupt-dump")
 
 
 def run_convert_hash(ferro, tree, out, baseport, pr):
@@ -90,30 +116,11 @@ def run_convert_hash(ferro, tree, out, baseport, pr):
     their own servers (tag external:skip), so they run through the runner directly
     with src/valkey-server replaced by a wrapper that starts FerroKV (which takes
     --hash-max-listpack-entries/value, under either spelling, for the overrides)."""
-    bindir = out / "ferro-bin-convert"
-    bindir.mkdir(exist_ok=True)
-    for name in ("valkey-cli", "valkey-benchmark", "valkey-check-rdb", "valkey-check-aof"):
-        link = bindir / name
-        link.unlink(missing_ok=True)
-        link.symlink_to(tree / "src" / name)
-    wrapper = bindir / "valkey-server"
-    wrapper.write_text(f'#!/bin/sh\nexec python3 -I "{SUITE / "ferro-server-wrapper.py"}" "$@"\n')
-    wrapper.chmod(0o755)
-    env = dict(os.environ, FERRO_BIN=str(ferro), VALKEY_BIN_DIR=str(bindir))
     records = []
-    # One invocation per suite so each raw log parses under its own unit name
-    # (parse-results only auto-attributes unit/ paths; integration suites need
-    # the explicit default, like integration/corrupt-dump above).
     for unit in ("integration/convert-ziplist-hash-on-load",
                  "integration/convert-zipmap-hash-on-load"):
-        dest = out / ("tcl-" + unit.split("/")[-1])
-        dest.mkdir(exist_ok=True)
-        cmd = ["timeout", "1500s", "./runtest", "--single", unit,
-               "--clients", "1", "--baseport", str(baseport), "--portcount", "40",
-               "--verbose", "--dump-logs"]
-        with (dest / "raw.log").open("wb") as o:
-            subprocess.run(cmd, cwd=tree, env=env, stdout=o, stderr=subprocess.STDOUT)
-        records += pr.parse(dest / "raw.log", default_unit=unit)
+        records += run_integration(ferro, tree, out, baseport, pr,
+                                   unit, unit.split("/")[-1])
     return records
 
 
@@ -261,12 +268,33 @@ def main():
             print("TCL GATE FAIL: no raw.log for unit/type/set")
             return 1
         records += pr.parse(raw7)
+        # unit/scan against the same server (N6). DEBUG tests are included
+        # and RESP3 tests are denied; the scan skipfile is empty until the
+        # first registration triages scan gaps.
+        dest8 = out / "tcl-scan"
+        cmd8 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest8)]
+        for u in SCAN_UNITS:
+            cmd8 += ["--single", u]
+        cmd8 += ["--clients", "1", "--tags", "-resp3",
+                 "--skipfile", str(exclusion_skipfile(out, "scan", "scan"))]
+        with (out / "driver-scan.log").open("wb") as o:
+            subprocess.run(cmd8, env=env, stdout=o, stderr=subprocess.STDOUT)
+        raw8 = dest8 / "raw.log"
+        if not raw8.exists():
+            print("TCL GATE FAIL: no raw.log for unit/scan")
+            return 1
+        records += pr.parse(raw8)
         # integration/corrupt-dump starts its own servers (tag external:skip), so it runs
         # through the runner directly with src/valkey-server replaced by a wrapper that starts
         # FerroKV; its skipfile holds the hash, set, zset and stream payload tests.
         records += run_corrupt_dump(ferro, tree, out, port + 100, pr)
         # The hash RDB-conversion suites start their own servers too (external:skip).
         records += run_convert_hash(ferro, tree, out, port + 200, pr)
+        # integration/rdb and integration/aof start their own servers too (N6);
+        # their skipfiles are empty until the first registration triages gaps.
+        for i, unit in enumerate(RDB_AOF_UNITS):
+            records += run_integration(ferro, tree, out, port + 300 + i * 100, pr,
+                                       unit, unit.split("/")[-1])
         regress, gained = evaluate(records, must, scope)
         for e, r in regress:
             print(f"TCL GATE REGRESSION: {r}\t{e[0]}\t{e[1]}\t{e[2]}")
@@ -281,8 +309,11 @@ def main():
                 r["unit"] == "unit/type/hash"
                 or r["unit"] == "unit/type/set"
                 or r["unit"] == "unit/hashexpire"
+                or r["unit"] == "unit/scan"
                 or r["unit"] in ("integration/convert-ziplist-hash-on-load",
-                                 "integration/convert-zipmap-hash-on-load")
+                                 "integration/convert-zipmap-hash-on-load",
+                                 "integration/rdb",
+                                 "integration/aof")
             ):
                 print(f"newly passing (add to must-pass.txt): {e[0]}\t{e[1]}\t{e[2]}")
         print(f"tcl gate: {len(must) - len(regress)}/{len(must)} must-pass ok;", "FAIL" if regress else "PASS")
