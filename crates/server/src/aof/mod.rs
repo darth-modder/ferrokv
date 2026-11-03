@@ -947,9 +947,7 @@ mod tests {
         server.durability();
         let aborted = execute_line(&mut server, &mut client, &["EXEC"]);
         assert!(
-            aborted.starts_with(
-                b"-EXECABORT Transaction discarded because of previous errors."
-            ),
+            aborted.starts_with(b"-EXECABORT Transaction discarded because of previous errors."),
             "{aborted:?}"
         );
         assert!(client.transaction.is_none());

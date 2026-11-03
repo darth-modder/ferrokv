@@ -863,9 +863,7 @@ impl Server {
             self.stats.entry(info.full).or_default().rejected += 1;
             return reply;
         }
-        if !matches!(name.as_str(), "multi" | "exec" | "discard")
-            && client.transaction.is_some()
-        {
+        if !matches!(name.as_str(), "multi" | "exec" | "discard") && client.transaction.is_some() {
             // port of valkey-9.1.2 multi.c:queueMultiCommand: once dirty_cas
             // or dirty_exec is set the command is dropped (the +QUEUED reply
             // stays) and no MULTI flags accumulate. 1a delta #2.
@@ -6821,10 +6819,7 @@ mod lua_1a_tests {
         register(&mut server, 7, true);
         register(&mut server, 8, true);
         assert_eq!(run(&mut server, 7, &[b"WATCH", b"k"]), simple(b"OK"));
-        assert_eq!(
-            run(&mut server, 8, &[b"SET", b"k", b"v"]),
-            simple(b"OK")
-        );
+        assert_eq!(run(&mut server, 8, &[b"SET", b"k", b"v"]), simple(b"OK"));
         assert!(server.watch_dirty_flag(server.clients.get(&7).unwrap()));
         assert_eq!(run(&mut server, 7, &[b"MULTI"]), simple(b"OK"));
         assert_eq!(
@@ -6877,10 +6872,7 @@ mod lua_1a_tests {
         assert!(client.blocking.no_touch);
         // A write through the re-selected, NO-TOUCH client still works after
         // EXEC, and the next top-level command sets the globals afresh.
-        assert_eq!(
-            run(&mut server, 7, &[b"SET", b"k", b"v"]),
-            simple(b"OK")
-        );
+        assert_eq!(run(&mut server, 7, &[b"SET", b"k", b"v"]), simple(b"OK"));
         assert_eq!(server.propagation_db, 1);
     }
 }
