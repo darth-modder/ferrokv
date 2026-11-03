@@ -956,6 +956,47 @@ mod tests {
         assert_eq!(client.mstate_flags, 0);
     }
 
+    // L-3 (delta-3): the disk-error EXEC abort unwatches, like Valkey's
+    // execCommandAbort → discardTransaction. Main kept the watch here.
+    #[test]
+    fn disk_error_exec_abort_unwatches() {
+        let (mut server, aof, _disk, _room, _options) =
+            faulty(FsyncPolicy::Everysec, Some(0), usize::MAX, true);
+        server.aof = Some(aof);
+        let mut client = loader::create_aof_client().unwrap();
+        client.id = 7;
+        // A propagated top-level write, so durability() below attempts a real
+        // flush against the faulty file and latches the error.
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["SET", "a", "1"]),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["WATCH", "k"]),
+            b"+OK\r\n"
+        );
+        assert_eq!(server.watching_clients(), 1);
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["MULTI"]),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            execute_line(&mut server, &mut client, &["SET", "b", "1"]),
+            b"+QUEUED\r\n"
+        );
+        // Inject the write error without touching the transaction.
+        server.durability();
+        let aborted = execute_line(&mut server, &mut client, &["EXEC"]);
+        assert!(
+            aborted.starts_with(
+                b"-EXECABORT Transaction discarded because of: MISCONF Errors writing to the AOF file: "
+            ),
+            "{aborted:?}"
+        );
+        assert_eq!(server.watching_clients(), 0);
+        assert!(!server.watch_dirty_flag(&client));
+    }
+
     // H1: the loader must accept every argc the server itself accepts and
     // writes (networking.c allows INT_MAX; aof.c has no cap of its own).
     #[test]

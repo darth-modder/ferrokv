@@ -489,6 +489,9 @@ impl Server {
             client.transaction = None;
             client.mstate_flags = 0;
             client.transaction_dirty = false;
+            // L-3: Valkey's execCommandAbort runs discardTransaction, which
+            // unwatches. 1a delta #3 (main kept the watch here).
+            self.reset_watch(client);
             return Some(err(format!(
                 "EXECABORT Transaction discarded because of: {message}"
             )
