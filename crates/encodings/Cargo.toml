@@ -11,6 +11,9 @@ mimalloc = ["alloc-acct/mimalloc"]
 # Test-only: installs a global allocator that checks every dealloc/realloc Layout size against
 # the one the block was allocated with (src/size_check.rs). Needs jemalloc or mimalloc.
 size-check = []
+# Test-only: exposes `ZslMut::mint` and other oracle seams for the C-parity harness.
+# Never enabled in production builds (the encodings-oracle crate is dev-only).
+oracle-seams = []
 
 [dependencies]
 alloc-acct = { path = "../alloc-acct" }
