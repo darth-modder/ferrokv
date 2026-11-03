@@ -691,7 +691,9 @@ impl<'a> SetRef<'a> {
     }
 
     /// `count` random members with replacement from a listpack set
-    /// (`lpRandomEntries`). `None` for other encodings.
+    /// (`lpRandomEntries`). `None` for other encodings. Callers pass
+    /// chunked counts (at most SRANDMEMBER_RANDOM_SAMPLE_LIMIT) so the
+    /// auxiliary picks buffer inside stays bounded (M-E).
     pub fn random_entries_repeat(&self, count: usize) -> Option<Vec<Member<'_>>> {
         let zl = self.table_listpack()?;
         // SAFETY: a live non-empty listpack; draws use the shared sampling RNG
@@ -2297,5 +2299,37 @@ mod tests {
             assert_eq!(copy.enc(), db.set_ref(b"s").unwrap().unwrap().encoding());
             drop(copy);
         }
+    }
+
+    #[test]
+    fn random_entries_repeat_listpack() {
+        // M-E/LOW: exercises the unsafe `lp_random_entries` path from
+        // keyspace (the server suite cannot run under Miri because the
+        // server forbids unsafe code; keyspace --lib does). The count
+        // crosses the chunk boundary the server chunks at.
+        let mut db = empty_db();
+        {
+            let mut w = db.set_create_listpack(b"s");
+            for m in [b"a".as_slice(), b"b", b"c", b"d", b"e"] {
+                assert!(w.add(m));
+            }
+        }
+        let s = db.set_ref(b"s").unwrap().expect("listpack set");
+        assert_eq!(s.encoding(), Encoding::Listpack);
+        let got = s.random_entries_repeat(2500).expect("listpack set");
+        assert_eq!(got.len(), 2500);
+        let want: Vec<Vec<u8>> = [b"a", b"b", b"c", b"d", b"e"]
+            .iter()
+            .map(|m| m.to_vec())
+            .collect();
+        assert!(got.iter().all(|m| want.contains(&m.bytes())));
+        // Non-listpack sets answer None.
+        let mut db2 = empty_db();
+        {
+            let mut w = db2.set_create_for_add(b"i", b"7", 1);
+            w.add(b"8");
+        }
+        let s2 = db2.set_ref(b"i").unwrap().expect("intset set");
+        assert!(s2.random_entries_repeat(3).is_none());
     }
 }

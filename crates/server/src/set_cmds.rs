@@ -17,6 +17,10 @@ const SUNIONSTORE: Event = (NOTIFY_SET, "sunionstore");
 const SDIFFSTORE: Event = (NOTIFY_SET, "sdiffstore");
 const NEW: Event = (config::NOTIFY_NEW, "new");
 
+// Port of valkey-9.1.2 t_set.c:SRANDFIELD_RANDOM_SAMPLE_LIMIT: listpack
+// case 1 draws at most this many entries per `lpRandomEntries` call.
+const SRANDMEMBER_RANDOM_SAMPLE_LIMIT: usize = 1000;
+
 fn bulk_into(out: &mut Vec<u8>, s: &[u8]) {
     out.push(b'$');
     int_into(out, s.len() as i64);
@@ -695,7 +699,7 @@ impl Server {
         // (one keyspace hit), every draw inside the closure. Cases 1 (with
         // replacement, or a single draw) and 4 (sparse unique sample) are
         // O(count): hashtable/intset draw O(1) each via `random_item`, and
-        // the listpack case 1 draws O(count) in one `lpRandomEntries` call
+        // the listpack case 1 draws through chunked `lpRandomEntries` calls
         // (per-draw `lp_seek` would be O(count x n)); cases 2, 2.5 and 3
         // are O(n) like C and may load the whole input. A missing key
         // answers an empty array.
@@ -708,18 +712,32 @@ impl Server {
             }
             // CASE 1: with replacement, or a single draw. Hashtable and
             // intset draws are O(1) each via `random_item` (C draws from
-            // its single looked-up set). The listpack path is O(count)
-            // through one `lpRandomEntries` call: per-draw `random_item`
-            // would be O(count x n) (`lp_seek` walks O(n/2) per draw).
+            // its single looked-up set). The listpack path draws through
+            // `lpRandomEntries` in SRANDMEMBER_RANDOM_SAMPLE_LIMIT chunks
+            // like C (t_set.c): no O(count) auxiliary buffer remains, only
+            // the O(count) reply itself, which C also builds. Per-draw
+            // `random_item` would be O(count x n) (`lp_seek` walks O(n/2)
+            // per draw).
             if !uniq || count == 1 {
                 if s.encoding() == keyspace::Encoding::Listpack
                     && count <= u32::MAX as usize
-                    && let Some(items) = s.random_entries_repeat(count)
                 {
+                    // Chunked draws with replacement (M-E): each
+                    // `random_entries_repeat` chunk bounds both auxiliary
+                    // buffers (the entries vec and the picks sort) to one
+                    // chunk, so a huge negative count stays bounded.
                     let mut out = Vec::new();
-                    array_header(&mut out, items.len());
-                    for m in &items {
-                        bulk_into(&mut out, &m.bytes());
+                    array_header(&mut out, count);
+                    let mut remaining = count;
+                    while remaining > 0 {
+                        let chunk = remaining.min(SRANDMEMBER_RANDOM_SAMPLE_LIMIT);
+                        remaining -= chunk;
+                        let Some(items) = s.random_entries_repeat(chunk) else {
+                            break;
+                        };
+                        for m in &items {
+                            bulk_into(&mut out, &m.bytes());
+                        }
                     }
                     return out;
                 }
@@ -1977,6 +1995,29 @@ mod tests {
         );
         assert_eq!(run(&mut s, &mut c, &[b"SET", b"str", b"v"]), b"+OK\r\n");
         assert!(run(&mut s, &mut c, &[b"SRANDMEMBER", b"str", b"-3"]).starts_with(b"-WRONGTYPE"));
+    }
+
+    #[test]
+    fn srandmember_listpack_case1_chunks() {
+        // M-E: a negative count past SRANDMEMBER_RANDOM_SAMPLE_LIMIT draws
+        // in chunks: the reply holds `count` members with replacement while
+        // the auxiliary buffers never exceed one chunk.
+        let mut s = Server::new();
+        let mut c = client();
+        let owned = make_listpack_set(&mut s, &mut c, b"lpbig", 5);
+        reset_loaded_members();
+        let rep = run(&mut s, &mut c, &[b"SRANDMEMBER", b"lpbig", b"-2500"]);
+        let got = reply_members(&rep);
+        assert_eq!(got.len(), 2500, "chunked case 1 must return count members");
+        assert!(got.iter().all(|m| owned.contains(m)), "members with replacement");
+        assert_eq!(loaded_members(), 0, "chunked case 1 copied the set");
+        // A huge negative count stays bounded (auxiliary buffers are one
+        // chunk; only the reply itself grows, like C).
+        let rep = run(&mut s, &mut c, &[b"SRANDMEMBER", b"lpbig", b"-100000"]);
+        let got = reply_members(&rep);
+        assert_eq!(got.len(), 100000);
+        assert!(got.iter().all(|m| owned.contains(m)));
+        assert_eq!(loaded_members(), 0);
     }
 
     #[test]
