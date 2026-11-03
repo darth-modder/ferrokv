@@ -18,7 +18,14 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 tcl="$vsrc/tests/unit/scripting.tcl"
 [ "$(sed -n '1p' "$tcl")" = 'foreach is_eval {0 1} {' ] || {
   echo "derive: line 1 changed, update the classifier" >&2; exit 2; }
+# Pinned scripting.tcl content (fix round 2, L-1); the classifier asserts the
+# same value. S2_EXTRA/S3_MULTI in the classifier are hand-maintained, not
+# derived: tests from other suite files (or restart-only variants) the control
+# run can never emit.
+expected_sha="f1a409082d42f58fc801c2b58a75fb35b24db4afcd6f39141750352092e57812"
 sha=$(sha256sum "$tcl" | cut -d' ' -f1)
+[ "$sha" = "$expected_sha" ] || {
+  echo "derive: scripting.tcl changed (sha256=$sha), update the classifier" >&2; exit 2; }
 echo "derive: scripting.tcl sha256=$sha"
 scratch="$(mktemp -d --tmpdir eval-derive-XXXXXX)"
 cp -r "$vsrc/tests" "$scratch/tests"

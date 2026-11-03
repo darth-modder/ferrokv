@@ -4,14 +4,21 @@ scripting-eval applicable list, S1/S2/S3 and the named-exclusion list.
 
 Every record in the input run is an is_eval=1 (EVAL) test: the runner file was
 patched to `foreach is_eval {1 1} {` by scripts/derive-scripting-eval.sh
-(sha256 recorded in the list headers). Both script_compatibility_api passes
+(sha256 recorded in the list headers and pinned as EXPECTED_TCL_SHA here and
+in that script; both fail on mismatch). Both script_compatibility_api passes
 run and are deduplicated by name.
 
 Named exclusions (architect ruling, fix round 1): client-RESP3 (HELLO 3),
-Lua-RESP3 (redis.setresp(3)), XREAD, OOM, SORT, ACL, replicas.
+Lua-RESP3 (redis.setresp(3)), XREAD, OOM, SORT (missing features: SORT of
+sets/zsets, SORT BY/GET external-key lookups), ACL, replicas, WAIT/WAITAOF
+(no WAIT command), zset-dependent tests (no zset type: the two bzpop
+non-blocking tests, whose setup uses ZADD/ZMPOP).
 S3 = timed-out/busy scripts + the five unit/multi script-timeout tests.
 S2 = FLUSH ASYNC, insecure-API reset (incl. the two restart-only variants,
 which skip on external runners), script propagation.
+S2_EXTRA and S3_MULTI are hand-maintained, not derived: they name tests from
+other suite files (or restart-only variants) that the control run can never
+emit, appended explicitly so the S2/S3 splits stay complete.
 
 Usage: derive-scripting-eval.py RAW.LOG EXIT-CODE.TXT OUTDIR TCL_SHA
 """
@@ -20,6 +27,10 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+
+# Pinned scripting.tcl content (fix round 2, L-1). scripts/derive-scripting-eval.sh
+# asserts the same value before running the control.
+EXPECTED_TCL_SHA = "f1a409082d42f58fc801c2b58a75fb35b24db4afcd6f39141750352092e57812"
 
 S3_NAMES = {
     "Timedout read-only scripts can be killed by SCRIPT KILL",
@@ -69,6 +80,17 @@ EXCLUDED: dict[str, set[str]] = {
         "SORT BY <constant> with GET gets ordered for scripting",
         "SORT is normally not alpha re-ordered for the scripting engine",
     },
+    # FerroKV has no WAIT/WAITAOF commands (unrouted; L6 maps them to ENOENT).
+    "wait": {
+        "EVAL - Scripts do not block on wait",
+        "EVAL - Scripts do not block on waitaof",
+    },
+    # FerroKV has no zset type. These are the only is_eval tests whose Tcl
+    # setup touches a zset (ZADD/ZMPOP); the scripts then call BZPOPMIN/MAX.
+    "zset": {
+        "EVAL - Scripts do not block on bzpopmax command",
+        "EVAL - Scripts do not block on bzpopmin command",
+    },
     "xread": {
         "EVAL - Scripts do not block on XREAD with BLOCK option",
         "EVAL - Scripts do not block on XREAD with BLOCK option -- non empty stream",
@@ -88,6 +110,9 @@ def main() -> None:
         Path(sys.argv[2]),
         Path(sys.argv[3]),
         sys.argv[4],
+    )
+    assert tcl_sha == EXPECTED_TCL_SHA, (
+        f"scripting.tcl changed (sha256={tcl_sha}); update the classifier"
     )
     parse_results = Path(__file__).resolve().parent / "parse-results.py"
     proc = subprocess.run(

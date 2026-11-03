@@ -38,10 +38,6 @@ EVAL - Scripts do not block on blmove command
 EVAL - Scripts do not block on blpop command
 EVAL - Scripts do not block on brpop command
 EVAL - Scripts do not block on brpoplpush command
-EVAL - Scripts do not block on bzpopmax command
-EVAL - Scripts do not block on bzpopmin command
-EVAL - Scripts do not block on wait
-EVAL - Scripts do not block on waitaof
 EVAL - Scripts support NULL byte
 EVAL - Test table unpack with invalid indexes
 EVAL - Verify minimal bitop functionality
