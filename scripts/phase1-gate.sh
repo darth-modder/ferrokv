@@ -11,7 +11,8 @@
 #   a failed build aborts the run, H8),
 #   VALKEY_TREE (default: the reference checkout next to the repo,
 #   $REPO/../reference/valkey-9.1.2),
-#   TCL_PORT (17200), ORACLE_PORT_BASE (17100), PERF_ARGS (extra perf_gate.py args),
+#   TCL_PORT (17200), ORACLE_PORT_BASE (17100), PERF_ARGS (extra perf_gate.py args:
+#   H3: only --server-cpus/--client-cpus/--port-lo/--port-hi),
 #   PHASE1_NO_LOCK=1 (pass NO_LOCK=1 to perf-gate.sh: set when the caller already
 #   holds BENCH.lock, e.g. under pc-run, where a nested flock would deadlock),
 #   MIRI_TIMEOUT (3600), PERF_GATE_TIMEOUT (perf-gate.sh default 14400),
@@ -58,6 +59,10 @@ MIRI_TIMEOUT=${MIRI_TIMEOUT:-3600}
 # baseline-error is ERROR, never PASS.
 MUT_FLOOR=${MUT_FLOOR:-0.90}
 MUT_MIN=${MUT_MIN:-100}
+# H3: gate parameters cannot be loosened silently: refuse a lowered
+# mutation floor/min and non-pinning/port PERF_ARGS before doing any work.
+python3 -I "$REPO/scripts/gate_params.py" --check-mutation "$MUT_FLOOR" "$MUT_MIN" || exit 2
+python3 -I "$REPO/scripts/gate_params.py" --check-perf-args="${PERF_ARGS:-}" || exit 2
 
 TOP=$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null || echo "$REPO")
 case "$(realpath -m "$OUT")" in
@@ -282,12 +287,6 @@ fi
 
 # --- (d) perf cells ---
 if skip_p d; then VERD[d]=SKIPPED; NOTE[d]="skipped by --skip";
-elif [[ "${PERF_ARGS:-}" == *--reanalyse* || "${PERF_ARGS:-}" == *--resume* ]]; then
-  # N11: --reanalyse certifies stored records without running benchmarks
-  # (the H11 row-set check does not stop it) and --resume mixes stored
-  # records from another binary/sizing into this verdict. Both are refused.
-  VERD[d]=ERROR; NOTE[d]="PERF_ARGS must not contain --reanalyse or --resume (run fresh): ${PERF_ARGS}"
-  echo "(d) refused PERF_ARGS with --reanalyse/--resume" | tee "$SEC/perf.log"
 else
   log "(d) perf-gate cells --tags $TYPE"
   export PERF_GATE_OUT="$SEC/perf"
@@ -321,6 +320,13 @@ EOF
       VERD[d]=FAIL
       grep -q "^exit 0" "$SEC/perf-eval.txt" 2>/dev/null && VERD[d]=PASS
       NOTE[d]="see sections/perf.log and sections/perf-eval.txt"
+    fi
+    # H3: the perf verdict must run at the pinned sensitivity
+    # (threshold 0.95, at least 5 reps); anything else is ERROR, never PASS.
+    META_OK=$(python3 -I "$REPO/scripts/gate_params.py" --check-gate-meta "$GJ")
+    if [[ "$META_OK" != yes ]]; then
+      VERD[d]=ERROR
+      NOTE[d]="perf gate.json meta not pinned (threshold 0.95, reps >= 5): $META_OK"
     fi
   else
     VERD[d]=ERROR
@@ -466,6 +472,7 @@ done
   echo ""
   echo "- sha $SHA, ferro $FERRO_SHA, valkey $VVER, host $HOST, date $DATE"
   echo "- out $OUT${REUSE:+, reused commit-level sections from $REUSE}${SKIP:+, skipped: $SKIP}"
+  echo "- overrides PERF_ARGS=${PERF_ARGS:-<default>} MUT_FLOOR=$MUT_FLOOR MUT_MIN=$MUT_MIN"
   echo ""
   echo "| gate | verdict | note |"
   echo "|---|---|---|"
