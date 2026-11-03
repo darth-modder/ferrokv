@@ -131,6 +131,19 @@ def count_txts(mutants_out):
     return counts
 
 
+def tree_status():
+    """git status --porcelain, fail closed: a git error returns non-empty
+    text so both callers treat it as a dirty tree, never as clean (M2)."""
+    try:
+        p = subprocess.run(['git', '-C', str(REPO), 'status', '--porcelain'],
+                           capture_output=True, text=True)
+    except OSError as e:
+        return f'git status failed: {e}'
+    if p.returncode != 0:
+        return f'git status rc={p.returncode}: {(p.stderr or "").strip()[:200]}'
+    return p.stdout.strip()
+
+
 def judge(tested, parts, min_mutants, floor, rc, txt_ok):
     """Verdict over one gate run. Classification is from parts (N3):
     skipped/timeout => ERROR, then the absolute minimum on non-equivalent
@@ -205,6 +218,17 @@ def main():
         assert v == 'PASS' and ne == 101, (v, n, ne)
         v, n, _, ne = judge(106, {'caught': 100, 'missed': 0, 'unviable': 7}, 100, 0.90, 0, True)
         assert v == 'ERROR' and 'non-equivalent' in n and ne == 99, (v, n, ne)
+        # M2: a non-zero git status rc fails closed (never reads as clean).
+        real_run = subprocess.run
+        try:
+            subprocess.run = lambda *a, **k: type('P', (), {'returncode': 1, 'stdout': '', 'stderr': 'fatal: test'})()
+            assert 'rc=1' in tree_status(), tree_status()
+            subprocess.run = lambda *a, **k: type('P', (), {'returncode': 0, 'stdout': ' M x', 'stderr': ''})()
+            assert tree_status() == 'M x', tree_status()
+            subprocess.run = lambda *a, **k: type('P', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+            assert tree_status() == '', tree_status()
+        finally:
+            subprocess.run = real_run
         print('self-test ok')
         return 0
     if not a.out:
@@ -216,8 +240,7 @@ def main():
     if out.exists() and any(out.iterdir()):
         sys.exit(f'refusing to reuse non-empty OUT (H10: fresh dir per run): {out}')
     out.mkdir(parents=True, exist_ok=True)
-    dirty = subprocess.run(['git', '-C', str(REPO), 'status', '--porcelain'],
-                           capture_output=True, text=True).stdout.strip()
+    dirty = tree_status()
     if dirty:
         sys.exit(f'refusing --in-place run on a dirty tree: {dirty[:400]}')
     tested = caught = missed = unviable = timeout = skipped = full = 0
@@ -230,8 +253,7 @@ def main():
         groups[name] = result
         # N13: re-check the tree after each group; a leaked --in-place
         # mutation between groups is an ERROR, not a silent pass.
-        dirty_after = subprocess.run(['git', '-C', str(REPO), 'status', '--porcelain'],
-                                     capture_output=True, text=True).stdout.strip()
+        dirty_after = tree_status()
         if dirty_after:
             groups[name] = {'error': f'tree dirty after group {name}: {dirty_after[:400]}'}
             failed = True
