@@ -236,7 +236,7 @@ else
   export PERF_GATE_OUT="$SEC/perf"
   if [[ "${PHASE1_NO_LOCK:-0}" == 1 ]]; then export NO_LOCK=1; fi
   # shellcheck disable=SC2086
-  bash "$REPO/scripts/perf-gate.sh" --ferro "$FERRO_BIN" --valkey-src "$VSRC" --tags "$TYPE" ${PERF_ARGS:-} > "$SEC/perf.log" 2>&1
+  bash "$REPO/scripts/perf-gate.sh" --ferro "$FERRO_BIN" --valkey-src "$VSRC" --sha "$SHA" --tags "$TYPE" ${PERF_ARGS:-} > "$SEC/perf.log" 2>&1
   echo "perf rc=$? (gate: >= 0.95x per cell; see sections/perf.log)"
   GJ=$(ls "$SEC/perf"/*/gate.json 2>/dev/null | head -n 1)
   if [[ -n "${GJ:-}" ]]; then
