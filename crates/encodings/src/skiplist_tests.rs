@@ -96,11 +96,15 @@ fn check_model(z: &Zsl, expect: &[(f64, Vec<u8>)]) {
             }
         }
     }
-    // nodes_bytes == Σ usable (system allocator: usable == request).
+    // nodes_bytes == Σ usable (system allocator: usable == request; under
+    // jemalloc/mimalloc each request maps to its size class).
     let mut bytes = 0u64;
     for c in &chain {
         let r = z.node_ref(*c);
-        bytes += node_req_size(node_height(*c), r.member.len()) as u64;
+        let req = node_req_size(node_height(*c), r.member.len());
+        #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+        let req = alloc_acct::usable_size(std::alloc::Layout::from_size_align(req, 8).unwrap());
+        bytes += req as u64;
     }
     assert_eq!(z.nodes_bytes(), bytes, "nodes_bytes");
     // rank()/by_rank() agree with the model.
@@ -652,9 +656,11 @@ fn header_fields_in_request() {
     // cover this too; the test pins the offsets).
     assert_eq!(HDR_DICT_OFF, 528);
     assert_eq!(HDR_DICT_OFF + 8 + 8 + 8, 552);
-    // L6: no per-Zsl RNG state — heights draw from the process-global stream, so
-    // Zsl is exactly one header pointer (Valkey keeps no RNG state in zskiplist).
-    assert_eq!(std::mem::size_of::<Zsl>(), std::mem::size_of::<*mut u8>());
+    // L6: no per-Zsl RNG state in production — heights draw from the process-global
+    // stream, so a production Zsl is exactly one header pointer (pinned by the
+    // compile-time assert in skiplist.rs). Test builds carry a per-Zsl stream
+    // instead (N5: create_seeded), so this build is larger.
+    assert!(std::mem::size_of::<Zsl>() > std::mem::size_of::<*mut u8>());
     let l = HDR_LAYOUT;
     assert_eq!((l.size(), l.align()), (552, 8));
 }

@@ -573,6 +573,13 @@ pub struct Zsl {
     local_mt: Option<Mutex<Mt19937>>,
 }
 
+/// Production pin for L6/N5: without the test/oracle-seam stream field, `Zsl`
+/// is exactly one header pointer (Valkey keeps no RNG state in zskiplist).
+#[cfg(not(any(test, feature = "oracle-seams")))]
+const _: () = {
+    assert!(std::mem::size_of::<Zsl>() == std::mem::size_of::<*mut u8>());
+};
+
 /// Write access to a [`Zsl`]. All node/header writers take `&mut ZslMut` (the §5.3
 /// funnel; `scripts/check_zsl_span0.py` enforces it).
 pub struct ZslMut<'a> {
