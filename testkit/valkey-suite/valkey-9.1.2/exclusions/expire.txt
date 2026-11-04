@@ -7,4 +7,4 @@ RESET drops import-source expiration semantics | import mode (bulk import suppor
 SET - use KEEPTTL option, TTL should not be removed after loadaof | CONFIG SET appendonly at runtime (missing feature: runtime AOF toggle) | TODO:runtime-aof-toggle
 GETEX use of PERSIST option should remove TTL after loadaof | CONFIG SET appendonly at runtime (missing feature: runtime AOF toggle) | TODO:runtime-aof-toggle
 Import mode should forbid lazy expiration | import mode (bulk import support) | post-P1:import-mode
-Active expiration triggers hashtable shrink | DEBUG HTSTATS subcommand (missing feature: DEBUG HTSTATS) | TODO:debug-htstats
+Active expiration triggers hashtable shrink | DEBUG HTSTATS subcommand (missing feature: introspection, Phase 1b) | P1b:introspection

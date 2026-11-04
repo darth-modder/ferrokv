@@ -432,7 +432,12 @@ def self_test():
             assert t in excl, (fn, t)
             f, k = excl[t]
             assert not is_bug(f), (fn, t, f)
-            assert not is_expiring(f, k), (fn, t, f, k)
+            # pub/sub is Phase 1 scope: its abort line must expire (C3);
+            # the other aborters name post-P1 features and do not.
+            if t == 'MULTI propagation of PUBLISH':
+                assert is_expiring(f, k), (fn, t, f, k)
+            else:
+                assert not is_expiring(f, k), (fn, t, f, k)
             assert not is_replication_violation(t, f), (fn, t, f)
     for t in by_file['multi.txt']:
         assert is_replication_violation(t, 'replication stream'), (t,)
