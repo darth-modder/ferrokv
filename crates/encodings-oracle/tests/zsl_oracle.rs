@@ -741,9 +741,9 @@ fn compare_all(rz: &rz::Zsl, c: *mut c_void, cht: *mut c_void, ctx: &str) {
         }
         #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
         {
-            c_class_sum += alloc_acct::usable_size(
-                std::alloc::Layout::from_size_align(c_req, 8).unwrap(),
-            ) as u64;
+            c_class_sum +=
+                alloc_acct::usable_size(std::alloc::Layout::from_size_align(c_req, 8).unwrap())
+                    as u64;
         }
     }
     // nodes_bytes == the C usable sum with the system allocator (exact sizes); under
@@ -751,7 +751,11 @@ fn compare_all(rz: &rz::Zsl, c: *mut c_void, cht: *mut c_void, ctx: &str) {
     #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
     assert_eq!(rz.nodes_bytes(), c_bytes_sum, "nodes_bytes {ctx}");
     #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
-    assert_eq!(rz.nodes_bytes(), c_class_sum, "nodes_bytes (size class) {ctx}");
+    assert_eq!(
+        rz.nodes_bytes(),
+        c_class_sum,
+        "nodes_bytes (size class) {ctx}"
+    );
     // Header alloc size sanity (documented delta: 552 vs C's 528).
     assert_eq!(rz::HDR_LAYOUT.size(), 552);
     assert_eq!(unsafe { zsl_oracle_alloc_size() }, 528);
