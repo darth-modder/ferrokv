@@ -87,6 +87,26 @@ def evaluate(records, must, scope):
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 RESULT_RE = re.compile(r"\[(ok|err|exception|skip|ignore)\]:\s*(.*)$")
 FRAME_RE = re.compile(r'^"test \{(.*)\} \{$')
+QFRAME_RE = re.compile(r'^"test "(.*)" \{$')
+START_RE = re.compile(r"^starting test\s+(.*)$")
+TVAR_RE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+
+
+def _resolve_quoted_frame(quoted, starts):
+    """Runtime name for a double-quoted stack-frame test name.
+
+    The frame quotes the test's source text, so `$variables` are
+    uninterpolated ('Key ... timeunit: $time_unit'). The runner's
+    preceding 'starting test' lines carry the interpolated names; the
+    last one matching the frame as a template is the aborting test."""
+    if not TVAR_RE.search(quoted):
+        return quoted
+    pat = re.compile("^" + ".+".join(re.escape(p) for p in TVAR_RE.split(quoted)) + "$")
+    name = ""
+    for s in starts:
+        if pat.match(s):
+            name = s
+    return name or "(unknown test)"
 
 
 def find_aborts(raw):
@@ -102,11 +122,16 @@ def find_aborts(raw):
         m = RESULT_RE.search(line)
         if m and m.group(1) == "exception":
             detail = m.group(2).strip()
+            starts = [sm.group(1) for l in lines[:i] for sm in [START_RE.match(l)] if sm]
             name = ""
             for nxt in lines[i + 1:i + 40]:
                 fm = FRAME_RE.match(nxt)
                 if fm:
                     name = fm.group(1)
+                    break
+                qm = QFRAME_RE.match(nxt)
+                if qm:
+                    name = _resolve_quoted_frame(qm.group(1), starts)
                     break
             out.append((name or "(unknown test)", detail))
     return out
@@ -252,6 +277,25 @@ def self_test():
     # No exception means no abort.
     (d / "raw.log").write_text("Testing unit/expire\n[starting test X\n[ok]: X (1 ms)\n")
     assert find_aborts(d / "raw.log") == []
+    # A double-quoted frame (test name with $variables, uninterpolated in
+    # the Tcl stack) resolves to the last matching 'starting test' line.
+    (d / "raw2.log").write_text(
+        "Testing unit/hashexpire\n"
+        "starting test Field TTL expires before key TTL: only the specific field should expire: s,\n"
+        "[\x1b[0;31;49mexception\x1b[0m]: Executing test client: ERR unknown command 'psubscribe'.\n"
+        'ERR unknown command\n'
+        '"test "Field TTL expires before key TTL: only the specific field should expire: $time_unit" {\n')
+    assert find_aborts(d / "raw2.log") == [
+        ("Field TTL expires before key TTL: only the specific field should expire: s,",
+         "Executing test client: ERR unknown command 'psubscribe'.")], find_aborts(d / "raw2.log")
+    # A double-quoted frame matching no 'starting test' line stays
+    # unknown rather than misattributing the abort to another test.
+    (d / "raw3.log").write_text(
+        "Testing unit/scan\n"
+        "[\x1b[0;31;49mexception\x1b[0m]: Executing test client: ERR boom.\n"
+        '"test "nothing matches $thisvar" {\n')
+    assert find_aborts(d / "raw3.log") == [("(unknown test)", "Executing test client: ERR boom.")], \
+        find_aborts(d / "raw3.log")
     # An aborting test covered by an exclusion is an honest exclusion;
     # without one the gate fails loudly (never silently dropped).
     buf = io.StringIO()
