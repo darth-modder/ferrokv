@@ -483,8 +483,10 @@ fn filter_special(d: f64, dest: &mut [u8]) -> usize {
 /// Port of `deps/fpconv/fpconv_dtoa.c:fpconv_dtoa`.
 ///
 /// Writes the shortest string that round-trips to `d` into `dest` and returns the
-/// number of bytes written. `dest` must hold at least 24 bytes.
-pub fn fpconv_dtoa(d: f64, dest: &mut [u8; 24]) -> usize {
+/// number of bytes written. `dest` must hold at least 32 bytes (24 per the C
+/// signature, plus margin: a negative 17-digit plain integer takes 25).
+pub fn fpconv_dtoa(d: f64, dest: &mut [u8]) -> usize {
+    assert!(dest.len() >= 32);
     let mut digits = [0u8; 18];
 
     let mut str_len = 0usize;
@@ -509,7 +511,7 @@ pub fn fpconv_dtoa(d: f64, dest: &mut [u8; 24]) -> usize {
 
 /// Convenience wrapper: the `fpconv_dtoa` output as a `String`.
 pub fn fpconv_dtoa_string(d: f64) -> String {
-    let mut dest = [0u8; 24];
+    let mut dest = [0u8; 32];
     let n = fpconv_dtoa(d, &mut dest);
     String::from_utf8(dest[..n].to_vec()).expect("fpconv_dtoa emits ASCII")
 }
@@ -755,8 +757,7 @@ pub fn strtod_span(s: &[u8]) -> (f64, usize, StrtodOutcome) {
         return (0.0, 0, StrtodOutcome::Invalid);
     }
     let mut i = 0;
-    let neg = s[0] == b'-' || s[0] == b'+';
-    if neg {
+    if s[0] == b'-' || s[0] == b'+' {
         i += 1;
         if i >= s.len() {
             // Sign with nothing after it: number parse fails, infnan fails.
@@ -812,7 +813,9 @@ pub fn strtod_span(s: &[u8]) -> (f64, usize, StrtodOutcome) {
     let token = &s[..i];
     debug_assert!(!token.is_empty());
     if !mantissa_nonzero {
-        return (if neg { -0.0 } else { 0.0 }, i, StrtodOutcome::Ok);
+        // Like ffc: only '-' makes a negative zero.
+        let negative = !s.is_empty() && s[0] == b'-';
+        return (if negative { -0.0 } else { 0.0 }, i, StrtodOutcome::Ok);
     }
     // Both ffc and Rust round the decimal token once, correctly.
     let text = core::str::from_utf8(token).expect("strtod token is ASCII");
@@ -867,30 +870,28 @@ pub struct ScoreRange {
 }
 
 fn parse_range_end(s: &[u8]) -> Option<(f64, bool)> {
-    if s.first() == Some(&b'(') {
-        // port of t_zset.c:zslParseRange's '(' arm: eptr must reach the NUL, i.e.
-        // `consumed == len - 1` here, and NaN is rejected. ERANGE values are kept
-        // (out-of-range input takes ffc's value).
-        let (v, consumed, _) = strtod_span(&s[1..]);
-        if consumed != s.len() - 1 || v.is_nan() {
-            return None;
-        }
-        Some((v, true))
-    } else {
-        let (v, consumed, _) = strtod_span(s);
-        if consumed != s.len() || v.is_nan() {
-            return None;
-        }
-        Some((v, false))
+    let (body, ex) = match s.first() {
+        Some(&b'(') => (&s[1..], true),
+        _ => (s, false),
+    };
+    let (v, consumed, _) = strtod_span(body);
+    // Port of `eptr[0] != '\0'` → C_ERR: the byte where the parse stopped must be
+    // NUL. An embedded NUL ends the parse (accepted, like C); the sds terminator
+    // ends it at the span end.
+    let at = s.len() - body.len() + consumed;
+    let is_nul = s.get(at) == Some(&0) || at == s.len();
+    if !is_nul || v.is_nan() {
+        return None;
     }
+    Some((v, ex))
 }
 
 /// Port of the numeric rule of `valkey-9.1.2 t_zset.c:zslParseRange`.
 ///
 /// `""` and `"("` parse as 0 (the sds NUL terminates the empty `valkey_strtod_n` span,
 /// so `eptr[0] == '\0'`); `1e400`/`1e-400` keep ffc's value; an embedded NUL ends the
-/// parse (it never equals any expected byte, so the length check fails); a leading
-/// space is rejected (ffc never skips it and the length check fails).
+/// parse and is accepted (it is the `eptr[0] == '\0'` byte); a leading space is
+/// rejected (ffc never skips it and the stop byte is not NUL).
 pub fn parse_score_range(min: &[u8], max: &[u8]) -> Option<ScoreRange> {
     let (lo, minex) = parse_range_end(min)?;
     let (hi, maxex) = parse_range_end(max)?;
@@ -945,68 +946,119 @@ pub fn sscanf_lg(s: &[u8]) -> Option<f64> {
     if i >= s.len() {
         return None;
     }
-    let rest = &s[i..];
-    // Hex float first: ffc/decimal never accept it, libc does.
-    if rest.len() >= 2 && rest[0] == b'0' && (rest[1] == b'x' || rest[1] == b'X') {
-        return sscanf_hex(rest);
-    }
-    if rest.len() >= 3
-        && (rest[0] == b'-' || rest[0] == b'+')
-        && rest[1] == b'0'
-        && (rest[2] == b'x' || rest[2] == b'X')
-    {
-        let neg = rest[0] == b'-';
-        // A bare sign with no hex digits is no conversion ("-0x" alone fails in
-        // glibc too: sscanf_hex returns None).
-        return sscanf_hex(&rest[1..]).map(|v| if neg { -v } else { v });
-    }
-    // Sign, then inf/nan, else the decimal subject sequence.
-    let j = if rest[0] == b'-' || rest[0] == b'+' {
-        1
-    } else {
-        0
-    };
-    if j < rest.len() {
-        let tail = &rest[j..];
-        if tail.len() >= 3 {
-            let l3 = [
-                tail[0].to_ascii_lowercase(),
-                tail[1].to_ascii_lowercase(),
-                tail[2].to_ascii_lowercase(),
-            ];
-            if l3 == *b"inf" {
-                let mut k = j + 3;
-                if rest.len() - j >= 8
-                    && rest[j + 3].eq_ignore_ascii_case(&b'i')
-                    && rest[j + 4].eq_ignore_ascii_case(&b'n')
-                    && rest[j + 5].eq_ignore_ascii_case(&b'i')
-                    && rest[j + 6].eq_ignore_ascii_case(&b't')
-                    && rest[j + 7].eq_ignore_ascii_case(&b'y')
-                {
-                    k = j + 8;
-                }
-                let _ = &rest[..k];
-                return Some(if rest[0] == b'-' {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                });
-            }
-            if l3 == *b"nan" {
-                // glibc consumes NAN(n-char-seq); the value is NaN either way.
-                return Some(f64::NAN);
-            }
+    // Sign (a bare sign, or sign + spaces, is no conversion).
+    let neg = s[i] == b'-';
+    if s[i] == b'-' || s[i] == b'+' {
+        i += 1;
+        if i >= s.len() {
+            return None;
         }
     }
-    // Decimal subject sequence: same grammar as strtod_span, but a prefix suffices.
-    let (v, consumed, _) = strtod_span(rest);
-    if consumed == 0 {
+    let rest = &s[i..];
+    // inf: "inf" (case-insensitive); a following 'i' commits to "infinity".
+    if rest.len() >= 3
+        && rest[0].eq_ignore_ascii_case(&b'i')
+        && rest[1].eq_ignore_ascii_case(&b'n')
+        && rest[2].eq_ignore_ascii_case(&b'f')
+    {
+        let mut k = 3;
+        if rest.len() > 3 && rest[3].eq_ignore_ascii_case(&b'i') {
+            // Committed to "infinity": all 8 chars required (else no conversion).
+            if rest.len() < 8
+                || !rest[4].eq_ignore_ascii_case(&b'n')
+                || !rest[5].eq_ignore_ascii_case(&b'i')
+                || !rest[6].eq_ignore_ascii_case(&b't')
+                || !rest[7].eq_ignore_ascii_case(&b'y')
+            {
+                return None;
+            }
+            k = 8;
+        }
+        let _ = k;
+        return Some(if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    // nan: "nan" (case-insensitive); a following '(' commits to "nan(...)".
+    if rest.len() >= 3
+        && rest[0].eq_ignore_ascii_case(&b'n')
+        && rest[1].eq_ignore_ascii_case(&b'a')
+        && rest[2].eq_ignore_ascii_case(&b'n')
+    {
+        if rest.len() > 3 && rest[3] == b'(' {
+            // Committed to nan(n-char-seq): alnum* then ')' required.
+            let mut k = 4;
+            while k < rest.len() && (rest[k].is_ascii_alphanumeric() || rest[k] == b'_') {
+                k += 1;
+            }
+            if k >= rest.len() || rest[k] != b')' {
+                return None;
+            }
+        }
+        return Some(if neg { -f64::NAN } else { f64::NAN });
+    }
+    let negval = if neg { -1.0 } else { 1.0 };
+    // Hex float: 0x hex-digits [. hex-digits] [p [sign] digits]. A present 'p'
+    // commits to a full binary exponent (else no conversion).
+    if rest.len() >= 2 && rest[0] == b'0' && (rest[1] == b'x' || rest[1] == b'X') {
+        return sscanf_hex(rest).map(|v| negval * v);
+    }
+    // Decimal: int digits [. frac digits] | '.' frac digits (≥1 digit), then an
+    // optional exponent; a present 'e' commits to [sign] digits.
+    let mut k = 0;
+    while k < rest.len() && rest[k].is_ascii_digit() {
+        k += 1;
+    }
+    let int_digits = k;
+    let mut frac_digits = 0;
+    if k < rest.len() && rest[k] == b'.' {
+        let mut j = k + 1;
+        while j < rest.len() && rest[j].is_ascii_digit() {
+            j += 1;
+        }
+        frac_digits = j - (k + 1);
+        // "5." keeps the dot as trailing garbage; ".", "5.e" need frac digits.
+        if frac_digits > 0 || int_digits > 0 {
+            k = j;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
         return None;
     }
-    let _ = v;
-    // Recompute the value from the consumed prefix (strtod_span already did, but its
-    // Invalid arm returns consumed 0, which we excluded).
-    Some(v)
+    if k < rest.len() && (rest[k] == b'e' || rest[k] == b'E') {
+        let mut j = k + 1;
+        if j < rest.len() && (rest[j] == b'-' || rest[j] == b'+') {
+            j += 1;
+        }
+        let dstart = j;
+        while j < rest.len() && rest[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == dstart {
+            // A present 'e' commits to [sign] digits: glibc consumes the prefix
+            // and then fails the conversion ("1e" and "6ef" both reject, while
+            // strtod would return 6.0). This scanf/strtod split is why the RDB
+            // loader (sscanf) and the range parser (valkey_strtod_n) differ.
+            return None;
+        }
+        k = j;
+    }
+    let token = core::str::from_utf8(&rest[..k]).expect("sscanf token is ASCII");
+    // All-zero mantissa (e.g. "0E+1") is exactly zero; otherwise the token is a
+    // strict Rust float (same grammar ffc accepts, correctly rounded once).
+    let mantissa_nonzero = rest[..k]
+        .iter()
+        .filter(|b| b.is_ascii_digit())
+        .any(|&b| b != b'0');
+    if !mantissa_nonzero {
+        return Some(if neg { -0.0 } else { 0.0 });
+    }
+    token.parse::<f64>().ok().map(|v| {
+        debug_assert!(!v.is_nan());
+        if neg { -v } else { v }
+    })
 }
 
 // Parse a libc-hex-float prefix: 0x hex-digits [. hex-digits] [p [sign] digits].
@@ -1059,8 +1111,11 @@ fn sscanf_hex(s: &[u8]) -> Option<f64> {
             }
             exp2 = if eneg { -e } else { e };
             i = j;
+        } else {
+            // A present 'p' commits to [sign] digits like the decimal 'e':
+            // glibc consumes it and fails ("0x1p" rejects).
+            return None;
         }
-        // Else the 'p' is trailing garbage (glibc leaves it unconsumed).
     }
     let _ = i;
     Some(hex_mantissa_to_f64(

@@ -197,7 +197,9 @@ fn range_parse_corpus() {
     let r = parse_score_range(b"-inf", b"+inf").unwrap();
     assert_eq!((r.min, r.max), (f64::NEG_INFINITY, f64::INFINITY));
     assert!(parse_score_range(b" ", b"1").is_none(), "leading space");
-    assert!(parse_score_range(b"1\x002", b"3").is_none(), "embedded NUL");
+    // An embedded NUL ends the parse; like C (`eptr[0] == '\0'`), the value parses.
+    let r = parse_score_range(b"1\x002", b"3").unwrap();
+    assert_eq!((r.min, r.max), (1.0, 3.0));
     assert!(parse_score_range(b"nan", b"1").is_none());
     assert!(parse_score_range(b"1", b"nan").is_none());
     assert!(parse_score_range(b"1e", b"2").is_none(), "partial");
@@ -240,9 +242,17 @@ fn sscanf_lg_corpus() {
     assert_eq!(sscanf_lg(b"0XABC"), Some(2748.0));
     assert_eq!(sscanf_lg(b"0x1p-2"), Some(0.25));
     assert_eq!(sscanf_lg(b"0x1.8p1"), Some(3.0));
-    assert_eq!(sscanf_lg(b"0x1p"), Some(1.0), "bare p is trailing garbage");
+    assert_eq!(
+        sscanf_lg(b"0x1p"),
+        None,
+        "bare p commits, then fails (glibc)"
+    );
     assert_eq!(sscanf_lg(b"  -12"), Some(-12.0));
-    assert_eq!(sscanf_lg(b"1e"), Some(1.0));
+    assert_eq!(
+        sscanf_lg(b"1e"),
+        None,
+        "dangling e commits, then fails (glibc)"
+    );
     assert_eq!(sscanf_lg(b"inf"), Some(f64::INFINITY));
     assert_eq!(sscanf_lg(b"  +inf  "), Some(f64::INFINITY));
     assert!(sscanf_lg(b"nan").unwrap().is_nan());
@@ -255,6 +265,16 @@ fn sscanf_lg_corpus() {
     assert_eq!(sscanf_lg(b""), None);
     assert_eq!(sscanf_lg(b"abc"), None);
     assert_eq!(sscanf_lg(b"0x1p10000"), Some(f64::INFINITY));
+    // scanf/strtod split probes (pinned against glibc sscanf %lg).
+    assert_eq!(sscanf_lg(b"6ef"), None);
+    assert_eq!(sscanf_lg(b"1e+"), None);
+    assert_eq!(sscanf_lg(b"1.5e"), None);
+    assert_eq!(sscanf_lg(b"0x1p+"), None);
+    assert_eq!(sscanf_lg(b"0x1p-2"), Some(0.25));
+    assert_eq!(sscanf_lg(b"nan("), None);
+    assert_eq!(sscanf_lg(b"infini"), None);
+    assert_eq!(sscanf_lg(b"infx"), Some(f64::INFINITY));
+    assert_eq!(sscanf_lg(b"5.e3"), Some(5000.0));
     assert_eq!(
         sscanf_lg(b"0x0.00000000000000000000000001p-10000"),
         Some(0.0)

@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# ADR-0012 CI grep (Q2(b)): the span0 discipline for crates/encodings/src/skiplist.rs.
+# Exactly two readers may touch a node's level[0].span (node_height, node_mark);
+# set_height runs only in create_node; set_mark only in create_node/touch/clone_step
+# (step 4b adds reclaim); the header word has its own allowlisted pair
+# (Zsl::height, zsl_set_height). Every other raw access is banned, as is any
+# direct `.span` field read. The script also verifies the oracle SHA256 manifest.
+# Usage: scripts/check_zsl_span0.sh [--selftest]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec python3 -I - "$@" <<'PY'
+import re, sys, pathlib, hashlib
+
+FILE = "crates/encodings/src/skiplist.rs"
+MANIFEST = "crates/encodings-oracle/oracle/SHA256SUMS"
+
+# Functions allowed to mention read_span0/write_span0 (defs + the six accessors).
+RAW_OK = {"read_span0", "write_span0", "node_height", "node_mark",
+          "set_height", "set_mark", "zsl_set_height", "height"}
+# Allowed callers of the writers.
+SET_HEIGHT_OK = {"create_node"}
+SET_MARK_OK = {"create_node", "touch", "clone_step",
+               "test_set_mark", "set_mark_for_test"}
+# Functions that must skip level 0 (the height word).
+LVL0_SKIP = {"set_span", "incr_span", "decr_span"}
+# Functions that must carry the 1..=32 height assert.
+HEIGHT_ASSERT = {"node_height", "set_height", "zsl_set_height", "height"}
+
+RAW = re.compile(r"\b(read_span0|write_span0)\s*\(")
+SPAN0LIT = re.compile(r"\bspan_off\s*\(\s*0\s*\)")
+SETTER = re.compile(r"\b(set_height|set_mark)\s*\(")
+DOTSPAN = re.compile(r"\.span\b")
+FN = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?fn\s+(\w+)")
+FNBLOCK = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?fn\s+(\w+)")
+
+
+def clean(line):
+    line = re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
+    line = re.sub(r"'(?:\\.|[^'\\])'", "''", line)
+    return re.sub(r"//.*", "", line)
+
+
+def fn_of(lines, idx):
+    """Innermost enclosing `fn` for lines[idx] (top-level fns only)."""
+    for j in range(idx, -1, -1):
+        m = FNBLOCK.match(lines[j])
+        if m:
+            return m.group(1)
+    return "<top>"
+
+
+def fn_body(lines, name):
+    """Text of the top-level fn `name` (def line through the next top-level fn)."""
+    start = None
+    for i, raw in enumerate(lines):
+        m = FNBLOCK.match(clean(raw))
+        if m and m.group(1) == name and start is None:
+            start = i
+        elif m and start is not None:
+            return "\n".join(lines[start:i])
+    return "\n".join(lines[start:]) if start is not None else ""
+
+
+def check_source(text, name):
+    bad = []
+    lines = text.splitlines()
+    cleaned = [clean(l) for l in lines]
+    for no, (raw, line) in enumerate(zip(lines, cleaned), 1):
+        fn = fn_of(cleaned, no - 1)
+        for t in RAW.finditer(line):
+            # The def line `fn read_span0(` / `fn write_span0(` is fine.
+            if re.match(r"\s*(?:pub(?:\([^)]*\))?\s*)?(?:unsafe\s+)?fn\s+", line):
+                continue
+            if fn not in RAW_OK:
+                bad.append(f"{name}:{no}: {t.group(1)} outside the accessors ({fn}): {raw.strip()}")
+        if SPAN0LIT.search(line) and fn not in ("read_span0", "write_span0"):
+            bad.append(f"{name}:{no}: span_off(0) outside read/write_span0 ({fn}): {raw.strip()}")
+        m = SETTER.search(line)
+        if m and not re.match(r"\s*(?:pub(?:\([^)]*\))?\s*)?(?:unsafe\s+)?fn\s+", line):
+            allow = SET_HEIGHT_OK if m.group(1) == "set_height" else SET_MARK_OK
+            if fn not in allow:
+                bad.append(f"{name}:{no}: {m.group(1)} called outside {sorted(allow)} ({fn}): {raw.strip()}")
+        if DOTSPAN.search(line):
+            bad.append(f"{name}:{no}: direct .span access ({fn}): {raw.strip()}")
+    present = {m.group(1) for l in lines for m in [FNBLOCK.match(l)] if m}
+    for fn in LVL0_SKIP:
+        if fn not in present:
+            continue
+        body = fn_body(cleaned, fn)
+        if "lvl == 0" not in body:
+            bad.append(f"{name}: {fn} has no level-0 skip")
+    for fn in HEIGHT_ASSERT:
+        if fn not in present:
+            continue
+        body = fn_body(cleaned, fn)
+        if "1..=32" not in body:
+            bad.append(f"{name}: {fn} has no 1..=32 height assert")
+    # Each raw primitive is defined exactly once.
+    for prim in ("read_span0", "write_span0"):
+        if prim not in present:
+            continue
+        defs = sum(1 for l in cleaned
+                   if re.match(r"\s*(?:pub(?:\([^)]*\))?\s*)?unsafe\s+fn\s+" + prim + r"\b", l))
+        if defs != 1:
+            bad.append(f"{name}: {prim} defined {defs} times, want 1")
+    return bad
+
+
+def check_manifest():
+    bad = []
+    man = pathlib.Path(MANIFEST)
+    if not man.is_file():
+        return [f"{MANIFEST}: missing"]
+    for no, line in enumerate(man.read_text().splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            bad.append(f"{MANIFEST}:{no}: malformed line")
+            continue
+        want, rel = parts
+        p = pathlib.Path("crates/encodings-oracle/oracle") / rel
+        if not p.is_file():
+            bad.append(f"{MANIFEST}:{no}: {rel} missing")
+            continue
+        got = hashlib.sha256(p.read_bytes()).hexdigest()
+        if got != want:
+            bad.append(f"{MANIFEST}:{no}: {rel} hash mismatch")
+    return bad
+
+
+if "--selftest" in sys.argv:
+    W = "fn %s() {\n%s\n}\n"
+    bad_samples = [
+        ("evil", "let h = read_span0(n) & 0xFF;"),          # raw read outside accessor
+        ("evil", "write_span0(n, v);"),                     # raw write outside accessor
+        ("evil", "let o = span_off(0);"),                   # literal level-0 offset
+        ("evil", "set_height(x, 3);"),                      # writer outside create_node
+        ("evil", "set_mark(x, 3);"),                       # writer outside the allowlist
+        ("evil", "let s = n.span;"),                       # direct field read
+    ]
+    for fn, body in bad_samples:
+        n = len(check_source(W % (fn, body), "sample"))
+        assert n >= 1, f"bad sample not flagged: {fn}: {body!r}"
+    # Level-0 skip removal: a set_span without the guard.
+    noskip = "fn set_span(base: *mut u8, lvl: usize, v: u64) {\n    unsafe { write_u64(base, span_off(lvl), v) };\n}\n"
+    assert any("level-0" in b for b in check_source(noskip, "sample")), "skip removal not flagged"
+    noassert = "fn node_height(x: NodePtr) -> u32 {\n    (unsafe { read_span0(x.0) } & 0xFF) as u32\n}\n"
+    assert any("1..=32" in b for b in check_source(noassert, "sample")), "assert removal not flagged"
+    ok = ("fn node_height(x: NodePtr) -> u32 {\n"
+          "    let h = unsafe { read_span0(x.0) } & 0xFF;\n"
+          "    debug_assert!((1..=32).contains(&h));\n    h as u32\n}\n")
+    assert check_source(ok, "sample") == [], "good sample flagged"
+    print("check_zsl_span0: selftest ok")
+    sys.exit(0)
+
+bad = check_source(pathlib.Path(FILE).read_text(), FILE)
+bad += check_manifest()
+if bad:
+    print("\n".join(bad))
+    sys.exit(1)
+print("check_zsl_span0: ok")
+PY

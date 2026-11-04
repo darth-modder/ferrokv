@@ -19,7 +19,7 @@
 //! * Bits 8..63 of a node's `level[0].span` carry the snapshot capture epoch instead of
 //!   always holding the height's high bits (zero in C). Only [`node_height`] and
 //!   [`node_mark`] may read a node's word; [`Zsl::height`] / `zsl_set_height` own the
-//!   header word. Enforced by `scripts/check_zsl_span0.py` (Q2(b)).
+//!   header word. Enforced by `scripts/check_zsl_span0.sh` (Q2(b)).
 //! * The mark bits have no effect on ordering: every span-0 read masks them, and the
 //!   level-0 skip in set/incr/decr is kept (Q2(c)-(f)).
 //! * `delete_range_by_{score,lex,rank}` take a `remove: &mut dyn FnMut(&[u8])` closure
@@ -168,6 +168,19 @@ fn level_for_rand(rand: u64) -> u32 {
     rand.leading_zeros() / 2 + 1
 }
 
+/// Oracle seam: draw `n` MT19937-64 outputs from `seed` (C-parity harness).
+#[cfg(any(test, feature = "oracle-seams"))]
+pub fn mt_stream(seed: u64, n: usize) -> Vec<u64> {
+    let mut r = Mt19937::init_genrand64(seed);
+    (0..n).map(|_| r.genrand64_int64()).collect()
+}
+
+/// Oracle seam: set a node's mark (Q2(c) random-mark differential).
+#[cfg(any(test, feature = "oracle-seams"))]
+pub fn test_set_mark(x: NodePtr, m: u64) {
+    set_mark(x, m);
+}
+
 // Seeding like server.c (`init_genrand64(((long long)tv.tv_sec * 1000000 +
 // tv.tv_usec) ^ getpid())`): wall-clock microseconds xored with the pid, plus a
 // process-wide counter so two headers created in the same microsecond differ.
@@ -269,7 +282,7 @@ fn fwd_off(lvl: usize) -> usize {
 }
 
 // The only span0 touch points (Q2(b)): raw word access, used solely by the six
-// accessors below. `scripts/check_zsl_span0.py` enforces this.
+// accessors below. `scripts/check_zsl_span0.sh` enforces this.
 // SAFETY: `base` is a live header or node; offset 24 is an aligned u64 in both.
 unsafe fn read_span0(base: *const u8) -> u64 {
     // SAFETY: caller guarantees a live header/node; the word is aligned.
@@ -298,7 +311,7 @@ pub fn node_mark(x: NodePtr) -> u64 {
 }
 
 // Port of t_zset.c:zslSetNodeHeight. Called only in `create_node` (checked by
-// `scripts/check_zsl_span0.py`).
+// `scripts/check_zsl_span0.sh`).
 fn set_height(x: NodePtr, h: u32) {
     debug_assert!((1..=32).contains(&h));
     // SAFETY: `x` is a fresh node owned by `create_node`.
@@ -306,7 +319,7 @@ fn set_height(x: NodePtr, h: u32) {
 }
 
 // Mark writer (Q2(a)). Called only by `create_node` (birth mark), `touch`,
-// `clone_step` and (step 4b) reclaim — checked by `scripts/check_zsl_span0.py`.
+// `clone_step` and (step 4b) reclaim — checked by `scripts/check_zsl_span0.sh`.
 fn set_mark(x: NodePtr, m: u64) {
     // SAFETY: `x` is a live node; span0 is disjoint from the member bytes (M3).
     unsafe { write_span0(x.0, (m << 8) | (node_height(x) as u64)) };
@@ -648,7 +661,7 @@ unsafe fn cmp_node(node: *mut u8, score: f64, member: &[u8]) -> std::cmp::Orderi
         if ns < score {
             return std::cmp::Ordering::Less;
         }
-        let h = (read_span0(node) & 0xFF) as u32;
+        let h = node_height(NodePtr::new(node));
         debug_assert!((1..=32).contains(&h));
         let base = node.add(node_alloc_size(h));
         let hdr = ptr::read(base);
@@ -666,7 +679,7 @@ unsafe fn cmp_node(node: *mut u8, score: f64, member: &[u8]) -> std::cmp::Orderi
 unsafe fn entry_get_key(node: *mut u8) -> *const u8 {
     // SAFETY: live node (caller contract).
     unsafe {
-        let h = (read_span0(node) & 0xFF) as u32;
+        let h = node_height(NodePtr::new(node));
         debug_assert!((1..=32).contains(&h));
         let base = node.add(node_alloc_size(h));
         let hdr = ptr::read(base);
@@ -686,7 +699,7 @@ unsafe fn node_member_len(node: *mut u8) -> usize {
 unsafe fn node_req_size_of(node: *mut u8) -> usize {
     // SAFETY: live node (caller contract).
     unsafe {
-        let h = (read_span0(node) & 0xFF) as u32;
+        let h = node_height(NodePtr::new(node));
         debug_assert!((1..=32).contains(&h));
         let mlen = node_member_len(node);
         node_req_size(h, mlen)
@@ -729,6 +742,12 @@ impl Zsl {
         unsafe { read_u64(self.hdr, HDR_LEN_OFF) }
     }
 
+    /// Oracle seam: span of `x` at `lvl` (follows the level-0 rule for lvl 0).
+    #[cfg(any(test, feature = "oracle-seams"))]
+    pub fn debug_span_at(&self, x: NodePtr, lvl: usize) -> u64 {
+        span_at(x.0, lvl)
+    }
+
     /// Whether the zsl holds no element.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -737,7 +756,9 @@ impl Zsl {
     /// Port of `t_zset.c:zslGetHeight` (header word: no epoch mask).
     pub fn height(&self) -> u32 {
         // SAFETY: live header (contract).
-        unsafe { read_span0(self.hdr) as u32 }
+        let h = unsafe { read_span0(self.hdr) as u32 };
+        debug_assert!((1..=32).contains(&h));
+        h
     }
 
     /// `nodes_bytes` of ADR-0012 §1.3 (Σ usable_size of live nodes).
@@ -925,7 +946,7 @@ impl Zsl {
             let mut count_after: u64 = 0;
             let mut node = x.0;
             while !node.is_null() {
-                let h = (read_span0(node) & 0xFF) as usize;
+                let h = node_height(NodePtr::new(node)) as usize;
                 debug_assert!((1..=32).contains(&h));
                 let top = h - 1;
                 count_after = count_after.wrapping_add(span_at(node, top));

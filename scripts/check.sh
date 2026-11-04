@@ -9,6 +9,9 @@ step() { echo; echo "=== $* ==="; }
 step "quicklist unshare/release sites (ADR-0008 CI grep)"
 scripts/check_quicklist_sites.sh --selftest
 scripts/check_quicklist_sites.sh
+step "zsl span0 discipline (ADR-0012 Q2(b) CI grep + oracle manifest)"
+scripts/check_zsl_span0.sh --selftest
+scripts/check_zsl_span0.sh
 step "cargo fmt --check"
 timeout 300 cargo fmt --all --check
 step "clippy (default)"
