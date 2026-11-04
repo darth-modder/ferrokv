@@ -379,6 +379,19 @@ the Redis Ltd. BSD-3 header reproduced in License 2 above; t_zset.c and intset.c
 also name Pieter Noordhuis and quicklist.c also names Matt Stancliff as
 copyright holders under the same BSD-3 terms.
 
+Third-party files vendored with Valkey 9.1.2 (byte-identical in
+crates/encodings-oracle/oracle/, covered by the manifest above, but under
+their own notices rather than Valkey's BSD-3):
+- mt19937-64.c, mt19937-64.h: Copyright (C) 2004, Makoto Matsumoto and Takuji
+  Nishimura. BSD-style licence (retain copyright notice and disclaimer; no
+  endorsement by contributor names). Full text in the file headers.
+- siphash.c: SipHash reference implementation, Copyright (c) 2012-2016
+  Jean-Philippe Aumasson, (c) 2012-2014 Daniel J. Bernstein, (c) 2017 Redis
+  Ltd. Dedicated to the public domain under CC0 1.0
+  (http://creativecommons.org/publicdomain/zero/1.0/).
+- sha256.c, sha256.h: SHA-256 implementation by Brad Conte, presented "as is"
+  without any guarantees (see the file headers).
+
 ================================================================================
 Dependency licences: `server` and `resp` crates
 ================================================================================
