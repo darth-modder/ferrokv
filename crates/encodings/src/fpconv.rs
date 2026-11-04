@@ -2,7 +2,7 @@
 //!
 //! * `fpconv_dtoa`: port of `valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:fpconv_dtoa` (Grisu, Florian Loitsch).
 //! * `double2ll`, `d2string`, `string2d`: ports of `src/util.c` (same names).
-//! * `strtod_span`: port of `src/valkey-9.1.2 src/valkey_strtod.c:valkey_strtod_n` over `ffc.h` with
+//! * `strtod_span`: port of `valkey-9.1.2 src/valkey_strtod.c:valkey_strtod_n` over `ffc.h` with
 //!   `FFC_PRESET_GENERAL | FFC_FORMAT_FLAG_ALLOW_LEADING_PLUS`: the outcome, the end
 //!   pointer and the out-of-range value. Callers apply the `valkey-9.1.2 src/util.c:string2d` and
 //!   `valkey-9.1.2 src/t_zset.c:zslParseRange` acceptance rules on top.
@@ -952,7 +952,7 @@ pub fn parse_lex_range_item(item: &[u8]) -> Option<(LexBound<'_>, bool)> {
 /// Platform pin: Valkey calls the platform `sscanf`, so this port encodes glibc's
 /// `%lg` behavior (dangling `e`/`p` commits-then-fails, hex subnormal rounding) and
 /// is verified against the host libc by the oracle `parse_parity` fixed-forms
-/// section. On non-glibc platforms (macOS/Windows) `sscanf` may disagree on these
+/// section plus the long random-hex fuzz there. On non-glibc platforms (macOS/Windows) `sscanf` may disagree on these
 /// edge forms; the oracle harness itself is `cfg(all(not(windows), not(miri)))`
 /// and there is no Windows CI coverage for it (see `check_zsl_span0.sh`, which runs
 /// everywhere, vs the oracle tests, which do not).

@@ -574,7 +574,7 @@ pub struct Zsl {
     local_mt: Option<Box<Mutex<Mt19937>>>,
 }
 
-/// Production pin for L6/N5: without the test/oracle-seam stream field, `Zsl`
+/// Production pin: without the test/oracle-seam stream field, `Zsl`
 /// is exactly one header pointer (Valkey keeps no RNG state in zskiplist).
 #[cfg(not(any(test, feature = "oracle-seams")))]
 const _: () = {
@@ -1471,7 +1471,8 @@ impl<'a> ZslMut<'a> {
 
     /// Port of `valkey-9.1.2 src/t_zset.c:zslDeleteNode` + the C-order delete: touch, the cursor fix
     /// (step 4b; no cursor in step 1), then the unlink. `update` must be fresh.
-    pub fn delete_node(&mut self, x: NodePtr, update: &[Option<NodePtr>; 32]) {
+    /// Crate-only (L2): unlinking is only meaningful through the funnel methods.
+    pub(crate) fn delete_node(&mut self, x: NodePtr, update: &[Option<NodePtr>; 32]) {
         self.zsl.touch(x);
         // SAFETY: `x` is linked and `update` is fresh (caller contract).
         unsafe {
@@ -1505,10 +1506,10 @@ impl<'a> ZslMut<'a> {
     pub fn delete(&mut self, x: NodePtr) {
         let update = self.zsl.search_for_node(x);
         // The C `serverAssert(x->level[0].forward == node)`: the search lands just
-        // before x.
+        // before x. Always-on (L3): unlinking the wrong node corrupts the list.
         // SAFETY: update[0] is a live node or the header (search contract).
         unsafe {
-            debug_assert_eq!(
+            assert_eq!(
                 read_ptr(update[0].expect("search fills update").0, fwd_off(0)),
                 x.0
             );
@@ -1541,9 +1542,10 @@ impl<'a> ZslMut<'a> {
         }
         let update = self.zsl.search_for_node(x);
         // The C `serverAssert(x->level[0].forward == node)` (reinsert arm only).
+        // Always-on (L3): same corruption class as above.
         // SAFETY: update[0] is a live node or the header (search contract).
         unsafe {
-            debug_assert_eq!(
+            assert_eq!(
                 read_ptr(update[0].expect("search fills update").0, fwd_off(0)),
                 x.0
             );
