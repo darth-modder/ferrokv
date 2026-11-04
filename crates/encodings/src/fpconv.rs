@@ -921,12 +921,15 @@ pub enum LexBound<'a> {
 /// Port of `valkey-9.1.2 src/t_zset.c:zslParseLexRangeItem`.
 ///
 /// Returns the bound and whether it is exclusive. Only `(`/`[` with any (possibly
-/// empty) tail and the exact single bytes `-`/`+` are valid.
+/// empty) tail and the exact single bytes `-`/`+` are valid. Like C (which only
+/// checks `c[1] != '\0'`), a `+`/`-` followed by a NUL accepts the sentinel:
+/// the NUL ends the C string there, so trailing bytes are ignored.
 pub fn parse_lex_range_item(item: &[u8]) -> Option<(LexBound<'_>, bool)> {
     let (&first, rest) = item.split_first()?;
+    let rest_is_nul_terminated = rest.first().is_none_or(|&b| b == 0);
     match first {
-        b'+' if rest.is_empty() => Some((LexBound::PosInf, true)),
-        b'-' if rest.is_empty() => Some((LexBound::NegInf, true)),
+        b'+' if rest_is_nul_terminated => Some((LexBound::PosInf, true)),
+        b'-' if rest_is_nul_terminated => Some((LexBound::NegInf, true)),
         b'(' => Some((LexBound::Member(rest), true)),
         b'[' => Some((LexBound::Member(rest), false)),
         _ => None,

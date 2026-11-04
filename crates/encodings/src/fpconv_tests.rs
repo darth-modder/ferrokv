@@ -228,6 +228,17 @@ fn lex_parse_corpus() {
     assert_eq!(parse_lex_range_item(b"++"), None);
     assert_eq!(parse_lex_range_item(b"--"), None);
     assert_eq!(parse_lex_range_item(b"+a"), None);
+    // M1: like C (c[1] != '\0'), `+`/`-` followed by a NUL is the sentinel.
+    assert_eq!(
+        parse_lex_range_item(b"+\x00"),
+        Some((LexBound::PosInf, true))
+    );
+    assert_eq!(
+        parse_lex_range_item(b"-\x00"),
+        Some((LexBound::NegInf, true))
+    );
+    assert_eq!(parse_lex_range_item(b"+\x00a"), Some((LexBound::PosInf, true)));
+    assert_eq!(parse_lex_range_item(b"-\x00a"), Some((LexBound::NegInf, true)));
 }
 
 #[test]

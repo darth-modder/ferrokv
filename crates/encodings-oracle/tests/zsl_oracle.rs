@@ -610,6 +610,11 @@ fn lex_parse_parity() {
         b"--".to_vec(),
         b"+a".to_vec(),
         b"[\xff\x00]".to_vec(),
+        // M1: `+`/`-` followed by a NUL is the sentinel, like C (c[1] == '\0').
+        b"+\x00".to_vec(),
+        b"-\x00".to_vec(),
+        b"+\x00a".to_vec(),
+        b"-\x00a".to_vec(),
     ];
     for item in &cases {
         assert_eq!(rust_lex_item(item), c_lex_item(item), "lex item {item:?}");
