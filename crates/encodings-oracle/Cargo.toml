@@ -16,7 +16,7 @@ jemalloc = ["encodings/jemalloc"]
 mimalloc = ["encodings/mimalloc"]
 
 [dependencies]
-encodings = { path = "../encodings" }
+encodings = { path = "../encodings", features = ["oracle-seams"] }
 
 [build-dependencies]
 cc = "1"

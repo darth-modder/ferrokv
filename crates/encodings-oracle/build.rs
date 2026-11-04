@@ -41,5 +41,23 @@ fn main() {
             .flag_if_supported("-std=gnu11")
             .warnings(false)
             .compile("valkey_lzf_c_oracle");
+        // Zset oracle (ADR-0012 step 1, M5): t_zset.c is #included verbatim by
+        // zsl_oracle.c (so its static helpers are reachable), plus the verbatim
+        // util.c / valkey_strtod.c / fpconv_dtoa.c / sha256.c and the zsl_shim.c
+        // harness. hashtable/listpack/sds/mt19937/intset objects come from the
+        // libraries above. Built with -fwrapv -O1 like the C differential expects.
+        cc::Build::new()
+            .include("oracle")
+            .file("oracle/zsl_oracle.c")
+            .file("oracle/zsl_shim.c")
+            .file("oracle/util.c")
+            .file("oracle/valkey_strtod.c")
+            .file("oracle/fpconv_dtoa.c")
+            .file("oracle/sha256.c")
+            .flag_if_supported("-std=gnu11")
+            .flag_if_supported("-fwrapv")
+            .opt_level(1)
+            .warnings(false)
+            .compile("valkey_zsl_oracle");
     }
 }
