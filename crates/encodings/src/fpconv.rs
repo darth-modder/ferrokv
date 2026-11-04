@@ -1203,67 +1203,72 @@ fn hex_mantissa_to_f64(int_hex: &[u8], frac_hex: &[u8], exp2: i32) -> f64 {
     // value = m * 2^e, where the top bit of m is worth 2^first_bit_exp.
     let bitlen = 64 - m.leading_zeros() as i64;
     let mut e = first_bit_exp - (bitlen - 1) + exp2 as i64;
-    // Round m (at most 64 bits from ≤16 hex digits) to 53 bits,
-    // round-to-nearest-even. `drop` uses the true bit length: nd*4 would
-    // over-round when the top hex digit holds fewer than 4 bits.
-    if bitlen > 53 {
-        let drop = (bitlen - 53) as u32;
-        let half = 1u64 << (drop - 1);
-        let mask = (1u64 << drop) - 1;
-        let tail = m & mask;
-        m >>= drop;
-        e += drop as i64;
-        if tail > half || (tail == half && (sticky || (m & 1) == 1)) {
-            m += 1;
-            if m == (1u64 << 53) {
-                m >>= 1;
-                e += 1;
-            }
-        }
-    }
-    // Now value = m * 2^e with m < 2^53. Build the f64 from the top bit down.
-    let bitlen = 64 - m.leading_zeros() as i64;
+    // Now value = m * 2^e with m < 2^64, rounded once below (M2): the old code
+    // first rounded m to 53 bits and then rounded *again* when shifting into
+    // the subnormal field, and it cut off at top_exp >= -1074, returning 0.0
+    // for values in [2^-1075, 2^-1074) that round up to the least subnormal.
     let top_exp = e + bitlen - 1;
     if top_exp > 1023 {
         return f64::INFINITY;
     }
     if top_exp >= -1022 {
-        // Normal: drop the top bit, shift the rest into the 52-bit field.
+        // Normal: drop the top bit, shift the rest into the 52-bit field. The
+        // single round-to-nearest-even uses the true bit length: nd*4 would
+        // over-round when the top hex digit holds fewer than 4 bits.
+        // (This arm returns, so rounding here never feeds the subnormal arm.)
+        let bitlen = 64 - m.leading_zeros() as i64;
+        if bitlen > 53 {
+            let drop = (bitlen - 53) as u32;
+            let half = 1u64 << (drop - 1);
+            let mask = (1u64 << drop) - 1;
+            let tail = m & mask;
+            m >>= drop;
+            e += drop as i64;
+            if tail > half || (tail == half && (sticky || (m & 1) == 1)) {
+                m += 1;
+                if m == (1u64 << 53) {
+                    m >>= 1;
+                    e += 1;
+                }
+            }
+        }
+        let bitlen = 64 - m.leading_zeros() as i64;
+        let top_exp = e + bitlen - 1;
         let field = (m & ((1u64 << (bitlen - 1)) - 1)) << (52 - (bitlen - 1));
         let exp_bits = ((top_exp + 1023) as u64) << 52;
         return f64::from_bits(exp_bits | field);
     }
-    if top_exp >= -1074 {
-        // Subnormal: the field is round(m * 2^(e+1074)), i.e. shift by
-        // scale = e + 1074 (left when non-negative, RNE right otherwise).
-        // The old code shifted right by top_exp + 1074 (off by bitlen - 1),
-        // returning 0.0 for 0x1p-1073 and panicking in debug for 0x1p-1074.
-        let scale = e + 1074;
-        if scale >= 0 {
-            let field = m << (scale as u32);
-            if field >= (1u64 << 52) {
-                // Rounded up into the smallest normal (cannot happen for
-                // top_exp <= -1023, but stay total rather than wrap to 0).
-                return f64::from_bits((1023u64 - 1022) << 52);
-            }
-            return f64::from_bits(field);
-        }
-        let shift = (-scale) as u32;
-        debug_assert!((1..64).contains(&shift));
-        let half = 1u64 << (shift - 1);
-        let mask = (1u64 << shift) - 1;
-        let tail = m & mask;
-        m >>= shift;
-        if tail > half || (tail == half && (m & 1) == 1) {
-            m += 1;
-        }
-        if m >= (1u64 << 52) {
-            // Rounded up into the smallest normal (-1022, zero field).
+    if top_exp < -1075 {
+        // Below half the least subnormal: rounds to zero.
+        return 0.0;
+    }
+    // Subnormal: the field is round(m * 2^(e+1074)), a single
+    // round-to-nearest-even at the final precision (the sticky bit carries the
+    // hex digits past the first 16). u128 so no shift overflows: with
+    // top_exp in [-1075, -1023] and bitlen <= 64, scale lies in [-64, 51].
+    let scale = e + 1074;
+    if scale >= 0 {
+        let field = (m as u128) << (scale as u32);
+        if field >= (1u128 << 52) {
+            // Rounded up into the smallest normal (only from top_exp == -1023
+            // with a full round-up; stay total rather than wrap to 0).
             return f64::from_bits((1023u64 - 1022) << 52);
         }
-        return f64::from_bits(m);
+        return f64::from_bits(field as u64);
     }
-    0.0
+    let shift = (-scale) as u32;
+    let half = 1u128 << (shift - 1);
+    let mask = (1u128 << shift) - 1;
+    let tail = (m as u128) & mask;
+    let mut kept = (m as u128) >> shift;
+    if tail > half || (tail == half && (sticky || (kept & 1) == 1)) {
+        kept += 1;
+    }
+    if kept >= (1u128 << 52) {
+        // Rounded up into the smallest normal (-1022, zero field).
+        return f64::from_bits((1023u64 - 1022) << 52);
+    }
+    f64::from_bits(kept as u64)
 }
 
 #[cfg(test)]

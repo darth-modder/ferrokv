@@ -320,4 +320,16 @@ fn sscanf_lg_corpus() {
         sscanf_lg(b"0x1.0000000000000002p0"),
         Some(f64::from_bits(0x3FF0_0000_0000_0000))
     );
+    // M2: single round-to-nearest-even at the final precision (glibc agrees).
+    // 0xd.9214a4p-1078 sits in [2^-1075, 2^-1074) and rounds UP to the least
+    // subnormal (the old top_exp >= -1074 cutoff returned 0.0); the long
+    // mantissa below double-rounded to ...26 instead of ...25.
+    assert_eq!(
+        sscanf_lg(b"0xd.9214a4p-1078"),
+        Some(f64::from_bits(1))
+    );
+    assert_eq!(
+        sscanf_lg(b"0xc50666f113895db09d.7fec0424cec9p-1096"),
+        Some(f64::from_bits(0x0003_1419_9BC4_4E25))
+    );
 }

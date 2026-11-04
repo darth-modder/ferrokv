@@ -370,6 +370,27 @@ fn c_strtod(s: &[u8]) -> (u64, usize) {
 
 #[test]
 fn parse_parity() {
+    fn check_sscanf(f: &[u8]) {
+        let mut s = f.to_vec();
+        if s.len() > 60 {
+            s.truncate(60);
+        }
+        let r = rf::sscanf_lg(&s);
+        let mut out = 0.0;
+        let c = unsafe { zsl_oracle_sscanf_lg(s.as_ptr() as *const c_char, s.len(), &mut out) };
+        match r {
+            // sscanf returns EOF (-1) or 0 when nothing converts; both reject.
+            None => assert_ne!(c, 1, "sscanf rejects {s:?}"),
+            Some(v) => {
+                assert_eq!(c, 1, "sscanf accepts {s:?}");
+                if v.is_nan() {
+                    assert!(out.is_nan(), "sscanf nan {s:?}");
+                } else {
+                    assert_eq!(v.to_bits(), out.to_bits(), "sscanf {s:?}");
+                }
+            }
+        }
+    }
     let n = env_usize("ZSL_PARSE_N", 20_000);
     let mut rng = SplitMix(0x9E37_79B9_7F4A_7C15);
     for _ in 0..n {
@@ -405,50 +426,50 @@ fn parse_parity() {
         b"0x10000000000000000p0",
         b"0x1.0000000000000002p0",
         b"0xFFFFFFFFFFFFFFFFFp0",
+        // M2: single-rounding repros (the old code double-rounded / cut off).
+        b"0xd.9214a4p-1078",
+        b"0xc50666f113895db09d.7fec0424cec9p-1096",
+        b"0x6.p-1077",
         b"0x1p",
         b"1e",
         b"6ef",
     ] {
-        let mut s = f.to_vec();
+        check_sscanf(f);
+    }
+    // M2: long random-hex fuzz — mantissas up to 40 digits with exponents
+    // spanning the subnormal boundary, where double rounding bites.
+    let mut hrng = SplitMix(0x1E5E_ED01);
+    for _ in 0..env_usize("ZSL_HEX_N", 20_000) {
+        let ilen = 1 + hrng.below(24) as usize;
+        let flen = hrng.below(24) as usize;
+        let mut s = b"0x".to_vec();
+        for _ in 0..ilen {
+            s.push(b"0123456789abcdef"[hrng.below(16) as usize]);
+        }
+        if flen > 0 {
+            s.push(b'.');
+            for _ in 0..flen {
+                s.push(b"0123456789abcdef"[hrng.below(16) as usize]);
+            }
+        }
+        s.push(b'p');
+        if hrng.below(2) == 0 {
+            s.push(b'-');
+        }
+        for b in hrng.below(1100).to_string().bytes() {
+            s.push(b);
+        }
         if s.len() > 60 {
             s.truncate(60);
         }
-        let r = rf::sscanf_lg(&s);
-        let mut out = 0.0;
-        let c = unsafe { zsl_oracle_sscanf_lg(s.as_ptr() as *const c_char, s.len(), &mut out) };
-        match r {
-            // sscanf returns EOF (-1) or 0 when nothing converts; both reject.
-            None => assert_ne!(c, 1, "sscanf rejects {s:?}"),
-            Some(v) => {
-                assert_eq!(c, 1, "sscanf accepts {s:?}");
-                if v.is_nan() {
-                    assert!(out.is_nan(), "sscanf nan {s:?}");
-                } else {
-                    assert_eq!(v.to_bits(), out.to_bits(), "sscanf {s:?}");
-                }
-            }
-        }
+        check_sscanf(&s);
     }
     for _ in 0..n {
         let mut s = rand_input(&mut rng);
         if s.len() > 60 {
             s.truncate(60);
         }
-        let r = rf::sscanf_lg(&s);
-        let mut out = 0.0;
-        let c = unsafe { zsl_oracle_sscanf_lg(s.as_ptr() as *const c_char, s.len(), &mut out) };
-        match r {
-            // sscanf returns EOF (-1) or 0 when nothing converts; both reject.
-            None => assert_ne!(c, 1, "sscanf rejects {s:?}"),
-            Some(v) => {
-                assert_eq!(c, 1, "sscanf accepts {s:?}");
-                if v.is_nan() {
-                    assert!(out.is_nan(), "sscanf nan {s:?}");
-                } else {
-                    assert_eq!(v.to_bits(), out.to_bits(), "sscanf {s:?}");
-                }
-            }
-        }
+        check_sscanf(&s);
     }
 }
 
