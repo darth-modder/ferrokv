@@ -55,6 +55,25 @@ jobs:
       - name: Workspace tests (snapshot-thread)
         run: cargo nextest run --workspace --release --features snapshot-thread
 
+  # ADR-0012 Q2(b) + M2 guardrails: span0 discipline grep and the oracle SHA256SUMS
+  # manifest (incl. the completeness rule). Runs on Windows too, where the oracle
+  # tests themselves are cfg'd out, so the manifest stays pinned on every OS.
+  zsl-guardrails:
+    name: zsl span0 + manifest guardrails (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: span0 discipline + oracle manifest
+        shell: bash
+        run: |
+          scripts/check_zsl_span0.sh --selftest
+          scripts/check_zsl_span0.sh
+
   # Tcl regression gate (every test that passed at p0-7-complete must still pass) and the
   # differential + replay oracle with registered fixed seeds. Perf is NOT checked here: GitHub
   # runners are too noisy for ratios; see scripts/perf-gate.sh.
