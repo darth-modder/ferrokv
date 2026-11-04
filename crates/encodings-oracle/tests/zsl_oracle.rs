@@ -684,8 +684,9 @@ fn rust_find(z: &rz::Zsl, member: &[u8]) -> Option<rz::NodePtr> {
 }
 
 // Full structural compare: len, height, chain, spans (level>=1), tail, backward
-// links, ranks, nodes_bytes vs the C usable sum (size-class sum under
-// jemalloc/mimalloc, where the C shim reports exact requests).
+// links, ranks, nodes_bytes vs the C usable sum (size-class sum under jemalloc,
+// where the C shim reports exact requests; a covering lower bound under
+// mimalloc, whose exact class is not a function of the request).
 fn compare_all(rz: &rz::Zsl, c: *mut c_void, cht: *mut c_void, ctx: &str) {
     let rc = rust_chain(rz);
     let cc = c_chain(c);
@@ -710,9 +711,11 @@ fn compare_all(rz: &rz::Zsl, c: *mut c_void, cht: *mut c_void, ctx: &str) {
         _ => panic!("tail mismatch {ctx}"),
     }
     // Per-node: height, spans, rank, by_rank.
-    #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
     let mut c_bytes_sum = 0u64;
-    #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+    // Exact class prediction holds for jemalloc only: mimalloc's usable size is
+    // not a function of the request (`mi_usable_size` ≠ `mi_good_size`), so the
+    // class sum is tracked there and only a lower bound is asserted there.
+    #[cfg(feature = "jemalloc")]
     let mut c_class_sum = 0u64;
     for (i, (sb, m)) in cc.iter().enumerate() {
         let cn = c_find(cht, m);
@@ -735,26 +738,29 @@ fn compare_all(rz: &rz::Zsl, c: *mut c_void, cht: *mut c_void, ctx: &str) {
         // The C shim stores the exact request (oracle_shim.c); the Rust port keeps
         // the allocator's size class, so both sums are tracked.
         let c_req = unsafe { zsl_oracle_usable_size(cn) };
-        #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
-        {
-            c_bytes_sum += c_req as u64;
-        }
-        #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+        c_bytes_sum += c_req as u64;
+        #[cfg(feature = "jemalloc")]
         {
             c_class_sum +=
                 alloc_acct::usable_size(std::alloc::Layout::from_size_align(c_req, 8).unwrap())
                     as u64;
         }
     }
-    // nodes_bytes == the C usable sum with the system allocator (exact sizes); under
-    // jemalloc/mimalloc it is the size-class sum (node_bytes_exact_vs_c RED).
+    // nodes_bytes == the C usable sum with the system allocator (exact sizes);
+    // under jemalloc it is the size-class sum (node_bytes_exact_vs_c RED); under
+    // mimalloc size classes only cover the requests (see above).
     #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
     assert_eq!(rz.nodes_bytes(), c_bytes_sum, "nodes_bytes {ctx}");
-    #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+    #[cfg(feature = "jemalloc")]
     assert_eq!(
         rz.nodes_bytes(),
         c_class_sum,
         "nodes_bytes (size class) {ctx}"
+    );
+    #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+    assert!(
+        rz.nodes_bytes() >= c_bytes_sum,
+        "nodes_bytes covers requests {ctx}"
     );
     // Header alloc size sanity (documented delta: 552 vs C's 528).
     assert_eq!(rz::HDR_LAYOUT.size(), 552);
