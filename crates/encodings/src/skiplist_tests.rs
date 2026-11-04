@@ -495,6 +495,22 @@ fn random_level_law() {
 }
 
 #[test]
+fn seeded_heights_are_per_zsl() {
+    // RED (N5): identically-seeded zsls draw identical height sequences even when
+    // interleaved with a third zsl; a shared reseedable stream would perturb them.
+    let a = mk(0x5EED_01);
+    let noise = mk(0xABCD_EF);
+    let b = mk(0x5EED_01);
+    for _ in 0..64 {
+        let _ = noise.random_level();
+        assert_eq!(a.random_level(), b.random_level());
+    }
+    a.free_all();
+    noise.free_all();
+    b.free_all();
+}
+
+#[test]
 fn height_mask_ignores_epoch_bits() {
     // RED Q2(c): random mark bits before every op must not affect ordering, spans,
     // ranks or bytes.

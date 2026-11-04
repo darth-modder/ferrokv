@@ -220,9 +220,9 @@ fn global_mt() -> &'static Mutex<Mt19937> {
 }
 
 /// Oracle seam: reseed the process-global stream (mirrors `zsl_oracle_seed` on the
-/// C side, which reseeds Valkey's global generator). Test/oracle-seam only: the
-/// parity harness drives one zsl at a time under the C lock, so reseeding per
-/// `run_parity` keeps both sides on the identical stream.
+/// C side, which reseeds Valkey's global generator). Direct global reseeds only:
+/// [`Zsl::create_seeded`] installs a per-`Zsl` stream instead, so parallel tests
+/// never perturb each other through this global.
 #[cfg(any(test, feature = "oracle-seams"))]
 pub fn zsl_seed_global(seed: u64) {
     *global_mt().lock().unwrap() = Mt19937::init_genrand64(seed);
@@ -560,10 +560,17 @@ pub struct LexRange<'a> {
 }
 
 /// The skiplist value: one zeroed header allocation (ADR-0012 §1.3).
-/// Heights draw from the process-global MT stream ([`zsl_seed_global` reseeds it
-/// in tests); there is no per-`Zsl` generator, matching Valkey's single global.
+/// Heights draw from the process-global MT stream, matching Valkey's single
+/// global generator. Test/oracle-seam builds add a per-`Zsl` stream instead
+/// (see [`Zsl::create_seeded`]): parallel `cargo test` threads must not share
+/// one reseedable stream.
 pub struct Zsl {
     hdr: *mut u8,
+    /// Test/oracle-seam only: per-`Zsl` MT19937-64 stream set by
+    /// [`Zsl::create_seeded`]. `None` (including every production `Zsl`) draws
+    /// from the process-global stream, exactly like Valkey.
+    #[cfg(any(test, feature = "oracle-seams"))]
+    local_mt: Option<Mutex<Mt19937>>,
 }
 
 /// Write access to a [`Zsl`]. All node/header writers take `&mut ZslMut` (the §5.3
@@ -741,11 +748,15 @@ impl Zsl {
     }
 
     /// Same as [`Zsl::create`] with an explicit RNG seed (deterministic tests + the
-    /// oracle parity harness, which seeds both sides identically).
+    /// oracle parity harness, which seeds both sides identically). Test/oracle-seam
+    /// only: the seed installs a per-`Zsl` stream, so parallel tests never perturb
+    /// each other through the process-global stream (production keeps the single
+    /// global stream; [`zsl_seed_global`] remains for direct global reseeds).
     #[cfg(any(test, feature = "oracle-seams"))]
     pub fn create_seeded(seed: u64) -> Zsl {
-        zsl_seed_global(seed);
-        Self::alloc_header()
+        let mut z = Self::alloc_header();
+        z.local_mt = Some(Mutex::new(Mt19937::init_genrand64(seed)));
+        z
     }
 
     fn alloc_header() -> Zsl {
@@ -759,7 +770,11 @@ impl Zsl {
             ptr::write_bytes(hdr, 0, 552);
             zsl_set_height(hdr, 1);
         }
-        Zsl { hdr }
+        Zsl {
+            hdr,
+            #[cfg(any(test, feature = "oracle-seams"))]
+            local_mt: None,
+        }
     }
 
     /// Port of `valkey-9.1.2 src/t_zset.c:zslGetLength`.
@@ -835,8 +850,13 @@ impl Zsl {
     }
 
     /// Port of `valkey-9.1.2 src/t_zset.c:zslRandomLevel`, drawn from the process-global
-    /// MT19937-64 stream (one generator per process, as in Valkey).
+    /// MT19937-64 stream (one generator per process, as in Valkey). Test/oracle-seam
+    /// `Zsl`s built by [`Zsl::create_seeded`] draw from their own stream instead.
     pub fn random_level(&self) -> u32 {
+        #[cfg(any(test, feature = "oracle-seams"))]
+        if let Some(mt) = self.local_mt.as_ref() {
+            return level_for_rand(mt.lock().unwrap().genrand64_int64());
+        }
         level_for_rand(global_mt().lock().unwrap().genrand64_int64())
     }
 
