@@ -8,7 +8,13 @@
 # Usage: scripts/check_zsl_span0.sh [--selftest]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-exec python3 -I - "$@" <<'PY'
+# Windows runners (Git Bash) may only have `python`: prefer python3, fall back.
+if command -v python3 >/dev/null 2>&1; then
+  PYBIN=python3
+else
+  PYBIN=python
+fi
+exec "$PYBIN" -I - "$@" <<'PY'
 import re, sys, pathlib, hashlib
 
 FILE = "crates/encodings/src/skiplist.rs"
