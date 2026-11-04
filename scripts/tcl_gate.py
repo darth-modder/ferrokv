@@ -12,8 +12,21 @@ INCOMPLETE (gate (a) C1: every wanted occurrence of a non-excluded
 applicable test must be ok).
 Each unit runs in its own invocation (M-D), so one file aborting cannot
 hide the suites that never ran.
+A client exception (e.g. an unknown command or a refused CONFIG SET)
+kills the runtest runner, so the aborting file's tail never runs. runtest
+cannot resume mid-file, so an aborting test is skipped via its exclusion
+line instead: after every invocation the gate extracts the aborting test
+from the Tcl stack frame in raw.log, prints TCL GATE ABORT (+ whether the
+test is covered by an exclusion: ABORT-EXCLUDED, else ABORT-NO-EXCLUSION
+which fails the gate loudly), and restarts FerroKV into a fresh rundir so
+the next suite starts from clean state. A missing must-pass tail is still a
+REGRESSION: an aborting test can never silently drop the rest of a suite
+from the must-pass count.
+TCL_ONLY="dest..." (space-separated tcl-* destination names) runs a subset
+of the external-server suites (e.g. TCL_ONLY="tcl-expire tcl-multi"); empty
+runs everything. Integration suites always run (they are unaffected).
 """
-import importlib.util, os, pathlib, socket, subprocess, sys, time
+import importlib.util, os, pathlib, re, socket, subprocess, sys, time
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SUITE = REPO / "testkit/valkey-suite"
@@ -71,6 +84,101 @@ def evaluate(records, must, scope):
     return regress, gained
 
 
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+RESULT_RE = re.compile(r"\[(ok|err|exception|skip|ignore)\]:\s*(.*)$")
+FRAME_RE = re.compile(r'^"test \{(.*)\} \{$')
+
+
+def find_aborts(raw):
+    """(test, detail) per suite-aborting client exception in a raw.log.
+
+    The aborting test is read from the Tcl stack frame ('"test {NAME} {'),
+    not from parse-results' pending slot: the runner prints the next test's
+    'starting test' line before the previous test's ok arrives, so pending
+    names the wrong test (or nothing) at exception time."""
+    lines = ANSI.sub("", raw.read_text(errors="replace")).splitlines()
+    out = []
+    for i, line in enumerate(lines):
+        m = RESULT_RE.search(line)
+        if m and m.group(1) == "exception":
+            detail = m.group(2).strip()
+            name = ""
+            for nxt in lines[i + 1:i + 40]:
+                fm = FRAME_RE.match(nxt)
+                if fm:
+                    name = fm.group(1)
+                    break
+            out.append((name or "(unknown test)", detail))
+    return out
+
+
+def load_all_exclusions():
+    """{test name: (feature, ticket, file)} over every exclusions/*.txt."""
+    spec = importlib.util.spec_from_file_location(
+        "gen_skipfile", REPO / "scripts" / "gen_skipfile.py")
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    out = {}
+    for path in sorted((VER / "exclusions").glob("*.txt")):
+        for t, f, k in gen.read_exclusions(path):
+            out[t] = (f, k, path.name)
+    return out
+
+
+def note_aborts(dest_name, units, aborts, excl):
+    """Reports one abort block; True when the suite aborted.
+
+    An aborting test covered by an exclusion line is an honest exclusion
+    (ABORT-EXCLUDED); without one the gate must fail loudly
+    (ABORT-NO-EXCLUSION) — the missing tail is also a REGRESSION, so an
+    abort can never silently drop must-pass tests from the count."""
+    saw = False
+    unexcluded = False
+    for test, detail in aborts:
+        saw = True
+        print(f"TCL GATE ABORT: {dest_name} {units} aborted at {test!r} ({detail[:160]})")
+        if test in excl:
+            feat, ticket, fn = excl[test]
+            print(f"TCL GATE ABORT-EXCLUDED: {test!r} covered by {fn} | {feat} | {ticket}")
+        else:
+            print(f"TCL GATE ABORT-NO-EXCLUSION: {test!r} has no exclusion line (add one; failing loudly)")
+            unexcluded = True
+    return saw, unexcluded
+
+
+def start_ferro(ferro, port, rundir, log):
+    """Starts FerroKV (its own working dir: SAVE/DEBUG RELOAD write
+    dump.rdb there, so a restart uses a fresh dir) and waits for it."""
+    rundir.mkdir(exist_ok=True)
+    proc = subprocess.Popen(["timeout", "--signal=TERM", "--kill-after=5s", "3700s", str(ferro), "--port", str(port), "--enable-debug-command", "yes", "--dir", str(rundir.resolve())],
+                            stdout=log, stderr=subprocess.STDOUT)
+    for _ in range(200):
+        if proc.poll() is not None:
+            sys.exit(f"server exited {proc.returncode}")
+        try:
+            socket.create_connection(("127.0.0.1", port), .2).close(); break
+        except OSError:
+            time.sleep(.05)
+    else:
+        sys.exit("server did not start")
+    return proc
+
+
+def stop_ferro(proc, tree, port):
+    subprocess.run(["timeout", "10s", str(tree / "src/valkey-cli"), "-p", str(port), "SHUTDOWN", "NOSAVE"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        proc.wait(15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def wanted(name):
+    """TCL_ONLY subset filter (space-separated tcl-* dest names); empty runs all."""
+    only = os.environ.get("TCL_ONLY", "").split()
+    return not only or name in only
+
+
 def _ferro_bindir(tree, out, stem):
     """A bin dir with the real Valkey CLIs and a valkey-server wrapper that
     starts FerroKV (for suites that start their own servers)."""
@@ -124,7 +232,74 @@ def run_convert_hash(ferro, tree, out, baseport, pr):
     return records
 
 
+def self_test():
+    import contextlib, io, tempfile
+    d = pathlib.Path(tempfile.mkdtemp())
+    # An aborting exception with the runner's next-test announcement
+    # interleaved (the announcement for test B arrives before test A's ok):
+    # find_aborts must name A from the Tcl stack frame, not B.
+    (d / "raw.log").write_text(
+        "Testing unit/expire\n"
+        "starting test A aborts here\n"
+        "starting test B runs next\n"
+        "[\x1b[0;32;49mok\x1b[0m]: A aborts here in tests/unit/expire.tcl\n"
+        "[\x1b[0;31;49mexception\x1b[0m]: Executing test client: ERR boom.\n"
+        'ERR boom\n'
+        '"[srv $level "client"] {*}$args"\n'
+        '"test {A aborts here} {\n')
+    aborts = find_aborts(d / "raw.log")
+    assert aborts == [("A aborts here", "Executing test client: ERR boom.")], aborts
+    # No exception means no abort.
+    (d / "raw.log").write_text("Testing unit/expire\n[starting test X\n[ok]: X (1 ms)\n")
+    assert find_aborts(d / "raw.log") == []
+    # An aborting test covered by an exclusion is an honest exclusion;
+    # without one the gate fails loudly (never silently dropped).
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        saw, bare = note_aborts("tcl-expire", ["unit/expire"],
+                                [("A aborts here", "ERR boom")],
+                                {"A aborts here": ("missing widget", "TODO:x", "expire.txt")})
+    assert (saw, bare) == (True, False), (saw, bare)
+    assert "TCL GATE ABORT-EXCLUDED" in buf.getvalue(), buf.getvalue()
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        saw, bare = note_aborts("tcl-expire", ["unit/expire"],
+                                [("A aborts here", "ERR boom")], {})
+    assert (saw, bare) == (True, True), (saw, bare)
+    assert "TCL GATE ABORT-NO-EXCLUSION" in buf.getvalue(), buf.getvalue()
+    # A must-pass test with no record is a REGRESSION (missing), not a pass.
+    recs = [{"unit": "unit/expire", "occurrence": 1, "test": "kept", "result": "ok"}]
+    regress, _ = evaluate(recs, [("unit/expire", 1, "kept"), ("unit/expire", 1, "dropped")], [])
+    assert regress == [(("unit/expire", 1, "dropped"), "missing")], regress
+    # TCL_ONLY subset filter.
+    assert wanted("tcl-expire")
+    os.environ["TCL_ONLY"] = "tcl-expire tcl-multi"
+    try:
+        assert wanted("tcl-expire") and wanted("tcl-multi")
+        assert not wanted("tcl-dump")
+    finally:
+        del os.environ["TCL_ONLY"]
+    assert wanted("tcl-dump")
+    # The committed abort exclusions generate anchored skip patterns, so
+    # runtime skips stay exactly the evaluated exclusions.
+    excl = load_all_exclusions()
+    for t in ("SET - use KEEPTTL option, TTL should not be removed after loadaof",
+              "GETEX use of PERSIST option should remove TTL after loadaof",
+              "Import mode should forbid lazy expiration",
+              "Active expiration triggers hashtable shrink",
+              "MULTI propagation of PUBLISH",
+              "MULTI propagation of SCRIPT LOAD",
+              "MULTI propagation of EVAL",
+              "MULTI propagation of SCRIPT FLUSH",
+              "MULTI propagation of XREADGROUP"):
+        assert t in excl, t
+        assert excl[t][2] in ("expire.txt", "multi.txt"), excl[t]
+    print("self-test ok")
+
+
 def main():
+    if sys.argv[1:] == ["--self-test"]:
+        return self_test()
     ferro, tree, out = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2]).resolve(), pathlib.Path(sys.argv[3])
     port = int(sys.argv[4]) if len(sys.argv) > 4 else 17200
     out.mkdir(parents=True, exist_ok=True)
@@ -135,22 +310,25 @@ def main():
     log = (out / "server.log").open("wb")
     # Its own working directory: the server loads dir/dump.rdb at startup and DEBUG RELOAD and
     # SAVE write it, so a shared directory would leak data from one gate run into the next.
-    rundir = out / "run"
-    rundir.mkdir(exist_ok=True)
-    proc = subprocess.Popen(["timeout", "--signal=TERM", "--kill-after=5s", "3700s", str(ferro), "--port", str(port), "--enable-debug-command", "yes", "--dir", str(rundir.resolve())],
-                            stdout=log, stderr=subprocess.STDOUT)
+    # Restarts (after a suite abort) use a fresh dir each, so no state leaks either.
+    runno = 0
+    proc = start_ferro(ferro, port, out / f"run-{runno}", log)
+    excl = load_all_exclusions()
+    unexcluded = False
     try:
-        for _ in range(200):
-            if proc.poll() is not None:
-                sys.exit(f"server exited {proc.returncode}")
-            try:
-                socket.create_connection(("127.0.0.1", port), .2).close(); break
-            except OSError:
-                time.sleep(.05)
-        else:
-            sys.exit("server did not start")
         env = dict(os.environ, VALKEY_TREE=str(tree), RUN_TIMEOUT="55m")
         records = []
+
+        def aborted(dest_name, units, raw):
+            """Report aborts in one raw.log; restart the server when it aborted."""
+            nonlocal proc, runno, unexcluded
+            saw, bare = note_aborts(dest_name, units, find_aborts(raw), excl)
+            unexcluded = unexcluded or bare
+            if saw:
+                stop_ferro(proc, tree, port)
+                runno += 1
+                proc = start_ferro(ferro, port, out / f"run-{runno}", log)
+            return saw
         # One invocation per unit (M-D): a client exception aborting one
         # file (e.g. unit/expire on CONFIG SET appendonly) must not prevent
         # the other suites from running. Each invocation gets the skipfile
@@ -161,6 +339,8 @@ def main():
                 ('tcl-incr', ['unit/type/incr'], []),
                 ('tcl-expire', ['unit/expire'], ['expire']),
                 ('tcl-keyspace', ['unit/keyspace'], ['keyspace'])]:
+            if not wanted(dest_name):
+                continue
             dest = out / dest_name
             cmd = ['timeout', '3600s', str(SUITE / 'run-external.sh'), '127.0.0.1', str(port), str(dest)]
             for u in units:
@@ -175,115 +355,130 @@ def main():
                 print(f'TCL GATE FAIL: no raw.log for {units}')
                 return 1
             records += pr.parse(raw)
+            aborted(dest_name, units, raw)
         # The list files (a second invocation against the same server; the keyspace is
         # flushed by the tests themselves).
-        dest2 = out / "tcl-lists"
-        cmd2 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest2)]
-        for u in LIST_UNITS:
-            cmd2 += ["--single", u]
-        cmd2 += ["--clients", "1", "--tags", "-resp3"]
-        with (out / "driver-lists.log").open("wb") as o:
-            subprocess.run(cmd2, env=env, stdout=o, stderr=subprocess.STDOUT)
-        raw2 = dest2 / "raw.log"
-        if not raw2.exists():
-            print("TCL GATE FAIL: no raw.log for the list files")
-            return 1
-        records += pr.parse(raw2)
+        if wanted("tcl-lists"):
+            dest2 = out / "tcl-lists"
+            cmd2 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest2)]
+            for u in LIST_UNITS:
+                cmd2 += ["--single", u]
+            cmd2 += ["--clients", "1", "--tags", "-resp3"]
+            with (out / "driver-lists.log").open("wb") as o:
+                subprocess.run(cmd2, env=env, stdout=o, stderr=subprocess.STDOUT)
+            raw2 = dest2 / "raw.log"
+            if not raw2.exists():
+                print("TCL GATE FAIL: no raw.log for the list files")
+                return 1
+            records += pr.parse(raw2)
+            aborted("tcl-lists", LIST_UNITS, raw2)
         # unit/multi runs in its own invocation: its skipfile holds only the tests that need
         # commands or features FerroKV does not have (SCRIPT, CLIENT REPLY, AUTH,
         # maxmemory guards, SAVE/SHUTDOWN inside MULTI); a test that calls a
         # missing command aborts the whole file, so they cannot just fail.
         # No --tags denials: replica and replication-stream tests run and any
         # failure is an honest baseline FAIL (gate (a) C2).
-        dest3 = out / "tcl-multi"
-        cmd3 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest3),
-                "--single", "unit/multi", "--clients", "1",
-                "--skipfile", str(exclusion_skipfile(out, "multi", "multi"))]
-        with (out / "driver-multi.log").open("wb") as o:
-            subprocess.run(cmd3, env=env, stdout=o, stderr=subprocess.STDOUT)
-        raw3 = dest3 / "raw.log"
-        if not raw3.exists():
-            print("TCL GATE FAIL: no raw.log for unit/multi")
-            return 1
-        records += pr.parse(raw3)
+        if wanted("tcl-multi"):
+            dest3 = out / "tcl-multi"
+            cmd3 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest3),
+                    "--single", "unit/multi", "--clients", "1",
+                    "--skipfile", str(exclusion_skipfile(out, "multi", "multi"))]
+            with (out / "driver-multi.log").open("wb") as o:
+                subprocess.run(cmd3, env=env, stdout=o, stderr=subprocess.STDOUT)
+            raw3 = dest3 / "raw.log"
+            if not raw3.exists():
+                print("TCL GATE FAIL: no raw.log for unit/multi")
+                return 1
+            records += pr.parse(raw3)
+            aborted("tcl-multi", ["unit/multi"], raw3)
         # unit/dump against the same server (DEBUG set-skip-checksum-validation and
         # rdb-version-check are implemented); its skipfile holds the tests of features FerroKV
         # lacks (RESTORE IDLETIME/FREQ, streams). Expired-RESTORE propagation
         # runs unskipped (gate (a) C2); failures are honest baseline FAILs.
-        dest4 = out / "tcl-dump"
-        cmd4 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest4),
-                "--single", "unit/dump", "--clients", "1", "--skipfile", str(exclusion_skipfile(out, "dump", "dump"))]
-        with (out / "driver-dump.log").open("wb") as o:
-            subprocess.run(cmd4, env=env, stdout=o, stderr=subprocess.STDOUT)
-        raw4 = dest4 / "raw.log"
-        if not raw4.exists():
-            print("TCL GATE FAIL: no raw.log for unit/dump")
-            return 1
-        records += pr.parse(raw4)
+        if wanted("tcl-dump"):
+            dest4 = out / "tcl-dump"
+            cmd4 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest4),
+                    "--single", "unit/dump", "--clients", "1", "--skipfile", str(exclusion_skipfile(out, "dump", "dump"))]
+            with (out / "driver-dump.log").open("wb") as o:
+                subprocess.run(cmd4, env=env, stdout=o, stderr=subprocess.STDOUT)
+            raw4 = dest4 / "raw.log"
+            if not raw4.exists():
+                print("TCL GATE FAIL: no raw.log for unit/dump")
+                return 1
+            records += pr.parse(raw4)
+            aborted("tcl-dump", ["unit/dump"], raw4)
         # unit/type/hash against the same server (the file flushes the keyspace
         # itself, like the list files). The hash skipfile holds the RESP3-only
         # test (HELLO 3 is not implemented).
-        dest5 = out / "tcl-hash"
-        cmd5 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest5)]
-        for u in HASH_UNITS:
-            cmd5 += ["--single", u]
-        cmd5 += ["--clients", "1", "--tags", "-resp3",
-                 "--skipfile", str(exclusion_skipfile(out, "hash", "hash"))]
-        with (out / "driver-hash.log").open("wb") as o:
-            subprocess.run(cmd5, env=env, stdout=o, stderr=subprocess.STDOUT)
-        raw5 = dest5 / "raw.log"
-        if not raw5.exists():
-            print("TCL GATE FAIL: no raw.log for unit/type/hash")
-            return 1
-        records += pr.parse(raw5)
+        if wanted("tcl-hash"):
+            dest5 = out / "tcl-hash"
+            cmd5 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest5)]
+            for u in HASH_UNITS:
+                cmd5 += ["--single", u]
+            cmd5 += ["--clients", "1", "--tags", "-resp3",
+                     "--skipfile", str(exclusion_skipfile(out, "hash", "hash"))]
+            with (out / "driver-hash.log").open("wb") as o:
+                subprocess.run(cmd5, env=env, stdout=o, stderr=subprocess.STDOUT)
+            raw5 = dest5 / "raw.log"
+            if not raw5.exists():
+                print("TCL GATE FAIL: no raw.log for unit/type/hash")
+                return 1
+            records += pr.parse(raw5)
+            aborted("tcl-hash", HASH_UNITS, raw5)
         # unit/hashexpire against the same server (the file flushes the
         # keyspace itself). The hashexpire skipfile holds the
         # keyspace-notification tests FerroKV does not emit yet.
-        dest6 = out / "tcl-hashexpire"
-        cmd6 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest6)]
-        for u in HEXPIRE_UNITS:
-            cmd6 += ["--single", u]
-        cmd6 += ["--clients", "1", "--tags", "-resp3",
-                 "--skipfile", str(exclusion_skipfile(out, "hashexpire", "hashexpire"))]
-        with (out / "driver-hashexpire.log").open("wb") as o:
-            subprocess.run(cmd6, env=env, stdout=o, stderr=subprocess.STDOUT)
-        raw6 = dest6 / "raw.log"
-        if not raw6.exists():
-            print("TCL GATE FAIL: no raw.log for unit/hashexpire")
-            return 1
-        records += pr.parse(raw6)
+        if wanted("tcl-hashexpire"):
+            dest6 = out / "tcl-hashexpire"
+            cmd6 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest6)]
+            for u in HEXPIRE_UNITS:
+                cmd6 += ["--single", u]
+            cmd6 += ["--clients", "1", "--tags", "-resp3",
+                     "--skipfile", str(exclusion_skipfile(out, "hashexpire", "hashexpire"))]
+            with (out / "driver-hashexpire.log").open("wb") as o:
+                subprocess.run(cmd6, env=env, stdout=o, stderr=subprocess.STDOUT)
+            raw6 = dest6 / "raw.log"
+            if not raw6.exists():
+                print("TCL GATE FAIL: no raw.log for unit/hashexpire")
+                return 1
+            records += pr.parse(raw6)
+            aborted("tcl-hashexpire", HEXPIRE_UNITS, raw6)
         # unit/type/set against the same server (the file flushes the
         # keyspace itself). The set skipfile holds the tests FerroKV does not
         # cover yet.
-        dest7 = out / "tcl-set"
-        cmd7 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest7)]
-        for u in SET_UNITS:
-            cmd7 += ["--single", u]
-        cmd7 += ["--clients", "1", "--tags", "-resp3",
-                 "--skipfile", str(exclusion_skipfile(out, "set", "set"))]
-        with (out / "driver-set.log").open("wb") as o:
-            subprocess.run(cmd7, env=env, stdout=o, stderr=subprocess.STDOUT)
-        raw7 = dest7 / "raw.log"
-        if not raw7.exists():
-            print("TCL GATE FAIL: no raw.log for unit/type/set")
-            return 1
-        records += pr.parse(raw7)
+        if wanted("tcl-set"):
+            dest7 = out / "tcl-set"
+            cmd7 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest7)]
+            for u in SET_UNITS:
+                cmd7 += ["--single", u]
+            cmd7 += ["--clients", "1", "--tags", "-resp3",
+                     "--skipfile", str(exclusion_skipfile(out, "set", "set"))]
+            with (out / "driver-set.log").open("wb") as o:
+                subprocess.run(cmd7, env=env, stdout=o, stderr=subprocess.STDOUT)
+            raw7 = dest7 / "raw.log"
+            if not raw7.exists():
+                print("TCL GATE FAIL: no raw.log for unit/type/set")
+                return 1
+            records += pr.parse(raw7)
+            aborted("tcl-set", SET_UNITS, raw7)
         # unit/scan against the same server (N6). DEBUG tests are included
         # and RESP3 tests are denied; the scan skipfile is empty until the
         # first registration triages scan gaps.
-        dest8 = out / "tcl-scan"
-        cmd8 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest8)]
-        for u in SCAN_UNITS:
-            cmd8 += ["--single", u]
-        cmd8 += ["--clients", "1", "--tags", "-resp3",
-                 "--skipfile", str(exclusion_skipfile(out, "scan", "scan"))]
-        with (out / "driver-scan.log").open("wb") as o:
-            subprocess.run(cmd8, env=env, stdout=o, stderr=subprocess.STDOUT)
-        raw8 = dest8 / "raw.log"
-        if not raw8.exists():
-            print("TCL GATE FAIL: no raw.log for unit/scan")
-            return 1
-        records += pr.parse(raw8)
+        if wanted("tcl-scan"):
+            dest8 = out / "tcl-scan"
+            cmd8 = ["timeout", "3600s", str(SUITE / "run-external.sh"), "127.0.0.1", str(port), str(dest8)]
+            for u in SCAN_UNITS:
+                cmd8 += ["--single", u]
+            cmd8 += ["--clients", "1", "--tags", "-resp3",
+                     "--skipfile", str(exclusion_skipfile(out, "scan", "scan"))]
+            with (out / "driver-scan.log").open("wb") as o:
+                subprocess.run(cmd8, env=env, stdout=o, stderr=subprocess.STDOUT)
+            raw8 = dest8 / "raw.log"
+            if not raw8.exists():
+                print("TCL GATE FAIL: no raw.log for unit/scan")
+                return 1
+            records += pr.parse(raw8)
+            aborted("tcl-scan", SCAN_UNITS, raw8)
         # integration/corrupt-dump starts its own servers (tag external:skip), so it runs
         # through the runner directly with src/valkey-server replaced by a wrapper that starts
         # FerroKV; its skipfile holds the hash, set, zset and stream payload tests.
@@ -316,15 +511,12 @@ def main():
                                  "integration/aof")
             ):
                 print(f"newly passing (add to must-pass.txt): {e[0]}\t{e[1]}\t{e[2]}")
-        print(f"tcl gate: {len(must) - len(regress)}/{len(must)} must-pass ok;", "FAIL" if regress else "PASS")
-        return 1 if regress else 0
+        if unexcluded:
+            print("TCL GATE FAIL: suite-aborting test(s) without an exclusion line (see ABORT-NO-EXCLUSION above)")
+        print(f"tcl gate: {len(must) - len(regress)}/{len(must)} must-pass ok;", "FAIL" if (regress or unexcluded) else "PASS")
+        return 1 if (regress or unexcluded) else 0
     finally:
-        subprocess.run(["timeout", "10s", str(tree / "src/valkey-cli"), "-p", str(port), "SHUTDOWN", "NOSAVE"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            proc.wait(15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        stop_ferro(proc, tree, port)
         log.close()
 
 

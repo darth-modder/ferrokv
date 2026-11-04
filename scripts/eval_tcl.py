@@ -81,7 +81,13 @@ BUG_WORDS = re.compile(
 # Reasons that name a missing feature even though they contain a bug word.
 BENIGN_REASONS = ('RDB corrupt-payload validation',)
 # Exclusion lines whose reason mentions replication/propagation are rejected,
-# except the replica-side tests kept by gate (a) C2.
+# except the replica-side tests kept by gate (a) C2. A test that ABORTS its
+# suite under the new runner (client exception kills runtest, the file's tail
+# never runs) is still excludable: the line is valid when its reason names
+# the REAL missing feature/command (runtime AOF toggle, PUBLISH, scripting,
+# streams, ...) rather than the replication stream itself. Such abort lines
+# carry no replication/propagation word in the reason, so this check accepts
+# them unchanged; the self-test pins that acceptance test by test.
 REPLICATION_WORDS = re.compile(r'replicat|propagat', re.I)
 REPLICA_OK = frozenset({
     'MULTI / EXEC with REPLICAOF',
@@ -400,6 +406,41 @@ def self_test():
     (exdir / 'set.txt').write_text('Skipped test | replication stream | post-P1:replication\n')
     out = evaluate(recs, ['unit/type/set'], exdir, applicable)
     assert len(out['unit/type/set']['replication_lines']) == 1, out
+    # C2 abort exclusions: every suite-aborting test re-added with a REAL
+    # missing-feature reason (no replication/propagation word) is accepted
+    # by the check — present in its exclusion file, bug-free, not expiring,
+    # not a replication line — while a bare replication-stream reason for
+    # the same tests still fails.
+    abort_lines = [
+        ('expire.txt', 'SET - use KEEPTTL option, TTL should not be removed after loadaof'),
+        ('expire.txt', 'GETEX use of PERSIST option should remove TTL after loadaof'),
+        ('expire.txt', 'Import mode should forbid lazy expiration'),
+        ('expire.txt', 'Active expiration triggers hashtable shrink'),
+        ('multi.txt', 'MULTI propagation of PUBLISH'),
+        ('multi.txt', 'MULTI propagation of SCRIPT LOAD'),
+        ('multi.txt', 'MULTI propagation of EVAL'),
+        ('multi.txt', 'MULTI propagation of SCRIPT FLUSH'),
+        ('multi.txt', 'MULTI propagation of XREADGROUP'),
+    ]
+    by_file = {}
+    for fn, test in abort_lines:
+        by_file.setdefault(fn, []).append(test)
+    for fn, tests in by_file.items():
+        excl = {t: (f, k) for t, f, k in read_exclusions(
+            REPO / 'testkit/valkey-suite/valkey-9.1.2/exclusions' / fn)}
+        for t in tests:
+            assert t in excl, (fn, t)
+            f, k = excl[t]
+            assert not is_bug(f), (fn, t, f)
+            # pub/sub is Phase 1 scope: its abort line must expire (C3);
+            # the other aborters name post-P1 features and do not.
+            if t == 'MULTI propagation of PUBLISH':
+                assert is_expiring(f, k), (fn, t, f, k)
+            else:
+                assert not is_expiring(f, k), (fn, t, f, k)
+            assert not is_replication_violation(t, f), (fn, t, f)
+    for t in by_file['multi.txt']:
+        assert is_replication_violation(t, 'replication stream'), (t,)
     # A Phase 1 scope reason expires and fails the Phase 1 gate (C3).
     (exdir / 'set.txt').write_text('Skipped test | zset commands (missing type) | P1:zset\n')
     out = evaluate(recs, ['unit/type/set'], exdir, applicable)
