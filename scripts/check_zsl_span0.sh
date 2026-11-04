@@ -29,13 +29,29 @@ HEIGHT_ASSERT = {"node_height", "set_height", "zsl_set_height", "height"}
 # Raw word/pointer readers: only these may take a span_off() offset, and only
 # with a guarded level (their lvl == 0 early return is checked via LVL0_SKIP).
 SPAN_OK = {"span_at", "set_span", "incr_span", "decr_span"}
-# Named non-zero offsets any raw reader may use anywhere.
-NAMED_OFF = re.compile(
-    r"HDR_[A-Z0-9_]*_OFF|NODE_SCORE_OFF|NODE_BACKWARD_OFF|fwd_off\s*\("
+# Exact offset allowlist for raw readers. Only these bare helpers may appear as
+# the offset argument; anything else (literals, locals, arithmetic such as
+# HDR_LEVEL_OFF + 8 == 24) is rejected. HDR_LEVEL_OFF/NODE_LEVEL_OFF are
+# deliberately absent: 16 + 8 is span0 (the level-0 span word).
+OFF_ALLOW = re.compile(
+    r"HDR_LEN_OFF|HDR_TAIL_OFF|HDR_DICT_OFF|HDR_NODES_OFF|HDR_VIEW_OFF"
+    r"|NODE_SCORE_OFF|NODE_BACKWARD_OFF|fwd_off\s*\((?:[^()]|\([^()]*\))*\)"
+)
+# span_off() is only legal as the whole offset argument inside SPAN_OK.
+SPAN_OFF_ARG = re.compile(r"span_off\s*\((?:[^()]|\([^()]*\))*\)")
+# Offset-helper tokens: arithmetic on these outside the span_off/fwd_off defs
+# is banned (covers .add(HDR_LEVEL_OFF + 8) and const/local laundering; uses as
+# a raw offset are already gated by the exact allowlist above).
+OFF_TOKEN = re.compile(
+    r"HDR_[A-Z0-9_]*_OFF|NODE_[A-Z0-9_]*_OFF|LEVEL_STRIDE|span_off|fwd_off"
 )
 
 RAW = re.compile(r"\b(read_span0|write_span0)\s*\(")
+# Bare tokens without a call paren: aliasing (`let f = read_span0;`,
+# `use ...::read_span0 as r;`) outside the accessors.
+RAWTOK = re.compile(r"\b(read_span0|write_span0)\b(?!\s*\()")
 U64 = re.compile(r"\b(read_u64|write_u64|read_ptr|write_ptr|read_f64|write_f64)\s*\(")
+ADD = re.compile(r"\.add\s*\(")
 SPAN0LIT = re.compile(r"\bspan_off\s*\(\s*0\s*\)")
 SETTER = re.compile(r"\b(set_height|set_mark)\s*\(")
 DOTSPAN = re.compile(r"\.span\b")
@@ -83,13 +99,33 @@ def call_args(text, open_paren):
     return ""
 
 
+def split_top(args):
+    """Split a call's argument text at top-level commas (paren/bracket aware)."""
+    parts, depth, cur = [], 0, []
+    for ch in args:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
 def check_offsets(text, name, strict_other):
-    """Every raw read_u64/write_u64/read_ptr/... offset must be a named non-zero
-    helper (HDR_*_OFF, NODE_SCORE_OFF, NODE_BACKWARD_OFF, fwd_off); a span_off()
-    offset is only legal inside SPAN_OK (guarded by their lvl == 0 return).
-    This bans the literal-24 / NODE_LEVEL_OFF+8 / span_off(lvl) evasions, a new
-    raw_span0-style helper, and any brand-new caller smuggling a level-0 read.
-    In strict mode (other new source files) any such token is banned outright.
+    """Every raw read_u64/write_u64/read_ptr/... offset argument must exactly be
+    an allowlisted non-zero helper (HDR_*_OFF, NODE_SCORE_OFF, NODE_BACKWARD_OFF,
+    fwd_off(...)); a span_off() offset is only legal, whole and unmodified,
+    inside SPAN_OK (guarded by their lvl == 0 return). This bans literals,
+    locals, and named-offset arithmetic (HDR_LEVEL_OFF + 8, fwd_off(0) + 8).
+    Pointer arithmetic (.add) must not smuggle span0 either: a literal 24/0x18
+    or arithmetic on an offset helper is banned outside the span_off/fwd_off
+    defs. In strict mode (other new source files) any such token is banned
+    outright.
     """
     bad = []
     if strict_other:
@@ -108,14 +144,28 @@ def check_offsets(text, name, strict_other):
         if re.match(r"\s*(?:pub(?:\([^)]*\))?\s*)?(?:unsafe\s+)?fn\s+", code):
             continue
         args = call_args(text, m.end() - 1)
-        arg_code = clean(" ".join(args.split()))
+        top = split_top(args)
+        off = clean(top[1].strip()) if len(top) >= 2 else ""
         fn = fn_of(clean(text).splitlines(),
                    clean(text[:m.start()]).count("\n"))
-        if "span_off" in arg_code:
-            if fn not in SPAN_OK:
-                bad.append(f"{name}: {fn} passes span_off to {m.group(1)}: {line.strip()}")
-        elif not NAMED_OFF.search(arg_code):
-            bad.append(f"{name}: {fn} raw offset in {m.group(1)} (not a named helper): {line.strip()}")
+        if "span_off" in off:
+            if fn not in SPAN_OK or not SPAN_OFF_ARG.fullmatch(off):
+                bad.append(f"{name}: {fn} span_off offset outside SPAN_OK/exact in {m.group(1)}: {line.strip()}")
+        elif not OFF_ALLOW.fullmatch(off):
+            bad.append(f"{name}: {fn} raw offset in {m.group(1)} (not an allowlisted helper): {line.strip()}")
+    for m in ADD.finditer(text):
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        line = text[line_start:text.find("\n", m.start())]
+        fn = fn_of(clean(text).splitlines(),
+                   clean(text[:m.start()]).count("\n"))
+        if fn in ("span_off", "fwd_off"):
+            continue
+        args = call_args(text, m.end() - 1)
+        arg_code = clean(" ".join(args.split()))
+        if re.search(r"\b(24|0x18)\b", arg_code):
+            bad.append(f"{name}: {fn} literal span0 offset in .add: {line.strip()}")
+        elif OFF_TOKEN.search(arg_code) and re.search(r"[-+*/%]", arg_code):
+            bad.append(f"{name}: {fn} arithmetic on an offset helper in .add: {line.strip()}")
     return bad
 
 
@@ -131,6 +181,13 @@ def check_source(text, name):
                 continue
             if fn not in RAW_OK:
                 bad.append(f"{name}:{no}: {t.group(1)} outside the accessors ({fn}): {raw.strip()}")
+        for t in RAWTOK.finditer(line):
+            # Bare tokens are aliasing (`let f = read_span0;`, `use x as r`);
+            # def lines are calls (`fn read_span0(`), hence excluded by RAWTOK.
+            if re.match(r"\s*(?:pub(?:\([^)]*\))?\s*)?(?:unsafe\s+)?fn\s+", line):
+                continue
+            if fn not in RAW_OK:
+                bad.append(f"{name}:{no}: {t.group(1)} token outside the accessors ({fn}): {raw.strip()}")
         if SPAN0LIT.search(line) and fn not in ("read_span0", "write_span0"):
             bad.append(f"{name}:{no}: span_off(0) outside read/write_span0 ({fn}): {raw.strip()}")
         m = SETTER.search(line)
@@ -203,6 +260,8 @@ if "--selftest" in sys.argv:
     bad_samples = [
         ("evil", "let h = read_span0(n) & 0xFF;"),          # raw read outside accessor
         ("evil", "write_span0(n, v);"),                     # raw write outside accessor
+        ("evil", "let f = read_span0;"),                    # aliasing (call through f)
+        ("evil", "let g = write_span0;"),                   # aliasing (call through g)
         ("evil", "let o = span_off(0);"),                   # literal level-0 offset
         ("evil", "set_height(x, 3);"),                      # writer outside create_node
         ("evil", "set_mark(x, 3);"),                       # writer outside the allowlist
@@ -220,9 +279,14 @@ if "--selftest" in sys.argv:
     evade = [
         ("evil", "let h = read_u64(x, 24);"),
         ("evil", "let h = read_u64(x, NODE_LEVEL_OFF + 8);"),
-        ("evil", "let h = read_u64(base, span_off(lvl));"),
+        ("evil", "let h = read_u64(x, HDR_LEVEL_OFF + 8);"),
+        ("evil", "let h = read_u64(x, NODE_BACKWARD_OFF + 16);"),
+        ("evil", "let h = read_u64(x, fwd_off(0) + 8);"),
+        ("evil", "let h = read_u64(x, lvl_off);"),
         ("evil", "write_u64(x, 24, h);"),
         ("evil", "let p = read_ptr(x, 24);"),
+        ("evil", "let v = ptr::read(base.add(24) as *const u64);"),
+        ("evil", "let v = ptr::read(base.add(HDR_LEVEL_OFF + 8) as *const u64);"),
         ("raw_span0", "fn raw_span0(p: *mut u8) -> u64 {\n    unsafe { read_u64(p, 24) }\n}"),
     ]
     for fn, body in evade:
@@ -233,6 +297,7 @@ if "--selftest" in sys.argv:
         ("len", "let n = unsafe { read_u64(self.hdr, HDR_LEN_OFF) };"),
         ("span_at", "unsafe { read_u64(base, span_off(lvl)) }"),
         ("cmp", "let f = unsafe { read_ptr(x, fwd_off(0)) };"),
+        ("create_node", "ptr::write_bytes(node.add(NODE_LEVEL_OFF), 0, n);"),
     ]:
         assert check_offsets(W % (fn, body), "sample", False) == [], f"good sample flagged: {body!r}"
     assert check_offsets("let h = read_u64(x, 24);", "other.rs", True) != [], "strict file not flagged"
