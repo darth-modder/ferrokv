@@ -21,6 +21,14 @@ fn m(s: &str) -> Vec<u8> {
     s.as_bytes().to_vec()
 }
 
+/// Expected per-node byte delta for a request: the request itself under the
+/// system allocator, its size class under jemalloc/mimalloc.
+fn node_usable(req: usize) -> u64 {
+    #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
+    let req = alloc_acct::usable_size(std::alloc::Layout::from_size_align(req, 8).unwrap());
+    req as u64
+}
+
 /// Full structural model check (spans, rank, backward links, tail, length, height,
 /// nodes_bytes, view): the `span_rank_model` RED.
 fn check_model(z: &Zsl, expect: &[(f64, Vec<u8>)]) {
@@ -101,10 +109,7 @@ fn check_model(z: &Zsl, expect: &[(f64, Vec<u8>)]) {
     let mut bytes = 0u64;
     for c in &chain {
         let r = z.node_ref(*c);
-        let req = node_req_size(node_height(*c), r.member.len());
-        #[cfg(any(feature = "jemalloc", feature = "mimalloc"))]
-        let req = alloc_acct::usable_size(std::alloc::Layout::from_size_align(req, 8).unwrap());
-        bytes += req as u64;
+        bytes += node_usable(node_req_size(node_height(*c), r.member.len()));
     }
     assert_eq!(z.nodes_bytes(), bytes, "nodes_bytes");
     // rank()/by_rank() agree with the model.
@@ -591,11 +596,19 @@ fn nodes_bytes_create_free_split() {
         x1 = z.create_node(1, 1.0, b"abcdefgh");
         let after1 = z.nodes_bytes();
         // h=1, 8 B member: 32 + 0 + 1 + sds_req_size(8, type5=8+1+1=10) = 43.
-        assert_eq!(after1 - before, 43, "create counts the request");
+        assert_eq!(
+            after1 - before,
+            node_usable(43),
+            "create counts the request"
+        );
         x2 = z.create_node(3, 2.0, b"");
         let after2 = z.nodes_bytes();
         // h=3, empty member (type 5: 1+0+1=2): 32+32 + 1 + 2 = 67.
-        assert_eq!(after2 - after1, 67, "empty member is sds type 5");
+        assert_eq!(
+            after2 - after1,
+            node_usable(67),
+            "empty member is sds type 5"
+        );
         assert!(after2 > before);
     }
     {
