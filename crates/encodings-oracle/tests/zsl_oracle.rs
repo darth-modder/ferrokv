@@ -822,7 +822,7 @@ fn run_parity(seed: u64, nops: usize) {
                     let rn = rust_find(&rz, e).unwrap();
                     let cr = unsafe { zsl_oracle_update_score(c, cn, s) };
                     let rr = mint(&mut rz).update_score(rn, s);
-                    assert!(cr.is_null() && rr.is_none(), "update path {ctx}");
+                    assert_eq!(cr.is_null(), rr.is_none(), "update path {ctx}");
                     if let Some(rn2) = rr {
                         assert_eq!(cn, cr, "reinsert reuses node {ctx}");
                         assert_eq!(rn, rn2, "Rust reinsert same node {ctx}");
