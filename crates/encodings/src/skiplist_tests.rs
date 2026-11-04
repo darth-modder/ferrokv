@@ -530,6 +530,31 @@ fn seeded_heights_are_per_zsl() {
 }
 
 #[test]
+fn create_node_rejects_zero_height() {
+    // RED (H1): h = 0 underflows the level count and overflows the heap in
+    // release (only a debug_assert guarded it). The always-on assert must fire
+    // in every profile, so this also passes under --release. catch_unwind (not
+    // should_panic) so Miri sees the header freed.
+    let mut z = mk(101);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        z.create_node(0, 1.0, b"a");
+    }));
+    assert!(r.is_err(), "create_node(0) must trap");
+    z.free_all();
+}
+
+#[test]
+fn create_node_rejects_over_max_height() {
+    // RED (H1): h = 33 over-allocates past the 32-level layout; same guard.
+    let mut z = mk(102);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        z.create_node(33, 1.0, b"a");
+    }));
+    assert!(r.is_err(), "create_node(33) must trap");
+    z.free_all();
+}
+
+#[test]
 fn height_mask_ignores_epoch_bits() {
     // RED Q2(c): random mark bits before every op must not affect ordering, spans,
     // ranks or bytes.

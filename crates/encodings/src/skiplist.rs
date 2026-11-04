@@ -868,8 +868,10 @@ impl Zsl {
     }
 
     /// Port of `valkey-9.1.2 src/t_zset.c:zslCreateNode`: allocates, sets height, birth mark `view`.
-    pub fn create_node(&mut self, h: u32, score: f64, member: &[u8]) -> NodePtr {
-        debug_assert!((1..=32).contains(&h));
+    /// Crate-only (H1): `h` outside 1..=32 would underflow the level count and
+    /// overflow the heap in release, so the range is an always-on assert.
+    pub(crate) fn create_node(&mut self, h: u32, score: f64, member: &[u8]) -> NodePtr {
+        assert!((1..=32).contains(&h), "zsl node height {h} out of range");
         let req = node_req_size(h, member.len());
         // SAFETY: fresh request; checked for null below.
         let node = unsafe { zsl_malloc(req) };
