@@ -568,9 +568,10 @@ pub struct Zsl {
     hdr: *mut u8,
     /// Test/oracle-seam only: per-`Zsl` MT19937-64 stream set by
     /// [`Zsl::create_seeded`]. `None` (including every production `Zsl`) draws
-    /// from the process-global stream, exactly like Valkey.
+    /// from the process-global stream, exactly like Valkey. Boxed (H2): the
+    /// state is 2.5 KB and `Zsl` must stay one pointer wide.
     #[cfg(any(test, feature = "oracle-seams"))]
-    local_mt: Option<Mutex<Mt19937>>,
+    local_mt: Option<Box<Mutex<Mt19937>>>,
 }
 
 /// Production pin for L6/N5: without the test/oracle-seam stream field, `Zsl`
@@ -762,7 +763,7 @@ impl Zsl {
     #[cfg(any(test, feature = "oracle-seams"))]
     pub fn create_seeded(seed: u64) -> Zsl {
         let mut z = Self::alloc_header();
-        z.local_mt = Some(Mutex::new(Mt19937::init_genrand64(seed)));
+        z.local_mt = Some(Box::new(Mutex::new(Mt19937::init_genrand64(seed))));
         z
     }
 

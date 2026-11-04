@@ -720,8 +720,11 @@ fn header_fields_in_request() {
     // L6: no per-Zsl RNG state in production — heights draw from the process-global
     // stream, so a production Zsl is exactly one header pointer (pinned by the
     // compile-time assert in skiplist.rs). Test builds carry a per-Zsl stream
-    // instead (N5: create_seeded), so this build is larger.
-    assert!(std::mem::size_of::<Zsl>() > std::mem::size_of::<*mut u8>());
+    // instead (N5: create_seeded), boxed (H2) so a test Zsl is exactly two pointers.
+    assert_eq!(
+        std::mem::size_of::<Zsl>(),
+        2 * std::mem::size_of::<*mut u8>()
+    );
     let l = HDR_LAYOUT;
     assert_eq!((l.size(), l.align()), (552, 8));
 }

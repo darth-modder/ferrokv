@@ -14,6 +14,13 @@ scripts/check_zsl_span0.sh --selftest
 scripts/check_zsl_span0.sh
 step "port citations (every citation names a real C file/symbol)"
 python3 -I scripts/check-citations.py
+step "oracle-seams isolation (H2: default-members excludes encodings-oracle)"
+# Root resolve with no -p: the inverted feature tree of encodings must not
+# mention the dev-only oracle crate or its oracle-seams feature.
+if cargo tree -e features -i encodings | grep -E "encodings-oracle|oracle-seams"; then
+  echo "H2 violation: default-members pulls oracle-seams into normal builds" >&2
+  exit 1
+fi
 step "cargo fmt --check"
 timeout 300 cargo fmt --all --check
 step "clippy (default)"
