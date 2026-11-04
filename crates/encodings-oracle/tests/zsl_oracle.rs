@@ -384,7 +384,46 @@ fn parse_parity() {
             _ => panic!("string2d verdict {s:?}: rust={r:?} c={c}"),
         }
     }
-    // sscanf %lg acceptance vs libc (through the shim wrapper).
+    // sscanf %lg acceptance vs libc (through the shim wrapper). The random
+    // alphabet (PARSE_ALPHABET) almost never synthesizes a hex float with a
+    // binary exponent, so the H1 subnormal / wide-mantissa forms are driven
+    // deterministically here; every form is also in sscanf_forms.txt.
+    // Linux-only ground truth: glibc sscanf. See the sscanf_lg docs for the pin.
+    for f in [
+        &b"0x1p-1074"[..],
+        b"0x1p-1073",
+        b"0x1.8p-1073",
+        b"0x1.fffffffffffffp-1023",
+        b"0x0.8p-1073",
+        b"-0x1p-1074",
+        b"0x123456789abcdef0p0",
+        b"0x10000000000000000p0",
+        b"0x1.0000000000000002p0",
+        b"0xFFFFFFFFFFFFFFFFFp0",
+        b"0x1p",
+        b"1e",
+        b"6ef",
+    ] {
+        let mut s = f.to_vec();
+        if s.len() > 60 {
+            s.truncate(60);
+        }
+        let r = rf::sscanf_lg(&s);
+        let mut out = 0.0;
+        let c = unsafe { zsl_oracle_sscanf_lg(s.as_ptr() as *const c_char, s.len(), &mut out) };
+        match r {
+            // sscanf returns EOF (-1) or 0 when nothing converts; both reject.
+            None => assert_ne!(c, 1, "sscanf rejects {s:?}"),
+            Some(v) => {
+                assert_eq!(c, 1, "sscanf accepts {s:?}");
+                if v.is_nan() {
+                    assert!(out.is_nan(), "sscanf nan {s:?}");
+                } else {
+                    assert_eq!(v.to_bits(), out.to_bits(), "sscanf {s:?}");
+                }
+            }
+        }
+    }
     for _ in 0..n {
         let mut s = rand_input(&mut rng);
         if s.len() > 60 {
@@ -783,11 +822,7 @@ fn run_parity(seed: u64, nops: usize) {
                     let rn = rust_find(&rz, e).unwrap();
                     let cr = unsafe { zsl_oracle_update_score(c, cn, s) };
                     let rr = mint(&mut rz).update_score(rn, s);
-                    assert_eq!(
-                        (cr.is_null(), rr.is_none()),
-                        (rr.is_none(), rr.is_none()),
-                        "update path {ctx}"
-                    );
+                    assert!(cr.is_null() && rr.is_none(), "update path {ctx}");
                     if let Some(rn2) = rr {
                         assert_eq!(cn, cr, "reinsert reuses node {ctx}");
                         assert_eq!(rn, rn2, "Rust reinsert same node {ctx}");
@@ -1283,6 +1318,16 @@ fn gen_corpora() {
         b"1E+2x",
         b"nan(abc)",
         b"infinity",
+        b"0x1p-1074",
+        b"0x1p-1073",
+        b"0x1.8p-1073",
+        b"0x1.fffffffffffffp-1023",
+        b"0x0.8p-1073",
+        b"-0x1p-1074",
+        b"0x123456789abcdef0p0",
+        b"0x10000000000000000p0",
+        b"0x1.0000000000000002p0",
+        b"0xFFFFFFFFFFFFFFFFFp0",
     ];
     let mut out = Vec::new();
     for f in sscanf_forms {

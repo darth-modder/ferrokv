@@ -29,9 +29,10 @@
  */
 
 /* Test-only shim for the Valkey 9.1.2 listpack oracle.
- * The util functions below are copied verbatim from valkey-9.1.2 src/util.c
- * (digits10, ll2string, ull2string, string2llScalar); the allocator is a minimal zmalloc
- * replacement. Valkey is BSD-3-Clause (see the repository NOTICE). */
+ * The allocator below is a minimal zmalloc replacement; the verbatim util.c
+ * copies (digits10, ll2string, ull2string, string2llScalar) used to live here
+ * and are now provided by the verbatim util.c in the zsl oracle library.
+ * Valkey is BSD-3-Clause (see the repository NOTICE). */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>

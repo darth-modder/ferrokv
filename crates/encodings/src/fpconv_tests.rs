@@ -275,8 +275,38 @@ fn sscanf_lg_corpus() {
     assert_eq!(sscanf_lg(b"infini"), None);
     assert_eq!(sscanf_lg(b"infx"), Some(f64::INFINITY));
     assert_eq!(sscanf_lg(b"5.e3"), Some(5000.0));
+    // Hex-float subnormals (H1): every case in [2^-1074, 2^-1022) is pinned
+    // against glibc sscanf %lg (see the libc-backed fixed-forms section of
+    // parse_parity in the oracle harness).
+    assert_eq!(sscanf_lg(b"0x1p-1074"), Some(f64::from_bits(1)));
+    assert_eq!(sscanf_lg(b"0x1p-1073"), Some(f64::from_bits(2)));
+    assert_eq!(sscanf_lg(b"0x1.8p-1073"), Some(f64::from_bits(3)));
+    // Ties-to-even rounds up into the smallest normal (glibc agrees).
+    assert_eq!(
+        sscanf_lg(b"0x1.fffffffffffffp-1023"),
+        Some(f64::from_bits(0x0010_0000_0000_0000))
+    );
+    assert_eq!(sscanf_lg(b"0x0.8p-1073"), Some(f64::from_bits(1)));
+    assert_eq!(
+        sscanf_lg(b"-0x1p-1074"),
+        Some(f64::from_bits(0x8000_0000_0000_0001))
+    );
     assert_eq!(
         sscanf_lg(b"0x0.00000000000000000000000001p-10000"),
         Some(0.0)
+    );
+    // Mantissas wider than 53 bits round once, then scale (the dropped bits
+    // used to shift m without adjusting e; glibc values pinned below).
+    assert_eq!(
+        sscanf_lg(b"0x123456789abcdef0p0"),
+        Some(f64::from_bits(0x43B2_3456_789A_BCDF))
+    );
+    assert_eq!(
+        sscanf_lg(b"0x10000000000000000p0"),
+        Some(f64::from_bits(0x43F0_0000_0000_0000))
+    );
+    assert_eq!(
+        sscanf_lg(b"0x1.0000000000000002p0"),
+        Some(f64::from_bits(0x3FF0_0000_0000_0000))
     );
 }

@@ -1,16 +1,16 @@
 //! Exact ports of Valkey 9.1.2 score formatting/parsing for zsets (ADR-0012 §2.1, §4).
 //!
-//! * `fpconv_dtoa`: port of `deps/fpconv/fpconv_dtoa.c:fpconv_dtoa` (Grisu, Florian Loitsch).
+//! * `fpconv_dtoa`: port of `valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:fpconv_dtoa` (Grisu, Florian Loitsch).
 //! * `double2ll`, `d2string`, `string2d`: ports of `src/util.c` (same names).
-//! * `strtod_span`: port of `src/valkey_strtod.c:valkey_strtod_n` over `ffc.h` with
+//! * `strtod_span`: port of `src/valkey-9.1.2 src/valkey_strtod.c:valkey_strtod_n` over `ffc.h` with
 //!   `FFC_PRESET_GENERAL | FFC_FORMAT_FLAG_ALLOW_LEADING_PLUS`: the outcome, the end
-//!   pointer and the out-of-range value. Callers apply the `util.c:string2d` and
-//!   `t_zset.c:zslParseRange` acceptance rules on top.
-//! * `parse_score_range`: the numeric rule of `t_zset.c:zslParseRange` (int-encoded fast
+//!   pointer and the out-of-range value. Callers apply the `valkey-9.1.2 src/util.c:string2d` and
+//!   `valkey-9.1.2 src/t_zset.c:zslParseRange` acceptance rules on top.
+//! * `parse_score_range`: the numeric rule of `valkey-9.1.2 src/t_zset.c:zslParseRange` (int-encoded fast
 //!   path excluded: step-1 callers pass the already-decoded bytes; `"42"` parses to 42.0
 //!   either way).
-//! * `parse_lex_range_item`: port of `t_zset.c:zslParseLexRangeItem`.
-//! * `sscanf_lg`: the acceptance rule of `rdb.c:rdbLoadDoubleValue`'s `sscanf(buf, "%lg")`
+//! * `parse_lex_range_item`: port of `valkey-9.1.2 src/t_zset.c:zslParseLexRangeItem`.
+//! * `sscanf_lg`: the acceptance rule of `valkey-9.1.2 src/rdb.c:rdbLoadDoubleValue`'s `sscanf(buf, "%lg")`
 //!   (leading whitespace and trailing garbage after a valid prefix; 253/254/255 are handled
 //!   by the RDB framing in step 3, not here).
 //!
@@ -29,7 +29,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 // ---------------------------------------------------------------------------------------
-// fpconv_dtoa (port of deps/fpconv/fpconv_dtoa.c:fpconv_dtoa)
+// fpconv_dtoa (port of valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:fpconv_dtoa)
 // ---------------------------------------------------------------------------------------
 
 const FRAC_MASK: u64 = 0x000F_FFFF_FFFF_FFFF;
@@ -38,7 +38,7 @@ const HIDDEN_BIT: u64 = 0x0010_0000_0000_0000;
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000;
 const EXP_BIAS: i32 = 1023 + 52;
 
-// port of deps/fpconv/fpconv_dtoa.c:tens
+// port of valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:tens
 const TENS: [u64; 20] = [
     10_000_000_000_000_000_000,
     1_000_000_000_000_000_000,
@@ -68,7 +68,7 @@ struct Fp {
     exp: i32,
 }
 
-// port of deps/fpconv/fpconv_powers.h:powers_ten
+// port of valkey-9.1.2 deps/fpconv/fpconv_powers.h:powers_ten
 const POWERS_TEN: [(u64, i32); 87] = [
     (18054884314459144840, -1220),
     (13451937075301367670, -1193),
@@ -159,12 +159,12 @@ const POWERS_TEN: [(u64, i32); 87] = [
     (12648080533535911531, 1066),
 ];
 
-// port of deps/fpconv/fpconv_dtoa.c:get_dbits
+// port of valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:get_dbits
 fn get_dbits(d: f64) -> u64 {
     d.to_bits()
 }
 
-// port of deps/fpconv/fpconv_dtoa.c:build_fp
+// port of valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:build_fp
 fn build_fp(d: f64) -> Fp {
     let bits = get_dbits(d);
     let mut fp = Fp {
@@ -180,7 +180,7 @@ fn build_fp(d: f64) -> Fp {
     fp
 }
 
-// port of deps/fpconv/fpconv_dtoa.c:normalize
+// port of valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:normalize
 fn normalize(fp: &mut Fp) {
     while fp.frac & HIDDEN_BIT == 0 {
         fp.frac <<= 1;
@@ -191,7 +191,7 @@ fn normalize(fp: &mut Fp) {
     fp.exp -= shift;
 }
 
-// port of deps/fpconv/fpconv_dtoa.c:get_normalized_boundaries
+// port of valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:get_normalized_boundaries
 fn get_normalized_boundaries(fp: &Fp, lower: &mut Fp, upper: &mut Fp) {
     upper.frac = (fp.frac << 1) + 1;
     upper.exp = fp.exp - 1;
@@ -213,7 +213,7 @@ fn get_normalized_boundaries(fp: &Fp, lower: &mut Fp, upper: &mut Fp) {
     lower.exp = upper.exp;
 }
 
-// port of deps/fpconv/fpconv_dtoa.c:multiply
+// port of valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:multiply
 fn multiply(a: &Fp, b: &Fp) -> Fp {
     const LO_MASK: u64 = 0x0000_0000_FFFF_FFFF;
     let ah_bl = (a.frac >> 32).wrapping_mul(b.frac & LO_MASK);
@@ -236,7 +236,7 @@ fn multiply(a: &Fp, b: &Fp) -> Fp {
     }
 }
 
-// port of deps/fpconv/fpconv_dtoa.c:round_digit
+// port of valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:round_digit
 fn round_digit(digits: &mut [u8], ndigits: usize, delta: u64, mut rem: u64, kappa: u64, frac: u64) {
     while rem < frac
         && delta.wrapping_sub(rem) >= kappa
@@ -248,7 +248,7 @@ fn round_digit(digits: &mut [u8], ndigits: usize, delta: u64, mut rem: u64, kapp
     }
 }
 
-// port of deps/fpconv/fpconv_dtoa.c:generate_digits
+// port of valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:generate_digits
 fn generate_digits(fp: &Fp, upper: &Fp, lower: &Fp, digits: &mut [u8; 18], k: &mut i32) -> usize {
     let wfrac = upper.frac.wrapping_sub(fp.frac);
     let mut delta = upper.frac.wrapping_sub(lower.frac);
@@ -317,7 +317,7 @@ fn generate_digits(fp: &Fp, upper: &Fp, lower: &Fp, digits: &mut [u8; 18], k: &m
     }
 }
 
-// port of deps/fpconv/fpconv_powers.h:find_cachedpow10
+// port of valkey-9.1.2 deps/fpconv/fpconv_powers.h:find_cachedpow10
 fn find_cachedpow10(exp: i32, k: &mut i32) -> Fp {
     const ONE_LOG_TEN: f64 = 0.30102999566398114;
     const NPOWERS: i32 = 87;
@@ -345,7 +345,7 @@ fn find_cachedpow10(exp: i32, k: &mut i32) -> Fp {
     }
 }
 
-// port of deps/fpconv/fpconv_dtoa.c:grisu2
+// port of valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:grisu2
 fn grisu2(d: f64, digits: &mut [u8; 18], k: &mut i32) -> usize {
     let mut w = build_fp(d);
 
@@ -370,9 +370,11 @@ fn grisu2(d: f64, digits: &mut [u8; 18], k: &mut i32) -> usize {
     generate_digits(&w, &upper, &lower, digits, k)
 }
 
-// port of deps/fpconv/fpconv_dtoa.c:emit_digits
+// port of valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:emit_digits
 fn emit_digits(digits: &[u8], ndigits: usize, dest: &mut [u8], mut k: i32, neg: bool) -> usize {
-    let exp = (k + ndigits as i32 - 1).abs();
+    // saturating: k + ndigits - 1 is tiny for finite doubles (i32::MIN is
+    // unreachable), but abs() would panic in debug on i32::MIN.
+    let exp = (k + ndigits as i32 - 1).saturating_abs();
 
     // write plain integer
     if k >= 0 && (exp < (ndigits as i32 + 7)) {
@@ -454,7 +456,7 @@ fn emit_digits(digits: &[u8], ndigits: usize, dest: &mut [u8], mut k: i32, neg: 
     idx
 }
 
-// port of deps/fpconv/fpconv_dtoa.c:filter_special
+// port of valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:filter_special
 // Returns the length written, or 0 when `d` is a normal value.
 fn filter_special(d: f64, dest: &mut [u8]) -> usize {
     if d == 0.0 {
@@ -480,7 +482,7 @@ fn filter_special(d: f64, dest: &mut [u8]) -> usize {
     3
 }
 
-/// Port of `deps/fpconv/fpconv_dtoa.c:fpconv_dtoa`.
+/// Port of `valkey-9.1.2 deps/fpconv/fpconv_dtoa.c:fpconv_dtoa`.
 ///
 /// Writes the shortest string that round-trips to `d` into `dest` and returns the
 /// number of bytes written. `dest` must hold at least 32 bytes (24 per the C
@@ -645,7 +647,7 @@ pub fn d2string(value: f64) -> String {
         return "0".to_string();
     }
     if let Some(lvalue) = double2ll(value) {
-        // Integer printing is much faster (port of the d2string fast path).
+        // Integer printing is much faster (port of valkey-9.1.2 src/util.c:d2string fast path).
         let mut buf = [0u8; 32];
         let n = ll2string(&mut buf, lvalue);
         debug_assert!(n > 0);
@@ -655,7 +657,8 @@ pub fn d2string(value: f64) -> String {
 }
 
 // ---------------------------------------------------------------------------------------
-// valkey_strtod_n (port of src/valkey_strtod.c over ffc.h GENERAL | ALLOW_LEADING_PLUS)
+// valkey_strtod_n (port of valkey-9.1.2 src/valkey_strtod.c:valkey_strtod_n over
+// valkey-9.1.2 deps/fast_float/ffc.h GENERAL | ALLOW_LEADING_PLUS)
 // ---------------------------------------------------------------------------------------
 
 /// Outcome of [`strtod_span`], mirroring the `errno` contract of `valkey_strtod_n`:
@@ -668,7 +671,7 @@ pub enum StrtodOutcome {
 }
 
 fn is_space(b: u8) -> bool {
-    // C locale isspace: space \t \n \v \f \r (port of ffc.h:ffc_is_space use in from_chars).
+    // C locale isspace: space \t \n \v \f \r (port of valkey-9.1.2 deps/fast_float/ffc.h:ffc_is_space use in from_chars).
     matches!(b, b' ' | b'\t' | b'\n' | 0x0b | b'\x0c' | b'\r')
 }
 
@@ -687,7 +690,7 @@ fn lower3(s: &[u8]) -> Option<[u8; 3]> {
     ])
 }
 
-// port of ffc.h:ffc_parse_infnan (double only)
+// port of valkey-9.1.2 deps/fast_float/ffc.h:ffc_parse_infnan (double only)
 fn parse_infnan(s: &[u8]) -> (f64, usize, StrtodOutcome) {
     let mut i = 0;
     let minus = !s.is_empty() && s[0] == b'-';
@@ -697,7 +700,8 @@ fn parse_infnan(s: &[u8]) -> (f64, usize, StrtodOutcome) {
     if s.len() - i >= 3 {
         if lower3(&s[i..]) == Some(*b"nan") {
             let mut j = i + 3;
-            // nan(n-char-seq-opt): '(' alnum* ')' (port of the ffc.h scan loop).
+            // nan(n-char-seq-opt): '(' alnum* ')' (port of the scan loop in
+            // valkey-9.1.2 deps/fast_float/ffc.h:ffc_parse_infnan).
             if j < s.len() && s[j] == b'(' {
                 let mut k = j + 1;
                 loop {
@@ -722,7 +726,8 @@ fn parse_infnan(s: &[u8]) -> (f64, usize, StrtodOutcome) {
         }
         if lower3(&s[i..]) == Some(*b"inf") {
             let mut j = i + 3;
-            // "infinity": 8 chars when the tail matches (port of the ffc.h check).
+            // "infinity": 8 chars when the tail matches (port of the infinity check in
+            // valkey-9.1.2 deps/fast_float/ffc.h:ffc_parse_infnan).
             if s.len() - i >= 8
                 && s[i + 3].eq_ignore_ascii_case(&b'i')
                 && s[i + 4].eq_ignore_ascii_case(&b'n')
@@ -795,7 +800,7 @@ pub fn strtod_span(s: &[u8]) -> (f64, usize, StrtodOutcome) {
         .chain(s[frac_start..frac_start + frac_digits].iter())
         .any(|&b| b != b'0');
     // Explicit exponent: consumed only with at least one digit (port of the FIXED
-    // fallback `p = location_of_e` in ffc.h:ffc_parse_number_string).
+    // fallback `p = location_of_e` in valkey-9.1.2 deps/fast_float/ffc.h:ffc_parse_number_string).
     if i < s.len() && (s[i] == b'e' || s[i] == b'E') {
         let mut j = i + 1;
         if j < s.len() && (s[j] == b'-' || s[j] == b'+') {
@@ -860,7 +865,8 @@ pub fn string2d(s: &[u8]) -> Option<f64> {
 // zslParseRange numeric rule + zslParseLexRangeItem (ports of t_zset.c)
 // ---------------------------------------------------------------------------------------
 
-/// Score range bound spec (port of `t_zset.c`'s `zrangespec` use in `zslParseRange`).
+/// Score range bound spec (port of valkey-9.1.2 src/server.h:zrangespec as used by
+/// valkey-9.1.2 src/t_zset.c:zslParseRange).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScoreRange {
     pub min: f64,
@@ -875,8 +881,8 @@ fn parse_range_end(s: &[u8]) -> Option<(f64, bool)> {
         _ => (s, false),
     };
     let (v, consumed, _) = strtod_span(body);
-    // Port of `eptr[0] != '\0'` → C_ERR: the byte where the parse stopped must be
-    // NUL. An embedded NUL ends the parse (accepted, like C); the sds terminator
+    // Port of valkey-9.1.2 src/util.c:string2d (`eptr[0] != '\0'` → C_ERR): the byte
+    // where the parse stopped must be NUL. An embedded NUL ends the parse (accepted, like C); the sds terminator
     // ends it at the span end.
     let at = s.len() - body.len() + consumed;
     let is_nul = s.get(at) == Some(&0) || at == s.len();
@@ -886,7 +892,7 @@ fn parse_range_end(s: &[u8]) -> Option<(f64, bool)> {
     Some((v, ex))
 }
 
-/// Port of the numeric rule of `valkey-9.1.2 t_zset.c:zslParseRange`.
+/// Port of the numeric rule of `valkey-9.1.2 src/t_zset.c:zslParseRange`.
 ///
 /// `""` and `"("` parse as 0 (the sds NUL terminates the empty `valkey_strtod_n` span,
 /// so `eptr[0] == '\0'`); `1e400`/`1e-400` keep ffc's value; an embedded NUL ends the
@@ -903,8 +909,8 @@ pub fn parse_score_range(min: &[u8], max: &[u8]) -> Option<ScoreRange> {
     })
 }
 
-/// Lex range endpoint (port of `t_zset.c`'s `zlexrangespec` sentinels `shared.minstring`
-/// / `shared.maxstring`, which compare below/above every member).
+/// Lex range endpoint (port of valkey-9.1.2 src/server.h:zlexrangespec sentinels
+/// `shared.minstring` / `shared.maxstring`, which compare below/above every member).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LexBound<'a> {
     NegInf,
@@ -912,7 +918,7 @@ pub enum LexBound<'a> {
     Member(&'a [u8]),
 }
 
-/// Port of `valkey-9.1.2 t_zset.c:zslParseLexRangeItem`.
+/// Port of `valkey-9.1.2 src/t_zset.c:zslParseLexRangeItem`.
 ///
 /// Returns the bound and whether it is exclusive. Only `(`/`[` with any (possibly
 /// empty) tail and the exact single bytes `-`/`+` are valid.
@@ -928,7 +934,8 @@ pub fn parse_lex_range_item(item: &[u8]) -> Option<(LexBound<'_>, bool)> {
 }
 
 // ---------------------------------------------------------------------------------------
-// rdbLoadDoubleValue acceptance (port of the sscanf("%lg") rule in src/rdb.c)
+// rdbLoadDoubleValue acceptance (port of the sscanf("%lg") rule in
+// valkey-9.1.2 src/rdb.c:rdbLoadDoubleValue)
 // ---------------------------------------------------------------------------------------
 
 /// Port of the `sscanf(buf, "%lg", val)` acceptance rule in
@@ -938,6 +945,14 @@ pub fn parse_lex_range_item(item: &[u8]) -> Option<(LexBound<'_>, bool)> {
 /// hex floats, `inf`/`infinity` and `nan` follow the libc `strtod` spelling. Returns
 /// `None` exactly when `sscanf` would return a value other than 1. (The 253/254/255
 /// single-byte nan/±inf codes are RDB framing handled by the loader in step 3.)
+///
+/// Platform pin: Valkey calls the platform `sscanf`, so this port encodes glibc's
+/// `%lg` behavior (dangling `e`/`p` commits-then-fails, hex subnormal rounding) and
+/// is verified against the host libc by the oracle `parse_parity` fixed-forms
+/// section. On non-glibc platforms (macOS/Windows) `sscanf` may disagree on these
+/// edge forms; the oracle harness itself is `cfg(all(not(windows), not(miri)))`
+/// and there is no Windows CI coverage for it (see `check_zsl_span0.sh`, which runs
+/// everywhere, vs the oracle tests, which do not).
 pub fn sscanf_lg(s: &[u8]) -> Option<f64> {
     let mut i = 0;
     while i < s.len() && is_space(s[i]) {
@@ -1185,14 +1200,16 @@ fn hex_mantissa_to_f64(int_hex: &[u8], frac_hex: &[u8], exp2: i32) -> f64 {
     // value = m * 2^e, where the top bit of m is worth 2^first_bit_exp.
     let bitlen = 64 - m.leading_zeros() as i64;
     let mut e = first_bit_exp - (bitlen - 1) + exp2 as i64;
-    // Round m (nd*4 bits) to 53 bits, round-to-nearest-even.
-    let bits = nd as i64 * 4;
-    if bits > 53 {
-        let drop = (bits - 53) as u32;
+    // Round m (at most 64 bits from ≤16 hex digits) to 53 bits,
+    // round-to-nearest-even. `drop` uses the true bit length: nd*4 would
+    // over-round when the top hex digit holds fewer than 4 bits.
+    if bitlen > 53 {
+        let drop = (bitlen - 53) as u32;
         let half = 1u64 << (drop - 1);
         let mask = (1u64 << drop) - 1;
         let tail = m & mask;
         m >>= drop;
+        e += drop as i64;
         if tail > half || (tail == half && (sticky || (m & 1) == 1)) {
             m += 1;
             if m == (1u64 << 53) {
@@ -1214,8 +1231,21 @@ fn hex_mantissa_to_f64(int_hex: &[u8], frac_hex: &[u8], exp2: i32) -> f64 {
         return f64::from_bits(exp_bits | field);
     }
     if top_exp >= -1074 {
-        // Subnormal: shift m right, rounding to nearest even.
-        let shift = (bitlen - 1 + e + 1074) as u32;
+        // Subnormal: the field is round(m * 2^(e+1074)), i.e. shift by
+        // scale = e + 1074 (left when non-negative, RNE right otherwise).
+        // The old code shifted right by top_exp + 1074 (off by bitlen - 1),
+        // returning 0.0 for 0x1p-1073 and panicking in debug for 0x1p-1074.
+        let scale = e + 1074;
+        if scale >= 0 {
+            let field = m << (scale as u32);
+            if field >= (1u64 << 52) {
+                // Rounded up into the smallest normal (cannot happen for
+                // top_exp <= -1023, but stay total rather than wrap to 0).
+                return f64::from_bits((1023u64 - 1022) << 52);
+            }
+            return f64::from_bits(field);
+        }
+        let shift = (-scale) as u32;
         debug_assert!((1..64).contains(&shift));
         let half = 1u64 << (shift - 1);
         let mask = (1u64 << shift) - 1;
@@ -1223,6 +1253,10 @@ fn hex_mantissa_to_f64(int_hex: &[u8], frac_hex: &[u8], exp2: i32) -> f64 {
         m >>= shift;
         if tail > half || (tail == half && (m & 1) == 1) {
             m += 1;
+        }
+        if m >= (1u64 << 52) {
+            // Rounded up into the smallest normal (-1022, zero field).
+            return f64::from_bits((1023u64 - 1022) << 52);
         }
         return f64::from_bits(m);
     }

@@ -1,5 +1,5 @@
-//! Exact port of Valkey 9.1.2's skiplist (`t_zset.c:zsl*`, `server.h:zskiplistNode`)
-//! plus `mt19937-64.c:genrand64_int64`, for ADR-0012 (zset).
+//! Exact port of Valkey 9.1.2's skiplist (`valkey-9.1.2 src/t_zset.c:zsl*`, `valkey-9.1.2 src/server.h:zskiplistNode`)
+//! plus `valkey-9.1.2 src/mt19937-64.c:genrand64_int64`, for ADR-0012 (zset).
 //!
 //! Layout (ADR-0012 §1.3), all in one raw allocation each:
 //! ```text
@@ -57,15 +57,16 @@ use std::alloc::{self, Layout};
 use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------------------
 // Constants (ports of server.h + t_zset.c)
 // ---------------------------------------------------------------------------------------
 
-/// Port of `server.h:ZSKIPLIST_MAXLEVEL`.
+/// Port of `valkey-9.1.2 src/server.h:ZSKIPLIST_MAXLEVEL`.
 pub const ZSKIPLIST_MAXLEVEL: u32 = 32;
-/// Port of `server.h:ZSKIPLIST_MAX_SEARCH` (t_zset.c).
+/// Port of `valkey-9.1.2 src/server.h:ZSKIPLIST_MAX_SEARCH` (t_zset.c).
 pub const ZSKIPLIST_MAX_SEARCH: i64 = 10;
 
 /// `HDR_LAYOUT` of ADR-0012 §1.3: `Layout(552, 8)` — 528 B of Valkey header plus
@@ -82,7 +83,7 @@ const HDR_LEVEL_OFF: usize = 16;
 pub const HDR_DICT_OFF: usize = 528;
 const HDR_NODES_OFF: usize = 536;
 const HDR_VIEW_OFF: usize = 544;
-/// Level entry stride: `{forward: *mut u8, span: u64}` (port of `server.h:zskiplistLevel`).
+/// Level entry stride: `{forward: *mut u8, span: u64}` (port of `valkey-9.1.2 src/server.h:zskiplistLevel`).
 const LEVEL_STRIDE: usize = 16;
 
 const NODE_SCORE_OFF: usize = 0;
@@ -101,10 +102,10 @@ const _: () = {
 };
 
 // ---------------------------------------------------------------------------------------
-// MT19937-64 (port of mt19937-64.c:genrand64_int64 plus its init)
+// MT19937-64 (port of valkey-9.1.2 src/mt19937-64.c:genrand64_int64 plus its init)
 // ---------------------------------------------------------------------------------------
 
-/// Port of `mt19937-64.c`'s state (`mt[NN]`, `mti`).
+/// Port of valkey-9.1.2 src/mt19937-64.c:init_genrand64 state (`mt[NN]`, `mti`).
 #[derive(Clone)]
 struct Mt19937 {
     mt: [u64; 312],
@@ -112,7 +113,7 @@ struct Mt19937 {
 }
 
 impl Mt19937 {
-    // port of valkey-9.1.2 mt19937-64.c:init_genrand64
+    // port of valkey-9.1.2 src/mt19937-64.c:init_genrand64
     fn init_genrand64(seed: u64) -> Mt19937 {
         let mut mt = [0u64; 312];
         mt[0] = seed;
@@ -124,7 +125,7 @@ impl Mt19937 {
         Mt19937 { mt, mti: 312 }
     }
 
-    // port of valkey-9.1.2 mt19937-64.c:genrand64_int64
+    // port of valkey-9.1.2 src/mt19937-64.c:genrand64_int64
     fn genrand64_int64(&mut self) -> u64 {
         const MATRIX_A: u64 = 0xB5026F5AA96619E9;
         const UM: u64 = 0xFFFF_FFFF_8000_0000;
@@ -160,7 +161,7 @@ impl Mt19937 {
     }
 }
 
-// port of valkey-9.1.2 t_zset.c:zslRandomLevel (`rand == 0 ? 32 : clzll(rand)/2 + 1`)
+// port of valkey-9.1.2 src/t_zset.c:zslRandomLevel (`rand == 0 ? 32 : clzll(rand)/2 + 1`)
 fn level_for_rand(rand: u64) -> u32 {
     if rand == 0 {
         return ZSKIPLIST_MAXLEVEL;
@@ -184,6 +185,8 @@ pub fn test_set_mark(x: NodePtr, m: u64) {
 // Seeding like server.c (`init_genrand64(((long long)tv.tv_sec * 1000000 +
 // tv.tv_usec) ^ getpid())`): wall-clock microseconds xored with the pid, plus a
 // process-wide counter so two headers created in the same microsecond differ.
+// This seeds the process-global MT stream once (see GLOBAL_MT); per-process, not
+// per-Zsl, exactly like Valkey's single `genrand64_int64` stream.
 static SEED_SEQ: AtomicU64 = AtomicU64::new(0x243F_6A88_85A3_08D3);
 
 fn fresh_seed() -> u64 {
@@ -203,6 +206,26 @@ fn fresh_seed() -> u64 {
             .unwrap_or(0x853C_49E6_748F_EA9B);
         micros ^ (std::process::id() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ ctr
     }
+}
+
+/// The process-global MT19937-64 stream (port of Valkey's design:
+/// valkey-9.1.2 src/server.c calls valkey-9.1.2 src/mt19937-64.c:init_genrand64
+/// once and every `zslRandomLevel` draws from it, so interleaved zsls share a
+/// single height sequence). A `Mutex` suffices: level draws are rare (one per
+/// insert) and never nested inside another draw.
+static GLOBAL_MT: OnceLock<Mutex<Mt19937>> = OnceLock::new();
+
+fn global_mt() -> &'static Mutex<Mt19937> {
+    GLOBAL_MT.get_or_init(|| Mutex::new(Mt19937::init_genrand64(fresh_seed())))
+}
+
+/// Oracle seam: reseed the process-global stream (mirrors `zsl_oracle_seed` on the
+/// C side, which reseeds Valkey's global generator). Test/oracle-seam only: the
+/// parity harness drives one zsl at a time under the C lock, so reseeding per
+/// `run_parity` keeps both sides on the identical stream.
+#[cfg(any(test, feature = "oracle-seams"))]
+pub fn zsl_seed_global(seed: u64) {
+    *global_mt().lock().unwrap() = Mt19937::init_genrand64(seed);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -255,7 +278,7 @@ unsafe fn zsl_malloc(sz: usize) -> *mut u8 {
 
 // Usable size of a live block (`zmalloc_usable_size`).
 // SAFETY: `p` is a live block of this module; `requested` is the size it was asked for.
-// port of valkey-9.1.2 zmalloc.c:zmalloc_usable (query the block's usable size)
+// port of valkey-9.1.2 src/zmalloc.c:zmalloc_usable (query the block's usable size)
 unsafe fn zsl_usable_size(p: *mut u8, requested: usize) -> usize {
     // SAFETY: live block of this module (caller contract).
     unsafe { alloc_acct::block_usable_size(p, requested) }
@@ -295,7 +318,7 @@ unsafe fn write_span0(base: *mut u8, v: u64) {
     unsafe { ptr::write(base.add(span_off(0)) as *mut u64, v) };
 }
 
-/// Port of `t_zset.c:zslGetNodeHeight` + the epoch deviation (Q2): the height is bits
+/// Port of `valkey-9.1.2 src/t_zset.c:zslGetNodeHeight` + the epoch deviation (Q2): the height is bits
 /// 0..7 of the node's `level[0].span`.
 pub fn node_height(x: NodePtr) -> u32 {
     // SAFETY: `x` is a live node (function contract).
@@ -304,13 +327,14 @@ pub fn node_height(x: NodePtr) -> u32 {
     h as u32
 }
 
-/// Port of the Q2(a) mark reader: the capture epoch is bits 8..63 of `level[0].span`.
+/// Port of valkey-9.1.2 src/t_zset.c:zslGetNodeHeight with the Q2(a) mark deviation:
+/// the capture epoch is bits 8..63 of `level[0].span` (zero in C).
 pub fn node_mark(x: NodePtr) -> u64 {
     // SAFETY: `x` is a live node (function contract).
     unsafe { read_span0(x.0) >> 8 }
 }
 
-// Port of t_zset.c:zslSetNodeHeight. Called only in `create_node` (checked by
+// Port of valkey-9.1.2 src/t_zset.c:zslSetNodeHeight. Called only in `create_node` (checked by
 // `scripts/check_zsl_span0.sh`).
 fn set_height(x: NodePtr, h: u32) {
     debug_assert!((1..=32).contains(&h));
@@ -369,7 +393,7 @@ unsafe fn write_f64(p: *mut u8, off: usize, v: f64) {
     unsafe { ptr::write(p.add(off) as *mut f64, v) };
 }
 
-// Port of t_zset.c:zslGetNodeSpanAtLevel (level 0 holds the height, so the span is
+// Port of valkey-9.1.2 src/t_zset.c:zslGetNodeSpanAtLevel (level 0 holds the height, so the span is
 // `forward ? 1 : 0`; mark bits are masked via node_height discipline — callers use
 // this, never the raw word).
 fn span_at(base: *const u8, lvl: usize) -> u64 {
@@ -385,7 +409,7 @@ fn span_at(base: *const u8, lvl: usize) -> u64 {
     unsafe { read_u64(base, span_off(lvl)) }
 }
 
-// Port of t_zset.c:zslSetNodeSpanAtLevel (skips level 0, which holds the height).
+// Port of valkey-9.1.2 src/t_zset.c:zslSetNodeSpanAtLevel (skips level 0, which holds the height).
 fn set_span(base: *mut u8, lvl: usize, v: u64) {
     if lvl == 0 {
         return;
@@ -394,7 +418,7 @@ fn set_span(base: *mut u8, lvl: usize, v: u64) {
     unsafe { write_u64(base, span_off(lvl), v) };
 }
 
-// Port of t_zset.c:zslIncrNodeSpanAtLevel (skips level 0).
+// Port of valkey-9.1.2 src/t_zset.c:zslIncrNodeSpanAtLevel (skips level 0).
 fn incr_span(base: *mut u8, lvl: usize, v: u64) {
     if lvl == 0 {
         return;
@@ -409,7 +433,7 @@ fn incr_span(base: *mut u8, lvl: usize, v: u64) {
     }
 }
 
-// Port of t_zset.c:zslDecrNodeSpanAtLevel (skips level 0).
+// Port of valkey-9.1.2 src/t_zset.c:zslDecrNodeSpanAtLevel (skips level 0).
 fn decr_span(base: *mut u8, lvl: usize, v: u64) {
     if lvl == 0 {
         return;
@@ -424,12 +448,12 @@ fn decr_span(base: *mut u8, lvl: usize, v: u64) {
     }
 }
 
-// Port of t_zset.c:zslGetNodeAllocSize (node bytes excluding the element).
+// Port of valkey-9.1.2 src/t_zset.c:zslGetNodeAllocSize (node bytes excluding the element).
 fn node_alloc_size(h: u32) -> usize {
     32 + 16 * (h as usize - 1)
 }
 
-// Port of sdsReqType/sdsReqSize use in t_zset.c:zslCreateNode (empty member → type 5).
+// Port of sdsReqType/sdsReqSize use in valkey-9.1.2 src/t_zset.c:zslCreateNode (empty member → type 5).
 fn node_req_size(h: u32, mlen: usize) -> usize {
     node_alloc_size(h) + 1 + sds_req_size(mlen, sds_req_type(mlen))
 }
@@ -446,7 +470,7 @@ fn sds_type_of_hdr(hdr: u8) -> i32 {
     }
 }
 
-// Write a fresh sds header + bytes + NUL at `buf` (port of sds.c:sdswrite, alignment-safe).
+// Write a fresh sds header + bytes + NUL at `buf` (port of valkey-9.1.2 src/sds.c:sdswrite, alignment-safe).
 // SAFETY: `buf` points to `sds_req_size(bytes.len(), typ)` writable bytes.
 unsafe fn sds_write_at(buf: *mut u8, typ: i32, bytes: &[u8]) {
     let hdrlen = sds_hdr_size(typ);
@@ -516,7 +540,8 @@ impl std::fmt::Debug for NodePtr {
     }
 }
 
-/// A read view of a live node (port of the `zslGetNodeElement` + link reads).
+/// A read view of a live node (port of valkey-9.1.2 src/t_zset.c:zslGetNodeElement
+/// plus the link reads).
 pub struct NodeRef<'a> {
     pub score: f64,
     pub member: &'a [u8],
@@ -524,7 +549,7 @@ pub struct NodeRef<'a> {
     pub prev: Option<NodePtr>,
 }
 
-/// Lexicographic range over members (port of `t_zset.c:zlexrangespec`, with the
+/// Lexicographic range over members (port of `valkey-9.1.2 src/t_zset.c:zlexrangespec`, with the
 /// `shared.minstring`/`shared.maxstring` sentinels as [`LexBound::NegInf`]/[`LexBound::PosInf`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LexRange<'a> {
@@ -535,9 +560,10 @@ pub struct LexRange<'a> {
 }
 
 /// The skiplist value: one zeroed header allocation (ADR-0012 §1.3).
+/// Heights draw from the process-global MT stream ([`zsl_seed_global` reseeds it
+/// in tests); there is no per-`Zsl` generator, matching Valkey's single global.
 pub struct Zsl {
     hdr: *mut u8,
-    rng: Mt19937,
 }
 
 /// Write access to a [`Zsl`]. All node/header writers take `&mut ZslMut` (the §5.3
@@ -590,7 +616,7 @@ impl<'a> ZslMut<'a> {
     }
 }
 
-// port of valkey-9.1.2 sds.c:sdscmp (memcmp over the shorter length; shorter first)
+// port of valkey-9.1.2 src/sds.c:sdscmp (memcmp over the shorter length; shorter first)
 pub fn sdscmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     let min = a.len().min(b.len());
     match a[..min].cmp(&b[..min]) {
@@ -601,7 +627,7 @@ pub fn sdscmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 
 fn lex_bound_cmp(a: LexBound<'_>, b: LexBound<'_>) -> std::cmp::Ordering {
     use std::cmp::Ordering::*;
-    // port of t_zset.c:sdscmplex (sentinels order below/above every member)
+    // port of valkey-9.1.2 src/t_zset.c:sdscmplex (sentinels order below/above every member)
     match (a, b) {
         (LexBound::NegInf, LexBound::NegInf) | (LexBound::PosInf, LexBound::PosInf) => Equal,
         (LexBound::NegInf, _) | (_, LexBound::PosInf) => Less,
@@ -610,7 +636,7 @@ fn lex_bound_cmp(a: LexBound<'_>, b: LexBound<'_>) -> std::cmp::Ordering {
     }
 }
 
-// port of t_zset.c:zslLexValueGteMin
+// port of valkey-9.1.2 src/t_zset.c:zslLexValueGteMin
 fn lex_gte_min(value: &[u8], range: &LexRange<'_>) -> bool {
     let c = lex_bound_cmp(LexBound::Member(value), range.min);
     if range.minex {
@@ -620,7 +646,7 @@ fn lex_gte_min(value: &[u8], range: &LexRange<'_>) -> bool {
     }
 }
 
-// port of t_zset.c:zslLexValueLteMax
+// port of valkey-9.1.2 src/t_zset.c:zslLexValueLteMax
 fn lex_lte_max(value: &[u8], range: &LexRange<'_>) -> bool {
     let c = lex_bound_cmp(LexBound::Member(value), range.max);
     if range.maxex {
@@ -630,7 +656,7 @@ fn lex_lte_max(value: &[u8], range: &LexRange<'_>) -> bool {
     }
 }
 
-// port of t_zset.c:zslValueGteMin
+// port of valkey-9.1.2 src/t_zset.c:zslValueGteMin
 fn value_gte_min(value: f64, range: &ScoreRange) -> bool {
     if range.minex {
         value > range.min
@@ -639,7 +665,7 @@ fn value_gte_min(value: f64, range: &ScoreRange) -> bool {
     }
 }
 
-// port of t_zset.c:zslValueLteMax
+// port of valkey-9.1.2 src/t_zset.c:zslValueLteMax
 fn value_lte_max(value: f64, range: &ScoreRange) -> bool {
     if range.maxex {
         value < range.max
@@ -648,7 +674,7 @@ fn value_lte_max(value: f64, range: &ScoreRange) -> bool {
     }
 }
 
-// Compare a node against (score, member) (port of t_zset.c:zslCompareNodes, pointer
+// Compare a node against (score, member) (port of valkey-9.1.2 src/t_zset.c:zslCompareNodes, pointer
 // fast-path excluded: members are unique so (score, member) identifies the node).
 // SAFETY: `node` is a live node of this zsl.
 unsafe fn cmp_node(node: *mut u8, score: f64, member: &[u8]) -> std::cmp::Ordering {
@@ -673,7 +699,7 @@ unsafe fn cmp_node(node: *mut u8, score: f64, member: &[u8]) -> std::cmp::Orderi
     }
 }
 
-// The element pointer of a node (port of t_zset.c:zslGetNodeElement):
+// The element pointer of a node (port of valkey-9.1.2 src/t_zset.c:zslGetNodeElement):
 // `node + zslGetNodeAllocSize(h) + 1 + hdr`.
 // SAFETY: `node` is a live node of this zsl.
 unsafe fn entry_get_key(node: *mut u8) -> *const u8 {
@@ -707,19 +733,22 @@ unsafe fn node_req_size_of(node: *mut u8) -> usize {
 }
 
 impl Zsl {
-    /// Port of `valkey-9.1.2 t_zset.c:zslCreate`: the zeroed header, height 1.
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslCreate`: the zeroed header, height 1.
+    /// The global MT stream is initialized on first use (server.c seeding rule).
     pub fn create() -> Zsl {
-        Self::create_with_seed(fresh_seed())
+        let _ = global_mt();
+        Self::alloc_header()
     }
 
     /// Same as [`Zsl::create`] with an explicit RNG seed (deterministic tests + the
     /// oracle parity harness, which seeds both sides identically).
     #[cfg(any(test, feature = "oracle-seams"))]
     pub fn create_seeded(seed: u64) -> Zsl {
-        Self::create_with_seed(seed)
+        zsl_seed_global(seed);
+        Self::alloc_header()
     }
 
-    fn create_with_seed(seed: u64) -> Zsl {
+    fn alloc_header() -> Zsl {
         // SAFETY: fresh request; checked for null below.
         let hdr = unsafe { zsl_malloc(552) };
         if hdr.is_null() {
@@ -730,13 +759,10 @@ impl Zsl {
             ptr::write_bytes(hdr, 0, 552);
             zsl_set_height(hdr, 1);
         }
-        Zsl {
-            hdr,
-            rng: Mt19937::init_genrand64(seed),
-        }
+        Zsl { hdr }
     }
 
-    /// Port of `t_zset.c:zslGetLength`.
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslGetLength`.
     pub fn len(&self) -> u64 {
         // SAFETY: live header (contract).
         unsafe { read_u64(self.hdr, HDR_LEN_OFF) }
@@ -753,7 +779,7 @@ impl Zsl {
         self.len() == 0
     }
 
-    /// Port of `t_zset.c:zslGetHeight` (header word: no epoch mask).
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslGetHeight` (header word: no epoch mask).
     pub fn height(&self) -> u32 {
         // SAFETY: live header (contract).
         let h = unsafe { read_span0(self.hdr) as u32 };
@@ -808,12 +834,13 @@ impl Zsl {
         }
     }
 
-    /// Port of `t_zset.c:zslRandomLevel`, drawn from this zsl's MT19937-64 stream.
-    pub fn random_level(&mut self) -> u32 {
-        level_for_rand(self.rng.genrand64_int64())
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslRandomLevel`, drawn from the process-global
+    /// MT19937-64 stream (one generator per process, as in Valkey).
+    pub fn random_level(&self) -> u32 {
+        level_for_rand(global_mt().lock().unwrap().genrand64_int64())
     }
 
-    /// Port of `t_zset.c:zslCreateNode`: allocates, sets height, birth mark `view`.
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslCreateNode`: allocates, sets height, birth mark `view`.
     pub fn create_node(&mut self, h: u32, score: f64, member: &[u8]) -> NodePtr {
         debug_assert!((1..=32).contains(&h));
         let req = node_req_size(h, member.len());
@@ -887,7 +914,7 @@ impl Zsl {
         }
     }
 
-    /// Port of `t_zset.c:zslGetTail` (as a pointer).
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslGetTail` (as a pointer).
     pub fn last(&self) -> Option<NodePtr> {
         // SAFETY: live header (contract).
         let t = unsafe { read_ptr(self.hdr, HDR_TAIL_OFF) };
@@ -909,13 +936,13 @@ impl Zsl {
         }
     }
 
-    /// Port of `t_zset.c:zslGetElementByRank` (1-based; `None` when out of range).
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslGetElementByRank` (1-based; `None` when out of range).
     pub fn by_rank(&self, rank: u64) -> Option<NodePtr> {
         self.by_rank_from_node(self.hdr, self.height() as usize - 1, rank)
     }
 
     fn by_rank_from_node(&self, start: *mut u8, start_level: usize, rank: u64) -> Option<NodePtr> {
-        // port of t_zset.c:zslGetElementByRankFromNode
+        // port of valkey-9.1.2 src/t_zset.c:zslGetElementByRankFromNode
         let mut x = start;
         let mut traversed: u64 = 0;
         for i in (0..=start_level).rev() {
@@ -939,7 +966,7 @@ impl Zsl {
         None
     }
 
-    /// Port of `t_zset.c:zslGetRank` (1-based). `x` must be a live member.
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslGetRank` (1-based). `x` must be a live member.
     pub fn rank(&self, x: NodePtr) -> u64 {
         // SAFETY: `x` is a live member (contract); chain reads only.
         unsafe {
@@ -956,7 +983,7 @@ impl Zsl {
         }
     }
 
-    /// Port of `t_zset.c:zslIsInRange`.
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslIsInRange`.
     pub fn is_in_range(&self, range: &ScoreRange) -> bool {
         if range.min > range.max || (range.min == range.max && (range.minex || range.maxex)) {
             return false;
@@ -975,7 +1002,7 @@ impl Zsl {
         true
     }
 
-    /// Port of `t_zset.c:zslIsInLexRange`, with the null check before reading the
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslIsInLexRange`, with the null check before reading the
     /// element (C computes the element pointer from a possibly-null node: same
     /// behavior, without the UB).
     pub fn is_in_lex_range(&self, range: &LexRange<'_>) -> bool {
@@ -1007,7 +1034,7 @@ impl Zsl {
         true
     }
 
-    /// Port of `t_zset.c:zslNthInRange`: the Nth node in range (0-based; negative N
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslNthInRange`: the Nth node in range (0-based; negative N
     /// counts from the end). Returns the node and its overall rank.
     pub fn nth_in_range(&self, range: &ScoreRange, n: i64) -> Option<(NodePtr, i64)> {
         // If everything is out of range, return early.
@@ -1121,7 +1148,7 @@ impl Zsl {
         }
     }
 
-    /// Port of `t_zset.c:zslNthInLexRange`.
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslNthInLexRange`.
     pub fn nth_in_lex_range(&self, range: &LexRange<'_>, n: i64) -> Option<NodePtr> {
         if !self.is_in_lex_range(range) {
             return None;
@@ -1251,7 +1278,8 @@ impl Zsl {
         unsafe {
             let mut x = self.hdr;
             for i in (0..self.height() as usize).rev() {
-                // port of the `while (zslCompareNodes(x->level[i].forward, node) < 0)` loop
+                // port of valkey-9.1.2 src/t_zset.c:zslInsertNode search loop
+                // (`while (zslCompareNodes(x->level[i].forward, node) < 0)`).
                 while !read_ptr(x, fwd_off(i)).is_null()
                     && cmp_node(read_ptr(x, fwd_off(i)), score, member) == std::cmp::Ordering::Less
                 {
@@ -1276,9 +1304,11 @@ impl Zsl {
         }
     }
 
-    /// Port of `t_zset.c:zslFree`: level-0 walk, then the header. Asserts `view == 0`.
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslFree`: level-0 walk, then the header. Asserts `view == 0`.
+    /// Always-on: in C this path is guarded by the caller's epoch discipline and a
+    /// release misuse would corrupt the allocator; trap instead of corrupting.
     pub fn free_all(mut self) {
-        debug_assert!(self.view() == 0, "free_all on attached zsl (view != 0)");
+        assert!(self.view() == 0, "free_all on attached zsl (view != 0)");
         // SAFETY: level-0 walk over live nodes; each freed once.
         unsafe {
             let mut node = read_ptr(self.hdr, fwd_off(0));
@@ -1312,16 +1342,18 @@ impl<'a> ZslMut<'a> {
     fn hdr(&self) -> *mut u8 {
         self.zsl.hdr
     }
-    /// Port of `t_zset.c:zslInsertNode`: the only link primitive. Runs one clone step
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslInsertNode`: the only link primitive. Runs one clone step
     /// first when attached (§5.3 insert rule; a stub asserting `view == 0` in step 1).
     pub fn insert_node(&mut self, node: NodePtr) -> NodePtr {
-        debug_assert!(!node.0.is_null());
+        assert!(!node.0.is_null());
         // SAFETY: `node` is a fresh unlinked node (caller contract); all other
         // pointers track live nodes of this zsl.
         unsafe {
             let score = read_f64(node.0, NODE_SCORE_OFF);
             let level = node_height(node) as usize;
-            debug_assert!(!score.is_nan());
+            // Always-on: C's `serverAssert(!isnan(score))` aborts in release; a
+            // NaN score would silently corrupt the ordering.
+            assert!(!score.is_nan());
             self.zsl.clone_step();
             let hdr = self.hdr();
             let height = self.zsl.height() as usize;
@@ -1398,15 +1430,16 @@ impl<'a> ZslMut<'a> {
         node
     }
 
-    /// Port of `t_zset.c:zslInsert`: `random_level`, `create_node`, `insert_node`.
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslInsert`: `random_level`, `create_node`, `insert_node`.
+    /// Always-on NaN check (C `serverAssert`; release corruption otherwise).
     pub fn insert(&mut self, score: f64, member: &[u8]) -> NodePtr {
-        debug_assert!(!score.is_nan());
+        assert!(!score.is_nan());
         let h = self.zsl.random_level();
         let node = self.zsl.create_node(h, score, member);
         self.insert_node(node)
     }
 
-    /// Port of `t_zset.c:zslDeleteNode` + the C-order delete: touch, the cursor fix
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslDeleteNode` + the C-order delete: touch, the cursor fix
     /// (step 4b; no cursor in step 1), then the unlink. `update` must be fresh.
     pub fn delete_node(&mut self, x: NodePtr, update: &[Option<NodePtr>; 32]) {
         self.zsl.touch(x);
@@ -1438,7 +1471,7 @@ impl<'a> ZslMut<'a> {
         }
     }
 
-    /// Port of `t_zset.c:zslDelete`: search, then `delete_node` and `free_node`.
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslDelete`: search, then `delete_node` and `free_node`.
     pub fn delete(&mut self, x: NodePtr) {
         let update = self.zsl.search_for_node(x);
         // The C `serverAssert(x->level[0].forward == node)`: the search lands just
@@ -1454,15 +1487,30 @@ impl<'a> ZslMut<'a> {
         self.free_node(x);
     }
 
-    /// Port of `t_zset.c:zslUpdateScore`: touch, then in place, or `delete_node` +
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslUpdateScore`: touch, then in place, or `delete_node` +
     /// `insert_node` **on the same node** (so no dict FindRef is ever needed).
     /// Returns `None` when updated in place, `Some(x)` on reinsert.
     pub fn update_score(&mut self, x: NodePtr, newscore: f64) -> Option<NodePtr> {
-        debug_assert!(!newscore.is_nan());
+        // Always-on: C's `serverAssert(!isnan(...))`; a release NaN would corrupt order.
+        assert!(!newscore.is_nan());
         self.zsl.touch(x);
+        // C order (`valkey-9.1.2 src/t_zset.c:zslUpdateScore`): probe the neighbors first and only
+        // search when a reinsert is actually needed, so the common in-place
+        // update (ZINCRBY / small ZADD moves) skips the O(height) `sdscmp` walk.
+        // SAFETY: `x` is a live node (caller contract).
+        let in_place = unsafe {
+            let bwd = read_ptr(x.0, NODE_BACKWARD_OFF);
+            let fwd = read_ptr(x.0, fwd_off(0));
+            (bwd.is_null() || read_f64(bwd, NODE_SCORE_OFF) < newscore)
+                && (fwd.is_null() || read_f64(fwd, NODE_SCORE_OFF) > newscore)
+        };
+        if in_place {
+            // SAFETY: `x` is live (caller contract).
+            unsafe { write_f64(x.0, NODE_SCORE_OFF, newscore) };
+            return None;
+        }
         let update = self.zsl.search_for_node(x);
-        // The C `serverAssert(x->level[0].forward == node)` (checked before the
-        // reinsert; the in-place path below returns early).
+        // The C `serverAssert(x->level[0].forward == node)` (reinsert arm only).
         // SAFETY: update[0] is a live node or the header (search contract).
         unsafe {
             debug_assert_eq!(
@@ -1470,16 +1518,8 @@ impl<'a> ZslMut<'a> {
                 x.0
             );
         }
-        // SAFETY: `x` is a live node (caller contract).
+        // SAFETY: `x` is linked and `update` is fresh (contracts).
         unsafe {
-            let bwd = read_ptr(x.0, NODE_BACKWARD_OFF);
-            let fwd = read_ptr(x.0, fwd_off(0));
-            if (bwd.is_null() || read_f64(bwd, NODE_SCORE_OFF) < newscore)
-                && (fwd.is_null() || read_f64(fwd, NODE_SCORE_OFF) > newscore)
-            {
-                write_f64(x.0, NODE_SCORE_OFF, newscore);
-                return None;
-            }
             self.delete_node(x, &update);
             write_f64(x.0, NODE_SCORE_OFF, newscore);
             self.insert_node(x);
@@ -1489,6 +1529,10 @@ impl<'a> ZslMut<'a> {
 
     /// Delete while in score range. Per-node C order: `delete_node`, then
     /// `remove(member)`, then `free_node`. Returns the removed count.
+    ///
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslDeleteRangeByScore`: `update[]` is computed once by
+    /// the skip loop and reused for every unlinked node (unlinking preserves
+    /// each entry as the predecessor of, or a skip over, the next node).
     pub fn delete_range_by_score(
         &mut self,
         range: &ScoreRange,
@@ -1498,12 +1542,14 @@ impl<'a> ZslMut<'a> {
         unsafe {
             // First node with score satisfying GteMin (the `!GteMin` skip loop).
             let mut x = self.hdr();
+            let mut update = [None; 32];
             for i in (0..self.zsl.height() as usize).rev() {
                 while !read_ptr(x, fwd_off(i)).is_null()
                     && !value_gte_min(read_f64(read_ptr(x, fwd_off(i)), NODE_SCORE_OFF), range)
                 {
                     x = read_ptr(x, fwd_off(i));
                 }
+                update[i] = Some(NodePtr::new(x));
             }
             // Current node is the last with score < or <= min.
             let mut x = read_ptr(x, fwd_off(0));
@@ -1511,7 +1557,7 @@ impl<'a> ZslMut<'a> {
             while !x.is_null() && value_lte_max(read_f64(x, NODE_SCORE_OFF), range) {
                 let next = read_ptr(x, fwd_off(0));
                 let xn = NodePtr::new(x);
-                self.delete_node(xn, &update_for(self.zsl, xn));
+                self.delete_node(xn, &update);
                 let key = entry_get_key(x);
                 let bytes = std::slice::from_raw_parts(key, sds_len(key));
                 #[cfg(test)]
@@ -1532,6 +1578,8 @@ impl<'a> ZslMut<'a> {
     }
 
     /// Delete while in lex range (same per-node order). Returns the removed count.
+    ///
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslDeleteRangeByLex`: `update[]` computed once, reused.
     pub fn delete_range_by_lex(
         &mut self,
         range: &LexRange<'_>,
@@ -1540,6 +1588,7 @@ impl<'a> ZslMut<'a> {
         // SAFETY: skip-loop + walk over live nodes (contract).
         unsafe {
             let mut x = self.hdr();
+            let mut update = [None; 32];
             for i in (0..self.zsl.height() as usize).rev() {
                 while !read_ptr(x, fwd_off(i)).is_null()
                     && !lex_gte_min(
@@ -1552,6 +1601,7 @@ impl<'a> ZslMut<'a> {
                 {
                     x = read_ptr(x, fwd_off(i));
                 }
+                update[i] = Some(NodePtr::new(x));
             }
             // Current node is the last with member < or <= min.
             let mut x = read_ptr(x, fwd_off(0));
@@ -1564,7 +1614,7 @@ impl<'a> ZslMut<'a> {
             {
                 let next = read_ptr(x, fwd_off(0));
                 let xn = NodePtr::new(x);
-                self.delete_node(xn, &update_for(self.zsl, xn));
+                self.delete_node(xn, &update);
                 let key = entry_get_key(x);
                 let bytes = std::slice::from_raw_parts(key, sds_len(key));
                 #[cfg(test)]
@@ -1584,8 +1634,9 @@ impl<'a> ZslMut<'a> {
         }
     }
 
-    /// Port of `t_zset.c:zslDeleteRangeByRank` (1-based, inclusive; ranks are `u32`,
-    /// truncating like C's `unsigned int`). Same per-node order. Returns the count.
+    /// Port of `valkey-9.1.2 src/t_zset.c:zslDeleteRangeByRank` (1-based, inclusive; ranks are `u32`,
+    /// truncating like C's `unsigned int`). Same per-node order. `update[]` computed
+    /// once by the skip loop and reused, as in C. Returns the count.
     pub fn delete_range_by_rank(
         &mut self,
         start: u32,
@@ -1595,6 +1646,7 @@ impl<'a> ZslMut<'a> {
         // SAFETY: skip-loop + walk over live nodes (contract).
         unsafe {
             let mut x = self.hdr();
+            let mut update = [None; 32];
             let mut traversed: u64 = 0;
             for i in (0..self.zsl.height() as usize).rev() {
                 while !read_ptr(x, fwd_off(i)).is_null()
@@ -1603,6 +1655,7 @@ impl<'a> ZslMut<'a> {
                     traversed = traversed.wrapping_add(span_at(x, i));
                     x = read_ptr(x, fwd_off(i));
                 }
+                update[i] = Some(NodePtr::new(x));
             }
             traversed += 1;
             let mut x = read_ptr(x, fwd_off(0));
@@ -1610,7 +1663,7 @@ impl<'a> ZslMut<'a> {
             while !x.is_null() && traversed <= end as u64 {
                 let next = read_ptr(x, fwd_off(0));
                 let xn = NodePtr::new(x);
-                self.delete_node(xn, &update_for(self.zsl, xn));
+                self.delete_node(xn, &update);
                 let key = entry_get_key(x);
                 let bytes = std::slice::from_raw_parts(key, sds_len(key));
                 #[cfg(test)]
@@ -1631,7 +1684,7 @@ impl<'a> ZslMut<'a> {
         }
     }
 
-    /// `x` is unlinked; marked or unattached (debug check). `nodes_bytes` shrinks.
+    /// `x` is unlinked; marked or unattached. `nodes_bytes` shrinks.
     pub fn free_node(&mut self, x: NodePtr) {
         debug_assert!(self.zsl.view() == 0 || node_mark(x) == self.zsl.view());
         // SAFETY: `x` is unlinked (caller contract).
@@ -1644,14 +1697,14 @@ impl<'a> ZslMut<'a> {
     }
 
     /// For the ZUNION builder only (M2): asserts `x` is unlinked and `view == 0`,
-    /// then writes the score.
+    /// then writes the score. Always-on: a release misuse is a UAF/corruption.
     pub fn aggregate_score_unlinked(&mut self, x: NodePtr, s: f64) {
-        debug_assert!(
+        assert!(
             self.zsl.view() == 0,
             "aggregate on attached zsl (view != 0)"
         );
         // Unlinked check: no live level-0 chain reaches x.
-        debug_assert!({
+        assert!({
             let mut cur = self.zsl.first();
             let mut found = false;
             while let Some(c) = cur {
@@ -1685,14 +1738,7 @@ unsafe fn node_member<'a>(node: NodePtr) -> &'a [u8] {
     }
 }
 
-// Fresh update[] for a live node (used after each unlink in range deletes, where the
-// spans changed: C reuses its update[] because unlink preserves them for the *next*
-// node, but re-searching is simpler and equivalent — each delete_node is still O(log n)).
-fn update_for(zsl: &Zsl, x: NodePtr) -> [Option<NodePtr>; 32] {
-    zsl.search_for_node(x)
-}
-
-/// Port of the free half of `t_zset.c:zslFreeNode` for reclaim/bio (H1): an `unsafe fn`
+/// Port of the free half of `valkey-9.1.2 src/t_zset.c:zslFreeNode` for reclaim/bio (H1): an `unsafe fn`
 /// that reads **only its own node** (height + sds header) to rebuild its Layout, then
 /// deallocs. It never touches the header or `nodes_bytes`.
 ///

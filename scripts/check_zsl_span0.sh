@@ -12,6 +12,7 @@ exec python3 -I - "$@" <<'PY'
 import re, sys, pathlib, hashlib
 
 FILE = "crates/encodings/src/skiplist.rs"
+OTHER = "crates/encodings/src/fpconv.rs"
 MANIFEST = "crates/encodings-oracle/oracle/SHA256SUMS"
 
 # Functions allowed to mention read_span0/write_span0 (defs + the six accessors).
@@ -22,11 +23,19 @@ SET_HEIGHT_OK = {"create_node"}
 SET_MARK_OK = {"create_node", "touch", "clone_step",
                "test_set_mark", "set_mark_for_test"}
 # Functions that must skip level 0 (the height word).
-LVL0_SKIP = {"set_span", "incr_span", "decr_span"}
+LVL0_SKIP = {"set_span", "incr_span", "decr_span", "span_at"}
 # Functions that must carry the 1..=32 height assert.
 HEIGHT_ASSERT = {"node_height", "set_height", "zsl_set_height", "height"}
+# Raw word/pointer readers: only these may take a span_off() offset, and only
+# with a guarded level (their lvl == 0 early return is checked via LVL0_SKIP).
+SPAN_OK = {"span_at", "set_span", "incr_span", "decr_span"}
+# Named non-zero offsets any raw reader may use anywhere.
+NAMED_OFF = re.compile(
+    r"HDR_[A-Z0-9_]*_OFF|NODE_SCORE_OFF|NODE_BACKWARD_OFF|fwd_off\s*\("
+)
 
 RAW = re.compile(r"\b(read_span0|write_span0)\s*\(")
+U64 = re.compile(r"\b(read_u64|write_u64|read_ptr|write_ptr|read_f64|write_f64)\s*\(")
 SPAN0LIT = re.compile(r"\bspan_off\s*\(\s*0\s*\)")
 SETTER = re.compile(r"\b(set_height|set_mark)\s*\(")
 DOTSPAN = re.compile(r"\.span\b")
@@ -59,6 +68,55 @@ def fn_body(lines, name):
         elif m and start is not None:
             return "\n".join(lines[start:i])
     return "\n".join(lines[start:]) if start is not None else ""
+
+
+def call_args(text, open_paren):
+    """Argument text of the call whose `(` is at `open_paren` (paren-balanced)."""
+    depth = 0
+    for i in range(open_paren, len(text)):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren + 1:i]
+    return ""
+
+
+def check_offsets(text, name, strict_other):
+    """Every raw read_u64/write_u64/read_ptr/... offset must be a named non-zero
+    helper (HDR_*_OFF, NODE_SCORE_OFF, NODE_BACKWARD_OFF, fwd_off); a span_off()
+    offset is only legal inside SPAN_OK (guarded by their lvl == 0 return).
+    This bans the literal-24 / NODE_LEVEL_OFF+8 / span_off(lvl) evasions, a new
+    raw_span0-style helper, and any brand-new caller smuggling a level-0 read.
+    In strict mode (other new source files) any such token is banned outright.
+    """
+    bad = []
+    if strict_other:
+        for no, line in enumerate(text.splitlines(), 1):
+            code = clean(line)
+            if re.search(
+                r"\bread_span0\b|\bwrite_span0\b|\bread_u64\b|\bwrite_u64\b"
+                r"|\bspan_off\b|\.span\b", code):
+                bad.append(f"{name}:{no}: span0/raw token in non-skiplist file: {line.strip()}")
+        return bad
+    for m in U64.finditer(text):
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        line = text[line_start:text.find("\n", m.start())]
+        code = clean(line)
+        # Definition lines (`unsafe fn read_u64(...`) are fine.
+        if re.match(r"\s*(?:pub(?:\([^)]*\))?\s*)?(?:unsafe\s+)?fn\s+", code):
+            continue
+        args = call_args(text, m.end() - 1)
+        arg_code = clean(" ".join(args.split()))
+        fn = fn_of(clean(text).splitlines(),
+                   clean(text[:m.start()]).count("\n"))
+        if "span_off" in arg_code:
+            if fn not in SPAN_OK:
+                bad.append(f"{name}: {fn} passes span_off to {m.group(1)}: {line.strip()}")
+        elif not NAMED_OFF.search(arg_code):
+            bad.append(f"{name}: {fn} raw offset in {m.group(1)} (not a named helper): {line.strip()}")
+    return bad
 
 
 def check_source(text, name):
@@ -111,6 +169,7 @@ def check_manifest():
     man = pathlib.Path(MANIFEST)
     if not man.is_file():
         return [f"{MANIFEST}: missing"]
+    listed = set()
     for no, line in enumerate(man.read_text().splitlines(), 1):
         if not line.strip() or line.startswith("#"):
             continue
@@ -119,6 +178,7 @@ def check_manifest():
             bad.append(f"{MANIFEST}:{no}: malformed line")
             continue
         want, rel = parts
+        listed.add(rel)
         p = pathlib.Path("crates/encodings-oracle/oracle") / rel
         if not p.is_file():
             bad.append(f"{MANIFEST}:{no}: {rel} missing")
@@ -126,6 +186,15 @@ def check_manifest():
         got = hashlib.sha256(p.read_bytes()).hexdigest()
         if got != want:
             bad.append(f"{MANIFEST}:{no}: {rel} hash mismatch")
+    # Completeness (M2): every .c/.h in the oracle dir is either manifested
+    # verbatim or a documented test-only harness file (see NOTICE).
+    harness = {"ht_shim.c", "oracle_shim.c", "zsl_shim.c", "zsl_oracle.c",
+               "server.h", "serverassert.h", "zmalloc.h", "endianconv.h"}
+    have = {p.name for p in pathlib.Path("crates/encodings-oracle/oracle").glob("*.[ch]")}
+    for f in sorted(have - listed - harness):
+        bad.append(f"{MANIFEST}: {f} present but unhashed (add it or document it)")
+    for f in sorted(listed - have):
+        bad.append(f"{MANIFEST}: {f} listed but absent")
     return bad
 
 
@@ -147,6 +216,26 @@ if "--selftest" in sys.argv:
     assert any("level-0" in b for b in check_source(noskip, "sample")), "skip removal not flagged"
     noassert = "fn node_height(x: NodePtr) -> u32 {\n    (unsafe { read_span0(x.0) } & 0xFF) as u32\n}\n"
     assert any("1..=32" in b for b in check_source(noassert, "sample")), "assert removal not flagged"
+    # M3 evasion samples: every old-bypass must trip the offset rule.
+    evade = [
+        ("evil", "let h = read_u64(x, 24);"),
+        ("evil", "let h = read_u64(x, NODE_LEVEL_OFF + 8);"),
+        ("evil", "let h = read_u64(base, span_off(lvl));"),
+        ("evil", "write_u64(x, 24, h);"),
+        ("evil", "let p = read_ptr(x, 24);"),
+        ("raw_span0", "fn raw_span0(p: *mut u8) -> u64 {\n    unsafe { read_u64(p, 24) }\n}"),
+    ]
+    for fn, body in evade:
+        hits = check_offsets(W % (fn, body), "sample", False)
+        assert hits, f"evasion not flagged: {fn}: {body!r}"
+    # Legitimate shapes stay clean.
+    for fn, body in [
+        ("len", "let n = unsafe { read_u64(self.hdr, HDR_LEN_OFF) };"),
+        ("span_at", "unsafe { read_u64(base, span_off(lvl)) }"),
+        ("cmp", "let f = unsafe { read_ptr(x, fwd_off(0)) };"),
+    ]:
+        assert check_offsets(W % (fn, body), "sample", False) == [], f"good sample flagged: {body!r}"
+    assert check_offsets("let h = read_u64(x, 24);", "other.rs", True) != [], "strict file not flagged"
     ok = ("fn node_height(x: NodePtr) -> u32 {\n"
           "    let h = unsafe { read_span0(x.0) } & 0xFF;\n"
           "    debug_assert!((1..=32).contains(&h));\n    h as u32\n}\n")
@@ -155,6 +244,8 @@ if "--selftest" in sys.argv:
     sys.exit(0)
 
 bad = check_source(pathlib.Path(FILE).read_text(), FILE)
+bad += check_offsets(pathlib.Path(FILE).read_text(), FILE, False)
+bad += check_offsets(pathlib.Path(OTHER).read_text(), OTHER, True)
 bad += check_manifest()
 if bad:
     print("\n".join(bad))

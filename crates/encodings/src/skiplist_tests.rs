@@ -9,7 +9,7 @@ use crate::fpconv::LexBound;
 use std::collections::HashMap;
 
 fn mk(seed: u64) -> Zsl {
-    Zsl::create_with_seed(seed)
+    Zsl::create_seeded(seed)
 }
 
 fn mint(z: &mut Zsl) -> ZslMut<'_> {
@@ -636,9 +636,11 @@ fn header_fields_in_request() {
     // cover this too; the test pins the offsets).
     assert_eq!(HDR_DICT_OFF, 528);
     assert_eq!(HDR_DICT_OFF + 8 + 8 + 8, 552);
+    // L6: no per-Zsl RNG state — heights draw from the process-global stream, so
+    // Zsl is exactly one header pointer (Valkey keeps no RNG state in zskiplist).
     assert_eq!(
         std::mem::size_of::<Zsl>(),
-        std::mem::size_of::<*mut u8>() + 312 * 8 + 8
+        std::mem::size_of::<*mut u8>()
     );
     let l = HDR_LAYOUT;
     assert_eq!((l.size(), l.align()), (552, 8));
@@ -935,30 +937,84 @@ mod model {
                             }
                         }
                         Op::DelScore { lo, hi, ex_lo, ex_hi } => {
+                            // Independent expectation: every in-range model member,
+                            // so under-deletion fails (not just over-deletion).
+                            let mut expect: Vec<Vec<u8>> = model
+                                .iter()
+                                .filter(|(_, s)| {
+                                    (if *ex_lo { **s > *lo } else { **s >= *lo })
+                                        && (if *ex_hi {
+                                            **s < *hi
+                                        } else {
+                                            **s <= *hi
+                                        })
+                                })
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            expect.sort();
                             let mut gone = Vec::new();
                             let n = w.delete_range_by_score(
                                 &ScoreRange { min: *lo, max: *hi, minex: *ex_lo, maxex: *ex_hi },
                                 &mut |e| gone.push(e.to_vec()),
                             );
                             assert_eq!(n as usize, gone.len());
+                            gone.sort();
+                            prop_assert!(gone == expect, "score delete exact set");
                             for g in &gone {
-                                // The removed member was in range.
-                                let s = model.remove(g).expect("removed member in model");
-                                let in_lo = if *ex_lo { s > *lo } else { s >= *lo };
-                                let in_hi = if *ex_hi { s < *hi } else { s <= *hi };
-                                prop_assert!(in_lo && in_hi, "removed member in range");
+                                model.remove(g).expect("removed member in model");
                             }
                         }
                         Op::DelRank { s, e } => {
+                            // Independent expectation from the (score, member) order,
+                            // so both over- and under-deletion fail.
+                            let mut ordered: Vec<(f64, Vec<u8>)> = model
+                                .iter()
+                                .map(|(k, v)| (*v, k.clone()))
+                                .collect();
+                            ordered.sort_by(|a, b| {
+                                a.0.partial_cmp(&b.0).unwrap().then(a.1.cmp(&b.1))
+                            });
+                            // Ranks are 1-based inclusive; 0 and inverted ranges
+                            // delete nothing (C `traversed <= end` with u32).
+                            let (mut los, his) = (*s as usize, *e as usize);
+                            if los < 1 {
+                                los = 1;
+                            }
+                            let mut expect: Vec<Vec<u8>> = Vec::new();
+                            if his >= los {
+                                for (i, (_, m)) in ordered.iter().enumerate() {
+                                    let rank = i + 1;
+                                    if rank >= los && rank <= his {
+                                        expect.push(m.clone());
+                                    }
+                                }
+                            }
+                            expect.sort();
                             let mut gone = Vec::new();
                             let n = w.delete_range_by_rank(*s, *e, &mut |m| gone.push(m.to_vec()));
                             assert_eq!(n as usize, gone.len());
+                            gone.sort();
+                            prop_assert!(gone == expect, "rank delete exact set");
                             for g in gone {
                                 model.remove(&g).expect("removed member in model");
                             }
                         }
                         Op::DelLex { lo, hi, ex_lo, ex_hi } => {
                             let (a, b) = (&pool[*lo], &pool[*hi]);
+                            // Exact-set expectation only when every member shares one
+                            // score: then member order == skiplist order and the walk
+                            // is level-independent. With mixed scores the C walk
+                            // (member compares along the score-ordered chain) is
+                            // level-dependent by design — the port matches C exactly
+                            // (oracle skiplist_parity), so here only assert that
+                            // every removed member was live.
+                            let all_equal = {
+                                let mut it = model.values();
+                                match it.next() {
+                                    None => true,
+                                    Some(first) => it.all(|s| s == first),
+                                }
+                            };
                             let mut gone = Vec::new();
                             let n = w.delete_range_by_lex(
                                 &LexRange {
@@ -970,6 +1026,29 @@ mod model {
                                 &mut |m| gone.push(m.to_vec()),
                             );
                             assert_eq!(n as usize, gone.len());
+                            if all_equal {
+                                // Independent expectation over the member order.
+                                let mut expect: Vec<Vec<u8>> = model
+                                    .keys()
+                                    .filter(|k| {
+                                        let c_lo = k.as_slice().cmp(a.as_slice());
+                                        let c_hi = k.as_slice().cmp(b.as_slice());
+                                        (if *ex_lo {
+                                            c_lo == std::cmp::Ordering::Greater
+                                        } else {
+                                            c_lo != std::cmp::Ordering::Less
+                                        }) && (if *ex_hi {
+                                            c_hi == std::cmp::Ordering::Less
+                                        } else {
+                                            c_hi != std::cmp::Ordering::Greater
+                                        })
+                                    })
+                                    .cloned()
+                                    .collect();
+                                expect.sort();
+                                gone.sort();
+                                prop_assert!(gone == expect, "lex delete exact set");
+                            }
                             for g in gone {
                                 model.remove(&g).expect("removed member in model");
                             }
