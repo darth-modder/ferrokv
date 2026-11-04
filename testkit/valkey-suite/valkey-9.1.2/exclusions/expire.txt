@@ -4,3 +4,7 @@ Client can visit expired key in import-source state | import mode (bulk import s
 Negative ttl will not cause server to crash when import mode is on | import mode (bulk import support) | post-P1:import-mode
 RESET clears the import-source flag | import mode (bulk import support) | post-P1:import-mode
 RESET drops import-source expiration semantics | import mode (bulk import support) | post-P1:import-mode
+SET - use KEEPTTL option, TTL should not be removed after loadaof | CONFIG SET appendonly at runtime (missing feature: runtime AOF toggle) | TODO:runtime-aof-toggle
+GETEX use of PERSIST option should remove TTL after loadaof | CONFIG SET appendonly at runtime (missing feature: runtime AOF toggle) | TODO:runtime-aof-toggle
+Import mode should forbid lazy expiration | import mode (bulk import support) | post-P1:import-mode
+Active expiration triggers hashtable shrink | DEBUG HTSTATS subcommand (missing feature: DEBUG HTSTATS) | TODO:debug-htstats

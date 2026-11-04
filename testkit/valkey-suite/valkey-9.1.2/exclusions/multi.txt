@@ -16,3 +16,8 @@ MULTI with config error | CONFIG maxmemory validation (eviction) | P1b:eviction
 MULTI is rejected when CLIENT REPLY is ON/OFF/SKIP | CLIENT REPLY command plus MULTI guards | post-P1:multi-strictness
 CLIENT REPLY OFF/SKIP: multi command | CLIENT REPLY command | post-P1:multi-strictness
 AUTH errored inside MULTI will add the reply | AUTH/ACL | v1:acl
+MULTI propagation of PUBLISH | PUBLISH command (missing feature: server-side PUBLISH) | TODO:publish
+MULTI propagation of SCRIPT LOAD | scripting (SCRIPT LOAD) | P1b:lua
+MULTI propagation of EVAL | scripting (EVAL) | P1b:lua
+MULTI propagation of SCRIPT FLUSH | scripting (SCRIPT FLUSH) | P1b:lua
+MULTI propagation of XREADGROUP | streams (XREADGROUP) | P1b:streams
