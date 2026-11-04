@@ -638,10 +638,7 @@ fn header_fields_in_request() {
     assert_eq!(HDR_DICT_OFF + 8 + 8 + 8, 552);
     // L6: no per-Zsl RNG state — heights draw from the process-global stream, so
     // Zsl is exactly one header pointer (Valkey keeps no RNG state in zskiplist).
-    assert_eq!(
-        std::mem::size_of::<Zsl>(),
-        std::mem::size_of::<*mut u8>()
-    );
+    assert_eq!(std::mem::size_of::<Zsl>(), std::mem::size_of::<*mut u8>());
     let l = HDR_LAYOUT;
     assert_eq!((l.size(), l.align()), (552, 8));
 }
