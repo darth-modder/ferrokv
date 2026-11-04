@@ -113,6 +113,10 @@ jobs:
         run: |
           mkdir -p ../reference && ln -sfn "$PWD/valkey-${VALKEY_VERSION}" "../reference/valkey-${VALKEY_VERSION}"
           scripts/oracle-gate.sh target/release/server "valkey-${VALKEY_VERSION}/src" out/oracle
+      - name: Port citation check (every citation names a real C file/symbol)
+        # check-citations.py resolves reference/valkey-9.1.2 by walking up from
+        # the worktree, so it uses the symlink from the Oracle gate step above.
+        run: python3 -I scripts/check-citations.py
       - name: Ziplist RDB cross-check (Redis 6.2 dump, DEBUG DIGEST against Valkey)
         # Builds a REDIS0009 dump with list types 10 and 14, loads it in FerroKV and Valkey, compares DEBUG DIGEST.
         env:

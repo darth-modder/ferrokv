@@ -20,7 +20,8 @@ from pathlib import Path
 WINDOW = 8  # "a few lines above"
 
 CITATION_RE = re.compile(
-    r"//\s*port of valkey-9\.1\.2\s+([A-Za-z0-9_./-]+\.(?:c|h))\s*:\s*([A-Za-z_][A-Za-z0-9_]*)"
+    r"//\s*port of valkey-9\.1\.2\s+([A-Za-z0-9_./-]+\.(?:c|h))\s*:\s*([A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
 )
 QUOTED_RE = re.compile(r'"([^"]+)"')
 
