@@ -331,6 +331,27 @@ impl AttachBlock {
     }
 }
 
+/// Unset slots in `[start, n)` (M3/ADR §2.4): `span` minus the popcount of
+/// the bitmap words, O((n - start)/64). The bitmap is `start`-indexed (bit 0
+/// is slot `start`), so only the final partial word needs a tail mask; a
+/// missing bitmap means nothing was captured, i.e. every slot is unset.
+fn unset_slots(blk: &AttachBlock) -> usize {
+    let span = blk.n - blk.start;
+    match &blk.bits {
+        None => span,
+        Some(bits) => {
+            debug_assert_eq!(bits.len(), span.div_ceil(64));
+            let full = span / 64;
+            let rem = span % 64;
+            let mut set: usize = bits[..full].iter().map(|w| w.count_ones() as usize).sum();
+            if rem != 0 {
+                set += (bits[full] & ((1u64 << rem) - 1)).count_ones() as usize;
+            }
+            span - set
+        }
+    }
+}
+
 /// One open clone (executor-owned, `!Send` by the raw table pointer).
 pub(crate) struct CloneState {
     run: RunId,
@@ -1606,21 +1627,7 @@ pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
                     (*ht).view_block_counts(t) == (0, 0),
                     "retire on a non-empty block"
                 );
-                let unset = {
-                    let blk = st.blocks[blk_pos].as_ref().unwrap();
-                    match &blk.bits {
-                        None => blk.n - blk.start,
-                        Some(bits) => {
-                            let mut n = 0;
-                            for i in 0..(blk.n - blk.start) {
-                                if bits[i / 64] & (1 << (i % 64)) == 0 {
-                                    n += 1;
-                                }
-                            }
-                            n
-                        }
-                    }
-                };
+                let unset = unset_slots(st.blocks[blk_pos].as_ref().unwrap());
                 RetireOp::Fold { blk_pos, unset }
             })
             .unwrap_or(RetireOp::Skip);
@@ -4291,6 +4298,64 @@ mod tests {
             hashtable_set_resize_policy(ResizePolicy::Allow);
             hashtable_release(ht);
         }
+    }
+
+    /// MEDIUM-3: `retire`'s unset-slot count is a popcount over the bitmap
+    /// words, O((n - start)/64), not a bit-at-a-time loop. `start` and `n`
+    /// are deliberately not 64-aligned and the bits are random; the tail
+    /// word carries garbage above `span` to prove the tail mask. Compared
+    /// against the bit-at-a-time count, plus the never-allocated (all
+    /// captured) case.
+    #[test]
+    fn retire_unset_count_wordwise() {
+        let start = 13usize;
+        let span = 197usize; // three full words plus five bits
+        let n = start + span;
+        let words = span.div_ceil(64);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..32 {
+            let v: Vec<u64> = (0..words).map(|_| next()).collect();
+            let blk = super::AttachBlock {
+                base: std::ptr::null(),
+                n,
+                start,
+                bits: Some(v.clone().into_boxed_slice()),
+                retired: false,
+                bits_c: None,
+            };
+            let want = (0..span)
+                .filter(|&i| v[i / 64] & (1 << (i % 64)) == 0)
+                .count();
+            assert_eq!(super::unset_slots(&blk), want, "random bitmap");
+        }
+        let none = super::AttachBlock {
+            base: std::ptr::null(),
+            n,
+            start,
+            bits: None,
+            retired: false,
+            bits_c: None,
+        };
+        assert_eq!(
+            super::unset_slots(&none),
+            span,
+            "a never-allocated bitmap is all captured"
+        );
+        let all = super::AttachBlock {
+            base: std::ptr::null(),
+            n,
+            start,
+            bits: Some(vec![u64::MAX; words].into_boxed_slice()),
+            retired: false,
+            bits_c: None,
+        };
+        assert_eq!(super::unset_slots(&all), 0, "all bits set");
     }
 
     /// §9 script: `retire` of an attach block with high-index empty 0-bit
