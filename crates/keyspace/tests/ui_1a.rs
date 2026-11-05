@@ -36,16 +36,13 @@ const CASES: &[Case] = &[
     },
 ];
 
+/// The profile dir (`<target>/<profile>`) this test binary was built into,
+/// derived from the running executable (`<profile>/deps/ui_1a-*`) so it holds
+/// under any `CARGO_TARGET_DIR` (see `encodings/tests/ui_1a.rs`).
 fn profile_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("CARGO_TARGET_DIR") {
-        return PathBuf::from(dir);
-    }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if cfg!(debug_assertions) {
-        manifest.join("../../target/debug")
-    } else {
-        manifest.join("../../target/release")
-    }
+    let exe = std::env::current_exe().expect("test exe path");
+    let deps = exe.parent().expect("deps dir of test exe");
+    deps.parent().expect("profile dir").to_path_buf()
 }
 
 /// Newest `lib{name}-*.rlib` in `deps/` (see `encodings/tests/ui_1a.rs`): the
