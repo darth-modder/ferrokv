@@ -41,6 +41,18 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - name: Build release
         run: cargo build --release
+      - name: Oracle seams absent from production graph (ADR-0010 (c) step 1a H1b)
+        # `encodings-oracle` is not a default workspace member, so plain builds
+        # must not unify `oracle-seams` into the `encodings` rlib that `server`
+        # links. Fails if the seam leaks back in.
+        run: |
+          cargo build --release -p server
+          tree_out=$(cargo tree -p server -e features -i encodings)
+          echo "$tree_out"
+          if echo "$tree_out" | grep -q "oracle-seams"; then
+            echo "oracle-seams leaked into the server build graph"
+            exit 1
+          fi
       - name: Clippy (default features)
         run: cargo clippy -- -D warnings
       - name: Clippy (snapshot-thread)
@@ -50,8 +62,23 @@ jobs:
       - name: Clippy (server jemalloc)
         if: matrix.os == 'ubuntu-latest'
         run: cargo clippy -p server --all-targets --features jemalloc -- -D warnings
+      - name: Step-1a guards (funnel seams, forge REDs, free/ptr/blocking)
+        # ADR-0010 (c) step 1a H1/F1: the seam allowlist (incl. clippy.toml ban
+        # pins), the clippy forge REDs and the free/ptr/blocking inventories.
+        # Without this step the funnel boundary would be manual-only.
+        # Ubuntu-only: the scripts use bash-isms (process substitution,
+        # arrays) the default Windows shell cannot run.
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: scripts/ci-1a.sh
       - name: Workspace tests
+        # NOTE (step 1a H1b/F12): a `--workspace` test build unifies
+        # `oracle-seams` into the `encodings` rlib the keyspace/server test
+        # binaries link. Production builds never do this (`default-members`
+        # excludes the oracle; the tree gate above pins it).
         run: cargo nextest run --workspace --release
+      - name: Oracle tests (not a default member; run explicitly)
+        run: cargo nextest run -p encodings-oracle --release
       - name: Workspace tests (snapshot-thread)
         run: cargo nextest run --workspace --release --features snapshot-thread
 

@@ -602,13 +602,17 @@ unsafe fn dup_table(ht: *mut ht::Hashtable) -> *mut ht::Hashtable {
         let mut it = ht::HashtableIterator::zeroed();
         let it_p = ptr::addr_of_mut!(it);
         ht::hashtable_init_iterator(it_p, ht, ht::HASHTABLE_ITER_SKIP_VALIDATION);
-        let mut e: *mut c_void = ptr::null_mut();
+        let mut e: *const c_void = ptr::null();
         while ht::hashtable_next(it_p, Some(&mut e)) {
             let entry = e as *const Entry;
             let field = ent::entry_get_field_bytes(entry);
             let value = ent::entry_get_value_bytes(entry);
             let expiry = ent::entry_get_expiry(entry);
-            let copy = ent::entry_create(field, value, expiry);
+            let copy = ent::entry_create(field, value, expiry).into_raw();
+            // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception — `fresh`
+            // is a clone-local table, unattached (view == 0); see
+            // `hashtable_add` docs.
+            #[allow(clippy::disallowed_methods)]
             if !ht::hashtable_add(fresh, copy as *mut c_void) {
                 ent::entry_free(copy);
                 ht::hashtable_cleanup_iterator(it_p);
@@ -677,7 +681,7 @@ unsafe impl ValueOps for HashtableOps {
             let mut it = ht::HashtableIterator::zeroed();
             let it_p = ptr::addr_of_mut!(it);
             ht::hashtable_init_iterator(it_p, ht, ht::HASHTABLE_ITER_SKIP_VALIDATION);
-            let mut e: *mut c_void = ptr::null_mut();
+            let mut e: *const c_void = ptr::null();
             while ht::hashtable_next(it_p, Some(&mut e)) {
                 let entry = e as *const Entry;
                 rdb_raw_string_dump(out, ent::entry_get_field_bytes(entry), compress);
@@ -819,8 +823,11 @@ impl<'a> HashRef<'a> {
     }
 
     /// The raw table of a hashtable-encoded hash, for HSCAN's cursor loop
-    /// (the server crate drives `hashtable_scan` itself). `None` for listpacks.
-    pub fn table_ptr(&self) -> Option<*mut ht::Hashtable> {
+    /// (the server crate drives scans through [`HashRef::scan_page`]).
+    /// `None` for listpacks. Crate-internal in step 1a (ADR-0010 (c) H1):
+    /// a public `*mut Hashtable` would let downstream code forge a
+    /// `TableMut::mint(ht, &mut ())` witness around the funnel.
+    pub(crate) fn table_ptr(&self) -> Option<*mut ht::Hashtable> {
         match self.repr {
             Repr::Hashtable(p, _) => Some(p.as_ptr() as *mut ht::Hashtable),
             Repr::Listpack(..) => None,
@@ -888,7 +895,7 @@ impl<'a> HashRef<'a> {
                 unsafe {
                     let ht = p.as_ptr() as *mut ht::Hashtable;
                     let key = tmp_key(field);
-                    let mut found: *mut c_void = ptr::null_mut();
+                    let mut found: *const c_void = ptr::null();
                     if !ht::hashtable_find(ht, key.as_ptr(), Some(&mut found)) {
                         return None;
                     }
@@ -927,7 +934,7 @@ impl<'a> HashRef<'a> {
                 unsafe {
                     let ht = p.as_ptr() as *mut ht::Hashtable;
                     let key = tmp_key(field);
-                    let mut slot: *mut c_void = ptr::null_mut();
+                    let mut slot: *const c_void = ptr::null();
                     if !ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot)) {
                         return None;
                     }
@@ -983,7 +990,7 @@ impl<'a> HashRef<'a> {
                     // never observes a torn rtype.
                     let mut out = None;
                     for _ in 0..100 {
-                        let mut found: *mut c_void = ptr::null_mut();
+                        let mut found: *const c_void = ptr::null();
                         if !ht::hashtable_fair_random_entry(ht, &mut found) {
                             break;
                         }
@@ -1026,7 +1033,7 @@ impl<'a> HashRef<'a> {
                     let mut it = ht::HashtableIterator::zeroed();
                     let it_p = ptr::addr_of_mut!(it);
                     ht::hashtable_init_iterator(it_p, ht, 0);
-                    let mut e: *mut c_void = ptr::null_mut();
+                    let mut e: *const c_void = ptr::null();
                     while ht::hashtable_next(it_p, Some(&mut e)) && samples < sample_size {
                         elesize += ent::entry_mem_usage(e as *const Entry);
                         samples += 1;
@@ -1199,6 +1206,21 @@ impl<'a> HashWrite<'a> {
         self.w.value().as_ptr() as *mut ht::Hashtable
     }
 
+    /// Mints the table write witness (ADR-0010 (c) §3.2 H2): the only way to
+    /// obtain a `TableMut`, and therefore any funnelled write handle, for this
+    /// hash. The witness borrows the write handle, so no `Db` call can run while
+    /// a handle minted from it is live. Sanctioned `TableMut::mint` site
+    /// (workspace clippy.toml H1 ban): the witness borrows `self.w`, binding
+    /// its lifetime — and every handle minted from it — to this borrow.
+    #[allow(clippy::disallowed_methods)]
+    pub fn table(&mut self) -> ht::TableMut<'_> {
+        self.w.assert_writable();
+        // SAFETY: the write handle owns a live table for the call (keyspace
+        // write-handle contract); the witness borrows `self.w`, binding its
+        // lifetime — and every handle minted from it — to this borrow.
+        unsafe { ht::TableMut::mint(self.ht(), &mut self.w) }
+    }
+
     /// Whether `field` exists.
     pub fn exists(&self, field: &[u8]) -> bool {
         self.as_ref().exists(field)
@@ -1282,7 +1304,12 @@ impl<'a> HashWrite<'a> {
                     &lp_value_bytes(&field),
                     &lp_value_bytes(&value),
                     ent::EXPIRY_NONE,
-                );
+                )
+                .into_raw();
+                // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+                // `table` is a conversion/loader-local table, unattached
+                // (view == 0); see `hashtable_add` docs.
+                #[allow(clippy::disallowed_methods)]
                 if !ht::hashtable_add(table, entry as *mut c_void) {
                     ent::entry_free(entry);
                     free_hash_table(table);
@@ -1367,68 +1394,92 @@ impl<'a> HashWrite<'a> {
             // true)`), so an expired entry can be found and overwritten.
             ignore_ttl(ht, true);
             let key = tmp_key(field);
-            let mut pos = ht::HashtablePosition::default();
-            let mut existing: *mut c_void = ptr::null_mut();
-            if ht::hashtable_find_position_for_insert(
-                ht,
-                key.as_ptr(),
-                &mut pos,
-                Some(&mut existing),
-            ) {
-                // port of valkey-9.1.2 t_hash.c:hashTypeSet (insert arm)
-                let entry = ent::entry_create(field, value, expiry);
-                ht::hashtable_insert_at_position(ht, entry as *mut c_void, &pos);
-                entries_bytes_add(ht, ent::entry_mem_usage(entry as *const Entry) as i64);
-                if expiry != ent::EXPIRY_NONE {
-                    track_entry(ht, entry);
-                } else {
-                    ignore_ttl(ht, true);
-                }
-                // port of valkey-9.1.2 t_hash.c:hashTypeSet (the closing
-                // `hashTypeIgnoreTTL(o, false)`): re-arm validation whenever
-                // the set still tracks expiry.
-                restore_ttl(ht);
-                SetOutcome {
-                    created: true,
-                    expired_overwritten: false,
-                }
-            } else {
-                // port of valkey-9.1.2 t_hash.c:hashTypeSet (update arm)
-                let old = existing as *mut Entry;
-                let old_expiry = ent::entry_get_expiry(old as *const Entry);
-                // port of valkey-9.1.2 t_hash.c:checkAlreadyExpired inline:
-                // an overwrite of an expired field counts as a creation, but
-                // never while loading (expire.c `!server.loading`): the past
-                // expiry is kept, hidden, for the replay to agree on.
-                let is_expired =
-                    !hash_loading() && old_expiry != ent::EXPIRY_NONE && old_expiry <= hash_now();
-                let eff_expiry = if !is_expired && keep_expiry {
-                    old_expiry
-                } else {
-                    expiry
-                };
-                let old_usage = ent::entry_mem_usage(old as *const Entry);
-                let new_entry = ent::entry_update(old, Some(value), eff_expiry);
-                if new_entry as *mut c_void != existing {
-                    let replaced = ht::hashtable_replace_reallocated_entry(
+            // Funnelled probe (ADR-0010 (c) §3.3): `Replace` mints an `EntryMut`
+            // for the update arm; the vacant position is owned data. The probe
+            // borrow ends before `tm` is reused for the insert below.
+            let mut tm = self.table();
+            let probe =
+                ht::hashtable_find_position_for_insert(&mut tm, key.as_ptr(), ht::Intent::Replace);
+            let pos = match probe {
+                ht::Target::Vacant(pos) => pos,
+                ht::Target::PresentMut(em) => {
+                    // port of valkey-9.1.2 t_hash.c:hashTypeSet (update arm)
+                    // The old identity is captured before `entry_update` consumes
+                    // the handle; the rebuilt entry is recognised below.
+                    let existing = em.as_ptr();
+                    let old_expiry = ent::entry_get_expiry(existing as *const Entry);
+                    // port of valkey-9.1.2 t_hash.c:checkAlreadyExpired inline:
+                    // an overwrite of an expired field counts as a creation, but
+                    // never while loading (expire.c `!server.loading`): the past
+                    // expiry is kept, hidden, for the replay to agree on.
+                    let is_expired = !hash_loading()
+                        && old_expiry != ent::EXPIRY_NONE
+                        && old_expiry <= hash_now();
+                    let eff_expiry = if !is_expired && keep_expiry {
+                        old_expiry
+                    } else {
+                        expiry
+                    };
+                    let old_usage = ent::entry_mem_usage(existing as *const Entry);
+                    let rebuilt = ent::entry_update(em, Some(value), eff_expiry);
+                    let new_entry = rebuilt.as_ptr() as *mut Entry;
+                    // L-f: table-resident entries never carry a stringRef.
+                    debug_assert!(!ent::entry_has_string_ref(new_entry as *const Entry));
+                    if !ptr::eq(new_entry as *mut c_void, existing as *mut c_void)
+                        && let Err(rebuilt) =
+                            ht::hashtable_replace_reallocated_entry(&mut tm, existing, rebuilt)
+                    {
+                        // Unreachable in production (the entry came from this
+                        // table's own slot): free the detached rebuild instead
+                        // of leaking it, then fail-stop. `abort` (not `panic`):
+                        // the table is corrupt at this point, and unwinding
+                        // through a caught panic would resume on that corrupt
+                        // table; aborting cannot be caught.
+                        ent::entry_free(rebuilt.into_raw());
+                        eprintln!(
+                            "FATAL: entry returned by this table's own probe is missing from its slot"
+                        );
+                        std::process::abort();
+                    }
+                    entries_bytes_add(
                         ht,
-                        existing,
-                        new_entry as *mut c_void,
+                        ent::entry_mem_usage(new_entry as *const Entry) as i64 - old_usage as i64,
                     );
-                    assert!(replaced, "entry taken from its own table slot");
+                    track_update_entry(
+                        ht,
+                        existing as *mut Entry,
+                        new_entry,
+                        old_expiry,
+                        eff_expiry,
+                    );
+                    // port of valkey-9.1.2 t_hash.c:hashTypeSet (the closing
+                    // `hashTypeIgnoreTTL(o, false)`).
+                    restore_ttl(ht);
+                    return SetOutcome {
+                        created: is_expired,
+                        expired_overwritten: is_expired,
+                    };
                 }
-                entries_bytes_add(
-                    ht,
-                    ent::entry_mem_usage(new_entry as *const Entry) as i64 - old_usage as i64,
-                );
-                track_update_entry(ht, old, new_entry, old_expiry, eff_expiry);
-                // port of valkey-9.1.2 t_hash.c:hashTypeSet (the closing
-                // `hashTypeIgnoreTTL(o, false)`).
-                restore_ttl(ht);
-                SetOutcome {
-                    created: is_expired,
-                    expired_overwritten: is_expired,
+                ht::Target::Present(_) => {
+                    unreachable!("Replace intent always mints an EntryMut")
                 }
+            };
+            // port of valkey-9.1.2 t_hash.c:hashTypeSet (insert arm)
+            let entry = ent::entry_create(field, value, expiry).into_raw();
+            ht::hashtable_insert_at_position(&mut tm, entry as *mut c_void, &pos);
+            entries_bytes_add(ht, ent::entry_mem_usage(entry as *const Entry) as i64);
+            if expiry != ent::EXPIRY_NONE {
+                track_entry(ht, entry);
+            } else {
+                ignore_ttl(ht, true);
+            }
+            // port of valkey-9.1.2 t_hash.c:hashTypeSet (the closing
+            // `hashTypeIgnoreTTL(o, false)`): re-arm validation whenever
+            // the set still tracks expiry.
+            restore_ttl(ht);
+            SetOutcome {
+                created: true,
+                expired_overwritten: false,
             }
         }
     }
@@ -1489,19 +1540,29 @@ impl<'a> HashWrite<'a> {
                 ignore_ttl(ht, true);
             }
             let key = tmp_key(field);
-            let mut slot: *mut c_void = ptr::null_mut();
-            let found = ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot));
-            if !found {
+            // Read-only probe for the expiry read (ADR-0010 (c) §3.3): a
+            // `find_mut` here would mint an `EntryMut` plus its chain seam
+            // that this path never consumes (the delete goes through `pop`
+            // below), over-capturing for step 1b. The single 1b seam for this
+            // delete is the `pop`.
+            let mut entry_found: *const c_void = ptr::null();
+            if !ht::hashtable_find(ht, key.as_ptr(), Some(&mut entry_found)) {
                 restore_ttl(ht);
                 return DeleteOutcome::missing();
             }
-            let entry = slot as *mut Entry;
-            let entry_expiry = ent::entry_get_expiry(entry as *const Entry);
+            let entry_expiry = ent::entry_get_expiry(entry_found as *const Entry);
             let expired = entry_expiry != ent::EXPIRY_NONE && entry_expiry <= hash_now();
-            let mut popped: *mut c_void = ptr::null_mut();
-            let ok = ht::hashtable_pop(ht, key.as_ptr(), Some(&mut popped));
-            assert!(ok, "entry found but pop failed");
-            debug_assert_eq!(popped, slot);
+            // Funnelled delete (ADR-0010 (c) §3.3): pop plus `Removed::release`.
+            // The unlink happens first; the volatile-set untrack below runs on
+            // an already-unlinked entry, so an unwind there (which cannot
+            // happen today — `vset_remove` does not panic — but 1b's `touch`
+            // hooks in at the `pop` seam above) must treat the entry as gone
+            // from the table while still tracked.
+            let mut tm = self.table();
+            let removed =
+                ht::hashtable_pop(&mut tm, key.as_ptr()).expect("entry found but pop failed");
+            debug_assert_eq!(removed.as_ptr(), entry_found);
+            let popped = removed.as_ptr();
             entries_bytes_add(ht, -(ent::entry_mem_usage(popped as *const Entry) as i64));
             if entry_expiry != ent::EXPIRY_NONE {
                 untrack_entry(ht, popped as *mut Entry);
@@ -1510,7 +1571,7 @@ impl<'a> HashWrite<'a> {
             // (`untrack` only resets the type when it empties, like
             // C's `hashTypeFreeVolatileSet`).
             restore_ttl(ht);
-            ent::entry_free(popped as *mut Entry);
+            removed.release();
             DeleteOutcome {
                 deleted: true,
                 // Only the TTL-ignoring path can observe an expired entry.
@@ -1569,12 +1630,17 @@ impl<'a> HashWrite<'a> {
         unsafe {
             let ht = self.ht();
             let key = tmp_key(field);
-            let mut slot: *mut c_void = ptr::null_mut();
-            if !ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot)) {
-                restore_ttl(ht);
-                return SetExpireResult::NotExist;
-            }
-            let entry = slot as *mut Entry;
+            // Funnelled probe (ADR-0010 (c) §3.3 `find_mut`): an `EntryMut`
+            // with no insert intent and no steal target (expiry-only, L1).
+            let mut tm = self.table();
+            let em = match ht::hashtable_find_mut(&mut tm, key.as_ptr()) {
+                Some(em) => em,
+                None => {
+                    restore_ttl(ht);
+                    return SetExpireResult::NotExist;
+                }
+            };
+            let entry = em.as_ptr();
             let current = ent::entry_get_expiry(entry as *const Entry);
             // port of valkey-9.1.2 t_hash.c:hashTypeSetExpire (condition arm)
             let failed = match flag {
@@ -1590,24 +1656,37 @@ impl<'a> HashWrite<'a> {
             }
             if !hash_loading() && expiry <= hash_now() {
                 // `HASH_SET_EXPIRE_ASAP`: delete at once (`delete` manages
-                // the type itself; drop the probe key first).
+                // the type itself; drop the probe key first — the handles are
+                // dead on this path, so no borrow is live across the call).
                 drop(key);
                 let out = self.delete(field);
                 debug_assert!(out.deleted);
                 return SetExpireResult::ExpiredAsap;
             }
             let old_usage = ent::entry_mem_usage(entry as *const Entry);
-            let new_entry = ent::entry_set_expiry(entry, expiry);
-            if new_entry as *mut c_void != slot {
-                let replaced =
-                    ht::hashtable_replace_reallocated_entry(ht, slot, new_entry as *mut c_void);
-                assert!(replaced, "entry taken from its own table slot");
+            let rebuilt = ent::entry_set_expiry(em, expiry);
+            let new_entry = rebuilt.as_ptr() as *mut Entry;
+            // L-f: table-resident entries never carry a stringRef.
+            debug_assert!(!ent::entry_has_string_ref(new_entry as *const Entry));
+            if !ptr::eq(new_entry as *mut c_void, entry as *mut c_void)
+                && let Err(rebuilt) =
+                    ht::hashtable_replace_reallocated_entry(&mut tm, entry, rebuilt)
+            {
+                // Unreachable in production (the entry came from this
+                // table's own slot): free the detached rebuild instead of
+                // leaking it, then fail-stop (`abort`, not `panic`: the table
+                // is corrupt, and unwinding must not resume on it).
+                ent::entry_free(rebuilt.into_raw());
+                eprintln!(
+                    "FATAL: entry returned by this table's own probe is missing from its slot"
+                );
+                std::process::abort();
             }
             entries_bytes_add(
                 ht,
                 ent::entry_mem_usage(new_entry as *const Entry) as i64 - old_usage as i64,
             );
-            track_update_entry(ht, entry, new_entry, current, expiry);
+            track_update_entry(ht, entry as *mut Entry, new_entry, current, expiry);
             // The probe ignored TTL; re-arm validation whenever the set
             // still tracks expiry (like C's `hashTypeSetExpire`, whose callers
             // restore the type around it).
@@ -1638,30 +1717,46 @@ impl<'a> HashWrite<'a> {
         unsafe {
             let ht = self.ht();
             let key = tmp_key(field);
-            let mut slot: *mut c_void = ptr::null_mut();
-            if !ht::hashtable_find(ht, key.as_ptr(), Some(&mut slot)) {
-                restore_ttl(ht);
-                return PersistResult::NotExist;
-            }
-            let entry = slot as *mut Entry;
+            // Funnelled probe (ADR-0010 (c) §3.3 `find_mut`).
+            let mut tm = self.table();
+            let em = match ht::hashtable_find_mut(&mut tm, key.as_ptr()) {
+                Some(em) => em,
+                None => {
+                    restore_ttl(ht);
+                    return PersistResult::NotExist;
+                }
+            };
+            let entry = em.as_ptr();
             let current = ent::entry_get_expiry(entry as *const Entry);
             if current == ent::EXPIRY_NONE {
                 restore_ttl(ht);
                 return PersistResult::NoExpiry;
             }
             let old_usage = ent::entry_mem_usage(entry as *const Entry);
-            let new_entry = ent::entry_set_expiry(entry, ent::EXPIRY_NONE);
-            if new_entry as *mut c_void != slot {
-                let replaced =
-                    ht::hashtable_replace_reallocated_entry(ht, slot, new_entry as *mut c_void);
-                assert!(replaced, "entry taken from its own table slot");
+            let rebuilt = ent::entry_set_expiry(em, ent::EXPIRY_NONE);
+            let new_entry = rebuilt.as_ptr() as *mut Entry;
+            // L-f: table-resident entries never carry a stringRef.
+            debug_assert!(!ent::entry_has_string_ref(new_entry as *const Entry));
+            if !ptr::eq(new_entry as *mut c_void, entry as *mut c_void)
+                && let Err(rebuilt) =
+                    ht::hashtable_replace_reallocated_entry(&mut tm, entry, rebuilt)
+            {
+                // Unreachable in production (the entry came from this
+                // table's own slot): free the detached rebuild instead of
+                // leaking it, then fail-stop (`abort`, not `panic`: the table
+                // is corrupt, and unwinding must not resume on it).
+                ent::entry_free(rebuilt.into_raw());
+                eprintln!(
+                    "FATAL: entry returned by this table's own probe is missing from its slot"
+                );
+                std::process::abort();
             }
             entries_bytes_add(
                 ht,
                 ent::entry_mem_usage(new_entry as *const Entry) as i64 - old_usage as i64,
             );
             // Untrack by OLD pointer and OLD expiry: `entry_set_expiry` may
-            // have reallocated (freeing `entry`), and RAX buckets are keyed
+            // have reallocated (freeing the old entry), and RAX buckets are keyed
             // by expiry, so neither the new pointer (wrong bucket, and it
             // carries no expiry) nor the new expiry (NONE, wrong bucket) can
             // locate the tracked record. `track_update_entry` would re-add
@@ -1670,7 +1765,7 @@ impl<'a> HashWrite<'a> {
                 let removed = vset::vset_remove_with_expiry(
                     volatile_slot(ht),
                     entry_get_expiry_vset,
-                    slot,
+                    entry as *mut c_void,
                     current,
                 );
                 debug_assert!(removed, "persisted field was tracked");
@@ -1710,16 +1805,20 @@ impl<'a> HashWrite<'a> {
                 &mut popped,
             );
             let mut fields = Vec::with_capacity(popped.len());
+            // Funnelled deletes (ADR-0010 (c) §3.3): pop plus `release`.
+            let mut tm = self.table();
             for ptr in popped {
                 let entry = ptr as *const Entry;
                 fields.push(ent::entry_get_field_bytes(entry).to_vec());
                 let key = tmp_key(&fields[fields.len() - 1]);
-                let mut out: *mut c_void = ptr::null_mut();
-                let ok = ht::hashtable_pop(ht, key.as_ptr(), Some(&mut out));
-                debug_assert!(ok, "tracked entry missing from its table");
-                if ok {
-                    entries_bytes_add(ht, -(ent::entry_mem_usage(out as *const Entry) as i64));
-                    ent::entry_free(out as *mut Entry);
+                let removed = ht::hashtable_pop(&mut tm, key.as_ptr());
+                debug_assert!(removed.is_some(), "tracked entry missing from its table");
+                if let Some(removed) = removed {
+                    entries_bytes_add(
+                        ht,
+                        -(ent::entry_mem_usage(removed.as_ptr() as *const Entry) as i64),
+                    );
+                    removed.release();
                 }
             }
             if vset::slot_is_empty(volatile_set(ht)) {
@@ -1932,7 +2031,7 @@ impl TableIter {
     /// As in `new`; the table is still live and unmutated.
     unsafe fn next(&mut self) -> Option<*mut Entry> {
         // SAFETY: by the contract; the heap storage never moves.
-        let mut e: *mut c_void = ptr::null_mut();
+        let mut e: *const c_void = ptr::null();
         if unsafe { ht::hashtable_next(self.it, Some(&mut e)) } {
             Some(e as *mut Entry)
         } else {
@@ -2094,7 +2193,12 @@ pub fn hash_from_listpack_bytes(data: &[u8]) -> LoadResult {
                 &lp_value_bytes(&lp::lp_value(fptr)),
                 &lp_value_bytes(&lp::lp_value(vptr)),
                 ent::EXPIRY_NONE,
-            );
+            )
+            .into_raw();
+            // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+            // `table` is a loader-local table, unattached (view == 0); see
+            // `hashtable_add` docs.
+            #[allow(clippy::disallowed_methods)]
             if !ht::hashtable_add(table, entry as *mut c_void) {
                 ent::entry_free(entry);
                 dup = true;
@@ -2194,7 +2298,12 @@ pub fn hash_from_zipmap_bytes(data: &[u8]) -> LoadResult {
                     &lp_value_bytes(&lp::lp_value(fptr)),
                     &lp_value_bytes(&lp::lp_value(vptr)),
                     ent::EXPIRY_NONE,
-                );
+                )
+                .into_raw();
+                // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+                // `table` is a conversion/loader-local table, unattached
+                // (view == 0); see `hashtable_add` docs.
+                #[allow(clippy::disallowed_methods)]
                 if !ht::hashtable_add(table, entry as *mut c_void) {
                     ent::entry_free(entry);
                     free_hash_table(table);
@@ -2305,7 +2414,12 @@ pub fn hash_from_ziplist_bytes(data: &[u8]) -> LoadResult {
                     &lp_value_bytes(&lp::lp_value(fptr)),
                     &lp_value_bytes(&lp::lp_value(vptr)),
                     ent::EXPIRY_NONE,
-                );
+                )
+                .into_raw();
+                // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+                // `table` is a conversion/loader-local table, unattached
+                // (view == 0); see `hashtable_add` docs.
+                #[allow(clippy::disallowed_methods)]
                 if !ht::hashtable_add(table, entry as *mut c_void) {
                     ent::entry_free(entry);
                     free_hash_table(table);
@@ -2409,7 +2523,11 @@ impl HashBuilder {
         debug_assert!(!self.table.is_null(), "volatile loads start as tables");
         // SAFETY: `self.table` is a live table owned by us.
         unsafe {
-            let entry = ent::entry_create(&field, &value, itemexpiry);
+            let entry = ent::entry_create(&field, &value, itemexpiry).into_raw();
+            // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+            // `self.table` is a builder-owned table, installed only at
+            // `finish`, unattached (view == 0); see `hashtable_add` docs.
+            #[allow(clippy::disallowed_methods)]
             if !ht::hashtable_add(self.table, entry as *mut c_void) {
                 ent::entry_free(entry);
                 return Err("Duplicate hash fields");
@@ -2433,7 +2551,11 @@ impl HashBuilder {
         if !self.table.is_null() {
             // SAFETY: `self.table` is a live table owned by us.
             unsafe {
-                let entry = ent::entry_create(&field, &value, ent::EXPIRY_NONE);
+                let entry = ent::entry_create(&field, &value, ent::EXPIRY_NONE).into_raw();
+                // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+                // `self.table` is a builder-owned table, installed only at
+                // `finish`, unattached (view == 0); see `hashtable_add` docs.
+                #[allow(clippy::disallowed_methods)]
                 if !ht::hashtable_add(self.table, entry as *mut c_void) {
                     ent::entry_free(entry);
                     return Err("Duplicate hash fields");
@@ -2457,7 +2579,11 @@ impl HashBuilder {
                 || !lp::lp_safe_to_add(self.lp, field.len() + value.len())
             {
                 self.convert_to_table()?;
-                let entry = ent::entry_create(&field, &value, ent::EXPIRY_NONE);
+                let entry = ent::entry_create(&field, &value, ent::EXPIRY_NONE).into_raw();
+                // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+                // `self.table` converted mid-load from our own listpack,
+                // unattached (view == 0); see `hashtable_add` docs.
+                #[allow(clippy::disallowed_methods)]
                 if !ht::hashtable_add(self.table, entry as *mut c_void) {
                     ent::entry_free(entry);
                     return Err("Duplicate hash fields");
@@ -2498,7 +2624,12 @@ impl HashBuilder {
                     &lp_value_bytes(&lp::lp_value(fptr)),
                     &lp_value_bytes(&lp::lp_value(vptr)),
                     ent::EXPIRY_NONE,
-                );
+                )
+                .into_raw();
+                // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+                // `table` is a conversion/loader-local table, unattached
+                // (view == 0); see `hashtable_add` docs.
+                #[allow(clippy::disallowed_methods)]
                 if !ht::hashtable_add(table, entry as *mut c_void) {
                     ent::entry_free(entry);
                     free_hash_table(table);
@@ -2598,7 +2729,7 @@ impl<'a> HashRef<'a> {
                 out: Vec<(Vec<u8>, Vec<u8>)>,
                 now: i64,
             }
-            fn cb(privdata: *mut c_void, entry: *mut c_void) {
+            fn cb(privdata: *mut c_void, entry: *const c_void) {
                 // SAFETY: privdata is the live Ctx; entry is a live hash entry.
                 // port of valkey-9.1.2 entry.c:timestampIsExpired (`now >
                 // when`): an expiry equal to now is live.

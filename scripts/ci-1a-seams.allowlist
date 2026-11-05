@@ -1,0 +1,122 @@
+1	clippy.toml	# Sanctioned sites carry a scoped `#[allow(clippy::disallowed_methods)]` with
+1	clippy.toml	{ path = "encodings::entry::OwnedEntry::__from_raw", reason = "FUNNEL (ADR-0010 (c) step 1a H1): test-oracle seam only; production code builds OwnedEntry via entry_create / entry_update", allow-invalid = true },
+1	clippy.toml	{ path = "encodings::hashtable::EntryMut::__mint_unchecked", reason = "FUNNEL (ADR-0010 (c) step 1a H1): test-oracle seam only; production code mints EntryMut through TableMut probes", allow-invalid = true },
+1	clippy.toml	{ path = "encodings::hashtable::TableMut::__mint", reason = "FUNNEL (ADR-0010 (c) step 1a H1): test-oracle seam only (cfg(test) / oracle-seams drivers); production code mints through HashWrite::table / SetWrite::table", allow-invalid = true },
+1	clippy.toml	{ path = "encodings::hashtable::TableMut::mint", reason = "FUNNEL (ADR-0010 (c) step 1a H1): mint a TableMut only via HashWrite::table / SetWrite::table; a bare mint(ht, &mut ()) forges the witness around the funnel" },
+1	clippy.toml	{ path = "encodings::hashtable::chain_mut", reason = "FUNNEL (ADR-0010 (c) step 1a H1): mint a ChainMut only from a funnelled TableMut; forging one from a bare pointer bypasses the funnel" },
+1	clippy.toml	{ path = "encodings::hashtable::hashtable_add", reason = "FUNNEL (ADR-0010 (c) step 1a M4): bare-ht insert is for unattached tables only (conversions/loaders building a fresh table, view == 0); attached-table writes go through TableMut probes" },
+1	clippy.toml	{ path = "encodings::hashtable::hashtable_add_or_find", reason = "FUNNEL (ADR-0010 (c) step 1a M4): like hashtable_add, unattached tables only; attached-table writes go through TableMut probes" },
+1	crates/encodings-oracle/tests/entry_oracle.rs	#![allow(clippy::disallowed_methods)]
+1	crates/encodings-oracle/tests/entry_oracle.rs	// no keyspace write handle, so it mints through the `__mint_unchecked` seam
+1	crates/encodings-oracle/tests/entry_oracle.rs	unsafe { rh::EntryMut::__mint_unchecked(e as *mut c_void) }
+1	crates/encodings-oracle/tests/hashtable_oracle.rs	#![allow(clippy::disallowed_methods)]
+1	crates/encodings-oracle/tests/hashtable_oracle.rs	// keyspace write handle, so it mints through the `__mint` / `hashtable_add`
+1	crates/encodings-oracle/tests/hashtable_oracle.rs	let added = unsafe { rh::hashtable_add(r, r_mk(&k)) };
+1	crates/encodings-oracle/tests/hashtable_oracle.rs	let mut tm = rh::TableMut::__mint(ctx.ht);
+8	crates/encodings-oracle/tests/hashtable_oracle.rs	let mut tm = unsafe { rh::TableMut::__mint(self.r) };
+2	crates/encodings-oracle/tests/hashtable_oracle.rs	let mut tm = unsafe { rh::TableMut::__mint(t.r) };
+1	crates/encodings-oracle/tests/hashtable_oracle.rs	let mut tm = unsafe { rh::TableMut::__mint(t2.r) };
+1	crates/encodings-oracle/tests/hashtable_oracle.rs	let r = unsafe { rh::hashtable_add(self.r, new) };
+4	crates/encodings-oracle/tests/hashtable_oracle.rs	let r = unsafe { rh::hashtable_add(t.r, r_mk(&k)) };
+1	crates/encodings-oracle/tests/hashtable_oracle.rs	let r = unsafe { rh::hashtable_add(t.r, r_mk(k)) };
+2	crates/encodings-oracle/tests/hashtable_oracle.rs	let r = unsafe { rh::hashtable_add(t2.r, r_mk(&k)) };
+1	crates/encodings-oracle/tests/hashtable_oracle.rs	let r = unsafe { rh::hashtable_add_or_find(self.r, new, Some(&mut re)) };
+2	crates/encodings-oracle/tests/hashtable_oracle.rs	re::OwnedEntry::__from_raw(new_r as *mut re::Entry),
+3	crates/encodings/src/entry.rs	EntryMut::mint_at(e as *mut c_void, table, root),
+1	crates/encodings/src/entry.rs	pub unsafe fn __from_raw(ptr: *mut Entry) -> OwnedEntry {
+1	crates/encodings/src/entry.rs	unsafe { EntryMut::mint_at(e as *mut c_void, usize::MAX, usize::MAX) }
+1	crates/encodings/src/hashtable.rs	#![allow(clippy::disallowed_methods)]
+1	crates/encodings/src/hashtable.rs	#[allow(clippy::disallowed_methods)]
+1	crates/encodings/src/hashtable.rs	(*b).slot_mut(pos) as *const c_void
+1	crates/encodings/src/hashtable.rs	// 1b attach discipline (see `hashtable_defrag_tables`): this
+1	crates/encodings/src/hashtable.rs	// no keyspace write handle, so they mint through the `__mint` /
+1	crates/encodings/src/hashtable.rs	/// Clippy-enforced at the crate boundary like [`TableMut::mint`] (workspace
+1	crates/encodings/src/hashtable.rs	/// `disallowed_methods` ban denies it outside the sanctioned test/oracle
+1	crates/encodings/src/hashtable.rs	/// crate-internal [`ChainMut::raw`]. Step 1b hooks `touch` into both.
+1	crates/encodings/src/hashtable.rs	/// instead (path-resolved `disallowed_methods` in the workspace clippy.toml,
+1	crates/encodings/src/hashtable.rs	/// is clippy-enforced (path-resolved `disallowed_methods` in the
+1	crates/encodings/src/hashtable.rs	/// private scan-emit path (`emit_chain` under `HASHTABLE_SCAN_EMIT_REF`,
+1	crates/encodings/src/hashtable.rs	/// §3.1(3)): only `emit_chain` may hand out slot addresses; nothing outside the
+1	crates/encodings/src/hashtable.rs	BucketMut::raw(b).set_chained(false);
+1	crates/encodings/src/hashtable.rs	BucketMut::raw(b).set_child(r);
+1	crates/encodings/src/hashtable.rs	BucketMut::raw(b).set_entry(pos, new.into_raw() as *mut c_void);
+1	crates/encodings/src/hashtable.rs	BucketMut::raw(from).set_filled(pos_from, false);
+1	crates/encodings/src/hashtable.rs	BucketMut::raw(top).clear();
+1	crates/encodings/src/hashtable.rs	ChainMut::raw(ht, table, head, root, 0)
+1	crates/encodings/src/hashtable.rs	ChainMut::raw(ht, table_small, (*ht).tables[table_small].add(idx), idx, 0);
+1	crates/encodings/src/hashtable.rs	OwnedEntry::__from_raw(bogus as *mut crate::entry::Entry),
+1	crates/encodings/src/hashtable.rs	OwnedEntry::__from_raw(new as *mut crate::entry::Entry)
+1	crates/encodings/src/hashtable.rs	OwnedEntry::__from_raw(spare as *mut crate::entry::Entry),
+1	crates/encodings/src/hashtable.rs	Some(EntryMut::mint_at((*b).entry(pos), table, root))
+1	crates/encodings/src/hashtable.rs	Target::PresentMut(EntryMut::mint_at(existing, table, root))
+1	crates/encodings/src/hashtable.rs	assert!(!hashtable_add(ht, dup)); // dup rejected, not inserted
+1	crates/encodings/src/hashtable.rs	assert!(!hashtable_delete(&mut TableMut::__mint(ht), k));
+6	crates/encodings/src/hashtable.rs	assert!(hashtable_add(ht, mk(v)));
+1	crates/encodings/src/hashtable.rs	dst.set_filled(pos_to, true);
+3	crates/encodings/src/hashtable.rs	emit_chain(
+1	crates/encodings/src/hashtable.rs	fn emit_chain(
+8	crates/encodings/src/hashtable.rs	hashtable_add(ht, mk(v));
+1	crates/encodings/src/hashtable.rs	head.set_chained(true);
+1	crates/encodings/src/hashtable.rs	let _chain = ChainMut::raw(ht, t, (*ht).tables[t].add(root), root, p);
+1	crates/encodings/src/hashtable.rs	let _chain = ChainMut::raw(ht, table, (*ht).tables[table].add(root), root, p);
+2	crates/encodings/src/hashtable.rs	let _chain = ChainMut::raw(ht, table, (*ht).tables[table].add(root), root, pos);
+1	crates/encodings/src/hashtable.rs	let _chain = ChainMut::raw(ht, table, b, idx as usize, 0);
+1	crates/encodings/src/hashtable.rs	let _scan = ChainMut::raw(
+1	crates/encodings/src/hashtable.rs	let _scan = ChainMut::raw(ht, 0, (*ht).tables[0].add(idx), idx, 0);
+1	crates/encodings/src/hashtable.rs	let _scan = ChainMut::raw(ht, t, (*ht).tables[t].add(idx), idx, 0);
+1	crates/encodings/src/hashtable.rs	let _src = ChainMut::raw(ht, 0, (*ht).tables[0].add(idx), idx, 0);
+1	crates/encodings/src/hashtable.rs	let _src = ChainMut::raw(ht, 0, b, (*ht).rehash_idx as usize, 0);
+1	crates/encodings/src/hashtable.rs	let mut chain = ChainMut::raw(ht, table, head, idx as usize, pos);
+1	crates/encodings/src/hashtable.rs	let mut dst = BucketMut::raw(to);
+2	crates/encodings/src/hashtable.rs	let mut head = BucketMut::raw(b);
+3	crates/encodings/src/hashtable.rs	let mut slot = BucketMut::raw(b);
+1	crates/encodings/src/hashtable.rs	let mut slot = BucketMut::raw(dst);
+8	crates/encodings/src/hashtable.rs	let mut tm = TableMut::__mint(ht);
+1	crates/encodings/src/hashtable.rs	pub unsafe fn __mint(ht: *mut Hashtable) -> TableMut<'t> {
+1	crates/encodings/src/hashtable.rs	pub unsafe fn __mint_unchecked(entry: *mut c_void) -> EntryMut<'t> {
+1	crates/encodings/src/hashtable.rs	pub unsafe fn hashtable_add(ht: *mut Hashtable, entry: *mut c_void) -> bool {
+1	crates/encodings/src/hashtable.rs	pub unsafe fn hashtable_add_or_find(
+1	crates/encodings/src/hashtable.rs	pub unsafe fn hashtable_defrag_tables(ht: *mut Hashtable, defrag: DefragFn) -> *mut Hashtable {
+1	crates/encodings/src/hashtable.rs	pub(crate) fn slot_mut(&mut self, pos: usize) -> *mut *mut c_void {
+1	crates/encodings/src/hashtable.rs	return BucketMut::raw(b);
+1	crates/encodings/src/hashtable.rs	slot.set_filled(p, true);
+1	crates/encodings/src/hashtable.rs	slot.set_filled(pos, false);
+2	crates/encodings/src/hashtable.rs	slot.set_filled(pos, true);
+1	crates/encodings/src/hashtable.rs	unsafe { (*self.b).set_chained(c) }
+1	crates/encodings/src/hashtable.rs	unsafe { (*self.b).set_filled(pos, on) }
+1	crates/encodings/src/hashtable.rs	unsafe { BucketMut::raw(self.head) }
+1	crates/encodings/src/hashtable.rs	unsafe { hashtable_add_or_find(ht, entry, None) }
+1	crates/encodings/tests/ui/gated_seam.rs	// ERROR: no such function downstream — the `__from_raw` gate holds.
+1	crates/encodings/tests/ui/gated_seam.rs	// ERROR: no such function downstream — the `__mint_unchecked` gate holds.
+1	crates/encodings/tests/ui/gated_seam.rs	// ERROR: no such function downstream — the `__mint` gate holds.
+1	crates/encodings/tests/ui/gated_seam.rs	// denied by the workspace clippy.toml `disallowed_methods` ban (pinned by
+1	crates/encodings/tests/ui/gated_seam.rs	// raw-pointer seams (`__mint`, `__mint_unchecked`, `__from_raw`) exist only
+1	crates/encodings/tests/ui/gated_seam.rs	let _em = unsafe { encodings::hashtable::EntryMut::__mint_unchecked(e) };
+1	crates/encodings/tests/ui/gated_seam.rs	let _tm = unsafe { encodings::hashtable::TableMut::__mint(ht) };
+1	crates/encodings/tests/ui/gated_seam.rs	unsafe { encodings::entry::OwnedEntry::__from_raw(e as *mut encodings::entry::Entry) };
+1	crates/encodings/tests/ui/lifetime_forge.rs	unsafe { encodings::hashtable::TableMut::mint(ht, tok) };
+10	crates/keyspace/src/hash.rs	#[allow(clippy::disallowed_methods)]
+1	crates/keyspace/src/hash.rs	/// `TableMut::mint(ht, &mut ())` witness around the funnel.
+1	crates/keyspace/src/hash.rs	/// a handle minted from it is live. Sanctioned `TableMut::mint` site
+1	crates/keyspace/src/hash.rs	if !ht::hashtable_add(fresh, copy as *mut c_void) {
+3	crates/keyspace/src/hash.rs	if !ht::hashtable_add(self.table, entry as *mut c_void) {
+5	crates/keyspace/src/hash.rs	if !ht::hashtable_add(table, entry as *mut c_void) {
+1	crates/keyspace/src/hash.rs	unsafe { ht::TableMut::mint(self.ht(), &mut self.w) }
+10	crates/keyspace/src/set.rs	#[allow(clippy::disallowed_methods)]
+1	crates/keyspace/src/set.rs	/// `TableMut::mint(ht, &mut ())` witness around the funnel.
+1	crates/keyspace/src/set.rs	/// a handle minted from it is live. Sanctioned `TableMut::mint` site
+1	crates/keyspace/src/set.rs	if !ht::hashtable_add(fresh, copy as *mut c_void) {
+1	crates/keyspace/src/set.rs	if !ht::hashtable_add(self.table, owned as *mut c_void) {
+5	crates/keyspace/src/set.rs	if !ht::hashtable_add(table, owned as *mut c_void) {
+2	crates/keyspace/src/set.rs	let added = ht::hashtable_add(ht, owned as *mut c_void);
+1	crates/keyspace/src/set.rs	unsafe { ht::TableMut::mint(self.ht(), &mut self.w) }
+1	crates/keyspace/tests/ui/gated_seam_forge.rs	let _em = unsafe { encodings::hashtable::EntryMut::__mint_unchecked(e) };
+1	crates/keyspace/tests/ui/gated_seam_forge.rs	let _o = unsafe { encodings::entry::OwnedEntry::__from_raw(e) };
+1	crates/keyspace/tests/ui/gated_seam_forge.rs	let _tm = unsafe { encodings::hashtable::TableMut::__mint(ht) };
+1	crates/keyspace/tests/ui/handle_across_db_call.rs	let mut cm = unsafe { encodings::hashtable::chain_mut(&mut tm, 0, 0) };
+1	crates/keyspace/tests/ui/lifetime_forge.rs	unsafe { encodings::hashtable::TableMut::mint(ht, tok) };
+1	crates/keyspace/tests/ui/mint_forge.rs	// (path-resolved `clippy::disallowed_methods`, workspace clippy.toml): it is
+1	crates/keyspace/tests/ui/mint_forge.rs	// - `TableMut::mint`: direct call, alias call (`TM::mint`), `<Type>::` call,
+1	crates/keyspace/tests/ui/mint_forge.rs	let _cm = unsafe { encodings::hashtable::chain_mut(&mut tm, 0, 0) };
+1	crates/keyspace/tests/ui/mint_forge.rs	let f = encodings::hashtable::TableMut::mint;
+1	crates/keyspace/tests/ui/write_held.rs	let mut cm = unsafe { encodings::hashtable::chain_mut(&mut tm, 0, 0) };

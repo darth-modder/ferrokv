@@ -39,10 +39,21 @@
 //! what ADR-0010 will use later; this module does not implement ADR-0010 itself.
 #![allow(clippy::missing_safety_doc)]
 
+use crate::entry::OwnedEntry;
 use std::alloc::{self, Layout};
 use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+// Test-only pin for `Removed::release` (ADR-0010 (c) step 1a M3): counts
+// `release` calls on the current thread, so a delete that unlinks and frees
+// without `release` (bypassing the thing 1e hooks) is observable. Thread-local,
+// so tests running on neighbouring threads keep deterministic counts.
+#[cfg(test)]
+thread_local! {
+    static RELEASE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 // ---------------------------------------------------------------------------------------
 // Constants (hashtable.h / hashtable.c)
@@ -52,14 +63,18 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 pub const HASHTABLE_BUCKET_SIZE: usize = 64;
 /// Entries per bucket on 64-bit (`ENTRIES_PER_BUCKET`).
 pub const ENTRIES_PER_BUCKET: usize = 7;
-/// `HASHTABLE_SCAN_EMIT_REF` of hashtable.h.
-pub const HASHTABLE_SCAN_EMIT_REF: i32 = 1 << 0;
+/// `HASHTABLE_SCAN_EMIT_REF` of hashtable.h. Private in step 1a (ADR-0010 (c)
+/// §3.1(3)): only `emit_chain` may hand out slot addresses; nothing outside the
+/// funnel takes them, and downstream code cannot even name the flag.
+const HASHTABLE_SCAN_EMIT_REF: i32 = 1 << 0;
 // No C equivalent: skips `validateEntry` for this scan only, without touching
 // the table type. The random sampler needs unvalidated enumeration (expired
 // entries are filtered by the caller, like C's `hashTypeRandomElement` under
 // `hashTypeIgnoreTTL`); swapping the shared type instead would race a
-// concurrent snapshot reader that validates while iterating.
-pub const HASHTABLE_SCAN_SKIP_VALIDATION: i32 = 1 << 1;
+// concurrent snapshot reader that validates while iterating. Private in step
+// 1a (ADR-0010 (c) LOW): only `hashtable_scan_unvalidated` names it, through
+// the crate-internal `hashtable_scan_defrag`.
+const HASHTABLE_SCAN_SKIP_VALIDATION: i32 = 1 << 1;
 /// `HASHTABLE_ITER_SAFE` of hashtable.h.
 pub const HASHTABLE_ITER_SAFE: u8 = 1 << 0;
 /// `HASHTABLE_ITER_PREFETCH_VALUES` of hashtable.h.
@@ -348,8 +363,10 @@ fn random_size_t() -> usize {
 // ---------------------------------------------------------------------------------------
 
 /// Scan callback (`hashtableScanFunction`): `privdata`, then the entry (or, with
-/// [`HASHTABLE_SCAN_EMIT_REF`], a pointer to the entry's slot in the table).
-pub type ScanFn = fn(*mut c_void, *mut c_void);
+/// the private `HASHTABLE_SCAN_EMIT_REF`, a pointer to the entry's slot
+/// in the table). The entry is handed out read-only (`*const`): mutating through
+/// a scan hit needs a minted handle (step 1a read surface, ADR-0010 (c) §3.1(3)).
+pub type ScanFn = fn(*mut c_void, *const c_void);
 /// Defrag callback: return the new address, or null when nothing moved.
 pub type DefragFn = fn(*mut c_void) -> *mut c_void;
 
@@ -372,58 +389,557 @@ pub struct HashtableType {
     pub instant_rehashing: bool,
 }
 
-/// Port of the C `bucket`: bit 0 of `meta` is `chained`, bits 1-7 are the presence mask.
-/// When `chained`, `entries[6]` is the child `*mut Bucket`. Exactly 64 bytes.
-#[repr(C)]
-pub struct Bucket {
-    meta: u8,
-    hashes: [u8; ENTRIES_PER_BUCKET],
-    entries: [*mut c_void; ENTRIES_PER_BUCKET],
+// ---------------------------------------------------------------------------------------
+// Bucket privacy (ADR-0010 (c) §3.1(1), step 1a: behaviour-neutral funnel refactor)
+// ---------------------------------------------------------------------------------------
+//
+// `Bucket` lives in `mod bucket` with private fields. In step 1a every bucket write
+// goes through `BucketMut`, obtained from `ChainMut::root`, `BucketMut::child` or
+// `ChainMut::locate` (a release-mode walk that panics if the bucket is foreign),
+// and every child-block free lives in this module. Reads keep using the `pub(crate)`
+// accessors below. Behaviour is byte-identical: this step only funnels the paths
+// that step 1b's `touch` will hook.
+pub mod bucket {
+    use super::{
+        ENTRIES_PER_BUCKET, HASHTABLE_BUCKET_SIZE, Hashtable, ht_free, num_buckets, track,
+    };
+    use std::ffi::c_void;
+    use std::marker::PhantomData;
+
+    /// Port of the C `bucket`: bit 0 of `meta` is `chained`, bits 1-7 are the presence mask.
+    /// When `chained`, `entries[6]` is the child `*mut Bucket`. Exactly 64 bytes.
+    #[repr(C)]
+    pub struct Bucket {
+        meta: u8,
+        hashes: [u8; ENTRIES_PER_BUCKET],
+        entries: [*mut c_void; ENTRIES_PER_BUCKET],
+    }
+
+    const _: () = assert!(size_of::<Bucket>() == HASHTABLE_BUCKET_SIZE);
+    const _: () = assert!(align_of::<Bucket>() == 8);
+
+    impl Bucket {
+        pub(crate) fn chained(&self) -> bool {
+            self.meta & 1 == 1
+        }
+        pub(crate) fn presence(&self) -> u8 {
+            self.meta >> 1
+        }
+        pub(crate) fn set_chained(&mut self, c: bool) {
+            if c {
+                self.meta |= 1;
+            } else {
+                self.meta &= !1;
+            }
+        }
+        // port of valkey-9.1.2 hashtable.c:numBucketPositions
+        pub(crate) fn num_positions(&self) -> usize {
+            ENTRIES_PER_BUCKET - if self.chained() { 1 } else { 0 }
+        }
+        // port of valkey-9.1.2 hashtable.c:bucketIsFull
+        pub(crate) fn is_full(&self) -> bool {
+            self.presence() == ((1u16 << self.num_positions()) - 1) as u8
+        }
+        // port of valkey-9.1.2 hashtable.c:isPositionFilled
+        pub(crate) fn filled(&self, pos: usize) -> bool {
+            self.presence() & (1 << pos) != 0
+        }
+        pub(crate) fn set_filled(&mut self, pos: usize, on: bool) {
+            if on {
+                self.meta |= 1 << (pos + 1);
+            } else {
+                self.meta &= !(1 << (pos + 1));
+            }
+        }
+        // port of valkey-9.1.2 hashtable.c:getChildBucket
+        pub(crate) fn child(&self) -> *mut Bucket {
+            if self.chained() {
+                self.entries[ENTRIES_PER_BUCKET - 1] as *mut Bucket
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+        pub(crate) fn entry(&self, pos: usize) -> *mut c_void {
+            debug_assert!(pos < ENTRIES_PER_BUCKET);
+            self.entries[pos]
+        }
+        /// Mutable access to one entry slot. Internal exception (M6): only the
+        /// private scan-emit path (`emit_chain` under `HASHTABLE_SCAN_EMIT_REF`,
+        /// oracle scans only) takes slot addresses, and only as `*const` for
+        /// the emit callback. Every mutation goes through `BucketMut`. The CI
+        /// seam grep pins this line and its single use: any new `slot_mut`
+        /// caller fails CI until triaged.
+        pub(crate) fn slot_mut(&mut self, pos: usize) -> *mut *mut c_void {
+            debug_assert!(pos < ENTRIES_PER_BUCKET);
+            &mut self.entries[pos]
+        }
+        pub(crate) fn hash(&self, pos: usize) -> u8 {
+            debug_assert!(pos < ENTRIES_PER_BUCKET);
+            self.hashes[pos]
+        }
+    }
+
+    /// A minted write handle for one live bucket. The only way to mutate a bucket's
+    /// slots or links outside this module. Wraps a raw pointer with the mint's borrow
+    /// so a handle cannot outlive the `TableMut` it was minted from (ADR-0010 (c) H2).
+    pub struct BucketMut<'c> {
+        b: *mut Bucket,
+        marker: PhantomData<&'c mut Bucket>,
+    }
+
+    impl<'c> BucketMut<'c> {
+        /// View-internal mint for the funnelled write paths (rehash, insert, pop).
+        /// Step 1b hooks `touch` into the callers of this constructor.
+        ///
+        /// # Safety
+        /// `b` is a live bucket of a live table for the handle's lifetime.
+        #[inline]
+        pub(crate) unsafe fn raw(b: *mut Bucket) -> BucketMut<'c> {
+            debug_assert!(!b.is_null());
+            BucketMut {
+                b,
+                marker: PhantomData,
+            }
+        }
+
+        #[inline]
+        pub(crate) fn set_filled(&mut self, pos: usize, on: bool) {
+            // SAFETY: the handle's bucket is live (constructor contract).
+            unsafe { (*self.b).set_filled(pos, on) }
+        }
+
+        #[inline]
+        pub(crate) fn set_chained(&mut self, c: bool) {
+            // SAFETY: the handle's bucket is live (constructor contract).
+            unsafe { (*self.b).set_chained(c) }
+        }
+
+        #[inline]
+        pub(crate) fn set_entry(&mut self, pos: usize, entry: *mut c_void) {
+            // SAFETY: the handle's bucket is live (constructor contract).
+            unsafe {
+                debug_assert!(pos < ENTRIES_PER_BUCKET);
+                (*self.b).entries[pos] = entry;
+            }
+        }
+
+        #[inline]
+        pub(crate) fn set_hash(&mut self, pos: usize, h: u8) {
+            // SAFETY: the handle's bucket is live (constructor contract).
+            unsafe {
+                debug_assert!(pos < ENTRIES_PER_BUCKET);
+                (*self.b).hashes[pos] = h;
+            }
+        }
+
+        #[inline]
+        pub(crate) fn set_child(&mut self, child: *mut Bucket) {
+            // SAFETY: the handle's bucket is live (constructor contract).
+            unsafe {
+                (*self.b).entries[ENTRIES_PER_BUCKET - 1] = child as *mut c_void;
+            }
+        }
+
+        /// Clears the chained bit and every presence bit (port of the
+        /// `rehashStepFinalize` root reset: `setChained(false)` + `meta &= !0xFE`).
+        #[inline]
+        pub(crate) fn clear(&mut self) {
+            // SAFETY: the handle's bucket is live (constructor contract).
+            unsafe { (*self.b).meta = 0 }
+        }
+
+        /// The child bucket's write handle, or `None` when unchained.
+        #[inline]
+        pub fn child(&mut self) -> Option<BucketMut<'_>> {
+            // SAFETY: the handle's bucket is live (constructor contract); the child
+            // link of a chained bucket is a live bucket (table invariant).
+            unsafe {
+                let c = (*self.b).child();
+                if c.is_null() {
+                    None
+                } else {
+                    Some(BucketMut {
+                        b: c,
+                        marker: PhantomData,
+                    })
+                }
+            }
+        }
+
+        /// Frees a detached child bucket and debits the table. This is the only
+        /// child `ht_free` in the crate: every child-free site (§3.1(2)) routes here.
+        ///
+        /// # Safety
+        /// `b` is a detached (unlinked) child block of table `t`'s block, or — with
+        /// `table == None` — of a table being emptied whose counters are discarded
+        /// with it (`hashtable_empty`'s destructor loop, which resets afterwards).
+        pub(crate) unsafe fn free_child_block(
+            ht: *mut Hashtable,
+            b: *mut Bucket,
+            table: Option<usize>,
+        ) {
+            // SAFETY: by the contract; mirrors the inlined frees this replaces.
+            unsafe {
+                ht_free(b as *mut u8, size_of::<Bucket>());
+                track(ht, -(size_of::<Bucket>() as isize));
+                if let Some(t) = table {
+                    (*ht).child_buckets[t] -= 1;
+                }
+            }
+        }
+    }
+
+    /// A minted write handle for one bucket chain: the table, the chain-head root
+    /// bucket and the slot of interest. Minted from `&mut TableMut` (public
+    /// [`super::chain_mut`]) or, for the table-owned rehash/insert/pop paths, from the
+    /// crate-internal [`ChainMut::raw`]. Step 1b hooks `touch` into both.
+    ///
+    /// Step-1a shells: the table/head/root/pos witnesses are not read yet (step 1b's
+    /// `touch` takes them); the accessors below are its seam.
+    #[allow(dead_code)]
+    pub struct ChainMut<'t> {
+        ht: *mut Hashtable,
+        table: usize,
+        head: *mut Bucket,
+        /// Index of the head root bucket in table `table` (`touch`'s slot).
+        root: usize,
+        pos: usize,
+        marker: PhantomData<&'t ()>,
+    }
+
+    impl<'t> ChainMut<'t> {
+        /// View-internal mint for the funnelled write paths.
+        ///
+        /// # Safety
+        /// `ht` is live, `head` is the live root bucket `tables[table].add(root)`,
+        /// and `pos` is a slot of this chain. The handle must not outlive the
+        /// mutation it guards.
+        #[inline]
+        pub(crate) unsafe fn raw(
+            ht: *mut Hashtable,
+            table: usize,
+            head: *mut Bucket,
+            root: usize,
+            pos: usize,
+        ) -> ChainMut<'t> {
+            debug_assert!(!ht.is_null() && !head.is_null());
+            ChainMut {
+                ht,
+                table,
+                head,
+                root,
+                pos,
+                marker: PhantomData,
+            }
+        }
+
+        /// The chain-head root bucket as a write handle.
+        #[inline]
+        pub fn root(&mut self) -> BucketMut<'_> {
+            // SAFETY: the head is a live root bucket (constructor contract).
+            unsafe { BucketMut::raw(self.head) }
+        }
+
+        /// Walks the chain from the head and returns the write handle for `ptr`.
+        /// Panics if the bucket is foreign to this chain (a release-mode walk).
+        ///
+        /// Step-1a shells: the table/head/root/pos witnesses above are not read
+        /// anywhere yet; step 1b's `touch` takes them through these seams.
+        #[inline]
+        pub fn locate(&mut self, ptr: *const Bucket) -> BucketMut<'_> {
+            // SAFETY: the head is live and every child link is live (table invariant).
+            unsafe {
+                let mut b = self.head;
+                while !b.is_null() {
+                    if std::ptr::eq(b, ptr) {
+                        return BucketMut::raw(b);
+                    }
+                    b = (*b).child();
+                }
+            }
+            panic!("ChainMut::locate: bucket is foreign to this chain");
+        }
+    }
+
+    /// Frees a table's whole root block and debits the table. Step-1a pass-through:
+    /// it frees directly; step 1b runs `retire` first for marked tables (§3.1(2)).
+    ///
+    /// # Safety
+    /// Table `t`'s block is live and is not referenced afterwards (the caller resets
+    /// or swaps the table, as `hashtable_empty` and `rehashing_completed` do).
+    pub(crate) unsafe fn free_root_block(ht: *mut Hashtable, t: usize) {
+        // SAFETY: by the contract; mirrors the inlined frees this replaces.
+        unsafe {
+            if !(*ht).tables[t].is_null() {
+                let n = num_buckets((*ht).bucket_exp[t]);
+                ht_free((*ht).tables[t] as *mut u8, n * size_of::<Bucket>());
+                track(ht, -((size_of::<Bucket>() * n) as isize));
+            }
+        }
+    }
 }
 
-const _: () = assert!(size_of::<Bucket>() == HASHTABLE_BUCKET_SIZE);
-const _: () = assert!(align_of::<Bucket>() == 8);
+pub use bucket::{Bucket, BucketMut, ChainMut};
 
-impl Bucket {
-    fn chained(&self) -> bool {
-        self.meta & 1 == 1
-    }
-    fn presence(&self) -> u8 {
-        self.meta >> 1
-    }
-    fn set_chained(&mut self, c: bool) {
-        if c {
-            self.meta |= 1;
-        } else {
-            self.meta &= !1;
+// ---------------------------------------------------------------------------------------
+// Funnel witnesses (ADR-0010 (c) §3.2, step 1a: behaviour-neutral)
+// ---------------------------------------------------------------------------------------
+//
+// `TableMut` is the write witness: minting any write handle needs `&mut TableMut`,
+// and only `HashWrite::table` / `SetWrite::table` (keyspace) can make one. Every
+// handle carries the mint's borrow, so a handle cannot outlive the write handle it
+// came from, and no `Db` call (which needs `&mut Db`) can run while one is live
+// (I14, enforced by borrowck; step 1b adds the `touch` behaviour behind mints).
+// These types are shells with no snapshot behaviour yet: step 1a only funnels.
+
+/// Write access to one table. Obtainable in production only via
+/// `HashWrite::table` / `SetWrite::table`: the constructor takes any `&mut T`
+/// witness, so the borrow checker alone cannot stop a downstream
+/// `mint(ht, &mut ())` forgery — the crate boundary is clippy-enforced
+/// instead (path-resolved `disallowed_methods` in the workspace clippy.toml,
+/// which renames and qualified paths cannot evade). The clippy RED
+/// `crates/keyspace/tests/ui/mint_forge.rs` pins the denial, and
+/// `scripts/ci-1a.sh` (run by `scripts/check.sh` and CI) pins the ban list,
+/// every sanctioned `allow`, and the RED itself.
+pub struct TableMut<'t> {
+    ht: *mut Hashtable,
+    marker: PhantomData<&'t ()>,
+}
+
+impl<'t> TableMut<'t> {
+    /// Sanctioned mint for `HashWrite::table` / `SetWrite::table` (ADR-0010 (c)
+    /// §3.2 H2). The returned witness borrows the caller's write handle through
+    /// `_witness`, so its lifetime — and therefore the lifetime of every
+    /// `ChainMut` / `EntryMut` minted from it — is bound to that borrow: a
+    /// `TableMut<'static>` cannot be forged from a bare pointer.
+    ///
+    /// Enforcement: inside `encodings` the funnel is compiler-enforced
+    /// (private fields, `pub(crate)` constructors); at the crate boundary it
+    /// is clippy-enforced (path-resolved `disallowed_methods` in the
+    /// workspace clippy.toml, so renames and qualified paths are still
+    /// denied). The only sanctioned callers are `HashWrite::table` /
+    /// `SetWrite::table`, pinned in scripts/ci-1a-seams.allowlist; the
+    /// clippy RED `crates/keyspace/tests/ui/mint_forge.rs` pins that
+    /// `mint(ht, &mut ())` + `chain_mut` from downstream fails clippy.
+    ///
+    /// # Safety
+    /// `ht` is a live table the caller's write handle owns for the call (keyspace
+    /// write-handle contract). The returned witness must not outlive that ownership.
+    #[inline]
+    pub unsafe fn mint<'a, T: ?Sized>(ht: *mut Hashtable, _witness: &'a mut T) -> TableMut<'a> {
+        debug_assert!(!ht.is_null());
+        TableMut {
+            ht,
+            marker: PhantomData,
         }
     }
-    // port of valkey-9.1.2 hashtable.c:numBucketPositions
-    fn num_positions(&self) -> usize {
-        ENTRIES_PER_BUCKET - if self.chained() { 1 } else { 0 }
-    }
-    // port of valkey-9.1.2 hashtable.c:bucketIsFull
-    fn is_full(&self) -> bool {
-        self.presence() == ((1u16 << self.num_positions()) - 1) as u8
-    }
-    // port of valkey-9.1.2 hashtable.c:isPositionFilled
-    fn filled(&self, pos: usize) -> bool {
-        self.presence() & (1 << pos) != 0
-    }
-    fn set_filled(&mut self, pos: usize, on: bool) {
-        if on {
-            self.meta |= 1 << (pos + 1);
-        } else {
-            self.meta &= !(1 << (pos + 1));
+
+    /// Test-oracle seam: mint a witness from a bare table pointer with an
+    /// unconstrained lifetime. Available only under `cfg(test)` (the encodings
+    /// unit tests) or the `oracle-seams` cargo feature (the differential
+    /// oracle, which drives raw tables without a keyspace write handle).
+    /// Production code mints through `HashWrite::table` / `SetWrite::table`;
+    /// the `scripts/ci-1a.sh` seam grep (run by `scripts/check.sh` and CI)
+    /// pins every use, the workspace clippy.toml
+    /// `disallowed_methods` ban denies it outside the sanctioned test/oracle
+    /// sites, and the UI REDs pin that downstream crates cannot name a
+    /// forging path.
+    ///
+    /// # Safety
+    /// `ht` is a live table the caller owns for writing for the handle's lifetime.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "oracle-seams"))]
+    pub unsafe fn __mint(ht: *mut Hashtable) -> TableMut<'t> {
+        debug_assert!(!ht.is_null());
+        TableMut {
+            ht,
+            marker: PhantomData,
         }
     }
-    // port of valkey-9.1.2 hashtable.c:getChildBucket
-    fn child(&self) -> *mut Bucket {
-        if self.chained() {
-            self.entries[ENTRIES_PER_BUCKET - 1] as *mut Bucket
-        } else {
-            ptr::null_mut()
+
+    #[inline]
+    pub(crate) fn ht(&self) -> *mut Hashtable {
+        self.ht
+    }
+}
+
+/// Write intent of a probe (ADR-0010 (c) §3.3-3.4). Deletes are not an intent:
+/// they go through [`hashtable_pop`] plus [`Removed::release`]; step 1b's
+/// `touch` steals `Replace` targets and `pop` unlinks. Whether to add an
+/// `Intent::Delete` variant is settled in 1b.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intent {
+    /// Read-only probe: a hit yields `Target::Present` (`*const`, no mint).
+    Probe,
+    /// Read-modify-write: a hit yields `Target::PresentMut` (`EntryMut`).
+    Replace,
+}
+
+/// Outcome of [`hashtable_find_position_for_insert`]: either a vacant insert
+/// position (owned data; the `&mut TableMut` borrow ends with the call) or the
+/// existing entry, read-only for `Intent::Probe` and as an [`EntryMut`] for
+/// `Intent::Replace`.
+pub enum Target<'t> {
+    Vacant(HashtablePosition),
+    Present(*const c_void),
+    PresentMut(EntryMut<'t>),
+}
+
+/// A minted handle for one table-resident entry. The only input to the entry
+/// mutators (`entry_update`, `entry_update_as_string_ref`, `entry_set_expiry`,
+/// commit 4). `hashtable_replace_reallocated_entry` takes the rebuilt
+/// [`OwnedEntry`] plus the old entry's identity pointer instead; its capture
+/// lives at this handle's mint (a 1b `touch` at replace time is forbidden).
+///
+/// Step-1a shells: `table`/`root` name the hit chain's slot for step 1b's
+/// `touch(ht, table, root, target)`; nothing reads them yet. A handle minted
+/// without a table (detached test entries) carries `usize::MAX` in both,
+/// which 1b skips.
+pub struct EntryMut<'t> {
+    entry: *mut c_void,
+    table: usize,
+    root: usize,
+    marker: PhantomData<&'t ()>,
+}
+
+impl<'t> EntryMut<'t> {
+    /// Hit mint for the `Replace` / `find_mut` probe paths: carries the hit
+    /// chain's `(table, root)` so step 1b can call `touch` from here. The
+    /// caller additionally mints a [`ChainMut`] seam at the hit. Detached
+    /// test entries pass `usize::MAX` for both (no table; 1b skips them).
+    ///
+    /// # Safety
+    /// `entry` is the live table-resident entry at slot `pos` of the chain
+    /// rooted at `tables[table].add(root)` (the `find_bucket` hit contract),
+    /// for the handle's lifetime; detached test entries are live detached
+    /// allocations owned by the caller.
+    pub(crate) unsafe fn mint_at(entry: *mut c_void, table: usize, root: usize) -> EntryMut<'t> {
+        debug_assert!(!entry.is_null());
+        EntryMut {
+            entry,
+            table,
+            root,
+            marker: PhantomData,
         }
+    }
+
+    /// The hit chain's table and root-bucket index (`usize::MAX` when minted
+    /// detached). Step 1b's `touch` slot.
+    pub(crate) fn chain_slot(&self) -> (usize, usize) {
+        (self.table, self.root)
+    }
+
+    /// Test-oracle seam: mint a handle for a detached entry without a table.
+    /// Production code mints through `TableMut` probes; the UI test
+    /// `handle_from_raw_ptr` pins that this is the only raw-pointer path.
+    /// Available only under `cfg(test)` or the `oracle-seams` cargo feature.
+    /// Carries the detached sentinel (`usize::MAX`: no table; 1b skips it).
+    ///
+    /// # Safety
+    /// `entry` is a live entry owned by the caller for the handle's lifetime.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "oracle-seams"))]
+    pub unsafe fn __mint_unchecked(entry: *mut c_void) -> EntryMut<'t> {
+        debug_assert!(!entry.is_null());
+        EntryMut {
+            entry,
+            table: usize::MAX,
+            root: usize::MAX,
+            marker: PhantomData,
+        }
+    }
+
+    /// The entry, read-only.
+    #[inline]
+    pub fn as_ptr(&self) -> *const c_void {
+        self.entry as *const c_void
+    }
+
+    /// Consumes the handle back into the raw entry pointer, for the entry
+    /// mutators (which free the old entry on their rebuild path).
+    #[inline]
+    pub(crate) fn into_raw(self) -> *mut c_void {
+        self.entry
+    }
+}
+
+/// A table-resident entry unlinked by [`hashtable_pop`], awaiting its fate. The
+/// only way to resolve it is [`Removed::release`] — which runs the type's entry
+/// destructor (step 1e's `Stealing` resolution and clone-steal plug in here) —
+/// or `Drop`, which releases an unconsumed handle the same way. A delete that
+/// bypasses `release` therefore leaks rather than frees, and the RED test
+/// `delete_bypasses_release` pins the destructor count.
+pub struct Removed<'t> {
+    ht: *mut Hashtable,
+    ptr: Option<*mut c_void>,
+    marker: PhantomData<&'t ()>,
+}
+
+impl<'t> Removed<'t> {
+    /// The unlinked entry, read-only (for usage accounting before `release`).
+    #[inline]
+    pub fn as_ptr(&self) -> *const c_void {
+        self.ptr.unwrap_or(ptr::null_mut()) as *const c_void
+    }
+
+    /// Runs the entry to its fate: step 1a calls the type's entry destructor.
+    /// Consumes the handle; `Drop` covers the unconsumed path identically.
+    pub fn release(mut self) {
+        // Test-only pin (ADR-0010 (c) step 1a M3): a delete that unlinks and
+        // frees without `release` (the thing 1e hooks) must be observable.
+        // Thread-local, so concurrent tests keep deterministic counts.
+        #[cfg(test)]
+        RELEASE_COUNT.with(|c| c.set(c.get() + 1));
+        if let Some(p) = self.ptr.take() {
+            // `p` was unlinked by `pop` from a live table of this type; the
+            // destructor contract is the vtable's.
+            free_entry(self.ht, p);
+        }
+    }
+}
+
+impl Drop for Removed<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.ptr.take() {
+            // As in `release`: an unconsumed handle frees on drop so a missed
+            // `release` cannot leak the entry silently.
+            free_entry(self.ht, p);
+        }
+    }
+}
+
+/// A stolen huge entry (ADR-0010 (c) §3.4, step 1e). Step-1a shell with no
+/// behaviour yet: only the `!Send` bound is pinned here (by the UI test
+/// `stealing_send`), so a stolen allocation can never cross threads except
+/// through the 1e `EntryBox` handoff. Resolution (`replace_with`,
+/// `into_removed`, unconsumed-drop copies) lands with step 1e.
+#[allow(dead_code)]
+pub struct Stealing<'t> {
+    ptr: *mut c_void,
+    marker: PhantomData<(&'t (), std::rc::Rc<()>)>,
+}
+
+/// Mints a [`ChainMut`] for the chain rooted at `root` of table `table`.
+/// Clippy-enforced at the crate boundary like [`TableMut::mint`] (workspace
+/// clippy.toml H1 ban): downstream code mints chains only from a funnelled
+/// `TableMut`, never from a bare pointer.
+///
+/// # Safety
+/// `tm` witnesses a live table, and `table`/`root` address one of its live root
+/// buckets. Step 1b calls `view::touch` here when the table is marked.
+#[inline]
+pub unsafe fn chain_mut<'a, 'b>(
+    tm: &'a mut TableMut<'b>,
+    table: usize,
+    root: usize,
+) -> ChainMut<'a> {
+    let ht = tm.ht();
+    // SAFETY: by the contract; the head is the live root bucket (table invariant:
+    // a non-empty table always has a live block).
+    unsafe {
+        debug_assert!(table < 2 && !(*ht).tables[table].is_null());
+        let head = (*ht).tables[table].add(root);
+        ChainMut::raw(ht, table, head, root, 0)
     }
 }
 
@@ -445,6 +961,10 @@ pub struct Hashtable {
     safe_iterators: *mut Iter,
 }
 
+// G13 memory gate (ADR-0010 (c) step 1a): the header stays 80 B. The 1b marker
+// rework (`pause_compaction: i16` -> `i8` + `view: u8`) must preserve this.
+const _: () = assert!(size_of::<Hashtable>() == 80);
+
 struct Iter {
     hashtable: *mut Hashtable,
     bucket: *mut Bucket,
@@ -465,12 +985,22 @@ pub struct HashtableIterator {
 
 const _: () = assert!(size_of::<HashtableIterator>() <= 48);
 
-/// Opaque insert position (`hashtablePosition`: 2×u64).
+/// Opaque insert position: the vacant bucket, the slot within it, the table,
+/// and the chain-head root-bucket index of that table (step 1b's `touch`
+/// slot for the destination chain; ADR-0010 (c) §3.3).
 #[derive(Default)]
 pub struct HashtablePosition {
     bucket: *mut Bucket,
     pos_in_bucket: u16,
     table_index: u16,
+    root_idx: usize,
+}
+
+impl HashtablePosition {
+    /// The destination chain's table and root-bucket index. Step 1b's `touch` slot.
+    pub(crate) fn chain_slot(&self) -> (usize, usize) {
+        (self.table_index as usize, self.root_idx)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -802,9 +1332,7 @@ fn rehashing_completed(ht: *mut Hashtable) {
             f(ht);
         }
         if !(*ht).tables[0].is_null() {
-            let n = num_buckets((*ht).bucket_exp[0]);
-            ht_free((*ht).tables[0] as *mut u8, n * size_of::<Bucket>());
-            track(ht, -((size_of::<Bucket>() * n) as isize));
+            bucket::free_root_block(ht, 0);
         }
     }
     swap_tables(ht);
@@ -827,7 +1355,7 @@ fn check_candidate(
 ) -> bool {
     // SAFETY: `b` points at a live bucket whose slot `pos` is filled (caller contract).
     unsafe {
-        let entry = (*b).entries[pos];
+        let entry = (*b).entry(pos);
         let elem_key = entry_get_key(ht, entry);
         if compare_keys(ht, key, elem_key) == 0 {
             if !validate_if_needed(ht, entry) {
@@ -859,7 +1387,7 @@ fn find_key_in_bucket(
         let n = (*b).num_positions();
         for pos in 0..n {
             if (*b).filled(pos)
-                && (*b).hashes[pos] == h2
+                && (*b).hash(pos) == h2
                 && check_candidate(ht, b, pos, key, table, pos_out, table_out.as_deref_mut())
             {
                 return true;
@@ -918,10 +1446,11 @@ fn move_entry(to: *mut Bucket, pos_to: usize, from: *mut Bucket, pos_from: usize
     unsafe {
         debug_assert!(!(*to).filled(pos_to));
         debug_assert!((*from).filled(pos_from));
-        (*to).entries[pos_to] = (*from).entries[pos_from];
-        (*to).hashes[pos_to] = (*from).hashes[pos_from];
-        (*to).set_filled(pos_to, true);
-        (*from).set_filled(pos_from, false);
+        let mut dst = BucketMut::raw(to);
+        dst.set_entry(pos_to, (*from).entry(pos_from));
+        dst.set_hash(pos_to, (*from).hash(pos_from));
+        dst.set_filled(pos_to, true);
+        BucketMut::raw(from).set_filled(pos_from, false);
     }
 }
 
@@ -938,8 +1467,9 @@ fn bucket_convert_to_chained(ht: *mut Hashtable, b: *mut Bucket) {
         }
         track(ht, size_of::<Bucket>() as isize);
         move_entry(child, 0, b, ENTRIES_PER_BUCKET - 1);
-        (*b).set_chained(true);
-        (*b).entries[ENTRIES_PER_BUCKET - 1] = child as *mut c_void;
+        let mut head = BucketMut::raw(b);
+        head.set_chained(true);
+        head.set_child(child);
     }
 }
 
@@ -948,7 +1478,7 @@ fn bucket_convert_to_unchained(b: *mut Bucket) {
     // SAFETY: `b` is a live chained bucket with an empty last slot (caller contract).
     unsafe {
         debug_assert!((*b).chained());
-        (*b).set_chained(false);
+        BucketMut::raw(b).set_chained(false);
         debug_assert!(!(*b).filled(ENTRIES_PER_BUCKET - 1));
     }
 }
@@ -970,9 +1500,7 @@ fn prune_last_bucket(
             let pos = (*last).presence().trailing_zeros() as usize;
             move_entry(before_last, ENTRIES_PER_BUCKET - 1, last, pos);
         }
-        ht_free(last as *mut u8, size_of::<Bucket>());
-        track(ht, -(size_of::<Bucket>() as isize));
-        (*ht).child_buckets[table_index] -= 1;
+        BucketMut::free_child_block(ht, last, Some(table_index));
     }
 }
 
@@ -1006,10 +1534,9 @@ fn compact_bucket_chain(ht: *mut Hashtable, bucket_index: usize, table_index: us
         while (*b).chained() {
             let next = (*b).child();
             if (*next).chained() && (*next).presence() == 0 {
-                (*b).entries[ENTRIES_PER_BUCKET - 1] = (*next).child() as *mut c_void;
-                ht_free(next as *mut u8, size_of::<Bucket>());
-                track(ht, -(size_of::<Bucket>() as isize));
-                (*ht).child_buckets[table_index] -= 1;
+                let mut head = BucketMut::raw(b);
+                head.set_child((*next).child());
+                BucketMut::free_child_block(ht, next, Some(table_index));
                 continue;
             }
             if !(*next).chained()
@@ -1041,6 +1568,7 @@ fn find_bucket_for_insert(
     hash: u64,
     pos_out: &mut usize,
     table_out: Option<&mut usize>,
+    root_out: Option<&mut usize>,
 ) -> *mut Bucket {
     // SAFETY: target table block is live (caller contract: insert paths only run with a
     // live table; `resize` allocates table 1 before any insert into it).
@@ -1050,6 +1578,10 @@ fn find_bucket_for_insert(
         let mask = exp_to_mask((*ht).bucket_exp[table]);
         let idx = hash & (mask as u64);
         let mut b = (*ht).tables[table].add(idx as usize);
+        // 1b seam: the chain is minted BEFORE the convert-to-chained below (and
+        // before the store), so a 1b `touch` here captures the attach pre-image
+        // rather than the post-conversion chain.
+        let _chain = ChainMut::raw(ht, table, b, idx as usize, 0);
         while (*b).is_full() {
             if !(*b).chained() {
                 bucket_convert_to_chained(ht, b);
@@ -1067,6 +1599,9 @@ fn find_bucket_for_insert(
         if let Some(t) = table_out {
             *t = table;
         }
+        if let Some(r) = root_out {
+            *r = idx as usize;
+        }
         b
     }
 }
@@ -1074,12 +1609,16 @@ fn find_bucket_for_insert(
 // port of valkey-9.1.2 hashtable.c:rehashEntry
 fn rehash_entry(ht: *mut Hashtable, entry: *mut c_void, hash: u64, h2: u8) {
     let mut pos = 0usize;
-    let dst = find_bucket_for_insert(ht, hash, &mut pos, None);
+    let dst = find_bucket_for_insert(ht, hash, &mut pos, None, None);
     // SAFETY: `dst` slot `pos` is empty (find_bucket_for_insert contract).
+    // No mint here: the destination chain was already minted as the ephemeral
+    // `_chain` inside `find_bucket_for_insert` (step 1b hooks `touch` there,
+    // not at this store); this only writes through `BucketMut`.
     unsafe {
-        (*dst).entries[pos] = entry;
-        (*dst).hashes[pos] = h2;
-        (*dst).set_filled(pos, true);
+        let mut slot = BucketMut::raw(dst);
+        slot.set_entry(pos, entry);
+        slot.set_hash(pos, h2);
+        slot.set_filled(pos, true);
         (*ht).used[0] -= 1;
         (*ht).used[1] += 1;
     }
@@ -1096,14 +1635,13 @@ fn rehash_step_finalize(ht: *mut Hashtable) {
         let mut b = (*(*ht).tables[0].add(idx)).child();
         while !b.is_null() {
             let next = (*b).child();
-            ht_free(b as *mut u8, size_of::<Bucket>());
-            track(ht, -(size_of::<Bucket>() as isize));
-            (*ht).child_buckets[0] -= 1;
+            BucketMut::free_child_block(ht, b, Some(0));
             b = next;
         }
         let top = (*ht).tables[0].add(idx);
-        (*top).set_chained(false);
-        (*top).meta &= !0xFE;
+        // port of valkey-9.1.2 hashtable.c:rehashStepFinalize (the root reset:
+        // `setChained(false)` then `meta &= !0xFE`, i.e. every bit cleared).
+        BucketMut::raw(top).clear();
         (*ht).rehash_idx += 1;
         dismiss_rehashed_buckets_if_needed(ht);
         if (*ht).used[0] == 0 && (*ht).child_buckets[0] == 0 {
@@ -1121,6 +1659,11 @@ fn rehash_step_expand(ht: *mut Hashtable) {
     // SAFETY: table 0 block live and `rehash_idx` valid (caller contract).
     unsafe {
         let mut b = (*ht).tables[0].add((*ht).rehash_idx as usize);
+        // 1b seam: mint the source chain before reading or moving any entry, so
+        // a 1b `touch` here captures the attach pre-image. The destination
+        // chain is minted inside `find_bucket_for_insert` (called from
+        // `rehash_entry`), not at the destination store.
+        let _src = ChainMut::raw(ht, 0, b, (*ht).rehash_idx as usize, 0);
         while !b.is_null() {
             // fetchEntriesForExpand: up to 4 buckets of entries.
             let mut size = 0usize;
@@ -1129,7 +1672,7 @@ fn rehash_step_expand(ht: *mut Hashtable) {
                 let n = (*b).num_positions();
                 for pos in 0..n {
                     if (*b).filled(pos) {
-                        entry_buf[size] = (*b).entries[pos];
+                        entry_buf[size] = (*b).entry(pos);
                         size += 1;
                     }
                 }
@@ -1159,8 +1702,8 @@ fn rehash_bucket_shrink(ht: *mut Hashtable, b: *mut Bucket) {
             if !(*b).filled(pos) {
                 continue;
             }
-            let entry = (*b).entries[pos];
-            let h2 = (*b).hashes[pos];
+            let entry = (*b).entry(pos);
+            let h2 = (*b).hash(pos);
             // When shrinking, the new index is a subset of the old index bits, so the
             // old top-level index itself serves as the hash (hashtable.c:673-675).
             let hash = (*ht).rehash_idx as u64;
@@ -1190,6 +1733,12 @@ fn rehash_step_shrink(ht: *mut Hashtable) {
             }
         }
         let idx = (*ht).rehash_idx as usize;
+        // 1b seam: mint the source chain AFTER the empty-visit loop, on the
+        // actual moved root — minting before the loop would name an empty
+        // (possibly already finalized) bucket while the real source is never
+        // minted. The destination chain is minted inside `find_bucket_for_insert`
+        // (called from `rehash_entry`), not at the destination store.
+        let _src = ChainMut::raw(ht, 0, (*ht).tables[0].add(idx), idx, 0);
         let mut b = (*ht).tables[0].add(idx);
         while !b.is_null() {
             let next = (*b).child();
@@ -1373,12 +1922,18 @@ fn insert(ht: *mut Hashtable, hash: u64, entry: *mut c_void) {
     rehash_step_on_write_if_needed(ht);
     let mut pos = 0usize;
     let mut table = 0usize;
-    let b = find_bucket_for_insert(ht, hash, &mut pos, Some(&mut table));
+    let mut root = 0usize;
+    let b = find_bucket_for_insert(ht, hash, &mut pos, Some(&mut table), Some(&mut root));
     // SAFETY: slot `pos` is empty (find_bucket_for_insert contract).
+    // Store mint: step 1b hooks `touch` here (covers the M4 `hashtable_add`
+    // exception path too: the destination chain is minted even though the
+    // entry point takes a bare `ht`).
     unsafe {
-        (*b).entries[pos] = entry;
-        (*b).set_filled(pos, true);
-        (*b).hashes[pos] = high_bits(hash);
+        let _chain = ChainMut::raw(ht, table, (*ht).tables[table].add(root), root, pos);
+        let mut slot = BucketMut::raw(b);
+        slot.set_entry(pos, entry);
+        slot.set_filled(pos, true);
+        slot.set_hash(pos, high_bits(hash));
         (*ht).used[table] += 1;
     }
 }
@@ -1448,11 +2003,7 @@ pub unsafe fn hashtable_empty(ht: *mut Hashtable, callback: Option<fn(*mut Hasht
                 continue;
             }
             if (*ht).used[t] == 0 && (*ht).child_buckets[t] == 0 {
-                if !(*ht).tables[t].is_null() {
-                    let n = num_buckets((*ht).bucket_exp[t]);
-                    ht_free((*ht).tables[t] as *mut u8, n * size_of::<Bucket>());
-                    track(ht, -((size_of::<Bucket>() * n) as isize));
-                }
+                bucket::free_root_block(ht, t);
                 reset_table(ht, t);
                 continue;
             }
@@ -1473,12 +2024,11 @@ pub unsafe fn hashtable_empty(ht: *mut Hashtable, callback: Option<fn(*mut Hasht
                     let npos = (*b).num_positions();
                     for pos in 0..npos {
                         if (*b).filled(pos) {
-                            free_entry(ht, (*b).entries[pos]);
+                            free_entry(ht, (*b).entry(pos));
                         }
                     }
                     if b != top {
-                        ht_free(b as *mut u8, size_of::<Bucket>());
-                        track(ht, -(size_of::<Bucket>() as isize));
+                        BucketMut::free_child_block(ht, b, None);
                     }
                     if next.is_null() {
                         break;
@@ -1486,8 +2036,7 @@ pub unsafe fn hashtable_empty(ht: *mut Hashtable, callback: Option<fn(*mut Hasht
                     b = next;
                 }
             }
-            ht_free((*ht).tables[t] as *mut u8, n * size_of::<Bucket>());
-            track(ht, -((size_of::<Bucket>() * n) as isize));
+            bucket::free_root_block(ht, t);
             reset_table(ht, t);
         }
     }
@@ -1748,6 +2297,11 @@ pub unsafe fn hashtable_rightsize_if_needed(ht: *mut Hashtable) -> bool {
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableDefragTables
+//
+// 1b attach discipline (ADR-0010 (c) step 1a F7): this rewrites table blocks
+// with no minted [`ChainMut`] seam, so 1b's `touch` cannot see the move. Step
+// 1b must therefore REFUSE a marked (attached/pinned) table here — return its
+// blocks unmoved — and the seam grep pins this site until then.
 pub unsafe fn hashtable_defrag_tables(ht: *mut Hashtable, defrag: DefragFn) -> *mut Hashtable {
     // SAFETY: `ht` and table blocks are live (caller contract); `defrag` returns null or
     // an equivalent live block.
@@ -1775,10 +2329,13 @@ pub unsafe fn dismiss_hashtable(_ht: *mut Hashtable) {}
 // ---------------------------------------------------------------------------------------
 
 // port of valkey-9.1.2 hashtable.c:hashtableFind
+//
+// Read surface (ADR-0010 (c) §3.1(3)): the hit is handed out as `*const`, so a
+// read cannot be mistaken for a write handle. Mutating needs `EntryMut`.
 pub unsafe fn hashtable_find(
     ht: *mut Hashtable,
     key: *const c_void,
-    found: Option<&mut *mut c_void>,
+    found: Option<&mut *const c_void>,
 ) -> bool {
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe {
@@ -1791,7 +2348,7 @@ pub unsafe fn hashtable_find(
         if !b.is_null() {
             if let Some(f) = found {
                 // SAFETY: `b` slot `pos` holds the found entry (find_bucket contract).
-                *f = (*b).entries[pos];
+                *f = (*b).entry(pos) as *const c_void;
             }
             return true;
         }
@@ -1799,37 +2356,41 @@ pub unsafe fn hashtable_find(
     }
 }
 
-// port of valkey-9.1.2 hashtable.c:hashtableFindRef
-pub unsafe fn hashtable_find_ref(ht: *mut Hashtable, key: *const c_void) -> *mut *mut c_void {
-    // SAFETY: pointer arguments satisfy the shared contract in the module docs.
-    unsafe {
-        if hashtable_size(ht) == 0 {
-            return ptr::null_mut();
-        }
-        let hash = hash_key(ht, key);
-        let mut pos = 0usize;
-        let b = find_bucket(ht, hash, key, &mut pos, None);
-        if b.is_null() {
-            ptr::null_mut()
-        } else {
-            // SAFETY: `b` slot `pos` is the entry slot (find_bucket contract). The pointer is
-            // invalidated by future rehashing (same caveat as C).
-            &mut (*b).entries[pos]
-        }
-    }
-}
+// REMOVED in step 1a (ADR-0010 (c) §3.3, Appendix B): `hashtableFindRef` handed
+// out a live slot address with no mint, so a write through it bypassed the
+// funnel. Reads use `hashtable_find` (`*const`); writes mint through `TableMut`.
 
 // port of valkey-9.1.2 hashtable.c:hashtableAdd
+//
+// Funnel exception (ADR-0010 (c) §3.3 M4): this takes a bare `ht`, with no
+// `TableMut` witness. It may only be called on unattached tables (view == 0):
+// fresh builder tables owned by a conversion or loader (installed only after
+// the build), or tables installed-fresh under the exclusive write handle
+// during command execution. Snapshot attach runs only at snapshot start,
+// outside command execution, and usage tracking starts at `ObjWrite::drop`
+// (`note()`), so a conversion/loader table cannot be under an installed view
+// here. This is a protocol invariant, not a type one — making it structural
+// (a fresh-table token) is 1b attach work — but it is not a capture bypass:
+// `insert` mints the destination [`ChainMut`] before storing, so step 1b's
+// `touch` there covers this path. The CI seam grep pins every call site: a
+// new one fails CI until triaged as unattached-only. Sanctioned delegation
+// below (workspace clippy.toml M4 ban).
+#[allow(clippy::disallowed_methods)]
 pub unsafe fn hashtable_add(ht: *mut Hashtable, entry: *mut c_void) -> bool {
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe { hashtable_add_or_find(ht, entry, None) }
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableAddOrFind
+//
+// Funnel exception (ADR-0010 (c) §3.3 M4): like `hashtable_add`, only for
+// unattached tables (view == 0; same CI pin). The existing-entry out-param is
+// `*const`: a hit is read-only; mutation needs an `EntryMut` from a `TableMut`
+// probe.
 pub unsafe fn hashtable_add_or_find(
     ht: *mut Hashtable,
     entry: *mut c_void,
-    existing: Option<&mut *mut c_void>,
+    existing: Option<&mut *const c_void>,
 ) -> bool {
     let key = entry_get_key(ht, entry);
     let hash = hash_key(ht, key);
@@ -1838,7 +2399,7 @@ pub unsafe fn hashtable_add_or_find(
     if !b.is_null() {
         if let Some(e) = existing {
             // SAFETY: `b` slot `pos` holds the existing entry (find_bucket contract).
-            *e = unsafe { (*b).entries[pos] };
+            *e = unsafe { (*b).entry(pos) };
         }
         return false;
     }
@@ -1847,67 +2408,102 @@ pub unsafe fn hashtable_add_or_find(
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableFindPositionForInsert
-pub unsafe fn hashtable_find_position_for_insert(
-    ht: *mut Hashtable,
+//
+// Funnelled (ADR-0010 (c) §3.3): minting needs `&mut TableMut`, and the outcome is
+// a [`Target`] instead of an out-param: `Intent::Probe` + existing yields the entry
+// as `*const` with no mint (SADD hit), `Intent::Replace` + existing yields an
+// [`EntryMut`], and a miss yields the vacant insert position.
+pub unsafe fn hashtable_find_position_for_insert<'a, 'b>(
+    tm: &'a mut TableMut<'b>,
     key: *mut c_void,
-    pos: &mut HashtablePosition,
-    existing: Option<&mut *mut c_void>,
-) -> bool {
+    intent: Intent,
+) -> Target<'a> {
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
+    let ht = tm.ht();
     unsafe {
         let hash = hash_key(ht, key);
         let mut p = 0usize;
-        let b = find_bucket(ht, hash, key, &mut p, None);
+        let mut table = 0usize;
+        let b = find_bucket(ht, hash, key, &mut p, Some(&mut table));
         if !b.is_null() {
-            if let Some(e) = existing {
-                // SAFETY: `b` slot `p` holds the existing entry (find_bucket contract).
-                *e = (*b).entries[p];
-            }
-            return false;
+            // SAFETY: `b` slot `p` holds the existing entry (find_bucket contract).
+            let existing = (*b).entry(p);
+            return match intent {
+                Intent::Probe => Target::Present(existing as *const c_void),
+                Intent::Replace => {
+                    // Hit seam: mint the hit chain (with its root index) BEFORE
+                    // `entry_update` consumes the handle and frees the old
+                    // entry, so a 1b `touch` here captures the pre-image. The
+                    // `(table, root)` record rides on the handle itself.
+                    let mask = exp_to_mask((*ht).bucket_exp[table]);
+                    let root = (hash & (mask as u64)) as usize;
+                    let _chain = ChainMut::raw(ht, table, (*ht).tables[table].add(root), root, p);
+                    Target::PresentMut(EntryMut::mint_at(existing, table, root))
+                }
+            };
         }
         hashtable_expand_if_needed(ht);
         rehash_step_on_write_if_needed(ht);
         let mut table = 0usize;
-        let b = find_bucket_for_insert(ht, hash, &mut p, Some(&mut table));
+        let mut root = 0usize;
+        let b = find_bucket_for_insert(ht, hash, &mut p, Some(&mut table), Some(&mut root));
         // SAFETY: `b` slot `p` is empty (find_bucket_for_insert contract).
         debug_assert!(!(*b).filled(p));
-        (*b).hashes[p] = high_bits(hash);
-        pos.bucket = b;
-        pos.pos_in_bucket = p as u16;
-        pos.table_index = table as u16;
-        true
+        let mut slot = BucketMut::raw(b);
+        slot.set_hash(p, high_bits(hash));
+        Target::Vacant(HashtablePosition {
+            bucket: b,
+            pos_in_bucket: p as u16,
+            table_index: table as u16,
+            root_idx: root,
+        })
     }
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableInsertAtPosition
+//
+// Funnelled (ADR-0010 (c) §3.3): stores through a re-minted [`BucketMut`]
+// under a re-minted destination [`ChainMut`] (re-minting through the
+// reservation is idempotent: same chain, same slot), so the reservation from
+// `find_position_for_insert` and the store cannot straddle an unminted write.
 pub unsafe fn hashtable_insert_at_position(
-    ht: *mut Hashtable,
+    tm: &mut TableMut<'_>,
     entry: *mut c_void,
     pos: &HashtablePosition,
 ) {
     // SAFETY: `pos` came from `find_position_for_insert` with no table access since
     // (caller contract); the slot is empty with hash bits pre-set.
+    let ht = tm.ht();
     unsafe {
         let b = pos.bucket;
         let p = pos.pos_in_bucket as usize;
-        let t = pos.table_index as usize;
+        let (t, root) = pos.chain_slot();
         assert!(!(*b).filled(p));
-        (*b).set_filled(p, true);
-        (*b).entries[p] = entry;
+        // Store mint: step 1b hooks `touch` here. The position itself is the
+        // mint (chain + bucket + slot + table); re-minting through it is
+        // idempotent.
+        let _chain = ChainMut::raw(ht, t, (*ht).tables[t].add(root), root, p);
+        let mut slot = BucketMut::raw(b);
+        slot.set_filled(p, true);
+        slot.set_entry(p, entry);
         (*ht).used[t] += 1;
     }
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtablePop
-pub unsafe fn hashtable_pop(
-    ht: *mut Hashtable,
+//
+// Funnelled (ADR-0010 (c) §3.3): minting needs `&mut TableMut`, and the unlinked
+// entry comes back as a [`Removed`] instead of an out-param. The unlink itself
+// goes through a [`BucketMut`] mint; step 1b hooks `touch` there.
+pub unsafe fn hashtable_pop<'a, 'b>(
+    tm: &'a mut TableMut<'b>,
     key: *const c_void,
-    popped: Option<&mut *mut c_void>,
-) -> bool {
+) -> Option<Removed<'a>> {
+    let ht = tm.ht();
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe {
         if hashtable_size(ht) == 0 {
-            return false;
+            return None;
         }
         let hash = hash_key(ht, key);
         let mut pos = 0usize;
@@ -1915,10 +2511,17 @@ pub unsafe fn hashtable_pop(
         let b = find_bucket(ht, hash, key, &mut pos, Some(&mut table));
         if !b.is_null() {
             // SAFETY: `b` slot `pos` holds the entry (find_bucket contract).
-            if let Some(p) = popped {
-                *p = (*b).entries[pos];
-            }
-            (*b).set_filled(pos, false);
+            let entry = (*b).entry(pos);
+            // Unlink mint: the chain (with its root index) is minted BEFORE the
+            // unlink below, so a 1b `touch` here captures the pre-image chain.
+            // The unlink itself goes through `locate`, proving the bucket
+            // belongs to this chain.
+            let mask = exp_to_mask((*ht).bucket_exp[table]);
+            let idx = hash & (mask as u64);
+            let head = (*ht).tables[table].add(idx as usize);
+            let mut chain = ChainMut::raw(ht, table, head, idx as usize, pos);
+            let mut slot = chain.locate(b);
+            slot.set_filled(pos, false);
             (*ht).used[table] -= 1;
             // FREEZE SEAM (ADR-0009 E5): compaction skipped while rehashing is paused
             // (scan/iterator/freeze hold the pause) or while `pause_compaction > 0`.
@@ -1926,19 +2529,26 @@ pub unsafe fn hashtable_pop(
                 fill_bucket_hole(ht, b, pos, table);
             }
             hashtable_shrink_if_needed(ht);
-            return true;
+            return Some(Removed {
+                ht,
+                ptr: Some(entry),
+                marker: PhantomData,
+            });
         }
-        false
+        None
     }
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableDelete
-pub unsafe fn hashtable_delete(ht: *mut Hashtable, key: *const c_void) -> bool {
+//
+// Funnelled (ADR-0010 (c) §3.3): a pop plus [`Removed::release`]. There is no
+// other delete path: unlinking without `release` leaks the entry (pinned by the
+// RED test `delete_bypasses_release`).
+pub unsafe fn hashtable_delete(tm: &mut TableMut<'_>, key: *const c_void) -> bool {
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe {
-        let mut entry: *mut c_void = ptr::null_mut();
-        if hashtable_pop(ht, key, Some(&mut entry)) {
-            free_entry(ht, entry);
+        if let Some(removed) = hashtable_pop(tm, key) {
+            removed.release();
             return true;
         }
         false
@@ -1946,12 +2556,22 @@ pub unsafe fn hashtable_delete(ht: *mut Hashtable, key: *const c_void) -> bool {
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableReplaceReallocatedEntry
+//
+// Funnelled (ADR-0010 (c) §3.3 L-a): minting needs `&mut TableMut`. The
+// capture for this mutation lives at the [`EntryMut`] mint (the probe /
+// `find_mut` whose handle `entry_update*` consumed): `old` may already be
+// freed at this point, so step 1b must NOT `touch` here — this function only
+// compares pointer identity and stores through [`BucketMut`] (the
+// `replace_dangling_old_never_dereferenced` test pins that the old pointer is
+// never read). On failure the rebuilt entry is returned to the caller (`Err`),
+// never leaked.
 pub unsafe fn hashtable_replace_reallocated_entry(
-    ht: *mut Hashtable,
-    old_entry: *const c_void,
-    new_entry: *mut c_void,
-) -> bool {
-    let key = entry_get_key(ht, new_entry);
+    tm: &mut TableMut<'_>,
+    old: *const c_void,
+    new: OwnedEntry,
+) -> Result<(), OwnedEntry> {
+    let ht = tm.ht();
+    let key = entry_get_key(ht, new.as_ptr() as *const c_void);
     let hash = hash_key(ht, key);
     let h2 = high_bits(hash);
     // SAFETY: table blocks live while `used` non-zero (invariant); rehashed buckets skipped.
@@ -1965,16 +2585,14 @@ pub unsafe fn hashtable_replace_reallocated_entry(
             if table == 0 && (*ht).rehash_idx >= 0 && (idx as isize) < (*ht).rehash_idx {
                 continue;
             }
-            let mut b = (*ht).tables[table].add(idx as usize);
+            let head = (*ht).tables[table].add(idx as usize);
+            let mut b = head;
             loop {
                 let n = (*b).num_positions();
                 for pos in 0..n {
-                    if (*b).filled(pos)
-                        && (*b).hashes[pos] == h2
-                        && ptr::eq((*b).entries[pos], old_entry)
-                    {
-                        (*b).entries[pos] = new_entry;
-                        return true;
+                    if (*b).filled(pos) && (*b).hash(pos) == h2 && ptr::eq((*b).entry(pos), old) {
+                        BucketMut::raw(b).set_entry(pos, new.into_raw() as *mut c_void);
+                        return Ok(());
                     }
                 }
                 b = (*b).child();
@@ -1984,58 +2602,52 @@ pub unsafe fn hashtable_replace_reallocated_entry(
             }
         }
     }
-    false
+    Err(new)
 }
 
-// port of valkey-9.1.2 hashtable.c:hashtableTwoPhasePopFindRef
-pub unsafe fn hashtable_two_phase_pop_find_ref(
-    ht: *mut Hashtable,
+/// Funnelled validating probe yielding an [`EntryMut`] without insert intent
+/// (ADR-0010 (c) §3.3: the expiry-only paths, L1). No steal target is minted.
+/// Like the `Replace` arm above, the hit mints the chain seam and carries
+/// `(table, root)` on the handle for step 1b's `touch`.
+///
+/// 1b discipline (recorded for step 1b): `touch` fires when the mutator
+/// consumes the handle (`entry_set_expiry`), not at this mint — so the
+/// HEXPIRE condition-fail and PERSIST `NoExpiry` early returns, which drop the
+/// handle without mutating, either over-capture or are skipped by 1b. HDEL
+/// (`pop_hashtable`) stays on the read-only [`hashtable_find`] plus `pop`, so
+/// its only seam is the `pop` unlink.
+pub unsafe fn hashtable_find_mut<'a, 'b>(
+    tm: &'a mut TableMut<'b>,
     key: *const c_void,
-    pos: &mut HashtablePosition,
-) -> *mut *mut c_void {
+) -> Option<EntryMut<'a>> {
+    let ht = tm.ht();
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe {
         if hashtable_size(ht) == 0 {
-            return ptr::null_mut();
+            return None;
         }
         let hash = hash_key(ht, key);
-        let mut p = 0usize;
+        let mut pos = 0usize;
         let mut table = 0usize;
-        let b = find_bucket(ht, hash, key, &mut p, Some(&mut table));
-        if !b.is_null() {
-            pause_rehashing(ht);
-            pos.bucket = b;
-            pos.pos_in_bucket = p as u16;
-            pos.table_index = table as u16;
-            // SAFETY: `b` slot `p` is the entry slot (find_bucket contract). The caller must
-            // complete with `two_phase_pop_delete`, which resumes rehashing.
-            &mut (*b).entries[p]
+        let b = find_bucket(ht, hash, key, &mut pos, Some(&mut table));
+        if b.is_null() {
+            None
         } else {
-            ptr::null_mut()
+            // Hit seam (see the `Replace` arm above): mint before the caller
+            // mutates or frees through the handle.
+            let mask = exp_to_mask((*ht).bucket_exp[table]);
+            let root = (hash & (mask as u64)) as usize;
+            let _chain = ChainMut::raw(ht, table, (*ht).tables[table].add(root), root, pos);
+            // SAFETY: `b` slot `pos` holds the entry (find_bucket contract).
+            Some(EntryMut::mint_at((*b).entry(pos), table, root))
         }
     }
 }
 
-// port of valkey-9.1.2 hashtable.c:hashtableTwoPhasePopDelete
-pub unsafe fn hashtable_two_phase_pop_delete(ht: *mut Hashtable, pos: &HashtablePosition) {
-    // SAFETY: pointer arguments satisfy the shared contract in the module docs.
-    // SAFETY: `pos` came from `two_phase_pop_find_ref` (caller contract).
-    unsafe {
-        let b = pos.bucket;
-        let p = pos.pos_in_bucket as usize;
-        let t = pos.table_index as usize;
-        assert!((*b).filled(p));
-        (*b).set_filled(p, false);
-        (*ht).used[t] -= 1;
-        hashtable_pause_auto_shrink(ht);
-        resume_rehashing(ht);
-        // FREEZE SEAM (ADR-0009 E5): same compaction guard as `hashtable_pop`.
-        if (*b).chained() && !is_rehashing_paused(ht) && (*ht).pause_compaction == 0 {
-            fill_bucket_hole(ht, b, p, t);
-        }
-        hashtable_resume_auto_shrink(ht);
-    }
-}
+// REMOVED in step 1a (ADR-0010 (c) §3.3, Appendix B): the two-phase pop handed
+// out a live slot address plus a paused-rehash guard, both bypassing the funnel.
+// Deletes go through `hashtable_pop` (minted, returns [`Removed`]) plus
+// [`Removed::release`]; `hashtable_delete` is that composition.
 
 // port of valkey-9.1.2 hashtable.c:hashtableIncrementalFindInit
 pub unsafe fn incremental_find_init(
@@ -2074,7 +2686,7 @@ pub unsafe fn incremental_find_step(state: *mut IncrementalFindState) -> bool {
                 // SAFETY: bucket/pos address a live candidate slot (state-machine contract).
                 unsafe {
                     let ht = state.hashtable;
-                    let entry = (*state.bucket).entries[state.pos as usize];
+                    let entry = (*state.bucket).entry(state.pos as usize);
                     let elem_key = entry_get_key(ht, entry);
                     if compare_keys(ht, state.key, elem_key) == 0 {
                         state.state = FindState::Found;
@@ -2096,7 +2708,7 @@ pub unsafe fn incremental_find_step(state: *mut IncrementalFindState) -> bool {
                         let mut advanced = false;
                         let mut pos = state.pos as usize;
                         while pos < n {
-                            if (*b).filled(pos) && (*b).hashes[pos] == h2 {
+                            if (*b).filled(pos) && (*b).hash(pos) == h2 {
                                 state.pos = pos as i16;
                                 state.state = FindState::CheckEntry;
                                 advanced = true;
@@ -2151,14 +2763,16 @@ pub unsafe fn incremental_find_step(state: *mut IncrementalFindState) -> bool {
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableIncrementalFindGetResult
+//
+// Read surface (ADR-0010 (c) §3.1(3)): the hit is handed out as `*const`.
 pub unsafe fn incremental_find_get_result(
     state: &IncrementalFindState,
-    found: Option<&mut *mut c_void>,
+    found: Option<&mut *const c_void>,
 ) -> bool {
     if state.state == FindState::Found {
         if let Some(f) = found {
             // SAFETY: bucket/pos address the found entry (state-machine contract).
-            *f = unsafe { (*state.bucket).entries[state.pos as usize] };
+            *f = unsafe { (*state.bucket).entry(state.pos as usize) as *const c_void };
         }
         return true;
     }
@@ -2186,12 +2800,12 @@ fn emit_chain(
             if (*b).presence() != 0 {
                 for pos in 0..ENTRIES_PER_BUCKET {
                     if (*b).filled(pos)
-                        && (skip_validation || validate_if_needed(ht, (*b).entries[pos]))
+                        && (skip_validation || validate_if_needed(ht, (*b).entry(pos)))
                     {
                         let emit = if emit_ref {
-                            &mut (*b).entries[pos] as *mut *mut c_void as *mut c_void
+                            (*b).slot_mut(pos) as *const c_void
                         } else {
-                            (*b).entries[pos]
+                            (*b).entry(pos)
                         };
                         func(privdata, emit);
                     }
@@ -2201,9 +2815,12 @@ fn emit_chain(
             if !next.is_null()
                 && let Some(d) = defrag
             {
+                // 1b attach discipline (see `hashtable_defrag_tables`): this
+                // rewrites a child link with no minted seam; 1b must refuse
+                // marked tables here too.
                 let r = d(next as *mut c_void) as *mut Bucket;
                 if !r.is_null() {
-                    (*b).entries[ENTRIES_PER_BUCKET - 1] = r as *mut c_void;
+                    BucketMut::raw(b).set_child(r);
                     next = r;
                 }
             }
@@ -2216,7 +2833,12 @@ fn emit_chain(
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableScanDefrag
-pub unsafe fn hashtable_scan_defrag(
+//
+// Crate-internal in step 1a (ADR-0010 (c) LOW): the numeric `flags` would
+// otherwise let downstream code name the private `HASHTABLE_SCAN_EMIT_REF`
+// bit. Downstream code scans through [`hashtable_scan`] (validated) or
+// [`hashtable_scan_unvalidated`] (sampler only).
+pub(crate) unsafe fn hashtable_scan_defrag(
     ht: *mut Hashtable,
     mut cursor: usize,
     func: ScanFn,
@@ -2249,6 +2871,11 @@ pub unsafe fn hashtable_scan_defrag(
             // FREEZE SEAM (ADR-0009 E5, site 1/3 — hashtable.c:2081): skip compaction while
             // `pause_compaction > 0`. (Rehashing is paused during the scan anyway.)
             if (*ht).used[0] < used_before && (*ht).pause_compaction == 0 {
+                // 1b seam: mint the compacted chain BEFORE the mutation, so a
+                // 1b `touch` here captures the pre-compaction chain. A scan
+                // callback can delete elsewhere, compacting a chain no
+                // delete path minted.
+                let _scan = ChainMut::raw(ht, 0, (*ht).tables[0].add(idx), idx, 0);
                 compact_bucket_chain(ht, idx, 0);
             }
             cursor = next_cursor(cursor, mask);
@@ -2274,6 +2901,9 @@ pub unsafe fn hashtable_scan_defrag(
                 );
                 // FREEZE SEAM (ADR-0009 E5, site 2/3 — hashtable.c:2122).
                 if (*ht).used[table_small] < used_before && (*ht).pause_compaction == 0 {
+                    // 1b seam (see site 1/3 above): mint before compacting.
+                    let _scan =
+                        ChainMut::raw(ht, table_small, (*ht).tables[table_small].add(idx), idx, 0);
                     compact_bucket_chain(ht, idx, table_small);
                 }
             }
@@ -2293,6 +2923,14 @@ pub unsafe fn hashtable_scan_defrag(
                     );
                     // FREEZE SEAM (ADR-0009 E5, site 3/3 — hashtable.c:2152).
                     if (*ht).used[table_large] < used_before && (*ht).pause_compaction == 0 {
+                        // 1b seam (see site 1/3 above): mint before compacting.
+                        let _scan = ChainMut::raw(
+                            ht,
+                            table_large,
+                            (*ht).tables[table_large].add(idx),
+                            idx,
+                            0,
+                        );
                         compact_bucket_chain(ht, idx, table_large);
                     }
                 }
@@ -2516,7 +3154,10 @@ pub unsafe fn hashtable_release_iterator(iter: *mut HashtableIterator) {
 /// session (see its pinning contract). Between two `hashtable_next` calls the
 /// caller must not touch the table through an unsafe iterator session, and must
 /// not move or free `iter` before [`hashtable_cleanup_iterator`].
-pub unsafe fn hashtable_next(iter: *mut HashtableIterator, elem: Option<&mut *mut c_void>) -> bool {
+pub unsafe fn hashtable_next(
+    iter: *mut HashtableIterator,
+    elem: Option<&mut *const c_void>,
+) -> bool {
     // SAFETY: `iter` points to pinned live iterator storage (caller contract);
     // raw-only access for the whole session (see `hashtable_init_iterator`).
     let it = unsafe { ptr::addr_of_mut!((*iter).inner) };
@@ -2560,6 +3201,11 @@ pub unsafe fn hashtable_next(iter: *mut HashtableIterator, elem: Option<&mut *mu
                             && (*(*it).hashtable).pause_compaction == 0
                             && (*(*it).hashtable).used[(*it).table as usize] < (*it).state as usize
                         {
+                            // 1b seam (see the scan sites above): mint the
+                            // compacted chain BEFORE the mutation.
+                            let ht = (*it).hashtable;
+                            let (t, idx) = ((*it).table as usize, (*it).index as usize);
+                            let _scan = ChainMut::raw(ht, t, (*ht).tables[t].add(idx), idx, 0);
                             compact_bucket_chain(
                                 (*it).hashtable,
                                 (*it).index as usize,
@@ -2596,7 +3242,7 @@ pub unsafe fn hashtable_next(iter: *mut HashtableIterator, elem: Option<&mut *mu
                         let n = (*b).num_positions();
                         for pos in 0..n {
                             if (*b).filled(pos) {
-                                f((*b).entries[pos]);
+                                f((*b).entry(pos));
                             }
                         }
                     }
@@ -2606,12 +3252,12 @@ pub unsafe fn hashtable_next(iter: *mut HashtableIterator, elem: Option<&mut *mu
                 continue;
             }
             if (*it).flags & HASHTABLE_ITER_SKIP_VALIDATION == 0
-                && !validate_if_needed((*it).hashtable, (*b).entries[(*it).pos_in_bucket as usize])
+                && !validate_if_needed((*it).hashtable, (*b).entry((*it).pos_in_bucket as usize))
             {
                 continue;
             }
             if let Some(e) = elem {
-                *e = (*b).entries[(*it).pos_in_bucket as usize];
+                *e = (*b).entry((*it).pos_in_bucket as usize) as *const c_void;
             }
             return true;
         }
@@ -2631,10 +3277,10 @@ pub unsafe fn hashtable_next(iter: *mut HashtableIterator, elem: Option<&mut *mu
 struct ScanSamples {
     size: usize,
     seen: usize,
-    entries: *mut *mut c_void,
+    entries: *mut *const c_void,
 }
 
-fn sample_entries_scan_fn(privdata: *mut c_void, entry: *mut c_void) {
+fn sample_entries_scan_fn(privdata: *mut c_void, entry: *const c_void) {
     // SAFETY: `privdata` is a live `ScanSamples` whose `entries` holds `size` slots when
     // `seen < size` (caller contract).
     unsafe {
@@ -2653,7 +3299,7 @@ fn sample_entries_scan_fn(privdata: *mut c_void, entry: *mut c_void) {
 }
 
 // port of valkey-9.1.2 hashtable.c:sampleRandomBuckets
-fn sample_random_buckets(ht: *mut Hashtable, dst: *mut *mut c_void, mut count: usize) -> usize {
+fn sample_random_buckets(ht: *mut Hashtable, dst: *mut *const c_void, mut count: usize) -> usize {
     // SAFETY: `ht` is live (caller contract).
     if count > unsafe { hashtable_size(ht) } {
         count = unsafe { hashtable_size(ht) };
@@ -2683,9 +3329,10 @@ fn sample_random_buckets(ht: *mut Hashtable, dst: *mut *mut c_void, mut count: u
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableRandomEntry
-pub unsafe fn hashtable_random_entry(ht: *mut Hashtable, found: &mut *mut c_void) -> bool {
-    let mut buf: [*mut c_void; WEAK_RANDOM_SAMPLE_SIZE] =
-        [ptr::null_mut(); WEAK_RANDOM_SAMPLE_SIZE];
+//
+// Read surface (ADR-0010 (c) §3.1(3)): the hit is handed out as `*const`.
+pub unsafe fn hashtable_random_entry(ht: *mut Hashtable, found: &mut *const c_void) -> bool {
+    let mut buf: [*const c_void; WEAK_RANDOM_SAMPLE_SIZE] = [ptr::null(); WEAK_RANDOM_SAMPLE_SIZE];
     let count = sample_random_buckets(ht, buf.as_mut_ptr(), WEAK_RANDOM_SAMPLE_SIZE);
     if count == 0 {
         return false;
@@ -2695,7 +3342,9 @@ pub unsafe fn hashtable_random_entry(ht: *mut Hashtable, found: &mut *mut c_void
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableFairRandomEntry
-pub unsafe fn hashtable_fair_random_entry(ht: *mut Hashtable, found: &mut *mut c_void) -> bool {
+//
+// Read surface (ADR-0010 (c) §3.1(3)): the hit is handed out as `*const`.
+pub unsafe fn hashtable_fair_random_entry(ht: *mut Hashtable, found: &mut *const c_void) -> bool {
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe {
         let n = if hashtable_size(ht) >= hashtable_buckets(ht) {
@@ -2703,7 +3352,7 @@ pub unsafe fn hashtable_fair_random_entry(ht: *mut Hashtable, found: &mut *mut c
         } else {
             WEAK_RANDOM_SAMPLE_SIZE
         };
-        let mut buf = vec![ptr::null_mut(); n];
+        let mut buf = vec![ptr::null(); n];
         let count = sample_random_buckets(ht, buf.as_mut_ptr(), n);
         if count == 0 {
             return false;
@@ -2714,9 +3363,11 @@ pub unsafe fn hashtable_fair_random_entry(ht: *mut Hashtable, found: &mut *mut c
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableSampleEntries
+//
+// Read surface (ADR-0010 (c) §3.1(3)): hits are handed out as `*const`.
 pub unsafe fn hashtable_sample_entries(
     ht: *mut Hashtable,
-    dst: *mut *mut c_void,
+    dst: *mut *const c_void,
     mut count: usize,
 ) -> usize {
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
@@ -2832,8 +3483,9 @@ pub unsafe fn hashtable_get_stats_ht(
 
 /// Test/debugging hook (no C counterpart): collects the entry pointers of every filled
 /// slot in both tables, top-level buckets and chains. Pure read: no rehash step, no
-/// compaction, safe to call between any two ops while entries are live.
-pub unsafe fn hashtable_debug_slot_entries(ht: *const Hashtable) -> Vec<*mut c_void> {
+/// compaction, safe to call between any two ops while entries are live. Read surface
+/// (ADR-0010 (c) §3.1(3)): entries are handed out as `*const`.
+pub unsafe fn hashtable_debug_slot_entries(ht: *const Hashtable) -> Vec<*const c_void> {
     // SAFETY: `ht` is live (caller contract); bucket blocks and chain links are live.
     let mut out = Vec::new();
     unsafe {
@@ -2851,7 +3503,7 @@ pub unsafe fn hashtable_debug_slot_entries(ht: *const Hashtable) -> Vec<*mut c_v
                     let positions = (*b).num_positions();
                     for pos in 0..positions {
                         if (*b).filled(pos) {
-                            out.push((*b).entries[pos]);
+                            out.push((*b).entry(pos) as *const c_void);
                         }
                     }
                     b = (*b).child();
@@ -2952,8 +3604,8 @@ pub unsafe fn hashtable_dump(ht: *const Hashtable) -> String {
                         if (*b).filled(pos) {
                             out.push_str(&format!(
                                 "t{t} b{idx} p{pos} h2:{:02x} entry:{:?}\n",
-                                (*b).hashes[pos],
-                                (*b).entries[pos]
+                                (*b).hash(pos),
+                                (*b).entry(pos)
                             ));
                         }
                     }
@@ -3036,6 +3688,11 @@ impl HashtableIterator {
 
 #[cfg(test)]
 mod tests {
+    // FUNNEL (ADR-0010 (c) step 1a H1): the unit tests drive raw tables with
+    // no keyspace write handle, so they mint through the `__mint` /
+    // `hashtable_add` oracle seams (workspace clippy.toml bans); scoped to
+    // this test-only module.
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use std::collections::HashSet;
     use std::sync::{Mutex, MutexGuard};
@@ -3110,9 +3767,9 @@ mod tests {
                 assert!(hashtable_add(ht, mk(v)));
                 let (_b, k) = key_of(v);
                 // SAFETY: `k` points at a live u64 for this call.
-                let mut f: *mut c_void = ptr::null_mut();
+                let mut f: *const c_void = ptr::null();
                 assert!(hashtable_find(ht, k, Some(&mut f)));
-                assert_eq!(val(f), v);
+                assert_eq!(val(f as *mut c_void), v);
                 drop(Box::from_raw(_b));
                 keys.push(v);
             }
@@ -3120,13 +3777,13 @@ mod tests {
             let dup = mk(5);
             assert!(!hashtable_add(ht, dup)); // dup rejected, not inserted
             u64_free(dup);
-            // Drain via pop.
+            // Drain via pop + release (the destructor frees each entry).
+            let mut tm = TableMut::__mint(ht);
             for v in keys {
                 let (_b, k) = key_of(v);
-                let mut p: *mut c_void = ptr::null_mut();
-                assert!(hashtable_pop(ht, k, Some(&mut p)));
-                assert_eq!(val(p), v);
-                u64_free(p);
+                let removed = hashtable_pop(&mut tm, k).expect("inserted key pops");
+                assert_eq!(val(removed.as_ptr() as *mut c_void), v);
+                removed.release();
                 drop(Box::from_raw(_b));
             }
             assert_eq!(hashtable_size(ht), 0);
@@ -3154,13 +3811,14 @@ mod tests {
                 assert!(hashtable_add(ht, mk(v)));
             }
             assert_eq!(hashtable_chained_buckets(ht, 0), 3); // 20 entries as 6+6+6+2 over a chain of 3 children
+            let mut tm = TableMut::__mint(ht);
             for v in (0..20u64).rev() {
                 let (_b, k) = key_of(v);
-                assert!(hashtable_delete(ht, k));
+                assert!(hashtable_delete(&mut tm, k));
                 drop(Box::from_raw(_b));
             }
-            assert_eq!(hashtable_size(ht), 0);
             assert_eq!(hashtable_chained_buckets(ht, 0), 0);
+            assert_eq!(hashtable_size(ht), 0);
             hashtable_release(ht);
         }
     }
@@ -3193,7 +3851,7 @@ mod tests {
             // Finish any auto-started rehash, then start a fresh one and step partway.
             for v in 0..300u64 {
                 let (_b, k) = key_of(v);
-                let mut f: *mut c_void = ptr::null_mut();
+                let mut f: *const c_void = ptr::null();
                 assert!(hashtable_find(ht, k, Some(&mut f)));
                 drop(Box::from_raw(_b));
                 if get_rehashing_index(ht) == -1 {
@@ -3203,7 +3861,7 @@ mod tests {
             assert!(hashtable_expand(ht, 5000));
             for v in 0..5u64 {
                 let (_b, k) = key_of(v);
-                let mut f: *mut c_void = ptr::null_mut();
+                let mut f: *const c_void = ptr::null();
                 assert!(hashtable_find(ht, k, Some(&mut f)));
                 drop(Box::from_raw(_b));
             }
@@ -3244,7 +3902,7 @@ mod tests {
                 // Finish any auto-started rehash so expand starts a fresh one.
                 for v in 0..2000u64 {
                     let (_b, k) = key_of(v % 300);
-                    let mut f: *mut c_void = ptr::null_mut();
+                    let mut f: *const c_void = ptr::null();
                     assert!(hashtable_find(ht, k, Some(&mut f)));
                     drop(Box::from_raw(_b));
                     if get_rehashing_index(ht) == -1 {
@@ -3294,10 +3952,10 @@ mod tests {
             // pointer (same lineage, no reborrow in between).
             assert_eq!((*ht).safe_iterators as *const u8, it as *const u8);
             // The session walks live entries while tracked.
-            let mut e: *mut c_void = ptr::null_mut();
+            let mut e: *const c_void = ptr::null();
             let mut count = 0;
             while hashtable_next(it, Some(&mut e)) {
-                assert!(val(e) < 10);
+                assert!(val(e as *mut c_void) < 10);
                 count += 1;
             }
             assert_eq!(count, 10);
@@ -3359,48 +4017,223 @@ mod tests {
     }
 
     #[test]
-    fn two_phase_insert_pop_and_replace() {
+    fn funnel_insert_replace_pop() {
         // SAFETY: test-only; every pointer derives from a live test allocation.
+        // The funnelled equivalents of the deleted two-phase test: probe for an
+        // insert position, store, re-probe, replace the reallocated entry, and
+        // pop through `Removed::release`.
         unsafe {
             let _g = lock_seed(&[0x11u8; 16]);
             let mut ty = test_type();
             let ht = hashtable_create(&mut ty);
             let (_b, k) = key_of(42);
-            let mut pos = HashtablePosition::default();
-            let mut ex: *mut c_void = ptr::null_mut();
-            assert!(hashtable_find_position_for_insert(
-                ht,
+            // SAFETY: test-only; every pointer derives from a live test allocation.
+            let mut tm = TableMut::__mint(ht);
+            let pos = match hashtable_find_position_for_insert(
+                &mut tm,
                 k as *mut c_void,
-                &mut pos,
-                Some(&mut ex)
-            ));
-            hashtable_insert_at_position(ht, mk(42), &pos);
-            assert!(!hashtable_find_position_for_insert(
-                ht,
-                k as *mut c_void,
-                &mut pos,
-                Some(&mut ex)
-            ));
-            assert_eq!(val(ex), 42);
+                Intent::Replace,
+            ) {
+                Target::Vacant(pos) => pos,
+                _ => panic!("fresh table probes vacant"),
+            };
+            hashtable_insert_at_position(&mut tm, mk(42), &pos);
+            match hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Replace) {
+                Target::PresentMut(em) => assert_eq!(val(em.as_ptr() as *mut c_void), 42),
+                _ => panic!("inserted key probes present"),
+            };
+            let mut ex: *const c_void = ptr::null();
+            assert!(hashtable_find(ht, k, Some(&mut ex)));
             // Replace the reallocated entry.
+            let mut tm = TableMut::__mint(ht);
             let old = ex;
             let new = mk(42);
-            assert!(hashtable_replace_reallocated_entry(ht, old, new));
-            u64_free(old);
+            assert!(
+                hashtable_replace_reallocated_entry(
+                    &mut tm,
+                    old,
+                    OwnedEntry::__from_raw(new as *mut crate::entry::Entry)
+                )
+                .is_ok()
+            );
+            u64_free(old as *mut c_void);
             let bogus = mk(42);
-            assert!(!hashtable_replace_reallocated_entry(ht, old, bogus));
-            u64_free(bogus);
-            // Two-phase pop.
-            let mut pos2 = HashtablePosition::default();
-            let r = hashtable_two_phase_pop_find_ref(ht, k, &mut pos2);
-            assert!(!r.is_null());
-            // SAFETY: ref points at the live slot (contract).
-            assert_eq!(val(*r), 42);
-            hashtable_two_phase_pop_delete(ht, &pos2);
+            // Failure returns the rebuilt entry instead of leaking it (M5).
+            let Err(owned) = hashtable_replace_reallocated_entry(
+                &mut tm,
+                old,
+                OwnedEntry::__from_raw(bogus as *mut crate::entry::Entry),
+            ) else {
+                panic!("replace with a bogus old pointer must fail");
+            };
+            u64_free(owned.into_raw() as *mut c_void);
+            // Pop through `Removed`: the destructor runs on `release`.
+            let removed = hashtable_pop(&mut tm, k).expect("inserted key pops");
+            assert_eq!(val(removed.as_ptr() as *mut c_void), 42);
+            removed.release();
             assert_eq!(hashtable_size(ht), 0);
-            u64_free(new);
+            assert!(!hashtable_delete(&mut TableMut::__mint(ht), k));
             drop(Box::from_raw(_b));
             hashtable_release(ht);
+        }
+    }
+
+    #[test]
+    fn replace_dangling_old_never_dereferenced() {
+        // 1b forbids `touch` at replace time: `old` may already be freed
+        // (`entry_update` frees on its rebuild path before replace runs). This
+        // test passes a dangling `old` — if replace (or a future 1b touch
+        // there) dereferenced it, Miri would fail. Pointer identity alone
+        // decides the outcome; the live slot is never read.
+        // SAFETY: test-only; every pointer derives from a live test allocation.
+        unsafe {
+            let _g = lock_seed(&[0x33u8; 16]);
+            let mut ty = test_type();
+            let ht = hashtable_create(&mut ty);
+            let mut tm = TableMut::__mint(ht);
+            let (_b, k) = key_of(7);
+            let pos = match hashtable_find_position_for_insert(
+                &mut tm,
+                k as *mut c_void,
+                Intent::Replace,
+            ) {
+                Target::Vacant(pos) => pos,
+                _ => panic!("fresh table probes vacant"),
+            };
+            hashtable_insert_at_position(&mut tm, mk(7), &pos);
+            // The spare is allocated BEFORE the dangling pointer is freed, so
+            // no reuse can resurrect it before replace runs (the miss path
+            // allocates nothing).
+            let spare = mk(7);
+            let dangling = mk(12345);
+            u64_free(dangling);
+            let Err(owned) = hashtable_replace_reallocated_entry(
+                &mut tm,
+                dangling as *const c_void,
+                OwnedEntry::__from_raw(spare as *mut crate::entry::Entry),
+            ) else {
+                panic!("dangling old must not match the live slot");
+            };
+            u64_free(owned.into_raw() as *mut c_void);
+            // The table is untouched: the live entry is still there.
+            let mut ex: *const c_void = ptr::null();
+            assert!(hashtable_find(ht, k, Some(&mut ex)));
+            assert_eq!(val(ex as *mut c_void), 7);
+            hashtable_release(ht);
+            drop(Box::from_raw(_b));
+        }
+    }
+
+    #[test]
+    fn delete_bypasses_release() {
+        // RED (ADR-0010 (c) Appendix A, step 1a): fails if a delete path unlinks
+        // an entry without running it through `Removed::release` — i.e. if
+        // `hashtable_delete` (or a dropped `Removed`) skips the type's entry
+        // destructor. Shown failing with the guard removed by stubbing
+        // `Removed::release`/`Drop` to a no-op: the count stays 0 (see report).
+        // The thread-local `RELEASE_COUNT` pins the 1e hook itself: a delete
+        // that pops and frees directly still runs the destructor, but leaves
+        // the release count flat.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DTOR_COUNT: AtomicUsize = AtomicUsize::new(0);
+        fn counting_key(entry: *const c_void) -> *const c_void {
+            entry
+        }
+        fn counting_hash(key: *const c_void) -> u64 {
+            // SAFETY: test keys are live `*mut u64`.
+            unsafe { hashtable_gen_hash_function(std::slice::from_raw_parts(key as *const u8, 8)) }
+        }
+        fn counting_cmp(a: *const c_void, b: *const c_void) -> i32 {
+            // SAFETY: test keys are live `*mut u64`.
+            unsafe { (*(a as *const u64) != *(b as *const u64)) as i32 }
+        }
+        fn counting_free(entry: *mut c_void) {
+            DTOR_COUNT.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: test entries are boxes leaked by this test.
+            unsafe { drop(Box::from_raw(entry as *mut u64)) };
+        }
+        // SAFETY: test-only; every pointer derives from a live test allocation.
+        unsafe {
+            let _g = lock_seed(&[0x22u8; 16]);
+            DTOR_COUNT.store(0, Ordering::SeqCst);
+            RELEASE_COUNT.with(|c| c.set(0));
+            let mut ty = HashtableType {
+                entry_get_key: Some(counting_key),
+                hash_function: Some(counting_hash),
+                key_compare: Some(counting_cmp),
+                entry_destructor: Some(counting_free),
+                ..HashtableType::default()
+            };
+            let ht = hashtable_create(&mut ty);
+            let mut tm = TableMut::__mint(ht);
+            for v in 0..32u64 {
+                let (_b, k) = key_of(v);
+                let pos = match hashtable_find_position_for_insert(
+                    &mut tm,
+                    k as *mut c_void,
+                    Intent::Replace,
+                ) {
+                    Target::Vacant(pos) => pos,
+                    _ => panic!("fresh key probes vacant"),
+                };
+                hashtable_insert_at_position(&mut tm, mk(v), &pos);
+                drop(Box::from_raw(_b));
+            }
+            assert_eq!(hashtable_size(ht), 32);
+            // `delete` = pop + `release`: every delete runs the destructor and
+            // goes through the 1e hook.
+            for v in 0..16u64 {
+                let (_b, k) = key_of(v);
+                assert!(hashtable_delete(&mut tm, k));
+                drop(Box::from_raw(_b));
+            }
+            assert_eq!(DTOR_COUNT.load(Ordering::SeqCst), 16);
+            assert_eq!(RELEASE_COUNT.with(|c| c.get()), 16);
+            // Dropping a `Removed` without `release` frees identically.
+            for v in 16..24u64 {
+                let (_b, k) = key_of(v);
+                let removed = hashtable_pop(&mut tm, k).expect("key pops");
+                drop(Box::from_raw(_b));
+                drop(removed);
+            }
+            assert_eq!(DTOR_COUNT.load(Ordering::SeqCst), 24);
+            assert_eq!(RELEASE_COUNT.with(|c| c.get()), 16);
+            // Explicit `release` for the rest.
+            for v in 24..32u64 {
+                let (_b, k) = key_of(v);
+                let removed = hashtable_pop(&mut tm, k).expect("key pops");
+                drop(Box::from_raw(_b));
+                removed.release();
+            }
+            assert_eq!(DTOR_COUNT.load(Ordering::SeqCst), 32);
+            assert_eq!(RELEASE_COUNT.with(|c| c.get()), 24);
+            // A delete that bypasses `release` (pop + `entry_free`) still runs
+            // the vtable destructor — DTOR_COUNT alone cannot catch it — but
+            // leaves the release count flat.
+            let (_bb, kb) = key_of(100);
+            let pos = match hashtable_find_position_for_insert(
+                &mut tm,
+                kb as *mut c_void,
+                Intent::Replace,
+            ) {
+                Target::Vacant(pos) => pos,
+                _ => panic!("fresh key probes vacant"),
+            };
+            hashtable_insert_at_position(&mut tm, mk(100), &pos);
+            let removed = hashtable_pop(&mut tm, kb).expect("key pops");
+            drop(Box::from_raw(_bb));
+            let raw = removed.as_ptr();
+            std::mem::forget(removed);
+            // Bypass `release`: run the type's destructor directly on the
+            // unlinked entry. The destructor still runs (like `entry_free` on
+            // a real hash entry), but the 1e hook never sees it.
+            counting_free(raw as *mut c_void);
+            assert_eq!(DTOR_COUNT.load(Ordering::SeqCst), 33);
+            assert_eq!(RELEASE_COUNT.with(|c| c.get()), 24);
+            assert_eq!(hashtable_size(ht), 0);
+            hashtable_release(ht);
+            // Nothing left to free at release.
+            assert_eq!(DTOR_COUNT.load(Ordering::SeqCst), 33);
         }
     }
 
@@ -3427,9 +4260,9 @@ mod tests {
                 };
                 incremental_find_init(&mut st, ht, k);
                 while incremental_find_step(&mut st as *mut _) {}
-                let mut f: *mut c_void = ptr::null_mut();
+                let mut f: *const c_void = ptr::null();
                 assert!(incremental_find_get_result(&st, Some(&mut f)));
-                assert_eq!(val(f), v);
+                assert_eq!(val(f as *mut c_void), v);
                 drop(Box::from_raw(_b));
             }
             let (_b, k) = key_of(10_000);
@@ -3454,10 +4287,12 @@ mod tests {
         struct Ctx {
             vals: Vec<u64>,
         }
-        fn cb(privdata: *mut c_void, entry: *mut c_void) {
+        fn cb(privdata: *mut c_void, entry: *const c_void) {
             // SAFETY: privdata is the live Ctx (contract below).
             unsafe {
-                (*(privdata as *mut Ctx)).vals.push(val(entry));
+                (*(privdata as *mut Ctx))
+                    .vals
+                    .push(val(entry as *mut c_void));
             }
         }
         let mut ctx = Ctx { vals: Vec::new() };
@@ -3513,9 +4348,9 @@ mod tests {
                 let it_p = &mut it as *mut HashtableIterator;
                 hashtable_init_iterator(it_p, ht, flags);
                 let mut seen = HashSet::new();
-                let mut e: *mut c_void = ptr::null_mut();
+                let mut e: *const c_void = ptr::null();
                 while hashtable_next(it_p, Some(&mut e)) {
-                    seen.insert(val(e));
+                    seen.insert(val(e as *mut c_void));
                 }
                 assert_eq!(seen.len(), 150);
                 hashtable_cleanup_iterator(it_p);
@@ -3543,23 +4378,23 @@ mod tests {
             let outer_p = ptr::addr_of_mut!(outer);
             hashtable_init_iterator(outer_p, ht, HASHTABLE_ITER_SAFE);
             // Advance the outer iterator a few steps, then nest the inner one.
-            let mut e: *mut c_void = ptr::null_mut();
+            let mut e: *const c_void = ptr::null();
             let mut outer_seen = HashSet::new();
             for _ in 0..10 {
                 assert!(hashtable_next(outer_p, Some(&mut e)));
-                outer_seen.insert(val(e));
+                outer_seen.insert(val(e as *mut c_void));
             }
             let mut inner = HashtableIterator::zeroed();
             let inner_p = ptr::addr_of_mut!(inner);
             hashtable_init_iterator(inner_p, ht, HASHTABLE_ITER_SAFE);
             let mut inner_seen = HashSet::new();
             while hashtable_next(inner_p, Some(&mut e)) {
-                inner_seen.insert(val(e));
+                inner_seen.insert(val(e as *mut c_void));
             }
             assert_eq!(inner_seen.len(), 150);
             hashtable_cleanup_iterator(inner_p);
             while hashtable_next(outer_p, Some(&mut e)) {
-                outer_seen.insert(val(e));
+                outer_seen.insert(val(e as *mut c_void));
             }
             assert_eq!(outer_seen.len(), 150);
             hashtable_cleanup_iterator(outer_p);
@@ -3585,7 +4420,7 @@ mod tests {
             let mut it = HashtableIterator::zeroed();
             let it_p = ptr::addr_of_mut!(it);
             hashtable_init_iterator(it_p, ht, HASHTABLE_ITER_SAFE);
-            let mut e: *mut c_void = ptr::null_mut();
+            let mut e: *const c_void = ptr::null();
             assert!(hashtable_next(it_p, Some(&mut e)));
             // Release with the iterator still registered: entries are freed,
             // the iterator is detached, cleanup below must not dereference it.
@@ -3607,18 +4442,18 @@ mod tests {
             }
             let live: HashSet<u64> = (0..100).collect();
             for _ in 0..50 {
-                let mut f: *mut c_void = ptr::null_mut();
+                let mut f: *const c_void = ptr::null();
                 assert!(hashtable_fair_random_entry(ht, &mut f));
-                assert!(live.contains(&val(f)));
+                assert!(live.contains(&val(f as *mut c_void)));
                 assert!(hashtable_random_entry(ht, &mut f));
-                assert!(live.contains(&val(f)));
+                assert!(live.contains(&val(f as *mut c_void)));
             }
-            let mut dst = vec![ptr::null_mut(); 10];
+            let mut dst = vec![ptr::null(); 10];
             assert_eq!(hashtable_sample_entries(ht, dst.as_mut_ptr(), 10), 10);
             for e in dst {
-                assert!(live.contains(&val(e)));
+                assert!(live.contains(&val(e as *mut c_void)));
             }
-            let mut f: *mut c_void = ptr::null_mut();
+            let mut f: *const c_void = ptr::null();
             hashtable_release(ht);
             let ht2 = hashtable_create(&mut ty);
             assert!(!hashtable_random_entry(ht2, &mut f));
@@ -3654,7 +4489,7 @@ mod tests {
             // Reads must not step the rehash.
             for v in 0..30u64 {
                 let (_b, k) = key_of(v);
-                let mut f: *mut c_void = ptr::null_mut();
+                let mut f: *const c_void = ptr::null();
                 assert!(hashtable_find(ht, k, Some(&mut f)));
                 drop(Box::from_raw(_b));
             }
@@ -3663,9 +4498,10 @@ mod tests {
             // everything shares bucket 0, so every pop hits a chained bucket.
             let child_before = hashtable_chained_buckets(ht, 0) + hashtable_chained_buckets(ht, 1);
             assert!(child_before > 0);
+            let mut tm = TableMut::__mint(ht);
             for v in 0..15u64 {
                 let (_b, k) = key_of(v);
-                assert!(hashtable_delete(ht, k));
+                assert!(hashtable_delete(&mut tm, k));
                 drop(Box::from_raw(_b));
             }
             assert_eq!(
@@ -3675,7 +4511,7 @@ mod tests {
             assert_eq!(get_rehashing_index(ht), idx_before);
             for v in 15..30u64 {
                 let (_b, k) = key_of(v);
-                let mut f: *mut c_void = ptr::null_mut();
+                let mut f: *const c_void = ptr::null();
                 assert!(hashtable_find(ht, k, Some(&mut f)));
                 drop(Box::from_raw(_b));
             }
@@ -3683,12 +4519,13 @@ mod tests {
             // the emitted entry is allowed, and the holes must survive until
             // unfreeze.
             struct DelAll(*mut Hashtable);
-            fn del_cb(privdata: *mut c_void, entry: *mut c_void) {
+            fn del_cb(privdata: *mut c_void, entry: *const c_void) {
                 // SAFETY: privdata is the live table; entry is a live test entry.
                 unsafe {
                     let ht = (*(privdata as *mut DelAll)).0;
-                    let (_bk, k) = key_of(val(entry));
-                    assert!(hashtable_delete(ht, k));
+                    let (_bk, k) = key_of(val(entry as *mut c_void));
+                    let mut tm = TableMut::__mint(ht);
+                    assert!(hashtable_delete(&mut tm, k));
                     drop(Box::from_raw(_bk));
                 }
             }

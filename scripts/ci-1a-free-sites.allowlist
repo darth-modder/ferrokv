@@ -1,0 +1,5 @@
+1	ht_free((*ht).tables[t] as *mut u8, n * size_of::<Bucket>());
+1	ht_free(b as *mut u8, size_of::<Bucket>());
+1	ht_free(ht as *mut u8, req);
+1	unsafe fn ht_free(p: *mut u8, hint: usize) {
+1	unsafe { alloc::dealloc(p, layout(usable)) };

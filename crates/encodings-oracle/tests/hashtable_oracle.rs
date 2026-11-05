@@ -10,6 +10,11 @@
 //! `hashtable_scan_sequences_match`.
 #![cfg(all(not(windows), not(miri)))]
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+// FUNNEL (ADR-0010 (c) step 1a H1): the oracle drives raw tables with no
+// keyspace write handle, so it mints through the `__mint` / `hashtable_add`
+// oracle seams (workspace clippy.toml bans); scoped to this test-only crate
+// (publish = false, never linked into production).
+#![allow(clippy::disallowed_methods)]
 
 extern crate encodings_oracle;
 
@@ -18,11 +23,12 @@ extern crate encodings_oracle;
 #[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
 alloc_acct::install_global_allocator!();
 
+use encodings::entry as re;
 use encodings::hashtable as rh;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::{Mutex, MutexGuard};
 
 // ------------------------------------------------------------------ the C side
@@ -203,7 +209,7 @@ fn r_mk(k: &[u8]) -> *mut c_void {
     Box::into_raw(Box::new(TEntry { key: tkey(k) })) as *mut c_void
 }
 
-fn r_key_bytes_of_entry(e: *mut c_void) -> Vec<u8> {
+fn r_key_bytes_of_entry(e: *const c_void) -> Vec<u8> {
     // SAFETY: entries are live (harness contract).
     unsafe {
         let k = &(*(e as *const TEntry)).key;
@@ -341,7 +347,7 @@ impl Tables {
     fn check_key(&self, k: &[u8], ctx: &str) {
         let tk = tkey(k);
         let kp = &tk as *const TKey as *const c_void;
-        let mut rf: *mut c_void = null_mut();
+        let mut rf: *const c_void = null();
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
         let rfound = unsafe { rh::hashtable_find(self.r, kp, Some(&mut rf)) };
         let cfound = unsafe { !ht_test_find(self.c, k.as_ptr(), k.len()).is_null() };
@@ -460,7 +466,7 @@ fn c_full_scan(ht: *mut c_void) -> Vec<Vec<u8>> {
 
 fn r_scan_step(ht: *mut rh::Hashtable, cursor: usize, out: &mut Vec<Vec<u8>>) -> usize {
     struct Ctx(*mut Vec<Vec<u8>>);
-    fn cb(privdata: *mut c_void, entry: *mut c_void) {
+    fn cb(privdata: *mut c_void, entry: *const c_void) {
         // SAFETY: privdata is the live out vec; entries are live TEntrys.
         unsafe {
             (*(privdata as *mut Ctx))
@@ -482,14 +488,15 @@ fn r_scan_del_step(ht: *mut rh::Hashtable, cursor: usize, out: &mut Vec<Vec<u8>>
         ht: *mut rh::Hashtable,
         out: *mut Vec<Vec<u8>>,
     }
-    fn cb(privdata: *mut c_void, entry: *mut c_void) {
+    fn cb(privdata: *mut c_void, entry: *const c_void) {
         // SAFETY: privdata is the live Ctx; entry is a live TEntry (deleted below).
         unsafe {
             let ctx = &mut *(privdata as *mut Ctx);
             let k = r_key_bytes_of_entry(entry);
             let tk = tkey(&k);
+            let mut tm = rh::TableMut::__mint(ctx.ht);
             assert!(rh::hashtable_delete(
-                ctx.ht,
+                &mut tm,
                 &tk as *const TKey as *const c_void
             ));
             (*ctx.out).push(k);
@@ -625,8 +632,9 @@ impl Tables {
             Op::Del(k) => {
                 let tk = tkey(k);
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
+                let mut tm = unsafe { rh::TableMut::__mint(self.r) };
                 let r =
-                    unsafe { rh::hashtable_delete(self.r, &tk as *const TKey as *const c_void) };
+                    unsafe { rh::hashtable_delete(&mut tm, &tk as *const TKey as *const c_void) };
                 let c = unsafe { ht_test_del(self.c, k.as_ptr(), k.len()) };
                 assert_eq!(r, c != 0, "del {k:?}");
                 if r {
@@ -635,25 +643,28 @@ impl Tables {
             }
             Op::Pop(k) => {
                 let tk = tkey(k);
-                let mut rp: *mut c_void = null_mut();
-                let r =
-                    // SAFETY: tables/entries are live under the oracle lock (see module docs).
-                    unsafe { rh::hashtable_pop(self.r, &tk as *const TKey as *const c_void, Some(&mut rp)) };
+                // SAFETY: tables/entries are live under the oracle lock (see module docs).
+                let mut tm = unsafe { rh::TableMut::__mint(self.r) };
+                let r = unsafe { rh::hashtable_pop(&mut tm, &tk as *const TKey as *const c_void) };
                 let cp = unsafe { ht_test_pop(self.c, k.as_ptr(), k.len()) };
-                assert_eq!(r, !cp.is_null(), "pop {k:?}");
-                if r {
-                    assert_eq!(r_key_bytes_of_entry(rp), *k);
+                assert_eq!(r.is_some(), !cp.is_null(), "pop {k:?}");
+                if let Some(removed) = r {
+                    assert_eq!(r_key_bytes_of_entry(removed.as_ptr()), *k);
                     let mut len = 0usize;
                     let ck = unsafe { ht_test_entry_key(cp, &mut len) };
                     assert_eq!(unsafe { std::slice::from_raw_parts(ck, len) }, k.as_slice());
-                    r_dtor(rp);
+                    // `release` runs the vtable destructor (here `r_dtor`,
+                    // which also frees the box); nothing further to free.
+                    removed.release();
                     unsafe { ht_test_free_entry(cp) };
                     self.dec(k);
                 }
             }
             Op::AddOrFind(k) => {
                 let new = r_mk(k);
-                let mut re: *mut c_void = null_mut();
+                // `add_or_find` keeps its read-only out-param (the hit is
+                // `*const` per §3.1(3); mutation needs an `EntryMut` probe).
+                let mut re: *const c_void = null();
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
                 let r = unsafe { rh::hashtable_add_or_find(self.r, new, Some(&mut re)) };
                 let mut cex: *mut c_void = null_mut();
@@ -671,15 +682,14 @@ impl Tables {
             }
             Op::TwoPhaseInsert(k) => {
                 let tk = tkey(k);
-                let mut pos = rh::HashtablePosition::default();
-                let mut re: *mut c_void = null_mut();
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
+                // Funnelled probe: `Replace` mints an `EntryMut` on a hit.
+                let mut tm = unsafe { rh::TableMut::__mint(self.r) };
                 let r = unsafe {
                     rh::hashtable_find_position_for_insert(
-                        self.r,
+                        &mut tm,
                         &tk as *const TKey as *mut c_void,
-                        &mut pos,
-                        Some(&mut re),
+                        rh::Intent::Replace,
                     )
                 };
                 let mut cpos = [0u64; 2];
@@ -693,47 +703,56 @@ impl Tables {
                         &mut cex,
                     )
                 };
-                assert_eq!(r, c, "2phase-insert {k:?}");
-                if r {
-                    // SAFETY: tables/entries are live under the oracle lock (see module docs).
-                    unsafe { rh::hashtable_insert_at_position(self.r, r_mk(k), &pos) };
-                    let ce = unsafe { ht_test_new_entry(k.as_ptr(), k.len()) };
-                    unsafe { ht_test_insert_at_pos(self.c, ce, cpos.as_mut_ptr()) };
-                    *self.model.entry(k.clone()).or_insert(0) += 1;
-                } else {
-                    assert_eq!(r_key_bytes_of_entry(re), *k);
+                assert_eq!(matches!(r, rh::Target::Vacant(_)), c, "2phase-insert {k:?}");
+                // The probe borrow ends here: only owned data flows out.
+                enum Staged {
+                    Ins(rh::HashtablePosition),
+                    Hit(*const c_void),
+                }
+                let staged = match r {
+                    rh::Target::Vacant(pos) => Staged::Ins(pos),
+                    rh::Target::PresentMut(em) => Staged::Hit(em.as_ptr()),
+                    rh::Target::Present(_) => {
+                        panic!("Replace intent always mints an EntryMut")
+                    }
+                };
+                match staged {
+                    Staged::Ins(pos) => {
+                        // SAFETY: tables/entries are live under the oracle lock (see module docs).
+                        unsafe { rh::hashtable_insert_at_position(&mut tm, r_mk(k), &pos) };
+                        let ce = unsafe { ht_test_new_entry(k.as_ptr(), k.len()) };
+                        unsafe { ht_test_insert_at_pos(self.c, ce, cpos.as_mut_ptr()) };
+                        *self.model.entry(k.clone()).or_insert(0) += 1;
+                    }
+                    Staged::Hit(re) => {
+                        assert_eq!(r_key_bytes_of_entry(re as *mut c_void), *k);
+                    }
                 }
             }
             Op::TwoPhasePop(k) => {
+                // Step 1a: the two-phase pop is deleted (no slot refs escape the
+                // funnel). This arm now covers the funnelled `hashtable_pop` +
+                // `Removed::release` against C's pop; the op keeps its name so
+                // the proptest plan is unchanged.
                 let tk = tkey(k);
-                let mut pos = rh::HashtablePosition::default();
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
-                let rr = unsafe {
-                    rh::hashtable_two_phase_pop_find_ref(
-                        self.r,
-                        &tk as *const TKey as *const c_void,
-                        &mut pos,
-                    )
-                };
+                let mut tm = unsafe { rh::TableMut::__mint(self.r) };
+                let rr = unsafe { rh::hashtable_pop(&mut tm, &tk as *const TKey as *const c_void) };
                 let mut cpos = [0u64; 2];
                 let cr =
                     unsafe { ht_test_pop_find_ref(self.c, k.as_ptr(), k.len(), cpos.as_mut_ptr()) };
-                assert_eq!(!rr.is_null(), !cr.is_null(), "2phase-pop {k:?}");
-                if !rr.is_null() {
-                    // SAFETY: refs point at the live slots (contracts).
-                    assert_eq!(r_key_bytes_of_entry(unsafe { *rr }), *k);
+                assert_eq!(rr.is_some(), !cr.is_null(), "2phase-pop {k:?}");
+                if let Some(removed) = rr {
+                    // SAFETY: the unlinked entry is live until `release` below.
+                    assert_eq!(r_key_bytes_of_entry(removed.as_ptr()), *k);
                     let cp = unsafe { *cr };
                     let mut len = 0usize;
                     let ck = unsafe { ht_test_entry_key(cp, &mut len) };
                     assert_eq!(unsafe { std::slice::from_raw_parts(ck, len) }, k.as_slice());
-                    // Save the popped pointers BEFORE deleting: delete may compact the
-                    // bucket (moving another entry into this slot) or shrink the table
-                    // (freeing the bucket block), invalidating the slot ref (like C).
-                    let rp = unsafe { *rr };
-                    // SAFETY: tables/entries are live under the oracle lock (see module docs).
-                    unsafe { rh::hashtable_two_phase_pop_delete(self.r, &pos) };
+                    // `release` runs the vtable destructor (here `r_dtor`,
+                    // which also frees the box); nothing further to free.
+                    removed.release();
                     unsafe { ht_test_pop_delete(self.c, cpos.as_mut_ptr()) };
-                    r_dtor(rp);
                     unsafe { ht_test_free_entry(cp) };
                     self.dec(k);
                 }
@@ -741,7 +760,7 @@ impl Tables {
             Op::Replace(k) => {
                 // Old entry must be the table's own pointer; a fresh box never matches.
                 let tk = tkey(k);
-                let mut rold: *mut c_void = null_mut();
+                let mut rold: *const c_void = null();
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
                 let rfound = unsafe {
                     rh::hashtable_find(self.r, &tk as *const TKey as *const c_void, Some(&mut rold))
@@ -754,11 +773,26 @@ impl Tables {
                 let new_r = r_mk(k);
                 let new_c = unsafe { ht_test_new_entry(k.as_ptr(), k.len()) };
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
-                let rr = unsafe { rh::hashtable_replace_reallocated_entry(self.r, bogus, new_r) };
+                // Funnelled replace: the oracle mints a witness per op and wraps
+                // its raw test entries (production code passes `OwnedEntry`
+                // from `entry_create` / `entry_update`).
+                let mut tm = unsafe { rh::TableMut::__mint(self.r) };
+                let rr = unsafe {
+                    rh::hashtable_replace_reallocated_entry(
+                        &mut tm,
+                        bogus,
+                        re::OwnedEntry::__from_raw(new_r as *mut re::Entry),
+                    )
+                };
                 let cr = unsafe { ht_test_replace(self.c, bogus_c, new_c) };
-                assert_eq!(rr, cr);
-                assert!(!rr, "replace bogus {k:?}");
-                r_dtor(new_r);
+                // Failure returns the rebuilt entry instead of leaking it.
+                match rr {
+                    Ok(()) => panic!("replace bogus {k:?}"),
+                    Err(owned) => {
+                        assert!(!cr, "replace bogus {k:?}");
+                        r_dtor(owned.into_raw() as *mut c_void);
+                    }
+                }
                 r_dtor(bogus);
                 unsafe {
                     ht_test_free_entry(new_c);
@@ -769,10 +803,15 @@ impl Tables {
                     let new_c = unsafe { ht_test_new_entry(k.as_ptr(), k.len()) };
                     // SAFETY: tables/entries are live under the oracle lock (see module docs).
                     assert!(unsafe {
-                        rh::hashtable_replace_reallocated_entry(self.r, rold, new_r)
+                        rh::hashtable_replace_reallocated_entry(
+                            &mut tm,
+                            rold,
+                            re::OwnedEntry::__from_raw(new_r as *mut re::Entry),
+                        )
+                        .is_ok()
                     });
                     assert!(unsafe { ht_test_replace(self.c, cold, new_c) });
-                    r_dtor(rold);
+                    r_dtor(rold as *mut c_void);
                     unsafe { ht_test_free_entry(cold) };
                 }
             }
@@ -787,7 +826,7 @@ impl Tables {
                     self.has(k)
                 };
                 if matches!(op, Op::Find(_)) {
-                    let mut rf: *mut c_void = null_mut();
+                    let mut rf: *const c_void = null();
                     // SAFETY: tables/entries are live under the oracle lock (see module docs).
                     let r = unsafe { rh::hashtable_find(self.r, kp, Some(&mut rf)) };
                     let c = unsafe { !ht_test_find(self.c, k.as_ptr(), k.len()).is_null() };
@@ -841,8 +880,9 @@ impl Tables {
                 if let Some(k) = self.model.keys().next().cloned() {
                     let tk = tkey(&k);
                     // SAFETY: tables/entries are live under the oracle lock (see module docs).
+                    let mut tm = unsafe { rh::TableMut::__mint(self.r) };
                     let r = unsafe {
-                        rh::hashtable_delete(self.r, &tk as *const TKey as *const c_void)
+                        rh::hashtable_delete(&mut tm, &tk as *const TKey as *const c_void)
                     };
                     let c = unsafe { ht_test_del(self.c, k.as_ptr(), k.len()) };
                     assert_eq!(r, c != 0);
@@ -896,8 +936,9 @@ impl Tables {
                         }
                         let tk = tkey(k);
                         // SAFETY: tables/entries are live under the oracle lock.
+                        let mut tm = unsafe { rh::TableMut::__mint(self.r) };
                         let r = unsafe {
-                            rh::hashtable_delete(self.r, &tk as *const TKey as *const c_void)
+                            rh::hashtable_delete(&mut tm, &tk as *const TKey as *const c_void)
                         };
                         let c = unsafe { ht_test_del(self.c, k.as_ptr(), k.len()) };
                         assert_eq!(r, c != 0, "del-scan del {k:?}");
@@ -952,7 +993,7 @@ impl Tables {
                 loop {
                     let cn0 = unsafe { ht_test_col_n() };
                     let cmore = unsafe { ht_test_step_iter_next() };
-                    let mut re: *mut c_void = null_mut();
+                    let mut re: *const c_void = null();
                     // SAFETY: tables/entries are live under the oracle lock.
                     let rmore = unsafe { rh::hashtable_next(rit_p, Some(&mut re)) };
                     assert_eq!(rmore, cmore != 0, "del-iter lockstep");
@@ -968,8 +1009,9 @@ impl Tables {
                     if count.is_multiple_of(3) {
                         let tk = tkey(&rk);
                         // SAFETY: tables/entries are live under the oracle lock.
+                        let mut tm = unsafe { rh::TableMut::__mint(self.r) };
                         let r = unsafe {
-                            rh::hashtable_delete(self.r, &tk as *const TKey as *const c_void)
+                            rh::hashtable_delete(&mut tm, &tk as *const TKey as *const c_void)
                         };
                         let c = unsafe { ht_test_del(self.c, rk.as_ptr(), rk.len()) };
                         assert_eq!(r, c != 0, "del-iter del {rk:?}");
@@ -1018,13 +1060,13 @@ impl Tables {
                     return;
                 }
                 let (r, c) = if matches!(op, Op::Random) {
-                    let mut rf: *mut c_void = null_mut();
+                    let mut rf: *const c_void = null();
                     // SAFETY: tables/entries are live under the oracle lock (see module docs).
                     let r = unsafe { rh::hashtable_random_entry(self.r, &mut rf) };
                     let c = unsafe { ht_test_random(self.c) };
                     (r.then_some(rf), if c.is_null() { None } else { Some(c) })
                 } else {
-                    let mut rf: *mut c_void = null_mut();
+                    let mut rf: *const c_void = null();
                     // SAFETY: tables/entries are live under the oracle lock (see module docs).
                     let r = unsafe { rh::hashtable_fair_random_entry(self.r, &mut rf) };
                     let c = unsafe { ht_test_fair_random(self.c) };
@@ -1045,7 +1087,7 @@ impl Tables {
                     return;
                 }
                 let n = *n as usize;
-                let mut rdst = vec![null_mut(); n.max(1)];
+                let mut rdst = vec![null(); n.max(1)];
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
                 let rc = unsafe { rh::hashtable_sample_entries(self.r, rdst.as_mut_ptr(), n) };
                 let mut cdst = vec![null_mut(); n.max(1)];
@@ -1120,7 +1162,7 @@ proptest! {
             // The iterator storage does not move until cleanup below.
             unsafe { rh::hashtable_init_iterator(it_p, t.r, flags) };
             let mut rkeys = Vec::new();
-            let mut e: *mut c_void = null_mut();
+            let mut e: *const c_void = null();
             // SAFETY: tables/entries are live under the oracle lock (see module docs).
             while unsafe { rh::hashtable_next(it_p, Some(&mut e)) } {
                 rkeys.push(r_key_bytes_of_entry(e));
@@ -1291,7 +1333,7 @@ fn hashtable_stats_match_c() {
         let k = format!("stat-{i:05}").into_bytes();
         let tk = tkey(&k);
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
-        let mut rf: *mut c_void = null_mut();
+        let mut rf: *const c_void = null();
         assert!(unsafe {
             rh::hashtable_find(t.r, &tk as *const TKey as *const c_void, Some(&mut rf))
         });
@@ -1368,7 +1410,8 @@ fn hashtable_resize_policy_and_abort_match_c() {
         for k in keys.iter().take(1990) {
             let tk = tkey(k);
             // SAFETY: tables/entries are live under the oracle lock (see module docs).
-            let r = unsafe { rh::hashtable_delete(t2.r, &tk as *const TKey as *const c_void) };
+            let mut tm = unsafe { rh::TableMut::__mint(t2.r) };
+            let r = unsafe { rh::hashtable_delete(&mut tm, &tk as *const TKey as *const c_void) };
             let c = unsafe { ht_test_del(t2.c, k.as_ptr(), k.len()) };
             assert_eq!(r, c != 0);
             if r {
@@ -1503,7 +1546,7 @@ fn drain_rehash(t: &Tables, _n: u32) {
         let k = &keys[round % keys.len()];
         let tk = tkey(k);
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
-        let mut rf: *mut c_void = null_mut();
+        let mut rf: *const c_void = null();
         unsafe { rh::hashtable_find(t.r, &tk as *const TKey as *const c_void, Some(&mut rf)) };
         unsafe { ht_test_find(t.c, k.as_ptr(), k.len()) };
     }
@@ -1531,7 +1574,7 @@ fn build_mid_rehash(t: &mut Tables, n: u32) {
         let k = format!("empty-{i:04}").into_bytes();
         let tk = tkey(&k);
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
-        let mut rf: *mut c_void = null_mut();
+        let mut rf: *const c_void = null();
         assert!(unsafe {
             rh::hashtable_find(t.r, &tk as *const TKey as *const c_void, Some(&mut rf))
         });
@@ -1670,7 +1713,9 @@ fn hashtable_fuzz_1m_ops() {
             4 => {
                 let tk = tkey(k);
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
-                let r = unsafe { rh::hashtable_delete(t.r, &tk as *const TKey as *const c_void) };
+                let mut tm = unsafe { rh::TableMut::__mint(t.r) };
+                let r =
+                    unsafe { rh::hashtable_delete(&mut tm, &tk as *const TKey as *const c_void) };
                 let c = unsafe { ht_test_del(t.c, k.as_ptr(), k.len()) };
                 assert_eq!(r, c != 0, "fuzz del {i}");
                 if r {
@@ -1679,22 +1724,20 @@ fn hashtable_fuzz_1m_ops() {
             }
             5 => {
                 let tk = tkey(k);
-                let mut rp: *mut c_void = null_mut();
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
-                let r = unsafe {
-                    rh::hashtable_pop(t.r, &tk as *const TKey as *const c_void, Some(&mut rp))
-                };
+                let mut tm = unsafe { rh::TableMut::__mint(t.r) };
+                let r = unsafe { rh::hashtable_pop(&mut tm, &tk as *const TKey as *const c_void) };
                 let cp = unsafe { ht_test_pop(t.c, k.as_ptr(), k.len()) };
-                assert_eq!(r, !cp.is_null(), "fuzz pop {i}");
-                if r {
-                    r_dtor(rp);
+                assert_eq!(r.is_some(), !cp.is_null(), "fuzz pop {i}");
+                if let Some(removed) = r {
+                    removed.release();
                     unsafe { ht_test_free_entry(cp) };
                     t.dec(k);
                 }
             }
             6 => {
                 let tk = tkey(k);
-                let mut rf: *mut c_void = null_mut();
+                let mut rf: *const c_void = null();
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
                 let r = unsafe {
                     rh::hashtable_find(t.r, &tk as *const TKey as *const c_void, Some(&mut rf))

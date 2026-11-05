@@ -1,0 +1,70 @@
+1	crates/keyspace/src/default_view_tests.rs	NonNull::new(ptr as *mut u8).expect("non-null"),
+1	crates/keyspace/src/hash.rs	NonNull::new(fresh as *mut u8).expect("fresh hash table is non-null")
+1	crates/keyspace/src/hash.rs	NonNull::new(table as *mut u8).expect("built table is non-null"),
+5	crates/keyspace/src/hash.rs	NonNull::new(table as *mut u8).expect("fresh table is non-null"),
+1	crates/keyspace/src/hash.rs	Repr::Hashtable(p, _) => Some(p.as_ptr() as *mut ht::Hashtable),
+1	crates/keyspace/src/hash.rs	Some(e as *mut Entry)
+3	crates/keyspace/src/hash.rs	entry as *mut c_void,
+1	crates/keyspace/src/hash.rs	existing as *mut Entry,
+1	crates/keyspace/src/hash.rs	ht::hashtable_insert_at_position(&mut tm, entry as *mut c_void, &pos);
+1	crates/keyspace/src/hash.rs	ht::hashtable_size(p.as_ptr() as *mut ht::Hashtable)
+1	crates/keyspace/src/hash.rs	if !ht::hashtable_add(fresh, copy as *mut c_void) {
+3	crates/keyspace/src/hash.rs	if !ht::hashtable_add(self.table, entry as *mut c_void) {
+5	crates/keyspace/src/hash.rs	if !ht::hashtable_add(table, entry as *mut c_void) {
+2	crates/keyspace/src/hash.rs	if !ptr::eq(new_entry as *mut c_void, entry as *mut c_void)
+1	crates/keyspace/src/hash.rs	if !ptr::eq(new_entry as *mut c_void, existing as *mut c_void)
+1	crates/keyspace/src/hash.rs	if unsafe { has_volatile_fields(value.as_ptr() as *mut ht::Hashtable) } {
+1	crates/keyspace/src/hash.rs	let ctx = &mut *(privdata as *mut Ctx);
+1	crates/keyspace/src/hash.rs	let fresh = unsafe { dup_table(value.as_ptr() as *mut ht::Hashtable) };
+5	crates/keyspace/src/hash.rs	let ht = p.as_ptr() as *mut ht::Hashtable;
+2	crates/keyspace/src/hash.rs	let ht = value.as_ptr() as *mut ht::Hashtable;
+1	crates/keyspace/src/hash.rs	let mut it = TableIter::new(p.as_ptr() as *mut ht::Hashtable, 0);
+3	crates/keyspace/src/hash.rs	let new_entry = rebuilt.as_ptr() as *mut Entry;
+1	crates/keyspace/src/hash.rs	let next = ht::hashtable_scan(table, cursor, cb, &mut ctx as *mut Ctx as *mut c_void);
+1	crates/keyspace/src/hash.rs	new_entry as *mut c_void,
+1	crates/keyspace/src/hash.rs	old_entry as *mut c_void,
+1	crates/keyspace/src/hash.rs	self.0 as *mut c_void
+1	crates/keyspace/src/hash.rs	self.w.value().as_ptr() as *mut ht::Hashtable
+1	crates/keyspace/src/hash.rs	track_update_entry(ht, entry as *mut Entry, new_entry, current, expiry);
+1	crates/keyspace/src/hash.rs	unsafe { ent::entry_free(entry as *mut Entry) };
+1	crates/keyspace/src/hash.rs	unsafe { free_hash_table(value.as_ptr() as *mut ht::Hashtable) }
+1	crates/keyspace/src/hash.rs	unsafe { has_volatile_fields(value.as_ptr() as *mut ht::Hashtable) }
+1	crates/keyspace/src/hash.rs	unsafe { ht::hashtable_metadata(ht) as *mut HashMeta }
+1	crates/keyspace/src/hash.rs	unsafe { ht::hashtable_size(value.as_ptr() as *mut ht::Hashtable) }
+1	crates/keyspace/src/hash.rs	untrack_entry(ht, popped as *mut Entry);
+1	crates/keyspace/src/lib.rs	.map(|p| p.as_ptr() as *mut encodings::hashtable::Hashtable)
+1	crates/keyspace/src/lib.rs	.remove(&(ptr.as_ptr() as *mut encodings::hashtable::Hashtable));
+1	crates/keyspace/src/lib.rs	copy.as_ptr() as *mut encodings::hashtable::Hashtable,
+2	crates/keyspace/src/lib.rs	let ht = entry.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable;
+1	crates/keyspace/src/lib.rs	old.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable
+1	crates/keyspace/src/lib.rs	ptr.as_ptr() as *mut encodings::hashtable::Hashtable,
+1	crates/keyspace/src/object_tests.rs	tv::bytes(std::ptr::NonNull::new(db.object(key).unwrap().as_ptr().cast_mut()).unwrap()).to_vec()
+1	crates/keyspace/src/object_tests.rs	tv::bytes(std::ptr::NonNull::new(old.as_ptr().cast_mut()).unwrap()),
+1	crates/keyspace/src/set.rs	NonNull::new(fresh as *mut u8).expect("fresh set table is non-null")
+1	crates/keyspace/src/set.rs	NonNull::new(table as *mut u8).expect("built table is non-null"),
+4	crates/keyspace/src/set.rs	NonNull::new(table as *mut u8).expect("fresh table is non-null"),
+1	crates/keyspace/src/set.rs	Repr::Hashtable(p, _) => Some(p.as_ptr() as *mut ht::Hashtable),
+1	crates/keyspace/src/set.rs	ht::hashtable_insert_at_position(&mut tm, owned as *mut c_void, &pos);
+1	crates/keyspace/src/set.rs	ht::hashtable_size(p.as_ptr() as *mut ht::Hashtable)
+1	crates/keyspace/src/set.rs	if !ht::hashtable_add(fresh, copy as *mut c_void) {
+1	crates/keyspace/src/set.rs	if !ht::hashtable_add(self.table, owned as *mut c_void) {
+5	crates/keyspace/src/set.rs	if !ht::hashtable_add(table, owned as *mut c_void) {
+2	crates/keyspace/src/set.rs	let added = ht::hashtable_add(ht, owned as *mut c_void);
+1	crates/keyspace/src/set.rs	let ctx = &mut *(privdata as *mut Ctx);
+1	crates/keyspace/src/set.rs	let fresh = unsafe { dup_table(value.as_ptr() as *mut ht::Hashtable) };
+5	crates/keyspace/src/set.rs	let ht = p.as_ptr() as *mut ht::Hashtable;
+2	crates/keyspace/src/set.rs	let ht = value.as_ptr() as *mut ht::Hashtable;
+1	crates/keyspace/src/set.rs	let next = ht::hashtable_scan(table, cursor, cb, &mut ctx as *mut Ctx as *mut c_void);
+1	crates/keyspace/src/set.rs	self.0 as *mut c_void
+1	crates/keyspace/src/set.rs	self.w.value().as_ptr() as *mut ht::Hashtable
+1	crates/keyspace/src/set.rs	unsafe { ent::sds_free_tmp(entry as *mut u8) };
+1	crates/keyspace/src/set.rs	unsafe { free_set_table(value.as_ptr() as *mut ht::Hashtable) }
+1	crates/keyspace/src/set.rs	unsafe { ht::hashtable_metadata(ht) as *mut SetMeta }
+1	crates/keyspace/src/set.rs	unsafe { ht::hashtable_size(value.as_ptr() as *mut ht::Hashtable) }
+1	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	live_table as *mut u8,
+1	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	std::ptr::NonNull::new(ptr as *mut u8).unwrap(),
+1	crates/keyspace/src/table.rs	assert!(child(&zero as *const Bucket as *mut Bucket).is_null());
+2	crates/keyspace/src/table.rs	let mut b = unsafe { self.tables[t].as_ptr().add(idx) as *mut Bucket };
+1	crates/keyspace/src/table.rs	let mut b = unsafe { self.tables[table].as_ptr().add(idx) as *mut Bucket };
+1	crates/keyspace/src/table.rs	let mut bucket = unsafe { self.buckets[table].add(index) as *mut Bucket };
+1	crates/keyspace/src/table.rs	libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTNEED);

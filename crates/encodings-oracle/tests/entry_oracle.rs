@@ -8,6 +8,11 @@
 //! port reports size classes, so that assertion is gated off there.
 #![cfg(all(not(windows), not(miri)))]
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+// FUNNEL (ADR-0010 (c) step 1a H1): the oracle drives detached entries with
+// no keyspace write handle, so it mints through the `__mint_unchecked` seam
+// (workspace clippy.toml ban); scoped to this test-only crate (publish =
+// false, never linked into production).
+#![allow(clippy::disallowed_methods)]
 
 extern crate encodings_oracle;
 
@@ -17,6 +22,7 @@ extern crate encodings_oracle;
 alloc_acct::install_global_allocator!();
 
 use encodings::entry as re;
+use encodings::hashtable as rh;
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard};
 
@@ -125,6 +131,16 @@ fn bytes_of(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
+/// Mint a detached-entry handle for the oracle (test-only seam; production
+/// code mints through `TableMut` probes).
+///
+/// # Safety
+/// `e` is a live entry under the oracle lock (see module docs).
+unsafe fn mh(e: *const re::Entry) -> rh::EntryMut<'static> {
+    // SAFETY: by the contract.
+    unsafe { rh::EntryMut::__mint_unchecked(e as *mut c_void) }
+}
+
 #[test]
 fn entry_layouts_and_updates_match_c() {
     let _g = guard();
@@ -151,12 +167,12 @@ fn entry_layouts_and_updates_match_c() {
                     ht_entry_create(f.as_ptr(), f.len(), v.as_ptr(), v.len(), expiry, has)
                 };
                 let mut r = re::entry_create(f, v, exp.unwrap_or(re::EXPIRY_NONE));
-                check_pair(c, r, &format!("create {ctx}"));
+                check_pair(c, r.as_ptr(), &format!("create {ctx}"));
                 // Expiry query at the frozen clock.
                 assert_eq!(
                     unsafe { ht_entry_is_expired(c) != 0 },
                     // SAFETY: tables/entries are live under the oracle lock (see module docs).
-                    unsafe { re::entry_is_expired(r, 5000) },
+                    unsafe { re::entry_is_expired(r.as_ptr(), 5000) },
                     "is_expired {ctx}"
                 );
                 // Update to a different value, keeping expiry.
@@ -164,14 +180,14 @@ fn entry_layouts_and_updates_match_c() {
                 let cur = unsafe { ht_entry_expiry(c) };
                 let c2 = unsafe { ht_entry_update(c, v2.as_ptr(), v2.len(), 1, cur, 1) };
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
-                let r2 = unsafe { re::entry_update(r, Some(&v2), cur) };
+                let r2 = unsafe { re::entry_update(mh(r.as_ptr()), Some(&v2), cur) };
                 // Pointer stability of the [3/4, current] in-place rule depends on
                 // size classes: the C shim reports exact request sizes while the Rust
                 // port (like C in production) sees the allocator's size class.
                 #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
-                assert_eq!((c2 == c), (r2 == r), "in-place {ctx}");
+                assert_eq!((c2 == c), (r2.as_ptr() == r.as_ptr()), "in-place {ctx}");
                 (c, r) = (c2, r2);
-                check_pair(c, r, &format!("update {ctx}"));
+                check_pair(c, r.as_ptr(), &format!("update {ctx}"));
                 // Expiry-only change (value handed over, not duplicated).
                 let new_exp = if has == 1 { re::EXPIRY_NONE } else { 424242 };
                 let c3 = unsafe {
@@ -185,17 +201,17 @@ fn entry_layouts_and_updates_match_c() {
                     )
                 };
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
-                let r3 = unsafe { re::entry_update(r, None, new_exp) };
+                let r3 = unsafe { re::entry_update(mh(r.as_ptr()), None, new_exp) };
                 // Both keep the value sds alive across the rebuild (no use-after-free):
-                check_pair(c3, r3, &format!("expiry-only {ctx}"));
+                check_pair(c3, r3.as_ptr(), &format!("expiry-only {ctx}"));
                 // Back to an embedded-friendly small value with no expiry.
                 let c4 = unsafe { ht_entry_update(c3, v.as_ptr(), v.len(), 1, 0, 0) };
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
-                let r4 = unsafe { re::entry_update(r3, Some(v), re::EXPIRY_NONE) };
-                check_pair(c4, r4, &format!("shrink {ctx}"));
+                let r4 = unsafe { re::entry_update(mh(r3.as_ptr()), Some(v), re::EXPIRY_NONE) };
+                check_pair(c4, r4.as_ptr(), &format!("shrink {ctx}"));
                 unsafe { ht_entry_free(c4) };
                 // SAFETY: tables/entries are live under the oracle lock (see module docs).
-                unsafe { re::entry_free(r4) };
+                unsafe { re::entry_free(r4.into_raw()) };
             }
         }
     }
@@ -223,11 +239,11 @@ fn entry_expiry_boundary_matches_c() {
         let r = re::entry_create(b"f", b"v", expiry);
         let rc = unsafe { ht_entry_is_expired(c) != 0 };
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
-        let rr = unsafe { re::entry_is_expired(r, now) };
+        let rr = unsafe { re::entry_is_expired(r.as_ptr(), now) };
         assert_eq!((rc, rr), (expect, expect), "boundary {ctx}");
         unsafe { ht_entry_free(c) };
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
-        unsafe { re::entry_free(r) };
+        unsafe { re::entry_free(r.into_raw()) };
     }
     unsafe { ht_test_set_time(5000) };
 }
@@ -248,33 +264,33 @@ fn entry_string_ref_matches_c() {
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
         r = unsafe {
             re::entry_update_as_string_ref(
-                r,
+                mh(r.as_ptr()),
                 ext_r.as_ptr(),
                 ext_r.len(),
                 if has_exp == 1 { 777 } else { re::EXPIRY_NONE },
             )
         };
-        check_pair(c, r, &format!("ref {ctx}"));
+        check_pair(c, r.as_ptr(), &format!("ref {ctx}"));
         // Update the value through the ref path (in place, same pointer).
         let c2 = unsafe { ht_entry_update_ref(c, ext_c.as_ptr(), ext_c.len(), 778, has_exp) };
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
         let r2 = unsafe {
             re::entry_update_as_string_ref(
-                r,
+                mh(r.as_ptr()),
                 ext_r.as_ptr(),
                 ext_r.len(),
                 if has_exp == 1 { 778 } else { re::EXPIRY_NONE },
             )
         };
-        assert_eq!((c2 == c), (r2 == r), "ref in-place {ctx}");
-        check_pair(c2, r2, &format!("ref update {ctx}"));
+        assert_eq!((c2 == c), (r2.as_ptr() == r.as_ptr()), "ref in-place {ctx}");
+        check_pair(c2, r2.as_ptr(), &format!("ref update {ctx}"));
         // SetExpiry on a ref entry.
         let c3 = unsafe { ht_entry_set_expiry(c2, 999, 1) };
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
-        let r3 = unsafe { re::entry_set_expiry(r2, 999) };
-        check_pair(c3, r3, &format!("ref expiry {ctx}"));
+        let r3 = unsafe { re::entry_set_expiry(mh(r2.as_ptr()), 999) };
+        check_pair(c3, r3.as_ptr(), &format!("ref expiry {ctx}"));
         unsafe { ht_entry_free(c3) };
         // SAFETY: tables/entries are live under the oracle lock (see module docs).
-        unsafe { re::entry_free(r3) };
+        unsafe { re::entry_free(r3.into_raw()) };
     }
 }

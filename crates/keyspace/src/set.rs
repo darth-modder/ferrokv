@@ -361,10 +361,14 @@ unsafe fn dup_table(ht: *mut ht::Hashtable) -> *mut ht::Hashtable {
         let mut it = ht::HashtableIterator::zeroed();
         let it_p = ptr::addr_of_mut!(it);
         ht::hashtable_init_iterator(it_p, ht, 0);
-        let mut e: *mut c_void = ptr::null_mut();
+        let mut e: *const c_void = ptr::null();
         while ht::hashtable_next(it_p, Some(&mut e)) {
             let bytes = std::slice::from_raw_parts(e as *const u8, ent::sds_len(e as *const u8));
             let copy = sds_owned(bytes);
+            // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception — `fresh`
+            // is a clone-local table, unattached (view == 0); see
+            // `hashtable_add` docs.
+            #[allow(clippy::disallowed_methods)]
             if !ht::hashtable_add(fresh, copy as *mut c_void) {
                 ent::sds_free_tmp(copy);
                 ht::hashtable_cleanup_iterator(it_p);
@@ -416,7 +420,7 @@ unsafe impl ValueOps for SetHashtableOps {
             let mut it = ht::HashtableIterator::zeroed();
             let it_p = ptr::addr_of_mut!(it);
             ht::hashtable_init_iterator(it_p, ht, 0);
-            let mut e: *mut c_void = ptr::null_mut();
+            let mut e: *const c_void = ptr::null();
             while ht::hashtable_next(it_p, Some(&mut e)) {
                 let bytes =
                     std::slice::from_raw_parts(e as *const u8, ent::sds_len(e as *const u8));
@@ -502,8 +506,11 @@ impl<'a> SetRef<'a> {
     }
 
     /// The raw table of a hashtable-encoded set, for the SSCAN cursor loop
-    /// (the server crate drives `hashtable_scan` itself). `None` for others.
-    pub fn table_ptr(&self) -> Option<*mut ht::Hashtable> {
+    /// (the server crate drives scans through [`SetRef::scan_page`]).
+    /// `None` for others. Crate-internal in step 1a (ADR-0010 (c) H1): a
+    /// public `*mut Hashtable` would let downstream code forge a
+    /// `TableMut::mint(ht, &mut ())` witness around the funnel.
+    pub(crate) fn table_ptr(&self) -> Option<*mut ht::Hashtable> {
         match self.repr {
             Repr::Hashtable(p, _) => Some(p.as_ptr() as *mut ht::Hashtable),
             _ => None,
@@ -619,7 +626,7 @@ impl<'a> SetRef<'a> {
                     let mut it = ht::HashtableIterator::zeroed();
                     let it_p = ptr::addr_of_mut!(it);
                     ht::hashtable_init_iterator(it_p, ht, 0);
-                    let mut e: *mut c_void = ptr::null_mut();
+                    let mut e: *const c_void = ptr::null();
                     while ht::hashtable_next(it_p, Some(&mut e)) {
                         let bytes = std::slice::from_raw_parts(
                             e as *const u8,
@@ -676,7 +683,7 @@ impl<'a> SetRef<'a> {
                 // SAFETY: a live table, unmutated for the call.
                 unsafe {
                     let ht = p.as_ptr() as *mut ht::Hashtable;
-                    let mut found: *mut c_void = ptr::null_mut();
+                    let mut found: *const c_void = ptr::null();
                     if !ht::hashtable_fair_random_entry(ht, &mut found) {
                         return None;
                     }
@@ -730,7 +737,7 @@ impl<'a> SetRef<'a> {
             struct Ctx {
                 out: Vec<Vec<u8>>,
             }
-            fn cb(privdata: *mut c_void, entry: *mut c_void) {
+            fn cb(privdata: *mut c_void, entry: *const c_void) {
                 // SAFETY: privdata is the live Ctx; entry is a live bare SDS.
                 unsafe {
                     let ctx = &mut *(privdata as *mut Ctx);
@@ -765,7 +772,7 @@ impl<'a> SetRef<'a> {
                     let mut it = ht::HashtableIterator::zeroed();
                     let it_p = ptr::addr_of_mut!(it);
                     ht::hashtable_init_iterator(it_p, ht, 0);
-                    let mut e: *mut c_void = ptr::null_mut();
+                    let mut e: *const c_void = ptr::null();
                     while ht::hashtable_next(it_p, Some(&mut e)) && samples < sample_size {
                         elesize += ent::sds_alloc(e as *const u8);
                         samples += 1;
@@ -928,6 +935,21 @@ impl<'a> SetWrite<'a> {
         self.w.value().as_ptr() as *mut ht::Hashtable
     }
 
+    /// Mints the table write witness (ADR-0010 (c) §3.2 H2): the only way to
+    /// obtain a `TableMut`, and therefore any funnelled write handle, for this
+    /// set. The witness borrows the write handle, so no `Db` call can run while
+    /// a handle minted from it is live. Sanctioned `TableMut::mint` site
+    /// (workspace clippy.toml H1 ban): the witness borrows `self.w`, binding
+    /// its lifetime — and every handle minted from it — to this borrow.
+    #[allow(clippy::disallowed_methods)]
+    pub fn table(&mut self) -> ht::TableMut<'_> {
+        self.w.assert_writable();
+        // SAFETY: the write handle owns a live table for the call (keyspace
+        // write-handle contract); the witness borrows `self.w`, binding its
+        // lifetime — and every handle minted from it — to this borrow.
+        unsafe { ht::TableMut::mint(self.ht(), &mut self.w) }
+    }
+
     /// Pauses the table's auto-shrink across a multi-delete loop (no-op for
     /// other encodings). The caller resumes it unless the key was emptied.
     pub fn pause_auto_shrink(&mut self) {
@@ -990,6 +1012,10 @@ impl<'a> SetWrite<'a> {
                             return;
                         }
                         let owned = sds_owned(&m.bytes());
+                        // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table
+                        // exception — `table` is a convert-local table,
+                        // unattached (view == 0); see `hashtable_add` docs.
+                        #[allow(clippy::disallowed_methods)]
                         if !ht::hashtable_add(table, owned as *mut c_void) {
                             ent::sds_free_tmp(owned);
                             ok = false;
@@ -1151,18 +1177,30 @@ impl<'a> SetWrite<'a> {
         self.w.assert_writable();
         if self.w.enc() == Encoding::Hashtable {
             // SAFETY: a live table; the temp key lives for the probe.
-            unsafe {
+            // Funnelled probe (ADR-0010 (c) §3.3): `Probe` reports a hit as
+            // `*const` with no mint; only a miss yields an insert position.
+            return unsafe {
                 let ht = self.ht();
                 let key = tmp_key(member);
-                let mut pos = ht::HashtablePosition::default();
-                if ht::hashtable_find_position_for_insert(ht, key.as_ptr(), &mut pos, None) {
-                    let owned = sds_owned(member);
-                    ht::hashtable_insert_at_position(ht, owned as *mut c_void, &pos);
-                    entries_bytes_add(ht, ent::sds_alloc(owned) as i64);
-                    return true;
-                }
-            }
-            return false;
+                let mut tm = self.table();
+                let probe = ht::hashtable_find_position_for_insert(
+                    &mut tm,
+                    key.as_ptr(),
+                    ht::Intent::Probe,
+                );
+                // The probe borrow ends here: only owned data flows out.
+                let pos = match probe {
+                    ht::Target::Vacant(pos) => pos,
+                    ht::Target::Present(_) => return false,
+                    ht::Target::PresentMut(_) => {
+                        unreachable!("Probe intent never mints an EntryMut")
+                    }
+                };
+                let owned = sds_owned(member);
+                ht::hashtable_insert_at_position(&mut tm, owned as *mut c_void, &pos);
+                entries_bytes_add(ht, ent::sds_alloc(owned) as i64);
+                true
+            };
         }
         if self.w.enc() == Encoding::Listpack {
             // SAFETY: a live listpack; pointers come from lp_first/find.
@@ -1185,7 +1223,14 @@ impl<'a> SetWrite<'a> {
                     self.convert(Encoding::Hashtable, cap);
                     let ht = self.ht();
                     let owned = sds_owned(member);
-                    assert!(ht::hashtable_add(ht, owned as *mut c_void));
+                    // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+                    // `ht` was installed-fresh by `convert` above under this
+                    // exclusive write handle, unattached (view == 0); attach
+                    // runs only at snapshot start, outside command execution.
+                    // (Bound first: `allow` does not reach into `assert!`.)
+                    #[allow(clippy::disallowed_methods)]
+                    let added = ht::hashtable_add(ht, owned as *mut c_void);
+                    assert!(added);
                     entries_bytes_add(ht, ent::sds_alloc(owned) as i64);
                 }
             }
@@ -1239,7 +1284,14 @@ impl<'a> SetWrite<'a> {
             unsafe {
                 let ht = self.ht();
                 let owned = sds_owned(member);
-                assert!(ht::hashtable_add(ht, owned as *mut c_void));
+                // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+                // `ht` was installed-fresh by `convert` above under this
+                // exclusive write handle, unattached (view == 0); attach
+                // runs only at snapshot start, outside command execution.
+                // (Bound first: `allow` does not reach into `assert!`.)
+                #[allow(clippy::disallowed_methods)]
+                let added = ht::hashtable_add(ht, owned as *mut c_void);
+                assert!(added);
                 entries_bytes_add(ht, ent::sds_alloc(owned) as i64);
             }
         }
@@ -1285,13 +1337,15 @@ impl<'a> SetWrite<'a> {
         if self.w.enc() == Encoding::Hashtable {
             // SAFETY: a live table; the temp key lives for the call. The
             // destructor frees the member SDS.
+            // Funnelled delete (ADR-0010 (c) §3.3): `delete` = pop + release.
             unsafe {
                 let ht = self.ht();
                 let key = tmp_key(member);
-                let mut found: *mut c_void = ptr::null_mut();
+                let mut tm = self.table();
+                let mut found: *const c_void = ptr::null();
                 if ht::hashtable_find(ht, key.as_ptr(), Some(&mut found)) {
                     entries_bytes_add(ht, -(ent::sds_alloc(found as *const u8) as i64));
-                    assert!(ht::hashtable_delete(ht, key.as_ptr()));
+                    assert!(ht::hashtable_delete(&mut tm, key.as_ptr()));
                     return true;
                 }
                 return false;
@@ -1734,6 +1788,10 @@ pub fn set_from_listpack_bytes(data: &[u8]) -> LoadResult {
                 lp::Value::Str(s) => sds_owned(s),
                 lp::Value::Int(n) => sds_owned(n.to_string().as_bytes()),
             };
+            // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+            // `table` is a loader-local table, unattached (view == 0); see
+            // `hashtable_add` docs.
+            #[allow(clippy::disallowed_methods)]
             if !ht::hashtable_add(table, owned as *mut c_void) {
                 ent::sds_free_tmp(owned);
                 dup = true;
@@ -1784,6 +1842,10 @@ pub fn set_from_intset_bytes(data: &[u8]) -> LoadResult {
             let mut dup = false;
             while ist::is_get(is, i, &mut v) != 0 {
                 let owned = sds_owned(v.to_string().as_bytes());
+                // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+                // `table` is a loader-local table, unattached (view == 0);
+                // see `hashtable_add` docs.
+                #[allow(clippy::disallowed_methods)]
                 if !ht::hashtable_add(table, owned as *mut c_void) {
                     ent::sds_free_tmp(owned);
                     dup = true;
@@ -1881,6 +1943,10 @@ impl SetBuilder {
             // SAFETY: `self.table` is a live table owned by us.
             unsafe {
                 let owned = sds_owned(&member);
+                // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+                // `self.table` is a builder-owned table, installed only at
+                // `finish`, unattached (view == 0); see `hashtable_add` docs.
+                #[allow(clippy::disallowed_methods)]
                 if !ht::hashtable_add(self.table, owned as *mut c_void) {
                     ent::sds_free_tmp(owned);
                     return Err("Duplicate set members detected");
@@ -2011,6 +2077,10 @@ impl SetBuilder {
                 let mut v = 0i64;
                 while ist::is_get(self.intset, i, &mut v) != 0 {
                     let owned = sds_owned(v.to_string().as_bytes());
+                    // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+                    // `table` is a loader-local table, unattached (view == 0); see
+                    // `hashtable_add` docs.
+                    #[allow(clippy::disallowed_methods)]
                     if !ht::hashtable_add(table, owned as *mut c_void) {
                         ent::sds_free_tmp(owned);
                         free_set_table(table);
@@ -2029,6 +2099,10 @@ impl SetBuilder {
                         lp::Value::Str(s) => sds_owned(s),
                         lp::Value::Int(n) => sds_owned(n.to_string().as_bytes()),
                     };
+                    // FUNNEL (ADR-0010 (c) step 1a M4): fresh-table exception —
+                    // `table` is a loader-local table, unattached (view == 0); see
+                    // `hashtable_add` docs.
+                    #[allow(clippy::disallowed_methods)]
                     if !ht::hashtable_add(table, owned as *mut c_void) {
                         ent::sds_free_tmp(owned);
                         free_set_table(table);

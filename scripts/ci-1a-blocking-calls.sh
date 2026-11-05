@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# ADR-0010 (c) step 1a CI: blocking-call inventory (§2.5, Appendix B).
+#
+# The grep covers the call-shaped blocking primitives in keyspace/src and
+# server/src (the ADR pattern `sleep|yield_now|park|spin_loop|wait(|
+# wait_timeout(|join(`, operationalized to call shapes so doc prose does not
+# match; recorded deviation, see the step report). Every hit is keyed by
+# file + enclosing fn + normalized line + occurrence count (M7: `uniq -c`, like
+# the free-sites/ptr-casts greps, so a second identical line in the same
+# function is its own key instead of inheriting the first line's tag) and must
+# carry exactly one tag: `executor-pumps`, `not-executor` or
+# `after-open()==0`. An untagged hit, a stale entry, or a bad tag fails CI.
+#
+# Tags in step 1a: no pump exists yet (pumps land in 2b) and no clone run can
+# be open (no view module), so `executor-pumps` marks the §2.5(b) sites that 2b
+# must convert (the tag stays, the pump is added); everything else is
+# `not-executor` (reader/writer/bio/main/test threads, bounded spins) or
+# `after-open()==0` (post-run/shutdown joins).
+#
+# With REGEN=1, rebuilds the inventory, preserving tags+reasons for surviving
+# keys and marking new keys UNTAGGED (triage them; UNTAGGED fails the check).
+set -u
+export LC_ALL=C
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/.." && pwd)
+inv=$here/ci-1a-blocking-calls.inventory
+TAB=$(printf '\t')
+PATTERN='thread::sleep|yield_now\(\)|thread::park|\.park\(\)|spin_loop\(\)|\.wait\(|\.wait_timeout\(|\.join\(\)'
+
+current_keys() {
+    for f in $(cd "$root" && grep -rEl "$PATTERN" crates/keyspace/src crates/server/src | sort); do
+        awk -v file="$f" '
+            /^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(unsafe[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+[A-Za-z0-9_]+/ {
+                line=$0; sub(/.*fn[[:space:]]+/, "", line); sub(/[^A-Za-z0-9_].*/, "", line); fn=line
+            }
+            /'"$PATTERN"'/ {
+                line=$0; sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
+                print file "'"$TAB"'" fn "'"$TAB"'" line
+            }' "$root/$f"
+    done | sort | uniq -c | awk '{c=$1+0; sub(/^ *[0-9]+ /, ""); print c"\t"$0}' \
+        | sort -t "$TAB" -k2,2 -k3,3 -k4,4 -k1,1n
+}
+
+if [ "${REGEN:-0}" = 1 ]; then
+    merged=$(awk -F'\t' '
+        NR == FNR { old[$2 SUBSEP $3 SUBSEP $4] = $1 SUBSEP $5; next }
+        {
+            count=$1; file=$2; fn=$3; line=$4
+            k=(file SUBSEP fn SUBSEP line)
+            oldk=(k SUBSEP count)
+            if (!(oldk in seen)) { seen[oldk]=1; order[++n]=oldk }
+            key2fields[oldk]=count "\t" file "\t" fn "\t" line
+            if (k in old) { keytag[oldk]=old[k] }
+        }
+        END {
+            for (i=1; i<=n; i++) {
+                k=order[i]
+                if (k in keytag) {
+                    split(keytag[k], q, SUBSEP)
+                    print q[1] "\t" key2fields[k] "\t" q[2]
+                } else {
+                    print "UNTAGGED\t" key2fields[k] "\t"
+                }
+            }
+        }' <(tail -n +2 "$inv" 2>/dev/null || true) <(current_keys) \
+        | sort -t "$TAB" -k3,3 -k4,4 -k5,5 -k2,2n)
+    {
+        printf 'tag\tcount\tfile\tfn\tline\treason\n'
+        printf '%s\n' "$merged"
+    } > "$inv"
+    echo "ci-1a-blocking-calls: inventory regenerated ($(($(wc -l < "$inv") - 1)) entries)"
+    exit 0
+fi
+[ -f "$inv" ] || { echo "ci-1a-blocking-calls: missing $inv"; exit 2; }
+fail=0
+invkeys=$(tail -n +2 "$inv" | cut -f2-5 | sort -u)
+curkeys=$(current_keys | sort -u)
+if missing=$(comm -23 <(printf '%s\n' "$curkeys") <(printf '%s\n' "$invkeys")); [ -n "$missing" ]; then
+    echo "ci-1a-blocking-calls: untagged blocking calls (triage, then REGEN=1):"
+    printf '%s\n' "$missing"
+    fail=1
+fi
+if stale=$(comm -13 <(printf '%s\n' "$curkeys") <(printf '%s\n' "$invkeys")); [ -n "$stale" ]; then
+    echo "ci-1a-blocking-calls: stale inventory entries (REGEN=1):"
+    printf '%s\n' "$stale"
+    fail=1
+fi
+if bad=$(tail -n +2 "$inv" | awk -F'\t' '$1 !~ /^(executor-pumps|not-executor|after-open\(\)==0)$/'); [ -n "$bad" ]; then
+    echo "ci-1a-blocking-calls: bad or UNTAGGED tags:"
+    printf '%s\n' "$bad"
+    fail=1
+fi
+exit $fail

@@ -33,7 +33,9 @@
 //!   outlive the entry (or the external buffer, for stringRefs).
 #![allow(clippy::missing_safety_doc)]
 
+use crate::hashtable::EntryMut;
 use std::alloc::{self, Layout};
+use std::ffi::c_void;
 use std::ptr;
 
 // ---------------------------------------------------------------------------------------
@@ -186,7 +188,9 @@ pub unsafe fn sds_get_aux_bit(s: *const u8, bit: u32) -> bool {
 }
 
 // port of valkey-9.1.2 sds.h:sdsSetAuxBit
-pub unsafe fn sds_set_aux_bit(s: *mut u8, bit: u32, value: bool) {
+/// Sets an aux bit on a bare sds. Crate-private in step 1a (ADR-0010 (c) §3.1(3)):
+/// the sds mutators are no longer public; entry mutation goes through `EntryMut`.
+pub(crate) unsafe fn sds_set_aux_bit(s: *mut u8, bit: u32, value: bool) {
     // SAFETY: caller guarantees `s` is a live sds with a flags byte before it.
     unsafe {
         if sds_type(s) == SDS_TYPE_5 {
@@ -404,8 +408,11 @@ fn entry_req_size(field_len: usize, value_len: Option<usize>, expiry: Mstime) ->
 }
 
 // port of valkey-9.1.2 entry.c:entryGetField
-pub unsafe fn entry_get_field(entry: *const Entry) -> *mut u8 {
-    entry as *mut u8
+//
+// Read surface (ADR-0010 (c) §3.1(3)): the field is handed out read-only. Writing
+// the field bytes or aux bits needs a minted handle (step 1a `EntryMut`).
+pub unsafe fn entry_get_field(entry: *const Entry) -> *const u8 {
+    entry as *const u8
 }
 
 /// SDS type of the entry's field (SDS_TYPE_5 = type-1 layout, else type-2+).
@@ -475,27 +482,29 @@ fn entry_get_expiry_ref(entry: *const Entry) -> *mut Mstime {
 }
 
 // port of valkey-9.1.2 entry.c:entryGetValue
-pub unsafe fn entry_get_value(entry: *const Entry) -> (*mut u8, usize) {
+//
+// Read surface (ADR-0010 (c) §3.1(3)): the value is handed out read-only.
+pub unsafe fn entry_get_value(entry: *const Entry) -> (*const u8, usize) {
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe {
         if entry_has_embedded_value(entry) {
             // SAFETY: layout contract: value sds8 follows field data + NUL; both live.
             let field = entry_get_field(entry);
             let offset = sds_len(field) + 1 + sds_hdr_size(SDS_TYPE_8);
-            let value = (entry as *const u8).add(offset) as *mut u8;
+            let value = (entry as *const u8).add(offset);
             let len = sds_len(value);
             (value, len)
         } else if entry_has_string_ref(entry) {
             // SAFETY: value slot holds a live `*mut StringRef` (layout contract).
             let r = *entry_get_value_ref(entry) as *mut StringRef;
             if r.is_null() {
-                return (ptr::null_mut(), 0);
+                return (ptr::null(), 0);
             }
-            ((*r).buf as *mut u8, (*r).len)
+            ((*r).buf, (*r).len)
         } else {
             // SAFETY: value slot holds a live sds (layout contract).
             let v = *entry_get_value_ref(entry);
-            (v, sds_len(v))
+            (v as *const u8, sds_len(v))
         }
     }
 }
@@ -570,7 +579,7 @@ fn entry_set_value_sds(e: *mut Entry, value: *mut u8) {
     // SAFETY: `e` is a live value-ptr entry (caller contract).
     unsafe {
         if entry_has_string_ref(e) {
-            sds_set_aux_bit(entry_get_field(e), AUX_HAS_STRING_REF, false);
+            sds_set_aux_bit(entry_get_field(e) as *mut u8, AUX_HAS_STRING_REF, false);
         }
     }
     // SAFETY: slot is live (layout contract).
@@ -694,12 +703,12 @@ fn entry_construct(
             field.len(),
         ) as *mut Entry;
         sds_set_aux_bit(
-            entry_get_field(new_entry),
+            entry_get_field(new_entry) as *mut u8,
             AUX_HAS_VALUE_PTR,
             !req.embed_value,
         );
         sds_set_aux_bit(
-            entry_get_field(new_entry),
+            entry_get_field(new_entry) as *mut u8,
             AUX_HAS_EXPIRY,
             req.expiry_size > 0,
         );
@@ -721,19 +730,83 @@ fn entry_construct(
 // there is no valueless entry layout; sizing a block without the pointer slot
 // and then writing it is a heap out-of-bounds write). `value` is borrowed and
 // copied into the entry.
-pub fn entry_create(field: &[u8], value: &[u8], expiry: Mstime) -> *mut Entry {
+//
+// Funnelled (ADR-0010 (c) §3.2): returns an [`OwnedEntry`], which the caller
+// installs with `hashtable_insert_at_position` (via `into_raw`) or frees with
+// [`entry_free`].
+pub fn entry_create(field: &[u8], value: &[u8], expiry: Mstime) -> OwnedEntry {
     let sds_value: *mut u8 = sds_newlen(value);
     let req = entry_req_size(field.len(), Some(value.len()), expiry);
-    entry_construct(req, field, sds_value, ptr::null_mut(), expiry)
+    OwnedEntry::from_raw(entry_construct(
+        req,
+        field,
+        sds_value,
+        ptr::null_mut(),
+        expiry,
+    ))
+}
+
+/// A detached entry: freshly created ([`entry_create`]) or freshly rebuilt
+/// ([`entry_update`], [`entry_update_as_string_ref`], [`entry_set_expiry`]), and
+/// not yet installed in any table — or, on the mutators' in-place path, the same
+/// table-resident pointer handed back for the caller to recognise.
+///
+/// The wrapper is documentation, not enforcement: like a raw pointer, dropping it
+/// without installing or freeing leaks a detached entry (nothing is tracked, and
+/// there is no `Drop`). Install with `hashtable_insert_at_position` /
+/// `hashtable_replace_reallocated_entry` (via [`OwnedEntry::into_raw`]), free a
+/// detached entry with [`entry_free`], and drop the wrapper untouched when the
+/// pointer never left its table slot.
+#[must_use = "an OwnedEntry must be installed in a table, freed with entry_free, or recognised as still table-resident"]
+pub struct OwnedEntry {
+    ptr: *mut Entry,
+}
+
+impl OwnedEntry {
+    fn from_raw(ptr: *mut Entry) -> OwnedEntry {
+        debug_assert!(!ptr.is_null());
+        OwnedEntry { ptr }
+    }
+
+    /// Wrap a live entry pointer. Test-oracle seam only (the oracle drives raw
+    /// test entries without a table): production code obtains `OwnedEntry` from
+    /// `entry_create` / `entry_update*`. Available only under `cfg(test)` or
+    /// the `oracle-seams` cargo feature.
+    ///
+    /// # Safety
+    /// `ptr` is a live entry owned by the caller, detached or table-resident
+    /// exactly as the call site documents.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "oracle-seams"))]
+    pub unsafe fn __from_raw(ptr: *mut Entry) -> OwnedEntry {
+        OwnedEntry { ptr }
+    }
+
+    /// The entry, read-only.
+    #[inline]
+    pub fn as_ptr(&self) -> *const Entry {
+        self.ptr as *const Entry
+    }
+
+    /// Consumes the wrapper back into the raw entry pointer, transferring the
+    /// install-or-free obligation to the caller.
+    #[inline]
+    pub fn into_raw(self) -> *mut Entry {
+        self.ptr
+    }
 }
 
 // port of valkey-9.1.2 entry.c:entryUpdateAsStringRef
+//
+// Funnelled (ADR-0010 (c) §3.2): takes the minted [`EntryMut`] by value. The old
+// entry is freed on the rebuild path, so the handle must not survive the call.
 pub unsafe fn entry_update_as_string_ref(
-    e: *mut Entry,
+    em: EntryMut<'_>,
     buf: *const u8,
     len: usize,
     expiry: Mstime,
-) -> *mut Entry {
+) -> OwnedEntry {
+    let e: *mut Entry = em.into_raw() as *mut Entry;
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe {
         let entry_expiry = entry_get_expiry(e);
@@ -760,12 +833,12 @@ pub unsafe fn entry_update_as_string_ref(
                     entry_free_block(base, usable);
                 }
                 *slot = r as *mut u8;
-                sds_set_aux_bit(entry_get_field(e), AUX_HAS_STRING_REF, true);
+                sds_set_aux_bit(entry_get_field(e) as *mut u8, AUX_HAS_STRING_REF, true);
             }
             if expiry != EXPIRY_NONE {
                 ptr::write(entry_get_expiry_ref(e), expiry);
             }
-            return e;
+            return OwnedEntry::from_raw(e);
         }
         let r = entry_malloc(size_of::<StringRef>()) as *mut StringRef;
         if r.is_null() {
@@ -793,25 +866,45 @@ pub unsafe fn entry_update_as_string_ref(
         };
         let new_entry = entry_construct(req, &field, ptr::null_mut(), r, expiry);
         entry_free(e);
-        sds_set_aux_bit(entry_get_field(new_entry), AUX_HAS_STRING_REF, true);
-        new_entry
+        sds_set_aux_bit(
+            entry_get_field(new_entry) as *mut u8,
+            AUX_HAS_STRING_REF,
+            true,
+        );
+        OwnedEntry::from_raw(new_entry)
     }
 }
 
 // port of valkey-9.1.2 entry.c:entryUpdate
-pub unsafe fn entry_update(e: *mut Entry, value: Option<&[u8]>, expiry: Mstime) -> *mut Entry {
+//
+// Funnelled (ADR-0010 (c) §3.2): takes the minted [`EntryMut`] by value. The old
+// entry is freed on the rebuild path, so the handle must not survive the call.
+// The result is an [`OwnedEntry`]: on the in-place path it wraps the same
+// table-resident pointer (recognise it and drop the wrapper); otherwise install
+// it with `hashtable_replace_reallocated_entry`.
+pub unsafe fn entry_update(em: EntryMut<'_>, value: Option<&[u8]>, expiry: Mstime) -> OwnedEntry {
+    // The hit record rides through the re-mint below (step 1b's `touch` slot).
+    let (table, root) = em.chain_slot();
+    let e: *mut Entry = em.into_raw() as *mut Entry;
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe {
         // SAFETY: entry `e` is live (caller contract).
         if entry_has_string_ref(e) && value.is_none() {
             let r = *entry_get_value_ref(e) as *mut StringRef;
-            return entry_update_as_string_ref(e, (*r).buf, (*r).len, expiry);
+            // Re-mint for the stringRef path: the handle was consumed above,
+            // and this entry is still table-resident here.
+            return entry_update_as_string_ref(
+                EntryMut::mint_at(e as *mut c_void, table, root),
+                (*r).buf,
+                (*r).len,
+                expiry,
+            );
         }
         let update_value = value.is_some();
         let curr_expiry = entry_get_expiry(e);
         let update_expiry = expiry != curr_expiry;
         if !update_value && !update_expiry {
-            return e;
+            return OwnedEntry::from_raw(e);
         }
         // Borrow, don't copy: the field/value bytes stay live in `e` for the
         // whole decision below (nothing is freed until the rebuild path's
@@ -820,10 +913,7 @@ pub unsafe fn entry_update(e: *mut Entry, value: Option<&[u8]>, expiry: Mstime) 
         let field_len = sds_len(entry_get_field(e));
         let (value_ptr, value_len): (*const u8, usize) = match value {
             Some(v) => (v.as_ptr(), v.len()),
-            None => {
-                let (p, len) = entry_get_value(e);
-                (p as *const u8, len)
-            }
+            None => entry_get_value(e),
         };
         let req = entry_req_size(field_len, Some(value_len), expiry);
         let current_embedded_usage = if entry_has_embedded_value(e) {
@@ -867,7 +957,7 @@ pub unsafe fn entry_update(e: *mut Entry, value: Option<&[u8]>, expiry: Mstime) 
                     entry_set_value_sds(e, sds_newlen_from_ptr(value_ptr, value_len));
                 }
             }
-            return e;
+            return OwnedEntry::from_raw(e);
         }
 
         // Rebuild path only: copy the field out now (it must survive the
@@ -891,7 +981,7 @@ pub unsafe fn entry_update(e: *mut Entry, value: Option<&[u8]>, expiry: Mstime) 
                     let dup = sds_newlen(bytes);
                     let usable = entry_usable_size(v, size_of::<StringRef>());
                     entry_free_block(v, usable);
-                    sds_set_aux_bit(entry_get_field(e), AUX_HAS_STRING_REF, false);
+                    sds_set_aux_bit(entry_get_field(e) as *mut u8, AUX_HAS_STRING_REF, false);
                     dup
                 } else {
                     v
@@ -911,7 +1001,7 @@ pub unsafe fn entry_update(e: *mut Entry, value: Option<&[u8]>, expiry: Mstime) 
             req.expiry_size > 0
         );
         assert!(!new_entry.is_null());
-        new_entry
+        OwnedEntry::from_raw(new_entry)
     }
 }
 
@@ -933,20 +1023,35 @@ fn sds_dup_from_ptr(p: *const u8, len: usize) -> *mut u8 {
 }
 
 // port of valkey-9.1.2 entry.c:entrySetExpiry
-pub unsafe fn entry_set_expiry(e: *mut Entry, expiry: Mstime) -> *mut Entry {
+//
+// Funnelled (ADR-0010 (c) §3.2): takes the minted [`EntryMut`] by value.
+pub unsafe fn entry_set_expiry(em: EntryMut<'_>, expiry: Mstime) -> OwnedEntry {
+    // The hit record rides through the re-mints below (step 1b's `touch` slot).
+    let (table, root) = em.chain_slot();
+    let e: *mut Entry = em.into_raw() as *mut Entry;
     // SAFETY: pointer arguments satisfy the shared contract in the module docs.
     unsafe {
         if expiry != EXPIRY_NONE && entry_has_expiry(e) {
             // SAFETY: expiry slot is live and aligned (layout contract).
             ptr::write(entry_get_expiry_ref(e), expiry);
-            return e;
+            return OwnedEntry::from_raw(e);
         }
         // SAFETY: entry `e` is live (caller contract).
         if entry_has_string_ref(e) {
             let r = *entry_get_value_ref(e) as *mut StringRef;
-            return entry_update_as_string_ref(e, (*r).buf, (*r).len, expiry);
+            // Re-mint for the stringRef path (see `entry_update`).
+            return entry_update_as_string_ref(
+                EntryMut::mint_at(e as *mut c_void, table, root),
+                (*r).buf,
+                (*r).len,
+                expiry,
+            );
         }
-        entry_update(e, None, expiry)
+        entry_update(
+            EntryMut::mint_at(e as *mut c_void, table, root),
+            None,
+            expiry,
+        )
     }
 }
 
@@ -1069,6 +1174,24 @@ mod tests {
         unsafe { entry_get_value_bytes(e).to_vec() }
     }
 
+    // Funnelled-mutator shims for the unit tests: the tests drive detached
+    // entries without a table, so they mint with the detached sentinel
+    // (`usize::MAX`: no table; step 1b skips it). Production code mints
+    // through `TableMut` probes with the hit chain's `(table, root)`.
+    // SAFETY (all three): the test entry is a live detached allocation.
+    unsafe fn wrap(e: *mut Entry) -> EntryMut<'static> {
+        unsafe { EntryMut::mint_at(e as *mut c_void, usize::MAX, usize::MAX) }
+    }
+    unsafe fn upd(e: *mut Entry, value: Option<&[u8]>, expiry: Mstime) -> *mut Entry {
+        unsafe { entry_update(wrap(e), value, expiry).into_raw() }
+    }
+    unsafe fn upd_ref(e: *mut Entry, buf: *const u8, len: usize, expiry: Mstime) -> *mut Entry {
+        unsafe { entry_update_as_string_ref(wrap(e), buf, len, expiry).into_raw() }
+    }
+    unsafe fn set_exp(e: *mut Entry, expiry: Mstime) -> *mut Entry {
+        unsafe { entry_set_expiry(wrap(e), expiry).into_raw() }
+    }
+
     #[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
     #[test]
     fn value_sds_alloc_records_usable_size() {
@@ -1105,12 +1228,12 @@ mod tests {
         // The value is now mandatory like C `entryCreate`; the closest shape —
         // an empty value — must stay in bounds. Runs under Miri.
         unsafe {
-            let e = entry_create(b"field", b"", EXPIRY_NONE);
+            let e = entry_create(b"field", b"", EXPIRY_NONE).into_raw();
             assert!(!e.is_null());
             assert_eq!(field(e), b"field");
             assert_eq!(value(e), b"");
             entry_free(e);
-            let e = entry_create(b"", b"v", 777);
+            let e = entry_create(b"", b"v", 777).into_raw();
             assert_eq!(field(e), b"");
             assert_eq!(value(e), b"v");
             assert_eq!(entry_get_expiry(e), 777);
@@ -1128,7 +1251,7 @@ mod tests {
             for &n in &[0usize, 1, 31, 32, 33, 252, 253, 254, 255, 256, 300, 65535] {
                 let bytes = vec![b'x'; n];
                 for expiry in [EXPIRY_NONE, 777] {
-                    let e = entry_create(&bytes, &bytes, expiry);
+                    let e = entry_create(&bytes, &bytes, expiry).into_raw();
                     assert!(!e.is_null());
                     assert_eq!(field(e), bytes);
                     assert_eq!(value(e), bytes);
@@ -1147,7 +1270,7 @@ mod tests {
     fn embedded_type5_layout_matches_valkey() {
         // SAFETY: test-only; every pointer derives from a live test allocation.
         unsafe {
-            let e = entry_create(b"foo", b"bar", EXPIRY_NONE);
+            let e = entry_create(b"foo", b"bar", EXPIRY_NONE).into_raw();
             assert!(!e.is_null());
             assert!(entry_has_embedded_value(e));
             assert!(!entry_has_expiry(e));
@@ -1168,7 +1291,7 @@ mod tests {
     fn embedded_with_expiry_uses_type8() {
         // SAFETY: test-only; every pointer derives from a live test allocation.
         unsafe {
-            let e = entry_create(b"foo", b"bar", 12345);
+            let e = entry_create(b"foo", b"bar", 12345).into_raw();
             assert!(entry_has_embedded_value(e));
             assert!(entry_has_expiry(e));
             assert_eq!(entry_get_expiry(e), 12345);
@@ -1187,7 +1310,7 @@ mod tests {
         // SAFETY: test-only; every pointer derives from a live test allocation.
         unsafe {
             let big = vec![b'x'; 200];
-            let e = entry_create(b"f", &big, EXPIRY_NONE);
+            let e = entry_create(b"f", &big, EXPIRY_NONE).into_raw();
             assert!(!entry_has_embedded_value(e));
             assert!(!entry_has_string_ref(e));
             assert_eq!(value(e), big.as_slice());
@@ -1201,8 +1324,8 @@ mod tests {
         // SAFETY: test-only; every pointer derives from a live test allocation.
         unsafe {
             let ext = b"external-value".to_vec();
-            let mut e = entry_create(b"k", b"v", EXPIRY_NONE);
-            e = entry_update_as_string_ref(e, ext.as_ptr(), ext.len(), EXPIRY_NONE);
+            let mut e = entry_create(b"k", b"v", EXPIRY_NONE).into_raw();
+            e = upd_ref(e, ext.as_ptr(), ext.len(), EXPIRY_NONE);
             assert!(entry_has_string_ref(e));
             assert_eq!(value(e), b"external-value");
             assert_eq!(field(e), b"k");
@@ -1214,10 +1337,10 @@ mod tests {
     fn update_in_place_rule_and_expiry_toggle() {
         // SAFETY: test-only; every pointer derives from a live test allocation.
         unsafe {
-            let mut e = entry_create(b"field", b"value-1", EXPIRY_NONE);
+            let mut e = entry_create(b"field", b"value-1", EXPIRY_NONE).into_raw();
             #[cfg(not(any(feature = "jemalloc", feature = "mimalloc")))]
             let before = e;
-            e = entry_update(e, Some(b"value-2"), EXPIRY_NONE);
+            e = upd(e, Some(b"value-2"), EXPIRY_NONE);
             // Same size class: rewritten in place, same pointer. Size-class
             // allocators absorb slack into the value span, so the [3/4, current]
             // rule reallocates (exactly like C under jemalloc/mimalloc).
@@ -1225,11 +1348,11 @@ mod tests {
             assert_eq!(e, before);
             assert_eq!(value(e), b"value-2");
             // Adding an expiry reallocates.
-            e = entry_update(e, None, 999);
+            e = upd(e, None, 999);
             assert_eq!(entry_get_expiry(e), 999);
             assert_eq!(value(e), b"value-2");
             // Expiry-only change hands the value sds over (still valid).
-            e = entry_set_expiry(e, 1000);
+            e = set_exp(e, 1000);
             assert_eq!(entry_get_expiry(e), 1000);
             assert_eq!(value(e), b"value-2");
             entry_free(e);
@@ -1240,9 +1363,9 @@ mod tests {
     fn no_change_returns_same_entry() {
         // SAFETY: test-only; every pointer derives from a live test allocation.
         unsafe {
-            let mut e = entry_create(b"a", b"b", EXPIRY_NONE);
+            let mut e = entry_create(b"a", b"b", EXPIRY_NONE).into_raw();
             let p = e;
-            e = entry_update(e, None, EXPIRY_NONE);
+            e = upd(e, None, EXPIRY_NONE);
             assert_eq!(e, p);
             entry_free(e);
         }

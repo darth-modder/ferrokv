@@ -9,10 +9,20 @@ step() { echo; echo "=== $* ==="; }
 step "quicklist unshare/release sites (ADR-0008 CI grep)"
 scripts/check_quicklist_sites.sh --selftest
 scripts/check_quicklist_sites.sh
+step "ADR-0010 (c) step 1a guards (funnel seams, forge REDs, free/ptr/blocking)"
+# Runs scripts/ci-1a.sh: the seam allowlist (including the clippy.toml ban
+# pins and the defrag sites), the clippy forge REDs (run A: production bans
+# in every spelling; run A2: gated seams E0599 downstream; run B: gated seams
+# denied under oracle-seams), and the free-site / ptr-cast / blocking-call
+# inventories. This is what makes the H1 funnel-boundary claim CI-enforced
+# rather than manual-only (round-3 review F1).
+timeout 1800 scripts/ci-1a.sh
 step "cargo fmt --check"
 timeout 300 cargo fmt --all --check
 step "clippy (default)"
 timeout 1200 cargo clippy --workspace --all-targets -- -D warnings
+step "clippy (encodings-oracle: not a default workspace member, clip explicitly)"
+timeout 1200 cargo clippy -p encodings-oracle --all-targets -- -D warnings
 step "clippy (snapshot-thread)"
 timeout 1200 cargo clippy --workspace --all-targets --features snapshot-thread -- -D warnings
 step "clippy (jemalloc)"
@@ -32,7 +42,21 @@ step "nextest (release, workspace)"
 # Includes crates/encodings (listpack, LZF and quicklist unit tests) and crates/encodings-oracle: the differential
 # tests against Valkey's C listpack.c, quicklist.c and lzf (vendored, compiled for those tests
 # only; skipped on Windows) and the 1M-op fuzzes.
+# NOTE (ADR-0010 (c) step 1a H1b/F12): a `--workspace` test build unifies the
+# `oracle-seams` cargo feature into the `encodings` rlib that the
+# keyspace/server test binaries link. Production builds never do this
+# (`default-members` excludes the oracle; the CI tree gate pins it), and the
+# step below exercises the production feature set explicitly.
 timeout 2400 cargo nextest run --workspace --release
+step "test binaries (keyspace + server, production feature set: no oracle)"
+# F12 companion to the workspace run above: builds and runs the keyspace and
+# server tests WITHOUT the oracle in the unit, so no `oracle-seams`
+# unification can leak into the tested `encodings` rlib.
+timeout 2400 cargo test -p keyspace -p server
+step "nextest (release, encodings-oracle: not a default member, run explicitly)"
+# ADR-0010 (c) step 1a H1b: `default-members` excludes the oracle so plain
+# workspace builds cannot unify `oracle-seams` into production crates.
+timeout 2400 cargo nextest run -p encodings-oracle --release
 step "nextest (release, snapshot-thread)"
 timeout 2400 cargo nextest run --workspace --release --features snapshot-thread
 step "nextest (release, server, jemalloc and mimalloc)"

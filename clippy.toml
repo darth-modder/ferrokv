@@ -1,0 +1,28 @@
+# ADR-0010 (c) step 1a H1: compiler-resolved funnel boundary.
+#
+# `TableMut::mint` takes any `&mut T` witness, so the borrow checker alone
+# cannot stop downstream code from forging `TableMut::mint(ht, &mut ())` and
+# `chain_mut` around the funnel (`HashWrite::table` / `SetWrite::table`), and
+# `hashtable_add`/`hashtable_add_or_find` take a bare `ht` (the M4
+# unattached-table exception). This table bans those paths workspace-wide by
+# resolved callee path — renames (`use ... as TM`), `<Type>::` qualification
+# and whitespace variants still resolve to the same callee, so unlike the
+# textual CI grep they cannot evade it. Inside `encodings` the funnel is
+# compiler-enforced (private fields, `pub(crate)` constructors); at the crate
+# boundary it is clippy-enforced here.
+#
+# Sanctioned sites carry a scoped `#[allow(clippy::disallowed_methods)]` with
+# a FUNNEL comment, pinned in scripts/ci-1a-seams.allowlist:
+# - `HashWrite::table` / `SetWrite::table` (the sole `TableMut::mint` sites);
+# - the M4 conversion/loader `hashtable_add` sites (fresh tables, view == 0);
+# - `hashtable_add`'s own delegation to `hashtable_add_or_find`;
+# - `#[cfg(test)]` / oracle-seams drivers (raw tables, no write handle).
+disallowed-methods = [
+  { path = "encodings::hashtable::TableMut::mint", reason = "FUNNEL (ADR-0010 (c) step 1a H1): mint a TableMut only via HashWrite::table / SetWrite::table; a bare mint(ht, &mut ()) forges the witness around the funnel" },
+  { path = "encodings::hashtable::chain_mut", reason = "FUNNEL (ADR-0010 (c) step 1a H1): mint a ChainMut only from a funnelled TableMut; forging one from a bare pointer bypasses the funnel" },
+  { path = "encodings::hashtable::hashtable_add", reason = "FUNNEL (ADR-0010 (c) step 1a M4): bare-ht insert is for unattached tables only (conversions/loaders building a fresh table, view == 0); attached-table writes go through TableMut probes" },
+  { path = "encodings::hashtable::hashtable_add_or_find", reason = "FUNNEL (ADR-0010 (c) step 1a M4): like hashtable_add, unattached tables only; attached-table writes go through TableMut probes" },
+  { path = "encodings::hashtable::TableMut::__mint", reason = "FUNNEL (ADR-0010 (c) step 1a H1): test-oracle seam only (cfg(test) / oracle-seams drivers); production code mints through HashWrite::table / SetWrite::table", allow-invalid = true },
+  { path = "encodings::hashtable::EntryMut::__mint_unchecked", reason = "FUNNEL (ADR-0010 (c) step 1a H1): test-oracle seam only; production code mints EntryMut through TableMut probes", allow-invalid = true },
+  { path = "encodings::entry::OwnedEntry::__from_raw", reason = "FUNNEL (ADR-0010 (c) step 1a H1): test-oracle seam only; production code builds OwnedEntry via entry_create / entry_update", allow-invalid = true },
+]

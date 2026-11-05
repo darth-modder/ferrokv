@@ -11,6 +11,11 @@ mimalloc = ["alloc-acct/mimalloc"]
 # Test-only: installs a global allocator that checks every dealloc/realloc Layout size against
 # the one the block was allocated with (src/size_check.rs). Needs jemalloc or mimalloc.
 size-check = []
+# Test-only: exposes the raw-pointer mint seams (`TableMut::__mint`,
+# `EntryMut::__mint_unchecked`, `OwnedEntry::__from_raw`) for the differential
+# oracle, which drives raw tables without a keyspace write handle. Never enabled
+# in production builds; the CI seam grep pins every use.
+oracle-seams = []
 
 [dependencies]
 alloc-acct = { path = "../alloc-acct" }

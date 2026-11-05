@@ -16,7 +16,10 @@ jemalloc = ["encodings/jemalloc"]
 mimalloc = ["encodings/mimalloc"]
 
 [dependencies]
-encodings = { path = "../encodings" }
+# `oracle-seams` exposes the raw-pointer mint seams the oracle needs to drive
+# raw tables without a keyspace write handle (never enabled in production: no
+# production crate depends on this crate).
+encodings = { path = "../encodings", features = ["oracle-seams"] }
 
 [build-dependencies]
 cc = "1"
