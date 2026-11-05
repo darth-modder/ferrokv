@@ -1045,6 +1045,7 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
                 // guard-removed build reaches the freed read below
                 // (heap-use-after-free) instead of tripping here first;
                 // native debug builds keep the early stale-base assert.
+                // RED table: `red_block_reuse_aba` (report-fix1.md, LOW-4).
                 #[cfg(not(miri))]
                 debug_assert!((*ht).view_table_base(1) == blk.base);
                 (*ht).view_table_base(1)
