@@ -3223,6 +3223,773 @@ mod tests {
         })
     }
 
+    // --- 1c partial tests (Appendix A + §9 scripts) ------------------------------------
+
+    /// Deterministic big value: every byte is `seed`, so a cross-entry mix-up
+    /// fails loudly instead of passing silently.
+    fn bigval(seed: u8, len: usize) -> Vec<u8> {
+        vec![seed; len]
+    }
+
+    /// Current root count of table 0 (single-block tables in these tests).
+    unsafe fn table_n(ht: *mut Hashtable) -> usize {
+        unsafe { super::super::num_buckets((*ht).view_table_exp(0)) }
+    }
+
+    /// Field name hashing to `want` under the table's current mask. The table
+    /// must not be rehashing (single block). Deterministic: the hash is
+    /// stable, so the first hit is fixed.
+    unsafe fn field_for_root(ht: *mut Hashtable, want: usize, tag: &str) -> Vec<u8> {
+        unsafe {
+            assert!(!is_rehashing(ht));
+            let n = table_n(ht);
+            for i in 0u32.. {
+                let f = format!("{tag}-{i:06}");
+                let k = tmp_key(f.as_bytes());
+                let h = h_hash(k.0 as *mut c_void);
+                if (h as usize) & (n - 1) == want {
+                    return f.into_bytes();
+                }
+            }
+            unreachable!();
+        }
+    }
+
+    /// Insert through the funnel (pre-attach plain path needs no mint).
+    unsafe fn raw_h_set(ht: *mut Hashtable, field: &[u8], value: &[u8]) {
+        unsafe {
+            let mut tm = TableMut::__mint(ht);
+            h_set(&mut tm, field, value, EXPIRY_NONE);
+        }
+    }
+
+    /// Assert the record equals `want` (order-free), the clone is sealed and
+    /// discharged, and `check_live` sees the expected post-image.
+    fn drain_and_check(
+        inbox: &Arc<super::CloneInbox>,
+        want: &[(Vec<u8>, Vec<u8>)],
+        check_live: impl Fn(),
+    ) {
+        pump_until_drained();
+        assert_eq!(open_count(), 0);
+        assert!(inbox.is_sealed());
+        let mut got = drain_hash(inbox);
+        got.sort();
+        let mut want: Vec<(Vec<u8>, Vec<u8>, Option<i64>)> = want
+            .iter()
+            .map(|(f, v)| (f.clone(), v.clone(), None))
+            .collect();
+        want.sort();
+        assert_eq!(got, want, "record must equal the frozen pre-image");
+        check_live();
+        assert_eq!(inbox.run_bytes(), 0, "per-run charges discharged");
+    }
+
+    /// Locate `field` in the live table: `(table, root, depth, pos)`.
+    unsafe fn test_entry_pos(ht: *mut Hashtable, field: &[u8]) -> Option<(usize, usize, usize, usize)> {
+        unsafe {
+            for t in 0..2 {
+                let base = (*ht).view_table_base(t);
+                if base.is_null() {
+                    continue;
+                }
+                let exp = (*ht).view_table_exp(t);
+                if exp < 0 {
+                    continue;
+                }
+                let n = super::super::num_buckets(exp);
+                for root in 0..n {
+                    let mut b = base.add(root);
+                    let mut depth = 0;
+                    while !b.is_null() {
+                        let npos = (*b).num_positions();
+                        for pos in 0..npos {
+                            if (*b).filled(pos) {
+                                let e = (*b).entry(pos) as *const Entry;
+                                if entry::entry_get_field_bytes(e) == field {
+                                    return Some((t, root, depth, pos));
+                                }
+                            }
+                        }
+                        b = (*b).child();
+                        depth += 1;
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    /// Same-slot table: slot 0 holds `[small_a, huge_b, small_c]` in walk
+    /// order (single bucket, no rehash). Returns the table and the frozen
+    /// pre-image. The walk-order assumption is self-checked by the caller
+    /// through `test_partial`. Works with any root count (all three collide
+    /// to root 0).
+    unsafe fn same_slot_table(
+        ty: &mut HashtableType,
+        b_seed: u8,
+    ) -> (*mut Hashtable, Vec<u8>, Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>) {
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(ty as *mut HashtableType);
+            // The probe stays resident: with no delete there is never a
+            // hole-fill, so positions stay in insertion order (first-free).
+            raw_h_set(ht, b"probe", b"p");
+            let a = field_for_root(ht, 0, "a");
+            let b = field_for_root(ht, 0, "b");
+            let c = field_for_root(ht, 0, "c");
+            raw_h_set(ht, &a, b"va");
+            raw_h_set(ht, &b, &bigval(b_seed, 300 * 1024));
+            raw_h_set(ht, &c, b"vc");
+            // Adjacency is the real requirement: `a` immediately before `b`,
+            // `c` immediately after, on one chain (depth 0).
+            let pa = test_entry_pos(ht, &a).unwrap();
+            let pb = test_entry_pos(ht, &b).unwrap();
+            let pc = test_entry_pos(ht, &c).unwrap();
+            assert_eq!((pa.0, pa.1, pa.2), (pb.0, pb.1, pb.2));
+            assert_eq!((pb.0, pb.1, pb.2), (pc.0, pc.1, pc.2));
+            assert_eq!(pa.2, 0, "single-bucket chain");
+            assert_eq!((pa.3 + 1, pb.3 + 1), (pb.3, pc.3), "insertion order");
+            let frozen = vec![
+                (b"probe".to_vec(), b"p".to_vec()),
+                (a.clone(), b"va".to_vec()),
+                (b.clone(), bigval(b_seed, 300 * 1024)),
+                (c.clone(), b"vc".to_vec()),
+            ];
+            (ht, a, b, c, frozen)
+        }
+    }
+
+    /// `partial_restart_on_touch` (Appendix A, same-slot lemma step 4): a
+    /// same-slot touch resumes from the partial cursor `(depth, pos, off)`
+    /// instead of restarting at the chain start. Guard: the `from` resume in
+    /// `touch_slot` (the `(d, p) < (fd, fp)` skip). Guard-removed (skip
+    /// deleted), the prefix before the partial is emitted twice and the
+    /// record breaks.
+    #[test]
+    fn partial_restart_on_touch() {
+        unsafe {
+            let mut ty = h_type();
+            let (ht, a, b, c, frozen) = same_slot_table(&mut ty, 0xB0);
+            let inbox = attach_ht(ht, false);
+            // One pump: copies `probe` + `a`, opens the partial on `b`,
+            // advances one 256 KiB step.
+            pump(Instant::now() + Duration::from_millis(50));
+            let bpos = test_entry_pos(ht, &b).unwrap();
+            assert_eq!(bpos.2, 0, "single-bucket chain");
+            let part = test_partial(ht).expect("one pump must open the partial");
+            assert_eq!(part.0, (0, bpos.1), "huge entry's slot");
+            assert_eq!((part.1, part.2), (bpos.2, bpos.3));
+            assert_eq!(part.3, super::PARTIAL_STEP_MAX);
+            // Interrupt AT the partial entry: replace its value. The touch
+            // must complete `b` from `off` with the OLD bytes.
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &b, &bigval(0xBB, 300 * 1024), EXPIRY_NONE);
+            }
+            assert_eq!(test_partial(ht), None, "touch captures its own slot");
+            drain_and_check(&inbox, &frozen, || {
+                // Live post-image: `a` and `c` unchanged, `b` replaced.
+                for (f, want) in [
+                    (a.clone(), b"va".to_vec()),
+                    (b.clone(), bigval(0xBB, 300 * 1024)),
+                    (c.clone(), b"vc".to_vec()),
+                ] {
+                    let k = tmp_key(&f);
+                    let mut found: *const c_void = std::ptr::null();
+                    assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                    assert_eq!(
+                        entry::entry_get_value_bytes(found as *const Entry).to_vec(),
+                        want
+                    );
+                }
+            });
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// `partial_skip_on_touch` (Appendix A): once a slot is captured, a second
+    /// touch to the same slot is skipped via the captured-bit check — even
+    /// when the first touch completed a partial there. Guard: the bit
+    /// early-return in `touch_cold`. Guard-removed, the second touch
+    /// re-copies the whole chain and the record duplicates it.
+    #[test]
+    fn partial_skip_on_touch() {
+        unsafe {
+            let mut ty = h_type();
+            let (ht, _a, b, c, frozen) = same_slot_table(&mut ty, 0xB1);
+            let inbox = attach_ht(ht, false);
+            pump(Instant::now() + Duration::from_millis(50));
+            assert!(test_partial(ht).is_some());
+            // First touch captures the slot (completes the partial).
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &b, &bigval(0xBB, 300 * 1024), EXPIRY_NONE);
+            }
+            assert_eq!(test_partial(ht), None);
+            // Second touch to the same slot must be a no-op.
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &c, b"vc2", EXPIRY_NONE);
+            }
+            assert_eq!(test_partial(ht), None);
+            drain_and_check(&inbox, &frozen, || {
+                let k = tmp_key(&c);
+                let mut found: *const c_void = std::ptr::null();
+                assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                assert_eq!(
+                    entry::entry_get_value_bytes(found as *const Entry),
+                    b"vc2"
+                );
+            });
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// `partial_sibling_touch` (Appendix A, cross-chain lemma N1 step 5): a
+    /// touch on a sibling slot neither reads nor modifies the open partial.
+    /// Guard: the `partial.slot == slot` filter on `from` (plus clear-only-
+    /// own in `touch_slot`). Guard-removed (filter dropped), the sibling
+    /// touch completes the foreign partial with the wrong chain's bytes and
+    /// the record breaks.
+    #[test]
+    fn partial_sibling_touch() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            raw_h_set(ht, b"probe", b"p");
+            // The probe block may hold a single root; grow to four and
+            // settle so slots 0 and 1 both exist as one block.
+            if table_n(ht) < 2 {
+                assert!(hashtable_expand(ht, 16), "explicit expand must start");
+                hashtable_set_resize_policy(ResizePolicy::Avoid);
+                settle_rehash(ht);
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+            }
+            assert!(table_n(ht) >= 2);
+            assert!(!is_rehashing(ht));
+            // Slot 0: small + huge; slot 1: small + huge.
+            let a0 = field_for_root(ht, 0, "sib-a0");
+            let b0 = field_for_root(ht, 0, "sib-b0");
+            let a1 = field_for_root(ht, 1, "sib-a1");
+            let b1 = field_for_root(ht, 1, "sib-b1");
+            raw_h_set(ht, &a0, b"v0");
+            raw_h_set(ht, &b0, &bigval(0xC0, 300 * 1024));
+            raw_h_set(ht, &a1, b"v1");
+            raw_h_set(ht, &b1, &bigval(0xC1, 300 * 1024));
+            let frozen = vec![
+                (b"probe".to_vec(), b"p".to_vec()),
+                (a0.clone(), b"v0".to_vec()),
+                (b0.clone(), bigval(0xC0, 300 * 1024)),
+                (a1.clone(), b"v1".to_vec()),
+                (b1.clone(), bigval(0xC1, 300 * 1024)),
+            ];
+            let inbox = attach_ht(ht, false);
+            // One pump opens the partial on slot 0 (`a0` copied, `b0` begun).
+            pump(Instant::now() + Duration::from_millis(50));
+            let b0pos = test_entry_pos(ht, &b0).unwrap();
+            assert_eq!(b0pos.2, 0, "single-bucket chain");
+            let before = test_partial(ht).expect("one pump must open the partial");
+            assert_eq!(before.0, (0, b0pos.1), "partial must sit on slot 0");
+            assert_eq!((before.1, before.2), (b0pos.2, b0pos.3));
+            assert_eq!(before.3, super::PARTIAL_STEP_MAX);
+            // Sibling touch: replace the small entry on slot 1. Slot 1 is
+            // captured (its huge entry copied whole — accepted L1 stall) and
+            // the slot-0 partial is untouched.
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &a1, b"v1-new", EXPIRY_NONE);
+            }
+            assert_eq!(
+                test_partial(ht),
+                Some(before),
+                "sibling touch must not read or modify the partial"
+            );
+            assert_eq!(test_remaining(ht).unwrap(), 3, "slot 0 plus the two empty slots stay open");
+            drain_and_check(&inbox, &frozen, || {
+                let k = tmp_key(&a1);
+                let mut found: *const c_void = std::ptr::null();
+                assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                assert_eq!(
+                    entry::entry_get_value_bytes(found as *const Entry),
+                    b"v1-new"
+                );
+            });
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// `retire_with_partial` (Appendix A, M8): retiring a block with a
+    /// partial on it is a hard error — debug builds assert, release builds
+    /// call `abort_run` and fail with "retire with partial". An empty block
+    /// holds no entries, so this cannot happen. Guard: the partial-on-block
+    /// check in `retire`. Guard-removed, retire falls through to the
+    /// emptiness assert (wrong message on a non-empty block) and the M8 path
+    /// is gone.
+    #[test]
+    fn retire_with_partial() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            raw_h_set(ht, b"k", b"v");
+            raw_h_set(ht, b"h", &bigval(0xD0, 300 * 1024));
+            let run = next_run_id();
+            let inbox = attach(ht, run, head(2, false));
+            pump(Instant::now() + Duration::from_millis(50));
+            let part = test_partial(ht).expect("one pump must open the partial");
+            assert_eq!(part.3, super::PARTIAL_STEP_MAX);
+            let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::retire(ht, 0);
+            }))
+            .expect_err("retire with a partial on the block must fail");
+            let msg = err
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            assert!(
+                msg.contains("retire with partial"),
+                "must fail with the M8 message, got: {msg}"
+            );
+            // The run is dead in both builds (release aborts inside `retire`;
+            // debug aborts here; `abort_run` on a drained run is a no-op).
+            // Queued items are discarded first (2a `discard_queued` shape),
+            // so the per-run charges reach 0.
+            abort_run(run);
+            assert!(inbox.is_aborted());
+            while inbox.pop().is_some() {}
+            assert_eq!(inbox.run_bytes(), 0);
+            assert_eq!(open_count(), 0);
+            hashtable_release(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+        }
+    }
+
+    /// §9 script: a partial interrupted by a same-slot touch at every cursor
+    /// position (`off` mid-entry vs freshly opened), with the target before,
+    /// at and after the partial entry — plus a delete at the entry. Every
+    /// case must emit the frozen pre-image exactly once (1c copies Replace
+    /// and Delete targets; there is no steal yet).
+    #[test]
+    fn partial_touch_positions() {
+        #[derive(Clone, Copy)]
+        enum Target {
+            Before,
+            At,
+            After,
+        }
+        for two_huges in [false, true] {
+            for target in [Target::Before, Target::At, Target::After] {
+                unsafe {
+                    let mut ty = h_type();
+                    hashtable_set_resize_policy(ResizePolicy::Allow);
+                    let ht = hashtable_create(&mut ty as *mut HashtableType);
+                    raw_h_set(ht, b"probe", b"p");
+                    let a = field_for_root(ht, 0, "pos-a");
+                    let b = field_for_root(ht, 0, "pos-b");
+                    let c = field_for_root(ht, 0, "pos-c");
+                    let (d, e) = if two_huges {
+                        let d = field_for_root(ht, 0, "pos-d");
+                        let e = field_for_root(ht, 0, "pos-e");
+                        raw_h_set(ht, &a, b"va");
+                        raw_h_set(ht, &b, &bigval(0xE0, 300 * 1024));
+                        raw_h_set(ht, &d, &bigval(0xE1, 300 * 1024));
+                        raw_h_set(ht, &e, b"ve");
+                        (Some(d), Some(e))
+                    } else {
+                        raw_h_set(ht, &a, b"va");
+                        raw_h_set(ht, &b, &bigval(0xE0, 300 * 1024));
+                        raw_h_set(ht, &c, b"vc");
+                        (None, None)
+                    };
+                    // Insertion order is walk order (no holes); the huge
+                    // entries sort accordingly.
+                    let pa = test_entry_pos(ht, &a).unwrap();
+                    let pb = test_entry_pos(ht, &b).unwrap();
+                    let (slot, tgt_field, tgt_pos) = match (two_huges, target) {
+                        (false, Target::Before) => (pa.1, a.clone(), pa.3),
+                        (false, Target::At) => (pb.1, b.clone(), pb.3),
+                        (false, Target::After) => {
+                            let pc = test_entry_pos(ht, &c).unwrap();
+                            (pc.1, c.clone(), pc.3)
+                        }
+                        (true, Target::Before) => (pa.1, a.clone(), pa.3),
+                        (true, Target::At) => {
+                            let pd = test_entry_pos(ht, d.as_ref().unwrap()).unwrap();
+                            (pd.1, d.clone().unwrap(), pd.3)
+                        }
+                        (true, Target::After) => {
+                            let pe = test_entry_pos(ht, e.as_ref().unwrap()).unwrap();
+                            (pe.1, e.clone().unwrap(), pe.3)
+                        }
+                    };
+                    assert_eq!(pa.1, pb.1, "one slot, case {two_huges:?}");
+                    assert_eq!(slot, pb.1);
+                    let _ = tgt_pos;
+                    let frozen: Vec<(Vec<u8>, Vec<u8>)> = if two_huges {
+                        vec![
+                            (b"probe".to_vec(), b"p".to_vec()),
+                            (a.clone(), b"va".to_vec()),
+                            (b.clone(), bigval(0xE0, 300 * 1024)),
+                            (d.clone().unwrap(), bigval(0xE1, 300 * 1024)),
+                            (e.clone().unwrap(), b"ve".to_vec()),
+                        ]
+                    } else {
+                        vec![
+                            (b"probe".to_vec(), b"p".to_vec()),
+                            (a.clone(), b"va".to_vec()),
+                            (b.clone(), bigval(0xE0, 300 * 1024)),
+                            (c.clone(), b"vc".to_vec()),
+                        ]
+                    };
+                    let inbox = attach_ht(ht, false);
+                    pump(Instant::now() + Duration::from_millis(50));
+                    if two_huges {
+                        // Second pump: the first huge completes and the walk
+                        // continues onto the second, which opens at `off` 0.
+                        pump(Instant::now() + Duration::from_millis(50));
+                        let part = test_partial(ht).expect("second huge must be open");
+                        assert_eq!(part.3, 0, "freshly opened partial");
+                        assert_eq!(part.0, (0, slot));
+                    } else {
+                        let part = test_partial(ht).expect("huge must be open");
+                        assert_eq!(part.0, (0, slot));
+                        assert_eq!(part.3, super::PARTIAL_STEP_MAX);
+                    }
+                    {
+                        let mut tm = TableMut::__mint(ht);
+                        h_set(&mut tm, &tgt_field, b"v-new", EXPIRY_NONE);
+                    }
+                    drain_and_check(&inbox, &frozen, || {
+                        // Live: only the target changed (small write).
+                        let k = tmp_key(&tgt_field);
+                        let mut found: *const c_void = std::ptr::null();
+                        assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                        assert_eq!(
+                            entry::entry_get_value_bytes(found as *const Entry),
+                            b"v-new"
+                        );
+                    });
+                    hashtable_set_resize_policy(ResizePolicy::Allow);
+                    hashtable_release(ht);
+                }
+            }
+        }
+        // Delete at the partial entry (single-huge shape): the target is
+        // copied pre-unlink (no steal in 1c), so the record still holds it.
+        unsafe {
+            let mut ty = h_type();
+            let (ht, a, b, c, frozen) = same_slot_table(&mut ty, 0xE2);
+            let inbox = attach_ht(ht, false);
+            pump(Instant::now() + Duration::from_millis(50));
+            assert!(test_partial(ht).is_some());
+            {
+                let mut tm = TableMut::__mint(ht);
+                assert!(h_del(&mut tm, &b));
+            }
+            assert_eq!(test_partial(ht), None, "touch captures its own slot");
+            drain_and_check(&inbox, &frozen, || {
+                for (f, present) in [(&a, true), (&b, false), (&c, true)] {
+                    let k = tmp_key(f);
+                    let mut found: *const c_void = std::ptr::null();
+                    assert_eq!(
+                        hashtable_find(ht, k.0 as *const c_void, Some(&mut found)),
+                        present,
+                        "live post-image for {f:?}"
+                    );
+                }
+            });
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// §9 script: a partial interrupted by a sibling rehash step. The huge
+    /// entry sits on a high B0 root (planted pre-expand, so it never moves:
+    /// rehash sources ascend from `start` and destinations land on B1); the
+    /// steps mint only sibling chains and must leave the partial intact.
+    #[test]
+    fn partial_sibling_rehash() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            // Fill to a large B0, settle, then plant the huge entry on the
+            // last root (read after the settle fixes the geometry).
+            for v in 0..4000u64 {
+                let f = format!("f{v:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+            }
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash(ht);
+            assert!(!is_rehashing(ht));
+            let n0 = table_n(ht);
+            assert!(n0 >= 1024, "need a large settled B0 (got {n0})");
+            let huge = field_for_root(ht, n0 - 1, "sib-rehash-h");
+            raw_h_set(ht, &huge, &bigval(0xF0, 300 * 1024));
+            let mut frozen: Vec<(Vec<u8>, Vec<u8>)> = (0..4000u64)
+                .map(|v| (format!("f{v:05}").into_bytes(), b"v".to_vec()))
+                .collect();
+            frozen.push((huge.clone(), bigval(0xF0, 300 * 1024)));
+            // Fresh expand + a few steps: the attach lands mid-rehash with a
+            // low `start`, far below the huge root.
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            if !is_rehashing(ht) {
+                assert!(hashtable_expand(ht, 65536), "expand must start");
+            }
+            for i in 0..10u64 {
+                let f = format!("g{i:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+                frozen.push((f.into_bytes(), b"v".to_vec()));
+            }
+            assert!(is_rehashing(ht), "rehash must still run at attach");
+            let inbox = attach_ht(ht, false);
+            let (start0, _) = test_block_span(ht, 0).unwrap();
+            assert!(start0 + 100 < n0 - 1, "margin for the sibling steps");
+            pump(Instant::now() + Duration::from_millis(50));
+            let hpos = test_entry_pos(ht, &huge).unwrap();
+            assert_eq!(hpos.2, 0, "single-bucket chain");
+            let before = test_partial(ht).expect("one pump must open the partial");
+            assert_eq!(before.0, (0, hpos.1));
+            assert_eq!((before.1, before.2), (hpos.2, hpos.3));
+            assert_eq!(before.3, super::PARTIAL_STEP_MAX);
+            // Twenty sibling inserts: each steps the rehash (minting a B0
+            // source and a B1 destination far from the huge root) and lands
+            // on B1. The partial must be untouched.
+            for i in 0..20u64 {
+                let f = format!("t{i:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+            }
+            assert_eq!(
+                test_partial(ht),
+                Some(before),
+                "sibling rehash steps must not read or modify the partial"
+            );
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_hash(&inbox);
+            got.sort();
+            let mut want: Vec<(Vec<u8>, Vec<u8>, Option<i64>)> = frozen
+                .iter()
+                .map(|(f, v)| (f.clone(), v.clone(), None))
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "record equals the frozen pre-image");
+            assert_eq!(inbox.run_bytes(), 0);
+            // Live post-image: everything present, huge intact.
+            assert_eq!(
+                hashtable_size(ht),
+                4001 + 30,
+                "4000 smalls + huge + 30 stepped inserts"
+            );
+            let k = tmp_key(&huge);
+            let mut found: *const c_void = std::ptr::null();
+            assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+            assert_eq!(
+                entry::entry_get_value_bytes(found as *const Entry).to_vec(),
+                bigval(0xF0, 300 * 1024)
+            );
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// §9 script: a partial interrupted by a sibling HEXPIRE (expiry-only
+    /// change through the `find_mut`/`EntryMut` mint). The touch captures the
+    /// sibling slot with the new expiry excluded from the record (pre-image
+    /// carries the old one) and leaves the partial intact.
+    #[test]
+    fn partial_sibling_expire() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            raw_h_set(ht, b"probe", b"p");
+            if table_n(ht) < 2 {
+                assert!(hashtable_expand(ht, 16), "explicit expand must start");
+                hashtable_set_resize_policy(ResizePolicy::Avoid);
+                settle_rehash(ht);
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+            }
+            assert!(!is_rehashing(ht));
+            let a0 = field_for_root(ht, 0, "exp-a0");
+            let b0 = field_for_root(ht, 0, "exp-b0");
+            let a1 = field_for_root(ht, 1, "exp-a1");
+            let b1 = field_for_root(ht, 1, "exp-b1");
+            raw_h_set(ht, &a0, b"v0");
+            raw_h_set(ht, &b0, &bigval(0xC2, 300 * 1024));
+            raw_h_set(ht, &a1, b"v1");
+            raw_h_set(ht, &b1, &bigval(0xC3, 300 * 1024));
+            // Attach with expiry in the items (HEXPIRE coverage needs it).
+            let inbox = attach_ht(ht, true);
+            pump(Instant::now() + Duration::from_millis(50));
+            let before = test_partial(ht).expect("one pump must open the partial");
+            assert_eq!(before.3, super::PARTIAL_STEP_MAX);
+            // Sibling HEXPIRE: expiry-only mint on slot 1.
+            {
+                let mut tm = TableMut::__mint(ht);
+                assert!(h_set_expire(&mut tm, &a1, 9_999_999_999));
+            }
+            assert_eq!(
+                test_partial(ht),
+                Some(before),
+                "sibling HEXPIRE must not read or modify the partial"
+            );
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            assert!(inbox.is_sealed());
+            // The record carries the OLD expiry (pre-image); the live table
+            // carries the new one.
+            let mut got = drain_hash(&inbox);
+            got.sort();
+            let mut want = vec![
+                (b"probe".to_vec(), b"p".to_vec(), Some(EXPIRY_NONE)),
+                (a0.clone(), b"v0".to_vec(), Some(EXPIRY_NONE)),
+                (b0.clone(), bigval(0xC2, 300 * 1024), Some(EXPIRY_NONE)),
+                (a1.clone(), b"v1".to_vec(), Some(EXPIRY_NONE)),
+                (b1.clone(), bigval(0xC3, 300 * 1024), Some(EXPIRY_NONE)),
+            ];
+            want.sort();
+            assert_eq!(got, want, "record equals the pre-image incl. expiry");
+            let k = tmp_key(&a1);
+            let mut found: *const c_void = std::ptr::null();
+            assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+            assert_eq!(
+                entry::entry_get_expiry(found as *const Entry),
+                9_999_999_999
+            );
+            assert_eq!(inbox.run_bytes(), 0);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// §9 script: `retire` of an attach block with high-index empty 0-bit
+    /// slots. A sparse delete-driven shrink (high `start`, mostly empty high
+    /// slots) completes the rehash without any pump: `free_root_block` runs
+    /// `retire`, which folds the untouched high slots out of the seal budget
+    /// without allocating or reading. The seal stays reachable and exact.
+    #[test]
+    fn retire_high_empty_slots() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            // Dense fill for a large B0, then delete down to a sparse 100.
+            // Steps stay paused throughout the deletes: the shrink starts but
+            // cannot advance, so it provably cannot complete early.
+            for v in 0..16000u64 {
+                let f = format!("r{v:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+            }
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash(ht);
+            assert!(!is_rehashing(ht));
+            test_pause_rehash(ht);
+            {
+                let mut tm = TableMut::__mint(ht);
+                for v in 100..16000u64 {
+                    let f = format!("r{v:05}");
+                    assert!(h_del(&mut tm, f.as_bytes()));
+                }
+            }
+            // Resume and step the shrink with fresh inserts (writes step the
+            // rehash): the attach lands mid-shrink with a high `start`.
+            test_resume_rehash(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            for i in 0..300u64 {
+                let f = format!("s{i:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+            }
+            assert!(is_rehashing(ht), "shrink must still run at attach");
+            let inbox = attach_ht(ht, false);
+            let (start0, n0) = test_block_span(ht, 0).unwrap();
+            assert!(n0 >= 4096, "need a large B0 (got {n0})");
+            assert!(start0 > 1000, "high start (got {start0} of {n0})");
+            let mut frozen: Vec<(Vec<u8>, Vec<u8>)> = (0..100u64)
+                .map(|v| (format!("r{v:05}").into_bytes(), b"v".to_vec()))
+                .collect();
+            for i in 0..300u64 {
+                frozen.push((format!("s{i:05}").into_bytes(), b"v".to_vec()));
+            }
+            // Complete the shrink with no pump in between: the B0 free runs
+            // `retire` over high-index empty 0-bits.
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash(ht);
+            assert!(test_has_retired(ht), "completion retires the block");
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            drain_and_check(&inbox, &frozen, || {
+                assert_eq!(hashtable_size(ht), 400);
+            });
+            hashtable_release(ht);
+        }
+    }
+
+    /// §9 script: a partial on a 16 MB field. Every pump step advances at
+    /// most 256 KiB of the entry (liveness bound), and the dump equals the
+    /// pre-image byte for byte. Skipped under Miri (16 MB through the
+    /// interpreter is far too slow; covered natively).
+    #[test]
+    fn partial_16mb_step_bound() {
+        if cfg!(miri) {
+            return;
+        }
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let big = bigval(0xAB, 16 * 1024 * 1024);
+            raw_h_set(ht, b"big", &big);
+            raw_h_set(ht, b"s", b"tiny");
+            let inbox = attach_ht(ht, false);
+            // Drive one pump per step and bound each step's advance of the
+            // huge entry. (Small entries ride along in the same steps; the
+            // bound is per entry, §6.3.)
+            let mut prev_off = 0usize;
+            let mut steps = 0u32;
+            loop {
+                pump(Instant::now() + Duration::from_millis(50));
+                steps += 1;
+                assert!(steps < 1000, "partial must converge");
+                match test_partial(ht) {
+                    Some((_, _, _, off, _)) => {
+                        assert!(
+                            off - prev_off <= super::PARTIAL_STEP_MAX,
+                            "one pump step advances at most 256 KiB (got {})",
+                            off - prev_off
+                        );
+                        prev_off = off;
+                    }
+                    None => break,
+                }
+            }
+            assert!(steps >= 16 * 1024 * 1024 / super::PARTIAL_STEP_MAX as u32 / 2);
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            assert!(inbox.is_sealed());
+            let got = drain_hash(&inbox);
+            assert_eq!(got.len(), 2);
+            for (f, v, e) in got {
+                if f == b"big" {
+                    assert_eq!(v, big, "16 MB field byte-exact");
+                    assert_eq!(e, None);
+                } else {
+                    assert_eq!((f, v), (b"s".to_vec(), b"tiny".to_vec()));
+                }
+            }
+            assert_eq!(inbox.run_bytes(), 0);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
     /// `retire_without_bitmap`: retire sets the mark without allocating bits
     /// (M4) and folds the block out of the O(1) seal budget (M5). Guard: the
     /// `retired = true` assignment plus the `remaining` fold in `retire`.
