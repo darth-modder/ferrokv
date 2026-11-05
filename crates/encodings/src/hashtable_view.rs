@@ -3884,6 +3884,230 @@ mod tests {
         }
     }
 
+    /// MEDIUM-1 (§9 "every cursor position"): a partial at `depth > 0`.
+    /// Eight fields collide on root 0. Six smalls fill the root, the 7th
+    /// (huge `b`) fills the last slot, and the 8th (`huge c`) converts the
+    /// bucket to chained: `b` moves into the child bucket and `c` lands
+    /// beside it (`depth == 1`); `d` follows. The walk is therefore
+    /// `six smalls (depth 0), b (1,0), c (1,1), d (1,2)`.
+    ///
+    /// Interrupted by a same-slot touch at `off == 0` (a fresh partial opened
+    /// by `continue_after` after `b` completes) and mid-entry (the first
+    /// pump's 256 KiB step), with the target before, at and after the huge.
+    /// The record must equal the frozen pre-image byte for byte, and the
+    /// partial depth must be >= 1 so a layout change fails loudly instead of
+    /// silently reverting to the depth-0 coverage the other scripts give.
+    #[test]
+    fn partial_depth_child_bucket() {
+        #[derive(Clone, Copy)]
+        enum Target {
+            Before,
+            At,
+            After,
+        }
+        #[derive(Clone, Copy)]
+        enum Off {
+            Mid,
+            Fresh,
+        }
+        for off in [Off::Mid, Off::Fresh] {
+            for target in [Target::Before, Target::At, Target::After] {
+                unsafe {
+                    let mut ty = h_type();
+                    // AVOID keeps all eight colliding fields on the one root
+                    // (HARD fill 500%); Allow would expand at the 8th.
+                    hashtable_set_resize_policy(ResizePolicy::Avoid);
+                    let ht = hashtable_create(&mut ty as *mut HashtableType);
+                    // Allocate the root block (empty tables have no block).
+                    raw_h_set(ht, b"probe", b"p");
+                    let smalls: Vec<Vec<u8>> = (0..5)
+                        .map(|i| field_for_root(ht, 0, &format!("dep-s{i}")))
+                        .collect();
+                    for f in &smalls {
+                        raw_h_set(ht, f, b"vs");
+                    }
+                    let b = field_for_root(ht, 0, "dep-b");
+                    let c = field_for_root(ht, 0, "dep-c");
+                    let d = field_for_root(ht, 0, "dep-d");
+                    raw_h_set(ht, &b, &bigval(0xF1, 300 * 1024));
+                    raw_h_set(ht, &c, &bigval(0xF2, 300 * 1024));
+                    raw_h_set(ht, &d, b"vd");
+                    let pb = test_entry_pos(ht, &b).unwrap();
+                    let pc = test_entry_pos(ht, &c).unwrap();
+                    let pd = test_entry_pos(ht, &d).unwrap();
+                    assert_eq!(
+                        (pb.0, pb.1, pc.0, pc.1, pd.0, pd.1),
+                        (0, 0, 0, 0, 0, 0),
+                        "all fields share root 0"
+                    );
+                    assert_eq!(
+                        (pb.2, pc.2, pd.2),
+                        (1, 1, 1),
+                        "the huges and the trailing small sit in the child bucket"
+                    );
+                    assert_eq!(
+                        (pb.3, pc.3, pd.3),
+                        (0, 1, 2),
+                        "child positions: b, c, d"
+                    );
+                    let mut frozen: Vec<(Vec<u8>, Vec<u8>)> = smalls
+                        .iter()
+                        .map(|f| (f.clone(), b"vs".to_vec()))
+                        .collect();
+                    frozen.push((b"probe".to_vec(), b"p".to_vec()));
+                    frozen.push((b.clone(), bigval(0xF1, 300 * 1024)));
+                    frozen.push((c.clone(), bigval(0xF2, 300 * 1024)));
+                    frozen.push((d.clone(), b"vd".to_vec()));
+                    let inbox = attach_ht(ht, false);
+                    pump(Instant::now() + Duration::from_millis(50));
+                    if matches!(off, Off::Fresh) {
+                        // Completes `b` and lets `continue_after` open `c`
+                        // at off 0.
+                        pump(Instant::now() + Duration::from_millis(50));
+                    }
+                    let part = test_partial(ht).expect("a partial must be open");
+                    assert_eq!(part.0, (0, 0), "single attach block, root 0");
+                    assert!(
+                        part.1 >= 1,
+                        "partial must be at depth >= 1 (got {})",
+                        part.1
+                    );
+                    match off {
+                        Off::Mid => {
+                            assert_eq!((part.1, part.2), (pb.2, pb.3));
+                            assert_eq!(part.3, super::PARTIAL_STEP_MAX);
+                        }
+                        Off::Fresh => {
+                            assert_eq!((part.1, part.2), (pc.2, pc.3));
+                            assert_eq!(part.3, 0, "freshly opened partial");
+                        }
+                    }
+                    let tgt = match (off, target) {
+                        (Off::Mid, Target::Before) => &smalls[0],
+                        (Off::Mid, Target::At) => &b,
+                        (Off::Mid, Target::After) => &c,
+                        (Off::Fresh, Target::Before) => &b,
+                        (Off::Fresh, Target::At) => &c,
+                        (Off::Fresh, Target::After) => &d,
+                    };
+                    {
+                        let mut tm = TableMut::__mint(ht);
+                        h_set(&mut tm, tgt, b"v-new", EXPIRY_NONE);
+                    }
+                    drain_and_check(&inbox, &frozen, || {
+                        let k = tmp_key(tgt);
+                        let mut found: *const c_void = std::ptr::null();
+                        assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                        assert_eq!(
+                            entry::entry_get_value_bytes(found as *const Entry),
+                            b"v-new"
+                        );
+                    });
+                    hashtable_set_resize_policy(ResizePolicy::Allow);
+                    hashtable_release(ht);
+                }
+            }
+        }
+    }
+
+    /// MEDIUM-1, sibling-rehash half: the huge entry sits in a child bucket
+    /// of a high B0 root, and sibling rehash steps (minting far-away source
+    /// and destination chains) must leave the depth-1 partial untouched. As
+    /// in `partial_sibling_rehash`, the root is planted pre-expand so the
+    /// sibling steps never reach it.
+    #[test]
+    fn partial_depth_child_sibling_rehash() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let smalls: u64 = if cfg!(miri) { 512 } else { 4000 };
+            for v in 0..smalls {
+                let f = format!("f{v:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+            }
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            assert!(!is_rehashing(ht));
+            let n0 = table_n(ht);
+            let min_n0 = if cfg!(miri) { 64 } else { 1024 };
+            assert!(n0 >= min_n0, "need a large settled B0 (got {n0})");
+            // Six colliding smalls fill the root; the huge (7th) fills the
+            // last slot and the trailing small (8th) converts to chained,
+            // moving the huge into the child bucket.
+            let root = n0 - 1;
+            let colliders: Vec<Vec<u8>> = (0..6)
+                .map(|i| field_for_root(ht, root, &format!("sib-child-{i}")))
+                .collect();
+            for f in &colliders {
+                raw_h_set(ht, f, b"v");
+            }
+            let huge = field_for_root(ht, root, "sib-child-huge");
+            let after = field_for_root(ht, root, "sib-child-after");
+            raw_h_set(ht, &huge, &bigval(0xF3, 300 * 1024));
+            raw_h_set(ht, &after, b"v");
+            let hp = test_entry_pos(ht, &huge).unwrap();
+            assert_eq!((hp.1, hp.2), (root, 1), "huge must sit in the child");
+            let mut frozen: Vec<(Vec<u8>, Vec<u8>)> = (0..smalls)
+                .map(|v| (format!("f{v:05}").into_bytes(), b"v".to_vec()))
+                .collect();
+            for f in &colliders {
+                frozen.push((f.clone(), b"v".to_vec()));
+            }
+            frozen.push((huge.clone(), bigval(0xF3, 300 * 1024)));
+            frozen.push((after.clone(), b"v".to_vec()));
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            if !is_rehashing(ht) {
+                assert!(hashtable_expand(ht, 65536), "expand must start");
+            }
+            for i in 0..10u64 {
+                let f = format!("g{i:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+                frozen.push((f.into_bytes(), b"v".to_vec()));
+            }
+            assert!(is_rehashing(ht), "rehash must still run at attach");
+            let inbox = attach_ht(ht, false);
+            let (start0, _) = test_block_span(ht, 0).unwrap();
+            assert!(start0 + 100 < n0 - 1, "margin for the sibling steps");
+            pump(Instant::now() + Duration::from_secs(60));
+            let hpos = test_entry_pos(ht, &huge).unwrap();
+            let before = test_partial(ht).expect("pump must open the child partial");
+            assert!(before.1 >= 1, "partial must be at depth >= 1");
+            assert_eq!(before.0, (0, hpos.1));
+            assert_eq!((before.1, before.2), (hpos.2, hpos.3));
+            assert_eq!(before.3, super::PARTIAL_STEP_MAX);
+            for i in 0..20u64 {
+                let f = format!("t{i:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+            }
+            assert_eq!(
+                test_partial(ht),
+                Some(before),
+                "sibling rehash steps must not read or modify the depth-1 partial"
+            );
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_hash(&inbox);
+            got.sort();
+            let mut want: Vec<(Vec<u8>, Vec<u8>, Option<i64>)> = frozen
+                .iter()
+                .map(|(f, v)| (f.clone(), v.clone(), None))
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "record equals the frozen pre-image");
+            assert_eq!(inbox.run_bytes(), 0);
+            assert_eq!(
+                hashtable_size(ht),
+                smalls as usize + 8 + 30,
+                "smalls + colliders + huges + 30 stepped inserts"
+            );
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
     /// §9 script: a partial interrupted by a sibling rehash step. The huge
     /// entry sits on a high B0 root (planted pre-expand, so it never moves:
     /// rehash sources ascend from `start` and destinations land on B1); the
