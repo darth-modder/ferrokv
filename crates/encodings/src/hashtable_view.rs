@@ -3904,19 +3904,13 @@ mod tests {
             assert!(start0 + 100 < n0 - 1, "margin for the sibling steps");
             // Pump until the huge high-index slot is reached: the walk is in
             // slot order, so a fixed 50 ms budget is timing-sensitive under a
-            // loaded/limited box (4000 small slots precede it). Bounded loop,
-            // still deterministic in outcome (partial must open on huge).
-            let mut before = None;
-            for _ in 0..100 {
-                pump(Instant::now() + Duration::from_millis(50));
-                before = test_partial(ht);
-                if before.is_some() {
-                    break;
-                }
-            }
+            // loaded/limited box (4000 small slots precede it). One generous
+            // pump is deterministic in outcome (it breaks when the partial
+            // opens) and Miri-friendly (a single walk, no wall-clock loop).
+            pump(Instant::now() + Duration::from_secs(60));
             let hpos = test_entry_pos(ht, &huge).unwrap();
             assert_eq!(hpos.2, 0, "single-bucket chain");
-            let before = before.expect("pumps must open the partial on huge");
+            let before = test_partial(ht).expect("pump must open the partial on huge");
             assert_eq!(before.0, (0, hpos.1));
             assert_eq!((before.1, before.2), (hpos.2, hpos.3));
             assert_eq!(before.3, super::PARTIAL_STEP_MAX);
