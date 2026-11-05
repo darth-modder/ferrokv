@@ -39,6 +39,27 @@ jobs:
           toolchain: "1.99.0"
           components: clippy
       - uses: taiki-e/install-action@nextest
+      # The keyspace RDB tests (default_view_tests, writer_view_tests) shell out to
+      # valkey-check-rdb / valkey-server from the pinned Valkey 9.1.2 reference tree at
+      # <repo parent>/reference/valkey-9.1.2 (linux-only tests; Windows never builds it).
+      # Same download, checksum and build as the Tcl gate below, sharing its cache.
+      - name: Restore Valkey build (ubuntu only)
+        if: matrix.os == 'ubuntu-latest'
+        id: vcache
+        uses: actions/cache@v4
+        with:
+          path: valkey-${{ env.VALKEY_VERSION }}
+          key: valkey-${{ env.VALKEY_VERSION }}-${{ env.VALKEY_SHA256 }}-${{ runner.os }}
+      - name: Build Valkey from source (ubuntu only)
+        if: matrix.os == 'ubuntu-latest' && steps.vcache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o valkey.tgz "https://github.com/valkey-io/valkey/archive/refs/tags/${VALKEY_VERSION}.tar.gz"
+          echo "${VALKEY_SHA256}  valkey.tgz" | sha256sum -c -
+          tar -xzf valkey.tgz
+          make -C "valkey-${VALKEY_VERSION}" -j"$(nproc)"
+      - name: Link Valkey reference tree (ubuntu only)
+        if: matrix.os == 'ubuntu-latest'
+        run: mkdir -p ../reference && ln -sfn "$PWD/valkey-${VALKEY_VERSION}" "../reference/valkey-${VALKEY_VERSION}"
       - name: Build release
         run: cargo build --release
       - name: Clippy (default features)
