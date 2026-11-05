@@ -62,6 +62,27 @@ const GATED_STORM_ROUNDS: usize = 5;
 struct GatedSink {
     inner: Box<dyn SnapshotSink + Send>,
     gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Reader probes made while the gate was set (see [`GatedSink::new`]).
+    probes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+impl GatedSink {
+    /// Wrap `inner` behind a gate, returning the shared count of reader probes made while
+    /// the gate is set. A non-zero count proves the reader is parked in `wait_output`: it
+    /// cannot return from there while the gate is set.
+    fn new(
+        inner: Box<dyn SnapshotSink + Send>,
+        gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> (Self, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            Self {
+                inner,
+                gate,
+                probes: probes.clone(),
+            },
+            probes,
+        )
+    }
 }
 impl SnapshotSink for GatedSink {
     fn record(&mut self, record: crate::Record) {
@@ -120,13 +141,32 @@ impl SnapshotSink for GatedSink {
         self.inner.hard_wait_handle()
     }
     fn reader_backpressured(&self) -> bool {
-        self.gate.load(std::sync::atomic::Ordering::Acquire) || self.inner.reader_backpressured()
+        if self.gate.load(std::sync::atomic::Ordering::Acquire) {
+            self.probes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        self.inner.reader_backpressured()
     }
     fn failed(&self) -> bool {
         self.inner.failed()
     }
     fn finish(&mut self, success: bool) {
         self.inner.finish(success);
+    }
+}
+
+/// Wait (bounded) until the reader has probed the gate at least once. A non-zero count
+/// proves it is parked in `wait_output`, where the set gate holds it, so the scan cannot
+/// finish underneath the executor's first write. Yields (no sleep), like `test_gate_parks`.
+fn wait_reader_parked(probes: &std::sync::atomic::AtomicUsize) {
+    let started = std::time::Instant::now();
+    while probes.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the reader never parked on the snapshot gate"
+        );
+        std::thread::yield_now();
     }
 }
 
@@ -296,15 +336,14 @@ fn orphans_hold_back_pressure_with_nothing_queued() {
     // wins deterministically and the orphaned leaves land in its slot (before: a fast
     // reader could visit `a` first and the orphan assert below flaked).
     let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let control = ThreadControl::with_clone_max(
-        Box::new(GatedSink {
-            inner: sink,
-            gate: gate.clone(),
-        }),
-        4096,
-    );
+    let (gated, probes) = GatedSink::new(sink, gate.clone());
+    let control = ThreadControl::with_clone_max(Box::new(gated), 4096);
     let view = db.start_thread_snapshot(control.clone());
     let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // Prove the reader is parked on the gate before the executor write: otherwise it can
+    // skip `a` between `finish_unlocked` and `push_view` and finish the scan, making the
+    // `!is_scan_done()` assert below unsound (Opus F1).
+    wait_reader_parked(&probes);
     // Attach a view and orphan leaves into its slot.
     push_all(&mut db, b"a", &[vec![b'h'; 300]], End::Head);
     {
@@ -596,6 +635,7 @@ struct Fixture {
     db: Db,
     control: Arc<ThreadControl>,
     gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    probes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     handle: Option<snapshot_stream::StreamHandle>,
     path: PathBuf,
     orphans0: usize,
@@ -616,17 +656,13 @@ fn fixture(name: &str) -> Fixture {
     // Gated (see `Fixture`): the gate is set before any `spawn`, so the reader parks
     // ahead of every serialisation and the executor's attach wins by construction.
     let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let control = ThreadControl::with_clone_max(
-        Box::new(GatedSink {
-            inner: sink,
-            gate: gate.clone(),
-        }),
-        4096,
-    );
+    let (gated, probes) = GatedSink::new(sink, gate.clone());
+    let control = ThreadControl::with_clone_max(Box::new(gated), 4096);
     Fixture {
         db,
         control,
         gate,
+        probes,
         handle: Some(handle),
         path,
         orphans0,
@@ -653,8 +689,11 @@ impl Fixture {
         self_.db.abort_thread_snapshot();
     }
     /// An executor write that claims `a`, attaches a view and pushes it, then orphans a leaf.
-    /// Deterministic: the reader is parked on the fixture gate, so the claim cannot lose.
+    /// Deterministic: first wait for the reader's gated probe, so it is provably parked
+    /// before the write and cannot skip `a` between `finish_unlocked` and `push_view` (Opus
+    /// F1); then the claim cannot lose and the scan cannot finish early.
     fn touch_a(&mut self) {
+        wait_reader_parked(&self.probes);
         push_all(&mut self.db, b"a", &[vec![b'h'; 300]], End::Head);
         let mut w = self.db.list_write(b"a").unwrap().unwrap();
         w.replace_at_index(3, &vec![b'r'; 450]).unwrap();
@@ -1625,7 +1664,8 @@ fn miri_two_thread_kss_over_cap_emit_view_admits_through_slot() {
 /// `clone_max`, on the record-before-write path) hash under a write storm: the dump
 /// must load in Valkey 9.1.2 with a matching DEBUG DIGEST of the pre-image. The storm
 /// runs on the executor thread while the reader streams, so every later write
-/// mutates a visited live hash.
+/// mutates a visited live hash. The gated park relies on the `hsmall` clone: it leaves
+/// a live or pending item to park on.
 #[cfg(all(not(miri), target_os = "linux"))]
 #[test]
 fn thread_hash_digest_under_a_write_storm_matches_the_pre_image() {
@@ -1703,15 +1743,12 @@ fn thread_hash_digest_under_a_write_storm_matches_the_pre_image() {
     // gate is set before `spawn`, so the reader parks ahead of every serialisation and each
     // gated round is executor-first by construction, not by scheduling luck.
     let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let control = ThreadControl::with_clone_max(
-        Box::new(GatedSink {
-            inner: sink,
-            gate: gate.clone(),
-        }),
-        4096,
-    );
+    let (gated, probes) = GatedSink::new(sink, gate.clone());
+    let control = ThreadControl::with_clone_max(Box::new(gated), 4096);
     let views = vec![store.db(0).unwrap().start_thread_snapshot(control.clone())];
     let reader = spawn(views, control.clone(), None).unwrap();
+    // Prove the reader is parked before the first storm round (Opus F1).
+    wait_reader_parked(&probes);
     // The storm: HSET new/overwrite fields, HDEL fields, while the reader streams.
     let storm_round = |db: &mut Db, round: usize| {
         let mut w = db.hash_write(b"hbig").unwrap().unwrap();
@@ -2068,15 +2105,13 @@ fn miri_two_thread_hash_reader_vs_executor_reads() {
     // executor's hash reads never consult the pressure probes, so the storm itself is never
     // held back.
     let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let control = ThreadControl::with_clone_max(
-        Box::new(GatedSink {
-            inner: sink,
-            gate: gate.clone(),
-        }),
-        if cfg!(miri) { 256 } else { 4096 },
-    );
+    let (gated, probes) = GatedSink::new(sink, gate.clone());
+    let control =
+        ThreadControl::with_clone_max(Box::new(gated), if cfg!(miri) { 256 } else { 4096 });
     let view = db.start_thread_snapshot(control.clone());
     let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // Prove the reader is parked before the first read round (Opus F1).
+    wait_reader_parked(&probes);
     // The read storm: every hash read path, until the reader is done. Reads never
     // change the logical content, so every reply must equal the pre-image.
     let read_round = |db: &mut Db| {
@@ -2217,15 +2252,13 @@ fn miri_two_thread_set_reader_vs_executor_delete() {
     // the read froze nothing, and `frozen_table_count() == 1` flaked (GH run
     // 42003132687).
     let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let control = ThreadControl::with_clone_max(
-        Box::new(GatedSink {
-            inner: sink,
-            gate: gate.clone(),
-        }),
-        if cfg!(miri) { 256 } else { 4096 },
-    );
+    let (gated, probes) = GatedSink::new(sink, gate.clone());
+    let control =
+        ThreadControl::with_clone_max(Box::new(gated), if cfg!(miri) { 256 } else { 4096 });
     let view = db.start_thread_snapshot(control.clone());
     let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // Prove the reader is parked before the executor read (Opus F1).
+    wait_reader_parked(&probes);
     // The executor read freezes the set table (SISMEMBER equivalent)...
     {
         let SetLookup::Set(s) = db.lookup_set_unless_due(b"sbig", true, |_| false) else {
@@ -2337,15 +2370,12 @@ fn miri_two_thread_set_reader_vs_executor_retire_paths() {
     // executor's reads freeze all five tables deterministically (before: the reader
     // could visit a key first and the freeze counts below flaked the same way).
     let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let control = ThreadControl::with_clone_max(
-        Box::new(GatedSink {
-            inner: sink,
-            gate: gate.clone(),
-        }),
-        4096,
-    );
+    let (gated, probes) = GatedSink::new(sink, gate.clone());
+    let control = ThreadControl::with_clone_max(Box::new(gated), 4096);
     let view = db.start_thread_snapshot(control.clone());
     let reader = spawn(vec![view], control.clone(), None).unwrap();
+    // Prove the reader is parked before the executor reads (Opus F1).
+    wait_reader_parked(&probes);
     // Executor reads freeze all five tables.
     for key in [b"k_over".as_slice(), b"k_take", b"k_move", b"k_shell"] {
         let SetLookup::Set(s) = db.lookup_set_unless_due(key, true, |_| false) else {
@@ -2529,19 +2559,16 @@ fn thread_hash_digest_under_a_read_storm_matches_the_pre_image() {
     // gate is set before `spawn`, so the reader parks ahead of every serialisation and each
     // gated round runs against a scan that cannot have finished, not by scheduling luck.
     let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let control = ThreadControl::with_clone_max(
-        Box::new(GatedSink {
-            inner: sink,
-            gate: gate.clone(),
-        }),
-        4096,
-    );
+    let (gated, probes) = GatedSink::new(sink, gate.clone());
+    let control = ThreadControl::with_clone_max(Box::new(gated), 4096);
     // The pre-image set, built before the reader starts so the storm loop below cannot
     // lose the race with a fast scan.
     let pre: HashSet<(Vec<u8>, Vec<u8>)> =
         fields.iter().cloned().zip(values.iter().cloned()).collect();
     let views = vec![store.db(0).unwrap().start_thread_snapshot(control.clone())];
     let reader = spawn(views, control.clone(), None).unwrap();
+    // Prove the reader is parked before the first read round (Opus F1).
+    wait_reader_parked(&probes);
     // The read storm: HGET, HSCAN and HRANDFIELD concurrently with the reader.
     let read_round = |db: &mut Db| {
         let HashLookup::Hash(h) = db.lookup_hash_unless_due(b"hbig", true, |_| false) else {
