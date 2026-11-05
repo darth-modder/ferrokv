@@ -336,6 +336,11 @@ pub(crate) struct CloneState {
     _no_send: std::marker::PhantomData<*const ()>,
 }
 
+// L11: one open clone is executor-owned and must never cross threads. The
+// raw table pointer is already `!Send`; this const assertion pins the
+// property even if the fields are ever reorganised.
+static_assertions::assert_not_impl_any!(CloneState: Send);
+
 impl CloneState {
     /// Seal predicate (§2.3, 1b subset): O(1) via the `remaining` budget (M5).
     /// Every non-retired attach slot is captured exactly when it reaches 0.
@@ -568,20 +573,7 @@ pub(crate) fn policy_release() {
 // Item format (§2.6)
 // ---------------------------------------------------------------------------------------
 
-/// LEB128 length prefix.
-fn put_varint(mut v: usize, out: &mut Vec<u8>) {
-    loop {
-        let b = (v & 0x7f) as u8;
-        v >>= 7;
-        if v == 0 {
-            out.push(b);
-            return;
-        }
-        out.push(b | 0x80);
-    }
-}
-
-/// Byte length of `put_varint(v)`.
+/// Byte length of `put_varint_into(v, ..)`.
 fn varint_len(mut v: usize) -> usize {
     let mut n = 1;
     while v >= 0x80 {
@@ -713,10 +705,12 @@ impl SetItem {
         unsafe {
             let s = e as *const u8;
             let len = entry::sds_len(s);
-            let mut mlen = Vec::with_capacity(varint_len(len));
-            put_varint(len, &mut mlen);
+            // L8: the length prefix lives on the stack (no `Vec`
+            // allocation per entry on the copy path).
+            let mut mlen_buf = [0u8; 10];
+            let mlen_n = put_varint_into(len, &mut mlen_buf);
             let member = std::slice::from_raw_parts(s, len);
-            copy_range_of(&[&mlen, member], off, max, out);
+            copy_range_of(&[&mlen_buf[..mlen_n], member], off, max, out);
         }
     }
 }
@@ -827,11 +821,23 @@ pub(crate) unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> 
 /// chain's attach pre-image into `pending`, then set the bit. Skips the
 /// detached `usize::MAX` sentinel, post-attach blocks, retired blocks,
 /// already-captured slots and slots below `start` (N19). Idempotent.
+///
+/// L12: hot-path wrapper — a single marked-bit test on the fast path, with
+/// the real work in the `#[inline(never)]` cold body below.
+#[inline]
 pub(crate) unsafe fn touch(ht: *mut Hashtable, table: usize, root: usize) {
     unsafe {
         if !(*ht).view_is_marked() {
             return;
         }
+        touch_cold(ht, table, root);
+    }
+}
+
+/// `touch` cold body: runs only on a marked table.
+#[inline(never)]
+unsafe fn touch_cold(ht: *mut Hashtable, table: usize, root: usize) {
+    unsafe {
         if table == usize::MAX || root == usize::MAX {
             return;
         }
@@ -842,7 +848,11 @@ pub(crate) unsafe fn touch(ht: *mut Hashtable, table: usize, root: usize) {
         if base.is_null() {
             return;
         }
-        with_registry(|reg| {
+        // L5: `try_with`, never `with`, so a mint racing thread-local
+        // teardown returns instead of panicking (the registry is gone then;
+        // its `Drop` already aborted every inbox).
+        let _ = VIEWS.try_with(|r| {
+            let reg = &mut r.borrow_mut();
             let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
                 return;
             };
@@ -1052,11 +1062,11 @@ unsafe fn copy_step(st: &mut CloneState) -> bool {
 /// `sync_open` (N6).
 fn seal_one_locked(reg: &mut Registry, key: usize) -> Option<RunId> {
     let mut st = reg.by_table.remove(&key)?;
-    // N5: the seal predicate is the O(1) `remaining` budget (§2.3). A
+    // L4: the seal predicate is the O(1) `remaining` budget (§2.3). A
     // premature seal would silently truncate the record (only the 2a
     // writer check would alarm), so seal asserts completeness; callers
     // must pump to completion or abort instead.
-    debug_assert!(
+    assert!(
         st.is_complete(),
         "seal on an incomplete clone (remaining {})",
         st.remaining
@@ -1091,7 +1101,10 @@ pub(crate) unsafe fn seal(ht: *mut Hashtable) {
         if !(*ht).view_is_marked() {
             return;
         }
-        with_registry(|reg| seal_locked(reg, ht as usize));
+        // L5: `try_with`, never `with` (see `touch_cold`).
+        let _ = VIEWS.try_with(|r| {
+            seal_locked(&mut r.borrow_mut(), ht as usize);
+        });
     }
 }
 
@@ -1148,7 +1161,10 @@ pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
         if !(*ht).view_is_marked() {
             return;
         }
-        debug_assert!((*ht).view_block_counts(t) == (0, 0));
+        // L4: `retire` runs only under `free_root_block` on an empty block;
+        // a non-empty retire would silently drop pre-image bytes, so this is
+        // a hard `assert!`, not a `debug_assert!`.
+        assert!((*ht).view_block_counts(t) == (0, 0));
         let base = (*ht).view_table_base(t);
         with_registry(|reg| {
             let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {

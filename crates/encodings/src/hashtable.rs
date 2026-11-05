@@ -1043,15 +1043,19 @@ const _: () = assert!(size_of::<Hashtable>() == 80);
 /// root base is `*const`: the view only ever reads attach blocks, never
 /// writes them.
 impl Hashtable {
-    /// Whether a clone is attached (`view != 0`). Relaxed: synchronized by
-    /// the `MARKED` cold-path lock where it matters (N12).
+    /// Whether a clone is attached (`view != 0`). Acquire: pairs with the
+    /// `view_mark` Release store below. The reader thread observes the mark
+    /// without holding the `MARKED` cold-path lock, so the mark itself must
+    /// be synchronised: Release on attach publishes the attach geometry
+    /// (block bases, `start`, `n`) to any thread that Acquire-loads `!= 0`.
     fn view_is_marked(&self) -> bool {
-        self.view.load(Ordering::Relaxed) != 0
+        self.view.load(Ordering::Acquire) != 0
     }
 
-    /// Attach the marker (only `view::attach` mints this).
+    /// Attach the marker (only `view::attach` mints this). Release (see
+    /// `view_is_marked`): the reader thread observes the mark.
     fn view_mark(&self) {
-        self.view.store(1, Ordering::Relaxed);
+        self.view.store(1, Ordering::Release);
     }
 
     /// Clear the marker (seal/abort paths only).
@@ -2204,7 +2208,7 @@ pub unsafe fn hashtable_release(ht: *mut Hashtable) {
         // Step 1b (§3.1(4)): a marked table is owned by its clone. Owned
         // here: abort the clone, then free normally (adopt lands in 1d).
         // Foreign owner: fail immediately. Orphan mark: clear and free.
-        // (N12: the marker read is a relaxed atomic, so even the foreign
+        // (N12: the marker read is an acquire atomic, so even the foreign
         // thread's read here is data-race-free.)
         if (*ht).view_is_marked() {
             match view::classify_marked_release(ht) {
