@@ -41,7 +41,9 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - name: Build release
         run: cargo build --release
-      - name: oracle-seams isolation (H2: default-members excludes encodings-oracle)
+      - name: "oracle-seams isolation (H2: default-members excludes encodings-oracle)"
+        # bash syntax: Windows runners default to pwsh.
+        shell: bash
         # Root resolve with no -p: the inverted feature tree of encodings must
         # not mention the dev-only oracle crate or its oracle-seams feature.
         run: |

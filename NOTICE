@@ -381,7 +381,10 @@ copyright holders under the same BSD-3 terms.
 
 Third-party files vendored with Valkey 9.1.2 (byte-identical in
 crates/encodings-oracle/oracle/, covered by the manifest above, but under
-their own notices rather than Valkey's BSD-3):
+their own notices rather than Valkey's BSD-3). mt19937-64.c is also ported
+into FerroKV itself (crates/encodings/src/skiplist.rs, the skiplist level
+generator), which ships in the server binary; that Rust port is covered by
+the MT19937-64 notice below:
 - mt19937-64.c, mt19937-64.h: Copyright (C) 2004, Makoto Matsumoto and Takuji
   Nishimura. Reproduced verbatim from the file headers:
 
