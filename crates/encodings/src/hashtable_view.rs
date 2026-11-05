@@ -2218,6 +2218,7 @@ mod tests {
     }
 
     /// Drive incremental rehash steps with reads until settled (or `steps` cap).
+    /// u64-keyed tables only: the probe key is a `Box<u64>`.
     unsafe fn settle_rehash(ht: *mut Hashtable) {
         unsafe {
             let mut tm = TableMut::__mint(ht);
@@ -2230,6 +2231,28 @@ mod tests {
                 let _ =
                     hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Probe);
                 drop(Box::from_raw(_b));
+            }
+            assert!(!is_rehashing(ht), "rehash did not settle");
+        }
+    }
+
+    /// Hash-entry tables only: same as [`settle_rehash`], but the probe key is
+    /// a transient sds. Probing a hash table with a u64 key is UB (`h_hash`
+    /// reads the sds header; Miri flags the `offset(-1)`), so the two domains
+    /// need separate settlers.
+    unsafe fn settle_rehash_h(ht: *mut Hashtable) {
+        unsafe {
+            let mut tm = TableMut::__mint(ht);
+            let probe = tmp_key(b"__settle_rehash_probe__");
+            for _ in 0..10_000 {
+                if !is_rehashing(ht) {
+                    break;
+                }
+                let _ = hashtable_find_position_for_insert(
+                    &mut tm,
+                    probe.0 as *mut c_void,
+                    Intent::Probe,
+                );
             }
             assert!(!is_rehashing(ht), "rehash did not settle");
         }
@@ -3590,7 +3613,7 @@ mod tests {
             if table_n(ht) < 2 {
                 assert!(hashtable_expand(ht, 16), "explicit expand must start");
                 hashtable_set_resize_policy(ResizePolicy::Avoid);
-                settle_rehash(ht);
+                settle_rehash_h(ht);
                 hashtable_set_resize_policy(ResizePolicy::Allow);
             }
             assert!(table_n(ht) >= 2);
@@ -3854,7 +3877,7 @@ mod tests {
                 raw_h_set(ht, f.as_bytes(), b"v");
             }
             hashtable_set_resize_policy(ResizePolicy::Avoid);
-            settle_rehash(ht);
+            settle_rehash_h(ht);
             assert!(!is_rehashing(ht));
             let n0 = table_n(ht);
             assert!(n0 >= 1024, "need a large settled B0 (got {n0})");
@@ -3934,7 +3957,7 @@ mod tests {
                 bigval(0xF0, 300 * 1024)
             );
             hashtable_set_resize_policy(ResizePolicy::Avoid);
-            settle_rehash(ht);
+            settle_rehash_h(ht);
             hashtable_set_resize_policy(ResizePolicy::Allow);
             hashtable_release(ht);
         }
@@ -3954,7 +3977,7 @@ mod tests {
             if table_n(ht) < 2 {
                 assert!(hashtable_expand(ht, 16), "explicit expand must start");
                 hashtable_set_resize_policy(ResizePolicy::Avoid);
-                settle_rehash(ht);
+                settle_rehash_h(ht);
                 hashtable_set_resize_policy(ResizePolicy::Allow);
             }
             assert!(!is_rehashing(ht));
@@ -4029,7 +4052,7 @@ mod tests {
                 raw_h_set(ht, f.as_bytes(), b"v");
             }
             hashtable_set_resize_policy(ResizePolicy::Avoid);
-            settle_rehash(ht);
+            settle_rehash_h(ht);
             assert!(!is_rehashing(ht));
             test_pause_rehash(ht);
             {
@@ -4061,7 +4084,7 @@ mod tests {
             // Complete the shrink with no pump in between: the B0 free runs
             // `retire` over high-index empty 0-bits.
             hashtable_set_resize_policy(ResizePolicy::Avoid);
-            settle_rehash(ht);
+            settle_rehash_h(ht);
             assert!(test_has_retired(ht), "completion retires the block");
             hashtable_set_resize_policy(ResizePolicy::Allow);
             drain_and_check(&inbox, &frozen, || {
