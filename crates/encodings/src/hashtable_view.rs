@@ -4358,6 +4358,50 @@ mod tests {
         assert_eq!(super::unset_slots(&all), 0, "all bits set");
     }
 
+    /// LOW-5: `copy_range_of` is generic over segment boundaries; every
+    /// partial test used `off` 0 or 256 KiB inside a *value*. This exercises
+    /// windows that start inside a >= 64 KiB *field* and cross into the next
+    /// segment (varint, field, varint, value), including zero-length and
+    /// past-the-end windows.
+    #[test]
+    fn copy_range_of_crosses_segments() {
+        let field = vec![0xA5u8; 70 * 1024];
+        let value = vec![0x5Au8; 80 * 1024];
+        let segs: [&[u8]; 4] = [b"\x08", &field, b"\x01", &value];
+        let all: Vec<u8> = segs.concat();
+        let total = all.len();
+        let offs = [
+            0usize,
+            1,
+            field.len() - 1,
+            1 + field.len() / 2,
+            1 + field.len() - 9,
+            1 + field.len(),
+            2 + field.len(),
+            9 + field.len() + value.len() / 2,
+            total - 1,
+            total,
+            total + 5,
+        ];
+        let maxes = [0usize, 1, 2, 63, 64, 100, 64 * 1024, total, total + 7];
+        for &off in &offs {
+            for &max in &maxes {
+                let mut out = Vec::new();
+                let got = super::copy_range_of(&segs, off, max, &mut out);
+                let start = off.min(total);
+                let end = off.saturating_add(max).min(total);
+                let want = &all[start..end];
+                assert_eq!(out, want, "off {off}, max {max}");
+                assert_eq!(got, want.len(), "off {off}, max {max}");
+            }
+        }
+        // Explicitly across the field -> value boundary.
+        let off = 1 + field.len() - 3;
+        let mut out = Vec::new();
+        super::copy_range_of(&segs, off, 100, &mut out);
+        assert_eq!(out, &all[off..off + 100]);
+    }
+
     /// §9 script: `retire` of an attach block with high-index empty 0-bit
     /// slots. A sparse delete-driven shrink (high `start`, mostly empty high
     /// slots) completes the rehash without any pump: `free_root_block` runs
