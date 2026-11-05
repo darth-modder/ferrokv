@@ -1096,7 +1096,11 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
             st.pending_n += 1;
         }
         // `partial` is `None` here exactly when it was on this slot (N1).
-        debug_assert!(st.partial.as_ref().is_none_or(|p| p.slot != (blk_pos, root)));
+        debug_assert!(
+            st.partial
+                .as_ref()
+                .is_none_or(|p| p.slot != (blk_pos, root))
+        );
         capture_done(st, blk_pos, root);
     }
 }
@@ -1564,7 +1568,10 @@ pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
         // needs `try_with` (no panic during thread-local teardown).
         enum RetireOp {
             Skip,
-            Fold { blk_pos: usize, unset: usize },
+            Fold {
+                blk_pos: usize,
+                unset: usize,
+            },
             #[cfg(not(debug_assertions))]
             HardError(RunId),
         }
@@ -1574,9 +1581,11 @@ pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
                 let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
                     return RetireOp::Skip;
                 };
-                let Some(blk_pos) = st.blocks.iter().position(|b| {
-                    matches!(b, Some(blk) if !blk.retired && blk.base == base)
-                }) else {
+                let Some(blk_pos) = st
+                    .blocks
+                    .iter()
+                    .position(|b| matches!(b, Some(blk) if !blk.retired && blk.base == base))
+                else {
                     return RetireOp::Skip;
                 };
                 // M8, before the emptiness assert (an open partial implies
@@ -3270,12 +3279,7 @@ mod tests {
     /// The clone's copy cursor (MEDIUM-2 test hook).
     #[cfg(test)]
     pub(crate) fn test_cursor(ht: *mut Hashtable) -> Option<(usize, usize)> {
-        super::VIEWS.with(|r| {
-            r.borrow()
-                .by_table
-                .get(&(ht as usize))
-                .map(|st| st.cursor)
-        })
+        super::VIEWS.with(|r| r.borrow().by_table.get(&(ht as usize)).map(|st| st.cursor))
     }
     /// Attach geometry of block `pos`: `(start, n)` (MEDIUM-2 test hook).
     #[cfg(test)]
@@ -3318,20 +3322,20 @@ mod tests {
     /// hook: proves the empty-visit loop advanced past empty roots.
     #[cfg(test)]
     pub(crate) fn test_rehash_idx(ht: *mut Hashtable) -> Option<usize> {
-        unsafe {
-            super::super::is_rehashing(ht).then(|| (*ht).view_rehash_start())
-        }
+        unsafe { super::super::is_rehashing(ht).then(|| (*ht).view_rehash_start()) }
     }
 
     /// Open partial: `(slot, depth, pos, off, charged bytes)` (1c test hook).
     /// `None` when no partial is open.
     #[cfg(test)]
-    pub(crate) fn test_partial(ht: *mut Hashtable) -> Option<((usize, usize), usize, usize, usize, usize)> {
+    pub(crate) fn test_partial(
+        ht: *mut Hashtable,
+    ) -> Option<((usize, usize), usize, usize, usize, usize)> {
         super::VIEWS.with(|r| {
             r.borrow().by_table.get(&(ht as usize)).and_then(|st| {
-                st.partial.as_ref().map(|p| {
-                    (p.slot, p.depth, p.pos, p.off, p._c.bytes())
-                })
+                st.partial
+                    .as_ref()
+                    .map(|p| (p.slot, p.depth, p.pos, p.off, p._c.bytes()))
             })
         })
     }
@@ -3399,7 +3403,10 @@ mod tests {
     }
 
     /// Locate `field` in the live table: `(table, root, depth, pos)`.
-    unsafe fn test_entry_pos(ht: *mut Hashtable, field: &[u8]) -> Option<(usize, usize, usize, usize)> {
+    unsafe fn test_entry_pos(
+        ht: *mut Hashtable,
+        field: &[u8],
+    ) -> Option<(usize, usize, usize, usize)> {
         unsafe {
             for t in 0..2 {
                 let base = (*ht).view_table_base(t);
@@ -3441,7 +3448,13 @@ mod tests {
     unsafe fn same_slot_table(
         ty: &mut HashtableType,
         b_seed: u8,
-    ) -> (*mut Hashtable, Vec<u8>, Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>) {
+    ) -> (
+        *mut Hashtable,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<(Vec<u8>, Vec<u8>)>,
+    ) {
         unsafe {
             hashtable_set_resize_policy(ResizePolicy::Allow);
             let ht = hashtable_create(ty as *mut HashtableType);
@@ -3551,10 +3564,7 @@ mod tests {
                 let k = tmp_key(&c);
                 let mut found: *const c_void = std::ptr::null();
                 assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
-                assert_eq!(
-                    entry::entry_get_value_bytes(found as *const Entry),
-                    b"vc2"
-                );
+                assert_eq!(entry::entry_get_value_bytes(found as *const Entry), b"vc2");
             });
             hashtable_set_resize_policy(ResizePolicy::Allow);
             hashtable_release(ht);
@@ -3621,7 +3631,11 @@ mod tests {
                 Some(before),
                 "sibling touch must not read or modify the partial"
             );
-            assert_eq!(test_remaining(ht).unwrap(), 3, "slot 0 plus the two empty slots stay open");
+            assert_eq!(
+                test_remaining(ht).unwrap(),
+                3,
+                "slot 0 plus the two empty slots stay open"
+            );
             drain_and_check(&inbox, &frozen, || {
                 let k = tmp_key(&a1);
                 let mut found: *const c_void = std::ptr::null();
@@ -4442,7 +4456,10 @@ mod tests {
             let inbox = attach_ht(ht, false);
             let (start0, n0) = test_block_span(ht, 0).unwrap();
             let (start1, n1) = test_block_span(ht, 1).unwrap();
-            assert!(n1 - start1 >= super::SCAN_DEADLINE_K + 64, "span must clear K");
+            assert!(
+                n1 - start1 >= super::SCAN_DEADLINE_K + 64,
+                "span must clear K"
+            );
             for root in start0..n0 {
                 touch_root(ht, 0, root);
             }
@@ -4672,20 +4689,42 @@ mod tests {
 
     #[derive(Debug, Clone)]
     enum Op {
-        Set { f: Vec<u8>, v: Vec<u8>, e: Mstime, second: bool },
-        Del { f: Vec<u8>, second: bool },
-        Expire { f: Vec<u8>, e: Mstime, second: bool },
-        Pop { f: Vec<u8>, second: bool },
+        Set {
+            f: Vec<u8>,
+            v: Vec<u8>,
+            e: Mstime,
+            second: bool,
+        },
+        Del {
+            f: Vec<u8>,
+            second: bool,
+        },
+        Expire {
+            f: Vec<u8>,
+            e: Mstime,
+            second: bool,
+        },
+        Pop {
+            f: Vec<u8>,
+            second: bool,
+        },
         Pump,
         /// Pump with an already-passed deadline (§9.3, 1c): partials stay
         /// open across tiny-budget pumps and are interrupted by later ops.
         PumpTiny,
         /// MEDIUM-3: delete a scan run (first `n` keys in model order).
-        ScanDelete { n: usize },
+        ScanDelete {
+            n: usize,
+        },
         /// MEDIUM-3: delete a strided bulk sample (up to `n` keys).
-        BulkDelete { n: usize },
+        BulkDelete {
+            n: usize,
+        },
         /// MEDIUM-3: insert `n` fresh fields (may expand/rehash mid-clone).
-        Overfill { base: u64, n: usize },
+        Overfill {
+            base: u64,
+            n: usize,
+        },
         /// MEDIUM-3: attach a second table to the same run (once; later
         /// occurrences are no-ops, and none fire after an abort).
         AttachSecond,
