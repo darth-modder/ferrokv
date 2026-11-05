@@ -282,6 +282,11 @@ impl AttachBlock {
         match &self.bits {
             None => false,
             Some(bits) => {
+                // MEDIUM-2 test probe: counts single-slot bit tests so the
+                // scan test can prove word-skipping (zero probes over
+                // all-ones words) without timing. Test-only.
+                #[cfg(test)]
+                tests::test_bit_probe();
                 let i = idx - self.start;
                 bits[i / 64] & (1 << (i % 64)) != 0
             }
@@ -961,7 +966,7 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
                         }
                         // SAFETY: head clone's table is live (owned by the
                         // keyspace entry while the clone is open).
-                        unsafe { !copy_step(st) }
+                        unsafe { !copy_step(st, head_deadline) }
                     }
                 };
                 if done || Instant::now() >= head_deadline {
@@ -1011,48 +1016,127 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
     t0.elapsed()
 }
 
+/// MEDIUM-2: slots scanned between two deadline reads in `find_next_slot`.
+/// One bit test is a word load plus shift-and-test (~2-5 ns), so 1024 slots
+/// cost ≤ ~5 µs of worst-case overshoot between checks — far below the
+/// smallest pump budget (the 200 µs idle tick) — while a clock read (~20 ns)
+/// on every slot would dominate a sparse scan. Hence the scan checks the
+/// deadline every K slots, not per slot.
+const SCAN_DEADLINE_K: usize = 1024;
+
+/// Park the cursor on the next uncaptured slot at or after it.
+///
+/// Skips missing blocks and retired blocks, jumps straight to `blk.start`
+/// (slots below `start` are partition-excluded, H1), skips fully-captured
+/// bitmap words 64 slots at a time, and single-steps the remainder. Checks
+/// the deadline every [`SCAN_DEADLINE_K`] skipped slots and yields `None`
+/// with the cursor parked when it passes; the caller retries with a fresh
+/// budget. Returns the slot with the cursor parked on it.
+///
+/// A `None` with `cursor.0 < 2` is a deadline yield (work remains); a `None`
+/// with the cursor past the last block means the clone has no open slot.
+fn find_next_slot(st: &mut CloneState, deadline: Instant) -> Option<(usize, usize)> {
+    let mut since_check: usize = 0;
+    loop {
+        let (blk_pos, idx) = st.cursor;
+        if blk_pos >= 2 {
+            return None;
+        }
+        let Some(blk) = st.blocks[blk_pos].as_ref() else {
+            st.cursor = (blk_pos + 1, 0);
+            continue;
+        };
+        if blk.retired || idx >= blk.n {
+            st.cursor = (blk_pos + 1, 0);
+            continue;
+        }
+        // MEDIUM-2: park at `start`, not 0. One-by-one stepping from 0
+        // wastes a bit test per excluded slot on a high-`start` (mid-rehash)
+        // attach.
+        let mut idx = idx.max(blk.start);
+        if idx >= blk.n {
+            st.cursor = (blk_pos + 1, 0);
+            continue;
+        }
+        // MEDIUM-2: skip fully-captured words 64 slots at a time. A missing
+        // bitmap is all-zero (nothing captured yet): `idx` is open.
+        if let Some(bits) = blk.bits.as_ref() {
+            let span = blk.n - blk.start;
+            let mut rel = idx - blk.start;
+            // Word-aligned jump: `rel` may start mid-word, so the next
+            // candidate is the following word's first slot.
+            while rel < span && bits[rel / 64] == u64::MAX {
+                rel = ((rel / 64) + 1) * 64;
+                since_check += 64;
+                if since_check >= SCAN_DEADLINE_K {
+                    since_check = 0;
+                    if Instant::now() >= deadline {
+                        st.cursor = (blk_pos, blk.start + rel.min(span));
+                        return None;
+                    }
+                }
+            }
+            idx = blk.start + rel.min(span);
+            if idx >= blk.n {
+                st.cursor = (blk_pos + 1, 0);
+                continue;
+            }
+        }
+        // Single-step the at-most-one-word remainder (and the no-bitmap
+        // first slot), amortising the clock read the same way.
+        if st.blocks[blk_pos].as_ref().unwrap().bit(idx) {
+            idx += 1;
+            since_check += 1;
+            if since_check >= SCAN_DEADLINE_K {
+                since_check = 0;
+                if Instant::now() >= deadline {
+                    st.cursor = (blk_pos, idx);
+                    return None;
+                }
+            }
+            st.cursor = (blk_pos, idx);
+            continue;
+        }
+        st.cursor = (blk_pos, idx);
+        return Some((blk_pos, idx));
+    }
+}
+
 /// One head-clone copy step: copy the next uncaptured slot. Returns false
-/// when no uncaptured slot remains.
-unsafe fn copy_step(st: &mut CloneState) -> bool {
+/// when no uncaptured slot remains (the clone is then sealable, modulo the
+/// 1c partial). A deadline yield inside the scan also returns true: the
+/// cursor is parked and the pump retries with a fresh budget.
+unsafe fn copy_step(st: &mut CloneState, deadline: Instant) -> bool {
     unsafe {
         let ht = st.table;
-        loop {
-            let (blk_pos, idx) = st.cursor;
-            if blk_pos >= 2 {
-                return false;
-            }
-            let Some(blk) = st.blocks[blk_pos].as_ref() else {
-                st.cursor = (blk_pos + 1, 0);
-                continue;
-            };
-            if blk.retired || idx >= blk.n {
-                st.cursor = (blk_pos + 1, 0);
-                continue;
-            }
-            if idx < blk.start || blk.bit(idx) {
-                st.cursor = (blk_pos, idx + 1);
-                continue;
-            }
-            copy_slot(st, ht, blk_pos, idx);
-            let run = st.clone_bytes.clone();
-            let newly = st.blocks[blk_pos]
-                .as_mut()
-                .unwrap()
-                .set_range(idx, idx + 1, &run);
-            st.remaining -= newly;
-            st.cursor = (blk_pos, idx + 1);
-            // M6/N4: batch to PENDING_ITEM_MAX (§2.4); the pump moves `pending`
-            // once at pump end instead of one item per root. Below the flush
-            // threshold the copied bytes are recharged immediately (N4, like
-            // `touch`), so `clone_bytes`/`alloc_acct` never under-report a
-            // growing pump buffer.
-            if st.pending.len() >= PENDING_ITEM_MAX {
-                st.flush_pending();
-            } else {
-                st.recharge_pending();
-            }
-            return true;
+        let Some((blk_pos, idx)) = find_next_slot(st, deadline) else {
+            // Drained (cursor past the last block) or deadline yield
+            // (cursor parked mid-scan): only the former is done.
+            return st.cursor.0 < 2;
+        };
+        {
+            let blk = st.blocks[blk_pos].as_ref().unwrap();
+            debug_assert!(!blk.retired && idx >= blk.start && idx < blk.n);
         }
+        copy_slot(st, ht, blk_pos, idx);
+        let run = st.clone_bytes.clone();
+        let newly = st.blocks[blk_pos]
+            .as_mut()
+            .unwrap()
+            .set_range(idx, idx + 1, &run);
+        st.remaining -= newly;
+        st.cursor = (blk_pos, idx + 1);
+        // M6/N4: batch to PENDING_ITEM_MAX (§2.4); the pump moves `pending`
+        // once at pump end instead of one item per root. Below the flush
+        // threshold the copied bytes are recharged immediately (N4, like
+        // `touch`), so `clone_bytes`/`alloc_acct` never under-report a
+        // growing pump buffer.
+        if st.pending.len() >= PENDING_ITEM_MAX {
+            st.flush_pending();
+        } else {
+            st.recharge_pending();
+        }
+        true
     }
 }
 
@@ -1334,7 +1418,7 @@ pub fn set_snapshot_copy_range(
 // paths. Pinned in scripts/ci-1a-seams.allowlist (§D).
 mod tests {
     use super::super::{
-        Hashtable, HashtableType, Intent, ResizePolicy, TableMut, Target, hashtable_add,
+        ChainMut, Hashtable, HashtableType, Intent, ResizePolicy, TableMut, Target, hashtable_add,
         hashtable_create, hashtable_delete, hashtable_expand, hashtable_find, hashtable_find_mut,
         hashtable_find_position_for_insert, hashtable_insert_at_position, hashtable_pop,
         hashtable_release, hashtable_replace_reallocated_entry, hashtable_set_resize_policy,
@@ -2705,6 +2789,71 @@ mod tests {
         })
     }
 
+    // MEDIUM-2 probe: single-slot bit tests on this thread since the last
+    // reset (test-only counter inside `AttachBlock::bit`). Thread-local, so
+    // parallel tests never pollute each other's counts. The scan test uses
+    // it to prove word-skipping deterministically (zero probes over
+    // all-ones words).
+    #[cfg(test)]
+    thread_local! {
+        static BIT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_bit_probe() {
+        BIT_PROBES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Reset the MEDIUM-2 probe counter.
+    #[cfg(test)]
+    pub(crate) fn test_bit_probes_reset() {
+        BIT_PROBES.with(|c| c.set(0));
+    }
+
+    /// Read the MEDIUM-2 probe counter.
+    #[cfg(test)]
+    pub(crate) fn test_bit_probes() -> usize {
+        BIT_PROBES.with(|c| c.get())
+    }
+
+    /// Drive one cursor scan on `ht`'s clone (MEDIUM-2 test hook). Returns
+    /// the parked slot, or `None` on drain/deadline-yield; the cursor hook
+    /// below distinguishes the two.
+    #[cfg(test)]
+    pub(crate) fn test_find_next_slot(
+        ht: *mut Hashtable,
+        deadline: std::time::Instant,
+    ) -> Option<(usize, usize)> {
+        super::VIEWS.with(|r| {
+            let mut reg = r.borrow_mut();
+            let st = reg.by_table.get_mut(&(ht as usize))?;
+            super::find_next_slot(st, deadline)
+        })
+    }
+
+    /// The clone's copy cursor (MEDIUM-2 test hook).
+    #[cfg(test)]
+    pub(crate) fn test_cursor(ht: *mut Hashtable) -> Option<(usize, usize)> {
+        super::VIEWS.with(|r| {
+            r.borrow()
+                .by_table
+                .get(&(ht as usize))
+                .map(|st| st.cursor)
+        })
+    }
+
+    /// Attach geometry of block `pos`: `(start, n)` (MEDIUM-2 test hook).
+    #[cfg(test)]
+    pub(crate) fn test_block_span(ht: *mut Hashtable, pos: usize) -> Option<(usize, usize)> {
+        super::VIEWS.with(|r| {
+            r.borrow().by_table.get(&(ht as usize)).and_then(|st| {
+                st.blocks
+                    .get(pos)
+                    .and_then(|b| b.as_ref().map(|blk| (blk.start, blk.n)))
+            })
+        })
+    }
+
     /// `retire_without_bitmap`: retire sets the mark without allocating bits
     /// (M4) and folds the block out of the O(1) seal budget (M5). Guard: the
     /// `retired = true` assignment plus the `remaining` fold in `retire`.
@@ -2948,7 +3097,10 @@ mod tests {
             super::with_registry(|reg| {
                 let st = reg.by_table.get_mut(&(ht as usize)).unwrap();
                 for _ in 0..64 {
-                    let more = super::copy_step(st);
+                    let more = super::copy_step(
+                        st,
+                        std::time::Instant::now() + std::time::Duration::from_secs(60),
+                    );
                     if st.test_pending_charged() > 0 {
                         charged = true;
                         break;
@@ -2966,6 +3118,145 @@ mod tests {
             let mut got = drain_u64(&inbox);
             got.sort_unstable();
             assert_eq!(got, (0..10).collect::<Vec<u64>>());
+            hashtable_release(ht);
+        }
+    }
+
+    /// Mint `(table, root)` directly (MEDIUM-2 helper): names an attach slot
+    /// without inserting, so the test can capture empty slots.
+    unsafe fn touch_root(ht: *mut Hashtable, table: usize, root: usize) {
+        unsafe {
+            let head = (*ht).view_table_base(table).add(root) as *mut _;
+            let _c = ChainMut::raw(ht, table, head, root, 0);
+        }
+    }
+
+    /// MEDIUM-2: the `copy_step` scan parks at `blk.start` (not 0), skips
+    /// all-ones bitmap words 64 slots at a time, and checks the deadline
+    /// every [`super::SCAN_DEADLINE_K`] slots. Guard: the `find_next_slot`
+    /// scan (start jump, word skip, amortised deadline check).
+    #[test]
+    fn copy_step_scan_skips_and_yields() {
+        unsafe {
+            // --- Case A: high-`start` park. Grow, expand, step the rehash,
+            // then attach mid-rehash: slots below `start` are excluded (H1).
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..4000u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            // The fill's own rehash has settled by now; start a fresh expand
+            // (B0 holds ~4k roots) and advance it a few steps with bare adds
+            // (writes step the rehash under Allow). Ten steps cannot complete
+            // a ~4k-root source, so the attach below lands mid-rehash with a
+            // high `start`.
+            if !is_rehashing(ht) {
+                assert!(hashtable_expand(ht, 16384), "expand must start");
+            }
+            for i in 0..10u64 {
+                assert!(hashtable_add(ht, mk(600_000 + i)));
+            }
+            assert!(is_rehashing(ht), "rehash must still run at attach");
+            let inbox = attach_ht(ht, false);
+            test_bit_probes_reset();
+            let start = match test_find_next_slot(ht, Instant::now() + Duration::from_secs(60)) {
+                Some((0, s)) => s,
+                other => panic!("expected a B0 park, got {other:?}"),
+            };
+            assert!(start > 0, "attach must land mid-rehash (start {start})");
+            // No bitmap exists yet: the jump needs no single-slot probe.
+            assert_eq!(test_bit_probes(), 0);
+            assert_eq!(test_cursor(ht), Some((0, start)));
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, (0..4000).chain(600_000..600_010).collect::<Vec<u64>>());
+            assert_eq!(inbox.run_bytes(), 0);
+            hashtable_release(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+
+            // --- Cases B+C: all-ones blocks. Fresh table, explicit expand to
+            // a 4096-root destination, attach before any step, then capture
+            // every slot (empty ones included) through direct mints.
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            assert!(hashtable_expand(ht, 16384), "expand must start");
+            assert!(is_rehashing(ht));
+            let inbox = attach_ht(ht, false);
+            let (start0, n0) = test_block_span(ht, 0).unwrap();
+            let (start1, n1) = test_block_span(ht, 1).unwrap();
+            assert!(n1 - start1 >= super::SCAN_DEADLINE_K + 64, "span must clear K");
+            for root in start0..n0 {
+                touch_root(ht, 0, root);
+            }
+            for root in start1..n1 {
+                touch_root(ht, 1, root);
+            }
+            assert_eq!(test_remaining(ht), Some(0), "every slot captured");
+            // Case B: the scan crosses two all-ones blocks and parks past
+            // the end. B0's short word is not all-ones, so its set bits are
+            // single-stepped (one probe each); every B1 word is skipped 64
+            // at a time with zero further probes.
+            test_bit_probes_reset();
+            assert_eq!(
+                test_find_next_slot(ht, Instant::now() + Duration::from_secs(60)),
+                None
+            );
+            assert_eq!(test_bit_probes(), n0 - start0);
+            assert_eq!(test_cursor(ht), Some((2, 0)));
+            // Case C: an expired deadline parks the cursor exactly one K
+            // past the block start (16 all-ones words x 64), then resumes.
+            // Fresh clone: rewind by re-attaching is impossible (view != 0),
+            // so rebuild the table instead.
+            pump_until_drained();
+            assert!(inbox.is_sealed());
+            hashtable_release(ht);
+
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            assert!(hashtable_expand(ht, 16384), "expand must start");
+            let inbox = attach_ht(ht, false);
+            let (start0, n0) = test_block_span(ht, 0).unwrap();
+            let (start1, n1) = test_block_span(ht, 1).unwrap();
+            for root in start0..n0 {
+                touch_root(ht, 0, root);
+            }
+            for root in start1..n1 {
+                touch_root(ht, 1, root);
+            }
+            let b0_probes = n0 - start0;
+            test_bit_probes_reset();
+            let past = Instant::now() - Duration::from_secs(1);
+            assert_eq!(test_find_next_slot(ht, past), None);
+            // B0 single-steps its few set bits (one probe each: its word is
+            // not all-ones), then B1 word-skips exactly K slots before the
+            // first check observes the expired deadline.
+            assert_eq!(test_bit_probes(), b0_probes);
+            assert_eq!(test_cursor(ht), Some((1, start1 + super::SCAN_DEADLINE_K)));
+            // A fresh budget resumes from the park and drains without a
+            // single further probe.
+            test_bit_probes_reset();
+            assert_eq!(
+                test_find_next_slot(ht, Instant::now() + Duration::from_secs(60)),
+                None
+            );
+            assert_eq!(test_bit_probes(), 0);
+            assert_eq!(test_cursor(ht), Some((2, 0)));
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, (0..10).collect::<Vec<u64>>());
+            assert_eq!(inbox.run_bytes(), 0);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
             hashtable_release(ht);
         }
     }
