@@ -3449,23 +3449,6 @@ mod tests {
         pub cases_with_completion: usize,
     }
 
-    // Per-huge-case alternator: splits the huge cases evenly between a
-    // touch-first and a completion-first prelude, independent of the random
-    // field bytes.
-    #[cfg(test)]
-    thread_local! {
-        static HUGE_CASE_SEQ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_cover_huge_toggle() -> bool {
-        HUGE_CASE_SEQ.with(|c| {
-            let n = c.get();
-            c.set(n + 1);
-            n % 2 == 0
-        })
-    }
-
     #[cfg(test)]
     thread_local! {
         static PARTIAL_COVERAGE: std::cell::Cell<PartialCoverage> =
@@ -5696,6 +5679,96 @@ mod tests {
             .unwrap_or(300)
     }
 
+    /// C1: the huge-case prelude, a pure function of the attach shape and
+    /// the copy order. Always pump the first open partial to completion
+    /// (`advance_partial`), then touch the next open partial (a same-slot
+    /// resume at `off > 0`). A huge shape holds at least two huges, so the
+    /// second half always finds a fresh partial. Returns which halves fired.
+    #[cfg(test)]
+    unsafe fn run_huge_prelude(
+        ht: *mut Hashtable,
+        tm: &mut TableMut<'_>,
+        model: &mut std::collections::BTreeMap<Vec<u8>, (Vec<u8>, Mstime)>,
+    ) -> (bool, bool) {
+        unsafe {
+            let before = test_cover_case_completions();
+            for _ in 0..10_000 {
+                if open_count() == 0 || test_cover_case_completions() > before {
+                    break;
+                }
+                pump(Instant::now());
+            }
+            let completed = test_cover_case_completions() > before;
+            let mut touched = false;
+            for _ in 0..10_000 {
+                if open_count() == 0 {
+                    break;
+                }
+                if let Some(f) = test_partial_field(ht) {
+                    let v = b"pre".to_vec();
+                    h_set(tm, &f, &v, EXPIRY_NONE);
+                    model.insert(f, (v, EXPIRY_NONE));
+                    touched = true;
+                    break;
+                }
+                pump(Instant::now());
+            }
+            (completed, touched)
+        }
+    }
+
+    /// C1: the prelude choice does not depend on run order. Build the same
+    /// huge shape twice and measure it once before and once after an
+    /// identical filler shape. The old per-thread alternator gave the two
+    /// measured runs different preludes; this test fails on that code.
+    #[test]
+    fn huge_prelude_choice_is_a_pure_function_of_the_input() {
+        unsafe fn huge_prelude_table(ty: &mut HashtableType, seed: u8) -> *mut Hashtable {
+            unsafe {
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+                let ht = hashtable_create(ty as *mut HashtableType);
+                raw_h_set(ht, b"probe", b"p");
+                let f1 = field_for_root(ht, 0, "pre-h1");
+                let f2 = field_for_root(ht, 0, "pre-h2");
+                let len = super::PARTIAL_MIN_LEN.max(super::PARTIAL_STEP_MAX + 1);
+                raw_h_set(ht, &f1, &bigval(seed, len));
+                raw_h_set(ht, &f2, &bigval(seed.wrapping_add(1), len));
+                ht
+            }
+        }
+        unsafe fn measure(seed: u8) -> (bool, bool) {
+            unsafe {
+                let mut ty = h_type();
+                let ht = huge_prelude_table(&mut ty, seed);
+                let inbox = attach_ht(ht, false);
+                let mut tm = TableMut::__mint(ht);
+                let mut model = std::collections::BTreeMap::new();
+                let out = run_huge_prelude(ht, &mut tm, &mut model);
+                pump_until_drained_collect(&[&inbox]);
+                assert_eq!(open_count(), 0);
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+                hashtable_release(ht);
+                out
+            }
+        }
+        unsafe {
+            // Same measured shape (0x40), different run orders: filler first
+            // vs filler last. Both must make the same two choices.
+            let measured_after = measure(0x40);
+            let _filler_after = measure(0x41);
+            let _filler_before = measure(0x51);
+            let measured_before = measure(0x40);
+            assert_eq!(
+                measured_after, measured_before,
+                "the prelude choice must not depend on how many huge cases ran before"
+            );
+            assert!(
+                measured_after.0 && measured_after.1,
+                "a huge case must both advance-complete and touch-resume (got {measured_after:?})"
+            );
+        }
+    }
+
     /// Second clone of the same run (MEDIUM-3 AttachSecond/ReleaseSecond).
     struct Second<'t> {
         ht: *mut Hashtable,
@@ -5776,39 +5849,11 @@ mod tests {
                     .iter()
                     .any(|(_, v, _)| v.len() >= super::PARTIAL_MIN_LEN)
                 {
-                    // Cover both halves of the 1c path across huge cases: a
-                    // same-touch resume, and an `advance_partial`
-                    // completion. A single huge slot can only do one, so
-                    // alternate huge cases between the two preludes.
-                    let touch_first = test_cover_huge_toggle();
-                    if !touch_first {
-                        // Completion first: pump the first huge partial to
-                        // the end through `advance_partial` (no touch).
-                        let before = test_cover_case_completions();
-                        for _ in 0..10_000 {
-                            if open_count() == 0
-                                || test_cover_case_completions() > before
-                            {
-                                break;
-                            }
-                            pump(Instant::now());
-                        }
-                    }
-                    // Step to an open partial and resume it with a same-slot
-                    // touch (a fresh partial may already be open after the
-                    // completion above).
-                    for _ in 0..10_000 {
-                        if open_count() == 0 {
-                            break;
-                        }
-                        if let Some(f) = test_partial_field(ht) {
-                            let v = b"pre".to_vec();
-                            h_set(&mut tm, &f, &v, EXPIRY_NONE);
-                            model.insert(f, (v, EXPIRY_NONE));
-                            break;
-                        }
-                        pump(Instant::now());
-                    }
+                    // C1: every huge case runs the same prelude (complete the
+                    // first partial, then touch the next one), independent of
+                    // how many cases ran before. The huge shape has at least
+                    // two huges.
+                    run_huge_prelude(ht, &mut tm, &mut model);
                 }
                 let mut early_main: Vec<HashRecord> = Vec::new();
                 let mut early_second: Vec<HashRecord> = Vec::new();
