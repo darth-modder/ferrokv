@@ -2521,7 +2521,7 @@ mod tests {
     }
 
     /// L-b pin: the shrink source mints per root AFTER the empty-visit loop.
-    /// Guard: `let _src = ChainMut::raw(...)` placed after the loop in
+    /// Guard: the source mint placed after the loop in
     /// `rehash_step_shrink` (minting the actual moved root). Guard-removed
     /// (mint moved back before the loop), the mint names the empty start
     /// root and captures it instead of the moved root.
@@ -2533,7 +2533,7 @@ mod tests {
             let ht = new_u64_ht(&mut ty);
             let (inbox, want) = attach_mid_shrink(ht);
             assert_eq!(test_rehash_idx(ht), Some(0), "shrink paused at start");
-            let occ = |root: usize| unsafe {
+            let occ = |root: usize| {
                 let b = (*ht).view_table_base(0).add(root);
                 (*b).presence() != 0 || (*b).chained()
             };
@@ -2575,7 +2575,6 @@ mod tests {
                 }
                 _ => panic!("unexpected hit"),
             }
-            drop(tm);
             assert_eq!(
                 test_bit(ht, 0, start),
                 Some(false),
@@ -3327,6 +3326,7 @@ mod tests {
 
     /// Open partial: `(slot, depth, pos, off, charged bytes)` (1c test hook).
     /// `None` when no partial is open.
+    #[allow(clippy::type_complexity)]
     #[cfg(test)]
     pub(crate) fn test_partial(
         ht: *mut Hashtable,
@@ -3445,6 +3445,7 @@ mod tests {
     /// pre-image. The walk-order assumption is self-checked by the caller
     /// through `test_partial`. Works with any root count (all three collide
     /// to root 0).
+    #[allow(clippy::type_complexity)]
     unsafe fn same_slot_table(
         ty: &mut HashtableType,
         b_seed: u8,
@@ -4970,10 +4971,10 @@ mod tests {
                                 hashtable_create(&mut ty2 as *mut HashtableType);
                             let mut m2 = std::collections::BTreeMap::new();
                             {
-                                let mut t = TableMut::__mint(ht2);
+                                let mut tm = TableMut::__mint(ht2);
                                 for i in 0..20 {
                                     let f = format!("s2-{i:02}").into_bytes();
-                                    h_set(&mut t, &f, b"w", EXPIRY_NONE);
+                                    h_set(&mut tm, &f, b"w", EXPIRY_NONE);
                                     m2.insert(f, (b"w".to_vec(), EXPIRY_NONE));
                                 }
                             }
@@ -4999,21 +5000,19 @@ mod tests {
                             }
                         }
                         Op::ReleaseSecond => {
-                            if let Some(s) = second.as_mut() {
-                                if s.live {
-                                    // Marked release while the clone is open
-                                    // (§3.1(4)): aborts the clone, then the
-                                    // table frees normally.
-                                    s.live = false;
-                                    hashtable_release(s.ht);
-                                }
+                            if second.as_mut().is_some_and(|s| s.live) {
+                                // Marked release while the clone is open
+                                // (§3.1(4)): aborts the clone, then the table
+                                // frees normally.
+                                let s = second.as_mut().unwrap();
+                                s.live = false;
+                                hashtable_release(s.ht);
                             }
                         }
                     }
                 }
                 // The witness mints hold no live handles across the drain
                 // (every op's handles drop inside the op).
-                drop(tm);
                 pump_until_drained();
                 prop_assert_eq!(open_count(), 0);
                 // 1. Records equal the frozen pre-images (order-free). A
@@ -5108,10 +5107,8 @@ mod tests {
                 }
                 hashtable_set_resize_policy(ResizePolicy::Allow);
                 hashtable_release(ht);
-                if let Some(s) = second.as_ref() {
-                    if s.live {
-                        hashtable_release(s.ht);
-                    }
+                if second.as_ref().is_some_and(|s| s.live) {
+                    hashtable_release(second.as_ref().unwrap().ht);
                 }
                 prop_assert_eq!(open_count(), 0);
             }
