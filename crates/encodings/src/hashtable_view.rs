@@ -1958,11 +1958,10 @@ mod tests {
     /// `inboxes`. A single item at or above `CLONE_AHEAD` (a completed 1 MiB
     /// partial) otherwise pins the pump's backpressure check forever, since
     /// nothing in a test drains the inbox mid-pump.
-    fn pump_until_drained_collect(
-        inboxes: &[&Arc<super::CloneInbox>],
-    ) -> Vec<Vec<(Vec<u8>, Vec<u8>, Option<i64>)>> {
-        let mut out: Vec<Vec<(Vec<u8>, Vec<u8>, Option<i64>)>> =
-            inboxes.iter().map(|_| Vec::new()).collect();
+    type HashRecord = (Vec<u8>, Vec<u8>, Option<i64>);
+
+    fn pump_until_drained_collect(inboxes: &[&Arc<super::CloneInbox>]) -> Vec<Vec<HashRecord>> {
+        let mut out: Vec<Vec<HashRecord>> = inboxes.iter().map(|_| Vec::new()).collect();
         for _ in 0..10_000 {
             if open_count() == 0 {
                 for (dst, ib) in out.iter_mut().zip(inboxes.iter()) {
