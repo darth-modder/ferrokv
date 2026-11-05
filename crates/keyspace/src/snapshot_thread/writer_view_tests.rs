@@ -292,7 +292,17 @@ fn orphans_hold_back_pressure_with_nothing_queued() {
     // below has run. Otherwise a fast reader and writer could stream the view and free
     // the orphans before the assertions, and the test would flake.
     handle.test_hold_writer(true);
-    let control = ThreadControl::with_clone_max(sink, 4096);
+    // Gated: the reader parks before visiting anything, so the executor's attach below
+    // wins deterministically and the orphaned leaves land in its slot (before: a fast
+    // reader could visit `a` first and the orphan assert below flaked).
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let control = ThreadControl::with_clone_max(
+        Box::new(GatedSink {
+            inner: sink,
+            gate: gate.clone(),
+        }),
+        4096,
+    );
     let view = db.start_thread_snapshot(control.clone());
     let reader = spawn(vec![view], control.clone(), None).unwrap();
     // Attach a view and orphan leaves into its slot.
@@ -302,6 +312,11 @@ fn orphans_hold_back_pressure_with_nothing_queued() {
         w.replace_at_index(3, &vec![b'r'; 450]).unwrap();
     }
     assert!(qlist::orphan_bytes() > 0, "the storm made no orphan");
+    assert!(
+        !reader.is_scan_done(),
+        "the gated attach must run while the scan is still in progress"
+    );
+    gate.store(false, std::sync::atomic::Ordering::Release);
     // An empty sink with limit 1 is blocked by the orphan bytes alone.
     let probe_path = artifact("orphan-backpressure-probe");
     let (mut probe_sink, probe_handle) =
@@ -572,9 +587,15 @@ fn miri_two_thread_a_view_larger_than_the_hard_cap_streams_from_the_writer_execu
 }
 
 /// A fixture for the abort tests: a list, a real writer and a control, no reader yet.
+/// The sink is wrapped in a [`GatedSink`] whose gate starts set: a reader spawned from
+/// this fixture parks at its first `wait_output` before visiting anything, so the
+/// executor's `touch_a` claim wins deterministically (before: the reader could visit
+/// `a` first and the attach assert or the writer-queue wait flaked or hung). Each test
+/// releases `gate` once the executor-side attach is asserted.
 struct Fixture {
     db: Db,
     control: Arc<ThreadControl>,
+    gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<snapshot_stream::StreamHandle>,
     path: PathBuf,
     orphans0: usize,
@@ -592,10 +613,20 @@ fn fixture(name: &str) -> Fixture {
     let path = artifact(name);
     let (sink, handle) =
         writer_rdb_thread_capped(&path, 1 << 20, 512 << 20, counts(), None).expect("writer");
-    let control = ThreadControl::with_clone_max(sink, 4096);
+    // Gated (see `Fixture`): the gate is set before any `spawn`, so the reader parks
+    // ahead of every serialisation and the executor's attach wins by construction.
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let control = ThreadControl::with_clone_max(
+        Box::new(GatedSink {
+            inner: sink,
+            gate: gate.clone(),
+        }),
+        4096,
+    );
     Fixture {
         db,
         control,
+        gate,
         handle: Some(handle),
         path,
         orphans0,
@@ -622,12 +653,22 @@ impl Fixture {
         self_.db.abort_thread_snapshot();
     }
     /// An executor write that claims `a`, attaches a view and pushes it, then orphans a leaf.
+    /// Deterministic: the reader is parked on the fixture gate, so the claim cannot lose.
     fn touch_a(&mut self) {
         push_all(&mut self.db, b"a", &[vec![b'h'; 300]], End::Head);
         let mut w = self.db.list_write(b"a").unwrap().unwrap();
         w.replace_at_index(3, &vec![b'r'; 450]).unwrap();
         drop(w);
         assert_eq!(self.control.views_attached(), 1, "a view was attached");
+    }
+    /// Release the fixture gate after the executor-side attach is asserted: the reader
+    /// must still be parked (the attach provably overlapped a live scan), then it runs.
+    fn release_gate(&self, reader: &ThreadHandle) {
+        assert!(
+            !reader.is_scan_done(),
+            "the gated attach must run while the scan is still in progress"
+        );
+        self.gate.store(false, std::sync::atomic::Ordering::Release);
     }
     fn settled(mut self) {
         assert_eq!(self.control.open_views(), 0, "a view slot is still open");
@@ -656,6 +697,7 @@ fn miri_two_thread_abort_with_a_view_queued_in_the_writer_closes_it() {
     let view = f.db.start_thread_snapshot(f.control.clone());
     let reader = spawn(vec![view], f.control.clone(), None).unwrap();
     f.touch_a();
+    f.release_gate(&reader);
     // The reader drains the retire queue into the sink's queue (the writer is held); the
     // estimate is the sink's own count of the views queued.
     let started = std::time::Instant::now();
@@ -702,6 +744,7 @@ fn miri_two_thread_abort_with_a_view_held_by_the_writer_waits_for_it() {
     let view = f.db.start_thread_snapshot(f.control.clone());
     let reader = spawn(vec![view], f.control.clone(), None).unwrap();
     f.touch_a();
+    f.release_gate(&reader);
     // The view leaves the retire queue and the sink's queue: the writer holds it. `written_bytes`
     // passes the prefix once the first piece is out.
     while !f.control.retired.lock().unwrap().views.is_empty() {
@@ -748,6 +791,7 @@ fn miri_two_thread_abort_with_writer_held_view_after_reader_exit_waits() {
     let view = f.db.start_thread_snapshot(f.control.clone());
     let reader = spawn(vec![view], f.control.clone(), None).unwrap();
     f.touch_a();
+    f.release_gate(&reader);
     while !f.control.retired.lock().unwrap().views.is_empty() {
         std::thread::yield_now();
     }
@@ -796,6 +840,7 @@ fn miri_two_thread_finish_waits_for_the_writer_to_write_the_queued_view() {
     let view = f.db.start_thread_snapshot(f.control.clone());
     let reader = spawn(vec![view], f.control.clone(), None).unwrap();
     f.touch_a();
+    f.release_gate(&reader);
     while !reader.is_scan_done() {
         std::thread::yield_now();
     }
@@ -2166,7 +2211,19 @@ fn miri_two_thread_set_reader_vs_executor_delete() {
         None,
     )
     .expect("writer");
-    let control = ThreadControl::with_clone_max(sink, if cfg!(miri) { 256 } else { 4096 });
+    // Gated: the gate is set before `spawn`, so the reader parks at its first
+    // `wait_output` before visiting anything and the executor's read below freezes the
+    // table deterministically. Before: the reader could record or finish `sbig` first,
+    // the read froze nothing, and `frozen_table_count() == 1` flaked (GH run
+    // 42003132687).
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let control = ThreadControl::with_clone_max(
+        Box::new(GatedSink {
+            inner: sink,
+            gate: gate.clone(),
+        }),
+        if cfg!(miri) { 256 } else { 4096 },
+    );
     let view = db.start_thread_snapshot(control.clone());
     let reader = spawn(vec![view], control.clone(), None).unwrap();
     // The executor read freezes the set table (SISMEMBER equivalent)...
@@ -2185,6 +2242,11 @@ fn miri_two_thread_set_reader_vs_executor_delete() {
         0,
         "a retired set table must be forgotten, or the snapshot end unfreezes freed memory"
     );
+    assert!(
+        !reader.is_scan_done(),
+        "the gated read and delete must run while the scan is still in progress"
+    );
+    gate.store(false, std::sync::atomic::Ordering::Release);
     // Wait for the scan, then stop and join the reader so its final drain has
     // destroyed the retired entry before the snapshot ends (deterministic UAF
     // without the fix, under Miri).
@@ -2271,7 +2333,17 @@ fn miri_two_thread_set_reader_vs_executor_retire_paths() {
         None,
     )
     .expect("writer");
-    let control = ThreadControl::with_clone_max(sink, 4096);
+    // Gated like the DEL test above: the reader parks before visiting anything, so the
+    // executor's reads freeze all five tables deterministically (before: the reader
+    // could visit a key first and the freeze counts below flaked the same way).
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let control = ThreadControl::with_clone_max(
+        Box::new(GatedSink {
+            inner: sink,
+            gate: gate.clone(),
+        }),
+        4096,
+    );
     let view = db.start_thread_snapshot(control.clone());
     let reader = spawn(vec![view], control.clone(), None).unwrap();
     // Executor reads freeze all five tables.
@@ -2367,6 +2439,11 @@ fn miri_two_thread_set_reader_vs_executor_retire_paths() {
         assert!(s.contains(&members[0]));
         assert!(s.contains(&members[nmembers - 1]));
     }
+    assert!(
+        !reader.is_scan_done(),
+        "the gated reads and retires must run while the scan is still in progress"
+    );
+    gate.store(false, std::sync::atomic::Ordering::Release);
     // Wait for the scan, then stop and join the reader so its final drain has
     // destroyed the retired entries before the snapshot ends (deterministic UAF
     // without the fix, under Miri).
