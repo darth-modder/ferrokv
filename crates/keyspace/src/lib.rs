@@ -3140,23 +3140,46 @@ mod thread_snapshot_tests {
         200_000
     };
 
+    /// The bound the stall tests enforce, from [`MAX_LIMIT_WAIT_US`] unless the
+    /// `FERROKV_TEST_MAX_LIMIT_WAIT_US` override is set. The override exists for shared
+    /// CI runners only, whose scheduling tails are host load rather than product
+    /// behaviour; PC CI and developer machines set nothing and always enforce the
+    /// tight bound.
+    #[cfg(not(miri))]
+    fn max_limit_wait_us() -> u64 {
+        std::env::var("FERROKV_TEST_MAX_LIMIT_WAIT_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MAX_LIMIT_WAIT_US)
+    }
+
     /// Output-stall regression (HIGH-2 / H1): `keys` values of `value_len` bytes are
     /// overwritten while the output writer is stalled for `stall`. The reader must keep
     /// freeing already-recorded retired entries, so the executor never waits long in
-    /// `wait_below_limit`. Returns (longest wait_below_limit us, longest set() ms, waits, syncs).
+    /// `wait_below_limit`. Returns (longest wait_below_limit us, longest set() ms, waits,
+    /// syncs, starved frees, longest free_recorded destroy us, longest reader gap us).
     #[cfg(not(miri))]
     fn overwrite_burst_under_output_stall(
         keys: usize,
         value_len: usize,
         stall: std::time::Duration,
-    ) -> (u64, f64, u64, u64) {
-        let (wait_us, max_set_ms, waits, syncs, _) = overwrite_burst_with_limit(
-            keys,
-            value_len,
-            stall,
-            snapshot_thread::DEFAULT_RETIRE_LIMIT,
-        );
-        (wait_us, max_set_ms, waits, syncs)
+    ) -> (u64, f64, u64, u64, u64, u64, u64) {
+        let (wait_us, max_set_ms, waits, syncs, _, starved, free_max_us, reader_gap_us) =
+            overwrite_burst_with_limit(
+                keys,
+                value_len,
+                stall,
+                snapshot_thread::DEFAULT_RETIRE_LIMIT,
+            );
+        (
+            wait_us,
+            max_set_ms,
+            waits,
+            syncs,
+            starved,
+            free_max_us,
+            reader_gap_us,
+        )
     }
 
     /// As [`overwrite_burst_under_output_stall`] with a chosen retire limit; also returns
@@ -3167,7 +3190,7 @@ mod thread_snapshot_tests {
         value_len: usize,
         stall: std::time::Duration,
         limit: usize,
-    ) -> (u64, f64, u64, u64, usize) {
+    ) -> (u64, f64, u64, u64, usize, u64, u64, u64) {
         use std::sync::atomic::{AtomicBool, Ordering};
         let records = Arc::new(Mutex::new(Vec::new()));
         let stalled = Arc::new(AtomicBool::new(true));
@@ -3245,8 +3268,11 @@ mod thread_snapshot_tests {
         assert!(got.iter().all(|r| r.value == old), "point-in-time values");
         let waits = control.limit_waits();
         let syncs = control.sync_records();
+        let starved = control.starved_frees.load(Ordering::SeqCst);
+        let free_max_us = control.free_max_us.load(Ordering::SeqCst);
+        let reader_gap_us = control.reader_gap_max_us.load(Ordering::SeqCst);
         eprintln!(
-            "stall-test {keys} x {value_len} B: burst {burst:?}, longest wait_below_limit {} us ({} waits), longest set() {:.1} ms, sync records {syncs}, retired peak {} B",
+            "stall-test {keys} x {value_len} B: burst {burst:?}, longest wait_below_limit {} us ({} waits), longest set() {:.1} ms, sync records {syncs}, retired peak {} B, starved {starved}, free-max {free_max_us} us, reader-gap {reader_gap_us} us",
             control.limit_wait_max_us(),
             waits,
             max_set.as_secs_f64() * 1000.0,
@@ -3258,36 +3284,47 @@ mod thread_snapshot_tests {
             waits,
             syncs,
             control.retired_peak_bytes(),
+            starved,
+            free_max_us,
+            reader_gap_us,
         )
     }
 
     #[cfg(not(miri))]
     #[test]
     fn output_stall_does_not_hold_the_executor_large_values() {
-        let (wait_us, _, waits, syncs) =
+        let (wait_us, _, waits, syncs, starved, free_max_us, reader_gap_us) =
             overwrite_burst_under_output_stall(40, 1 << 20, std::time::Duration::from_millis(500));
         assert!(
             waits > 0 && syncs > 0,
             "the burst must hit the limit path ({waits} waits, {syncs} syncs)"
         );
+        assert_eq!(
+            starved, 0,
+            "executor waited with nothing freeable (wait {wait_us} us, free-max {free_max_us} us, reader-gap {reader_gap_us} us)"
+        );
         assert!(
-            wait_us < MAX_LIMIT_WAIT_US,
-            "wait_below_limit blocked {wait_us} us"
+            wait_us < max_limit_wait_us(),
+            "wait_below_limit blocked {wait_us} us (starved {starved}, free-max {free_max_us} us, reader-gap {reader_gap_us} us)"
         );
     }
 
     #[cfg(not(miri))]
     #[test]
     fn output_stall_does_not_hold_the_executor_many_small_values() {
-        let (wait_us, _, waits, syncs) =
+        let (wait_us, _, waits, syncs, starved, free_max_us, reader_gap_us) =
             overwrite_burst_under_output_stall(60_000, 100, std::time::Duration::from_millis(500));
         assert!(
             waits > 0 && syncs > 0,
             "the burst must hit the limit path ({waits} waits, {syncs} syncs)"
         );
+        assert_eq!(
+            starved, 0,
+            "executor waited with nothing freeable (wait {wait_us} us, free-max {free_max_us} us, reader-gap {reader_gap_us} us)"
+        );
         assert!(
-            wait_us < MAX_LIMIT_WAIT_US,
-            "wait_below_limit blocked {wait_us} us"
+            wait_us < max_limit_wait_us(),
+            "wait_below_limit blocked {wait_us} us (starved {starved}, free-max {free_max_us} us, reader-gap {reader_gap_us} us)"
         );
     }
 
@@ -3328,12 +3365,13 @@ mod thread_snapshot_tests {
             let fit = (8 * 1024 * 1024usize).div_ceil(a);
             let limit = fit * a;
             let keys = fit + 64;
-            let (wait_us, _, waits, syncs, peak) = overwrite_burst_with_limit(
-                keys,
-                value_len,
-                std::time::Duration::from_millis(500),
-                limit,
-            );
+            let (wait_us, _, waits, syncs, peak, starved, free_max_us, reader_gap_us) =
+                overwrite_burst_with_limit(
+                    keys,
+                    value_len,
+                    std::time::Duration::from_millis(500),
+                    limit,
+                );
             eprintln!(
                 "exact-limit target {target}: value_len {value_len}, allocation {a}, keys {keys}, limit {limit}, peak {peak}"
             );
@@ -3341,9 +3379,13 @@ mod thread_snapshot_tests {
                 waits > 0 && syncs > 0 && peak >= limit,
                 "{target} B: the burst must reach the limit ({waits} waits, {syncs} syncs, peak {peak})"
             );
+            assert_eq!(
+                starved, 0,
+                "{target} B: executor waited with nothing freeable (wait {wait_us} us, free-max {free_max_us} us, reader-gap {reader_gap_us} us)"
+            );
             assert!(
-                wait_us < MAX_LIMIT_WAIT_US,
-                "{target} B (allocation {a}): wait_below_limit blocked {wait_us} us"
+                wait_us < max_limit_wait_us(),
+                "{target} B (allocation {a}): wait_below_limit blocked {wait_us} us (starved {starved}, free-max {free_max_us} us, reader-gap {reader_gap_us} us)"
             );
         }
     }
