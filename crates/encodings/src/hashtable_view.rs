@@ -1,0 +1,3261 @@
+//! Whole-chain clone view (ADR-0010 (c) step 1b).
+//!
+//! The registry, the marker byte, attach, touch, the whole-chain pump,
+//! retire, seal, abort, the item format and the thread-local resize-policy
+//! holds. No partials (1c), no adopt or reclaim (1d), no steal (1e): a huge
+//! entry is copied whole, which is correct but slow (G10 unmet until 1c).
+//!
+//! Only the executor thread drives these tables, so the registry is
+//! thread-local. The cold path (`MARKED`) is a process-wide map consulted
+//! only when a marked table is released on a thread that does not own it.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::thread::ThreadId;
+use std::time::{Duration, Instant};
+
+use alloc_acct::Category;
+
+use super::{Bucket, Hashtable, HashtableType, num_buckets};
+use crate::entry::{self, Entry};
+
+// ---------------------------------------------------------------------------------------
+// Run identity (C1)
+// ---------------------------------------------------------------------------------------
+
+/// One save sink. Owned by the snapshot run (step 2a); step-1b tests mint one
+/// per attach cycle.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RunId(u64);
+
+static NEXT_RUN: AtomicUsize = AtomicUsize::new(1);
+
+/// A fresh run identity.
+#[allow(dead_code)] // 1b driver: production callers land in step 2a.
+pub fn next_run_id() -> RunId {
+    RunId(NEXT_RUN.fetch_add(1, Ordering::Relaxed) as u64)
+}
+
+/// Per-run charged-bytes counter (M1, §2.1): every clone of a run shares one
+/// `Arc<AtomicUsize>`, so `run_bytes()` and INFO `snapshot_clone_bytes` see
+/// the whole run, not one clone. Step-1b tests usually mint one run per
+/// attach; entries are dropped when a run's last clone leaves the registry
+/// (the counter itself stays alive in the inboxes/charges until discharge).
+static RUN_BYTES: std::sync::LazyLock<Mutex<HashMap<u64, Arc<AtomicUsize>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The shared counter for `run` (created on first attach of the run).
+fn run_bytes_for(run: RunId) -> Arc<AtomicUsize> {
+    RUN_BYTES
+        .lock()
+        .unwrap()
+        .entry(run.0)
+        .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+        .clone()
+}
+
+/// Drop the map entry once no open clone of `run` remains. Callers must hold
+/// no `RUN_BYTES` lock (only the registry borrow).
+fn run_release_if_drained(reg: &Registry, run: RunId) {
+    if !reg.by_table.values().any(|st| st.run == run) {
+        RUN_BYTES.lock().unwrap().remove(&run.0);
+    }
+}
+
+/// Whether `run` still has a map entry (N3 test hook: seal, abort and
+/// thread-teardown must remove it once the run's last clone leaves).
+#[cfg(test)]
+pub(crate) fn test_run_bytes_contains(run: RunId) -> bool {
+    RUN_BYTES.lock().unwrap().contains_key(&run.0)
+}
+
+// ---------------------------------------------------------------------------------------
+// Clone bytes and Charge (N5, N16, N17)
+// ---------------------------------------------------------------------------------------
+
+/// Every clone allocation is wrapped in a `Charge`: on drop it discharges
+/// `Category::SnapshotBuffer` and decrements the run's `clone_bytes`. Public
+/// because it rides on the public `Item`; only the view mints it.
+pub struct Charge {
+    bytes: usize,
+    run: Arc<AtomicUsize>,
+}
+
+impl Charge {
+    fn new(bytes: usize, run: &Arc<AtomicUsize>) -> Charge {
+        alloc_acct::charge(Category::SnapshotBuffer, bytes);
+        run.fetch_add(bytes, Ordering::Relaxed);
+        Charge {
+            bytes,
+            run: Arc::clone(run),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        alloc_acct::discharge(Category::SnapshotBuffer, self.bytes);
+        self.run.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Inbox and items (§2.1, §2.6)
+// ---------------------------------------------------------------------------------------
+
+/// Bytes threshold at which a `touch` seals `pending` into an item (M3), and
+/// the pump-flush rule: every pump moves every open clone's `pending` into
+/// its own inbox.
+pub(crate) const PENDING_ITEM_MAX: usize = 64 * 1024;
+
+/// Inbox size at which the pump stops copying the head clone (CLONE_AHEAD).
+const CLONE_AHEAD: usize = 1024 * 1024;
+
+/// The frozen record head, captured at attach.
+#[derive(Clone, Copy, Debug)]
+pub struct CloneHead {
+    /// Hash (`HASH`) vs set (`SET`) item encoding.
+    pub type_byte: u8,
+    /// Entry count at attach (the writer's count check, step 2a).
+    pub len: usize,
+    /// Whether hash items carry the trailing expiry.
+    pub with_expiry: bool,
+}
+
+/// The clone record: whole items, in no guaranteed order.
+pub enum Item {
+    /// A concatenation of whole self-delimiting items, with their count.
+    Bytes { data: Vec<u8>, n: u32, _c: Charge },
+}
+
+impl Item {
+    /// Byte length of the payload.
+    pub fn len(&self) -> usize {
+        match self {
+            Item::Bytes { data, .. } => data.len(),
+        }
+    }
+
+    /// Whether the payload is empty.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Item::Bytes { data, .. } => data.is_empty(),
+        }
+    }
+
+    /// Item count of the payload.
+    pub fn count(&self) -> u32 {
+        match self {
+            Item::Bytes { n, .. } => *n,
+        }
+    }
+
+    /// Charged bytes backing the payload.
+    pub fn charge_bytes(&self) -> usize {
+        match self {
+            Item::Bytes { _c, .. } => _c.bytes(),
+        }
+    }
+}
+
+struct InboxState {
+    items: VecDeque<Item>,
+    /// `CLONE_AHEAD` unwritten bytes, for the pump's head-clone check.
+    bytes: usize,
+    sealed: bool,
+    aborted: bool,
+}
+
+/// The executor-to-writer handoff (Send + Sync). The writer side lands in
+/// step 2a; step-1b tests drain it directly.
+pub struct CloneInbox {
+    head: CloneHead,
+    state: Mutex<InboxState>,
+    wake: Condvar,
+    clone_bytes: Arc<AtomicUsize>,
+}
+
+impl CloneInbox {
+    #[allow(dead_code)] // 1b driver: production callers land in step 2a.
+    fn new(head: CloneHead, clone_bytes: &Arc<AtomicUsize>) -> CloneInbox {
+        CloneInbox {
+            head,
+            state: Mutex::new(InboxState {
+                items: VecDeque::new(),
+                bytes: 0,
+                sealed: false,
+                aborted: false,
+            }),
+            wake: Condvar::new(),
+            clone_bytes: Arc::clone(clone_bytes),
+        }
+    }
+
+    /// The frozen head.
+    pub fn head(&self) -> CloneHead {
+        self.head
+    }
+
+    fn push(&self, item: Item) {
+        let mut st = self.state.lock().unwrap();
+        st.bytes += item.len();
+        st.items.push_back(item);
+        self.wake.notify_one();
+    }
+
+    /// Non-blocking drain for step-1b tests (the blocking wait is step 2a).
+    pub fn pop(&self) -> Option<Item> {
+        let mut st = self.state.lock().unwrap();
+        let item = st.items.pop_front()?;
+        st.bytes -= item.len();
+        Some(item)
+    }
+
+    /// Queued item count.
+    pub fn queued(&self) -> usize {
+        self.state.lock().unwrap().items.len()
+    }
+
+    /// Queued payload bytes.
+    pub fn queued_bytes(&self) -> usize {
+        self.state.lock().unwrap().bytes
+    }
+
+    /// Run-wide charged clone bytes.
+    pub fn run_bytes(&self) -> usize {
+        self.clone_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Seal: no more items will arrive; the writer drains what is queued.
+    pub fn seal(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.sealed = true;
+        self.wake.notify_all();
+    }
+
+    /// Abort: the record is dead; queued items stay droppable.
+    pub fn abort(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.aborted = true;
+        self.wake.notify_all();
+    }
+
+    /// Whether the record is sealed.
+    pub fn is_sealed(&self) -> bool {
+        self.state.lock().unwrap().sealed
+    }
+
+    /// Whether the record is aborted.
+    pub fn is_aborted(&self) -> bool {
+        self.state.lock().unwrap().aborted
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Registry (H1) and the cold-path MARKED map
+// ---------------------------------------------------------------------------------------
+
+/// One attached table block: `[start, n)` are the attach slots (H1). Blocks
+/// allocated after attach hold only post-image data and have no record.
+struct AttachBlock {
+    base: *const Bucket,
+    n: usize,
+    start: usize,
+    /// Lazily allocated at the first capture; `bit i` covers slot `start + i`.
+    bits: Option<Box<[u64]>>,
+    /// Set by `retire`; retired blocks are never read again (ABA guard).
+    retired: bool,
+    bits_c: Option<Charge>,
+}
+
+impl AttachBlock {
+    fn bit(&self, idx: usize) -> bool {
+        match &self.bits {
+            None => false,
+            Some(bits) => {
+                let i = idx - self.start;
+                bits[i / 64] & (1 << (i % 64)) != 0
+            }
+        }
+    }
+
+    fn set_range(&mut self, from: usize, to: usize, run: &Arc<AtomicUsize>) -> usize {
+        if self.bits.is_none() {
+            let words = (self.n - self.start).div_ceil(64);
+            let bits = vec![0u64; words].into_boxed_slice();
+            let bytes = bits.len() * 8;
+            self.bits_c = Some(Charge::new(bytes, run));
+            self.bits = Some(bits);
+        }
+        let mut newly = 0;
+        if let Some(bits) = &mut self.bits {
+            for i in (from - self.start)..(to - self.start) {
+                if bits[i / 64] & (1 << (i % 64)) == 0 {
+                    bits[i / 64] |= 1 << (i % 64);
+                    newly += 1;
+                }
+            }
+        }
+        newly
+    }
+
+    #[cfg(test)]
+    fn test_bits_charged(&self) -> usize {
+        self.bits_c.as_ref().map(|c| c.bytes()).unwrap_or(0)
+    }
+}
+
+/// One open clone (executor-owned, `!Send` by the raw table pointer).
+pub(crate) struct CloneState {
+    run: RunId,
+    table: *mut Hashtable,
+    blocks: [Option<AttachBlock>; 2],
+    /// Next copy slot: (block position, root index).
+    cursor: (usize, usize),
+    pending: Vec<u8>,
+    pending_n: u32,
+    pending_c: Option<Charge>,
+    inbox: Arc<CloneInbox>,
+    clone_bytes: Arc<AtomicUsize>,
+    /// Seal budget (M5, §2.3): attach slots neither captured nor retired.
+    /// Every capture and every retire decrements it, so the seal check is
+    /// O(1) and every pump step stays inside its deadline.
+    remaining: usize,
+    /// Structural `!Send` pin (ADR §3.1(5), L4): the raw table pointer above
+    /// is already `!Send`, but this marker keeps the state non-`Send` even if
+    /// the fields are ever reorganised. The executor thread owns every clone.
+    _no_send: std::marker::PhantomData<*const ()>,
+}
+
+impl CloneState {
+    /// Seal predicate (§2.3, 1b subset): O(1) via the `remaining` budget (M5).
+    /// Every non-retired attach slot is captured exactly when it reaches 0.
+    /// No partials and no steals exist in 1b.
+    fn is_complete(&self) -> bool {
+        self.remaining == 0
+    }
+
+    /// Debug-only O(buckets) recount of the seal predicate (M5 cross-check).
+    #[cfg(debug_assertions)]
+    fn debug_scan_remaining(&self) -> usize {
+        let mut n = 0;
+        for b in self.blocks.iter() {
+            let Some(blk) = b else { continue };
+            if blk.retired {
+                continue;
+            }
+            match &blk.bits {
+                None => {
+                    n += blk.n - blk.start;
+                }
+                Some(bits) => {
+                    for i in 0..(blk.n - blk.start) {
+                        if bits[i / 64] & (1 << (i % 64)) == 0 {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+        n
+    }
+
+    fn recharge_pending(&mut self) {
+        self.pending_c = None;
+        if !self.pending.is_empty() {
+            self.pending_c = Some(Charge::new(self.pending.len(), &self.clone_bytes));
+        }
+    }
+
+    #[cfg(test)]
+    fn test_pending_charged(&self) -> usize {
+        self.pending_c.as_ref().map(|c| c.bytes()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn test_bits_charged(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter_map(|b| b.as_ref())
+            .map(|b| b.test_bits_charged())
+            .sum()
+    }
+
+    /// Move `pending` whole items into this clone's inbox (M3 pump flush).
+    fn flush_pending(&mut self) {
+        if self.pending_n == 0 {
+            return;
+        }
+        debug_assert!(!self.pending.is_empty());
+        let data = std::mem::take(&mut self.pending);
+        let n = std::mem::replace(&mut self.pending_n, 0);
+        self.pending_c = None;
+        let charge = Charge::new(data.len(), &self.clone_bytes);
+        self.inbox.push(Item::Bytes {
+            data,
+            n,
+            _c: charge,
+        });
+    }
+}
+
+/// Drop (N9, 1b subset): an unsealed clone aborts its inbox. Pinned tables do
+/// not exist in 1b (adopt is step 1d); the pin-free branch lands there.
+impl Drop for CloneState {
+    fn drop(&mut self) {
+        if !self.inbox.is_sealed() {
+            self.inbox.abort();
+        }
+    }
+}
+
+struct Registry {
+    by_table: HashMap<usize, CloneState>,
+    /// Attach order; the head (`open[0]`) is the writer-blocked clone.
+    open: Vec<usize>,
+}
+
+impl Registry {
+    fn new() -> Registry {
+        Registry {
+            by_table: HashMap::new(),
+            open: Vec::new(),
+        }
+    }
+
+    /// Drop detached keys from `open` in one O(`open`) pass (N6): a per-seal
+    /// `retain` would make a bulk completion O(`open`²), and `open` only ever
+    /// loses keys that left `by_table`. Preserves attach order (the head
+    /// stays `open[0]`).
+    fn sync_open(&mut self) {
+        self.open.retain(|k| self.by_table.contains_key(k));
+    }
+}
+
+/// Thread-exit cleanup: drop the cold-path entries and abort the inboxes. The
+/// marker byte is left alone so a later release sees the ADR §3.1(4) orphan
+/// case instead of a half-owned table.
+///
+/// N3: the states are drained FIRST and the per-run map entries removed
+/// directly afterwards. The old code called `run_release_if_drained` while
+/// `by_table` still held the states, which never removes anything (the
+/// predicate is "no open clone of this run remains") and leaked the entry —
+/// and its counter `Arc` — for every thread that exited with open clones.
+///
+/// Single-executor assumption: `run_release_if_drained` only consults the
+/// local registry, so a `RunId` spanning threads could discard the counter
+/// while another thread still holds clones. Step 1b runs one executor
+/// thread per run; step 2a owns cross-thread runs.
+impl Drop for Registry {
+    fn drop(&mut self) {
+        if self.by_table.is_empty() {
+            return;
+        }
+        let mut runs: Vec<RunId> = Vec::new();
+        if let Ok(mut marked) = MARKED.lock() {
+            for (table, st) in self.by_table.drain() {
+                if !runs.contains(&st.run) {
+                    runs.push(st.run);
+                }
+                marked.remove(&table);
+                st.inbox.abort();
+            }
+        } else {
+            for (_, st) in self.by_table.drain() {
+                if !runs.contains(&st.run) {
+                    runs.push(st.run);
+                }
+                st.inbox.abort();
+            }
+        }
+        if !runs.is_empty()
+            && let Ok(mut map) = RUN_BYTES.lock()
+        {
+            for run in runs {
+                map.remove(&run.0);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static VIEWS: RefCell<Registry> = RefCell::new(Registry::new());
+}
+
+/// Cold path (H1): every marked table not owned by the current thread's
+/// registry is listed here by table address. Consulted only on release.
+static MARKED: std::sync::LazyLock<Mutex<HashMap<usize, ThreadId>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
+    VIEWS.with(|r| f(&mut r.borrow_mut()))
+}
+
+/// Open clone count on this thread.
+#[allow(dead_code)] // 1b driver: production callers land in step 2a.
+pub(crate) fn open_count() -> usize {
+    VIEWS.with(|r| r.borrow().open.len())
+}
+
+// ---------------------------------------------------------------------------------------
+// Thread-local resize-policy holds (§4)
+// ---------------------------------------------------------------------------------------
+
+thread_local! {
+    /// (base policy, hold count). The effective policy is `Avoid` while any
+    /// clone is open on this thread.
+    static POLICY: Cell<(u8, u32)> = const { Cell::new((super::ResizePolicy::Allow as u8, 0)) };
+}
+
+pub(crate) fn effective_policy() -> super::ResizePolicy {
+    POLICY.with(|p| {
+        let (base, holds) = p.get();
+        // L2: a Forbid base stays Forbid under holds (holds only lift Allow
+        // to Avoid; they must never weaken Forbid into Avoid).
+        if base == super::ResizePolicy::Forbid as u8 {
+            return super::ResizePolicy::Forbid;
+        }
+        if holds > 0 {
+            return super::ResizePolicy::Avoid;
+        }
+        match base {
+            1 => super::ResizePolicy::Avoid,
+            2 => super::ResizePolicy::Forbid,
+            _ => super::ResizePolicy::Allow,
+        }
+    })
+}
+
+/// Test seam: the policy `resize`/`rehash_step` consult on this thread.
+#[cfg(test)]
+pub(crate) fn test_effective_policy() -> super::ResizePolicy {
+    effective_policy()
+}
+
+/// Set this thread's base policy (the hold count is preserved).
+pub(crate) fn set_base_policy(policy: super::ResizePolicy) {
+    POLICY.with(|p| {
+        let (_, holds) = p.get();
+        p.set((policy as u8, holds));
+    });
+}
+
+pub(crate) fn policy_hold() {
+    POLICY.with(|p| {
+        let (base, holds) = p.get();
+        p.set((base, holds + 1));
+    });
+}
+
+pub(crate) fn policy_release() {
+    POLICY.with(|p| {
+        let (base, holds) = p.get();
+        debug_assert!(holds > 0);
+        p.set((base, holds.saturating_sub(1)));
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// Item format (§2.6)
+// ---------------------------------------------------------------------------------------
+
+/// LEB128 length prefix.
+fn put_varint(mut v: usize, out: &mut Vec<u8>) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// Byte length of `put_varint(v)`.
+fn varint_len(mut v: usize) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+/// Write a LEB128 length prefix into a stack buffer; returns bytes used.
+/// `usize` needs at most 10 bytes.
+fn put_varint_into(mut v: usize, out: &mut [u8; 10]) -> usize {
+    let mut n = 0;
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out[n] = b;
+            return n + 1;
+        }
+        out[n] = b | 0x80;
+        n += 1;
+    }
+}
+
+/// Copy `[off, off + max)` of the logical byte string `segs` into `out`.
+/// Returns the bytes appended (whole entries only at the caller's layer).
+fn copy_range_of(segs: &[&[u8]], off: usize, max: usize, out: &mut Vec<u8>) -> usize {
+    let total: usize = segs.iter().map(|s| s.len()).sum();
+    if off >= total || max == 0 {
+        return 0;
+    }
+    let mut skip = off;
+    let mut left = max.min(total - off);
+    let mut copied = 0;
+    for seg in segs {
+        if skip >= seg.len() {
+            skip -= seg.len();
+            continue;
+        }
+        let take = (seg.len() - skip).min(left);
+        out.extend_from_slice(&seg[skip..skip + take]);
+        copied += take;
+        left -= take;
+        skip = 0;
+        if left == 0 {
+            break;
+        }
+    }
+    copied
+}
+
+/// Hash item: `varint flen | field | varint vlen | value | [i64 LE expiry iff
+/// `with_expiry`]`.
+pub(crate) struct HashItem;
+
+impl HashItem {
+    /// Length from borrowed slices only (H1): no whole-value temporaries, so
+    /// the only copy of the value is the charged `pending` buffer itself.
+    pub(crate) fn item_len(e: *mut c_void, with_expiry: bool) -> usize {
+        unsafe {
+            let entry = e as *const Entry;
+            let field = entry::entry_get_field_bytes(entry);
+            let value = entry::entry_get_value_bytes(entry);
+            varint_len(field.len())
+                + field.len()
+                + varint_len(value.len())
+                + value.len()
+                + if with_expiry { 8 } else { 0 }
+        }
+    }
+
+    /// Append `[off, off + max)` of the item to `out` (H1): the field/value
+    /// slices are borrowed, the varint prefixes live on the stack, and the
+    /// bytes land directly in the charged `pending` buffer. Peak extra is a
+    /// few stack bytes, not 2–3 transient copies of the value.
+    pub(crate) fn copy_range(
+        e: *mut c_void,
+        with_expiry: bool,
+        off: usize,
+        max: usize,
+        out: &mut Vec<u8>,
+    ) {
+        unsafe {
+            let entry = e as *const Entry;
+            let field = entry::entry_get_field_bytes(entry);
+            let value = entry::entry_get_value_bytes(entry);
+            let mut flen_buf = [0u8; 10];
+            let flen_n = put_varint_into(field.len(), &mut flen_buf);
+            let mut vlen_buf = [0u8; 10];
+            let vlen_n = put_varint_into(value.len(), &mut vlen_buf);
+            let exp = if with_expiry {
+                Some(entry::entry_get_expiry(entry).to_le_bytes())
+            } else {
+                None
+            };
+            let empty: &[u8] = &[];
+            let segs: [&[u8]; 5] = [
+                &flen_buf[..flen_n],
+                field,
+                &vlen_buf[..vlen_n],
+                value,
+                exp.as_ref().map(|b| &b[..]).unwrap_or(empty),
+            ];
+            copy_range_of(&segs, off, max, out);
+        }
+    }
+}
+
+/// Set item: `varint mlen | member` (bare SDS member).
+pub(crate) struct SetItem;
+
+impl SetItem {
+    pub(crate) fn item_len(e: *mut c_void, _with_expiry: bool) -> usize {
+        unsafe {
+            let s = e as *const u8;
+            let len = entry::sds_len(s);
+            varint_len(len) + len
+        }
+    }
+
+    pub(crate) fn copy_range(
+        e: *mut c_void,
+        _with_expiry: bool,
+        off: usize,
+        max: usize,
+        out: &mut Vec<u8>,
+    ) {
+        unsafe {
+            let s = e as *const u8;
+            let len = entry::sds_len(s);
+            let mut mlen = Vec::with_capacity(varint_len(len));
+            put_varint(len, &mut mlen);
+            let member = std::slice::from_raw_parts(s, len);
+            copy_range_of(&[&mlen, member], off, max, out);
+        }
+    }
+}
+
+/// Test entries: boxed u64s, fixed 8-byte items. Carries no expiry.
+#[cfg(test)]
+pub(crate) struct U64Item;
+
+#[cfg(test)]
+impl U64Item {
+    pub(crate) fn item_len(_e: *mut c_void, _wx: bool) -> usize {
+        8
+    }
+
+    pub(crate) fn copy_range(e: *mut c_void, _wx: bool, off: usize, max: usize, out: &mut Vec<u8>) {
+        unsafe {
+            let v = *(e as *const u64);
+            copy_range_of(&[&v.to_le_bytes()], off, max, out);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Attach (§2.2)
+// ---------------------------------------------------------------------------------------
+
+/// Capture the attach geometry and open a clone. Asserts `view == 0`.
+#[allow(dead_code)] // 1b driver: production callers land in step 2a.
+pub(crate) unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> Arc<CloneInbox> {
+    unsafe {
+        assert!(
+            !(*ht).view_is_marked(),
+            "view::attach on an attached table (double attach)"
+        );
+        let (item_len, copy_range) = (*ht).view_snapshot_fns();
+        assert!(
+            item_len.is_some() && copy_range.is_some(),
+            "view::attach needs snapshot_item_len/snapshot_copy_range on the type"
+        );
+        let rehashing = super::is_rehashing(ht);
+        let mut blocks: [Option<AttachBlock>; 2] = [None, None];
+        let mut remaining = 0;
+        for (t, slot) in blocks.iter_mut().enumerate() {
+            if (*ht).view_table_base(t).is_null() || (*ht).view_table_exp(t) < 0 {
+                continue;
+            }
+            let (start, n) = (
+                if t == 0 && rehashing {
+                    (*ht).view_rehash_start()
+                } else {
+                    0
+                },
+                num_buckets((*ht).view_table_exp(t)),
+            );
+            remaining += n - start;
+            *slot = Some(AttachBlock {
+                base: (*ht).view_table_base(t),
+                n,
+                start,
+                bits: None,
+                retired: false,
+                bits_c: None,
+            });
+        }
+        let inbox = Arc::new(CloneInbox::new(head, &run_bytes_for(run)));
+        let clone_bytes = Arc::clone(&inbox.clone_bytes);
+        let key = ht as usize;
+        with_registry(|reg| {
+            if reg.by_table.is_empty() {
+                policy_hold();
+            }
+            let prev = reg.by_table.insert(
+                key,
+                CloneState {
+                    run,
+                    table: ht,
+                    blocks,
+                    cursor: (0, 0),
+                    pending: Vec::new(),
+                    pending_n: 0,
+                    pending_c: None,
+                    inbox: Arc::clone(&inbox),
+                    clone_bytes,
+                    remaining,
+                    _no_send: std::marker::PhantomData,
+                },
+            );
+            debug_assert!(prev.is_none());
+            reg.open.push(key);
+        });
+        // L3: publish the cold-path owner before setting the marker bit, so
+        // any thread that observes `view != 0` always finds the MARKED entry
+        // (the reverse order leaves a window with mark-but-no-owner).
+        MARKED
+            .lock()
+            .unwrap()
+            .insert(key, std::thread::current().id());
+        (*ht).view_mark();
+        inbox
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Touch (§2.4, 1b subset: whole-chain copy, no steal)
+// ---------------------------------------------------------------------------------------
+
+/// Capture slot `(table, root)` when it is still uncaptured: copy the whole
+/// chain's attach pre-image into `pending`, then set the bit. Skips the
+/// detached `usize::MAX` sentinel, post-attach blocks, retired blocks,
+/// already-captured slots and slots below `start` (N19). Idempotent.
+pub(crate) unsafe fn touch(ht: *mut Hashtable, table: usize, root: usize) {
+    unsafe {
+        if !(*ht).view_is_marked() {
+            return;
+        }
+        if table == usize::MAX || root == usize::MAX {
+            return;
+        }
+        if table > 1 {
+            return;
+        }
+        let base = (*ht).view_table_base(table);
+        if base.is_null() {
+            return;
+        }
+        with_registry(|reg| {
+            let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
+                return;
+            };
+            // Match by base pointer, never by table index: a table swap
+            // (abort-shrink) can move a block between indices (M5). A
+            // `(table, root)` pair is valid only until the next table swap,
+            // so every seam touches synchronously at its mint.
+            let blk_pos = st
+                .blocks
+                .iter()
+                .position(|b| matches!(b, Some(blk) if !blk.retired && blk.base == base));
+            let Some(blk_pos) = blk_pos else { return };
+            let (start, n) = {
+                let blk = st.blocks[blk_pos].as_ref().unwrap();
+                (blk.start, blk.n)
+            };
+            if root < start || root >= n {
+                return;
+            }
+            if st.blocks[blk_pos].as_ref().unwrap().bit(root) {
+                return;
+            }
+            copy_slot(st, ht, blk_pos, root);
+            let run = st.clone_bytes.clone();
+            let newly = st.blocks[blk_pos]
+                .as_mut()
+                .unwrap()
+                .set_range(root, root + 1, &run);
+            st.remaining -= newly;
+            if st.pending.len() >= PENDING_ITEM_MAX {
+                st.flush_pending();
+            } else {
+                st.recharge_pending();
+            }
+        });
+    }
+}
+
+/// Copy every entry of slot `root` into `pending` (whole entries; 1b has no
+/// partials, so a huge entry is copied whole here).
+unsafe fn copy_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, root: usize) {
+    unsafe {
+        let blk = st.blocks[blk_pos].as_ref().unwrap();
+        debug_assert!(!blk.retired && root >= blk.start && root < blk.n);
+        let table = if (*ht).view_table_base(0) == blk.base {
+            0
+        } else {
+            // D6/N9: under Miri the assert is compiled out so a guard-removed
+            // build reaches the freed read below (heap-use-after-free)
+            // instead of tripping here first; native debug builds keep the
+            // early stale-base assert.
+            #[cfg(not(miri))]
+            debug_assert!((*ht).view_table_base(1) == blk.base);
+            1
+        };
+        let (item_len, copy_range) = (*ht).view_snapshot_fns();
+        let item_len = item_len.unwrap();
+        let copy_range = copy_range.unwrap();
+        let wx = st.inbox.head.with_expiry;
+        let mut b: *const Bucket = (*ht).view_table_base(table).add(root);
+        while !b.is_null() {
+            let npos = (*b).num_positions();
+            for pos in 0..npos {
+                if (*b).filled(pos) {
+                    let e = (*b).entry(pos);
+                    // Single length call (H1): reserve, stream the borrowed
+                    // slices straight into `pending`, assert byte-exactness.
+                    let want = item_len(e, wx);
+                    st.pending.reserve(want);
+                    let before = st.pending.len();
+                    copy_range(e, wx, 0, usize::MAX, &mut st.pending);
+                    debug_assert_eq!(st.pending.len() - before, want);
+                    st.pending_n += 1;
+                }
+            }
+            b = (*b).child();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Pump (§2.4) and seal
+// ---------------------------------------------------------------------------------------
+
+/// Run copy steps until `deadline`: move every open clone's `pending` into
+/// its own inbox once at pump end, give the head clone the first half of the
+/// budget, and seal clones whose O(1) predicate holds. Returns the elapsed
+/// time (N12).
+#[allow(dead_code)] // 1b driver: production callers land in step 2a.
+pub(crate) fn pump(deadline: Instant) -> Duration {
+    let t0 = Instant::now();
+    with_registry(|reg| {
+        let budget = deadline.saturating_duration_since(t0);
+        let head_budget = budget / 2;
+        let head_deadline = t0 + head_budget;
+        if let Some(head_key) = reg.open.first().copied() {
+            loop {
+                let done = match reg.by_table.get_mut(&head_key) {
+                    None => true,
+                    Some(st) => {
+                        // Backpressure counts bytes about to be flushed too:
+                        // `copy_step` batches below (M6), so queued alone
+                        // would understate the head clone.
+                        if st.inbox.queued_bytes() + st.pending.len() >= CLONE_AHEAD {
+                            break;
+                        }
+                        // SAFETY: head clone's table is live (owned by the
+                        // keyspace entry while the clone is open).
+                        unsafe { !copy_step(st) }
+                    }
+                };
+                if done || Instant::now() >= head_deadline {
+                    break;
+                }
+            }
+        }
+        // M6: every pump moves every open clone's `pending` into its own
+        // inbox, once, at pump end. `touch`/`copy_step` batch to
+        // PENDING_ITEM_MAX between pumps (§2.4, §7/L2). Index loops, not
+        // `open.clone()`: one pass each, no allocation (N6).
+        for i in 0..reg.open.len() {
+            let key = reg.open[i];
+            if let Some(st) = reg.by_table.get_mut(&key) {
+                st.flush_pending();
+            }
+        }
+        let mut sealed = Vec::new();
+        for i in 0..reg.open.len() {
+            let key = reg.open[i];
+            if let Some(st) = reg.by_table.get(&key)
+                && st.is_complete()
+            {
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(st.remaining, st.debug_scan_remaining());
+                sealed.push(key);
+            }
+        }
+        // N6: one `sync_open` for the whole batch (and one map-entry release
+        // per distinct sealed run), so a bulk completion is O(open), not
+        // O(open²), with a single pass and no per-seal allocation.
+        if !sealed.is_empty() {
+            let mut runs: Vec<RunId> = Vec::new();
+            for key in sealed {
+                if let Some(run) = seal_one_locked(reg, key)
+                    && !runs.contains(&run)
+                {
+                    runs.push(run);
+                }
+            }
+            for run in runs {
+                run_release_if_drained(reg, run);
+            }
+            reg.sync_open();
+        }
+    });
+    t0.elapsed()
+}
+
+/// One head-clone copy step: copy the next uncaptured slot. Returns false
+/// when no uncaptured slot remains.
+unsafe fn copy_step(st: &mut CloneState) -> bool {
+    unsafe {
+        let ht = st.table;
+        loop {
+            let (blk_pos, idx) = st.cursor;
+            if blk_pos >= 2 {
+                return false;
+            }
+            let Some(blk) = st.blocks[blk_pos].as_ref() else {
+                st.cursor = (blk_pos + 1, 0);
+                continue;
+            };
+            if blk.retired || idx >= blk.n {
+                st.cursor = (blk_pos + 1, 0);
+                continue;
+            }
+            if idx < blk.start || blk.bit(idx) {
+                st.cursor = (blk_pos, idx + 1);
+                continue;
+            }
+            copy_slot(st, ht, blk_pos, idx);
+            let run = st.clone_bytes.clone();
+            let newly = st.blocks[blk_pos]
+                .as_mut()
+                .unwrap()
+                .set_range(idx, idx + 1, &run);
+            st.remaining -= newly;
+            st.cursor = (blk_pos, idx + 1);
+            // M6/N4: batch to PENDING_ITEM_MAX (§2.4); the pump moves `pending`
+            // once at pump end instead of one item per root. Below the flush
+            // threshold the copied bytes are recharged immediately (N4, like
+            // `touch`), so `clone_bytes`/`alloc_acct` never under-report a
+            // growing pump buffer.
+            if st.pending.len() >= PENDING_ITEM_MAX {
+                st.flush_pending();
+            } else {
+                st.recharge_pending();
+            }
+            return true;
+        }
+    }
+}
+
+/// Seal one clone: flush, mark sealed, clear the marker, drop the state.
+/// Returns the run when a clone was sealed (the caller releases the map
+/// entry). Does NOT touch `open`: batch callers rebuild it once via
+/// `sync_open` (N6).
+fn seal_one_locked(reg: &mut Registry, key: usize) -> Option<RunId> {
+    let mut st = reg.by_table.remove(&key)?;
+    // N5: the seal predicate is the O(1) `remaining` budget (§2.3). A
+    // premature seal would silently truncate the record (only the 2a
+    // writer check would alarm), so seal asserts completeness; callers
+    // must pump to completion or abort instead.
+    debug_assert!(
+        st.is_complete(),
+        "seal on an incomplete clone (remaining {})",
+        st.remaining
+    );
+    let run = st.run;
+    st.flush_pending();
+    st.inbox.seal();
+    unsafe {
+        (*st.table).view_unmark();
+    }
+    MARKED.lock().unwrap().remove(&key);
+    if reg.by_table.is_empty() {
+        policy_release();
+    }
+    drop(st);
+    Some(run)
+}
+
+/// Seal a clone known to be in the registry: flush, mark sealed, clear the
+/// marker, drop the state (1d adds the pinned remainder handoff here).
+fn seal_locked(reg: &mut Registry, key: usize) {
+    if let Some(run) = seal_one_locked(reg, key) {
+        run_release_if_drained(reg, run);
+        reg.sync_open();
+    }
+}
+
+/// Seal the open clone on `ht` (flush + seal + detach).
+#[allow(dead_code)] // 1b driver: production callers land in step 2a.
+pub(crate) unsafe fn seal(ht: *mut Hashtable) {
+    unsafe {
+        if !(*ht).view_is_marked() {
+            return;
+        }
+        with_registry(|reg| seal_locked(reg, ht as usize));
+    }
+}
+
+/// Abort every clone of `run`: abort the inbox, clear the marker, drop the
+/// state. Never waits (C1).
+#[allow(dead_code)] // 1b driver: production callers land in step 2a.
+pub(crate) fn abort_run(run: RunId) {
+    with_registry(|reg| {
+        let victims: Vec<usize> = reg
+            .by_table
+            .iter()
+            .filter(|(_, st)| st.run == run)
+            .map(|(k, _)| *k)
+            .collect();
+        if victims.is_empty() {
+            return;
+        }
+        for key in victims {
+            if let Some(st) = reg.by_table.remove(&key) {
+                st.inbox.abort();
+                unsafe {
+                    (*st.table).view_unmark();
+                }
+                MARKED.lock().unwrap().remove(&key);
+                drop(st);
+            }
+        }
+        if reg.by_table.is_empty() {
+            // Exactly one hold was taken at the empty→open transition in
+            // `attach`; release our own hold (L1). Never zero another run's
+            // hold count: step 2a adds a per-run server hold on this thread.
+            policy_release();
+        }
+        // N6: one map-entry release for the aborted run and one `open`
+        // rebuild for the whole batch, not one O(open) retain per victim.
+        run_release_if_drained(reg, run);
+        reg.sync_open();
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// Retire (§2.4) and marked-table lifecycle (§3.1(4))
+// ---------------------------------------------------------------------------------------
+
+/// Mark every remaining slot of block `t` captured without reading buckets:
+/// the caller guarantees the block is empty (`used == 0 && child_buckets == 0`).
+/// Runs inside `free_root_block` before every root free of a marked table.
+/// M4: `retired` alone is the guard (every reader short-circuits on it), so
+/// `retire` never allocates the bitmap and drops any partial one: a
+/// `n−start`-bit charge with zero readers would sit until seal for nothing.
+/// The block's still-uncaptured slots leave the `remaining` seal budget.
+pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
+    unsafe {
+        if !(*ht).view_is_marked() {
+            return;
+        }
+        debug_assert!((*ht).view_block_counts(t) == (0, 0));
+        let base = (*ht).view_table_base(t);
+        with_registry(|reg| {
+            let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
+                return;
+            };
+            let Some(blk_pos) = st
+                .blocks
+                .iter()
+                .position(|b| matches!(b, Some(blk) if !blk.retired && blk.base == base))
+            else {
+                return;
+            };
+            let unset = {
+                let blk = st.blocks[blk_pos].as_ref().unwrap();
+                match &blk.bits {
+                    None => blk.n - blk.start,
+                    Some(bits) => {
+                        let mut n = 0;
+                        for i in 0..(blk.n - blk.start) {
+                            if bits[i / 64] & (1 << (i % 64)) == 0 {
+                                n += 1;
+                            }
+                        }
+                        n
+                    }
+                }
+            };
+            st.remaining = st.remaining.saturating_sub(unset);
+            let blk = st.blocks[blk_pos].as_mut().unwrap();
+            blk.bits = None;
+            blk.bits_c = None;
+            blk.retired = true;
+        });
+    }
+}
+
+/// Marked-release dispatch (§3.1(4), 1b subset: adopt is step 1d, so a local
+/// release aborts the clone and frees normally).
+pub(crate) enum MarkedRelease {
+    /// Owned here: abort the clone now; the caller then frees normally.
+    AbortLocal,
+    /// Orphan mark (no local owner, no cold-path entry): clear and free.
+    Orphan,
+    /// Another thread owns it: fail immediately.
+    Foreign,
+}
+
+pub(crate) unsafe fn classify_marked_release(ht: *mut Hashtable) -> MarkedRelease {
+    unsafe {
+        if !(*ht).view_is_marked() {
+            return MarkedRelease::Orphan;
+        }
+        // After TLS teardown `VIEWS` is gone (L2): fall back to the orphan
+        // path instead of panicking. The orphan design assumes release
+        // happens before teardown or on another thread.
+        let owned = VIEWS
+            .try_with(|r| r.borrow().by_table.contains_key(&(ht as usize)))
+            .unwrap_or(false);
+        if owned {
+            return MarkedRelease::AbortLocal;
+        }
+        if MARKED.lock().unwrap().contains_key(&(ht as usize)) {
+            return MarkedRelease::Foreign;
+        }
+        MarkedRelease::Orphan
+    }
+}
+
+/// Abort the locally owned clone without freeing the table (release path).
+pub(crate) unsafe fn abort_local(ht: *mut Hashtable) {
+    unsafe {
+        with_registry(|reg| {
+            let key = ht as usize;
+            if let Some(st) = reg.by_table.remove(&key) {
+                let run = st.run;
+                st.inbox.abort();
+                (*ht).view_unmark();
+                MARKED.lock().unwrap().remove(&key);
+                if reg.by_table.is_empty() {
+                    policy_release();
+                }
+                run_release_if_drained(reg, run);
+                // N6: single-clone abort keeps one O(open) rebuild (the
+                // batch paths above rebuild once per batch instead).
+                reg.sync_open();
+                drop(st);
+            }
+        });
+    }
+}
+
+/// Whether defrag may rewrite this table's blocks: never while marked (1b).
+pub(crate) unsafe fn defrag_allowed(ht: *mut Hashtable) -> bool {
+    unsafe { !(*ht).view_is_marked() }
+}
+
+/// `hashtable_empty` on a marked table fails immediately (§3.1(4)).
+pub(crate) unsafe fn check_empty_allowed(ht: *mut Hashtable) {
+    unsafe {
+        assert!(
+            !(*ht).view_is_marked(),
+            "hashtable_empty on a marked table (ADR-0010 (c) §3.1(4))"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// HashtableType snapshot vtable (§2.1)
+// ---------------------------------------------------------------------------------------
+
+/// Wire the snapshot item functions into a table type (step 1b + keyspace glue).
+pub fn snapshot_vtable_hash(ty: &mut HashtableType) {
+    ty.snapshot_item_len = Some(hash_snapshot_item_len);
+    ty.snapshot_copy_range = Some(hash_snapshot_copy_range);
+}
+
+/// Wire the set-member snapshot functions into a table type.
+pub fn snapshot_vtable_set(ty: &mut HashtableType) {
+    ty.snapshot_item_len = Some(set_snapshot_item_len);
+    ty.snapshot_copy_range = Some(set_snapshot_copy_range);
+}
+
+/// Hash-entry item functions as plain vtable entries (keyspace names these in
+/// its static initializers, where `&mut` statics are denied).
+pub fn hash_snapshot_item_len(e: *mut c_void, with_expiry: bool) -> usize {
+    HashItem::item_len(e, with_expiry)
+}
+
+/// Hash-entry item functions as plain vtable entries (keyspace names these in
+/// its static initializers, where `&mut` statics are denied).
+pub fn hash_snapshot_copy_range(
+    e: *mut c_void,
+    with_expiry: bool,
+    off: usize,
+    max: usize,
+    out: &mut Vec<u8>,
+) {
+    HashItem::copy_range(e, with_expiry, off, max, out);
+}
+
+/// Set-member item functions as plain vtable entries (keyspace names these in
+/// its static initializers, where `&mut` statics are denied).
+pub fn set_snapshot_item_len(e: *mut c_void, with_expiry: bool) -> usize {
+    SetItem::item_len(e, with_expiry)
+}
+
+/// Set-member item functions as plain vtable entries (keyspace names these in
+/// its static initializers, where `&mut` statics are denied).
+pub fn set_snapshot_copy_range(
+    e: *mut c_void,
+    with_expiry: bool,
+    off: usize,
+    max: usize,
+    out: &mut Vec<u8>,
+) {
+    SetItem::copy_range(e, with_expiry, off, max, out);
+}
+
+// ---------------------------------------------------------------------------------------
+// Step-1b tests: Appendix A REDs, the item format and the exactly-once proptest
+// ---------------------------------------------------------------------------------------
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+// Test driver: builds tables with the bare-ht insert (unattached, view == 0)
+// and mints witnesses through the `__mint` seams — the sanctioned test/oracle
+// paths. Pinned in scripts/ci-1a-seams.allowlist (§D).
+mod tests {
+    use super::super::{
+        Hashtable, HashtableType, Intent, ResizePolicy, TableMut, Target, hashtable_add,
+        hashtable_create, hashtable_delete, hashtable_expand, hashtable_find, hashtable_find_mut,
+        hashtable_find_position_for_insert, hashtable_insert_at_position, hashtable_pop,
+        hashtable_release, hashtable_replace_reallocated_entry, hashtable_set_resize_policy,
+        hashtable_size, is_rehashing, test_abort_shrink_swaps, test_pause_rehash,
+        test_resume_rehash,
+    };
+    use super::{
+        CloneHead, Item, SetItem, U64Item, abort_run, attach, next_run_id, open_count, pump, seal,
+    };
+    use crate::entry::{self, EXPIRY_NONE, Entry, Mstime, OwnedEntry, entry_create, entry_free};
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    // --- u64 entries (key == value) -----------------------------------------------------
+
+    fn u64_key(entry: *const c_void) -> *const c_void {
+        entry
+    }
+    fn u64_hash(key: *const c_void) -> u64 {
+        unsafe {
+            super::super::hashtable_gen_hash_function(std::slice::from_raw_parts(
+                key as *const u8,
+                8,
+            ))
+        }
+    }
+    fn u64_cmp(a: *const c_void, b: *const c_void) -> i32 {
+        unsafe { (*(a as *const u64) != *(b as *const u64)) as i32 }
+    }
+    fn u64_free(entry: *mut c_void) {
+        unsafe { drop(Box::from_raw(entry as *mut u64)) };
+    }
+    fn u64_type() -> HashtableType {
+        HashtableType {
+            entry_get_key: Some(u64_key),
+            hash_function: Some(u64_hash),
+            key_compare: Some(u64_cmp),
+            entry_destructor: Some(u64_free),
+            snapshot_item_len: Some(U64Item::item_len),
+            snapshot_copy_range: Some(U64Item::copy_range),
+            ..HashtableType::default()
+        }
+    }
+    fn mk(v: u64) -> *mut c_void {
+        Box::into_raw(Box::new(v)) as *mut c_void
+    }
+    fn key_of(v: u64) -> (*mut u64, *const c_void) {
+        let b = Box::into_raw(Box::new(v));
+        (b, b as *const c_void)
+    }
+
+    fn new_u64_ht(ty: &mut HashtableType) -> *mut Hashtable {
+        // NOTE: `ty` must outlive the table; tests hold it on the stack.
+        unsafe { hashtable_create(ty as *mut HashtableType) }
+    }
+
+    // --- hash entries (field/value/expiry, §2.6 items) ----------------------------------
+
+    fn h_key(entry: *const c_void) -> *const c_void {
+        unsafe { entry::entry_get_field(entry as *const Entry) as *const c_void }
+    }
+    fn h_hash(key: *const c_void) -> u64 {
+        unsafe {
+            let s = key as *const u8;
+            super::super::hashtable_gen_hash_function(std::slice::from_raw_parts(
+                s,
+                entry::sds_len(s),
+            ))
+        }
+    }
+    fn h_cmp(a: *const c_void, b: *const c_void) -> i32 {
+        unsafe {
+            let (a, b) = (a as *const u8, b as *const u8);
+            let (la, lb) = (entry::sds_len(a), entry::sds_len(b));
+            if la != lb {
+                return 1;
+            }
+            let (sa, sb) = (
+                std::slice::from_raw_parts(a, la),
+                std::slice::from_raw_parts(b, lb),
+            );
+            (sa != sb) as i32
+        }
+    }
+    fn h_free(entry: *mut c_void) {
+        unsafe { entry_free(entry as *mut Entry) };
+    }
+    fn h_type() -> HashtableType {
+        HashtableType {
+            entry_get_key: Some(h_key),
+            hash_function: Some(h_hash),
+            key_compare: Some(h_cmp),
+            entry_destructor: Some(h_free),
+            snapshot_item_len: Some(super::HashItem::item_len),
+            snapshot_copy_range: Some(super::HashItem::copy_range),
+            ..HashtableType::default()
+        }
+    }
+
+    /// Transient lookup key for hash-entry tables (a bare field sds).
+    struct TmpKey(*mut u8);
+    fn tmp_key(field: &[u8]) -> TmpKey {
+        TmpKey(entry::sds_newlen_tmp(field))
+    }
+    impl Drop for TmpKey {
+        fn drop(&mut self) {
+            unsafe { entry::sds_free_tmp(self.0) };
+        }
+    }
+
+    /// Insert-or-replace through the funnel (the keyspace `HashWrite::set` shape).
+    unsafe fn h_set(tm: &mut TableMut<'_>, field: &[u8], value: &[u8], expiry: Mstime) {
+        unsafe {
+            let k = tmp_key(field);
+            match hashtable_find_position_for_insert(tm, k.0 as *mut c_void, Intent::Replace) {
+                Target::Vacant(pos) => {
+                    let e = entry_create(field, value, expiry).into_raw();
+                    hashtable_insert_at_position(tm, e as *mut c_void, &pos);
+                }
+                Target::PresentMut(em) => {
+                    let old = em.as_ptr();
+                    let rebuilt = entry::entry_update(em, Some(value), expiry);
+                    hashtable_replace_reallocated_entry(tm, old, rebuilt).unwrap_or_else(|r| {
+                        entry_free(r.into_raw());
+                        panic!("replace failed");
+                    });
+                }
+                Target::Present(_) => unreachable!("Replace never returns Present"),
+            }
+        }
+    }
+
+    unsafe fn h_del(tm: &mut TableMut<'_>, field: &[u8]) -> bool {
+        unsafe {
+            let k = tmp_key(field);
+            hashtable_delete(tm, k.0 as *const c_void)
+        }
+    }
+
+    // --- clone driving ------------------------------------------------------------------
+
+    fn head(len: usize, wx: bool) -> CloneHead {
+        CloneHead {
+            type_byte: b'H',
+            len,
+            with_expiry: wx,
+        }
+    }
+
+    /// Attach `ht`; the head freezes the current size.
+    unsafe fn attach_ht(ht: *mut Hashtable, wx: bool) -> Arc<super::CloneInbox> {
+        unsafe {
+            let n = hashtable_size(ht);
+            attach(ht, next_run_id(), head(n, wx))
+        }
+    }
+
+    /// Pump until no clone is open (cap 10k iterations).
+    fn pump_until_drained() {
+        for _ in 0..10_000 {
+            if open_count() == 0 {
+                return;
+            }
+            pump(Instant::now() + Duration::from_millis(50));
+        }
+        panic!("pump did not drain");
+    }
+
+    /// Decode one §2.6 hash item; returns (consumed, field, value, expiry?).
+    fn decode_hash_item(data: &[u8], wx: bool) -> (usize, Vec<u8>, Vec<u8>, Option<i64>) {
+        fn varint(d: &[u8]) -> (usize, usize) {
+            let mut v = 0usize;
+            let mut s = 0u32;
+            for (i, &b) in d.iter().enumerate() {
+                v |= ((b & 0x7f) as usize) << s;
+                s += 7;
+                if b & 0x80 == 0 {
+                    return (i + 1, v);
+                }
+            }
+            panic!("truncated varint");
+        }
+        let (n1, flen) = varint(data);
+        let fstart = n1;
+        let field = data[fstart..fstart + flen].to_vec();
+        let (n2, vlen) = varint(&data[fstart + flen..]);
+        let vstart = fstart + flen + n2;
+        let value = data[vstart..vstart + vlen].to_vec();
+        let mut at = vstart + vlen;
+        let exp = if wx {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&data[at..at + 8]);
+            at += 8;
+            Some(i64::from_le_bytes(b))
+        } else {
+            None
+        };
+        (at, field, value, exp)
+    }
+
+    /// Drain an inbox of `Bytes` items into decoded hash items.
+    fn drain_hash(inbox: &super::CloneInbox) -> Vec<(Vec<u8>, Vec<u8>, Option<i64>)> {
+        let wx = inbox.head().with_expiry;
+        let mut out = Vec::new();
+        let mut total_n = 0u32;
+        while let Some(item) = inbox.pop() {
+            match item {
+                Item::Bytes { data, n, .. } => {
+                    total_n += n;
+                    let mut at = 0;
+                    let mut got = 0u32;
+                    while at < data.len() {
+                        let (used, f, v, e) = decode_hash_item(&data[at..], wx);
+                        at += used;
+                        got += 1;
+                        out.push((f, v, e));
+                    }
+                    assert_eq!(got, n, "item_boundary: chunk count must match");
+                    assert_eq!(at, data.len(), "item_boundary: chunk must be byte-exact");
+                }
+            }
+        }
+        assert_eq!(total_n as usize, out.len());
+        out
+    }
+
+    /// Drain an inbox of u64 items.
+    fn drain_u64(inbox: &super::CloneInbox) -> Vec<u64> {
+        let mut out = Vec::new();
+        while let Some(item) = inbox.pop() {
+            match item {
+                Item::Bytes { data, n, .. } => {
+                    assert_eq!(data.len() % 8, 0);
+                    assert_eq!(n as usize, data.len() / 8);
+                    for c in data.chunks(8) {
+                        let mut b = [0u8; 8];
+                        b.copy_from_slice(c);
+                        out.push(u64::from_le_bytes(b));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // --- Appendix A 1b REDs ----------------------------------------------------------------
+
+    /// `touch_without_copy`: every funnel write must emit the pre-image.
+    /// Guard: the capture mints (`touch`) before any mutation.
+    #[test]
+    fn red_touch_without_copy() {
+        unsafe {
+            let mut ty = h_type();
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..30u8 {
+                h_set(&mut tm, &format!("k{i}").into_bytes(), b"v0", EXPIRY_NONE);
+            }
+            let inbox = attach_ht(ht, false);
+            // Change every value through the Replace funnel path.
+            for i in 0..30u8 {
+                h_set(&mut tm, &format!("k{i}").into_bytes(), b"v1", EXPIRY_NONE);
+            }
+            // Delete some through the pop funnel path.
+            for i in 0..10u8 {
+                assert!(h_del(&mut tm, &format!("k{i}").into_bytes()));
+            }
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_hash(&inbox);
+            got.sort();
+            let mut want: Vec<(Vec<u8>, Vec<u8>, Option<i64>)> = (0..30u8)
+                .map(|i| (format!("k{i}").into_bytes(), b"v0".to_vec(), None))
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "every write emitted its pre-image");
+            // The live table holds the post-image.
+            for i in 0..30u8 {
+                let k = tmp_key(&format!("k{i}").into_bytes());
+                let mut found: *const c_void = std::ptr::null();
+                if i < 10 {
+                    assert!(!hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                } else {
+                    assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                    assert_eq!(entry::entry_get_value_bytes(found as *const Entry), b"v1");
+                }
+            }
+            assert_eq!(inbox.run_bytes(), 0, "per-run charges discharged");
+            hashtable_release(ht);
+        }
+    }
+
+    /// `skip_captured_check`: a second write to the same slot must not duplicate.
+    /// Guard: the captured-bit early return in `touch`.
+    #[test]
+    fn red_skip_captured_check() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..30u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let inbox = attach_ht(ht, false);
+            let mut tm = TableMut::__mint(ht);
+            for _ in 0..3 {
+                for v in 0..30u64 {
+                    let (_b, k) = key_of(v);
+                    match hashtable_find_position_for_insert(
+                        &mut tm,
+                        k as *mut c_void,
+                        Intent::Replace,
+                    ) {
+                        Target::PresentMut(em) => {
+                            let old = em.as_ptr();
+                            let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
+                            hashtable_replace_reallocated_entry(&mut tm, old, rebuilt).ok();
+                        }
+                        _ => panic!("missing"),
+                    }
+                    drop(Box::from_raw(_b));
+                }
+            }
+            pump_until_drained();
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            let want: Vec<u64> = (0..30).collect();
+            assert_eq!(got, want, "no duplicate emission on re-touch");
+            hashtable_release(ht);
+        }
+    }
+
+    /// `copy_after_store`: the record must hold the pre-image, not the post-image.
+    /// Guard: the mint-before-store ordering at the funnel seams.
+    #[test]
+    fn red_copy_after_store() {
+        unsafe {
+            let mut ty = h_type();
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let mut tm = TableMut::__mint(ht);
+            h_set(&mut tm, b"f1", b"old-value", EXPIRY_NONE);
+            h_set(&mut tm, b"f2", b"v2", EXPIRY_NONE);
+            let inbox = attach_ht(ht, false);
+            // Overwrite after attach: the clone must carry "old-value".
+            let mut tm = TableMut::__mint(ht);
+            h_set(&mut tm, b"f1", b"new-value", EXPIRY_NONE);
+            pump_until_drained();
+            let mut got = drain_hash(&inbox);
+            got.sort();
+            assert_eq!(
+                got,
+                vec![
+                    (b"f1".to_vec(), b"old-value".to_vec(), None),
+                    (b"f2".to_vec(), b"v2".to_vec(), None),
+                ]
+            );
+            // And the live table holds the post-image.
+            let k = tmp_key(b"f1");
+            let mut found: *const c_void = std::ptr::null();
+            assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+            assert_eq!(
+                entry::entry_get_value_bytes(found as *const Entry),
+                b"new-value"
+            );
+            hashtable_release(ht);
+        }
+    }
+
+    /// `item_boundary`: chunks concatenate whole items with an exact count.
+    /// Guard: the `pending_n` counting in `flush_pending`.
+    #[test]
+    fn red_item_boundary() {
+        unsafe {
+            let mut ty = h_type();
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..20u8 {
+                h_set(
+                    &mut tm,
+                    &format!("field-{i}").into_bytes(),
+                    b"value",
+                    EXPIRY_NONE,
+                );
+            }
+            let inbox = attach_ht(ht, false);
+            pump_until_drained();
+            // `drain_hash` asserts per-chunk count and byte-exactness.
+            let got = drain_hash(&inbox);
+            assert_eq!(got.len(), 20);
+            assert_eq!(inbox.head().len, 20);
+            hashtable_release(ht);
+        }
+    }
+
+    /// `placeholder_after_bytes`: the head freezes at attach; later writes do
+    /// not move it. Documentation/API pin (N8), not a removable-guard RED:
+    /// the head is a by-value `Copy` snapshot and no write path holds a
+    /// mutable alias to it, so there is no single guard whose removal makes
+    /// `head().len` move — the frozen contract itself is what this pins for
+    /// the step-2a writer check (which compares the record against this
+    /// frozen total).
+    #[test]
+    fn red_placeholder_after_bytes() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let inbox = attach_ht(ht, false);
+            assert_eq!(inbox.head().len, 10);
+            // Post-attach inserts must not move the head.
+            let mut tm = TableMut::__mint(ht);
+            for v in 10..15u64 {
+                let e = mk(v);
+                match hashtable_find_position_for_insert(&mut tm, e, Intent::Probe) {
+                    Target::Vacant(pos) => {
+                        hashtable_insert_at_position(&mut tm, e, &pos);
+                    }
+                    _ => panic!("unexpected hit"),
+                }
+            }
+            assert_eq!(inbox.head().len, 10, "head frozen at attach");
+            pump_until_drained();
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            let want: Vec<u64> = (0..10).collect();
+            assert_eq!(got, want, "only attach-time entries emitted");
+            assert_eq!(inbox.head().len, 10);
+            hashtable_release(ht);
+        }
+    }
+
+    /// Drive incremental rehash steps with reads until settled (or `steps` cap).
+    unsafe fn settle_rehash(ht: *mut Hashtable) {
+        unsafe {
+            let mut tm = TableMut::__mint(ht);
+            for _ in 0..10_000 {
+                if !is_rehashing(ht) {
+                    break;
+                }
+                // Any write steps the rehash; probe a missing key.
+                let (_b, k) = key_of(u64::MAX - 1);
+                let _ =
+                    hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Probe);
+                drop(Box::from_raw(_b));
+            }
+            assert!(!is_rehashing(ht), "rehash did not settle");
+        }
+    }
+
+    /// `rehash_source_untouched`: entries moved by an expand step are emitted
+    /// once, from the source capture. Guard: the source mint in the expand step.
+    #[test]
+    fn red_rehash_source_untouched() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            let v = grow_big_then_rehashing(ht);
+            let want: Vec<u64> = (0..v).collect();
+            let inbox = attach_ht(ht, false);
+            settle_rehash(ht);
+            pump_until_drained();
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, want);
+            assert_eq!(open_count(), 0);
+            hashtable_release(ht);
+        }
+    }
+
+    /// `rehash_dest_untouched`: an attach with a live destination table must
+    /// capture the destination's pre-move content, not the arrivals.
+    /// Guard: the destination mint inside the insert path.
+    #[test]
+    fn red_rehash_dest_untouched() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            let v = grow_big_then_rehashing(ht);
+            let want: Vec<u64> = (0..v).collect();
+            let inbox = attach_ht(ht, false);
+            // Step once: moves the first source root into the destination.
+            let mut tm = TableMut::__mint(ht);
+            let (_b, k) = key_of(u64::MAX - 2);
+            let _ = hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Probe);
+            drop(Box::from_raw(_b));
+            settle_rehash(ht);
+            pump_until_drained();
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, want, "moved entries emitted exactly once");
+            hashtable_release(ht);
+        }
+    }
+
+    /// `completed_root_free_bypass`: the completion free goes through the
+    /// retire choke point, never a direct block free.
+    /// Guard: `free_root_block` as the single retire hook (plus the retired
+    /// mark it sets). The source is sparse (1024 roots, 20 entries), so
+    /// 1000+ freed roots are uncaptured: guard-removed, the pump re-reads
+    /// the freed block and fails natively on the stale-base assert. Under
+    /// Miri the assert is compiled out (N9), so the same guard-removed build
+    /// demonstrates the true heap-use-after-free instead — see the fix-2
+    /// evidence log.
+    #[test]
+    fn red_completed_root_free_bypass() {
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            // Sparse mid-shrink (dense 1024-root source, 20 survivors):
+            // completion frees the source with 1000+ uncaptured empty roots.
+            let (inbox, want) = attach_mid_shrink(ht);
+            // No overfill: settle the pure shrink. The completion free must
+            // go through `retire`.
+            test_resume_rehash(ht);
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash(ht);
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, want);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// `block_by_index`: after a table swap the touch must follow the base
+    /// pointer, never the table index. Guard: the base-pointer scan in `touch`.
+    /// The swap is a deterministic abort-shrink (M2 counter). The detector is
+    /// rewrites of pre-attach keys onto still-uncaptured slots: an
+    /// index-based touch resolves to the stale block, so the record loses
+    /// entries (or, in debug, the root assertion fires).
+    #[test]
+    fn red_block_by_index() {
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            let (inbox, want) = attach_mid_shrink(ht);
+            let before = test_abort_shrink_swaps();
+            overfill_until_abort(ht);
+            assert!(
+                test_abort_shrink_swaps() > before,
+                "abort-shrink must swap the tables"
+            );
+            test_resume_rehash(ht);
+            // Rewrite every pre-attach key through the funnel: the post-swap
+            // touches must resolve by base to the moved blocks.
+            let mut tm = TableMut::__mint(ht);
+            for x in 0..20u64 {
+                let (_b, k) = key_of(x);
+                match hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Replace)
+                {
+                    Target::PresentMut(em) => {
+                        let old = em.as_ptr();
+                        let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
+                        hashtable_replace_reallocated_entry(&mut tm, old, rebuilt).ok();
+                    }
+                    _ => panic!("missing {x}"),
+                }
+                drop(Box::from_raw(_b));
+            }
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash(ht);
+            pump_until_drained();
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, want, "post-swap writes resolve by base");
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// Fill past the small early rehashes, then grow until a rehash starts.
+    /// Returns the next free value; the table is mid-rehash on a large block.
+    unsafe fn grow_big_then_rehashing(ht: *mut Hashtable) -> u64 {
+        unsafe {
+            let mut v = 0u64;
+            for _ in 0..500 {
+                assert!(hashtable_add(ht, mk(v)));
+                v += 1;
+            }
+            grow_until_rehashing(ht, v)
+        }
+    }
+
+    /// Insert until the table is mid-rehash; returns the next free value.
+    unsafe fn grow_until_rehashing(ht: *mut Hashtable, mut v: u64) -> u64 {
+        unsafe {
+            for _ in 0..100_000 {
+                if is_rehashing(ht) {
+                    return v;
+                }
+                assert!(hashtable_add(ht, mk(v)));
+                v += 1;
+            }
+            panic!("expand never started");
+        }
+    }
+
+    /// `abort_shrink_low_dest`: attach mid-shrink, abort the shrink (swap),
+    /// then write low destination slots. Guard: base-pointer matching.
+    /// Steps are paused at shrink start so no completion can race the
+    /// overfill; the abort fires once the live count crosses 500% of the
+    /// destination capacity (N10: not on the first insert — the M2/N1 swap
+    /// counter asserts the swap itself).
+    #[test]
+    fn red_abort_shrink_low_dest() {
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            let (inbox, want) = attach_mid_shrink(ht);
+            let before = test_abort_shrink_swaps();
+            overfill_until_abort(ht);
+            assert!(
+                test_abort_shrink_swaps() > before,
+                "abort-shrink must swap the tables"
+            );
+            test_resume_rehash(ht);
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash(ht);
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(
+                got, want,
+                "attach-time entries exactly once across the swap"
+            );
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// `shrink_moved_chain`: chains moved by a pure shrink step are emitted
+    /// once (M2/M3). Guard: the shrink source mint after the empty-visit
+    /// loop (L-b). This is deliberately NOT an abort test: it settles the
+    /// pure shrink to completion with no overfill, so no swap can re-mint.
+    /// Steps run normally after attach (no pause); only a handful of
+    /// inserts run, far below the abort threshold.
+    #[test]
+    fn red_shrink_moved_chain() {
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            let (inbox, want) = attach_mid_shrink(ht);
+            // Step the shrink with real writes (each moves a chain, minting
+            // sources), then settle the pure shrink to completion.
+            stepped_inserts(ht, 200_000, 5);
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash(ht);
+            pump_until_drained();
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, want, "shrink-moved entries emitted once");
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// `abort_shrink_moved_chain` (Appendix A, N2): the shrink moves chains
+    /// after attach, and THEN the shrink aborts (swap); the record still
+    /// holds the attach-time pre-image exactly once. Guard: base-pointer
+    /// matching across the moved-then-swapped blocks (an index-based touch
+    /// resolves to the stale block and the record breaks) plus the L-b
+    /// shrink source mint, which carries the moved chains across the swap.
+    /// MEDIUM-1: the test first steps single inserts until a survivor is
+    /// observed physically resident in tables[1] (asserted), so the abort
+    /// provably interrupts a shrink that already moved a chain; removing
+    /// L-b then loses the moved chain and the test FAILS. The swap counter
+    /// asserts the abort itself.
+    #[test]
+    fn red_abort_shrink_moved_chain() {
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            let (inbox, want) = attach_mid_shrink(ht);
+            // MEDIUM-1: step single inserts until a survivor is observed
+            // physically resident in tables[1] (each write steps the
+            // shrink, minting its source via L-b). The sparse source
+            // guarantees empty visits are skipped along the way; the
+            // assert proves the abort below interrupts a shrink that has
+            // already moved a chain, instead of assuming a fixed count
+            // moved one. No abort may fire during these steps.
+            test_resume_rehash(ht);
+            let step_swaps = test_abort_shrink_swaps();
+            let mut tm = TableMut::__mint(ht);
+            let mut moved = false;
+            for i in 0..2000u64 {
+                let e = mk(200_000 + i);
+                match hashtable_find_position_for_insert(&mut tm, e, Intent::Probe) {
+                    Target::Vacant(pos) => {
+                        hashtable_insert_at_position(&mut tm, e, &pos);
+                    }
+                    _ => panic!("unexpected hit"),
+                }
+                if dest_has_survivor(ht, &want) {
+                    moved = true;
+                    break;
+                }
+            }
+            assert!(
+                moved,
+                "shrink must move a survivor into tables[1] before the abort"
+            );
+            assert_eq!(
+                test_abort_shrink_swaps(),
+                step_swaps,
+                "no abort may fire while stepping to the first moved chain"
+            );
+            test_pause_rehash(ht);
+            let before = test_abort_shrink_swaps();
+            overfill_until_abort(ht);
+            assert!(
+                test_abort_shrink_swaps() > before,
+                "abort-shrink must swap the tables"
+            );
+            test_resume_rehash(ht);
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash(ht);
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, want, "moved-then-aborted entries exactly once");
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// `midrehash_attach_seals_without_completion`: the seal predicate ranges
+    /// over attach slots only, so a run seals even if the rehash never
+    /// completes. Guard: the slot-ranged predicate (no rehash dependence).
+    #[test]
+    fn red_midrehash_attach_seals_without_completion() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            let mut v = 0u64;
+            for i in 0..50u64 {
+                assert!(hashtable_add(ht, mk(i)));
+                v = i + 1;
+            }
+            v = grow_until_rehashing(ht, v);
+            assert!(is_rehashing(ht));
+            let inbox = attach_ht(ht, false);
+            let want_len = v as usize;
+            assert_eq!(inbox.head().len, want_len);
+            // Never step the rehash again: only mutation touches + pumps.
+            let mut tm = TableMut::__mint(ht);
+            for d in 0..10u64 {
+                let (_b, k) = key_of(d);
+                assert!(hashtable_delete(&mut tm, k));
+                drop(Box::from_raw(_b));
+            }
+            pump_until_drained();
+            assert!(
+                !is_rehashing(ht) || open_count() == 0,
+                "seal must not wait for completion"
+            );
+            assert_eq!(open_count(), 0);
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            let want: Vec<u64> = (0..v).collect();
+            assert_eq!(got, want);
+            assert!(is_rehashing(ht), "rehash genuinely never completed");
+            // Release of a still-rehashing marked table aborts the clone.
+            hashtable_release(ht);
+            assert_eq!(open_count(), 0);
+        }
+    }
+
+    /// `policy_without_hold`: an open clone forces `Avoid` on this thread.
+    /// Guard: the registry 0→1 hold in `attach` (released at seal).
+    /// N5: the test pumps to completion before sealing — sealing an
+    /// incomplete clone is a debug-assert violation, not a path the policy
+    /// RED may take.
+    #[test]
+    fn red_policy_without_hold() {
+        unsafe {
+            use super::super::{ResizePolicy, hashtable_set_resize_policy};
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            assert_eq!(super::test_effective_policy(), ResizePolicy::Allow);
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let inbox = attach_ht(ht, false);
+            assert_eq!(
+                super::test_effective_policy(),
+                ResizePolicy::Avoid,
+                "open clone must hold Avoid"
+            );
+            drop(inbox);
+            pump_until_drained();
+            assert_eq!(open_count(), 0, "pump seals the complete clone");
+            seal(ht);
+            assert_eq!(super::test_effective_policy(), ResizePolicy::Allow);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// `drop_without_abort`: a clone whose owner thread exits without seal
+    /// must abort its inbox (TLS registry drop → unsealed → abort).
+    /// Guard: the abort in `CloneState::drop` via `Registry::drop`.
+    #[test]
+    fn red_drop_without_abort() {
+        let mut ty = u64_type();
+        let ht: *mut Hashtable = unsafe {
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            ht
+        };
+        let ht_usize = ht as usize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ht = ht_usize as *mut Hashtable;
+            unsafe {
+                let inbox = attach_ht(ht, false);
+                tx.send(Arc::clone(&inbox)).unwrap();
+                // Exit with the clone still open: no seal, no abort.
+            }
+        })
+        .join()
+        .unwrap();
+        let inbox = rx.recv().unwrap();
+        assert!(inbox.is_aborted(), "unsealed drop must abort the inbox");
+        // The orphan mark releases cleanly on this thread.
+        unsafe {
+            hashtable_release(ht);
+        }
+        assert_eq!(open_count(), 0);
+    }
+
+    /// `drop_aborts_sealed`: dropping a sealed clone must NOT abort it.
+    /// Guard: the `is_sealed` check in `CloneState::drop`.
+    #[test]
+    fn red_drop_aborts_sealed() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let inbox = attach_ht(ht, false);
+            pump_until_drained();
+            assert!(inbox.is_sealed());
+            assert!(!inbox.is_aborted());
+            // The registry state was dropped at seal; the inbox stays drained.
+            let got = drain_u64(&inbox);
+            assert_eq!(got.len(), 10);
+            assert!(!inbox.is_aborted(), "sealed inbox must never read aborted");
+            hashtable_release(ht);
+        }
+    }
+
+    /// `two_thread_registries`: a foreign release fails; an orphan release
+    /// frees. Guard: the `MARKED` consult + orphan clear in release.
+    #[test]
+    fn red_two_thread_registries() {
+        // Foreign owner live: release on another thread panics.
+        let mut ty = u64_type();
+        let ht: *mut Hashtable = unsafe {
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            ht
+        };
+        let _inbox = unsafe { attach_ht(ht, false) };
+        let ht_usize = ht as usize;
+        let foreign = std::thread::spawn(move || {
+            let ht = ht_usize as *mut Hashtable;
+            unsafe { hashtable_release(ht) };
+        })
+        .join();
+        assert!(foreign.is_err(), "foreign release must fail immediately");
+        // Main thread still owns it: release works.
+        unsafe {
+            hashtable_release(ht);
+        }
+        assert_eq!(open_count(), 0);
+
+        // Orphan: owner thread exits (TLS drops MARKED, keeps the marker),
+        // then another thread releases and frees normally.
+        let ht2: *mut Hashtable = unsafe {
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            ht
+        };
+        let ht2_usize = ht2 as usize;
+        std::thread::spawn(move || {
+            let ht = ht2_usize as *mut Hashtable;
+            unsafe {
+                let _inbox = attach_ht(ht, false);
+                // Thread exits with the clone open: TLS cleanup removes the
+                // cold-path entry and aborts the inbox, leaving the orphan
+                // mark for the releaser.
+            }
+        })
+        .join()
+        .unwrap();
+        unsafe {
+            // Must not panic: orphan mark clears and frees.
+            hashtable_release(ht2);
+        }
+        assert_eq!(open_count(), 0);
+    }
+
+    /// `count_check_off`: the seal-time total must equal the frozen head.
+    /// Guard: the count discipline behind `pending_n` (2a checks it).
+    #[test]
+    fn red_count_check_off() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..25u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let inbox = attach_ht(ht, false);
+            // Post-attach insert: not part of the count.
+            let mut tm = TableMut::__mint(ht);
+            let e = mk(100);
+            match hashtable_find_position_for_insert(&mut tm, e, Intent::Probe) {
+                Target::Vacant(pos) => hashtable_insert_at_position(&mut tm, e, &pos),
+                _ => panic!("hit"),
+            }
+            pump_until_drained();
+            let got = drain_u64(&inbox);
+            assert_eq!(got.len(), inbox.head().len, "seal-time total equals head");
+            // A tampered head would trip the 2a writer check: off-by-one is
+            // detectable against the frozen total.
+            assert_ne!(got.len(), head(24, false).len, "off-by-one is detectable");
+            hashtable_release(ht);
+        }
+    }
+
+    /// `pending_nonhead_bound`: the pump flushes every open clone's pending,
+    /// not just the head's (M3). Guard: the flush-all loop in `pump`.
+    #[test]
+    fn red_pending_nonhead_bound() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht1 = new_u64_ht(&mut ty);
+            let ht2 = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht1, mk(v)));
+                assert!(hashtable_add(ht2, mk(1000 + v)));
+            }
+            let inbox1 = attach_ht(ht1, false);
+            let inbox2 = attach_ht(ht2, false);
+            // Touch only the NON-head clone (ht2): its pending must still
+            // reach its own inbox after a pump.
+            let mut tm = TableMut::__mint(ht2);
+            let (_b, k) = key_of(1000);
+            match hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Replace) {
+                Target::PresentMut(em) => {
+                    let old = em.as_ptr();
+                    let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
+                    hashtable_replace_reallocated_entry(&mut tm, old, rebuilt).ok();
+                }
+                _ => panic!("missing"),
+            }
+            drop(Box::from_raw(_b));
+            pump(Instant::now() + Duration::from_millis(50));
+            assert!(
+                inbox2.queued() > 0 || open_count() == 0,
+                "non-head pending must flush to its own inbox"
+            );
+            pump_until_drained();
+            let mut got = drain_u64(&inbox2);
+            got.sort_unstable();
+            let want: Vec<u64> = (1000..1010).collect();
+            assert_eq!(got, want);
+            let mut got1 = drain_u64(&inbox1);
+            got1.sort_unstable();
+            let want1: Vec<u64> = (0..10).collect();
+            assert_eq!(got1, want1);
+            hashtable_release(ht1);
+            hashtable_release(ht2);
+        }
+    }
+
+    /// `defrag_while_marked` (kept in 1b): both defrag sites refuse marked
+    /// tables. Guard: the `view == 0` refusal.
+    #[test]
+    fn red_defrag_while_marked() {
+        unsafe {
+            use std::alloc::Layout;
+            // A relocating mover: copies one 64-byte bucket and returns the
+            // copy. Sound only for single-bucket blocks (tiny roots, children).
+            fn mover(p: *mut c_void) -> *mut c_void {
+                unsafe {
+                    let q = std::alloc::alloc(Layout::from_size_align(64, 8).unwrap());
+                    assert!(!q.is_null());
+                    std::ptr::copy_nonoverlapping(p as *const u8, q, 64);
+                    q as *mut c_void
+                }
+            }
+            // Roots: a 5-entry table has a single-bucket root block.
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..5u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let inbox = attach_ht(ht, false);
+            let r = super::super::hashtable_defrag_tables(ht, mover);
+            assert!(r.is_null(), "marked defrag moves nothing");
+            // Children: the scan-defrag path must also leave links unmoved.
+            // A 50-entry table chains; its children are single buckets.
+            let ht2 = new_u64_ht(&mut ty);
+            for v in 0..50u64 {
+                assert!(hashtable_add(ht2, mk(v)));
+            }
+            let inbox2 = attach_ht(ht2, false);
+            fn emit(_priv: *mut c_void, _e: *const c_void) {}
+            let mut cursor = 0;
+            for _ in 0..64 {
+                cursor = super::super::hashtable_scan_defrag(
+                    ht2,
+                    cursor,
+                    emit,
+                    std::ptr::null_mut(),
+                    Some(mover),
+                    0,
+                );
+                if cursor == 0 {
+                    break;
+                }
+            }
+            // Both records are still exact afterwards.
+            pump_until_drained();
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, (0..5u64).collect::<Vec<u64>>());
+            let mut got2 = drain_u64(&inbox2);
+            got2.sort_unstable();
+            assert_eq!(got2, (0..50u64).collect::<Vec<u64>>());
+            hashtable_release(ht);
+            hashtable_release(ht2);
+        }
+    }
+
+    /// `abort_run` clears every clone of the run: inboxes abort, markers
+    /// clear, no wait. Guard: the per-run sweep in `abort_run`.
+    #[test]
+    fn red_abort_run_clears() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht1 = new_u64_ht(&mut ty);
+            let ht2 = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht1, mk(v)));
+                assert!(hashtable_add(ht2, mk(100 + v)));
+            }
+            let run = next_run_id();
+            let n1 = hashtable_size(ht1);
+            let n2 = hashtable_size(ht2);
+            let inbox1 = attach(ht1, run, head(n1, false));
+            let inbox2 = attach(ht2, run, head(n2, false));
+            assert_eq!(open_count(), 2);
+            // Touch one chain so there is pending to discard.
+            let mut tm = TableMut::__mint(ht1);
+            let (_b, k) = key_of(0);
+            match hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Replace) {
+                Target::PresentMut(em) => {
+                    let old = em.as_ptr();
+                    let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
+                    hashtable_replace_reallocated_entry(&mut tm, old, rebuilt).ok();
+                }
+                _ => panic!("missing"),
+            }
+            drop(Box::from_raw(_b));
+            abort_run(run);
+            assert_eq!(open_count(), 0);
+            assert!(inbox1.is_aborted() && inbox2.is_aborted());
+            assert_eq!(inbox1.run_bytes(), 0, "charges discharged");
+            assert_eq!(inbox2.run_bytes(), 0, "charges discharged");
+            hashtable_release(ht1);
+            hashtable_release(ht2);
+        }
+    }
+
+    /// `run_bytes_shared`: every clone of a run shares one counter (M1, §2.1).
+    /// Guard: the per-run `RUN_BYTES` map consulted by `attach`.
+    #[test]
+    fn red_run_bytes_shared() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht1 = new_u64_ht(&mut ty);
+            let ht2 = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht1, mk(v)));
+                assert!(hashtable_add(ht2, mk(100 + v)));
+            }
+            let run = next_run_id();
+            let inbox1 = attach(ht1, run, head(10, false));
+            let inbox2 = attach(ht2, run, head(10, false));
+            // Touch only ht1: the charge must be visible from ht2's inbox.
+            let mut tm = TableMut::__mint(ht1);
+            let (_b, k) = key_of(0);
+            match hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Replace) {
+                Target::PresentMut(em) => {
+                    let old = em.as_ptr();
+                    let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
+                    hashtable_replace_reallocated_entry(&mut tm, old, rebuilt).ok();
+                }
+                _ => panic!("missing"),
+            }
+            drop(Box::from_raw(_b));
+            assert!(inbox1.run_bytes() > 0, "touching clone charges the run");
+            assert_eq!(
+                inbox1.run_bytes(),
+                inbox2.run_bytes(),
+                "both clones of one run share the counter"
+            );
+            pump_until_drained();
+            let mut got1 = drain_u64(&inbox1);
+            got1.sort_unstable();
+            assert_eq!(got1, (0..10).collect::<Vec<u64>>());
+            let mut got2 = drain_u64(&inbox2);
+            got2.sort_unstable();
+            assert_eq!(got2, (100..110).collect::<Vec<u64>>());
+            assert_eq!(inbox1.run_bytes(), 0, "drained run discharges");
+            hashtable_release(ht1);
+            hashtable_release(ht2);
+        }
+    }
+
+    /// `run_bytes_teardown_removes`: the per-run map entry is removed once
+    /// the run's last clone leaves — on seal, on abort, and when the owner
+    /// thread exits with the clone still open (N3). Guard: the
+    /// drain-then-remove in `Registry::drop` plus the seal/abort release.
+    /// Each case mints a fresh run, so parallel tests cannot interfere.
+    #[test]
+    fn red_run_bytes_teardown_removes() {
+        // Seal path: the last seal drops the entry.
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let run = next_run_id();
+            let inbox = attach(ht, run, head(10, false));
+            assert!(super::test_run_bytes_contains(run));
+            pump_until_drained();
+            assert!(inbox.is_sealed());
+            assert!(
+                !super::test_run_bytes_contains(run),
+                "seal must drop the run entry"
+            );
+            hashtable_release(ht);
+        }
+        // Abort path: aborting the run's only clone drops the entry.
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let run = next_run_id();
+            let inbox = attach(ht, run, head(10, false));
+            assert!(super::test_run_bytes_contains(run));
+            abort_run(run);
+            assert!(inbox.is_aborted());
+            assert!(
+                !super::test_run_bytes_contains(run),
+                "abort must drop the run entry"
+            );
+            hashtable_release(ht);
+        }
+        // Thread-teardown path: the owner thread exits with the clone open.
+        // TLS cleanup drains the registry and must drop the entry too.
+        // N9/Miri: `ty` (whose vtable `ht.rtype` borrows) must outlive the
+        // spawned thread — dropping it first is a dangling-`rtype` read
+        // that only Miri catches.
+        let run = next_run_id();
+        let mut ty = u64_type();
+        let ht_usize = unsafe {
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            ht as usize
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ht = ht_usize as *mut Hashtable;
+            unsafe {
+                let inbox = attach(ht, run, head(10, false));
+                tx.send(Arc::clone(&inbox)).unwrap();
+                // Exit with the clone still open: no seal, no abort.
+            }
+        })
+        .join()
+        .unwrap();
+        let inbox = rx.recv().unwrap();
+        assert!(inbox.is_aborted(), "unsealed drop must abort the inbox");
+        assert!(
+            !super::test_run_bytes_contains(run),
+            "thread teardown must drop the run entry"
+        );
+        unsafe {
+            hashtable_release(ht_usize as *mut Hashtable);
+        }
+        assert_eq!(open_count(), 0);
+    }
+
+    /// Emptying a marked table fails immediately (no pre-image destruction).
+    /// Guard: the `view == 0` assert in `hashtable_empty`.
+    #[test]
+    fn red_empty_marked_fails() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            assert!(hashtable_add(ht, mk(1)));
+            let _inbox = attach_ht(ht, false);
+            // `catch_unwind` (not `should_panic`) so the table is released
+            // on both paths: Miri-leak-clean with identical RED semantics.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::super::hashtable_empty(ht, None);
+            }));
+            assert!(res.is_err(), "emptying a marked table must panic");
+            let msg = res.unwrap_err();
+            let s = msg
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| msg.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(s.contains("marked table"), "panic must name the guard");
+            hashtable_release(ht);
+        }
+    }
+
+    /// Set-member items (`varint mlen | member`) round-trip through the view.
+    /// Guard: the `SetItem` vtable wiring.
+    #[test]
+    fn red_set_item_roundtrip() {
+        unsafe {
+            fn s_key(entry: *const c_void) -> *const c_void {
+                entry
+            }
+            fn s_hash(key: *const c_void) -> u64 {
+                let s = key as *const u8;
+                unsafe {
+                    super::super::hashtable_gen_hash_function(std::slice::from_raw_parts(
+                        s,
+                        entry::sds_len(s),
+                    ))
+                }
+            }
+            fn s_cmp(a: *const c_void, b: *const c_void) -> i32 {
+                let (a, b) = (a as *const u8, b as *const u8);
+                unsafe {
+                    let (la, lb) = (entry::sds_len(a), entry::sds_len(b));
+                    if la != lb {
+                        return 1;
+                    }
+                    let (sa, sb) = (
+                        std::slice::from_raw_parts(a, la),
+                        std::slice::from_raw_parts(b, lb),
+                    );
+                    (sa != sb) as i32
+                }
+            }
+            fn s_free(entry: *mut c_void) {
+                unsafe { entry::sds_free_tmp(entry as *mut u8) };
+            }
+            let mut ty = HashtableType {
+                entry_get_key: Some(s_key),
+                hash_function: Some(s_hash),
+                key_compare: Some(s_cmp),
+                entry_destructor: Some(s_free),
+                snapshot_item_len: Some(SetItem::item_len),
+                snapshot_copy_range: Some(SetItem::copy_range),
+                ..HashtableType::default()
+            };
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let members: Vec<Vec<u8>> =
+                vec![b"alpha".to_vec(), b"beta".to_vec(), vec![b'x'; 70000]];
+            let mut tm = TableMut::__mint(ht);
+            for m in &members {
+                let s = entry::sds_newlen_tmp(m);
+                match hashtable_find_position_for_insert(&mut tm, s as *mut c_void, Intent::Probe) {
+                    Target::Vacant(pos) => {
+                        hashtable_insert_at_position(&mut tm, s as *mut c_void, &pos);
+                    }
+                    _ => panic!("dup"),
+                }
+            }
+            let inbox = attach(
+                ht,
+                next_run_id(),
+                CloneHead {
+                    type_byte: b'S',
+                    len: 3,
+                    with_expiry: false,
+                },
+            );
+            // Overwrite one member after attach (delete + re-add).
+            pump_until_drained();
+            let mut got: Vec<Vec<u8>> = Vec::new();
+            while let Some(item) = inbox.pop() {
+                match item {
+                    Item::Bytes { data, n, .. } => {
+                        let mut at = 0;
+                        let mut c = 0u32;
+                        while at < data.len() {
+                            let mut v = 0usize;
+                            let mut s = 0u32;
+                            let mut hn = 0;
+                            for (i, &b) in data[at..].iter().enumerate() {
+                                v |= ((b & 0x7f) as usize) << s;
+                                s += 7;
+                                if b & 0x80 == 0 {
+                                    hn = i + 1;
+                                    break;
+                                }
+                            }
+                            assert!(hn > 0);
+                            got.push(data[at + hn..at + hn + v].to_vec());
+                            at += hn + v;
+                            c += 1;
+                        }
+                        assert_eq!(c, n);
+                    }
+                }
+            }
+            got.sort();
+            let mut want = members.clone();
+            want.sort();
+            assert_eq!(got, want);
+            hashtable_release(ht);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_clone_charged(ht: *mut Hashtable) -> Option<(usize, usize)> {
+        super::VIEWS.with(|r| {
+            r.borrow()
+                .by_table
+                .get(&(ht as usize))
+                .map(|st| (st.test_pending_charged(), st.test_bits_charged()))
+        })
+    }
+
+    /// Open clone's `remaining` seal budget (M5 test hook).
+    #[cfg(test)]
+    pub(crate) fn test_remaining(ht: *mut Hashtable) -> Option<usize> {
+        super::VIEWS.with(|r| {
+            r.borrow()
+                .by_table
+                .get(&(ht as usize))
+                .map(|st| st.remaining)
+        })
+    }
+
+    /// `retire_without_bitmap`: retire sets the mark without allocating bits
+    /// (M4) and folds the block out of the O(1) seal budget (M5). Guard: the
+    /// `retired = true` assignment plus the `remaining` fold in `retire`.
+    #[test]
+    fn red_retire_without_bitmap() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            // Allocate the root block, then empty the table so block 0
+            // satisfies the retire emptiness check.
+            for v in 0..5u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let mut tm = TableMut::__mint(ht);
+            for v in 0..5u64 {
+                let (_b, k) = key_of(v);
+                assert!(hashtable_delete(&mut tm, k));
+                drop(Box::from_raw(_b));
+            }
+            settle_rehash(ht);
+            let inbox = attach_ht(ht, false);
+            let n = test_remaining(ht).unwrap();
+            assert!(n > 0, "attach opens a positive seal budget");
+            assert_eq!(test_clone_charged(ht), Some((0, 0)));
+            super::retire(ht, 0);
+            assert!(test_has_retired(ht));
+            assert_eq!(
+                test_clone_charged(ht),
+                Some((0, 0)),
+                "retire allocates no bitmap"
+            );
+            assert_eq!(test_remaining(ht), Some(0));
+            pump_until_drained();
+            assert_eq!(open_count(), 0, "seal reachable on the retired budget");
+            assert!(inbox.is_sealed());
+            hashtable_release(ht);
+        }
+    }
+
+    /// Whether the attach record for `ht` has a retired block (retire pin).
+    #[cfg(test)]
+    pub(crate) fn test_has_retired(ht: *mut Hashtable) -> bool {
+        super::VIEWS.with(|r| {
+            r.borrow().by_table.get(&(ht as usize)).is_some_and(|st| {
+                st.blocks
+                    .iter()
+                    .any(|b| matches!(b, Some(blk) if blk.retired))
+            })
+        })
+    }
+
+    /// Attach-block base of slot `pos` (ABA test hook: records the freed
+    /// address so the test can verify the allocator really reused it).
+    #[cfg(test)]
+    pub(crate) fn test_block_base(ht: *mut Hashtable, pos: usize) -> Option<usize> {
+        super::VIEWS.with(|r| {
+            r.borrow().by_table.get(&(ht as usize)).and_then(|st| {
+                st.blocks
+                    .get(pos)
+                    .and_then(|b| b.as_ref().map(|blk| blk.base as usize))
+            })
+        })
+    }
+
+    /// Grow dense, shrink delete-driven, attach mid-shrink (M2/N10). Deletions
+    /// alone can only start a shrink rehash, so any rehash here is
+    /// shrink-direction. Steps are paused the moment the shrink starts (no
+    /// clone is open yet and none may run before the overfill), so the
+    /// destination stays tiny while the source stays dense. The abort is NOT
+    /// immediate: it fires only once the live count crosses 500% of the
+    /// destination capacity (≈ 9k inserts for this shape), so
+    /// `overfill_until_abort` loops fresh inserts until the swap counter
+    /// fires. Pausing makes that count race-free (no completion can sneak
+    /// in), not single-step. Returns the inbox and the attach-time want.
+    unsafe fn attach_mid_shrink(ht: *mut Hashtable) -> (Arc<super::CloneInbox>, Vec<u64>) {
+        unsafe {
+            for i in 0..4000u64 {
+                assert!(hashtable_add(ht, mk(i)));
+            }
+            // Settle any growth expand first (writes only step under Avoid),
+            // so the rehash below is genuinely shrink-direction.
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut tm = TableMut::__mint(ht);
+            let mut paused = false;
+            for d in 20..4000u64 {
+                let (_b, k) = key_of(d);
+                assert!(hashtable_delete(&mut tm, k));
+                drop(Box::from_raw(_b));
+                if !paused && is_rehashing(ht) {
+                    // Freeze the shrink at index 0: with a clone open every
+                    // write would step it, racing completion. Pausing
+                    // simulates the production interleaving where another
+                    // thread grows the table while the executor's clone is
+                    // open; the abort path itself stays production code.
+                    test_pause_rehash(ht);
+                    paused = true;
+                }
+            }
+            assert!(paused, "shrink rehash must be in progress");
+            let want: Vec<u64> = (0..20).collect();
+            let inbox = attach_ht(ht, false);
+            assert_eq!(inbox.head().len, want.len());
+            (inbox, want)
+        }
+    }
+
+    /// Insert fresh keys until `abort_shrink_if_needed` swaps the tables
+    /// (M2). Steps are paused (see `attach_mid_shrink`), so the threshold
+    /// crossing is a pure function of the insert count: no race with
+    /// completion. The swap is asserted via the `test_abort_shrink_swaps`
+    /// counter seam, not inferred from a later completion. Leaves steps
+    /// paused; the caller resumes.
+    unsafe fn overfill_until_abort(ht: *mut Hashtable) {
+        unsafe {
+            let before = test_abort_shrink_swaps();
+            let mut tm = TableMut::__mint(ht);
+            let mut inserted = 0u64;
+            loop {
+                let e = mk(100_000 + inserted);
+                match hashtable_find_position_for_insert(&mut tm, e, Intent::Probe) {
+                    Target::Vacant(pos) => {
+                        hashtable_insert_at_position(&mut tm, e, &pos);
+                    }
+                    _ => panic!("unexpected hit"),
+                }
+                inserted += 1;
+                if test_abort_shrink_swaps() > before {
+                    break;
+                }
+                assert!(inserted < 30_000, "abort-shrink never fired");
+            }
+        }
+    }
+
+    /// Resume stepping and run `n` fresh-key inserts (each write steps the
+    /// shrink while a clone is open). Leaves steps resumed; the caller
+    /// settles or pauses afterwards.
+    unsafe fn stepped_inserts(ht: *mut Hashtable, base: u64, n: u64) {
+        unsafe {
+            test_resume_rehash(ht);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..n {
+                let e = mk(base + i);
+                match hashtable_find_position_for_insert(&mut tm, e, Intent::Probe) {
+                    Target::Vacant(pos) => {
+                        hashtable_insert_at_position(&mut tm, e, &pos);
+                    }
+                    _ => panic!("unexpected hit"),
+                }
+            }
+        }
+    }
+
+    /// True when any `want` value is physically present in destination
+    /// table 1 (MEDIUM-1: proves a shrink step really moved a survivor chain
+    /// before the abort, instead of assuming a fixed insert count moved one).
+    /// Fresh post-attach keys (>= 100_000) never match `want` (0..20).
+    unsafe fn dest_has_survivor(ht: *mut Hashtable, want: &[u64]) -> bool {
+        unsafe {
+            let base = (*ht).view_table_base(1);
+            if base.is_null() {
+                return false;
+            }
+            let exp = (*ht).view_table_exp(1);
+            if exp < 0 {
+                return false;
+            }
+            let n = super::super::num_buckets(exp);
+            for root in 0..n {
+                let mut b = base.add(root);
+                while !b.is_null() {
+                    let br = &*b;
+                    for pos in 0..br.num_positions() {
+                        if br.filled(pos) {
+                            let v = *(br.entry(pos) as *const u64);
+                            if want.contains(&v) {
+                                return true;
+                            }
+                        }
+                    }
+                    b = br.child() as *const super::super::Bucket;
+                }
+            }
+            false
+        }
+    }
+
+    /// Charges cover pending and bitmap bytes while a clone is open.
+    #[test]
+    fn red_charges_cover_pending_and_bits() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let inbox = attach_ht(ht, false);
+            assert_eq!(test_clone_charged(ht), Some((0, 0)));
+            let mut tm = TableMut::__mint(ht);
+            let (_b, k) = key_of(3);
+            match hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Replace) {
+                Target::PresentMut(em) => {
+                    let old = em.as_ptr();
+                    let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
+                    hashtable_replace_reallocated_entry(&mut tm, old, rebuilt).ok();
+                }
+                _ => panic!("missing"),
+            }
+            drop(Box::from_raw(_b));
+            let (pending_c, bits_c) = test_clone_charged(ht).unwrap();
+            assert!(
+                pending_c > 0 && bits_c > 0,
+                "pending {pending_c} bits {bits_c}"
+            );
+            pump_until_drained();
+            assert!(inbox.run_bytes() > 0, "queued items stay charged");
+            let got = drain_u64(&inbox);
+            assert_eq!(got.len(), 10);
+            assert_eq!(inbox.run_bytes(), 0, "drained items discharge");
+            hashtable_release(ht);
+        }
+    }
+
+    /// `copy_step_charges_pending`: pump-copied bytes are charged as they
+    /// land in `pending`, not only at flush (N4). Guard: the `touch`-style
+    /// `recharge_pending` in `copy_step`. Drives raw copy steps (no pump-end
+    /// flush) and asserts the pending charge covers the buffer.
+    #[test]
+    fn red_copy_step_charges_pending() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let inbox = attach_ht(ht, false);
+            assert_eq!(test_clone_charged(ht), Some((0, 0)));
+            let mut charged = false;
+            super::with_registry(|reg| {
+                let st = reg.by_table.get_mut(&(ht as usize)).unwrap();
+                for _ in 0..64 {
+                    let more = super::copy_step(st);
+                    if st.test_pending_charged() > 0 {
+                        charged = true;
+                        break;
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+            });
+            assert!(
+                charged,
+                "pump-copied bytes must be charged before the flush"
+            );
+            pump_until_drained();
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, (0..10).collect::<Vec<u64>>());
+            hashtable_release(ht);
+        }
+    }
+
+    /// `block_reuse_aba`: a freed attach block's address may be reused by a
+    /// later allocation; the retired mark keeps a stale base match from
+    /// reading it. Guard: the retired flag set by `retire` plus the skip in
+    /// `touch`/pump. This test forces the reuse instead of hoping for it: a
+    /// sparse 4-root source completes (retiring its 256 B block with most
+    /// bits unset), then an explicit expand to exactly 4 roots hands the
+    /// same address back (same-thread LIFO; verified, retried on mismatch),
+    /// and post-reuse writes must still resolve past the stale block.
+    /// Guard-removed (stale skip), the destination mints match the stale
+    /// block and the record breaks natively.
+    #[test]
+    fn red_block_reuse_aba() {
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            // Up to ATTEMPTS attempts: each rebuilds the scenario and verifies
+            // the allocator really handed the freed address back.
+            const ATTEMPTS: u32 = 10;
+            for _attempt in 0..ATTEMPTS {
+                let mut ty = u64_type();
+                let ht = new_u64_ht(&mut ty);
+                for i in 0..15u64 {
+                    assert!(hashtable_add(ht, mk(i)));
+                }
+                // Shrink to a sparse 4-root source (keys 0, 1 survive, so at
+                // least two roots stay bit-unset), then attach mid-shrink.
+                let mut tm = TableMut::__mint(ht);
+                for d in 2..15u64 {
+                    let (_b, k) = key_of(d);
+                    assert!(hashtable_delete(&mut tm, k));
+                    drop(Box::from_raw(_b));
+                }
+                assert!(is_rehashing(ht), "shrink rehash must be in progress");
+                let inbox = attach_ht(ht, false);
+                let freed = test_block_base(ht, 0).unwrap();
+                // Complete (moves 2 chains, retires the 256 B source block
+                // with most bits unset) and free it.
+                hashtable_set_resize_policy(ResizePolicy::Avoid);
+                settle_rehash(ht);
+                assert!(test_has_retired(ht), "completion retires the block");
+                // Explicit expand to exactly 4 roots (256 B, the
+                // `next_bucket_exp` factor sizes 16 at 4 buckets): same size
+                // class as the freed source block.
+                assert!(hashtable_expand(ht, 16), "explicit expand must start");
+                let reused = (*ht).view_table_base(1) as usize;
+                if reused != freed {
+                    // Allocator did not hand the address back (another thread
+                    // may have taken the bin); release and retry.
+                    hashtable_set_resize_policy(ResizePolicy::Allow);
+                    hashtable_release(ht);
+                    continue;
+                }
+                // Forced ABA is live: the retired block's base is a current
+                // table again. Post-reuse writes must resolve past it.
+                let mut tm = TableMut::__mint(ht);
+                for i in 0..10u64 {
+                    let e = mk(50_000 + i);
+                    match hashtable_find_position_for_insert(&mut tm, e, Intent::Probe) {
+                        Target::Vacant(pos) => {
+                            hashtable_insert_at_position(&mut tm, e, &pos);
+                        }
+                        _ => panic!("unexpected hit"),
+                    }
+                }
+                for x in 0..2u64 {
+                    let (_b, k) = key_of(x);
+                    match hashtable_find_position_for_insert(
+                        &mut tm,
+                        k as *mut c_void,
+                        Intent::Replace,
+                    ) {
+                        Target::PresentMut(em) => {
+                            let old = em.as_ptr();
+                            let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
+                            hashtable_replace_reallocated_entry(&mut tm, old, rebuilt).ok();
+                        }
+                        _ => panic!("missing {x}"),
+                    }
+                    drop(Box::from_raw(_b));
+                }
+                settle_rehash(ht);
+                pump_until_drained();
+                assert_eq!(open_count(), 0);
+                let mut got = drain_u64(&inbox);
+                got.sort_unstable();
+                assert_eq!(
+                    got,
+                    vec![0u64, 1],
+                    "no duplicate or lost entries across the reuse"
+                );
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+                hashtable_release(ht);
+                return;
+            }
+            // N8, allocator-robust: reuse is opportunistic, so if the freed
+            // address never comes back (a non-reusing allocator, or a busy
+            // neighbour thread taking the bin), SKIP loudly instead of
+            // failing the suite.
+            eprintln!(
+                "red_block_reuse_aba: SKIP — allocator did not reuse the freed block in {ATTEMPTS} attempts"
+            );
+        }
+    }
+
+    /// The retire mark itself: completion must flag the freed block retired.
+    /// Guard: `blk.retired = true` in `retire`.
+    #[test]
+    fn red_retire_mark_set() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            let _ = grow_big_then_rehashing(ht);
+            let _inbox = attach_ht(ht, false);
+            assert!(!test_has_retired(ht));
+            settle_rehash(ht);
+            assert!(test_has_retired(ht));
+            pump_until_drained();
+            hashtable_release(ht);
+        }
+    }
+
+    /// Set an expiry through the validating probe (the HEXPIRE/PERSIST shape).
+    unsafe fn h_set_expire(tm: &mut TableMut<'_>, field: &[u8], expiry: Mstime) -> bool {
+        unsafe {
+            let k = tmp_key(field);
+            match hashtable_find_mut(tm, k.0 as *const c_void) {
+                None => false,
+                Some(em) => {
+                    let old = em.as_ptr();
+                    let rebuilt = entry::entry_set_expiry(em, expiry);
+                    hashtable_replace_reallocated_entry(tm, old, rebuilt).unwrap_or_else(|r| {
+                        entry_free(r.into_raw());
+                        panic!("replace failed");
+                    });
+                    true
+                }
+            }
+        }
+    }
+
+    /// Delete through pop + release (the Removed path).
+    unsafe fn h_pop(tm: &mut TableMut<'_>, field: &[u8]) -> bool {
+        unsafe {
+            let k = tmp_key(field);
+            match hashtable_pop(tm, k.0 as *const c_void) {
+                None => false,
+                Some(removed) => {
+                    removed.release();
+                    true
+                }
+            }
+        }
+    }
+
+    // --- Exactly-once proptest (the content oracle, §9.3) ---------------------------------
+
+    use proptest::prelude::*;
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Set { f: Vec<u8>, v: Vec<u8>, e: Mstime },
+        Del { f: Vec<u8> },
+        Expire { f: Vec<u8>, e: Mstime },
+        Pop { f: Vec<u8> },
+        Pump,
+    }
+
+    fn arb_field() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(b'a'..=b'f', 1..6)
+    }
+
+    fn arb_value() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            99 => prop::collection::vec(any::<u8>(), 0..128),
+            1 => prop::collection::vec(any::<u8>(), 65536..65700),
+        ]
+    }
+
+    fn arb_expiry() -> impl Strategy<Value = Mstime> {
+        prop_oneof![9 => Just(EXPIRY_NONE), 1 => Just(9_999_999_999i64),]
+    }
+
+    fn arb_op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            5 => (arb_field(), arb_value(), arb_expiry()).prop_map(|(f, v, e)| Op::Set { f, v, e }),
+            2 => arb_field().prop_map(|f| Op::Del { f }),
+            1 => (arb_field(), arb_expiry()).prop_map(|(f, e)| Op::Expire { f, e }),
+            1 => arb_field().prop_map(|f| Op::Pop { f }),
+            3 => Just(Op::Pump),
+        ]
+    }
+
+    fn proptest_config() -> ProptestConfig {
+        let cases = std::env::var("VIEW_PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32);
+        ProptestConfig {
+            cases,
+            // No failure-persistence file: it calls `getcwd`, which Miri
+            // denies under isolation.
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    /// Max ops per proptest case (L5: the 500-op Miri run sets 500).
+    fn proptest_max_ops() -> usize {
+        std::env::var("VIEW_PROPTEST_MAX_OPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300)
+    }
+
+    proptest! {
+        #![proptest_config(proptest_config())]
+        /// Every attach-time entry is emitted exactly once, as its pre-image;
+        /// the live table equals the post-image model; all counters return.
+        #[test]
+        fn proptest_exactly_once(
+            init in prop::collection::vec((arb_field(), arb_value(), arb_expiry()), 0..40),
+            ops in prop::collection::vec(arb_op(), 0..proptest_max_ops()),
+            policy_avoid in any::<bool>(),
+        ) {
+            unsafe {
+                use super::super::{ResizePolicy, hashtable_set_resize_policy};
+                hashtable_set_resize_policy(if policy_avoid { ResizePolicy::Avoid } else { ResizePolicy::Allow });
+                let mut ty = h_type();
+                let ht = hashtable_create(&mut ty as *mut HashtableType);
+                let mut model: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, Mstime)> =
+                    std::collections::BTreeMap::new();
+                {
+                    let mut tm = TableMut::__mint(ht);
+                    for (f, v, e) in &init {
+                        h_set(&mut tm, f, v, *e);
+                        model.insert(f.clone(), (v.clone(), *e));
+                    }
+                }
+                // Frozen oracle: the attach-time pre-image.
+                let frozen: Vec<(Vec<u8>, Vec<u8>, Mstime)> = model
+                    .iter()
+                    .map(|(f, (v, e))| (f.clone(), v.clone(), *e))
+                    .collect();
+                let inbox = attach_ht(ht, true);
+                prop_assert_eq!(inbox.head().len, frozen.len());
+                {
+                    let mut tm = TableMut::__mint(ht);
+                    for op in &ops {
+                        match op {
+                            Op::Set { f, v, e } => {
+                                h_set(&mut tm, f, v, *e);
+                                model.insert(f.clone(), (v.clone(), *e));
+                            }
+                            Op::Del { f } => {
+                                if h_del(&mut tm, f) {
+                                    model.remove(f);
+                                }
+                            }
+                            Op::Expire { f, e } => {
+                                if h_set_expire(&mut tm, f, *e)
+                                    && let Some(slot) = model.get_mut(f)
+                                {
+                                    slot.1 = *e;
+                                }
+                            }
+                            Op::Pop { f } => {
+                                if h_pop(&mut tm, f) {
+                                    model.remove(f);
+                                }
+                            }
+                            Op::Pump => {
+                                pump(Instant::now() + Duration::from_millis(5));
+                            }
+                        }
+                    }
+                }
+                pump_until_drained();
+                prop_assert_eq!(open_count(), 0);
+                // 1. The record equals the frozen pre-image (order-free).
+                let mut got = drain_hash(&inbox);
+                got.sort();
+                let mut want: Vec<(Vec<u8>, Vec<u8>, Option<Mstime>)> = frozen
+                    .iter()
+                    .map(|(f, v, e)| (f.clone(), v.clone(), Some(*e)))
+                    .collect();
+                want.sort();
+                prop_assert_eq!(got, want);
+                // 2. The live table equals the post-image model.
+                prop_assert_eq!(hashtable_size(ht), model.len());
+                for (f, (v, e)) in &model {
+                    let k = tmp_key(f);
+                    let mut found: *const c_void = std::ptr::null();
+                    prop_assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                    let entry = found as *const Entry;
+                    prop_assert_eq!(&entry::entry_get_value_bytes(entry).to_vec(), v);
+                    prop_assert_eq!(entry::entry_get_expiry(entry), *e);
+                }
+                // 3. All clone charges are discharged.
+                prop_assert_eq!(inbox.run_bytes(), 0);
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+                hashtable_release(ht);
+                prop_assert_eq!(open_count(), 0);
+            }
+        }
+    }
+}

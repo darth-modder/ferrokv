@@ -46,6 +46,12 @@ use std::marker::PhantomData;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
+/// Whole-chain clone view (ADR-0010 (c) step 1b): the marker byte, registry,
+/// attach, touch, pump, retire, seal, abort, the item format and the
+/// thread-local resize-policy holds.
+#[path = "hashtable_view.rs"]
+pub mod view;
+
 // Test-only pin for `Removed::release` (ADR-0010 (c) step 1a M3): counts
 // `release` calls on the current thread, so a delete that unlinks and frees
 // without `release` (bypassing the thing 1e hooks) is observable. Thread-local,
@@ -277,9 +283,39 @@ fn wang_hash64(mut key: u64) -> u64 {
 // ---------------------------------------------------------------------------------------
 
 static HASH_SEED: [AtomicU8; 16] = [const { AtomicU8::new(0) }; 16];
-static RESIZE_POLICY: AtomicU8 = AtomicU8::new(ResizePolicy::Allow as u8);
 static CAN_ABORT_SHRINK: AtomicBool = AtomicBool::new(true);
 static RNG_STATE: AtomicU64 = AtomicU64::new(0x9E3779B97F4A7C15);
+
+/// Step-1b test seam (M2): pause incremental rehash steps so an overfill
+/// asserts the abort-swap itself, not a race with completion. Single-thread
+/// REDs use this to simulate the production interleaving where another
+/// thread grows the table (no steps on this thread) while the executor's
+/// clone is open; the abort path itself stays 100% production code.
+#[cfg(test)]
+pub(crate) unsafe fn test_pause_rehash(ht: *mut Hashtable) {
+    pause_rehashing(ht);
+}
+
+/// Step-1b test seam (M2): undo [`test_pause_rehash`].
+#[cfg(test)]
+pub(crate) unsafe fn test_resume_rehash(ht: *mut Hashtable) {
+    resume_rehashing(ht);
+}
+
+#[cfg(test)]
+thread_local! {
+    // Step-1b test seam (M2/N1): abort-shrink swaps on this thread.
+    // Thread-local — not process-global — so parallel REDs (`cargo test`
+    // runs tests on multiple threads) each see a deterministic count: one
+    // test's abort can never satisfy another test's `counter > before` check.
+    static ABORT_SHRINK_SWAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Step-1b test seam (M2/N1): abort-shrink swaps on this thread.
+#[cfg(test)]
+pub(crate) fn test_abort_shrink_swaps() -> usize {
+    ABORT_SHRINK_SWAPS.with(|c| c.get())
+}
 
 fn read_seed() -> [u8; 16] {
     let mut k = [0u8; 16];
@@ -315,16 +351,15 @@ pub fn hashtable_gen_case_hash_function(buf: &[u8]) -> u64 {
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableSetResizePolicy
+//
+// Step 1b (§4): the base policy is thread-local (only the executor reads it);
+// the view holds it at `Avoid` while any clone is open on this thread.
 pub fn hashtable_set_resize_policy(policy: ResizePolicy) {
-    RESIZE_POLICY.store(policy as u8, Ordering::Relaxed);
+    view::set_base_policy(policy);
 }
 
 fn resize_policy() -> ResizePolicy {
-    match RESIZE_POLICY.load(Ordering::Relaxed) {
-        1 => ResizePolicy::Avoid,
-        2 => ResizePolicy::Forbid,
-        _ => ResizePolicy::Allow,
-    }
+    view::effective_policy()
 }
 
 // port of valkey-9.1.2 hashtable.c:hashtableSetCanAbortShrink
@@ -373,6 +408,10 @@ pub type DefragFn = fn(*mut c_void) -> *mut c_void;
 /// Port of `hashtableType`: the vtable that makes the table generic over the entry type.
 /// All callbacks are optional, with the same defaults as C (pointer identity key, SipHash
 /// of the pointer bits, no destructor, no validation, no memory tracking, no metadata).
+/// Step-1b item-range copy: append `[off, off + max)` of the entry's §2.6 item
+/// encoding to `out`.
+pub type SnapshotCopyRangeFn = fn(*mut c_void, bool, usize, usize, &mut Vec<u8>);
+
 #[derive(Clone, Copy, Default)]
 pub struct HashtableType {
     pub entry_get_key: Option<fn(*const c_void) -> *const c_void>,
@@ -387,6 +426,11 @@ pub struct HashtableType {
     pub track_mem_usage: Option<fn(*mut Hashtable, isize)>,
     pub get_metadata_size: Option<fn() -> usize>,
     pub instant_rehashing: bool,
+    /// Step 1b: byte length of one clone-record item for `entry`
+    /// (`HashItem` for hashes, `SetItem` for sets, §2.6).
+    pub snapshot_item_len: Option<fn(*mut c_void, bool) -> usize>,
+    /// Step 1b: append `[off, off + max)` of the item encoding to `out`.
+    pub snapshot_copy_range: Option<SnapshotCopyRangeFn>,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -610,6 +654,9 @@ pub mod bucket {
     impl<'t> ChainMut<'t> {
         /// View-internal mint for the funnelled write paths.
         ///
+        /// Step 1b: captures the slot through the view first, so the attach
+        /// pre-image is emitted before this handle's mutation runs.
+        ///
         /// # Safety
         /// `ht` is live, `head` is the live root bucket `tables[table].add(root)`,
         /// and `pos` is a slot of this chain. The handle must not outlive the
@@ -623,6 +670,9 @@ pub mod bucket {
             pos: usize,
         ) -> ChainMut<'t> {
             debug_assert!(!ht.is_null() && !head.is_null());
+            // SAFETY: by the constructor contract; `touch` only reads live
+            // buckets of a marked table, or returns early on `view == 0`.
+            unsafe { super::view::touch(ht, table, root) };
             ChainMut {
                 ht,
                 table,
@@ -661,8 +711,9 @@ pub mod bucket {
         }
     }
 
-    /// Frees a table's whole root block and debits the table. Step-1a pass-through:
-    /// it frees directly; step 1b runs `retire` first for marked tables (§3.1(2)).
+    /// Frees a table's whole root block and debits the table. Step 1b: on a
+    /// marked table `retire` runs first (§2.4, §3.1(2)), marking every
+    /// remaining slot captured without reading buckets.
     ///
     /// # Safety
     /// Table `t`'s block is live and is not referenced afterwards (the caller resets
@@ -671,6 +722,9 @@ pub mod bucket {
         // SAFETY: by the contract; mirrors the inlined frees this replaces.
         unsafe {
             if !(*ht).tables[t].is_null() {
+                // Step 1b: the retire precondition (`used == 0` and no child
+                // buckets) holds at every caller.
+                super::view::retire(ht, t);
                 let n = num_buckets((*ht).bucket_exp[t]);
                 ht_free((*ht).tables[t] as *mut u8, n * size_of::<Bucket>());
                 track(ht, -((size_of::<Bucket>() * n) as isize));
@@ -764,9 +818,11 @@ impl<'t> TableMut<'t> {
 }
 
 /// Write intent of a probe (ADR-0010 (c) §3.3-3.4). Deletes are not an intent:
-/// they go through [`hashtable_pop`] plus [`Removed::release`]; step 1b's
-/// `touch` steals `Replace` targets and `pop` unlinks. Whether to add an
-/// `Intent::Delete` variant is settled in 1b.
+/// they go through [`hashtable_pop`] plus [`Removed::release`]; there is no
+/// `Intent::Delete` variant (settled in step 1b: a delete intent would need a
+/// steal target at probe time, but the unlink-then-release path already funnels
+/// every delete through the `pop` seam, so a variant would add states that
+/// cannot occur).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
     /// Read-only probe: a hit yields `Target::Present` (`*const`, no mint).
@@ -948,6 +1004,17 @@ pub unsafe fn chain_mut<'a, 'b>(
 ///
 /// `pause_compaction` is a FREEZE SEAM addition (ADR-0009 E5): while > 0, scan/iterator/pop
 /// compaction is skipped. The other two counters are Valkey's own.
+///
+/// Step 1b (L-d): `pause_compaction` is an `i8` and the freed byte is the clone
+/// marker `view` (0 = unattached, 1 = attached; ADR-0010 (c) §2.1). The header
+/// stays 80 B. `freeze` asserts against `i8` overflow.
+///
+/// N12: the marker is a relaxed [`AtomicU8`], not a plain `u8`: the
+/// defensive release path (`hashtable_release`) reads it on whatever
+/// thread releases the table, while the owner writes it at
+/// attach/seal/abort. Under I5 the owner is always the releasing thread,
+/// but the relaxed atomic keeps even the foreign-release safety net
+/// data-race-free (and Miri-clean).
 pub struct Hashtable {
     rtype: *mut HashtableType,
     rehash_idx: isize,
@@ -956,14 +1023,83 @@ pub struct Hashtable {
     bucket_exp: [i8; 2],
     pause_rehash: i16,
     pause_auto_shrink: i16,
-    pause_compaction: i16,
+    pause_compaction: i8,
+    view: AtomicU8,
     child_buckets: [usize; 2],
     safe_iterators: *mut Iter,
 }
 
-// G13 memory gate (ADR-0010 (c) step 1a): the header stays 80 B. The 1b marker
-// rework (`pause_compaction: i16` -> `i8` + `view: u8`) must preserve this.
+// G13 memory gate (ADR-0010 (c) steps 1a-1b): the header stays 80 B
+// (`pause_compaction: i8` + `view: AtomicU8`).
 const _: () = assert!(size_of::<Hashtable>() == 80);
+
+/// Read-only clone-view seams (ADR-0010 (c) step 1b, M8/N7). The fields above are
+/// private to this module; the `view` child module observes attach geometry
+/// only through these accessors, and every table mutation still goes through
+/// a witness mint (§3). The accessors are private to this module (N7: a
+/// `pub(crate)` root-pointer accessor would let any sibling module combine
+/// it with a raw bucket handle, reopening the crate-internal write
+/// capability M8 closed); `view`, as a child module, still calls them. The
+/// root base is `*const`: the view only ever reads attach blocks, never
+/// writes them.
+impl Hashtable {
+    /// Whether a clone is attached (`view != 0`). Relaxed: synchronized by
+    /// the `MARKED` cold-path lock where it matters (N12).
+    fn view_is_marked(&self) -> bool {
+        self.view.load(Ordering::Relaxed) != 0
+    }
+
+    /// Attach the marker (only `view::attach` mints this).
+    fn view_mark(&self) {
+        self.view.store(1, Ordering::Relaxed);
+    }
+
+    /// Clear the marker (seal/abort paths only).
+    fn view_unmark(&self) {
+        self.view.store(0, Ordering::Relaxed);
+    }
+
+    /// Root-block base of table `t` (read-only: `*const`, N7).
+    fn view_table_base(&self, t: usize) -> *const Bucket {
+        self.tables[t]
+    }
+
+    /// Bucket-size exponent of table `t`.
+    fn view_table_exp(&self, t: usize) -> i8 {
+        self.bucket_exp[t]
+    }
+
+    /// Rehash cursor (only meaningful while rehashing).
+    fn view_rehash_start(&self) -> usize {
+        self.rehash_idx as usize
+    }
+
+    /// Snapshot vtable of the table type (`None` when unwired).
+    /// (Complexity allow: mirrors the `HashtableType` fields it returns.)
+    #[allow(clippy::type_complexity)]
+    fn view_snapshot_fns(
+        &self,
+    ) -> (
+        Option<fn(*mut c_void, bool) -> usize>,
+        Option<SnapshotCopyRangeFn>,
+    ) {
+        if self.rtype.is_null() {
+            return (None, None);
+        }
+        // SAFETY: `rtype` is a live table type while the table is live.
+        unsafe {
+            (
+                (*self.rtype).snapshot_item_len,
+                (*self.rtype).snapshot_copy_range,
+            )
+        }
+    }
+
+    /// `(used, child_buckets)` of table `t` (the `retire` emptiness check).
+    fn view_block_counts(&self, t: usize) -> (usize, usize) {
+        (self.used[t], self.child_buckets[t])
+    }
+}
 
 struct Iter {
     hashtable: *mut Hashtable,
@@ -1909,6 +2045,10 @@ fn abort_shrink_if_needed(ht: *mut Hashtable) -> bool {
         }
         swap_tables(ht);
         (*ht).rehash_idx = 0;
+        // Step-1b test seam (M2/N1): count real abort-shrink swaps so REDs can
+        // assert the swap deterministically instead of inferring it.
+        #[cfg(test)]
+        ABORT_SHRINK_SWAPS.with(|c| c.set(c.get() + 1));
     }
     true
 }
@@ -1972,6 +2112,7 @@ pub unsafe fn hashtable_create(rtype: *mut HashtableType) -> *mut Hashtable {
                 pause_rehash: 0,
                 pause_auto_shrink: 0,
                 pause_compaction: 0,
+                view: AtomicU8::new(0),
                 child_buckets: [0, 0],
                 safe_iterators: ptr::null_mut(),
             },
@@ -1983,6 +2124,9 @@ pub unsafe fn hashtable_create(rtype: *mut HashtableType) -> *mut Hashtable {
 
 // port of valkey-9.1.2 hashtable.c:hashtableEmpty
 pub unsafe fn hashtable_empty(ht: *mut Hashtable, callback: Option<fn(*mut Hashtable)>) {
+    // Step 1b (§3.1(4)): emptying a marked table fails immediately — it would
+    // destroy the attach pre-image the clone still owes.
+    unsafe { view::check_empty_allowed(ht) };
     // SAFETY: `ht` is a live table (caller contract); blocks below are live per invariant.
     unsafe {
         if is_rehashing(ht) {
@@ -2056,6 +2200,22 @@ pub unsafe fn hashtable_release(ht: *mut Hashtable) {
     unsafe {
         if ht.is_null() {
             return;
+        }
+        // Step 1b (§3.1(4)): a marked table is owned by its clone. Owned
+        // here: abort the clone, then free normally (adopt lands in 1d).
+        // Foreign owner: fail immediately. Orphan mark: clear and free.
+        // (N12: the marker read is a relaxed atomic, so even the foreign
+        // thread's read here is data-race-free.)
+        if (*ht).view_is_marked() {
+            match view::classify_marked_release(ht) {
+                view::MarkedRelease::AbortLocal => view::abort_local(ht),
+                view::MarkedRelease::Orphan => {
+                    (*ht).view_unmark();
+                }
+                view::MarkedRelease::Foreign => {
+                    panic!("hashtable_release on a table marked by another thread");
+                }
+            }
         }
         invalidate_all_safe_iterators(ht);
         hashtable_empty(ht, None);
@@ -2298,14 +2458,16 @@ pub unsafe fn hashtable_rightsize_if_needed(ht: *mut Hashtable) -> bool {
 
 // port of valkey-9.1.2 hashtable.c:hashtableDefragTables
 //
-// 1b attach discipline (ADR-0010 (c) step 1a F7): this rewrites table blocks
-// with no minted [`ChainMut`] seam, so 1b's `touch` cannot see the move. Step
-// 1b must therefore REFUSE a marked (attached/pinned) table here — return its
-// blocks unmoved — and the seam grep pins this site until then.
+// 1b attach discipline (ADR-0010 (c) step 1a F7, settled in 1b): this rewrites
+// table blocks with no minted seam, so a `touch` cannot see the move. A marked
+// table is refused here — its blocks are returned unmoved.
 pub unsafe fn hashtable_defrag_tables(ht: *mut Hashtable, defrag: DefragFn) -> *mut Hashtable {
     // SAFETY: `ht` and table blocks are live (caller contract); `defrag` returns null or
     // an equivalent live block.
     unsafe {
+        if !view::defrag_allowed(ht) {
+            return ptr::null_mut();
+        }
         let ht1 = defrag(ht as *mut c_void) as *mut Hashtable;
         let ht = if !ht1.is_null() { ht1 } else { ht };
         for i in 0..2 {
@@ -2433,12 +2595,16 @@ pub unsafe fn hashtable_find_position_for_insert<'a, 'b>(
                 Intent::Replace => {
                     // Hit seam: mint the hit chain (with its root index) BEFORE
                     // `entry_update` consumes the handle and frees the old
-                    // entry, so a 1b `touch` here captures the pre-image. The
-                    // `(table, root)` record rides on the handle itself.
+                    // entry. The `(table, root)` record rides on the handle
+                    // itself; step 1b captures AT this mint (N11: the mint's
+                    // own `touch` is the single seam — no second call).
+                    // A `(table, root)` pair is valid only until the next
+                    // table swap, so the capture stays synchronous.
                     let mask = exp_to_mask((*ht).bucket_exp[table]);
                     let root = (hash & (mask as u64)) as usize;
                     let _chain = ChainMut::raw(ht, table, (*ht).tables[table].add(root), root, p);
-                    Target::PresentMut(EntryMut::mint_at(existing, table, root))
+                    let em = EntryMut::mint_at(existing, table, root);
+                    Target::PresentMut(em)
                 }
             };
         }
@@ -2608,14 +2774,13 @@ pub unsafe fn hashtable_replace_reallocated_entry(
 /// Funnelled validating probe yielding an [`EntryMut`] without insert intent
 /// (ADR-0010 (c) §3.3: the expiry-only paths, L1). No steal target is minted.
 /// Like the `Replace` arm above, the hit mints the chain seam and carries
-/// `(table, root)` on the handle for step 1b's `touch`.
+/// `(table, root)` on the handle for step 1b.
 ///
-/// 1b discipline (recorded for step 1b): `touch` fires when the mutator
-/// consumes the handle (`entry_set_expiry`), not at this mint — so the
-/// HEXPIRE condition-fail and PERSIST `NoExpiry` early returns, which drop the
-/// handle without mutating, either over-capture or are skipped by 1b. HDEL
-/// (`pop_hashtable`) stays on the read-only [`hashtable_find`] plus `pop`, so
-/// its only seam is the `pop` unlink.
+/// Step-1b capture discipline (architect ruling, ADR §3.3): 1b touches AT THIS
+/// MINT, carrying `(table, root)` — provably before any free. The cost is the
+/// accepted over-capture on the rare no-mutation exits (HEXPIRE condition
+/// fail, PERSIST `NoExpiry`), counted in L1. HDEL uses read-only
+/// [`hashtable_find`] plus `pop`, so its only seam is the `pop` unlink.
 pub unsafe fn hashtable_find_mut<'a, 'b>(
     tm: &'a mut TableMut<'b>,
     key: *const c_void,
@@ -2634,12 +2799,14 @@ pub unsafe fn hashtable_find_mut<'a, 'b>(
             None
         } else {
             // Hit seam (see the `Replace` arm above): mint before the caller
-            // mutates or frees through the handle.
+            // mutates or frees through the handle, and capture AT this mint
+            // (N11: the mint's own `touch` is the single seam).
             let mask = exp_to_mask((*ht).bucket_exp[table]);
             let root = (hash & (mask as u64)) as usize;
             let _chain = ChainMut::raw(ht, table, (*ht).tables[table].add(root), root, pos);
             // SAFETY: `b` slot `pos` holds the entry (find_bucket contract).
-            Some(EntryMut::mint_at((*b).entry(pos), table, root))
+            let em = EntryMut::mint_at((*b).entry(pos), table, root);
+            Some(em)
         }
     }
 }
@@ -2812,12 +2979,12 @@ fn emit_chain(
                 }
             }
             let mut next = (*b).child();
+            // 1b attach discipline (settled in 1b): a marked table is refused
+            // here too — the child link is left unmoved.
             if !next.is_null()
+                && view::defrag_allowed(ht)
                 && let Some(d) = defrag
             {
-                // 1b attach discipline (see `hashtable_defrag_tables`): this
-                // rewrites a child link with no minted seam; 1b must refuse
-                // marked tables here too.
                 let r = d(next as *mut c_void) as *mut Bucket;
                 if !r.is_null() {
                     BucketMut::raw(b).set_child(r);
@@ -3409,6 +3576,14 @@ pub unsafe fn hashtable_freeze(ht: *mut Hashtable) {
     pause_rehashing(ht);
     // SAFETY: `ht` is live (caller contract).
     unsafe {
+        // Step 1b (L-d): `pause_compaction` is an `i8`; fail loud before it
+        // can wrap (127 nested freezes would be a caller bug). Hard assert:
+        // in release the wrap would silently re-enable abort-shrink and
+        // compaction while the table is logically frozen (M7).
+        assert!(
+            (*ht).pause_compaction < i8::MAX,
+            "hashtable_freeze overflowed pause_compaction"
+        );
         (*ht).pause_compaction += 1;
     }
 }
@@ -3424,7 +3599,7 @@ pub unsafe fn hashtable_unfreeze(ht: *mut Hashtable) {
 }
 
 /// Current freeze depth `(pause_rehash, pause_auto_shrink, pause_compaction)`.
-pub unsafe fn hashtable_freeze_depth(ht: *const Hashtable) -> (i16, i16, i16) {
+pub unsafe fn hashtable_freeze_depth(ht: *const Hashtable) -> (i16, i16, i8) {
     // SAFETY: `ht` is live (caller contract).
     unsafe {
         (

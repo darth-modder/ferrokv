@@ -28,7 +28,6 @@
 1	crates/encodings/src/hashtable.rs	#![allow(clippy::disallowed_methods)]
 1	crates/encodings/src/hashtable.rs	#[allow(clippy::disallowed_methods)]
 1	crates/encodings/src/hashtable.rs	(*b).slot_mut(pos) as *const c_void
-1	crates/encodings/src/hashtable.rs	// 1b attach discipline (see `hashtable_defrag_tables`): this
 1	crates/encodings/src/hashtable.rs	// no keyspace write handle, so they mint through the `__mint` /
 1	crates/encodings/src/hashtable.rs	/// Clippy-enforced at the crate boundary like [`TableMut::mint`] (workspace
 1	crates/encodings/src/hashtable.rs	/// `disallowed_methods` ban denies it outside the sanctioned test/oracle
@@ -47,8 +46,6 @@
 1	crates/encodings/src/hashtable.rs	OwnedEntry::__from_raw(bogus as *mut crate::entry::Entry),
 1	crates/encodings/src/hashtable.rs	OwnedEntry::__from_raw(new as *mut crate::entry::Entry)
 1	crates/encodings/src/hashtable.rs	OwnedEntry::__from_raw(spare as *mut crate::entry::Entry),
-1	crates/encodings/src/hashtable.rs	Some(EntryMut::mint_at((*b).entry(pos), table, root))
-1	crates/encodings/src/hashtable.rs	Target::PresentMut(EntryMut::mint_at(existing, table, root))
 1	crates/encodings/src/hashtable.rs	assert!(!hashtable_add(ht, dup)); // dup rejected, not inserted
 1	crates/encodings/src/hashtable.rs	assert!(!hashtable_delete(&mut TableMut::__mint(ht), k));
 6	crates/encodings/src/hashtable.rs	assert!(hashtable_add(ht, mk(v)));
@@ -66,6 +63,8 @@
 1	crates/encodings/src/hashtable.rs	let _scan = ChainMut::raw(ht, t, (*ht).tables[t].add(idx), idx, 0);
 1	crates/encodings/src/hashtable.rs	let _src = ChainMut::raw(ht, 0, (*ht).tables[0].add(idx), idx, 0);
 1	crates/encodings/src/hashtable.rs	let _src = ChainMut::raw(ht, 0, b, (*ht).rehash_idx as usize, 0);
+1	crates/encodings/src/hashtable.rs	let em = EntryMut::mint_at((*b).entry(pos), table, root);
+1	crates/encodings/src/hashtable.rs	let em = EntryMut::mint_at(existing, table, root);
 1	crates/encodings/src/hashtable.rs	let mut chain = ChainMut::raw(ht, table, head, idx as usize, pos);
 1	crates/encodings/src/hashtable.rs	let mut dst = BucketMut::raw(to);
 2	crates/encodings/src/hashtable.rs	let mut head = BucketMut::raw(b);
@@ -86,6 +85,20 @@
 1	crates/encodings/src/hashtable.rs	unsafe { (*self.b).set_filled(pos, on) }
 1	crates/encodings/src/hashtable.rs	unsafe { BucketMut::raw(self.head) }
 1	crates/encodings/src/hashtable.rs	unsafe { hashtable_add_or_find(ht, entry, None) }
+1	crates/encodings/src/hashtable_view.rs	#[allow(clippy::disallowed_methods)]
+1	crates/encodings/src/hashtable_view.rs	// and mints witnesses through the `__mint` seams — the sanctioned test/oracle
+1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(1)));
+3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(i)));
+17	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(v)));
+3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht1, mk(v)));
+2	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(100 + v)));
+1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(1000 + v)));
+1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(v)));
+22	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
+2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht1);
+1	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht2);
+1	crates/encodings/src/hashtable_view.rs	let r = super::super::hashtable_defrag_tables(ht, mover);
+7	crates/encodings/src/hashtable_view.rs	let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
 1	crates/encodings/tests/ui/gated_seam.rs	// ERROR: no such function downstream — the `__from_raw` gate holds.
 1	crates/encodings/tests/ui/gated_seam.rs	// ERROR: no such function downstream — the `__mint_unchecked` gate holds.
 1	crates/encodings/tests/ui/gated_seam.rs	// ERROR: no such function downstream — the `__mint` gate holds.

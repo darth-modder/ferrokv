@@ -96,6 +96,8 @@ actual() {
             "$root/crates/encodings/src" "$root/crates/encodings/tests" \
             "$root/crates/keyspace/src" "$root/crates/keyspace/tests" \
             "$root/crates/server/src" "$root/crates/encodings-oracle" \
+            "$root/crates/platform/src" "$root/crates/resp/src" \
+            "$root/crates/alloc-acct/src" \
             "$root/clippy.toml" 2>/dev/null || true
         grep -En 'path = "encodings::' \
             "$root/clippy.toml" 2>/dev/null | sed -E 's/^/clippy.toml:/' || true
@@ -108,12 +110,18 @@ actual() {
 }
 broad_allow() {
     # Matches `allow`/`expect` alike, including `cfg_attr(..., allow(...))`
-    # spellings (matched as substrings of the line).
-    grep -rEn '(allow|expect)\([^)]*(warnings|clippy::(all|style|restriction))' \
+    # spellings (matched as substrings). The `-z` multiline form also catches
+    # a split attribute (`#[allow(\n clippy::all\n)]`), which a line grep
+    # would miss (1b carry: multi-line `allow`). Scans the funnel crates plus
+    # platform/resp/alloc-acct (1b carry: those crates could silence the
+    # workspace bans for code the funnel depends on).
+    grep -rPzo '(allow|expect)\s*\([^)]*(warnings|clippy::(all|style|restriction))' \
         "$root/crates/encodings/src" "$root/crates/encodings/tests" \
         "$root/crates/keyspace/src" "$root/crates/keyspace/tests" \
         "$root/crates/server/src" "$root/crates/encodings-oracle" \
-        "$root/clippy.toml" 2>/dev/null || true
+        "$root/crates/platform/src" "$root/crates/resp/src" \
+        "$root/crates/alloc-acct/src" \
+        "$root/clippy.toml" 2>/dev/null | tr '\0' '\n' || true
 }
 # Any clippy.toml other than the root one (M1: a nested config would override
 # the ban list for its subtree).
@@ -129,12 +137,33 @@ lints_disallowed() {
         grep -rEn "disallowed" "$root/.cargo"/config* 2>/dev/null || true
     }
 }
+# A `[lints] style/all = "allow"` silencing in any manifest (1b carry): a
+# `[lints.clippy] style = "allow"` (or `all`/`warnings`) would neutralize the
+# style-group bans per package without touching the ban list.
+lints_allow() {
+    grep -rEn '(style|all|warnings)[[:space:]]*=[[:space:]]*"allow"' \
+        "$root/Cargo.toml" "$root"/crates/*/Cargo.toml 2>/dev/null || true
+}
+# A `-A clippy::style` (or `--allow`, or `--cap-lints`) in cargo config
+# (1b carry): RUSTFLAGS in `.cargo/config*` would silence the bans for every
+# build from that checkout.
+cargo_config_allow() {
+    {
+        grep -rEn -e '-A[[:space:]]*(clippy::(all|style|restriction)|warnings)' \
+            -e '--allow[[:space:]]+(clippy::(all|style|restriction)|warnings)' \
+            "$root/.cargo"/config* 2>/dev/null || true
+        grep -rEn 'cap-lints' "$root/.cargo"/config* 2>/dev/null || true
+    }
+}
 value_uses() {
     # Banned path in a non-call position: strip `//` comments, drop emptied
     # lines, keep rows where a banned `::ident` is NOT followed by `(`.
+    # Scans the funnel crates plus platform/resp/alloc-acct (1b carry).
     grep -rEn "::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint)\\b" \
         "$root/crates/encodings/src" "$root/crates/keyspace/src" \
-        "$root/crates/server/src" "$root/crates/encodings-oracle" 2>/dev/null \
+        "$root/crates/server/src" "$root/crates/encodings-oracle" \
+        "$root/crates/platform/src" "$root/crates/resp/src" \
+        "$root/crates/alloc-acct/src" 2>/dev/null \
     | sed -E 's|//.*$||' \
     | awk -F: '{line=$0; sub(/^[^:]+:[0-9]+:/,"",line); \
         if (line ~ /[^[:space:]]/ && \
@@ -159,6 +188,16 @@ if hits=$(extra_clippy_toml); [ -n "$hits" ]; then
 fi
 if hits=$(lints_disallowed); [ -n "$hits" ]; then
     echo "ci-1a-seams: DISALLOWED in [lints]/.cargo overrides the root ban list (fails CI until removed):"
+    printf '%s\n' "$hits"
+    fail=1
+fi
+if hits=$(lints_allow); [ -n "$hits" ]; then
+    echo "ci-1a-seams: [lints] style/all = allow silences the funnel bans (fails CI until removed):"
+    printf '%s\n' "$hits"
+    fail=1
+fi
+if hits=$(cargo_config_allow); [ -n "$hits" ]; then
+    echo "ci-1a-seams: -A/--cap-lints in .cargo silences the funnel bans (fails CI until removed):"
     printf '%s\n' "$hits"
     fail=1
 fi

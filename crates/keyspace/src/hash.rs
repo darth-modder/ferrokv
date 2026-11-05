@@ -236,36 +236,38 @@ unsafe fn meta(ht: *mut ht::Hashtable) -> *mut HashMeta {
     unsafe { ht::hashtable_metadata(ht) as *mut HashMeta }
 }
 
-static HASH_TYPE_ONCE: Once = Once::new();
 static mut HASH_TYPE: ht::HashtableType = ht::HashtableType {
-    entry_get_key: None,
-    hash_function: None,
-    key_compare: None,
+    entry_get_key: Some(hash_entry_get_key),
+    hash_function: Some(hash_hash),
+    key_compare: Some(hash_key_compare),
     validate_entry: None,
-    entry_destructor: None,
+    entry_destructor: Some(hash_entry_destructor),
     entry_prefetch_value: None,
     resize_allowed: None,
     rehashing_started: None,
     rehashing_completed: None,
     track_mem_usage: None,
-    get_metadata_size: None,
+    get_metadata_size: Some(hash_metadata_size),
     instant_rehashing: false,
+    snapshot_item_len: Some(ht::view::hash_snapshot_item_len),
+    snapshot_copy_range: Some(ht::view::hash_snapshot_copy_range),
 };
 
-static HASH_VOLATILE_ONCE: Once = Once::new();
 static mut HASH_VOLATILE_TYPE: ht::HashtableType = ht::HashtableType {
-    entry_get_key: None,
-    hash_function: None,
-    key_compare: None,
-    validate_entry: None,
-    entry_destructor: None,
+    entry_get_key: Some(hash_entry_get_key),
+    hash_function: Some(hash_hash),
+    key_compare: Some(hash_key_compare),
+    validate_entry: Some(hash_volatile_validate),
+    entry_destructor: Some(hash_entry_destructor),
     entry_prefetch_value: None,
     resize_allowed: None,
     rehashing_started: None,
     rehashing_completed: None,
     track_mem_usage: None,
-    get_metadata_size: None,
+    get_metadata_size: Some(hash_metadata_size),
     instant_rehashing: false,
+    snapshot_item_len: Some(ht::view::hash_snapshot_item_len),
+    snapshot_copy_range: Some(ht::view::hash_snapshot_copy_range),
 };
 
 /// The table type for hash values without volatile fields: no `validateEntry`,
@@ -274,19 +276,7 @@ static mut HASH_VOLATILE_TYPE: ht::HashtableType = ht::HashtableType {
 /// # Safety
 /// The returned pointer is a process-global vtable valid forever.
 unsafe fn hash_table_type() -> *mut ht::HashtableType {
-    HASH_TYPE_ONCE.call_once(|| {
-        // SAFETY: one-time initialization of plain-data before sharing.
-        unsafe {
-            HASH_TYPE = ht::HashtableType {
-                entry_get_key: Some(hash_entry_get_key),
-                hash_function: Some(hash_hash),
-                key_compare: Some(hash_key_compare),
-                entry_destructor: Some(hash_entry_destructor),
-                get_metadata_size: Some(hash_metadata_size),
-                ..ht::HashtableType::default()
-            };
-        }
-    });
+    // Fully initialized at declaration (L6); no `Once` overwrite needed.
     ptr::addr_of_mut!(HASH_TYPE)
 }
 
@@ -297,20 +287,7 @@ unsafe fn hash_table_type() -> *mut ht::HashtableType {
 /// # Safety
 /// The returned pointer is a process-global vtable valid forever.
 unsafe fn hash_volatile_type() -> *mut ht::HashtableType {
-    HASH_VOLATILE_ONCE.call_once(|| {
-        // SAFETY: one-time initialization of plain-data before sharing.
-        unsafe {
-            HASH_VOLATILE_TYPE = ht::HashtableType {
-                entry_get_key: Some(hash_entry_get_key),
-                hash_function: Some(hash_hash),
-                key_compare: Some(hash_key_compare),
-                validate_entry: Some(hash_volatile_validate),
-                entry_destructor: Some(hash_entry_destructor),
-                get_metadata_size: Some(hash_metadata_size),
-                ..ht::HashtableType::default()
-            };
-        }
-    });
+    // Fully initialized at declaration (L6); no `Once` overwrite needed.
     ptr::addr_of_mut!(HASH_VOLATILE_TYPE)
 }
 
@@ -2802,6 +2779,21 @@ impl<'a> HashRef<'a> {
                     .map(|(f, v)| (listpack_entry_bytes(f), listpack_entry_bytes(v)))
                     .collect(),
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_vtable_tests {
+    /// ADR-0010 (c) §2.1: all three collection table types wire the
+    /// clone-record item functions (step 1b item format).
+    #[test]
+    fn hash_types_carry_snapshot_items() {
+        unsafe {
+            for ty in [super::hash_table_type(), super::hash_volatile_type()] {
+                assert!((*ty).snapshot_item_len.is_some());
+                assert!((*ty).snapshot_copy_range.is_some());
+            }
         }
     }
 }

@@ -145,20 +145,21 @@ struct SetMeta {
 /// Plus-one-free: zeroed metadata (fresh tables) means an empty counter.
 const _: () = assert!(std::mem::size_of::<SetMeta>() == 4);
 
-static SET_TYPE_ONCE: Once = Once::new();
 static mut SET_TYPE: ht::HashtableType = ht::HashtableType {
-    entry_get_key: None,
-    hash_function: None,
-    key_compare: None,
+    entry_get_key: Some(set_entry_get_key),
+    hash_function: Some(set_hash),
+    key_compare: Some(set_key_compare),
     validate_entry: None,
-    entry_destructor: None,
+    entry_destructor: Some(set_entry_destructor),
     entry_prefetch_value: None,
     resize_allowed: None,
     rehashing_started: None,
     rehashing_completed: None,
     track_mem_usage: None,
-    get_metadata_size: None,
+    get_metadata_size: Some(set_metadata_size),
     instant_rehashing: false,
+    snapshot_item_len: Some(ht::view::set_snapshot_item_len),
+    snapshot_copy_range: Some(ht::view::set_snapshot_copy_range),
 };
 
 /// The table type for set values (no `validateEntry`, like C's `setHashtableType`).
@@ -166,19 +167,7 @@ static mut SET_TYPE: ht::HashtableType = ht::HashtableType {
 /// # Safety
 /// The returned pointer is a process-global vtable valid forever.
 unsafe fn set_table_type() -> *mut ht::HashtableType {
-    SET_TYPE_ONCE.call_once(|| {
-        // SAFETY: one-time initialization of plain-data before sharing.
-        unsafe {
-            SET_TYPE = ht::HashtableType {
-                entry_get_key: Some(set_entry_get_key),
-                hash_function: Some(set_hash),
-                key_compare: Some(set_key_compare),
-                entry_destructor: Some(set_entry_destructor),
-                get_metadata_size: Some(set_metadata_size),
-                ..ht::HashtableType::default()
-            };
-        }
-    });
+    // Fully initialized at declaration (L6); no `Once` overwrite needed.
     ptr::addr_of_mut!(SET_TYPE)
 }
 
@@ -2405,5 +2394,19 @@ mod tests {
         }
         let s2 = db2.set_ref(b"i").unwrap().expect("intset set");
         assert!(s2.random_entries_repeat(3).is_none());
+    }
+}
+
+#[cfg(test)]
+mod snapshot_vtable_tests {
+    /// ADR-0010 (c) §2.1: the set table type wires the clone-record item
+    /// functions (step 1b item format).
+    #[test]
+    fn set_type_carries_snapshot_items() {
+        unsafe {
+            let ty = super::set_table_type();
+            assert!((*ty).snapshot_item_len.is_some());
+            assert!((*ty).snapshot_copy_range.is_some());
+        }
     }
 }
