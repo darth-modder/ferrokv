@@ -3652,15 +3652,18 @@ mod tests {
             }
             assert!(table_n(ht) >= 2);
             assert!(!is_rehashing(ht));
-            // Slot 0: small + huge; slot 1: small + huge.
+            // Slot 0: huge + small; slot 1: huge + small. The huge is first
+            // in each slot (position 0) so the sibling chain always holds an
+            // entry at the partial's `(depth, pos)` — the precondition that
+            // keeps the guard-removed RED non-tautological.
             let a0 = field_for_root(ht, 0, "sib-a0");
             let b0 = field_for_root(ht, 0, "sib-b0");
             let a1 = field_for_root(ht, 1, "sib-a1");
             let b1 = field_for_root(ht, 1, "sib-b1");
-            raw_h_set(ht, &a0, b"v0");
             raw_h_set(ht, &b0, &bigval(0xC0, 300 * 1024));
-            raw_h_set(ht, &a1, b"v1");
+            raw_h_set(ht, &a0, b"v0");
             raw_h_set(ht, &b1, &bigval(0xC1, 300 * 1024));
+            raw_h_set(ht, &a1, b"v1");
             let frozen = vec![
                 (b"probe".to_vec(), b"p".to_vec()),
                 (a0.clone(), b"v0".to_vec()),
