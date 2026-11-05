@@ -1953,6 +1953,31 @@ mod tests {
         panic!("pump did not drain");
     }
 
+    /// Pump until no clone is open, playing the writer: drain each inbox
+    /// after every pump and return the decoded records index-matched to
+    /// `inboxes`. A single item at or above `CLONE_AHEAD` (a completed 1 MiB
+    /// partial) otherwise pins the pump's backpressure check forever, since
+    /// nothing in a test drains the inbox mid-pump.
+    fn pump_until_drained_collect(
+        inboxes: &[&Arc<super::CloneInbox>],
+    ) -> Vec<Vec<(Vec<u8>, Vec<u8>, Option<i64>)>> {
+        let mut out: Vec<Vec<(Vec<u8>, Vec<u8>, Option<i64>)>> =
+            inboxes.iter().map(|_| Vec::new()).collect();
+        for _ in 0..10_000 {
+            if open_count() == 0 {
+                for (dst, ib) in out.iter_mut().zip(inboxes.iter()) {
+                    dst.extend(drain_hash(ib));
+                }
+                return out;
+            }
+            pump(Instant::now() + Duration::from_millis(50));
+            for (dst, ib) in out.iter_mut().zip(inboxes.iter()) {
+                dst.extend(drain_hash(ib));
+            }
+        }
+        panic!("pump did not drain");
+    }
+
     /// Decode one §2.6 hash item; returns (consumed, field, value, expiry?).
     fn decode_hash_item(data: &[u8], wx: bool) -> (usize, Vec<u8>, Vec<u8>, Option<i64>) {
         fn varint(d: &[u8]) -> (usize, usize) {
@@ -5064,15 +5089,30 @@ mod tests {
                     }
                 }
                 // The witness mints hold no live handles across the drain
-                // (every op's handles drop inside the op).
-                pump_until_drained();
+                // (every op's handles drop inside the op). Drain as we pump,
+                // as the writer does: a completed 1 MiB partial alone can
+                // reach `CLONE_AHEAD` and would otherwise wedge the pump.
+                let inboxes: Vec<&Arc<super::CloneInbox>> = {
+                    let mut v = vec![&inbox];
+                    if let Some(s) = second.as_ref() {
+                        v.push(&s.inbox);
+                    }
+                    v
+                };
+                let mut collected = pump_until_drained_collect(&inboxes);
+                let mut main_got = collected.remove(0);
+                let mut second_got = if second.is_some() {
+                    Some(collected.remove(0))
+                } else {
+                    None
+                };
                 prop_assert_eq!(open_count(), 0);
                 // 1. Records equal the frozen pre-images (order-free). A
                 // sealed inbox always holds the complete record — even when
                 // the run aborted afterwards (the clone sealed first). An
                 // aborted-while-open inbox is dead instead.
                 if inbox.is_sealed() {
-                    let mut got = drain_hash(&inbox);
+                    let mut got = std::mem::take(&mut main_got);
                     got.sort();
                     let mut want: Vec<(Vec<u8>, Vec<u8>, Option<Mstime>)> = frozen
                         .iter()
@@ -5096,7 +5136,7 @@ mod tests {
                 if let Some(s) = second.as_ref() {
                     if s.live {
                         if s.inbox.is_sealed() {
-                            let mut got2 = drain_hash(&s.inbox);
+                            let mut got2 = second_got.take().expect("collected second record");
                             got2.sort();
                             let mut want2: Vec<(Vec<u8>, Vec<u8>, Option<Mstime>)> =
                                 s.frozen
@@ -5128,7 +5168,7 @@ mod tests {
                         // record.
                         prop_assert!(s.inbox.is_sealed() || s.inbox.is_aborted());
                         if s.inbox.is_sealed() {
-                            let mut got2 = drain_hash(&s.inbox);
+                            let mut got2 = second_got.take().expect("collected second record");
                             got2.sort();
                             let mut want2: Vec<(Vec<u8>, Vec<u8>, Option<Mstime>)> =
                                 s.frozen
