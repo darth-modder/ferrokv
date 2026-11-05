@@ -1,9 +1,11 @@
-//! Whole-chain clone view (ADR-0010 (c) step 1b).
+//! Whole-chain clone view (ADR-0010 (c) step 1c).
 //!
 //! The registry, the marker byte, attach, touch, the whole-chain pump,
-//! retire, seal, abort, the item format and the thread-local resize-policy
-//! holds. No partials (1c), no adopt or reclaim (1d), no steal (1e): a huge
-//! entry is copied whole, which is correct but slow (G10 unmet until 1c).
+//! partials, retire, seal, abort, the item format and the thread-local
+//! resize-policy holds. An entry >= 64 KiB travels as a partial in pieces of
+//! at most 256 KiB, so no pump step blocks longer than the budget (G10).
+//! Adopt/reclaim (1d) and steal (1e) are not here: a Replace or Delete target
+//! at or after the partial cursor is copied, not stolen.
 //!
 //! Only the executor thread drives these tables, so the registry is
 //! thread-local. The cold path (`MARKED`) is a process-wide map consulted
@@ -1550,9 +1552,9 @@ pub(crate) fn abort_run(run: RunId) {
 /// the caller guarantees the block is empty (`used == 0 && child_buckets == 0`).
 /// Runs inside `free_root_block` before every root free of a marked table.
 /// M4: `retired` alone is the guard (every reader short-circuits on it), so
-/// `retire` never allocates the bitmap and drops any partial one: a
-/// `n−start`-bit charge with zero readers would sit until seal for nothing.
-/// The block's still-uncaptured slots leave the `remaining` seal budget.
+/// `retire` never allocates the bitmap and drops any existing bitmap charge
+/// (an `n-start`-bit charge with no readers would otherwise sit until seal for
+/// nothing). The block's still-uncaptured slots leave the `remaining` budget.
 ///
 /// M8: a partial on this block is a hard error (an empty block holds no
 /// entries, so this cannot happen). Debug builds assert; release builds call
