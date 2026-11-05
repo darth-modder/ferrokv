@@ -3966,15 +3966,9 @@ mod tests {
                         (1, 1, 1),
                         "the huges and the trailing small sit in the child bucket"
                     );
-                    assert_eq!(
-                        (pb.3, pc.3, pd.3),
-                        (0, 1, 2),
-                        "child positions: b, c, d"
-                    );
-                    let mut frozen: Vec<(Vec<u8>, Vec<u8>)> = smalls
-                        .iter()
-                        .map(|f| (f.clone(), b"vs".to_vec()))
-                        .collect();
+                    assert_eq!((pb.3, pc.3, pd.3), (0, 1, 2), "child positions: b, c, d");
+                    let mut frozen: Vec<(Vec<u8>, Vec<u8>)> =
+                        smalls.iter().map(|f| (f.clone(), b"vs".to_vec())).collect();
                     frozen.push((b"probe".to_vec(), b"p".to_vec()));
                     frozen.push((b.clone(), bigval(0xF1, 300 * 1024)));
                     frozen.push((c.clone(), bigval(0xF2, 300 * 1024)));
