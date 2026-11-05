@@ -3667,6 +3667,17 @@ mod tests {
             assert_eq!(before.0, (0, b0pos.1), "partial must sit on slot 0");
             assert_eq!((before.1, before.2), (b0pos.2, b0pos.3));
             assert_eq!(before.3, super::PARTIAL_STEP_MAX);
+            // MEDIUM-2: the sibling chain must genuinely hold an entry at the
+            // partial's `(depth, pos)`. Without this precondition a guard-
+            // removed sibling touch could walk past the end of slot 1 without
+            // completing the foreign partial, and the RED would silently pass
+            // when the hash layout moves `b1` to another position.
+            let sib = test_entry_pos(ht, &b1).unwrap();
+            assert_eq!(
+                (sib.1, sib.2, sib.3),
+                (1, before.1, before.2),
+                "sibling chain must hold an entry at the partial's (depth, pos)"
+            );
             // Sibling touch: replace the small entry on slot 1. Slot 1 is
             // captured (its huge entry copied whole — accepted L1 stall) and
             // the slot-0 partial is untouched.
