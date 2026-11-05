@@ -9,6 +9,10 @@ step() { echo; echo "=== $* ==="; }
 step "quicklist unshare/release sites (ADR-0008 CI grep)"
 scripts/check_quicklist_sites.sh --selftest
 scripts/check_quicklist_sites.sh
+step "workflows are valid YAML"
+for f in .github/workflows/*.yml; do
+  python3 -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$f" || { echo "INVALID YAML: $f"; exit 1; }
+done
 step "cargo fmt --check"
 timeout 300 cargo fmt --all --check
 step "clippy (default)"
