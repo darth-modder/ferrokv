@@ -1120,6 +1120,8 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
                     n: 1,
                     _c: part._c,
                 });
+                #[cfg(test)]
+                tests::test_touch_pending_at_completion(st.pending.len());
                 resume = None;
                 continue;
             }
@@ -3382,6 +3384,31 @@ mod tests {
         TOUCH_COPY_BYTES.with(|c| c.get())
     }
 
+    // R1 probe: `pending.len()` at the moment a same-slot touch completes a
+    // partial. The completed buffer must be pushed whole (no second copy),
+    // so this stays at the pre-touch value; the old pending-extend shape
+    // jumps by the entry length.
+    #[cfg(test)]
+    thread_local! {
+        static TOUCH_PENDING_AT_COMPLETION: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_touch_pending_at_completion(n: usize) {
+        TOUCH_PENDING_AT_COMPLETION.with(|c| c.set(Some(n)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_touch_pending_reset() {
+        TOUCH_PENDING_AT_COMPLETION.with(|c| c.set(None));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_touch_pending() -> Option<usize> {
+        TOUCH_PENDING_AT_COMPLETION.with(|c| c.get())
+    }
+
     // M4 probe: per-`advance_partial` counters. `steps` counts copy steps,
     // `total` sums their copied bytes, `max` is the largest single step.
     #[cfg(test)]
@@ -3886,6 +3913,7 @@ mod tests {
             let off = part.3;
             assert_eq!(off, super::PARTIAL_STEP_MAX);
             let run_before = inbox.run_bytes();
+            test_touch_pending_reset();
             let items_charge_before: usize =
                 test_inbox_items(&inbox).iter().map(|(_, _, c)| *c).sum();
             assert_eq!(
@@ -3909,6 +3937,11 @@ mod tests {
             let (total, n, charge) = huge[0];
             assert_eq!(n, 1);
             assert_eq!(charge, total, "the item carries exactly one charge");
+            assert_eq!(
+                test_touch_pending(),
+                Some(0),
+                "the completed partial must not be copied into pending"
+            );
             assert_eq!(
                 test_touch_copy_bytes(),
                 total - off,
