@@ -3197,7 +3197,6 @@ mod tests {
                 .map(|st| st.cursor)
         })
     }
-
     /// Attach geometry of block `pos`: `(start, n)` (MEDIUM-2 test hook).
     #[cfg(test)]
     pub(crate) fn test_block_span(ht: *mut Hashtable, pos: usize) -> Option<(usize, usize)> {
@@ -3208,6 +3207,13 @@ mod tests {
                     .and_then(|b| b.as_ref().map(|blk| (blk.start, blk.n)))
             })
         })
+    }
+
+    /// Whether the cold-path MARKED map still lists `ht` (proptest hook:
+    /// seal/abort/release must remove the entry).
+    #[cfg(test)]
+    pub(crate) fn test_marked_contains(ht: *mut Hashtable) -> bool {
+        super::MARKED.lock().unwrap().contains_key(&(ht as usize))
     }
 
     /// Open partial: `(slot, depth, pos, off, charged bytes)` (1c test hook).
@@ -4559,21 +4565,77 @@ mod tests {
 
     #[derive(Debug, Clone)]
     enum Op {
-        Set { f: Vec<u8>, v: Vec<u8>, e: Mstime },
-        Del { f: Vec<u8> },
-        Expire { f: Vec<u8>, e: Mstime },
-        Pop { f: Vec<u8> },
+        Set { f: Vec<u8>, v: Vec<u8>, e: Mstime, second: bool },
+        Del { f: Vec<u8>, second: bool },
+        Expire { f: Vec<u8>, e: Mstime, second: bool },
+        Pop { f: Vec<u8>, second: bool },
         Pump,
+        /// Pump with an already-passed deadline (§9.3, 1c): partials stay
+        /// open across tiny-budget pumps and are interrupted by later ops.
+        PumpTiny,
+        /// MEDIUM-3: delete a scan run (first `n` keys in model order).
+        ScanDelete { n: usize },
+        /// MEDIUM-3: delete a strided bulk sample (up to `n` keys).
+        BulkDelete { n: usize },
+        /// MEDIUM-3: insert `n` fresh fields (may expand/rehash mid-clone).
+        Overfill { base: u64, n: usize },
+        /// MEDIUM-3: attach a second table to the same run (once; later
+        /// occurrences are no-ops, and none fire after an abort).
+        AttachSecond,
+        /// MEDIUM-3: abort the run (materialised at most once per case).
+        AbortRun,
+        /// MEDIUM-3: release the second table while marked (no-op when none).
+        ReleaseSecond,
     }
 
     fn arb_field() -> impl Strategy<Value = Vec<u8>> {
         prop::collection::vec(b'a'..=b'f', 1..6)
     }
 
+    /// Small values (no partial).
+    fn arb_small_value() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(any::<u8>(), 0..128)
+    }
+
+    /// 1c large values: 64 KiB to 1 MiB at ~1% weight. Every one opens a
+    /// partial on first copy (§2.4).
+    fn arb_large_value() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(any::<u8>(), 65536..1048577)
+    }
+
+    /// Large-value weight in per-mille (Miri profile: 0). Read per case so
+    /// the PC 500-op Miri run can lower it through the environment.
+    fn large_per_mille() -> u32 {
+        std::env::var("VIEW_PROPTEST_LARGE_PER_MILLE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10)
+            .min(1000)
+    }
+
     fn arb_value() -> impl Strategy<Value = Vec<u8>> {
+        let pm = large_per_mille();
+        if pm == 0 {
+            prop_oneof![1000 => arb_small_value()].boxed()
+        } else if pm >= 1000 {
+            prop_oneof![1000 => arb_large_value()].boxed()
+        } else {
+            prop_oneof![(1000 - pm) => arb_small_value(), pm => arb_large_value()].boxed()
+        }
+    }
+
+    /// MEDIUM-3 bulk-shape generator: typical small storms, bulk-tiny storms
+    /// (200-500 small fields), and huge-heavy shapes (1-3 large fields plus
+    /// a few smalls, so partials are near-guaranteed).
+    fn arb_init() -> impl Strategy<Value = Vec<(Vec<u8>, Vec<u8>, Mstime)>> {
         prop_oneof![
-            99 => prop::collection::vec(any::<u8>(), 0..128),
-            1 => prop::collection::vec(any::<u8>(), 65536..65700),
+            6 => prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 0..40),
+            2 => prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 200..500),
+            1 => (
+                prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 0..10),
+                prop::collection::vec((arb_field(), arb_large_value(), arb_expiry()), 1..4),
+            )
+                .prop_map(|(a, b)| [a, b].concat()),
         ]
     }
 
@@ -4583,11 +4645,19 @@ mod tests {
 
     fn arb_op() -> impl Strategy<Value = Op> {
         prop_oneof![
-            5 => (arb_field(), arb_value(), arb_expiry()).prop_map(|(f, v, e)| Op::Set { f, v, e }),
-            2 => arb_field().prop_map(|f| Op::Del { f }),
-            1 => (arb_field(), arb_expiry()).prop_map(|(f, e)| Op::Expire { f, e }),
-            1 => arb_field().prop_map(|f| Op::Pop { f }),
-            3 => Just(Op::Pump),
+            4 => (arb_field(), arb_value(), arb_expiry(), any::<bool>())
+                .prop_map(|(f, v, e, second)| Op::Set { f, v, e, second }),
+            2 => (arb_field(), any::<bool>()).prop_map(|(f, second)| Op::Del { f, second }),
+            1 => (arb_field(), arb_expiry(), any::<bool>())
+                .prop_map(|(f, e, second)| Op::Expire { f, e, second }),
+            1 => (arb_field(), any::<bool>()).prop_map(|(f, second)| Op::Pop { f, second }),
+            2 => Just(Op::Pump),
+            2 => Just(Op::PumpTiny),
+            1 => (1..8usize).prop_map(|n| Op::ScanDelete { n }),
+            1 => (1..8usize).prop_map(|n| Op::BulkDelete { n }),
+            1 => (any::<u64>(), 20..150usize).prop_map(|(base, n)| Op::Overfill { base, n }),
+            1 => Just(Op::AttachSecond),
+            1 => Just(Op::ReleaseSecond),
         ]
     }
 
@@ -4613,21 +4683,40 @@ mod tests {
             .unwrap_or(300)
     }
 
+    /// Second clone of the same run (MEDIUM-3 AttachSecond/ReleaseSecond).
+    struct Second<'t> {
+        ht: *mut Hashtable,
+        tm: TableMut<'t>,
+        model: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, Mstime)>,
+        inbox: Arc<super::CloneInbox>,
+        frozen: Vec<(Vec<u8>, Vec<u8>, Mstime)>,
+        live: bool,
+    }
+
     proptest! {
         #![proptest_config(proptest_config())]
         /// Every attach-time entry is emitted exactly once, as its pre-image;
-        /// the live table equals the post-image model; all counters return.
+        /// the live tables equal the post-image models; all counters return.
+        /// MEDIUM-3 + 1c: scan/bulk deletes, overfill, a second attach, abort
+        /// and release, bulk shapes, 64 KiB-1 MiB fields and tiny-budget
+        /// pumps. The abort fires at most once per case (materialised below).
         #[test]
         fn proptest_exactly_once(
-            init in prop::collection::vec((arb_field(), arb_value(), arb_expiry()), 0..40),
-            ops in prop::collection::vec(arb_op(), 0..proptest_max_ops()),
+            init in arb_init(),
+            mut ops in prop::collection::vec(arb_op(), 0..proptest_max_ops()),
+            abort_at in prop_oneof![3 => Just(None), 1 => (0..512usize).prop_map(Some)],
             policy_avoid in any::<bool>(),
         ) {
             unsafe {
                 use super::super::{ResizePolicy, hashtable_set_resize_policy};
                 hashtable_set_resize_policy(if policy_avoid { ResizePolicy::Avoid } else { ResizePolicy::Allow });
+                if let Some(i) = abort_at {
+                    ops.insert(i.min(ops.len()), Op::AbortRun);
+                }
+                let run = next_run_id();
                 let mut ty = h_type();
                 let ht = hashtable_create(&mut ty as *mut HashtableType);
+                let mut ty2 = h_type();
                 let mut model: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, Mstime)> =
                     std::collections::BTreeMap::new();
                 {
@@ -4642,51 +4731,162 @@ mod tests {
                     .iter()
                     .map(|(f, (v, e))| (f.clone(), v.clone(), *e))
                     .collect();
-                let inbox = attach_ht(ht, true);
+                let inbox = attach(ht, run, head(model.len(), true));
                 prop_assert_eq!(inbox.head().len, frozen.len());
-                {
-                    let mut tm = TableMut::__mint(ht);
-                    for op in &ops {
-                        match op {
-                            Op::Set { f, v, e } => {
+                let mut tm = TableMut::__mint(ht);
+                let mut second: Option<Second> = None;
+                let mut aborted = false;
+                let second_live = |second: &Option<Second>| {
+                    second.as_ref().is_some_and(|s| s.live)
+                };
+                for op in &ops {
+                    match op {
+                        Op::Set { f, v, e, second: s2 } => {
+                            if *s2 && second_live(&second) {
+                                let s = second.as_mut().unwrap();
+                                h_set(&mut s.tm, f, v, *e);
+                                s.model.insert(f.clone(), (v.clone(), *e));
+                            } else {
                                 h_set(&mut tm, f, v, *e);
                                 model.insert(f.clone(), (v.clone(), *e));
                             }
-                            Op::Del { f } => {
-                                if h_del(&mut tm, f) {
-                                    model.remove(f);
+                        }
+                        Op::Del { f, second: s2 } => {
+                            if *s2 && second_live(&second) {
+                                let s = second.as_mut().unwrap();
+                                if h_del(&mut s.tm, f) {
+                                    s.model.remove(f);
                                 }
+                            } else if h_del(&mut tm, f) {
+                                model.remove(f);
                             }
-                            Op::Expire { f, e } => {
-                                if h_set_expire(&mut tm, f, *e)
-                                    && let Some(slot) = model.get_mut(f)
+                        }
+                        Op::Expire { f, e, second: s2 } => {
+                            if *s2 && second_live(&second) {
+                                let s = second.as_mut().unwrap();
+                                if h_set_expire(&mut s.tm, f, *e)
+                                    && let Some(slot) = s.model.get_mut(f)
                                 {
                                     slot.1 = *e;
                                 }
+                            } else if h_set_expire(&mut tm, f, *e)
+                                && let Some(slot) = model.get_mut(f)
+                            {
+                                slot.1 = *e;
                             }
-                            Op::Pop { f } => {
-                                if h_pop(&mut tm, f) {
-                                    model.remove(f);
+                        }
+                        Op::Pop { f, second: s2 } => {
+                            if *s2 && second_live(&second) {
+                                let s = second.as_mut().unwrap();
+                                if h_pop(&mut s.tm, f) {
+                                    s.model.remove(f);
+                                }
+                            } else if h_pop(&mut tm, f) {
+                                model.remove(f);
+                            }
+                        }
+                        Op::Pump => {
+                            pump(Instant::now() + Duration::from_millis(5));
+                        }
+                        Op::PumpTiny => {
+                            pump(Instant::now());
+                        }
+                        Op::ScanDelete { n } => {
+                            let victims: Vec<Vec<u8>> =
+                                model.keys().take(*n).cloned().collect();
+                            for f in victims {
+                                if h_del(&mut tm, &f) {
+                                    model.remove(&f);
                                 }
                             }
-                            Op::Pump => {
-                                pump(Instant::now() + Duration::from_millis(5));
+                        }
+                        Op::BulkDelete { n } => {
+                            let victims: Vec<Vec<u8>> =
+                                model.keys().step_by(2).take(*n).cloned().collect();
+                            for f in victims {
+                                if h_del(&mut tm, &f) {
+                                    model.remove(&f);
+                                }
+                            }
+                        }
+                        Op::Overfill { base, n } => {
+                            for i in 0..*n {
+                                let f = format!("ov-{base:016x}-{i:03}").into_bytes();
+                                h_set(&mut tm, &f, b"v", EXPIRY_NONE);
+                                model.insert(f, (b"v".to_vec(), EXPIRY_NONE));
+                            }
+                        }
+                        Op::AttachSecond => {
+                            if aborted || second.is_some() {
+                                continue;
+                            }
+                            let ht2 =
+                                hashtable_create(&mut ty2 as *mut HashtableType);
+                            let mut m2 = std::collections::BTreeMap::new();
+                            {
+                                let mut t = TableMut::__mint(ht2);
+                                for i in 0..20 {
+                                    let f = format!("s2-{i:02}").into_bytes();
+                                    h_set(&mut t, &f, b"w", EXPIRY_NONE);
+                                    m2.insert(f, (b"w".to_vec(), EXPIRY_NONE));
+                                }
+                            }
+                            let frozen2: Vec<(Vec<u8>, Vec<u8>, Mstime)> = m2
+                                .iter()
+                                .map(|(f, (v, e))| (f.clone(), v.clone(), *e))
+                                .collect();
+                            let inbox2 = attach(ht2, run, head(m2.len(), true));
+                            prop_assert_eq!(inbox2.head().len, frozen2.len());
+                            second = Some(Second {
+                                ht: ht2,
+                                tm: TableMut::__mint(ht2),
+                                model: m2,
+                                inbox: inbox2,
+                                frozen: frozen2,
+                                live: true,
+                            });
+                        }
+                        Op::AbortRun => {
+                            if !aborted {
+                                aborted = true;
+                                abort_run(run);
+                            }
+                        }
+                        Op::ReleaseSecond => {
+                            if let Some(s) = second.as_mut() {
+                                if s.live {
+                                    // Marked release while the clone is open
+                                    // (§3.1(4)): aborts the clone, then the
+                                    // table frees normally.
+                                    s.live = false;
+                                    hashtable_release(s.ht);
+                                }
                             }
                         }
                     }
                 }
+                // The witness mints hold no live handles across the drain
+                // (every op's handles drop inside the op).
+                drop(tm);
                 pump_until_drained();
                 prop_assert_eq!(open_count(), 0);
-                // 1. The record equals the frozen pre-image (order-free).
-                let mut got = drain_hash(&inbox);
-                got.sort();
-                let mut want: Vec<(Vec<u8>, Vec<u8>, Option<Mstime>)> = frozen
-                    .iter()
-                    .map(|(f, v, e)| (f.clone(), v.clone(), Some(*e)))
-                    .collect();
-                want.sort();
-                prop_assert_eq!(got, want);
-                // 2. The live table equals the post-image model.
+                // 1. Records equal the frozen pre-images (order-free). A
+                // sealed inbox always holds the complete record — even when
+                // the run aborted afterwards (the clone sealed first). An
+                // aborted-while-open inbox is dead instead.
+                if inbox.is_sealed() {
+                    let mut got = drain_hash(&inbox);
+                    got.sort();
+                    let mut want: Vec<(Vec<u8>, Vec<u8>, Option<Mstime>)> = frozen
+                        .iter()
+                        .map(|(f, v, e)| (f.clone(), v.clone(), Some(*e)))
+                        .collect();
+                    want.sort();
+                    prop_assert_eq!(got, want);
+                } else {
+                    prop_assert!(inbox.is_aborted());
+                }
+                // 2. The live tables equal the post-image models.
                 prop_assert_eq!(hashtable_size(ht), model.len());
                 for (f, (v, e)) in &model {
                     let k = tmp_key(f);
@@ -4696,10 +4896,77 @@ mod tests {
                     prop_assert_eq!(&entry::entry_get_value_bytes(entry).to_vec(), v);
                     prop_assert_eq!(entry::entry_get_expiry(entry), *e);
                 }
-                // 3. All clone charges are discharged.
+                if let Some(s) = second.as_ref() {
+                    if s.live {
+                        if s.inbox.is_sealed() {
+                            let mut got2 = drain_hash(&s.inbox);
+                            got2.sort();
+                            let mut want2: Vec<(Vec<u8>, Vec<u8>, Option<Mstime>)> =
+                                s.frozen
+                                    .iter()
+                                    .map(|(f, v, e)| (f.clone(), v.clone(), Some(*e)))
+                                    .collect();
+                            want2.sort();
+                            prop_assert_eq!(got2, want2);
+                        } else {
+                            prop_assert!(s.inbox.is_aborted());
+                        }
+                        prop_assert_eq!(hashtable_size(s.ht), s.model.len());
+                        for (f, (v, e)) in &s.model {
+                            let k = tmp_key(f);
+                            let mut found: *const c_void = std::ptr::null();
+                            prop_assert!(hashtable_find(
+                                s.ht,
+                                k.0 as *const c_void,
+                                Some(&mut found)
+                            ));
+                            let entry = found as *const Entry;
+                            prop_assert_eq!(&entry::entry_get_value_bytes(entry).to_vec(), v);
+                            prop_assert_eq!(entry::entry_get_expiry(entry), *e);
+                        }
+                    } else {
+                        // Released mid-case: the inbox is sealed (released
+                        // after a pump sealed it) or aborted (released while
+                        // open). A sealed release still holds the complete
+                        // record.
+                        prop_assert!(s.inbox.is_sealed() || s.inbox.is_aborted());
+                        if s.inbox.is_sealed() {
+                            let mut got2 = drain_hash(&s.inbox);
+                            got2.sort();
+                            let mut want2: Vec<(Vec<u8>, Vec<u8>, Option<Mstime>)> =
+                                s.frozen
+                                    .iter()
+                                    .map(|(f, v, e)| (f.clone(), v.clone(), Some(*e)))
+                                    .collect();
+                            want2.sort();
+                            prop_assert_eq!(got2, want2);
+                        }
+                    }
+                }
+                // 3. All clone charges are discharged (per-run counters hit
+                // 0, which is exactly the alloc-acct SnapshotBuffer balance
+                // for this run: every Charge discharges both together).
+                // Queued items are discarded first (2a `discard_queued`
+                // shape), so aborted inboxes reach 0 too.
+                while inbox.pop().is_some() {}
                 prop_assert_eq!(inbox.run_bytes(), 0);
+                if let Some(s) = second.as_ref() {
+                    while s.inbox.pop().is_some() {}
+                    prop_assert_eq!(s.inbox.run_bytes(), 0);
+                }
+                // The registry and the cold-path MARKED map hold none of
+                // this case's tables.
+                prop_assert!(!test_marked_contains(ht));
+                if let Some(s) = second.as_ref() {
+                    prop_assert!(!test_marked_contains(s.ht));
+                }
                 hashtable_set_resize_policy(ResizePolicy::Allow);
                 hashtable_release(ht);
+                if let Some(s) = second.as_ref() {
+                    if s.live {
+                        hashtable_release(s.ht);
+                    }
+                }
                 prop_assert_eq!(open_count(), 0);
             }
         }
