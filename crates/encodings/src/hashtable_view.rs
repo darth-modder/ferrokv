@@ -3641,15 +3641,13 @@ mod tests {
             let mut ty = h_type();
             hashtable_set_resize_policy(ResizePolicy::Allow);
             let ht = hashtable_create(&mut ty as *mut HashtableType);
-            raw_h_set(ht, b"probe", b"p");
-            // The probe block may hold a single root; grow to four and
-            // settle so slots 0 and 1 both exist as one block.
-            if table_n(ht) < 2 {
-                assert!(hashtable_expand(ht, 16), "explicit expand must start");
-                hashtable_set_resize_policy(ResizePolicy::Avoid);
-                settle_rehash_h(ht);
-                hashtable_set_resize_policy(ResizePolicy::Allow);
-            }
+            // Allocate a multi-root block directly (no probe entry): an empty
+            // table expands and completes at once, so slots 0 and 1 exist as
+            // one block and slot 0's first entry can be the huge.
+            assert!(hashtable_expand(ht, 16), "explicit expand must start");
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
             assert!(table_n(ht) >= 2);
             assert!(!is_rehashing(ht));
             // Slot 0: huge + small; slot 1: huge + small. The huge is first
@@ -3665,14 +3663,13 @@ mod tests {
             raw_h_set(ht, &b1, &bigval(0xC1, 300 * 1024));
             raw_h_set(ht, &a1, b"v1");
             let frozen = vec![
-                (b"probe".to_vec(), b"p".to_vec()),
                 (a0.clone(), b"v0".to_vec()),
                 (b0.clone(), bigval(0xC0, 300 * 1024)),
                 (a1.clone(), b"v1".to_vec()),
                 (b1.clone(), bigval(0xC1, 300 * 1024)),
             ];
             let inbox = attach_ht(ht, false);
-            // One pump opens the partial on slot 0 (`a0` copied, `b0` begun).
+            // One pump opens the partial on slot 0 (`b0` begun, `a0` next).
             pump(Instant::now() + Duration::from_millis(50));
             let b0pos = test_entry_pos(ht, &b0).unwrap();
             assert_eq!(b0pos.2, 0, "single-bucket chain");
