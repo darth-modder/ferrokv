@@ -3871,8 +3871,11 @@ mod tests {
             hashtable_set_resize_policy(ResizePolicy::Allow);
             let ht = hashtable_create(&mut ty as *mut HashtableType);
             // Fill to a large B0, settle, then plant the huge entry on the
-            // last root (read after the settle fixes the geometry).
-            for v in 0..4000u64 {
+            // last root (read after the settle fixes the geometry). Under
+            // Miri the walk is ~50x slower, so keep enough roots to stay
+            // high-index while fitting one 30 s pump head budget.
+            let smalls: u64 = if cfg!(miri) { 512 } else { 4000 };
+            for v in 0..smalls {
                 let f = format!("f{v:05}");
                 raw_h_set(ht, f.as_bytes(), b"v");
             }
@@ -3880,10 +3883,11 @@ mod tests {
             settle_rehash_h(ht);
             assert!(!is_rehashing(ht));
             let n0 = table_n(ht);
-            assert!(n0 >= 1024, "need a large settled B0 (got {n0})");
+            let min_n0 = if cfg!(miri) { 64 } else { 1024 };
+            assert!(n0 >= min_n0, "need a large settled B0 (got {n0})");
             let huge = field_for_root(ht, n0 - 1, "sib-rehash-h");
             raw_h_set(ht, &huge, &bigval(0xF0, 300 * 1024));
-            let mut frozen: Vec<(Vec<u8>, Vec<u8>)> = (0..4000u64)
+            let mut frozen: Vec<(Vec<u8>, Vec<u8>)> = (0..smalls)
                 .map(|v| (format!("f{v:05}").into_bytes(), b"v".to_vec()))
                 .collect();
             frozen.push((huge.clone(), bigval(0xF0, 300 * 1024)));
@@ -3940,8 +3944,8 @@ mod tests {
             // Live post-image: everything present, huge intact.
             assert_eq!(
                 hashtable_size(ht),
-                4001 + 30,
-                "4000 smalls + huge + 30 stepped inserts"
+                smalls as usize + 1 + 30,
+                "smalls + huge + 30 stepped inserts"
             );
             let k = tmp_key(&huge);
             let mut found: *const c_void = std::ptr::null();
