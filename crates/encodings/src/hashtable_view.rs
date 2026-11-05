@@ -120,6 +120,16 @@ pub(crate) const PENDING_ITEM_MAX: usize = 64 * 1024;
 /// Inbox size at which the pump stops copying the head clone (CLONE_AHEAD).
 const CLONE_AHEAD: usize = 1024 * 1024;
 
+/// Entries with an item length at or above this start a partial (§2.4): they
+/// are copied in pieces instead of whole, so no single step blocks longer
+/// than the budget (G10).
+pub(crate) const PARTIAL_MIN_LEN: usize = 64 * 1024;
+
+/// Max bytes copied from one entry per copy step (§2.4, §6.3 liveness). A
+/// 16 MB field therefore advances at most this far per step, and per pump
+/// step (§6.3: the pump breaks after a step that advances a partial).
+pub(crate) const PARTIAL_STEP_MAX: usize = 256 * 1024;
+
 /// The frozen record head, captured at attach.
 #[derive(Clone, Copy, Debug)]
 pub struct CloneHead {
@@ -326,6 +336,10 @@ pub(crate) struct CloneState {
     blocks: [Option<AttachBlock>; 2],
     /// Next copy slot: (block position, root index).
     cursor: (usize, usize),
+    /// At most one open partial per clone (N1, §2.4): only the copy cursor
+    /// creates one, and the next copy step on this clone always advances it
+    /// first, so a second one cannot arise.
+    partial: Option<Partial>,
     pending: Vec<u8>,
     pending_n: u32,
     pending_c: Option<Charge>,
@@ -346,12 +360,32 @@ pub(crate) struct CloneState {
 // property even if the fields are ever reorganised.
 static_assertions::assert_not_impl_any!(CloneState: Send);
 
+/// A half-copied entry (§2.4). Entries in walk order before
+/// `(depth, pos)` are already items; `buf[..off]` holds the copied prefix of
+/// the current entry. `buf` is preallocated to `snapshot_item_len`, charged
+/// through `Charge`, and private: only `touch` and `copy_step` read it, and
+/// only on this clone (N1), so no other path can observe a torn entry.
+pub(crate) struct Partial {
+    /// Attach slot: (block position, root index).
+    slot: (usize, usize),
+    /// Walk coordinates of the entry: bucket depth in the child chain and
+    /// position inside the bucket. Walk order is depth-major, ascending
+    /// positions — the same order the copy cursor walks.
+    depth: usize,
+    pos: usize,
+    /// Bytes already in `buf`.
+    off: usize,
+    buf: Vec<u8>,
+    _c: Charge,
+}
+
 impl CloneState {
-    /// Seal predicate (§2.3, 1b subset): O(1) via the `remaining` budget (M5).
-    /// Every non-retired attach slot is captured exactly when it reaches 0.
-    /// No partials and no steals exist in 1b.
+    /// Seal predicate (§2.3): O(1) via the `remaining` budget (M5). Every
+    /// non-retired attach slot is captured exactly when it reaches 0, and no
+    /// partial is open. `remaining` never reaches 0 while a partial is open:
+    /// the partial's slot is still uncaptured, so it still counts.
     fn is_complete(&self) -> bool {
-        self.remaining == 0
+        self.remaining == 0 && self.partial.is_none()
     }
 
     /// Debug-only O(buckets) recount of the seal predicate (M5 cross-check).
@@ -794,6 +828,7 @@ pub(crate) unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> 
                     table: ht,
                     blocks,
                     cursor: (0, 0),
+                    partial: None,
                     pending: Vec::new(),
                     pending_n: 0,
                     pending_c: None,
@@ -880,61 +915,189 @@ unsafe fn touch_cold(ht: *mut Hashtable, table: usize, root: usize) {
             if st.blocks[blk_pos].as_ref().unwrap().bit(root) {
                 return;
             }
-            copy_slot(st, ht, blk_pos, root);
-            let run = st.clone_bytes.clone();
-            let newly = st.blocks[blk_pos]
-                .as_mut()
-                .unwrap()
-                .set_range(root, root + 1, &run);
-            st.remaining -= newly;
-            if st.pending.len() >= PENDING_ITEM_MAX {
-                st.flush_pending();
-            } else {
-                st.recharge_pending();
-            }
+            touch_slot(st, ht, blk_pos, root);
         });
     }
 }
 
-/// Copy every entry of slot `root` into `pending` (whole entries; 1b has no
-/// partials, so a huge entry is copied whole here).
-unsafe fn copy_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, root: usize) {
+/// Depth-major walk of one chain: `(depth, position, entry)`. The root
+/// bucket is depth 0; positions ascend within each bucket — the same order
+/// the copy cursor and the partial coordinates use. Read-only (`*const`).
+struct ChainWalk {
+    b: *const Bucket,
+    depth: usize,
+    pos: usize,
+}
+
+impl Iterator for ChainWalk {
+    type Item = (usize, usize, *mut c_void);
+    fn next(&mut self) -> Option<Self::Item> {
+        unsafe {
+            loop {
+                if self.b.is_null() {
+                    return None;
+                }
+                let npos = (*self.b).num_positions();
+                while self.pos < npos {
+                    let p = self.pos;
+                    self.pos += 1;
+                    if (*self.b).filled(p) {
+                        return Some((self.depth, p, (*self.b).entry(p)));
+                    }
+                }
+                self.b = (*self.b).child();
+                self.depth += 1;
+                self.pos = 0;
+            }
+        }
+    }
+}
+
+/// The live entry at `(depth, pos)` of slot `root` (`None` when the walk ends
+/// first). The chain is unchanged while its bit is 0 (I1), so a partial's
+/// coordinates always resolve.
+unsafe fn walk_to(
+    base: *const Bucket,
+    root: usize,
+    depth: usize,
+    pos: usize,
+) -> Option<*mut c_void> {
     unsafe {
-        let blk = st.blocks[blk_pos].as_ref().unwrap();
-        debug_assert!(!blk.retired && root >= blk.start && root < blk.n);
-        let table = if (*ht).view_table_base(0) == blk.base {
-            0
-        } else {
-            // D6/N9: under Miri the assert is compiled out so a guard-removed
-            // build reaches the freed read below (heap-use-after-free)
-            // instead of tripping here first; native debug builds keep the
-            // early stale-base assert.
-            #[cfg(not(miri))]
-            debug_assert!((*ht).view_table_base(1) == blk.base);
-            1
+        let walk = ChainWalk {
+            b: base.add(root),
+            depth: 0,
+            pos: 0,
+        };
+        for (d, p, e) in walk {
+            if (d, p) == (depth, pos) {
+                return Some(e);
+            }
+            if (d, p) > (depth, pos) {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+impl CloneState {
+    /// Open a partial on `slot` at `(depth, pos)` for an entry of `total`
+    /// item bytes: preallocate `buf` to the full length and charge it
+    /// through `Charge` (§2.4). At most one partial is ever open (N1).
+    fn open_partial(&mut self, slot: (usize, usize), depth: usize, pos: usize, total: usize) {
+        debug_assert!(self.partial.is_none());
+        let mut buf = Vec::new();
+        buf.reserve_exact(total);
+        let c = Charge::new(total, &self.clone_bytes);
+        self.partial = Some(Partial {
+            slot,
+            depth,
+            pos,
+            off: 0,
+            buf,
+            _c: c,
+        });
+    }
+}
+
+/// Mark slot `(blk_pos, root)` captured: set its bit, fold it out of the
+/// `remaining` seal budget, and batch `pending` at `PENDING_ITEM_MAX` (M3).
+/// The cursor is the copy path's business and is advanced by the caller.
+fn capture_done(st: &mut CloneState, blk_pos: usize, root: usize) {
+    let run = st.clone_bytes.clone();
+    let newly = st.blocks[blk_pos]
+        .as_mut()
+        .unwrap()
+        .set_range(root, root + 1, &run);
+    st.remaining -= newly;
+    // The captured slot had no open partial (touch clears its own, the copy
+    // path only captures a fully walked slot), and an open partial's slot
+    // is still uncaptured — so `remaining` never reaches 0 here (§2.3).
+    debug_assert!(st.remaining > 0 || st.partial.is_none());
+    if st.pending.len() >= PENDING_ITEM_MAX {
+        st.flush_pending();
+    } else {
+        st.recharge_pending();
+    }
+}
+
+/// Capture slot `(blk_pos, root)` (§2.4, same-slot lemma step 4): copy every
+/// entry at or after the resume cursor into `pending`, completing the
+/// partial entry from `off` when the partial is on this slot. A partial on
+/// any other slot is neither read nor modified (N1, step 5). There is no
+/// steal in 1c: a Replace or Delete target at or after `from` is copied, not
+/// stolen (steal is 1e). Clears `partial` only when it is on this slot, then
+/// captures the slot.
+unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, root: usize) {
+    unsafe {
+        {
+            let blk = st.blocks[blk_pos].as_ref().unwrap();
+            debug_assert!(!blk.retired && root >= blk.start && root < blk.n);
+        }
+        let base = {
+            let blk = st.blocks[blk_pos].as_ref().unwrap();
+            if (*ht).view_table_base(0) == blk.base {
+                (*ht).view_table_base(0)
+            } else {
+                // D6/N9: under Miri the assert is compiled out so a
+                // guard-removed build reaches the freed read below
+                // (heap-use-after-free) instead of tripping here first;
+                // native debug builds keep the early stale-base assert.
+                #[cfg(not(miri))]
+                debug_assert!((*ht).view_table_base(1) == blk.base);
+                (*ht).view_table_base(1)
+            }
         };
         let (item_len, copy_range) = (*ht).view_snapshot_fns();
         let item_len = item_len.unwrap();
         let copy_range = copy_range.unwrap();
         let wx = st.inbox.head.with_expiry;
-        let mut b: *const Bucket = (*ht).view_table_base(table).add(root);
-        while !b.is_null() {
-            let npos = (*b).num_positions();
-            for pos in 0..npos {
-                if (*b).filled(pos) {
-                    let e = (*b).entry(pos);
-                    // Single length call (H1): reserve, stream the borrowed
-                    // slices straight into `pending`, assert byte-exactness.
-                    let want = item_len(e, wx);
-                    st.pending.reserve(want);
-                    let before = st.pending.len();
-                    copy_range(e, wx, 0, usize::MAX, &mut st.pending);
-                    debug_assert_eq!(st.pending.len() - before, want);
-                    st.pending_n += 1;
+        // `from` is the partial cursor iff the partial is on this slot;
+        // otherwise the chain start (N1).
+        let from = st
+            .partial
+            .as_ref()
+            .filter(|p| p.slot == (blk_pos, root))
+            .map(|p| (p.depth, p.pos, p.off));
+        let mut resume = from;
+        let walk = ChainWalk {
+            b: base.add(root),
+            depth: 0,
+            pos: 0,
+        };
+        for (d, p, e) in walk {
+            if let Some((fd, fp, off)) = resume {
+                if (d, p) < (fd, fp) {
+                    continue;
                 }
+                // Coordinates are stable while the bit is 0 (I1): the first
+                // entry at or after `from` IS the partial entry.
+                debug_assert_eq!((d, p), (fd, fp));
+                let part = st.partial.as_mut().unwrap();
+                let total = item_len(e, wx);
+                let before = part.buf.len();
+                copy_range(e, wx, off, usize::MAX, &mut part.buf);
+                part.off += part.buf.len() - before;
+                debug_assert_eq!(part.off, total, "touch completes the partial entry");
+                debug_assert_eq!(part.buf.len(), total);
+                // Move the completed item into `pending`; the partial (and
+                // its charge) drops. `pending` is recharged below.
+                let part = st.partial.take().unwrap();
+                st.pending.extend_from_slice(&part.buf);
+                st.pending_n += 1;
+                resume = None;
+                continue;
             }
-            b = (*b).child();
+            let want = item_len(e, wx);
+            st.pending.reserve(want);
+            let before = st.pending.len();
+            copy_range(e, wx, 0, usize::MAX, &mut st.pending);
+            debug_assert_eq!(st.pending.len() - before, want);
+            st.pending_n += 1;
         }
+        // `partial` is `None` here exactly when it was on this slot (N1).
+        debug_assert!(st.partial.as_ref().is_none_or(|p| p.slot != (blk_pos, root)));
+        capture_done(st, blk_pos, root);
     }
 }
 
@@ -955,8 +1118,8 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
         let head_deadline = t0 + head_budget;
         if let Some(head_key) = reg.open.first().copied() {
             loop {
-                let done = match reg.by_table.get_mut(&head_key) {
-                    None => true,
+                let out = match reg.by_table.get_mut(&head_key) {
+                    None => CopyOut::Drained,
                     Some(st) => {
                         // Backpressure counts bytes about to be flushed too:
                         // `copy_step` batches below (M6), so queued alone
@@ -966,10 +1129,19 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
                         }
                         // SAFETY: head clone's table is live (owned by the
                         // keyspace entry while the clone is open).
-                        unsafe { !copy_step(st, head_deadline) }
+                        unsafe { copy_step(st, head_deadline) }
                     }
                 };
-                if done || Instant::now() >= head_deadline {
+                match out {
+                    // §6.3: a step that advanced a partial copied up to
+                    // 256 KiB from one entry, so the pump breaks after it
+                    // and no pump step exceeds the per-entry bound. A scan
+                    // yield means the deadline passed: same. Drained ends
+                    // the walk.
+                    CopyOut::Drained | CopyOut::Yielded | CopyOut::Advanced => break,
+                    CopyOut::SlotCopied => {}
+                }
+                if Instant::now() >= head_deadline {
                     break;
                 }
             }
@@ -1102,41 +1274,178 @@ fn find_next_slot(st: &mut CloneState, deadline: Instant) -> Option<(usize, usiz
     }
 }
 
-/// One head-clone copy step: copy the next uncaptured slot. Returns false
-/// when no uncaptured slot remains (the clone is then sealable, modulo the
-/// 1c partial). A deadline yield inside the scan also returns true: the
-/// cursor is parked and the pump retries with a fresh budget.
-unsafe fn copy_step(st: &mut CloneState, deadline: Instant) -> bool {
+/// One copy step's outcome (§2.4, §6.3): the pump breaks its head loop after
+/// anything but `SlotCopied`, so no pump step copies more than 256 KiB from
+/// one entry.
+enum CopyOut {
+    /// The clone has no open slot and no open partial: sealable.
+    Drained,
+    /// The scan hit the deadline: cursor parked, retry with a fresh budget.
+    Yielded,
+    /// A partial advanced (possibly completing: pushed as one item with the
+    /// walk continued from its position): the pump breaks after it.
+    Advanced,
+    /// One slot copied whole, no partial involved: the pump may continue.
+    SlotCopied,
+}
+
+/// Advance the open partial by at most `PARTIAL_STEP_MAX` bytes (§2.4, §6.3).
+/// When it completes, push it as one item (never merged into `pending`) and
+/// continue the walk from its position.
+unsafe fn advance_partial(st: &mut CloneState) -> CopyOut {
     unsafe {
         let ht = st.table;
+        let (blk_pos, root, depth, pos, off) = {
+            let p = st.partial.as_ref().unwrap();
+            (p.slot.0, p.slot.1, p.depth, p.pos, p.off)
+        };
+        {
+            let blk = st.blocks[blk_pos].as_ref().unwrap();
+            debug_assert!(!blk.retired && root >= blk.start && root < blk.n);
+        }
+        let (table, base) = {
+            let blk = st.blocks[blk_pos].as_ref().unwrap();
+            let table = if (*ht).view_table_base(0) == blk.base {
+                0
+            } else {
+                1
+            };
+            (table, (*ht).view_table_base(table))
+        };
+        let (item_len, copy_range) = (*ht).view_snapshot_fns();
+        let item_len = item_len.unwrap();
+        let copy_range = copy_range.unwrap();
+        let wx = st.inbox.head.with_expiry;
+        let e = walk_to(base, root, depth, pos)
+            .expect("partial coordinates must resolve: the chain is frozen while its bit is 0");
+        let total = item_len(e, wx);
+        debug_assert!(off < total);
+        let step = (total - off).min(PARTIAL_STEP_MAX);
+        let part = st.partial.as_mut().unwrap();
+        let before = part.buf.len();
+        copy_range(e, wx, off, step, &mut part.buf);
+        let wrote = part.buf.len() - before;
+        debug_assert_eq!(wrote, step, "snapshot_copy_range must fill the window");
+        part.off += wrote;
+        if part.off < total {
+            return CopyOut::Advanced;
+        }
+        debug_assert_eq!(part.buf.len(), total);
+        // Complete: push the partial as one item, then continue the walk
+        // from its position (§2.4).
+        let part = st.partial.take().unwrap();
+        st.inbox.push(Item::Bytes {
+            data: part.buf,
+            n: 1,
+            _c: part._c,
+        });
+        continue_after(st, ht, blk_pos, root, table, depth, pos);
+        CopyOut::Advanced
+    }
+}
+
+/// Copy the rest of slot `(blk_pos, root)` after `(depth, pos)`: whole
+/// entries land in `pending`; a huge entry opens a fresh partial and the
+/// step yields. When the walk ends, the slot is captured and the cursor
+/// advances past it.
+unsafe fn continue_after(
+    st: &mut CloneState,
+    ht: *mut Hashtable,
+    blk_pos: usize,
+    root: usize,
+    table: usize,
+    depth: usize,
+    pos: usize,
+) {
+    unsafe {
+        let (item_len, copy_range) = (*ht).view_snapshot_fns();
+        let item_len = item_len.unwrap();
+        let copy_range = copy_range.unwrap();
+        let wx = st.inbox.head.with_expiry;
+        let base = (*ht).view_table_base(table);
+        let walk = ChainWalk {
+            b: base.add(root),
+            depth: 0,
+            pos: 0,
+        };
+        for (d, p, e) in walk {
+            if (d, p) <= (depth, pos) {
+                continue;
+            }
+            let len = item_len(e, wx);
+            if len >= PARTIAL_MIN_LEN {
+                st.open_partial((blk_pos, root), d, p, len);
+                return;
+            }
+            st.pending.reserve(len);
+            let before = st.pending.len();
+            copy_range(e, wx, 0, usize::MAX, &mut st.pending);
+            debug_assert_eq!(st.pending.len() - before, len);
+            st.pending_n += 1;
+        }
+        capture_done(st, blk_pos, root);
+        st.cursor = (blk_pos, root + 1);
+    }
+}
+
+/// One head-clone copy step (§2.4): advance the partial first (N1), else copy
+/// the next 0-bit slot in walk order. An entry ≥ 64 KiB opens a partial and
+/// the step yields (its first ≤ 256 KiB still go out in this step); a
+/// completed partial is pushed as one item with the walk continued from its
+/// position.
+unsafe fn copy_step(st: &mut CloneState, deadline: Instant) -> CopyOut {
+    unsafe {
+        let ht = st.table;
+        if st.partial.is_some() {
+            return advance_partial(st);
+        }
         let Some((blk_pos, idx)) = find_next_slot(st, deadline) else {
             // Drained (cursor past the last block) or deadline yield
             // (cursor parked mid-scan): only the former is done.
-            return st.cursor.0 < 2;
+            return if st.cursor.0 < 2 {
+                CopyOut::Yielded
+            } else {
+                CopyOut::Drained
+            };
         };
         {
             let blk = st.blocks[blk_pos].as_ref().unwrap();
             debug_assert!(!blk.retired && idx >= blk.start && idx < blk.n);
         }
-        copy_slot(st, ht, blk_pos, idx);
-        let run = st.clone_bytes.clone();
-        let newly = st.blocks[blk_pos]
-            .as_mut()
-            .unwrap()
-            .set_range(idx, idx + 1, &run);
-        st.remaining -= newly;
-        st.cursor = (blk_pos, idx + 1);
-        // M6/N4: batch to PENDING_ITEM_MAX (§2.4); the pump moves `pending`
-        // once at pump end instead of one item per root. Below the flush
-        // threshold the copied bytes are recharged immediately (N4, like
-        // `touch`), so `clone_bytes`/`alloc_acct` never under-report a
-        // growing pump buffer.
-        if st.pending.len() >= PENDING_ITEM_MAX {
-            st.flush_pending();
-        } else {
-            st.recharge_pending();
+        let base = {
+            let blk = st.blocks[blk_pos].as_ref().unwrap();
+            if (*ht).view_table_base(0) == blk.base {
+                (*ht).view_table_base(0)
+            } else {
+                (*ht).view_table_base(1)
+            }
+        };
+        let (item_len, copy_range) = (*ht).view_snapshot_fns();
+        let item_len = item_len.unwrap();
+        let copy_range = copy_range.unwrap();
+        let wx = st.inbox.head.with_expiry;
+        let walk = ChainWalk {
+            b: base.add(idx),
+            depth: 0,
+            pos: 0,
+        };
+        for (d, p, e) in walk {
+            // Single length call (H1): reserve, stream the borrowed slices
+            // straight into `pending`, assert byte-exactness.
+            let len = item_len(e, wx);
+            if len >= PARTIAL_MIN_LEN {
+                st.open_partial((blk_pos, idx), d, p, len);
+                return advance_partial(st);
+            }
+            st.pending.reserve(len);
+            let before = st.pending.len();
+            copy_range(e, wx, 0, usize::MAX, &mut st.pending);
+            debug_assert_eq!(st.pending.len() - before, len);
+            st.pending_n += 1;
         }
-        true
+        capture_done(st, blk_pos, idx);
+        st.cursor = (blk_pos, idx + 1);
+        CopyOut::SlotCopied
     }
 }
 
@@ -1240,48 +1549,95 @@ pub(crate) fn abort_run(run: RunId) {
 /// `retire` never allocates the bitmap and drops any partial one: a
 /// `n−start`-bit charge with zero readers would sit until seal for nothing.
 /// The block's still-uncaptured slots leave the `remaining` seal budget.
+///
+/// M8: a partial on this block is a hard error (an empty block holds no
+/// entries, so this cannot happen). Debug builds assert; release builds call
+/// `abort_run` and fail with "retire with partial".
 pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
     unsafe {
         if !(*ht).view_is_marked() {
             return;
         }
-        // L4: `retire` runs only under `free_root_block` on an empty block;
-        // a non-empty retire would silently drop pre-image bytes, so this is
-        // a hard `assert!`, not a `debug_assert!`.
-        assert!((*ht).view_block_counts(t) == (0, 0));
         let base = (*ht).view_table_base(t);
-        with_registry(|reg| {
-            let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
-                return;
-            };
-            let Some(blk_pos) = st
-                .blocks
-                .iter()
-                .position(|b| matches!(b, Some(blk) if !blk.retired && blk.base == base))
-            else {
-                return;
-            };
-            let unset = {
-                let blk = st.blocks[blk_pos].as_ref().unwrap();
-                match &blk.bits {
-                    None => blk.n - blk.start,
-                    Some(bits) => {
-                        let mut n = 0;
-                        for i in 0..(blk.n - blk.start) {
-                            if bits[i / 64] & (1 << (i % 64)) == 0 {
-                                n += 1;
-                            }
-                        }
-                        n
-                    }
+        // Decided under one borrow, applied after it: the M8 abort must not
+        // run while the registry is borrowed (it borrows it too), and L5
+        // needs `try_with` (no panic during thread-local teardown).
+        enum RetireOp {
+            Skip,
+            Fold { blk_pos: usize, unset: usize },
+            #[cfg(not(debug_assertions))]
+            HardError(RunId),
+        }
+        let op = VIEWS
+            .try_with(|r| {
+                let reg = &mut r.borrow_mut();
+                let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
+                    return RetireOp::Skip;
+                };
+                let Some(blk_pos) = st.blocks.iter().position(|b| {
+                    matches!(b, Some(blk) if !blk.retired && blk.base == base)
+                }) else {
+                    return RetireOp::Skip;
+                };
+                // M8, before the emptiness assert (an open partial implies
+                // entries, so the emptiness assert would fire first and hide
+                // this path).
+                if st.partial.as_ref().is_some_and(|p| p.slot.0 == blk_pos) {
+                    debug_assert!(false, "retire with partial");
+                    #[cfg(not(debug_assertions))]
+                    return RetireOp::HardError(st.run);
                 }
-            };
-            st.remaining = st.remaining.saturating_sub(unset);
-            let blk = st.blocks[blk_pos].as_mut().unwrap();
-            blk.bits = None;
-            blk.bits_c = None;
-            blk.retired = true;
-        });
+                // L4: `retire` runs only under `free_root_block` on an empty
+                // block; a non-empty retire would silently drop pre-image
+                // bytes, so this is a hard `assert!`, not a `debug_assert!`.
+                assert!(
+                    (*ht).view_block_counts(t) == (0, 0),
+                    "retire on a non-empty block"
+                );
+                let unset = {
+                    let blk = st.blocks[blk_pos].as_ref().unwrap();
+                    match &blk.bits {
+                        None => blk.n - blk.start,
+                        Some(bits) => {
+                            let mut n = 0;
+                            for i in 0..(blk.n - blk.start) {
+                                if bits[i / 64] & (1 << (i % 64)) == 0 {
+                                    n += 1;
+                                }
+                            }
+                            n
+                        }
+                    }
+                };
+                RetireOp::Fold { blk_pos, unset }
+            })
+            .unwrap_or(RetireOp::Skip);
+        match op {
+            RetireOp::Skip => {}
+            #[cfg(not(debug_assertions))]
+            RetireOp::HardError(run) => {
+                abort_run(run);
+                panic!("retire with partial");
+            }
+            RetireOp::Fold { blk_pos, unset } => {
+                let _ = VIEWS.try_with(|r| {
+                    let reg = &mut r.borrow_mut();
+                    let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
+                        return;
+                    };
+                    let Some(blk) = st.blocks[blk_pos].as_mut() else {
+                        return;
+                    };
+                    if blk.retired {
+                        return;
+                    }
+                    st.remaining = st.remaining.saturating_sub(unset);
+                    blk.bits = None;
+                    blk.bits_c = None;
+                    blk.retired = true;
+                });
+            }
+        }
     }
 }
 
@@ -2854,6 +3210,19 @@ mod tests {
         })
     }
 
+    /// Open partial: `(slot, depth, pos, off, charged bytes)` (1c test hook).
+    /// `None` when no partial is open.
+    #[cfg(test)]
+    pub(crate) fn test_partial(ht: *mut Hashtable) -> Option<((usize, usize), usize, usize, usize, usize)> {
+        super::VIEWS.with(|r| {
+            r.borrow().by_table.get(&(ht as usize)).and_then(|st| {
+                st.partial.as_ref().map(|p| {
+                    (p.slot, p.depth, p.pos, p.off, p._c.bytes())
+                })
+            })
+        })
+    }
+
     /// `retire_without_bitmap`: retire sets the mark without allocating bits
     /// (M4) and folds the block out of the O(1) seal budget (M5). Guard: the
     /// `retired = true` assignment plus the `remaining` fold in `retire`.
@@ -3097,9 +3466,12 @@ mod tests {
             super::with_registry(|reg| {
                 let st = reg.by_table.get_mut(&(ht as usize)).unwrap();
                 for _ in 0..64 {
-                    let more = super::copy_step(
-                        st,
-                        std::time::Instant::now() + std::time::Duration::from_secs(60),
+                    let more = !matches!(
+                        super::copy_step(
+                            st,
+                            std::time::Instant::now() + std::time::Duration::from_secs(60),
+                        ),
+                        super::CopyOut::Drained
                     );
                     if st.test_pending_charged() > 0 {
                         charged = true;
