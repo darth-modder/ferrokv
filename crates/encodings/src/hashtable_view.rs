@@ -2511,6 +2511,64 @@ mod tests {
         }
     }
 
+    /// L-b pin: the shrink source mints per root AFTER the empty-visit loop.
+    /// Guard: `let _src = ChainMut::raw(...)` placed after the loop in
+    /// `rehash_step_shrink` (minting the actual moved root). Guard-removed
+    /// (mint moved back before the loop), the mint names an empty root, the
+    /// moved survivor is never captured, and the record loses it.
+    #[test]
+    fn red_shrink_mint_after_empty_loop() {
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            let (inbox, want) = attach_mid_shrink(ht);
+            assert_eq!(test_rehash_idx(ht), Some(0), "shrink paused at start");
+            // Step one insert at a time: each shrink step first finalizes
+            // consecutive empty roots, then moves one chain. A cursor jump
+            // greater than 1 proves the empty-visit loop ran before the move.
+            test_resume_rehash(ht);
+            let mut tm = TableMut::__mint(ht);
+            let mut saw_empty_skip = false;
+            let mut moved = false;
+            for i in 0..32u64 {
+                let before = test_rehash_idx(ht).unwrap();
+                let e = mk(300_000 + i);
+                match hashtable_find_position_for_insert(&mut tm, e, Intent::Probe) {
+                    Target::Vacant(pos) => {
+                        hashtable_insert_at_position(&mut tm, e, &pos);
+                    }
+                    _ => panic!("unexpected hit"),
+                }
+                match test_rehash_idx(ht) {
+                    None => break,
+                    Some(after) => {
+                        if after - before > 1 {
+                            saw_empty_skip = true;
+                        }
+                    }
+                }
+                if dest_has_survivor(ht, &want) {
+                    moved = true;
+                    if saw_empty_skip {
+                        break;
+                    }
+                }
+            }
+            assert!(saw_empty_skip, "shrink must skip an empty root");
+            assert!(moved, "shrink must move a survivor into tables[1]");
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash(ht);
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, want, "shrink-moved entries emitted exactly once");
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
     /// `midrehash_attach_seals_without_completion`: the seal predicate ranges
     /// over attach slots only, so a run seals even if the rehash never
     /// completes. Guard: the slot-ranged predicate (no rehash dependence).
@@ -3214,6 +3272,15 @@ mod tests {
     #[cfg(test)]
     pub(crate) fn test_marked_contains(ht: *mut Hashtable) -> bool {
         super::MARKED.lock().unwrap().contains_key(&(ht as usize))
+    }
+
+    /// Current shrink/expand cursor (`None` when not rehashing). L-b pin
+    /// hook: proves the empty-visit loop advanced past empty roots.
+    #[cfg(test)]
+    pub(crate) fn test_rehash_idx(ht: *mut Hashtable) -> Option<usize> {
+        unsafe {
+            super::super::is_rehashing(ht).then(|| (*ht).view_rehash_start())
+        }
     }
 
     /// Open partial: `(slot, depth, pos, off, charged bytes)` (1c test hook).
