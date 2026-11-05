@@ -74,6 +74,11 @@ jobs:
       - name: Workspace tests
         run: cargo nextest run --workspace --release
       - name: Workspace tests (snapshot-thread)
+        # Shared runners deschedule threads: the stall tests' tight wall-clock bound
+        # measures host load there, not product behaviour (the starved assertion still
+        # runs at full strictness). PC CI and developer machines set nothing.
+        env:
+          FERROKV_TEST_MAX_LIMIT_WAIT_US: "1000000"
         run: cargo nextest run --workspace --release --features snapshot-thread
 
   # Tcl regression gate (every test that passed at p0-7-complete must still pass) and the
