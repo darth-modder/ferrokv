@@ -4582,19 +4582,39 @@ mod tests {
                 for i in 0..15u64 {
                     assert!(hashtable_add(ht, mk(i)));
                 }
+                // Settle the growth expand first (writes only step under
+                // Avoid), so the rehash the deletes start is genuinely
+                // shrink-direction; otherwise `is_rehashing` below can fire
+                // on the tail of the expand and the table never shrinks.
+                hashtable_set_resize_policy(ResizePolicy::Avoid);
+                settle_rehash(ht);
+                hashtable_set_resize_policy(ResizePolicy::Allow);
                 // Shrink to a sparse 4-root source (keys 0, 1 survive, so at
                 // least two roots stay bit-unset), then attach mid-shrink.
                 let mut tm = TableMut::__mint(ht);
+                // Freeze the shrink at index 0 the moment it starts, as
+                // `attach_mid_shrink` does: otherwise the remaining deletes
+                // step it and it may complete before the attach, making the
+                // "mid-shrink" premise (and the `is_rehashing` assert) racy.
+                let mut paused = false;
                 for d in 2..15u64 {
                     let (_b, k) = key_of(d);
                     assert!(hashtable_delete(&mut tm, k));
                     drop(Box::from_raw(_b));
+                    if !paused && is_rehashing(ht) {
+                        test_pause_rehash(ht);
+                        paused = true;
+                    }
                 }
-                assert!(is_rehashing(ht), "shrink rehash must be in progress");
+                assert!(
+                    paused && is_rehashing(ht),
+                    "shrink rehash must be in progress"
+                );
                 let inbox = attach_ht(ht, false);
                 let freed = test_block_base(ht, 0).unwrap();
                 // Complete (moves 2 chains, retires the 256 B source block
                 // with most bits unset) and free it.
+                test_resume_rehash(ht);
                 hashtable_set_resize_policy(ResizePolicy::Avoid);
                 settle_rehash(ht);
                 assert!(test_has_retired(ht), "completion retires the block");
