@@ -17,6 +17,11 @@ step "ADR-0010 (c) step 1a guards (funnel seams, forge REDs, free/ptr/blocking)"
 # inventories. This is what makes the H1 funnel-boundary claim CI-enforced
 # rather than manual-only (round-3 review F1).
 timeout 1800 scripts/ci-1a.sh
+step "workflows are valid YAML"
+python3 -I -c "import yaml" || { echo "PyYAML missing: cannot validate workflow YAML"; exit 1; }
+for f in .github/workflows/*.yml; do
+  python3 -I -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$f" || { echo "INVALID YAML: $f"; exit 1; }
+done
 step "cargo fmt --check"
 timeout 300 cargo fmt --all --check
 step "clippy (default)"

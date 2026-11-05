@@ -45,6 +45,91 @@ enum Claimant {
     Executor,
 }
 
+/// How many storm rounds run while the reader is provably parked (see [`GatedSink`]).
+const GATED_STORM_ROUNDS: usize = 5;
+
+/// Deterministic storm gate (TEST ONLY): a [`SnapshotSink`] wrapper that holds the snapshot
+/// *reader* in `wait_output` through output-sink backpressure while the executor runs storm
+/// rounds, then releases it.
+///
+/// The gate is set before `spawn`, so the reader parks at its first `wait_output` (ahead of
+/// every serialisation) and `scan_done` stays false until the test releases it: every gated
+/// round provably overlaps a live scan, whatever the scheduler does. Only the two pressure
+/// probes (`backpressured`/`reader_backpressured`) consult the gate; every other method
+/// delegates to the real writer sink, so the dump, the digest and the slot accounting are
+/// unchanged. The executor never consults these probes on its write or read path (only the
+/// retire limit and the over-cap slot gate it), so the storm itself is never held back.
+struct GatedSink {
+    inner: Box<dyn SnapshotSink + Send>,
+    gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl SnapshotSink for GatedSink {
+    fn record(&mut self, record: crate::Record) {
+        self.inner.record(record);
+    }
+    fn record_streamed(
+        &mut self,
+        record: Box<dyn crate::StreamedRecord>,
+    ) -> crate::snapshot_stream::StreamedStatus {
+        self.inner.record_streamed(record)
+    }
+    fn blob_format(&self) -> crate::BlobFormat {
+        self.inner.blob_format()
+    }
+    fn record_encoded(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        expire: Option<i64>,
+        encoded: Vec<u8>,
+        slot: Option<crate::snapshot_stream::OverCapSlot>,
+    ) {
+        self.inner.record_encoded(db, key, expire, encoded, slot);
+    }
+    fn hard_cap(&self) -> usize {
+        self.inner.hard_cap()
+    }
+    fn try_acquire_slot(&self) -> crate::snapshot_stream::Acquire {
+        self.inner.try_acquire_slot()
+    }
+    fn record_raw(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        value: crate::ValueRef<'_>,
+        expire: Option<i64>,
+    ) -> crate::snapshot_stream::SinkRecord {
+        self.inner.record_raw(db, key, value, expire)
+    }
+    fn backpressured(&self) -> bool {
+        self.gate.load(std::sync::atomic::Ordering::Acquire) || self.inner.backpressured()
+    }
+    fn hard_blocked(&self) -> bool {
+        self.inner.hard_blocked()
+    }
+    fn wait_not_hard_blocked(&self) -> bool {
+        self.inner.wait_not_hard_blocked()
+    }
+    fn abort_sink(&self) {
+        self.inner.abort_sink();
+    }
+    fn aborted(&self) -> bool {
+        self.inner.aborted()
+    }
+    fn hard_wait_handle(&self) -> Option<crate::snapshot_stream::HardWaitHandle> {
+        self.inner.hard_wait_handle()
+    }
+    fn reader_backpressured(&self) -> bool {
+        self.gate.load(std::sync::atomic::Ordering::Acquire) || self.inner.reader_backpressured()
+    }
+    fn failed(&self) -> bool {
+        self.inner.failed()
+    }
+    fn finish(&mut self, success: bool) {
+        self.inner.finish(success);
+    }
+}
+
 /// The list size in bytes the tests dump, and the hard cap that is far below it.
 const fn sizes() -> (usize, usize, usize) {
     if cfg!(miri) {
@@ -1568,46 +1653,65 @@ fn thread_hash_digest_under_a_write_storm_matches_the_pre_image() {
     let dump_path = artifact("thread-hash-storm-digest");
     let (sink, handle) =
         writer_rdb_thread_capped(&dump_path, 8 << 20, 512 << 20, counts, None).expect("writer");
-    let control = ThreadControl::with_clone_max(sink, 4096);
+    // Deterministic storm gate: hold the reader in `wait_output` (output-sink backpressure)
+    // while the first rounds run, so they provably overlap a live scan; then release it. The
+    // gate is set before `spawn`, so the reader parks ahead of every serialisation and each
+    // gated round is executor-first by construction, not by scheduling luck.
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let control = ThreadControl::with_clone_max(
+        Box::new(GatedSink {
+            inner: sink,
+            gate: gate.clone(),
+        }),
+        4096,
+    );
     let views = vec![store.db(0).unwrap().start_thread_snapshot(control.clone())];
     let reader = spawn(views, control.clone(), None).unwrap();
     // The storm: HSET new/overwrite fields, HDEL fields, while the reader streams.
-    let mut round = 0usize;
-    let started = Instant::now();
-    while !reader.is_scan_done() {
-        {
-            let db = store.db(0).unwrap();
-            let mut w = db.hash_write(b"hbig").unwrap().unwrap();
-            for i in 0..10 {
-                w.set(
-                    format!("new{round}-{i}").as_bytes(),
-                    b"x",
-                    encodings::entry::EXPIRY_NONE,
-                    false,
-                );
-                w.set(
-                    format!("f{:04}", (round * 131 + i * 17) % 2000).as_bytes(),
-                    b"overwritten",
-                    encodings::entry::EXPIRY_NONE,
-                    false,
-                );
-            }
-            for i in 0..5 {
-                w.delete(format!("f{:04}", (round * 57 + i * 31) % 2000).as_bytes());
-            }
-            drop(w);
-            let mut w = db.hash_write(b"hsmall").unwrap().unwrap();
+    let storm_round = |db: &mut Db, round: usize| {
+        let mut w = db.hash_write(b"hbig").unwrap().unwrap();
+        for i in 0..10 {
             w.set(
-                format!("s{round}").as_bytes(),
-                b"y",
+                format!("new{round}-{i}").as_bytes(),
+                b"x",
                 encodings::entry::EXPIRY_NONE,
                 false,
             );
-            if round.is_multiple_of(3) {
-                w.delete(format!("sf{}", round % 8).as_bytes());
-            }
-            drop(w);
+            w.set(
+                format!("f{:04}", (round * 131 + i * 17) % 2000).as_bytes(),
+                b"overwritten",
+                encodings::entry::EXPIRY_NONE,
+                false,
+            );
         }
+        for i in 0..5 {
+            w.delete(format!("f{:04}", (round * 57 + i * 31) % 2000).as_bytes());
+        }
+        drop(w);
+        let mut w = db.hash_write(b"hsmall").unwrap().unwrap();
+        w.set(
+            format!("s{round}").as_bytes(),
+            b"y",
+            encodings::entry::EXPIRY_NONE,
+            false,
+        );
+        if round.is_multiple_of(3) {
+            w.delete(format!("sf{}", round % 8).as_bytes());
+        }
+        drop(w);
+    };
+    for gated in 0..GATED_STORM_ROUNDS {
+        storm_round(store.db(0).unwrap(), gated);
+    }
+    assert!(
+        !reader.is_scan_done(),
+        "the gated storm must run while the scan is still in progress"
+    );
+    gate.store(false, std::sync::atomic::Ordering::Release);
+    let mut round = GATED_STORM_ROUNDS;
+    let started = Instant::now();
+    while !reader.is_scan_done() {
+        storm_round(store.db(0).unwrap(), round);
         round += 1;
         assert!(
             started.elapsed() < Duration::from_secs(120),
@@ -1617,6 +1721,10 @@ fn thread_hash_digest_under_a_write_storm_matches_the_pre_image() {
     }
     assert!(!control.is_aborted(), "unexpected abort");
     assert!(round > 0, "the storm never ran");
+    assert!(
+        round >= GATED_STORM_ROUNDS,
+        "the gated storm rounds must have run"
+    );
     store.db(0).unwrap().end_thread_snapshot();
     reader.stop();
     reader.join().unwrap();
@@ -1908,57 +2016,80 @@ fn miri_two_thread_hash_reader_vs_executor_reads() {
         None,
     )
     .expect("writer");
-    let control = ThreadControl::with_clone_max(sink, if cfg!(miri) { 256 } else { 4096 });
+    // Deterministic storm gate: hold the reader in `wait_output` (output-sink backpressure)
+    // while the first rounds run, so they provably overlap a live scan; then release it. The
+    // gate is set before `spawn`, so the reader parks ahead of every serialisation and each
+    // gated round runs against a scan that cannot have finished, not by scheduling luck. The
+    // executor's hash reads never consult the pressure probes, so the storm itself is never
+    // held back.
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let control = ThreadControl::with_clone_max(
+        Box::new(GatedSink {
+            inner: sink,
+            gate: gate.clone(),
+        }),
+        if cfg!(miri) { 256 } else { 4096 },
+    );
     let view = db.start_thread_snapshot(control.clone());
     let reader = spawn(vec![view], control.clone(), None).unwrap();
     // The read storm: every hash read path, until the reader is done. Reads never
     // change the logical content, so every reply must equal the pre-image.
+    let read_round = |db: &mut Db| {
+        let HashLookup::Hash(h) = db.lookup_hash_unless_due(b"hbig", true, |_| false) else {
+            panic!("hbig must stay a hash");
+        };
+        // HGET (a strided sample each round; the full set is walked below).
+        for i in (0..nfields).step_by(37) {
+            let got = h.get(&fields[i]).expect("field present");
+            assert_eq!(got.to_vec(), values[i], "HGET must equal the pre-image");
+        }
+        // HSTRLEN / HEXISTS / HLEN.
+        assert!(h.exists(&fields[0]));
+        assert!(!h.exists(b"no-such-field"));
+        assert_eq!(h.value_len(&fields[1]), values[1].len());
+        assert_eq!(h.len(), nfields);
+        let _ = h.alloc_bytes();
+        let _ = h.memory_usage(0, 8);
+        // HSCAN: a full cursor walk must see every field exactly once.
+        let mut seen = HashSet::new();
+        let mut cur = 0usize;
+        while let Some((next, page)) = h.scan_page(cur) {
+            for (f, v) in &page {
+                assert_eq!(pre.get(f), Some(v), "HSCAN must only emit pre-image pairs");
+                assert!(seen.insert(f.clone()), "HSCAN must not duplicate a field");
+            }
+            cur = next as usize;
+            if cur == 0 {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), nfields, "HSCAN must not miss a field");
+        // HRANDFIELD: samples stay inside the pre-image.
+        for _ in 0..16 {
+            let (f, v) = h.random_pair().expect("non-empty hash");
+            assert_eq!(pre.get(&f), Some(&v));
+        }
+        // HGETALL: the whole content, exactly once each.
+        let mut all = HashSet::new();
+        h.for_each(|f, v| {
+            assert_eq!(pre.get(f), Some(&v.to_vec()));
+            assert!(all.insert(f.to_vec()));
+        });
+        assert_eq!(all.len(), nfields);
+    };
     let mut rounds = 0usize;
+    for _ in 0..GATED_STORM_ROUNDS {
+        read_round(&mut db);
+        rounds += 1;
+    }
+    assert!(
+        !reader.is_scan_done(),
+        "the gated storm must run while the scan is still in progress"
+    );
+    gate.store(false, std::sync::atomic::Ordering::Release);
     let started = std::time::Instant::now();
     while !reader.is_scan_done() {
-        {
-            let HashLookup::Hash(h) = db.lookup_hash_unless_due(b"hbig", true, |_| false) else {
-                panic!("hbig must stay a hash");
-            };
-            // HGET (a strided sample each round; the full set is walked below).
-            for i in (0..nfields).step_by(37) {
-                let got = h.get(&fields[i]).expect("field present");
-                assert_eq!(got.to_vec(), values[i], "HGET must equal the pre-image");
-            }
-            // HSTRLEN / HEXISTS / HLEN.
-            assert!(h.exists(&fields[0]));
-            assert!(!h.exists(b"no-such-field"));
-            assert_eq!(h.value_len(&fields[1]), values[1].len());
-            assert_eq!(h.len(), nfields);
-            let _ = h.alloc_bytes();
-            let _ = h.memory_usage(0, 8);
-            // HSCAN: a full cursor walk must see every field exactly once.
-            let mut seen = HashSet::new();
-            let mut cur = 0usize;
-            while let Some((next, page)) = h.scan_page(cur) {
-                for (f, v) in &page {
-                    assert_eq!(pre.get(f), Some(v), "HSCAN must only emit pre-image pairs");
-                    assert!(seen.insert(f.clone()), "HSCAN must not duplicate a field");
-                }
-                cur = next as usize;
-                if cur == 0 {
-                    break;
-                }
-            }
-            assert_eq!(seen.len(), nfields, "HSCAN must not miss a field");
-            // HRANDFIELD: samples stay inside the pre-image.
-            for _ in 0..16 {
-                let (f, v) = h.random_pair().expect("non-empty hash");
-                assert_eq!(pre.get(&f), Some(&v));
-            }
-            // HGETALL: the whole content, exactly once each.
-            let mut all = HashSet::new();
-            h.for_each(|f, v| {
-                assert_eq!(pre.get(f), Some(&v.to_vec()));
-                assert!(all.insert(f.to_vec()));
-            });
-            assert_eq!(all.len(), nfields);
-        }
+        read_round(&mut db);
         rounds += 1;
         std::thread::yield_now();
         assert!(
@@ -1967,6 +2098,10 @@ fn miri_two_thread_hash_reader_vs_executor_reads() {
         );
     }
     assert!(rounds > 0, "the read storm never ran");
+    assert!(
+        rounds >= GATED_STORM_ROUNDS,
+        "the gated storm rounds must have run"
+    );
     assert!(!control.is_aborted(), "unexpected abort");
     db.end_thread_snapshot();
     // Every freeze the reads took is released: rehash/shrink/compaction resume.
@@ -2312,7 +2447,18 @@ fn thread_hash_digest_under_a_read_storm_matches_the_pre_image() {
     let dump_path = artifact("thread-hash-read-storm-digest");
     let (sink, handle) =
         writer_rdb_thread_capped(&dump_path, 8 << 20, 512 << 20, counts, None).expect("writer");
-    let control = ThreadControl::with_clone_max(sink, 4096);
+    // Deterministic storm gate: hold the reader in `wait_output` (output-sink backpressure)
+    // while the first rounds run, so they provably overlap a live scan; then release it. The
+    // gate is set before `spawn`, so the reader parks ahead of every serialisation and each
+    // gated round runs against a scan that cannot have finished, not by scheduling luck.
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let control = ThreadControl::with_clone_max(
+        Box::new(GatedSink {
+            inner: sink,
+            gate: gate.clone(),
+        }),
+        4096,
+    );
     // The pre-image set, built before the reader starts so the storm loop below cannot
     // lose the race with a fast scan.
     let pre: HashSet<(Vec<u8>, Vec<u8>)> =
@@ -2320,39 +2466,48 @@ fn thread_hash_digest_under_a_read_storm_matches_the_pre_image() {
     let views = vec![store.db(0).unwrap().start_thread_snapshot(control.clone())];
     let reader = spawn(views, control.clone(), None).unwrap();
     // The read storm: HGET, HSCAN and HRANDFIELD concurrently with the reader.
-    let mut rounds = 0usize;
-    let started = Instant::now();
-    while !reader.is_scan_done() {
-        {
-            let db = store.db(0).unwrap();
-            let HashLookup::Hash(h) = db.lookup_hash_unless_due(b"hbig", true, |_| false) else {
-                panic!("hbig must stay a hash");
-            };
-            for i in (0..nfields).step_by(61) {
-                let got = h.get(&fields[i]).expect("field present");
-                assert_eq!(got.to_vec(), values[i]);
+    let read_round = |db: &mut Db| {
+        let HashLookup::Hash(h) = db.lookup_hash_unless_due(b"hbig", true, |_| false) else {
+            panic!("hbig must stay a hash");
+        };
+        for i in (0..nfields).step_by(61) {
+            let got = h.get(&fields[i]).expect("field present");
+            assert_eq!(got.to_vec(), values[i]);
+        }
+        let mut seen = HashSet::new();
+        let mut cur = 0usize;
+        while let Some((next, page)) = h.scan_page(cur) {
+            for (f, v) in &page {
+                assert!(
+                    pre.contains(&(f.clone(), v.clone())),
+                    "HSCAN emits pre-image"
+                );
+                assert!(seen.insert(f.clone()), "HSCAN duplicates nothing");
             }
-            let mut seen = HashSet::new();
-            let mut cur = 0usize;
-            while let Some((next, page)) = h.scan_page(cur) {
-                for (f, v) in &page {
-                    assert!(
-                        pre.contains(&(f.clone(), v.clone())),
-                        "HSCAN emits pre-image"
-                    );
-                    assert!(seen.insert(f.clone()), "HSCAN duplicates nothing");
-                }
-                cur = next as usize;
-                if cur == 0 {
-                    break;
-                }
-            }
-            assert_eq!(seen.len(), nfields, "HSCAN misses nothing");
-            for _ in 0..8 {
-                let (f, v) = h.random_pair().expect("non-empty hash");
-                assert!(pre.contains(&(f, v)));
+            cur = next as usize;
+            if cur == 0 {
+                break;
             }
         }
+        assert_eq!(seen.len(), nfields, "HSCAN misses nothing");
+        for _ in 0..8 {
+            let (f, v) = h.random_pair().expect("non-empty hash");
+            assert!(pre.contains(&(f, v)));
+        }
+    };
+    let mut rounds = 0usize;
+    for _ in 0..GATED_STORM_ROUNDS {
+        read_round(store.db(0).unwrap());
+        rounds += 1;
+    }
+    assert!(
+        !reader.is_scan_done(),
+        "the gated storm must run while the scan is still in progress"
+    );
+    gate.store(false, std::sync::atomic::Ordering::Release);
+    let started = Instant::now();
+    while !reader.is_scan_done() {
+        read_round(store.db(0).unwrap());
         rounds += 1;
         assert!(
             started.elapsed() < Duration::from_secs(120),
@@ -2361,6 +2516,10 @@ fn thread_hash_digest_under_a_read_storm_matches_the_pre_image() {
         std::thread::yield_now();
     }
     assert!(rounds > 0, "the read storm never ran");
+    assert!(
+        rounds >= GATED_STORM_ROUNDS,
+        "the gated storm rounds must have run"
+    );
     assert!(!control.is_aborted(), "unexpected abort");
     store.db(0).unwrap().end_thread_snapshot();
     reader.stop();

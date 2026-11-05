@@ -240,6 +240,21 @@ pub struct ThreadControl {
     /// Longest `record_synchronously` call (sink-lock wait plus the record itself).
     #[cfg(test)]
     pub(crate) max_sync_ns: std::sync::atomic::AtomicU64,
+    /// Test hook: `free_recorded` calls that found `done` empty while over the limit
+    /// with no freeable bytes in the drain's in-flight batch (the H1 canary: by the
+    /// scheme-C invariant `pending` alone stays below the limit, so this state means
+    /// the executor waited with nothing freeable anywhere).
+    #[cfg(test)]
+    pub(crate) starved_frees: AtomicU64,
+    /// Test hook: longest `drop(PendingDrain)` inside `free_recorded`, in microseconds.
+    /// Entry destroy cost sits inside the executor's `wait_below_limit` (frees happen
+    /// before `wake_all`), so this tells a destroy-cost tail apart from a deschedule.
+    #[cfg(test)]
+    pub(crate) free_max_us: AtomicU64,
+    /// Test hook: longest gap between `wait_output` loop iterations, in microseconds.
+    /// A descheduled reader shows up here, not in `free_max_us`.
+    #[cfg(test)]
+    pub(crate) reader_gap_max_us: AtomicU64,
     stop: AtomicBool,
     error: Mutex<Option<String>>,
 }
@@ -313,6 +328,12 @@ impl ThreadControl {
             retired_peak_bytes: AtomicUsize::new(0),
             #[cfg(test)]
             max_sync_ns: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            starved_frees: AtomicU64::new(0),
+            #[cfg(test)]
+            free_max_us: AtomicU64::new(0),
+            #[cfg(test)]
+            reader_gap_max_us: AtomicU64::new(0),
             #[cfg(test)]
             in_kss_encode: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -983,6 +1004,18 @@ impl ThreadControl {
         let freed = {
             let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
             let freed = std::mem::take(&mut queue.done);
+            // Starved check, under the retire lock so the `done`-empty and over-limit
+            // observations are one atomic snapshot of the queued state. No gate is
+            // needed: `free_recorded` runs only on the reader thread, from
+            // `wait_output`, and the drain's done loop never calls `wait_output`,
+            // so `free_recorded` cannot observe the drain's in-flight done batch.
+            // By the scheme-C invariant `pending` alone stays below the limit, so
+            // over-limit with an empty `queue.done` means no freeable bytes exist
+            // anywhere: an H1 breach.
+            #[cfg(test)]
+            if freed.is_empty() && self.over_limit() {
+                self.starved_frees.fetch_add(1, Ordering::Relaxed);
+            }
             // SAFETY (for the destroy that follows in `PendingDrain`): (a) a retired
             // entry was unlinked from both tables inside the odd sequence window of its
             // removal or replacement, so no later validated `collect` can return it.
@@ -1016,16 +1049,32 @@ impl ThreadControl {
         if freed.is_empty() {
             return;
         }
+        #[cfg(test)]
+        let free_started = std::time::Instant::now();
         drop(PendingDrain {
             control: self,
             batch: freed,
         });
+        #[cfg(test)]
+        self.free_max_us
+            .fetch_max(free_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         self.wake_all();
     }
 
     fn wait_output(&self, held: &mut VecDeque<EntryPtr>) {
         let (mut spins, mut sleep_us) = (0, 20u64);
+        #[cfg(test)]
+        let mut prev = std::time::Instant::now();
         loop {
+            #[cfg(test)]
+            {
+                let now = std::time::Instant::now();
+                self.reader_gap_max_us.fetch_max(
+                    now.duration_since(prev).as_micros() as u64,
+                    Ordering::Relaxed,
+                );
+                prev = now;
+            }
             let (failed, backpressured) = {
                 let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
                 (sink.failed(), sink.reader_backpressured())

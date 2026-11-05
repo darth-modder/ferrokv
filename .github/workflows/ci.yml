@@ -39,6 +39,27 @@ jobs:
           toolchain: "1.99.0"
           components: clippy
       - uses: taiki-e/install-action@nextest
+      # The keyspace RDB tests (default_view_tests, writer_view_tests) shell out to
+      # valkey-check-rdb / valkey-server from the pinned Valkey 9.1.2 reference tree at
+      # <repo parent>/reference/valkey-9.1.2 (linux-only tests; Windows never builds it).
+      # Same download, checksum and build as the Tcl gate below, sharing its cache.
+      - name: Restore Valkey build (ubuntu only)
+        if: matrix.os == 'ubuntu-latest'
+        id: vcache
+        uses: actions/cache@v4
+        with:
+          path: valkey-${{ env.VALKEY_VERSION }}
+          key: valkey-${{ env.VALKEY_VERSION }}-${{ env.VALKEY_SHA256 }}-${{ runner.os }}
+      - name: Build Valkey from source (ubuntu only)
+        if: matrix.os == 'ubuntu-latest' && steps.vcache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o valkey.tgz "https://github.com/valkey-io/valkey/archive/refs/tags/${VALKEY_VERSION}.tar.gz"
+          echo "${VALKEY_SHA256}  valkey.tgz" | sha256sum -c -
+          tar -xzf valkey.tgz
+          make -C "valkey-${VALKEY_VERSION}" -j"$(nproc)"
+      - name: Link Valkey reference tree (ubuntu only)
+        if: matrix.os == 'ubuntu-latest'
+        run: mkdir -p ../reference && ln -sfn "$PWD/valkey-${VALKEY_VERSION}" "../reference/valkey-${VALKEY_VERSION}"
       - name: Build release
         run: cargo build --release
       - name: Oracle seams absent from production graph (ADR-0010 (c) step 1a H1b)
@@ -80,6 +101,11 @@ jobs:
       - name: Oracle tests (not a default member; run explicitly)
         run: cargo nextest run -p encodings-oracle --release
       - name: Workspace tests (snapshot-thread)
+        # Shared runners deschedule threads: the stall tests' tight wall-clock bound
+        # measures host load there, not product behaviour (the starved assertion still
+        # runs at full strictness). PC CI and developer machines set nothing.
+        env:
+          FERROKV_TEST_MAX_LIMIT_WAIT_US: "1000000"
         run: cargo nextest run --workspace --release --features snapshot-thread
 
   # Tcl regression gate (every test that passed at p0-7-complete must still pass) and the
