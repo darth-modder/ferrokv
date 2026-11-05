@@ -131,8 +131,9 @@ pub(crate) const PARTIAL_MIN_LEN: usize = 64 * 1024;
 /// Max bytes copied from one entry per copy step (§2.4, §6.3 liveness). A
 /// 16 MB field therefore advances at most this far per copy step; the pump
 /// keeps taking steps until its deadline (M4), so it may advance a partial
-/// by more than this per pump.
-pub(crate) const PARTIAL_STEP_MAX: usize = 256 * 1024;
+/// by more than this per pump. Miri uses 16 KiB (C2) so the 64-72 KiB Miri
+/// values span several steps and reach `Advanced` and an off > 0 resume.
+pub(crate) const PARTIAL_STEP_MAX: usize = if cfg!(miri) { 16 * 1024 } else { 256 * 1024 };
 
 /// The frozen record head, captured at attach.
 #[derive(Clone, Copy, Debug)]
@@ -5561,7 +5562,49 @@ mod tests {
         prop::collection::vec(b'a'..=b'f', 1..6)
     }
 
-    /// Small values (no partial).
+    /// C2: splitmix64 mixing, used to fill Miri-profile values from one seed
+    /// so proptest need not build a per-byte value tree.
+    #[cfg(miri)]
+    fn splitmix64(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// C2: `n` bytes from `seed`, at most 16 splitmix64 words (`n <= 128`).
+    #[cfg(miri)]
+    fn splitmix_bytes(seed: u64, n: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(n);
+        let mut i = 0u64;
+        while v.len() < n {
+            let state = seed.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let bytes = splitmix64(state).to_le_bytes();
+            let take = (n - v.len()).min(8);
+            v.extend_from_slice(&bytes[..take]);
+            i += 1;
+        }
+        v
+    }
+
+    /// C2: Miri large values are one memset plus an 8-byte distinct seed
+    /// header, not `vec(any::<u8>())` (per-byte value trees are what made
+    /// Miri unusably slow). The odd fill byte keeps the length non-trivial;
+    /// the header keeps every value distinct.
+    #[cfg(miri)]
+    fn seeded_large(seed: u64, n: usize) -> Vec<u8> {
+        let mut v = vec![(seed >> 56) as u8 | 1; n];
+        v[..8].copy_from_slice(&seed.to_le_bytes());
+        v
+    }
+
+    /// Small values (no partial). Under Miri a seed plus a length, filled by
+    /// splitmix64, so no per-byte proptest trees.
+    #[cfg(miri)]
+    fn arb_small_value() -> impl Strategy<Value = Vec<u8>> {
+        (any::<u64>(), 0..128usize).prop_map(|(seed, n)| splitmix_bytes(seed, n))
+    }
+
+    #[cfg(not(miri))]
     fn arb_small_value() -> impl Strategy<Value = Vec<u8>> {
         prop::collection::vec(any::<u8>(), 0..128)
     }
@@ -5569,25 +5612,30 @@ mod tests {
     /// 1c large values: ≥ 64 KiB, so every one opens a partial on first
     /// copy (§2.4). Native uses 64 KiB to 1 MiB at ~1% weight; under Miri the
     /// "large" size shrinks to 64-72 KiB so partials still form cheaply
-    /// (R3). Every one opens a partial on first copy.
+    /// (R3), built by one memset plus a seed header (C2).
+    #[cfg(miri)]
     fn arb_large_value() -> impl Strategy<Value = Vec<u8>> {
-        if cfg!(miri) {
-            prop::collection::vec(any::<u8>(), 65536..=72 * 1024)
-        } else {
-            prop::collection::vec(any::<u8>(), 65536..=1048576)
-        }
+        (any::<u64>(), 65536usize..=72 * 1024).prop_map(|(x, n)| seeded_large(x, n))
+    }
+
+    #[cfg(not(miri))]
+    fn arb_large_value() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(any::<u8>(), 65536..=1048576)
     }
 
     /// Init-time huge values (R3). Native uses ≥ 512 KiB so a partial spans
     /// several 256 KiB copy steps and stays open across ops; Miri uses
-    /// 64-72 KiB so the originals are cheap (with several huges sharing a
-    /// chain, `continue_after` still leaves a fresh partial open).
+    /// 64-72 KiB seeded values (C2), so the originals are cheap (with several
+    /// huges sharing a chain, `continue_after` still leaves a fresh partial
+    /// open).
+    #[cfg(miri)]
     fn arb_init_large_value() -> impl Strategy<Value = Vec<u8>> {
-        if cfg!(miri) {
-            prop::collection::vec(any::<u8>(), 65536..=72 * 1024)
-        } else {
-            prop::collection::vec(any::<u8>(), 512 * 1024..=1024 * 1024)
-        }
+        (any::<u64>(), 65536usize..=72 * 1024).prop_map(|(x, n)| seeded_large(x, n))
+    }
+
+    #[cfg(not(miri))]
+    fn arb_init_large_value() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(any::<u8>(), 512 * 1024..=1024 * 1024)
     }
 
     /// Large-value weight in per-mille (Miri profile: 0). Read per case so
@@ -5615,6 +5663,14 @@ mod tests {
     /// (200-500 small fields), and a huge-heavy shape (2-6 large fields plus
     /// smalls, so partials and same-slot touches are near-guaranteed).
     ///
+    /// C2: the bulk-tiny shape is 200-500 fields natively but 30-60 under
+    /// Miri, so a case no longer builds hundreds of small value trees; it
+    /// still forms multi-entry chains and overfill rehashes.
+    #[cfg(miri)]
+    const BULK_TINY: std::ops::RangeInclusive<usize> = 30..=60;
+    #[cfg(not(miri))]
+    const BULK_TINY: std::ops::RangeInclusive<usize> = 200..=500;
+
     /// R3: the large-value knob reaches the initial shape too. The Miri
     /// profile may set 0 per-mille to shrink post-attach Set values; the
     /// huge-heavy init shape stays (3/9), and `arb_large_value` is 64-72 KiB
@@ -5623,7 +5679,7 @@ mod tests {
         let huge_w = if large_per_mille() == 0 { 6 } else { 7 };
         prop_oneof![
             2 => prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 0..40),
-            1 => prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 200..500),
+            1 => prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), BULK_TINY),
             huge_w => (
                 prop::collection::vec((arb_field(), arb_init_large_value(), arb_expiry()), 2..7),
                 prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 0..12),
@@ -5662,13 +5718,20 @@ mod tests {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(32);
-        ProptestConfig {
+        let mut cfg = ProptestConfig {
             cases,
             // No failure-persistence file: it calls `getcwd`, which Miri
             // denies under isolation.
             failure_persistence: None,
             ..ProptestConfig::default()
+        };
+        #[cfg(miri)]
+        {
+            // C2: scalar RNG under Miri. The default ChaCha SSE2 path is
+            // emulated intrinsic by intrinsic and dominates the run time.
+            cfg.rng_algorithm = proptest::test_runner::RngAlgorithm::XorShift;
         }
+        cfg
     }
 
     /// Max ops per proptest case (L5: the 500-op Miri run sets 500).
@@ -6031,7 +6094,9 @@ mod tests {
                         cov.cases
                     );
                 }
-                if cov.cases == want_cases {
+                // C2: below 16 cases the 25% floor is binomially fragile, and
+                // the Miri gate must fail on UB, not on a coverage flake.
+                if cov.cases == want_cases && cov.cases >= 16 {
                     prop_assert!(
                         cov.cases_with_touch_resume * 4 >= cov.cases,
                         "touch-resume coverage {} of {} cases is below 25%",
