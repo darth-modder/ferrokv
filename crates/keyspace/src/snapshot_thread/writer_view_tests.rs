@@ -53,8 +53,10 @@ const GATED_STORM_ROUNDS: usize = 5;
 /// rounds, then releases it.
 ///
 /// The gate is set before `spawn`, so the reader parks at its first `wait_output` (ahead of
-/// every serialisation) and `scan_done` stays false until the test releases it: every gated
-/// round provably overlaps a live scan, whatever the scheduler does. Only the two pressure
+/// every serialisation). The gate alone does not keep `scan_done` false: a test must call
+/// [`wait_reader_parked`] after `spawn` and before its first executor write, so the reader is
+/// provably inside `wait_output` and every gated round overlaps a live scan, whatever the
+/// scheduler does. Only the two pressure
 /// probes (`backpressured`/`reader_backpressured`) consult the gate; every other method
 /// delegates to the real writer sink, so the dump, the digest and the slot accounting are
 /// unchanged. The executor never consults these probes on its write or read path (only the
@@ -163,7 +165,7 @@ fn wait_reader_parked(probes: &std::sync::atomic::AtomicUsize) {
     let started = std::time::Instant::now();
     while probes.load(std::sync::atomic::Ordering::Acquire) == 0 {
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
+            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 10 }),
             "the reader never parked on the snapshot gate"
         );
         std::thread::yield_now();
@@ -1664,8 +1666,8 @@ fn miri_two_thread_kss_over_cap_emit_view_admits_through_slot() {
 /// `clone_max`, on the record-before-write path) hash under a write storm: the dump
 /// must load in Valkey 9.1.2 with a matching DEBUG DIGEST of the pre-image. The storm
 /// runs on the executor thread while the reader streams, so every later write
-/// mutates a visited live hash. The gated park relies on the `hsmall` clone: it leaves
-/// a live or pending item to park on.
+/// mutates a visited live hash. The gated rounds run after `wait_reader_parked`, so the
+/// reader is provably parked before the first write.
 #[cfg(all(not(miri), target_os = "linux"))]
 #[test]
 fn thread_hash_digest_under_a_write_storm_matches_the_pre_image() {
