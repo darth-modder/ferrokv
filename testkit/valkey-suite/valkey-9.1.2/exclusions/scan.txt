@@ -1,0 +1,5 @@
+{standalone} ZSCAN with encoding listpack | zset commands (missing type) | P1:zset
+{standalone} ZSCAN with encoding skiplist | zset commands (missing type) | P1:zset
+{standalone} ZSCAN with PATTERN | zset commands (missing type) | P1:zset
+{standalone} ZSCAN with NOSCORES | zset commands (missing type) | P1:zset
+{standalone} ZSCAN scores: regression test for issue #2175 | zset commands (missing type) | P1:zset

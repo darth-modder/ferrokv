@@ -26,3 +26,7 @@ HSETEX HEXPIREAT 0/past time works correctly with 1 field | keyspace notificatio
 HSETEX HPEXPIREAT 0/past time works correctly with 1 field | keyspace notifications (pub/sub delivery); past-expiry deletion behavior verified by unit tests, re-check unskipped on PC | P1:pubsub
 expired_fields metric tracks multiple field expirations with keyspace notifications | keyspace notifications (pub/sub delivery) plus INFO expired_fields metric | P1:pubsub
 Key TTL expires before field TTL: entire hash should be deleted timeunit: s, | keyspace notifications (pub/sub delivery; subscribes with PSUBSCRIBE) | P1:pubsub
+Field TTL expires before key TTL: only the specific field should expire: s, | pub/sub (PSUBSCRIBE keyspace notifications) | P1:pubsub
+Key TTL expires before field TTL: entire hash should be deleted timeunit: ms | pub/sub (PSUBSCRIBE keyspace notifications) | P1:pubsub
+Field TTL expires before key TTL: only the specific field should expire: ms | pub/sub (PSUBSCRIBE keyspace notifications) | P1:pubsub
+Zero is a valid ttl in HFE | import mode (CONFIG SET import-mode missing) | post-P1:import-mode
