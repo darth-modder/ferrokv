@@ -1044,21 +1044,28 @@ const _: () = assert!(size_of::<Hashtable>() == 80);
 /// writes them.
 impl Hashtable {
     /// Whether a clone is attached (`view != 0`). Acquire: pairs with the
-    /// `view_mark` Release store below. The reader thread observes the mark
-    /// without holding the `MARKED` cold-path lock, so the mark itself must
-    /// be synchronised: Release on attach publishes the attach geometry
-    /// (block bases, `start`, `n`) to any thread that Acquire-loads `!= 0`.
+    /// `view_mark` Release store below. The attach geometry (block bases,
+    /// `start`, `n`) lives in the executor's thread-local registry and no
+    /// other thread ever reads it, so this does **not** publish geometry.
+    /// What it orders is the cold-path owner publication: `attach` inserts
+    /// the `MARKED` entry before marking, so a release-path observer that
+    /// observes `!= 0` then consults `MARKED` cannot miss the owner (the
+    /// `MARKED` mutex also orders the lookup; L3). On the same-thread build
+    /// path the reader is spawned after attach, so thread spawn supplies the
+    /// happens-before edge. Cost: a plain `mov` on x86-64, `ldar` on aarch64.
     fn view_is_marked(&self) -> bool {
         self.view.load(Ordering::Acquire) != 0
     }
 
     /// Attach the marker (only `view::attach` mints this). Release (see
-    /// `view_is_marked`): the reader thread observes the mark.
+    /// `view_is_marked`): publishes the `MARKED` owner entry before the mark.
     fn view_mark(&self) {
         self.view.store(1, Ordering::Release);
     }
 
-    /// Clear the marker (seal/abort paths only).
+    /// Clear the marker (seal/abort paths only). Relaxed: clearing withdraws
+    /// the marker and publishes no new data, so a racing reader that still
+    /// sees the old value simply takes the idempotent cold path.
     fn view_unmark(&self) {
         self.view.store(0, Ordering::Relaxed);
     }

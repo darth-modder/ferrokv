@@ -3,7 +3,8 @@
 //! The registry, the marker byte, attach, touch, the whole-chain pump,
 //! partials, retire, seal, abort, the item format and the thread-local
 //! resize-policy holds. An entry >= 64 KiB travels as a partial in pieces of
-//! at most 256 KiB, so no pump step blocks longer than the budget (G10).
+//! at most 256 KiB per copy step; the pump keeps stepping until its deadline,
+//! so no single copy step blocks longer than the budget (G10, M4).
 //! Adopt/reclaim (1d) and steal (1e) are not here: a Replace or Delete target
 //! at or after the partial cursor is copied, not stolen.
 //!
@@ -128,8 +129,9 @@ const CLONE_AHEAD: usize = 1024 * 1024;
 pub(crate) const PARTIAL_MIN_LEN: usize = 64 * 1024;
 
 /// Max bytes copied from one entry per copy step (§2.4, §6.3 liveness). A
-/// 16 MB field therefore advances at most this far per step, and per pump
-/// step (§6.3: the pump breaks after a step that advances a partial).
+/// 16 MB field therefore advances at most this far per copy step; the pump
+/// keeps taking steps until its deadline (M4), so it may advance a partial
+/// by more than this per pump.
 pub(crate) const PARTIAL_STEP_MAX: usize = 256 * 1024;
 
 /// The frozen record head, captured at attach.
@@ -1094,6 +1096,9 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
                 if (d, p) < (fd, fp) {
                     continue;
                 }
+                // R3 coverage: this touch resumed the open partial.
+                #[cfg(test)]
+                tests::test_cover_touch_resume();
                 // Coordinates are stable while the bit is 0 (I1): the first
                 // entry at or after `from` IS the partial entry.
                 debug_assert_eq!((d, p), (fd, fp));
@@ -1102,13 +1107,19 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
                 let before = part.buf.len();
                 copy_range(e, wx, off, usize::MAX, &mut part.buf);
                 part.off += part.buf.len() - before;
+                #[cfg(test)]
+                tests::test_touch_copy(part.buf.len() - before);
                 debug_assert_eq!(part.off, total, "touch completes the partial entry");
                 debug_assert_eq!(part.buf.len(), total);
-                // Move the completed item into `pending`; the partial (and
-                // its charge) drops. `pending` is recharged below.
+                // Push the completed partial as one whole item, exactly as
+                // `advance_partial` does: no second copy through `pending`,
+                // and its `Charge` moves with the buffer (R1, §2.6).
                 let part = st.partial.take().unwrap();
-                st.pending.extend_from_slice(&part.buf);
-                st.pending_n += 1;
+                st.inbox.push(Item::Bytes {
+                    data: part.buf,
+                    n: 1,
+                    _c: part._c,
+                });
                 resume = None;
                 continue;
             }
@@ -1116,11 +1127,16 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
             st.pending.reserve(want);
             let before = st.pending.len();
             copy_range(e, wx, 0, usize::MAX, &mut st.pending);
+            #[cfg(test)]
+            tests::test_touch_copy(st.pending.len() - before);
             debug_assert_eq!(st.pending.len() - before, want);
             st.pending_n += 1;
         }
         // `partial` is `None` here exactly when it was on this slot (N1).
-        debug_assert!(
+        // L3: O(1) hard check, not `debug_assert`: in release a skipped
+        // check would capture a slot whose partial is still open and the
+        // pump would later `expect`-panic or seal early.
+        assert!(
             st.partial
                 .as_ref()
                 .is_none_or(|p| p.slot != (blk_pos, root))
@@ -1161,13 +1177,13 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
                     }
                 };
                 match out {
-                    // §6.3: a step that advanced a partial copied up to
-                    // 256 KiB from one entry, so the pump breaks after it
-                    // and no pump step exceeds the per-entry bound. A scan
-                    // yield means the deadline passed: same. Drained ends
-                    // the walk.
-                    CopyOut::Drained | CopyOut::Yielded | CopyOut::Advanced => break,
-                    CopyOut::SlotCopied => {}
+                    // §6.3: the per-copy-step bound is 256 KiB of one entry.
+                    // A step that only advanced a partial does not end the
+                    // pump (M4): keep stepping until the head deadline or
+                    // the CLONE_AHEAD gate, so a pump's overshoot is at most
+                    // one copy step. A scan yield or drain ends the walk.
+                    CopyOut::Drained | CopyOut::Yielded => break,
+                    CopyOut::Advanced | CopyOut::SlotCopied => {}
                 }
                 if Instant::now() >= head_deadline {
                     break;
@@ -1302,18 +1318,18 @@ fn find_next_slot(st: &mut CloneState, deadline: Instant) -> Option<(usize, usiz
     }
 }
 
-/// One copy step's outcome (§2.4, §6.3): the pump breaks its head loop after
-/// anything but `SlotCopied`, so no pump step copies more than 256 KiB from
-/// one entry.
+/// One copy step's outcome (§2.4, §6.3): a copy step copies at most 256 KiB
+/// from one entry. `Advanced` and `SlotCopied` both let the pump continue
+/// until its deadline (M4); only `Drained` and `Yielded` end the walk.
 enum CopyOut {
     /// The clone has no open slot and no open partial: sealable.
     Drained,
     /// The scan hit the deadline: cursor parked, retry with a fresh budget.
     Yielded,
     /// A partial advanced (possibly completing: pushed as one item with the
-    /// walk continued from its position): the pump breaks after it.
+    /// walk continued from its position). The pump keeps stepping.
     Advanced,
-    /// One slot copied whole, no partial involved: the pump may continue.
+    /// One slot copied whole, no partial involved. The pump keeps stepping.
     SlotCopied,
 }
 
@@ -1336,6 +1352,9 @@ unsafe fn advance_partial(st: &mut CloneState) -> CopyOut {
             let table = if (*ht).view_table_base(0) == blk.base {
                 0
             } else {
+                // L2: resolve by base pointer, and prove table 1 really owns
+                // the block (same check as `touch_slot`).
+                debug_assert_eq!((*ht).view_table_base(1), blk.base);
                 1
             };
             (table, (*ht).view_table_base(table))
@@ -1353,6 +1372,8 @@ unsafe fn advance_partial(st: &mut CloneState) -> CopyOut {
         let before = part.buf.len();
         copy_range(e, wx, off, step, &mut part.buf);
         let wrote = part.buf.len() - before;
+        #[cfg(test)]
+        tests::test_partial_step(wrote);
         debug_assert_eq!(wrote, step, "snapshot_copy_range must fill the window");
         part.off += wrote;
         if part.off < total {
@@ -1361,6 +1382,8 @@ unsafe fn advance_partial(st: &mut CloneState) -> CopyOut {
         debug_assert_eq!(part.buf.len(), total);
         // Complete: push the partial as one item, then continue the walk
         // from its position (§2.4).
+        #[cfg(test)]
+        tests::test_cover_partial_complete();
         let part = st.partial.take().unwrap();
         st.inbox.push(Item::Bytes {
             data: part.buf,
@@ -1418,9 +1441,10 @@ unsafe fn continue_after(
 
 /// One head-clone copy step (§2.4): advance the partial first (N1), else copy
 /// the next 0-bit slot in walk order. An entry ≥ 64 KiB opens a partial and
-/// the step yields (its first ≤ 256 KiB still go out in this step); a
-/// completed partial is pushed as one item with the walk continued from its
-/// position.
+/// the step returns after its first ≤ 256 KiB; a completed partial is pushed
+/// as one item with the walk continued from its position. The pump keeps
+/// taking steps until its deadline (M4), so this bound is per step, not per
+/// pump.
 unsafe fn copy_step(st: &mut CloneState, deadline: Instant) -> CopyOut {
     unsafe {
         let ht = st.table;
@@ -1445,6 +1469,8 @@ unsafe fn copy_step(st: &mut CloneState, deadline: Instant) -> CopyOut {
             if (*ht).view_table_base(0) == blk.base {
                 (*ht).view_table_base(0)
             } else {
+                // L2: same base check as `touch_slot` (table 1 must own it).
+                debug_assert_eq!((*ht).view_table_base(1), blk.base);
                 (*ht).view_table_base(1)
             }
         };
@@ -1579,8 +1605,9 @@ pub(crate) fn abort_run(run: RunId) {
 /// nothing). The block's still-uncaptured slots leave the `remaining` budget.
 ///
 /// M8: a partial on this block is a hard error (an empty block holds no
-/// entries, so this cannot happen). Debug builds assert; release builds call
-/// `abort_run` and fail with "retire with partial".
+/// entries, so this cannot happen). Debug builds assert; release builds
+/// `abort_run`, record "retire with partial" and return so the free can
+/// proceed (the snapshot is failed in 2a).
 pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
     unsafe {
         if !(*ht).view_is_marked() {
@@ -1636,7 +1663,13 @@ pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
             #[cfg(not(debug_assertions))]
             RetireOp::HardError(run) => {
                 abort_run(run);
-                panic!("retire with partial");
+                // ADR §2.4/M8 release path: after `abort_run` the clone is
+                // gone and the view is unmarked, so nothing is corrupt and
+                // the free may proceed. Record the reason and return; never
+                // panic the process from inside a rehash free (2a turns this
+                // into the snapshot failure message).
+                eprintln!("retire with partial");
+                return;
             }
             RetireOp::Fold { blk_pos, unset } => {
                 let _ = VIEWS.try_with(|r| {
@@ -1961,6 +1994,32 @@ mod tests {
             pump(Instant::now() + Duration::from_millis(50));
         }
         panic!("pump did not drain");
+    }
+
+    /// Pump one copy step at a time (`Instant::now()`) until a partial is
+    /// open, leaving it after a single ≤ 256 KiB advance. M4 makes a generous
+    /// pump keep stepping to completion, so tests that inspect an open
+    /// partial drive the pump per step instead.
+    fn pump_until_partial(ht: *mut Hashtable) {
+        for _ in 0..100_000 {
+            if test_partial(ht).is_some() {
+                return;
+            }
+            pump(Instant::now());
+        }
+        panic!("pump never opened a partial");
+    }
+
+    /// Like `pump_until_partial`, but stop when a freshly opened partial
+    /// (`off == 0`, opened by `continue_after`) is reached.
+    fn pump_until_partial_off0(ht: *mut Hashtable) {
+        for _ in 0..100_000 {
+            if test_partial(ht).is_some_and(|p| p.3 == 0) {
+                return;
+            }
+            pump(Instant::now());
+        }
+        panic!("pump never opened a fresh partial");
     }
 
     /// Pump until no clone is open, playing the writer: drain each inbox
@@ -3300,6 +3359,151 @@ mod tests {
         static BIT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
+    // R1 probe: bytes copied by `touch_slot` on this thread since the last
+    // reset. Thread-local so parallel tests never pollute each other.
+    #[cfg(test)]
+    thread_local! {
+        static TOUCH_COPY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Record bytes copied by one `touch_slot` call (R1 test probe).
+    #[cfg(test)]
+    pub(super) fn test_touch_copy(n: usize) {
+        TOUCH_COPY_BYTES.with(|c| c.set(c.get() + n));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_touch_copy_reset() {
+        TOUCH_COPY_BYTES.with(|c| c.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_touch_copy_bytes() -> usize {
+        TOUCH_COPY_BYTES.with(|c| c.get())
+    }
+
+    // M4 probe: per-`advance_partial` counters. `steps` counts copy steps,
+    // `total` sums their copied bytes, `max` is the largest single step.
+    #[cfg(test)]
+    thread_local! {
+        static PARTIAL_STEPS: std::cell::Cell<(usize, usize, usize)> =
+            const { std::cell::Cell::new((0, 0, 0)) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_partial_step(wrote: usize) {
+        PARTIAL_STEPS.with(|c| {
+            let (steps, total, max) = c.get();
+            c.set((steps + 1, total + wrote, max.max(wrote)));
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_partial_steps_reset() {
+        PARTIAL_STEPS.with(|c| c.set((0, 0, 0)));
+    }
+
+    /// `(steps, total advanced bytes, largest step)` since the last reset.
+    #[cfg(test)]
+    pub(crate) fn test_partial_steps() -> (usize, usize, usize) {
+        PARTIAL_STEPS.with(|c| c.get())
+    }
+
+    /// R3 coverage: per-case counters for a same-slot touch that resumed an
+    /// open partial and for completed `advance_partial` steps. Thread-local,
+    /// reset per proptest case; other tests never pollute the proptest
+    /// thread's totals.
+    #[derive(Clone, Copy)]
+    pub(crate) struct PartialCoverage {
+        pub touch_resumes: usize,
+        pub completions: usize,
+        pub cases: usize,
+        pub cases_with_touch_resume: usize,
+        pub cases_with_completion: usize,
+    }
+
+    // Per-huge-case alternator: splits the huge cases evenly between a
+    // touch-first and a completion-first prelude, independent of the random
+    // field bytes.
+    #[cfg(test)]
+    thread_local! {
+        static HUGE_CASE_SEQ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cover_huge_toggle() -> bool {
+        HUGE_CASE_SEQ.with(|c| {
+            let n = c.get();
+            c.set(n + 1);
+            n % 2 == 0
+        })
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static PARTIAL_COVERAGE: std::cell::Cell<PartialCoverage> =
+            const { std::cell::Cell::new(PartialCoverage {
+                touch_resumes: 0,
+                completions: 0,
+                cases: 0,
+                cases_with_touch_resume: 0,
+                cases_with_completion: 0,
+            }) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_cover_touch_resume() {
+        PARTIAL_COVERAGE.with(|c| {
+            let mut v = c.get();
+            v.touch_resumes += 1;
+            c.set(v);
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_cover_partial_complete() {
+        PARTIAL_COVERAGE.with(|c| {
+            let mut v = c.get();
+            v.completions += 1;
+            c.set(v);
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cover_case_completions() -> usize {
+        PARTIAL_COVERAGE.with(|c| c.get().completions)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cover_reset_case() {
+        PARTIAL_COVERAGE.with(|c| {
+            let mut v = c.get();
+            v.touch_resumes = 0;
+            v.completions = 0;
+            c.set(v);
+        });
+    }
+
+    /// Fold the current case into the totals and return the snapshot.
+    #[cfg(test)]
+    pub(crate) fn test_cover_end_case() -> PartialCoverage {
+        PARTIAL_COVERAGE.with(|c| {
+            let mut v = c.get();
+            v.cases += 1;
+            if v.touch_resumes > 0 {
+                v.cases_with_touch_resume += 1;
+            }
+            if v.completions > 0 {
+                v.cases_with_completion += 1;
+            }
+            let out = v;
+            v.touch_resumes = 0;
+            v.completions = 0;
+            c.set(v);
+            out
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn test_bit_probe() {
         BIT_PROBES.with(|c| c.set(c.get() + 1));
@@ -3356,6 +3560,40 @@ mod tests {
         super::MARKED.lock().unwrap().contains_key(&(ht as usize))
     }
 
+    /// Whether the table's marker byte is set (R2/M8 release-path hook).
+    #[cfg(test)]
+    pub(crate) unsafe fn test_view_marked(ht: *mut Hashtable) -> bool {
+        unsafe { (*ht).view_is_marked() }
+    }
+
+    /// Run the thread-local `Registry::drop` body in place (L4/L7 test hook):
+    /// replacing the registry drops it with the same drain/abort/marker
+    /// cleanup as thread teardown, without spawning a thread. The marker byte
+    /// is left set, exactly as `Drop` leaves it.
+    #[cfg(test)]
+    pub(crate) fn test_drop_registry() {
+        super::VIEWS.with(|r| {
+            let mut reg = r.borrow_mut();
+            *reg = super::Registry::new();
+        });
+    }
+
+    /// Inbox item metadata `(payload len, item count, charged bytes)`, in
+    /// queue order, without popping (R1 test hook).
+    #[cfg(test)]
+    pub(crate) fn test_inbox_items(inbox: &Arc<super::CloneInbox>) -> Vec<(usize, u32, usize)> {
+        inbox
+            .state
+            .lock()
+            .unwrap()
+            .items
+            .iter()
+            .map(|it| match it {
+                Item::Bytes { data, n, _c } => (data.len(), *n, _c.bytes()),
+            })
+            .collect()
+    }
+
     /// Captured bit of attach slot `(blk_pos, root)` (L-b pin hook).
     #[cfg(test)]
     pub(crate) fn test_bit(ht: *mut Hashtable, blk_pos: usize, root: usize) -> Option<bool> {
@@ -3395,6 +3633,29 @@ mod tests {
                     .map(|p| (p.slot, p.depth, p.pos, p.off, p._c.bytes()))
             })
         })
+    }
+
+    /// Field name of the entry held by the open partial (R3 op hook). Uses
+    /// the same base-pointer table resolution as `advance_partial`, so it is
+    /// correct across an abort-shrink table swap.
+    #[cfg(test)]
+    pub(crate) unsafe fn test_partial_field(ht: *mut Hashtable) -> Option<Vec<u8>> {
+        unsafe {
+            super::VIEWS.with(|r| {
+                let reg = r.borrow();
+                let st = reg.by_table.get(&(ht as usize))?;
+                let p = st.partial.as_ref()?;
+                let blk = st.blocks[p.slot.0].as_ref()?;
+                let table = if (*st.table).view_table_base(0) == blk.base {
+                    0
+                } else {
+                    1
+                };
+                let base = (*st.table).view_table_base(table);
+                let e = super::walk_to(base, p.slot.1, p.depth, p.pos)?;
+                Some(entry::entry_get_field_bytes(e as *const Entry).to_vec())
+            })
+        }
     }
 
     // --- 1c partial tests (Appendix A + §9 scripts) ------------------------------------
@@ -3556,9 +3817,9 @@ mod tests {
             let mut ty = h_type();
             let (ht, a, b, c, frozen) = same_slot_table(&mut ty, 0xB0);
             let inbox = attach_ht(ht, false);
-            // One pump: copies `probe` + `a`, opens the partial on `b`,
-            // advances one 256 KiB step.
-            pump(Instant::now() + Duration::from_millis(50));
+            // One copy step: copies `probe` + `a`, opens the partial on
+            // `b`, advances one 256 KiB step.
+            pump_until_partial(ht);
             let bpos = test_entry_pos(ht, &b).unwrap();
             assert_eq!(bpos.2, 0, "single-bucket chain");
             let part = test_partial(ht).expect("one pump must open the partial");
@@ -3593,6 +3854,119 @@ mod tests {
         }
     }
 
+    /// R1: a same-slot touch that completes a partial pushes the whole
+    /// completed buffer as one item (like `advance_partial`), not a second
+    /// copy through `pending`. The huge entry is last in the chain, so the
+    /// touch copies only its remaining suffix; the record is byte-exact.
+    #[test]
+    fn partial_touch_pushes_completed_item() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            raw_h_set(ht, b"probe", b"p");
+            let a = field_for_root(ht, 0, "r1-a");
+            let b = field_for_root(ht, 0, "r1-b");
+            raw_h_set(ht, &a, b"va");
+            let big = bigval(0x7E, 1536 * 1024);
+            raw_h_set(ht, &b, &big);
+            let pb = test_entry_pos(ht, &b).unwrap();
+            assert_eq!(pb.2, 0, "single-bucket chain");
+            let frozen = vec![
+                (b"probe".to_vec(), b"p".to_vec()),
+                (a.clone(), b"va".to_vec()),
+                (b.clone(), big.clone()),
+            ];
+            let inbox = attach_ht(ht, false);
+            // One copy step opens the partial on `b` and advances it.
+            pump_until_partial(ht);
+            let part = test_partial(ht).expect("one pump must open the partial");
+            assert_eq!(part.0, (0, pb.1));
+            assert_eq!((part.1, part.2), (pb.2, pb.3));
+            let off = part.3;
+            assert_eq!(off, super::PARTIAL_STEP_MAX);
+            let run_before = inbox.run_bytes();
+            let items_charge_before: usize =
+                test_inbox_items(&inbox).iter().map(|(_, _, c)| *c).sum();
+            assert_eq!(
+                run_before,
+                items_charge_before + part.4,
+                "before: items plus the open partial's charge"
+            );
+            test_touch_copy_reset();
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &b, &bigval(0x7F, 1024 * 1024), EXPIRY_NONE);
+            }
+            assert_eq!(test_partial(ht), None, "touch captures its own slot");
+            let items = test_inbox_items(&inbox);
+            let huge: Vec<(usize, u32, usize)> = items
+                .iter()
+                .copied()
+                .filter(|(len, n, _)| *n == 1 && *len >= 1024 * 1024)
+                .collect();
+            assert_eq!(huge.len(), 1, "the completed partial is exactly one item");
+            let (total, n, charge) = huge[0];
+            assert_eq!(n, 1);
+            assert_eq!(charge, total, "the item carries exactly one charge");
+            assert_eq!(
+                test_touch_copy_bytes(),
+                total - off,
+                "the touch copies only the remaining suffix"
+            );
+            let items_charge_after: usize = items.iter().map(|(_, _, c)| *c).sum();
+            assert_eq!(
+                items_charge_after,
+                items_charge_before + total,
+                "the partial moves into one item, with no second copy"
+            );
+            let (pending_c, bits_c) = test_clone_charged(ht).unwrap();
+            assert_eq!(pending_c, 0, "no duplicate bytes left in pending");
+            assert_eq!(
+                inbox.run_bytes(),
+                items_charge_after + bits_c,
+                "the only extra charge is the capture bitmap"
+            );
+            drain_and_check(&inbox, &frozen, || {
+                let k = tmp_key(&b);
+                let mut found: *const c_void = std::ptr::null();
+                assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                assert_eq!(
+                    entry::entry_get_value_bytes(found as *const Entry).to_vec(),
+                    bigval(0x7F, 1024 * 1024)
+                );
+            });
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// L4/L7: dropping a clone that still has an open partial discharges the
+    /// partial's `Charge` (the `Registry::drop` path at thread teardown).
+    #[test]
+    fn drop_clone_with_partial_discharges() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            raw_h_set(ht, b"huge", &bigval(0xDD, 300 * 1024));
+            let inbox = attach_ht(ht, false);
+            pump_until_partial(ht);
+            assert!(test_partial(ht).is_some(), "partial must be open");
+            assert!(inbox.run_bytes() > 0, "the partial is charged");
+            // Run the registry-teardown drop body in place.
+            test_drop_registry();
+            assert_eq!(open_count(), 0);
+            assert!(inbox.is_aborted(), "Drop must abort the unsealed inbox");
+            assert_eq!(inbox.run_bytes(), 0, "Drop discharges the partial charge");
+            assert!(!test_marked_contains(ht), "Drop removes the MARKED entry");
+            // The marker is left set for the orphan release path.
+            assert!(test_view_marked(ht));
+            hashtable_release(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+        }
+    }
+
     /// `partial_skip_on_touch` (Appendix A): once a slot is captured, a second
     /// touch to the same slot is skipped via the captured-bit check — even
     /// when the first touch completed a partial there. Guard: the bit
@@ -3604,7 +3978,7 @@ mod tests {
             let mut ty = h_type();
             let (ht, _a, b, c, frozen) = same_slot_table(&mut ty, 0xB1);
             let inbox = attach_ht(ht, false);
-            pump(Instant::now() + Duration::from_millis(50));
+            pump_until_partial(ht);
             assert!(test_partial(ht).is_some());
             // First touch captures the slot (completes the partial).
             {
@@ -3669,8 +4043,8 @@ mod tests {
                 (b1.clone(), bigval(0xC1, 300 * 1024)),
             ];
             let inbox = attach_ht(ht, false);
-            // One pump opens the partial on slot 0 (`b0` begun, `a0` next).
-            pump(Instant::now() + Duration::from_millis(50));
+            // One copy step opens the partial on slot 0 (`b0` begun).
+            pump_until_partial(ht);
             let b0pos = test_entry_pos(ht, &b0).unwrap();
             assert_eq!(b0pos.2, 0, "single-bucket chain");
             let before = test_partial(ht).expect("one pump must open the partial");
@@ -3720,12 +4094,12 @@ mod tests {
     }
 
     /// `retire_with_partial` (Appendix A, M8): retiring a block with a
-    /// partial on it is a hard error — debug builds assert, release builds
-    /// call `abort_run` and fail with "retire with partial". An empty block
-    /// holds no entries, so this cannot happen. Guard: the partial-on-block
-    /// check in `retire`. Guard-removed, retire falls through to the
-    /// emptiness assert (wrong message on a non-empty block) and the M8 path
-    /// is gone.
+    /// partial on it is a hard error. Debug builds panic with "retire with
+    /// partial"; release builds abort the run, record the reason and return
+    /// without panicking (the snapshot failure is 2a's). An empty block holds
+    /// no entries, so this cannot happen. Guard: the partial-on-block check
+    /// in `retire`. Guard-removed, retire falls through to the emptiness
+    /// assert (wrong message on a non-empty block) and the M8 path is gone.
     #[test]
     fn retire_with_partial() {
         unsafe {
@@ -3736,31 +4110,45 @@ mod tests {
             raw_h_set(ht, b"h", &bigval(0xD0, 300 * 1024));
             let run = next_run_id();
             let inbox = attach(ht, run, head(2, false));
-            pump(Instant::now() + Duration::from_millis(50));
+            pump_until_partial(ht);
             let part = test_partial(ht).expect("one pump must open the partial");
             assert_eq!(part.3, super::PARTIAL_STEP_MAX);
-            let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if cfg!(debug_assertions) {
+                // Debug: the M8 check asserts.
+                let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    super::retire(ht, 0);
+                }))
+                .expect_err("retire with a partial on the block must fail");
+                let msg = err
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                assert!(
+                    msg.contains("retire with partial"),
+                    "must fail with the M8 message, got: {msg}"
+                );
+                abort_run(run);
+            } else {
+                // Release: abort and return, no panic. The clone is gone, the
+                // view unmarked, and the snapshot is failed by the aborted
+                // inbox (2a maps it to the failure message).
                 super::retire(ht, 0);
-            }))
-            .expect_err("retire with a partial on the block must fail");
-            let msg = err
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_default();
-            assert!(
-                msg.contains("retire with partial"),
-                "must fail with the M8 message, got: {msg}"
-            );
-            // The run is dead in both builds (release aborts inside `retire`;
-            // debug aborts here; `abort_run` on a drained run is a no-op).
+                assert!(inbox.is_aborted(), "release retire must abort the run");
+                assert!(
+                    !test_view_marked(ht),
+                    "release retire must unmark the table"
+                );
+            }
+            // Both builds end with the run dead and no open clone.
+            assert!(inbox.is_aborted());
+            assert_eq!(test_partial(ht), None);
+            assert_eq!(open_count(), 0);
+            assert!(!test_marked_contains(ht));
             // Queued items are discarded first (2a `discard_queued` shape),
             // so the per-run charges reach 0.
-            abort_run(run);
-            assert!(inbox.is_aborted());
             while inbox.pop().is_some() {}
             assert_eq!(inbox.run_bytes(), 0);
-            assert_eq!(open_count(), 0);
             hashtable_release(ht);
             hashtable_set_resize_policy(ResizePolicy::Allow);
         }
@@ -3844,11 +4232,11 @@ mod tests {
                         ]
                     };
                     let inbox = attach_ht(ht, false);
-                    pump(Instant::now() + Duration::from_millis(50));
+                    pump_until_partial(ht);
                     if two_huges {
-                        // Second pump: the first huge completes and the walk
+                        // Step until the first huge completes and the walk
                         // continues onto the second, which opens at `off` 0.
-                        pump(Instant::now() + Duration::from_millis(50));
+                        pump_until_partial_off0(ht);
                         let part = test_partial(ht).expect("second huge must be open");
                         assert_eq!(part.3, 0, "freshly opened partial");
                         assert_eq!(part.0, (0, slot));
@@ -3882,7 +4270,7 @@ mod tests {
             let mut ty = h_type();
             let (ht, a, b, c, frozen) = same_slot_table(&mut ty, 0xE2);
             let inbox = attach_ht(ht, false);
-            pump(Instant::now() + Duration::from_millis(50));
+            pump_until_partial(ht);
             assert!(test_partial(ht).is_some());
             {
                 let mut tm = TableMut::__mint(ht);
@@ -3974,11 +4362,11 @@ mod tests {
                     frozen.push((c.clone(), bigval(0xF2, 300 * 1024)));
                     frozen.push((d.clone(), b"vd".to_vec()));
                     let inbox = attach_ht(ht, false);
-                    pump(Instant::now() + Duration::from_millis(50));
+                    pump_until_partial(ht);
                     if matches!(off, Off::Fresh) {
                         // Completes `b` and lets `continue_after` open `c`
                         // at off 0.
-                        pump(Instant::now() + Duration::from_millis(50));
+                        pump_until_partial_off0(ht);
                     }
                     let part = test_partial(ht).expect("a partial must be open");
                     assert_eq!(part.0, (0, 0), "single attach block, root 0");
@@ -4084,7 +4472,7 @@ mod tests {
             let inbox = attach_ht(ht, false);
             let (start0, _) = test_block_span(ht, 0).unwrap();
             assert!(start0 + 100 < n0 - 1, "margin for the sibling steps");
-            pump(Instant::now() + Duration::from_secs(60));
+            pump_until_partial(ht);
             let hpos = test_entry_pos(ht, &huge).unwrap();
             let before = test_partial(ht).expect("pump must open the child partial");
             assert!(before.1 >= 1, "partial must be at depth >= 1");
@@ -4169,12 +4557,10 @@ mod tests {
             let inbox = attach_ht(ht, false);
             let (start0, _) = test_block_span(ht, 0).unwrap();
             assert!(start0 + 100 < n0 - 1, "margin for the sibling steps");
-            // Pump until the huge high-index slot is reached: the walk is in
-            // slot order, so a fixed 50 ms budget is timing-sensitive under a
-            // loaded/limited box (4000 small slots precede it). One generous
-            // pump is deterministic in outcome (it breaks when the partial
-            // opens) and Miri-friendly (a single walk, no wall-clock loop).
-            pump(Instant::now() + Duration::from_secs(60));
+            // Step until the huge high-index slot is reached: the walk is in
+            // slot order, and each `Instant::now()` pump takes one copy step
+            // (deterministic, no wall-clock loop).
+            pump_until_partial(ht);
             let hpos = test_entry_pos(ht, &huge).unwrap();
             assert_eq!(hpos.2, 0, "single-bucket chain");
             let before = test_partial(ht).expect("pump must open the partial on huge");
@@ -4252,7 +4638,7 @@ mod tests {
             raw_h_set(ht, &b1, &bigval(0xC3, 300 * 1024));
             // Attach with expiry in the items (HEXPIRE coverage needs it).
             let inbox = attach_ht(ht, true);
-            pump(Instant::now() + Duration::from_millis(50));
+            pump_until_partial(ht);
             let before = test_partial(ht).expect("one pump must open the partial");
             assert_eq!(before.3, super::PARTIAL_STEP_MAX);
             // Sibling HEXPIRE: expiry-only mint on slot 1.
@@ -4457,10 +4843,11 @@ mod tests {
         }
     }
 
-    /// §9 script: a partial on a 16 MB field. Every pump step advances at
-    /// most 256 KiB of the entry (liveness bound), and the dump equals the
-    /// pre-image byte for byte. Skipped under Miri (16 MB through the
-    /// interpreter is far too slow; covered natively).
+    /// §9 script + M4: a partial on a 16 MB field. One pump with a generous
+    /// budget keeps taking copy steps past the first 256 KiB, while every
+    /// individual copy step stays ≤ 256 KiB; the dump equals the pre-image
+    /// byte for byte. Skipped under Miri (16 MB through the interpreter is
+    /// far too slow; covered natively).
     #[test]
     fn partial_16mb_step_bound() {
         if cfg!(miri) {
@@ -4474,28 +4861,26 @@ mod tests {
             raw_h_set(ht, b"big", &big);
             raw_h_set(ht, b"s", b"tiny");
             let inbox = attach_ht(ht, false);
-            // Drive one pump per step and bound each step's advance of the
-            // huge entry. (Small entries ride along in the same steps; the
-            // bound is per entry, §6.3.)
-            let mut prev_off = 0usize;
-            let mut steps = 0u32;
-            loop {
-                pump(Instant::now() + Duration::from_millis(50));
-                steps += 1;
-                assert!(steps < 1000, "partial must converge");
-                match test_partial(ht) {
-                    Some((_, _, _, off, _)) => {
-                        assert!(
-                            off - prev_off <= super::PARTIAL_STEP_MAX,
-                            "one pump step advances at most 256 KiB (got {})",
-                            off - prev_off
-                        );
-                        prev_off = off;
-                    }
-                    None => break,
-                }
-            }
-            assert!(steps >= 16 * 1024 * 1024 / super::PARTIAL_STEP_MAX as u32 / 2);
+            // One pump with a generous budget: M4 says the pump keeps taking
+            // copy steps (advancing the partial) until its deadline or the
+            // CLONE_AHEAD gate, not one step per pump.
+            test_partial_steps_reset();
+            pump(Instant::now() + Duration::from_millis(500));
+            let (steps, total, max) = test_partial_steps();
+            assert!(steps >= 2, "one pump must take multiple copy steps");
+            assert!(
+                total > super::PARTIAL_STEP_MAX,
+                "one pump must advance the partial by more than 256 KiB (got {total})"
+            );
+            assert!(
+                max <= super::PARTIAL_STEP_MAX,
+                "each copy step must stay ≤ 256 KiB (got {max})"
+            );
+            assert_eq!(
+                max,
+                super::PARTIAL_STEP_MAX,
+                "each intermediate step fills the per-step window"
+            );
             pump_until_drained();
             assert_eq!(open_count(), 0);
             assert!(inbox.is_sealed());
@@ -5130,6 +5515,10 @@ mod tests {
         /// Pump with an already-passed deadline (§9.3, 1c): partials stay
         /// open across tiny-budget pumps and are interrupted by later ops.
         PumpTiny,
+        /// R3: drain both inboxes (writer model), so a large completed item
+        /// no longer keeps the CLONE_AHEAD gate closed for the rest of the
+        /// ops.
+        Drain,
         /// MEDIUM-3: delete a scan run (first `n` keys in model order).
         ScanDelete {
             n: usize,
@@ -5161,10 +5550,28 @@ mod tests {
         prop::collection::vec(any::<u8>(), 0..128)
     }
 
-    /// 1c large values: 64 KiB to 1 MiB at ~1% weight. Every one opens a
-    /// partial on first copy (§2.4).
+    /// 1c large values: ≥ 64 KiB, so every one opens a partial on first
+    /// copy (§2.4). Native uses 64 KiB to 1 MiB at ~1% weight; under Miri the
+    /// "large" size shrinks to 64-72 KiB so partials still form cheaply
+    /// (R3). Every one opens a partial on first copy.
     fn arb_large_value() -> impl Strategy<Value = Vec<u8>> {
-        prop::collection::vec(any::<u8>(), 65536..1048577)
+        if cfg!(miri) {
+            prop::collection::vec(any::<u8>(), 65536..=72 * 1024)
+        } else {
+            prop::collection::vec(any::<u8>(), 65536..=1048576)
+        }
+    }
+
+    /// Init-time huge values (R3). Native uses ≥ 512 KiB so a partial spans
+    /// several 256 KiB copy steps and stays open across ops; Miri uses
+    /// 64-72 KiB so the originals are cheap (with several huges sharing a
+    /// chain, `continue_after` still leaves a fresh partial open).
+    fn arb_init_large_value() -> impl Strategy<Value = Vec<u8>> {
+        if cfg!(miri) {
+            prop::collection::vec(any::<u8>(), 65536..=72 * 1024)
+        } else {
+            prop::collection::vec(any::<u8>(), 512 * 1024..=1024 * 1024)
+        }
     }
 
     /// Large-value weight in per-mille (Miri profile: 0). Read per case so
@@ -5189,17 +5596,25 @@ mod tests {
     }
 
     /// MEDIUM-3 bulk-shape generator: typical small storms, bulk-tiny storms
-    /// (200-500 small fields), and huge-heavy shapes (1-3 large fields plus
-    /// a few smalls, so partials are near-guaranteed).
+    /// (200-500 small fields), and a huge-heavy shape (2-6 large fields plus
+    /// smalls, so partials and same-slot touches are near-guaranteed).
+    ///
+    /// R3: the large-value knob reaches the initial shape too. The Miri
+    /// profile may set 0 per-mille to shrink post-attach Set values; the
+    /// huge-heavy init shape stays (3/9), and `arb_large_value` is 64-72 KiB
+    /// under Miri, so partials form cheaply.
     fn arb_init() -> impl Strategy<Value = Vec<(Vec<u8>, Vec<u8>, Mstime)>> {
+        let huge_w = if large_per_mille() == 0 { 6 } else { 7 };
         prop_oneof![
-            6 => prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 0..40),
-            2 => prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 200..500),
-            1 => (
-                prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 0..10),
-                prop::collection::vec((arb_field(), arb_large_value(), arb_expiry()), 1..4),
+            2 => prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 0..40),
+            1 => prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 200..500),
+            huge_w => (
+                prop::collection::vec((arb_field(), arb_init_large_value(), arb_expiry()), 2..7),
+                prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 0..12),
             )
-                .prop_map(|(a, b)| [a, b].concat()),
+                // Huge fields first, so the first tiny pumps open partials
+                // early and they are interrupted by later ops.
+                .prop_map(|(huge, small)| [huge, small].concat()),
         ]
     }
 
@@ -5215,8 +5630,9 @@ mod tests {
             1 => (arb_field(), arb_expiry(), any::<bool>())
                 .prop_map(|(f, e, second)| Op::Expire { f, e, second }),
             1 => (arb_field(), any::<bool>()).prop_map(|(f, second)| Op::Pop { f, second }),
-            2 => Just(Op::Pump),
-            2 => Just(Op::PumpTiny),
+            1 => Just(Op::Pump),
+            8 => Just(Op::PumpTiny),
+            2 => Just(Op::Drain),
             1 => (1..8usize).prop_map(|n| Op::ScanDelete { n }),
             1 => (1..8usize).prop_map(|n| Op::BulkDelete { n }),
             1 => (any::<u64>(), 20..150usize).prop_map(|(base, n)| Op::Overfill { base, n }),
@@ -5277,6 +5693,23 @@ mod tests {
                 if let Some(i) = abort_at {
                     ops.insert(i.min(ops.len()), Op::AbortRun);
                 }
+                // R3: aim a deterministic quarter of the field ops at fields
+                // that exist at attach, so a touch lands on a root whose
+                // partial may be open (and on the huge fields themselves).
+                if !init.is_empty() {
+                    for (i, op) in ops.iter_mut().enumerate() {
+                        if i % 4 == 0 {
+                            let f = init[(i * 7 + 3) % init.len()].0.clone();
+                            match op {
+                                Op::Set { f: dst, .. }
+                                | Op::Del { f: dst, .. }
+                                | Op::Expire { f: dst, .. }
+                                | Op::Pop { f: dst, .. } => *dst = f,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 let run = next_run_id();
                 let mut ty = h_type();
                 let ht = hashtable_create(&mut ty as *mut HashtableType);
@@ -5300,6 +5733,52 @@ mod tests {
                 let mut tm = TableMut::__mint(ht);
                 let mut second: Option<Second> = None;
                 let mut aborted = false;
+                // R3 coverage: per-case counters, folded into the running
+                // totals at the end of the run.
+                test_cover_reset_case();
+                // Exercise the touch-resume path deterministically when the
+                // attach shape can form a partial, before the random ops can
+                // delete the huge fields or seal the clone.
+                if init
+                    .iter()
+                    .any(|(_, v, _)| v.len() >= super::PARTIAL_MIN_LEN)
+                {
+                    // Cover both halves of the 1c path across huge cases: a
+                    // same-touch resume, and an `advance_partial`
+                    // completion. A single huge slot can only do one, so
+                    // alternate huge cases between the two preludes.
+                    let touch_first = test_cover_huge_toggle();
+                    if !touch_first {
+                        // Completion first: pump the first huge partial to
+                        // the end through `advance_partial` (no touch).
+                        let before = test_cover_case_completions();
+                        for _ in 0..10_000 {
+                            if open_count() == 0
+                                || test_cover_case_completions() > before
+                            {
+                                break;
+                            }
+                            pump(Instant::now());
+                        }
+                    }
+                    // Step to an open partial and resume it with a same-slot
+                    // touch (a fresh partial may already be open after the
+                    // completion above).
+                    for _ in 0..10_000 {
+                        if open_count() == 0 {
+                            break;
+                        }
+                        if let Some(f) = test_partial_field(ht) {
+                            let v = b"pre".to_vec();
+                            h_set(&mut tm, &f, &v, EXPIRY_NONE);
+                            model.insert(f, (v, EXPIRY_NONE));
+                            break;
+                        }
+                        pump(Instant::now());
+                    }
+                }
+                let mut early_main: Vec<HashRecord> = Vec::new();
+                let mut early_second: Vec<HashRecord> = Vec::new();
                 let second_live = |second: &Option<Second>| {
                     second.as_ref().is_some_and(|s| s.live)
                 };
@@ -5354,6 +5833,16 @@ mod tests {
                         }
                         Op::PumpTiny => {
                             pump(Instant::now());
+                        }
+                        Op::Drain => {
+                            // Writer model: pop and decode both inboxes so a
+                            // completed item no longer holds CLONE_AHEAD shut.
+                            early_main.extend(drain_hash(&inbox));
+                            if let Some(s) = second.as_ref()
+                                && s.live
+                            {
+                                early_second.extend(drain_hash(&s.inbox));
+                            }
                         }
                         Op::ScanDelete { n } => {
                             let victims: Vec<Vec<u8>> =
@@ -5440,12 +5929,44 @@ mod tests {
                     v
                 };
                 let mut collected = pump_until_drained_collect(&inboxes);
-                let mut main_got = collected.remove(0);
+                let mut main_got = early_main;
+                main_got.extend(collected.remove(0));
                 let mut second_got = if second.is_some() {
-                    Some(collected.remove(0))
+                    let mut v = early_second;
+                    v.extend(collected.remove(0));
+                    Some(v)
                 } else {
                     None
                 };
+                // R3 coverage floor, measured after the whole run (including
+                // the writer-style drain): at least 25% of cases must exercise
+                // a touch-resume of an open partial and a completed
+                // `advance_partial`, or 1c can silently lose coverage.
+                let cov = test_cover_end_case();
+                let want_cases = proptest_config().cases as usize;
+                if cov.cases == want_cases {
+                    eprintln!(
+                        "1c coverage: touch-resume {}/{}, advance completion {}/{}",
+                        cov.cases_with_touch_resume,
+                        cov.cases,
+                        cov.cases_with_completion,
+                        cov.cases
+                    );
+                }
+                if cov.cases == want_cases {
+                    prop_assert!(
+                        cov.cases_with_touch_resume * 4 >= cov.cases,
+                        "touch-resume coverage {} of {} cases is below 25%",
+                        cov.cases_with_touch_resume,
+                        cov.cases
+                    );
+                    prop_assert!(
+                        cov.cases_with_completion * 4 >= cov.cases,
+                        "advance_partial completion coverage {} of {} cases is below 25%",
+                        cov.cases_with_completion,
+                        cov.cases
+                    );
+                }
                 prop_assert_eq!(open_count(), 0);
                 // 1. Records equal the frozen pre-images (order-free). A
                 // sealed inbox always holds the complete record — even when
