@@ -1068,10 +1068,8 @@ impl ThreadControl {
             batch: freed,
         });
         #[cfg(test)]
-        self.free_max_us.fetch_max(
-            free_started.elapsed().as_micros() as u64,
-            Ordering::Relaxed,
-        );
+        self.free_max_us
+            .fetch_max(free_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         self.wake_all();
     }
 
