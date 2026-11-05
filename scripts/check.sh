@@ -10,8 +10,9 @@ step "quicklist unshare/release sites (ADR-0008 CI grep)"
 scripts/check_quicklist_sites.sh --selftest
 scripts/check_quicklist_sites.sh
 step "workflows are valid YAML"
+python3 -I -c "import yaml" || { echo "PyYAML missing: cannot validate workflow YAML"; exit 1; }
 for f in .github/workflows/*.yml; do
-  python3 -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$f" || { echo "INVALID YAML: $f"; exit 1; }
+  python3 -I -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$f" || { echo "INVALID YAML: $f"; exit 1; }
 done
 step "cargo fmt --check"
 timeout 300 cargo fmt --all --check

@@ -3249,6 +3249,23 @@ mod thread_snapshot_tests {
         let burst = begin.elapsed();
         let still_stalled = stalled.load(Ordering::Acquire);
         burst_done.store(true, Ordering::Release);
+        // Report the counters before the wall-clock assert: a real H1 regression
+        // panics at `still_stalled`, so without this the starved/free-max/reader-gap
+        // diagnosis would be lost for exactly the failure it targets.
+        {
+            use std::sync::atomic::Ordering as Ord;
+            eprintln!(
+                "stall-test {keys} x {value_len} B: burst {burst:?}, longest wait_below_limit {} us ({} waits), longest set() {:.1} ms, sync records {syncs}, retired peak {} B, starved {starved}, free-max {free_max_us} us, reader-gap {reader_gap_us} us",
+                control.limit_wait_max_us(),
+                control.limit_waits(),
+                max_set.as_secs_f64() * 1000.0,
+                control.retired_peak_bytes(),
+                starved = control.starved_frees.load(Ord::SeqCst),
+                free_max_us = control.free_max_us.load(Ord::SeqCst),
+                reader_gap_us = control.reader_gap_max_us.load(Ord::SeqCst),
+                syncs = control.sync_records(),
+            );
+        }
         // Wall-clock assertion: release builds only (see MAX_LIMIT_WAIT_US).
         if !cfg!(debug_assertions) {
             assert!(

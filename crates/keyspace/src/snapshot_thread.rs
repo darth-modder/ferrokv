@@ -255,12 +255,6 @@ pub struct ThreadControl {
     /// A descheduled reader shows up here, not in `free_max_us`.
     #[cfg(test)]
     pub(crate) reader_gap_max_us: AtomicU64,
-    /// Test-only: entries the drain has taken from the queues but not freed yet that
-    /// need no output to free (the taken `done` batch plus already-recorded `pending`
-    /// entries). `free_recorded` reads it to avoid counting a starved free while the
-    /// freeable bytes sit in the drain's in-flight batch instead of `done`.
-    #[cfg(test)]
-    pub(crate) drain_freeable: AtomicUsize,
     stop: AtomicBool,
     error: Mutex<Option<String>>,
 }
@@ -340,8 +334,6 @@ impl ThreadControl {
             free_max_us: AtomicU64::new(0),
             #[cfg(test)]
             reader_gap_max_us: AtomicU64::new(0),
-            #[cfg(test)]
-            drain_freeable: AtomicUsize::new(0),
             #[cfg(test)]
             in_kss_encode: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -1013,19 +1005,15 @@ impl ThreadControl {
             let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
             let freed = std::mem::take(&mut queue.done);
             // Starved check, under the retire lock so the `done`-empty and over-limit
-            // observations are one atomic snapshot of the queued state. `drain_freeable`
-            // gates the count: the drain takes `done` (and `pending`) into a local batch
-            // and frees it without touching this lock, so between the take and the last
-            // free the freeable bytes live in the drain's in-flight batch while `done`
-            // reads empty. Counting then would fire on ordinary drain progress, not on
-            // an executor wait with nothing freeable. By the scheme-C invariant `pending`
-            // alone stays below the limit, so over-limit + empty `done` + nothing
-            // output-free in flight means no freeable bytes exist anywhere: an H1 breach.
+            // observations are one atomic snapshot of the queued state. No gate is
+            // needed: `free_recorded` runs only on the reader thread, from
+            // `wait_output`, and the drain's done loop never calls `wait_output`,
+            // so `free_recorded` cannot observe the drain's in-flight done batch.
+            // By the scheme-C invariant `pending` alone stays below the limit, so
+            // over-limit with an empty `queue.done` means no freeable bytes exist
+            // anywhere: an H1 breach.
             #[cfg(test)]
-            if freed.is_empty()
-                && self.over_limit()
-                && self.drain_freeable.load(Ordering::Acquire) == 0
-            {
+            if freed.is_empty() && self.over_limit() {
                 self.starved_frees.fetch_add(1, Ordering::Relaxed);
             }
             // SAFETY (for the destroy that follows in `PendingDrain`): (a) a retired
@@ -1159,22 +1147,6 @@ impl ThreadControl {
         };
         // Free `done` before any view is serialised: a view encode takes tens of ms for a
         // large list, and an executor in `wait_below_limit` waits for these bytes (review 2b H1).
-        //
-        // Test-only: publish how many taken entries need no output to free, so a
-        // concurrent `free_recorded` (same reader thread, from a later `wait_output`)
-        // does not mistake "the freeable bytes are in this batch" for starvation. A
-        // `pending` entry already recorded needs no serialisation, so it counts too;
-        // every take is freed exactly once through `release_front` below, which keeps
-        // the count exact (including the unwind path, via `PendingDrain::drop`).
-        #[cfg(test)]
-        self.drain_freeable.store(
-            done.len()
-                + pending
-                    .iter()
-                    .filter(|item| item.entry.version() >= item.epoch)
-                    .count(),
-            Ordering::Release,
-        );
         let mut done = PendingDrain {
             control: self,
             batch: done,
@@ -1186,9 +1158,6 @@ impl ThreadControl {
             {
                 self.wake_all();
             }
-            // One taken entry freed; keeps `drain_freeable` exact (see above).
-            #[cfg(test)]
-            self.drain_freeable.fetch_sub(1, Ordering::Relaxed);
         }
         drop(done);
         // Views next: serialising one frees its slot, so a retired list that shares leaves
@@ -1230,9 +1199,6 @@ impl ThreadControl {
             {
                 self.wake_all();
             }
-            // One taken entry freed; keeps `drain_freeable` exact (see above).
-            #[cfg(test)]
-            self.drain_freeable.fetch_sub(1, Ordering::Relaxed);
         }
         self.wake_all();
     }
