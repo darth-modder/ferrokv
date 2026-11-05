@@ -5718,20 +5718,27 @@ mod tests {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(32);
-        let mut cfg = ProptestConfig {
-            cases,
-            // No failure-persistence file: it calls `getcwd`, which Miri
-            // denies under isolation.
-            failure_persistence: None,
-            ..ProptestConfig::default()
-        };
+        // No failure-persistence file: it calls `getcwd`, which Miri denies
+        // under isolation.
         #[cfg(miri)]
         {
             // C2: scalar RNG under Miri. The default ChaCha SSE2 path is
             // emulated intrinsic by intrinsic and dominates the run time.
-            cfg.rng_algorithm = proptest::test_runner::RngAlgorithm::XorShift;
+            ProptestConfig {
+                cases,
+                failure_persistence: None,
+                rng_algorithm: proptest::test_runner::RngAlgorithm::XorShift,
+                ..ProptestConfig::default()
+            }
         }
-        cfg
+        #[cfg(not(miri))]
+        {
+            ProptestConfig {
+                cases,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
     }
 
     /// Max ops per proptest case (L5: the 500-op Miri run sets 500).
