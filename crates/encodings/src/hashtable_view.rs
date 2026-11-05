@@ -2514,8 +2514,8 @@ mod tests {
     /// L-b pin: the shrink source mints per root AFTER the empty-visit loop.
     /// Guard: `let _src = ChainMut::raw(...)` placed after the loop in
     /// `rehash_step_shrink` (minting the actual moved root). Guard-removed
-    /// (mint moved back before the loop), the mint names an empty root, the
-    /// moved survivor is never captured, and the record loses it.
+    /// (mint moved back before the loop), the mint names the empty start
+    /// root and captures it instead of the moved root.
     #[test]
     fn red_shrink_mint_after_empty_loop() {
         unsafe {
@@ -2524,39 +2524,61 @@ mod tests {
             let ht = new_u64_ht(&mut ty);
             let (inbox, want) = attach_mid_shrink(ht);
             assert_eq!(test_rehash_idx(ht), Some(0), "shrink paused at start");
-            // Step one insert at a time: each shrink step first finalizes
-            // consecutive empty roots, then moves one chain. A cursor jump
-            // greater than 1 proves the empty-visit loop ran before the move.
+            let occ = |root: usize| unsafe {
+                let b = (*ht).view_table_base(0).add(root);
+                (*b).presence() != 0 || (*b).chained()
+            };
+            // Advance to the first empty root, one insert per step. Steps
+            // from occupied roots mint the moved root in both variants, so
+            // the record stays exact either way.
             test_resume_rehash(ht);
             let mut tm = TableMut::__mint(ht);
-            let mut saw_empty_skip = false;
-            let mut moved = false;
-            for i in 0..32u64 {
-                let before = test_rehash_idx(ht).unwrap();
-                let e = mk(300_000 + i);
+            for _ in 0..100 {
+                let idx = test_rehash_idx(ht).unwrap();
+                if !occ(idx) {
+                    break;
+                }
+                let e = mk(300_000 + idx as u64);
                 match hashtable_find_position_for_insert(&mut tm, e, Intent::Probe) {
                     Target::Vacant(pos) => {
                         hashtable_insert_at_position(&mut tm, e, &pos);
                     }
                     _ => panic!("unexpected hit"),
                 }
-                match test_rehash_idx(ht) {
-                    None => break,
-                    Some(after) => {
-                        if after - before > 1 {
-                            saw_empty_skip = true;
-                        }
-                    }
-                }
-                if dest_has_survivor(ht, &want) {
-                    moved = true;
-                    if saw_empty_skip {
-                        break;
-                    }
-                }
             }
-            assert!(saw_empty_skip, "shrink must skip an empty root");
-            assert!(moved, "shrink must move a survivor into tables[1]");
+            let start = test_rehash_idx(ht).unwrap();
+            assert!(!occ(start), "cursor must park on an empty root");
+            // First occupied root at or after the cursor: the chain this
+            // step will move.
+            let n0 = table_n(ht);
+            let mut moved = start;
+            while moved < n0 && !occ(moved) {
+                moved += 1;
+            }
+            assert!(moved < n0, "a later chain must exist");
+            // The L-b step: one insert. The empty-visit loop finalizes the
+            // empties, then the actual moved root is minted — the start root
+            // stays uncaptured.
+            let e = mk(400_000);
+            match hashtable_find_position_for_insert(&mut tm, e, Intent::Probe) {
+                Target::Vacant(pos) => {
+                    hashtable_insert_at_position(&mut tm, e, &pos);
+                }
+                _ => panic!("unexpected hit"),
+            }
+            drop(tm);
+            assert_eq!(
+                test_bit(ht, 0, start),
+                Some(false),
+                "the empty start root is never captured"
+            );
+            if moved - start <= 10 {
+                assert_eq!(
+                    test_bit(ht, 0, moved),
+                    Some(true),
+                    "the moved root is captured"
+                );
+            }
             hashtable_set_resize_policy(ResizePolicy::Avoid);
             settle_rehash(ht);
             pump_until_drained();
@@ -3272,6 +3294,24 @@ mod tests {
     #[cfg(test)]
     pub(crate) fn test_marked_contains(ht: *mut Hashtable) -> bool {
         super::MARKED.lock().unwrap().contains_key(&(ht as usize))
+    }
+
+    /// Captured bit of attach slot `(blk_pos, root)` (L-b pin hook).
+    #[cfg(test)]
+    pub(crate) fn test_bit(ht: *mut Hashtable, blk_pos: usize, root: usize) -> Option<bool> {
+        super::VIEWS.with(|r| {
+            r.borrow().by_table.get(&(ht as usize)).and_then(|st| {
+                st.blocks.get(blk_pos).and_then(|b| {
+                    b.as_ref().and_then(|blk| {
+                        if blk.retired || root < blk.start || root >= blk.n {
+                            None
+                        } else {
+                            Some(blk.bit(root))
+                        }
+                    })
+                })
+            })
+        })
     }
 
     /// Current shrink/expand cursor (`None` when not rehashing). L-b pin
