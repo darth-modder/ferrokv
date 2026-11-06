@@ -161,12 +161,34 @@ impl Drop for Charge {
 /// `Job`, which already has the sole `unsafe impl Send` (I4); moving this
 /// value into a `Job` on the same thread does not require `Self: Send`.
 pub struct EntriesFree {
-    // L1: public so keyspace can construct `Job::Entries` and the lazyfree
-    // arms can destructure it (this crate cannot name keyspace). Ownership is
-    // exclusive and documented on the type.
-    pub ptrs: Vec<*mut c_void>,
-    pub free: fn(*mut c_void),
-    pub charge: Charge,
+    // L-c: fields are private. Keyspace moves them through `into_parts` and
+    // the test constructor `new`, so safe code cannot assemble a payload
+    // around a forged `Charge` (the only unsafe part is the ownership
+    // contract, documented on both methods).
+    ptrs: Vec<*mut c_void>,
+    free: fn(*mut c_void),
+    charge: Charge,
+}
+
+impl EntriesFree {
+    /// Build a bio payload from exclusively owned pointers.
+    ///
+    /// # Safety
+    /// Every pointer in `ptrs` is exclusively owned by the returned job and
+    /// may be freed exactly once with `free`; nothing else can reach them.
+    pub unsafe fn new(ptrs: Vec<*mut c_void>, free: fn(*mut c_void), charge: Charge) -> Self {
+        EntriesFree { ptrs, free, charge }
+    }
+
+    /// Split the payload into its exclusive parts for the keyspace job.
+    ///
+    /// # Safety
+    /// The caller takes exclusive ownership of `ptrs` and must free each
+    /// exactly once with the returned destructor.
+    pub unsafe fn into_parts(self) -> (Vec<*mut c_void>, fn(*mut c_void), Charge) {
+        let EntriesFree { ptrs, free, charge } = self;
+        (ptrs, free, charge)
+    }
 }
 
 /// A wholly drained (or aborted) pinned table plus its remaining pin charge,
@@ -175,9 +197,41 @@ pub struct EntriesFree {
 /// L1: no `unsafe impl Send`, same reason as [`EntriesFree`]; the table is
 /// exclusively owned by the pinned clone that handed it over (§5.1).
 pub struct TableFree {
-    pub table: *mut Hashtable,
-    pub free: unsafe fn(*mut Hashtable),
-    pub charge: Charge,
+    table: *mut Hashtable,
+    free: unsafe fn(*mut Hashtable),
+    charge: Charge,
+}
+
+impl TableFree {
+    /// Build a table bio payload from an exclusively owned, unmarked table.
+    ///
+    /// # Safety
+    /// `table` is unmarked, exclusively owned by the returned job, and may be
+    /// freed exactly once with `free`.
+    pub unsafe fn new(
+        table: *mut Hashtable,
+        free: unsafe fn(*mut Hashtable),
+        charge: Charge,
+    ) -> Self {
+        TableFree {
+            table,
+            free,
+            charge,
+        }
+    }
+
+    /// Split the payload into its exclusive parts for the keyspace job.
+    ///
+    /// # Safety
+    /// The caller becomes the sole owner of the table and must free it once.
+    pub unsafe fn into_parts(self) -> (*mut Hashtable, unsafe fn(*mut Hashtable), Charge) {
+        let TableFree {
+            table,
+            free,
+            charge,
+        } = self;
+        (table, free, charge)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -197,14 +251,44 @@ static BIO_HOOKS: OnceLock<BioHooks> = OnceLock::new();
 
 /// Install the process-global bio submit hooks. Keyspace calls this at
 /// startup (via `ensure_started`); the first install wins (production calls it
-/// once). Tests override it per thread (see `TEST_BIO_OVERRIDE`).
-pub fn set_bio_free_hooks(entries: Option<fn(EntriesFree)>, table: Option<fn(TableFree)>) {
+/// once, idempotently). Tests override it per thread (see `TEST_BIO_OVERRIDE`).
+///
+/// # Safety
+/// The hooks must only submit payloads whose pointers/tables the job
+/// exclusively owns, and must route them to a freer that may run
+/// concurrently with the executor (the bio thread). A wrong hook is a
+/// cross-thread double free or use-after-free.
+pub unsafe fn set_bio_free_hooks(entries: Option<fn(EntriesFree)>, table: Option<fn(TableFree)>) {
     // `None, None` is "no install", not a hook set that would shadow the
     // never-started inline fallback. Otherwise the first real install wins.
     if entries.is_none() && table.is_none() {
         return;
     }
-    let _ = BIO_HOOKS.set(BioHooks { entries, table });
+    let wanted = BioHooks { entries, table };
+    if let Err(installed) = BIO_HOOKS.set(wanted) {
+        // L-2: a second install must not silently shadow the first. Production
+        // calls this repeatedly with the same pointers; a different second
+        // install is a wiring bug, so debug builds catch it. `fn_addr_eq`
+        // keeps the comparison meaningful across codegen units.
+        let same = |a: Option<fn(EntriesFree)>, b: Option<fn(EntriesFree)>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
+            _ => false,
+        };
+        debug_assert!(
+            same(installed.entries, entries),
+            "a different entries hook was already installed"
+        );
+        let same_table = |a: Option<fn(TableFree)>, b: Option<fn(TableFree)>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
+            _ => false,
+        };
+        debug_assert!(
+            same_table(installed.table, table),
+            "a different table hook was already installed"
+        );
+    }
 }
 
 // Test-only per-thread override, so the in-crate tests stay isolated from
@@ -7045,7 +7129,9 @@ mod tests {
             unsafe { super::free_table_inline(job) };
         }
         {
-            super::set_bio_free_hooks(Some(routed_entries), Some(routed_table));
+            // SAFETY: the routed hooks own each job exclusively and free it
+            // inline on the calling thread; no concurrent frees are involved.
+            unsafe { super::set_bio_free_hooks(Some(routed_entries), Some(routed_table)) };
             let before = (
                 ENTRIES_ROUTED.load(Ordering::Relaxed),
                 TABLE_ROUTED.load(Ordering::Relaxed),
@@ -7065,7 +7151,9 @@ mod tests {
             })
             .join()
             .expect("adopting thread");
-            super::set_bio_free_hooks(None, None);
+            // SAFETY: `None, None` is a no-op (first install wins); this only
+            // documents the test's intent to leave the global hooks alone.
+            unsafe { super::set_bio_free_hooks(None, None) };
             assert!(
                 ENTRIES_ROUTED.load(Ordering::Relaxed) > before.0,
                 "entry frees routed through the process-global hook"

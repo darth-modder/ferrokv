@@ -279,6 +279,17 @@ struct TablesJob {
 // view-registry mutex (which serialises slot open/push/finish), and atomic counters; a
 // `ListView` drop decrements the shared `open_views` only after its slot closes (field
 // order: `slot` before `_open`).
+//
+// Step-1d arms (I4): `Job::Entries` carries `Vec<*mut c_void>` plus the table type's
+// `fn(*mut c_void)` entry destructor and a view `Charge`; `Job::ValueTable` carries a
+// `*mut Hashtable`, an `unsafe fn(*mut Hashtable)`, and a `Charge`. Both are moved here
+// only after the reclaim walk unlinked the entries / the pinned clone unmarked the table,
+// so the raw pointers are exclusively owned by the job and nothing on the executor can
+// reach them again. The entry destructor must be thread-safe (it touches only the
+// allocator and the entry's own SDS). `hashtable_release` on bio requires an unmarked
+// table with no live safe iterators; it frees only allocator memory and never calls a
+// `track_mem_usage` callback that could touch executor state (collection tables have no
+// such callback). The `Charge`s are atomic-counter RAII and are safe to drop on bio.
 unsafe impl Send for Job {}
 
 struct Queue {
@@ -328,22 +339,24 @@ pub fn ensure_started() {
 /// The view crate cannot name this module, so it calls back into these two
 /// submit functions (step 1d: reclaim entry frees and pinned-table remainders).
 pub fn install_view_bio_hooks() {
-    view::set_bio_free_hooks(Some(submit_entries_free), Some(submit_table_free));
+    // SAFETY: the two submit functions push the exclusively owned payload
+    // into the process-global bio queue; the worker is their sole freer.
+    unsafe { view::set_bio_free_hooks(Some(submit_entries_free), Some(submit_table_free)) };
 }
 
 fn submit_entries_free(job: view::EntriesFree) {
-    enqueue(Job::Entries {
-        ptrs: job.ptrs,
-        free: job.free,
-        charge: job.charge,
-    });
+    // SAFETY: the view handed over exclusive ownership of every pointer.
+    let (ptrs, free, charge) = unsafe { job.into_parts() };
+    enqueue(Job::Entries { ptrs, free, charge });
 }
 
 fn submit_table_free(job: view::TableFree) {
+    // SAFETY: the view handed over the exclusively owned, unmarked table.
+    let (table, free, charge) = unsafe { job.into_parts() };
     enqueue(Job::ValueTable {
-        table: job.table,
-        free: job.free,
-        charge: job.charge,
+        table,
+        free,
+        charge,
     });
 }
 
@@ -580,7 +593,9 @@ pub(crate) fn should_free_async(entry: EntryPtr) -> bool {
     // released on the owner thread so `hashtable_release` can `adopt` it; a
     // bio-side release classifies `Foreign` and aborts the process. The effort
     // check alone would send a > 64-field attached hash or set to bio.
-    if let Some(value) = entry.value_ptr_opt() {
+    if !entry.is_string()
+        && let Some(value) = entry.value_ptr_opt()
+    {
         let (ty, enc) = (entry.obj_type(), entry.encoding());
         if ((crate::hash::is_hash(ty, enc) || crate::set::is_set(ty, enc))
             && enc == crate::entry::Encoding::Hashtable)
@@ -1291,11 +1306,9 @@ mod tests {
             // them and frees each exactly once with `free_u64`.
             view::Charge::__for_job_test(2 * std::mem::size_of::<u64>(), &run)
         };
-        entries_hook.unwrap()(view::EntriesFree {
-            ptrs,
-            free: free_u64,
-            charge: entries_charge,
-        });
+        // SAFETY: the boxes above are owned by this test and freed once by
+        // the worker's `free_u64`.
+        entries_hook.unwrap()(unsafe { view::EntriesFree::new(ptrs, free_u64, entries_charge) });
         // SAFETY: a fresh empty table, released only by the worker arm.
         let table = unsafe { encodings::hashtable::hashtable_create(std::ptr::null_mut()) };
         let table_charge = unsafe {
@@ -1303,10 +1316,10 @@ mod tests {
             // it exactly once with `hashtable_release`.
             view::Charge::__for_job_test(std::mem::size_of::<usize>(), &run)
         };
-        table_hook.unwrap()(view::TableFree {
-            table,
-            free: encodings::hashtable::hashtable_release,
-            charge: table_charge,
+        // SAFETY: the fresh table is owned by this test and released once by
+        // the worker.
+        table_hook.unwrap()(unsafe {
+            view::TableFree::new(table, encodings::hashtable::hashtable_release, table_charge)
         });
         shutdown();
         assert_eq!(
