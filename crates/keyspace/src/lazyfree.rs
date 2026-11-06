@@ -48,7 +48,10 @@
 
 use crate::entry::EntryPtr;
 use crate::table::HashTable;
+use encodings::hashtable::Hashtable;
+use encodings::hashtable::view;
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -237,6 +240,19 @@ enum Job {
     Buffer(Vec<u8>),
     /// An aborted snapshot's large moved SDS (see `discard_queued`).
     Moved(crate::entry::RawValue),
+    /// Step 1d: detached entries from the clone reclaim walk (H3). Huge
+    /// entries go one per job; small pointers are batched (≤ 4096).
+    Entries {
+        ptrs: Vec<*mut c_void>,
+        free: fn(*mut c_void),
+        charge: view::Charge,
+    },
+    /// Step 1d: the remainder of a drained or aborted pinned table.
+    ValueTable {
+        table: *mut Hashtable,
+        free: unsafe fn(*mut Hashtable),
+        charge: view::Charge,
+    },
 }
 
 /// The two index tables of a flushed database (see `Db::flush_async`).
@@ -283,6 +299,7 @@ fn worker_cell() -> &'static std::sync::Mutex<Option<std::thread::JoinHandle<()>
 /// that never frees async never spawns it (in particular, Miri runs with no async free
 /// have no extra thread to join).
 pub fn ensure_started() {
+    install_view_bio_hooks();
     let _ = queue();
     let mut guard = worker_cell().lock().unwrap_or_else(|e| e.into_inner());
     let needs_spawn = guard.as_ref().is_none_or(|h| h.is_finished());
@@ -294,6 +311,29 @@ pub fn ensure_started() {
                 .expect("spawn bio_lazy_free"),
         );
     }
+}
+
+/// Install the encodings-view bio hooks on the calling (executor) thread.
+/// The view crate cannot name this module, so it calls back into these two
+/// submit functions (step 1d: reclaim entry frees and pinned-table remainders).
+pub fn install_view_bio_hooks() {
+    view::set_bio_free_hooks(Some(submit_entries_free), Some(submit_table_free));
+}
+
+fn submit_entries_free(job: view::EntriesFree) {
+    enqueue(Job::Entries {
+        ptrs: job.ptrs,
+        free: job.free,
+        charge: job.charge,
+    });
+}
+
+fn submit_table_free(job: view::TableFree) {
+    enqueue(Job::ValueTable {
+        table: job.table,
+        free: job.free,
+        charge: job.charge,
+    });
 }
 
 /// Orderly shutdown: signals the worker, which drains the queue (every queued job
@@ -456,6 +496,26 @@ fn worker_loop() {
             Job::Moved(value) => {
                 // A detached SDS from an aborted snapshot; same as above.
                 drop(value);
+            }
+            Job::Entries { ptrs, free, charge } => {
+                // Step 1d: the reclaim walk unlinked these entries; this
+                // thread is their sole freer. Dropping `charge` discharges the
+                // bytes the pin handed over.
+                for p in ptrs {
+                    free(p);
+                }
+                drop(charge);
+            }
+            Job::ValueTable {
+                table,
+                free,
+                charge,
+            } => {
+                // The pinned clone's remainder, already unmarked; release it
+                // here so the executor never runs the final table free.
+                // SAFETY: the table is exclusively owned by this job.
+                unsafe { free(table) };
+                drop(charge);
             }
         }
     }

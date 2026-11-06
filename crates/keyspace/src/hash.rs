@@ -163,6 +163,20 @@ fn hash_entry_destructor(entry: *mut c_void) {
     unsafe { ent::entry_free(entry as *mut Entry) };
 }
 
+/// Step 1d: the pin's initial byte count. Port of `objectComputeSize`'s
+/// hashtable-hash arm (table usage + entries), vset excluded.
+fn hash_snapshot_alloc_bytes(ht: *const ht::Hashtable) -> usize {
+    // SAFETY: the table is live during adopt (the caller owns it).
+    unsafe { ht::hashtable_mem_usage(ht) + entries_bytes(ht as *mut ht::Hashtable) as usize }
+}
+
+/// Step 1d: per-entry accounted bytes (`entry_mem_usage`), matching the
+/// `entries_bytes` counter.
+fn hash_snapshot_entry_usage(entry: *const c_void) -> usize {
+    // SAFETY: the table owns this live entry (vtable contract).
+    unsafe { ent::entry_mem_usage(entry as *const Entry) }
+}
+
 fn hash_volatile_validate(_ht: *mut ht::Hashtable, entry: *mut c_void) -> bool {
     // port of valkey-9.1.2 t_hash.c:hashHashtableTypeValidate (the volatile
     // variant; the plain type has no `validateEntry`, i.e. IGNORE).
@@ -251,6 +265,8 @@ static mut HASH_TYPE: ht::HashtableType = ht::HashtableType {
     instant_rehashing: false,
     snapshot_item_len: Some(ht::view::hash_snapshot_item_len),
     snapshot_copy_range: Some(ht::view::hash_snapshot_copy_range),
+    snapshot_alloc_bytes: Some(hash_snapshot_alloc_bytes),
+    snapshot_entry_usage: Some(hash_snapshot_entry_usage),
 };
 
 static mut HASH_VOLATILE_TYPE: ht::HashtableType = ht::HashtableType {
@@ -268,6 +284,8 @@ static mut HASH_VOLATILE_TYPE: ht::HashtableType = ht::HashtableType {
     instant_rehashing: false,
     snapshot_item_len: Some(ht::view::hash_snapshot_item_len),
     snapshot_copy_range: Some(ht::view::hash_snapshot_copy_range),
+    snapshot_alloc_bytes: Some(hash_snapshot_alloc_bytes),
+    snapshot_entry_usage: Some(hash_snapshot_entry_usage),
 };
 
 /// The table type for hash values without volatile fields: no `validateEntry`,

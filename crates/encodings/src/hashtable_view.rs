@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use alloc_acct::Category;
 
-use super::{Bucket, Hashtable, HashtableType, num_buckets};
+use super::{Bucket, ChainMut, Hashtable, HashtableType, num_buckets};
 use crate::entry::{self, Entry};
 
 // ---------------------------------------------------------------------------------------
@@ -102,6 +102,19 @@ impl Charge {
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Step 1d: hand back `bytes` of this charge as their allocation is freed
+    /// (saturating, so a missing vtable counter can never underflow). The
+    /// remainder is still discharged by `Drop`.
+    pub(crate) fn shrink(&mut self, bytes: usize) {
+        let take = bytes.min(self.bytes);
+        if take == 0 {
+            return;
+        }
+        self.bytes -= take;
+        alloc_acct::discharge(Category::SnapshotBuffer, take);
+        self.run.fetch_sub(take, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Charge {
@@ -109,6 +122,122 @@ impl Drop for Charge {
         alloc_acct::discharge(Category::SnapshotBuffer, self.bytes);
         self.run.fetch_sub(self.bytes, Ordering::Relaxed);
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Bio free handoff (step 1d, H3)
+// ---------------------------------------------------------------------------------------
+//
+// Frees leave the executor: a reclaimed entry (or batch of small entries) and
+// the remaining table at seal/abort are handed to the bio thread. This crate
+// cannot name `keyspace::lazyfree`, so keyspace installs the two submit hooks
+// at startup; without a hook (unit tests, or a TLS teardown) the job is freed
+// inline on the current thread.
+
+/// A batch of detached entries whose destructor must run off the executor.
+/// The pointers are exclusively owned: the reclaim walk unlinked them and
+/// nothing can reach them again (§2.4 H3).
+pub struct EntriesFree {
+    pub ptrs: Vec<*mut c_void>,
+    pub free: fn(*mut c_void),
+    pub charge: Charge,
+}
+
+// SAFETY: the pointers are exclusively owned detached entries; the job is
+// their sole freer (the `lazyfree::Job` Send contract, I4/L-c).
+unsafe impl Send for EntriesFree {}
+
+/// A wholly drained (or aborted) pinned table plus its remaining pin charge,
+/// handed to bio for the final release.
+pub struct TableFree {
+    pub table: *mut Hashtable,
+    pub free: unsafe fn(*mut Hashtable),
+    pub charge: Charge,
+}
+
+// SAFETY: the table is exclusively owned by the pinned clone that handed it
+// over; the bio thread is its sole freer (§5.1).
+unsafe impl Send for TableFree {}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BioHooks {
+    pub entries: Option<fn(EntriesFree)>,
+    pub table: Option<fn(TableFree)>,
+}
+
+thread_local! {
+    static BIO_HOOKS: Cell<BioHooks> = const {
+        Cell::new(BioHooks {
+            entries: None,
+            table: None,
+        })
+    };
+}
+
+/// Install the bio submit hooks on this (executor) thread. Keyspace calls
+/// this at startup; tests install a capture hook.
+pub fn set_bio_free_hooks(entries: Option<fn(EntriesFree)>, table: Option<fn(TableFree)>) {
+    BIO_HOOKS.with(|h| h.set(BioHooks { entries, table }));
+}
+
+fn submit_entries(job: EntriesFree) {
+    let hook = BIO_HOOKS.try_with(|h| h.get().entries).ok().flatten();
+    match hook {
+        Some(f) => f(job),
+        // SAFETY: the job exclusively owns its pointers (constructor contract).
+        None => unsafe { free_entries_inline(job) },
+    }
+}
+
+fn submit_table(job: TableFree) {
+    let hook = BIO_HOOKS.try_with(|h| h.get().table).ok().flatten();
+    match hook {
+        Some(f) => f(job),
+        // SAFETY: the job exclusively owns the table (constructor contract).
+        None => unsafe { free_table_inline(job) },
+    }
+}
+
+/// A job collected under the registry borrow and submitted after it is
+/// dropped (the μ6/borrow rule).
+pub(crate) enum BioJob {
+    Entries(EntriesFree),
+    Table(TableFree),
+}
+
+fn submit_job(job: BioJob) {
+    match job {
+        BioJob::Entries(j) => submit_entries(j),
+        BioJob::Table(j) => submit_table(j),
+    }
+}
+
+/// Inline fallback (no bio hook, or a TLS teardown after shutdown).
+///
+/// # Safety
+/// `job` exclusively owns the entries.
+pub(crate) unsafe fn free_entries_inline(job: EntriesFree) {
+    let EntriesFree { ptrs, free, charge } = job;
+    // SAFETY: each pointer was unlinked from a live table and is owned here.
+    for p in ptrs {
+        free(p);
+    }
+    drop(charge);
+}
+
+/// Inline fallback for a pinned table remainder.
+///
+/// # Safety
+/// `job` exclusively owns the table.
+pub(crate) unsafe fn free_table_inline(job: TableFree) {
+    let TableFree {
+        table,
+        free,
+        charge,
+    } = job;
+    // SAFETY: the table is exclusively owned here and already unmarked.
+    unsafe { free(table) };
+    drop(charge);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -375,6 +504,17 @@ pub(crate) struct CloneState {
     /// Every capture and every retire decrements it, so the seal check is
     /// O(1) and every pump step stays inside its deadline.
     remaining: usize,
+    /// Step 1d: the table was adopted (its keyspace owner unlinked it) and
+    /// the reclaim walk owns it until seal/abort. No command can reach it.
+    pinned: bool,
+    /// Step 1d reclaim cursor: `(table, root)`, or `(2, 0)` once every root
+    /// of both live blocks has been drained (§2.4).
+    reclaim: Option<(usize, usize)>,
+    /// Step 1d pin: charged table bytes; shrinks per freed entry/child and
+    /// the remainder is discharged by the final release or bio table job.
+    pin: Option<Charge>,
+    /// Step 1e carry: no steal exists yet, so adopt asserts it stays 0.
+    steals_out: u32,
     /// Structural `!Send` pin (ADR §3.1(5), L4): the raw table pointer above
     /// is already `!Send`, but this marker keeps the state non-`Send` even if
     /// the fields are ever reorganised. The executor thread owns every clone.
@@ -411,7 +551,11 @@ impl CloneState {
     /// partial is open. `remaining` never reaches 0 while a partial is open:
     /// the partial's slot is still uncaptured, so it still counts.
     fn is_complete(&self) -> bool {
-        self.remaining == 0 && self.partial.is_none()
+        // A pinned clone is complete only when the reclaim walk has drained
+        // every root (post-attach roots included); `remaining` alone only
+        // covers the attach slots (§2.4 step 7).
+        let reclaimed = !self.pinned || self.reclaim == Some((2, 0));
+        self.remaining == 0 && self.partial.is_none() && reclaimed
     }
 
     /// Debug-only O(buckets) recount of the seal predicate (M5 cross-check).
@@ -478,12 +622,28 @@ impl CloneState {
     }
 }
 
-/// Drop (N9, 1b subset): an unsealed clone aborts its inbox. Pinned tables do
-/// not exist in 1b (adopt is step 1d); the pin-free branch lands there.
+/// Drop (N9): an unsealed clone aborts its inbox. A pinned table (step 1d) is
+/// unmarked and its remainder handed to bio with the remaining pin `Charge`
+/// (§2.4, §5.1). Never touches a keyed table: on a TLS teardown that table may
+/// already be gone (the orphan path in `hashtable_release`).
 impl Drop for CloneState {
     fn drop(&mut self) {
         if !self.inbox.is_sealed() {
             self.inbox.abort();
+        }
+        if let Some(charge) = self.pin.take() {
+            let table = self.table;
+            // SAFETY: the pinned table is exclusively owned by this clone and
+            // is still live until the handoff runs.
+            unsafe {
+                (*table).view_unmark();
+            }
+            MARKED.lock().unwrap().remove(&(table as usize));
+            submit_table(TableFree {
+                table,
+                free: super::hashtable_release,
+                charge,
+            });
         }
     }
 }
@@ -531,20 +691,19 @@ impl Drop for Registry {
             return;
         }
         let mut runs: Vec<RunId> = Vec::new();
-        if let Ok(mut marked) = MARKED.lock() {
+        // L6/L7: move the states out first. Dropping them (which aborts the
+        // inbox and hands a pinned table's remainder to bio/inline free) runs
+        // after both locks are released.
+        let mut states: Vec<CloneState> = Vec::with_capacity(self.by_table.len());
+        {
+            let mut marked = MARKED.lock().unwrap_or_else(|e| e.into_inner());
             for (table, st) in self.by_table.drain() {
                 if !runs.contains(&st.run) {
                     runs.push(st.run);
                 }
                 marked.remove(&table);
                 st.inbox.abort();
-            }
-        } else {
-            for (_, st) in self.by_table.drain() {
-                if !runs.contains(&st.run) {
-                    runs.push(st.run);
-                }
-                st.inbox.abort();
+                states.push(st);
             }
         }
         if !runs.is_empty()
@@ -554,6 +713,7 @@ impl Drop for Registry {
                 map.remove(&run.0);
             }
         }
+        drop(states);
     }
 }
 
@@ -861,6 +1021,10 @@ pub(crate) unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> 
                     inbox: Arc::clone(&inbox),
                     clone_bytes,
                     remaining,
+                    pinned: false,
+                    reclaim: None,
+                    pin: None,
+                    steals_out: 0,
                     _no_send: std::marker::PhantomData,
                 },
             );
@@ -876,6 +1040,63 @@ pub(crate) unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> 
             .insert(key, std::thread::current().id());
         (*ht).view_mark();
         inbox
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Adopt (§2.4, 1d): the keyspace unlinked a marked table; the clone now owns it
+// ---------------------------------------------------------------------------------------
+
+/// Take ownership of a marked table on its owner thread: invalidate safe
+/// iterators, set `pinned`, seed the pin `Charge` from `snapshot_alloc_bytes`,
+/// and start the reclaim walk at root 0. O(1), no frees (borrow rule).
+///
+/// Returns false when the local registry no longer holds the clone (a TLS
+/// teardown race): the caller falls back to the orphan path and frees normally.
+pub(crate) unsafe fn adopt(ht: *mut Hashtable) -> bool {
+    unsafe {
+        // §3.1(4): a safe iterator at the unlink must be detached first.
+        super::invalidate_all_safe_iterators(ht);
+        let key = ht as usize;
+        VIEWS
+            .try_with(|r| {
+                let reg = &mut r.borrow_mut();
+                let Some(st) = reg.by_table.get_mut(&key) else {
+                    return false;
+                };
+                debug_assert_eq!(st.steals_out, 0, "adopt with live steals");
+                let bytes = (*ht)
+                    .view_snapshot_alloc_bytes()
+                    .map(|f| f(ht as *const Hashtable))
+                    .unwrap_or_else(|| super::hashtable_mem_usage(ht));
+                st.pin = Some(Charge::new(bytes, &st.clone_bytes));
+                st.pinned = true;
+                st.reclaim = Some((0, 0));
+                true
+            })
+            .unwrap_or(false)
+    }
+}
+
+/// Step 1d reclaim chain mint (§2.4): never calls `touch` and asserts the
+/// clone is pinned (M4). Defined here so the walk is the only caller.
+impl<'t> ChainMut<'t> {
+    /// # Safety
+    /// `ht` is live, `table < 2`, and `root` is a live root of it; `st` is the
+    /// pinned clone that owns `ht`.
+    pub(crate) unsafe fn for_reclaim(
+        st: &CloneState,
+        ht: *mut Hashtable,
+        table: usize,
+        root: usize,
+    ) -> ChainMut<'t> {
+        assert!(st.pinned, "for_reclaim on an unpinned clone");
+        // SAFETY: by the contract; the head is a live root bucket.
+        unsafe {
+            debug_assert!(table < 2 && !(*ht).view_table_base(table).is_null());
+            let head = (*ht).view_table_base(table).add(root) as *mut Bucket;
+            ChainMut::raw_untouched(ht, table, head, root, 0)
+        }
     }
 }
 
@@ -922,6 +1143,11 @@ unsafe fn touch_cold(ht: *mut Hashtable, table: usize, root: usize) {
             let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
                 return;
             };
+            // M4: no command can reach a pinned table, so this is impossible.
+            if st.pinned {
+                debug_assert!(false, "touch on a pinned clone");
+                return;
+            }
             // Match by base pointer, never by table index: a table swap
             // (abort-shrink) can move a block between indices (M5). A
             // `(table, root)` pair is valid only until the next table swap,
@@ -1159,6 +1385,7 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
 #[allow(dead_code)] // 1b driver: production callers land in step 2a.
 pub(crate) fn pump(deadline: Instant) -> Duration {
     let t0 = Instant::now();
+    let mut jobs: Vec<BioJob> = Vec::new();
     with_registry(|reg| {
         let budget = deadline.saturating_duration_since(t0);
         let head_budget = budget / 2;
@@ -1166,7 +1393,10 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
         if let Some(head_key) = reg.open.first().copied() {
             loop {
                 let out = match reg.by_table.get_mut(&head_key) {
-                    None => CopyOut::Drained,
+                    None => break,
+                    // Step 3: a pinned head is reclaimed below, not copied
+                    // by the command-path cursor.
+                    Some(st) if st.pinned => break,
                     Some(st) => {
                         // Backpressure counts bytes about to be flushed too:
                         // `copy_step` batches below (M6), so queued alone
@@ -1191,6 +1421,17 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
                 if Instant::now() >= head_deadline {
                     break;
                 }
+            }
+        }
+        // §2.4 pump step 3: pinned reclaim walks use the rest of the budget.
+        for i in 0..reg.open.len() {
+            let key = reg.open[i];
+            if let Some(st) = reg.by_table.get_mut(&key)
+                && st.pinned
+            {
+                // SAFETY: the pinned clone's table is exclusively owned by
+                // the clone (keyspace unlinked it at adopt).
+                unsafe { reclaim_step(st, deadline, &mut jobs) };
             }
         }
         // M6: every pump moves every open clone's `pending` into its own
@@ -1220,10 +1461,13 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
         if !sealed.is_empty() {
             let mut runs: Vec<RunId> = Vec::new();
             for key in sealed {
-                if let Some(run) = seal_one_locked(reg, key)
-                    && !runs.contains(&run)
-                {
-                    runs.push(run);
+                if let Some((run, job)) = seal_one_locked(reg, key) {
+                    if let Some(job) = job {
+                        jobs.push(job);
+                    }
+                    if !runs.contains(&run) {
+                        runs.push(run);
+                    }
                 }
             }
             for run in runs {
@@ -1232,6 +1476,11 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
             reg.sync_open();
         }
     });
+    // Borrow rule (L6): the collected frees/bio handoffs run after the
+    // registry borrow is dropped.
+    for job in jobs {
+        submit_job(job);
+    }
     t0.elapsed()
 }
 
@@ -1450,7 +1699,6 @@ unsafe fn continue_after(
 /// pump.
 unsafe fn copy_step(st: &mut CloneState, deadline: Instant) -> CopyOut {
     unsafe {
-        let ht = st.table;
         if st.partial.is_some() {
             return advance_partial(st);
         }
@@ -1463,6 +1711,17 @@ unsafe fn copy_step(st: &mut CloneState, deadline: Instant) -> CopyOut {
                 CopyOut::Drained
             };
         };
+        copy_slot_at(st, blk_pos, idx)
+    }
+}
+
+/// Copy slot `(blk_pos, idx)`'s attach chain in walk order: whole entries
+/// land in `pending`; an entry ≥ 64 KiB opens a partial and the step returns
+/// after its first ≤ 256 KiB` step; when the walk ends the slot is captured.
+/// Shared by the head copy cursor and the step-1d reclaim walk.
+unsafe fn copy_slot_at(st: &mut CloneState, blk_pos: usize, idx: usize) -> CopyOut {
+    unsafe {
+        let ht = st.table;
         {
             let blk = st.blocks[blk_pos].as_ref().unwrap();
             debug_assert!(!blk.retired && idx >= blk.start && idx < blk.n);
@@ -1506,11 +1765,148 @@ unsafe fn copy_step(st: &mut CloneState, deadline: Instant) -> CopyOut {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Reclaim walk (§2.4, step 1d)
+// ---------------------------------------------------------------------------------------
+
+/// Small-entry pointers batched into one bio job (`Job::Entries`), at most
+/// 4096 per job (§2.4 H3).
+const ENTRIES_PER_JOB: usize = 4096;
+
+/// Hand `ptrs` (summing `bytes` of `snapshot_entry_usage`) to bio, moving the
+/// bytes out of the pin first. Runs under the registry borrow; the actual
+/// submit happens after it (see `pump`).
+unsafe fn queue_entries(
+    st: &mut CloneState,
+    ht: *mut Hashtable,
+    ptrs: Vec<*mut c_void>,
+    bytes: usize,
+    jobs: &mut Vec<BioJob>,
+) {
+    if ptrs.is_empty() {
+        return;
+    }
+    if let Some(pin) = st.pin.as_mut() {
+        pin.shrink(bytes);
+    }
+    let free = unsafe { (*ht).view_entry_destructor() }
+        .expect("a reclaimable table type needs an entry destructor");
+    jobs.push(BioJob::Entries(EntriesFree {
+        ptrs,
+        free,
+        charge: Charge::new(bytes, &st.clone_bytes),
+    }));
+}
+
+/// Drain one root: unlink every entry through `BucketMut::drain`, free child
+/// blocks inline (64 B each), shrink the pin, and batch the entries to bio.
+unsafe fn reclaim_drain_root(
+    st: &mut CloneState,
+    table: usize,
+    root: usize,
+    jobs: &mut Vec<BioJob>,
+) {
+    unsafe {
+        let ht = st.table;
+        let mut entries: Vec<*mut c_void> = Vec::new();
+        let children;
+
+        {
+            let mut chain = ChainMut::for_reclaim(&*st, ht, table, root);
+            let mut b = chain.root();
+            children = b.drain(ht, table, &mut entries);
+        }
+        if children != 0
+            && let Some(pin) = st.pin.as_mut()
+        {
+            pin.shrink(children * std::mem::size_of::<Bucket>());
+        }
+        let usage_fn = (*ht).view_snapshot_entry_usage();
+        let mut small: Vec<*mut c_void> = Vec::new();
+        let mut small_bytes = 0usize;
+        for e in entries {
+            let usage = usage_fn.map(|f| f(e as *const c_void)).unwrap_or(0);
+            if usage >= PARTIAL_MIN_LEN {
+                // H3: a huge entry goes to bio whole, one job.
+                queue_entries(st, ht, vec![e], usage, jobs);
+            } else {
+                small.push(e);
+                small_bytes += usage;
+                if small.len() >= ENTRIES_PER_JOB {
+                    queue_entries(st, ht, std::mem::take(&mut small), small_bytes, jobs);
+                    small_bytes = 0;
+                }
+            }
+        }
+        queue_entries(st, ht, small, small_bytes, jobs);
+    }
+}
+
+/// One reclaim-walk step. It visits every root of both live blocks — post-
+/// attach blocks and B0 roots below `start` included. A 0-bit attach slot is
+/// copied first (resuming its open partial, if any); every root is then
+/// drained. Runs until `deadline`, a partial step, or completion.
+unsafe fn reclaim_step(st: &mut CloneState, deadline: Instant, jobs: &mut Vec<BioJob>) -> CopyOut {
+    unsafe {
+        let ht = st.table;
+        loop {
+            let Some((table, root)) = st.reclaim else {
+                return CopyOut::Drained;
+            };
+            if table >= 2 {
+                return CopyOut::Drained;
+            }
+            let exp = (*ht).view_table_exp(table);
+            if exp < 0 {
+                st.reclaim = Some((table + 1, 0));
+                continue;
+            }
+            let n = num_buckets(exp);
+            if root >= n {
+                st.reclaim = Some((table + 1, 0));
+                continue;
+            }
+            let base = (*ht).view_table_base(table);
+            // Only a non-retired attach block still holds attach slots (I8).
+            let blk_pos = st
+                .blocks
+                .iter()
+                .position(|b| matches!(b, Some(blk) if !blk.retired && blk.base == base));
+            let copy_now = blk_pos.is_some_and(|bp| {
+                let blk = st.blocks[bp].as_ref().unwrap();
+                root >= blk.start && root < blk.n && !blk.bit(root)
+            });
+            if copy_now {
+                let bp = blk_pos.unwrap();
+                if st.partial.is_some() {
+                    // The head partial is on this slot when the walk reaches
+                    // it (the head cursor never passes an open partial). N1.
+                    debug_assert_eq!(st.partial.as_ref().unwrap().slot, (bp, root));
+                    advance_partial(st);
+                } else {
+                    copy_slot_at(st, bp, root);
+                }
+                if Instant::now() >= deadline {
+                    return CopyOut::Yielded;
+                }
+                // Re-evaluate: either the slot is captured (drain it next) or
+                // a partial is open (advance it next).
+                continue;
+            }
+            reclaim_drain_root(st, table, root, jobs);
+            st.reclaim = Some((table, root + 1));
+            if Instant::now() >= deadline {
+                return CopyOut::Yielded;
+            }
+        }
+    }
+}
+
 /// Seal one clone: flush, mark sealed, clear the marker, drop the state.
 /// Returns the run when a clone was sealed (the caller releases the map
 /// entry). Does NOT touch `open`: batch callers rebuild it once via
 /// `sync_open` (N6).
-fn seal_one_locked(reg: &mut Registry, key: usize) -> Option<RunId> {
+fn seal_one_locked(reg: &mut Registry, key: usize) -> Option<(RunId, Option<BioJob>)> {
     let mut st = reg.by_table.remove(&key)?;
     // L4: the seal predicate is the O(1) `remaining` budget (§2.3). A
     // premature seal would silently truncate the record (only the 2a
@@ -1521,6 +1917,11 @@ fn seal_one_locked(reg: &mut Registry, key: usize) -> Option<RunId> {
         "seal on an incomplete clone (remaining {})",
         st.remaining
     );
+    #[cfg(debug_assertions)]
+    if st.pinned {
+        debug_assert_eq!(st.remaining, 0);
+        debug_assert!(st.reclaim == Some((2, 0)));
+    }
     let run = st.run;
     st.flush_pending();
     st.inbox.seal();
@@ -1531,17 +1932,29 @@ fn seal_one_locked(reg: &mut Registry, key: usize) -> Option<RunId> {
     if reg.by_table.is_empty() {
         policy_release();
     }
+    // §2.4: a pinned clone's remainder (header + root blocks + metadata)
+    // goes to bio with the remaining pin Charge. Taking the pin first means
+    // `CloneState::drop` frees nothing; the handoff runs after the registry
+    // borrow is dropped (borrow rule, L6).
+    let job = st.pin.take().map(|charge| {
+        BioJob::Table(TableFree {
+            table: st.table,
+            free: super::hashtable_release,
+            charge,
+        })
+    });
     drop(st);
-    Some(run)
+    Some((run, job))
 }
 
 /// Seal a clone known to be in the registry: flush, mark sealed, clear the
-/// marker, drop the state (1d adds the pinned remainder handoff here).
-fn seal_locked(reg: &mut Registry, key: usize) {
-    if let Some(run) = seal_one_locked(reg, key) {
-        run_release_if_drained(reg, run);
-        reg.sync_open();
-    }
+/// marker, drop the state, and return the pinned remainder's bio job for the
+/// caller to submit after the borrow.
+fn seal_locked(reg: &mut Registry, key: usize) -> Option<BioJob> {
+    let (run, job) = seal_one_locked(reg, key)?;
+    run_release_if_drained(reg, run);
+    reg.sync_open();
+    job
 }
 
 /// Seal the open clone on `ht` (flush + seal + detach).
@@ -1552,9 +1965,13 @@ pub(crate) unsafe fn seal(ht: *mut Hashtable) {
             return;
         }
         // L5: `try_with`, never `with` (see `touch_cold`).
-        let _ = VIEWS.try_with(|r| {
-            seal_locked(&mut r.borrow_mut(), ht as usize);
-        });
+        let job = VIEWS
+            .try_with(|r| seal_locked(&mut r.borrow_mut(), ht as usize))
+            .ok()
+            .flatten();
+        if let Some(job) = job {
+            submit_job(job);
+        }
     }
 }
 
@@ -1562,6 +1979,7 @@ pub(crate) unsafe fn seal(ht: *mut Hashtable) {
 /// state. Never waits (C1).
 #[allow(dead_code)] // 1b driver: production callers land in step 2a.
 pub(crate) fn abort_run(run: RunId) {
+    let mut states: Vec<CloneState> = Vec::new();
     with_registry(|reg| {
         let victims: Vec<usize> = reg
             .by_table
@@ -1579,7 +1997,9 @@ pub(crate) fn abort_run(run: RunId) {
                     (*st.table).view_unmark();
                 }
                 MARKED.lock().unwrap().remove(&key);
-                drop(st);
+                // L6/L7: drop outside the registry borrow. `CloneState::drop`
+                // hands a pinned table's remainder to bio (or frees inline).
+                states.push(st);
             }
         }
         if reg.by_table.is_empty() {
@@ -1593,6 +2013,7 @@ pub(crate) fn abort_run(run: RunId) {
         run_release_if_drained(reg, run);
         reg.sync_open();
     });
+    drop(states);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1696,11 +2117,11 @@ pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
     }
 }
 
-/// Marked-release dispatch (§3.1(4), 1b subset: adopt is step 1d, so a local
-/// release aborts the clone and frees normally).
+/// Marked-release dispatch (§3.1(4)). A local mark is adopted by its clone
+/// (step 1d); an orphan mark is cleared and freed normally.
 pub(crate) enum MarkedRelease {
-    /// Owned here: abort the clone now; the caller then frees normally.
-    AbortLocal,
+    /// Owned here: adopt the table for the clone; the caller must NOT free.
+    AdoptLocal,
     /// Orphan mark (no local owner, no cold-path entry): clear and free.
     Orphan,
     /// Another thread owns it: fail immediately.
@@ -1719,35 +2140,12 @@ pub(crate) unsafe fn classify_marked_release(ht: *mut Hashtable) -> MarkedReleas
             .try_with(|r| r.borrow().by_table.contains_key(&(ht as usize)))
             .unwrap_or(false);
         if owned {
-            return MarkedRelease::AbortLocal;
+            return MarkedRelease::AdoptLocal;
         }
         if MARKED.lock().unwrap().contains_key(&(ht as usize)) {
             return MarkedRelease::Foreign;
         }
         MarkedRelease::Orphan
-    }
-}
-
-/// Abort the locally owned clone without freeing the table (release path).
-pub(crate) unsafe fn abort_local(ht: *mut Hashtable) {
-    unsafe {
-        with_registry(|reg| {
-            let key = ht as usize;
-            if let Some(st) = reg.by_table.remove(&key) {
-                let run = st.run;
-                st.inbox.abort();
-                (*ht).view_unmark();
-                MARKED.lock().unwrap().remove(&key);
-                if reg.by_table.is_empty() {
-                    policy_release();
-                }
-                run_release_if_drained(reg, run);
-                // N6: single-clone abort keeps one O(open) rebuild (the
-                // batch paths above rebuild once per batch instead).
-                reg.sync_open();
-                drop(st);
-            }
-        });
     }
 }
 
@@ -1829,12 +2227,14 @@ pub fn set_snapshot_copy_range(
 // paths. Pinned in scripts/ci-1a-seams.allowlist (§D).
 mod tests {
     use super::super::{
-        ChainMut, Hashtable, HashtableType, Intent, ResizePolicy, TableMut, Target, hashtable_add,
-        hashtable_create, hashtable_delete, hashtable_expand, hashtable_find, hashtable_find_mut,
-        hashtable_find_position_for_insert, hashtable_insert_at_position, hashtable_pop,
-        hashtable_release, hashtable_replace_reallocated_entry, hashtable_set_resize_policy,
-        hashtable_size, is_rehashing, test_abort_shrink_swaps, test_pause_rehash,
-        test_resume_rehash,
+        ChainMut, HASHTABLE_ITER_SAFE, Hashtable, HashtableIterator, HashtableType, Intent,
+        ResizePolicy, TableMut, Target, hashtable_add, hashtable_chained_buckets,
+        hashtable_cleanup_iterator, hashtable_create, hashtable_delete,
+        hashtable_expand, hashtable_find, hashtable_find_mut, hashtable_find_position_for_insert,
+        hashtable_init_iterator, hashtable_insert_at_position, hashtable_mem_usage, hashtable_next,
+        hashtable_pop, hashtable_release, hashtable_replace_reallocated_entry,
+        hashtable_set_resize_policy, hashtable_size, is_rehashing, test_abort_shrink_swaps,
+        test_pause_rehash, test_resume_rehash,
     };
     use super::{
         CloneHead, Item, SetItem, U64Item, abort_run, attach, next_run_id, open_count, pump, seal,
@@ -1918,6 +2318,29 @@ mod tests {
     fn h_free(entry: *mut c_void) {
         unsafe { entry_free(entry as *mut Entry) };
     }
+    /// Test pin seed: table usage plus the sum of `entry_mem_usage` (the
+    /// hash `snapshot_alloc_bytes` analogue, no metadata counter needed).
+    fn h_alloc_bytes(ht: *const Hashtable) -> usize {
+        unsafe {
+            let ht = ht as *mut Hashtable;
+            let mut total = hashtable_mem_usage(ht);
+            let mut it = HashtableIterator::zeroed();
+            let it_p = &mut it as *mut HashtableIterator;
+            hashtable_init_iterator(it_p, ht, 0);
+            let mut e: *const c_void = std::ptr::null();
+            while hashtable_next(it_p, Some(&mut e)) {
+                total += entry::entry_mem_usage(e as *const Entry);
+            }
+            hashtable_cleanup_iterator(it_p);
+            total
+        }
+    }
+
+    /// Test per-entry usage: the hash `snapshot_entry_usage` analogue.
+    fn h_entry_usage(e: *const c_void) -> usize {
+        unsafe { entry::entry_mem_usage(e as *const Entry) }
+    }
+
     fn h_type() -> HashtableType {
         HashtableType {
             entry_get_key: Some(h_key),
@@ -1926,6 +2349,8 @@ mod tests {
             entry_destructor: Some(h_free),
             snapshot_item_len: Some(super::HashItem::item_len),
             snapshot_copy_range: Some(super::HashItem::copy_range),
+            snapshot_alloc_bytes: Some(h_alloc_bytes),
+            snapshot_entry_usage: Some(h_entry_usage),
             ..HashtableType::default()
         }
     }
@@ -2869,10 +3294,12 @@ mod tests {
         })
         .join();
         assert!(foreign.is_err(), "foreign release must fail immediately");
-        // Main thread still owns it: release works.
+        // Main thread still owns it: release adopts it, and the reclaim walk
+        // frees it (step 1d).
         unsafe {
             hashtable_release(ht);
         }
+        pump_until_drained();
         assert_eq!(open_count(), 0);
 
         // Orphan: owner thread exits (TLS drops MARKED, keeps the marker),
@@ -3225,7 +3652,11 @@ mod tests {
                 .or_else(|| msg.downcast_ref::<&str>().copied())
                 .unwrap_or("");
             assert!(s.contains("marked table"), "panic must name the guard");
+            // Step 1d: release on a marked table adopts it; drive the reclaim
+            // walk so the pinned table (and its `ty` vtable) is gone before
+            // this stack frame returns.
             hashtable_release(ht);
+            pump_until_drained();
         }
     }
 
@@ -3667,6 +4098,92 @@ mod tests {
                 Some(entry::entry_get_field_bytes(e as *const Entry).to_vec())
             })
         }
+    }
+
+    /// Pin bytes still outstanding on the clone's `Charge` (1d hook).
+    #[cfg(test)]
+    pub(crate) fn test_pin_bytes(ht: *mut Hashtable) -> Option<usize> {
+        super::VIEWS.with(|r| {
+            r.borrow()
+                .by_table
+                .get(&(ht as usize))
+                .and_then(|st| st.pin.as_ref().map(|c| c.bytes()))
+        })
+    }
+
+    /// `(pinned, reclaim cursor)` of the open clone (1d hook).
+    #[cfg(test)]
+    pub(crate) fn test_reclaim_state(
+        ht: *mut Hashtable,
+    ) -> Option<(bool, Option<(usize, usize)>)> {
+        super::VIEWS.with(|r| {
+            r.borrow()
+                .by_table
+                .get(&(ht as usize))
+                .map(|st| (st.pinned, st.reclaim))
+        })
+    }
+
+    // 1d bio capture: collect the view's free jobs on this thread instead of
+    // running them, so a test can inspect the pin handoff deterministically.
+    thread_local! {
+        static BIO_JOBS: std::cell::RefCell<Vec<super::BioJob>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn capture_entries(job: super::EntriesFree) {
+        BIO_JOBS.with(|v| v.borrow_mut().push(super::BioJob::Entries(job)));
+    }
+
+    fn capture_table(job: super::TableFree) {
+        BIO_JOBS.with(|v| v.borrow_mut().push(super::BioJob::Table(job)));
+    }
+
+    /// Installs the capture hooks for the test's lifetime.
+    struct BioCapture;
+
+    impl BioCapture {
+        fn install() -> BioCapture {
+            super::set_bio_free_hooks(Some(capture_entries), Some(capture_table));
+            BioCapture
+        }
+    }
+
+    impl Drop for BioCapture {
+        fn drop(&mut self) {
+            super::set_bio_free_hooks(None, None);
+        }
+    }
+
+    fn take_bio_jobs() -> Vec<super::BioJob> {
+        BIO_JOBS.with(|v| std::mem::take(&mut *v.borrow_mut()))
+    }
+
+    /// Run captured jobs as the bio thread would.
+    fn run_jobs(jobs: Vec<super::BioJob>) {
+        for job in jobs {
+            // SAFETY: each job exclusively owns its entries/table.
+            unsafe {
+                match job {
+                    super::BioJob::Entries(e) => super::free_entries_inline(e),
+                    super::BioJob::Table(t) => super::free_table_inline(t),
+                }
+            }
+        }
+    }
+
+    /// Run the captured jobs as the bio thread would.
+    fn run_bio_jobs() {
+        run_jobs(take_bio_jobs());
+    }
+
+    /// The remaining pin charge carried by the captured table job (`None` when
+    /// no table job was queued).
+    fn table_job_charge(jobs: &[super::BioJob]) -> Option<usize> {
+        jobs.iter().find_map(|j| match j {
+            super::BioJob::Table(t) => Some(t.charge.bytes()),
+            super::BioJob::Entries(_) => None,
+        })
     }
 
     // --- 1c partial tests (Appendix A + §9 scripts) ------------------------------------
@@ -5503,6 +6020,278 @@ mod tests {
         }
     }
 
+    // --- 1d adopt / reclaim / pin tests --------------------------------------------------
+
+    /// A table type whose hash is constant, so entries form one long child
+    /// chain (exercises the 64 B child debit and the child-bucket drain).
+    fn zero_hash(_key: *const c_void) -> u64 {
+        0
+    }
+
+    unsafe fn chain_ht(ty: &mut HashtableType, n: usize) -> *mut Hashtable {
+        unsafe {
+            ty.hash_function = Some(zero_hash);
+            let ht = hashtable_create(ty as *mut HashtableType);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..n {
+                h_set(&mut tm, format!("c{i:04}").as_bytes(), b"v", EXPIRY_NONE);
+            }
+            ht
+        }
+    }
+
+    /// Build a small hash, attach it, adopt it via the marked-release path,
+    /// and return `(table, inbox, frozen)` with the reclaim walk not yet run.
+    unsafe fn adopt_now(
+        ty: &mut HashtableType,
+    ) -> (*mut Hashtable, Arc<super::CloneInbox>, Vec<HashRecord>) {
+        unsafe {
+            let ht = hashtable_create(ty as *mut HashtableType);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..12u32 {
+                h_set(&mut tm, format!("f{i:02}").as_bytes(), b"value", EXPIRY_NONE);
+            }
+            let mut frozen: Vec<HashRecord> = (0..12u32)
+                .map(|i| {
+                    (
+                        format!("f{i:02}").into_bytes(),
+                        b"value".to_vec(),
+                        None,
+                    )
+                })
+                .collect();
+            frozen.sort();
+            let inbox = attach_ht(ht, false);
+            drop(tm);
+            hashtable_release(ht);
+            (ht, inbox, frozen)
+        }
+    }
+
+    /// `reclaim_frees_uncaptured`: every 0-bit attach slot is copied before
+    /// it is drained. Guard: the `copy_now` branch in `reclaim_step`.
+    #[test]
+    fn red_reclaim_frees_uncaptured() {
+        unsafe {
+            let mut ty = h_type();
+            let (ht, inbox, mut frozen) = adopt_now(&mut ty);
+            let state = test_reclaim_state(ht).expect("clone open");
+            assert!(state.0, "release adopted the table");
+            assert_eq!(state.1, Some((0, 0)), "reclaim starts at root 0");
+            let mut got = pump_until_drained_collect(&[&inbox]).remove(0);
+            got.sort();
+            frozen.sort();
+            assert_eq!(got, frozen, "reclaim emits the whole pre-image");
+            assert!(inbox.is_sealed());
+            assert_eq!(inbox.run_bytes(), 0);
+        }
+    }
+
+    /// `reclaim_without_counters`: the drain debits `used` and
+    /// `child_buckets`. Guard: those debits in `BucketMut::drain`.
+    #[test]
+    fn red_reclaim_without_counters() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let ht = chain_ht(&mut ty, 24);
+            let _inbox = attach_ht(ht, false);
+            assert!(
+                hashtable_chained_buckets(ht, 0) + hashtable_chained_buckets(ht, 1) > 0,
+                "precondition: the constant hash built a child chain"
+            );
+            hashtable_release(ht);
+            pump_until_drained();
+            // The table job is captured, so the drained table is still live.
+            assert_eq!(hashtable_size(ht), 0, "drain debits every entry");
+            assert_eq!(
+                hashtable_chained_buckets(ht, 0) + hashtable_chained_buckets(ht, 1),
+                0,
+                "drain frees and debits every child bucket"
+            );
+            run_bio_jobs();
+        }
+    }
+
+    /// `adopt_skips_iter_invalidation`: adopt detaches live safe iterators.
+    /// Guard: the `invalidate_all_safe_iterators` call in `adopt`.
+    #[test]
+    fn red_adopt_skips_iter_invalidation() {
+        unsafe {
+            let mut ty = h_type();
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..10u32 {
+                h_set(&mut tm, format!("i{i:02}").as_bytes(), b"v", EXPIRY_NONE);
+            }
+            drop(tm);
+            let _inbox = attach_ht(ht, false);
+            let mut it = HashtableIterator::zeroed();
+            let it_p = &mut it as *mut HashtableIterator;
+            hashtable_init_iterator(it_p, ht, HASHTABLE_ITER_SAFE);
+            let mut e: *const c_void = std::ptr::null();
+            assert!(hashtable_next(it_p, Some(&mut e)));
+            hashtable_release(ht);
+            let detached = it.inner.hashtable.is_null();
+            // Safe either way: the table is still live (adopted, not drained).
+            hashtable_cleanup_iterator(it_p);
+            pump_until_drained();
+            assert!(detached, "adopt must invalidate a live safe iterator");
+        }
+    }
+
+    /// `pinned_partial_one_item`: a completed partial is pushed whole (R1
+    /// shape), not merged into `pending`. Guard: the push in
+    /// `advance_partial`.
+    #[test]
+    fn red_pinned_partial_one_item() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            // Establish one root, then a small before the huge in that root so
+            // a merge into `pending` yields one item with n == 2.
+            raw_h_set(ht, b"dummy", b"d");
+            let small = field_for_root(ht, 0, "small");
+            let huge = field_for_root(ht, 0, "huge");
+            raw_h_set(ht, &small, b"s");
+            raw_h_set(ht, &huge, &bigval(0x5A, 512 * 1024));
+            let inbox = attach_ht(ht, false);
+            hashtable_release(ht);
+            pump_until_drained();
+            let items = test_inbox_items(&inbox);
+            assert!(
+                items
+                    .iter()
+                    .any(|(len, n, _)| *n == 1 && *len >= 512 * 1024),
+                "the completed partial is one whole item, not merged into pending: {items:?}"
+            );
+            run_bio_jobs();
+            // Pop the emitted items so their charges discharge.
+            while inbox.pop().is_some() {}
+            assert_eq!(inbox.run_bytes(), 0);
+        }
+    }
+
+    /// `pin_reaches_zero`: the pin shrinks per freed entry and 64 B per child,
+    /// and the remainder is discharged by the table handoff.
+    /// Guard: the pin shrink in `queue_entries` / `reclaim_drain_root`.
+    #[test]
+    fn red_pin_reaches_zero() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let ht = chain_ht(&mut ty, 24);
+            let inbox = attach_ht(ht, false);
+            hashtable_release(ht);
+            let initial = test_pin_bytes(ht).expect("pin seeded at adopt");
+            assert!(initial > 0);
+            pump_until_drained();
+            let jobs = take_bio_jobs();
+            let remaining = table_job_charge(&jobs).expect("pinned remainder handed to bio");
+            // After the walk: both root blocks + header/metadata remain (the
+            // drained children/entries are gone).
+            assert_eq!(
+                remaining,
+                hashtable_mem_usage(ht),
+                "pin shrinks by exactly the freed entries and 64 B per child"
+            );
+            assert!(remaining < initial, "the pin actually shrank");
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0, "pin reaches exactly 0");
+        }
+    }
+
+    /// §9: adopt + reclaim, then the final release runs inline (no bio hook).
+    #[test]
+    fn adopt_reclaim_then_release() {
+        unsafe {
+            super::set_bio_free_hooks(None, None);
+            let mut ty = h_type();
+            let (ht, inbox, mut frozen) = adopt_now(&mut ty);
+            let mut got = pump_until_drained_collect(&[&inbox]).remove(0);
+            got.sort();
+            frozen.sort();
+            assert_eq!(got, frozen);
+            assert_eq!(open_count(), 0);
+            assert!(!test_view_marked(ht), "final release cleared the marker");
+            assert_eq!(inbox.run_bytes(), 0);
+        }
+    }
+
+    /// §9: adopt + reclaim, then the remainder goes to bio with its charge.
+    #[test]
+    fn adopt_reclaim_then_bio() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let (_ht, inbox, mut frozen) = adopt_now(&mut ty);
+            let mut got = pump_until_drained_collect(&[&inbox]).remove(0);
+            got.sort();
+            frozen.sort();
+            assert_eq!(got, frozen);
+            let jobs = take_bio_jobs();
+            assert!(
+                table_job_charge(&jobs).is_some(),
+                "the drained remainder is a table bio job"
+            );
+            assert!(inbox.run_bytes() > 0, "the table charge is still outstanding");
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0, "bio discharge reaches 0");
+        }
+    }
+
+    /// §11 item 1: adopt while the head clone has an open partial; the reclaim
+    /// walk resumes it first.
+    #[test]
+    fn adopt_with_open_partial_resumes() {
+        unsafe {
+            let mut ty = h_type();
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            raw_h_set(ht, b"probe", b"p");
+            let huge = field_for_root(ht, 0, "adh");
+            raw_h_set(ht, &huge, &bigval(0x33, 512 * 1024));
+            let inbox = attach_ht(ht, false);
+            pump_until_partial(ht);
+            let part = test_partial(ht).expect("partial open before adopt");
+            assert!(part.3 > 0, "the partial has already advanced");
+            hashtable_release(ht);
+            let (pinned, reclaim) = test_reclaim_state(ht).expect("clone open");
+            assert!(pinned && reclaim.is_some());
+            pump_until_drained();
+            assert!(inbox.is_sealed());
+            let got = drain_hash(&inbox);
+            assert_eq!(got.len(), 2, "probe + huge");
+            assert!(got.iter().any(|(f, v, _)| f == &huge && v.len() == 512 * 1024));
+            assert_eq!(inbox.run_bytes(), 0);
+        }
+    }
+
+    /// L7: thread-teardown `Registry::drop` with a pinned clone and an open
+    /// partial discharges everything.
+    #[test]
+    fn pinned_drop_with_open_partial_discharges() {
+        unsafe {
+            super::set_bio_free_hooks(None, None);
+            let mut ty = h_type();
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            raw_h_set(ht, b"probe", b"p");
+            let huge = field_for_root(ht, 0, "pdp");
+            raw_h_set(ht, &huge, &bigval(0x44, 512 * 1024));
+            let inbox = attach_ht(ht, false);
+            pump_until_partial(ht);
+            assert!(test_partial(ht).is_some());
+            hashtable_release(ht);
+            assert!(test_reclaim_state(ht).is_some_and(|(p, _)| p));
+            test_drop_registry();
+            while inbox.pop().is_some() {}
+            assert_eq!(inbox.run_bytes(), 0, "teardown discharges the pin");
+            assert!(!test_marked_contains(ht));
+        }
+    }
+
     // --- Exactly-once proptest (the content oracle, §9.3) ---------------------------------
 
     use proptest::prelude::*;
@@ -5556,6 +6345,9 @@ mod tests {
         AbortRun,
         /// MEDIUM-3: release the second table while marked (no-op when none).
         ReleaseSecond,
+        /// Step 1d: release the main table mid-run. If the clone is still
+        /// open this adopts it; the reclaim walk finishes the record.
+        Release,
     }
 
     fn arb_field() -> impl Strategy<Value = Vec<u8>> {
@@ -5710,6 +6502,7 @@ mod tests {
             1 => (any::<u64>(), 20..150usize).prop_map(|(base, n)| Op::Overfill { base, n }),
             1 => Just(Op::AttachSecond),
             1 => Just(Op::ReleaseSecond),
+            1 => Just(Op::Release),
         ]
     }
 
@@ -5909,6 +6702,9 @@ mod tests {
                 let mut tm = TableMut::__mint(ht);
                 let mut second: Option<Second> = None;
                 let mut aborted = false;
+                // Step 1d: once `Op::Release` adopts the main table it is
+                // unreachable, so main-targeted ops are skipped.
+                let mut main_live = true;
                 // R3 coverage: per-case counters, folded into the running
                 // totals at the end of the run.
                 test_cover_reset_case();
@@ -5937,7 +6733,7 @@ mod tests {
                                 let s = second.as_mut().unwrap();
                                 h_set(&mut s.tm, f, v, *e);
                                 s.model.insert(f.clone(), (v.clone(), *e));
-                            } else {
+                            } else if main_live {
                                 h_set(&mut tm, f, v, *e);
                                 model.insert(f.clone(), (v.clone(), *e));
                             }
@@ -5948,7 +6744,7 @@ mod tests {
                                 if h_del(&mut s.tm, f) {
                                     s.model.remove(f);
                                 }
-                            } else if h_del(&mut tm, f) {
+                            } else if main_live && h_del(&mut tm, f) {
                                 model.remove(f);
                             }
                         }
@@ -5960,7 +6756,8 @@ mod tests {
                                 {
                                     slot.1 = *e;
                                 }
-                            } else if h_set_expire(&mut tm, f, *e)
+                            } else if main_live
+                                && h_set_expire(&mut tm, f, *e)
                                 && let Some(slot) = model.get_mut(f)
                             {
                                 slot.1 = *e;
@@ -5972,7 +6769,7 @@ mod tests {
                                 if h_pop(&mut s.tm, f) {
                                     s.model.remove(f);
                                 }
-                            } else if h_pop(&mut tm, f) {
+                            } else if main_live && h_pop(&mut tm, f) {
                                 model.remove(f);
                             }
                         }
@@ -5993,6 +6790,9 @@ mod tests {
                             }
                         }
                         Op::ScanDelete { n } => {
+                            if !main_live {
+                                continue;
+                            }
                             let victims: Vec<Vec<u8>> =
                                 model.keys().take(*n).cloned().collect();
                             for f in victims {
@@ -6002,6 +6802,9 @@ mod tests {
                             }
                         }
                         Op::BulkDelete { n } => {
+                            if !main_live {
+                                continue;
+                            }
                             let victims: Vec<Vec<u8>> =
                                 model.keys().step_by(2).take(*n).cloned().collect();
                             for f in victims {
@@ -6011,6 +6814,9 @@ mod tests {
                             }
                         }
                         Op::Overfill { base, n } => {
+                            if !main_live {
+                                continue;
+                            }
                             for i in 0..*n {
                                 let f = format!("ov-{base:016x}-{i:03}").into_bytes();
                                 h_set(&mut tm, &f, b"v", EXPIRY_NONE);
@@ -6056,11 +6862,17 @@ mod tests {
                         Op::ReleaseSecond => {
                             if second.as_mut().is_some_and(|s| s.live) {
                                 // Marked release while the clone is open
-                                // (§3.1(4)): aborts the clone, then the table
-                                // frees normally.
+                                // (§3.1(4), 1d): adopt it; the reclaim walk
+                                // finishes the record and frees the table.
                                 let s = second.as_mut().unwrap();
                                 s.live = false;
                                 hashtable_release(s.ht);
+                            }
+                        }
+                        Op::Release => {
+                            if main_live {
+                                main_live = false;
+                                hashtable_release(ht);
                             }
                         }
                     }

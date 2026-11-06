@@ -431,6 +431,13 @@ pub struct HashtableType {
     pub snapshot_item_len: Option<fn(*mut c_void, bool) -> usize>,
     /// Step 1b: append `[off, off + max)` of the item encoding to `out`.
     pub snapshot_copy_range: Option<SnapshotCopyRangeFn>,
+    /// Step 1d: the table's accounted bytes at adopt
+    /// (`hashtable_mem_usage + entries_bytes`, vset excluded), used to seed
+    /// the reclaim pin `Charge` (§2.4, §7).
+    pub snapshot_alloc_bytes: Option<fn(*const Hashtable) -> usize>,
+    /// Step 1d: per-entry accounted bytes (`entry_mem_usage` for hashes,
+    /// `sds_alloc` for sets), used to shrink the pin as entries are freed.
+    pub snapshot_entry_usage: Option<fn(*const c_void) -> usize>,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -592,6 +599,57 @@ pub mod bucket {
             unsafe { (*self.b).meta = 0 }
         }
 
+        /// Drains this whole chain (step 1d reclaim walk, §2.4). Every filled
+        /// entry is unlinked into `out` (in walk order); every child block is
+        /// freed inline (the pin charges 64 B for each); the root's presence
+        /// and chained bits are cleared; `used[table]` is debited by the
+        /// number of entries. Returns the number of child blocks freed.
+        ///
+        /// The caller owns the collected entry pointers and must free them
+        /// (inline or through the bio `Entries` job) or they leak.
+        ///
+        /// # Safety
+        /// `self` is the live root bucket of a chain in table `table`, and no
+        /// entry or child in it is reachable afterwards.
+        pub(crate) unsafe fn drain(
+            &mut self,
+            ht: *mut Hashtable,
+            table: usize,
+            out: &mut Vec<*mut c_void>,
+        ) -> usize {
+            // SAFETY: by the contract; `b` is a live chain while walked, and
+            // `next` is read before the child is freed.
+            unsafe {
+                let top = self.b;
+                let before = out.len();
+                let mut children = 0usize;
+                let mut b = top;
+                loop {
+                    let next = (*b).child();
+                    let npos = (*b).num_positions();
+                    for pos in 0..npos {
+                        if (*b).filled(pos) {
+                            out.push((*b).entry(pos));
+                        }
+                    }
+                    if b != top {
+                        Self::free_child_block(ht, b, Some(table));
+                        children += 1;
+                    }
+                    if next.is_null() {
+                        break;
+                    }
+                    b = next;
+                }
+                (*ht).used[table] -= out.len() - before;
+                // Port of the `rehashStepFinalize` root reset: drop the
+                // chained bit and every presence bit (the block itself stays
+                // allocated for the final release).
+                (*top).meta = 0;
+                children
+            }
+        }
+
         /// The child bucket's write handle, or `None` when unchained.
         #[inline]
         pub fn child(&mut self) -> Option<BucketMut<'_>> {
@@ -673,6 +731,31 @@ pub mod bucket {
             // SAFETY: by the constructor contract; `touch` only reads live
             // buckets of a marked table, or returns early on `view == 0`.
             unsafe { super::view::touch(ht, table, root) };
+            ChainMut {
+                ht,
+                table,
+                head,
+                root,
+                pos,
+                marker: PhantomData,
+            }
+        }
+
+        /// View-internal mint for the step-1d reclaim walk. It never calls
+        /// `touch` (a pinned table has no command path; §2.4 step 7, M4).
+        ///
+        /// # Safety
+        /// `ht` is live and `head` is its live root bucket at `tables[table]`
+        /// plus `root`; the caller asserts the clone is pinned.
+        #[inline]
+        pub(crate) unsafe fn raw_untouched(
+            ht: *mut Hashtable,
+            table: usize,
+            head: *mut Bucket,
+            root: usize,
+            pos: usize,
+        ) -> ChainMut<'t> {
+            debug_assert!(!ht.is_null() && !head.is_null());
             ChainMut {
                 ht,
                 table,
@@ -1109,6 +1192,33 @@ impl Hashtable {
     /// `(used, child_buckets)` of table `t` (the `retire` emptiness check).
     fn view_block_counts(&self, t: usize) -> (usize, usize) {
         (self.used[t], self.child_buckets[t])
+    }
+
+    /// Step 1d: the pin's initial byte count (`snapshot_alloc_bytes`).
+    fn view_snapshot_alloc_bytes(&self) -> Option<fn(*const Hashtable) -> usize> {
+        if self.rtype.is_null() {
+            return None;
+        }
+        // SAFETY: `rtype` is a live table type while the table is live.
+        unsafe { (*self.rtype).snapshot_alloc_bytes }
+    }
+
+    /// Step 1d: per-entry accounted bytes (`snapshot_entry_usage`).
+    fn view_snapshot_entry_usage(&self) -> Option<fn(*const c_void) -> usize> {
+        if self.rtype.is_null() {
+            return None;
+        }
+        // SAFETY: `rtype` is a live table type while the table is live.
+        unsafe { (*self.rtype).snapshot_entry_usage }
+    }
+
+    /// Step 1d: the type's entry destructor, for a bio `Entries` job.
+    fn view_entry_destructor(&self) -> Option<fn(*mut c_void)> {
+        if self.rtype.is_null() {
+            return None;
+        }
+        // SAFETY: `rtype` is a live table type while the table is live.
+        unsafe { (*self.rtype).entry_destructor }
     }
 }
 
@@ -2212,14 +2322,24 @@ pub unsafe fn hashtable_release(ht: *mut Hashtable) {
         if ht.is_null() {
             return;
         }
-        // Step 1b (§3.1(4)): a marked table is owned by its clone. Owned
-        // here: abort the clone, then free normally (adopt lands in 1d).
-        // Foreign owner: fail immediately. Orphan mark: clear and free.
+        // Step 1d (§3.1(4), §2.4): a marked table is owned by its clone.
+        // Owned here: `adopt` takes it (the clone's reclaim walk and pin now
+        // own the free), so release MUST NOT continue. Foreign owner: fail
+        // immediately. Orphan mark (the owner registry is gone): clear and
+        // free normally.
         // (N12: the marker read is an acquire atomic, so even the foreign
         // thread's read here is data-race-free.)
         if (*ht).view_is_marked() {
             match view::classify_marked_release(ht) {
-                view::MarkedRelease::AbortLocal => view::abort_local(ht),
+                view::MarkedRelease::AdoptLocal => {
+                    if view::adopt(ht) {
+                        // The clone owns the table; its final release (or bio
+                        // table job) frees it. Do not touch it here.
+                        return;
+                    }
+                    // Adopt lost a TLS-teardown race: fall back to orphan.
+                    (*ht).view_unmark();
+                }
                 view::MarkedRelease::Orphan => {
                     (*ht).view_unmark();
                 }

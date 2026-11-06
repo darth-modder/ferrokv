@@ -135,6 +135,19 @@ fn set_entry_destructor(entry: *mut c_void) {
     unsafe { ent::sds_free_tmp(entry as *mut u8) };
 }
 
+/// Step 1d: the pin's initial byte count (`hashtable_mem_usage + entries`).
+fn set_snapshot_alloc_bytes(ht: *const ht::Hashtable) -> usize {
+    // SAFETY: the table is live during adopt (the caller owns it).
+    unsafe { ht::hashtable_mem_usage(ht) + entries_bytes(ht as *mut ht::Hashtable) as usize }
+}
+
+/// Step 1d: per-member accounted bytes (`sds_alloc`), matching the members
+/// counter.
+fn set_snapshot_entry_usage(entry: *const c_void) -> usize {
+    // SAFETY: the table owns this live bare SDS (vtable contract).
+    unsafe { ent::sds_alloc(entry as *const u8) }
+}
+
 /// The metadata slot: the O(1) members-bytes counter. Stays 4 bytes.
 #[repr(C)]
 struct SetMeta {
@@ -160,6 +173,8 @@ static mut SET_TYPE: ht::HashtableType = ht::HashtableType {
     instant_rehashing: false,
     snapshot_item_len: Some(ht::view::set_snapshot_item_len),
     snapshot_copy_range: Some(ht::view::set_snapshot_copy_range),
+    snapshot_alloc_bytes: Some(set_snapshot_alloc_bytes),
+    snapshot_entry_usage: Some(set_snapshot_entry_usage),
 };
 
 /// The table type for set values (no `validateEntry`, like C's `setHashtableType`).
