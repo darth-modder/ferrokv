@@ -6573,6 +6573,61 @@ mod tests {
         }
     }
 
+    /// C2: the 4096-per-job cap bounds the batch even across many roots in a
+    /// single `reclaim_step`. Native-only: Miri is too slow for 9000 entries.
+    /// Guard: the in-loop `>= ENTRIES_PER_JOB` flush in `reclaim_drain_root`.
+    ///
+    /// One pinned clone and one `pump`, so this is exactly one `reclaim_step`
+    /// with a generous deadline. `ceil(9000 / 4096) == 3` small jobs.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn reclaim_caps_small_jobs_per_step() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let n: usize = 9000;
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..n {
+                h_set(&mut tm, format!("c{i:05}").as_bytes(), b"v", EXPIRY_NONE);
+            }
+            let inbox = attach_ht(ht, false);
+            hashtable_release(ht);
+            pump(Instant::now() + Duration::from_secs(60));
+            assert_eq!(open_count(), 0, "the single reclaim step drains");
+            let jobs = take_bio_jobs();
+            let small: Vec<&super::EntriesFree> = jobs
+                .iter()
+                .filter_map(|j| match j {
+                    super::BioJob::Entries(e) => Some(e),
+                    super::BioJob::Table(_) => None,
+                })
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            let mut delivered = 0usize;
+            for e in &small {
+                assert!(
+                    e.ptrs.len() <= super::ENTRIES_PER_JOB,
+                    "one job holds at most ENTRIES_PER_JOB pointers: {}",
+                    e.ptrs.len()
+                );
+                delivered += e.ptrs.len();
+                for &p in &e.ptrs {
+                    assert!(seen.insert(p as usize), "each pointer is queued once");
+                }
+            }
+            assert_eq!(
+                small.len(),
+                n.div_ceil(super::ENTRIES_PER_JOB),
+                "the single step emits ceil(n / ENTRIES_PER_JOB) small jobs"
+            );
+            assert_eq!(delivered, n, "every small entry is queued exactly once");
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0, "pin reaches exactly 0");
+        }
+    }
+
     /// §9: adopt + reclaim, then the final release runs inline (no bio hook).
     #[test]
     fn adopt_reclaim_then_release() {
