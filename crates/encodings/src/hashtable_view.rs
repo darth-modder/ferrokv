@@ -1683,21 +1683,26 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
             }
         }
         // §2.4 pump step 3: pinned reclaim walks use the rest of the budget.
-        // M-a: check the deadline before each pinned clone, so a pump with
-        // many pinned clones does not take one root step per clone after the
-        // deadline (the G10 "no pump step exceeds 2 ms" bound). Open order is
-        // preserved, so the head keeps priority and liveness holds.
+        // M-a liveness: the FIRST pinned clone in open order always takes one
+        // reclaim step, whatever the deadline — it is the oldest unsealed
+        // clone and the writer blocked on it must not stall. Every FURTHER
+        // pinned clone checks the deadline first, so a pump with many pinned
+        // clones does not take one root step per clone after the deadline
+        // (the G10 "no pump step exceeds 2 ms" bound). Open order is
+        // preserved, so the head keeps priority.
+        let mut pinned_seen = false;
         for i in 0..reg.open.len() {
-            if Instant::now() >= deadline {
-                break;
-            }
             let key = reg.open[i];
             if let Some(st) = reg.by_table.get_mut(&key)
                 && st.pinned
             {
+                if pinned_seen && Instant::now() >= deadline {
+                    break;
+                }
                 // SAFETY: the pinned clone's table is exclusively owned by
                 // the clone (keyspace unlinked it at adopt).
                 unsafe { reclaim_step(st, deadline, &mut jobs) };
+                pinned_seen = true;
             }
         }
         // M6: every pump moves every open clone's `pending` into its own
@@ -2173,13 +2178,13 @@ unsafe fn reclaim_drain_root(
 /// One reclaim-walk step. It visits every root of both live blocks — post-
 /// attach blocks and B0 roots below `start` included. A 0-bit attach slot is
 /// copied first (resuming its open partial, if any); every root is then
-/// drained. Runs until `deadline`, a partial step, or completion.
+/// drained. A call always performs at least one root step (the pump calls the
+/// first pinned clone whatever the deadline, for liveness), then runs until
+/// `deadline`, a partial step, or completion.
 ///
 /// Small entries are batched across every root visited by this call, then
 /// flushed once before returning, so no unlinked pointer outlives the pump.
 unsafe fn reclaim_step(st: &mut CloneState, deadline: Instant, jobs: &mut Vec<BioJob>) -> CopyOut {
-    #[cfg(test)]
-    tests::test_cover_reclaim_step();
     let mut small = SmallBatch::new(&st.clone_bytes);
     let out = unsafe { reclaim_step_inner(st, deadline, jobs, &mut small) };
     // SAFETY: the walk owns every pointer in the batch.
@@ -2196,13 +2201,10 @@ unsafe fn reclaim_step_inner(
     unsafe {
         let ht = st.table;
         loop {
-            // M-a: a reclaim call that starts at or after the deadline does
-            // no root work. The pump also checks before each pinned clone; this
-            // covers the first root of the first clone and callers that pass a
-            // deadline in the past.
-            if Instant::now() >= deadline {
-                return CopyOut::Yielded;
-            }
+            // M-a: no top-of-loop deadline check. The pump calls the first
+            // pinned clone unconditionally so it always makes one step; the
+            // post-step checks below then bound this call to that one step
+            // when the deadline has already passed.
             let Some((table, root)) = st.reclaim else {
                 return CopyOut::Drained;
             };
@@ -2250,6 +2252,8 @@ unsafe fn reclaim_step_inner(
                 } else {
                     copy_slot_at(st, bp, root);
                 }
+                #[cfg(test)]
+                tests::test_cover_reclaim_step();
                 if Instant::now() >= deadline {
                     return CopyOut::Yielded;
                 }
@@ -2269,6 +2273,8 @@ unsafe fn reclaim_step_inner(
             }
             reclaim_drain_root(st, table, root, jobs, small);
             st.reclaim = Some((table, root + 1));
+            #[cfg(test)]
+            tests::test_cover_reclaim_step();
             if Instant::now() >= deadline {
                 return CopyOut::Yielded;
             }
@@ -4389,8 +4395,9 @@ mod tests {
         })
     }
 
-    // M-a probe: `reclaim_step` calls since the last reset. A pump with a
-    // past deadline must enter no pinned clone's reclaim walk.
+    // M-a probe: inner root steps since the last reset (copy or drain work,
+    // not calls). A pump with a past deadline must do exactly one step for
+    // the first pinned clone and none for the rest.
     #[cfg(test)]
     thread_local! {
         static RECLAIM_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -6880,10 +6887,14 @@ mod tests {
     }
 
     /// M-a (ADR §2.4 pump step 3, G10): a pump with many pinned clones and an
-    /// already-passed deadline enters at most one reclaim walk, not one per
-    /// clone. Guard: the deadline check before each pinned clone in `pump`
-    /// (and before the first root in `reclaim_step_inner`). Without it every
-    /// pinned clone takes one root step, so the count is N > 1.
+    /// already-passed deadline performs EXACTLY ONE inner root step — the
+    /// liveness guarantee for the first pinned clone — not one per clone.
+    /// Steps, not calls: the probe now runs inside the reclaim loop.
+    ///
+    /// Guards: (1) the deadline check before every *further* pinned clone in
+    /// `pump`, and (2) the post-step deadline checks in `reclaim_step_inner`.
+    /// Removing (1) lets all N clones step (N > 1); removing (2) lets the
+    /// first clone walk many roots (> 1).
     #[test]
     fn red_reclaim_deadline_across_pinned_clones() {
         unsafe {
@@ -6913,9 +6924,9 @@ mod tests {
             for (_ht, inbox) in &tabs {
                 assert_eq!(inbox.run_bytes(), 0, "every pin discharges");
             }
-            assert!(
-                steps <= 1,
-                "at most one reclaim walk past the deadline (got {steps} for {n} pinned clones)"
+            assert_eq!(
+                steps, 1,
+                "exactly one root step past the deadline (got {steps} for {n} pinned clones)"
             );
         }
     }
