@@ -139,27 +139,29 @@ impl Drop for Charge {
 /// A batch of detached entries whose destructor must run off the executor.
 /// The pointers are exclusively owned: the reclaim walk unlinked them and
 /// nothing can reach them again (§2.4 H3).
+///
+/// L1: no `unsafe impl Send`. The only cross-thread carrier is keyspace's
+/// `Job`, which already has the sole `unsafe impl Send` (I4); moving this
+/// value into a `Job` on the same thread does not require `Self: Send`.
 pub struct EntriesFree {
+    // L1: public so keyspace can construct `Job::Entries` and the lazyfree
+    // arms can destructure it (this crate cannot name keyspace). Ownership is
+    // exclusive and documented on the type.
     pub ptrs: Vec<*mut c_void>,
     pub free: fn(*mut c_void),
     pub charge: Charge,
 }
 
-// SAFETY: the pointers are exclusively owned detached entries; the job is
-// their sole freer (the `lazyfree::Job` Send contract, I4/L-c).
-unsafe impl Send for EntriesFree {}
-
 /// A wholly drained (or aborted) pinned table plus its remaining pin charge,
 /// handed to bio for the final release.
+///
+/// L1: no `unsafe impl Send`, same reason as [`EntriesFree`]; the table is
+/// exclusively owned by the pinned clone that handed it over (§5.1).
 pub struct TableFree {
     pub table: *mut Hashtable,
     pub free: unsafe fn(*mut Hashtable),
     pub charge: Charge,
 }
-
-// SAFETY: the table is exclusively owned by the pinned clone that handed it
-// over; the bio thread is its sole freer (§5.1).
-unsafe impl Send for TableFree {}
 
 #[derive(Clone, Copy)]
 pub(crate) struct BioHooks {
