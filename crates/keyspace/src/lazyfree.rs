@@ -1156,20 +1156,27 @@ mod tests {
         ensure_started();
         let (entries_hook, table_hook) =
             view::bio_hooks_installed().expect("ensure_started installs the view bio hooks");
-        assert!(
-            std::ptr::fn_addr_eq(
-                entries_hook.expect("entries hook installed"),
-                submit_entries_free as fn(view::EntriesFree)
-            ),
-            "the installed entries hook is keyspace's submit function"
-        );
-        assert!(
-            std::ptr::fn_addr_eq(
-                table_hook.expect("table hook installed"),
-                submit_table_free as fn(view::TableFree)
-            ),
-            "the installed table hook is keyspace's submit function"
-        );
+        assert!(entries_hook.is_some(), "the entries hook is installed");
+        assert!(table_hook.is_some(), "the table hook is installed");
+        // Miri does not guarantee stable function-pointer addresses, so pin
+        // the exact identities only in native runs; the behavioural check
+        // below (the real worker runs both jobs) is the Miri-visible proof.
+        if !cfg!(miri) {
+            assert!(
+                std::ptr::fn_addr_eq(
+                    entries_hook.expect("entries hook installed"),
+                    submit_entries_free as fn(view::EntriesFree)
+                ),
+                "the installed entries hook is keyspace's submit function"
+            );
+            assert!(
+                std::ptr::fn_addr_eq(
+                    table_hook.expect("table hook installed"),
+                    submit_table_free as fn(view::TableFree)
+                ),
+                "the installed table hook is keyspace's submit function"
+            );
+        }
         let jobs0 = view_jobs_done();
         let run = std::sync::Arc::new(AtomicUsize::new(0));
         let ptrs = vec![
