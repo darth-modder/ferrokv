@@ -1902,13 +1902,46 @@ unsafe fn queue_entries(
     }));
 }
 
+/// Small-entry pointers accumulated across roots within one `reclaim_step`
+/// call (§2.4 H3). A per-root batch would create one `Job::Entries` per root;
+/// this batch flushes at `ENTRIES_PER_JOB` and once at the end of the call.
+struct SmallBatch {
+    ptrs: Vec<*mut c_void>,
+    bytes: usize,
+}
+
+impl SmallBatch {
+    fn new() -> SmallBatch {
+        SmallBatch {
+            ptrs: Vec::new(),
+            bytes: 0,
+        }
+    }
+}
+
+/// Hand the accumulated small entries to bio, if any. Runs under the registry
+/// borrow; the actual submit happens after it (see `pump`).
+unsafe fn flush_small(st: &mut CloneState, batch: &mut SmallBatch, jobs: &mut Vec<BioJob>) {
+    if batch.ptrs.is_empty() {
+        return;
+    }
+    let ptrs = std::mem::take(&mut batch.ptrs);
+    let bytes = batch.bytes;
+    batch.bytes = 0;
+    let ht = st.table;
+    // SAFETY: the walk unlinked these entries and none is reachable again.
+    unsafe { queue_entries(st, ht, ptrs, bytes, jobs) };
+}
+
 /// Drain one root: unlink every entry through `BucketMut::drain`, free child
-/// blocks inline (64 B each), shrink the pin, and batch the entries to bio.
+/// blocks inline (64 B each), shrink the pin, and add the entries to the
+/// step-wide batch (huge entries go to their own job).
 unsafe fn reclaim_drain_root(
     st: &mut CloneState,
     table: usize,
     root: usize,
     jobs: &mut Vec<BioJob>,
+    small: &mut SmallBatch,
 ) {
     unsafe {
         let ht = st.table;
@@ -1926,23 +1959,19 @@ unsafe fn reclaim_drain_root(
             pin.shrink(children * std::mem::size_of::<Bucket>());
         }
         let usage_fn = (*ht).view_snapshot_entry_usage();
-        let mut small: Vec<*mut c_void> = Vec::new();
-        let mut small_bytes = 0usize;
         for e in entries {
             let usage = usage_fn.map(|f| f(e as *const c_void)).unwrap_or(0);
             if usage >= PARTIAL_MIN_LEN {
                 // H3: a huge entry goes to bio whole, one job.
                 queue_entries(st, ht, vec![e], usage, jobs);
             } else {
-                small.push(e);
-                small_bytes += usage;
-                if small.len() >= ENTRIES_PER_JOB {
-                    queue_entries(st, ht, std::mem::take(&mut small), small_bytes, jobs);
-                    small_bytes = 0;
+                small.ptrs.push(e);
+                small.bytes += usage;
+                if small.ptrs.len() >= ENTRIES_PER_JOB {
+                    flush_small(st, small, jobs);
                 }
             }
         }
-        queue_entries(st, ht, small, small_bytes, jobs);
     }
 }
 
@@ -1950,7 +1979,23 @@ unsafe fn reclaim_drain_root(
 /// attach blocks and B0 roots below `start` included. A 0-bit attach slot is
 /// copied first (resuming its open partial, if any); every root is then
 /// drained. Runs until `deadline`, a partial step, or completion.
+///
+/// Small entries are batched across every root visited by this call, then
+/// flushed once before returning, so no unlinked pointer outlives the pump.
 unsafe fn reclaim_step(st: &mut CloneState, deadline: Instant, jobs: &mut Vec<BioJob>) -> CopyOut {
+    let mut small = SmallBatch::new();
+    let out = unsafe { reclaim_step_inner(st, deadline, jobs, &mut small) };
+    // SAFETY: the walk owns every pointer in the batch.
+    unsafe { flush_small(st, &mut small, jobs) };
+    out
+}
+
+unsafe fn reclaim_step_inner(
+    st: &mut CloneState,
+    deadline: Instant,
+    jobs: &mut Vec<BioJob>,
+    small: &mut SmallBatch,
+) -> CopyOut {
     unsafe {
         let ht = st.table;
         loop {
@@ -2006,7 +2051,7 @@ unsafe fn reclaim_step(st: &mut CloneState, deadline: Instant, jobs: &mut Vec<Bi
                 // a partial is open (advance it next).
                 continue;
             }
-            reclaim_drain_root(st, table, root, jobs);
+            reclaim_drain_root(st, table, root, jobs, small);
             st.reclaim = Some((table, root + 1));
             if Instant::now() >= deadline {
                 return CopyOut::Yielded;
@@ -6451,6 +6496,69 @@ mod tests {
                 "pin shrinks by exactly the freed entries and 64 B per child"
             );
             assert!(remaining < initial, "the pin actually shrank");
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0, "pin reaches exactly 0");
+        }
+    }
+
+    /// R3: small entries batch across roots within one `reclaim_step` call.
+    /// Guard: the per-root flush in `reclaim_drain_root` (or, equivalently,
+    /// advancing the batch only at `ENTRIES_PER_JOB` and at call end).
+    ///
+    /// One pinned clone, so each `pump` call runs exactly one `reclaim_step`.
+    /// The exact bound asserted is
+    /// `Entries jobs <= ceil(n / ENTRIES_PER_JOB) + pump_calls`, where
+    /// `pump_calls == reclaim_step calls`. Entries >= 64 KiB are excluded from
+    /// this test, so each job is a small-entry batch.
+    #[test]
+    fn reclaim_batches_small_entries_across_roots() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            // 2000 small entries span many roots (bucket width 8), so the old
+            // per-root batching made one job per root. Miri is slower: keep
+            // the shape and the bound, with a smaller n.
+            let n: usize = if cfg!(miri) { 256 } else { 2000 };
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..n {
+                h_set(&mut tm, format!("b{i:05}").as_bytes(), b"v", EXPIRY_NONE);
+            }
+            let inbox = attach_ht(ht, false);
+            hashtable_release(ht);
+            let deadline = if cfg!(miri) {
+                Duration::from_secs(600)
+            } else {
+                Duration::from_secs(5)
+            };
+            let mut pump_calls = 0usize;
+            for _ in 0..10_000 {
+                if open_count() == 0 {
+                    break;
+                }
+                pump(Instant::now() + deadline);
+                pump_calls += 1;
+            }
+            assert_eq!(open_count(), 0, "the reclaim walk drains");
+            let jobs = take_bio_jobs();
+            let entries_jobs = jobs
+                .iter()
+                .filter(|j| matches!(j, super::BioJob::Entries(_)))
+                .count();
+            let bound = n.div_ceil(super::ENTRIES_PER_JOB) + pump_calls;
+            assert!(
+                entries_jobs <= bound,
+                "small entries batch across roots: {entries_jobs} Entries jobs for {n} entries in {pump_calls} reclaim_step calls (bound {bound})"
+            );
+            let delivered: usize = jobs
+                .iter()
+                .filter_map(|j| match j {
+                    super::BioJob::Entries(e) => Some(e.ptrs.len()),
+                    super::BioJob::Table(_) => None,
+                })
+                .sum();
+            assert_eq!(delivered, n, "every small entry is queued exactly once");
             while inbox.pop().is_some() {}
             run_jobs(jobs);
             assert_eq!(inbox.run_bytes(), 0, "pin reaches exactly 0");
