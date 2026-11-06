@@ -5754,7 +5754,9 @@ mod tests {
     /// M1 shape: grow a hash table densely, shrink it by deletes, pause the
     /// shrink at index 0, and attach. One huge field is a survivor, so it is
     /// in B0 (the source block). Returns the inbox and the frozen pre-image.
-    unsafe fn attach_mid_shrink_hash(ht: *mut Hashtable) -> (Arc<super::CloneInbox>, Vec<HashRecord>) {
+    unsafe fn attach_mid_shrink_hash(
+        ht: *mut Hashtable,
+    ) -> (Arc<super::CloneInbox>, Vec<HashRecord>) {
         unsafe {
             let mut model: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, Mstime)> =
                 std::collections::BTreeMap::new();
@@ -5840,7 +5842,9 @@ mod tests {
                 let e = entry_create(&f, b"v", EXPIRY_NONE).into_raw();
                 match hashtable_find_position_for_insert(&mut tm, k.0 as *mut c_void, Intent::Probe)
                 {
-                    Target::Vacant(pos) => hashtable_insert_at_position(&mut tm, e as *mut c_void, &pos),
+                    Target::Vacant(pos) => {
+                        hashtable_insert_at_position(&mut tm, e as *mut c_void, &pos)
+                    }
                     _ => {
                         entry_free(e);
                         panic!("unexpected hit for a fresh overfill field")
@@ -6585,7 +6589,7 @@ mod tests {
             let (inbox, mut frozen) = attach_mid_shrink_hash(ht);
             pump_until_partial(ht);
             let part = test_partial(ht).expect("partial open before the abort");
-            assert_eq!(part.0 .0, 0, "the partial is on B0 (block 0)");
+            assert_eq!(part.0.0, 0, "the partial is on B0 (block 0)");
             assert!(part.3 > 0, "the partial has advanced");
             let dest_n = table_n_at(ht, 1);
             let old_n = table_n_at(ht, 0);
@@ -6594,7 +6598,7 @@ mod tests {
             // post-swap table 0 still has an uncaptured attach slot, and
             // avoid the partial's source root so the trigger insert's touch
             // cannot complete the partial.
-            let partial_root = part.0 .1;
+            let partial_root = part.0.1;
             overfill_avoiding(ht, (dest_n - 1) as u64, (old_n - 1) as u64, partial_root);
             assert!(
                 test_partial(ht).is_some(),
