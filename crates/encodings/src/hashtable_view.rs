@@ -2348,7 +2348,7 @@ fn seal_one_locked(reg: &mut Registry, key: usize) -> Option<(RunId, Option<BioJ
     unsafe {
         (*st.table).view_unmark();
     }
-    MARKED.lock().unwrap().remove(&key);
+    MARKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
     if reg.by_table.is_empty() {
         policy_release();
     }
@@ -2419,7 +2419,7 @@ pub fn abort_run(run: RunId) {
                 unsafe {
                     (*st.table).view_unmark();
                 }
-                MARKED.lock().unwrap().remove(&key);
+                MARKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
                 // L6/L7: drop outside the registry borrow. `CloneState::drop`
                 // hands a pinned table's remainder to bio (or frees inline).
                 states.push(st);
@@ -2565,7 +2565,7 @@ pub(crate) unsafe fn classify_marked_release(ht: *mut Hashtable) -> MarkedReleas
         if owned {
             return MarkedRelease::AdoptLocal;
         }
-        if MARKED.lock().unwrap().contains_key(&(ht as usize)) {
+        if MARKED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(ht as usize)) {
             return MarkedRelease::Foreign;
         }
         MarkedRelease::Orphan
@@ -4497,7 +4497,7 @@ mod tests {
     /// seal/abort/release must remove the entry).
     #[cfg(test)]
     pub(crate) fn test_marked_contains(ht: *mut Hashtable) -> bool {
-        super::MARKED.lock().unwrap().contains_key(&(ht as usize))
+        super::MARKED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(ht as usize))
     }
 
     /// Whether the table's marker byte is set (R2/M8 release-path hook).
