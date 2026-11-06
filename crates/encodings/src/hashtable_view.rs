@@ -2229,8 +2229,8 @@ mod tests {
     use super::super::{
         ChainMut, HASHTABLE_ITER_SAFE, Hashtable, HashtableIterator, HashtableType, Intent,
         ResizePolicy, TableMut, Target, hashtable_add, hashtable_chained_buckets,
-        hashtable_cleanup_iterator, hashtable_create, hashtable_delete,
-        hashtable_expand, hashtable_find, hashtable_find_mut, hashtable_find_position_for_insert,
+        hashtable_cleanup_iterator, hashtable_create, hashtable_delete, hashtable_expand,
+        hashtable_find, hashtable_find_mut, hashtable_find_position_for_insert,
         hashtable_init_iterator, hashtable_insert_at_position, hashtable_mem_usage, hashtable_next,
         hashtable_pop, hashtable_release, hashtable_replace_reallocated_entry,
         hashtable_set_resize_policy, hashtable_size, is_rehashing, test_abort_shrink_swaps,
@@ -4113,9 +4113,7 @@ mod tests {
 
     /// `(pinned, reclaim cursor)` of the open clone (1d hook).
     #[cfg(test)]
-    pub(crate) fn test_reclaim_state(
-        ht: *mut Hashtable,
-    ) -> Option<(bool, Option<(usize, usize)>)> {
+    pub(crate) fn test_reclaim_state(ht: *mut Hashtable) -> Option<(bool, Option<(usize, usize)>)> {
         super::VIEWS.with(|r| {
             r.borrow()
                 .by_table
@@ -6049,20 +6047,18 @@ mod tests {
             let ht = hashtable_create(ty as *mut HashtableType);
             let mut tm = TableMut::__mint(ht);
             for i in 0..12u32 {
-                h_set(&mut tm, format!("f{i:02}").as_bytes(), b"value", EXPIRY_NONE);
+                h_set(
+                    &mut tm,
+                    format!("f{i:02}").as_bytes(),
+                    b"value",
+                    EXPIRY_NONE,
+                );
             }
             let mut frozen: Vec<HashRecord> = (0..12u32)
-                .map(|i| {
-                    (
-                        format!("f{i:02}").into_bytes(),
-                        b"value".to_vec(),
-                        None,
-                    )
-                })
+                .map(|i| (format!("f{i:02}").into_bytes(), b"value".to_vec(), None))
                 .collect();
             frozen.sort();
             let inbox = attach_ht(ht, false);
-            drop(tm);
             hashtable_release(ht);
             (ht, inbox, frozen)
         }
@@ -6124,7 +6120,6 @@ mod tests {
             for i in 0..10u32 {
                 h_set(&mut tm, format!("i{i:02}").as_bytes(), b"v", EXPIRY_NONE);
             }
-            drop(tm);
             let _inbox = attach_ht(ht, false);
             let mut it = HashtableIterator::zeroed();
             let it_p = &mut it as *mut HashtableIterator;
@@ -6217,7 +6212,10 @@ mod tests {
             assert_eq!(open_count(), 0);
             // The table is freed inline; only the cold-path map is safe to
             // query (no dereference).
-            assert!(!test_marked_contains(ht), "final release cleared the marker");
+            assert!(
+                !test_marked_contains(ht),
+                "final release cleared the marker"
+            );
             assert_eq!(inbox.run_bytes(), 0);
         }
     }
@@ -6238,7 +6236,10 @@ mod tests {
                 table_job_charge(&jobs).is_some(),
                 "the drained remainder is a table bio job"
             );
-            assert!(inbox.run_bytes() > 0, "the table charge is still outstanding");
+            assert!(
+                inbox.run_bytes() > 0,
+                "the table charge is still outstanding"
+            );
             while inbox.pop().is_some() {}
             run_jobs(jobs);
             assert_eq!(inbox.run_bytes(), 0, "bio discharge reaches 0");
@@ -6266,7 +6267,10 @@ mod tests {
             assert!(inbox.is_sealed());
             let got = drain_hash(&inbox);
             assert_eq!(got.len(), 2, "probe + huge");
-            assert!(got.iter().any(|(f, v, _)| f == &huge && v.len() == 512 * 1024));
+            assert!(
+                got.iter()
+                    .any(|(f, v, _)| f == &huge && v.len() == 512 * 1024)
+            );
             assert_eq!(inbox.run_bytes(), 0);
         }
     }
