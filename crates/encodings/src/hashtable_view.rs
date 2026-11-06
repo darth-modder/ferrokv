@@ -1164,6 +1164,10 @@ pub(crate) unsafe fn adopt(ht: *mut Hashtable) -> bool {
                 st.pin = Some(Charge::new(bytes, &st.clone_bytes));
                 st.pinned = true;
                 st.reclaim = Some((0, 0));
+                // L3 proptest coverage: this release really adopted (rather
+                // than freeing an already-sealed/aborted clone).
+                #[cfg(test)]
+                tests::test_cover_adopt();
                 true
             })
             .unwrap_or(false)
@@ -3981,9 +3985,12 @@ mod tests {
     pub(crate) struct PartialCoverage {
         pub touch_resumes: usize,
         pub completions: usize,
+        /// L3: `hashtable_release` on an open clone actually adopted.
+        pub adopts: usize,
         pub cases: usize,
         pub cases_with_touch_resume: usize,
         pub cases_with_completion: usize,
+        pub cases_with_adopt: usize,
     }
 
     #[cfg(test)]
@@ -3992,9 +3999,11 @@ mod tests {
             const { std::cell::Cell::new(PartialCoverage {
                 touch_resumes: 0,
                 completions: 0,
+                adopts: 0,
                 cases: 0,
                 cases_with_touch_resume: 0,
                 cases_with_completion: 0,
+                cases_with_adopt: 0,
             }) };
     }
 
@@ -4017,6 +4026,15 @@ mod tests {
     }
 
     #[cfg(test)]
+    pub(super) fn test_cover_adopt() {
+        PARTIAL_COVERAGE.with(|c| {
+            let mut v = c.get();
+            v.adopts += 1;
+            c.set(v);
+        });
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_cover_case_completions() -> usize {
         PARTIAL_COVERAGE.with(|c| c.get().completions)
     }
@@ -4027,6 +4045,7 @@ mod tests {
             let mut v = c.get();
             v.touch_resumes = 0;
             v.completions = 0;
+            v.adopts = 0;
             c.set(v);
         });
     }
@@ -4043,9 +4062,13 @@ mod tests {
             if v.completions > 0 {
                 v.cases_with_completion += 1;
             }
+            if v.adopts > 0 {
+                v.cases_with_adopt += 1;
+            }
             let out = v;
             v.touch_resumes = 0;
             v.completions = 0;
+            v.adopts = 0;
             c.set(v);
             out
         })
@@ -7234,14 +7257,16 @@ mod tests {
                 let want_cases = proptest_config().cases as usize;
                 if cov.cases == want_cases {
                     eprintln!(
-                        "1c coverage: touch-resume {}/{}, advance completion {}/{}",
+                        "1c coverage: touch-resume {}/{}, advance completion {}/{}, adopt {}/{}",
                         cov.cases_with_touch_resume,
                         cov.cases,
                         cov.cases_with_completion,
+                        cov.cases,
+                        cov.cases_with_adopt,
                         cov.cases
                     );
                 }
-                // C2: below 16 cases the 25% floor is binomially fragile, and
+                // C2: below 16 cases the floors are binomially fragile, and
                 // the Miri gate must fail on UB, not on a coverage flake.
                 if cov.cases == want_cases && cov.cases >= 16 {
                     prop_assert!(
@@ -7254,6 +7279,16 @@ mod tests {
                         cov.cases_with_completion * 4 >= cov.cases,
                         "advance_partial completion coverage {} of {} cases is below 25%",
                         cov.cases_with_completion,
+                        cov.cases
+                    );
+                    // L3: `Op::Release` must actually adopt in at least 10%
+                    // of cases; otherwise the proptest can pass while never
+                    // exercising adopt/reclaim (an already sealed/aborted
+                    // clone frees normally).
+                    prop_assert!(
+                        cov.cases_with_adopt * 10 >= cov.cases,
+                        "adopt coverage {} of {} cases is below 10%",
+                        cov.cases_with_adopt,
                         cov.cases
                     );
                 }
