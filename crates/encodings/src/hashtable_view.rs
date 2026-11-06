@@ -6542,8 +6542,13 @@ mod tests {
                 let reused = (*ht).view_table_base(1) as usize;
                 if reused != freed {
                     // Allocator did not hand the address back (another thread
-                    // may have taken the bin); release and retry.
+                    // may have taken the bin); release and retry. The clone is
+                    // still open, so drain it first: releasing a marked table
+                    // adopts it, and a clone left in the registry until TLS
+                    // teardown would outlive this attempt's stack `ty` (UB in
+                    // Miri under both aliasing models).
                     hashtable_set_resize_policy(ResizePolicy::Allow);
+                    pump_until_drained();
                     hashtable_release(ht);
                     continue;
                 }
