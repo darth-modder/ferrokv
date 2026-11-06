@@ -41,16 +41,26 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - name: Build release
         run: cargo build --release
-      - name: Oracle seams absent from production graph (ADR-0010 (c) step 1a H1b)
+      - name: Oracle seams absent from production graph (ADR-0010 (c) step 1a H1b / 1d R1)
         # `encodings-oracle` is not a default workspace member, so plain builds
         # must not unify `oracle-seams` into the `encodings` rlib that `server`
         # links. Fails if the seam leaks back in.
+        # 1d R1: also query the normal AND dev edges for keyspace + server, so
+        # a dev-dependency cannot silently unify the seams into the test
+        # binaries the production-feature-set step (F12) is supposed to check.
+        shell: bash
         run: |
           cargo build --release -p server
           tree_out=$(cargo tree -p server -e features -i encodings)
           echo "$tree_out"
           if echo "$tree_out" | grep -q "oracle-seams"; then
             echo "oracle-seams leaked into the server build graph"
+            exit 1
+          fi
+          dev_tree_out=$(cargo tree -e features,normal,dev -i encodings -p keyspace -p server)
+          echo "$dev_tree_out"
+          if echo "$dev_tree_out" | grep -q "oracle-seams"; then
+            echo "oracle-seams leaked into the keyspace/server normal+dev graph"
             exit 1
           fi
       - name: Clippy (default features)

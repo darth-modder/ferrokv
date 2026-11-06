@@ -6,6 +6,7 @@
 1	clippy.toml	{ path = "encodings::hashtable::chain_mut", reason = "FUNNEL (ADR-0010 (c) step 1a H1): mint a ChainMut only from a funnelled TableMut; forging one from a bare pointer bypasses the funnel" },
 1	clippy.toml	{ path = "encodings::hashtable::hashtable_add", reason = "FUNNEL (ADR-0010 (c) step 1a M4): bare-ht insert is for unattached tables only (conversions/loaders building a fresh table, view == 0); attached-table writes go through TableMut probes" },
 1	clippy.toml	{ path = "encodings::hashtable::hashtable_add_or_find", reason = "FUNNEL (ADR-0010 (c) step 1a M4): like hashtable_add, unattached tables only; attached-table writes go through TableMut probes" },
+1	clippy.toml	{ path = "encodings::hashtable::view::Charge::__for_job_test", reason = "TEST ONLY (ADR-0010 (c) step 1d R1): standalone Charge for the direct bio-job test; production charges ride on real clone items" },
 1	crates/encodings-oracle/tests/entry_oracle.rs	#![allow(clippy::disallowed_methods)]
 1	crates/encodings-oracle/tests/entry_oracle.rs	// no keyspace write handle, so it mints through the `__mint_unchecked` seam
 1	crates/encodings-oracle/tests/entry_oracle.rs	unsafe { rh::EntryMut::__mint_unchecked(e as *mut c_void) }
@@ -119,6 +120,7 @@
 3	crates/keyspace/src/hash.rs	if !ht::hashtable_add(self.table, entry as *mut c_void) {
 5	crates/keyspace/src/hash.rs	if !ht::hashtable_add(table, entry as *mut c_void) {
 1	crates/keyspace/src/hash.rs	unsafe { ht::TableMut::mint(self.ht(), &mut self.w) }
+1	crates/keyspace/src/lazyfree.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d R1 test-only Charge constructor
 10	crates/keyspace/src/set.rs	#[allow(clippy::disallowed_methods)]
 1	crates/keyspace/src/set.rs	/// `TableMut::mint(ht, &mut ())` witness around the funnel.
 1	crates/keyspace/src/set.rs	/// a handle minted from it is live. Sanctioned `TableMut::mint` site

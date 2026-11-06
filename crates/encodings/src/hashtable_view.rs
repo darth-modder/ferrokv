@@ -99,6 +99,15 @@ impl Charge {
         }
     }
 
+    /// Build a standalone `Charge` for a direct bio-job test (step 1d R1).
+    /// Safe: a `Charge` only moves counters and owns no memory, so this is
+    /// not a soundness seam. Production code is banned from it by
+    /// `clippy.toml`; only the keyspace lazyfree worker test uses it.
+    #[doc(hidden)]
+    pub fn __for_job_test(bytes: usize, run: &Arc<AtomicUsize>) -> Charge {
+        Charge::new(bytes, run)
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
@@ -1117,48 +1126,21 @@ pub(crate) unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> 
 }
 
 // ---------------------------------------------------------------------------------------
-// Cross-crate test seams (step 1d M3)
+// Bio-hook introspection (step 1d R1)
 // ---------------------------------------------------------------------------------------
-//
-// The keyspace M3 test drives a real adopt + reclaim through the real bio
-// worker, but `attach`/`pump` are crate-private. These seams are compiled only
-// with the `oracle-seams` feature (keyspace's dev-dependency enables it for its
-// own tests; production builds never do), and are pinned by the seam allowlist.
 
-/// # Safety
-/// `ht` is a live table with `view == 0`.
-#[cfg(feature = "oracle-seams")]
-#[doc(hidden)]
-pub unsafe fn __view_attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> Arc<CloneInbox> {
-    unsafe { attach(ht, run, head) }
-}
+/// The process-global bio hooks installed by `lazyfree::ensure_started`
+/// (through `install_view_bio_hooks`), or `None` if none were installed.
+///
+/// Safe and read-only. Keyspace's test uses it to prove that `ensure_started`
+/// installed keyspace's own submit functions, so the hook → enqueue → worker
+/// chain is observable without any `oracle-seams` test seam. In an in-crate
+/// test build this reports the process-global hooks, not the per-thread test
+/// override.
+pub type BioHooksInstalled = (Option<fn(EntriesFree)>, Option<fn(TableFree)>);
 
-#[cfg(feature = "oracle-seams")]
-#[doc(hidden)]
-pub fn __view_pump(deadline: Instant) -> Duration {
-    pump(deadline)
-}
-
-#[cfg(feature = "oracle-seams")]
-#[doc(hidden)]
-pub fn __view_open_count() -> usize {
-    open_count()
-}
-
-/// # Safety
-/// `ht` is live.
-#[cfg(feature = "oracle-seams")]
-#[doc(hidden)]
-pub unsafe fn __view_marked(ht: *mut Hashtable) -> bool {
-    // SAFETY: the caller guarantees `ht` is live.
-    unsafe { (*ht).view_is_marked() }
-}
-
-/// Build a standalone `Charge` for a direct bio-job test (step 1d M3).
-#[cfg(feature = "oracle-seams")]
-#[doc(hidden)]
-pub fn __view_charge(bytes: usize, run: &Arc<AtomicUsize>) -> Charge {
-    Charge::new(bytes, run)
+pub fn bio_hooks_installed() -> Option<BioHooksInstalled> {
+    BIO_HOOKS.get().map(|h| (h.entries, h.table))
 }
 
 // ---------------------------------------------------------------------------------------

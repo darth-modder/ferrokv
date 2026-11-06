@@ -1069,6 +1069,7 @@ mod tests {
     /// enqueued directly (no view attach needed); the worker must run the
     /// entry loop and the table release, and dropping each job's `Charge`
     /// must discharge the run counter to 0.
+    #[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d R1 test-only Charge constructor
     #[test]
     fn worker_frees_entries_and_value_table_jobs() {
         static ENTRIES_FREED: AtomicUsize = AtomicUsize::new(0);
@@ -1094,14 +1095,14 @@ mod tests {
         enqueue(Job::Entries {
             ptrs,
             free: free_u64,
-            charge: view::__view_charge(2 * std::mem::size_of::<u64>(), &run),
+            charge: view::Charge::__for_job_test(2 * std::mem::size_of::<u64>(), &run),
         });
         // SAFETY: a fresh empty table, released only by the worker arm.
         let table = unsafe { encodings::hashtable::hashtable_create(std::ptr::null_mut()) };
         enqueue(Job::ValueTable {
             table,
             free: encodings::hashtable::hashtable_release,
-            charge: view::__view_charge(std::mem::size_of::<usize>(), &run),
+            charge: view::Charge::__for_job_test(std::mem::size_of::<usize>(), &run),
         });
         // Shut the worker down: it drains every queued job before exiting
         // (jobs here are not keys, so the `pending` wait in `drain` is not
@@ -1116,6 +1117,25 @@ mod tests {
             run.load(Ordering::Relaxed),
             0,
             "both job charges discharged (the table arm freed and dropped its charge)"
+        );
+    }
+
+    /// R1 wiring: after `ensure_started`, the encodings view's process-global
+    /// bio hooks are keyspace's own submit functions, so adopt/reclaim frees
+    /// reach the real worker. Uses only the safe read-only
+    /// `view::bio_hooks_installed`; no `oracle-seams`.
+    #[test]
+    fn ensure_started_installs_keyspace_view_bio_hooks() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _shutdown = ShutdownOnDrop;
+        ensure_started();
+        assert_eq!(
+            view::bio_hooks_installed(),
+            Some((
+                Some(submit_entries_free as fn(view::EntriesFree)),
+                Some(submit_table_free as fn(view::TableFree)),
+            )),
+            "ensure_started installs keyspace's own view bio submit functions"
         );
     }
 
