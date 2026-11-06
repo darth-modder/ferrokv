@@ -1540,7 +1540,14 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
             }
         }
         // §2.4 pump step 3: pinned reclaim walks use the rest of the budget.
+        // M-a: check the deadline before each pinned clone, so a pump with
+        // many pinned clones does not take one root step per clone after the
+        // deadline (the G10 "no pump step exceeds 2 ms" bound). Open order is
+        // preserved, so the head keeps priority and liveness holds.
         for i in 0..reg.open.len() {
+            if Instant::now() >= deadline {
+                break;
+            }
             let key = reg.open[i];
             if let Some(st) = reg.by_table.get_mut(&key)
                 && st.pinned
@@ -1995,6 +2002,8 @@ unsafe fn reclaim_drain_root(
 /// Small entries are batched across every root visited by this call, then
 /// flushed once before returning, so no unlinked pointer outlives the pump.
 unsafe fn reclaim_step(st: &mut CloneState, deadline: Instant, jobs: &mut Vec<BioJob>) -> CopyOut {
+    #[cfg(test)]
+    tests::test_cover_reclaim_step();
     let mut small = SmallBatch::new();
     let out = unsafe { reclaim_step_inner(st, deadline, jobs, &mut small) };
     // SAFETY: the walk owns every pointer in the batch.
@@ -2011,6 +2020,13 @@ unsafe fn reclaim_step_inner(
     unsafe {
         let ht = st.table;
         loop {
+            // M-a: a reclaim call that starts at or after the deadline does
+            // no root work. The pump also checks before each pinned clone; this
+            // covers the first root of the first clone and callers that pass a
+            // deadline in the past.
+            if Instant::now() >= deadline {
+                return CopyOut::Yielded;
+            }
             let Some((table, root)) = st.reclaim else {
                 return CopyOut::Drained;
             };
@@ -4150,6 +4166,28 @@ mod tests {
             c.set(v);
             out
         })
+    }
+
+    // M-a probe: `reclaim_step` calls since the last reset. A pump with a
+    // past deadline must enter no pinned clone's reclaim walk.
+    #[cfg(test)]
+    thread_local! {
+        static RECLAIM_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_cover_reclaim_step() {
+        RECLAIM_STEPS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reclaim_steps_reset() {
+        RECLAIM_STEPS.with(|c| c.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reclaim_steps() -> usize {
+        RECLAIM_STEPS.with(|c| c.get())
     }
 
     #[cfg(test)]
@@ -6617,6 +6655,47 @@ mod tests {
             while inbox.pop().is_some() {}
             run_jobs(jobs);
             assert_eq!(inbox.run_bytes(), 0);
+        }
+    }
+
+    /// M-a (ADR §2.4 pump step 3, G10): a pump with many pinned clones and an
+    /// already-passed deadline enters at most one reclaim walk, not one per
+    /// clone. Guard: the deadline check before each pinned clone in `pump`
+    /// (and before the first root in `reclaim_step_inner`). Without it every
+    /// pinned clone takes one root step, so the count is N > 1.
+    #[test]
+    fn red_reclaim_deadline_across_pinned_clones() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let n = if cfg!(miri) { 3 } else { 8 };
+            let mut tabs = Vec::new();
+            for _ in 0..n {
+                let (ht, inbox, _frozen) = adopt_now(&mut ty);
+                assert_eq!(
+                    test_reclaim_state(ht).expect("clone open").1,
+                    Some((0, 0)),
+                    "adopt starts the walk at root 0"
+                );
+                tabs.push((ht, inbox));
+            }
+            test_reclaim_steps_reset();
+            pump(Instant::now());
+            let steps = test_reclaim_steps();
+            // Clean up before asserting: a guard-removed run must still leave
+            // no pinned clone (and no table) for the test harness.
+            pump_until_drained();
+            for (_ht, inbox) in &tabs {
+                while inbox.pop().is_some() {}
+            }
+            run_bio_jobs();
+            for (_ht, inbox) in &tabs {
+                assert_eq!(inbox.run_bytes(), 0, "every pin discharges");
+            }
+            assert!(
+                steps <= 1,
+                "at most one reclaim walk past the deadline (got {steps} for {n} pinned clones)"
+            );
         }
     }
 
