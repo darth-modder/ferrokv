@@ -2858,7 +2858,7 @@ mod m3_bio_worker_tests {
             );
             (table, inbox)
         };
-        assert!(ht::view::__view_marked(table));
+        assert!(unsafe { ht::view::__view_marked(table) });
         // Synchronous delete: `hashtable_release` sees the mark and adopts the
         // table on this (owner) thread; nothing is freed inline.
         assert!(db.delete(key), "delete unlinks the marked table");

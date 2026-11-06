@@ -1165,9 +1165,11 @@ pub fn __view_open_count() -> usize {
     open_count()
 }
 
+/// # Safety
+/// `ht` is live.
 #[cfg(feature = "oracle-seams")]
 #[doc(hidden)]
-pub fn __view_marked(ht: *mut Hashtable) -> bool {
+pub unsafe fn __view_marked(ht: *mut Hashtable) -> bool {
     // SAFETY: the caller guarantees `ht` is live.
     unsafe { (*ht).view_is_marked() }
 }
@@ -5770,7 +5772,6 @@ mod tests {
                 h_set(&mut tm, &f, b"v", EXPIRY_NONE);
                 model.insert(f, (b"v".to_vec(), EXPIRY_NONE));
             }
-            drop(tm);
             // Settle the growth expands, then shrink by deletes and pause the
             // moment the shrink starts (rehash index 0, nothing moved yet).
             hashtable_set_resize_policy(ResizePolicy::Avoid);
@@ -6655,7 +6656,6 @@ mod tests {
                 for i in 0..8u32 {
                     h_set(&mut tm, format!("m2-{i:02}").as_bytes(), b"v", EXPIRY_NONE);
                 }
-                drop(tm);
                 let _inbox = attach_ht(ht, false);
                 hashtable_release(ht);
                 pump_until_drained();
