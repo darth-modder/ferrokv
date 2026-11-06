@@ -2057,10 +2057,15 @@ unsafe fn queue_entries(
     }
     let free = unsafe { (*ht).view_entry_destructor() }
         .expect("a reclaimable table type needs an entry destructor");
+    // M5/M1: the pointer Vec is still live in the job until bio frees it, so
+    // charge its CAPACITY alongside the entry payload bytes. `flush_small`
+    // discharges the batch's own charge after taking the Vec; this re-charges
+    // the same allocation for the in-flight job.
+    let ptr_bytes = ptrs.capacity() * std::mem::size_of::<*mut c_void>();
     jobs.push(BioJob::Entries(EntriesFree {
         ptrs,
         free,
-        charge: Charge::new(bytes, &st.clone_bytes),
+        charge: Charge::new(bytes.saturating_add(ptr_bytes), &st.clone_bytes),
     }));
 }
 
@@ -2105,7 +2110,9 @@ unsafe fn flush_small(st: &mut CloneState, batch: &mut SmallBatch, jobs: &mut Ve
         return;
     }
     let ptrs = std::mem::take(&mut batch.ptrs);
-    // M5: the emptied Vec carries no capacity; discharge its charge now.
+    // M5/M1: the batch charge covered the Vec while it was being built; the
+    // taken Vec is still live in the job, so `queue_entries` re-charges its
+    // capacity there. Discharge the batch's copy now (the Vec is empty).
     batch.charge = None;
     let bytes = batch.bytes;
     batch.bytes = 0;
@@ -2134,6 +2141,13 @@ unsafe fn reclaim_drain_root(
             let mut b = chain.root();
             children = b.drain(ht, table, &mut entries);
         }
+        // M5/M1: the per-root pointer Vec is live until the loop below hands
+        // its elements to `small` or a huge-entry job, so charge its capacity
+        // for that window instead of leaving it invisible to back-pressure.
+        let _entries_charge = Charge::new(
+            entries.capacity() * std::mem::size_of::<*mut c_void>(),
+            &st.clone_bytes,
+        );
         if children != 0
             && let Some(pin) = st.pin.as_mut()
         {
@@ -6966,6 +6980,51 @@ mod tests {
             while inbox.pop().is_some() {}
             run_jobs(jobs);
             assert_eq!(inbox.run_bytes(), 0, "pin reaches exactly 0");
+        }
+    }
+
+    /// M5/M1: the pointer Vec of an `EntriesFree` job stays charged while it
+    /// is in flight. A `u64` table has no `snapshot_entry_usage`, so the
+    /// payload charge is 0 and the job's whole charge is the Vec capacity —
+    /// exactly the amount the old `Charge::new(bytes, ...)` omitted.
+    ///
+    /// Guard: charging `ptrs.capacity() * size_of::<*mut c_void>()` in
+    /// `queue_entries`. Without it the job charge is 0 here.
+    #[test]
+    fn in_flight_pointer_vec_is_charged() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&mut ty);
+            for v in 0..64u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let inbox = attach_ht(ht, false);
+            hashtable_release(ht);
+            for _ in 0..10_000 {
+                if open_count() == 0 {
+                    break;
+                }
+                pump(Instant::now() + Duration::from_millis(50));
+            }
+            assert_eq!(open_count(), 0, "the reclaim walk drains");
+            let jobs = take_bio_jobs();
+            let mut ptr_bytes = 0usize;
+            for job in &jobs {
+                if let super::BioJob::Entries(e) = job {
+                    let cap = e.ptrs.capacity() * std::mem::size_of::<*mut c_void>();
+                    assert_eq!(
+                        e.charge.bytes(),
+                        cap,
+                        "an in-flight pointer Vec is charged its capacity"
+                    );
+                    ptr_bytes += cap;
+                }
+            }
+            assert!(ptr_bytes > 0, "the test produced a small-entry batch");
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0, "the pin reaches exactly 0");
         }
     }
 
