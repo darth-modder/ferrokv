@@ -121,6 +121,7 @@
 5	crates/keyspace/src/hash.rs	if !ht::hashtable_add(table, entry as *mut c_void) {
 1	crates/keyspace/src/hash.rs	unsafe { ht::TableMut::mint(self.ht(), &mut self.w) }
 2	crates/keyspace/src/lazyfree.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d R1 test-only Charge constructor
+1	crates/keyspace/src/lazyfree.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d test-only Charge constructor
 10	crates/keyspace/src/set.rs	#[allow(clippy::disallowed_methods)]
 1	crates/keyspace/src/set.rs	/// `TableMut::mint(ht, &mut ())` witness around the funnel.
 1	crates/keyspace/src/set.rs	/// a handle minted from it is live. Sanctioned `TableMut::mint` site
