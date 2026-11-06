@@ -43,7 +43,8 @@ current_keys() {
 
 if [ "${REGEN:-0}" = 1 ]; then
     merged=$(awk -F'\t' '
-        NR == FNR { old[$2 SUBSEP $3 SUBSEP $4] = $1 SUBSEP $5; next }
+        # old inventory columns: tag, count, file, fn, line, reason
+        NR == FNR { old[$3 SUBSEP $4 SUBSEP $5] = $1 SUBSEP $6; next }
         {
             count=$1; file=$2; fn=$3; line=$4
             k=(file SUBSEP fn SUBSEP line)

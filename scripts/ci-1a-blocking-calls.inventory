@@ -230,6 +230,7 @@ not-executor	1	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	thread_r
 not-executor	1	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	thread_rename_large_hash_during_snapshot_does_not_clone	std::thread::yield_now();	test-harness thread (1a: no pumps anywhere)
 not-executor	9	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	try_start_valkey	let _ = child.wait();	test-harness thread (1a: no pumps anywhere)
 not-executor	3	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	try_start_valkey	std::thread::sleep(Duration::from_millis(50));	test-harness thread (1a: no pumps anywhere)
+not-executor	1	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	wait_reader_parked	std::thread::yield_now();	test-harness thread: bounded yield until the gated reader parks (gh-ci-fix)
 not-executor	1	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	writer_streamed_lzf_plain_multidb_digest_matches_valkey	handle.wait().expect("the dump commits");	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	writer_streamed_lzf_plain_multidb_digest_matches_valkey	reader.join().unwrap();	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	writer_streamed_lzf_plain_multidb_digest_matches_valkey	std::thread::yield_now();	test-harness thread (1a: no pumps anywhere)
