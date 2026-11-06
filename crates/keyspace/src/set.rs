@@ -2426,4 +2426,64 @@ mod snapshot_vtable_tests {
             assert!((*ty).snapshot_entry_usage.is_some());
         }
     }
+
+    /// 1d-ii M-b: on the real keyspace vtable, after mixed ops (SADD/SREM and
+    /// intset→hashtable) the pin seed equals `hashtable_mem_usage` plus the
+    /// sum of `snapshot_entry_usage` over the live members.
+    #[test]
+    fn pin_seed_matches_table_plus_entry_usage() {
+        use std::ffi::c_void;
+        let mut db = crate::Db::new();
+        {
+            let mut w = db.set_create_for_add(b"s", b"seed", 300);
+            for i in 0..400u32 {
+                w.add(format!("m{i:04}").as_bytes());
+            }
+            for i in 0..50u32 {
+                w.remove(format!("m{i:04}").as_bytes());
+            }
+            w.add(b"late");
+        }
+        {
+            let mut w = db.set_create_intset(b"i");
+            for i in 0..20i64 {
+                w.add_int(i);
+            }
+            w.convert_to_hashtable();
+            for i in 20..100u32 {
+                w.add(format!("x{i}").as_bytes());
+            }
+            w.remove(b"x20");
+        }
+
+        for key in [b"s".as_slice(), b"i".as_slice()] {
+            let entry = db.keys.get(key).expect("set key");
+            // SAFETY: the value is a live hashtable-encoded set; read-only.
+            unsafe {
+                let table = entry.value_ptr().as_ptr() as *mut super::ht::Hashtable;
+                assert_eq!(entry.encoding(), crate::entry::Encoding::Hashtable);
+
+                let seed = super::set_snapshot_alloc_bytes(table);
+                let mut total = super::ht::hashtable_mem_usage(table);
+
+                let mut it = super::ht::HashtableIterator::zeroed();
+                let it_p = &mut it as *mut super::ht::HashtableIterator;
+                super::ht::hashtable_init_iterator(
+                    it_p,
+                    table,
+                    super::ht::HASHTABLE_ITER_SKIP_VALIDATION,
+                );
+                let mut e: *const c_void = std::ptr::null();
+                while super::ht::hashtable_next(it_p, Some(&mut e)) {
+                    total += super::set_snapshot_entry_usage(e);
+                }
+                super::ht::hashtable_cleanup_iterator(it_p);
+
+                assert_eq!(
+                    seed, total,
+                    "set pin seed must equal table usage + Σ member usage after mixed ops"
+                );
+            }
+        }
+    }
 }

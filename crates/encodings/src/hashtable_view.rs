@@ -2108,6 +2108,20 @@ fn seal_one_locked(reg: &mut Registry, key: usize) -> Option<(RunId, Option<BioJ
         debug_assert_eq!(st.remaining, 0);
         debug_assert!(st.reclaim == Some((2, 0)));
     }
+    // 1d-ii M-b: at seal the remaining pin is exactly the table's own usage
+    // (every entry and child has been reclaimed). "The pin reaches 0" alone
+    // proves nothing because a `Charge` discharges on drop, so the proptest
+    // checks the real value here before the remainder is handed to bio.
+    #[cfg(test)]
+    if let Some(pin) = st.pin.as_ref() {
+        // SAFETY: the pinned clone still owns a live table here.
+        let mem = unsafe { super::hashtable_mem_usage(st.table) };
+        assert_eq!(
+            pin.bytes(),
+            mem,
+            "seal-time pin must equal hashtable_mem_usage"
+        );
+    }
     let run = st.run;
     st.flush_pending();
     st.inbox.seal();

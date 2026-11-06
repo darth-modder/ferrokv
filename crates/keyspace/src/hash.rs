@@ -2816,4 +2816,57 @@ mod snapshot_vtable_tests {
             }
         }
     }
+
+    /// 1d-ii M-b: on the real keyspace vtable, after mixed ops the pin seed
+    /// equals `hashtable_mem_usage` plus the sum of `snapshot_entry_usage`
+    /// over the live entries. A wrong counter would make adopt under- or
+    /// over-charge (and the reclaim pin would not reach the table usage).
+    #[test]
+    fn pin_seed_matches_table_plus_entry_usage() {
+        use std::ffi::c_void;
+        let mut db = crate::Db::new();
+        {
+            let mut w = db.hash_create(b"h");
+            // A listpack first, then convert, then exercise overwrite, delete,
+            // expiry and a fresh insert on the hashtable type.
+            for i in 0..8u32 {
+                w.set(format!("l{i:02}").as_bytes(), b"v", -1, false);
+            }
+            w.convert_to_hashtable();
+            for i in 0..300u32 {
+                w.set(format!("f{i:04}").as_bytes(), b"value", -1, false);
+            }
+            w.set(b"f0000", b"overwritten", -1, false);
+            w.delete(b"f0001");
+            w.set_expire(b"f0002", 9_999_999_999, super::ExpireFlag::Always);
+            w.set(b"f9999", b"fresh", -1, false);
+        }
+        let entry = db.keys.get(b"h").expect("hash key");
+        // SAFETY: the value is a live hashtable-encoded hash; read-only.
+        unsafe {
+            let table = entry.value_ptr().as_ptr() as *mut super::ht::Hashtable;
+            assert_eq!(entry.encoding(), crate::entry::Encoding::Hashtable);
+
+            let seed = super::hash_snapshot_alloc_bytes(table);
+            let mut total = super::ht::hashtable_mem_usage(table);
+
+            let mut it = super::ht::HashtableIterator::zeroed();
+            let it_p = &mut it as *mut super::ht::HashtableIterator;
+            super::ht::hashtable_init_iterator(
+                it_p,
+                table,
+                super::ht::HASHTABLE_ITER_SKIP_VALIDATION,
+            );
+            let mut e: *const c_void = std::ptr::null();
+            while super::ht::hashtable_next(it_p, Some(&mut e)) {
+                total += super::hash_snapshot_entry_usage(e);
+            }
+            super::ht::hashtable_cleanup_iterator(it_p);
+
+            assert_eq!(
+                seed, total,
+                "pin seed must equal table usage + Σ entry usage after mixed ops"
+            );
+        }
+    }
 }
