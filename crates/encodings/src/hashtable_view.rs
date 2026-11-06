@@ -6946,15 +6946,19 @@ mod tests {
                 } else {
                     prop_assert!(inbox.is_aborted());
                 }
-                // 2. The live tables equal the post-image models.
-                prop_assert_eq!(hashtable_size(ht), model.len());
-                for (f, (v, e)) in &model {
-                    let k = tmp_key(f);
-                    let mut found: *const c_void = std::ptr::null();
-                    prop_assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
-                    let entry = found as *const Entry;
-                    prop_assert_eq!(&entry::entry_get_value_bytes(entry).to_vec(), v);
-                    prop_assert_eq!(entry::entry_get_expiry(entry), *e);
+                // 2. The live table equals the post-image model (unless
+                // `Op::Release` adopted it; then the record assertion above
+                // is the oracle and the table is already gone).
+                if main_live {
+                    prop_assert_eq!(hashtable_size(ht), model.len());
+                    for (f, (v, e)) in &model {
+                        let k = tmp_key(f);
+                        let mut found: *const c_void = std::ptr::null();
+                        prop_assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                        let entry = found as *const Entry;
+                        prop_assert_eq!(&entry::entry_get_value_bytes(entry).to_vec(), v);
+                        prop_assert_eq!(entry::entry_get_expiry(entry), *e);
+                    }
                 }
                 if let Some(s) = second.as_ref() {
                     if s.live {
@@ -7021,7 +7025,9 @@ mod tests {
                     prop_assert!(!test_marked_contains(s.ht));
                 }
                 hashtable_set_resize_policy(ResizePolicy::Allow);
-                hashtable_release(ht);
+                if main_live {
+                    hashtable_release(ht);
+                }
                 if second.as_ref().is_some_and(|s| s.live) {
                     hashtable_release(second.as_ref().unwrap().ht);
                 }
