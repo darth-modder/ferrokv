@@ -7323,6 +7323,10 @@ mod tests {
             // inline on the calling thread; no concurrent frees are involved.
             unsafe { super::set_bio_free_hooks(Some(routed_entries), Some(routed_table)) }
                 .expect("first process-global hook install");
+            // Compare the stored hooks with the stored hooks (not with a fresh
+            // function-item coercion): Miri may give the same item different
+            // addresses at different coercion sites.
+            let first = super::bio_hooks_installed().expect("hooks installed");
             // L4: a different second install is reported in release too.
             let conflict =
                 unsafe { super::set_bio_free_hooks(Some(other_entries), Some(routed_table)) };
@@ -7333,16 +7337,15 @@ mod tests {
             // The first set is still the one in force.
             let installed = super::bio_hooks_installed().expect("hooks installed");
             assert!(
-                installed.0.is_some_and(|f| std::ptr::fn_addr_eq(
-                    f,
-                    routed_entries as fn(super::EntriesFree)
-                )),
+                installed
+                    .0
+                    .is_some_and(|f| first.0.is_some_and(|g| std::ptr::fn_addr_eq(f, g))),
                 "the first entries hook stays installed"
             );
             assert!(
                 installed
                     .1
-                    .is_some_and(|f| std::ptr::fn_addr_eq(f, routed_table as fn(super::TableFree))),
+                    .is_some_and(|f| first.1.is_some_and(|g| std::ptr::fn_addr_eq(f, g))),
                 "the first table hook stays installed"
             );
             let before = (
