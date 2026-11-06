@@ -32,6 +32,9 @@ windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 [dev-dependencies]
 proptest = "1.7"
 loom = "0.7.2"
+# Test-only: expose the view attach/pump seams so the M3 test can drive a real
+# adopt + reclaim through the real lazyfree worker. Never enabled in production.
+encodings = { path = "../encodings", features = ["oracle-seams"] }
 # Enable the test-only hooks when building this crate's tests/benches, without exposing
 # them in production builds.
 keyspace = { path = ".", features = ["test-hooks"] }

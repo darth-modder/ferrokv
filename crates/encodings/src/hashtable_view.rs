@@ -163,6 +163,7 @@ pub struct TableFree {
     pub charge: Charge,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct BioHooks {
     pub entries: Option<fn(EntriesFree)>,
@@ -1133,6 +1134,49 @@ pub(crate) unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> 
         (*ht).view_mark();
         inbox
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Cross-crate test seams (step 1d M3)
+// ---------------------------------------------------------------------------------------
+//
+// The keyspace M3 test drives a real adopt + reclaim through the real bio
+// worker, but `attach`/`pump` are crate-private. These seams are compiled only
+// with the `oracle-seams` feature (keyspace's dev-dependency enables it for its
+// own tests; production builds never do), and are pinned by the seam allowlist.
+
+/// # Safety
+/// `ht` is a live table with `view == 0`.
+#[cfg(feature = "oracle-seams")]
+#[doc(hidden)]
+pub unsafe fn __view_attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> Arc<CloneInbox> {
+    unsafe { attach(ht, run, head) }
+}
+
+#[cfg(feature = "oracle-seams")]
+#[doc(hidden)]
+pub fn __view_pump(deadline: Instant) -> Duration {
+    pump(deadline)
+}
+
+#[cfg(feature = "oracle-seams")]
+#[doc(hidden)]
+pub fn __view_open_count() -> usize {
+    open_count()
+}
+
+#[cfg(feature = "oracle-seams")]
+#[doc(hidden)]
+pub fn __view_marked(ht: *mut Hashtable) -> bool {
+    // SAFETY: the caller guarantees `ht` is live.
+    unsafe { (*ht).view_is_marked() }
+}
+
+/// Build a standalone `Charge` for a direct bio-job test (step 1d M3).
+#[cfg(feature = "oracle-seams")]
+#[doc(hidden)]
+pub fn __view_charge(bytes: usize, run: &Arc<AtomicUsize>) -> Charge {
+    Charge::new(bytes, run)
 }
 
 // ---------------------------------------------------------------------------------------

@@ -1065,6 +1065,56 @@ mod tests {
         wait_freed(freed0, 1);
     }
 
+    /// M3: the real worker arms for the step-1d view jobs. Both jobs are
+    /// enqueued directly (no view attach needed); the worker must run the
+    /// entry loop and the table release, and dropping each job's `Charge`
+    /// must discharge the run counter to 0.
+    #[test]
+    fn worker_frees_entries_and_value_table_jobs() {
+        static ENTRIES_FREED: AtomicUsize = AtomicUsize::new(0);
+        fn free_u64(p: *mut c_void) {
+            // SAFETY: `p` was allocated as a `Box<u64>` by this test and is
+            // owned by the job.
+            unsafe { drop(Box::from_raw(p as *mut u64)) };
+            ENTRIES_FREED.fetch_add(1, Ordering::Relaxed);
+        }
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _shutdown = ShutdownOnDrop;
+        ensure_started();
+        let run = std::sync::Arc::new(AtomicUsize::new(0));
+        let ptrs = vec![
+            Box::into_raw(Box::new(7u64)) as *mut c_void,
+            Box::into_raw(Box::new(9u64)) as *mut c_void,
+        ];
+        // SAFETY: the test owns the pointers and the worker frees them once.
+        enqueue(Job::Entries {
+            ptrs,
+            free: free_u64,
+            charge: view::__view_charge(2 * std::mem::size_of::<u64>(), &run),
+        });
+        // SAFETY: a fresh empty table, released only by the worker arm.
+        let table = unsafe { encodings::hashtable::hashtable_create(std::ptr::null_mut()) };
+        enqueue(Job::ValueTable {
+            table,
+            free: encodings::hashtable::hashtable_release,
+            charge: view::__view_charge(std::mem::size_of::<usize>(), &run),
+        });
+        // Shut the worker down: it drains every queued job before exiting
+        // (jobs here are not keys, so the `pending` wait in `drain` is not
+        // the right signal).
+        shutdown();
+        assert_eq!(
+            ENTRIES_FREED.load(Ordering::Relaxed),
+            2,
+            "the worker ran the entries loop"
+        );
+        assert_eq!(
+            run.load(Ordering::Relaxed),
+            0,
+            "both job charges discharged (the table arm freed and dropped its charge)"
+        );
+    }
+
     /// `flush_async` swaps in empty tables at once (O(1) on this thread: the length is zero
     /// on return) and the bio thread frees every key afterwards.
     #[test]
