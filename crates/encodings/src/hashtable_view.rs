@@ -673,10 +673,22 @@ impl CloneState {
         n
     }
 
+    /// M5: charge the buffer's CAPACITY, not its length. The pin charge
+    /// saturates separately; the final drop discharges whatever remains.
     fn recharge_pending(&mut self) {
         self.pending_c = None;
-        if !self.pending.is_empty() {
-            self.pending_c = Some(Charge::new(self.pending.len(), &self.clone_bytes));
+        if self.pending.capacity() != 0 {
+            self.pending_c = Some(Charge::new(self.pending.capacity(), &self.clone_bytes));
+        }
+    }
+
+    /// Grow `pending` by `want`, recharging only when the capacity changes
+    /// (amortised, so the hot path does not pay an atomic per entry).
+    fn reserve_pending(&mut self, want: usize) {
+        let cap0 = self.pending.capacity();
+        self.pending.reserve(want);
+        if self.pending.capacity() != cap0 {
+            self.recharge_pending();
         }
     }
 
@@ -702,8 +714,13 @@ impl CloneState {
         debug_assert!(!self.pending.is_empty());
         let data = std::mem::take(&mut self.pending);
         let n = std::mem::replace(&mut self.pending_n, 0);
-        self.pending_c = None;
-        let charge = Charge::new(data.len(), &self.clone_bytes);
+        // M5: the item keeps the buffer's capacity charge (the pending charge
+        // was already the capacity). Reuse it, or recreate one if the buffer
+        // grew without a recharge.
+        let charge = self
+            .pending_c
+            .take()
+            .unwrap_or_else(|| Charge::new(data.capacity(), &self.clone_bytes));
         self.inbox.push(Item::Bytes {
             data,
             n,
@@ -1356,7 +1373,8 @@ impl CloneState {
         debug_assert!(self.partial.is_none());
         let mut buf = Vec::new();
         buf.reserve_exact(total);
-        let c = Charge::new(total, &self.clone_bytes);
+        // M5: charge the allocated capacity (reserve_exact may round up).
+        let c = Charge::new(buf.capacity(), &self.clone_bytes);
         self.partial = Some(Partial {
             slot,
             depth,
@@ -1469,7 +1487,7 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
                 continue;
             }
             let want = item_len(e, wx);
-            st.pending.reserve(want);
+            st.reserve_pending(want);
             let before = st.pending.len();
             copy_range(e, wx, 0, usize::MAX, &mut st.pending);
             #[cfg(test)]
@@ -1803,7 +1821,7 @@ unsafe fn continue_after(
                 st.open_partial((blk_pos, root), d, p, len);
                 return;
             }
-            st.pending.reserve(len);
+            st.reserve_pending(len);
             let before = st.pending.len();
             copy_range(e, wx, 0, usize::MAX, &mut st.pending);
             debug_assert_eq!(st.pending.len() - before, len);
@@ -1876,7 +1894,7 @@ unsafe fn copy_slot_at(st: &mut CloneState, blk_pos: usize, idx: usize) -> CopyO
                 st.open_partial((blk_pos, idx), d, p, len);
                 return advance_partial(st);
             }
-            st.pending.reserve(len);
+            st.reserve_pending(len);
             let before = st.pending.len();
             copy_range(e, wx, 0, usize::MAX, &mut st.pending);
             debug_assert_eq!(st.pending.len() - before, len);
@@ -1927,13 +1945,30 @@ unsafe fn queue_entries(
 struct SmallBatch {
     ptrs: Vec<*mut c_void>,
     bytes: usize,
+    /// M5: charge the pointer Vec's CAPACITY, not its length. The charge
+    /// lives for one `reclaim_step` call and is discharged when it drops (or
+    /// when `flush_small` empties the Vec).
+    charge: Option<Charge>,
+    run: Arc<AtomicUsize>,
 }
 
 impl SmallBatch {
-    fn new() -> SmallBatch {
+    fn new(run: &Arc<AtomicUsize>) -> SmallBatch {
         SmallBatch {
             ptrs: Vec::new(),
             bytes: 0,
+            charge: None,
+            run: Arc::clone(run),
+        }
+    }
+
+    /// Push one pointer, recharging the Vec capacity when it grows.
+    fn push(&mut self, ptr: *mut c_void) {
+        let cap0 = self.ptrs.capacity();
+        self.ptrs.push(ptr);
+        if self.ptrs.capacity() != cap0 {
+            let bytes = self.ptrs.capacity() * std::mem::size_of::<*mut c_void>();
+            self.charge = Some(Charge::new(bytes, &self.run));
         }
     }
 }
@@ -1945,6 +1980,8 @@ unsafe fn flush_small(st: &mut CloneState, batch: &mut SmallBatch, jobs: &mut Ve
         return;
     }
     let ptrs = std::mem::take(&mut batch.ptrs);
+    // M5: the emptied Vec carries no capacity; discharge its charge now.
+    batch.charge = None;
     let bytes = batch.bytes;
     batch.bytes = 0;
     let ht = st.table;
@@ -1984,7 +2021,7 @@ unsafe fn reclaim_drain_root(
                 // H3: a huge entry goes to bio whole, one job.
                 queue_entries(st, ht, vec![e], usage, jobs);
             } else {
-                small.ptrs.push(e);
+                small.push(e);
                 small.bytes += usage;
                 if small.ptrs.len() >= ENTRIES_PER_JOB {
                     flush_small(st, small, jobs);
@@ -2004,7 +2041,7 @@ unsafe fn reclaim_drain_root(
 unsafe fn reclaim_step(st: &mut CloneState, deadline: Instant, jobs: &mut Vec<BioJob>) -> CopyOut {
     #[cfg(test)]
     tests::test_cover_reclaim_step();
-    let mut small = SmallBatch::new();
+    let mut small = SmallBatch::new(&st.clone_bytes);
     let out = unsafe { reclaim_step_inner(st, deadline, jobs, &mut small) };
     // SAFETY: the walk owns every pointer in the batch.
     unsafe { flush_small(st, &mut small, jobs) };
