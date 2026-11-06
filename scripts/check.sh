@@ -121,5 +121,9 @@ MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0
 step "loom (green run and every RED must fail)"
 scripts/loom.sh
 step "miri (encodings unit tests; encodings-oracle is a C-linked test crate, not run under Miri)"
-MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p encodings --lib
+# The ADR-0010 exactly-once proptest is skipped here: under Miri even 2 cases x 50
+# ops of the default value generator run for tens of minutes. Its tree-borrows
+# 500-op run is the dedicated PC gate (artifacts/adr-0010/c/step1c/pc-miri-gate.sh,
+# -Zmiri-disable-isolation so the VIEW_PROPTEST_* knobs apply).
+MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p encodings --lib -- --skip hashtable::view::tests::proptest_exactly_once
 echo; echo "check.sh: ALL PASSED"

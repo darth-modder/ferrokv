@@ -169,6 +169,9 @@ fn run_case(
     );
 }
 
+// Compile-fail runner: spawns rustc against the built rlibs, which Miri can
+// neither emulate nor locate (`cargo miri test` runs every test target).
+#[cfg_attr(miri, ignore)]
 #[test]
 fn ui_1a_keyspace_reds() {
     let profile = profile_dir();

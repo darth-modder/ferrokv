@@ -125,6 +125,9 @@ fn run_case(c: &Case) {
     }
 }
 
+// Compile-fail runner: spawns rustc against the built rlibs, which Miri can
+// neither emulate nor locate (`cargo miri test` runs every test target).
+#[cfg_attr(miri, ignore)]
 #[test]
 fn ui_1a_funnel_reds() {
     // H1: a `--workspace` test build unifies `oracle-seams` (via
