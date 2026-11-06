@@ -6413,6 +6413,12 @@ mod tests {
     /// `pin_reaches_zero`: the pin shrinks per freed entry and 64 B per child,
     /// and the remainder is discharged by the table handoff.
     /// Guard: the pin shrink in `queue_entries` / `reclaim_drain_root`.
+    ///
+    /// L4: the final `run_bytes() == 0` is a corollary — the `Charge` drops
+    /// with the final table release anyway, so it also passes with the shrink
+    /// removed. The REAL guard for this RED is the preceding
+    /// `remaining == hashtable_mem_usage(ht)` assertion: removing `pin.shrink`
+    /// leaves `remaining` equal to the full seeded pin and fails there.
     #[test]
     fn red_pin_reaches_zero() {
         unsafe {
