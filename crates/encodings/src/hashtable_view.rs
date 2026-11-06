@@ -182,6 +182,11 @@ static BIO_HOOKS: OnceLock<BioHooks> = OnceLock::new();
 /// startup (via `ensure_started`); the first install wins (production calls it
 /// once). Tests override it per thread (see `TEST_BIO_OVERRIDE`).
 pub fn set_bio_free_hooks(entries: Option<fn(EntriesFree)>, table: Option<fn(TableFree)>) {
+    // `None, None` is "no install", not a hook set that would shadow the
+    // never-started inline fallback. Otherwise the first real install wins.
+    if entries.is_none() && table.is_none() {
+        return;
+    }
     let _ = BIO_HOOKS.set(BioHooks { entries, table });
 }
 
