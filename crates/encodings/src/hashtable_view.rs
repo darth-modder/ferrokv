@@ -1053,8 +1053,12 @@ impl U64Item {
 // ---------------------------------------------------------------------------------------
 
 /// Capture the attach geometry and open a clone. Asserts `view == 0`.
+///
+/// # Safety
+/// `ht` is a live table owned by the calling executor. It stays live and
+/// unreachable to commands until the clone is sealed or aborted.
 #[allow(dead_code)] // 1b driver: production callers land in step 2a.
-pub(crate) unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> Arc<CloneInbox> {
+pub unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> Arc<CloneInbox> {
     unsafe {
         assert!(
             !(*ht).view_is_marked(),
@@ -2144,7 +2148,7 @@ pub(crate) unsafe fn seal(ht: *mut Hashtable) {
 /// Abort every clone of `run`: abort the inbox, clear the marker, drop the
 /// state. Never waits (C1).
 #[allow(dead_code)] // 1b driver: production callers land in step 2a.
-pub(crate) fn abort_run(run: RunId) {
+pub fn abort_run(run: RunId) {
     let mut states: Vec<CloneState> = Vec::new();
     with_registry(|reg| {
         let victims: Vec<usize> = reg
@@ -2321,6 +2325,19 @@ pub(crate) unsafe fn classify_marked_release(ht: *mut Hashtable) -> MarkedReleas
 /// Whether defrag may rewrite this table's blocks: never while marked (1b).
 pub(crate) unsafe fn defrag_allowed(ht: *mut Hashtable) -> bool {
     unsafe { !(*ht).view_is_marked() }
+}
+
+/// Whether `ht` carries the clone marker (read-only, acquire atomic).
+///
+/// Keyspace consults this in `should_free_async` (§5.2): a marked table must
+/// stay on the executor path so its owner can `adopt` it; a bio-side release
+/// of a still-marked table is a `Foreign` panic.
+///
+/// # Safety
+/// `ht` is a live table (or null, which is not marked). Only reads the marker.
+pub unsafe fn hashtable_is_marked(ht: *const Hashtable) -> bool {
+    // SAFETY: by the contract; only the marker byte is read.
+    unsafe { !ht.is_null() && (*ht).view_is_marked() }
 }
 
 /// `hashtable_empty` on a marked table fails immediately (§3.1(4)).

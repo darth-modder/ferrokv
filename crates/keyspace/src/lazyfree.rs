@@ -576,6 +576,24 @@ pub(crate) fn free_effort(entry: EntryPtr) -> usize {
 /// LAZYFREE_THRESHOLD` half of `freeObjAsync`). Valkey also requires `refcount == 1`;
 /// entries here are uniquely owned once unlinked, so that term always holds.
 pub(crate) fn should_free_async(entry: EntryPtr) -> bool {
+    // §5.2 (1d-ii M-d): a marked table belongs to its clone. It must be
+    // released on the owner thread so `hashtable_release` can `adopt` it; a
+    // bio-side release classifies `Foreign` and aborts the process. The effort
+    // check alone would send a > 64-field attached hash or set to bio.
+    if let Some(value) = entry.value_ptr_opt() {
+        let (ty, enc) = (entry.obj_type(), entry.encoding());
+        if ((crate::hash::is_hash(ty, enc) || crate::set::is_set(ty, enc))
+            && enc == crate::entry::Encoding::Hashtable)
+            // SAFETY: a non-string entry's value is its live table.
+            && unsafe {
+                encodings::hashtable::view::hashtable_is_marked(
+                    value.as_ptr() as *const Hashtable
+                )
+            }
+        {
+            return false;
+        }
+    }
     free_effort(entry) > LAZYFREE_THRESHOLD
 }
 
@@ -909,6 +927,82 @@ mod tests {
         assert_eq!((pending(), freed()), (pending0, freed0));
         drain_bio();
         assert_eq!((pending(), freed()), (pending0, freed0));
+    }
+
+    /// `marked_to_bio` (ADR §5.2, 1d-ii M-d): `should_free_async` is false for
+    /// a marked table, so DEL of an attached hash (> 64 fields) or set (> 64
+    /// members) stays on the executor. Handing it to bio would make
+    /// `hashtable_release` classify it `Foreign` and abort the process.
+    ///
+    /// Guard: the marked-table early return in `should_free_async`. With it
+    /// removed the effort check (> 64) sends both tables to bio.
+    #[test]
+    fn marked_to_bio_hash_and_set_stay_synchronous() {
+        use encodings::hashtable::Hashtable;
+        let mut db = Db::new();
+        {
+            let mut h = db.hash_create(b"h");
+            for i in 0..600u32 {
+                h.set(format!("f{i:04}").as_bytes(), b"v", -1, false);
+            }
+        }
+        {
+            let mut s = db.set_create_for_add(b"s", b"seed", 600);
+            for i in 0..600u32 {
+                s.add(format!("m{i:04}").as_bytes());
+            }
+        }
+        assert_eq!(db.encoding(b"h"), Some(Encoding::Hashtable));
+        assert_eq!(db.encoding(b"s"), Some(Encoding::Hashtable));
+        let h_entry = db.keys.get(b"h").expect("hash key");
+        let s_entry = db.keys.get(b"s").expect("set key");
+        // Both exceed LAZYFREE_THRESHOLD by effort while unmarked.
+        assert!(
+            should_free_async(h_entry),
+            "an unmarked 600-field hash is async"
+        );
+        assert!(
+            should_free_async(s_entry),
+            "an unmarked 600-member set is async"
+        );
+
+        let h_ht = h_entry.value_ptr().as_ptr() as *mut Hashtable;
+        let h_run = view::next_run_id();
+        let _h_inbox = unsafe {
+            view::attach(
+                h_ht,
+                h_run,
+                view::CloneHead {
+                    type_byte: b'H',
+                    len: 600,
+                    with_expiry: false,
+                },
+            )
+        };
+        assert!(
+            !should_free_async(h_entry),
+            "a marked > 64-field hash must stay on the executor"
+        );
+        view::abort_run(h_run);
+
+        let s_ht = s_entry.value_ptr().as_ptr() as *mut Hashtable;
+        let s_run = view::next_run_id();
+        let _s_inbox = unsafe {
+            view::attach(
+                s_ht,
+                s_run,
+                view::CloneHead {
+                    type_byte: b'S',
+                    len: 600,
+                    with_expiry: false,
+                },
+            )
+        };
+        assert!(
+            !should_free_async(s_entry),
+            "a marked > 64-member set must stay on the executor"
+        );
+        view::abort_run(s_run);
     }
 
     /// Without the hint even a large value frees on the calling thread (the `no` side of
