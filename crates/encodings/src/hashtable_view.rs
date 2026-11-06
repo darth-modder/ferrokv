@@ -1371,9 +1371,26 @@ mod tests {
         (b, b as *const c_void)
     }
 
-    fn new_u64_ht(ty: &mut HashtableType) -> *mut Hashtable {
-        // NOTE: `ty` must outlive the table; tests hold it on the stack.
-        unsafe { hashtable_create(ty as *mut HashtableType) }
+    /// Moves a table pointer into a spawned test thread without an
+    /// integer-to-pointer round trip, which `-Zmiri-strict-provenance`
+    /// rejects (ci 867d48c). `get` takes `self` so a closure captures the
+    /// whole `Send` wrapper, not the raw field.
+    struct SendPtr(*mut Hashtable);
+    // SAFETY: test-only; each test hands the pointer to exactly one thread
+    // at a time and joins it before the table is used again.
+    unsafe impl Send for SendPtr {}
+    impl SendPtr {
+        fn get(self) -> *mut Hashtable {
+            self.0
+        }
+    }
+
+    fn new_u64_ht(ty: *mut HashtableType) -> *mut Hashtable {
+        // NOTE: `ty` must outlive the table; tests hold it on the stack. Pass
+        // `&raw mut ty`: a fresh `&mut ty` for a second table is a Unique
+        // retag that invalidates the pointer the first table stored (Stacked
+        // Borrows UB in red_abort_run_clears, ci 867d48c).
+        unsafe { hashtable_create(ty) }
     }
 
     // --- hash entries (field/value/expiry, §2.6 items) ----------------------------------
@@ -1573,7 +1590,7 @@ mod tests {
     fn red_touch_without_copy() {
         unsafe {
             let mut ty = h_type();
-            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let ht = hashtable_create(&raw mut ty);
             let mut tm = TableMut::__mint(ht);
             for i in 0..30u8 {
                 h_set(&mut tm, &format!("k{i}").into_bytes(), b"v0", EXPIRY_NONE);
@@ -1618,7 +1635,7 @@ mod tests {
     fn red_skip_captured_check() {
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..30u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
@@ -1657,7 +1674,7 @@ mod tests {
     fn red_copy_after_store() {
         unsafe {
             let mut ty = h_type();
-            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let ht = hashtable_create(&raw mut ty);
             let mut tm = TableMut::__mint(ht);
             h_set(&mut tm, b"f1", b"old-value", EXPIRY_NONE);
             h_set(&mut tm, b"f2", b"v2", EXPIRY_NONE);
@@ -1693,7 +1710,7 @@ mod tests {
     fn red_item_boundary() {
         unsafe {
             let mut ty = h_type();
-            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let ht = hashtable_create(&raw mut ty);
             let mut tm = TableMut::__mint(ht);
             for i in 0..20u8 {
                 h_set(
@@ -1724,7 +1741,7 @@ mod tests {
     fn red_placeholder_after_bytes() {
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
@@ -1776,7 +1793,7 @@ mod tests {
     fn red_rehash_source_untouched() {
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             let v = grow_big_then_rehashing(ht);
             let want: Vec<u64> = (0..v).collect();
             let inbox = attach_ht(ht, false);
@@ -1797,7 +1814,7 @@ mod tests {
     fn red_rehash_dest_untouched() {
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             let v = grow_big_then_rehashing(ht);
             let want: Vec<u64> = (0..v).collect();
             let inbox = attach_ht(ht, false);
@@ -1829,7 +1846,7 @@ mod tests {
         unsafe {
             hashtable_set_resize_policy(ResizePolicy::Allow);
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             // Sparse mid-shrink (dense 1024-root source, 20 survivors):
             // completion frees the source with 1000+ uncaptured empty roots.
             let (inbox, want) = attach_mid_shrink(ht);
@@ -1859,7 +1876,7 @@ mod tests {
         unsafe {
             hashtable_set_resize_policy(ResizePolicy::Allow);
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             let (inbox, want) = attach_mid_shrink(ht);
             let before = test_abort_shrink_swaps();
             overfill_until_abort(ht);
@@ -1933,7 +1950,7 @@ mod tests {
         unsafe {
             hashtable_set_resize_policy(ResizePolicy::Allow);
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             let (inbox, want) = attach_mid_shrink(ht);
             let before = test_abort_shrink_swaps();
             overfill_until_abort(ht);
@@ -1968,7 +1985,7 @@ mod tests {
         unsafe {
             hashtable_set_resize_policy(ResizePolicy::Allow);
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             let (inbox, want) = attach_mid_shrink(ht);
             // Step the shrink with real writes (each moves a chain, minting
             // sources), then settle the pure shrink to completion.
@@ -2000,7 +2017,7 @@ mod tests {
         unsafe {
             hashtable_set_resize_policy(ResizePolicy::Allow);
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             let (inbox, want) = attach_mid_shrink(ht);
             // MEDIUM-1: step single inserts until a survivor is observed
             // physically resident in tables[1] (each write steps the
@@ -2062,7 +2079,7 @@ mod tests {
     fn red_midrehash_attach_seals_without_completion() {
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             let mut v = 0u64;
             for i in 0..50u64 {
                 assert!(hashtable_add(ht, mk(i)));
@@ -2109,7 +2126,7 @@ mod tests {
             hashtable_set_resize_policy(ResizePolicy::Allow);
             assert_eq!(super::test_effective_policy(), ResizePolicy::Allow);
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
@@ -2136,16 +2153,16 @@ mod tests {
     fn red_drop_without_abort() {
         let mut ty = u64_type();
         let ht: *mut Hashtable = unsafe {
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
             ht
         };
-        let ht_usize = ht as usize;
+        let ht_send = SendPtr(ht);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let ht = ht_usize as *mut Hashtable;
+            let ht = ht_send.get();
             unsafe {
                 let inbox = attach_ht(ht, false);
                 tx.send(Arc::clone(&inbox)).unwrap();
@@ -2169,7 +2186,7 @@ mod tests {
     fn red_drop_aborts_sealed() {
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
@@ -2192,16 +2209,16 @@ mod tests {
         // Foreign owner live: release on another thread panics.
         let mut ty = u64_type();
         let ht: *mut Hashtable = unsafe {
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
             ht
         };
         let _inbox = unsafe { attach_ht(ht, false) };
-        let ht_usize = ht as usize;
+        let ht_send = SendPtr(ht);
         let foreign = std::thread::spawn(move || {
-            let ht = ht_usize as *mut Hashtable;
+            let ht = ht_send.get();
             unsafe { hashtable_release(ht) };
         })
         .join();
@@ -2215,15 +2232,15 @@ mod tests {
         // Orphan: owner thread exits (TLS drops MARKED, keeps the marker),
         // then another thread releases and frees normally.
         let ht2: *mut Hashtable = unsafe {
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
             ht
         };
-        let ht2_usize = ht2 as usize;
+        let ht2_send = SendPtr(ht2);
         std::thread::spawn(move || {
-            let ht = ht2_usize as *mut Hashtable;
+            let ht = ht2_send.get();
             unsafe {
                 let _inbox = attach_ht(ht, false);
                 // Thread exits with the clone open: TLS cleanup removes the
@@ -2246,7 +2263,7 @@ mod tests {
     fn red_count_check_off() {
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..25u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
@@ -2274,8 +2291,8 @@ mod tests {
     fn red_pending_nonhead_bound() {
         unsafe {
             let mut ty = u64_type();
-            let ht1 = new_u64_ht(&mut ty);
-            let ht2 = new_u64_ht(&mut ty);
+            let ht1 = new_u64_ht(&raw mut ty);
+            let ht2 = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht1, mk(v)));
                 assert!(hashtable_add(ht2, mk(1000 + v)));
@@ -2332,7 +2349,7 @@ mod tests {
             }
             // Roots: a 5-entry table has a single-bucket root block.
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..5u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
@@ -2341,7 +2358,7 @@ mod tests {
             assert!(r.is_null(), "marked defrag moves nothing");
             // Children: the scan-defrag path must also leave links unmoved.
             // A 50-entry table chains; its children are single buckets.
-            let ht2 = new_u64_ht(&mut ty);
+            let ht2 = new_u64_ht(&raw mut ty);
             for v in 0..50u64 {
                 assert!(hashtable_add(ht2, mk(v)));
             }
@@ -2380,8 +2397,8 @@ mod tests {
     fn red_abort_run_clears() {
         unsafe {
             let mut ty = u64_type();
-            let ht1 = new_u64_ht(&mut ty);
-            let ht2 = new_u64_ht(&mut ty);
+            let ht1 = new_u64_ht(&raw mut ty);
+            let ht2 = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht1, mk(v)));
                 assert!(hashtable_add(ht2, mk(100 + v)));
@@ -2420,8 +2437,8 @@ mod tests {
     fn red_run_bytes_shared() {
         unsafe {
             let mut ty = u64_type();
-            let ht1 = new_u64_ht(&mut ty);
-            let ht2 = new_u64_ht(&mut ty);
+            let ht1 = new_u64_ht(&raw mut ty);
+            let ht2 = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht1, mk(v)));
                 assert!(hashtable_add(ht2, mk(100 + v)));
@@ -2470,7 +2487,7 @@ mod tests {
         // Seal path: the last seal drops the entry.
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
@@ -2488,7 +2505,7 @@ mod tests {
         // Abort path: aborting the run's only clone drops the entry.
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
@@ -2510,16 +2527,17 @@ mod tests {
         // that only Miri catches.
         let run = next_run_id();
         let mut ty = u64_type();
-        let ht_usize = unsafe {
-            let ht = new_u64_ht(&mut ty);
+        let ht_main = unsafe {
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
-            ht as usize
+            ht
         };
+        let ht_send = SendPtr(ht_main);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let ht = ht_usize as *mut Hashtable;
+            let ht = ht_send.get();
             unsafe {
                 let inbox = attach(ht, run, head(10, false));
                 tx.send(Arc::clone(&inbox)).unwrap();
@@ -2535,7 +2553,7 @@ mod tests {
             "thread teardown must drop the run entry"
         );
         unsafe {
-            hashtable_release(ht_usize as *mut Hashtable);
+            hashtable_release(ht_main);
         }
         assert_eq!(open_count(), 0);
     }
@@ -2546,7 +2564,7 @@ mod tests {
     fn red_empty_marked_fails() {
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             assert!(hashtable_add(ht, mk(1)));
             let _inbox = attach_ht(ht, false);
             // `catch_unwind` (not `should_panic`) so the table is released
@@ -2609,7 +2627,7 @@ mod tests {
                 snapshot_copy_range: Some(SetItem::copy_range),
                 ..HashtableType::default()
             };
-            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let ht = hashtable_create(&raw mut ty);
             let members: Vec<Vec<u8>> =
                 vec![b"alpha".to_vec(), b"beta".to_vec(), vec![b'x'; 70000]];
             let mut tm = TableMut::__mint(ht);
@@ -2696,7 +2714,7 @@ mod tests {
     fn red_retire_without_bitmap() {
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             // Allocate the root block, then empty the table so block 0
             // satisfies the retire emptiness check.
             for v in 0..5u64 {
@@ -2883,7 +2901,7 @@ mod tests {
     fn red_charges_cover_pending_and_bits() {
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
@@ -2922,7 +2940,7 @@ mod tests {
     fn red_copy_step_charges_pending() {
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
@@ -2973,7 +2991,7 @@ mod tests {
             const ATTEMPTS: u32 = 10;
             for _attempt in 0..ATTEMPTS {
                 let mut ty = u64_type();
-                let ht = new_u64_ht(&mut ty);
+                let ht = new_u64_ht(&raw mut ty);
                 for i in 0..15u64 {
                     assert!(hashtable_add(ht, mk(i)));
                 }
@@ -3063,7 +3081,7 @@ mod tests {
     fn red_retire_mark_set() {
         unsafe {
             let mut ty = u64_type();
-            let ht = new_u64_ht(&mut ty);
+            let ht = new_u64_ht(&raw mut ty);
             let _ = grow_big_then_rehashing(ht);
             let _inbox = attach_ht(ht, false);
             assert!(!test_has_retired(ht));
@@ -3181,7 +3199,7 @@ mod tests {
                 use super::super::{ResizePolicy, hashtable_set_resize_policy};
                 hashtable_set_resize_policy(if policy_avoid { ResizePolicy::Avoid } else { ResizePolicy::Allow });
                 let mut ty = h_type();
-                let ht = hashtable_create(&mut ty as *mut HashtableType);
+                let ht = hashtable_create(&raw mut ty);
                 let mut model: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, Mstime)> =
                     std::collections::BTreeMap::new();
                 {
