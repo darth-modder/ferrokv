@@ -2811,6 +2811,8 @@ mod snapshot_vtable_tests {
             for ty in [super::hash_table_type(), super::hash_volatile_type()] {
                 assert!((*ty).snapshot_item_len.is_some());
                 assert!((*ty).snapshot_copy_range.is_some());
+                assert!((*ty).snapshot_alloc_bytes.is_some());
+                assert!((*ty).snapshot_entry_usage.is_some());
             }
         }
     }
