@@ -52,7 +52,7 @@ use encodings::hashtable::Hashtable;
 use encodings::hashtable::view;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 /// Port of valkey-9.1.2 lazyfree.c `LAZYFREE_THRESHOLD`: values whose free effort is at most
@@ -61,6 +61,17 @@ pub const LAZYFREE_THRESHOLD: usize = 64;
 
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 static FREED: AtomicUsize = AtomicUsize::new(0);
+
+/// L-e: set by `shutdown` once it has returned, cleared by `ensure_started`.
+/// A view bio submit that lands after shutdown frees its payload inline on the
+/// calling thread instead of respawning a worker (the payload is exclusively
+/// owned, so this is sound and needs no thread).
+static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the bio thread has been shut down and not restarted (L-e).
+pub fn is_shut_down() -> bool {
+    SHUT_DOWN.load(Ordering::Acquire)
+}
 
 /// Test hook (step 1d R2): view bio jobs (`Job::Entries` + `Job::ValueTable`)
 /// run by the worker. Lets a test prove that the installed hook path reached
@@ -321,6 +332,8 @@ fn worker_cell() -> &'static std::sync::Mutex<Option<std::thread::JoinHandle<()>
 /// that never frees async never spawns it (in particular, Miri runs with no async free
 /// have no extra thread to join).
 pub fn ensure_started() {
+    // L-e: a (re)started worker makes submits queue normally again.
+    SHUT_DOWN.store(false, Ordering::Release);
     install_view_bio_hooks();
     let _ = queue();
     let mut guard = worker_cell().lock().unwrap_or_else(|e| e.into_inner());
@@ -345,12 +358,24 @@ pub fn install_view_bio_hooks() {
 }
 
 fn submit_entries_free(job: view::EntriesFree) {
+    // L-e: post-shutdown submits free inline (exclusive ownership, no worker).
+    if is_shut_down() {
+        // SAFETY: the view handed over exclusive ownership of every pointer.
+        unsafe { job.free_inline() };
+        return;
+    }
     // SAFETY: the view handed over exclusive ownership of every pointer.
     let (ptrs, free, charge) = unsafe { job.into_parts() };
     enqueue(Job::Entries { ptrs, free, charge });
 }
 
 fn submit_table_free(job: view::TableFree) {
+    // L-e: post-shutdown submits free inline (exclusive ownership, no worker).
+    if is_shut_down() {
+        // SAFETY: the view handed over the exclusively owned, unmarked table.
+        unsafe { job.free_inline() };
+        return;
+    }
     // SAFETY: the view handed over the exclusively owned, unmarked table.
     let (table, free, charge) = unsafe { job.into_parts() };
     enqueue(Job::ValueTable {
@@ -412,6 +437,10 @@ pub fn shutdown() {
         }
     }
     lock.lock().unwrap_or_else(|e| e.into_inner()).shutdown = false;
+    // L-e: after this returns, a view submit frees inline instead of
+    // respawning a worker. (A submit that races the shutdown still enqueues;
+    // the push-then-ensure ordering above keeps it from being stranded.)
+    SHUT_DOWN.store(true, Ordering::Release);
 }
 
 /// RAII shutdown for tests: hold one for the whole test and the bio thread is joined
@@ -954,6 +983,11 @@ mod tests {
     #[test]
     fn marked_to_bio_hash_and_set_stay_synchronous() {
         use encodings::hashtable::Hashtable;
+        // `attach` asserts the view bio hooks are installed in non-test
+        // builds of encodings (this crate's tests link that build).
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _shutdown = ShutdownOnDrop;
+        ensure_started();
         let mut db = Db::new();
         {
             let mut h = db.hash_create(b"h");
@@ -1187,6 +1221,59 @@ mod tests {
         );
         drain_bio();
         wait_freed(freed0, 1);
+    }
+
+    /// L-e (with L-1): after `lazyfree::shutdown`, a view bio submit frees
+    /// its exclusively owned payload inline on the calling thread instead of
+    /// respawning a worker. Both payload kinds are covered.
+    #[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d test-only Charge constructor
+    #[test]
+    fn view_submit_after_shutdown_frees_inline() {
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        fn free_u64(p: *mut c_void) {
+            // SAFETY: this test allocated the box and the job owns it.
+            unsafe { drop(Box::from_raw(p as *mut u64)) };
+            FREED.fetch_add(1, Ordering::Relaxed);
+        }
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _shutdown = ShutdownOnDrop;
+        ensure_started();
+        let (entries_hook, table_hook) =
+            view::bio_hooks_installed().expect("ensure_started installs the view hooks");
+        shutdown();
+        assert!(is_shut_down(), "shutdown marks the bio thread down");
+        let jobs0 = view_jobs_done();
+
+        let run = std::sync::Arc::new(AtomicUsize::new(0));
+        let ptr = Box::into_raw(Box::new(11u64)) as *mut c_void;
+        let entries_charge = unsafe {
+            // SAFETY: the box is this test's, freed once by `free_u64`.
+            view::Charge::__for_job_test(std::mem::size_of::<u64>(), &run)
+        };
+        entries_hook.expect("entries hook")(unsafe {
+            view::EntriesFree::new(vec![ptr], free_u64, entries_charge)
+        });
+        assert_eq!(FREED.load(Ordering::Relaxed), 1, "entries freed inline");
+
+        // SAFETY: a fresh table, released once inline.
+        let table = unsafe { encodings::hashtable::hashtable_create(std::ptr::null_mut()) };
+        let table_charge = unsafe {
+            // SAFETY: this test owns the fresh table; released once inline.
+            view::Charge::__for_job_test(std::mem::size_of::<usize>(), &run)
+        };
+        table_hook.expect("table hook")(unsafe {
+            view::TableFree::new(table, encodings::hashtable::hashtable_release, table_charge)
+        });
+        assert_eq!(
+            run.load(Ordering::Relaxed),
+            0,
+            "both inline frees discharged their charges"
+        );
+        assert_eq!(
+            view_jobs_done(),
+            jobs0,
+            "no worker ran: the post-shutdown submits freed inline"
+        );
     }
 
     /// M3: the real worker arms for the step-1d view jobs. Both jobs are

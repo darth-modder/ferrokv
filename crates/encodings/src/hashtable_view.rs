@@ -189,6 +189,16 @@ impl EntriesFree {
         let EntriesFree { ptrs, free, charge } = self;
         (ptrs, free, charge)
     }
+
+    /// Free the payload on the calling thread (the post-shutdown L-e path).
+    ///
+    /// # Safety
+    /// Same exclusive-ownership contract as the payload itself: no other
+    /// thread will free these pointers.
+    pub unsafe fn free_inline(self) {
+        // SAFETY: by the contract.
+        unsafe { free_entries_inline(self) };
+    }
 }
 
 /// A wholly drained (or aborted) pinned table plus its remaining pin charge,
@@ -231,6 +241,16 @@ impl TableFree {
             charge,
         } = self;
         (table, free, charge)
+    }
+
+    /// Free the payload on the calling thread (the post-shutdown L-e path).
+    ///
+    /// # Safety
+    /// Same exclusive-ownership contract as the payload itself: no other
+    /// thread will free this table.
+    pub unsafe fn free_inline(self) {
+        // SAFETY: by the contract.
+        unsafe { free_table_inline(self) };
     }
 }
 
@@ -325,13 +345,14 @@ fn submit_entries(job: EntriesFree) {
     match BIO_HOOKS.get().and_then(|h| h.entries) {
         Some(f) => f(job),
         None => {
-            // Only a process that never called `ensure_started` (unit tests,
-            // embedded use) takes this path. After installation the fallback
-            // is the documented post-shutdown/TLS-teardown case (1d-ii L-e);
-            // a debug build flags any other visit.
+            // No entries hook: either nothing was ever installed (unit tests,
+            // embedded use) or an embedder installed a half-set. In keyspace
+            // the post-shutdown case never reaches here: its installed hook
+            // frees inline itself (1d-ii L-e), and it always installs both
+            // arms. So the assert only flags a genuinely half-installed set.
             debug_assert!(
                 BIO_HOOKS.get().is_none(),
-                "inline entries free after the bio hooks were installed (1d-ii L-e path)"
+                "inline entries free: no entries hook (never-started or half-installed hook set)"
             );
             // SAFETY: the job exclusively owns its pointers (constructor contract).
             unsafe { free_entries_inline(job) };
@@ -351,9 +372,11 @@ fn submit_table(job: TableFree) {
     match BIO_HOOKS.get().and_then(|h| h.table) {
         Some(f) => f(job),
         None => {
+            // As in `submit_entries`: keyspace's hook handles the post-shutdown
+            // case inline (L-e); this is the never-installed/half-set fallback.
             debug_assert!(
                 BIO_HOOKS.get().is_none(),
-                "inline table free after the bio hooks were installed (1d-ii L-e path)"
+                "inline table free: no table hook (never-started or half-installed hook set)"
             );
             // SAFETY: the job exclusively owns the table (constructor contract).
             unsafe { free_table_inline(job) };
@@ -1161,6 +1184,15 @@ impl U64Item {
 #[allow(dead_code)] // 1b driver: production callers land in step 2a.
 pub unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> Arc<CloneInbox> {
     unsafe {
+        // L-e/L-1: in non-test builds an adopt must never meet a missing hook
+        // (the server calls `ensure_started` before any command). Encodings'
+        // own unit tests intentionally run without the process-global hooks
+        // (they use the per-thread override), so the check is production-only.
+        #[cfg(not(test))]
+        debug_assert!(
+            BIO_HOOKS.get().is_some(),
+            "view::attach before the bio hooks were installed"
+        );
         assert!(
             !(*ht).view_is_marked(),
             "view::attach on an attached table (double attach)"
