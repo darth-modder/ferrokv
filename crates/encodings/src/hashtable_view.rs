@@ -7388,10 +7388,15 @@ mod tests {
                     prop_assert_eq!(s.inbox.run_bytes(), 0);
                 }
                 // The registry and the cold-path MARKED map hold none of
-                // this case's tables.
-                prop_assert!(!test_marked_contains(ht));
-                if let Some(s) = second.as_ref() {
-                    prop_assert!(!test_marked_contains(s.ht));
+                // this case's tables. L5: once a table has been released and
+                // freed, the allocator may reuse its address for another
+                // table (e.g. `AttachSecond`), so only a still-live table's
+                // mark is meaningful.
+                if main_live {
+                    prop_assert!(!test_marked_contains(ht));
+                }
+                if second.as_ref().is_some_and(|s| s.live) {
+                    prop_assert!(!test_marked_contains(second.as_ref().unwrap().ht));
                 }
                 hashtable_set_resize_policy(ResizePolicy::Allow);
                 if main_live {
