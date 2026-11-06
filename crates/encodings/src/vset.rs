@@ -1003,7 +1003,7 @@ mod tests {
     fn tiers_and_order() {
         unsafe {
             let mut slot: *mut c_void = std::ptr::null_mut();
-            let slot_p: *mut *mut c_void = &mut slot;
+            let slot_p: *mut *mut c_void = &raw mut slot;
             assert!(slot_is_empty(slot as *const c_void));
             let mut boxes: Vec<Box<[u64; 2]>> = vec![100, 50, 200, 10, 300]
                 .into_iter()
@@ -1045,7 +1045,7 @@ mod tests {
         unsafe {
             // Top-level VECTOR tier.
             let mut slot: *mut c_void = std::ptr::null_mut();
-            let slot_p: *mut *mut c_void = &mut slot;
+            let slot_p: *mut *mut c_void = &raw mut slot;
             let mut boxes: Vec<Box<[u64; 2]>> = (0..10).map(|i| box_expiry(10 + i * 10)).collect();
             for b in &mut boxes {
                 let p = entry_ptr(b);
@@ -1063,7 +1063,7 @@ mod tests {
             vset_free_payload(slot_p);
             // RAX bucket tier: one window, over budget.
             let mut slot: *mut c_void = std::ptr::null_mut();
-            let slot_p: *mut *mut c_void = &mut slot;
+            let slot_p: *mut *mut c_void = &raw mut slot;
             let base: Mstime = 81920;
             let now = base + BUCKET_MAX;
             let mut boxes: Vec<Box<[u64; 2]>> =
@@ -1088,7 +1088,7 @@ mod tests {
         // usage reports zero (like C).
         unsafe {
             let mut slot: *mut c_void = std::ptr::null_mut();
-            let slot_p: *mut *mut c_void = &mut slot;
+            let slot_p: *mut *mut c_void = &raw mut slot;
             let mut b = box_expiry(42);
             let p = entry_ptr(&mut b);
             assert!(vset_add(slot_p, get, p));
@@ -1114,7 +1114,7 @@ mod tests {
     fn rax_partial_bucket_survives_budget() {
         unsafe {
             let mut slot: *mut c_void = std::ptr::null_mut();
-            let slot_p: *mut *mut c_void = &mut slot;
+            let slot_p: *mut *mut c_void = &raw mut slot;
             // One 8192 ms window, 20 ms steps: several 16 ms windows, so the
             // migration folds the vector into a single RAX bucket; plus
             // live fields in a later window. C only processes a bucket
@@ -1160,7 +1160,7 @@ mod tests {
     fn set_shrink_keeps_the_survivor() {
         unsafe {
             let mut slot: *mut c_void = std::ptr::null_mut();
-            let slot_p: *mut *mut c_void = &mut slot;
+            let slot_p: *mut *mut c_void = &raw mut slot;
             // Same expiry: unsplittable, so the 128th insert converts the
             // full vector into a pointer set (C's HT tier).
             let mut boxes: Vec<Box<[u64; 2]>> = (0..128).map(|_| box_expiry(50_000)).collect();
@@ -1192,7 +1192,7 @@ mod tests {
     fn tier_transitions_round_trip() {
         unsafe {
             let mut slot: *mut c_void = std::ptr::null_mut();
-            let slot_p: *mut *mut c_void = &mut slot;
+            let slot_p: *mut *mut c_void = &raw mut slot;
             // NONE -> SINGLE -> VECTOR -> SINGLE -> NONE.
             let mut a = box_expiry(100);
             let mut b = box_expiry(200);
@@ -1248,7 +1248,7 @@ mod tests {
     fn top_vector_respects_max_count() {
         unsafe {
             let mut slot: *mut c_void = std::ptr::null_mut();
-            let slot_p: *mut *mut c_void = &mut slot;
+            let slot_p: *mut *mut c_void = &raw mut slot;
             let mut boxes: Vec<Box<[u64; 2]>> =
                 (0..100).map(|i| box_expiry(10_000 + i as i64)).collect();
             for b in &mut boxes {
@@ -1275,7 +1275,7 @@ mod tests {
     fn rax_buckets_stay_bounded_under_many_expiries() {
         unsafe {
             let mut slot: *mut c_void = std::ptr::null_mut();
-            let slot_p: *mut *mut c_void = &mut slot;
+            let slot_p: *mut *mut c_void = &raw mut slot;
             // One 8192 ms window, 20 ms steps: several 16 ms windows, so the
             // full vector must split instead of growing without bound.
             let base: Mstime = 81920;
@@ -1308,7 +1308,7 @@ mod tests {
     fn grows_into_rax_buckets() {
         unsafe {
             let mut slot: *mut c_void = std::ptr::null_mut();
-            let slot_p: *mut *mut c_void = &mut slot;
+            let slot_p: *mut *mut c_void = &raw mut slot;
             let mut boxes: Vec<Box<[u64; 2]>> = (0..300)
                 .map(|i| box_expiry(1_000_000 + (i as i64) * 100))
                 .collect();
