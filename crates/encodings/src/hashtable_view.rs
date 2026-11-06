@@ -2068,6 +2068,8 @@ unsafe fn reclaim_step_inner(
                     // partial's own slot stays uncaptured in the not-yet-
                     // visited table, so it is neither lost nor double
                     // emitted.
+                    #[cfg(test)]
+                    tests::test_cover_reclaim_partial();
                     advance_partial(st);
                 } else {
                     copy_slot_at(st, bp, root);
@@ -4095,10 +4097,13 @@ mod tests {
         pub completions: usize,
         /// L3: `hashtable_release` on an open clone actually adopted.
         pub adopts: usize,
+        /// 1d-ii M-c: reclaim resumed an already-open partial.
+        pub reclaim_partial_advances: usize,
         pub cases: usize,
         pub cases_with_touch_resume: usize,
         pub cases_with_completion: usize,
         pub cases_with_adopt: usize,
+        pub cases_with_reclaim_partial: usize,
     }
 
     #[cfg(test)]
@@ -4108,10 +4113,12 @@ mod tests {
                 touch_resumes: 0,
                 completions: 0,
                 adopts: 0,
+                reclaim_partial_advances: 0,
                 cases: 0,
                 cases_with_touch_resume: 0,
                 cases_with_completion: 0,
                 cases_with_adopt: 0,
+                cases_with_reclaim_partial: 0,
             }) };
     }
 
@@ -4143,6 +4150,15 @@ mod tests {
     }
 
     #[cfg(test)]
+    pub(super) fn test_cover_reclaim_partial() {
+        PARTIAL_COVERAGE.with(|c| {
+            let mut v = c.get();
+            v.reclaim_partial_advances += 1;
+            c.set(v);
+        });
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_cover_case_completions() -> usize {
         PARTIAL_COVERAGE.with(|c| c.get().completions)
     }
@@ -4154,6 +4170,7 @@ mod tests {
             v.touch_resumes = 0;
             v.completions = 0;
             v.adopts = 0;
+            v.reclaim_partial_advances = 0;
             c.set(v);
         });
     }
@@ -4173,10 +4190,14 @@ mod tests {
             if v.adopts > 0 {
                 v.cases_with_adopt += 1;
             }
+            if v.reclaim_partial_advances > 0 {
+                v.cases_with_reclaim_partial += 1;
+            }
             let out = v;
             v.touch_resumes = 0;
             v.completions = 0;
             v.adopts = 0;
+            v.reclaim_partial_advances = 0;
             c.set(v);
             out
         })
@@ -6941,6 +6962,15 @@ mod tests {
                 test_partial(ht).is_some(),
                 "the partial stayed open across the swap"
             );
+            // M-c precondition: the abort-shrink really swapped the tables, so
+            // the partial's block is now reached as table 1 and reclaim visits
+            // the old destination as table 0. Without this the test could pass
+            // vacuously after a layout change.
+            assert_eq!(
+                test_block_base(ht, 0),
+                Some((*ht).view_table_base(1) as usize),
+                "abort-shrink moved the attach block to table 1"
+            );
             // Adopt on this (owner) thread; the reclaim walk now sees table 0
             // = old destination, table 1 = old source (the partial's block).
             hashtable_release(ht);
@@ -7087,7 +7117,8 @@ mod tests {
         /// MEDIUM-3: release the second table while marked (no-op when none).
         ReleaseSecond,
         /// Step 1d: release the main table mid-run. If the clone is still
-        /// open this adopts it; the reclaim walk finishes the record.
+        /// open this first tries to expose an open partial (1d-ii M-c), then
+        /// adopts it; the reclaim walk finishes the record.
         Release,
     }
 
@@ -7396,6 +7427,7 @@ mod tests {
             mut ops in prop::collection::vec(arb_op(), 0..proptest_max_ops()),
             abort_at in prop_oneof![3 => Just(None), 1 => (0..512usize).prop_map(Some)],
             policy_avoid in any::<bool>(),
+            reclaim_fixture in any::<bool>(),
         ) {
             unsafe {
                 use super::super::{ResizePolicy, hashtable_set_resize_policy};
@@ -7424,6 +7456,32 @@ mod tests {
                 let mut ty = h_type();
                 let ht = hashtable_create(&mut ty as *mut HashtableType);
                 let mut ty2 = h_type();
+                let mut fty = h_type();
+                // R3 coverage: per-case counters, folded into the running
+                // totals at the end of the run. Reset before the M-c fixture,
+                // which runs its reclaim walk during setup.
+                test_cover_reset_case();
+                // 1d-ii M-c: half the cases reclaim a table whose partial was
+                // open at adopt. The fixture is attached (and therefore head)
+                // before the main table, pumped to a partial, adopted, and
+                // drained, so the reclaim walk resumes the partial without
+                // disturbing the main case.
+                if reclaim_fixture {
+                    let fht = hashtable_create(&mut fty as *mut HashtableType);
+                    let flen = if cfg!(miri) { 72 * 1024 } else { 300 * 1024 };
+                    raw_h_set(fht, b"m-c-fixture", &bigval(0xF1, flen));
+                    let finbox = attach(fht, run, head(1, false));
+                    for _ in 0..10_000 {
+                        if test_partial(fht).is_some() {
+                            break;
+                        }
+                        pump(Instant::now());
+                    }
+                    hashtable_release(fht);
+                    pump_until_drained();
+                    drop(finbox);
+                    prop_assert_eq!(open_count(), 0);
+                }
                 let mut model: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, Mstime)> =
                     std::collections::BTreeMap::new();
                 {
@@ -7446,9 +7504,6 @@ mod tests {
                 // Step 1d: once `Op::Release` adopts the main table it is
                 // unreachable, so main-targeted ops are skipped.
                 let mut main_live = true;
-                // R3 coverage: per-case counters, folded into the running
-                // totals at the end of the run.
-                test_cover_reset_case();
                 // Exercise the touch-resume path deterministically when the
                 // attach shape can form a partial, before the random ops can
                 // delete the huge fields or seal the clone.
@@ -7612,6 +7667,16 @@ mod tests {
                         }
                         Op::Release => {
                             if main_live {
+                                // 1d-ii M-c: try to expose an open partial
+                                // first, so the adopt resumes it in reclaim.
+                                for _ in 0..10_000 {
+                                    if test_partial(ht).is_some()
+                                        || test_reclaim_state(ht).is_none()
+                                    {
+                                        break;
+                                    }
+                                    pump(Instant::now());
+                                }
                                 main_live = false;
                                 hashtable_release(ht);
                             }
@@ -7647,12 +7712,14 @@ mod tests {
                 let want_cases = proptest_config().cases as usize;
                 if cov.cases == want_cases {
                     eprintln!(
-                        "1c coverage: touch-resume {}/{}, advance completion {}/{}, adopt {}/{}",
+                        "1c coverage: touch-resume {}/{}, advance completion {}/{}, adopt {}/{}, reclaim-partial {}/{}",
                         cov.cases_with_touch_resume,
                         cov.cases,
                         cov.cases_with_completion,
                         cov.cases,
                         cov.cases_with_adopt,
+                        cov.cases,
+                        cov.cases_with_reclaim_partial,
                         cov.cases
                     );
                 }
@@ -7679,6 +7746,14 @@ mod tests {
                         cov.cases_with_adopt * 10 >= cov.cases,
                         "adopt coverage {} of {} cases is below 10%",
                         cov.cases_with_adopt,
+                        cov.cases
+                    );
+                    // 1d-ii M-c: reclaim must resume an already-open partial
+                    // in at least 10% of cases (the M1 cross-slot path).
+                    prop_assert!(
+                        cov.cases_with_reclaim_partial * 10 >= cov.cases,
+                        "reclaim-partial coverage {} of {} cases is below 10%",
+                        cov.cases_with_reclaim_partial,
                         cov.cases
                     );
                 }
