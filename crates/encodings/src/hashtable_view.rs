@@ -852,7 +852,12 @@ impl Drop for CloneState {
             unsafe {
                 (*table).view_unmark();
             }
-            MARKED.lock().unwrap().remove(&(table as usize));
+            // L-5: never panic in Drop on a poisoned lock (Registry::drop
+            // already uses `unwrap_or_else`).
+            MARKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(table as usize));
             submit_table(TableFree {
                 table,
                 free: super::hashtable_release,
@@ -1309,6 +1314,10 @@ pub(crate) unsafe fn adopt(ht: *mut Hashtable) -> bool {
                 let Some(st) = reg.by_table.get_mut(&key) else {
                     return false;
                 };
+                // L-4: a second release of an already-adopted clone would
+                // silently re-seed the pin and restart reclaim. That is a
+                // keyspace double-release bug this path must not hide.
+                debug_assert!(!st.pinned, "adopt on an already-pinned clone");
                 debug_assert_eq!(st.steals_out, 0, "adopt with live steals");
                 let bytes = (*ht)
                     .view_snapshot_alloc_bytes()
@@ -2233,6 +2242,16 @@ unsafe fn reclaim_step_inner(
                 // Re-evaluate: either the slot is captured (drain it next) or
                 // a partial is open (advance it next).
                 continue;
+            }
+            // L-3 defence in depth: an attach-block root is drained only when
+            // its bit is set, so no open partial may point at it. A missed
+            // partial would make the drain free an entry the record still
+            // owes; turn a hypothetical release-build UAF into a panic.
+            if let Some(bp) = blk_pos {
+                assert!(
+                    st.partial.as_ref().is_none_or(|p| p.slot != (bp, root)),
+                    "reclaim drain of {bp}/{root} with an open partial on the same slot"
+                );
             }
             reclaim_drain_root(st, table, root, jobs, small);
             st.reclaim = Some((table, root + 1));
@@ -7090,6 +7109,11 @@ mod tests {
     /// `reclaim_step` (the partial must be advanced regardless of the current
     /// root). Pre-fix this panics in debug; post-fix the record is byte-exact
     /// and the pin reaches 0.
+    ///
+    /// L-6 (1d-ii): by DeepSeek's derivation release builds were already
+    /// exact, so this is a regression guard, not an exactly-once RED (the
+    /// same pattern as 1c L4). It still fails pre-fix at the removed
+    /// debug_assert, which is what the RED harness exercises.
     #[test]
     fn red_reclaim_partial_across_abort_shrink() {
         unsafe {
