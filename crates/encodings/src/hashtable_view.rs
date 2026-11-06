@@ -2729,6 +2729,19 @@ mod tests {
         (b, b as *const c_void)
     }
 
+    /// Move a raw table pointer to a test thread without an int-to-pointer
+    /// cast (`-Zmiri-strict-provenance` rejects those). Tests only: the owner
+    /// keeps the pointee live and the wrapper is `Copy` so both sides can use
+    /// the same provenance.
+    #[derive(Clone, Copy)]
+    struct SendPtr(*mut Hashtable);
+    unsafe impl Send for SendPtr {}
+    impl SendPtr {
+        fn get(self) -> *mut Hashtable {
+            self.0
+        }
+    }
+
     fn new_u64_ht(ty: *mut HashtableType) -> *mut Hashtable {
         // NOTE: `ty` must outlive the table; tests hold it on the stack. Pass
         // `&raw mut ty`: a fresh `&mut ty` for a second table is a Unique
@@ -3680,10 +3693,10 @@ mod tests {
             }
             ht
         };
-        let ht_usize = ht as usize;
+        let ht_p = SendPtr(ht);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let ht = ht_usize as *mut Hashtable;
+            let ht = ht_p.get();
             unsafe {
                 let inbox = attach_ht(ht, false);
                 tx.send(Arc::clone(&inbox)).unwrap();
@@ -3737,9 +3750,9 @@ mod tests {
             ht
         };
         let _inbox = unsafe { attach_ht(ht, false) };
-        let ht_usize = ht as usize;
+        let ht_p = SendPtr(ht);
         let foreign = std::thread::spawn(move || {
-            let ht = ht_usize as *mut Hashtable;
+            let ht = ht_p.get();
             unsafe { hashtable_release(ht) };
         })
         .join();
@@ -3761,9 +3774,9 @@ mod tests {
             }
             ht
         };
-        let ht2_usize = ht2 as usize;
+        let ht2_p = SendPtr(ht2);
         std::thread::spawn(move || {
-            let ht = ht2_usize as *mut Hashtable;
+            let ht = ht2_p.get();
             unsafe {
                 let _inbox = attach_ht(ht, false);
                 // Thread exits with the clone open: TLS cleanup removes the
@@ -4050,16 +4063,16 @@ mod tests {
         // that only Miri catches.
         let run = next_run_id();
         let mut ty = u64_type();
-        let ht_usize = unsafe {
+        let ht_p = SendPtr(unsafe {
             let ht = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
-            ht as usize
-        };
+            ht
+        });
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let ht = ht_usize as *mut Hashtable;
+            let ht = ht_p.get();
             unsafe {
                 let inbox = attach(ht, run, head(10, false));
                 tx.send(Arc::clone(&inbox)).unwrap();
@@ -4075,7 +4088,7 @@ mod tests {
             "thread teardown must drop the run entry"
         );
         unsafe {
-            hashtable_release(ht_usize as *mut Hashtable);
+            hashtable_release(ht_p.get());
         }
         assert_eq!(open_count(), 0);
     }
