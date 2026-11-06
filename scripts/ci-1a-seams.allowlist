@@ -87,6 +87,7 @@
 1	crates/encodings/src/hashtable.rs	unsafe { hashtable_add_or_find(ht, entry, None) }
 1	crates/encodings/src/hashtable_view.rs	#[allow(clippy::disallowed_methods)]
 1	crates/encodings/src/hashtable_view.rs	// and mints witnesses through the `__mint` seams — the sanctioned test/oracle
+1	crates/encodings/src/hashtable_view.rs	ChainMut::raw_untouched(ht, table, head, root, 0)
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(1)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(600_000 + i)));
 3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(i)));
@@ -96,7 +97,7 @@
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(1000 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(v)));
 1	crates/encodings/src/hashtable_view.rs	let _c = ChainMut::raw(ht, table, head, root, 0);
-36	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
+39	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht1);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht2);
 1	crates/encodings/src/hashtable_view.rs	let r = super::super::hashtable_defrag_tables(ht, mover);

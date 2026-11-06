@@ -6215,7 +6215,9 @@ mod tests {
             frozen.sort();
             assert_eq!(got, frozen);
             assert_eq!(open_count(), 0);
-            assert!(!test_view_marked(ht), "final release cleared the marker");
+            // The table is freed inline; only the cold-path map is safe to
+            // query (no dereference).
+            assert!(!test_marked_contains(ht), "final release cleared the marker");
             assert_eq!(inbox.run_bytes(), 0);
         }
     }

@@ -29,6 +29,7 @@
 1	crates/keyspace/src/hash.rs	unsafe { ent::entry_free(entry as *mut Entry) };
 1	crates/keyspace/src/hash.rs	unsafe { free_hash_table(value.as_ptr() as *mut ht::Hashtable) }
 1	crates/keyspace/src/hash.rs	unsafe { has_volatile_fields(value.as_ptr() as *mut ht::Hashtable) }
+1	crates/keyspace/src/hash.rs	unsafe { ht::hashtable_mem_usage(ht) + entries_bytes(ht as *mut ht::Hashtable) as usize }
 1	crates/keyspace/src/hash.rs	unsafe { ht::hashtable_metadata(ht) as *mut HashMeta }
 1	crates/keyspace/src/hash.rs	unsafe { ht::hashtable_size(value.as_ptr() as *mut ht::Hashtable) }
 1	crates/keyspace/src/hash.rs	untrack_entry(ht, popped as *mut Entry);
@@ -59,6 +60,7 @@
 1	crates/keyspace/src/set.rs	self.w.value().as_ptr() as *mut ht::Hashtable
 1	crates/keyspace/src/set.rs	unsafe { ent::sds_free_tmp(entry as *mut u8) };
 1	crates/keyspace/src/set.rs	unsafe { free_set_table(value.as_ptr() as *mut ht::Hashtable) }
+1	crates/keyspace/src/set.rs	unsafe { ht::hashtable_mem_usage(ht) + entries_bytes(ht as *mut ht::Hashtable) as usize }
 1	crates/keyspace/src/set.rs	unsafe { ht::hashtable_metadata(ht) as *mut SetMeta }
 1	crates/keyspace/src/set.rs	unsafe { ht::hashtable_size(value.as_ptr() as *mut ht::Hashtable) }
 1	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	live_table as *mut u8,
