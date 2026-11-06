@@ -524,7 +524,18 @@ pub(crate) struct CloneState {
 // L11: one open clone is executor-owned and must never cross threads. The
 // raw table pointer is already `!Send`; this const assertion pins the
 // property even if the fields are ever reorganised.
-static_assertions::assert_not_impl_any!(CloneState: Send);
+// Hand-rolled (no crate: the PC builds offline): if `CloneState` were `Send`,
+// both impls below would apply and the path `<CloneState as NotSend<_>>`
+// would be ambiguous, which fails to compile.
+const _: () = {
+    trait NotSend<A> {
+        fn item() {}
+    }
+    impl<T: ?Sized> NotSend<()> for T {}
+    struct IfSend;
+    impl<T: ?Sized + Send> NotSend<IfSend> for T {}
+    let _ = <CloneState as NotSend<_>>::item;
+};
 
 /// A half-copied entry (§2.4). Entries in walk order before
 /// `(depth, pos)` are already items; `buf[..off]` holds the copied prefix of
