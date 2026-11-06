@@ -2829,6 +2829,10 @@ mod m3_bio_worker_tests {
 
     #[test]
     fn adopt_reclaim_frees_through_the_real_bio_worker() {
+        // Config serializes the process-wide SnapshotBuffer-category tests;
+        // SERIAL serializes the lazyfree tests (Config first, matching the
+        // other snapshot tests' lock order).
+        let _cfg = crate::list_tests::Config::set(-2, 0);
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _shutdown = BioGuard::new();
         ensure_started();

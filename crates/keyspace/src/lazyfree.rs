@@ -1078,6 +1078,10 @@ mod tests {
             unsafe { drop(Box::from_raw(p as *mut u64)) };
             ENTRIES_FREED.fetch_add(1, Ordering::Relaxed);
         }
+        // Config serializes the process-wide snapshot-category tests; SERIAL
+        // serializes the lazyfree tests (Config first, matching the other
+        // snapshot tests' lock order).
+        let _cfg = crate::list_tests::Config::set(-2, 0);
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _shutdown = ShutdownOnDrop;
         ensure_started();
