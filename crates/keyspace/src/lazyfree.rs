@@ -334,7 +334,7 @@ fn worker_cell() -> &'static std::sync::Mutex<Option<std::thread::JoinHandle<()>
 pub fn ensure_started() {
     // L-e: a (re)started worker makes submits queue normally again.
     SHUT_DOWN.store(false, Ordering::Release);
-    install_view_bio_hooks();
+    install_view_bio_hooks().expect("install the view bio hooks");
     let _ = queue();
     let mut guard = worker_cell().lock().unwrap_or_else(|e| e.into_inner());
     let needs_spawn = guard.as_ref().is_none_or(|h| h.is_finished());
@@ -351,10 +351,14 @@ pub fn ensure_started() {
 /// Install the encodings-view bio hooks on the calling (executor) thread.
 /// The view crate cannot name this module, so it calls back into these two
 /// submit functions (step 1d: reclaim entry frees and pinned-table remainders).
-pub fn install_view_bio_hooks() {
+///
+/// Returns `Err` when a *different* hook set was already installed in this
+/// process. The first set stays in force; the caller must report the wiring
+/// bug (never ignore it), in release too.
+pub fn install_view_bio_hooks() -> Result<(), view::BioHooksConflict> {
     // SAFETY: the two submit functions push the exclusively owned payload
     // into the process-global bio queue; the worker is their sole freer.
-    unsafe { view::set_bio_free_hooks(Some(submit_entries_free), Some(submit_table_free)) };
+    unsafe { view::set_bio_free_hooks(Some(submit_entries_free), Some(submit_table_free)) }
 }
 
 fn submit_entries_free(job: view::EntriesFree) {

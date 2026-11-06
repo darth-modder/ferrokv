@@ -269,46 +269,72 @@ pub(crate) struct BioHooks {
 /// `AtomicUsize` cast is UB under strict provenance/Miri).
 static BIO_HOOKS: OnceLock<BioHooks> = OnceLock::new();
 
+/// A second, different `set_bio_free_hooks` install was attempted. The first
+/// install wins (the hooks are process-global and must not be swapped under
+/// live users), but the caller must see the wiring bug instead of silently
+/// shadowing the first set. Returned in release builds too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BioHooksConflict {
+    /// The hooks that won (the first install).
+    pub installed: BioHooksInstalled,
+    /// The hooks the second caller tried to install.
+    pub attempted: BioHooksInstalled,
+}
+
 /// Install the process-global bio submit hooks. Keyspace calls this at
 /// startup (via `ensure_started`); the first install wins (production calls it
 /// once, idempotently). Tests override it per thread (see `TEST_BIO_OVERRIDE`).
+///
+/// Returns `Ok(())` when this call installed the hooks or when an identical
+/// set was already installed. Returns `Err(BioHooksConflict)` when a
+/// *different* set was already installed: the first set stays in force, and
+/// the caller must treat the error as a wiring bug (in release as well as
+/// debug). `None, None` is a no-op and returns `Ok(())`.
 ///
 /// # Safety
 /// The hooks must only submit payloads whose pointers/tables the job
 /// exclusively owns, and must route them to a freer that may run
 /// concurrently with the executor (the bio thread). A wrong hook is a
 /// cross-thread double free or use-after-free.
-pub unsafe fn set_bio_free_hooks(entries: Option<fn(EntriesFree)>, table: Option<fn(TableFree)>) {
+pub unsafe fn set_bio_free_hooks(
+    entries: Option<fn(EntriesFree)>,
+    table: Option<fn(TableFree)>,
+) -> Result<(), BioHooksConflict> {
     // `None, None` is "no install", not a hook set that would shadow the
     // never-started inline fallback. Otherwise the first real install wins.
     if entries.is_none() && table.is_none() {
-        return;
+        return Ok(());
     }
     let wanted = BioHooks { entries, table };
-    if let Err(installed) = BIO_HOOKS.set(wanted) {
-        // L-2: a second install must not silently shadow the first. Production
-        // calls this repeatedly with the same pointers; a different second
-        // install is a wiring bug, so debug builds catch it. `fn_addr_eq`
-        // keeps the comparison meaningful across codegen units.
+    if let Err(rejected) = BIO_HOOKS.set(wanted) {
+        // `OnceLock::set` returns the REJECTED value, not the winner. Read the
+        // winner explicitly: comparing the rejected value with itself (the
+        // old code's bug) would always claim the installs matched.
+        let installed = BIO_HOOKS.get().copied().unwrap_or(rejected);
+        // L-2/L4: a second install must not silently shadow the first, in
+        // release too. Production calls this repeatedly with the same
+        // pointers (equal installs are accepted); a different second install
+        // is a wiring bug the caller must handle. `fn_addr_eq` keeps the
+        // comparison meaningful across codegen units.
         let same = |a: Option<fn(EntriesFree)>, b: Option<fn(EntriesFree)>| match (a, b) {
             (None, None) => true,
             (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
             _ => false,
         };
-        debug_assert!(
-            same(installed.entries, entries),
-            "a different entries hook was already installed"
-        );
         let same_table = |a: Option<fn(TableFree)>, b: Option<fn(TableFree)>| match (a, b) {
             (None, None) => true,
             (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
             _ => false,
         };
-        debug_assert!(
-            same_table(installed.table, table),
-            "a different table hook was already installed"
-        );
+        if same(installed.entries, entries) && same_table(installed.table, table) {
+            return Ok(());
+        }
+        return Err(BioHooksConflict {
+            installed: (installed.entries, installed.table),
+            attempted: (entries, table),
+        });
     }
+    Ok(())
 }
 
 // Test-only per-thread override, so the in-crate tests stay isolated from
@@ -7254,10 +7280,39 @@ mod tests {
             // SAFETY: the job exclusively owns its table.
             unsafe { super::free_table_inline(job) };
         }
+        fn other_entries(job: super::EntriesFree) {
+            // Never expected to run: the first install wins.
+            unsafe { super::free_entries_inline(job) };
+        }
         {
             // SAFETY: the routed hooks own each job exclusively and free it
             // inline on the calling thread; no concurrent frees are involved.
-            unsafe { super::set_bio_free_hooks(Some(routed_entries), Some(routed_table)) };
+            unsafe { super::set_bio_free_hooks(Some(routed_entries), Some(routed_table)) }
+                .expect("first process-global hook install");
+            // L4: a different second install is reported in release too.
+            let conflict = unsafe {
+                super::set_bio_free_hooks(Some(other_entries), Some(routed_table))
+            };
+            assert!(
+                conflict.is_err(),
+                "a different second hook install must be detected, not ignored"
+            );
+            // The first set is still the one in force.
+            let installed = super::bio_hooks_installed().expect("hooks installed");
+            assert!(
+                installed.0.is_some_and(|f| std::ptr::fn_addr_eq(
+                    f,
+                    routed_entries as fn(super::EntriesFree)
+                )),
+                "the first entries hook stays installed"
+            );
+            assert!(
+                installed.1.is_some_and(|f| std::ptr::fn_addr_eq(
+                    f,
+                    routed_table as fn(super::TableFree)
+                )),
+                "the first table hook stays installed"
+            );
             let before = (
                 ENTRIES_ROUTED.load(Ordering::Relaxed),
                 TABLE_ROUTED.load(Ordering::Relaxed),
@@ -7279,7 +7334,8 @@ mod tests {
             .expect("adopting thread");
             // SAFETY: `None, None` is a no-op (first install wins); this only
             // documents the test's intent to leave the global hooks alone.
-            unsafe { super::set_bio_free_hooks(None, None) };
+            unsafe { super::set_bio_free_hooks(None, None) }
+                .expect("None, None is a no-op");
             assert!(
                 ENTRIES_ROUTED.load(Ordering::Relaxed) > before.0,
                 "entry frees routed through the process-global hook"
