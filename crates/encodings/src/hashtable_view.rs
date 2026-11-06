@@ -6510,6 +6510,99 @@ mod tests {
         }
     }
 
+    /// `reclaim_huge_entry_step_bound` (ADR §2.4 copy step, §6.3, G10, 1d):
+    /// a 16 MB entry under reclaim is copied through partials and freed to bio
+    /// alone. Every individual COPY STEP stays ≤ `PARTIAL_STEP_MAX` bytes, and
+    /// one pump advances the partial by more than one step (M4). Native-only:
+    /// 16 MB through the interpreter is far too slow for Miri.
+    ///
+    /// Guard: the `(total - off).min(PARTIAL_STEP_MAX)` window in
+    /// `advance_partial`. Removing the `min` makes one step copy the whole
+    /// entry, so `max` exceeds the bound and the test fails.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn reclaim_huge_entry_step_bound() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let big = bigval(0xA7, 16 * 1024 * 1024);
+            raw_h_set(ht, b"big", &big);
+            raw_h_set(ht, b"s", b"tiny");
+            let inbox = attach_ht(ht, false);
+            hashtable_release(ht);
+            // One generous pump: the reclaim walk keeps taking copy steps until
+            // the whole entry is copied and every root is drained.
+            test_partial_steps_reset();
+            pump(Instant::now() + Duration::from_secs(20));
+            assert_eq!(open_count(), 0, "the reclaim step drains in one pump");
+            let (steps, total, max) = test_partial_steps();
+            assert!(
+                max <= super::PARTIAL_STEP_MAX,
+                "every reclaim copy step copies ≤ 256 KiB of one entry (got {max})"
+            );
+            assert!(steps >= 2, "the 16 MB entry spans multiple copy steps");
+            assert!(
+                total > super::PARTIAL_STEP_MAX,
+                "the reclaim walk advances the partial by more than one step ({total})"
+            );
+            assert_eq!(
+                max,
+                super::PARTIAL_STEP_MAX,
+                "an intermediate reclaim step fills the per-step window"
+            );
+            let jobs = take_bio_jobs();
+            assert!(
+                jobs.iter().any(|j| matches!(j, super::BioJob::Entries(_))),
+                "the reclaimed entries are handed to bio, not freed on the executor"
+            );
+            let mut got = drain_hash(&inbox);
+            got.sort();
+            let mut want = vec![
+                (b"big".to_vec(), big, None),
+                (b"s".to_vec(), b"tiny".to_vec(), None),
+            ];
+            want.sort();
+            assert_eq!(got, want, "the frozen record is byte-exact");
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0, "the pin reaches exactly 0");
+        }
+    }
+
+    /// `free_before_unmark` (ADR §3.1(4), §5.1, 1d): a pinned table handed to
+    /// bio is already unmarked, so the bio-side `hashtable_release` takes the
+    /// plain path (a still-marked table would be classified `Foreign` and
+    /// abort the process).
+    ///
+    /// Guard: the `view_unmark()` before the `TableFree` handoff in
+    /// `seal_one_locked` (and `CloneState::drop`). With it removed, the
+    /// captured table is still marked and the assertion fails.
+    #[test]
+    fn red_free_before_unmark() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let (_ht, inbox, mut frozen) = adopt_now(&mut ty);
+            let mut got = pump_until_drained_collect(&[&inbox]).remove(0);
+            got.sort();
+            frozen.sort();
+            assert_eq!(got, frozen);
+            let jobs = take_bio_jobs();
+            let table = jobs.iter().find_map(|j| match j {
+                super::BioJob::Table(t) => Some(t.table),
+                super::BioJob::Entries(_) => None,
+            });
+            let table = table.expect("the drained remainder is a table bio job");
+            assert!(
+                !test_view_marked(table),
+                "the table must be unmarked before it is handed to bio"
+            );
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0);
+        }
+    }
+
     /// R3: small entries batch across roots within one `reclaim_step` call.
     /// Guard: the per-root flush in `reclaim_drain_root` (or, equivalently,
     /// advancing the batch only at `ENTRIES_PER_JOB` and at call end).
