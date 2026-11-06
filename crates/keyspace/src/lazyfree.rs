@@ -1106,18 +1106,27 @@ mod tests {
             Box::into_raw(Box::new(7u64)) as *mut c_void,
             Box::into_raw(Box::new(9u64)) as *mut c_void,
         ];
-        // SAFETY: the test owns the pointers and the worker frees them once.
+        let entries_charge = unsafe {
+            // SAFETY: the `ptrs` above are this test's boxes; the worker owns
+            // them and frees each exactly once with `free_u64`.
+            view::Charge::__for_job_test(2 * std::mem::size_of::<u64>(), &run)
+        };
         enqueue(Job::Entries {
             ptrs,
             free: free_u64,
-            charge: view::Charge::__for_job_test(2 * std::mem::size_of::<u64>(), &run),
+            charge: entries_charge,
         });
         // SAFETY: a fresh empty table, released only by the worker arm.
         let table = unsafe { encodings::hashtable::hashtable_create(std::ptr::null_mut()) };
+        let table_charge = unsafe {
+            // SAFETY: `table` is this test's fresh table; the worker releases
+            // it exactly once with `hashtable_release`.
+            view::Charge::__for_job_test(std::mem::size_of::<usize>(), &run)
+        };
         enqueue(Job::ValueTable {
             table,
             free: encodings::hashtable::hashtable_release,
-            charge: view::Charge::__for_job_test(std::mem::size_of::<usize>(), &run),
+            charge: table_charge,
         });
         // Shut the worker down: it drains every queued job before exiting
         // (jobs here are not keys, so the `pending` wait in `drain` is not
@@ -1183,18 +1192,27 @@ mod tests {
             Box::into_raw(Box::new(7u64)) as *mut c_void,
             Box::into_raw(Box::new(9u64)) as *mut c_void,
         ];
-        // SAFETY: the test owns the pointers and the worker frees them once.
+        let entries_charge = unsafe {
+            // SAFETY: the `ptrs` above are this test's boxes; the worker owns
+            // them and frees each exactly once with `free_u64`.
+            view::Charge::__for_job_test(2 * std::mem::size_of::<u64>(), &run)
+        };
         entries_hook.unwrap()(view::EntriesFree {
             ptrs,
             free: free_u64,
-            charge: view::Charge::__for_job_test(2 * std::mem::size_of::<u64>(), &run),
+            charge: entries_charge,
         });
         // SAFETY: a fresh empty table, released only by the worker arm.
         let table = unsafe { encodings::hashtable::hashtable_create(std::ptr::null_mut()) };
+        let table_charge = unsafe {
+            // SAFETY: `table` is this test's fresh table; the worker releases
+            // it exactly once with `hashtable_release`.
+            view::Charge::__for_job_test(std::mem::size_of::<usize>(), &run)
+        };
         table_hook.unwrap()(view::TableFree {
             table,
             free: encodings::hashtable::hashtable_release,
-            charge: view::Charge::__for_job_test(std::mem::size_of::<usize>(), &run),
+            charge: table_charge,
         });
         shutdown();
         assert_eq!(

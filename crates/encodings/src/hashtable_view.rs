@@ -100,11 +100,19 @@ impl Charge {
     }
 
     /// Build a standalone `Charge` for a direct bio-job test (step 1d R1).
-    /// Safe: a `Charge` only moves counters and owns no memory, so this is
-    /// not a soundness seam. Production code is banned from it by
-    /// `clippy.toml`; only the keyspace lazyfree worker test uses it.
+    ///
+    /// # Safety
+    ///
+    /// The returned `Charge` may only be placed in a bio job whose pointers
+    /// (or table) the caller exclusively owns and which is safe to free with
+    /// that job's free function: the bio worker frees them. In particular, do
+    /// not use it to build an `EntriesFree` / `TableFree` payload with
+    /// pointers the caller does not own.
+    ///
+    /// Production code is banned from it by `clippy.toml`; only the keyspace
+    /// lazyfree worker tests use it.
     #[doc(hidden)]
-    pub fn __for_job_test(bytes: usize, run: &Arc<AtomicUsize>) -> Charge {
+    pub unsafe fn __for_job_test(bytes: usize, run: &Arc<AtomicUsize>) -> Charge {
         Charge::new(bytes, run)
     }
 
