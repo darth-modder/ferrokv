@@ -1890,9 +1890,18 @@ unsafe fn reclaim_step(st: &mut CloneState, deadline: Instant, jobs: &mut Vec<Bi
             if copy_now {
                 let bp = blk_pos.unwrap();
                 if st.partial.is_some() {
-                    // The head partial is on this slot when the walk reaches
-                    // it (the head cursor never passes an open partial). N1.
-                    debug_assert_eq!(st.partial.as_ref().unwrap().slot, (bp, root));
+                    // M1: the partial is NOT necessarily on the slot the
+                    // walk is visiting. Reclaim visits table order (0 then
+                    // 1), while the head cursor walked block order; an
+                    // abort-shrink swaps the tables, so a partial opened on
+                    // B0 before the swap lives on the block now reached as
+                    // table 1. The partial is advanced regardless of which
+                    // root reclaim is visiting (§4 step 7: "a slot with bit
+                    // 0 is copied, resuming its partial, before it is
+                    // drained"), then the current slot is re-evaluated. The
+                    // partial's own slot stays uncaptured in the not-yet-
+                    // visited table, so it is neither lost nor double
+                    // emitted.
                     advance_partial(st);
                 } else {
                     copy_slot_at(st, bp, root);
@@ -5579,6 +5588,120 @@ mod tests {
         }
     }
 
+    /// Hash of a hash-entry field under the table's hash function (the same
+    /// value `hashtable_find_position_for_insert` computes from the sds key).
+    fn hash_field(field: &[u8]) -> u64 {
+        let k = tmp_key(field);
+        h_hash(k.0 as *const c_void)
+    }
+
+    unsafe fn table_n_at(ht: *mut Hashtable, t: usize) -> usize {
+        unsafe { super::super::num_buckets((*ht).view_table_exp(t)) }
+    }
+
+    /// M1 shape: grow a hash table densely, shrink it by deletes, pause the
+    /// shrink at index 0, and attach. One huge field is a survivor, so it is
+    /// in B0 (the source block). Returns the inbox and the frozen pre-image.
+    unsafe fn attach_mid_shrink_hash(ht: *mut Hashtable) -> (Arc<super::CloneInbox>, Vec<HashRecord>) {
+        unsafe {
+            let mut model: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, Mstime)> =
+                std::collections::BTreeMap::new();
+            let huge = b"m1-huge".to_vec();
+            let huge_v = bigval(0x6D, 512 * 1024);
+            let mut tm = TableMut::__mint(ht);
+            h_set(&mut tm, &huge, &huge_v, EXPIRY_NONE);
+            model.insert(huge.clone(), (huge_v, EXPIRY_NONE));
+            for i in 0..4000u32 {
+                let f = format!("m1-s-{i:05}").into_bytes();
+                h_set(&mut tm, &f, b"v", EXPIRY_NONE);
+                model.insert(f, (b"v".to_vec(), EXPIRY_NONE));
+            }
+            drop(tm);
+            // Settle the growth expands, then shrink by deletes and pause the
+            // moment the shrink starts (rehash index 0, nothing moved yet).
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let keep = 24usize;
+            let mut tm = TableMut::__mint(ht);
+            let mut paused = false;
+            let mut deleted = 0usize;
+            for i in 0..4000u32 {
+                if deleted + keep >= 4001 {
+                    break;
+                }
+                let f = format!("m1-s-{i:05}").into_bytes();
+                if h_del(&mut tm, &f) {
+                    deleted += 1;
+                    model.remove(&f);
+                }
+                if !paused && is_rehashing(ht) {
+                    test_pause_rehash(ht);
+                    paused = true;
+                }
+            }
+            assert!(paused, "shrink rehash must be in progress");
+            assert_eq!(model.len(), keep, "survivors kept");
+            assert!(
+                !is_rehashing(ht) || (*ht).view_rehash_start() == 0,
+                "shrink paused at rehash index 0, before any move"
+            );
+            let frozen: Vec<HashRecord> = model
+                .iter()
+                .map(|(f, (v, _))| (f.clone(), v.clone(), None))
+                .collect();
+            let inbox = attach_ht(ht, false);
+            assert_eq!(inbox.head().len, keep);
+            (inbox, frozen)
+        }
+    }
+
+    /// M1 overfill: insert fresh fields into the destination table until
+    /// `abort_shrink_if_needed` swaps, choosing every field so it never
+    /// captures destination root 0 (which reclaim visits first) and, after
+    /// the swap, never touches the open partial's source root. Returns the
+    /// number of inserts.
+    unsafe fn overfill_avoiding(
+        ht: *mut Hashtable,
+        dest_mask: u64,
+        old_mask: u64,
+        partial_root: usize,
+    ) -> u64 {
+        unsafe {
+            let before = test_abort_shrink_swaps();
+            let mut tm = TableMut::__mint(ht);
+            let mut i = 0u64;
+            loop {
+                let f = loop {
+                    let cand = format!("m1-ov-{i:010}").into_bytes();
+                    i += 1;
+                    let h = hash_field(&cand);
+                    if h & dest_mask == 0 {
+                        continue;
+                    }
+                    if h & old_mask == partial_root as u64 {
+                        continue;
+                    }
+                    break cand;
+                };
+                let k = tmp_key(&f);
+                let e = entry_create(&f, b"v", EXPIRY_NONE).into_raw();
+                match hashtable_find_position_for_insert(&mut tm, k.0 as *mut c_void, Intent::Probe)
+                {
+                    Target::Vacant(pos) => hashtable_insert_at_position(&mut tm, e as *mut c_void, &pos),
+                    _ => {
+                        entry_free(e);
+                        panic!("unexpected hit for a fresh overfill field")
+                    }
+                }
+                if test_abort_shrink_swaps() > before {
+                    return i;
+                }
+                assert!(i < 100_000, "abort-shrink never fired");
+            }
+        }
+    }
+
     /// Resume stepping and run `n` fresh-key inserts (each write steps the
     /// shrink while a clone is open). Leaves steps resumed; the caller
     /// settles or pauses afterwards.
@@ -6283,6 +6406,57 @@ mod tests {
                     .any(|(f, v, _)| f == &huge && v.len() == 512 * 1024)
             );
             assert_eq!(inbox.run_bytes(), 0);
+        }
+    }
+
+    /// M1 RED: attach mid-shrink, open a partial on B0 (a huge survivor),
+    /// abort-shrink so B0 becomes table 1, adopt, and reclaim. Reclaim visits
+    /// table 0 (the old destination) first; its still-0-bit root reaches the
+    /// `copy_now` branch while the partial lives on the other block. Guard:
+    /// the false `partial.slot == (bp, root)` assertion removed from
+    /// `reclaim_step` (the partial must be advanced regardless of the current
+    /// root). Pre-fix this panics in debug; post-fix the record is byte-exact
+    /// and the pin reaches 0.
+    #[test]
+    fn red_reclaim_partial_across_abort_shrink() {
+        unsafe {
+            let _cap = BioCapture::install();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut ty = h_type();
+            let ht = hashtable_create(&mut ty as *mut HashtableType);
+            let (inbox, mut frozen) = attach_mid_shrink_hash(ht);
+            pump_until_partial(ht);
+            let part = test_partial(ht).expect("partial open before the abort");
+            assert_eq!(part.0 .0, 0, "the partial is on B0 (block 0)");
+            assert!(part.3 > 0, "the partial has advanced");
+            let dest_n = table_n_at(ht, 1);
+            let old_n = table_n_at(ht, 0);
+            assert!(is_rehashing(ht), "still mid-shrink before overfill");
+            // Avoid destination root 0 (reclaim visits it first) so the
+            // post-swap table 0 still has an uncaptured attach slot, and
+            // avoid the partial's source root so the trigger insert's touch
+            // cannot complete the partial.
+            let partial_root = part.0 .1;
+            overfill_avoiding(ht, (dest_n - 1) as u64, (old_n - 1) as u64, partial_root);
+            assert!(
+                test_partial(ht).is_some(),
+                "the partial stayed open across the swap"
+            );
+            // Adopt on this (owner) thread; the reclaim walk now sees table 0
+            // = old destination, table 1 = old source (the partial's block).
+            hashtable_release(ht);
+            let (pinned, _) = test_reclaim_state(ht).expect("clone open after release");
+            assert!(pinned, "release adopted the pinned table");
+            let mut got = pump_until_drained_collect(&[&inbox]).remove(0);
+            got.sort();
+            frozen.sort();
+            assert_eq!(got, frozen, "the frozen record is byte-for-byte exact");
+            assert!(inbox.is_sealed());
+            // The captured entry/table jobs still hold their charges here;
+            // run them as bio does, then the pin/discharge is exactly 0.
+            run_bio_jobs();
+            assert_eq!(inbox.run_bytes(), 0, "the pin reaches exactly 0");
+            hashtable_set_resize_policy(ResizePolicy::Allow);
         }
     }
 
