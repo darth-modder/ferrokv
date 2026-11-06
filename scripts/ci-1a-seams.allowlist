@@ -92,7 +92,7 @@
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(1)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(600_000 + i)));
 3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(i)));
-20	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(v)));
+21	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(v)));
 3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht1, mk(v)));
 2	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(100 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(1000 + v)));
