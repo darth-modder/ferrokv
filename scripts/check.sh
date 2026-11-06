@@ -56,8 +56,12 @@ timeout 2400 cargo nextest run --workspace --release
 step "test binaries (keyspace + server, production feature set: no oracle)"
 # F12 companion to the workspace run above: builds and runs the keyspace and
 # server tests WITHOUT the oracle in the unit, so no `oracle-seams`
-# unification can leak into the tested `encodings` rlib.
-timeout 2400 cargo test -p keyspace -p server
+# unification can leak into the tested `encodings` rlib. nextest (one process
+# per test, same package selection and feature resolution as `cargo test`):
+# the view/snapshot tests assert process-global accounting (qlist orphan bytes,
+# the SnapshotBuffer category), which parallel threads in one process corrupt
+# (ci 9b42416: two default_view_tests saw each other's orphans).
+timeout 2400 cargo nextest run -p keyspace -p server
 step "nextest (release, encodings-oracle: not a default member, run explicitly)"
 # ADR-0010 (c) step 1a H1b: `default-members` excludes the oracle so plain
 # workspace builds cannot unify `oracle-seams` into production crates.
