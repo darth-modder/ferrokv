@@ -2093,6 +2093,9 @@ pub(crate) fn abort_run(run: RunId) {
         }
         for key in victims {
             if let Some(st) = reg.by_table.remove(&key) {
+                // ADR §2.5 I14 / L2: abort has no steal resolution; a live
+                // steal handle would outlive the clone's record.
+                debug_assert_eq!(st.steals_out, 0, "abort_run with live steals");
                 st.inbox.abort();
                 unsafe {
                     (*st.table).view_unmark();
