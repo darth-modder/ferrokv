@@ -16,8 +16,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::{
-    Arc, Condvar, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Condvar, Mutex, OnceLock,
+    atomic::{AtomicUsize, Ordering},
 };
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -163,49 +163,26 @@ pub struct TableFree {
     pub charge: Charge,
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct BioHooks {
     pub entries: Option<fn(EntriesFree)>,
     pub table: Option<fn(TableFree)>,
 }
 
-const NO_ENTRIES_HOOK: usize = 0;
-const NO_TABLE_HOOK: usize = 0;
-
-/// Process-global submit hooks (M2). `0` means "no hook installed"; a nonzero
-/// value is a `fn(..)` cast to `usize`. `set_bio_free_hooks` is called once by
-/// `lazyfree::ensure_started` in production (through
-/// `install_view_bio_hooks`), so every thread sees the same hooks.
-static BIO_ENTRIES_HOOK: AtomicUsize = AtomicUsize::new(NO_ENTRIES_HOOK);
-static BIO_TABLE_HOOK: AtomicUsize = AtomicUsize::new(NO_TABLE_HOOK);
-/// Whether a production install happened; guards the inline fallback (see
-/// `free_entries_inline`) against silently running on the executor.
-static BIO_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
-
-fn load_hook(raw: usize) -> Option<usize> {
-    (raw != 0).then_some(raw)
-}
-
-fn call_entries_hook(raw: usize, job: EntriesFree) {
-    // SAFETY: only `set_bio_free_hooks` stores this word, always from a
-    // `fn(EntriesFree)` value (the type-erased fn pointer cast below).
-    let hook: fn(EntriesFree) = unsafe { std::mem::transmute::<usize, fn(EntriesFree)>(raw) };
-    hook(job);
-}
-
-fn call_table_hook(raw: usize, job: TableFree) {
-    // SAFETY: as `call_entries_hook`, with `fn(TableFree)`.
-    let hook: fn(TableFree) = unsafe { std::mem::transmute::<usize, fn(TableFree)>(raw) };
-    hook(job);
-}
+/// Process-global submit hooks (M2), set once by
+/// `lazyfree::ensure_started` (through `install_view_bio_hooks`). They are
+/// process-global, not thread-local: every owner thread that adopts routes its
+/// frees through them, even a thread that never ran `ensure_started` itself. A
+/// thread-local hook would silently free entry bytes or a table inline on the
+/// executor (H3/G10). `OnceLock` keeps function-pointer provenance (an
+/// `AtomicUsize` cast is UB under strict provenance/Miri).
+static BIO_HOOKS: OnceLock<BioHooks> = OnceLock::new();
 
 /// Install the process-global bio submit hooks. Keyspace calls this at
-/// startup (via `ensure_started`); tests may override them.
+/// startup (via `ensure_started`); the first install wins (production calls it
+/// once). Tests override it per thread (see `TEST_BIO_OVERRIDE`).
 pub fn set_bio_free_hooks(entries: Option<fn(EntriesFree)>, table: Option<fn(TableFree)>) {
-    BIO_ENTRIES_HOOK.store(entries.map_or(0, |f| f as usize), Ordering::Release);
-    BIO_TABLE_HOOK.store(table.map_or(0, |f| f as usize), Ordering::Release);
-    BIO_HOOKS_INSTALLED.store(entries.is_some() || table.is_some(), Ordering::Release);
+    let _ = BIO_HOOKS.set(BioHooks { entries, table });
 }
 
 // Test-only per-thread override, so the in-crate tests stay isolated from
@@ -239,16 +216,15 @@ fn submit_entries(job: EntriesFree) {
             None => unsafe { free_entries_inline(job) },
         };
     }
-    let raw = BIO_ENTRIES_HOOK.load(Ordering::Acquire);
-    match load_hook(raw) {
-        Some(raw) => call_entries_hook(raw, job),
+    match BIO_HOOKS.get().and_then(|h| h.entries) {
+        Some(f) => f(job),
         None => {
             // Only a process that never called `ensure_started` (unit tests,
             // embedded use) takes this path. After installation the fallback
             // is the documented post-shutdown/TLS-teardown case (1d-ii L-e);
             // a debug build flags any other visit.
             debug_assert!(
-                !BIO_HOOKS_INSTALLED.load(Ordering::Acquire),
+                BIO_HOOKS.get().is_none(),
                 "inline entries free after the bio hooks were installed (1d-ii L-e path)"
             );
             // SAFETY: the job exclusively owns its pointers (constructor contract).
@@ -266,12 +242,11 @@ fn submit_table(job: TableFree) {
             None => unsafe { free_table_inline(job) },
         };
     }
-    let raw = BIO_TABLE_HOOK.load(Ordering::Acquire);
-    match load_hook(raw) {
-        Some(raw) => call_table_hook(raw, job),
+    match BIO_HOOKS.get().and_then(|h| h.table) {
+        Some(f) => f(job),
         None => {
             debug_assert!(
-                !BIO_HOOKS_INSTALLED.load(Ordering::Acquire),
+                BIO_HOOKS.get().is_none(),
                 "inline table free after the bio hooks were installed (1d-ii L-e path)"
             );
             // SAFETY: the job exclusively owns the table (constructor contract).
