@@ -62,6 +62,17 @@ pub const LAZYFREE_THRESHOLD: usize = 64;
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 static FREED: AtomicUsize = AtomicUsize::new(0);
 
+/// Test hook (step 1d R2): view bio jobs (`Job::Entries` + `Job::ValueTable`)
+/// run by the worker. Lets a test prove that the installed hook path reached
+/// the real worker arms instead of freeing inline on the executor.
+#[cfg(any(test, feature = "test-hooks"))]
+static VIEW_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn view_jobs_done() -> usize {
+    VIEW_JOBS.load(Ordering::Relaxed)
+}
+
 /// Test hook: entries destroyed on the calling thread (every `EntryPtr::destroy` outside
 /// the bio thread). Lets a test prove that an async delete freed nothing on the executor
 /// (`sync_freed` delta 0) without racing the bio thread on the `pending` count.
@@ -501,6 +512,8 @@ fn worker_loop() {
                 // Step 1d: the reclaim walk unlinked these entries; this
                 // thread is their sole freer. Dropping `charge` discharges the
                 // bytes the pin handed over.
+                #[cfg(any(test, feature = "test-hooks"))]
+                VIEW_JOBS.fetch_add(1, Ordering::Relaxed);
                 for p in ptrs {
                     free(p);
                 }
@@ -513,6 +526,8 @@ fn worker_loop() {
             } => {
                 // The pinned clone's remainder, already unmarked; release it
                 // here so the executor never runs the final table free.
+                #[cfg(any(test, feature = "test-hooks"))]
+                VIEW_JOBS.fetch_add(1, Ordering::Relaxed);
                 // SAFETY: the table is exclusively owned by this job.
                 unsafe { free(table) };
                 drop(charge);
@@ -1120,22 +1135,74 @@ mod tests {
         );
     }
 
-    /// R1 wiring: after `ensure_started`, the encodings view's process-global
-    /// bio hooks are keyspace's own submit functions, so adopt/reclaim frees
-    /// reach the real worker. Uses only the safe read-only
-    /// `view::bio_hooks_installed`; no `oracle-seams`.
+    /// R1 wiring + R2 observability: after `ensure_started`, the encodings
+    /// view's process-global bio hooks are keyspace's own submit functions,
+    /// and calling those hooks enqueues jobs that the REAL worker runs (the
+    /// `view_jobs_done` counter advances by at least 2). Uses only the safe
+    /// read-only `view::bio_hooks_installed`; no `oracle-seams`.
+    #[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d R1 test-only Charge constructor
     #[test]
     fn ensure_started_installs_keyspace_view_bio_hooks() {
+        static ENTRIES_FREED: AtomicUsize = AtomicUsize::new(0);
+        fn free_u64(p: *mut c_void) {
+            // SAFETY: `p` was allocated as a `Box<u64>` by this test and is
+            // owned by the job.
+            unsafe { drop(Box::from_raw(p as *mut u64)) };
+            ENTRIES_FREED.fetch_add(1, Ordering::Relaxed);
+        }
+        let _cfg = crate::list_tests::Config::set(-2, 0);
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _shutdown = ShutdownOnDrop;
         ensure_started();
+        let (entries_hook, table_hook) =
+            view::bio_hooks_installed().expect("ensure_started installs the view bio hooks");
+        assert!(
+            std::ptr::fn_addr_eq(
+                entries_hook.expect("entries hook installed"),
+                submit_entries_free as fn(view::EntriesFree)
+            ),
+            "the installed entries hook is keyspace's submit function"
+        );
+        assert!(
+            std::ptr::fn_addr_eq(
+                table_hook.expect("table hook installed"),
+                submit_table_free as fn(view::TableFree)
+            ),
+            "the installed table hook is keyspace's submit function"
+        );
+        let jobs0 = view_jobs_done();
+        let run = std::sync::Arc::new(AtomicUsize::new(0));
+        let ptrs = vec![
+            Box::into_raw(Box::new(7u64)) as *mut c_void,
+            Box::into_raw(Box::new(9u64)) as *mut c_void,
+        ];
+        // SAFETY: the test owns the pointers and the worker frees them once.
+        entries_hook.unwrap()(view::EntriesFree {
+            ptrs,
+            free: free_u64,
+            charge: view::Charge::__for_job_test(2 * std::mem::size_of::<u64>(), &run),
+        });
+        // SAFETY: a fresh empty table, released only by the worker arm.
+        let table = unsafe { encodings::hashtable::hashtable_create(std::ptr::null_mut()) };
+        table_hook.unwrap()(view::TableFree {
+            table,
+            free: encodings::hashtable::hashtable_release,
+            charge: view::Charge::__for_job_test(std::mem::size_of::<usize>(), &run),
+        });
+        shutdown();
         assert_eq!(
-            view::bio_hooks_installed(),
-            Some((
-                Some(submit_entries_free as fn(view::EntriesFree)),
-                Some(submit_table_free as fn(view::TableFree)),
-            )),
-            "ensure_started installs keyspace's own view bio submit functions"
+            ENTRIES_FREED.load(Ordering::Relaxed),
+            2,
+            "the worker ran the entries loop"
+        );
+        assert!(
+            view_jobs_done() >= jobs0 + 2,
+            "the worker ran both view job arms (Entries + ValueTable), advancing the counter by at least 2"
+        );
+        assert_eq!(
+            run.load(Ordering::Relaxed),
+            0,
+            "both job charges discharged on the worker"
         );
     }
 
