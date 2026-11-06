@@ -699,6 +699,13 @@ unsafe impl ValueOps for HashtableOps {
 /// `hashTypeFreeVolatileSet` before `hashtableRelease`).
 /// Releases a hash table: the volatile set first, then the table itself.
 ///
+/// 1d-ii M-e caveat (G10): this still drops the vset payload inline on the
+/// executor (`vset_free_payload`), before `hashtable_release` can adopt a
+/// marked table. A hash with many volatile fields therefore pays an O(n)
+/// executor free on DEL even when the table is attached. ADR §5.2's
+/// `vset_take_payload` → `Job::VsetPayload` tier is not implemented in
+/// 1d-ii; it belongs with the G10 DEL cell. Recorded in report-1d-ii.md.
+///
 /// # Safety
 /// `ht` is a live hash table owned by the caller (null is a no-op).
 unsafe fn free_hash_table(ht: *mut ht::Hashtable) {
