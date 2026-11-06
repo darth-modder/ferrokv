@@ -17,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -131,8 +131,10 @@ impl Drop for Charge {
 // Frees leave the executor: a reclaimed entry (or batch of small entries) and
 // the remaining table at seal/abort are handed to the bio thread. This crate
 // cannot name `keyspace::lazyfree`, so keyspace installs the two submit hooks
-// at startup; without a hook (unit tests, or a TLS teardown) the job is freed
-// inline on the current thread.
+// at startup. The hooks are PROCESS-GLOBAL (atomic fn pointers, M2): every
+// owner thread that adopts routes its frees through them, even a thread that
+// never ran `ensure_started` itself. A thread-local hook would silently free
+// entry bytes or a table inline on the executor (H3/G10).
 
 /// A batch of detached entries whose destructor must run off the executor.
 /// The pointers are exclusively owned: the reclaim walk unlinked them and
@@ -165,36 +167,113 @@ pub(crate) struct BioHooks {
     pub table: Option<fn(TableFree)>,
 }
 
+const NO_ENTRIES_HOOK: usize = 0;
+const NO_TABLE_HOOK: usize = 0;
+
+/// Process-global submit hooks (M2). `0` means "no hook installed"; a nonzero
+/// value is a `fn(..)` cast to `usize`. `set_bio_free_hooks` is called once by
+/// `lazyfree::ensure_started` in production (through
+/// `install_view_bio_hooks`), so every thread sees the same hooks.
+static BIO_ENTRIES_HOOK: AtomicUsize = AtomicUsize::new(NO_ENTRIES_HOOK);
+static BIO_TABLE_HOOK: AtomicUsize = AtomicUsize::new(NO_TABLE_HOOK);
+/// Whether a production install happened; guards the inline fallback (see
+/// `free_entries_inline`) against silently running on the executor.
+static BIO_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+fn load_hook(raw: usize) -> Option<usize> {
+    (raw != 0).then_some(raw)
+}
+
+fn call_entries_hook(raw: usize, job: EntriesFree) {
+    // SAFETY: only `set_bio_free_hooks` stores this word, always from a
+    // `fn(EntriesFree)` value (the type-erased fn pointer cast below).
+    let hook: fn(EntriesFree) = unsafe { std::mem::transmute::<usize, fn(EntriesFree)>(raw) };
+    hook(job);
+}
+
+fn call_table_hook(raw: usize, job: TableFree) {
+    // SAFETY: as `call_entries_hook`, with `fn(TableFree)`.
+    let hook: fn(TableFree) = unsafe { std::mem::transmute::<usize, fn(TableFree)>(raw) };
+    hook(job);
+}
+
+/// Install the process-global bio submit hooks. Keyspace calls this at
+/// startup (via `ensure_started`); tests may override them.
+pub fn set_bio_free_hooks(entries: Option<fn(EntriesFree)>, table: Option<fn(TableFree)>) {
+    BIO_ENTRIES_HOOK.store(entries.map_or(0, |f| f as usize), Ordering::Release);
+    BIO_TABLE_HOOK.store(table.map_or(0, |f| f as usize), Ordering::Release);
+    BIO_HOOKS_INSTALLED.store(entries.is_some() || table.is_some(), Ordering::Release);
+}
+
+// Test-only per-thread override, so the in-crate tests stay isolated from
+// each other while production uses the process-global hooks. `None` means
+// "fall through to the process-global hooks"; `Some(BioHooks { entries:
+// None, table: None })` forces the inline fallback (the default on a test
+// thread, so an unrelated test's global install cannot capture its jobs).
+#[cfg(test)]
 thread_local! {
-    static BIO_HOOKS: Cell<BioHooks> = const {
-        Cell::new(BioHooks {
-            entries: None,
-            table: None,
-        })
+    static TEST_BIO_OVERRIDE: Cell<Option<BioHooks>> = const {
+        Cell::new(Some(BioHooks { entries: None, table: None }))
     };
 }
 
-/// Install the bio submit hooks on this (executor) thread. Keyspace calls
-/// this at startup; tests install a capture hook.
-pub fn set_bio_free_hooks(entries: Option<fn(EntriesFree)>, table: Option<fn(TableFree)>) {
-    BIO_HOOKS.with(|h| h.set(BioHooks { entries, table }));
+#[cfg(test)]
+pub(crate) fn set_test_bio_hooks(entries: Option<fn(EntriesFree)>, table: Option<fn(TableFree)>) {
+    TEST_BIO_OVERRIDE.with(|h| h.set(Some(BioHooks { entries, table })));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_test_bio_override() {
+    TEST_BIO_OVERRIDE.with(|h| h.set(None));
 }
 
 fn submit_entries(job: EntriesFree) {
-    let hook = BIO_HOOKS.try_with(|h| h.get().entries).ok().flatten();
-    match hook {
-        Some(f) => f(job),
-        // SAFETY: the job exclusively owns its pointers (constructor contract).
-        None => unsafe { free_entries_inline(job) },
+    #[cfg(test)]
+    if let Ok(Some(hooks)) = TEST_BIO_OVERRIDE.try_with(|c| c.get()) {
+        return match hooks.entries {
+            Some(f) => f(job),
+            // SAFETY: the job exclusively owns its pointers.
+            None => unsafe { free_entries_inline(job) },
+        };
+    }
+    let raw = BIO_ENTRIES_HOOK.load(Ordering::Acquire);
+    match load_hook(raw) {
+        Some(raw) => call_entries_hook(raw, job),
+        None => {
+            // Only a process that never called `ensure_started` (unit tests,
+            // embedded use) takes this path. After installation the fallback
+            // is the documented post-shutdown/TLS-teardown case (1d-ii L-e);
+            // a debug build flags any other visit.
+            debug_assert!(
+                !BIO_HOOKS_INSTALLED.load(Ordering::Acquire),
+                "inline entries free after the bio hooks were installed (1d-ii L-e path)"
+            );
+            // SAFETY: the job exclusively owns its pointers (constructor contract).
+            unsafe { free_entries_inline(job) };
+        }
     }
 }
 
 fn submit_table(job: TableFree) {
-    let hook = BIO_HOOKS.try_with(|h| h.get().table).ok().flatten();
-    match hook {
-        Some(f) => f(job),
-        // SAFETY: the job exclusively owns the table (constructor contract).
-        None => unsafe { free_table_inline(job) },
+    #[cfg(test)]
+    if let Ok(Some(hooks)) = TEST_BIO_OVERRIDE.try_with(|c| c.get()) {
+        return match hooks.table {
+            Some(f) => f(job),
+            // SAFETY: the job exclusively owns its table.
+            None => unsafe { free_table_inline(job) },
+        };
+    }
+    let raw = BIO_TABLE_HOOK.load(Ordering::Acquire);
+    match load_hook(raw) {
+        Some(raw) => call_table_hook(raw, job),
+        None => {
+            debug_assert!(
+                !BIO_HOOKS_INSTALLED.load(Ordering::Acquire),
+                "inline table free after the bio hooks were installed (1d-ii L-e path)"
+            );
+            // SAFETY: the job exclusively owns the table (constructor contract).
+            unsafe { free_table_inline(job) };
+        }
     }
 }
 
@@ -2262,6 +2341,7 @@ mod tests {
     use crate::entry::{self, EXPIRY_NONE, Entry, Mstime, OwnedEntry, entry_create, entry_free};
     use std::ffi::c_void;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     // --- u64 entries (key == value) -----------------------------------------------------
@@ -4162,14 +4242,14 @@ mod tests {
 
     impl BioCapture {
         fn install() -> BioCapture {
-            super::set_bio_free_hooks(Some(capture_entries), Some(capture_table));
+            super::set_test_bio_hooks(Some(capture_entries), Some(capture_table));
             BioCapture
         }
     }
 
     impl Drop for BioCapture {
         fn drop(&mut self) {
-            super::set_bio_free_hooks(None, None);
+            super::set_test_bio_hooks(None, None);
         }
     }
 
@@ -6336,7 +6416,7 @@ mod tests {
     #[test]
     fn adopt_reclaim_then_release() {
         unsafe {
-            super::set_bio_free_hooks(None, None);
+            super::set_test_bio_hooks(None, None);
             let mut ty = h_type();
             let (ht, inbox, mut frozen) = adopt_now(&mut ty);
             let mut got = pump_until_drained_collect(&[&inbox]).remove(0);
@@ -6460,12 +6540,64 @@ mod tests {
         }
     }
 
+    /// M2: the bio hooks are process-global. A thread that never called
+    /// `ensure_started` (here: a spawned thread with the test-only per-thread
+    /// override cleared) still routes adopt/reclaim frees through the real
+    /// process-global hooks, not the inline fallback.
+    #[test]
+    fn bio_hooks_are_process_global() {
+        static ENTRIES_ROUTED: AtomicUsize = AtomicUsize::new(0);
+        static TABLE_ROUTED: AtomicUsize = AtomicUsize::new(0);
+        fn routed_entries(job: super::EntriesFree) {
+            ENTRIES_ROUTED.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the job exclusively owns its pointers.
+            unsafe { super::free_entries_inline(job) };
+        }
+        fn routed_table(job: super::TableFree) {
+            TABLE_ROUTED.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the job exclusively owns its table.
+            unsafe { super::free_table_inline(job) };
+        }
+        {
+            super::set_bio_free_hooks(Some(routed_entries), Some(routed_table));
+            let before = (
+                ENTRIES_ROUTED.load(Ordering::Relaxed),
+                TABLE_ROUTED.load(Ordering::Relaxed),
+            );
+            std::thread::spawn(|| unsafe {
+                // This thread never calls ensure_started or install_view_bio_hooks.
+                super::clear_test_bio_override();
+                let mut ty = h_type();
+                let ht = hashtable_create(&mut ty as *mut HashtableType);
+                let mut tm = TableMut::__mint(ht);
+                for i in 0..8u32 {
+                    h_set(&mut tm, format!("m2-{i:02}").as_bytes(), b"v", EXPIRY_NONE);
+                }
+                drop(tm);
+                let _inbox = attach_ht(ht, false);
+                hashtable_release(ht);
+                pump_until_drained();
+            })
+            .join()
+            .expect("adopting thread");
+            super::set_bio_free_hooks(None, None);
+            assert!(
+                ENTRIES_ROUTED.load(Ordering::Relaxed) > before.0,
+                "entry frees routed through the process-global hook"
+            );
+            assert!(
+                TABLE_ROUTED.load(Ordering::Relaxed) > before.1,
+                "the table remainder routed through the process-global hook"
+            );
+        }
+    }
+
     /// L7: thread-teardown `Registry::drop` with a pinned clone and an open
     /// partial discharges everything.
     #[test]
     fn pinned_drop_with_open_partial_discharges() {
         unsafe {
-            super::set_bio_free_hooks(None, None);
+            super::set_test_bio_hooks(None, None);
             let mut ty = h_type();
             let ht = hashtable_create(&mut ty as *mut HashtableType);
             raw_h_set(ht, b"probe", b"p");
