@@ -2160,10 +2160,12 @@ unsafe fn reclaim_drain_root(
         // M5/M1: the per-root pointer Vec is live until the loop below hands
         // its elements to `small` or a huge-entry job, so charge its capacity
         // for that window instead of leaving it invisible to back-pressure.
-        let _entries_charge = Charge::new(
-            entries.capacity() * std::mem::size_of::<*mut c_void>(),
-            &st.clone_bytes,
-        );
+        let _entries_charge = (entries.capacity() != 0).then(|| {
+            Charge::new(
+                entries.capacity() * std::mem::size_of::<*mut c_void>(),
+                &st.clone_bytes,
+            )
+        });
         if children != 0
             && let Some(pin) = st.pin.as_mut()
         {
