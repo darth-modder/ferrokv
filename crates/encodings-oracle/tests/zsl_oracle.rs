@@ -136,6 +136,12 @@ unsafe extern "C" {
     fn sdsnewlen(init: *const c_void, len: usize) -> *mut c_char;
 }
 
+// glibc-only: report the runtime libc version alongside the class-D probe.
+#[cfg(target_env = "gnu")]
+unsafe extern "C" {
+    fn gnu_get_libc_version() -> *const c_char;
+}
+
 #[allow(non_camel_case_types)]
 type c_ulonglong = u64;
 #[allow(non_camel_case_types)]
@@ -370,18 +376,89 @@ fn c_strtod(s: &[u8]) -> (u64, usize) {
 
 #[test]
 fn parse_parity() {
-    fn check_sscanf(f: &[u8]) {
+    // libc policy probe for class D (dangling exponent). libc versions disagree
+    // about whether the mantissa prefix converts, so pin the policy once up front.
+    let probes: [&[u8]; 4] = [b"1e", b"0x1p", b"1e+", b"0x1.8p-"];
+    let mut probe_accepts = 0;
+    for p in probes {
+        let mut out = 0.0;
+        let c = unsafe { zsl_oracle_sscanf_lg(p.as_ptr() as *const c_char, p.len(), &mut out) };
+        if c == 1 {
+            probe_accepts += 1;
+        }
+    }
+    let reject_policy = match probe_accepts {
+        0 => true,
+        n if n == probes.len() => false,
+        _ => panic!(
+            "unknown libc dangling-exponent policy ({probe_accepts}/{} probes accepted)",
+            probes.len()
+        ),
+    };
+    eprintln!(
+        "libc dangling-exponent policy: {}",
+        if reject_policy { "Reject" } else { "Accept" }
+    );
+    #[cfg(target_env = "gnu")]
+    {
+        let v = unsafe { std::ffi::CStr::from_ptr(gnu_get_libc_version()) };
+        eprintln!("libc version: glibc {}", v.to_string_lossy());
+    }
+
+    // The prefix before the exponent marker, for the Accept-policy comparison.
+    // Class D guarantees a valid mantissa precedes the marker.
+    fn dangling_prefix(s: &[u8]) -> &[u8] {
+        let mut i = 0;
+        while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | 0x0b | b'\x0c' | b'\r') {
+            i += 1;
+        }
+        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+            i += 1;
+        }
+        let hex = i + 1 < s.len() && s[i] == b'0' && (s[i + 1] == b'x' || s[i + 1] == b'X');
+        let mut j = i;
+        if hex {
+            j += 2;
+            while j < s.len() && !matches!(s[j], b'p' | b'P') {
+                j += 1;
+            }
+        } else {
+            while j < s.len() && !matches!(s[j], b'e' | b'E') {
+                j += 1;
+            }
+        }
+        &s[..j]
+    }
+
+    fn check_sscanf(f: &[u8], reject_policy: bool, class_d_hits: &mut usize) {
         let mut s = f.to_vec();
         if s.len() > 60 {
             s.truncate(60);
         }
-        let r = rf::sscanf_lg(&s);
+        let verdict = rf::sscanf_lg_verdict(&s);
         let mut out = 0.0;
         let c = unsafe { zsl_oracle_sscanf_lg(s.as_ptr() as *const c_char, s.len(), &mut out) };
-        match r {
+        match verdict {
+            rf::SscanfVerdict::DanglingExponent => {
+                *class_d_hits += 1;
+                if reject_policy {
+                    // Reject policy: the pinned reading is exact.
+                    assert_ne!(c, 1, "sscanf rejects dangling-exponent {s:?}");
+                } else if c == 1 {
+                    // Accept policy: a libc that converts must yield the value of
+                    // the mantissa prefix before the e/p.
+                    let prefix = dangling_prefix(&s);
+                    let pv = rf::sscanf_lg(prefix).expect("class-D prefix converts");
+                    assert_eq!(
+                        out.to_bits(),
+                        pv.to_bits(),
+                        "sscanf dangling-exponent prefix {s:?} (prefix {prefix:?})"
+                    );
+                }
+            }
             // sscanf returns EOF (-1) or 0 when nothing converts; both reject.
-            None => assert_ne!(c, 1, "sscanf rejects {s:?}"),
-            Some(v) => {
+            rf::SscanfVerdict::NoConversion => assert_ne!(c, 1, "sscanf rejects {s:?}"),
+            rf::SscanfVerdict::Value(v) => {
                 assert_eq!(c, 1, "sscanf accepts {s:?}");
                 if v.is_nan() {
                     assert!(out.is_nan(), "sscanf nan {s:?}");
@@ -391,6 +468,7 @@ fn parse_parity() {
             }
         }
     }
+    let mut class_d_hits = 0usize;
     let n = env_usize("ZSL_PARSE_N", 20_000);
     let mut rng = SplitMix(0x9E37_79B9_7F4A_7C15);
     for _ in 0..n {
@@ -431,10 +509,14 @@ fn parse_parity() {
         b"0xc50666f113895db09d.7fec0424cec9p-1096",
         b"0x6.p-1077",
         b"0x1p",
+        b"0x1p-",
+        b"0x.8p",
         b"1e",
+        b"1e+",
+        b"1E",
         b"6ef",
     ] {
-        check_sscanf(f);
+        check_sscanf(f, reject_policy, &mut class_d_hits);
     }
     // M2: long random-hex fuzz — mantissas up to 40 digits with exponents
     // spanning the subnormal boundary, where double rounding bites.
@@ -462,15 +544,21 @@ fn parse_parity() {
         if s.len() > 60 {
             s.truncate(60);
         }
-        check_sscanf(&s);
+        check_sscanf(&s, reject_policy, &mut class_d_hits);
     }
+    let before_random = class_d_hits;
     for _ in 0..n {
         let mut s = rand_input(&mut rng);
         if s.len() > 60 {
             s.truncate(60);
         }
-        check_sscanf(&s);
+        check_sscanf(&s, reject_policy, &mut class_d_hits);
     }
+    eprintln!(
+        "class-D inputs: {} total; {} in the {n}-input random loop",
+        class_d_hits,
+        class_d_hits - before_random
+    );
 }
 
 // ---------------------------------------------------------------------------------------
