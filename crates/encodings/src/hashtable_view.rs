@@ -833,8 +833,9 @@ impl CloneState {
         let data = std::mem::take(&mut self.pending);
         let n = std::mem::replace(&mut self.pending_n, 0);
         // M5: the item keeps the buffer's capacity charge (the pending charge
-        // was already the capacity). Reuse it, or recreate one if the buffer
-        // grew without a recharge.
+        // was already the capacity). `pending_c` is `None` only when nothing
+        // was ever charged (an empty `pending`); every writer goes through
+        // `reserve_pending`, so a grown buffer always carries a fresh charge.
         let charge = self
             .pending_c
             .take()
