@@ -282,14 +282,15 @@ pub struct BioHooksConflict {
 }
 
 /// Install the process-global bio submit hooks. Keyspace calls this at
-/// startup (via `ensure_started`); the first install wins (production calls it
-/// once, idempotently). Tests override it per thread (see `TEST_BIO_OVERRIDE`).
+/// startup (via `ensure_started`); production installs exactly once per
+/// process and caches the result, because function pointers have no
+/// guaranteed unique identity. Tests override it per thread (see
+/// `TEST_BIO_OVERRIDE`).
 ///
-/// Returns `Ok(())` when this call installed the hooks or when an identical
-/// set was already installed. Returns `Err(BioHooksConflict)` when a
-/// *different* set was already installed: the first set stays in force, and
-/// the caller must treat the error as a wiring bug (in release as well as
-/// debug). `None, None` is a no-op and returns `Ok(())`.
+/// Returns `Ok(())` when this call installed the hooks. Returns
+/// `Err(BioHooksConflict)` when any set was already installed: the first set
+/// stays in force, and the caller must treat the error as a wiring bug (in
+/// release as well as debug). `None, None` is a no-op and returns `Ok(())`.
 ///
 /// # Safety
 /// The hooks must only submit payloads whose pointers/tables the job
@@ -308,27 +309,11 @@ pub unsafe fn set_bio_free_hooks(
     let wanted = BioHooks { entries, table };
     if let Err(rejected) = BIO_HOOKS.set(wanted) {
         // `OnceLock::set` returns the REJECTED value, not the winner. Read the
-        // winner explicitly: comparing the rejected value with itself (the
-        // old code's bug) would always claim the installs matched.
+        // winner explicitly. Any second real install is an error: function
+        // pointers have no guaranteed unique identity (`fn_addr_eq` included),
+        // so keyspace installs once per process and caches the result rather
+        // than re-comparing the hooks on every submit.
         let installed = BIO_HOOKS.get().copied().unwrap_or(rejected);
-        // L-2/L4: a second install must not silently shadow the first, in
-        // release too. Production calls this repeatedly with the same
-        // pointers (equal installs are accepted); a different second install
-        // is a wiring bug the caller must handle. `fn_addr_eq` keeps the
-        // comparison meaningful across codegen units.
-        let same = |a: Option<fn(EntriesFree)>, b: Option<fn(EntriesFree)>| match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
-            _ => false,
-        };
-        let same_table = |a: Option<fn(TableFree)>, b: Option<fn(TableFree)>| match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
-            _ => false,
-        };
-        if same(installed.entries, entries) && same_table(installed.table, table) {
-            return Ok(());
-        }
         return Err(BioHooksConflict {
             installed: (installed.entries, installed.table),
             attempted: (entries, table),

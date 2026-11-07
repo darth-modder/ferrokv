@@ -352,13 +352,21 @@ pub fn ensure_started() {
 /// The view crate cannot name this module, so it calls back into these two
 /// submit functions (step 1d: reclaim entry frees and pinned-table remainders).
 ///
-/// Returns `Err` when a *different* hook set was already installed in this
-/// process. The first set stays in force; the caller must report the wiring
-/// bug (never ignore it), in release too.
+/// Installs ONCE per process and caches the outcome. Every later call returns
+/// the cached result without re-installing: a second real install is always
+/// `Err` (the view refuses to compare function pointers, which have no
+/// guaranteed unique identity), so `ensure_started` must not call it afresh.
+///
+/// Returns `Err` when a hook set was already installed in this process before
+/// keyspace's first install. The first set stays in force; the caller must
+/// report the wiring bug (never ignore it), in release too.
 pub fn install_view_bio_hooks() -> Result<(), view::BioHooksConflict> {
-    // SAFETY: the two submit functions push the exclusively owned payload
-    // into the process-global bio queue; the worker is their sole freer.
-    unsafe { view::set_bio_free_hooks(Some(submit_entries_free), Some(submit_table_free)) }
+    static INSTALL: OnceLock<Result<(), view::BioHooksConflict>> = OnceLock::new();
+    *INSTALL.get_or_init(|| {
+        // SAFETY: the two submit functions push the exclusively owned payload
+        // into the process-global bio queue; the worker is their sole freer.
+        unsafe { view::set_bio_free_hooks(Some(submit_entries_free), Some(submit_table_free)) }
+    })
 }
 
 fn submit_entries_free(job: view::EntriesFree) {
@@ -1426,6 +1434,22 @@ mod tests {
             run.load(Ordering::Relaxed),
             0,
             "both job charges discharged on the worker"
+        );
+    }
+
+    /// R1: `ensure_started` reinstalls the hooks on every submit, but the
+    /// install is once-per-process and cached, so repeated calls never become a
+    /// second real install. Function pointers have no guaranteed unique
+    /// address, so the old `fn_addr_eq` comparison panicked under Miri.
+    #[test]
+    fn repeated_ensure_started_does_not_reinstall_view_bio_hooks() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _shutdown = ShutdownOnDrop;
+        ensure_started();
+        ensure_started();
+        assert!(
+            install_view_bio_hooks().is_ok(),
+            "a repeated ensure_started must not attempt a second hook install"
         );
     }
 
