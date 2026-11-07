@@ -338,6 +338,47 @@ fn sscanf_lg_corpus() {
 }
 
 #[test]
+fn sscanf_lg_verdict_classes() {
+    // Class D: a valid mantissa, an exponent marker, an optional sign, then no
+    // digit (or the end of input). The wrapper must still reject every one.
+    for s in [
+        &b"1e"[..],
+        b"1E",
+        b"1e+",
+        b"1e-",
+        b"1ex",
+        b"1.e",
+        b"1.5e",
+        b"6ef",
+        b"  -1e",
+        b"+0X1.8p",
+        b"0x1p",
+        b"0x1P",
+        b"0x1p+",
+        b"0x1p-",
+        b"0x1.p",
+        b"0x.8p",
+        b"0x1e4p",
+    ] {
+        assert_eq!(
+            sscanf_lg_verdict(s),
+            SscanfVerdict::DanglingExponent,
+            "class D {s:?}"
+        );
+        assert_eq!(sscanf_lg(s), None, "wrapper still rejects {s:?}");
+    }
+    // Near misses that are NOT class D.
+    assert_eq!(sscanf_lg_verdict(b"1e5"), SscanfVerdict::Value(1e5));
+    assert_eq!(sscanf_lg_verdict(b"0x1p3"), SscanfVerdict::Value(8.0));
+    assert_eq!(sscanf_lg_verdict(b"1"), SscanfVerdict::Value(1.0));
+    assert_eq!(sscanf_lg_verdict(b"0x1"), SscanfVerdict::Value(1.0));
+    assert_eq!(sscanf_lg_verdict(b"e5"), SscanfVerdict::NoConversion);
+    assert_eq!(sscanf_lg_verdict(b"0xp1"), SscanfVerdict::NoConversion);
+    assert_eq!(sscanf_lg_verdict(b"0x."), SscanfVerdict::NoConversion);
+    assert_eq!(sscanf_lg_verdict(b"."), SscanfVerdict::NoConversion);
+}
+
+#[test]
 fn powers_ten_matches_c_header() {
     // Every entry transcribed from crates/encodings-oracle/oracle/fpconv_powers.h
     // (upstream vendored C). Pins the port against data-transcription mutants.

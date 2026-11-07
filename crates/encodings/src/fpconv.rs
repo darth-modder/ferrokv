@@ -941,35 +941,56 @@ pub fn parse_lex_range_item(item: &[u8]) -> Option<(LexBound<'_>, bool)> {
 // valkey-9.1.2 src/rdb.c:rdbLoadDoubleValue)
 // ---------------------------------------------------------------------------------------
 
-/// Port of the `sscanf(buf, "%lg", val)` acceptance rule in
+/// Outcome of the legacy-RDB zset score rule (`sscanf(buf, "%lg", val)` in
+/// `valkey-9.1.2 src/rdb.c:rdbLoadDoubleValue`). See [`sscanf_lg_verdict`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SscanfVerdict {
+    /// A numeric value converted (`sscanf` returns 1).
+    Value(f64),
+    /// No conversion (`sscanf` returns 0 or EOF).
+    NoConversion,
+    /// A valid mantissa, an exponent marker, an optional sign, and then no ASCII
+    /// digit or the end of input. libc versions disagree on this class.
+    DanglingExponent,
+}
+
+impl SscanfVerdict {
+    /// Apply the leading sign to a converted magnitude; other outcomes pass through.
+    fn with_sign(self, negval: f64) -> Self {
+        match self {
+            SscanfVerdict::Value(v) => SscanfVerdict::Value(negval * v),
+            other => other,
+        }
+    }
+}
+
+/// Classify `s` with the `sscanf(buf, "%lg", val)` rule of
 /// `valkey-9.1.2 src/rdb.c:rdbLoadDoubleValue`.
 ///
 /// Leading whitespace is skipped and trailing garbage after a valid prefix is allowed;
-/// hex floats, `inf`/`infinity` and `nan` follow the libc `strtod` spelling. Returns
-/// `None` exactly when `sscanf` would return a value other than 1. (The 253/254/255
-/// single-byte nan/±inf codes are RDB framing handled by the loader in step 3.)
+/// hex floats, `inf`/`infinity` and `nan` follow the libc `strtod` spelling.
 ///
-/// Platform pin: Valkey calls the platform `sscanf`, so this port encodes glibc's
-/// `%lg` behavior (dangling `e`/`p` commits-then-fails, hex subnormal rounding) and
-/// is verified against the host libc by the oracle `parse_parity` fixed-forms
-/// section plus the long random-hex fuzz there. On non-glibc platforms (macOS/Windows) `sscanf` may disagree on these
-/// edge forms; the oracle harness itself is `cfg(all(not(windows), not(miri)))`
-/// and there is no Windows CI coverage for it (see `check_zsl_span0.sh`, which runs
-/// everywhere, vs the oracle tests, which do not).
-pub fn sscanf_lg(s: &[u8]) -> Option<f64> {
+/// [`SscanfVerdict::DanglingExponent`] (class D) is an optional sign and one of:
+/// a valid decimal mantissa (≥ 1 digit, optional `.`) followed by `e`/`E`, or a
+/// valid hex mantissa (`0x`/`0X`, ≥ 1 hex digit, optional `.`) followed by `p`/`P`;
+/// then an optional `+`/`-`; then not an ASCII digit or the end of input.
+///
+/// Exclusion: dangling-exponent strings in legacy RDB zset scores: libc-dependent
+/// in Valkey, FerroKV pins reject; unreachable from Valkey-written RDBs.
+pub fn sscanf_lg_verdict(s: &[u8]) -> SscanfVerdict {
     let mut i = 0;
     while i < s.len() && is_space(s[i]) {
         i += 1;
     }
     if i >= s.len() {
-        return None;
+        return SscanfVerdict::NoConversion;
     }
     // Sign (a bare sign, or sign + spaces, is no conversion).
     let neg = s[i] == b'-';
     if s[i] == b'-' || s[i] == b'+' {
         i += 1;
         if i >= s.len() {
-            return None;
+            return SscanfVerdict::NoConversion;
         }
     }
     let rest = &s[i..];
@@ -988,12 +1009,12 @@ pub fn sscanf_lg(s: &[u8]) -> Option<f64> {
                 || !rest[6].eq_ignore_ascii_case(&b't')
                 || !rest[7].eq_ignore_ascii_case(&b'y')
             {
-                return None;
+                return SscanfVerdict::NoConversion;
             }
             k = 8;
         }
         let _ = k;
-        return Some(if neg {
+        return SscanfVerdict::Value(if neg {
             f64::NEG_INFINITY
         } else {
             f64::INFINITY
@@ -1012,16 +1033,16 @@ pub fn sscanf_lg(s: &[u8]) -> Option<f64> {
                 k += 1;
             }
             if k >= rest.len() || rest[k] != b')' {
-                return None;
+                return SscanfVerdict::NoConversion;
             }
         }
-        return Some(if neg { -f64::NAN } else { f64::NAN });
+        return SscanfVerdict::Value(if neg { -f64::NAN } else { f64::NAN });
     }
     let negval = if neg { -1.0 } else { 1.0 };
     // Hex float: 0x hex-digits [. hex-digits] [p [sign] digits]. A present 'p'
     // commits to a full binary exponent (else no conversion).
     if rest.len() >= 2 && rest[0] == b'0' && (rest[1] == b'x' || rest[1] == b'X') {
-        return sscanf_hex(rest).map(|v| negval * v);
+        return sscanf_hex_verdict(rest).with_sign(negval);
     }
     // Decimal: int digits [. frac digits] | '.' frac digits (≥1 digit), then an
     // optional exponent; a present 'e' commits to [sign] digits.
@@ -1043,7 +1064,7 @@ pub fn sscanf_lg(s: &[u8]) -> Option<f64> {
         }
     }
     if int_digits == 0 && frac_digits == 0 {
-        return None;
+        return SscanfVerdict::NoConversion;
     }
     if k < rest.len() && (rest[k] == b'e' || rest[k] == b'E') {
         let mut j = k + 1;
@@ -1055,11 +1076,10 @@ pub fn sscanf_lg(s: &[u8]) -> Option<f64> {
             j += 1;
         }
         if j == dstart {
-            // A present 'e' commits to [sign] digits: glibc consumes the prefix
-            // and then fails the conversion ("1e" and "6ef" both reject, while
-            // strtod would return 6.0). This scanf/strtod split is why the RDB
-            // loader (sscanf) and the range parser (valkey_strtod_n) differ.
-            return None;
+            // A present 'e' commits to [sign] digits. FerroKV pins reject (the
+            // strict scanf reading), but some libc versions accept the mantissa
+            // prefix, so report the class instead of assuming one reading.
+            return SscanfVerdict::DanglingExponent;
         }
         k = j;
     }
@@ -1071,17 +1091,46 @@ pub fn sscanf_lg(s: &[u8]) -> Option<f64> {
         .filter(|b| b.is_ascii_digit())
         .any(|&b| b != b'0');
     if !mantissa_nonzero {
-        return Some(if neg { -0.0 } else { 0.0 });
+        return SscanfVerdict::Value(if neg { -0.0 } else { 0.0 });
     }
-    token.parse::<f64>().ok().map(|v| {
-        debug_assert!(!v.is_nan());
-        if neg { -v } else { v }
-    })
+    match token.parse::<f64>() {
+        Ok(v) => {
+            debug_assert!(!v.is_nan());
+            SscanfVerdict::Value(if neg { -v } else { v })
+        }
+        Err(_) => SscanfVerdict::NoConversion,
+    }
+}
+
+/// Port of the `sscanf(buf, "%lg", val)` acceptance rule in
+/// `valkey-9.1.2 src/rdb.c:rdbLoadDoubleValue`.
+///
+/// Leading whitespace is skipped and trailing garbage after a valid prefix is allowed;
+/// hex floats, `inf`/`infinity` and `nan` follow the libc `strtod` spelling. Returns
+/// `None` exactly when `sscanf` would return a value other than 1. (The 253/254/255
+/// single-byte nan/±inf codes are RDB framing handled by the loader in step 3.)
+///
+/// This wrapper keeps the historical strict reading: a dangling exponent
+/// ([`SscanfVerdict::DanglingExponent`]) returns `None`. Use [`sscanf_lg_verdict`]
+/// when the class itself matters. That class is version-dependent across libc builds
+/// (some accept the mantissa prefix), so it is not accurate to call rejection a glibc
+/// guarantee. The oracle `parse_parity` fixed-forms section plus the long random-hex
+/// fuzz check this port against the host libc; the harness itself is
+/// `cfg(all(not(windows), not(miri)))` and there is no Windows CI coverage for it
+/// (see `check_zsl_span0.sh`, which runs everywhere, vs the oracle tests, which do not).
+///
+/// Exclusion: dangling-exponent strings in legacy RDB zset scores: libc-dependent
+/// in Valkey, FerroKV pins reject; unreachable from Valkey-written RDBs.
+pub fn sscanf_lg(s: &[u8]) -> Option<f64> {
+    match sscanf_lg_verdict(s) {
+        SscanfVerdict::Value(v) => Some(v),
+        SscanfVerdict::NoConversion | SscanfVerdict::DanglingExponent => None,
+    }
 }
 
 // Parse a libc-hex-float prefix: 0x hex-digits [. hex-digits] [p [sign] digits].
-// Returns None when there is no hex digit (glibc: no conversion).
-fn sscanf_hex(s: &[u8]) -> Option<f64> {
+// NoConversion when there is no hex digit (libc: no conversion).
+fn sscanf_hex_verdict(s: &[u8]) -> SscanfVerdict {
     debug_assert!(s.len() >= 2 && s[0] == b'0' && (s[1] == b'x' || s[1] == b'X'));
     let mut i = 2;
     let int_start = i;
@@ -1105,7 +1154,7 @@ fn sscanf_hex(s: &[u8]) -> Option<f64> {
         // Else the '.' is trailing garbage: subject ends before it.
     }
     if int_digits == 0 && frac_digits == 0 {
-        return None;
+        return SscanfVerdict::NoConversion;
     }
     // Optional binary exponent.
     let mut exp2: i32 = 0;
@@ -1130,13 +1179,13 @@ fn sscanf_hex(s: &[u8]) -> Option<f64> {
             exp2 = if eneg { -e } else { e };
             i = j;
         } else {
-            // A present 'p' commits to [sign] digits like the decimal 'e':
-            // glibc consumes it and fails ("0x1p" rejects).
-            return None;
+            // A present 'p' commits to [sign] digits. FerroKV pins reject, but some
+            // libc versions accept the mantissa prefix (see sscanf_lg_verdict).
+            return SscanfVerdict::DanglingExponent;
         }
     }
     let _ = i;
-    Some(hex_mantissa_to_f64(
+    SscanfVerdict::Value(hex_mantissa_to_f64(
         &s[int_start..int_start + int_digits],
         if frac_digits > 0 {
             // frac starts after the '.'; recompute: int part end + 1.
