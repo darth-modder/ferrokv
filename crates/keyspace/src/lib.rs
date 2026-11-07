@@ -6,6 +6,15 @@ pub mod lazyfree;
 pub mod list;
 #[cfg(all(test, feature = "snapshot-thread"))]
 mod list_snapshot_tests;
+
+/// Test-only wall-clock wait bound under Miri, in seconds. Miri runs ~1000x
+/// slower and the 64-seed step runs every seed in parallel, so per-test bounds
+/// of 60-600 s flaked (ci 251f542: two different two-thread tests). Under Miri
+/// the hang backstop is the check.sh step's MIRI_TIMEOUT; native runs keep their
+/// own tight bounds. Used only inside `Duration::from_secs(if cfg!(miri) ...)`.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) const MIRI_WAIT_SECS: u64 = 10_800;
+
 #[cfg(test)]
 mod list_tests;
 #[cfg(all(test, loom))]
@@ -2780,7 +2789,7 @@ mod thread_snapshot_tests {
             });
             let joined = rx
                 .recv_timeout(std::time::Duration::from_secs(if cfg!(miri) {
-                    600
+                    crate::MIRI_WAIT_SECS
                 } else {
                     20
                 }))
@@ -3089,7 +3098,11 @@ mod thread_snapshot_tests {
                 let start = std::time::Instant::now();
                 while !done.load(Ordering::SeqCst) {
                     if start.elapsed()
-                        > std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 20 })
+                        > std::time::Duration::from_secs(if cfg!(miri) {
+                            crate::MIRI_WAIT_SECS
+                        } else {
+                            20
+                        })
                     {
                         hung.store(true, Ordering::SeqCst);
                         control.request_abort();

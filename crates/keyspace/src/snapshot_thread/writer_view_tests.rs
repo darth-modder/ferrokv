@@ -165,7 +165,12 @@ fn wait_reader_parked(probes: &std::sync::atomic::AtomicUsize) {
     let started = std::time::Instant::now();
     while probes.load(std::sync::atomic::Ordering::Acquire) == 0 {
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 10 }),
+            started.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    10
+                }),
             "the reader never parked on the snapshot gate"
         );
         std::thread::yield_now();
@@ -1240,7 +1245,12 @@ fn miri_two_thread_large_value_below_cap_completes_and_frees_the_slot() {
     let start = std::time::Instant::now();
     while !reader.is_scan_done() {
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 30 } else { 60 }),
+            start.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    60
+                }),
             "BGSAVE with a large-but-fitting value hung (CRITICAL leak)"
         );
         std::thread::yield_now();
@@ -1435,7 +1445,12 @@ fn miri_two_thread_small_object_record_entry_holds_no_sink_mutex_while_waiting()
     let start = std::time::Instant::now();
     while !reader.is_scan_done() {
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 30 } else { 60 }),
+            start.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    60
+                }),
             "the reader did not finish after the token was released"
         );
         std::thread::yield_now();
@@ -1571,7 +1586,12 @@ fn miri_two_thread_kss_over_cap_emit_view_admits_through_slot() {
     let start = std::time::Instant::now();
     while handle.test_gate_parks() == 0 {
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            start.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    120
+                }),
             "the reader never parked at the over-cap gate"
         );
         std::thread::yield_now();
@@ -1589,7 +1609,12 @@ fn miri_two_thread_kss_over_cap_emit_view_admits_through_slot() {
     // lands implausibly fast). Reuses `start` from the gate wait above.
     while !control.in_kss_encode.load(Ordering::Acquire) && handle.recorded_keys() == 0 {
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            start.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    120
+                }),
             "the reader did not enter the KSS encode after the release"
         );
         std::thread::yield_now();
@@ -1610,7 +1635,12 @@ fn miri_two_thread_kss_over_cap_emit_view_admits_through_slot() {
     // Bounded wait for the record to land after the release.
     while handle.recorded_keys() == 0 {
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            start.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    120
+                }),
             "the reader did not record after the token was released"
         );
         std::thread::yield_now();
@@ -1618,7 +1648,12 @@ fn miri_two_thread_kss_over_cap_emit_view_admits_through_slot() {
     // Bounded wait for the scan to finish.
     while !reader.is_scan_done() {
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            start.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    120
+                }),
             "the reader did not finish after the token was released"
         );
         std::thread::yield_now();
@@ -1629,7 +1664,12 @@ fn miri_two_thread_kss_over_cap_emit_view_admits_through_slot() {
     // Bounded wait for the writer to drain the over-cap record and release the slot.
     while handle.hard_blocked() {
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            start.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    120
+                }),
             "the writer did not release the slot"
         );
         std::thread::yield_now();
@@ -2175,7 +2215,12 @@ fn miri_two_thread_hash_reader_vs_executor_reads() {
         rounds += 1;
         std::thread::yield_now();
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 120 }),
+            started.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    120
+                }),
             "the reader never finished the scan"
         );
     }
@@ -2289,7 +2334,12 @@ fn miri_two_thread_set_reader_vs_executor_delete() {
     while !reader.is_scan_done() {
         std::thread::yield_now();
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 120 }),
+            started.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    120
+                }),
             "the reader never finished the scan"
         );
     }
@@ -2483,7 +2533,12 @@ fn miri_two_thread_set_reader_vs_executor_retire_paths() {
     while !reader.is_scan_done() {
         std::thread::yield_now();
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 120 }),
+            started.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    120
+                }),
             "the reader never finished the scan"
         );
     }

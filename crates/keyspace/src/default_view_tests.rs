@@ -193,7 +193,12 @@ fn finish_with_writer(db: &mut Db) {
             return;
         }
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            started.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    120
+                }),
             "finish_snapshot never stopped reporting still-active"
         );
         std::thread::yield_now();
@@ -273,7 +278,12 @@ fn miri_two_thread_executor_mutates_while_writer_streams_view() {
     let started = std::time::Instant::now();
     while handle.test_view_estimate() == 0 || handle.written_bytes() < 64 {
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            started.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    120
+                }),
             "the writer never entered the view"
         );
         std::thread::yield_now();
@@ -481,7 +491,12 @@ fn production_gates_admit_over_cap_objects_one_at_a_time() {
         // Miri runs ~100x slower: the native bound stays tight, Miri gets headroom. A
         // real hang still fails via this bound.
         assert!(
-            start.elapsed() < Duration::from_secs(if cfg!(miri) { 300 } else { 30 }),
+            start.elapsed()
+                < Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    30
+                }),
             "snapshot did not complete after release"
         );
         if db.snapshot_hard_blocked() {
@@ -712,7 +727,11 @@ impl HeldView {
         while self.open_views.load(Ordering::Acquire) != 0 {
             assert!(
                 started.elapsed()
-                    < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+                    < std::time::Duration::from_secs(if cfg!(miri) {
+                        crate::MIRI_WAIT_SECS
+                    } else {
+                        120
+                    }),
                 "abort returned with a view still open"
             );
             std::thread::yield_now();
@@ -729,7 +748,7 @@ impl HeldView {
         });
         let outcome = rx
             .recv_timeout(std::time::Duration::from_secs(if cfg!(miri) {
-                300
+                crate::MIRI_WAIT_SECS
             } else {
                 60
             }))
@@ -1189,7 +1208,12 @@ fn lazyfree_unlink_large_list_while_writer_holds_view() {
     let started = std::time::Instant::now();
     while handle.test_view_estimate() == 0 || handle.written_bytes() < 64 {
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            started.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    120
+                }),
             "the writer never entered the view"
         );
         std::thread::yield_now();
@@ -1206,7 +1230,7 @@ fn lazyfree_unlink_large_list_while_writer_holds_view() {
     // through (the writer might only touch the leaf after the bio is done).
     assert!(
         crate::lazyfree::drain(std::time::Duration::from_secs(if cfg!(miri) {
-            600
+            crate::MIRI_WAIT_SECS
         } else {
             60
         })),
@@ -1216,7 +1240,11 @@ fn lazyfree_unlink_large_list_while_writer_holds_view() {
         crate::lazyfree::wait_for_freed(
             freed0,
             1,
-            std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 })
+            std::time::Duration::from_secs(if cfg!(miri) {
+                crate::MIRI_WAIT_SECS
+            } else {
+                60
+            })
         ),
         "bio thread did not free the unlinked list while the writer was held"
     );
@@ -1230,7 +1258,7 @@ fn lazyfree_unlink_large_list_while_writer_holds_view() {
     finish_with_writer(&mut db);
     assert!(
         crate::lazyfree::drain(std::time::Duration::from_secs(if cfg!(miri) {
-            600
+            crate::MIRI_WAIT_SECS
         } else {
             60
         })),
@@ -1240,7 +1268,11 @@ fn lazyfree_unlink_large_list_while_writer_holds_view() {
         crate::lazyfree::wait_for_freed(
             freed0,
             1,
-            std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 })
+            std::time::Duration::from_secs(if cfg!(miri) {
+                crate::MIRI_WAIT_SECS
+            } else {
+                60
+            })
         ),
         "bio thread did not free the unlinked list"
     );
@@ -1343,7 +1375,12 @@ fn abort_queued_view_with_orphans_frees_on_bio_thread() {
     let started = std::time::Instant::now();
     while open_views.load(Ordering::Acquire) != 0 {
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 }),
+            started.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    60
+                }),
             "the bio thread never closed the aborted view"
         );
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1355,7 +1392,7 @@ fn abort_queued_view_with_orphans_frees_on_bio_thread() {
     });
     let outcome = rx
         .recv_timeout(std::time::Duration::from_secs(if cfg!(miri) {
-            300
+            crate::MIRI_WAIT_SECS
         } else {
             60
         }))
@@ -1369,7 +1406,12 @@ fn abort_queued_view_with_orphans_frees_on_bio_thread() {
     let started = std::time::Instant::now();
     while qlist::orphan_bytes() != orphans0 {
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 }),
+            started.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    60
+                }),
             "orphan bytes did not return after the bio free"
         );
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1425,7 +1467,12 @@ fn flush_async_with_writer_held_view_empties_and_frees_on_bio() {
     let started = std::time::Instant::now();
     while handle.test_view_estimate() == 0 || handle.written_bytes() < 64 {
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 60 } else { 120 }),
+            started.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    120
+                }),
             "the writer never entered the view"
         );
         std::thread::yield_now();
@@ -1440,14 +1487,19 @@ fn flush_async_with_writer_held_view_empties_and_frees_on_bio() {
     let started = std::time::Instant::now();
     while open_views.load(Ordering::Acquire) != 0 {
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 }),
+            started.elapsed()
+                < std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    60
+                }),
             "open_views never reached 0 after FLUSHALL ASYNC"
         );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(
         crate::lazyfree::drain(std::time::Duration::from_secs(if cfg!(miri) {
-            600
+            crate::MIRI_WAIT_SECS
         } else {
             60
         })),
@@ -1457,7 +1509,11 @@ fn flush_async_with_writer_held_view_empties_and_frees_on_bio() {
         crate::lazyfree::wait_for_freed(
             freed0,
             2,
-            std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 })
+            std::time::Duration::from_secs(if cfg!(miri) {
+                crate::MIRI_WAIT_SECS
+            } else {
+                60
+            })
         ),
         "bio thread did not free the flushed tables"
     );

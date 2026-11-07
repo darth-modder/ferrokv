@@ -147,7 +147,12 @@ mod race_hooks {
     /// Parks while `gate` stays set, with a fail-safe deadline so a test that never
     /// releases the gate ends in assertion failures instead of a hung suite.
     pub(super) fn park_while(gate: &AtomicBool) {
-        let deadline = Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 60 });
+        let deadline = Instant::now()
+            + Duration::from_secs(if cfg!(miri) {
+                crate::MIRI_WAIT_SECS
+            } else {
+                60
+            });
         while gate.load(Ordering::Acquire) {
             if Instant::now() >= deadline {
                 break;
@@ -749,7 +754,7 @@ mod tests {
     fn drain_bio() {
         assert!(
             drain(std::time::Duration::from_secs(if cfg!(miri) {
-                600
+                crate::MIRI_WAIT_SECS
             } else {
                 60
             })),
@@ -764,7 +769,11 @@ mod tests {
             wait_for_freed(
                 base,
                 count,
-                std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 })
+                std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    60
+                })
             ),
             "bio thread did not free {count} objects"
         );
@@ -914,7 +923,11 @@ mod tests {
         // Bounded poll for a gate/signal: fails the test instead of hanging it.
         fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
             let deadline = std::time::Instant::now()
-                + std::time::Duration::from_secs(if cfg!(miri) { 600 } else { 60 });
+                + std::time::Duration::from_secs(if cfg!(miri) {
+                    crate::MIRI_WAIT_SECS
+                } else {
+                    60
+                });
             while !done() {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -927,7 +940,7 @@ mod tests {
         shutdown();
         assert!(
             drain(std::time::Duration::from_secs(if cfg!(miri) {
-                600
+                crate::MIRI_WAIT_SECS
             } else {
                 60
             })),
@@ -970,7 +983,7 @@ mod tests {
         down.join().expect("shutdown thread");
         assert!(
             drain(std::time::Duration::from_secs(if cfg!(miri) {
-                600
+                crate::MIRI_WAIT_SECS
             } else {
                 60
             })),
