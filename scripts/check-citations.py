@@ -20,17 +20,32 @@ from pathlib import Path
 WINDOW = 8  # "a few lines above"
 
 CITATION_RE = re.compile(
-    r"//\s*port of valkey-9\.1\.2\s+([A-Za-z0-9_./-]+\.c)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)"
+    r"//\s*port of valkey-9\.1\.2\s+([A-Za-z0-9_./-]+\.(?:c|h))\s*:\s*([A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
 )
 QUOTED_RE = re.compile(r'"([^"]+)"')
 
 
 def find_reference(start):
-    """Locate reference/valkey-9.1.2/src, walking up from the worktree."""
+    """Locate reference/valkey-9.1.2, walking up from the worktree."""
     for base in [start] + list(start.parents):
-        cand = base / "reference" / "valkey-9.1.2" / "src"
-        if cand.is_dir():
+        cand = base / "reference" / "valkey-9.1.2"
+        if (cand / "src").is_dir():
             return cand
+    return None
+
+
+def resolve_cfile(reference, cfile):
+    """Resolve a cited path: full relative path first (src/..., deps/...),
+    then the basename under src/ (bare `t_zset.c` style)."""
+    if reference is None:
+        return None
+    full = reference / cfile
+    if full.is_file():
+        return full
+    base = reference / "src" / Path(cfile).name
+    if base.is_file():
+        return base
     return None
 
 
@@ -102,9 +117,20 @@ def defines_symbol(path, symbol):
 
     The return type may sit on the previous line (e.g. `size_t\\nlzf_compress(`),
     so only the column-0 rule is required; declarations (`;`) are skipped.
+    Macros (`#define SYMBOL`), structs/unions (`struct SYMBOL`, `} SYMBOL;`) and
+    typedefs also count (covers ZSKIPLIST_MAXLEVEL, zskiplistNode, zrangespec).
     """
     pat = re.compile(r"\b" + re.escape(symbol) + r"\s*\(")
+    decl = re.compile(
+        r"(#[ \t]*define[ \t]+" + re.escape(symbol) + r"\b"
+        r"|struct[ \t]+" + re.escape(symbol) + r"\b"
+        r"|union[ \t]+" + re.escape(symbol) + r"\b"
+        r"|\}[ \t]*" + re.escape(symbol) + r"[ \t]*;"
+        r"|\b" + re.escape(symbol) + r"[ \t]*\[)"
+    )
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if decl.search(line):
+            return True
         if not line or line[0] in " \t#":
             continue
         if line.rstrip().endswith(";"):
@@ -162,7 +188,7 @@ def main():
             continue
 
         cfile, symbol = cited
-        src = reference / Path(cfile).name if reference else None
+        src = resolve_cfile(reference, cfile)
         if src is None or not src.is_file():
             rows.append((command, handler, "yes", cfile, symbol, "BAD-FILE"))
             continue
@@ -194,7 +220,7 @@ def main():
             if not m:
                 continue
             enc_total += 1
-            src = reference / Path(m.group(1)).name if reference else None
+            src = resolve_cfile(reference, m.group(1))
             if src is None or not src.is_file() or not defines_symbol(src, m.group(2)):
                 enc_bad += 1
                 print(f"BAD CITATION {path.relative_to(worktree)}:{i}: {m.group(1)}:{m.group(2)}")

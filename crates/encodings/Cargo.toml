@@ -15,6 +15,8 @@ size-check = []
 # `EntryMut::__mint_unchecked`, `OwnedEntry::__from_raw`) for the differential
 # oracle, which drives raw tables without a keyspace write handle. Never enabled
 # in production builds; the CI seam grep pins every use.
+# Test-only: exposes `ZslMut::mint` and other oracle seams for the C-parity harness.
+# Never enabled in production builds (the encodings-oracle crate is dev-only).
 oracle-seams = []
 
 [dependencies]

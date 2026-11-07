@@ -8,6 +8,8 @@ members = ["crates/alloc-acct", "crates/encodings", "crates/encodings-oracle", "
 # (`cargo build --release`, `cargo nextest run --workspace`). With the oracle
 # out of the default set, plain builds cannot unify the seams in; run the
 # oracle explicitly with `-p encodings-oracle` (scripts/check.sh and CI do).
+# H2: the C-oracle crate is dev-only (it links vendored C); normal builds must
+# never include it. `cargo tree -e features -i encodings` (no -p) is the CI check.
 default-members = ["crates/alloc-acct", "crates/encodings", "crates/keyspace", "crates/platform", "crates/resp", "crates/server"]
 
 [workspace.package]

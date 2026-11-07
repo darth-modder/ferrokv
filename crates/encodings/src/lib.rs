@@ -4,11 +4,13 @@
 //! are raw byte blobs addressed by a bare pointer (no Box/Vec wrapper) that grow by exact
 //! `realloc`, exactly as Valkey does. Every `unsafe` block carries a `// SAFETY:` comment.
 pub mod entry;
+pub mod fpconv;
 pub mod hashtable;
 pub mod intset;
 pub mod listpack;
 pub mod lzf;
 pub mod quicklist;
+pub mod skiplist;
 pub mod vset;
 pub mod ziplist;
 pub mod zipmap;

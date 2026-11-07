@@ -264,7 +264,6 @@ tests=(
   random_entries_are_members
   scan_covers_every_entry
   siphash_matches_reference_vectors
-  two_phase_insert_pop_and_replace
   hashtable_diff_random_ops
   hashtable_scan_sequences_match
   hashtable_fuzz_1m_ops

@@ -22,6 +22,18 @@ python3 -I -c "import yaml" || { echo "PyYAML missing: cannot validate workflow 
 for f in .github/workflows/*.yml; do
   python3 -I -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$f" || { echo "INVALID YAML: $f"; exit 1; }
 done
+step "zsl span0 discipline (ADR-0012 Q2(b) CI grep + oracle manifest)"
+scripts/check_zsl_span0.sh --selftest
+scripts/check_zsl_span0.sh
+step "port citations (every citation names a real C file/symbol)"
+python3 -I scripts/check-citations.py
+step "oracle-seams isolation (H2: default-members excludes encodings-oracle)"
+# Root resolve with no -p: the inverted feature tree of encodings must not
+# mention the dev-only oracle crate or its oracle-seams feature.
+if cargo tree -e features -i encodings | grep -E "encodings-oracle|oracle-seams"; then
+  echo "H2 violation: default-members pulls oracle-seams into normal builds" >&2
+  exit 1
+fi
 step "cargo fmt --check"
 timeout 300 cargo fmt --all --check
 step "clippy (default)"
