@@ -345,7 +345,9 @@ fn dump_payload(p: &Proc, key: &str) -> Vec<u8> {
 fn volatile_digests(p: &Proc) -> (String, String, String, String) {
     (
         p.text(&["DEBUG", "DIGEST"]),
-        p.text(&["HTTL", "hvol", "FIELDS", "2", "f0", "fdead"]),
+        // Absolute expiry, not the relative HTTL: the two servers are read at
+        // different instants (see valkey_saves_volatile_hash_ferro_loads...).
+        p.text(&["HPEXPIRETIME", "hvol", "FIELDS", "2", "f0", "fdead"]),
         p.text(&["HLEN", "hvol"]),
         p.text(&["HEXISTS", "hvol", "fdead"]),
     )
@@ -385,7 +387,7 @@ fn ferro_saves_volatile_hash_valkey_loads_and_digests_match() {
     let (dv, tv, lv, ev) = volatile_digests(&v);
     eprintln!("digest ferro {df:?} valkey {dv:?}; httl {tf:?} vs {tv:?}; hlen {lf:?} vs {lv:?}");
     assert_eq!(df, dv, "DEBUG DIGEST");
-    assert_eq!(tf, tv, "HTTL");
+    assert_eq!(tf, tv, "HPEXPIRETIME");
     assert_eq!(lf, lv, "HLEN");
     assert_eq!(ef, ev, "HEXISTS fdead");
     assert!(
@@ -417,19 +419,23 @@ fn valkey_saves_volatile_hash_ferro_loads_and_digests_match() {
     let (nv, dv, tv, lv) = (
         v.text(&["DBSIZE"]),
         v.text(&["DEBUG", "DIGEST"]),
-        v.text(&["HTTL", "hvol", "FIELDS", "2", "f0", "fdead"]),
+        // HPEXPIRETIME, not HTTL: HTTL is relative and is read at different
+        // instants on the two servers, so it can differ by one unit across a
+        // boundary (ci 3ab62c6: 1794851547837 vs ...836). The absolute expiry
+        // comes from the same RDB and must match exactly.
+        v.text(&["HPEXPIRETIME", "hvol", "FIELDS", "2", "f0", "fdead"]),
         v.text(&["HLEN", "hvol"]),
     );
     let (nf, df, tf, lf) = (
         f.text(&["DBSIZE"]),
         f.text(&["DEBUG", "DIGEST"]),
-        f.text(&["HTTL", "hvol", "FIELDS", "2", "f0", "fdead"]),
+        f.text(&["HPEXPIRETIME", "hvol", "FIELDS", "2", "f0", "fdead"]),
         f.text(&["HLEN", "hvol"]),
     );
-    eprintln!("digest valkey {dv:?} ferro {df:?}; httl {tv:?} vs {tf:?}");
+    eprintln!("digest valkey {dv:?} ferro {df:?}; hpexpiretime {tv:?} vs {tf:?}");
     assert_eq!(nv, nf, "DBSIZE");
     assert_eq!(dv, df, "DEBUG DIGEST");
-    assert_eq!(tv, tf, "HTTL");
+    assert_eq!(tv, tf, "HPEXPIRETIME");
     assert_eq!(lv, lf, "HLEN");
 }
 
