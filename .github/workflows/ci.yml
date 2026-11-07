@@ -120,6 +120,9 @@ jobs:
         # excludes the oracle; the tree gate above pins it).
         run: cargo nextest run --workspace --release
       - name: Oracle tests (not a default member; run explicitly)
+        # The C-oracle tests are cfg(not(windows)): on Windows nextest finds no
+        # tests and fails with "no tests to run" (run 42374377106).
+        if: matrix.os == 'ubuntu-latest'
         run: cargo nextest run -p encodings-oracle --release
       - name: Workspace tests (snapshot-thread)
         # Shared runners deschedule threads: the stall tests' tight wall-clock bound
