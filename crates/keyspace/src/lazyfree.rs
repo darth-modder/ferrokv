@@ -1265,6 +1265,10 @@ mod tests {
         entries_hook.expect("entries hook")(unsafe {
             view::EntriesFree::new(vec![ptr], free_u64, entries_charge)
         });
+        assert!(
+            is_shut_down(),
+            "the inline entries free must not respawn the worker"
+        );
         assert_eq!(FREED.load(Ordering::Relaxed), 1, "entries freed inline");
 
         // SAFETY: a fresh table, released once inline.
@@ -1276,6 +1280,10 @@ mod tests {
         table_hook.expect("table hook")(unsafe {
             view::TableFree::new(table, encodings::hashtable::hashtable_release, table_charge)
         });
+        assert!(
+            is_shut_down(),
+            "the inline table free must not respawn the worker"
+        );
         assert_eq!(
             run.load(Ordering::Relaxed),
             0,
