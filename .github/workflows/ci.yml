@@ -38,6 +38,11 @@ jobs:
         with:
           toolchain: "1.99.0"
           components: clippy
+      # Record the libc the class-D sscanf parity check is about to run against
+      # (glibc versions disagree on dangling-exponent acceptance).
+      - name: libc fingerprint (ubuntu only)
+        if: matrix.os == 'ubuntu-latest'
+        run: ldd --version | head -1
       - uses: taiki-e/install-action@nextest
       # The keyspace RDB tests (default_view_tests, writer_view_tests) shell out to
       # valkey-check-rdb / valkey-server from the pinned Valkey 9.1.2 reference tree at
