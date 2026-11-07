@@ -6,6 +6,7 @@
 1	clippy.toml	{ path = "encodings::hashtable::chain_mut", reason = "FUNNEL (ADR-0010 (c) step 1a H1): mint a ChainMut only from a funnelled TableMut; forging one from a bare pointer bypasses the funnel" },
 1	clippy.toml	{ path = "encodings::hashtable::hashtable_add", reason = "FUNNEL (ADR-0010 (c) step 1a M4): bare-ht insert is for unattached tables only (conversions/loaders building a fresh table, view == 0); attached-table writes go through TableMut probes" },
 1	clippy.toml	{ path = "encodings::hashtable::hashtable_add_or_find", reason = "FUNNEL (ADR-0010 (c) step 1a M4): like hashtable_add, unattached tables only; attached-table writes go through TableMut probes" },
+1	clippy.toml	{ path = "encodings::hashtable::view::Charge::__for_job_test", reason = "TEST ONLY (ADR-0010 (c) step 1d R1): standalone Charge for the direct bio-job test; production charges ride on real clone items" },
 1	crates/encodings-oracle/tests/entry_oracle.rs	#![allow(clippy::disallowed_methods)]
 1	crates/encodings-oracle/tests/entry_oracle.rs	// no keyspace write handle, so it mints through the `__mint_unchecked` seam
 1	crates/encodings-oracle/tests/entry_oracle.rs	unsafe { rh::EntryMut::__mint_unchecked(e as *mut c_void) }
@@ -87,18 +88,22 @@
 1	crates/encodings/src/hashtable.rs	unsafe { hashtable_add_or_find(ht, entry, None) }
 1	crates/encodings/src/hashtable_view.rs	#[allow(clippy::disallowed_methods)]
 1	crates/encodings/src/hashtable_view.rs	// and mints witnesses through the `__mint` seams — the sanctioned test/oracle
+1	crates/encodings/src/hashtable_view.rs	ChainMut::raw_untouched(ht, table, head, root, 0)
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(1)));
+1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(600_000 + i)));
 3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(i)));
-17	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(v)));
+21	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(v)));
 3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht1, mk(v)));
 2	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(100 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(1000 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(v)));
-22	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
+1	crates/encodings/src/hashtable_view.rs	let _c = ChainMut::raw(ht, table, head, root, 0);
+45	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht1);
-1	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht2);
+2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht2);
 1	crates/encodings/src/hashtable_view.rs	let r = super::super::hashtable_defrag_tables(ht, mover);
 7	crates/encodings/src/hashtable_view.rs	let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
+1	crates/encodings/src/hashtable_view.rs	tm: TableMut::__mint(ht2),
 1	crates/encodings/tests/ui/gated_seam.rs	// ERROR: no such function downstream — the `__from_raw` gate holds.
 1	crates/encodings/tests/ui/gated_seam.rs	// ERROR: no such function downstream — the `__mint_unchecked` gate holds.
 1	crates/encodings/tests/ui/gated_seam.rs	// ERROR: no such function downstream — the `__mint` gate holds.
@@ -115,6 +120,8 @@
 3	crates/keyspace/src/hash.rs	if !ht::hashtable_add(self.table, entry as *mut c_void) {
 5	crates/keyspace/src/hash.rs	if !ht::hashtable_add(table, entry as *mut c_void) {
 1	crates/keyspace/src/hash.rs	unsafe { ht::TableMut::mint(self.ht(), &mut self.w) }
+2	crates/keyspace/src/lazyfree.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d R1 test-only Charge constructor
+1	crates/keyspace/src/lazyfree.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d test-only Charge constructor
 10	crates/keyspace/src/set.rs	#[allow(clippy::disallowed_methods)]
 1	crates/keyspace/src/set.rs	/// `TableMut::mint(ht, &mut ())` witness around the funnel.
 1	crates/keyspace/src/set.rs	/// a handle minted from it is live. Sanctioned `TableMut::mint` site

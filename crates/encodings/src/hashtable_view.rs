@@ -1,9 +1,12 @@
-//! Whole-chain clone view (ADR-0010 (c) step 1b).
+//! Whole-chain clone view (ADR-0010 (c) step 1c).
 //!
 //! The registry, the marker byte, attach, touch, the whole-chain pump,
-//! retire, seal, abort, the item format and the thread-local resize-policy
-//! holds. No partials (1c), no adopt or reclaim (1d), no steal (1e): a huge
-//! entry is copied whole, which is correct but slow (G10 unmet until 1c).
+//! partials, retire, seal, abort, the item format and the thread-local
+//! resize-policy holds. An entry >= 64 KiB travels as a partial in pieces of
+//! at most 256 KiB per copy step; the pump keeps stepping until its deadline,
+//! so no single copy step blocks longer than the budget (G10, M4).
+//! Adopt/reclaim (1d) and steal (1e) are not here: a Replace or Delete target
+//! at or after the partial cursor is copied, not stolen.
 //!
 //! Only the executor thread drives these tables, so the registry is
 //! thread-local. The cold path (`MARKED`) is a process-wide map consulted
@@ -13,7 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, OnceLock,
     atomic::{AtomicUsize, Ordering},
 };
 use std::thread::ThreadId;
@@ -21,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use alloc_acct::Category;
 
-use super::{Bucket, Hashtable, HashtableType, num_buckets};
+use super::{Bucket, ChainMut, Hashtable, HashtableType, num_buckets};
 use crate::entry::{self, Entry};
 
 // ---------------------------------------------------------------------------------------
@@ -96,8 +99,38 @@ impl Charge {
         }
     }
 
+    /// Build a standalone `Charge` for a direct bio-job test (step 1d R1).
+    ///
+    /// # Safety
+    ///
+    /// The returned `Charge` may only be placed in a bio job whose pointers
+    /// (or table) the caller exclusively owns and which is safe to free with
+    /// that job's free function: the bio worker frees them. In particular, do
+    /// not use it to build an `EntriesFree` / `TableFree` payload with
+    /// pointers the caller does not own.
+    ///
+    /// Production code is banned from it by `clippy.toml`; only the keyspace
+    /// lazyfree worker tests use it.
+    #[doc(hidden)]
+    pub unsafe fn __for_job_test(bytes: usize, run: &Arc<AtomicUsize>) -> Charge {
+        Charge::new(bytes, run)
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Step 1d: hand back `bytes` of this charge as their allocation is freed
+    /// (saturating, so a missing vtable counter can never underflow). The
+    /// remainder is still discharged by `Drop`.
+    pub(crate) fn shrink(&mut self, bytes: usize) {
+        let take = bytes.min(self.bytes);
+        if take == 0 {
+            return;
+        }
+        self.bytes -= take;
+        alloc_acct::discharge(Category::SnapshotBuffer, take);
+        self.run.fetch_sub(take, Ordering::Relaxed);
     }
 }
 
@@ -106,6 +139,302 @@ impl Drop for Charge {
         alloc_acct::discharge(Category::SnapshotBuffer, self.bytes);
         self.run.fetch_sub(self.bytes, Ordering::Relaxed);
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Bio free handoff (step 1d, H3)
+// ---------------------------------------------------------------------------------------
+//
+// Frees leave the executor: a reclaimed entry (or batch of small entries) and
+// the remaining table at seal/abort are handed to the bio thread. This crate
+// cannot name `keyspace::lazyfree`, so keyspace installs the two submit hooks
+// at startup. The hooks are PROCESS-GLOBAL (atomic fn pointers, M2): every
+// owner thread that adopts routes its frees through them, even a thread that
+// never ran `ensure_started` itself. A thread-local hook would silently free
+// entry bytes or a table inline on the executor (H3/G10).
+
+/// A batch of detached entries whose destructor must run off the executor.
+/// The pointers are exclusively owned: the reclaim walk unlinked them and
+/// nothing can reach them again (§2.4 H3).
+///
+/// L1: no `unsafe impl Send`. The only cross-thread carrier is keyspace's
+/// `Job`, which already has the sole `unsafe impl Send` (I4); moving this
+/// value into a `Job` on the same thread does not require `Self: Send`.
+pub struct EntriesFree {
+    // L-c: fields are private. Keyspace moves them through `into_parts` and
+    // the test constructor `new`, so safe code cannot assemble a payload
+    // around a forged `Charge` (the only unsafe part is the ownership
+    // contract, documented on both methods).
+    ptrs: Vec<*mut c_void>,
+    free: fn(*mut c_void),
+    charge: Charge,
+}
+
+impl EntriesFree {
+    /// Build a bio payload from exclusively owned pointers.
+    ///
+    /// # Safety
+    /// Every pointer in `ptrs` is exclusively owned by the returned job and
+    /// may be freed exactly once with `free`; nothing else can reach them.
+    pub unsafe fn new(ptrs: Vec<*mut c_void>, free: fn(*mut c_void), charge: Charge) -> Self {
+        EntriesFree { ptrs, free, charge }
+    }
+
+    /// Split the payload into its exclusive parts for the keyspace job.
+    ///
+    /// # Safety
+    /// The caller takes exclusive ownership of `ptrs` and must free each
+    /// exactly once with the returned destructor.
+    pub unsafe fn into_parts(self) -> (Vec<*mut c_void>, fn(*mut c_void), Charge) {
+        let EntriesFree { ptrs, free, charge } = self;
+        (ptrs, free, charge)
+    }
+
+    /// Free the payload on the calling thread (the post-shutdown L-e path).
+    ///
+    /// # Safety
+    /// Same exclusive-ownership contract as the payload itself: no other
+    /// thread will free these pointers.
+    pub unsafe fn free_inline(self) {
+        // SAFETY: by the contract.
+        unsafe { free_entries_inline(self) };
+    }
+}
+
+/// A wholly drained (or aborted) pinned table plus its remaining pin charge,
+/// handed to bio for the final release.
+///
+/// L1: no `unsafe impl Send`, same reason as [`EntriesFree`]; the table is
+/// exclusively owned by the pinned clone that handed it over (§5.1).
+pub struct TableFree {
+    table: *mut Hashtable,
+    free: unsafe fn(*mut Hashtable),
+    charge: Charge,
+}
+
+impl TableFree {
+    /// Build a table bio payload from an exclusively owned, unmarked table.
+    ///
+    /// # Safety
+    /// `table` is unmarked, exclusively owned by the returned job, and may be
+    /// freed exactly once with `free`.
+    pub unsafe fn new(
+        table: *mut Hashtable,
+        free: unsafe fn(*mut Hashtable),
+        charge: Charge,
+    ) -> Self {
+        TableFree {
+            table,
+            free,
+            charge,
+        }
+    }
+
+    /// Split the payload into its exclusive parts for the keyspace job.
+    ///
+    /// # Safety
+    /// The caller becomes the sole owner of the table and must free it once.
+    pub unsafe fn into_parts(self) -> (*mut Hashtable, unsafe fn(*mut Hashtable), Charge) {
+        let TableFree {
+            table,
+            free,
+            charge,
+        } = self;
+        (table, free, charge)
+    }
+
+    /// Free the payload on the calling thread (the post-shutdown L-e path).
+    ///
+    /// # Safety
+    /// Same exclusive-ownership contract as the payload itself: no other
+    /// thread will free this table.
+    pub unsafe fn free_inline(self) {
+        // SAFETY: by the contract.
+        unsafe { free_table_inline(self) };
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BioHooks {
+    pub entries: Option<fn(EntriesFree)>,
+    pub table: Option<fn(TableFree)>,
+}
+
+/// Process-global submit hooks (M2), set once by
+/// `lazyfree::ensure_started` (through `install_view_bio_hooks`). They are
+/// process-global, not thread-local: every owner thread that adopts routes its
+/// frees through them, even a thread that never ran `ensure_started` itself. A
+/// thread-local hook would silently free entry bytes or a table inline on the
+/// executor (H3/G10). `OnceLock` keeps function-pointer provenance (an
+/// `AtomicUsize` cast is UB under strict provenance/Miri).
+static BIO_HOOKS: OnceLock<BioHooks> = OnceLock::new();
+
+/// A second, different `set_bio_free_hooks` install was attempted. The first
+/// install wins (the hooks are process-global and must not be swapped under
+/// live users), but the caller must see the wiring bug instead of silently
+/// shadowing the first set. Returned in release builds too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BioHooksConflict {
+    /// The hooks that won (the first install).
+    pub installed: BioHooksInstalled,
+    /// The hooks the second caller tried to install.
+    pub attempted: BioHooksInstalled,
+}
+
+/// Install the process-global bio submit hooks. Keyspace calls this at
+/// startup (via `ensure_started`); production installs exactly once per
+/// process and caches the result, because function pointers have no
+/// guaranteed unique identity. Tests override it per thread (see
+/// `TEST_BIO_OVERRIDE`).
+///
+/// Returns `Ok(())` when this call installed the hooks. Returns
+/// `Err(BioHooksConflict)` when any set was already installed: the first set
+/// stays in force, and the caller must treat the error as a wiring bug (in
+/// release as well as debug). `None, None` is a no-op and returns `Ok(())`.
+///
+/// # Safety
+/// The hooks must only submit payloads whose pointers/tables the job
+/// exclusively owns, and must route them to a freer that may run
+/// concurrently with the executor (the bio thread). A wrong hook is a
+/// cross-thread double free or use-after-free.
+pub unsafe fn set_bio_free_hooks(
+    entries: Option<fn(EntriesFree)>,
+    table: Option<fn(TableFree)>,
+) -> Result<(), BioHooksConflict> {
+    // `None, None` is "no install", not a hook set that would shadow the
+    // never-started inline fallback. Otherwise the first real install wins.
+    if entries.is_none() && table.is_none() {
+        return Ok(());
+    }
+    let wanted = BioHooks { entries, table };
+    if let Err(rejected) = BIO_HOOKS.set(wanted) {
+        // `OnceLock::set` returns the REJECTED value, not the winner. Read the
+        // winner explicitly. Any second real install is an error: function
+        // pointers have no guaranteed unique identity (`fn_addr_eq` included),
+        // so keyspace installs once per process and caches the result rather
+        // than re-comparing the hooks on every submit.
+        let installed = BIO_HOOKS.get().copied().unwrap_or(rejected);
+        return Err(BioHooksConflict {
+            installed: (installed.entries, installed.table),
+            attempted: (entries, table),
+        });
+    }
+    Ok(())
+}
+
+// Test-only per-thread override, so the in-crate tests stay isolated from
+// each other while production uses the process-global hooks. `None` means
+// "fall through to the process-global hooks"; `Some(BioHooks { entries:
+// None, table: None })` forces the inline fallback (the default on a test
+// thread, so an unrelated test's global install cannot capture its jobs).
+#[cfg(test)]
+thread_local! {
+    static TEST_BIO_OVERRIDE: Cell<Option<BioHooks>> = const {
+        Cell::new(Some(BioHooks { entries: None, table: None }))
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_bio_hooks(entries: Option<fn(EntriesFree)>, table: Option<fn(TableFree)>) {
+    TEST_BIO_OVERRIDE.with(|h| h.set(Some(BioHooks { entries, table })));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_test_bio_override() {
+    TEST_BIO_OVERRIDE.with(|h| h.set(None));
+}
+
+fn submit_entries(job: EntriesFree) {
+    #[cfg(test)]
+    if let Ok(Some(hooks)) = TEST_BIO_OVERRIDE.try_with(|c| c.get()) {
+        return match hooks.entries {
+            Some(f) => f(job),
+            // SAFETY: the job exclusively owns its pointers.
+            None => unsafe { free_entries_inline(job) },
+        };
+    }
+    match BIO_HOOKS.get().and_then(|h| h.entries) {
+        Some(f) => f(job),
+        None => {
+            // No entries hook: either nothing was ever installed (unit tests,
+            // embedded use) or an embedder installed a half-set. In keyspace
+            // the post-shutdown case never reaches here: its installed hook
+            // frees inline itself (1d-ii L-e), and it always installs both
+            // arms. So the assert only flags a genuinely half-installed set.
+            debug_assert!(
+                BIO_HOOKS.get().is_none(),
+                "inline entries free: no entries hook (never-started or half-installed hook set)"
+            );
+            // SAFETY: the job exclusively owns its pointers (constructor contract).
+            unsafe { free_entries_inline(job) };
+        }
+    }
+}
+
+fn submit_table(job: TableFree) {
+    #[cfg(test)]
+    if let Ok(Some(hooks)) = TEST_BIO_OVERRIDE.try_with(|c| c.get()) {
+        return match hooks.table {
+            Some(f) => f(job),
+            // SAFETY: the job exclusively owns its table.
+            None => unsafe { free_table_inline(job) },
+        };
+    }
+    match BIO_HOOKS.get().and_then(|h| h.table) {
+        Some(f) => f(job),
+        None => {
+            // As in `submit_entries`: keyspace's hook handles the post-shutdown
+            // case inline (L-e); this is the never-installed/half-set fallback.
+            debug_assert!(
+                BIO_HOOKS.get().is_none(),
+                "inline table free: no table hook (never-started or half-installed hook set)"
+            );
+            // SAFETY: the job exclusively owns the table (constructor contract).
+            unsafe { free_table_inline(job) };
+        }
+    }
+}
+
+/// A job collected under the registry borrow and submitted after it is
+/// dropped (the μ6/borrow rule).
+pub(crate) enum BioJob {
+    Entries(EntriesFree),
+    Table(TableFree),
+}
+
+fn submit_job(job: BioJob) {
+    match job {
+        BioJob::Entries(j) => submit_entries(j),
+        BioJob::Table(j) => submit_table(j),
+    }
+}
+
+/// Inline fallback (no bio hook, or a TLS teardown after shutdown).
+///
+/// # Safety
+/// `job` exclusively owns the entries.
+pub(crate) unsafe fn free_entries_inline(job: EntriesFree) {
+    let EntriesFree { ptrs, free, charge } = job;
+    // SAFETY: each pointer was unlinked from a live table and is owned here.
+    for p in ptrs {
+        free(p);
+    }
+    drop(charge);
+}
+
+/// Inline fallback for a pinned table remainder.
+///
+/// # Safety
+/// `job` exclusively owns the table.
+pub(crate) unsafe fn free_table_inline(job: TableFree) {
+    let TableFree {
+        table,
+        free,
+        charge,
+    } = job;
+    // SAFETY: the table is exclusively owned here and already unmarked.
+    unsafe { free(table) };
+    drop(charge);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -119,6 +448,18 @@ pub(crate) const PENDING_ITEM_MAX: usize = 64 * 1024;
 
 /// Inbox size at which the pump stops copying the head clone (CLONE_AHEAD).
 const CLONE_AHEAD: usize = 1024 * 1024;
+
+/// Entries with an item length at or above this start a partial (§2.4): they
+/// are copied in pieces instead of whole, so no single step blocks longer
+/// than the budget (G10).
+pub(crate) const PARTIAL_MIN_LEN: usize = 64 * 1024;
+
+/// Max bytes copied from one entry per copy step (§2.4, §6.3 liveness). A
+/// 16 MB field therefore advances at most this far per copy step; the pump
+/// keeps taking steps until its deadline (M4), so it may advance a partial
+/// by more than this per pump. Miri uses 16 KiB (C2) so the 64-72 KiB Miri
+/// values span several steps and reach `Advanced` and an off > 0 resume.
+pub(crate) const PARTIAL_STEP_MAX: usize = if cfg!(miri) { 16 * 1024 } else { 256 * 1024 };
 
 /// The frozen record head, captured at attach.
 #[derive(Clone, Copy, Debug)]
@@ -282,6 +623,11 @@ impl AttachBlock {
         match &self.bits {
             None => false,
             Some(bits) => {
+                // MEDIUM-2 test probe: counts single-slot bit tests so the
+                // scan test can prove word-skipping (zero probes over
+                // all-ones words) without timing. Test-only.
+                #[cfg(test)]
+                tests::test_bit_probe();
                 let i = idx - self.start;
                 bits[i / 64] & (1 << (i % 64)) != 0
             }
@@ -314,6 +660,27 @@ impl AttachBlock {
     }
 }
 
+/// Unset slots in `[start, n)` (M3/ADR §2.4): `span` minus the popcount of
+/// the bitmap words, O((n - start)/64). The bitmap is `start`-indexed (bit 0
+/// is slot `start`), so only the final partial word needs a tail mask; a
+/// missing bitmap means nothing was captured, i.e. every slot is unset.
+fn unset_slots(blk: &AttachBlock) -> usize {
+    let span = blk.n - blk.start;
+    match &blk.bits {
+        None => span,
+        Some(bits) => {
+            debug_assert_eq!(bits.len(), span.div_ceil(64));
+            let full = span / 64;
+            let rem = span % 64;
+            let mut set: usize = bits[..full].iter().map(|w| w.count_ones() as usize).sum();
+            if rem != 0 {
+                set += (bits[full] & ((1u64 << rem) - 1)).count_ones() as usize;
+            }
+            span - set
+        }
+    }
+}
+
 /// One open clone (executor-owned, `!Send` by the raw table pointer).
 pub(crate) struct CloneState {
     run: RunId,
@@ -321,6 +688,10 @@ pub(crate) struct CloneState {
     blocks: [Option<AttachBlock>; 2],
     /// Next copy slot: (block position, root index).
     cursor: (usize, usize),
+    /// At most one open partial per clone (N1, §2.4): only the copy cursor
+    /// creates one, and the next copy step on this clone always advances it
+    /// first, so a second one cannot arise.
+    partial: Option<Partial>,
     pending: Vec<u8>,
     pending_n: u32,
     pending_c: Option<Charge>,
@@ -330,18 +701,69 @@ pub(crate) struct CloneState {
     /// Every capture and every retire decrements it, so the seal check is
     /// O(1) and every pump step stays inside its deadline.
     remaining: usize,
+    /// Step 1d: the table was adopted (its keyspace owner unlinked it) and
+    /// the reclaim walk owns it until seal/abort. No command can reach it.
+    pinned: bool,
+    /// Step 1d reclaim cursor: `(table, root)`, or `(2, 0)` once every root
+    /// of both live blocks has been drained (§2.4).
+    reclaim: Option<(usize, usize)>,
+    /// Step 1d pin: charged table bytes; shrinks per freed entry/child and
+    /// the remainder is discharged by the final release or bio table job.
+    pin: Option<Charge>,
+    /// Step 1e carry: no steal exists yet, so adopt asserts it stays 0.
+    steals_out: u32,
     /// Structural `!Send` pin (ADR §3.1(5), L4): the raw table pointer above
     /// is already `!Send`, but this marker keeps the state non-`Send` even if
     /// the fields are ever reorganised. The executor thread owns every clone.
     _no_send: std::marker::PhantomData<*const ()>,
 }
 
+// L11: one open clone is executor-owned and must never cross threads. The
+// raw table pointer is already `!Send`; this const assertion pins the
+// property even if the fields are ever reorganised.
+// Hand-rolled (no crate: the PC builds offline): if `CloneState` were `Send`,
+// both impls below would apply and the path `<CloneState as NotSend<_>>`
+// would be ambiguous, which fails to compile.
+const _: () = {
+    trait NotSend<A> {
+        fn item() {}
+    }
+    impl<T: ?Sized> NotSend<()> for T {}
+    struct IfSend;
+    impl<T: ?Sized + Send> NotSend<IfSend> for T {}
+    let _ = <CloneState as NotSend<_>>::item;
+};
+
+/// A half-copied entry (§2.4). Entries in walk order before
+/// `(depth, pos)` are already items; `buf[..off]` holds the copied prefix of
+/// the current entry. `buf` is preallocated to `snapshot_item_len`, charged
+/// through `Charge`, and private: only `touch` and `copy_step` read it, and
+/// only on this clone (N1), so no other path can observe a torn entry.
+pub(crate) struct Partial {
+    /// Attach slot: (block position, root index).
+    slot: (usize, usize),
+    /// Walk coordinates of the entry: bucket depth in the child chain and
+    /// position inside the bucket. Walk order is depth-major, ascending
+    /// positions — the same order the copy cursor walks.
+    depth: usize,
+    pos: usize,
+    /// Bytes already in `buf`.
+    off: usize,
+    buf: Vec<u8>,
+    _c: Charge,
+}
+
 impl CloneState {
-    /// Seal predicate (§2.3, 1b subset): O(1) via the `remaining` budget (M5).
-    /// Every non-retired attach slot is captured exactly when it reaches 0.
-    /// No partials and no steals exist in 1b.
+    /// Seal predicate (§2.3): O(1) via the `remaining` budget (M5). Every
+    /// non-retired attach slot is captured exactly when it reaches 0, and no
+    /// partial is open. `remaining` never reaches 0 while a partial is open:
+    /// the partial's slot is still uncaptured, so it still counts.
     fn is_complete(&self) -> bool {
-        self.remaining == 0
+        // A pinned clone is complete only when the reclaim walk has drained
+        // every root (post-attach roots included); `remaining` alone only
+        // covers the attach slots (§2.4 step 7).
+        let reclaimed = !self.pinned || self.reclaim == Some((2, 0));
+        self.remaining == 0 && self.partial.is_none() && reclaimed
     }
 
     /// Debug-only O(buckets) recount of the seal predicate (M5 cross-check).
@@ -369,10 +791,22 @@ impl CloneState {
         n
     }
 
+    /// M5: charge the buffer's CAPACITY, not its length. The pin charge
+    /// saturates separately; the final drop discharges whatever remains.
     fn recharge_pending(&mut self) {
         self.pending_c = None;
-        if !self.pending.is_empty() {
-            self.pending_c = Some(Charge::new(self.pending.len(), &self.clone_bytes));
+        if self.pending.capacity() != 0 {
+            self.pending_c = Some(Charge::new(self.pending.capacity(), &self.clone_bytes));
+        }
+    }
+
+    /// Grow `pending` by `want`, recharging only when the capacity changes
+    /// (amortised, so the hot path does not pay an atomic per entry).
+    fn reserve_pending(&mut self, want: usize) {
+        let cap0 = self.pending.capacity();
+        self.pending.reserve(want);
+        if self.pending.capacity() != cap0 {
+            self.recharge_pending();
         }
     }
 
@@ -398,8 +832,14 @@ impl CloneState {
         debug_assert!(!self.pending.is_empty());
         let data = std::mem::take(&mut self.pending);
         let n = std::mem::replace(&mut self.pending_n, 0);
-        self.pending_c = None;
-        let charge = Charge::new(data.len(), &self.clone_bytes);
+        // M5: the item keeps the buffer's capacity charge (the pending charge
+        // was already the capacity). `pending_c` is `None` only when nothing
+        // was ever charged (an empty `pending`); every writer goes through
+        // `reserve_pending`, so a grown buffer always carries a fresh charge.
+        let charge = self
+            .pending_c
+            .take()
+            .unwrap_or_else(|| Charge::new(data.capacity(), &self.clone_bytes));
         self.inbox.push(Item::Bytes {
             data,
             n,
@@ -408,12 +848,33 @@ impl CloneState {
     }
 }
 
-/// Drop (N9, 1b subset): an unsealed clone aborts its inbox. Pinned tables do
-/// not exist in 1b (adopt is step 1d); the pin-free branch lands there.
+/// Drop (N9): an unsealed clone aborts its inbox. A pinned table (step 1d) is
+/// unmarked and its remainder handed to bio with the remaining pin `Charge`
+/// (§2.4, §5.1). Never touches a keyed table: on a TLS teardown that table may
+/// already be gone (the orphan path in `hashtable_release`).
 impl Drop for CloneState {
     fn drop(&mut self) {
         if !self.inbox.is_sealed() {
             self.inbox.abort();
+        }
+        if let Some(charge) = self.pin.take() {
+            let table = self.table;
+            // SAFETY: the pinned table is exclusively owned by this clone and
+            // is still live until the handoff runs.
+            unsafe {
+                (*table).view_unmark();
+            }
+            // L-5: never panic in Drop on a poisoned lock (Registry::drop
+            // already uses `unwrap_or_else`).
+            MARKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(table as usize));
+            submit_table(TableFree {
+                table,
+                free: super::hashtable_release,
+                charge,
+            });
         }
     }
 }
@@ -461,20 +922,19 @@ impl Drop for Registry {
             return;
         }
         let mut runs: Vec<RunId> = Vec::new();
-        if let Ok(mut marked) = MARKED.lock() {
+        // L6/L7: move the states out first. Dropping them (which aborts the
+        // inbox and hands a pinned table's remainder to bio/inline free) runs
+        // after both locks are released.
+        let mut states: Vec<CloneState> = Vec::with_capacity(self.by_table.len());
+        {
+            let mut marked = MARKED.lock().unwrap_or_else(|e| e.into_inner());
             for (table, st) in self.by_table.drain() {
                 if !runs.contains(&st.run) {
                     runs.push(st.run);
                 }
                 marked.remove(&table);
                 st.inbox.abort();
-            }
-        } else {
-            for (_, st) in self.by_table.drain() {
-                if !runs.contains(&st.run) {
-                    runs.push(st.run);
-                }
-                st.inbox.abort();
+                states.push(st);
             }
         }
         if !runs.is_empty()
@@ -484,6 +944,7 @@ impl Drop for Registry {
                 map.remove(&run.0);
             }
         }
+        drop(states);
     }
 }
 
@@ -568,20 +1029,7 @@ pub(crate) fn policy_release() {
 // Item format (§2.6)
 // ---------------------------------------------------------------------------------------
 
-/// LEB128 length prefix.
-fn put_varint(mut v: usize, out: &mut Vec<u8>) {
-    loop {
-        let b = (v & 0x7f) as u8;
-        v >>= 7;
-        if v == 0 {
-            out.push(b);
-            return;
-        }
-        out.push(b | 0x80);
-    }
-}
-
-/// Byte length of `put_varint(v)`.
+/// Byte length of `put_varint_into(v, ..)`.
 fn varint_len(mut v: usize) -> usize {
     let mut n = 1;
     while v >= 0x80 {
@@ -713,10 +1161,12 @@ impl SetItem {
         unsafe {
             let s = e as *const u8;
             let len = entry::sds_len(s);
-            let mut mlen = Vec::with_capacity(varint_len(len));
-            put_varint(len, &mut mlen);
+            // L8: the length prefix lives on the stack (no `Vec`
+            // allocation per entry on the copy path).
+            let mut mlen_buf = [0u8; 10];
+            let mlen_n = put_varint_into(len, &mut mlen_buf);
             let member = std::slice::from_raw_parts(s, len);
-            copy_range_of(&[&mlen, member], off, max, out);
+            copy_range_of(&[&mlen_buf[..mlen_n], member], off, max, out);
         }
     }
 }
@@ -744,9 +1194,22 @@ impl U64Item {
 // ---------------------------------------------------------------------------------------
 
 /// Capture the attach geometry and open a clone. Asserts `view == 0`.
+///
+/// # Safety
+/// `ht` is a live table owned by the calling executor. It stays live and
+/// unreachable to commands until the clone is sealed or aborted.
 #[allow(dead_code)] // 1b driver: production callers land in step 2a.
-pub(crate) unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> Arc<CloneInbox> {
+pub unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> Arc<CloneInbox> {
     unsafe {
+        // L-e/L-1: in non-test builds an adopt must never meet a missing hook
+        // (the server calls `ensure_started` before any command). Encodings'
+        // own unit tests intentionally run without the process-global hooks
+        // (they use the per-thread override), so the check is production-only.
+        #[cfg(not(test))]
+        debug_assert!(
+            BIO_HOOKS.get().is_some(),
+            "view::attach before the bio hooks were installed"
+        );
         assert!(
             !(*ht).view_is_marked(),
             "view::attach on an attached table (double attach)"
@@ -795,12 +1258,17 @@ pub(crate) unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> 
                     table: ht,
                     blocks,
                     cursor: (0, 0),
+                    partial: None,
                     pending: Vec::new(),
                     pending_n: 0,
                     pending_c: None,
                     inbox: Arc::clone(&inbox),
                     clone_bytes,
                     remaining,
+                    pinned: false,
+                    reclaim: None,
+                    pin: None,
+                    steals_out: 0,
                     _no_send: std::marker::PhantomData,
                 },
             );
@@ -820,6 +1288,89 @@ pub(crate) unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> 
 }
 
 // ---------------------------------------------------------------------------------------
+// Bio-hook introspection (step 1d R1)
+// ---------------------------------------------------------------------------------------
+
+/// The process-global bio hooks installed by `lazyfree::ensure_started`
+/// (through `install_view_bio_hooks`), or `None` if none were installed.
+///
+/// Safe and read-only. Keyspace's test uses it to prove that `ensure_started`
+/// installed keyspace's own submit functions, so the hook → enqueue → worker
+/// chain is observable without any `oracle-seams` test seam. In an in-crate
+/// test build this reports the process-global hooks, not the per-thread test
+/// override.
+pub type BioHooksInstalled = (Option<fn(EntriesFree)>, Option<fn(TableFree)>);
+
+pub fn bio_hooks_installed() -> Option<BioHooksInstalled> {
+    BIO_HOOKS.get().map(|h| (h.entries, h.table))
+}
+
+// ---------------------------------------------------------------------------------------
+// Adopt (§2.4, 1d): the keyspace unlinked a marked table; the clone now owns it
+// ---------------------------------------------------------------------------------------
+
+/// Take ownership of a marked table on its owner thread: invalidate safe
+/// iterators, set `pinned`, seed the pin `Charge` from `snapshot_alloc_bytes`,
+/// and start the reclaim walk at root 0. O(1), no frees (borrow rule).
+///
+/// Returns false when the local registry no longer holds the clone (a TLS
+/// teardown race): the caller falls back to the orphan path and frees normally.
+pub(crate) unsafe fn adopt(ht: *mut Hashtable) -> bool {
+    unsafe {
+        // §3.1(4): a safe iterator at the unlink must be detached first.
+        super::invalidate_all_safe_iterators(ht);
+        let key = ht as usize;
+        VIEWS
+            .try_with(|r| {
+                let reg = &mut r.borrow_mut();
+                let Some(st) = reg.by_table.get_mut(&key) else {
+                    return false;
+                };
+                // L-4: a second release of an already-adopted clone would
+                // silently re-seed the pin and restart reclaim. That is a
+                // keyspace double-release bug this path must not hide.
+                debug_assert!(!st.pinned, "adopt on an already-pinned clone");
+                debug_assert_eq!(st.steals_out, 0, "adopt with live steals");
+                let bytes = (*ht)
+                    .view_snapshot_alloc_bytes()
+                    .map(|f| f(ht as *const Hashtable))
+                    .unwrap_or_else(|| super::hashtable_mem_usage(ht));
+                st.pin = Some(Charge::new(bytes, &st.clone_bytes));
+                st.pinned = true;
+                st.reclaim = Some((0, 0));
+                // L3 proptest coverage: this release really adopted (rather
+                // than freeing an already-sealed/aborted clone).
+                #[cfg(test)]
+                tests::test_cover_adopt();
+                true
+            })
+            .unwrap_or(false)
+    }
+}
+
+/// Step 1d reclaim chain mint (§2.4): never calls `touch` and asserts the
+/// clone is pinned (M4). Defined here so the walk is the only caller.
+impl<'t> ChainMut<'t> {
+    /// # Safety
+    /// `ht` is live, `table < 2`, and `root` is a live root of it; `st` is the
+    /// pinned clone that owns `ht`.
+    pub(crate) unsafe fn for_reclaim(
+        st: &CloneState,
+        ht: *mut Hashtable,
+        table: usize,
+        root: usize,
+    ) -> ChainMut<'t> {
+        assert!(st.pinned, "for_reclaim on an unpinned clone");
+        // SAFETY: by the contract; the head is a live root bucket.
+        unsafe {
+            debug_assert!(table < 2 && !(*ht).view_table_base(table).is_null());
+            let head = (*ht).view_table_base(table).add(root) as *mut Bucket;
+            ChainMut::raw_untouched(ht, table, head, root, 0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Touch (§2.4, 1b subset: whole-chain copy, no steal)
 // ---------------------------------------------------------------------------------------
 
@@ -827,11 +1378,23 @@ pub(crate) unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> 
 /// chain's attach pre-image into `pending`, then set the bit. Skips the
 /// detached `usize::MAX` sentinel, post-attach blocks, retired blocks,
 /// already-captured slots and slots below `start` (N19). Idempotent.
+///
+/// L12: hot-path wrapper — a single marked-bit test on the fast path, with
+/// the real work in the `#[inline(never)]` cold body below.
+#[inline]
 pub(crate) unsafe fn touch(ht: *mut Hashtable, table: usize, root: usize) {
     unsafe {
         if !(*ht).view_is_marked() {
             return;
         }
+        touch_cold(ht, table, root);
+    }
+}
+
+/// `touch` cold body: runs only on a marked table.
+#[inline(never)]
+unsafe fn touch_cold(ht: *mut Hashtable, table: usize, root: usize) {
+    unsafe {
         if table == usize::MAX || root == usize::MAX {
             return;
         }
@@ -842,10 +1405,19 @@ pub(crate) unsafe fn touch(ht: *mut Hashtable, table: usize, root: usize) {
         if base.is_null() {
             return;
         }
-        with_registry(|reg| {
+        // L5: `try_with`, never `with`, so a mint racing thread-local
+        // teardown returns instead of panicking (the registry is gone then;
+        // its `Drop` already aborted every inbox).
+        let _ = VIEWS.try_with(|r| {
+            let reg = &mut r.borrow_mut();
             let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
                 return;
             };
+            // M4: no command can reach a pinned table, so this is impossible.
+            if st.pinned {
+                debug_assert!(false, "touch on a pinned clone");
+                return;
+            }
             // Match by base pointer, never by table index: a table swap
             // (abort-shrink) can move a block between indices (M5). A
             // `(table, root)` pair is valid only until the next table swap,
@@ -865,61 +1437,211 @@ pub(crate) unsafe fn touch(ht: *mut Hashtable, table: usize, root: usize) {
             if st.blocks[blk_pos].as_ref().unwrap().bit(root) {
                 return;
             }
-            copy_slot(st, ht, blk_pos, root);
-            let run = st.clone_bytes.clone();
-            let newly = st.blocks[blk_pos]
-                .as_mut()
-                .unwrap()
-                .set_range(root, root + 1, &run);
-            st.remaining -= newly;
-            if st.pending.len() >= PENDING_ITEM_MAX {
-                st.flush_pending();
-            } else {
-                st.recharge_pending();
-            }
+            touch_slot(st, ht, blk_pos, root);
         });
     }
 }
 
-/// Copy every entry of slot `root` into `pending` (whole entries; 1b has no
-/// partials, so a huge entry is copied whole here).
-unsafe fn copy_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, root: usize) {
+/// Depth-major walk of one chain: `(depth, position, entry)`. The root
+/// bucket is depth 0; positions ascend within each bucket — the same order
+/// the copy cursor and the partial coordinates use. Read-only (`*const`).
+struct ChainWalk {
+    b: *const Bucket,
+    depth: usize,
+    pos: usize,
+}
+
+impl Iterator for ChainWalk {
+    type Item = (usize, usize, *mut c_void);
+    fn next(&mut self) -> Option<Self::Item> {
+        unsafe {
+            loop {
+                if self.b.is_null() {
+                    return None;
+                }
+                let npos = (*self.b).num_positions();
+                while self.pos < npos {
+                    let p = self.pos;
+                    self.pos += 1;
+                    if (*self.b).filled(p) {
+                        return Some((self.depth, p, (*self.b).entry(p)));
+                    }
+                }
+                self.b = (*self.b).child();
+                self.depth += 1;
+                self.pos = 0;
+            }
+        }
+    }
+}
+
+/// The live entry at `(depth, pos)` of slot `root` (`None` when the walk ends
+/// first). The chain is unchanged while its bit is 0 (I1), so a partial's
+/// coordinates always resolve.
+unsafe fn walk_to(
+    base: *const Bucket,
+    root: usize,
+    depth: usize,
+    pos: usize,
+) -> Option<*mut c_void> {
     unsafe {
-        let blk = st.blocks[blk_pos].as_ref().unwrap();
-        debug_assert!(!blk.retired && root >= blk.start && root < blk.n);
-        let table = if (*ht).view_table_base(0) == blk.base {
-            0
-        } else {
-            // D6/N9: under Miri the assert is compiled out so a guard-removed
-            // build reaches the freed read below (heap-use-after-free)
-            // instead of tripping here first; native debug builds keep the
-            // early stale-base assert.
-            #[cfg(not(miri))]
-            debug_assert!((*ht).view_table_base(1) == blk.base);
-            1
+        let walk = ChainWalk {
+            b: base.add(root),
+            depth: 0,
+            pos: 0,
+        };
+        for (d, p, e) in walk {
+            if (d, p) == (depth, pos) {
+                return Some(e);
+            }
+            if (d, p) > (depth, pos) {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+impl CloneState {
+    /// Open a partial on `slot` at `(depth, pos)` for an entry of `total`
+    /// item bytes: preallocate `buf` to the full length and charge it
+    /// through `Charge` (§2.4). At most one partial is ever open (N1).
+    fn open_partial(&mut self, slot: (usize, usize), depth: usize, pos: usize, total: usize) {
+        debug_assert!(self.partial.is_none());
+        let mut buf = Vec::new();
+        buf.reserve_exact(total);
+        // M5: charge the allocated capacity (reserve_exact may round up).
+        let c = Charge::new(buf.capacity(), &self.clone_bytes);
+        self.partial = Some(Partial {
+            slot,
+            depth,
+            pos,
+            off: 0,
+            buf,
+            _c: c,
+        });
+    }
+}
+
+/// Mark slot `(blk_pos, root)` captured: set its bit, fold it out of the
+/// `remaining` seal budget, and batch `pending` at `PENDING_ITEM_MAX` (M3).
+/// The cursor is the copy path's business and is advanced by the caller.
+fn capture_done(st: &mut CloneState, blk_pos: usize, root: usize) {
+    let run = st.clone_bytes.clone();
+    let newly = st.blocks[blk_pos]
+        .as_mut()
+        .unwrap()
+        .set_range(root, root + 1, &run);
+    st.remaining -= newly;
+    // The captured slot had no open partial (touch clears its own, the copy
+    // path only captures a fully walked slot), and an open partial's slot
+    // is still uncaptured — so `remaining` never reaches 0 here (§2.3).
+    debug_assert!(st.remaining > 0 || st.partial.is_none());
+    if st.pending.len() >= PENDING_ITEM_MAX {
+        st.flush_pending();
+    } else {
+        st.recharge_pending();
+    }
+}
+
+/// Capture slot `(blk_pos, root)` (§2.4, same-slot lemma step 4): copy every
+/// entry at or after the resume cursor into `pending`, completing the
+/// partial entry from `off` when the partial is on this slot. A partial on
+/// any other slot is neither read nor modified (N1, step 5). There is no
+/// steal in 1c: a Replace or Delete target at or after `from` is copied, not
+/// stolen (steal is 1e). Clears `partial` only when it is on this slot, then
+/// captures the slot.
+unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, root: usize) {
+    unsafe {
+        {
+            let blk = st.blocks[blk_pos].as_ref().unwrap();
+            debug_assert!(!blk.retired && root >= blk.start && root < blk.n);
+        }
+        let base = {
+            let blk = st.blocks[blk_pos].as_ref().unwrap();
+            if (*ht).view_table_base(0) == blk.base {
+                (*ht).view_table_base(0)
+            } else {
+                // D6/N9: under Miri the assert is compiled out so a
+                // guard-removed build reaches the freed read below
+                // (heap-use-after-free) instead of tripping here first;
+                // native debug builds keep the early stale-base assert.
+                // RED table: `red_block_reuse_aba` (report-fix1.md, LOW-4).
+                #[cfg(not(miri))]
+                debug_assert!((*ht).view_table_base(1) == blk.base);
+                (*ht).view_table_base(1)
+            }
         };
         let (item_len, copy_range) = (*ht).view_snapshot_fns();
         let item_len = item_len.unwrap();
         let copy_range = copy_range.unwrap();
         let wx = st.inbox.head.with_expiry;
-        let mut b: *const Bucket = (*ht).view_table_base(table).add(root);
-        while !b.is_null() {
-            let npos = (*b).num_positions();
-            for pos in 0..npos {
-                if (*b).filled(pos) {
-                    let e = (*b).entry(pos);
-                    // Single length call (H1): reserve, stream the borrowed
-                    // slices straight into `pending`, assert byte-exactness.
-                    let want = item_len(e, wx);
-                    st.pending.reserve(want);
-                    let before = st.pending.len();
-                    copy_range(e, wx, 0, usize::MAX, &mut st.pending);
-                    debug_assert_eq!(st.pending.len() - before, want);
-                    st.pending_n += 1;
+        // `from` is the partial cursor iff the partial is on this slot;
+        // otherwise the chain start (N1).
+        let from = st
+            .partial
+            .as_ref()
+            .filter(|p| p.slot == (blk_pos, root))
+            .map(|p| (p.depth, p.pos, p.off));
+        let mut resume = from;
+        let walk = ChainWalk {
+            b: base.add(root),
+            depth: 0,
+            pos: 0,
+        };
+        for (d, p, e) in walk {
+            if let Some((fd, fp, off)) = resume {
+                if (d, p) < (fd, fp) {
+                    continue;
                 }
+                // R3 coverage: this touch resumed the open partial.
+                #[cfg(test)]
+                tests::test_cover_touch_resume();
+                // Coordinates are stable while the bit is 0 (I1): the first
+                // entry at or after `from` IS the partial entry.
+                debug_assert_eq!((d, p), (fd, fp));
+                let part = st.partial.as_mut().unwrap();
+                let total = item_len(e, wx);
+                let before = part.buf.len();
+                copy_range(e, wx, off, usize::MAX, &mut part.buf);
+                part.off += part.buf.len() - before;
+                #[cfg(test)]
+                tests::test_touch_copy(part.buf.len() - before);
+                debug_assert_eq!(part.off, total, "touch completes the partial entry");
+                debug_assert_eq!(part.buf.len(), total);
+                // Push the completed partial as one whole item, exactly as
+                // `advance_partial` does: no second copy through `pending`,
+                // and its `Charge` moves with the buffer (R1, §2.6).
+                let part = st.partial.take().unwrap();
+                st.inbox.push(Item::Bytes {
+                    data: part.buf,
+                    n: 1,
+                    _c: part._c,
+                });
+                #[cfg(test)]
+                tests::test_touch_pending_at_completion(st.pending.len());
+                resume = None;
+                continue;
             }
-            b = (*b).child();
+            let want = item_len(e, wx);
+            st.reserve_pending(want);
+            let before = st.pending.len();
+            copy_range(e, wx, 0, usize::MAX, &mut st.pending);
+            #[cfg(test)]
+            tests::test_touch_copy(st.pending.len() - before);
+            debug_assert_eq!(st.pending.len() - before, want);
+            st.pending_n += 1;
         }
+        // `partial` is `None` here exactly when it was on this slot (N1).
+        // L3: O(1) hard check, not `debug_assert`: in release a skipped
+        // check would capture a slot whose partial is still open and the
+        // pump would later `expect`-panic or seal early.
+        assert!(
+            st.partial
+                .as_ref()
+                .is_none_or(|p| p.slot != (blk_pos, root))
+        );
+        capture_done(st, blk_pos, root);
     }
 }
 
@@ -934,14 +1656,18 @@ unsafe fn copy_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, roo
 #[allow(dead_code)] // 1b driver: production callers land in step 2a.
 pub(crate) fn pump(deadline: Instant) -> Duration {
     let t0 = Instant::now();
+    let mut jobs: Vec<BioJob> = Vec::new();
     with_registry(|reg| {
         let budget = deadline.saturating_duration_since(t0);
         let head_budget = budget / 2;
         let head_deadline = t0 + head_budget;
         if let Some(head_key) = reg.open.first().copied() {
             loop {
-                let done = match reg.by_table.get_mut(&head_key) {
-                    None => true,
+                let out = match reg.by_table.get_mut(&head_key) {
+                    None => break,
+                    // Step 3: a pinned head is reclaimed below, not copied
+                    // by the command-path cursor.
+                    Some(st) if st.pinned => break,
                     Some(st) => {
                         // Backpressure counts bytes about to be flushed too:
                         // `copy_step` batches below (M6), so queued alone
@@ -951,12 +1677,44 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
                         }
                         // SAFETY: head clone's table is live (owned by the
                         // keyspace entry while the clone is open).
-                        unsafe { !copy_step(st) }
+                        unsafe { copy_step(st, head_deadline) }
                     }
                 };
-                if done || Instant::now() >= head_deadline {
+                match out {
+                    // §6.3: the per-copy-step bound is 256 KiB of one entry.
+                    // A step that only advanced a partial does not end the
+                    // pump (M4): keep stepping until the head deadline or
+                    // the CLONE_AHEAD gate, so a pump's overshoot is at most
+                    // one copy step. A scan yield or drain ends the walk.
+                    CopyOut::Drained | CopyOut::Yielded => break,
+                    CopyOut::Advanced | CopyOut::SlotCopied => {}
+                }
+                if Instant::now() >= head_deadline {
                     break;
                 }
+            }
+        }
+        // §2.4 pump step 3: pinned reclaim walks use the rest of the budget.
+        // M-a liveness: the FIRST pinned clone in open order always takes one
+        // reclaim step, whatever the deadline — it is the oldest unsealed
+        // clone and the writer blocked on it must not stall. Every FURTHER
+        // pinned clone checks the deadline first, so a pump with many pinned
+        // clones does not take one root step per clone after the deadline
+        // (the G10 "no pump step exceeds 2 ms" bound). Open order is
+        // preserved, so the head keeps priority.
+        let mut pinned_seen = false;
+        for i in 0..reg.open.len() {
+            let key = reg.open[i];
+            if let Some(st) = reg.by_table.get_mut(&key)
+                && st.pinned
+            {
+                if pinned_seen && Instant::now() >= deadline {
+                    break;
+                }
+                // SAFETY: the pinned clone's table is exclusively owned by
+                // the clone (keyspace unlinked it at adopt).
+                unsafe { reclaim_step(st, deadline, &mut jobs) };
+                pinned_seen = true;
             }
         }
         // M6: every pump moves every open clone's `pending` into its own
@@ -986,10 +1744,13 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
         if !sealed.is_empty() {
             let mut runs: Vec<RunId> = Vec::new();
             for key in sealed {
-                if let Some(run) = seal_one_locked(reg, key)
-                    && !runs.contains(&run)
-                {
-                    runs.push(run);
+                if let Some((run, job)) = seal_one_locked(reg, key) {
+                    if let Some(job) = job {
+                        jobs.push(job);
+                    }
+                    if !runs.contains(&run) {
+                        runs.push(run);
+                    }
                 }
             }
             for run in runs {
@@ -998,50 +1759,539 @@ pub(crate) fn pump(deadline: Instant) -> Duration {
             reg.sync_open();
         }
     });
+    // Borrow rule (L6): the collected frees/bio handoffs run after the
+    // registry borrow is dropped.
+    for job in jobs {
+        submit_job(job);
+    }
     t0.elapsed()
 }
 
-/// One head-clone copy step: copy the next uncaptured slot. Returns false
-/// when no uncaptured slot remains.
-unsafe fn copy_step(st: &mut CloneState) -> bool {
+/// MEDIUM-2: slots scanned between two deadline reads in `find_next_slot`.
+/// One bit test is a word load plus shift-and-test (~2-5 ns), so 1024 slots
+/// cost ≤ ~5 µs of worst-case overshoot between checks — far below the
+/// smallest pump budget (the 200 µs idle tick) — while a clock read (~20 ns)
+/// on every slot would dominate a sparse scan. Hence the scan checks the
+/// deadline every K slots, not per slot.
+const SCAN_DEADLINE_K: usize = 1024;
+
+/// Park the cursor on the next uncaptured slot at or after it.
+///
+/// Skips missing blocks and retired blocks, jumps straight to `blk.start`
+/// (slots below `start` are partition-excluded, H1), skips fully-captured
+/// bitmap words 64 slots at a time, and single-steps the remainder. Checks
+/// the deadline every [`SCAN_DEADLINE_K`] skipped slots and yields `None`
+/// with the cursor parked when it passes; the caller retries with a fresh
+/// budget. Returns the slot with the cursor parked on it.
+///
+/// A `None` with `cursor.0 < 2` is a deadline yield (work remains); a `None`
+/// with the cursor past the last block means the clone has no open slot.
+fn find_next_slot(st: &mut CloneState, deadline: Instant) -> Option<(usize, usize)> {
+    let mut since_check: usize = 0;
+    loop {
+        let (blk_pos, idx) = st.cursor;
+        if blk_pos >= 2 {
+            return None;
+        }
+        let Some(blk) = st.blocks[blk_pos].as_ref() else {
+            st.cursor = (blk_pos + 1, 0);
+            continue;
+        };
+        if blk.retired || idx >= blk.n {
+            st.cursor = (blk_pos + 1, 0);
+            continue;
+        }
+        // MEDIUM-2: park at `start`, not 0. One-by-one stepping from 0
+        // wastes a bit test per excluded slot on a high-`start` (mid-rehash)
+        // attach.
+        let mut idx = idx.max(blk.start);
+        if idx >= blk.n {
+            st.cursor = (blk_pos + 1, 0);
+            continue;
+        }
+        // MEDIUM-2: skip fully-captured words 64 slots at a time. A missing
+        // bitmap is all-zero (nothing captured yet): `idx` is open.
+        if let Some(bits) = blk.bits.as_ref() {
+            let span = blk.n - blk.start;
+            let mut rel = idx - blk.start;
+            // Word-aligned jump: `rel` may start mid-word, so the next
+            // candidate is the following word's first slot.
+            while rel < span && bits[rel / 64] == u64::MAX {
+                rel = ((rel / 64) + 1) * 64;
+                since_check += 64;
+                if since_check >= SCAN_DEADLINE_K {
+                    since_check = 0;
+                    if Instant::now() >= deadline {
+                        st.cursor = (blk_pos, blk.start + rel.min(span));
+                        return None;
+                    }
+                }
+            }
+            idx = blk.start + rel.min(span);
+            if idx >= blk.n {
+                st.cursor = (blk_pos + 1, 0);
+                continue;
+            }
+        }
+        // Single-step the at-most-one-word remainder (and the no-bitmap
+        // first slot), amortising the clock read the same way.
+        if st.blocks[blk_pos].as_ref().unwrap().bit(idx) {
+            idx += 1;
+            since_check += 1;
+            if since_check >= SCAN_DEADLINE_K {
+                since_check = 0;
+                if Instant::now() >= deadline {
+                    st.cursor = (blk_pos, idx);
+                    return None;
+                }
+            }
+            st.cursor = (blk_pos, idx);
+            continue;
+        }
+        st.cursor = (blk_pos, idx);
+        return Some((blk_pos, idx));
+    }
+}
+
+/// One copy step's outcome (§2.4, §6.3): a copy step copies at most 256 KiB
+/// from one entry. `Advanced` and `SlotCopied` both let the pump continue
+/// until its deadline (M4); only `Drained` and `Yielded` end the walk.
+enum CopyOut {
+    /// The clone has no open slot and no open partial: sealable.
+    Drained,
+    /// The scan hit the deadline: cursor parked, retry with a fresh budget.
+    Yielded,
+    /// A partial advanced (possibly completing: pushed as one item with the
+    /// walk continued from its position). The pump keeps stepping.
+    Advanced,
+    /// One slot copied whole, no partial involved. The pump keeps stepping.
+    SlotCopied,
+}
+
+/// Advance the open partial by at most `PARTIAL_STEP_MAX` bytes (§2.4, §6.3).
+/// When it completes, push it as one item (never merged into `pending`) and
+/// continue the walk from its position.
+unsafe fn advance_partial(st: &mut CloneState) -> CopyOut {
+    unsafe {
+        let ht = st.table;
+        let (blk_pos, root, depth, pos, off) = {
+            let p = st.partial.as_ref().unwrap();
+            (p.slot.0, p.slot.1, p.depth, p.pos, p.off)
+        };
+        {
+            let blk = st.blocks[blk_pos].as_ref().unwrap();
+            debug_assert!(!blk.retired && root >= blk.start && root < blk.n);
+        }
+        let (table, base) = {
+            let blk = st.blocks[blk_pos].as_ref().unwrap();
+            let table = if (*ht).view_table_base(0) == blk.base {
+                0
+            } else {
+                // L2: resolve by base pointer, and prove table 1 really owns
+                // the block (same check as `touch_slot`).
+                debug_assert_eq!((*ht).view_table_base(1), blk.base);
+                1
+            };
+            (table, (*ht).view_table_base(table))
+        };
+        let (item_len, copy_range) = (*ht).view_snapshot_fns();
+        let item_len = item_len.unwrap();
+        let copy_range = copy_range.unwrap();
+        let wx = st.inbox.head.with_expiry;
+        let e = walk_to(base, root, depth, pos)
+            .expect("partial coordinates must resolve: the chain is frozen while its bit is 0");
+        let total = item_len(e, wx);
+        debug_assert!(off < total);
+        let step = (total - off).min(PARTIAL_STEP_MAX);
+        let part = st.partial.as_mut().unwrap();
+        let before = part.buf.len();
+        copy_range(e, wx, off, step, &mut part.buf);
+        let wrote = part.buf.len() - before;
+        #[cfg(test)]
+        tests::test_partial_step(wrote);
+        debug_assert_eq!(wrote, step, "snapshot_copy_range must fill the window");
+        part.off += wrote;
+        if part.off < total {
+            return CopyOut::Advanced;
+        }
+        debug_assert_eq!(part.buf.len(), total);
+        // Complete: push the partial as one item, then continue the walk
+        // from its position (§2.4).
+        #[cfg(test)]
+        tests::test_cover_partial_complete();
+        let part = st.partial.take().unwrap();
+        st.inbox.push(Item::Bytes {
+            data: part.buf,
+            n: 1,
+            _c: part._c,
+        });
+        continue_after(st, ht, blk_pos, root, table, depth, pos);
+        CopyOut::Advanced
+    }
+}
+
+/// Copy the rest of slot `(blk_pos, root)` after `(depth, pos)`: whole
+/// entries land in `pending`; a huge entry opens a fresh partial and the
+/// step yields. When the walk ends, the slot is captured and the cursor
+/// advances past it.
+unsafe fn continue_after(
+    st: &mut CloneState,
+    ht: *mut Hashtable,
+    blk_pos: usize,
+    root: usize,
+    table: usize,
+    depth: usize,
+    pos: usize,
+) {
+    unsafe {
+        let (item_len, copy_range) = (*ht).view_snapshot_fns();
+        let item_len = item_len.unwrap();
+        let copy_range = copy_range.unwrap();
+        let wx = st.inbox.head.with_expiry;
+        let base = (*ht).view_table_base(table);
+        let walk = ChainWalk {
+            b: base.add(root),
+            depth: 0,
+            pos: 0,
+        };
+        for (d, p, e) in walk {
+            if (d, p) <= (depth, pos) {
+                continue;
+            }
+            let len = item_len(e, wx);
+            if len >= PARTIAL_MIN_LEN {
+                st.open_partial((blk_pos, root), d, p, len);
+                return;
+            }
+            st.reserve_pending(len);
+            let before = st.pending.len();
+            copy_range(e, wx, 0, usize::MAX, &mut st.pending);
+            debug_assert_eq!(st.pending.len() - before, len);
+            st.pending_n += 1;
+        }
+        capture_done(st, blk_pos, root);
+        st.cursor = (blk_pos, root + 1);
+    }
+}
+
+/// One head-clone copy step (§2.4): advance the partial first (N1), else copy
+/// the next 0-bit slot in walk order. An entry ≥ 64 KiB opens a partial and
+/// the step returns after its first ≤ 256 KiB; a completed partial is pushed
+/// as one item with the walk continued from its position. The pump keeps
+/// taking steps until its deadline (M4), so this bound is per step, not per
+/// pump.
+unsafe fn copy_step(st: &mut CloneState, deadline: Instant) -> CopyOut {
+    unsafe {
+        if st.partial.is_some() {
+            return advance_partial(st);
+        }
+        let Some((blk_pos, idx)) = find_next_slot(st, deadline) else {
+            // Drained (cursor past the last block) or deadline yield
+            // (cursor parked mid-scan): only the former is done.
+            return if st.cursor.0 < 2 {
+                CopyOut::Yielded
+            } else {
+                CopyOut::Drained
+            };
+        };
+        copy_slot_at(st, blk_pos, idx)
+    }
+}
+
+/// Copy slot `(blk_pos, idx)`'s attach chain in walk order: whole entries
+/// land in `pending`; an entry ≥ 64 KiB opens a partial and the step returns
+/// after its first ≤ 256 KiB` step; when the walk ends the slot is captured.
+/// Shared by the head copy cursor and the step-1d reclaim walk.
+unsafe fn copy_slot_at(st: &mut CloneState, blk_pos: usize, idx: usize) -> CopyOut {
+    unsafe {
+        let ht = st.table;
+        {
+            let blk = st.blocks[blk_pos].as_ref().unwrap();
+            debug_assert!(!blk.retired && idx >= blk.start && idx < blk.n);
+        }
+        let base = {
+            let blk = st.blocks[blk_pos].as_ref().unwrap();
+            if (*ht).view_table_base(0) == blk.base {
+                (*ht).view_table_base(0)
+            } else {
+                // L2: same base check as `touch_slot` (table 1 must own it).
+                debug_assert_eq!((*ht).view_table_base(1), blk.base);
+                (*ht).view_table_base(1)
+            }
+        };
+        let (item_len, copy_range) = (*ht).view_snapshot_fns();
+        let item_len = item_len.unwrap();
+        let copy_range = copy_range.unwrap();
+        let wx = st.inbox.head.with_expiry;
+        let walk = ChainWalk {
+            b: base.add(idx),
+            depth: 0,
+            pos: 0,
+        };
+        for (d, p, e) in walk {
+            // Single length call (H1): reserve, stream the borrowed slices
+            // straight into `pending`, assert byte-exactness.
+            let len = item_len(e, wx);
+            if len >= PARTIAL_MIN_LEN {
+                st.open_partial((blk_pos, idx), d, p, len);
+                return advance_partial(st);
+            }
+            st.reserve_pending(len);
+            let before = st.pending.len();
+            copy_range(e, wx, 0, usize::MAX, &mut st.pending);
+            debug_assert_eq!(st.pending.len() - before, len);
+            st.pending_n += 1;
+        }
+        capture_done(st, blk_pos, idx);
+        st.cursor = (blk_pos, idx + 1);
+        CopyOut::SlotCopied
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Reclaim walk (§2.4, step 1d)
+// ---------------------------------------------------------------------------------------
+
+/// Small-entry pointers batched into one bio job (`Job::Entries`), at most
+/// 4096 per job (§2.4 H3).
+const ENTRIES_PER_JOB: usize = 4096;
+
+/// Hand `ptrs` (summing `bytes` of `snapshot_entry_usage`) to bio, moving the
+/// bytes out of the pin first. Runs under the registry borrow; the actual
+/// submit happens after it (see `pump`).
+unsafe fn queue_entries(
+    st: &mut CloneState,
+    ht: *mut Hashtable,
+    ptrs: Vec<*mut c_void>,
+    bytes: usize,
+    jobs: &mut Vec<BioJob>,
+) {
+    if ptrs.is_empty() {
+        return;
+    }
+    if let Some(pin) = st.pin.as_mut() {
+        pin.shrink(bytes);
+    }
+    let free = unsafe { (*ht).view_entry_destructor() }
+        .expect("a reclaimable table type needs an entry destructor");
+    // M5/M1: the pointer Vec is still live in the job until bio frees it, so
+    // charge its CAPACITY alongside the entry payload bytes. `flush_small`
+    // discharges the batch's own charge after taking the Vec; this re-charges
+    // the same allocation for the in-flight job.
+    let ptr_bytes = ptrs.capacity() * std::mem::size_of::<*mut c_void>();
+    jobs.push(BioJob::Entries(EntriesFree {
+        ptrs,
+        free,
+        charge: Charge::new(bytes.saturating_add(ptr_bytes), &st.clone_bytes),
+    }));
+}
+
+/// Small-entry pointers accumulated across roots within one `reclaim_step`
+/// call (§2.4 H3). A per-root batch would create one `Job::Entries` per root;
+/// this batch flushes at `ENTRIES_PER_JOB` and once at the end of the call.
+struct SmallBatch {
+    ptrs: Vec<*mut c_void>,
+    bytes: usize,
+    /// M5: charge the pointer Vec's CAPACITY, not its length. The charge
+    /// lives for one `reclaim_step` call and is discharged when it drops (or
+    /// when `flush_small` empties the Vec).
+    charge: Option<Charge>,
+    run: Arc<AtomicUsize>,
+}
+
+impl SmallBatch {
+    fn new(run: &Arc<AtomicUsize>) -> SmallBatch {
+        SmallBatch {
+            ptrs: Vec::new(),
+            bytes: 0,
+            charge: None,
+            run: Arc::clone(run),
+        }
+    }
+
+    /// Push one pointer, recharging the Vec capacity when it grows.
+    fn push(&mut self, ptr: *mut c_void) {
+        let cap0 = self.ptrs.capacity();
+        self.ptrs.push(ptr);
+        if self.ptrs.capacity() != cap0 {
+            let bytes = self.ptrs.capacity() * std::mem::size_of::<*mut c_void>();
+            self.charge = Some(Charge::new(bytes, &self.run));
+        }
+    }
+}
+
+/// Hand the accumulated small entries to bio, if any. Runs under the registry
+/// borrow; the actual submit happens after it (see `pump`).
+unsafe fn flush_small(st: &mut CloneState, batch: &mut SmallBatch, jobs: &mut Vec<BioJob>) {
+    if batch.ptrs.is_empty() {
+        return;
+    }
+    let ptrs = std::mem::take(&mut batch.ptrs);
+    // M5/M1: the batch charge covered the Vec while it was being built; the
+    // taken Vec is still live in the job, so `queue_entries` re-charges its
+    // capacity there. Discharge the batch's copy now (the Vec is empty).
+    batch.charge = None;
+    let bytes = batch.bytes;
+    batch.bytes = 0;
+    let ht = st.table;
+    // SAFETY: the walk unlinked these entries and none is reachable again.
+    unsafe { queue_entries(st, ht, ptrs, bytes, jobs) };
+}
+
+/// Drain one root: unlink every entry through `BucketMut::drain`, free child
+/// blocks inline (64 B each), shrink the pin, and add the entries to the
+/// step-wide batch (huge entries go to their own job).
+unsafe fn reclaim_drain_root(
+    st: &mut CloneState,
+    table: usize,
+    root: usize,
+    jobs: &mut Vec<BioJob>,
+    small: &mut SmallBatch,
+) {
+    unsafe {
+        let ht = st.table;
+        let mut entries: Vec<*mut c_void> = Vec::new();
+        let children;
+
+        {
+            let mut chain = ChainMut::for_reclaim(&*st, ht, table, root);
+            let mut b = chain.root();
+            children = b.drain(ht, table, &mut entries);
+        }
+        // M5/M1: the per-root pointer Vec is live until the loop below hands
+        // its elements to `small` or a huge-entry job, so charge its capacity
+        // for that window instead of leaving it invisible to back-pressure.
+        let _entries_charge = (entries.capacity() != 0).then(|| {
+            Charge::new(
+                entries.capacity() * std::mem::size_of::<*mut c_void>(),
+                &st.clone_bytes,
+            )
+        });
+        if children != 0
+            && let Some(pin) = st.pin.as_mut()
+        {
+            pin.shrink(children * std::mem::size_of::<Bucket>());
+        }
+        let usage_fn = (*ht).view_snapshot_entry_usage();
+        for e in entries {
+            let usage = usage_fn.map(|f| f(e as *const c_void)).unwrap_or(0);
+            if usage >= PARTIAL_MIN_LEN {
+                // H3: a huge entry goes to bio whole, one job.
+                queue_entries(st, ht, vec![e], usage, jobs);
+            } else {
+                small.push(e);
+                small.bytes += usage;
+                if small.ptrs.len() >= ENTRIES_PER_JOB {
+                    flush_small(st, small, jobs);
+                }
+            }
+        }
+    }
+}
+
+/// One reclaim-walk step. It visits every root of both live blocks — post-
+/// attach blocks and B0 roots below `start` included. A 0-bit attach slot is
+/// copied first (resuming its open partial, if any); every root is then
+/// drained. A call always performs at least one root step (the pump calls the
+/// first pinned clone whatever the deadline, for liveness), then runs until
+/// `deadline`, a partial step, or completion.
+///
+/// Small entries are batched across every root visited by this call, then
+/// flushed once before returning, so no unlinked pointer outlives the pump.
+unsafe fn reclaim_step(st: &mut CloneState, deadline: Instant, jobs: &mut Vec<BioJob>) -> CopyOut {
+    let mut small = SmallBatch::new(&st.clone_bytes);
+    let out = unsafe { reclaim_step_inner(st, deadline, jobs, &mut small) };
+    // SAFETY: the walk owns every pointer in the batch.
+    unsafe { flush_small(st, &mut small, jobs) };
+    out
+}
+
+unsafe fn reclaim_step_inner(
+    st: &mut CloneState,
+    deadline: Instant,
+    jobs: &mut Vec<BioJob>,
+    small: &mut SmallBatch,
+) -> CopyOut {
     unsafe {
         let ht = st.table;
         loop {
-            let (blk_pos, idx) = st.cursor;
-            if blk_pos >= 2 {
-                return false;
-            }
-            let Some(blk) = st.blocks[blk_pos].as_ref() else {
-                st.cursor = (blk_pos + 1, 0);
-                continue;
+            // M-a: no top-of-loop deadline check. The pump calls the first
+            // pinned clone unconditionally so it always makes one step; the
+            // post-step checks below then bound this call to that one step
+            // when the deadline has already passed.
+            let Some((table, root)) = st.reclaim else {
+                return CopyOut::Drained;
             };
-            if blk.retired || idx >= blk.n {
-                st.cursor = (blk_pos + 1, 0);
+            if table >= 2 {
+                return CopyOut::Drained;
+            }
+            let exp = (*ht).view_table_exp(table);
+            if exp < 0 {
+                st.reclaim = Some((table + 1, 0));
                 continue;
             }
-            if idx < blk.start || blk.bit(idx) {
-                st.cursor = (blk_pos, idx + 1);
+            let n = num_buckets(exp);
+            if root >= n {
+                st.reclaim = Some((table + 1, 0));
                 continue;
             }
-            copy_slot(st, ht, blk_pos, idx);
-            let run = st.clone_bytes.clone();
-            let newly = st.blocks[blk_pos]
-                .as_mut()
-                .unwrap()
-                .set_range(idx, idx + 1, &run);
-            st.remaining -= newly;
-            st.cursor = (blk_pos, idx + 1);
-            // M6/N4: batch to PENDING_ITEM_MAX (§2.4); the pump moves `pending`
-            // once at pump end instead of one item per root. Below the flush
-            // threshold the copied bytes are recharged immediately (N4, like
-            // `touch`), so `clone_bytes`/`alloc_acct` never under-report a
-            // growing pump buffer.
-            if st.pending.len() >= PENDING_ITEM_MAX {
-                st.flush_pending();
-            } else {
-                st.recharge_pending();
+            let base = (*ht).view_table_base(table);
+            // Only a non-retired attach block still holds attach slots (I8).
+            let blk_pos = st
+                .blocks
+                .iter()
+                .position(|b| matches!(b, Some(blk) if !blk.retired && blk.base == base));
+            let copy_now = blk_pos.is_some_and(|bp| {
+                let blk = st.blocks[bp].as_ref().unwrap();
+                root >= blk.start && root < blk.n && !blk.bit(root)
+            });
+            if copy_now {
+                let bp = blk_pos.unwrap();
+                if st.partial.is_some() {
+                    // M1: the partial is NOT necessarily on the slot the
+                    // walk is visiting. Reclaim visits table order (0 then
+                    // 1), while the head cursor walked block order; an
+                    // abort-shrink swaps the tables, so a partial opened on
+                    // B0 before the swap lives on the block now reached as
+                    // table 1. The partial is advanced regardless of which
+                    // root reclaim is visiting (§4 step 7: "a slot with bit
+                    // 0 is copied, resuming its partial, before it is
+                    // drained"), then the current slot is re-evaluated. The
+                    // partial's own slot stays uncaptured in the not-yet-
+                    // visited table, so it is neither lost nor double
+                    // emitted.
+                    #[cfg(test)]
+                    tests::test_cover_reclaim_partial();
+                    advance_partial(st);
+                } else {
+                    copy_slot_at(st, bp, root);
+                }
+                #[cfg(test)]
+                tests::test_cover_reclaim_step();
+                if Instant::now() >= deadline {
+                    return CopyOut::Yielded;
+                }
+                // Re-evaluate: either the slot is captured (drain it next) or
+                // a partial is open (advance it next).
+                continue;
             }
-            return true;
+            // L-3 defence in depth: an attach-block root is drained only when
+            // its bit is set, so no open partial may point at it. A missed
+            // partial would make the drain free an entry the record still
+            // owes; turn a hypothetical release-build UAF into a panic.
+            if let Some(bp) = blk_pos {
+                assert!(
+                    st.partial.as_ref().is_none_or(|p| p.slot != (bp, root)),
+                    "reclaim drain of {bp}/{root} with an open partial on the same slot"
+                );
+            }
+            reclaim_drain_root(st, table, root, jobs, small);
+            st.reclaim = Some((table, root + 1));
+            #[cfg(test)]
+            tests::test_cover_reclaim_step();
+            if Instant::now() >= deadline {
+                return CopyOut::Yielded;
+            }
         }
     }
 }
@@ -1050,38 +2300,72 @@ unsafe fn copy_step(st: &mut CloneState) -> bool {
 /// Returns the run when a clone was sealed (the caller releases the map
 /// entry). Does NOT touch `open`: batch callers rebuild it once via
 /// `sync_open` (N6).
-fn seal_one_locked(reg: &mut Registry, key: usize) -> Option<RunId> {
+fn seal_one_locked(reg: &mut Registry, key: usize) -> Option<(RunId, Option<BioJob>)> {
     let mut st = reg.by_table.remove(&key)?;
-    // N5: the seal predicate is the O(1) `remaining` budget (§2.3). A
+    // L4: the seal predicate is the O(1) `remaining` budget (§2.3). A
     // premature seal would silently truncate the record (only the 2a
     // writer check would alarm), so seal asserts completeness; callers
     // must pump to completion or abort instead.
-    debug_assert!(
+    assert!(
         st.is_complete(),
         "seal on an incomplete clone (remaining {})",
         st.remaining
     );
+    #[cfg(debug_assertions)]
+    if st.pinned {
+        debug_assert_eq!(st.remaining, 0);
+        debug_assert!(st.reclaim == Some((2, 0)));
+    }
+    // 1d-ii M-b: at seal the remaining pin is exactly the table's own usage
+    // (every entry and child has been reclaimed). "The pin reaches 0" alone
+    // proves nothing because a `Charge` discharges on drop, so the proptest
+    // checks the real value here before the remainder is handed to bio.
+    #[cfg(test)]
+    if let Some(pin) = st.pin.as_ref() {
+        // SAFETY: the pinned clone still owns a live table here.
+        let mem = unsafe { super::hashtable_mem_usage(st.table) };
+        assert_eq!(
+            pin.bytes(),
+            mem,
+            "seal-time pin must equal hashtable_mem_usage"
+        );
+    }
     let run = st.run;
     st.flush_pending();
     st.inbox.seal();
     unsafe {
         (*st.table).view_unmark();
     }
-    MARKED.lock().unwrap().remove(&key);
+    MARKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
     if reg.by_table.is_empty() {
         policy_release();
     }
+    // §2.4: a pinned clone's remainder (header + root blocks + metadata)
+    // goes to bio with the remaining pin Charge. Taking the pin first means
+    // `CloneState::drop` frees nothing; the handoff runs after the registry
+    // borrow is dropped (borrow rule, L6).
+    let job = st.pin.take().map(|charge| {
+        BioJob::Table(TableFree {
+            table: st.table,
+            free: super::hashtable_release,
+            charge,
+        })
+    });
     drop(st);
-    Some(run)
+    Some((run, job))
 }
 
 /// Seal a clone known to be in the registry: flush, mark sealed, clear the
-/// marker, drop the state (1d adds the pinned remainder handoff here).
-fn seal_locked(reg: &mut Registry, key: usize) {
-    if let Some(run) = seal_one_locked(reg, key) {
-        run_release_if_drained(reg, run);
-        reg.sync_open();
-    }
+/// marker, drop the state, and return the pinned remainder's bio job for the
+/// caller to submit after the borrow.
+fn seal_locked(reg: &mut Registry, key: usize) -> Option<BioJob> {
+    let (run, job) = seal_one_locked(reg, key)?;
+    run_release_if_drained(reg, run);
+    reg.sync_open();
+    job
 }
 
 /// Seal the open clone on `ht` (flush + seal + detach).
@@ -1091,14 +2375,22 @@ pub(crate) unsafe fn seal(ht: *mut Hashtable) {
         if !(*ht).view_is_marked() {
             return;
         }
-        with_registry(|reg| seal_locked(reg, ht as usize));
+        // L5: `try_with`, never `with` (see `touch_cold`).
+        let job = VIEWS
+            .try_with(|r| seal_locked(&mut r.borrow_mut(), ht as usize))
+            .ok()
+            .flatten();
+        if let Some(job) = job {
+            submit_job(job);
+        }
     }
 }
 
 /// Abort every clone of `run`: abort the inbox, clear the marker, drop the
 /// state. Never waits (C1).
 #[allow(dead_code)] // 1b driver: production callers land in step 2a.
-pub(crate) fn abort_run(run: RunId) {
+pub fn abort_run(run: RunId) {
+    let mut states: Vec<CloneState> = Vec::new();
     with_registry(|reg| {
         let victims: Vec<usize> = reg
             .by_table
@@ -1111,12 +2403,20 @@ pub(crate) fn abort_run(run: RunId) {
         }
         for key in victims {
             if let Some(st) = reg.by_table.remove(&key) {
+                // ADR §2.5 I14 / L2: abort has no steal resolution; a live
+                // steal handle would outlive the clone's record.
+                debug_assert_eq!(st.steals_out, 0, "abort_run with live steals");
                 st.inbox.abort();
                 unsafe {
                     (*st.table).view_unmark();
                 }
-                MARKED.lock().unwrap().remove(&key);
-                drop(st);
+                MARKED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                // L6/L7: drop outside the registry borrow. `CloneState::drop`
+                // hands a pinned table's remainder to bio (or frees inline).
+                states.push(st);
             }
         }
         if reg.by_table.is_empty() {
@@ -1130,6 +2430,7 @@ pub(crate) fn abort_run(run: RunId) {
         run_release_if_drained(reg, run);
         reg.sync_open();
     });
+    drop(states);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1140,56 +2441,104 @@ pub(crate) fn abort_run(run: RunId) {
 /// the caller guarantees the block is empty (`used == 0 && child_buckets == 0`).
 /// Runs inside `free_root_block` before every root free of a marked table.
 /// M4: `retired` alone is the guard (every reader short-circuits on it), so
-/// `retire` never allocates the bitmap and drops any partial one: a
-/// `n−start`-bit charge with zero readers would sit until seal for nothing.
-/// The block's still-uncaptured slots leave the `remaining` seal budget.
+/// `retire` never allocates the bitmap and drops any existing bitmap charge
+/// (an `n-start`-bit charge with no readers would otherwise sit until seal for
+/// nothing). The block's still-uncaptured slots leave the `remaining` budget.
+///
+/// M8: a partial on this block is a hard error (an empty block holds no
+/// entries, so this cannot happen). Debug builds assert; release builds
+/// `abort_run`, record "retire with partial" and return so the free can
+/// proceed (the snapshot is failed in 2a).
 pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
     unsafe {
         if !(*ht).view_is_marked() {
             return;
         }
-        debug_assert!((*ht).view_block_counts(t) == (0, 0));
         let base = (*ht).view_table_base(t);
-        with_registry(|reg| {
-            let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
-                return;
-            };
-            let Some(blk_pos) = st
-                .blocks
-                .iter()
-                .position(|b| matches!(b, Some(blk) if !blk.retired && blk.base == base))
-            else {
-                return;
-            };
-            let unset = {
-                let blk = st.blocks[blk_pos].as_ref().unwrap();
-                match &blk.bits {
-                    None => blk.n - blk.start,
-                    Some(bits) => {
-                        let mut n = 0;
-                        for i in 0..(blk.n - blk.start) {
-                            if bits[i / 64] & (1 << (i % 64)) == 0 {
-                                n += 1;
-                            }
-                        }
-                        n
-                    }
+        // Decided under one borrow, applied after it: the M8 abort must not
+        // run while the registry is borrowed (it borrows it too), and L5
+        // needs `try_with` (no panic during thread-local teardown).
+        enum RetireOp {
+            Skip,
+            Fold {
+                blk_pos: usize,
+                unset: usize,
+            },
+            #[cfg(not(debug_assertions))]
+            HardError(RunId),
+        }
+        let op = VIEWS
+            .try_with(|r| {
+                let reg = &mut r.borrow_mut();
+                let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
+                    return RetireOp::Skip;
+                };
+                let Some(blk_pos) = st
+                    .blocks
+                    .iter()
+                    .position(|b| matches!(b, Some(blk) if !blk.retired && blk.base == base))
+                else {
+                    return RetireOp::Skip;
+                };
+                // M8, before the emptiness assert (an open partial implies
+                // entries, so the emptiness assert would fire first and hide
+                // this path).
+                if st.partial.as_ref().is_some_and(|p| p.slot.0 == blk_pos) {
+                    debug_assert!(false, "retire with partial");
+                    #[cfg(not(debug_assertions))]
+                    return RetireOp::HardError(st.run);
                 }
-            };
-            st.remaining = st.remaining.saturating_sub(unset);
-            let blk = st.blocks[blk_pos].as_mut().unwrap();
-            blk.bits = None;
-            blk.bits_c = None;
-            blk.retired = true;
-        });
+                // L4: `retire` runs only under `free_root_block` on an empty
+                // block; a non-empty retire would silently drop pre-image
+                // bytes, so this is a hard `assert!`, not a `debug_assert!`.
+                assert!(
+                    (*ht).view_block_counts(t) == (0, 0),
+                    "retire on a non-empty block"
+                );
+                let unset = unset_slots(st.blocks[blk_pos].as_ref().unwrap());
+                RetireOp::Fold { blk_pos, unset }
+            })
+            .unwrap_or(RetireOp::Skip);
+        match op {
+            RetireOp::Skip => {}
+            #[cfg(not(debug_assertions))]
+            RetireOp::HardError(run) => {
+                abort_run(run);
+                // ADR §2.4/M8 release path: after `abort_run` the clone is
+                // gone and the view is unmarked, so nothing is corrupt and
+                // the free may proceed. Record the reason and return; never
+                // panic the process from inside a rehash free (2a turns this
+                // into the snapshot failure message).
+                eprintln!("retire with partial");
+                return;
+            }
+            RetireOp::Fold { blk_pos, unset } => {
+                let _ = VIEWS.try_with(|r| {
+                    let reg = &mut r.borrow_mut();
+                    let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
+                        return;
+                    };
+                    let Some(blk) = st.blocks[blk_pos].as_mut() else {
+                        return;
+                    };
+                    if blk.retired {
+                        return;
+                    }
+                    st.remaining = st.remaining.saturating_sub(unset);
+                    blk.bits = None;
+                    blk.bits_c = None;
+                    blk.retired = true;
+                });
+            }
+        }
     }
 }
 
-/// Marked-release dispatch (§3.1(4), 1b subset: adopt is step 1d, so a local
-/// release aborts the clone and frees normally).
+/// Marked-release dispatch (§3.1(4)). A local mark is adopted by its clone
+/// (step 1d); an orphan mark is cleared and freed normally.
 pub(crate) enum MarkedRelease {
-    /// Owned here: abort the clone now; the caller then frees normally.
-    AbortLocal,
+    /// Owned here: adopt the table for the clone; the caller must NOT free.
+    AdoptLocal,
     /// Orphan mark (no local owner, no cold-path entry): clear and free.
     Orphan,
     /// Another thread owns it: fail immediately.
@@ -1208,41 +2557,35 @@ pub(crate) unsafe fn classify_marked_release(ht: *mut Hashtable) -> MarkedReleas
             .try_with(|r| r.borrow().by_table.contains_key(&(ht as usize)))
             .unwrap_or(false);
         if owned {
-            return MarkedRelease::AbortLocal;
+            return MarkedRelease::AdoptLocal;
         }
-        if MARKED.lock().unwrap().contains_key(&(ht as usize)) {
+        if MARKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(ht as usize))
+        {
             return MarkedRelease::Foreign;
         }
         MarkedRelease::Orphan
     }
 }
 
-/// Abort the locally owned clone without freeing the table (release path).
-pub(crate) unsafe fn abort_local(ht: *mut Hashtable) {
-    unsafe {
-        with_registry(|reg| {
-            let key = ht as usize;
-            if let Some(st) = reg.by_table.remove(&key) {
-                let run = st.run;
-                st.inbox.abort();
-                (*ht).view_unmark();
-                MARKED.lock().unwrap().remove(&key);
-                if reg.by_table.is_empty() {
-                    policy_release();
-                }
-                run_release_if_drained(reg, run);
-                // N6: single-clone abort keeps one O(open) rebuild (the
-                // batch paths above rebuild once per batch instead).
-                reg.sync_open();
-                drop(st);
-            }
-        });
-    }
-}
-
 /// Whether defrag may rewrite this table's blocks: never while marked (1b).
 pub(crate) unsafe fn defrag_allowed(ht: *mut Hashtable) -> bool {
     unsafe { !(*ht).view_is_marked() }
+}
+
+/// Whether `ht` carries the clone marker (read-only, acquire atomic).
+///
+/// Keyspace consults this in `should_free_async` (§5.2): a marked table must
+/// stay on the executor path so its owner can `adopt` it; a bio-side release
+/// of a still-marked table is a `Foreign` panic.
+///
+/// # Safety
+/// `ht` is a live table (or null, which is not marked). Only reads the marker.
+pub unsafe fn hashtable_is_marked(ht: *const Hashtable) -> bool {
+    // SAFETY: by the contract; only the marker byte is read.
+    unsafe { !ht.is_null() && (*ht).view_is_marked() }
 }
 
 /// `hashtable_empty` on a marked table fails immediately (§3.1(4)).
@@ -1318,12 +2661,14 @@ pub fn set_snapshot_copy_range(
 // paths. Pinned in scripts/ci-1a-seams.allowlist (§D).
 mod tests {
     use super::super::{
-        Hashtable, HashtableType, Intent, ResizePolicy, TableMut, Target, hashtable_add,
-        hashtable_create, hashtable_delete, hashtable_expand, hashtable_find, hashtable_find_mut,
-        hashtable_find_position_for_insert, hashtable_insert_at_position, hashtable_pop,
-        hashtable_release, hashtable_replace_reallocated_entry, hashtable_set_resize_policy,
-        hashtable_size, is_rehashing, test_abort_shrink_swaps, test_pause_rehash,
-        test_resume_rehash,
+        ChainMut, HASHTABLE_ITER_SAFE, Hashtable, HashtableIterator, HashtableType, Intent,
+        ResizePolicy, TableMut, Target, hashtable_add, hashtable_chained_buckets,
+        hashtable_cleanup_iterator, hashtable_create, hashtable_delete, hashtable_expand,
+        hashtable_find, hashtable_find_mut, hashtable_find_position_for_insert,
+        hashtable_init_iterator, hashtable_insert_at_position, hashtable_mem_usage, hashtable_next,
+        hashtable_pop, hashtable_release, hashtable_replace_reallocated_entry,
+        hashtable_set_resize_policy, hashtable_size, is_rehashing, test_abort_shrink_swaps,
+        test_pause_rehash, test_resume_rehash,
     };
     use super::{
         CloneHead, Item, SetItem, U64Item, abort_run, attach, next_run_id, open_count, pump, seal,
@@ -1331,6 +2676,7 @@ mod tests {
     use crate::entry::{self, EXPIRY_NONE, Entry, Mstime, OwnedEntry, entry_create, entry_free};
     use std::ffi::c_void;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     // --- u64 entries (key == value) -----------------------------------------------------
@@ -1371,13 +2717,14 @@ mod tests {
         (b, b as *const c_void)
     }
 
-    /// Moves a table pointer into a spawned test thread without an
-    /// integer-to-pointer round trip, which `-Zmiri-strict-provenance`
-    /// rejects (ci 867d48c). `get` takes `self` so a closure captures the
-    /// whole `Send` wrapper, not the raw field.
+    /// Move a raw table pointer to a test thread without an int-to-pointer
+    /// cast (`-Zmiri-strict-provenance` rejects those). Tests only: the owner
+    /// keeps the pointee live and the wrapper is `Copy` so both sides can use
+    /// the same provenance.
+    #[derive(Clone, Copy)]
     struct SendPtr(*mut Hashtable);
-    // SAFETY: test-only; each test hands the pointer to exactly one thread
-    // at a time and joins it before the table is used again.
+    // SAFETY: test-only; the owning test keeps the table alive and joins the
+    // thread before it frees or reuses the table.
     unsafe impl Send for SendPtr {}
     impl SendPtr {
         fn get(self) -> *mut Hashtable {
@@ -1424,6 +2771,29 @@ mod tests {
     fn h_free(entry: *mut c_void) {
         unsafe { entry_free(entry as *mut Entry) };
     }
+    /// Test pin seed: table usage plus the sum of `entry_mem_usage` (the
+    /// hash `snapshot_alloc_bytes` analogue, no metadata counter needed).
+    fn h_alloc_bytes(ht: *const Hashtable) -> usize {
+        unsafe {
+            let ht = ht as *mut Hashtable;
+            let mut total = hashtable_mem_usage(ht);
+            let mut it = HashtableIterator::zeroed();
+            let it_p = &mut it as *mut HashtableIterator;
+            hashtable_init_iterator(it_p, ht, 0);
+            let mut e: *const c_void = std::ptr::null();
+            while hashtable_next(it_p, Some(&mut e)) {
+                total += entry::entry_mem_usage(e as *const Entry);
+            }
+            hashtable_cleanup_iterator(it_p);
+            total
+        }
+    }
+
+    /// Test per-entry usage: the hash `snapshot_entry_usage` analogue.
+    fn h_entry_usage(e: *const c_void) -> usize {
+        unsafe { entry::entry_mem_usage(e as *const Entry) }
+    }
+
     fn h_type() -> HashtableType {
         HashtableType {
             entry_get_key: Some(h_key),
@@ -1432,6 +2802,8 @@ mod tests {
             entry_destructor: Some(h_free),
             snapshot_item_len: Some(super::HashItem::item_len),
             snapshot_copy_range: Some(super::HashItem::copy_range),
+            snapshot_alloc_bytes: Some(h_alloc_bytes),
+            snapshot_entry_usage: Some(h_entry_usage),
             ..HashtableType::default()
         }
     }
@@ -1501,6 +2873,56 @@ mod tests {
                 return;
             }
             pump(Instant::now() + Duration::from_millis(50));
+        }
+        panic!("pump did not drain");
+    }
+
+    /// Pump one copy step at a time (`Instant::now()`) until a partial is
+    /// open, leaving it after a single ≤ 256 KiB advance. M4 makes a generous
+    /// pump keep stepping to completion, so tests that inspect an open
+    /// partial drive the pump per step instead.
+    fn pump_until_partial(ht: *mut Hashtable) {
+        for _ in 0..100_000 {
+            if test_partial(ht).is_some() {
+                return;
+            }
+            pump(Instant::now());
+        }
+        panic!("pump never opened a partial");
+    }
+
+    /// Like `pump_until_partial`, but stop when a freshly opened partial
+    /// (`off == 0`, opened by `continue_after`) is reached.
+    fn pump_until_partial_off0(ht: *mut Hashtable) {
+        for _ in 0..100_000 {
+            if test_partial(ht).is_some_and(|p| p.3 == 0) {
+                return;
+            }
+            pump(Instant::now());
+        }
+        panic!("pump never opened a fresh partial");
+    }
+
+    /// Pump until no clone is open, playing the writer: drain each inbox
+    /// after every pump and return the decoded records index-matched to
+    /// `inboxes`. A single item at or above `CLONE_AHEAD` (a completed 1 MiB
+    /// partial) otherwise pins the pump's backpressure check forever, since
+    /// nothing in a test drains the inbox mid-pump.
+    type HashRecord = (Vec<u8>, Vec<u8>, Option<i64>);
+
+    fn pump_until_drained_collect(inboxes: &[&Arc<super::CloneInbox>]) -> Vec<Vec<HashRecord>> {
+        let mut out: Vec<Vec<HashRecord>> = inboxes.iter().map(|_| Vec::new()).collect();
+        for _ in 0..10_000 {
+            if open_count() == 0 {
+                for (dst, ib) in out.iter_mut().zip(inboxes.iter()) {
+                    dst.extend(drain_hash(ib));
+                }
+                return out;
+            }
+            pump(Instant::now() + Duration::from_millis(50));
+            for (dst, ib) in out.iter_mut().zip(inboxes.iter()) {
+                dst.extend(drain_hash(ib));
+            }
         }
         panic!("pump did not drain");
     }
@@ -1770,6 +3192,7 @@ mod tests {
     }
 
     /// Drive incremental rehash steps with reads until settled (or `steps` cap).
+    /// u64-keyed tables only: the probe key is a `Box<u64>`.
     unsafe fn settle_rehash(ht: *mut Hashtable) {
         unsafe {
             let mut tm = TableMut::__mint(ht);
@@ -1782,6 +3205,28 @@ mod tests {
                 let _ =
                     hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Probe);
                 drop(Box::from_raw(_b));
+            }
+            assert!(!is_rehashing(ht), "rehash did not settle");
+        }
+    }
+
+    /// Hash-entry tables only: same as [`settle_rehash`], but the probe key is
+    /// a transient sds. Probing a hash table with a u64 key is UB (`h_hash`
+    /// reads the sds header; Miri flags the `offset(-1)`), so the two domains
+    /// need separate settlers.
+    unsafe fn settle_rehash_h(ht: *mut Hashtable) {
+        unsafe {
+            let mut tm = TableMut::__mint(ht);
+            let probe = tmp_key(b"__settle_rehash_probe__");
+            for _ in 0..10_000 {
+                if !is_rehashing(ht) {
+                    break;
+                }
+                let _ = hashtable_find_position_for_insert(
+                    &mut tm,
+                    probe.0 as *mut c_void,
+                    Intent::Probe,
+                );
             }
             assert!(!is_rehashing(ht), "rehash did not settle");
         }
@@ -2072,6 +3517,85 @@ mod tests {
         }
     }
 
+    /// L-b pin: the shrink source mints per root AFTER the empty-visit loop.
+    /// Guard: the source mint placed after the loop in
+    /// `rehash_step_shrink` (minting the actual moved root). Guard-removed
+    /// (mint moved back before the loop), the mint names the empty start
+    /// root and captures it instead of the moved root.
+    #[test]
+    fn red_shrink_mint_after_empty_loop() {
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&raw mut ty);
+            let (inbox, want) = attach_mid_shrink(ht);
+            assert_eq!(test_rehash_idx(ht), Some(0), "shrink paused at start");
+            let occ = |root: usize| {
+                let b = (*ht).view_table_base(0).add(root);
+                (*b).presence() != 0 || (*b).chained()
+            };
+            // Advance to the first empty root, one insert per step. Steps
+            // from occupied roots mint the moved root in both variants, so
+            // the record stays exact either way.
+            test_resume_rehash(ht);
+            let mut tm = TableMut::__mint(ht);
+            for _ in 0..100 {
+                let idx = test_rehash_idx(ht).unwrap();
+                if !occ(idx) {
+                    break;
+                }
+                let e = mk(300_000 + idx as u64);
+                match hashtable_find_position_for_insert(&mut tm, e, Intent::Probe) {
+                    Target::Vacant(pos) => {
+                        hashtable_insert_at_position(&mut tm, e, &pos);
+                    }
+                    _ => panic!("unexpected hit"),
+                }
+            }
+            let start = test_rehash_idx(ht).unwrap();
+            assert!(!occ(start), "cursor must park on an empty root");
+            // First occupied root at or after the cursor: the chain this
+            // step will move.
+            let n0 = table_n(ht);
+            let mut moved = start;
+            while moved < n0 && !occ(moved) {
+                moved += 1;
+            }
+            assert!(moved < n0, "a later chain must exist");
+            // The L-b step: one insert. The empty-visit loop finalizes the
+            // empties, then the actual moved root is minted — the start root
+            // stays uncaptured.
+            let e = mk(400_000);
+            match hashtable_find_position_for_insert(&mut tm, e, Intent::Probe) {
+                Target::Vacant(pos) => {
+                    hashtable_insert_at_position(&mut tm, e, &pos);
+                }
+                _ => panic!("unexpected hit"),
+            }
+            assert_eq!(
+                test_bit(ht, 0, start),
+                Some(false),
+                "the empty start root is never captured"
+            );
+            if moved - start <= 10 {
+                assert_eq!(
+                    test_bit(ht, 0, moved),
+                    Some(true),
+                    "the moved root is captured"
+                );
+            }
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash(ht);
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, want, "shrink-moved entries emitted exactly once");
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
     /// `midrehash_attach_seals_without_completion`: the seal predicate ranges
     /// over attach slots only, so a run seals even if the rehash never
     /// completes. Guard: the slot-ranged predicate (no rehash dependence).
@@ -2159,10 +3683,10 @@ mod tests {
             }
             ht
         };
-        let ht_send = SendPtr(ht);
+        let ht_p = SendPtr(ht);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let ht = ht_send.get();
+            let ht = ht_p.get();
             unsafe {
                 let inbox = attach_ht(ht, false);
                 tx.send(Arc::clone(&inbox)).unwrap();
@@ -2216,17 +3740,19 @@ mod tests {
             ht
         };
         let _inbox = unsafe { attach_ht(ht, false) };
-        let ht_send = SendPtr(ht);
+        let ht_p = SendPtr(ht);
         let foreign = std::thread::spawn(move || {
-            let ht = ht_send.get();
+            let ht = ht_p.get();
             unsafe { hashtable_release(ht) };
         })
         .join();
         assert!(foreign.is_err(), "foreign release must fail immediately");
-        // Main thread still owns it: release works.
+        // Main thread still owns it: release adopts it, and the reclaim walk
+        // frees it (step 1d).
         unsafe {
             hashtable_release(ht);
         }
+        pump_until_drained();
         assert_eq!(open_count(), 0);
 
         // Orphan: owner thread exits (TLS drops MARKED, keeps the marker),
@@ -2238,9 +3764,9 @@ mod tests {
             }
             ht
         };
-        let ht2_send = SendPtr(ht2);
+        let ht2_p = SendPtr(ht2);
         std::thread::spawn(move || {
-            let ht = ht2_send.get();
+            let ht = ht2_p.get();
             unsafe {
                 let _inbox = attach_ht(ht, false);
                 // Thread exits with the clone open: TLS cleanup removes the
@@ -2527,17 +4053,16 @@ mod tests {
         // that only Miri catches.
         let run = next_run_id();
         let mut ty = u64_type();
-        let ht_main = unsafe {
+        let ht_p = SendPtr(unsafe {
             let ht = new_u64_ht(&raw mut ty);
             for v in 0..10u64 {
                 assert!(hashtable_add(ht, mk(v)));
             }
             ht
-        };
-        let ht_send = SendPtr(ht_main);
+        });
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let ht = ht_send.get();
+            let ht = ht_p.get();
             unsafe {
                 let inbox = attach(ht, run, head(10, false));
                 tx.send(Arc::clone(&inbox)).unwrap();
@@ -2553,7 +4078,7 @@ mod tests {
             "thread teardown must drop the run entry"
         );
         unsafe {
-            hashtable_release(ht_main);
+            hashtable_release(ht_p.get());
         }
         assert_eq!(open_count(), 0);
     }
@@ -2580,7 +4105,11 @@ mod tests {
                 .or_else(|| msg.downcast_ref::<&str>().copied())
                 .unwrap_or("");
             assert!(s.contains("marked table"), "panic must name the guard");
+            // Step 1d: release on a marked table adopts it; drive the reclaim
+            // walk so the pinned table (and its `ty` vtable) is gone before
+            // this stack frame returns.
             hashtable_release(ht);
+            pump_until_drained();
         }
     }
 
@@ -2705,6 +4234,1719 @@ mod tests {
                 .get(&(ht as usize))
                 .map(|st| st.remaining)
         })
+    }
+
+    // MEDIUM-2 probe: single-slot bit tests on this thread since the last
+    // reset (test-only counter inside `AttachBlock::bit`). Thread-local, so
+    // parallel tests never pollute each other's counts. The scan test uses
+    // it to prove word-skipping deterministically (zero probes over
+    // all-ones words).
+    #[cfg(test)]
+    thread_local! {
+        static BIT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    // R1 probe: bytes copied by `touch_slot` on this thread since the last
+    // reset. Thread-local so parallel tests never pollute each other.
+    #[cfg(test)]
+    thread_local! {
+        static TOUCH_COPY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Record bytes copied by one `touch_slot` call (R1 test probe).
+    #[cfg(test)]
+    pub(super) fn test_touch_copy(n: usize) {
+        TOUCH_COPY_BYTES.with(|c| c.set(c.get() + n));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_touch_copy_reset() {
+        TOUCH_COPY_BYTES.with(|c| c.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_touch_copy_bytes() -> usize {
+        TOUCH_COPY_BYTES.with(|c| c.get())
+    }
+
+    // R1 probe: `pending.len()` at the moment a same-slot touch completes a
+    // partial. The completed buffer must be pushed whole (no second copy),
+    // so this stays at the pre-touch value; the old pending-extend shape
+    // jumps by the entry length.
+    #[cfg(test)]
+    thread_local! {
+        static TOUCH_PENDING_AT_COMPLETION: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_touch_pending_at_completion(n: usize) {
+        TOUCH_PENDING_AT_COMPLETION.with(|c| c.set(Some(n)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_touch_pending_reset() {
+        TOUCH_PENDING_AT_COMPLETION.with(|c| c.set(None));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_touch_pending() -> Option<usize> {
+        TOUCH_PENDING_AT_COMPLETION.with(|c| c.get())
+    }
+
+    // M4 probe: per-`advance_partial` counters. `steps` counts copy steps,
+    // `total` sums their copied bytes, `max` is the largest single step.
+    #[cfg(test)]
+    thread_local! {
+        static PARTIAL_STEPS: std::cell::Cell<(usize, usize, usize)> =
+            const { std::cell::Cell::new((0, 0, 0)) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_partial_step(wrote: usize) {
+        PARTIAL_STEPS.with(|c| {
+            let (steps, total, max) = c.get();
+            c.set((steps + 1, total + wrote, max.max(wrote)));
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_partial_steps_reset() {
+        PARTIAL_STEPS.with(|c| c.set((0, 0, 0)));
+    }
+
+    /// `(steps, total advanced bytes, largest step)` since the last reset.
+    #[cfg(test)]
+    pub(crate) fn test_partial_steps() -> (usize, usize, usize) {
+        PARTIAL_STEPS.with(|c| c.get())
+    }
+
+    /// R3 coverage: per-case counters for a same-slot touch that resumed an
+    /// open partial and for completed `advance_partial` steps. Thread-local,
+    /// reset per proptest case; other tests never pollute the proptest
+    /// thread's totals.
+    #[derive(Clone, Copy)]
+    pub(crate) struct PartialCoverage {
+        pub touch_resumes: usize,
+        pub completions: usize,
+        /// L3: `hashtable_release` on an open clone actually adopted.
+        pub adopts: usize,
+        /// 1d-ii M-c: reclaim resumed an already-open partial.
+        pub reclaim_partial_advances: usize,
+        pub cases: usize,
+        pub cases_with_touch_resume: usize,
+        pub cases_with_completion: usize,
+        pub cases_with_adopt: usize,
+        pub cases_with_reclaim_partial: usize,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static PARTIAL_COVERAGE: std::cell::Cell<PartialCoverage> =
+            const { std::cell::Cell::new(PartialCoverage {
+                touch_resumes: 0,
+                completions: 0,
+                adopts: 0,
+                reclaim_partial_advances: 0,
+                cases: 0,
+                cases_with_touch_resume: 0,
+                cases_with_completion: 0,
+                cases_with_adopt: 0,
+                cases_with_reclaim_partial: 0,
+            }) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_cover_touch_resume() {
+        PARTIAL_COVERAGE.with(|c| {
+            let mut v = c.get();
+            v.touch_resumes += 1;
+            c.set(v);
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_cover_partial_complete() {
+        PARTIAL_COVERAGE.with(|c| {
+            let mut v = c.get();
+            v.completions += 1;
+            c.set(v);
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_cover_adopt() {
+        PARTIAL_COVERAGE.with(|c| {
+            let mut v = c.get();
+            v.adopts += 1;
+            c.set(v);
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_cover_reclaim_partial() {
+        PARTIAL_COVERAGE.with(|c| {
+            let mut v = c.get();
+            v.reclaim_partial_advances += 1;
+            c.set(v);
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cover_case_completions() -> usize {
+        PARTIAL_COVERAGE.with(|c| c.get().completions)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cover_reset_case() {
+        PARTIAL_COVERAGE.with(|c| {
+            let mut v = c.get();
+            v.touch_resumes = 0;
+            v.completions = 0;
+            v.adopts = 0;
+            v.reclaim_partial_advances = 0;
+            c.set(v);
+        });
+    }
+
+    /// Fold the current case into the totals and return the snapshot.
+    #[cfg(test)]
+    pub(crate) fn test_cover_end_case() -> PartialCoverage {
+        PARTIAL_COVERAGE.with(|c| {
+            let mut v = c.get();
+            v.cases += 1;
+            if v.touch_resumes > 0 {
+                v.cases_with_touch_resume += 1;
+            }
+            if v.completions > 0 {
+                v.cases_with_completion += 1;
+            }
+            if v.adopts > 0 {
+                v.cases_with_adopt += 1;
+            }
+            if v.reclaim_partial_advances > 0 {
+                v.cases_with_reclaim_partial += 1;
+            }
+            let out = v;
+            v.touch_resumes = 0;
+            v.completions = 0;
+            v.adopts = 0;
+            v.reclaim_partial_advances = 0;
+            c.set(v);
+            out
+        })
+    }
+
+    // M-a probe: inner root steps since the last reset (copy or drain work,
+    // not calls). A pump with a past deadline must do exactly one step for
+    // the first pinned clone and none for the rest.
+    #[cfg(test)]
+    thread_local! {
+        static RECLAIM_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_cover_reclaim_step() {
+        RECLAIM_STEPS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reclaim_steps_reset() {
+        RECLAIM_STEPS.with(|c| c.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reclaim_steps() -> usize {
+        RECLAIM_STEPS.with(|c| c.get())
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_bit_probe() {
+        BIT_PROBES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Reset the MEDIUM-2 probe counter.
+    #[cfg(test)]
+    pub(crate) fn test_bit_probes_reset() {
+        BIT_PROBES.with(|c| c.set(0));
+    }
+
+    /// Read the MEDIUM-2 probe counter.
+    #[cfg(test)]
+    pub(crate) fn test_bit_probes() -> usize {
+        BIT_PROBES.with(|c| c.get())
+    }
+
+    /// Drive one cursor scan on `ht`'s clone (MEDIUM-2 test hook). Returns
+    /// the parked slot, or `None` on drain/deadline-yield; the cursor hook
+    /// below distinguishes the two.
+    #[cfg(test)]
+    pub(crate) fn test_find_next_slot(
+        ht: *mut Hashtable,
+        deadline: std::time::Instant,
+    ) -> Option<(usize, usize)> {
+        super::VIEWS.with(|r| {
+            let mut reg = r.borrow_mut();
+            let st = reg.by_table.get_mut(&(ht as usize))?;
+            super::find_next_slot(st, deadline)
+        })
+    }
+
+    /// The clone's copy cursor (MEDIUM-2 test hook).
+    #[cfg(test)]
+    pub(crate) fn test_cursor(ht: *mut Hashtable) -> Option<(usize, usize)> {
+        super::VIEWS.with(|r| r.borrow().by_table.get(&(ht as usize)).map(|st| st.cursor))
+    }
+    /// Attach geometry of block `pos`: `(start, n)` (MEDIUM-2 test hook).
+    #[cfg(test)]
+    pub(crate) fn test_block_span(ht: *mut Hashtable, pos: usize) -> Option<(usize, usize)> {
+        super::VIEWS.with(|r| {
+            r.borrow().by_table.get(&(ht as usize)).and_then(|st| {
+                st.blocks
+                    .get(pos)
+                    .and_then(|b| b.as_ref().map(|blk| (blk.start, blk.n)))
+            })
+        })
+    }
+
+    /// Whether the cold-path MARKED map still lists `ht` (proptest hook:
+    /// seal/abort/release must remove the entry).
+    #[cfg(test)]
+    pub(crate) fn test_marked_contains(ht: *mut Hashtable) -> bool {
+        super::MARKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(ht as usize))
+    }
+
+    /// Whether the table's marker byte is set (R2/M8 release-path hook).
+    #[cfg(test)]
+    pub(crate) unsafe fn test_view_marked(ht: *mut Hashtable) -> bool {
+        unsafe { (*ht).view_is_marked() }
+    }
+
+    /// Run the thread-local `Registry::drop` body in place (L4/L7 test hook):
+    /// replacing the registry drops it with the same drain/abort/marker
+    /// cleanup as thread teardown, without spawning a thread. The marker byte
+    /// is left set, exactly as `Drop` leaves it.
+    #[cfg(test)]
+    pub(crate) fn test_drop_registry() {
+        super::VIEWS.with(|r| {
+            let mut reg = r.borrow_mut();
+            *reg = super::Registry::new();
+        });
+    }
+
+    /// Inbox item metadata `(payload len, item count, charged bytes)`, in
+    /// queue order, without popping (R1 test hook).
+    #[cfg(test)]
+    pub(crate) fn test_inbox_items(inbox: &Arc<super::CloneInbox>) -> Vec<(usize, u32, usize)> {
+        inbox
+            .state
+            .lock()
+            .unwrap()
+            .items
+            .iter()
+            .map(|it| match it {
+                Item::Bytes { data, n, _c } => (data.len(), *n, _c.bytes()),
+            })
+            .collect()
+    }
+
+    /// Captured bit of attach slot `(blk_pos, root)` (L-b pin hook).
+    #[cfg(test)]
+    pub(crate) fn test_bit(ht: *mut Hashtable, blk_pos: usize, root: usize) -> Option<bool> {
+        super::VIEWS.with(|r| {
+            r.borrow().by_table.get(&(ht as usize)).and_then(|st| {
+                st.blocks.get(blk_pos).and_then(|b| {
+                    b.as_ref().and_then(|blk| {
+                        if blk.retired || root < blk.start || root >= blk.n {
+                            None
+                        } else {
+                            Some(blk.bit(root))
+                        }
+                    })
+                })
+            })
+        })
+    }
+
+    /// Current shrink/expand cursor (`None` when not rehashing). L-b pin
+    /// hook: proves the empty-visit loop advanced past empty roots.
+    #[cfg(test)]
+    pub(crate) fn test_rehash_idx(ht: *mut Hashtable) -> Option<usize> {
+        unsafe { super::super::is_rehashing(ht).then(|| (*ht).view_rehash_start()) }
+    }
+
+    /// Open partial: `(slot, depth, pos, off, charged bytes)` (1c test hook).
+    /// `None` when no partial is open.
+    #[allow(clippy::type_complexity)]
+    #[cfg(test)]
+    pub(crate) fn test_partial(
+        ht: *mut Hashtable,
+    ) -> Option<((usize, usize), usize, usize, usize, usize)> {
+        super::VIEWS.with(|r| {
+            r.borrow().by_table.get(&(ht as usize)).and_then(|st| {
+                st.partial
+                    .as_ref()
+                    .map(|p| (p.slot, p.depth, p.pos, p.off, p._c.bytes()))
+            })
+        })
+    }
+
+    /// Field name of the entry held by the open partial (R3 op hook). Uses
+    /// the same base-pointer table resolution as `advance_partial`, so it is
+    /// correct across an abort-shrink table swap.
+    #[cfg(test)]
+    pub(crate) unsafe fn test_partial_field(ht: *mut Hashtable) -> Option<Vec<u8>> {
+        unsafe {
+            super::VIEWS.with(|r| {
+                let reg = r.borrow();
+                let st = reg.by_table.get(&(ht as usize))?;
+                let p = st.partial.as_ref()?;
+                let blk = st.blocks[p.slot.0].as_ref()?;
+                let table = if (*st.table).view_table_base(0) == blk.base {
+                    0
+                } else {
+                    1
+                };
+                let base = (*st.table).view_table_base(table);
+                let e = super::walk_to(base, p.slot.1, p.depth, p.pos)?;
+                Some(entry::entry_get_field_bytes(e as *const Entry).to_vec())
+            })
+        }
+    }
+
+    /// Pin bytes still outstanding on the clone's `Charge` (1d hook).
+    #[cfg(test)]
+    pub(crate) fn test_pin_bytes(ht: *mut Hashtable) -> Option<usize> {
+        super::VIEWS.with(|r| {
+            r.borrow()
+                .by_table
+                .get(&(ht as usize))
+                .and_then(|st| st.pin.as_ref().map(|c| c.bytes()))
+        })
+    }
+
+    /// `(pinned, reclaim cursor)` of the open clone (1d hook).
+    #[cfg(test)]
+    pub(crate) fn test_reclaim_state(ht: *mut Hashtable) -> Option<(bool, Option<(usize, usize)>)> {
+        super::VIEWS.with(|r| {
+            r.borrow()
+                .by_table
+                .get(&(ht as usize))
+                .map(|st| (st.pinned, st.reclaim))
+        })
+    }
+
+    // 1d bio capture: collect the view's free jobs on this thread instead of
+    // running them, so a test can inspect the pin handoff deterministically.
+    thread_local! {
+        static BIO_JOBS: std::cell::RefCell<Vec<super::BioJob>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn capture_entries(job: super::EntriesFree) {
+        BIO_JOBS.with(|v| v.borrow_mut().push(super::BioJob::Entries(job)));
+    }
+
+    fn capture_table(job: super::TableFree) {
+        BIO_JOBS.with(|v| v.borrow_mut().push(super::BioJob::Table(job)));
+    }
+
+    /// Installs the capture hooks for the test's lifetime.
+    struct BioCapture;
+
+    impl BioCapture {
+        fn install() -> BioCapture {
+            super::set_test_bio_hooks(Some(capture_entries), Some(capture_table));
+            BioCapture
+        }
+    }
+
+    impl Drop for BioCapture {
+        fn drop(&mut self) {
+            super::set_test_bio_hooks(None, None);
+        }
+    }
+
+    fn take_bio_jobs() -> Vec<super::BioJob> {
+        BIO_JOBS.with(|v| std::mem::take(&mut *v.borrow_mut()))
+    }
+
+    /// Run captured jobs as the bio thread would.
+    fn run_jobs(jobs: Vec<super::BioJob>) {
+        for job in jobs {
+            // SAFETY: each job exclusively owns its entries/table.
+            unsafe {
+                match job {
+                    super::BioJob::Entries(e) => super::free_entries_inline(e),
+                    super::BioJob::Table(t) => super::free_table_inline(t),
+                }
+            }
+        }
+    }
+
+    /// Run the captured jobs as the bio thread would.
+    fn run_bio_jobs() {
+        run_jobs(take_bio_jobs());
+    }
+
+    /// The remaining pin charge carried by the captured table job (`None` when
+    /// no table job was queued).
+    fn table_job_charge(jobs: &[super::BioJob]) -> Option<usize> {
+        jobs.iter().find_map(|j| match j {
+            super::BioJob::Table(t) => Some(t.charge.bytes()),
+            super::BioJob::Entries(_) => None,
+        })
+    }
+
+    // --- 1c partial tests (Appendix A + §9 scripts) ------------------------------------
+
+    /// Deterministic big value: every byte is `seed`, so a cross-entry mix-up
+    /// fails loudly instead of passing silently.
+    fn bigval(seed: u8, len: usize) -> Vec<u8> {
+        vec![seed; len]
+    }
+
+    /// Current root count of table 0 (single-block tables in these tests).
+    unsafe fn table_n(ht: *mut Hashtable) -> usize {
+        unsafe { super::super::num_buckets((*ht).view_table_exp(0)) }
+    }
+
+    /// Field name hashing to `want` under the table's current mask. The table
+    /// must not be rehashing (single block). Deterministic: the hash is
+    /// stable, so the first hit is fixed.
+    unsafe fn field_for_root(ht: *mut Hashtable, want: usize, tag: &str) -> Vec<u8> {
+        unsafe {
+            assert!(!is_rehashing(ht));
+            let n = table_n(ht);
+            for i in 0u32.. {
+                let f = format!("{tag}-{i:06}");
+                let k = tmp_key(f.as_bytes());
+                let h = h_hash(k.0 as *mut c_void);
+                if (h as usize) & (n - 1) == want {
+                    return f.into_bytes();
+                }
+            }
+            unreachable!();
+        }
+    }
+
+    /// Insert through the funnel (pre-attach plain path needs no mint).
+    unsafe fn raw_h_set(ht: *mut Hashtable, field: &[u8], value: &[u8]) {
+        unsafe {
+            let mut tm = TableMut::__mint(ht);
+            h_set(&mut tm, field, value, EXPIRY_NONE);
+        }
+    }
+
+    /// Assert the record equals `want` (order-free), the clone is sealed and
+    /// discharged, and `check_live` sees the expected post-image.
+    fn drain_and_check(
+        inbox: &Arc<super::CloneInbox>,
+        want: &[(Vec<u8>, Vec<u8>)],
+        check_live: impl Fn(),
+    ) {
+        pump_until_drained();
+        assert_eq!(open_count(), 0);
+        assert!(inbox.is_sealed());
+        let mut got = drain_hash(inbox);
+        got.sort();
+        let mut want: Vec<(Vec<u8>, Vec<u8>, Option<i64>)> = want
+            .iter()
+            .map(|(f, v)| (f.clone(), v.clone(), None))
+            .collect();
+        want.sort();
+        assert_eq!(got, want, "record must equal the frozen pre-image");
+        check_live();
+        assert_eq!(inbox.run_bytes(), 0, "per-run charges discharged");
+    }
+
+    /// Locate `field` in the live table: `(table, root, depth, pos)`.
+    unsafe fn test_entry_pos(
+        ht: *mut Hashtable,
+        field: &[u8],
+    ) -> Option<(usize, usize, usize, usize)> {
+        unsafe {
+            for t in 0..2 {
+                let base = (*ht).view_table_base(t);
+                if base.is_null() {
+                    continue;
+                }
+                let exp = (*ht).view_table_exp(t);
+                if exp < 0 {
+                    continue;
+                }
+                let n = super::super::num_buckets(exp);
+                for root in 0..n {
+                    let mut b = base.add(root);
+                    let mut depth = 0;
+                    while !b.is_null() {
+                        let npos = (*b).num_positions();
+                        for pos in 0..npos {
+                            if (*b).filled(pos) {
+                                let e = (*b).entry(pos) as *const Entry;
+                                if entry::entry_get_field_bytes(e) == field {
+                                    return Some((t, root, depth, pos));
+                                }
+                            }
+                        }
+                        b = (*b).child();
+                        depth += 1;
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    /// Same-slot table: slot 0 holds `[small_a, huge_b, small_c]` in walk
+    /// order (single bucket, no rehash). Returns the table and the frozen
+    /// pre-image. The walk-order assumption is self-checked by the caller
+    /// through `test_partial`. Works with any root count (all three collide
+    /// to root 0).
+    #[allow(clippy::type_complexity)]
+    unsafe fn same_slot_table(
+        ty: *mut HashtableType,
+        b_seed: u8,
+    ) -> (
+        *mut Hashtable,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<(Vec<u8>, Vec<u8>)>,
+    ) {
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(ty);
+            // The probe stays resident: with no delete there is never a
+            // hole-fill, so positions stay in insertion order (first-free).
+            raw_h_set(ht, b"probe", b"p");
+            let a = field_for_root(ht, 0, "a");
+            let b = field_for_root(ht, 0, "b");
+            let c = field_for_root(ht, 0, "c");
+            raw_h_set(ht, &a, b"va");
+            raw_h_set(ht, &b, &bigval(b_seed, 300 * 1024));
+            raw_h_set(ht, &c, b"vc");
+            // Adjacency is the real requirement: `a` immediately before `b`,
+            // `c` immediately after, on one chain (depth 0).
+            let pa = test_entry_pos(ht, &a).unwrap();
+            let pb = test_entry_pos(ht, &b).unwrap();
+            let pc = test_entry_pos(ht, &c).unwrap();
+            assert_eq!((pa.0, pa.1, pa.2), (pb.0, pb.1, pb.2));
+            assert_eq!((pb.0, pb.1, pb.2), (pc.0, pc.1, pc.2));
+            assert_eq!(pa.2, 0, "single-bucket chain");
+            assert_eq!((pa.3 + 1, pb.3 + 1), (pb.3, pc.3), "insertion order");
+            let frozen = vec![
+                (b"probe".to_vec(), b"p".to_vec()),
+                (a.clone(), b"va".to_vec()),
+                (b.clone(), bigval(b_seed, 300 * 1024)),
+                (c.clone(), b"vc".to_vec()),
+            ];
+            (ht, a, b, c, frozen)
+        }
+    }
+
+    /// `partial_restart_on_touch` (Appendix A, same-slot lemma step 4): a
+    /// same-slot touch resumes from the partial cursor `(depth, pos, off)`
+    /// instead of restarting at the chain start. Guard: the `from` resume in
+    /// `touch_slot` (the `(d, p) < (fd, fp)` skip). Guard-removed (skip
+    /// deleted), the prefix before the partial is emitted twice and the
+    /// record breaks.
+    #[test]
+    fn partial_restart_on_touch() {
+        unsafe {
+            let mut ty = h_type();
+            let (ht, a, b, c, frozen) = same_slot_table(&raw mut ty, 0xB0);
+            let inbox = attach_ht(ht, false);
+            // One copy step: copies `probe` + `a`, opens the partial on
+            // `b`, advances one 256 KiB step.
+            pump_until_partial(ht);
+            let bpos = test_entry_pos(ht, &b).unwrap();
+            assert_eq!(bpos.2, 0, "single-bucket chain");
+            let part = test_partial(ht).expect("one pump must open the partial");
+            assert_eq!(part.0, (0, bpos.1), "huge entry's slot");
+            assert_eq!((part.1, part.2), (bpos.2, bpos.3));
+            assert_eq!(part.3, super::PARTIAL_STEP_MAX);
+            // Interrupt AT the partial entry: replace its value. The touch
+            // must complete `b` from `off` with the OLD bytes.
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &b, &bigval(0xBB, 300 * 1024), EXPIRY_NONE);
+            }
+            assert_eq!(test_partial(ht), None, "touch captures its own slot");
+            drain_and_check(&inbox, &frozen, || {
+                // Live post-image: `a` and `c` unchanged, `b` replaced.
+                for (f, want) in [
+                    (a.clone(), b"va".to_vec()),
+                    (b.clone(), bigval(0xBB, 300 * 1024)),
+                    (c.clone(), b"vc".to_vec()),
+                ] {
+                    let k = tmp_key(&f);
+                    let mut found: *const c_void = std::ptr::null();
+                    assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                    assert_eq!(
+                        entry::entry_get_value_bytes(found as *const Entry).to_vec(),
+                        want
+                    );
+                }
+            });
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// R1: a same-slot touch that completes a partial pushes the whole
+    /// completed buffer as one item (like `advance_partial`), not a second
+    /// copy through `pending`. The huge entry is last in the chain, so the
+    /// touch copies only its remaining suffix; the record is byte-exact.
+    #[test]
+    fn partial_touch_pushes_completed_item() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&raw mut ty);
+            raw_h_set(ht, b"probe", b"p");
+            let a = field_for_root(ht, 0, "r1-a");
+            let b = field_for_root(ht, 0, "r1-b");
+            raw_h_set(ht, &a, b"va");
+            let big = bigval(0x7E, 1536 * 1024);
+            raw_h_set(ht, &b, &big);
+            let pb = test_entry_pos(ht, &b).unwrap();
+            assert_eq!(pb.2, 0, "single-bucket chain");
+            let frozen = vec![
+                (b"probe".to_vec(), b"p".to_vec()),
+                (a.clone(), b"va".to_vec()),
+                (b.clone(), big.clone()),
+            ];
+            let inbox = attach_ht(ht, false);
+            // One copy step opens the partial on `b` and advances it.
+            pump_until_partial(ht);
+            let part = test_partial(ht).expect("one pump must open the partial");
+            assert_eq!(part.0, (0, pb.1));
+            assert_eq!((part.1, part.2), (pb.2, pb.3));
+            let off = part.3;
+            assert_eq!(off, super::PARTIAL_STEP_MAX);
+            let run_before = inbox.run_bytes();
+            test_touch_pending_reset();
+            let items_charge_before: usize =
+                test_inbox_items(&inbox).iter().map(|(_, _, c)| *c).sum();
+            assert_eq!(
+                run_before,
+                items_charge_before + part.4,
+                "before: items plus the open partial's charge"
+            );
+            test_touch_copy_reset();
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &b, &bigval(0x7F, 1024 * 1024), EXPIRY_NONE);
+            }
+            assert_eq!(test_partial(ht), None, "touch captures its own slot");
+            let items = test_inbox_items(&inbox);
+            let huge: Vec<(usize, u32, usize)> = items
+                .iter()
+                .copied()
+                .filter(|(len, n, _)| *n == 1 && *len >= 1024 * 1024)
+                .collect();
+            assert_eq!(huge.len(), 1, "the completed partial is exactly one item");
+            let (total, n, charge) = huge[0];
+            assert_eq!(n, 1);
+            assert_eq!(charge, total, "the item carries exactly one charge");
+            assert_eq!(
+                test_touch_pending(),
+                Some(0),
+                "the completed partial must not be copied into pending"
+            );
+            assert_eq!(
+                test_touch_copy_bytes(),
+                total - off,
+                "the touch copies only the remaining suffix"
+            );
+            let items_charge_after: usize = items.iter().map(|(_, _, c)| *c).sum();
+            assert_eq!(
+                items_charge_after,
+                items_charge_before + total,
+                "the partial moves into one item, with no second copy"
+            );
+            let (pending_c, bits_c) = test_clone_charged(ht).unwrap();
+            assert_eq!(pending_c, 0, "no duplicate bytes left in pending");
+            assert_eq!(
+                inbox.run_bytes(),
+                items_charge_after + bits_c,
+                "the only extra charge is the capture bitmap"
+            );
+            drain_and_check(&inbox, &frozen, || {
+                let k = tmp_key(&b);
+                let mut found: *const c_void = std::ptr::null();
+                assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                assert_eq!(
+                    entry::entry_get_value_bytes(found as *const Entry).to_vec(),
+                    bigval(0x7F, 1024 * 1024)
+                );
+            });
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// L4/L7: dropping a clone that still has an open partial discharges the
+    /// partial's `Charge` (the `Registry::drop` path at thread teardown).
+    #[test]
+    fn drop_clone_with_partial_discharges() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&raw mut ty);
+            raw_h_set(ht, b"huge", &bigval(0xDD, 300 * 1024));
+            let inbox = attach_ht(ht, false);
+            pump_until_partial(ht);
+            assert!(test_partial(ht).is_some(), "partial must be open");
+            assert!(inbox.run_bytes() > 0, "the partial is charged");
+            // Run the registry-teardown drop body in place.
+            test_drop_registry();
+            assert_eq!(open_count(), 0);
+            assert!(inbox.is_aborted(), "Drop must abort the unsealed inbox");
+            assert_eq!(inbox.run_bytes(), 0, "Drop discharges the partial charge");
+            assert!(!test_marked_contains(ht), "Drop removes the MARKED entry");
+            // The marker is left set for the orphan release path.
+            assert!(test_view_marked(ht));
+            hashtable_release(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+        }
+    }
+
+    /// `partial_skip_on_touch` (Appendix A): once a slot is captured, a second
+    /// touch to the same slot is skipped via the captured-bit check — even
+    /// when the first touch completed a partial there. Guard: the bit
+    /// early-return in `touch_cold`. Guard-removed, the second touch
+    /// re-copies the whole chain and the record duplicates it.
+    #[test]
+    fn partial_skip_on_touch() {
+        unsafe {
+            let mut ty = h_type();
+            let (ht, _a, b, c, frozen) = same_slot_table(&raw mut ty, 0xB1);
+            let inbox = attach_ht(ht, false);
+            pump_until_partial(ht);
+            assert!(test_partial(ht).is_some());
+            // First touch captures the slot (completes the partial).
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &b, &bigval(0xBB, 300 * 1024), EXPIRY_NONE);
+            }
+            assert_eq!(test_partial(ht), None);
+            // Second touch to the same slot must be a no-op.
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &c, b"vc2", EXPIRY_NONE);
+            }
+            assert_eq!(test_partial(ht), None);
+            drain_and_check(&inbox, &frozen, || {
+                let k = tmp_key(&c);
+                let mut found: *const c_void = std::ptr::null();
+                assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                assert_eq!(entry::entry_get_value_bytes(found as *const Entry), b"vc2");
+            });
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// `partial_sibling_touch` (Appendix A, cross-chain lemma N1 step 5): a
+    /// touch on a sibling slot neither reads nor modifies the open partial.
+    /// Guard: the `partial.slot == slot` filter on `from` (plus clear-only-
+    /// own in `touch_slot`). Guard-removed (filter dropped), the sibling
+    /// touch completes the foreign partial with the wrong chain's bytes and
+    /// the record breaks.
+    #[test]
+    fn partial_sibling_touch() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&raw mut ty);
+            // Allocate a multi-root block directly (no probe entry): an empty
+            // table expands and completes at once, so slots 0 and 1 exist as
+            // one block and slot 0's first entry can be the huge.
+            assert!(hashtable_expand(ht, 16), "explicit expand must start");
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            assert!(table_n(ht) >= 2);
+            assert!(!is_rehashing(ht));
+            // Slot 0: huge + small; slot 1: huge + small. The huge is first
+            // in each slot (position 0) so the sibling chain always holds an
+            // entry at the partial's `(depth, pos)` — the precondition that
+            // keeps the guard-removed RED non-tautological.
+            let a0 = field_for_root(ht, 0, "sib-a0");
+            let b0 = field_for_root(ht, 0, "sib-b0");
+            let a1 = field_for_root(ht, 1, "sib-a1");
+            let b1 = field_for_root(ht, 1, "sib-b1");
+            raw_h_set(ht, &b0, &bigval(0xC0, 300 * 1024));
+            raw_h_set(ht, &a0, b"v0");
+            raw_h_set(ht, &b1, &bigval(0xC1, 300 * 1024));
+            raw_h_set(ht, &a1, b"v1");
+            let frozen = vec![
+                (a0.clone(), b"v0".to_vec()),
+                (b0.clone(), bigval(0xC0, 300 * 1024)),
+                (a1.clone(), b"v1".to_vec()),
+                (b1.clone(), bigval(0xC1, 300 * 1024)),
+            ];
+            let inbox = attach_ht(ht, false);
+            // One copy step opens the partial on slot 0 (`b0` begun).
+            pump_until_partial(ht);
+            let b0pos = test_entry_pos(ht, &b0).unwrap();
+            assert_eq!(b0pos.2, 0, "single-bucket chain");
+            let before = test_partial(ht).expect("one pump must open the partial");
+            assert_eq!(before.0, (0, b0pos.1), "partial must sit on slot 0");
+            assert_eq!((before.1, before.2), (b0pos.2, b0pos.3));
+            assert_eq!(before.3, super::PARTIAL_STEP_MAX);
+            // MEDIUM-2: the sibling chain must genuinely hold an entry at the
+            // partial's `(depth, pos)`. Without this precondition a guard-
+            // removed sibling touch could walk past the end of slot 1 without
+            // completing the foreign partial, and the RED would silently pass
+            // when the hash layout moves `b1` to another position.
+            let sib = test_entry_pos(ht, &b1).unwrap();
+            assert_eq!(
+                (sib.1, sib.2, sib.3),
+                (1, before.1, before.2),
+                "sibling chain must hold an entry at the partial's (depth, pos)"
+            );
+            // Sibling touch: replace the small entry on slot 1. Slot 1 is
+            // captured (its huge entry copied whole — accepted L1 stall) and
+            // the slot-0 partial is untouched.
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &a1, b"v1-new", EXPIRY_NONE);
+            }
+            assert_eq!(
+                test_partial(ht),
+                Some(before),
+                "sibling touch must not read or modify the partial"
+            );
+            assert_eq!(
+                test_remaining(ht).unwrap(),
+                3,
+                "slot 0 plus the two empty slots stay open"
+            );
+            drain_and_check(&inbox, &frozen, || {
+                let k = tmp_key(&a1);
+                let mut found: *const c_void = std::ptr::null();
+                assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                assert_eq!(
+                    entry::entry_get_value_bytes(found as *const Entry),
+                    b"v1-new"
+                );
+            });
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// `retire_with_partial` (Appendix A, M8): retiring a block with a
+    /// partial on it is a hard error. Debug builds panic with "retire with
+    /// partial"; release builds abort the run, record the reason and return
+    /// without panicking (the snapshot failure is 2a's). An empty block holds
+    /// no entries, so this cannot happen. Guard: the partial-on-block check
+    /// in `retire`. Guard-removed, retire falls through to the emptiness
+    /// assert (wrong message on a non-empty block) and the M8 path is gone.
+    #[test]
+    fn retire_with_partial() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&raw mut ty);
+            raw_h_set(ht, b"k", b"v");
+            raw_h_set(ht, b"h", &bigval(0xD0, 300 * 1024));
+            let run = next_run_id();
+            let inbox = attach(ht, run, head(2, false));
+            pump_until_partial(ht);
+            let part = test_partial(ht).expect("one pump must open the partial");
+            assert_eq!(part.3, super::PARTIAL_STEP_MAX);
+            if cfg!(debug_assertions) {
+                // Debug: the M8 check asserts.
+                let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    super::retire(ht, 0);
+                }))
+                .expect_err("retire with a partial on the block must fail");
+                let msg = err
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                assert!(
+                    msg.contains("retire with partial"),
+                    "must fail with the M8 message, got: {msg}"
+                );
+                abort_run(run);
+            } else {
+                // Release: abort and return, no panic. The clone is gone, the
+                // view unmarked, and the snapshot is failed by the aborted
+                // inbox (2a maps it to the failure message).
+                super::retire(ht, 0);
+                assert!(inbox.is_aborted(), "release retire must abort the run");
+                assert!(
+                    !test_view_marked(ht),
+                    "release retire must unmark the table"
+                );
+            }
+            // Both builds end with the run dead and no open clone.
+            assert!(inbox.is_aborted());
+            assert_eq!(test_partial(ht), None);
+            assert_eq!(open_count(), 0);
+            assert!(!test_marked_contains(ht));
+            // Queued items are discarded first (2a `discard_queued` shape),
+            // so the per-run charges reach 0.
+            while inbox.pop().is_some() {}
+            assert_eq!(inbox.run_bytes(), 0);
+            hashtable_release(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+        }
+    }
+
+    /// §9 script: a partial interrupted by a same-slot touch at every cursor
+    /// position (`off` mid-entry vs freshly opened), with the target before,
+    /// at and after the partial entry — plus a delete at the entry. Every
+    /// case must emit the frozen pre-image exactly once (1c copies Replace
+    /// and Delete targets; there is no steal yet).
+    #[test]
+    fn partial_touch_positions() {
+        #[derive(Clone, Copy)]
+        enum Target {
+            Before,
+            At,
+            After,
+        }
+        for two_huges in [false, true] {
+            for target in [Target::Before, Target::At, Target::After] {
+                unsafe {
+                    let mut ty = h_type();
+                    hashtable_set_resize_policy(ResizePolicy::Allow);
+                    let ht = hashtable_create(&raw mut ty);
+                    raw_h_set(ht, b"probe", b"p");
+                    let a = field_for_root(ht, 0, "pos-a");
+                    let b = field_for_root(ht, 0, "pos-b");
+                    let c = field_for_root(ht, 0, "pos-c");
+                    let (d, e) = if two_huges {
+                        let d = field_for_root(ht, 0, "pos-d");
+                        let e = field_for_root(ht, 0, "pos-e");
+                        raw_h_set(ht, &a, b"va");
+                        raw_h_set(ht, &b, &bigval(0xE0, 300 * 1024));
+                        raw_h_set(ht, &d, &bigval(0xE1, 300 * 1024));
+                        raw_h_set(ht, &e, b"ve");
+                        (Some(d), Some(e))
+                    } else {
+                        raw_h_set(ht, &a, b"va");
+                        raw_h_set(ht, &b, &bigval(0xE0, 300 * 1024));
+                        raw_h_set(ht, &c, b"vc");
+                        (None, None)
+                    };
+                    // Insertion order is walk order (no holes); the huge
+                    // entries sort accordingly.
+                    let pa = test_entry_pos(ht, &a).unwrap();
+                    let pb = test_entry_pos(ht, &b).unwrap();
+                    let (slot, tgt_field, tgt_pos) = match (two_huges, target) {
+                        (false, Target::Before) => (pa.1, a.clone(), pa.3),
+                        (false, Target::At) => (pb.1, b.clone(), pb.3),
+                        (false, Target::After) => {
+                            let pc = test_entry_pos(ht, &c).unwrap();
+                            (pc.1, c.clone(), pc.3)
+                        }
+                        (true, Target::Before) => (pa.1, a.clone(), pa.3),
+                        (true, Target::At) => {
+                            let pd = test_entry_pos(ht, d.as_ref().unwrap()).unwrap();
+                            (pd.1, d.clone().unwrap(), pd.3)
+                        }
+                        (true, Target::After) => {
+                            let pe = test_entry_pos(ht, e.as_ref().unwrap()).unwrap();
+                            (pe.1, e.clone().unwrap(), pe.3)
+                        }
+                    };
+                    assert_eq!(pa.1, pb.1, "one slot, case {two_huges:?}");
+                    assert_eq!(slot, pb.1);
+                    let _ = tgt_pos;
+                    let frozen: Vec<(Vec<u8>, Vec<u8>)> = if two_huges {
+                        vec![
+                            (b"probe".to_vec(), b"p".to_vec()),
+                            (a.clone(), b"va".to_vec()),
+                            (b.clone(), bigval(0xE0, 300 * 1024)),
+                            (d.clone().unwrap(), bigval(0xE1, 300 * 1024)),
+                            (e.clone().unwrap(), b"ve".to_vec()),
+                        ]
+                    } else {
+                        vec![
+                            (b"probe".to_vec(), b"p".to_vec()),
+                            (a.clone(), b"va".to_vec()),
+                            (b.clone(), bigval(0xE0, 300 * 1024)),
+                            (c.clone(), b"vc".to_vec()),
+                        ]
+                    };
+                    let inbox = attach_ht(ht, false);
+                    pump_until_partial(ht);
+                    if two_huges {
+                        // Step until the first huge completes and the walk
+                        // continues onto the second, which opens at `off` 0.
+                        pump_until_partial_off0(ht);
+                        let part = test_partial(ht).expect("second huge must be open");
+                        assert_eq!(part.3, 0, "freshly opened partial");
+                        assert_eq!(part.0, (0, slot));
+                    } else {
+                        let part = test_partial(ht).expect("huge must be open");
+                        assert_eq!(part.0, (0, slot));
+                        assert_eq!(part.3, super::PARTIAL_STEP_MAX);
+                    }
+                    {
+                        let mut tm = TableMut::__mint(ht);
+                        h_set(&mut tm, &tgt_field, b"v-new", EXPIRY_NONE);
+                    }
+                    drain_and_check(&inbox, &frozen, || {
+                        // Live: only the target changed (small write).
+                        let k = tmp_key(&tgt_field);
+                        let mut found: *const c_void = std::ptr::null();
+                        assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                        assert_eq!(
+                            entry::entry_get_value_bytes(found as *const Entry),
+                            b"v-new"
+                        );
+                    });
+                    hashtable_set_resize_policy(ResizePolicy::Allow);
+                    hashtable_release(ht);
+                }
+            }
+        }
+        // Delete at the partial entry (single-huge shape): the target is
+        // copied pre-unlink (no steal in 1c), so the record still holds it.
+        unsafe {
+            let mut ty = h_type();
+            let (ht, a, b, c, frozen) = same_slot_table(&raw mut ty, 0xE2);
+            let inbox = attach_ht(ht, false);
+            pump_until_partial(ht);
+            assert!(test_partial(ht).is_some());
+            {
+                let mut tm = TableMut::__mint(ht);
+                assert!(h_del(&mut tm, &b));
+            }
+            assert_eq!(test_partial(ht), None, "touch captures its own slot");
+            drain_and_check(&inbox, &frozen, || {
+                for (f, present) in [(&a, true), (&b, false), (&c, true)] {
+                    let k = tmp_key(f);
+                    let mut found: *const c_void = std::ptr::null();
+                    assert_eq!(
+                        hashtable_find(ht, k.0 as *const c_void, Some(&mut found)),
+                        present,
+                        "live post-image for {f:?}"
+                    );
+                }
+            });
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// MEDIUM-1 (§9 "every cursor position"): a partial at `depth > 0`.
+    /// Eight fields collide on root 0. Six smalls fill the root, the 7th
+    /// (huge `b`) fills the last slot, and the 8th (`huge c`) converts the
+    /// bucket to chained: `b` moves into the child bucket and `c` lands
+    /// beside it (`depth == 1`); `d` follows. The walk is therefore
+    /// `six smalls (depth 0), b (1,0), c (1,1), d (1,2)`.
+    ///
+    /// Interrupted by a same-slot touch at `off == 0` (a fresh partial opened
+    /// by `continue_after` after `b` completes) and mid-entry (the first
+    /// pump's 256 KiB step), with the target before, at and after the huge.
+    /// The record must equal the frozen pre-image byte for byte, and the
+    /// partial depth must be >= 1 so a layout change fails loudly instead of
+    /// silently reverting to the depth-0 coverage the other scripts give.
+    #[test]
+    fn partial_depth_child_bucket() {
+        #[derive(Clone, Copy)]
+        enum Target {
+            Before,
+            At,
+            After,
+        }
+        #[derive(Clone, Copy)]
+        enum Off {
+            Mid,
+            Fresh,
+        }
+        for off in [Off::Mid, Off::Fresh] {
+            for target in [Target::Before, Target::At, Target::After] {
+                unsafe {
+                    let mut ty = h_type();
+                    // AVOID keeps all eight colliding fields on the one root
+                    // (HARD fill 500%); Allow would expand at the 8th.
+                    hashtable_set_resize_policy(ResizePolicy::Avoid);
+                    let ht = hashtable_create(&raw mut ty);
+                    // Allocate the root block (empty tables have no block).
+                    raw_h_set(ht, b"probe", b"p");
+                    let smalls: Vec<Vec<u8>> = (0..5)
+                        .map(|i| field_for_root(ht, 0, &format!("dep-s{i}")))
+                        .collect();
+                    for f in &smalls {
+                        raw_h_set(ht, f, b"vs");
+                    }
+                    let b = field_for_root(ht, 0, "dep-b");
+                    let c = field_for_root(ht, 0, "dep-c");
+                    let d = field_for_root(ht, 0, "dep-d");
+                    raw_h_set(ht, &b, &bigval(0xF1, 300 * 1024));
+                    raw_h_set(ht, &c, &bigval(0xF2, 300 * 1024));
+                    raw_h_set(ht, &d, b"vd");
+                    let pb = test_entry_pos(ht, &b).unwrap();
+                    let pc = test_entry_pos(ht, &c).unwrap();
+                    let pd = test_entry_pos(ht, &d).unwrap();
+                    assert_eq!(
+                        (pb.0, pb.1, pc.0, pc.1, pd.0, pd.1),
+                        (0, 0, 0, 0, 0, 0),
+                        "all fields share root 0"
+                    );
+                    assert_eq!(
+                        (pb.2, pc.2, pd.2),
+                        (1, 1, 1),
+                        "the huges and the trailing small sit in the child bucket"
+                    );
+                    assert_eq!((pb.3, pc.3, pd.3), (0, 1, 2), "child positions: b, c, d");
+                    let mut frozen: Vec<(Vec<u8>, Vec<u8>)> =
+                        smalls.iter().map(|f| (f.clone(), b"vs".to_vec())).collect();
+                    frozen.push((b"probe".to_vec(), b"p".to_vec()));
+                    frozen.push((b.clone(), bigval(0xF1, 300 * 1024)));
+                    frozen.push((c.clone(), bigval(0xF2, 300 * 1024)));
+                    frozen.push((d.clone(), b"vd".to_vec()));
+                    let inbox = attach_ht(ht, false);
+                    pump_until_partial(ht);
+                    if matches!(off, Off::Fresh) {
+                        // Completes `b` and lets `continue_after` open `c`
+                        // at off 0.
+                        pump_until_partial_off0(ht);
+                    }
+                    let part = test_partial(ht).expect("a partial must be open");
+                    assert_eq!(part.0, (0, 0), "single attach block, root 0");
+                    assert!(
+                        part.1 >= 1,
+                        "partial must be at depth >= 1 (got {})",
+                        part.1
+                    );
+                    match off {
+                        Off::Mid => {
+                            assert_eq!((part.1, part.2), (pb.2, pb.3));
+                            assert_eq!(part.3, super::PARTIAL_STEP_MAX);
+                        }
+                        Off::Fresh => {
+                            assert_eq!((part.1, part.2), (pc.2, pc.3));
+                            assert_eq!(part.3, 0, "freshly opened partial");
+                        }
+                    }
+                    let tgt = match (off, target) {
+                        (Off::Mid, Target::Before) => &smalls[0],
+                        (Off::Mid, Target::At) => &b,
+                        (Off::Mid, Target::After) => &c,
+                        (Off::Fresh, Target::Before) => &b,
+                        (Off::Fresh, Target::At) => &c,
+                        (Off::Fresh, Target::After) => &d,
+                    };
+                    {
+                        let mut tm = TableMut::__mint(ht);
+                        h_set(&mut tm, tgt, b"v-new", EXPIRY_NONE);
+                    }
+                    drain_and_check(&inbox, &frozen, || {
+                        let k = tmp_key(tgt);
+                        let mut found: *const c_void = std::ptr::null();
+                        assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                        assert_eq!(
+                            entry::entry_get_value_bytes(found as *const Entry),
+                            b"v-new"
+                        );
+                    });
+                    hashtable_set_resize_policy(ResizePolicy::Allow);
+                    hashtable_release(ht);
+                }
+            }
+        }
+    }
+
+    /// MEDIUM-1, sibling-rehash half: the huge entry sits in a child bucket
+    /// of a high B0 root, and sibling rehash steps (minting far-away source
+    /// and destination chains) must leave the depth-1 partial untouched. As
+    /// in `partial_sibling_rehash`, the root is planted pre-expand so the
+    /// sibling steps never reach it.
+    #[test]
+    fn partial_depth_child_sibling_rehash() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&raw mut ty);
+            let smalls: u64 = if cfg!(miri) { 512 } else { 4000 };
+            for v in 0..smalls {
+                let f = format!("f{v:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+            }
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            assert!(!is_rehashing(ht));
+            let n0 = table_n(ht);
+            let min_n0 = if cfg!(miri) { 64 } else { 1024 };
+            assert!(n0 >= min_n0, "need a large settled B0 (got {n0})");
+            // Six colliding smalls fill the root; the huge (7th) fills the
+            // last slot and the trailing small (8th) converts to chained,
+            // moving the huge into the child bucket.
+            let root = n0 - 1;
+            let colliders: Vec<Vec<u8>> = (0..6)
+                .map(|i| field_for_root(ht, root, &format!("sib-child-{i}")))
+                .collect();
+            for f in &colliders {
+                raw_h_set(ht, f, b"v");
+            }
+            let huge = field_for_root(ht, root, "sib-child-huge");
+            let after = field_for_root(ht, root, "sib-child-after");
+            raw_h_set(ht, &huge, &bigval(0xF3, 300 * 1024));
+            raw_h_set(ht, &after, b"v");
+            let hp = test_entry_pos(ht, &huge).unwrap();
+            assert_eq!((hp.1, hp.2), (root, 1), "huge must sit in the child");
+            let mut frozen: Vec<(Vec<u8>, Vec<u8>)> = (0..smalls)
+                .map(|v| (format!("f{v:05}").into_bytes(), b"v".to_vec()))
+                .collect();
+            for f in &colliders {
+                frozen.push((f.clone(), b"v".to_vec()));
+            }
+            frozen.push((huge.clone(), bigval(0xF3, 300 * 1024)));
+            frozen.push((after.clone(), b"v".to_vec()));
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            if !is_rehashing(ht) {
+                assert!(hashtable_expand(ht, 65536), "expand must start");
+            }
+            for i in 0..10u64 {
+                let f = format!("g{i:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+                frozen.push((f.into_bytes(), b"v".to_vec()));
+            }
+            assert!(is_rehashing(ht), "rehash must still run at attach");
+            let inbox = attach_ht(ht, false);
+            let (start0, _) = test_block_span(ht, 0).unwrap();
+            assert!(start0 + 100 < n0 - 1, "margin for the sibling steps");
+            pump_until_partial(ht);
+            let hpos = test_entry_pos(ht, &huge).unwrap();
+            let before = test_partial(ht).expect("pump must open the child partial");
+            assert!(before.1 >= 1, "partial must be at depth >= 1");
+            assert_eq!(before.0, (0, hpos.1));
+            assert_eq!((before.1, before.2), (hpos.2, hpos.3));
+            assert_eq!(before.3, super::PARTIAL_STEP_MAX);
+            for i in 0..20u64 {
+                let f = format!("t{i:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+            }
+            assert_eq!(
+                test_partial(ht),
+                Some(before),
+                "sibling rehash steps must not read or modify the depth-1 partial"
+            );
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_hash(&inbox);
+            got.sort();
+            let mut want: Vec<(Vec<u8>, Vec<u8>, Option<i64>)> = frozen
+                .iter()
+                .map(|(f, v)| (f.clone(), v.clone(), None))
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "record equals the frozen pre-image");
+            assert_eq!(inbox.run_bytes(), 0);
+            assert_eq!(
+                hashtable_size(ht),
+                smalls as usize + 8 + 30,
+                "smalls + colliders + huges + 30 stepped inserts"
+            );
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// §9 script: a partial interrupted by a sibling rehash step. The huge
+    /// entry sits on a high B0 root (planted pre-expand, so it never moves:
+    /// rehash sources ascend from `start` and destinations land on B1); the
+    /// steps mint only sibling chains and must leave the partial intact.
+    #[test]
+    fn partial_sibling_rehash() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&raw mut ty);
+            // Fill to a large B0, settle, then plant the huge entry on the
+            // last root (read after the settle fixes the geometry). Under
+            // Miri the walk is ~50x slower, so keep enough roots to stay
+            // high-index while fitting one 30 s pump head budget.
+            let smalls: u64 = if cfg!(miri) { 512 } else { 4000 };
+            for v in 0..smalls {
+                let f = format!("f{v:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+            }
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            assert!(!is_rehashing(ht));
+            let n0 = table_n(ht);
+            let min_n0 = if cfg!(miri) { 64 } else { 1024 };
+            assert!(n0 >= min_n0, "need a large settled B0 (got {n0})");
+            let huge = field_for_root(ht, n0 - 1, "sib-rehash-h");
+            raw_h_set(ht, &huge, &bigval(0xF0, 300 * 1024));
+            let mut frozen: Vec<(Vec<u8>, Vec<u8>)> = (0..smalls)
+                .map(|v| (format!("f{v:05}").into_bytes(), b"v".to_vec()))
+                .collect();
+            frozen.push((huge.clone(), bigval(0xF0, 300 * 1024)));
+            // Fresh expand + a few steps: the attach lands mid-rehash with a
+            // low `start`, far below the huge root.
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            if !is_rehashing(ht) {
+                assert!(hashtable_expand(ht, 65536), "expand must start");
+            }
+            for i in 0..10u64 {
+                let f = format!("g{i:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+                frozen.push((f.into_bytes(), b"v".to_vec()));
+            }
+            assert!(is_rehashing(ht), "rehash must still run at attach");
+            let inbox = attach_ht(ht, false);
+            let (start0, _) = test_block_span(ht, 0).unwrap();
+            assert!(start0 + 100 < n0 - 1, "margin for the sibling steps");
+            // Step until the huge high-index slot is reached: the walk is in
+            // slot order, and each `Instant::now()` pump takes one copy step
+            // (deterministic, no wall-clock loop).
+            pump_until_partial(ht);
+            let hpos = test_entry_pos(ht, &huge).unwrap();
+            assert_eq!(hpos.2, 0, "single-bucket chain");
+            let before = test_partial(ht).expect("pump must open the partial on huge");
+            assert_eq!(before.0, (0, hpos.1));
+            assert_eq!((before.1, before.2), (hpos.2, hpos.3));
+            assert_eq!(before.3, super::PARTIAL_STEP_MAX);
+            // Twenty sibling inserts: each steps the rehash (minting a B0
+            // source and a B1 destination far from the huge root) and lands
+            // on B1. The partial must be untouched.
+            for i in 0..20u64 {
+                let f = format!("t{i:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+            }
+            assert_eq!(
+                test_partial(ht),
+                Some(before),
+                "sibling rehash steps must not read or modify the partial"
+            );
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_hash(&inbox);
+            got.sort();
+            let mut want: Vec<(Vec<u8>, Vec<u8>, Option<i64>)> = frozen
+                .iter()
+                .map(|(f, v)| (f.clone(), v.clone(), None))
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "record equals the frozen pre-image");
+            assert_eq!(inbox.run_bytes(), 0);
+            // Live post-image: everything present, huge intact.
+            assert_eq!(
+                hashtable_size(ht),
+                smalls as usize + 1 + 30,
+                "smalls + huge + 30 stepped inserts"
+            );
+            let k = tmp_key(&huge);
+            let mut found: *const c_void = std::ptr::null();
+            assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+            assert_eq!(
+                entry::entry_get_value_bytes(found as *const Entry).to_vec(),
+                bigval(0xF0, 300 * 1024)
+            );
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// §9 script: a partial interrupted by a sibling HEXPIRE (expiry-only
+    /// change through the `find_mut`/`EntryMut` mint). The touch captures the
+    /// sibling slot with the new expiry excluded from the record (pre-image
+    /// carries the old one) and leaves the partial intact.
+    #[test]
+    fn partial_sibling_expire() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&raw mut ty);
+            raw_h_set(ht, b"probe", b"p");
+            if table_n(ht) < 2 {
+                assert!(hashtable_expand(ht, 16), "explicit expand must start");
+                hashtable_set_resize_policy(ResizePolicy::Avoid);
+                settle_rehash_h(ht);
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+            }
+            assert!(!is_rehashing(ht));
+            let a0 = field_for_root(ht, 0, "exp-a0");
+            let b0 = field_for_root(ht, 0, "exp-b0");
+            let a1 = field_for_root(ht, 1, "exp-a1");
+            let b1 = field_for_root(ht, 1, "exp-b1");
+            raw_h_set(ht, &a0, b"v0");
+            raw_h_set(ht, &b0, &bigval(0xC2, 300 * 1024));
+            raw_h_set(ht, &a1, b"v1");
+            raw_h_set(ht, &b1, &bigval(0xC3, 300 * 1024));
+            // Attach with expiry in the items (HEXPIRE coverage needs it).
+            let inbox = attach_ht(ht, true);
+            pump_until_partial(ht);
+            let before = test_partial(ht).expect("one pump must open the partial");
+            assert_eq!(before.3, super::PARTIAL_STEP_MAX);
+            // Sibling HEXPIRE: expiry-only mint on slot 1.
+            {
+                let mut tm = TableMut::__mint(ht);
+                assert!(h_set_expire(&mut tm, &a1, 9_999_999_999));
+            }
+            assert_eq!(
+                test_partial(ht),
+                Some(before),
+                "sibling HEXPIRE must not read or modify the partial"
+            );
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            assert!(inbox.is_sealed());
+            // The record carries the OLD expiry (pre-image); the live table
+            // carries the new one.
+            let mut got = drain_hash(&inbox);
+            got.sort();
+            let mut want = vec![
+                (b"probe".to_vec(), b"p".to_vec(), Some(EXPIRY_NONE)),
+                (a0.clone(), b"v0".to_vec(), Some(EXPIRY_NONE)),
+                (b0.clone(), bigval(0xC2, 300 * 1024), Some(EXPIRY_NONE)),
+                (a1.clone(), b"v1".to_vec(), Some(EXPIRY_NONE)),
+                (b1.clone(), bigval(0xC3, 300 * 1024), Some(EXPIRY_NONE)),
+            ];
+            want.sort();
+            assert_eq!(got, want, "record equals the pre-image incl. expiry");
+            let k = tmp_key(&a1);
+            let mut found: *const c_void = std::ptr::null();
+            assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+            assert_eq!(
+                entry::entry_get_expiry(found as *const Entry),
+                9_999_999_999
+            );
+            assert_eq!(inbox.run_bytes(), 0);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// MEDIUM-3: `retire`'s unset-slot count is a popcount over the bitmap
+    /// words, O((n - start)/64), not a bit-at-a-time loop. `start` and `n`
+    /// are deliberately not 64-aligned and the bits are random; the tail
+    /// word carries garbage above `span` to prove the tail mask. Compared
+    /// against the bit-at-a-time count, plus the never-allocated (all
+    /// captured) case.
+    #[test]
+    fn retire_unset_count_wordwise() {
+        let start = 13usize;
+        let span = 197usize; // three full words plus five bits
+        let n = start + span;
+        let words = span.div_ceil(64);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..32 {
+            let v: Vec<u64> = (0..words).map(|_| next()).collect();
+            let blk = super::AttachBlock {
+                base: std::ptr::null(),
+                n,
+                start,
+                bits: Some(v.clone().into_boxed_slice()),
+                retired: false,
+                bits_c: None,
+            };
+            let want = (0..span)
+                .filter(|&i| v[i / 64] & (1 << (i % 64)) == 0)
+                .count();
+            assert_eq!(super::unset_slots(&blk), want, "random bitmap");
+        }
+        let none = super::AttachBlock {
+            base: std::ptr::null(),
+            n,
+            start,
+            bits: None,
+            retired: false,
+            bits_c: None,
+        };
+        assert_eq!(
+            super::unset_slots(&none),
+            span,
+            "a never-allocated bitmap is all captured"
+        );
+        let all = super::AttachBlock {
+            base: std::ptr::null(),
+            n,
+            start,
+            bits: Some(vec![u64::MAX; words].into_boxed_slice()),
+            retired: false,
+            bits_c: None,
+        };
+        assert_eq!(super::unset_slots(&all), 0, "all bits set");
+    }
+
+    /// LOW-5: `copy_range_of` is generic over segment boundaries; every
+    /// partial test used `off` 0 or 256 KiB inside a *value*. This exercises
+    /// windows that start inside a >= 64 KiB *field* and cross into the next
+    /// segment (varint, field, varint, value), including zero-length and
+    /// past-the-end windows.
+    #[test]
+    fn copy_range_of_crosses_segments() {
+        let field = vec![0xA5u8; 70 * 1024];
+        let value = vec![0x5Au8; 80 * 1024];
+        let segs: [&[u8]; 4] = [b"\x08", &field, b"\x01", &value];
+        let all: Vec<u8> = segs.concat();
+        let total = all.len();
+        let offs = [
+            0usize,
+            1,
+            field.len() - 1,
+            1 + field.len() / 2,
+            1 + field.len() - 9,
+            1 + field.len(),
+            2 + field.len(),
+            9 + field.len() + value.len() / 2,
+            total - 1,
+            total,
+            total + 5,
+        ];
+        let maxes = [0usize, 1, 2, 63, 64, 100, 64 * 1024, total, total + 7];
+        for &off in &offs {
+            for &max in &maxes {
+                let mut out = Vec::new();
+                let got = super::copy_range_of(&segs, off, max, &mut out);
+                let start = off.min(total);
+                let end = off.saturating_add(max).min(total);
+                let want = &all[start..end];
+                assert_eq!(out, want, "off {off}, max {max}");
+                assert_eq!(got, want.len(), "off {off}, max {max}");
+            }
+        }
+        // Explicitly across the field -> value boundary.
+        let off = 1 + field.len() - 3;
+        let mut out = Vec::new();
+        super::copy_range_of(&segs, off, 100, &mut out);
+        assert_eq!(out, &all[off..off + 100]);
+    }
+
+    /// §9 script: `retire` of an attach block with high-index empty 0-bit
+    /// slots. A sparse delete-driven shrink (high `start`, mostly empty high
+    /// slots) completes the rehash without any pump: `free_root_block` runs
+    /// `retire`, which folds the untouched high slots out of the seal budget
+    /// without allocating or reading. The seal stays reachable and exact.
+    #[test]
+    fn retire_high_empty_slots() {
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&raw mut ty);
+            // Dense fill for a large B0, then delete down to a sparse 100.
+            // Steps stay paused throughout the deletes: the shrink starts but
+            // cannot advance, so it provably cannot complete early.
+            for v in 0..16000u64 {
+                let f = format!("r{v:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+            }
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            assert!(!is_rehashing(ht));
+            test_pause_rehash(ht);
+            {
+                let mut tm = TableMut::__mint(ht);
+                for v in 100..16000u64 {
+                    let f = format!("r{v:05}");
+                    assert!(h_del(&mut tm, f.as_bytes()));
+                }
+            }
+            // Resume and step the shrink with fresh inserts (writes step the
+            // rehash): the attach lands mid-shrink with a high `start`.
+            test_resume_rehash(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            for i in 0..300u64 {
+                let f = format!("s{i:05}");
+                raw_h_set(ht, f.as_bytes(), b"v");
+            }
+            assert!(is_rehashing(ht), "shrink must still run at attach");
+            let inbox = attach_ht(ht, false);
+            let (start0, n0) = test_block_span(ht, 0).unwrap();
+            assert!(n0 >= 4096, "need a large B0 (got {n0})");
+            assert!(start0 > 1000, "high start (got {start0} of {n0})");
+            let mut frozen: Vec<(Vec<u8>, Vec<u8>)> = (0..100u64)
+                .map(|v| (format!("r{v:05}").into_bytes(), b"v".to_vec()))
+                .collect();
+            for i in 0..300u64 {
+                frozen.push((format!("s{i:05}").into_bytes(), b"v".to_vec()));
+            }
+            // Complete the shrink with no pump in between: the B0 free runs
+            // `retire` over high-index empty 0-bits.
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            assert!(test_has_retired(ht), "completion retires the block");
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            drain_and_check(&inbox, &frozen, || {
+                assert_eq!(hashtable_size(ht), 400);
+            });
+            hashtable_release(ht);
+        }
+    }
+
+    /// §9 script + M4: a partial on a 16 MB field. One pump with a generous
+    /// budget keeps taking copy steps past the first 256 KiB, while every
+    /// individual copy step stays ≤ 256 KiB; the dump equals the pre-image
+    /// byte for byte. Skipped under Miri (16 MB through the interpreter is
+    /// far too slow; covered natively).
+    #[test]
+    fn partial_16mb_step_bound() {
+        if cfg!(miri) {
+            return;
+        }
+        unsafe {
+            let mut ty = h_type();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let ht = hashtable_create(&raw mut ty);
+            let big = bigval(0xAB, 16 * 1024 * 1024);
+            raw_h_set(ht, b"big", &big);
+            raw_h_set(ht, b"s", b"tiny");
+            let inbox = attach_ht(ht, false);
+            // One pump with a generous budget: M4 says the pump keeps taking
+            // copy steps (advancing the partial) until its deadline or the
+            // CLONE_AHEAD gate, not one step per pump.
+            test_partial_steps_reset();
+            pump(Instant::now() + Duration::from_millis(500));
+            let (steps, total, max) = test_partial_steps();
+            assert!(steps >= 2, "one pump must take multiple copy steps");
+            assert!(
+                total > super::PARTIAL_STEP_MAX,
+                "one pump must advance the partial by more than 256 KiB (got {total})"
+            );
+            assert!(
+                max <= super::PARTIAL_STEP_MAX,
+                "each copy step must stay ≤ 256 KiB (got {max})"
+            );
+            assert_eq!(
+                max,
+                super::PARTIAL_STEP_MAX,
+                "each intermediate step fills the per-step window"
+            );
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            assert!(inbox.is_sealed());
+            let got = drain_hash(&inbox);
+            assert_eq!(got.len(), 2);
+            for (f, v, e) in got {
+                if f == b"big" {
+                    assert_eq!(v, big, "16 MB field byte-exact");
+                    assert_eq!(e, None);
+                } else {
+                    assert_eq!((f, v), (b"s".to_vec(), b"tiny".to_vec()));
+                }
+            }
+            assert_eq!(inbox.run_bytes(), 0);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
     }
 
     /// `retire_without_bitmap`: retire sets the mark without allocating bits
@@ -2843,6 +6085,123 @@ mod tests {
         }
     }
 
+    /// Hash of a hash-entry field under the table's hash function (the same
+    /// value `hashtable_find_position_for_insert` computes from the sds key).
+    fn hash_field(field: &[u8]) -> u64 {
+        let k = tmp_key(field);
+        h_hash(k.0 as *const c_void)
+    }
+
+    unsafe fn table_n_at(ht: *mut Hashtable, t: usize) -> usize {
+        unsafe { super::super::num_buckets((*ht).view_table_exp(t)) }
+    }
+
+    /// M1 shape: grow a hash table densely, shrink it by deletes, pause the
+    /// shrink at index 0, and attach. One huge field is a survivor, so it is
+    /// in B0 (the source block). Returns the inbox and the frozen pre-image.
+    unsafe fn attach_mid_shrink_hash(
+        ht: *mut Hashtable,
+    ) -> (Arc<super::CloneInbox>, Vec<HashRecord>) {
+        unsafe {
+            let mut model: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, Mstime)> =
+                std::collections::BTreeMap::new();
+            let huge = b"m1-huge".to_vec();
+            let huge_v = bigval(0x6D, 512 * 1024);
+            let mut tm = TableMut::__mint(ht);
+            h_set(&mut tm, &huge, &huge_v, EXPIRY_NONE);
+            model.insert(huge.clone(), (huge_v, EXPIRY_NONE));
+            for i in 0..4000u32 {
+                let f = format!("m1-s-{i:05}").into_bytes();
+                h_set(&mut tm, &f, b"v", EXPIRY_NONE);
+                model.insert(f, (b"v".to_vec(), EXPIRY_NONE));
+            }
+            // Settle the growth expands, then shrink by deletes and pause the
+            // moment the shrink starts (rehash index 0, nothing moved yet).
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let keep = 24usize;
+            let mut tm = TableMut::__mint(ht);
+            let mut paused = false;
+            let mut deleted = 0usize;
+            for i in 0..4000u32 {
+                if deleted + keep >= 4001 {
+                    break;
+                }
+                let f = format!("m1-s-{i:05}").into_bytes();
+                if h_del(&mut tm, &f) {
+                    deleted += 1;
+                    model.remove(&f);
+                }
+                if !paused && is_rehashing(ht) {
+                    test_pause_rehash(ht);
+                    paused = true;
+                }
+            }
+            assert!(paused, "shrink rehash must be in progress");
+            assert_eq!(model.len(), keep, "survivors kept");
+            assert!(
+                !is_rehashing(ht) || (*ht).view_rehash_start() == 0,
+                "shrink paused at rehash index 0, before any move"
+            );
+            let frozen: Vec<HashRecord> = model
+                .iter()
+                .map(|(f, (v, _))| (f.clone(), v.clone(), None))
+                .collect();
+            let inbox = attach_ht(ht, false);
+            assert_eq!(inbox.head().len, keep);
+            (inbox, frozen)
+        }
+    }
+
+    /// M1 overfill: insert fresh fields into the destination table until
+    /// `abort_shrink_if_needed` swaps, choosing every field so it never
+    /// captures destination root 0 (which reclaim visits first) and, after
+    /// the swap, never touches the open partial's source root. Returns the
+    /// number of inserts.
+    unsafe fn overfill_avoiding(
+        ht: *mut Hashtable,
+        dest_mask: u64,
+        old_mask: u64,
+        partial_root: usize,
+    ) -> u64 {
+        unsafe {
+            let before = test_abort_shrink_swaps();
+            let mut tm = TableMut::__mint(ht);
+            let mut i = 0u64;
+            loop {
+                let f = loop {
+                    let cand = format!("m1-ov-{i:010}").into_bytes();
+                    i += 1;
+                    let h = hash_field(&cand);
+                    if h & dest_mask == 0 {
+                        continue;
+                    }
+                    if h & old_mask == partial_root as u64 {
+                        continue;
+                    }
+                    break cand;
+                };
+                let k = tmp_key(&f);
+                let e = entry_create(&f, b"v", EXPIRY_NONE).into_raw();
+                match hashtable_find_position_for_insert(&mut tm, k.0 as *mut c_void, Intent::Probe)
+                {
+                    Target::Vacant(pos) => {
+                        hashtable_insert_at_position(&mut tm, e as *mut c_void, &pos)
+                    }
+                    _ => {
+                        entry_free(e);
+                        panic!("unexpected hit for a fresh overfill field")
+                    }
+                }
+                if test_abort_shrink_swaps() > before {
+                    return i;
+                }
+                assert!(i < 100_000, "abort-shrink never fired");
+            }
+        }
+    }
+
     /// Resume stepping and run `n` fresh-key inserts (each write steps the
     /// shrink while a clone is open). Leaves steps resumed; the caller
     /// settles or pauses afterwards.
@@ -2950,7 +6309,13 @@ mod tests {
             super::with_registry(|reg| {
                 let st = reg.by_table.get_mut(&(ht as usize)).unwrap();
                 for _ in 0..64 {
-                    let more = super::copy_step(st);
+                    let more = !matches!(
+                        super::copy_step(
+                            st,
+                            std::time::Instant::now() + std::time::Duration::from_secs(60),
+                        ),
+                        super::CopyOut::Drained
+                    );
                     if st.test_pending_charged() > 0 {
                         charged = true;
                         break;
@@ -2968,6 +6333,148 @@ mod tests {
             let mut got = drain_u64(&inbox);
             got.sort_unstable();
             assert_eq!(got, (0..10).collect::<Vec<u64>>());
+            hashtable_release(ht);
+        }
+    }
+
+    /// Mint `(table, root)` directly (MEDIUM-2 helper): names an attach slot
+    /// without inserting, so the test can capture empty slots.
+    unsafe fn touch_root(ht: *mut Hashtable, table: usize, root: usize) {
+        unsafe {
+            let head = (*ht).view_table_base(table).add(root) as *mut _;
+            let _c = ChainMut::raw(ht, table, head, root, 0);
+        }
+    }
+
+    /// MEDIUM-2: the `copy_step` scan parks at `blk.start` (not 0), skips
+    /// all-ones bitmap words 64 slots at a time, and checks the deadline
+    /// every [`super::SCAN_DEADLINE_K`] slots. Guard: the `find_next_slot`
+    /// scan (start jump, word skip, amortised deadline check).
+    #[test]
+    fn copy_step_scan_skips_and_yields() {
+        unsafe {
+            // --- Case A: high-`start` park. Grow, expand, step the rehash,
+            // then attach mid-rehash: slots below `start` are excluded (H1).
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&raw mut ty);
+            for v in 0..4000u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            // The fill's own rehash has settled by now; start a fresh expand
+            // (B0 holds ~4k roots) and advance it a few steps with bare adds
+            // (writes step the rehash under Allow). Ten steps cannot complete
+            // a ~4k-root source, so the attach below lands mid-rehash with a
+            // high `start`.
+            if !is_rehashing(ht) {
+                assert!(hashtable_expand(ht, 16384), "expand must start");
+            }
+            for i in 0..10u64 {
+                assert!(hashtable_add(ht, mk(600_000 + i)));
+            }
+            assert!(is_rehashing(ht), "rehash must still run at attach");
+            let inbox = attach_ht(ht, false);
+            test_bit_probes_reset();
+            let start = match test_find_next_slot(ht, Instant::now() + Duration::from_secs(60)) {
+                Some((0, s)) => s,
+                other => panic!("expected a B0 park, got {other:?}"),
+            };
+            assert!(start > 0, "attach must land mid-rehash (start {start})");
+            // No bitmap exists yet: the jump needs no single-slot probe.
+            assert_eq!(test_bit_probes(), 0);
+            assert_eq!(test_cursor(ht), Some((0, start)));
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, (0..4000).chain(600_000..600_010).collect::<Vec<u64>>());
+            assert_eq!(inbox.run_bytes(), 0);
+            hashtable_release(ht);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+
+            // --- Cases B+C: all-ones blocks. Fresh table, explicit expand to
+            // a 4096-root destination, attach before any step, then capture
+            // every slot (empty ones included) through direct mints.
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&raw mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            assert!(hashtable_expand(ht, 16384), "expand must start");
+            assert!(is_rehashing(ht));
+            let inbox = attach_ht(ht, false);
+            let (start0, n0) = test_block_span(ht, 0).unwrap();
+            let (start1, n1) = test_block_span(ht, 1).unwrap();
+            assert!(
+                n1 - start1 >= super::SCAN_DEADLINE_K + 64,
+                "span must clear K"
+            );
+            for root in start0..n0 {
+                touch_root(ht, 0, root);
+            }
+            for root in start1..n1 {
+                touch_root(ht, 1, root);
+            }
+            assert_eq!(test_remaining(ht), Some(0), "every slot captured");
+            // Case B: the scan crosses two all-ones blocks and parks past
+            // the end. B0's short word is not all-ones, so its set bits are
+            // single-stepped (one probe each); every B1 word is skipped 64
+            // at a time with zero further probes.
+            test_bit_probes_reset();
+            assert_eq!(
+                test_find_next_slot(ht, Instant::now() + Duration::from_secs(60)),
+                None
+            );
+            assert_eq!(test_bit_probes(), n0 - start0);
+            assert_eq!(test_cursor(ht), Some((2, 0)));
+            // Case C: an expired deadline parks the cursor exactly one K
+            // past the block start (16 all-ones words x 64), then resumes.
+            // Fresh clone: rewind by re-attaching is impossible (view != 0),
+            // so rebuild the table instead.
+            pump_until_drained();
+            assert!(inbox.is_sealed());
+            hashtable_release(ht);
+
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&raw mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            assert!(hashtable_expand(ht, 16384), "expand must start");
+            let inbox = attach_ht(ht, false);
+            let (start0, n0) = test_block_span(ht, 0).unwrap();
+            let (start1, n1) = test_block_span(ht, 1).unwrap();
+            for root in start0..n0 {
+                touch_root(ht, 0, root);
+            }
+            for root in start1..n1 {
+                touch_root(ht, 1, root);
+            }
+            let b0_probes = n0 - start0;
+            test_bit_probes_reset();
+            let past = Instant::now() - Duration::from_secs(1);
+            assert_eq!(test_find_next_slot(ht, past), None);
+            // B0 single-steps its few set bits (one probe each: its word is
+            // not all-ones), then B1 word-skips exactly K slots before the
+            // first check observes the expired deadline.
+            assert_eq!(test_bit_probes(), b0_probes);
+            assert_eq!(test_cursor(ht), Some((1, start1 + super::SCAN_DEADLINE_K)));
+            // A fresh budget resumes from the park and drains without a
+            // single further probe.
+            test_bit_probes_reset();
+            assert_eq!(
+                test_find_next_slot(ht, Instant::now() + Duration::from_secs(60)),
+                None
+            );
+            assert_eq!(test_bit_probes(), 0);
+            assert_eq!(test_cursor(ht), Some((2, 0)));
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let mut got = drain_u64(&inbox);
+            got.sort_unstable();
+            assert_eq!(got, (0..10).collect::<Vec<u64>>());
+            assert_eq!(inbox.run_bytes(), 0);
+            hashtable_set_resize_policy(ResizePolicy::Allow);
             hashtable_release(ht);
         }
     }
@@ -2995,19 +6502,39 @@ mod tests {
                 for i in 0..15u64 {
                     assert!(hashtable_add(ht, mk(i)));
                 }
+                // Settle the growth expand first (writes only step under
+                // Avoid), so the rehash the deletes start is genuinely
+                // shrink-direction; otherwise `is_rehashing` below can fire
+                // on the tail of the expand and the table never shrinks.
+                hashtable_set_resize_policy(ResizePolicy::Avoid);
+                settle_rehash(ht);
+                hashtable_set_resize_policy(ResizePolicy::Allow);
                 // Shrink to a sparse 4-root source (keys 0, 1 survive, so at
                 // least two roots stay bit-unset), then attach mid-shrink.
                 let mut tm = TableMut::__mint(ht);
+                // Freeze the shrink at index 0 the moment it starts, as
+                // `attach_mid_shrink` does: otherwise the remaining deletes
+                // step it and it may complete before the attach, making the
+                // "mid-shrink" premise (and the `is_rehashing` assert) racy.
+                let mut paused = false;
                 for d in 2..15u64 {
                     let (_b, k) = key_of(d);
                     assert!(hashtable_delete(&mut tm, k));
                     drop(Box::from_raw(_b));
+                    if !paused && is_rehashing(ht) {
+                        test_pause_rehash(ht);
+                        paused = true;
+                    }
                 }
-                assert!(is_rehashing(ht), "shrink rehash must be in progress");
+                assert!(
+                    paused && is_rehashing(ht),
+                    "shrink rehash must be in progress"
+                );
                 let inbox = attach_ht(ht, false);
                 let freed = test_block_base(ht, 0).unwrap();
                 // Complete (moves 2 chains, retires the 256 B source block
                 // with most bits unset) and free it.
+                test_resume_rehash(ht);
                 hashtable_set_resize_policy(ResizePolicy::Avoid);
                 settle_rehash(ht);
                 assert!(test_has_retired(ht), "completion retires the block");
@@ -3018,8 +6545,13 @@ mod tests {
                 let reused = (*ht).view_table_base(1) as usize;
                 if reused != freed {
                     // Allocator did not hand the address back (another thread
-                    // may have taken the bin); release and retry.
+                    // may have taken the bin); release and retry. The clone is
+                    // still open, so drain it first: releasing a marked table
+                    // adopts it, and a clone left in the registry until TLS
+                    // teardown would outlive this attempt's stack `ty` (UB in
+                    // Miri under both aliasing models).
                     hashtable_set_resize_policy(ResizePolicy::Allow);
+                    pump_until_drained();
                     hashtable_release(ht);
                     continue;
                 }
@@ -3125,27 +6657,915 @@ mod tests {
         }
     }
 
+    // --- 1d adopt / reclaim / pin tests --------------------------------------------------
+
+    /// A table type whose hash is constant, so entries form one long child
+    /// chain (exercises the 64 B child debit and the child-bucket drain).
+    fn zero_hash(_key: *const c_void) -> u64 {
+        0
+    }
+
+    unsafe fn chain_ht(ty: *mut HashtableType, n: usize) -> *mut Hashtable {
+        unsafe {
+            (*ty).hash_function = Some(zero_hash);
+            let ht = hashtable_create(ty);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..n {
+                h_set(&mut tm, format!("c{i:04}").as_bytes(), b"v", EXPIRY_NONE);
+            }
+            ht
+        }
+    }
+
+    /// Build a small hash, attach it, adopt it via the marked-release path,
+    /// and return `(table, inbox, frozen)` with the reclaim walk not yet run.
+    unsafe fn adopt_now(
+        ty: *mut HashtableType,
+    ) -> (*mut Hashtable, Arc<super::CloneInbox>, Vec<HashRecord>) {
+        unsafe {
+            let ht = hashtable_create(ty);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..12u32 {
+                h_set(
+                    &mut tm,
+                    format!("f{i:02}").as_bytes(),
+                    b"value",
+                    EXPIRY_NONE,
+                );
+            }
+            let mut frozen: Vec<HashRecord> = (0..12u32)
+                .map(|i| (format!("f{i:02}").into_bytes(), b"value".to_vec(), None))
+                .collect();
+            frozen.sort();
+            let inbox = attach_ht(ht, false);
+            hashtable_release(ht);
+            (ht, inbox, frozen)
+        }
+    }
+
+    /// `reclaim_frees_uncaptured`: every 0-bit attach slot is copied before
+    /// it is drained. Guard: the `copy_now` branch in `reclaim_step`.
+    #[test]
+    fn red_reclaim_frees_uncaptured() {
+        unsafe {
+            let mut ty = h_type();
+            let (ht, inbox, mut frozen) = adopt_now(&raw mut ty);
+            let state = test_reclaim_state(ht).expect("clone open");
+            assert!(state.0, "release adopted the table");
+            assert_eq!(state.1, Some((0, 0)), "reclaim starts at root 0");
+            let mut got = pump_until_drained_collect(&[&inbox]).remove(0);
+            got.sort();
+            frozen.sort();
+            assert_eq!(got, frozen, "reclaim emits the whole pre-image");
+            assert!(inbox.is_sealed());
+            assert_eq!(inbox.run_bytes(), 0);
+        }
+    }
+
+    /// `reclaim_without_counters`: the drain debits `used` and
+    /// `child_buckets`. Guard: those debits in `BucketMut::drain`.
+    #[test]
+    fn red_reclaim_without_counters() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let ht = chain_ht(&raw mut ty, 24);
+            let _inbox = attach_ht(ht, false);
+            assert!(
+                hashtable_chained_buckets(ht, 0) + hashtable_chained_buckets(ht, 1) > 0,
+                "precondition: the constant hash built a child chain"
+            );
+            hashtable_release(ht);
+            pump_until_drained();
+            // The table job is captured, so the drained table is still live.
+            assert_eq!(hashtable_size(ht), 0, "drain debits every entry");
+            assert_eq!(
+                hashtable_chained_buckets(ht, 0) + hashtable_chained_buckets(ht, 1),
+                0,
+                "drain frees and debits every child bucket"
+            );
+            run_bio_jobs();
+        }
+    }
+
+    /// `adopt_skips_iter_invalidation`: adopt detaches live safe iterators.
+    /// Guard: the `invalidate_all_safe_iterators` call in `adopt`.
+    #[test]
+    fn red_adopt_skips_iter_invalidation() {
+        unsafe {
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..10u32 {
+                h_set(&mut tm, format!("i{i:02}").as_bytes(), b"v", EXPIRY_NONE);
+            }
+            let _inbox = attach_ht(ht, false);
+            let mut it = HashtableIterator::zeroed();
+            let it_p = &mut it as *mut HashtableIterator;
+            hashtable_init_iterator(it_p, ht, HASHTABLE_ITER_SAFE);
+            let mut e: *const c_void = std::ptr::null();
+            assert!(hashtable_next(it_p, Some(&mut e)));
+            hashtable_release(ht);
+            let detached = it.inner.hashtable.is_null();
+            // Safe either way: the table is still live (adopted, not drained).
+            hashtable_cleanup_iterator(it_p);
+            pump_until_drained();
+            assert!(detached, "adopt must invalidate a live safe iterator");
+        }
+    }
+
+    /// `pinned_partial_one_item`: a completed partial is pushed whole (R1
+    /// shape), not merged into `pending`. Guard: the push in
+    /// `advance_partial`.
+    #[test]
+    fn red_pinned_partial_one_item() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            // Establish one root, then a small before the huge in that root so
+            // a merge into `pending` yields one item with n == 2.
+            raw_h_set(ht, b"dummy", b"d");
+            let small = field_for_root(ht, 0, "small");
+            let huge = field_for_root(ht, 0, "huge");
+            raw_h_set(ht, &small, b"s");
+            raw_h_set(ht, &huge, &bigval(0x5A, 512 * 1024));
+            let inbox = attach_ht(ht, false);
+            hashtable_release(ht);
+            pump_until_drained();
+            let items = test_inbox_items(&inbox);
+            assert!(
+                items
+                    .iter()
+                    .any(|(len, n, _)| *n == 1 && *len >= 512 * 1024),
+                "the completed partial is one whole item, not merged into pending: {items:?}"
+            );
+            run_bio_jobs();
+            // Pop the emitted items so their charges discharge.
+            while inbox.pop().is_some() {}
+            assert_eq!(inbox.run_bytes(), 0);
+        }
+    }
+
+    /// `pin_reaches_zero`: the pin shrinks per freed entry and 64 B per child,
+    /// and the remainder is discharged by the table handoff.
+    /// Guard: the pin shrink in `queue_entries` / `reclaim_drain_root`.
+    ///
+    /// L4: the final `run_bytes() == 0` is a corollary — the `Charge` drops
+    /// with the final table release anyway, so it also passes with the shrink
+    /// removed. The REAL guard for this RED is the preceding
+    /// `remaining == hashtable_mem_usage(ht)` assertion: removing `pin.shrink`
+    /// leaves `remaining` equal to the full seeded pin and fails there.
+    #[test]
+    fn red_pin_reaches_zero() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let ht = chain_ht(&raw mut ty, 24);
+            let inbox = attach_ht(ht, false);
+            hashtable_release(ht);
+            let initial = test_pin_bytes(ht).expect("pin seeded at adopt");
+            assert!(initial > 0);
+            pump_until_drained();
+            let jobs = take_bio_jobs();
+            let remaining = table_job_charge(&jobs).expect("pinned remainder handed to bio");
+            // After the walk: both root blocks + header/metadata remain (the
+            // drained children/entries are gone).
+            assert_eq!(
+                remaining,
+                hashtable_mem_usage(ht),
+                "pin shrinks by exactly the freed entries and 64 B per child"
+            );
+            assert!(remaining < initial, "the pin actually shrank");
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0, "pin reaches exactly 0");
+        }
+    }
+
+    /// `reclaim_huge_entry_step_bound` (ADR §2.4 copy step, §6.3, G10, 1d):
+    /// a 16 MB entry under reclaim is copied through partials and freed to bio
+    /// alone. Every individual COPY STEP stays ≤ `PARTIAL_STEP_MAX` bytes, and
+    /// one pump advances the partial by more than one step (M4). Native-only:
+    /// 16 MB through the interpreter is far too slow for Miri.
+    ///
+    /// Guard: the `(total - off).min(PARTIAL_STEP_MAX)` window in
+    /// `advance_partial`. Removing the `min` makes one step copy the whole
+    /// entry, so `max` exceeds the bound and the test fails.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn reclaim_huge_entry_step_bound() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            let big = bigval(0xA7, 16 * 1024 * 1024);
+            raw_h_set(ht, b"big", &big);
+            raw_h_set(ht, b"s", b"tiny");
+            let inbox = attach_ht(ht, false);
+            hashtable_release(ht);
+            // One generous pump: the reclaim walk keeps taking copy steps until
+            // the whole entry is copied and every root is drained.
+            test_partial_steps_reset();
+            pump(Instant::now() + Duration::from_secs(20));
+            assert_eq!(open_count(), 0, "the reclaim step drains in one pump");
+            let (steps, total, max) = test_partial_steps();
+            assert!(
+                max <= super::PARTIAL_STEP_MAX,
+                "every reclaim copy step copies ≤ 256 KiB of one entry (got {max})"
+            );
+            assert!(steps >= 2, "the 16 MB entry spans multiple copy steps");
+            assert!(
+                total > super::PARTIAL_STEP_MAX,
+                "the reclaim walk advances the partial by more than one step ({total})"
+            );
+            assert_eq!(
+                max,
+                super::PARTIAL_STEP_MAX,
+                "an intermediate reclaim step fills the per-step window"
+            );
+            let jobs = take_bio_jobs();
+            assert!(
+                jobs.iter().any(|j| matches!(j, super::BioJob::Entries(_))),
+                "the reclaimed entries are handed to bio, not freed on the executor"
+            );
+            let mut got = drain_hash(&inbox);
+            got.sort();
+            let mut want = vec![
+                (b"big".to_vec(), big, None),
+                (b"s".to_vec(), b"tiny".to_vec(), None),
+            ];
+            want.sort();
+            assert_eq!(got, want, "the frozen record is byte-exact");
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0, "the pin reaches exactly 0");
+        }
+    }
+
+    /// `free_before_unmark` (ADR §3.1(4), §5.1, 1d): a pinned table handed to
+    /// bio is already unmarked, so the bio-side `hashtable_release` takes the
+    /// plain path (a still-marked table would be classified `Foreign` and
+    /// abort the process).
+    ///
+    /// Guard: the `view_unmark()` before the `TableFree` handoff in
+    /// `seal_one_locked` (and `CloneState::drop`). With it removed, the
+    /// captured table is still marked and the assertion fails.
+    #[test]
+    fn red_free_before_unmark() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let (_ht, inbox, mut frozen) = adopt_now(&raw mut ty);
+            let mut got = pump_until_drained_collect(&[&inbox]).remove(0);
+            got.sort();
+            frozen.sort();
+            assert_eq!(got, frozen);
+            let jobs = take_bio_jobs();
+            let table = jobs.iter().find_map(|j| match j {
+                super::BioJob::Table(t) => Some(t.table),
+                super::BioJob::Entries(_) => None,
+            });
+            let table = table.expect("the drained remainder is a table bio job");
+            assert!(
+                !test_view_marked(table),
+                "the table must be unmarked before it is handed to bio"
+            );
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0);
+        }
+    }
+
+    /// M-a (ADR §2.4 pump step 3, G10): a pump with many pinned clones and an
+    /// already-passed deadline performs EXACTLY ONE inner root step — the
+    /// liveness guarantee for the first pinned clone — not one per clone.
+    /// Steps, not calls: the probe now runs inside the reclaim loop.
+    ///
+    /// Guards: (1) the deadline check before every *further* pinned clone in
+    /// `pump`, and (2) the post-step deadline checks in `reclaim_step_inner`.
+    /// Removing (1) lets all N clones step (N > 1); removing (2) lets the
+    /// first clone walk many roots (> 1).
+    #[test]
+    fn red_reclaim_deadline_across_pinned_clones() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let n = if cfg!(miri) { 3 } else { 8 };
+            let mut tabs = Vec::new();
+            for _ in 0..n {
+                let (ht, inbox, _frozen) = adopt_now(&raw mut ty);
+                assert_eq!(
+                    test_reclaim_state(ht).expect("clone open").1,
+                    Some((0, 0)),
+                    "adopt starts the walk at root 0"
+                );
+                tabs.push((ht, inbox));
+            }
+            test_reclaim_steps_reset();
+            pump(Instant::now());
+            let steps = test_reclaim_steps();
+            // Clean up before asserting: a guard-removed run must still leave
+            // no pinned clone (and no table) for the test harness.
+            pump_until_drained();
+            for (_ht, inbox) in &tabs {
+                while inbox.pop().is_some() {}
+            }
+            run_bio_jobs();
+            for (_ht, inbox) in &tabs {
+                assert_eq!(inbox.run_bytes(), 0, "every pin discharges");
+            }
+            assert_eq!(
+                steps, 1,
+                "exactly one root step past the deadline (got {steps} for {n} pinned clones)"
+            );
+        }
+    }
+
+    /// R3: small entries batch across roots within one `reclaim_step` call.
+    /// Guard: the per-root flush in `reclaim_drain_root` (or, equivalently,
+    /// advancing the batch only at `ENTRIES_PER_JOB` and at call end).
+    ///
+    /// One pinned clone, so each `pump` call runs exactly one `reclaim_step`.
+    /// The exact bound asserted is
+    /// `Entries jobs <= ceil(n / ENTRIES_PER_JOB) + pump_calls`, where
+    /// `pump_calls == reclaim_step calls`. Entries >= 64 KiB are excluded from
+    /// this test, so each job is a small-entry batch.
+    #[test]
+    fn reclaim_batches_small_entries_across_roots() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            // 2000 small entries span many roots (bucket width 8), so the old
+            // per-root batching made one job per root. Miri is slower: keep
+            // the shape and the bound, with a smaller n.
+            let n: usize = if cfg!(miri) { 256 } else { 2000 };
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..n {
+                h_set(&mut tm, format!("b{i:05}").as_bytes(), b"v", EXPIRY_NONE);
+            }
+            let inbox = attach_ht(ht, false);
+            hashtable_release(ht);
+            let deadline = if cfg!(miri) {
+                Duration::from_secs(600)
+            } else {
+                Duration::from_secs(5)
+            };
+            let mut pump_calls = 0usize;
+            for _ in 0..10_000 {
+                if open_count() == 0 {
+                    break;
+                }
+                pump(Instant::now() + deadline);
+                pump_calls += 1;
+            }
+            assert_eq!(open_count(), 0, "the reclaim walk drains");
+            let jobs = take_bio_jobs();
+            let entries_jobs = jobs
+                .iter()
+                .filter(|j| matches!(j, super::BioJob::Entries(_)))
+                .count();
+            let bound = n.div_ceil(super::ENTRIES_PER_JOB) + pump_calls;
+            assert!(
+                entries_jobs <= bound,
+                "small entries batch across roots: {entries_jobs} Entries jobs for {n} entries in {pump_calls} reclaim_step calls (bound {bound})"
+            );
+            let delivered: usize = jobs
+                .iter()
+                .filter_map(|j| match j {
+                    super::BioJob::Entries(e) => Some(e.ptrs.len()),
+                    super::BioJob::Table(_) => None,
+                })
+                .sum();
+            assert_eq!(delivered, n, "every small entry is queued exactly once");
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0, "pin reaches exactly 0");
+        }
+    }
+
+    /// M5/M1: the pointer Vec of an `EntriesFree` job stays charged while it
+    /// is in flight. A `u64` table has no `snapshot_entry_usage`, so the
+    /// payload charge is 0 and the job's whole charge is the Vec capacity —
+    /// exactly the amount the old `Charge::new(bytes, ...)` omitted.
+    ///
+    /// Guard: charging `ptrs.capacity() * size_of::<*mut c_void>()` in
+    /// `queue_entries`. Without it the job charge is 0 here.
+    #[test]
+    fn in_flight_pointer_vec_is_charged() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&raw mut ty);
+            for v in 0..64u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let inbox = attach_ht(ht, false);
+            hashtable_release(ht);
+            for _ in 0..10_000 {
+                if open_count() == 0 {
+                    break;
+                }
+                pump(Instant::now() + Duration::from_millis(50));
+            }
+            assert_eq!(open_count(), 0, "the reclaim walk drains");
+            let jobs = take_bio_jobs();
+            let mut ptr_bytes = 0usize;
+            for job in &jobs {
+                if let super::BioJob::Entries(e) = job {
+                    let cap = e.ptrs.capacity() * std::mem::size_of::<*mut c_void>();
+                    assert_eq!(
+                        e.charge.bytes(),
+                        cap,
+                        "an in-flight pointer Vec is charged its capacity"
+                    );
+                    ptr_bytes += cap;
+                }
+            }
+            assert!(ptr_bytes > 0, "the test produced a small-entry batch");
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0, "the pin reaches exactly 0");
+        }
+    }
+
+    /// C2: the 4096-per-job cap bounds the batch even across many roots in a
+    /// single `reclaim_step`. Native-only: Miri is too slow for 9000 entries.
+    /// Guard: the in-loop `>= ENTRIES_PER_JOB` flush in `reclaim_drain_root`.
+    ///
+    /// One pinned clone and one `pump`, so this is exactly one `reclaim_step`
+    /// with a generous deadline. `ceil(9000 / 4096) == 3` small jobs.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn reclaim_caps_small_jobs_per_step() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            let n: usize = 9000;
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..n {
+                h_set(&mut tm, format!("c{i:05}").as_bytes(), b"v", EXPIRY_NONE);
+            }
+            let inbox = attach_ht(ht, false);
+            hashtable_release(ht);
+            pump(Instant::now() + Duration::from_secs(60));
+            assert_eq!(open_count(), 0, "the single reclaim step drains");
+            let jobs = take_bio_jobs();
+            let small: Vec<&super::EntriesFree> = jobs
+                .iter()
+                .filter_map(|j| match j {
+                    super::BioJob::Entries(e) => Some(e),
+                    super::BioJob::Table(_) => None,
+                })
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            let mut delivered = 0usize;
+            for e in &small {
+                assert!(
+                    e.ptrs.len() <= super::ENTRIES_PER_JOB,
+                    "one job holds at most ENTRIES_PER_JOB pointers: {}",
+                    e.ptrs.len()
+                );
+                delivered += e.ptrs.len();
+                for &p in &e.ptrs {
+                    assert!(seen.insert(p as usize), "each pointer is queued once");
+                }
+            }
+            assert_eq!(
+                small.len(),
+                n.div_ceil(super::ENTRIES_PER_JOB),
+                "the single step emits ceil(n / ENTRIES_PER_JOB) small jobs"
+            );
+            assert_eq!(delivered, n, "every small entry is queued exactly once");
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0, "pin reaches exactly 0");
+        }
+    }
+
+    /// §9: adopt + reclaim, then the final release runs inline (no bio hook).
+    #[test]
+    fn adopt_reclaim_then_release() {
+        unsafe {
+            super::set_test_bio_hooks(None, None);
+            let mut ty = h_type();
+            let (ht, inbox, mut frozen) = adopt_now(&raw mut ty);
+            let mut got = pump_until_drained_collect(&[&inbox]).remove(0);
+            got.sort();
+            frozen.sort();
+            assert_eq!(got, frozen);
+            assert_eq!(open_count(), 0);
+            // The table is freed inline; only the cold-path map is safe to
+            // query (no dereference).
+            assert!(
+                !test_marked_contains(ht),
+                "final release cleared the marker"
+            );
+            assert_eq!(inbox.run_bytes(), 0);
+        }
+    }
+
+    /// §9: adopt + reclaim, then the remainder goes to bio with its charge.
+    #[test]
+    fn adopt_reclaim_then_bio() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let (_ht, inbox, mut frozen) = adopt_now(&raw mut ty);
+            let mut got = pump_until_drained_collect(&[&inbox]).remove(0);
+            got.sort();
+            frozen.sort();
+            assert_eq!(got, frozen);
+            let jobs = take_bio_jobs();
+            assert!(
+                table_job_charge(&jobs).is_some(),
+                "the drained remainder is a table bio job"
+            );
+            assert!(
+                inbox.run_bytes() > 0,
+                "the table charge is still outstanding"
+            );
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0, "bio discharge reaches 0");
+        }
+    }
+
+    /// §11 item 1: adopt while the head clone has an open partial; the reclaim
+    /// walk resumes it first.
+    #[test]
+    fn adopt_with_open_partial_resumes() {
+        unsafe {
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            raw_h_set(ht, b"probe", b"p");
+            let huge = field_for_root(ht, 0, "adh");
+            raw_h_set(ht, &huge, &bigval(0x33, 512 * 1024));
+            let inbox = attach_ht(ht, false);
+            pump_until_partial(ht);
+            let part = test_partial(ht).expect("partial open before adopt");
+            assert!(part.3 > 0, "the partial has already advanced");
+            hashtable_release(ht);
+            let (pinned, reclaim) = test_reclaim_state(ht).expect("clone open");
+            assert!(pinned && reclaim.is_some());
+            pump_until_drained();
+            assert!(inbox.is_sealed());
+            let got = drain_hash(&inbox);
+            assert_eq!(got.len(), 2, "probe + huge");
+            assert!(
+                got.iter()
+                    .any(|(f, v, _)| f == &huge && v.len() == 512 * 1024)
+            );
+            assert_eq!(inbox.run_bytes(), 0);
+        }
+    }
+
+    /// M1 RED: attach mid-shrink, open a partial on B0 (a huge survivor),
+    /// abort-shrink so B0 becomes table 1, adopt, and reclaim. Reclaim visits
+    /// table 0 (the old destination) first; its still-0-bit root reaches the
+    /// `copy_now` branch while the partial lives on the other block. Guard:
+    /// the false `partial.slot == (bp, root)` assertion removed from
+    /// `reclaim_step` (the partial must be advanced regardless of the current
+    /// root). Pre-fix this panics in debug; post-fix the record is byte-exact
+    /// and the pin reaches 0.
+    ///
+    /// L-6 (1d-ii): by DeepSeek's derivation release builds were already
+    /// exact, so this is a regression guard, not an exactly-once RED (the
+    /// same pattern as 1c L4). It still fails pre-fix at the removed
+    /// debug_assert, which is what the RED harness exercises.
+    #[test]
+    fn red_reclaim_partial_across_abort_shrink() {
+        unsafe {
+            let _cap = BioCapture::install();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            let (inbox, mut frozen) = attach_mid_shrink_hash(ht);
+            pump_until_partial(ht);
+            let part = test_partial(ht).expect("partial open before the abort");
+            assert_eq!(part.0.0, 0, "the partial is on B0 (block 0)");
+            assert!(part.3 > 0, "the partial has advanced");
+            let dest_n = table_n_at(ht, 1);
+            let old_n = table_n_at(ht, 0);
+            assert!(is_rehashing(ht), "still mid-shrink before overfill");
+            // Avoid destination root 0 (reclaim visits it first) so the
+            // post-swap table 0 still has an uncaptured attach slot, and
+            // avoid the partial's source root so the trigger insert's touch
+            // cannot complete the partial.
+            let partial_root = part.0.1;
+            overfill_avoiding(ht, (dest_n - 1) as u64, (old_n - 1) as u64, partial_root);
+            assert!(
+                test_partial(ht).is_some(),
+                "the partial stayed open across the swap"
+            );
+            // M-c precondition: the abort-shrink really swapped the tables, so
+            // the partial's block is now reached as table 1 and reclaim visits
+            // the old destination as table 0. Without this the test could pass
+            // vacuously after a layout change.
+            assert_eq!(
+                test_block_base(ht, 0),
+                Some((*ht).view_table_base(1) as usize),
+                "abort-shrink moved the attach block to table 1"
+            );
+            // Adopt on this (owner) thread; the reclaim walk now sees table 0
+            // = old destination, table 1 = old source (the partial's block).
+            hashtable_release(ht);
+            let (pinned, _) = test_reclaim_state(ht).expect("clone open after release");
+            assert!(pinned, "release adopted the pinned table");
+            let mut got = pump_until_drained_collect(&[&inbox]).remove(0);
+            got.sort();
+            frozen.sort();
+            assert_eq!(got, frozen, "the frozen record is byte-for-byte exact");
+            assert!(inbox.is_sealed());
+            // The captured entry/table jobs still hold their charges here;
+            // run them as bio does, then the pin/discharge is exactly 0.
+            run_bio_jobs();
+            assert_eq!(inbox.run_bytes(), 0, "the pin reaches exactly 0");
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+        }
+    }
+
+    /// M2: the bio hooks are process-global. A thread that never called
+    /// `ensure_started` (here: a spawned thread with the test-only per-thread
+    /// override cleared) still routes adopt/reclaim frees through the real
+    /// process-global hooks, not the inline fallback.
+    #[test]
+    fn bio_hooks_are_process_global() {
+        static ENTRIES_ROUTED: AtomicUsize = AtomicUsize::new(0);
+        static TABLE_ROUTED: AtomicUsize = AtomicUsize::new(0);
+        fn routed_entries(job: super::EntriesFree) {
+            ENTRIES_ROUTED.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the job exclusively owns its pointers.
+            unsafe { super::free_entries_inline(job) };
+        }
+        fn routed_table(job: super::TableFree) {
+            TABLE_ROUTED.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the job exclusively owns its table.
+            unsafe { super::free_table_inline(job) };
+        }
+        fn other_entries(job: super::EntriesFree) {
+            // Never expected to run: the first install wins.
+            unsafe { super::free_entries_inline(job) };
+        }
+        {
+            // SAFETY: the routed hooks own each job exclusively and free it
+            // inline on the calling thread; no concurrent frees are involved.
+            unsafe { super::set_bio_free_hooks(Some(routed_entries), Some(routed_table)) }
+                .expect("first process-global hook install");
+            // L4/R1: any second install is reported in release too. The first
+            // set stays in force; the proof is behavioural, below, when the
+            // adopting thread's frees route through `routed_*`.
+            let conflict =
+                unsafe { super::set_bio_free_hooks(Some(other_entries), Some(routed_table)) };
+            assert!(
+                conflict.is_err(),
+                "a second hook install must be detected, not ignored"
+            );
+            let before = (
+                ENTRIES_ROUTED.load(Ordering::Relaxed),
+                TABLE_ROUTED.load(Ordering::Relaxed),
+            );
+            std::thread::spawn(|| unsafe {
+                // This thread never calls ensure_started or install_view_bio_hooks.
+                super::clear_test_bio_override();
+                let mut ty = h_type();
+                let ht = hashtable_create(&raw mut ty);
+                let mut tm = TableMut::__mint(ht);
+                for i in 0..8u32 {
+                    h_set(&mut tm, format!("m2-{i:02}").as_bytes(), b"v", EXPIRY_NONE);
+                }
+                let _inbox = attach_ht(ht, false);
+                hashtable_release(ht);
+                pump_until_drained();
+            })
+            .join()
+            .expect("adopting thread");
+            // SAFETY: `None, None` is a no-op (first install wins); this only
+            // documents the test's intent to leave the global hooks alone.
+            unsafe { super::set_bio_free_hooks(None, None) }.expect("None, None is a no-op");
+            assert!(
+                ENTRIES_ROUTED.load(Ordering::Relaxed) > before.0,
+                "entry frees routed through the process-global hook"
+            );
+            assert!(
+                TABLE_ROUTED.load(Ordering::Relaxed) > before.1,
+                "the table remainder routed through the process-global hook"
+            );
+        }
+    }
+
+    /// L7: thread-teardown `Registry::drop` with a pinned clone and an open
+    /// partial discharges everything.
+    #[test]
+    fn pinned_drop_with_open_partial_discharges() {
+        unsafe {
+            super::set_test_bio_hooks(None, None);
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            raw_h_set(ht, b"probe", b"p");
+            let huge = field_for_root(ht, 0, "pdp");
+            raw_h_set(ht, &huge, &bigval(0x44, 512 * 1024));
+            let inbox = attach_ht(ht, false);
+            pump_until_partial(ht);
+            assert!(test_partial(ht).is_some());
+            hashtable_release(ht);
+            assert!(test_reclaim_state(ht).is_some_and(|(p, _)| p));
+            test_drop_registry();
+            while inbox.pop().is_some() {}
+            assert_eq!(inbox.run_bytes(), 0, "teardown discharges the pin");
+            assert!(!test_marked_contains(ht));
+        }
+    }
+
     // --- Exactly-once proptest (the content oracle, §9.3) ---------------------------------
 
     use proptest::prelude::*;
 
     #[derive(Debug, Clone)]
     enum Op {
-        Set { f: Vec<u8>, v: Vec<u8>, e: Mstime },
-        Del { f: Vec<u8> },
-        Expire { f: Vec<u8>, e: Mstime },
-        Pop { f: Vec<u8> },
+        Set {
+            f: Vec<u8>,
+            v: Vec<u8>,
+            e: Mstime,
+            second: bool,
+        },
+        Del {
+            f: Vec<u8>,
+            second: bool,
+        },
+        Expire {
+            f: Vec<u8>,
+            e: Mstime,
+            second: bool,
+        },
+        Pop {
+            f: Vec<u8>,
+            second: bool,
+        },
         Pump,
+        /// Pump with an already-passed deadline (§9.3, 1c): partials stay
+        /// open across tiny-budget pumps and are interrupted by later ops.
+        PumpTiny,
+        /// R3: drain both inboxes (writer model), so a large completed item
+        /// no longer keeps the CLONE_AHEAD gate closed for the rest of the
+        /// ops.
+        Drain,
+        /// MEDIUM-3: delete a scan run (first `n` keys in model order).
+        ScanDelete {
+            n: usize,
+        },
+        /// MEDIUM-3: delete a strided bulk sample (up to `n` keys).
+        BulkDelete {
+            n: usize,
+        },
+        /// MEDIUM-3: insert `n` fresh fields (may expand/rehash mid-clone).
+        Overfill {
+            base: u64,
+            n: usize,
+        },
+        /// MEDIUM-3: attach a second table to the same run (once; later
+        /// occurrences are no-ops, and none fire after an abort).
+        AttachSecond,
+        /// MEDIUM-3: abort the run (materialised at most once per case).
+        AbortRun,
+        /// MEDIUM-3: release the second table while marked (no-op when none).
+        ReleaseSecond,
+        /// Step 1d: release the main table mid-run. If the clone is still
+        /// open this first tries to expose an open partial (1d-ii M-c), then
+        /// adopts it; the reclaim walk finishes the record.
+        Release,
     }
 
     fn arb_field() -> impl Strategy<Value = Vec<u8>> {
         prop::collection::vec(b'a'..=b'f', 1..6)
     }
 
+    /// C2: splitmix64 mixing, used to fill Miri-profile values from one seed
+    /// so proptest need not build a per-byte value tree.
+    #[cfg(miri)]
+    fn splitmix64(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// C2: `n` bytes from `seed`, at most 16 splitmix64 words (`n <= 128`).
+    #[cfg(miri)]
+    fn splitmix_bytes(seed: u64, n: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(n);
+        let mut i = 0u64;
+        while v.len() < n {
+            let state = seed.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let bytes = splitmix64(state).to_le_bytes();
+            let take = (n - v.len()).min(8);
+            v.extend_from_slice(&bytes[..take]);
+            i += 1;
+        }
+        v
+    }
+
+    /// C2: Miri large values are one memset plus an 8-byte distinct seed
+    /// header, not `vec(any::<u8>())` (per-byte value trees are what made
+    /// Miri unusably slow). The odd fill byte keeps the length non-trivial;
+    /// the header keeps every value distinct.
+    #[cfg(miri)]
+    fn seeded_large(seed: u64, n: usize) -> Vec<u8> {
+        let mut v = vec![(seed >> 56) as u8 | 1; n];
+        v[..8].copy_from_slice(&seed.to_le_bytes());
+        v
+    }
+
+    /// Small values (no partial). Under Miri a seed plus a length, filled by
+    /// splitmix64, so no per-byte proptest trees.
+    #[cfg(miri)]
+    fn arb_small_value() -> impl Strategy<Value = Vec<u8>> {
+        (any::<u64>(), 0..128usize).prop_map(|(seed, n)| splitmix_bytes(seed, n))
+    }
+
+    #[cfg(not(miri))]
+    fn arb_small_value() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(any::<u8>(), 0..128)
+    }
+
+    /// 1c large values: ≥ 64 KiB, so every one opens a partial on first
+    /// copy (§2.4). Native uses 64 KiB to 1 MiB at ~1% weight; under Miri the
+    /// "large" size shrinks to 64-72 KiB so partials still form cheaply
+    /// (R3), built by one memset plus a seed header (C2).
+    #[cfg(miri)]
+    fn arb_large_value() -> impl Strategy<Value = Vec<u8>> {
+        (any::<u64>(), 65536usize..=72 * 1024).prop_map(|(x, n)| seeded_large(x, n))
+    }
+
+    #[cfg(not(miri))]
+    fn arb_large_value() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(any::<u8>(), 65536..=1048576)
+    }
+
+    /// Init-time huge values (R3). Native uses ≥ 512 KiB so a partial spans
+    /// several 256 KiB copy steps and stays open across ops; Miri uses
+    /// 64-72 KiB seeded values (C2), so the originals are cheap (with several
+    /// huges sharing a chain, `continue_after` still leaves a fresh partial
+    /// open).
+    #[cfg(miri)]
+    fn arb_init_large_value() -> impl Strategy<Value = Vec<u8>> {
+        (any::<u64>(), 65536usize..=72 * 1024).prop_map(|(x, n)| seeded_large(x, n))
+    }
+
+    #[cfg(not(miri))]
+    fn arb_init_large_value() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(any::<u8>(), 512 * 1024..=1024 * 1024)
+    }
+
+    /// Large-value weight in per-mille (Miri profile: 0). Read per case so
+    /// the PC 500-op Miri run can lower it through the environment.
+    fn large_per_mille() -> u32 {
+        std::env::var("VIEW_PROPTEST_LARGE_PER_MILLE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10)
+            .min(1000)
+    }
+
     fn arb_value() -> impl Strategy<Value = Vec<u8>> {
+        let pm = large_per_mille();
+        if pm == 0 {
+            prop_oneof![1000 => arb_small_value()].boxed()
+        } else if pm >= 1000 {
+            prop_oneof![1000 => arb_large_value()].boxed()
+        } else {
+            prop_oneof![(1000 - pm) => arb_small_value(), pm => arb_large_value()].boxed()
+        }
+    }
+
+    /// MEDIUM-3 bulk-shape generator: typical small storms, bulk-tiny storms
+    /// (200-500 small fields), and a huge-heavy shape (2-6 large fields plus
+    /// smalls, so partials and same-slot touches are near-guaranteed).
+    ///
+    /// C2: the bulk-tiny shape is 200-500 fields natively but 30-60 under
+    /// Miri, so a case no longer builds hundreds of small value trees; it
+    /// still forms multi-entry chains and overfill rehashes.
+    #[cfg(miri)]
+    const BULK_TINY: std::ops::RangeInclusive<usize> = 30..=60;
+    #[cfg(not(miri))]
+    const BULK_TINY: std::ops::RangeInclusive<usize> = 200..=500;
+
+    /// R3: the large-value knob reaches the initial shape too. The Miri
+    /// profile may set 0 per-mille to shrink post-attach Set values; the
+    /// huge-heavy init shape stays (3/9), and `arb_large_value` is 64-72 KiB
+    /// under Miri, so partials form cheaply.
+    fn arb_init() -> impl Strategy<Value = Vec<(Vec<u8>, Vec<u8>, Mstime)>> {
+        let huge_w = if large_per_mille() == 0 { 6 } else { 7 };
         prop_oneof![
-            99 => prop::collection::vec(any::<u8>(), 0..128),
-            1 => prop::collection::vec(any::<u8>(), 65536..65700),
+            2 => prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 0..40),
+            1 => prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), BULK_TINY),
+            huge_w => (
+                prop::collection::vec((arb_field(), arb_init_large_value(), arb_expiry()), 2..7),
+                prop::collection::vec((arb_field(), arb_small_value(), arb_expiry()), 0..12),
+            )
+                // Huge fields first, so the first tiny pumps open partials
+                // early and they are interrupted by later ops.
+                .prop_map(|(huge, small)| [huge, small].concat()),
         ]
     }
 
@@ -3155,11 +7575,21 @@ mod tests {
 
     fn arb_op() -> impl Strategy<Value = Op> {
         prop_oneof![
-            5 => (arb_field(), arb_value(), arb_expiry()).prop_map(|(f, v, e)| Op::Set { f, v, e }),
-            2 => arb_field().prop_map(|f| Op::Del { f }),
-            1 => (arb_field(), arb_expiry()).prop_map(|(f, e)| Op::Expire { f, e }),
-            1 => arb_field().prop_map(|f| Op::Pop { f }),
-            3 => Just(Op::Pump),
+            4 => (arb_field(), arb_value(), arb_expiry(), any::<bool>())
+                .prop_map(|(f, v, e, second)| Op::Set { f, v, e, second }),
+            2 => (arb_field(), any::<bool>()).prop_map(|(f, second)| Op::Del { f, second }),
+            1 => (arb_field(), arb_expiry(), any::<bool>())
+                .prop_map(|(f, e, second)| Op::Expire { f, e, second }),
+            1 => (arb_field(), any::<bool>()).prop_map(|(f, second)| Op::Pop { f, second }),
+            1 => Just(Op::Pump),
+            8 => Just(Op::PumpTiny),
+            2 => Just(Op::Drain),
+            1 => (1..8usize).prop_map(|n| Op::ScanDelete { n }),
+            1 => (1..8usize).prop_map(|n| Op::BulkDelete { n }),
+            1 => (any::<u64>(), 20..150usize).prop_map(|(base, n)| Op::Overfill { base, n }),
+            1 => Just(Op::AttachSecond),
+            1 => Just(Op::ReleaseSecond),
+            1 => Just(Op::Release),
         ]
     }
 
@@ -3168,12 +7598,26 @@ mod tests {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(32);
-        ProptestConfig {
-            cases,
-            // No failure-persistence file: it calls `getcwd`, which Miri
-            // denies under isolation.
-            failure_persistence: None,
-            ..ProptestConfig::default()
+        // No failure-persistence file: it calls `getcwd`, which Miri denies
+        // under isolation.
+        #[cfg(miri)]
+        {
+            // C2: scalar RNG under Miri. The default ChaCha SSE2 path is
+            // emulated intrinsic by intrinsic and dominates the run time.
+            ProptestConfig {
+                cases,
+                failure_persistence: None,
+                rng_algorithm: proptest::test_runner::RngAlgorithm::XorShift,
+                ..ProptestConfig::default()
+            }
+        }
+        #[cfg(not(miri))]
+        {
+            ProptestConfig {
+                cases,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
         }
     }
 
@@ -3185,21 +7629,174 @@ mod tests {
             .unwrap_or(300)
     }
 
+    /// C1: the huge-case prelude, a pure function of the attach shape and
+    /// the copy order. Always pump the first open partial to completion
+    /// (`advance_partial`), then touch the next open partial (a same-slot
+    /// resume at `off > 0`). A huge shape holds at least two huges, so the
+    /// second half always finds a fresh partial. Returns which halves fired.
+    #[cfg(test)]
+    unsafe fn run_huge_prelude(
+        ht: *mut Hashtable,
+        tm: &mut TableMut<'_>,
+        model: &mut std::collections::BTreeMap<Vec<u8>, (Vec<u8>, Mstime)>,
+    ) -> (bool, bool) {
+        unsafe {
+            let before = test_cover_case_completions();
+            for _ in 0..10_000 {
+                if open_count() == 0 || test_cover_case_completions() > before {
+                    break;
+                }
+                pump(Instant::now());
+            }
+            let completed = test_cover_case_completions() > before;
+            let mut touched = false;
+            for _ in 0..10_000 {
+                if open_count() == 0 {
+                    break;
+                }
+                if let Some(f) = test_partial_field(ht) {
+                    let v = b"pre".to_vec();
+                    h_set(tm, &f, &v, EXPIRY_NONE);
+                    model.insert(f, (v, EXPIRY_NONE));
+                    touched = true;
+                    break;
+                }
+                pump(Instant::now());
+            }
+            (completed, touched)
+        }
+    }
+
+    /// C1: the prelude choice does not depend on run order. Build the same
+    /// huge shape twice and measure it once before and once after an
+    /// identical filler shape. The old per-thread alternator gave the two
+    /// measured runs different preludes; this test fails on that code.
+    #[test]
+    fn huge_prelude_choice_is_a_pure_function_of_the_input() {
+        unsafe fn huge_prelude_table(ty: *mut HashtableType, seed: u8) -> *mut Hashtable {
+            unsafe {
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+                let ht = hashtable_create(ty);
+                raw_h_set(ht, b"probe", b"p");
+                let f1 = field_for_root(ht, 0, "pre-h1");
+                let f2 = field_for_root(ht, 0, "pre-h2");
+                let len = super::PARTIAL_MIN_LEN.max(super::PARTIAL_STEP_MAX + 1);
+                raw_h_set(ht, &f1, &bigval(seed, len));
+                raw_h_set(ht, &f2, &bigval(seed.wrapping_add(1), len));
+                ht
+            }
+        }
+        unsafe fn measure(seed: u8) -> (bool, bool) {
+            unsafe {
+                let mut ty = h_type();
+                let ht = huge_prelude_table(&raw mut ty, seed);
+                let inbox = attach_ht(ht, false);
+                let mut tm = TableMut::__mint(ht);
+                let mut model = std::collections::BTreeMap::new();
+                let out = run_huge_prelude(ht, &mut tm, &mut model);
+                pump_until_drained_collect(&[&inbox]);
+                assert_eq!(open_count(), 0);
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+                hashtable_release(ht);
+                out
+            }
+        }
+        unsafe {
+            // Same measured shape (0x40), different run orders: filler first
+            // vs filler last. Both must make the same two choices.
+            let measured_after = measure(0x40);
+            let _filler_after = measure(0x41);
+            let _filler_before = measure(0x51);
+            let measured_before = measure(0x40);
+            assert_eq!(
+                measured_after, measured_before,
+                "the prelude choice must not depend on how many huge cases ran before"
+            );
+            assert!(
+                measured_after.0 && measured_after.1,
+                "a huge case must both advance-complete and touch-resume (got {measured_after:?})"
+            );
+        }
+    }
+
+    /// Second clone of the same run (MEDIUM-3 AttachSecond/ReleaseSecond).
+    struct Second<'t> {
+        ht: *mut Hashtable,
+        tm: TableMut<'t>,
+        model: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, Mstime)>,
+        inbox: Arc<super::CloneInbox>,
+        frozen: Vec<(Vec<u8>, Vec<u8>, Mstime)>,
+        live: bool,
+    }
+
     proptest! {
         #![proptest_config(proptest_config())]
         /// Every attach-time entry is emitted exactly once, as its pre-image;
-        /// the live table equals the post-image model; all counters return.
+        /// the live tables equal the post-image models; all counters return.
+        /// MEDIUM-3 + 1c: scan/bulk deletes, overfill, a second attach, abort
+        /// and release, bulk shapes, 64 KiB-1 MiB fields and tiny-budget
+        /// pumps. The abort fires at most once per case (materialised below).
         #[test]
         fn proptest_exactly_once(
-            init in prop::collection::vec((arb_field(), arb_value(), arb_expiry()), 0..40),
-            ops in prop::collection::vec(arb_op(), 0..proptest_max_ops()),
+            init in arb_init(),
+            mut ops in prop::collection::vec(arb_op(), 0..proptest_max_ops()),
+            abort_at in prop_oneof![3 => Just(None), 1 => (0..512usize).prop_map(Some)],
             policy_avoid in any::<bool>(),
+            reclaim_fixture in any::<bool>(),
         ) {
             unsafe {
                 use super::super::{ResizePolicy, hashtable_set_resize_policy};
                 hashtable_set_resize_policy(if policy_avoid { ResizePolicy::Avoid } else { ResizePolicy::Allow });
+                if let Some(i) = abort_at {
+                    ops.insert(i.min(ops.len()), Op::AbortRun);
+                }
+                // R3: aim a deterministic quarter of the field ops at fields
+                // that exist at attach, so a touch lands on a root whose
+                // partial may be open (and on the huge fields themselves).
+                if !init.is_empty() {
+                    for (i, op) in ops.iter_mut().enumerate() {
+                        if i % 4 == 0 {
+                            let f = init[(i * 7 + 3) % init.len()].0.clone();
+                            match op {
+                                Op::Set { f: dst, .. }
+                                | Op::Del { f: dst, .. }
+                                | Op::Expire { f: dst, .. }
+                                | Op::Pop { f: dst, .. } => *dst = f,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let run = next_run_id();
                 let mut ty = h_type();
                 let ht = hashtable_create(&raw mut ty);
+                let mut ty2 = h_type();
+                let mut fty = h_type();
+                // R3 coverage: per-case counters, folded into the running
+                // totals at the end of the run. Reset before the M-c fixture,
+                // which runs its reclaim walk during setup.
+                test_cover_reset_case();
+                // 1d-ii M-c: half the cases reclaim a table whose partial was
+                // open at adopt. The fixture is attached (and therefore head)
+                // before the main table, pumped to a partial, adopted, and
+                // drained, so the reclaim walk resumes the partial without
+                // disturbing the main case.
+                if reclaim_fixture {
+                    let fht = hashtable_create(&raw mut fty);
+                    let flen = if cfg!(miri) { 72 * 1024 } else { 300 * 1024 };
+                    raw_h_set(fht, b"m-c-fixture", &bigval(0xF1, flen));
+                    let finbox = attach(fht, run, head(1, false));
+                    for _ in 0..10_000 {
+                        if test_partial(fht).is_some() {
+                            break;
+                        }
+                        pump(Instant::now());
+                    }
+                    hashtable_release(fht);
+                    pump_until_drained();
+                    drop(finbox);
+                    prop_assert_eq!(open_count(), 0);
+                }
                 let mut model: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, Mstime)> =
                     std::collections::BTreeMap::new();
                 {
@@ -3214,64 +7811,374 @@ mod tests {
                     .iter()
                     .map(|(f, (v, e))| (f.clone(), v.clone(), *e))
                     .collect();
-                let inbox = attach_ht(ht, true);
+                let inbox = attach(ht, run, head(model.len(), true));
                 prop_assert_eq!(inbox.head().len, frozen.len());
+                let mut tm = TableMut::__mint(ht);
+                let mut second: Option<Second> = None;
+                let mut aborted = false;
+                // Step 1d: once `Op::Release` adopts the main table it is
+                // unreachable, so main-targeted ops are skipped.
+                let mut main_live = true;
+                // Exercise the touch-resume path deterministically when the
+                // attach shape can form a partial, before the random ops can
+                // delete the huge fields or seal the clone.
+                if init
+                    .iter()
+                    .any(|(_, v, _)| v.len() >= super::PARTIAL_MIN_LEN)
                 {
-                    let mut tm = TableMut::__mint(ht);
-                    for op in &ops {
-                        match op {
-                            Op::Set { f, v, e } => {
+                    // C1: every huge case runs the same prelude (complete the
+                    // first partial, then touch the next one), independent of
+                    // how many cases ran before. The huge shape has at least
+                    // two huges.
+                    run_huge_prelude(ht, &mut tm, &mut model);
+                }
+                let mut early_main: Vec<HashRecord> = Vec::new();
+                let mut early_second: Vec<HashRecord> = Vec::new();
+                let second_live = |second: &Option<Second>| {
+                    second.as_ref().is_some_and(|s| s.live)
+                };
+                for op in &ops {
+                    match op {
+                        Op::Set { f, v, e, second: s2 } => {
+                            if *s2 && second_live(&second) {
+                                let s = second.as_mut().unwrap();
+                                h_set(&mut s.tm, f, v, *e);
+                                s.model.insert(f.clone(), (v.clone(), *e));
+                            } else if main_live {
                                 h_set(&mut tm, f, v, *e);
                                 model.insert(f.clone(), (v.clone(), *e));
                             }
-                            Op::Del { f } => {
-                                if h_del(&mut tm, f) {
-                                    model.remove(f);
+                        }
+                        Op::Del { f, second: s2 } => {
+                            if *s2 && second_live(&second) {
+                                let s = second.as_mut().unwrap();
+                                if h_del(&mut s.tm, f) {
+                                    s.model.remove(f);
                                 }
+                            } else if main_live && h_del(&mut tm, f) {
+                                model.remove(f);
                             }
-                            Op::Expire { f, e } => {
-                                if h_set_expire(&mut tm, f, *e)
-                                    && let Some(slot) = model.get_mut(f)
+                        }
+                        Op::Expire { f, e, second: s2 } => {
+                            if *s2 && second_live(&second) {
+                                let s = second.as_mut().unwrap();
+                                if h_set_expire(&mut s.tm, f, *e)
+                                    && let Some(slot) = s.model.get_mut(f)
                                 {
                                     slot.1 = *e;
                                 }
+                            } else if main_live
+                                && h_set_expire(&mut tm, f, *e)
+                                && let Some(slot) = model.get_mut(f)
+                            {
+                                slot.1 = *e;
                             }
-                            Op::Pop { f } => {
-                                if h_pop(&mut tm, f) {
-                                    model.remove(f);
+                        }
+                        Op::Pop { f, second: s2 } => {
+                            if *s2 && second_live(&second) {
+                                let s = second.as_mut().unwrap();
+                                if h_pop(&mut s.tm, f) {
+                                    s.model.remove(f);
+                                }
+                            } else if main_live && h_pop(&mut tm, f) {
+                                model.remove(f);
+                            }
+                        }
+                        Op::Pump => {
+                            pump(Instant::now() + Duration::from_millis(5));
+                        }
+                        Op::PumpTiny => {
+                            pump(Instant::now());
+                        }
+                        Op::Drain => {
+                            // Writer model: pop and decode both inboxes so a
+                            // completed item no longer holds CLONE_AHEAD shut.
+                            early_main.extend(drain_hash(&inbox));
+                            if let Some(s) = second.as_ref()
+                                && s.live
+                            {
+                                early_second.extend(drain_hash(&s.inbox));
+                            }
+                        }
+                        Op::ScanDelete { n } => {
+                            if !main_live {
+                                continue;
+                            }
+                            let victims: Vec<Vec<u8>> =
+                                model.keys().take(*n).cloned().collect();
+                            for f in victims {
+                                if h_del(&mut tm, &f) {
+                                    model.remove(&f);
                                 }
                             }
-                            Op::Pump => {
-                                pump(Instant::now() + Duration::from_millis(5));
+                        }
+                        Op::BulkDelete { n } => {
+                            if !main_live {
+                                continue;
+                            }
+                            let victims: Vec<Vec<u8>> =
+                                model.keys().step_by(2).take(*n).cloned().collect();
+                            for f in victims {
+                                if h_del(&mut tm, &f) {
+                                    model.remove(&f);
+                                }
+                            }
+                        }
+                        Op::Overfill { base, n } => {
+                            if !main_live {
+                                continue;
+                            }
+                            for i in 0..*n {
+                                let f = format!("ov-{base:016x}-{i:03}").into_bytes();
+                                h_set(&mut tm, &f, b"v", EXPIRY_NONE);
+                                model.insert(f, (b"v".to_vec(), EXPIRY_NONE));
+                            }
+                        }
+                        Op::AttachSecond => {
+                            if aborted || second.is_some() {
+                                continue;
+                            }
+                            let ht2 =
+                                hashtable_create(&raw mut ty2);
+                            let mut m2 = std::collections::BTreeMap::new();
+                            {
+                                let mut tm = TableMut::__mint(ht2);
+                                for i in 0..20 {
+                                    let f = format!("s2-{i:02}").into_bytes();
+                                    h_set(&mut tm, &f, b"w", EXPIRY_NONE);
+                                    m2.insert(f, (b"w".to_vec(), EXPIRY_NONE));
+                                }
+                            }
+                            let frozen2: Vec<(Vec<u8>, Vec<u8>, Mstime)> = m2
+                                .iter()
+                                .map(|(f, (v, e))| (f.clone(), v.clone(), *e))
+                                .collect();
+                            let inbox2 = attach(ht2, run, head(m2.len(), true));
+                            prop_assert_eq!(inbox2.head().len, frozen2.len());
+                            second = Some(Second {
+                                ht: ht2,
+                                tm: TableMut::__mint(ht2),
+                                model: m2,
+                                inbox: inbox2,
+                                frozen: frozen2,
+                                live: true,
+                            });
+                        }
+                        Op::AbortRun => {
+                            if !aborted {
+                                aborted = true;
+                                abort_run(run);
+                            }
+                        }
+                        Op::ReleaseSecond => {
+                            if second.as_mut().is_some_and(|s| s.live) {
+                                // Marked release while the clone is open
+                                // (§3.1(4), 1d): adopt it; the reclaim walk
+                                // finishes the record and frees the table.
+                                let s = second.as_mut().unwrap();
+                                s.live = false;
+                                hashtable_release(s.ht);
+                            }
+                        }
+                        Op::Release => {
+                            if main_live {
+                                // 1d-ii M-c: try to expose an open partial
+                                // first, so the adopt resumes it in reclaim.
+                                for _ in 0..10_000 {
+                                    if test_partial(ht).is_some()
+                                        || test_reclaim_state(ht).is_none()
+                                    {
+                                        break;
+                                    }
+                                    pump(Instant::now());
+                                }
+                                main_live = false;
+                                hashtable_release(ht);
                             }
                         }
                     }
                 }
-                pump_until_drained();
-                prop_assert_eq!(open_count(), 0);
-                // 1. The record equals the frozen pre-image (order-free).
-                let mut got = drain_hash(&inbox);
-                got.sort();
-                let mut want: Vec<(Vec<u8>, Vec<u8>, Option<Mstime>)> = frozen
-                    .iter()
-                    .map(|(f, v, e)| (f.clone(), v.clone(), Some(*e)))
-                    .collect();
-                want.sort();
-                prop_assert_eq!(got, want);
-                // 2. The live table equals the post-image model.
-                prop_assert_eq!(hashtable_size(ht), model.len());
-                for (f, (v, e)) in &model {
-                    let k = tmp_key(f);
-                    let mut found: *const c_void = std::ptr::null();
-                    prop_assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
-                    let entry = found as *const Entry;
-                    prop_assert_eq!(&entry::entry_get_value_bytes(entry).to_vec(), v);
-                    prop_assert_eq!(entry::entry_get_expiry(entry), *e);
+                // The witness mints hold no live handles across the drain
+                // (every op's handles drop inside the op). Drain as we pump,
+                // as the writer does: a completed 1 MiB partial alone can
+                // reach `CLONE_AHEAD` and would otherwise wedge the pump.
+                let inboxes: Vec<&Arc<super::CloneInbox>> = {
+                    let mut v = vec![&inbox];
+                    if let Some(s) = second.as_ref() {
+                        v.push(&s.inbox);
+                    }
+                    v
+                };
+                let mut collected = pump_until_drained_collect(&inboxes);
+                let mut main_got = early_main;
+                main_got.extend(collected.remove(0));
+                let mut second_got = if second.is_some() {
+                    let mut v = early_second;
+                    v.extend(collected.remove(0));
+                    Some(v)
+                } else {
+                    None
+                };
+                // R3 coverage floor, measured after the whole run (including
+                // the writer-style drain): at least 25% of cases must exercise
+                // a touch-resume of an open partial and a completed
+                // `advance_partial`, or 1c can silently lose coverage.
+                let cov = test_cover_end_case();
+                let want_cases = proptest_config().cases as usize;
+                if cov.cases == want_cases {
+                    eprintln!(
+                        "1c coverage: touch-resume {}/{}, advance completion {}/{}, adopt {}/{}, reclaim-partial {}/{}",
+                        cov.cases_with_touch_resume,
+                        cov.cases,
+                        cov.cases_with_completion,
+                        cov.cases,
+                        cov.cases_with_adopt,
+                        cov.cases,
+                        cov.cases_with_reclaim_partial,
+                        cov.cases
+                    );
                 }
-                // 3. All clone charges are discharged.
+                // C2: below 16 cases the floors are binomially fragile, and
+                // the Miri gate must fail on UB, not on a coverage flake.
+                if cov.cases == want_cases && cov.cases >= 16 {
+                    prop_assert!(
+                        cov.cases_with_touch_resume * 4 >= cov.cases,
+                        "touch-resume coverage {} of {} cases is below 25%",
+                        cov.cases_with_touch_resume,
+                        cov.cases
+                    );
+                    prop_assert!(
+                        cov.cases_with_completion * 4 >= cov.cases,
+                        "advance_partial completion coverage {} of {} cases is below 25%",
+                        cov.cases_with_completion,
+                        cov.cases
+                    );
+                    // L3: `Op::Release` must actually adopt in at least 10%
+                    // of cases; otherwise the proptest can pass while never
+                    // exercising adopt/reclaim (an already sealed/aborted
+                    // clone frees normally).
+                    prop_assert!(
+                        cov.cases_with_adopt * 10 >= cov.cases,
+                        "adopt coverage {} of {} cases is below 10%",
+                        cov.cases_with_adopt,
+                        cov.cases
+                    );
+                    // 1d-ii M-c: reclaim must resume an already-open partial
+                    // in at least 10% of cases (the M1 cross-slot path).
+                    prop_assert!(
+                        cov.cases_with_reclaim_partial * 10 >= cov.cases,
+                        "reclaim-partial coverage {} of {} cases is below 10%",
+                        cov.cases_with_reclaim_partial,
+                        cov.cases
+                    );
+                }
+                prop_assert_eq!(open_count(), 0);
+                // 1. Records equal the frozen pre-images (order-free). A
+                // sealed inbox always holds the complete record — even when
+                // the run aborted afterwards (the clone sealed first). An
+                // aborted-while-open inbox is dead instead.
+                if inbox.is_sealed() {
+                    let mut got = std::mem::take(&mut main_got);
+                    got.sort();
+                    let mut want: Vec<(Vec<u8>, Vec<u8>, Option<Mstime>)> = frozen
+                        .iter()
+                        .map(|(f, v, e)| (f.clone(), v.clone(), Some(*e)))
+                        .collect();
+                    want.sort();
+                    prop_assert_eq!(got, want);
+                } else {
+                    prop_assert!(inbox.is_aborted());
+                }
+                // 2. The live table equals the post-image model (unless
+                // `Op::Release` adopted it; then the record assertion above
+                // is the oracle and the table is already gone).
+                if main_live {
+                    prop_assert_eq!(hashtable_size(ht), model.len());
+                    for (f, (v, e)) in &model {
+                        let k = tmp_key(f);
+                        let mut found: *const c_void = std::ptr::null();
+                        prop_assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                        let entry = found as *const Entry;
+                        prop_assert_eq!(&entry::entry_get_value_bytes(entry).to_vec(), v);
+                        prop_assert_eq!(entry::entry_get_expiry(entry), *e);
+                    }
+                }
+                if let Some(s) = second.as_ref() {
+                    if s.live {
+                        if s.inbox.is_sealed() {
+                            let mut got2 = second_got.take().expect("collected second record");
+                            got2.sort();
+                            let mut want2: Vec<(Vec<u8>, Vec<u8>, Option<Mstime>)> =
+                                s.frozen
+                                    .iter()
+                                    .map(|(f, v, e)| (f.clone(), v.clone(), Some(*e)))
+                                    .collect();
+                            want2.sort();
+                            prop_assert_eq!(got2, want2);
+                        } else {
+                            prop_assert!(s.inbox.is_aborted());
+                        }
+                        prop_assert_eq!(hashtable_size(s.ht), s.model.len());
+                        for (f, (v, e)) in &s.model {
+                            let k = tmp_key(f);
+                            let mut found: *const c_void = std::ptr::null();
+                            prop_assert!(hashtable_find(
+                                s.ht,
+                                k.0 as *const c_void,
+                                Some(&mut found)
+                            ));
+                            let entry = found as *const Entry;
+                            prop_assert_eq!(&entry::entry_get_value_bytes(entry).to_vec(), v);
+                            prop_assert_eq!(entry::entry_get_expiry(entry), *e);
+                        }
+                    } else {
+                        // Released mid-case: the inbox is sealed (released
+                        // after a pump sealed it) or aborted (released while
+                        // open). A sealed release still holds the complete
+                        // record.
+                        prop_assert!(s.inbox.is_sealed() || s.inbox.is_aborted());
+                        if s.inbox.is_sealed() {
+                            let mut got2 = second_got.take().expect("collected second record");
+                            got2.sort();
+                            let mut want2: Vec<(Vec<u8>, Vec<u8>, Option<Mstime>)> =
+                                s.frozen
+                                    .iter()
+                                    .map(|(f, v, e)| (f.clone(), v.clone(), Some(*e)))
+                                    .collect();
+                            want2.sort();
+                            prop_assert_eq!(got2, want2);
+                        }
+                    }
+                }
+                // 3. All clone charges are discharged (per-run counters hit
+                // 0, which is exactly the alloc-acct SnapshotBuffer balance
+                // for this run: every Charge discharges both together).
+                // Queued items are discarded first (2a `discard_queued`
+                // shape), so aborted inboxes reach 0 too.
+                while inbox.pop().is_some() {}
                 prop_assert_eq!(inbox.run_bytes(), 0);
+                if let Some(s) = second.as_ref() {
+                    while s.inbox.pop().is_some() {}
+                    prop_assert_eq!(s.inbox.run_bytes(), 0);
+                }
+                // The registry and the cold-path MARKED map hold none of
+                // this case's tables. L5: once a table has been released and
+                // freed, the allocator may reuse its address for another
+                // table (e.g. `AttachSecond`), so only a still-live table's
+                // mark is meaningful.
+                if main_live {
+                    prop_assert!(!test_marked_contains(ht));
+                }
+                if second.as_ref().is_some_and(|s| s.live) {
+                    prop_assert!(!test_marked_contains(second.as_ref().unwrap().ht));
+                }
                 hashtable_set_resize_policy(ResizePolicy::Allow);
-                hashtable_release(ht);
+                if main_live {
+                    hashtable_release(ht);
+                }
+                if second.as_ref().is_some_and(|s| s.live) {
+                    hashtable_release(second.as_ref().unwrap().ht);
+                }
                 prop_assert_eq!(open_count(), 0);
             }
         }

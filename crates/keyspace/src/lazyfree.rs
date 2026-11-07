@@ -48,8 +48,11 @@
 
 use crate::entry::EntryPtr;
 use crate::table::HashTable;
+use encodings::hashtable::Hashtable;
+use encodings::hashtable::view;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 /// Port of valkey-9.1.2 lazyfree.c `LAZYFREE_THRESHOLD`: values whose free effort is at most
@@ -58,6 +61,28 @@ pub const LAZYFREE_THRESHOLD: usize = 64;
 
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 static FREED: AtomicUsize = AtomicUsize::new(0);
+
+/// L-e: set by `shutdown` once it has returned, cleared by `ensure_started`.
+/// A view bio submit that lands after shutdown frees its payload inline on the
+/// calling thread instead of respawning a worker (the payload is exclusively
+/// owned, so this is sound and needs no thread).
+static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the bio thread has been shut down and not restarted (L-e).
+pub fn is_shut_down() -> bool {
+    SHUT_DOWN.load(Ordering::Acquire)
+}
+
+/// Test hook (step 1d R2): view bio jobs (`Job::Entries` + `Job::ValueTable`)
+/// run by the worker. Lets a test prove that the installed hook path reached
+/// the real worker arms instead of freeing inline on the executor.
+#[cfg(any(test, feature = "test-hooks"))]
+static VIEW_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn view_jobs_done() -> usize {
+    VIEW_JOBS.load(Ordering::Relaxed)
+}
 
 /// Test hook: entries destroyed on the calling thread (every `EntryPtr::destroy` outside
 /// the bio thread). Lets a test prove that an async delete freed nothing on the executor
@@ -242,6 +267,19 @@ enum Job {
     Buffer(Vec<u8>),
     /// An aborted snapshot's large moved SDS (see `discard_queued`).
     Moved(crate::entry::RawValue),
+    /// Step 1d: detached entries from the clone reclaim walk (H3). Huge
+    /// entries go one per job; small pointers are batched (≤ 4096).
+    Entries {
+        ptrs: Vec<*mut c_void>,
+        free: fn(*mut c_void),
+        charge: view::Charge,
+    },
+    /// Step 1d: the remainder of a drained or aborted pinned table.
+    ValueTable {
+        table: *mut Hashtable,
+        free: unsafe fn(*mut Hashtable),
+        charge: view::Charge,
+    },
 }
 
 /// The two index tables of a flushed database (see `Db::flush_async`).
@@ -257,6 +295,17 @@ struct TablesJob {
 // view-registry mutex (which serialises slot open/push/finish), and atomic counters; a
 // `ListView` drop decrements the shared `open_views` only after its slot closes (field
 // order: `slot` before `_open`).
+//
+// Step-1d arms (I4): `Job::Entries` carries `Vec<*mut c_void>` plus the table type's
+// `fn(*mut c_void)` entry destructor and a view `Charge`; `Job::ValueTable` carries a
+// `*mut Hashtable`, an `unsafe fn(*mut Hashtable)`, and a `Charge`. Both are moved here
+// only after the reclaim walk unlinked the entries / the pinned clone unmarked the table,
+// so the raw pointers are exclusively owned by the job and nothing on the executor can
+// reach them again. The entry destructor must be thread-safe (it touches only the
+// allocator and the entry's own SDS). `hashtable_release` on bio requires an unmarked
+// table with no live safe iterators; it frees only allocator memory and never calls a
+// `track_mem_usage` callback that could touch executor state (collection tables have no
+// such callback). The `Charge`s are atomic-counter RAII and are safe to drop on bio.
 unsafe impl Send for Job {}
 
 struct Queue {
@@ -288,6 +337,9 @@ fn worker_cell() -> &'static std::sync::Mutex<Option<std::thread::JoinHandle<()>
 /// that never frees async never spawns it (in particular, Miri runs with no async free
 /// have no extra thread to join).
 pub fn ensure_started() {
+    // L-e: a (re)started worker makes submits queue normally again.
+    SHUT_DOWN.store(false, Ordering::Release);
+    install_view_bio_hooks().expect("install the view bio hooks");
     let _ = queue();
     let mut guard = worker_cell().lock().unwrap_or_else(|e| e.into_inner());
     let needs_spawn = guard.as_ref().is_none_or(|h| h.is_finished());
@@ -299,6 +351,55 @@ pub fn ensure_started() {
                 .expect("spawn bio_lazy_free"),
         );
     }
+}
+
+/// Install the encodings-view bio hooks on the calling (executor) thread.
+/// The view crate cannot name this module, so it calls back into these two
+/// submit functions (step 1d: reclaim entry frees and pinned-table remainders).
+///
+/// Installs ONCE per process and caches the outcome. Every later call returns
+/// the cached result without re-installing: a second real install is always
+/// `Err` (the view refuses to compare function pointers, which have no
+/// guaranteed unique identity), so `ensure_started` must not call it afresh.
+///
+/// Returns `Err` when a hook set was already installed in this process before
+/// keyspace's first install. The first set stays in force; the caller must
+/// report the wiring bug (never ignore it), in release too.
+pub fn install_view_bio_hooks() -> Result<(), view::BioHooksConflict> {
+    static INSTALL: OnceLock<Result<(), view::BioHooksConflict>> = OnceLock::new();
+    *INSTALL.get_or_init(|| {
+        // SAFETY: the two submit functions push the exclusively owned payload
+        // into the process-global bio queue; the worker is their sole freer.
+        unsafe { view::set_bio_free_hooks(Some(submit_entries_free), Some(submit_table_free)) }
+    })
+}
+
+fn submit_entries_free(job: view::EntriesFree) {
+    // L-e: post-shutdown submits free inline (exclusive ownership, no worker).
+    if is_shut_down() {
+        // SAFETY: the view handed over exclusive ownership of every pointer.
+        unsafe { job.free_inline() };
+        return;
+    }
+    // SAFETY: the view handed over exclusive ownership of every pointer.
+    let (ptrs, free, charge) = unsafe { job.into_parts() };
+    enqueue(Job::Entries { ptrs, free, charge });
+}
+
+fn submit_table_free(job: view::TableFree) {
+    // L-e: post-shutdown submits free inline (exclusive ownership, no worker).
+    if is_shut_down() {
+        // SAFETY: the view handed over the exclusively owned, unmarked table.
+        unsafe { job.free_inline() };
+        return;
+    }
+    // SAFETY: the view handed over the exclusively owned, unmarked table.
+    let (table, free, charge) = unsafe { job.into_parts() };
+    enqueue(Job::ValueTable {
+        table,
+        free,
+        charge,
+    });
 }
 
 /// Orderly shutdown: signals the worker, which drains the queue (every queued job
@@ -353,6 +454,10 @@ pub fn shutdown() {
         }
     }
     lock.lock().unwrap_or_else(|e| e.into_inner()).shutdown = false;
+    // L-e: after this returns, a view submit frees inline instead of
+    // respawning a worker. (A submit that races the shutdown still enqueues;
+    // the push-then-ensure ordering above keeps it from being stranded.)
+    SHUT_DOWN.store(true, Ordering::Release);
 }
 
 /// RAII shutdown for tests: hold one for the whole test and the bio thread is joined
@@ -462,6 +567,30 @@ fn worker_loop() {
                 // A detached SDS from an aborted snapshot; same as above.
                 drop(value);
             }
+            Job::Entries { ptrs, free, charge } => {
+                // Step 1d: the reclaim walk unlinked these entries; this
+                // thread is their sole freer. Dropping `charge` discharges the
+                // bytes the pin handed over.
+                #[cfg(any(test, feature = "test-hooks"))]
+                VIEW_JOBS.fetch_add(1, Ordering::Relaxed);
+                for p in ptrs {
+                    free(p);
+                }
+                drop(charge);
+            }
+            Job::ValueTable {
+                table,
+                free,
+                charge,
+            } => {
+                // The pinned clone's remainder, already unmarked; release it
+                // here so the executor never runs the final table free.
+                #[cfg(any(test, feature = "test-hooks"))]
+                VIEW_JOBS.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: the table is exclusively owned by this job.
+                unsafe { free(table) };
+                drop(charge);
+            }
         }
     }
 }
@@ -506,6 +635,26 @@ pub(crate) fn free_effort(entry: EntryPtr) -> usize {
 /// LAZYFREE_THRESHOLD` half of `freeObjAsync`). Valkey also requires `refcount == 1`;
 /// entries here are uniquely owned once unlinked, so that term always holds.
 pub(crate) fn should_free_async(entry: EntryPtr) -> bool {
+    // §5.2 (1d-ii M-d): a marked table belongs to its clone. It must be
+    // released on the owner thread so `hashtable_release` can `adopt` it; a
+    // bio-side release classifies `Foreign` and aborts the process. The effort
+    // check alone would send a > 64-field attached hash or set to bio.
+    if !entry.is_string()
+        && let Some(value) = entry.value_ptr_opt()
+    {
+        let (ty, enc) = (entry.obj_type(), entry.encoding());
+        if ((crate::hash::is_hash(ty, enc) || crate::set::is_set(ty, enc))
+            && enc == crate::entry::Encoding::Hashtable)
+            // SAFETY: a non-string entry's value is its live table.
+            && unsafe {
+                encodings::hashtable::view::hashtable_is_marked(
+                    value.as_ptr() as *const Hashtable
+                )
+            }
+        {
+            return false;
+        }
+    }
     free_effort(entry) > LAZYFREE_THRESHOLD
 }
 
@@ -845,6 +994,87 @@ mod tests {
         assert_eq!((pending(), freed()), (pending0, freed0));
     }
 
+    /// `marked_to_bio` (ADR §5.2, 1d-ii M-d): `should_free_async` is false for
+    /// a marked table, so DEL of an attached hash (> 64 fields) or set (> 64
+    /// members) stays on the executor. Handing it to bio would make
+    /// `hashtable_release` classify it `Foreign` and abort the process.
+    ///
+    /// Guard: the marked-table early return in `should_free_async`. With it
+    /// removed the effort check (> 64) sends both tables to bio.
+    #[test]
+    fn marked_to_bio_hash_and_set_stay_synchronous() {
+        use encodings::hashtable::Hashtable;
+        // `attach` asserts the view bio hooks are installed in non-test
+        // builds of encodings (this crate's tests link that build).
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _shutdown = ShutdownOnDrop;
+        ensure_started();
+        let mut db = Db::new();
+        {
+            let mut h = db.hash_create(b"h");
+            for i in 0..600u32 {
+                h.set(format!("f{i:04}").as_bytes(), b"v", -1, false);
+            }
+        }
+        {
+            let mut s = db.set_create_for_add(b"s", b"seed", 600);
+            for i in 0..600u32 {
+                s.add(format!("m{i:04}").as_bytes());
+            }
+        }
+        assert_eq!(db.encoding(b"h"), Some(Encoding::Hashtable));
+        assert_eq!(db.encoding(b"s"), Some(Encoding::Hashtable));
+        let h_entry = db.keys.get(b"h").expect("hash key");
+        let s_entry = db.keys.get(b"s").expect("set key");
+        // Both exceed LAZYFREE_THRESHOLD by effort while unmarked.
+        assert!(
+            should_free_async(h_entry),
+            "an unmarked 600-field hash is async"
+        );
+        assert!(
+            should_free_async(s_entry),
+            "an unmarked 600-member set is async"
+        );
+
+        let h_ht = h_entry.value_ptr().as_ptr() as *mut Hashtable;
+        let h_run = view::next_run_id();
+        let _h_inbox = unsafe {
+            view::attach(
+                h_ht,
+                h_run,
+                view::CloneHead {
+                    type_byte: b'H',
+                    len: 600,
+                    with_expiry: false,
+                },
+            )
+        };
+        assert!(
+            !should_free_async(h_entry),
+            "a marked > 64-field hash must stay on the executor"
+        );
+        view::abort_run(h_run);
+
+        let s_ht = s_entry.value_ptr().as_ptr() as *mut Hashtable;
+        let s_run = view::next_run_id();
+        let _s_inbox = unsafe {
+            view::attach(
+                s_ht,
+                s_run,
+                view::CloneHead {
+                    type_byte: b'S',
+                    len: 600,
+                    with_expiry: false,
+                },
+            )
+        };
+        assert!(
+            !should_free_async(s_entry),
+            "a marked > 64-member set must stay on the executor"
+        );
+        view::abort_run(s_run);
+    }
+
     /// Without the hint even a large value frees on the calling thread (the `no` side of
     /// every `lazyfree-lazy-*` switch).
     #[test]
@@ -1016,6 +1246,232 @@ mod tests {
         );
         drain_bio();
         wait_freed(freed0, 1);
+    }
+
+    /// L-e (with L-1): after `lazyfree::shutdown`, a view bio submit frees
+    /// its exclusively owned payload inline on the calling thread instead of
+    /// respawning a worker. Both payload kinds are covered.
+    #[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d test-only Charge constructor
+    #[test]
+    fn view_submit_after_shutdown_frees_inline() {
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        fn free_u64(p: *mut c_void) {
+            // SAFETY: this test allocated the box and the job owns it.
+            unsafe { drop(Box::from_raw(p as *mut u64)) };
+            FREED.fetch_add(1, Ordering::Relaxed);
+        }
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _shutdown = ShutdownOnDrop;
+        ensure_started();
+        let (entries_hook, table_hook) =
+            view::bio_hooks_installed().expect("ensure_started installs the view hooks");
+        shutdown();
+        assert!(is_shut_down(), "shutdown marks the bio thread down");
+        let jobs0 = view_jobs_done();
+
+        let run = std::sync::Arc::new(AtomicUsize::new(0));
+        let ptr = Box::into_raw(Box::new(11u64)) as *mut c_void;
+        let entries_charge = unsafe {
+            // SAFETY: the box is this test's, freed once by `free_u64`.
+            view::Charge::__for_job_test(std::mem::size_of::<u64>(), &run)
+        };
+        entries_hook.expect("entries hook")(unsafe {
+            view::EntriesFree::new(vec![ptr], free_u64, entries_charge)
+        });
+        assert!(
+            is_shut_down(),
+            "the inline entries free must not respawn the worker"
+        );
+        assert_eq!(FREED.load(Ordering::Relaxed), 1, "entries freed inline");
+
+        // SAFETY: a fresh table, released once inline.
+        let table = unsafe { encodings::hashtable::hashtable_create(std::ptr::null_mut()) };
+        let table_charge = unsafe {
+            // SAFETY: this test owns the fresh table; released once inline.
+            view::Charge::__for_job_test(std::mem::size_of::<usize>(), &run)
+        };
+        table_hook.expect("table hook")(unsafe {
+            view::TableFree::new(table, encodings::hashtable::hashtable_release, table_charge)
+        });
+        assert!(
+            is_shut_down(),
+            "the inline table free must not respawn the worker"
+        );
+        assert_eq!(
+            run.load(Ordering::Relaxed),
+            0,
+            "both inline frees discharged their charges"
+        );
+        assert_eq!(
+            view_jobs_done(),
+            jobs0,
+            "no worker ran: the post-shutdown submits freed inline"
+        );
+    }
+
+    /// M3: the real worker arms for the step-1d view jobs. Both jobs are
+    /// enqueued directly (no view attach needed); the worker must run the
+    /// entry loop and the table release, and dropping each job's `Charge`
+    /// must discharge the run counter to 0.
+    #[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d R1 test-only Charge constructor
+    #[test]
+    fn worker_frees_entries_and_value_table_jobs() {
+        static ENTRIES_FREED: AtomicUsize = AtomicUsize::new(0);
+        fn free_u64(p: *mut c_void) {
+            // SAFETY: `p` was allocated as a `Box<u64>` by this test and is
+            // owned by the job.
+            unsafe { drop(Box::from_raw(p as *mut u64)) };
+            ENTRIES_FREED.fetch_add(1, Ordering::Relaxed);
+        }
+        // Config serializes the process-wide snapshot-category tests; SERIAL
+        // serializes the lazyfree tests (Config first, matching the other
+        // snapshot tests' lock order).
+        let _cfg = crate::list_tests::Config::set(-2, 0);
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _shutdown = ShutdownOnDrop;
+        ensure_started();
+        let run = std::sync::Arc::new(AtomicUsize::new(0));
+        let ptrs = vec![
+            Box::into_raw(Box::new(7u64)) as *mut c_void,
+            Box::into_raw(Box::new(9u64)) as *mut c_void,
+        ];
+        let entries_charge = unsafe {
+            // SAFETY: the `ptrs` above are this test's boxes; the worker owns
+            // them and frees each exactly once with `free_u64`.
+            view::Charge::__for_job_test(2 * std::mem::size_of::<u64>(), &run)
+        };
+        enqueue(Job::Entries {
+            ptrs,
+            free: free_u64,
+            charge: entries_charge,
+        });
+        // SAFETY: a fresh empty table, released only by the worker arm.
+        let table = unsafe { encodings::hashtable::hashtable_create(std::ptr::null_mut()) };
+        let table_charge = unsafe {
+            // SAFETY: `table` is this test's fresh table; the worker releases
+            // it exactly once with `hashtable_release`.
+            view::Charge::__for_job_test(std::mem::size_of::<usize>(), &run)
+        };
+        enqueue(Job::ValueTable {
+            table,
+            free: encodings::hashtable::hashtable_release,
+            charge: table_charge,
+        });
+        // Shut the worker down: it drains every queued job before exiting
+        // (jobs here are not keys, so the `pending` wait in `drain` is not
+        // the right signal).
+        shutdown();
+        assert_eq!(
+            ENTRIES_FREED.load(Ordering::Relaxed),
+            2,
+            "the worker ran the entries loop"
+        );
+        assert_eq!(
+            run.load(Ordering::Relaxed),
+            0,
+            "both job charges discharged (the table arm freed and dropped its charge)"
+        );
+    }
+
+    /// R1 wiring + R2 observability: after `ensure_started`, the encodings
+    /// view's process-global bio hooks are keyspace's own submit functions,
+    /// and calling those hooks enqueues jobs that the REAL worker runs (the
+    /// `view_jobs_done` counter advances by at least 2). Uses only the safe
+    /// read-only `view::bio_hooks_installed`; no `oracle-seams`.
+    #[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d R1 test-only Charge constructor
+    #[test]
+    fn ensure_started_installs_keyspace_view_bio_hooks() {
+        static ENTRIES_FREED: AtomicUsize = AtomicUsize::new(0);
+        fn free_u64(p: *mut c_void) {
+            // SAFETY: `p` was allocated as a `Box<u64>` by this test and is
+            // owned by the job.
+            unsafe { drop(Box::from_raw(p as *mut u64)) };
+            ENTRIES_FREED.fetch_add(1, Ordering::Relaxed);
+        }
+        let _cfg = crate::list_tests::Config::set(-2, 0);
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _shutdown = ShutdownOnDrop;
+        ensure_started();
+        let (entries_hook, table_hook) =
+            view::bio_hooks_installed().expect("ensure_started installs the view bio hooks");
+        assert!(entries_hook.is_some(), "the entries hook is installed");
+        assert!(table_hook.is_some(), "the table hook is installed");
+        // Miri does not guarantee stable function-pointer addresses, so pin
+        // the exact identities only in native runs; the behavioural check
+        // below (the real worker runs both jobs) is the Miri-visible proof.
+        if !cfg!(miri) {
+            assert!(
+                std::ptr::fn_addr_eq(
+                    entries_hook.expect("entries hook installed"),
+                    submit_entries_free as fn(view::EntriesFree)
+                ),
+                "the installed entries hook is keyspace's submit function"
+            );
+            assert!(
+                std::ptr::fn_addr_eq(
+                    table_hook.expect("table hook installed"),
+                    submit_table_free as fn(view::TableFree)
+                ),
+                "the installed table hook is keyspace's submit function"
+            );
+        }
+        let jobs0 = view_jobs_done();
+        let run = std::sync::Arc::new(AtomicUsize::new(0));
+        let ptrs = vec![
+            Box::into_raw(Box::new(7u64)) as *mut c_void,
+            Box::into_raw(Box::new(9u64)) as *mut c_void,
+        ];
+        let entries_charge = unsafe {
+            // SAFETY: the `ptrs` above are this test's boxes; the worker owns
+            // them and frees each exactly once with `free_u64`.
+            view::Charge::__for_job_test(2 * std::mem::size_of::<u64>(), &run)
+        };
+        // SAFETY: the boxes above are owned by this test and freed once by
+        // the worker's `free_u64`.
+        entries_hook.unwrap()(unsafe { view::EntriesFree::new(ptrs, free_u64, entries_charge) });
+        // SAFETY: a fresh empty table, released only by the worker arm.
+        let table = unsafe { encodings::hashtable::hashtable_create(std::ptr::null_mut()) };
+        let table_charge = unsafe {
+            // SAFETY: `table` is this test's fresh table; the worker releases
+            // it exactly once with `hashtable_release`.
+            view::Charge::__for_job_test(std::mem::size_of::<usize>(), &run)
+        };
+        // SAFETY: the fresh table is owned by this test and released once by
+        // the worker.
+        table_hook.unwrap()(unsafe {
+            view::TableFree::new(table, encodings::hashtable::hashtable_release, table_charge)
+        });
+        shutdown();
+        assert_eq!(
+            ENTRIES_FREED.load(Ordering::Relaxed),
+            2,
+            "the worker ran the entries loop"
+        );
+        assert!(
+            view_jobs_done() >= jobs0 + 2,
+            "the worker ran both view job arms (Entries + ValueTable), advancing the counter by at least 2"
+        );
+        assert_eq!(
+            run.load(Ordering::Relaxed),
+            0,
+            "both job charges discharged on the worker"
+        );
+    }
+
+    /// R1: `ensure_started` reinstalls the hooks on every submit, but the
+    /// install is once-per-process and cached, so repeated calls never become a
+    /// second real install. Function pointers have no guaranteed unique
+    /// address, so the old `fn_addr_eq` comparison panicked under Miri.
+    #[test]
+    fn repeated_ensure_started_does_not_reinstall_view_bio_hooks() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _shutdown = ShutdownOnDrop;
+        ensure_started();
+        ensure_started();
+        assert!(
+            install_view_bio_hooks().is_ok(),
+            "a repeated ensure_started must not attempt a second hook install"
+        );
     }
 
     /// `flush_async` swaps in empty tables at once (O(1) on this thread: the length is zero

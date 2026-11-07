@@ -34,6 +34,18 @@ if cargo tree -e features -i encodings | grep -E "encodings-oracle|oracle-seams"
   echo "H2 violation: default-members pulls oracle-seams into normal builds" >&2
   exit 1
 fi
+step "encodings tree: no oracle-seams in the keyspace/server normal+dev graph (ADR-0010 (c) step 1d R1)"
+# The F12 step below builds keyspace + server test binaries with the production
+# feature set; that only means something if no dev-dependency unifies
+# `oracle-seams` into the single `encodings` unit of that invocation. Query the
+# normal AND dev edges, for both packages, so the regression cannot recur
+# silently.
+tree_out=$(cargo tree -e features,normal,dev -i encodings -p keyspace -p server)
+printf '%s\n' "$tree_out"
+if printf '%s\n' "$tree_out" | grep -q 'oracle-seams'; then
+  echo "oracle-seams leaked into the keyspace/server normal+dev graph"
+  exit 1
+fi
 step "cargo fmt --check"
 timeout 300 cargo fmt --all --check
 step "clippy (default)"
