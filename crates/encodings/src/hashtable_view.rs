@@ -7308,30 +7308,14 @@ mod tests {
             // inline on the calling thread; no concurrent frees are involved.
             unsafe { super::set_bio_free_hooks(Some(routed_entries), Some(routed_table)) }
                 .expect("first process-global hook install");
-            // Compare the stored hooks with the stored hooks (not with a fresh
-            // function-item coercion): Miri may give the same item different
-            // addresses at different coercion sites.
-            let first = super::bio_hooks_installed().expect("hooks installed");
-            // L4: a different second install is reported in release too.
+            // L4/R1: any second install is reported in release too. The first
+            // set stays in force; the proof is behavioural, below, when the
+            // adopting thread's frees route through `routed_*`.
             let conflict =
                 unsafe { super::set_bio_free_hooks(Some(other_entries), Some(routed_table)) };
             assert!(
                 conflict.is_err(),
-                "a different second hook install must be detected, not ignored"
-            );
-            // The first set is still the one in force.
-            let installed = super::bio_hooks_installed().expect("hooks installed");
-            assert!(
-                installed
-                    .0
-                    .is_some_and(|f| first.0.is_some_and(|g| std::ptr::fn_addr_eq(f, g))),
-                "the first entries hook stays installed"
-            );
-            assert!(
-                installed
-                    .1
-                    .is_some_and(|f| first.1.is_some_and(|g| std::ptr::fn_addr_eq(f, g))),
-                "the first table hook stays installed"
+                "a second hook install must be detected, not ignored"
             );
             let before = (
                 ENTRIES_ROUTED.load(Ordering::Relaxed),
