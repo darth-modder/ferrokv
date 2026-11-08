@@ -175,7 +175,11 @@ fn artifact(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    dir.join(format!("{name}-{}-{n}-{nanos}.rdb", std::process::id()))
+    dir.join(format!(
+        "{name}-{}-{n}-{nanos}-{:016x}.rdb",
+        std::process::id(),
+        crate::test_seed_unique()
+    ))
 }
 
 fn counts_for(n: usize) -> [(usize, usize); 16] {
@@ -1073,7 +1077,11 @@ fn digest_under_a_write_storm_matches_the_pre_image() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tag = format!("{}-{n}-{nanos}", std::process::id());
+    let tag = format!(
+        "{}-{n}-{nanos}-{:016x}",
+        std::process::id(),
+        crate::test_seed_unique()
+    );
     let v1dir = workdir.join(format!("storm-v1-{tag}"));
     let v2dir = workdir.join(format!("storm-v2-{tag}"));
     let server_bin = vsrc.clone();
@@ -1913,7 +1921,11 @@ fn hash_digest_under_a_write_storm_matches_the_pre_image() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tag = format!("{}-{n}-{nanos}", std::process::id());
+    let tag = format!(
+        "{}-{n}-{nanos}-{:016x}",
+        std::process::id(),
+        crate::test_seed_unique()
+    );
     let v1dir = workdir.join(format!("hash-storm-v1-{tag}"));
     let v2dir = workdir.join(format!("hash-storm-v2-{tag}"));
     let server_bin = vsrc.clone();

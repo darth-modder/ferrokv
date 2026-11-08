@@ -15,6 +15,16 @@ mod list_snapshot_tests;
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) const MIRI_WAIT_SECS: u64 = 10_800;
 
+/// Test-only: a value that differs per call and per Miri seed, for unique
+/// scratch-file names. Many-seeds mode runs every seed in one host process, so
+/// pid, statics and even the clock can coincide (ci a3e3f4d: two seeds shared an
+/// RDB path); with `-Zmiri-disable-isolation` `RandomState` uses host randomness.
+#[cfg(test)]
+pub(crate) fn test_seed_unique() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().hash_one(0u8)
+}
+
 #[cfg(test)]
 mod list_tests;
 #[cfg(all(test, loom))]

@@ -28,7 +28,11 @@ fn artifact(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let n = format!("{n}-{nanos}");
-    dir.join(format!("{name}-{}-{n}.rdb", std::process::id()))
+    dir.join(format!(
+        "{name}-{}-{n}-{:016x}.rdb",
+        std::process::id(),
+        crate::test_seed_unique()
+    ))
 }
 
 fn counts() -> [(usize, usize); 16] {
@@ -1140,7 +1144,11 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tag = format!("{}-{n}-{nanos}", std::process::id());
+    let tag = format!(
+        "{}-{n}-{nanos}-{:016x}",
+        std::process::id(),
+        crate::test_seed_unique()
+    );
     let v1dir = workdir.join(format!("crossload-v1-{tag}"));
     let v2dir = workdir.join(format!("crossload-v2-{tag}"));
     let server_bin = vsrc.clone();
@@ -2013,7 +2021,11 @@ fn thread_hash_digest_under_a_write_storm_matches_the_pre_image() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tag = format!("{}-{n}-{nanos}", std::process::id());
+    let tag = format!(
+        "{}-{n}-{nanos}-{:016x}",
+        std::process::id(),
+        crate::test_seed_unique()
+    );
     let v1dir = workdir.join(format!("thread-hash-storm-v1-{tag}"));
     let v2dir = workdir.join(format!("thread-hash-storm-v2-{tag}"));
     let server_bin = vsrc.clone();
@@ -2819,7 +2831,11 @@ fn thread_hash_digest_under_a_read_storm_matches_the_pre_image() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tag = format!("{}-{n}-{nanos}", std::process::id());
+    let tag = format!(
+        "{}-{n}-{nanos}-{:016x}",
+        std::process::id(),
+        crate::test_seed_unique()
+    );
     let v1dir = workdir.join(format!("thread-hash-read-storm-v1-{tag}"));
     let v2dir = workdir.join(format!("thread-hash-read-storm-v2-{tag}"));
     let server_bin = vsrc.clone();

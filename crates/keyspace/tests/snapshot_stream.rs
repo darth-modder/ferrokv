@@ -53,6 +53,15 @@ fn key(i: u32) -> Vec<u8> {
     format!("{i:016x}").into_bytes()
 }
 
+/// Random per call: Miri's many-seeds mode runs every seed in one host process,
+/// so pid, statics and even the clock can coincide across seeds; with
+/// `-Zmiri-disable-isolation` (every Miri step) `RandomState` draws from the
+/// host's random source and differs per seed.
+fn seed_unique() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().hash_one(0u8)
+}
+
 fn artifact_path(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p0-5b/test-files");
     std::fs::create_dir_all(&dir).expect("create test artifact directory");
@@ -65,7 +74,11 @@ fn artifact_path(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let n = format!("{n}-{nanos}");
-    dir.join(format!("{name}-{}-{n}.bin", std::process::id()))
+    dir.join(format!(
+        "{name}-{}-{n}-{:016x}.bin",
+        std::process::id(),
+        seed_unique()
+    ))
 }
 
 // Big-list construction shared by the over-cap gate tests: each list must stay well
@@ -2797,8 +2810,9 @@ fn fix2_fresh_dir(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!(
-        "ferrokv-fix2-{name}-{}-{n}-{nanos}",
-        std::process::id()
+        "ferrokv-fix2-{name}-{}-{n}-{nanos}-{:016x}",
+        std::process::id(),
+        seed_unique()
     ));
     std::fs::create_dir_all(&dir).expect("fresh temp dir");
     dir
