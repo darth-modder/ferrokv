@@ -4522,11 +4522,7 @@ mod tests {
                 got,
                 vec![
                     (b"field".to_vec(), b"value".to_vec(), Some(12345)),
-                    (
-                        b"field2".to_vec(),
-                        b"value2".to_vec(),
-                        Some(EXPIRY_NONE)
-                    ),
+                    (b"field2".to_vec(), b"value2".to_vec(), Some(EXPIRY_NONE)),
                 ]
             );
 
