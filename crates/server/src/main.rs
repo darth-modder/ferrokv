@@ -841,21 +841,29 @@ mod tests {
             server.set_add(0, &args(&[b"SADD", b"listpack", tag.as_bytes()]), "sadd");
             server.set_add(0, &args(&[b"SADD", b"big", tag.as_bytes()]), "sadd");
         }
-        // Storm, part 2: tick the saver and keep writing while it is active.
+        // Storm, part 2: tick the saver and keep writing while it is active,
+        // for a bounded number of rounds, then tick only until it finishes.
+        // Writing every round made termination a race between tick throughput
+        // and set growth (ci 37286bf: 100k rounds in 0.48 s, never done).
+        const STORM_ROUNDS: u32 = 200;
         let mut round = 0u32;
+        let mut storm_writes = 0u32;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while server.snapshot.is_some() {
             assert!(std::time::Instant::now() < deadline, "BGSAVE storm stuck");
             server.snapshot_tick(false);
-            let tag = format!("storm{round:04}");
-            server.set_add(0, &args(&[b"SADD", b"intset", tag.as_bytes()]), "sadd");
-            server.set_add(0, &args(&[b"SADD", b"listpack", tag.as_bytes()]), "sadd");
-            server.set_add(0, &args(&[b"SADD", b"big", tag.as_bytes()]), "sadd");
+            if round < STORM_ROUNDS && server.snapshot.is_some() {
+                let tag = format!("storm{round:04}");
+                server.set_add(0, &args(&[b"SADD", b"intset", tag.as_bytes()]), "sadd");
+                server.set_add(0, &args(&[b"SADD", b"listpack", tag.as_bytes()]), "sadd");
+                server.set_add(0, &args(&[b"SADD", b"big", tag.as_bytes()]), "sadd");
+                storm_writes += 1;
+            }
             round += 1;
-            assert!(round < 100_000, "BGSAVE storm never finished");
+            assert!(round < 1_000_000, "BGSAVE storm never finished");
         }
         assert!(server.rdb_last_bgsave_ok);
-        assert!(round > 0, "the storm must overlap an active save");
+        assert!(storm_writes > 0, "the storm must overlap an active save");
         let bytes = std::fs::read(dir.join("dump.rdb")).unwrap();
         let mut fresh = Server::new();
         fresh
