@@ -2443,11 +2443,28 @@ impl Db {
         s.sink.finish(true);
         Some(s.sink)
     }
+    /// Abort this Db's snapshot and every clone on the calling thread, then
+    /// hand back the sink.
+    ///
+    /// C1 (Fable §2.2): `view::abort_all()` runs **unconditionally**, even
+    /// when `self.snapshot` is already `None` (the clone tail, or a table
+    /// MOVEd in from another `Db` with a different run id), so no marked
+    /// table can reach the inline destroy or bio unmarked. A no-op while
+    /// nothing is attached.
+    ///
+    /// [`Db::drop`] deliberately does **not** use this thread-wide form: it
+    /// calls [`Db::abort_snapshot_only`], because a dropped `Db` destroys its
+    /// tables inline (which adopts locally) and must not kill an unrelated
+    /// live clone run on the same thread (Fable §2.4).
     pub fn abort_snapshot(&mut self) -> Option<Box<dyn SnapshotSink>> {
-        // C1 (Fable §2.2): unconditionally, even when `self.snapshot` is
-        // already `None` (the clone tail, or a table MOVEd in from another
-        // Db with a different run id). A no-op while nothing is attached.
         view::abort_all();
+        self.abort_snapshot_only()
+    }
+    /// Abort only this `Db`'s snapshot, leaving every clone on the thread
+    /// alone. [`Db::drop`] uses this: inline destroy adopts marked tables
+    /// locally, so the thread-wide `view::abort_all()` is unnecessary there
+    /// and would kill a live run whenever a scratch `Db` is dropped.
+    fn abort_snapshot_only(&mut self) -> Option<Box<dyn SnapshotSink>> {
         let mut s = self.snapshot.take()?;
         self.set_policy(s.prior_policy);
         s.sink.finish(false);
@@ -2590,9 +2607,11 @@ impl Drop for Db {
     fn drop(&mut self) {
         #[cfg(feature = "snapshot-thread")]
         self.abort_thread_snapshot();
-        // C1 (Fable §2.4): Drop calls `abort_snapshot()` and nothing else.
-        // Inline destroy then adopts any marked table on this thread.
-        self.abort_snapshot();
+        // C1 (Fable §2.4): Drop aborts only its own snapshot. A thread-wide
+        // `view::abort_all()` here would kill a live clone run whenever a
+        // scratch/temporary Db is dropped; the inline destroy below instead
+        // adopts any marked table on this thread.
+        self.abort_snapshot_only();
         self.keys.for_each(|e| {
             // SAFETY: keys is the sole owner and expires is dropped without dereferencing entries.
             unsafe {

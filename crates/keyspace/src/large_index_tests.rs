@@ -191,6 +191,73 @@ fn flush_async_with_moved_marked_table() {
     let _ = lazyfree::drain(std::time::Duration::from_secs(5));
 }
 
+/// C1 (Fable §2.4): dropping an unrelated scratch `Db` on the same thread must
+/// not abort a live clone run. Guard: `Db::drop` calls the snapshot-only
+/// abort; with the thread-wide `view::abort_all()` the run closes under it.
+///
+/// The run is a test `Run` attached directly (the 2a-ii
+/// `start_snapshot_run` does not exist yet); after the scratch drop the clone
+/// must still seal normally.
+#[test]
+fn drop_scratch_db_keeps_other_run_open() {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _shutdown = lazyfree::BioGuard::new();
+    lazyfree::ensure_started();
+
+    let mut a = Db::new();
+    {
+        let mut h = a.hash_create(b"h");
+        for i in 0..600 {
+            h.set(format!("f{i:04}").as_bytes(), b"v", -1, false);
+        }
+    }
+    let run = view::new_run();
+    let inbox = {
+        let entry = a.keys.get(b"h").expect("hash");
+        let ht = entry.value_ptr().as_ptr() as *mut Hashtable;
+        // SAFETY: the table is live and owned by `a`; the test holds no write
+        // handle across the attach, and the clone is pumped to a seal below.
+        unsafe {
+            view::attach_in(
+                ht,
+                &run,
+                view::CloneHead {
+                    type_byte: hash::RDB_TYPE_HASH,
+                    len: 600,
+                    with_expiry: false,
+                },
+            )
+        }
+    };
+    assert_eq!(view::run_open(run.id()), 1);
+
+    // Drop a separate scratch Db on the same thread.
+    {
+        let scratch = Db::new();
+        drop(scratch);
+    }
+    assert_eq!(
+        view::run_open(run.id()),
+        1,
+        "dropping a scratch Db must not abort the live run"
+    );
+
+    // The clone must still seal correctly (pump it to completion).
+    for _ in 0..10_000 {
+        if view::run_open(run.id()) == 0 {
+            break;
+        }
+        // SAFETY: no write handle is live; the attached table belongs to `a`.
+        unsafe {
+            view::pump(std::time::Instant::now() + std::time::Duration::from_millis(50));
+        }
+        while inbox.pop().is_some() {}
+    }
+    assert_eq!(view::run_open(run.id()), 0, "the live clone still seals");
+    assert!(inbox.is_sealed(), "the clone sealed, it was not aborted");
+    assert!(!inbox.is_aborted());
+}
+
 /// M-e / the `vset_payload_inline_on_executor` RED: a hash with > 64 volatile
 /// fields detaches its vset payload and submits it to bio on DEL, so the
 /// executor does not pay an O(vset) free. Guard: the `submit_vset` call in
