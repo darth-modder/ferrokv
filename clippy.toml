@@ -26,4 +26,7 @@ disallowed-methods = [
   { path = "encodings::hashtable::EntryMut::__mint_unchecked", reason = "FUNNEL (ADR-0010 (c) step 1a H1): test-oracle seam only; production code mints EntryMut through TableMut probes", allow-invalid = true },
   { path = "encodings::entry::OwnedEntry::__from_raw", reason = "FUNNEL (ADR-0010 (c) step 1a H1): test-oracle seam only; production code builds OwnedEntry via entry_create / entry_update", allow-invalid = true },
   { path = "encodings::hashtable::view::Charge::__for_job_test", reason = "TEST ONLY (ADR-0010 (c) step 1d R1): standalone Charge for the direct bio-job test; production charges ride on real clone items" },
+  { path = "encodings::hashtable::view::attach", reason = "ADR-0010 (c) 1d-ii L7/2a-i: attach only at snapshot start with no keyspace write handle live; production reaches it through Db::start_snapshot_run (2a-ii), never directly" },
+  { path = "encodings::hashtable::view::attach_in", reason = "ADR-0010 (c) FU-1C-RUNBYTES/2a-i: the run-owned attach entry; like attach, start-of-save only with no keyspace write handle live" },
+  { path = "encodings::hashtable::view::pump", reason = "ADR-0010 (c) I14/2a-i: pump is unsafe because a live keyspace write handle on any table of this thread would defeat the borrow discipline; the only safe production entry is KvStore::snapshot_pump(&mut self)" },
 ]

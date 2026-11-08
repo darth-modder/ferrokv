@@ -938,6 +938,60 @@ pub unsafe fn vset_mem_usage(slot: *const c_void) -> usize {
     }
 }
 
+/// A detached vset payload (ADR-0010 (c) §5.2 M-e), moved out of the hash
+/// metadata slot in O(1). Opaque: the payload boxes are not exposed, and the
+/// entry pointers inside are **never dereferenced** (the hash owns the
+/// entries). Dropping it frees only the `Vec`/`HashSet`/`BTreeMap` storage.
+pub struct VsetPayload(VsetPayloadInner);
+
+enum VsetPayloadInner {
+    Vector(Vec<*mut c_void>),
+    /// The map is only moved/dropped, never inspected (is_large is constant
+    /// for this tier); keep the field for its Drop impl.
+    #[allow(dead_code)]
+    Rax(BTreeMap<Mstime, Bucket>),
+}
+
+impl VsetPayload {
+    /// Whether freeing the payload is worth a bio job: a RAX tree always; a
+    /// VECTOR above 64 entry pointers (the same effort threshold the lazy
+    /// free decision uses).
+    pub fn is_large(&self) -> bool {
+        match &self.0 {
+            VsetPayloadInner::Vector(v) => v.len() > 64,
+            VsetPayloadInner::Rax(_) => true,
+        }
+    }
+}
+
+// SAFETY: the payload is an exclusively owned box of pointers. The pointers
+// are only ever moved/dropped as values, never dereferenced, and dropping the
+// payload frees only the `Vec`/`HashSet`/`BTreeMap` storage; no executor
+// state is touched. The hash entries they name are freed separately by the
+// hash, on the same thread that owns them.
+unsafe impl Send for VsetPayload {}
+
+/// Detach the vset payload in O(1) and null the slot, leaving the entries
+/// owned by the hash (ADR §5.2). `None` for NONE/SINGLE, which hold no
+/// allocation.
+///
+/// # Safety
+/// `slot` points to the hash table's live metadata slot whose payload (if
+/// any) is owned by this table; the caller must not use the old payload.
+pub unsafe fn vset_take_payload(slot: *mut *mut c_void) -> Option<VsetPayload> {
+    // SAFETY: caller contract; each box pairs with its `install_*`.
+    unsafe {
+        let cur = *slot;
+        let payload = match tier_of(cur as *const c_void) {
+            Tier::Vector => Some(VsetPayload(VsetPayloadInner::Vector(take_vec(cur)))),
+            Tier::Rax => Some(VsetPayload(VsetPayloadInner::Rax(take_rax(cur)))),
+            Tier::None | Tier::Single => None,
+        };
+        *slot = std::ptr::null_mut();
+        payload
+    }
+}
+
 /// Frees a VECTOR or RAX payload box and nulls the slot (entries stay owned
 /// by the hash, like C's `vsetRelease` which frees buckets but not entries).
 /// SINGLE and NONE hold no allocation.
@@ -946,19 +1000,9 @@ pub unsafe fn vset_mem_usage(slot: *const c_void) -> usize {
 /// `slot` points to the hash table's live metadata slot whose payload (if
 /// any) is owned by this table.
 pub unsafe fn vset_free_payload(slot: *mut *mut c_void) {
-    // SAFETY: caller contract; each box pairs with its `install_*`.
+    // SAFETY: caller contract.
     unsafe {
-        let cur = *slot;
-        match tier_of(cur as *const c_void) {
-            Tier::Vector => {
-                drop(take_vec(cur));
-            }
-            Tier::Rax => {
-                drop(take_rax(cur));
-            }
-            Tier::None | Tier::Single => {}
-        }
-        *slot = std::ptr::null_mut();
+        drop(vset_take_payload(slot));
     }
 }
 

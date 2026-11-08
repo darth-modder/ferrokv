@@ -84,11 +84,33 @@ pub fn view_jobs_done() -> usize {
     VIEW_JOBS.load(Ordering::Relaxed)
 }
 
+/// Test hook (2a-i M-e): vset payloads dropped on the bio thread.
+#[cfg(any(test, feature = "test-hooks"))]
+static VSET_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn vset_jobs_done() -> usize {
+    VSET_JOBS.load(Ordering::Relaxed)
+}
+
 /// Test hook: entries destroyed on the calling thread (every `EntryPtr::destroy` outside
 /// the bio thread). Lets a test prove that an async delete freed nothing on the executor
 /// (`sync_freed` delta 0) without racing the bio thread on the `pending` count.
 #[cfg(any(test, feature = "test-hooks"))]
 static SYNC_FREED: AtomicUsize = AtomicUsize::new(0);
+
+// Production: whether the calling thread is the bio worker. Set once at the
+// top of `worker()` (A7), never in `ensure_started` (which runs on the
+// caller). `free_hash_table` uses it to drop a vset payload inline on bio
+// instead of re-submitting it (ADR §5.2).
+thread_local! {
+    static IS_BIO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread is the bio worker (production, always compiled).
+pub(crate) fn is_bio_thread() -> bool {
+    IS_BIO.with(|b| b.get())
+}
 
 /// Whether the calling thread is the bio thread. The worker sets it around each job's
 /// destroys; `EntryPtr::destroy` reads it for the test hook above.
@@ -280,6 +302,10 @@ enum Job {
         free: unsafe fn(*mut Hashtable),
         charge: view::Charge,
     },
+    /// Step 2a-i (M-e): a detached vset payload (> 64 entries or RAX),
+    /// dropped on bio so a hash with many volatile fields does not pay an
+    /// O(vset) free on the executor.
+    VsetPayload(encodings::vset::VsetPayload),
 }
 
 /// The two index tables of a flushed database (see `Db::flush_async`).
@@ -306,6 +332,10 @@ struct TablesJob {
 // table with no live safe iterators; it frees only allocator memory and never calls a
 // `track_mem_usage` callback that could touch executor state (collection tables have no
 // such callback). The `Charge`s are atomic-counter RAII and are safe to drop on bio.
+//
+// Step 2a-i arm (M-e): `Job::VsetPayload` carries an exclusively detached vset
+// payload whose entry pointers are never dereferenced; dropping it frees only
+// the payload's own `Vec`/`HashSet`/`BTreeMap` storage.
 unsafe impl Send for Job {}
 
 struct Queue {
@@ -487,6 +517,9 @@ impl Drop for BioGuard {
 }
 
 fn worker() {
+    // A7: the production bio-thread flag is set here, on the worker itself
+    // (`ensure_started` runs on the caller and cannot set it).
+    IS_BIO.with(|b| b.set(true));
     #[cfg(any(test, feature = "test-hooks"))]
     ON_BIO.with(|b| b.set(true));
     // Valkey has no silent bio death: a fault in `bioProcessBackgroundJobs` (bio.c)
@@ -577,6 +610,14 @@ fn worker_loop() {
                     free(p);
                 }
                 drop(charge);
+            }
+            Job::VsetPayload(payload) => {
+                // Adopted by the worker so the executor never pays the
+                // O(vset) free (ADR §5.2 M-e); the entry pointers are never
+                // dereferenced, only the payload boxes are dropped.
+                #[cfg(any(test, feature = "test-hooks"))]
+                VSET_JOBS.fetch_add(1, Ordering::Relaxed);
+                drop(payload);
             }
             Job::ValueTable {
                 table,
@@ -700,6 +741,12 @@ pub(crate) fn submit_tables(keys: HashTable, expires: HashTable, count: usize) {
         })));
     cvar.notify_one();
     ensure_started();
+}
+
+/// Hands a detached vset payload (already taken out of the hash metadata) to
+/// the bio thread (ADR §5.2 M-e). Push-then-ensure, like `submit`.
+pub(crate) fn submit_vset(payload: encodings::vset::VsetPayload) {
+    enqueue(Job::VsetPayload(payload));
 }
 
 /// Hands an aborted snapshot's queued view to the bio thread. The caller must have
@@ -1001,6 +1048,7 @@ mod tests {
     ///
     /// Guard: the marked-table early return in `should_free_async`. With it
     /// removed the effort check (> 64) sends both tables to bio.
+    #[allow(clippy::disallowed_methods)] // FUNNEL TEST: direct view::attach (2a-i allowlist)
     #[test]
     fn marked_to_bio_hash_and_set_stay_synchronous() {
         use encodings::hashtable::Hashtable;

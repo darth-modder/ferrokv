@@ -25,7 +25,7 @@
 use crate::entry::{Encoding, ObjType};
 use crate::snapshot_stream::{rdb_compression, rdb_length, rdb_raw_string_dump};
 use crate::value::{OwnedObject, ValueOps, register_value_ops};
-use crate::{Db, ObjWrite, WrongType};
+use crate::{Db, ObjWrite, WrongType, lazyfree};
 pub use encodings::entry::EXPIRY_NONE;
 use encodings::entry::{self as ent, Entry};
 use encodings::hashtable as ht;
@@ -699,12 +699,11 @@ unsafe impl ValueOps for HashtableOps {
 /// `hashTypeFreeVolatileSet` before `hashtableRelease`).
 /// Releases a hash table: the volatile set first, then the table itself.
 ///
-/// 1d-ii M-e caveat (G10): this still drops the vset payload inline on the
-/// executor (`vset_free_payload`), before `hashtable_release` can adopt a
-/// marked table. A hash with many volatile fields therefore pays an O(n)
-/// executor free on DEL even when the table is attached. ADR §5.2's
-/// `vset_take_payload` → `Job::VsetPayload` tier is not implemented in
-/// 1d-ii; it belongs with the G10 DEL cell. Recorded in report-1d-ii.md.
+/// 2a-i M-e (ADR §5.2, G10): the vset payload is detached in O(1) before the
+/// table is released. A large payload (a RAX tree, or a VECTOR above 64 entry
+/// pointers) goes to `Job::VsetPayload`; a small one, or any payload on the
+/// bio thread itself, is dropped inline. The executor therefore pays O(1) for
+/// the volatile set, not O(vset size).
 ///
 /// # Safety
 /// `ht` is a live hash table owned by the caller (null is a no-op).
@@ -715,9 +714,14 @@ unsafe fn free_hash_table(ht: *mut ht::Hashtable) {
         if ht.is_null() {
             return;
         }
-        let set = volatile_set(ht);
-        if !set.is_null() {
-            vset::vset_free_payload(volatile_slot(ht));
+        if !volatile_set(ht).is_null()
+            && let Some(payload) = vset::vset_take_payload(volatile_slot(ht))
+        {
+            if payload.is_large() && !lazyfree::is_bio_thread() {
+                lazyfree::submit_vset(payload);
+            } else {
+                drop(payload);
+            }
         }
         ht::hashtable_release(ht);
     }

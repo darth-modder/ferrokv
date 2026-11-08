@@ -1,0 +1,298 @@
+//! ADR-0010 (c) step 2a-i: the `Db.large` key index, the vset tier, and the
+//! Db-side C1 abort path (attach is unreachable from production).
+//!
+//! These tests drive the index through the ordinary keyspace APIs and use the
+//! test-hooks `debug_check_large_index` after every operation. The
+//! `flush_async_with_moved_marked_table` RED attaches a table directly with a
+//! test `Run` (the 2a-ii `start_snapshot_run` does not exist yet), so the
+//! module carries the sanctioned clippy allow for `view::attach_in`.
+#![allow(clippy::disallowed_methods)]
+
+use super::*;
+use crate::hash;
+use crate::lazyfree;
+use encodings::hashtable::Hashtable;
+use encodings::hashtable::view;
+
+const BIG: usize = 70 * 1024;
+
+fn hset(db: &mut Db, key: &[u8], field: &[u8], value: &[u8]) {
+    match db.key_type(key) {
+        Some(ObjType::Hash) => {
+            db.hash_write(key)
+                .unwrap()
+                .unwrap()
+                .set(field, value, -1, false);
+        }
+        Some(_) => {
+            db.delete(key);
+            db.hash_create(key).set(field, value, -1, false);
+        }
+        None => {
+            db.hash_create(key).set(field, value, -1, false);
+        }
+    }
+}
+
+fn hdel(db: &mut Db, key: &[u8], field: &[u8]) {
+    if let Ok(Some(mut w)) = db.hash_write(key) {
+        let _ = w.delete(field);
+    }
+}
+
+fn sadd(db: &mut Db, key: &[u8], member: &[u8]) {
+    match db.key_type(key) {
+        Some(ObjType::Set) => {
+            db.set_write(key).unwrap().unwrap().add(member);
+        }
+        Some(_) => {
+            db.delete(key);
+            db.set_create_for_add(key, member, 1).add(member);
+        }
+        None => {
+            db.set_create_for_add(key, member, 1).add(member);
+        }
+    }
+}
+
+fn srem(db: &mut Db, key: &[u8], member: &[u8]) {
+    if let Ok(Some(mut w)) = db.set_write(key) {
+        let _ = w.remove(member);
+    }
+}
+
+fn rename(db: &mut Db, src: &[u8], dst: &[u8]) {
+    if let Some(obj) = db.take_object(src) {
+        db.set_owned_object(dst, obj, None);
+    } else if let Some(v) = db.get(src) {
+        db.set(dst, &v, None);
+        db.delete(src);
+    }
+}
+
+fn big(fill: u8, n: usize) -> Vec<u8> {
+    vec![fill; n]
+}
+
+/// A > 96 KiB hashtable hash installed through `set_owned_object` must be in
+/// the index. Guard: the `set_object` note. With it dropped the check fails
+/// right after the install.
+#[test]
+fn index_missed_install() {
+    let mut src = Db::new();
+    {
+        let mut h = src.hash_create(b"h");
+        for i in 0..40 {
+            h.set(
+                format!("f{i:02}").as_bytes(),
+                &big(b'v', 4 * 1024),
+                -1,
+                false,
+            );
+        }
+    }
+    let entry = src.keys.get(b"h").expect("hash");
+    assert!(entry.allocation_bytes() > 96 * 1024);
+    let obj = src.take_object(b"h").expect("move the hash");
+    let mut dst = Db::new();
+    dst.set_owned_object(b"moved", obj, None);
+    dst.debug_check_large_index();
+}
+
+/// Deleting or moving an indexed key removes it from the index. Guard: the
+/// first-statement removal in `remove_entry` (and the `take_object` removal
+/// before `detach_value`). With it removed the key stays indexed after it
+/// has gone, and the invariant check fails with "holds a key that no longer
+/// exists" (map A7's native discrimination; the Miri form would remove via
+/// `old.key()` after `destroy`).
+#[test]
+fn index_remove_after_retire() {
+    let mut db = Db::new();
+    {
+        let mut h = db.hash_create(b"h");
+        for i in 0..40 {
+            h.set(
+                format!("f{i:02}").as_bytes(),
+                &big(b'v', 4 * 1024),
+                -1,
+                false,
+            );
+        }
+    }
+    db.debug_check_large_index();
+    assert!(db.large.contains(b"h".as_slice()));
+    assert!(db.delete(b"h"));
+    db.debug_check_large_index();
+    assert!(!db.large.contains(b"h".as_slice()));
+
+    // RENAME / MOVE go through take_object + set_object.
+    {
+        let mut h = db.hash_create(b"src");
+        for i in 0..40 {
+            h.set(
+                format!("f{i:02}").as_bytes(),
+                &big(b'v', 4 * 1024),
+                -1,
+                false,
+            );
+        }
+    }
+    db.debug_check_large_index();
+    rename(&mut db, b"src", b"dst");
+    db.debug_check_large_index();
+    assert!(!db.large.contains(b"src".as_slice()));
+    assert!(db.large.contains(b"dst".as_slice()));
+}
+
+/// C1 (Fable §2): a marked table MOVEd into a Db whose `clone_run` is (in the
+/// old design) `None` must not reach `submit_tables`. Attach directly with a
+/// test run, MOVE the table into another Db, then FLUSHDB ASYNC.
+///
+/// Guard: `view::abort_all()` on the flush path. With both calls removed the
+/// `open_count() == 0` debug assertion fires before `submit_tables`; in a
+/// release build the marked table would reach bio and abort the process.
+#[test]
+fn flush_async_with_moved_marked_table() {
+    lazyfree::ensure_started();
+    let mut src = Db::new();
+    {
+        let mut h = src.hash_create(b"h");
+        for i in 0..600 {
+            h.set(format!("f{i:04}").as_bytes(), b"v", -1, false);
+        }
+    }
+    let run = view::new_run();
+    {
+        let entry = src.keys.get(b"h").expect("hash");
+        let ht = entry.value_ptr().as_ptr() as *mut Hashtable;
+        // SAFETY: the table is live and owned by `src`; the test holds no
+        // write handle across the attach, and the clone is aborted below.
+        let inbox = unsafe {
+            view::attach_in(
+                ht,
+                &run,
+                view::CloneHead {
+                    type_byte: hash::RDB_TYPE_HASH,
+                    len: 600,
+                    with_expiry: false,
+                },
+            )
+        };
+        assert_eq!(view::run_open(run.id()), 1);
+        let _ = inbox;
+    }
+    let mut dst = Db::new();
+    let obj = src.take_object(b"h").expect("marked hash moves");
+    dst.set_owned_object(b"moved", obj, None);
+    dst.flush_async();
+    assert_eq!(view::open_count(), 0, "flush_async aborts the moved clone");
+    assert_eq!(view::run_open(run.id()), 0);
+    assert!(dst.large.is_empty(), "the flushed Db starts empty");
+    let _ = lazyfree::drain(std::time::Duration::from_secs(5));
+}
+
+/// M-e / the `vset_payload_inline_on_executor` RED: a hash with > 64 volatile
+/// fields detaches its vset payload and submits it to bio on DEL, so the
+/// executor does not pay an O(vset) free. Guard: the `submit_vset` call in
+/// `free_hash_table`; with it removed the test-hook counter stays 0.
+#[test]
+fn vset_payload_to_bio() {
+    // The bio worker, its counters and its shutdown are process-global: hold
+    // the lazyfree serial lock like the other counter tests.
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    lazyfree::ensure_started();
+    let mut db = Db::new();
+    {
+        let mut h = db.hash_create(b"h");
+        for i in 0..70 {
+            h.set(
+                format!("f{i:02}").as_bytes(),
+                b"v",
+                10_000 + i as i64,
+                false,
+            );
+        }
+    }
+    let before = lazyfree::vset_jobs_done();
+    db.set_allow_async(false);
+    assert!(db.delete(b"h"));
+    // `drain` only waits for entry jobs; shutdown drains the whole queue and
+    // joins the worker, so the counter is exact.
+    lazyfree::shutdown();
+    assert!(
+        lazyfree::vset_jobs_done() > before,
+        "a large vset payload must be freed on the bio thread"
+    );
+}
+
+#[cfg(test)]
+mod proptest_index {
+    use super::*;
+    use proptest::prelude::*;
+    use proptest::test_runner::Config;
+
+    fn value_for(size_class: u8) -> Vec<u8> {
+        match size_class {
+            0..=5 => vec![b'v'; 8],
+            6 => vec![b'v'; 40 * 1024],
+            _ => vec![b'v'; BIG],
+        }
+    }
+
+    fn apply(db0: &mut Db, db1: &mut Db, op: (u8, u8, u8, u8)) {
+        let (kind, key, field, size_class) = op;
+        let k = format!("k{key}").into_bytes();
+        let f = format!("f{field}").into_bytes();
+        let v = value_for(size_class);
+        match kind % 10 {
+            0 | 1 => hset(db0, &k, &f, &v),
+            2 => hdel(db0, &k, &f),
+            3 => sadd(db0, &k, &v),
+            4 => srem(db0, &k, &v),
+            5 => {
+                db0.delete(&k);
+            }
+            6 => {
+                let dst = format!("r{key}").into_bytes();
+                rename(db0, &k, &dst);
+            }
+            7 => {
+                // MOVE: the object leaves db0's index and enters db1's.
+                let dst = format!("m{key}").into_bytes();
+                let obj = db0.take_object(&k);
+                if let Some(obj) = obj {
+                    db1.set_owned_object(&dst, obj, None);
+                }
+            }
+            8 => {
+                db0.set(&k, b"small", None);
+            }
+            _ => {
+                db0.set_expire(&k, Some(1_000_000 + field as i64));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(Config {
+            cases: if cfg!(miri) { 2 } else { 64 },
+            ..Config::default()
+        })]
+
+        #[test]
+        fn index_stays_sound(
+            ops in proptest::collection::vec(
+                (0u8..10, 0u8..6, 0u8..10, 0u8..8),
+                if cfg!(miri) { 40 } else { 2000 }..=if cfg!(miri) { 40 } else { 2000 },
+            )
+        ) {
+            let mut db0 = Db::new();
+            let mut db1 = Db::new();
+            for op in ops {
+                apply(&mut db0, &mut db1, op);
+                db0.debug_check_large_index();
+                db1.debug_check_large_index();
+            }
+        }
+    }
+}

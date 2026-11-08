@@ -26,6 +26,8 @@ pub(crate) fn test_seed_unique() -> u64 {
 }
 
 #[cfg(test)]
+mod large_index_tests;
+#[cfg(test)]
 mod list_tests;
 #[cfg(all(test, loom))]
 mod loom_tests;
@@ -41,6 +43,7 @@ pub mod test_value;
 mod value;
 #[cfg(all(test, feature = "snapshot-thread"))]
 mod view_lifecycle_tests;
+use encodings::hashtable::view;
 use entry::StringSpec;
 pub use entry::{
     Encoding, ObjType, RawValue, SdsState, StrKind, lru_clock, no_touch, set_lru_clock,
@@ -467,6 +470,11 @@ pub struct Db {
     /// the copy-every-input path leaves this at zero and fails the test.
     #[cfg(any(test, feature = "test-hooks"))]
     set_probe_count: u64,
+    /// ADR-0010 (c) §2.2: keys whose value is a collection table large enough
+    /// to attach at snapshot start. Key bytes only (no pointers), so a MOVE
+    /// or RENAME moves it like any other key. Hysteresis: insert above
+    /// 64 KiB, remove below 32 KiB, on an encoding change, or on unlink.
+    large: std::collections::HashSet<Box<[u8]>>,
     epoch: u32,
     snapshot: Option<Snapshot>,
     #[cfg(feature = "snapshot-thread")]
@@ -510,6 +518,7 @@ impl Db {
             volatile_debug_checks: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             set_probe_count: 0,
+            large: std::collections::HashSet::new(),
             epoch: 0,
             snapshot: None,
             #[cfg(feature = "snapshot-thread")]
@@ -527,6 +536,67 @@ impl Db {
     pub fn set_allow_async(&mut self, allow: bool) {
         self.allow_async = allow;
     }
+    /// ADR-0010 (c) §2.2: a collection table eligible for a start-of-save
+    /// attach: hash or set, hashtable-encoded (the same predicate as
+    /// `lazyfree::should_free_async`).
+    fn is_large_collection(ty: ObjType, enc: Encoding) -> bool {
+        matches!(ty, ObjType::Hash | ObjType::Set) && enc == Encoding::Hashtable
+    }
+
+    /// ADR-0010 (c) §2.2 crossing-only index note. Insert only when a
+    /// collection table crosses 64 KiB upward; remove only when it crosses
+    /// 32 KiB downward or leaves the hashtable encoding. A write to a small
+    /// collection therefore never hashes its key (G13 insurance).
+    fn note_large(&mut self, key: &[u8], before: usize, after: usize, ty: ObjType, enc: Encoding) {
+        const HIGH: usize = 64 * 1024;
+        const LOW: usize = 32 * 1024;
+        let collection = Self::is_large_collection(ty, enc);
+        let remove = (collection && after < LOW && before >= LOW) || (!collection && before >= LOW);
+        // The insert path must run from empty; the remove path is guarded so a
+        // small write never hashes a key when no large collection exists
+        // (G13 insurance).
+        if collection && after > HIGH && before <= HIGH {
+            self.large.insert(key.into());
+        } else if !self.large.is_empty() && remove {
+            self.large.remove(key);
+        }
+    }
+
+    /// The key index's charged bytes for `MEMORY` accounting: key length plus
+    /// the per-element `Box<[u8]>`/hash-bucket overhead (rough, like the other
+    /// `Memory` estimates).
+    fn large_index_bytes(&self) -> usize {
+        self.large
+            .iter()
+            .map(|k| k.len() + std::mem::size_of::<Box<[u8]>>())
+            .sum()
+    }
+
+    /// O(n) test-hooks invariant (ADR §2.2, I13/I15): every hashtable hash or
+    /// set above 96 KiB has its key in `large`, and every indexed key still
+    /// exists.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn debug_check_large_index(&self) {
+        let mut existing = std::collections::HashSet::new();
+        self.keys.for_each(|e| {
+            existing.insert(e.key().to_vec().into_boxed_slice());
+            if Self::is_large_collection(e.obj_type(), e.encoding())
+                && e.allocation_bytes() > 96 * 1024
+            {
+                debug_assert!(
+                    self.large.contains(e.key()),
+                    "large index missing a collection table above 96 KiB"
+                );
+            }
+        });
+        for k in &self.large {
+            debug_assert!(
+                existing.contains(k),
+                "large index holds a key that no longer exists"
+            );
+        }
+    }
+
     /// The free effort of the value at `key` (`None` for a missing key): the
     /// `lazyfreeGetFreeEffort` rule the async decision uses. Test hook.
     #[cfg(test)]
@@ -1114,6 +1184,12 @@ impl Db {
         }
     }
     fn remove_entry(&mut self, key: &[u8]) -> bool {
+        // ADR-0010 (c) §2.2: first statement, key argument only, before both
+        // the retire branch and the destroy (the index never holds a pointer
+        // into the value). Guarded so the common path pays no SipHash.
+        if !self.large.is_empty() {
+            self.large.remove(key);
+        }
         #[cfg(feature = "snapshot-thread")]
         if let Some(snapshot) = &self.thread_snapshot {
             let Some(old) = self.keys.get(key) else {
@@ -1583,11 +1659,15 @@ impl Db {
             None,
             reserve_slot,
         );
-        self.entry_bytes += e.allocation_bytes();
+        let installed_bytes = e.allocation_bytes();
+        self.entry_bytes += installed_bytes;
         self.keys.insert(e);
         if expire.is_some() {
             self.expires.insert(e);
         }
+        // ADR-0010 (c) §2.2: a freshly installed collection table above
+        // 64 KiB enters the large index (a MOVEd-in table included).
+        self.note_large(key, 0, installed_bytes, ty, enc);
         // port of valkey-9.1.2 db.c:dbSetValue (db.c:376-383) and
         // dbAddRDBLoad (db.c:290): the installed object decides the tracking.
         self.update_volatile_tracking(key, hash::object_has_volatile(ty, enc, value));
@@ -1657,6 +1737,12 @@ impl Db {
         let entry = self.keys.get(key)?;
         if entry.is_string() {
             return None;
+        }
+        // ADR-0010 (c) §2.2: after the missing/string early returns and
+        // before `record_before_write`/`detach_value` (A7). The value leaves
+        // this key; `set_object` re-notes it at the destination.
+        if !self.large.is_empty() {
+            self.large.remove(key);
         }
         let (ty, enc) = (entry.obj_type(), entry.encoding());
         #[cfg(feature = "snapshot-thread")]
@@ -2358,6 +2444,10 @@ impl Db {
         Some(s.sink)
     }
     pub fn abort_snapshot(&mut self) -> Option<Box<dyn SnapshotSink>> {
+        // C1 (Fable §2.2): unconditionally, even when `self.snapshot` is
+        // already `None` (the clone tail, or a table MOVEd in from another
+        // Db with a different run id). A no-op while nothing is attached.
+        view::abort_all();
         let mut s = self.snapshot.take()?;
         self.set_policy(s.prior_policy);
         s.sink.finish(false);
@@ -2367,6 +2457,9 @@ impl Db {
         #[cfg(feature = "snapshot-thread")]
         self.abort_thread_snapshot();
         self.abort_snapshot();
+        // C1: abort every clone on this thread before the swap frees the old
+        // Db's tables inline (a marked table must not be released here).
+        view::abort_all();
         let mut old = Self::new_for_index(self.db_index);
         std::mem::swap(self, &mut old);
     }
@@ -2377,6 +2470,11 @@ impl Db {
         #[cfg(feature = "snapshot-thread")]
         self.abort_thread_snapshot();
         self.abort_snapshot();
+        // C1 (Fable §2.2): no marked table may reach bio through
+        // `Job::Tables`, by construction: every clone on this thread is
+        // aborted before the submit, including a table MOVEd into this Db
+        // from a different run.
+        view::abort_all();
         let count = self.keys.len();
         let mut old = Self::new_for_index(self.db_index);
         std::mem::swap(self, &mut old);
@@ -2386,6 +2484,11 @@ impl Db {
         // no ownership (see `Db::drop`); the bio thread destroys the entries through `keys`
         // and drops both tables.
         drop(old);
+        debug_assert_eq!(
+            view::open_count(),
+            0,
+            "flush_async must abort every clone before submit_tables"
+        );
         lazyfree::submit_tables(keys, expires, count);
     }
     /// The callback gets no access to the database, so the batch of entry pointers cannot
@@ -2464,6 +2567,7 @@ impl Db {
             entry: self.entry_bytes,
             table: self.keys.table_bytes(),
             expires_index: self.expires.table_bytes(),
+            large_index: self.large_index_bytes(),
             version_metadata: {
                 #[cfg(feature = "snapshot-thread")]
                 {
@@ -2486,6 +2590,9 @@ impl Drop for Db {
     fn drop(&mut self) {
         #[cfg(feature = "snapshot-thread")]
         self.abort_thread_snapshot();
+        // C1 (Fable §2.4): Drop calls `abort_snapshot()` and nothing else.
+        // Inline destroy then adopts any marked table on this thread.
+        self.abort_snapshot();
         self.keys.for_each(|e| {
             // SAFETY: keys is the sole owner and expires is dropped without dereferencing entries.
             unsafe {
@@ -2567,6 +2674,12 @@ impl Drop for ObjWrite<'_> {
     fn drop(&mut self) {
         let after = self.entry.allocation_bytes();
         self.db.entry_bytes = self.db.entry_bytes - self.before + after;
+        // ADR-0010 (c) §2.2: crossing-only index note (this covers both
+        // `convert` and `adopt`). A write that only shrinks a still-large
+        // table, or a small write, touches nothing.
+        let key = self.entry.key();
+        let (ty, enc) = (self.entry.obj_type(), self.entry.encoding());
+        self.db.note_large(key, self.before, after, ty, enc);
     }
 }
 
@@ -2594,6 +2707,9 @@ impl KvStore {
             db.abort_thread_snapshot();
             db.abort_snapshot();
         }
+        // C1: thread-wide, so a marked table MOVEd into any Db is unmarked
+        // before the swap moves Dbs between indices.
+        view::abort_all();
         self.dbs.swap(first as usize, second as usize);
         for (index, db) in self.dbs.iter_mut().enumerate() {
             db.db_index = index as u32;
@@ -3903,6 +4019,8 @@ pub struct Memory {
     pub table: usize,
     pub expires_index: usize,
     pub version_metadata: usize,
+    /// ADR-0010 (c) §2.2: key bytes held by the start-of-save large index.
+    pub large_index: usize,
 }
 
 #[cfg(test)]

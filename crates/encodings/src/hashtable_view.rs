@@ -39,9 +39,53 @@ pub struct RunId(u64);
 static NEXT_RUN: AtomicUsize = AtomicUsize::new(1);
 
 /// A fresh run identity.
-#[allow(dead_code)] // 1b driver: production callers land in step 2a.
 pub fn next_run_id() -> RunId {
     RunId(NEXT_RUN.fetch_add(1, Ordering::Relaxed) as u64)
+}
+
+/// A run owns its charged-bytes and pin counters (FU-1C-RUNBYTES, A6).
+///
+/// Production attaches through [`attach_in`] with one `Run` per save, so the
+/// counters are never re-created for a run id: `bytes` counts every clone
+/// allocation and `pin` counts the adopted (pinned) share of it, so
+/// `bytes - pin` is the unwritten clone total back-pressure uses (§2.5).
+/// `Run` is `Send + Sync`; the executor owns it in production, but the
+/// counters are shared with the inbox and bio charges.
+pub struct Run {
+    id: RunId,
+    bytes: Arc<AtomicUsize>,
+    pin: Arc<AtomicUsize>,
+}
+
+impl Run {
+    /// The run identity used by [`abort_run`] and friends.
+    pub fn id(&self) -> RunId {
+        self.id
+    }
+
+    /// Run-wide charged clone bytes (all clones, pin included).
+    pub fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Run-wide charged pin bytes (the adopted tables' share of `bytes`).
+    pub fn pin(&self) -> usize {
+        self.pin.load(Ordering::Relaxed)
+    }
+
+    /// Unwritten clone bytes: `bytes - pin` (A6, §2.5 back-pressure).
+    pub fn unwritten(&self) -> usize {
+        self.bytes().saturating_sub(self.pin())
+    }
+}
+
+/// A fresh run with its own counters.
+pub fn new_run() -> Run {
+    Run {
+        id: next_run_id(),
+        bytes: Arc::new(AtomicUsize::new(0)),
+        pin: Arc::new(AtomicUsize::new(0)),
+    }
 }
 
 /// Per-run charged-bytes counter (M1, §2.1): every clone of a run shares one
@@ -87,6 +131,10 @@ pub(crate) fn test_run_bytes_contains(run: RunId) -> bool {
 pub struct Charge {
     bytes: usize,
     run: Arc<AtomicUsize>,
+    /// The run's pin counter, set only on a pin `Charge` (A6): a pinned
+    /// table's bytes still count in `bytes`, and shrink/drop charge them out
+    /// of `pin` too, so `bytes - pin` stays the unwritten total.
+    pin: Option<Arc<AtomicUsize>>,
 }
 
 impl Charge {
@@ -96,6 +144,22 @@ impl Charge {
         Charge {
             bytes,
             run: Arc::clone(run),
+            pin: None,
+        }
+    }
+
+    /// The pin `Charge` (A6): charges `bytes` and `pin` together.
+    fn new_pin(bytes: usize, run: &Arc<AtomicUsize>, pin: Option<&Arc<AtomicUsize>>) -> Charge {
+        alloc_acct::charge(Category::SnapshotBuffer, bytes);
+        run.fetch_add(bytes, Ordering::Relaxed);
+        let pin = pin.map(|p| {
+            p.fetch_add(bytes, Ordering::Relaxed);
+            Arc::clone(p)
+        });
+        Charge {
+            bytes,
+            run: Arc::clone(run),
+            pin,
         }
     }
 
@@ -131,6 +195,9 @@ impl Charge {
         self.bytes -= take;
         alloc_acct::discharge(Category::SnapshotBuffer, take);
         self.run.fetch_sub(take, Ordering::Relaxed);
+        if let Some(pin) = &self.pin {
+            pin.fetch_sub(take, Ordering::Relaxed);
+        }
     }
 }
 
@@ -138,6 +205,9 @@ impl Drop for Charge {
     fn drop(&mut self) {
         alloc_acct::discharge(Category::SnapshotBuffer, self.bytes);
         self.run.fetch_sub(self.bytes, Ordering::Relaxed);
+        if let Some(pin) = &self.pin {
+            pin.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -473,37 +543,54 @@ pub struct CloneHead {
 }
 
 /// The clone record: whole items, in no guaranteed order.
-pub enum Item {
+///
+/// The payload layout is private (diffcheck-fix2-1d-i): keyspace moves items
+/// through the accessors below and cannot forge a `Charge` around it.
+pub struct Item(ItemInner);
+
+enum ItemInner {
     /// A concatenation of whole self-delimiting items, with their count.
     Bytes { data: Vec<u8>, n: u32, _c: Charge },
 }
 
 impl Item {
+    /// Build a `Bytes` item (view-internal; the keyspace never constructs one).
+    fn bytes(data: Vec<u8>, n: u32, charge: Charge) -> Item {
+        Item(ItemInner::Bytes {
+            data,
+            n,
+            _c: charge,
+        })
+    }
+
     /// Byte length of the payload.
     pub fn len(&self) -> usize {
-        match self {
-            Item::Bytes { data, .. } => data.len(),
-        }
+        self.data().len()
     }
 
     /// Whether the payload is empty.
     pub fn is_empty(&self) -> bool {
-        match self {
-            Item::Bytes { data, .. } => data.is_empty(),
+        self.data().is_empty()
+    }
+
+    /// The encoded payload.
+    pub fn data(&self) -> &[u8] {
+        match &self.0 {
+            ItemInner::Bytes { data, .. } => data,
         }
     }
 
     /// Item count of the payload.
     pub fn count(&self) -> u32 {
-        match self {
-            Item::Bytes { n, .. } => *n,
+        match &self.0 {
+            ItemInner::Bytes { n, .. } => *n,
         }
     }
 
     /// Charged bytes backing the payload.
     pub fn charge_bytes(&self) -> usize {
-        match self {
-            Item::Bytes { _c, .. } => _c.bytes(),
+        match &self.0 {
+            ItemInner::Bytes { _c, .. } => _c.bytes(),
         }
     }
 }
@@ -514,6 +601,21 @@ struct InboxState {
     bytes: usize,
     sealed: bool,
     aborted: bool,
+    /// Why the inbox was aborted (R2-a): the writer surfaces it, e.g.
+    /// "retire with partial". Set by `abort_with`.
+    reason: Option<&'static str>,
+}
+
+/// The result of [`CloneInbox::pop_wait`].
+pub enum Pop {
+    /// One whole item.
+    Item(Item),
+    /// The timeout expired with nothing queued (a transient state).
+    Empty,
+    /// The clone sealed and every item was drained.
+    Sealed,
+    /// The clone was aborted; the writer reports this reason.
+    Aborted(&'static str),
 }
 
 /// The executor-to-writer handoff (Send + Sync). The writer side lands in
@@ -526,7 +628,6 @@ pub struct CloneInbox {
 }
 
 impl CloneInbox {
-    #[allow(dead_code)] // 1b driver: production callers land in step 2a.
     fn new(head: CloneHead, clone_bytes: &Arc<AtomicUsize>) -> CloneInbox {
         CloneInbox {
             head,
@@ -535,6 +636,7 @@ impl CloneInbox {
                 bytes: 0,
                 sealed: false,
                 aborted: false,
+                reason: None,
             }),
             wake: Condvar::new(),
             clone_bytes: Arc::clone(clone_bytes),
@@ -561,6 +663,40 @@ impl CloneInbox {
         Some(item)
     }
 
+    /// Block for at most `timeout` for an item (§2.6 N6). Abort wins over a
+    /// queued item so a dead record never writes more bytes.
+    pub fn pop_wait(&self, timeout: Duration) -> Pop {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.aborted {
+                return Pop::Aborted(st.reason.unwrap_or("aborted"));
+            }
+            if let Some(item) = st.items.pop_front() {
+                st.bytes -= item.len();
+                return Pop::Item(item);
+            }
+            if st.sealed {
+                return Pop::Sealed;
+            }
+            let (next, wait) = self
+                .wake
+                .wait_timeout(st, timeout)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next;
+            if wait.timed_out() && st.items.is_empty() && !st.aborted && !st.sealed {
+                return Pop::Empty;
+            }
+        }
+    }
+
+    /// Take every queued item under the lock (the abort/discard path). The
+    /// writer may hand them to bio; dropping them discharges their charges.
+    pub fn take_items(&self) -> Vec<Item> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.bytes = 0;
+        st.items.drain(..).collect()
+    }
+
     /// Queued item count.
     pub fn queued(&self) -> usize {
         self.state.lock().unwrap().items.len()
@@ -583,11 +719,29 @@ impl CloneInbox {
         self.wake.notify_all();
     }
 
-    /// Abort: the record is dead; queued items stay droppable.
+    /// Abort: the record is dead; queued items stay droppable. Does not
+    /// overwrite a reason an earlier `abort_with` recorded (R2-a: the clone
+    /// state's `Drop` must not turn "retire with partial" into "aborted").
     pub fn abort(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.aborted = true;
+        if st.reason.is_none() {
+            st.reason = Some("aborted");
+        }
         self.wake.notify_all();
+    }
+
+    /// Abort with the reason the writer reports (R2-a).
+    pub fn abort_with(&self, reason: &'static str) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.aborted = true;
+        st.reason = Some(reason);
+        self.wake.notify_all();
+    }
+
+    /// The abort reason, if the inbox was aborted.
+    pub fn reason(&self) -> Option<&'static str> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).reason
     }
 
     /// Whether the record is sealed.
@@ -710,6 +864,9 @@ pub(crate) struct CloneState {
     /// Step 1d pin: charged table bytes; shrinks per freed entry/child and
     /// the remainder is discharged by the final release or bio table job.
     pin: Option<Charge>,
+    /// A6: the run's pin counter for a `Run`-attached clone (`None` on the
+    /// legacy `attach(RunId)` path). The pin `Charge` charges it too.
+    pin_bytes: Option<Arc<AtomicUsize>>,
     /// Step 1e carry: no steal exists yet, so adopt asserts it stays 0.
     steals_out: u32,
     /// Structural `!Send` pin (ADR §3.1(5), L4): the raw table pointer above
@@ -840,11 +997,7 @@ impl CloneState {
             .pending_c
             .take()
             .unwrap_or_else(|| Charge::new(data.capacity(), &self.clone_bytes));
-        self.inbox.push(Item::Bytes {
-            data,
-            n,
-            _c: charge,
-        });
+        self.inbox.push(Item::bytes(data, n, charge));
     }
 }
 
@@ -961,10 +1114,23 @@ fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     VIEWS.with(|r| f(&mut r.borrow_mut()))
 }
 
-/// Open clone count on this thread.
-#[allow(dead_code)] // 1b driver: production callers land in step 2a.
-pub(crate) fn open_count() -> usize {
-    VIEWS.with(|r| r.borrow().open.len())
+/// Open clone count on this thread. Safe and teardown-safe (0 after TLS
+/// teardown, when there is no registry to drain).
+pub fn open_count() -> usize {
+    VIEWS.try_with(|r| r.borrow().open.len()).unwrap_or(0)
+}
+
+/// Open clones of `run` on this thread. Safe and teardown-safe.
+pub fn run_open(run: RunId) -> usize {
+    VIEWS
+        .try_with(|r| {
+            r.borrow()
+                .by_table
+                .values()
+                .filter(|st| st.run == run)
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1171,6 +1337,63 @@ impl SetItem {
     }
 }
 
+/// Read one LEB128 length prefix; returns `(value, bytes used)`.
+fn read_varint(data: &[u8]) -> (usize, usize) {
+    let mut v = 0usize;
+    let mut shift = 0u32;
+    for (i, &b) in data.iter().enumerate() {
+        v |= ((b & 0x7f) as usize) << shift;
+        if b & 0x80 == 0 {
+            return (v, i + 1);
+        }
+        shift += 7;
+    }
+    panic!("truncated varint in a clone item");
+}
+
+/// Decode the hash item stream `data` (the encoder beside it is `HashItem`):
+/// `varint flen | field | varint vlen | value | [i64 LE expiry iff
+/// `with_expiry`]`, repeated. The writer uses this instead of duplicating the
+/// format (§2.6).
+pub fn for_each_hash_item(
+    data: &[u8],
+    with_expiry: bool,
+    mut f: impl FnMut(&[u8], &[u8], Option<i64>),
+) {
+    let mut at = 0;
+    while at < data.len() {
+        let (flen, n) = read_varint(&data[at..]);
+        at += n;
+        let field = &data[at..at + flen];
+        at += flen;
+        let (vlen, n) = read_varint(&data[at..]);
+        at += n;
+        let value = &data[at..at + vlen];
+        at += vlen;
+        let expiry = if with_expiry {
+            let e = i64::from_le_bytes(data[at..at + 8].try_into().expect("8-byte expiry"));
+            at += 8;
+            Some(e)
+        } else {
+            None
+        };
+        f(field, value, expiry);
+    }
+    assert_eq!(at, data.len(), "hash item stream must be byte-exact");
+}
+
+/// Decode the set item stream `data`: `varint mlen | member`, repeated.
+pub fn for_each_set_item(data: &[u8], mut f: impl FnMut(&[u8])) {
+    let mut at = 0;
+    while at < data.len() {
+        let (mlen, n) = read_varint(&data[at..]);
+        at += n;
+        f(&data[at..at + mlen]);
+        at += mlen;
+    }
+    assert_eq!(at, data.len(), "set item stream must be byte-exact");
+}
+
 /// Test entries: boxed u64s, fixed 8-byte items. Carries no expiry.
 #[cfg(test)]
 pub(crate) struct U64Item;
@@ -1200,6 +1423,39 @@ impl U64Item {
 /// unreachable to commands until the clone is sealed or aborted.
 #[allow(dead_code)] // 1b driver: production callers land in step 2a.
 pub unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> Arc<CloneInbox> {
+    // Legacy path (§FU-1C-RUNBYTES: kept for the existing encodings tests):
+    // the run id looks its counter up in the global map and there is no pin
+    // counter. Production uses `attach_in` with a run-owned `Run`.
+    unsafe { attach_impl(ht, run, run_bytes_for(run), None, head) }
+}
+
+/// Capture the attach geometry and open a clone for `run` (FU-1C-RUNBYTES).
+/// Production attaches only through this entry point, so the run's counters
+/// are the ones the caller owns and are never re-created.
+///
+/// # Safety
+/// Same as [`attach`]: `ht` is a live table owned by the calling executor,
+/// it stays live and unreachable to commands until the clone is sealed or
+/// aborted, and no keyspace writer handle on it is live on this thread.
+pub unsafe fn attach_in(ht: *mut Hashtable, run: &Run, head: CloneHead) -> Arc<CloneInbox> {
+    unsafe {
+        attach_impl(
+            ht,
+            run.id,
+            Arc::clone(&run.bytes),
+            Some(Arc::clone(&run.pin)),
+            head,
+        )
+    }
+}
+
+unsafe fn attach_impl(
+    ht: *mut Hashtable,
+    run: RunId,
+    run_bytes: Arc<AtomicUsize>,
+    pin_bytes: Option<Arc<AtomicUsize>>,
+    head: CloneHead,
+) -> Arc<CloneInbox> {
     unsafe {
         // L-e/L-1: in non-test builds an adopt must never meet a missing hook
         // (the server calls `ensure_started` before any command). Encodings'
@@ -1244,7 +1500,7 @@ pub unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> Arc<Clo
                 bits_c: None,
             });
         }
-        let inbox = Arc::new(CloneInbox::new(head, &run_bytes_for(run)));
+        let inbox = Arc::new(CloneInbox::new(head, &run_bytes));
         let clone_bytes = Arc::clone(&inbox.clone_bytes);
         let key = ht as usize;
         with_registry(|reg| {
@@ -1268,6 +1524,7 @@ pub unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> Arc<Clo
                     pinned: false,
                     reclaim: None,
                     pin: None,
+                    pin_bytes,
                     steals_out: 0,
                     _no_send: std::marker::PhantomData,
                 },
@@ -1335,7 +1592,11 @@ pub(crate) unsafe fn adopt(ht: *mut Hashtable) -> bool {
                     .view_snapshot_alloc_bytes()
                     .map(|f| f(ht as *const Hashtable))
                     .unwrap_or_else(|| super::hashtable_mem_usage(ht));
-                st.pin = Some(Charge::new(bytes, &st.clone_bytes));
+                st.pin = Some(Charge::new_pin(
+                    bytes,
+                    &st.clone_bytes,
+                    st.pin_bytes.as_ref(),
+                ));
                 st.pinned = true;
                 st.reclaim = Some((0, 0));
                 // L3 proptest coverage: this release really adopted (rather
@@ -1613,11 +1874,7 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
                 // `advance_partial` does: no second copy through `pending`,
                 // and its `Charge` moves with the buffer (R1, §2.6).
                 let part = st.partial.take().unwrap();
-                st.inbox.push(Item::Bytes {
-                    data: part.buf,
-                    n: 1,
-                    _c: part._c,
-                });
+                st.inbox.push(Item::bytes(part.buf, 1, part._c));
                 #[cfg(test)]
                 tests::test_touch_pending_at_completion(st.pending.len());
                 resume = None;
@@ -1653,8 +1910,18 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
 /// its own inbox once at pump end, give the head clone the first half of the
 /// budget, and seal clones whose O(1) predicate holds. Returns the elapsed
 /// time (N12).
-#[allow(dead_code)] // 1b driver: production callers land in step 2a.
-pub(crate) fn pump(deadline: Instant) -> Duration {
+///
+/// # Safety
+///
+/// No keyspace write handle (`ObjWrite`, `HashWrite`, `SetWrite`, `TableMut`
+/// or anything minted from one) may be live on this thread, and every table
+/// attached on this thread must belong to the store whose `&mut` the caller
+/// holds (I14, §2.5). `pump` reads and rewrites buckets under the registry,
+/// so a live handle would defeat the borrow discipline. The only safe
+/// production entry is `KvStore::snapshot_pump(&mut self, deadline)`; clippy
+/// bans the raw call outside the sanctioned sites.
+#[allow(dead_code)] // 2a-ii: production callers land there.
+pub unsafe fn pump(deadline: Instant) -> Duration {
     let t0 = Instant::now();
     let mut jobs: Vec<BioJob> = Vec::new();
     with_registry(|reg| {
@@ -1920,11 +2187,7 @@ unsafe fn advance_partial(st: &mut CloneState) -> CopyOut {
         #[cfg(test)]
         tests::test_cover_partial_complete();
         let part = st.partial.take().unwrap();
-        st.inbox.push(Item::Bytes {
-            data: part.buf,
-            n: 1,
-            _c: part._c,
-        });
+        st.inbox.push(Item::bytes(part.buf, 1, part._c));
         continue_after(st, ht, blk_pos, root, table, depth, pos);
         CopyOut::Advanced
     }
@@ -2387,26 +2650,58 @@ pub(crate) unsafe fn seal(ht: *mut Hashtable) {
 }
 
 /// Abort every clone of `run`: abort the inbox, clear the marker, drop the
-/// state. Never waits (C1).
-#[allow(dead_code)] // 1b driver: production callers land in step 2a.
+/// state. Never waits (C1). Idempotent and teardown-safe (no registry after
+/// TLS teardown is a no-op).
 pub fn abort_run(run: RunId) {
+    abort_impl(Some(run), None);
+}
+
+/// Abort every clone of `run` and record `reason` on each inbox (R2-a): the
+/// writer surfaces e.g. "retire with partial".
+pub fn abort_run_with_reason(run: RunId, reason: &'static str) {
+    abort_impl(Some(run), Some(reason));
+}
+
+/// Abort **every** clone on this thread, whatever its run (C1 after MOVE).
+///
+/// Db-level flush, flush_async, swap and abort call this unconditionally: a
+/// marked table may have been MOVEd into a different `Db` (and so a different
+/// run id, or none), and the thread-local registry is the only place that
+/// knows about it. The cost is that flushing one store on a thread aborts
+/// another store's clones: that is the FLUSH-kills-the-save rule anyway.
+/// Idempotent and teardown-safe.
+pub fn abort_all() {
+    abort_impl(None, None);
+}
+
+fn abort_impl(filter: Option<RunId>, reason: Option<&'static str>) {
     let mut states: Vec<CloneState> = Vec::new();
-    with_registry(|reg| {
+    // L5/§13: `try_with`, never `with` — `Db::drop` can run during TLS
+    // teardown, where `Registry::drop` has already aborted every clone.
+    let _ = VIEWS.try_with(|r| {
+        let reg = &mut r.borrow_mut();
         let victims: Vec<usize> = reg
             .by_table
             .iter()
-            .filter(|(_, st)| st.run == run)
+            .filter(|(_, st)| filter.is_none_or(|run| st.run == run))
             .map(|(k, _)| *k)
             .collect();
         if victims.is_empty() {
             return;
         }
+        let mut runs: Vec<RunId> = Vec::new();
         for key in victims {
             if let Some(st) = reg.by_table.remove(&key) {
                 // ADR §2.5 I14 / L2: abort has no steal resolution; a live
                 // steal handle would outlive the clone's record.
-                debug_assert_eq!(st.steals_out, 0, "abort_run with live steals");
-                st.inbox.abort();
+                debug_assert_eq!(st.steals_out, 0, "abort with live steals");
+                if !runs.contains(&st.run) {
+                    runs.push(st.run);
+                }
+                match reason {
+                    Some(reason) => st.inbox.abort_with(reason),
+                    None => st.inbox.abort(),
+                }
                 unsafe {
                     (*st.table).view_unmark();
                 }
@@ -2425,9 +2720,11 @@ pub fn abort_run(run: RunId) {
             // hold count: step 2a adds a per-run server hold on this thread.
             policy_release();
         }
-        // N6: one map-entry release for the aborted run and one `open`
-        // rebuild for the whole batch, not one O(open) retain per victim.
-        run_release_if_drained(reg, run);
+        // N6: one map-entry release per aborted run and one `open` rebuild for
+        // the whole batch, not one O(open) retain per victim.
+        for run in runs {
+            run_release_if_drained(reg, run);
+        }
         reg.sync_open();
     });
     drop(states);
@@ -2503,13 +2800,12 @@ pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
             RetireOp::Skip => {}
             #[cfg(not(debug_assertions))]
             RetireOp::HardError(run) => {
-                abort_run(run);
-                // ADR §2.4/M8 release path: after `abort_run` the clone is
-                // gone and the view is unmarked, so nothing is corrupt and
-                // the free may proceed. Record the reason and return; never
-                // panic the process from inside a rehash free (2a turns this
-                // into the snapshot failure message).
-                eprintln!("retire with partial");
+                // R2-a: record the reason in the inbox (the writer reports
+                // "clone aborted: retire with partial") instead of writing to
+                // stderr, which can panic inside a rehash free. After the
+                // abort the clone is gone and the view is unmarked, so
+                // nothing is corrupt and the free may proceed.
+                abort_run_with_reason(run, "retire with partial");
                 return;
             }
             RetireOp::Fold { blk_pos, unset } => {
@@ -2671,8 +2967,15 @@ mod tests {
         test_pause_rehash, test_resume_rehash,
     };
     use super::{
-        CloneHead, Item, SetItem, U64Item, abort_run, attach, next_run_id, open_count, pump, seal,
+        CloneHead, SetItem, U64Item, abort_run, attach, next_run_id, open_count, pump as view_pump,
+        seal,
     };
+
+    /// Test wrapper: the production `pump` is `unsafe` (I14); the encodings
+    /// tests own their tables and hold no keyspace handle.
+    fn pump(deadline: Instant) -> Duration {
+        unsafe { view_pump(deadline) }
+    }
     use crate::entry::{self, EXPIRY_NONE, Entry, Mstime, OwnedEntry, entry_create, entry_free};
     use std::ffi::c_void;
     use std::sync::Arc;
@@ -2965,21 +3268,18 @@ mod tests {
         let mut out = Vec::new();
         let mut total_n = 0u32;
         while let Some(item) = inbox.pop() {
-            match item {
-                Item::Bytes { data, n, .. } => {
-                    total_n += n;
-                    let mut at = 0;
-                    let mut got = 0u32;
-                    while at < data.len() {
-                        let (used, f, v, e) = decode_hash_item(&data[at..], wx);
-                        at += used;
-                        got += 1;
-                        out.push((f, v, e));
-                    }
-                    assert_eq!(got, n, "item_boundary: chunk count must match");
-                    assert_eq!(at, data.len(), "item_boundary: chunk must be byte-exact");
-                }
+            let (data, n) = (item.data(), item.count());
+            total_n += n;
+            let mut at = 0;
+            let mut got = 0u32;
+            while at < data.len() {
+                let (used, f, v, e) = decode_hash_item(&data[at..], wx);
+                at += used;
+                got += 1;
+                out.push((f, v, e));
             }
+            assert_eq!(got, n, "item_boundary: chunk count must match");
+            assert_eq!(at, data.len(), "item_boundary: chunk must be byte-exact");
         }
         assert_eq!(total_n as usize, out.len());
         out
@@ -2989,16 +3289,13 @@ mod tests {
     fn drain_u64(inbox: &super::CloneInbox) -> Vec<u64> {
         let mut out = Vec::new();
         while let Some(item) = inbox.pop() {
-            match item {
-                Item::Bytes { data, n, .. } => {
-                    assert_eq!(data.len() % 8, 0);
-                    assert_eq!(n as usize, data.len() / 8);
-                    for c in data.chunks(8) {
-                        let mut b = [0u8; 8];
-                        b.copy_from_slice(c);
-                        out.push(u64::from_le_bytes(b));
-                    }
-                }
+            let (data, n) = (item.data(), item.count());
+            assert_eq!(data.len() % 8, 0);
+            assert_eq!(n as usize, data.len() / 8);
+            for c in data.chunks(8) {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(c);
+                out.push(u64::from_le_bytes(b));
             }
         }
         out
@@ -4182,36 +4479,45 @@ mod tests {
             pump_until_drained();
             let mut got: Vec<Vec<u8>> = Vec::new();
             while let Some(item) = inbox.pop() {
-                match item {
-                    Item::Bytes { data, n, .. } => {
-                        let mut at = 0;
-                        let mut c = 0u32;
-                        while at < data.len() {
-                            let mut v = 0usize;
-                            let mut s = 0u32;
-                            let mut hn = 0;
-                            for (i, &b) in data[at..].iter().enumerate() {
-                                v |= ((b & 0x7f) as usize) << s;
-                                s += 7;
-                                if b & 0x80 == 0 {
-                                    hn = i + 1;
-                                    break;
-                                }
-                            }
-                            assert!(hn > 0);
-                            got.push(data[at + hn..at + hn + v].to_vec());
-                            at += hn + v;
-                            c += 1;
-                        }
-                        assert_eq!(c, n);
-                    }
-                }
+                let (data, n) = (item.data(), item.count());
+                let mut c = 0u32;
+                super::for_each_set_item(data, |member| {
+                    got.push(member.to_vec());
+                    c += 1;
+                });
+                assert_eq!(c, n);
             }
             got.sort();
             let mut want = members.clone();
             want.sort();
             assert_eq!(got, want);
             hashtable_release(ht);
+        }
+    }
+
+    /// The `for_each_*_item` decoders consume exactly what `HashItem` /
+    /// `SetItem` encode (the writer's 2a decoders live beside the encoders).
+    #[test]
+    fn decoders_round_trip_encoder() {
+        unsafe {
+            let e = entry_create(b"field", b"value", 12345).into_raw();
+            let mut buf = Vec::new();
+            super::HashItem::copy_range(e as *mut c_void, true, 0, usize::MAX, &mut buf);
+            entry_free(e);
+            let mut got = Vec::new();
+            super::for_each_hash_item(&buf, true, |f, v, x| got.push((f.to_vec(), v.to_vec(), x)));
+            assert_eq!(
+                got,
+                vec![(b"field".to_vec(), b"value".to_vec(), Some(12345))]
+            );
+
+            let s = entry::sds_newlen_tmp(b"member");
+            let mut sbuf = Vec::new();
+            super::SetItem::copy_range(s as *mut c_void, false, 0, usize::MAX, &mut sbuf);
+            entry::sds_free_tmp(s);
+            let mut members = Vec::new();
+            super::for_each_set_item(&sbuf, |m| members.push(m.to_vec()));
+            assert_eq!(members, vec![b"member".to_vec()]);
         }
     }
 
@@ -4223,6 +4529,12 @@ mod tests {
                 .get(&(ht as usize))
                 .map(|st| (st.test_pending_charged(), st.test_bits_charged()))
         })
+    }
+
+    /// The run id of an open clone (L3 abort-path test hook).
+    #[cfg(test)]
+    pub(crate) fn test_run_of(ht: *mut Hashtable) -> Option<super::RunId> {
+        super::VIEWS.with(|r| r.borrow().by_table.get(&(ht as usize)).map(|st| st.run))
     }
 
     /// Open clone's `remaining` seal budget (M5 test hook).
@@ -4547,9 +4859,7 @@ mod tests {
             .unwrap()
             .items
             .iter()
-            .map(|it| match it {
-                Item::Bytes { data, n, _c } => (data.len(), *n, _c.bytes()),
-            })
+            .map(|it| (it.data().len(), it.count(), it.charge_bytes()))
             .collect()
     }
 
@@ -5842,10 +6152,15 @@ mod tests {
             let mut ty = h_type();
             hashtable_set_resize_policy(ResizePolicy::Allow);
             let ht = hashtable_create(&raw mut ty);
+            // Miri runs ~1000x slower; scale the fill down while keeping a
+            // large B0 (n0 >= 4096) and a high rehash start (start0 > 1000).
+            // Never `#[ignore]` this test (gate infrastructure, 1d-ii item 8).
+            let dense: u64 = if cfg!(miri) { 6000 } else { 16000 };
+            let fresh: u64 = if cfg!(miri) { 1500 } else { 300 };
             // Dense fill for a large B0, then delete down to a sparse 100.
             // Steps stay paused throughout the deletes: the shrink starts but
             // cannot advance, so it provably cannot complete early.
-            for v in 0..16000u64 {
+            for v in 0..dense {
                 let f = format!("r{v:05}");
                 raw_h_set(ht, f.as_bytes(), b"v");
             }
@@ -5855,7 +6170,7 @@ mod tests {
             test_pause_rehash(ht);
             {
                 let mut tm = TableMut::__mint(ht);
-                for v in 100..16000u64 {
+                for v in 100..dense {
                     let f = format!("r{v:05}");
                     assert!(h_del(&mut tm, f.as_bytes()));
                 }
@@ -5864,7 +6179,7 @@ mod tests {
             // rehash): the attach lands mid-shrink with a high `start`.
             test_resume_rehash(ht);
             hashtable_set_resize_policy(ResizePolicy::Allow);
-            for i in 0..300u64 {
+            for i in 0..fresh {
                 let f = format!("s{i:05}");
                 raw_h_set(ht, f.as_bytes(), b"v");
             }
@@ -5876,7 +6191,7 @@ mod tests {
             let mut frozen: Vec<(Vec<u8>, Vec<u8>)> = (0..100u64)
                 .map(|v| (format!("r{v:05}").into_bytes(), b"v".to_vec()))
                 .collect();
-            for i in 0..300u64 {
+            for i in 0..fresh {
                 frozen.push((format!("s{i:05}").into_bytes(), b"v".to_vec()));
             }
             // Complete the shrink with no pump in between: the B0 free runs
@@ -5886,7 +6201,7 @@ mod tests {
             assert!(test_has_retired(ht), "completion retires the block");
             hashtable_set_resize_policy(ResizePolicy::Allow);
             drain_and_check(&inbox, &frozen, || {
-                assert_eq!(hashtable_size(ht), 400);
+                assert_eq!(hashtable_size(ht), 100 + fresh as usize);
             });
             hashtable_release(ht);
         }
@@ -6934,6 +7249,107 @@ mod tests {
             run_jobs(jobs);
             assert_eq!(inbox.run_bytes(), 0);
         }
+    }
+
+    /// L3 (report-fix2-1d-ii, carried into 2a-i): the abort path also frees a
+    /// pinned table **after** unmarking it. Adopt, pump once so the reclaim
+    /// walk has started, then abort: the `TableFree` the abort hands to bio
+    /// must carry an unmarked table (a marked one would be classified
+    /// `Foreign` on bio and abort the process).
+    ///
+    /// Guard: the `view_unmark()` in `CloneState::drop` (or in `abort_impl`).
+    #[test]
+    fn red_abort_free_before_unmark() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let (ht, inbox, _frozen) = adopt_now(&raw mut ty);
+            let run = test_run_of(ht).expect("clone open");
+            // One reclaim step, so the pin and a partially reclaimed table
+            // are live when the abort runs.
+            pump(Instant::now());
+            abort_run(run);
+            assert_eq!(open_count(), 0, "abort closes the clone");
+            let jobs = take_bio_jobs();
+            let table = jobs.iter().find_map(|j| match j {
+                super::BioJob::Table(t) => Some(t.table),
+                super::BioJob::Entries(_) => None,
+            });
+            let table = table.expect("the aborted pinned remainder is a table bio job");
+            assert!(
+                !test_view_marked(table),
+                "the aborted table must be unmarked before it is handed to bio"
+            );
+            run_jobs(jobs);
+            while inbox.pop().is_some() {}
+            assert_eq!(inbox.run_bytes(), 0, "the abort discharges the whole pin");
+        }
+    }
+
+    /// R2-a: the release-build `retire` hard error records "retire with
+    /// partial" on the inbox and writes nothing to stderr (the old
+    /// `eprintln!` could panic inside a rehash free).
+    ///
+    /// Runs only in release builds (the hard-error arm is compiled out of
+    /// debug). A child process is used so the test can prove the process's
+    /// stderr stays silent.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn red_abort_reason_surfaces() {
+        if std::env::var_os("ADR10_ABORT_REASON_CHILD").is_some() {
+            unsafe {
+                let mut ty = h_type();
+                let ht = hashtable_create(&raw mut ty);
+                {
+                    let mut tm = TableMut::__mint(ht);
+                    h_set(&mut tm, b"a", b"v", EXPIRY_NONE);
+                    h_set(&mut tm, b"b", b"v", EXPIRY_NONE);
+                    assert!(h_del(&mut tm, b"a"));
+                    assert!(h_del(&mut tm, b"b"));
+                }
+                let inbox = attach_ht(ht, false);
+                // Inject a partial on attach block 0 so `retire` takes the M8
+                // hard-error path (an empty block would otherwise satisfy the
+                // emptiness assert).
+                super::VIEWS.with(|r| {
+                    let mut reg = r.borrow_mut();
+                    let st = reg.by_table.get_mut(&(ht as usize)).unwrap();
+                    st.partial = Some(super::Partial {
+                        slot: (0, 0),
+                        depth: 0,
+                        pos: 0,
+                        off: 0,
+                        buf: Vec::new(),
+                        _c: super::Charge::new(0, &st.clone_bytes),
+                    });
+                });
+                super::retire(ht, 0);
+                println!("REASON={}", inbox.reason().unwrap_or("<none>"));
+                assert!(inbox.is_aborted());
+                hashtable_release(ht);
+            }
+            return;
+        }
+        let exe = std::env::current_exe().expect("test executable");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "hashtable::view::tests::red_abort_reason_surfaces",
+                "--nocapture",
+            ])
+            .env("ADR10_ABORT_REASON_CHILD", "1")
+            .output()
+            .expect("run the child test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stdout.contains("REASON=retire with partial"),
+            "reason must surface: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("retire with partial"),
+            "the abort must not write to stderr: {stderr}"
+        );
     }
 
     /// M-a (ADR §2.4 pump step 3, G10): a pump with many pinned clones and an
