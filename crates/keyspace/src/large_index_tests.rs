@@ -301,6 +301,49 @@ fn vset_payload_to_bio() {
     );
 }
 
+/// M-e / map §D #11 (`vset_payload_inline_on_bio`): a hash with > 64 volatile
+/// fields freed on the bio thread must drop its detached vset payload there,
+/// not re-enqueue it. Guard: the `is_bio_thread()` branch in
+/// `free_hash_table`; without it the bio worker would submit a
+/// `Job::VsetPayload` and `vset_jobs_done` would advance.
+#[test]
+fn vset_payload_inline_on_bio() {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _shutdown = lazyfree::BioGuard::new();
+    lazyfree::ensure_started();
+    let mut db = Db::new();
+    {
+        let mut h = db.hash_create(b"h");
+        for i in 0..70 {
+            h.set(
+                format!("f{i:02}").as_bytes(),
+                b"v",
+                10_000 + i as i64,
+                false,
+            );
+        }
+    }
+    let before_vset = lazyfree::vset_jobs_done();
+    let before_freed = lazyfree::freed();
+    // Async DEL hands the entry to the bio worker; freeing it there is what
+    // runs `free_hash_table` on the bio thread.
+    db.set_allow_async(true);
+    assert!(db.delete(b"h"));
+    db.set_allow_async(false);
+    // Shutdown drains the queue and joins the worker, so both counters are
+    // settled and exact.
+    lazyfree::shutdown();
+    assert!(
+        lazyfree::freed() > before_freed,
+        "the entry must be freed on the bio thread"
+    );
+    assert_eq!(
+        lazyfree::vset_jobs_done(),
+        before_vset,
+        "a vset payload freed on bio must not re-enqueue another job"
+    );
+}
+
 #[cfg(test)]
 mod proptest_index {
     use super::*;
