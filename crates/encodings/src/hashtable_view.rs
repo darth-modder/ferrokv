@@ -6185,9 +6185,14 @@ mod tests {
             let ht = hashtable_create(&raw mut ty);
             // Miri runs ~1000x slower; scale the fill down while keeping a
             // large B0 (n0 >= 4096) and a high rehash start (start0 > 1000).
+            // The explicit presize is what keeps n0 >= 4096 with few entries
+            // (7 entries per bucket, so a natural fill would need 16000).
             // Never `#[ignore]` this test (gate infrastructure, 1d-ii item 8).
-            let dense: u64 = if cfg!(miri) { 6000 } else { 16000 };
-            let fresh: u64 = if cfg!(miri) { 1500 } else { 300 };
+            let dense: u64 = if cfg!(miri) { 3000 } else { 16000 };
+            let fresh: u64 = 300;
+            if cfg!(miri) {
+                assert!(hashtable_expand(ht, 16000), "presize the Miri B0");
+            }
             // Dense fill for a large B0, then delete down to a sparse 100.
             // Steps stay paused throughout the deletes: the shrink starts but
             // cannot advance, so it provably cannot complete early.
