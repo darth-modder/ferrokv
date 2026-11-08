@@ -4521,6 +4521,37 @@ mod tests {
         }
     }
 
+    /// `pop_wait`/`take_items`/the abort reason (the writer's 2a-ii API).
+    #[test]
+    fn inbox_pop_wait_take_items_and_abort_reason() {
+        let run = next_run_id();
+        let bytes = super::run_bytes_for(run);
+        let inbox = super::CloneInbox::new(head(2, false), &bytes);
+        let c = super::Charge::new(3, &bytes);
+        inbox.push(super::Item::bytes(vec![1, 2, 3], 1, c));
+        match inbox.pop_wait(Duration::ZERO) {
+            super::Pop::Item(item) => assert_eq!(item.data(), &[1, 2, 3]),
+            _ => panic!("expected the queued item"),
+        }
+        assert!(matches!(inbox.pop_wait(Duration::ZERO), super::Pop::Empty));
+
+        let c = super::Charge::new(3, &bytes);
+        inbox.push(super::Item::bytes(vec![4, 5, 6], 1, c));
+        let taken = inbox.take_items();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].data(), &[4, 5, 6]);
+        assert_eq!(inbox.queued(), 0);
+
+        inbox.seal();
+        assert!(matches!(inbox.pop_wait(Duration::ZERO), super::Pop::Sealed));
+        inbox.abort_with("retire with partial");
+        assert!(matches!(
+            inbox.pop_wait(Duration::ZERO),
+            super::Pop::Aborted("retire with partial")
+        ));
+        assert_eq!(inbox.reason(), Some("retire with partial"));
+    }
+
     #[cfg(test)]
     pub(crate) fn test_clone_charged(ht: *mut Hashtable) -> Option<(usize, usize)> {
         super::VIEWS.with(|r| {
