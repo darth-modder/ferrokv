@@ -577,6 +577,11 @@ impl Db {
     /// exists.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn debug_check_large_index(&self) {
+        // The checks below are `debug_assert!`s: in release there is nothing
+        // to check, so do not pay the O(n) scan (M2 release gate).
+        if !cfg!(debug_assertions) {
+            return;
+        }
         let mut existing = std::collections::HashSet::new();
         self.keys.for_each(|e| {
             existing.insert(e.key().to_vec().into_boxed_slice());
