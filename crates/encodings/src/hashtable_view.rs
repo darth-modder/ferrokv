@@ -4497,6 +4497,12 @@ mod tests {
 
     /// The `for_each_*_item` decoders consume exactly what `HashItem` /
     /// `SetItem` encode (the writer's 2a decoders live beside the encoders).
+    ///
+    /// With `with_expiry` the decoder always returns `Some(ms)`; a field with
+    /// no expiry encodes the sentinel `EXPIRY_NONE` (`-1`, expire.h) and is
+    /// therefore decoded as `Some(EXPIRY_NONE)`, never `None`. That is what
+    /// `rdb_dump` writes unconditionally, so both the expiring and the
+    /// non-expiring cases are pinned here.
     #[test]
     fn decoders_round_trip_encoder() {
         unsafe {
@@ -4504,11 +4510,21 @@ mod tests {
             let mut buf = Vec::new();
             super::HashItem::copy_range(e as *mut c_void, true, 0, usize::MAX, &mut buf);
             entry_free(e);
+            let no_expiry = entry_create(b"field2", b"value2", EXPIRY_NONE).into_raw();
+            super::HashItem::copy_range(no_expiry as *mut c_void, true, 0, usize::MAX, &mut buf);
+            entry_free(no_expiry);
             let mut got = Vec::new();
             super::for_each_hash_item(&buf, true, |f, v, x| got.push((f.to_vec(), v.to_vec(), x)));
             assert_eq!(
                 got,
-                vec![(b"field".to_vec(), b"value".to_vec(), Some(12345))]
+                vec![
+                    (b"field".to_vec(), b"value".to_vec(), Some(12345)),
+                    (
+                        b"field2".to_vec(),
+                        b"value2".to_vec(),
+                        Some(EXPIRY_NONE)
+                    ),
+                ]
             );
 
             let s = entry::sds_newlen_tmp(b"member");
