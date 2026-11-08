@@ -144,10 +144,16 @@ MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0
   timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread
 step "loom (green run and every RED must fail)"
 scripts/loom.sh
-step "miri (encodings unit tests; encodings-oracle is a C-linked test crate, not run under Miri)"
-# The ADR-0010 exactly-once proptest is skipped here: under Miri even 2 cases x 50
-# ops of the default value generator run for tens of minutes. Its tree-borrows
-# 500-op run is the dedicated PC gate (artifacts/adr-0010/c/step1c/pc-miri-gate.sh,
-# -Zmiri-disable-isolation so the VIEW_PROPTEST_* knobs apply).
-MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p encodings --lib -- --skip hashtable::view::tests::proptest_exactly_once
+step "miri (encodings unit tests, sharded; encodings-oracle is a C-linked test crate, not run under Miri)"
+# ADR-0010 (c) 2a-i gate infrastructure: six disjoint shards, each with its own
+# MIRI_TIMEOUT, plus a coverage guard that every test lands in exactly one
+# shard. The ADR-0010 exactly-once proptest is skipped here: under Miri even 2
+# cases x 50 ops of the default value generator run for tens of minutes. Its
+# tree-borrows 500-op run is the dedicated PC gate
+# (artifacts/adr-0010/c/step1c/pc-miri-gate.sh, -Zmiri-disable-isolation so the
+# VIEW_PROPTEST_* knobs apply). The guard still assigns it to shard 4.
+bash scripts/miri-encodings-shard.sh guard
+for shard in 1 2 3 4 5 6; do
+  MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" bash scripts/miri-encodings-shard.sh "$shard"
+done
 echo; echo "check.sh: ALL PASSED"

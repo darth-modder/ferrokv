@@ -375,11 +375,16 @@ else
     if [[ -d "$SEC/mutation" ]]; then write_identity mutation; fi
   fi
   if ! reuse_sec miri; then
-    log "(f) miri (encodings unit tests)"
+    log "(f) miri (encodings unit tests, 6 shards)"
     mkdir -p "$SEC/miri"
-    MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" \
-      cargo +nightly miri test -p encodings --lib > "$SEC/miri/encodings.log" 2>&1
-    echo "miri encodings rc=$? (see sections/miri/encodings.log)"
+    enc_rc=0
+    bash "$REPO/scripts/miri-encodings-shard.sh" guard > "$SEC/miri/encodings.log" 2>&1 || enc_rc=$?
+    for shard in 1 2 3 4 5 6; do
+      MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance" \
+        bash "$REPO/scripts/miri-encodings-shard.sh" "$shard" >> "$SEC/miri/encodings.log" 2>&1 || enc_rc=$?
+    done
+    echo "$enc_rc" > "$SEC/miri/encodings.rc"
+    echo "miri encodings rc=$enc_rc (see sections/miri/encodings.log)"
     log "(f) miri (keyspace --lib; H5: server has no unsafe code, forbid(unsafe_code))"
     MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" \
       cargo +nightly miri test -p keyspace --lib > "$SEC/miri/keyspace.log" 2>&1
@@ -440,12 +445,13 @@ except (OSError, ValueError, KeyError) as e:
 EOF
 )
   echo "mutation: $F_EVAL" | tee "$SEC/mutation-eval.txt"
-  MIRI_ENC=1; grep -q "test result: ok" "$SEC/miri/encodings.log" 2>/dev/null && MIRI_ENC=0
+  MIRI_ENC=1
+  if [[ -f "$SEC/miri/encodings.rc" && "$(cat "$SEC/miri/encodings.rc")" == 0 ]]; then MIRI_ENC=0; fi
   MIRI_KS=1; grep -q "test result: ok" "$SEC/miri/keyspace.log" 2>/dev/null && MIRI_KS=0
   LOOM_RC=1; grep -q "loom: ALL PASSED" "$SEC/loom/loom.log" 2>/dev/null && LOOM_RC=0
   echo "miri_encodings=$MIRI_ENC miri_keyspace=$MIRI_KS loom=$LOOM_RC" | tee -a "$SEC/mutation-eval.txt"
   MUT_V=$(echo "$F_EVAL" | cut -d'|' -f1 | tr -d ' ')
-  if [[ ! -f "$SEC/mutation/mutation-eval.json" || ! -f "$SEC/miri/encodings.log" || ! -f "$SEC/miri/keyspace.log" || ! -f "$SEC/loom/loom.log" ]]; then
+  if [[ ! -f "$SEC/mutation/mutation-eval.json" || ! -f "$SEC/miri/encodings.log" || ! -f "$SEC/miri/encodings.rc" || ! -f "$SEC/miri/keyspace.log" || ! -f "$SEC/loom/loom.log" ]]; then
     VERD[f]=ERROR
     NOTE[f]="missing (f) section output (a missing miri run is ERROR, never PASS); see sections/mutation-eval.txt"
   elif [[ "$MUT_V" == PASS && $MIRI_ENC == 0 && $MIRI_KS == 0 && $LOOM_RC == 0 ]]; then
