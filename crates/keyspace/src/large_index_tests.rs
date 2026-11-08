@@ -153,6 +153,10 @@ fn index_remove_after_retire() {
 /// release build the marked table would reach bio and abort the process.
 #[test]
 fn flush_async_with_moved_marked_table() {
+    // The bio worker and its counters are process-global: hold the lazyfree
+    // serial lock for the whole test and join the worker on every exit path.
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _shutdown = lazyfree::BioGuard::new();
     lazyfree::ensure_started();
     let mut src = Db::new();
     {
@@ -188,7 +192,12 @@ fn flush_async_with_moved_marked_table() {
     assert_eq!(view::open_count(), 0, "flush_async aborts the moved clone");
     assert_eq!(view::run_open(run.id()), 0);
     assert!(dst.large.is_empty(), "the flushed Db starts empty");
-    let _ = lazyfree::drain(std::time::Duration::from_secs(5));
+    let bound = if cfg!(miri) {
+        std::time::Duration::from_secs(crate::MIRI_WAIT_SECS)
+    } else {
+        std::time::Duration::from_secs(5)
+    };
+    let _ = lazyfree::drain(bound);
 }
 
 /// C1 (Fable §2.4): dropping an unrelated scratch `Db` on the same thread must
