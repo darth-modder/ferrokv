@@ -110,7 +110,10 @@ fn run_bytes_for(run: RunId) -> Arc<AtomicUsize> {
 /// no `RUN_BYTES` lock (only the registry borrow).
 fn run_release_if_drained(reg: &Registry, run: RunId) {
     if !reg.by_table.values().any(|st| st.run == run) {
-        RUN_BYTES.lock().unwrap().remove(&run.0);
+        RUN_BYTES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&run.0);
     }
 }
 
