@@ -141,8 +141,18 @@ step "miri (keyspace, snapshot-thread two-thread tests, 64 seeds)"
 # The two-thread tests (small table, chained table, chain created during the scan, the ADR-0008 view storms
 # incl. the LZF depth-1 case, the visited-list DEL/SET and the abort/flush ones) race a real reader against the executor.
 # Many seeds with a high preemption rate explore far more schedules than the default one.
+# The scheme-C clone writer tests have their own dedicated step below, so skip
+# them here (they are unmarshalled plan tests, not snapshot-thread reader races).
 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" \
-  timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread
+  timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread --skip miri_two_thread_clone
+step "miri (keyspace, clone writer two-thread tests, SB 64 seeds and TB 16 seeds)"
+# Map §E: the scheme-C clone writer/pump/abort/pin races get their own
+# many-seeds runs in both models. The filter is an exact prefix group
+# (`miri_two_thread_clone_*`), separate from the snapshot-thread step above.
+MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" \
+  timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --lib -- miri_two_thread_clone
+MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..16 -Zmiri-preemption-rate=0.5" \
+  timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --lib -- miri_two_thread_clone
 step "loom (green run and every RED must fail)"
 scripts/loom.sh
 step "miri (encodings unit tests, sharded; encodings-oracle is a C-linked test crate, not run under Miri)"
