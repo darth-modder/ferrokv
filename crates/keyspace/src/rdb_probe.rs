@@ -278,17 +278,18 @@ pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
     Ok(out)
 }
 
-/// All value records for one key, in dump order.
-pub(crate) type RecordsByKey = BTreeMap<Vec<u8>, Vec<DumpRecord>>;
+/// All value records for one `(db, key)`, in dump order. Database-aware: two
+/// DBs may legitimately hold the same key name.
+pub(crate) type RecordsByKey = BTreeMap<(u32, Vec<u8>), Vec<DumpRecord>>;
 
-/// Group a dump's value records by key, preserving each key's records in dump
-/// order, and return the database sequence the records appeared under.
+/// Group a dump's value records by `(db, key)`, preserving each pair's records
+/// in dump order, and return the database sequence the records appeared under.
 pub(crate) fn records_by_key(dump: &[u8]) -> Result<(RecordsByKey, Vec<u32>), String> {
     let records = dump_records(dump)?;
     let dbs = records.iter().map(|r| r.db).collect();
     let mut by_key: RecordsByKey = BTreeMap::new();
     for r in records {
-        by_key.entry(r.key.clone()).or_default().push(r);
+        by_key.entry((r.db, r.key.clone())).or_default().push(r);
     }
     Ok((by_key, dbs))
 }

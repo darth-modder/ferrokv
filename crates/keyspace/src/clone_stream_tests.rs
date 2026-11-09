@@ -67,21 +67,23 @@ fn counts_for(n: usize) -> [(usize, usize); 16] {
 /// `find_*`, which returns the first match), then require exactly one value
 /// record per pre-image key, no record for any other key, and equal decoded
 /// content.
-fn assert_dump_preimage(dump: &[u8], expected: &[(Vec<u8>, crate::rdb_probe::DumpValue)]) {
+fn assert_dump_preimage(dump: &[u8], expected: &[(u32, Vec<u8>, crate::rdb_probe::DumpValue)]) {
     let (by_key, _) = crate::rdb_probe::records_by_key(dump).expect("parse the dump sequentially");
     assert_eq!(
         by_key.len(),
         expected.len(),
-        "dump has a record for a key outside the pre-image"
+        "dump has a record for a (db, key) outside the pre-image"
     );
-    for (key, want) in expected {
+    for (db, key, want) in expected {
+        let id = (*db, key.clone());
         let recs = by_key
-            .get(key)
-            .unwrap_or_else(|| panic!("no record for pre-image key {key:?}"));
-        assert_eq!(recs.len(), 1, "key {key:?} appears exactly once");
+            .get(&id)
+            .unwrap_or_else(|| panic!("no record for pre-image key {key:?} in db {db}"));
+        assert_eq!(recs.len(), 1, "key {key:?} appears exactly once in db {db}");
+        assert_eq!(recs[0].db, *db, "key {key:?} under db {db}");
         assert_eq!(
             &recs[0].value, want,
-            "key {key:?} decoded content is the pre-image"
+            "key {key:?} decoded content is the pre-image in db {db}"
         );
     }
 }
@@ -776,24 +778,16 @@ fn attach_across_dbs_in_one_run() {
     let dbs = [0u32, 1, 2];
     let mut store = KvStore::new();
     for &db in &dbs {
-        make_hash(
-            store.db(db).expect("db"),
-            format!("h{db}").as_bytes(),
-            4,
-            true,
-        );
-        make_set(
-            store.db(db).expect("db"),
-            format!("s{db}").as_bytes(),
-            4,
-            true,
-        );
+        // The SAME key name in every Db: the exactly-once check must key on
+        // `(db, key)`, not on the key alone (M3).
+        make_hash(store.db(db).expect("db"), b"h", 4, true);
+        make_set(store.db(db).expect("db"), b"s", 4, true);
     }
     // Capture the pre-images before attach.
     let mut pre: Vec<(u32, Vec<u8>, crate::rdb_probe::DumpValue)> = Vec::new();
     for &db in &dbs {
         for &prefix in b"hs" {
-            let key = [prefix, b'0' + db as u8];
+            let key = [prefix];
             let value = if prefix == b'h' {
                 crate::rdb_probe::DumpValue::Hash(crate::rdb_probe::expected_hash(
                     store.db(db).expect("db"),
@@ -865,8 +859,10 @@ fn attach_across_dbs_in_one_run() {
         "no record for a key outside the pre-image"
     );
     for (db, key, want) in pre {
-        let recs = by_key.get(&key).expect("pre-image key in dump");
-        assert_eq!(recs.len(), 1, "key {key:?} appears exactly once");
+        let recs = by_key
+            .get(&(db, key.clone()))
+            .expect("pre-image (db, key) in dump");
+        assert_eq!(recs.len(), 1, "key {key:?} appears exactly once in its Db");
         assert_eq!(recs[0].db, db, "key {key:?} under its Db");
         match (&recs[0].value, &want) {
             (crate::rdb_probe::DumpValue::Hash(got), crate::rdb_probe::DumpValue::Hash(want)) => {
@@ -1017,10 +1013,12 @@ fn marked_to_bio_hash_and_set() {
         &dump,
         &[
             (
+                0,
                 b"h".to_vec(),
                 crate::rdb_probe::DumpValue::Hash(expected_hash),
             ),
             (
+                0,
                 b"s".to_vec(),
                 crate::rdb_probe::DumpValue::Set(expected_set),
             ),
@@ -1074,10 +1072,12 @@ fn run_g7(name: &str, pre: impl FnOnce(&mut Db), op: impl FnOnce(&mut KvStore)) 
         &dump,
         &[
             (
+                0,
                 b"h".to_vec(),
                 crate::rdb_probe::DumpValue::Hash(expected_hash),
             ),
             (
+                0,
                 b"s".to_vec(),
                 crate::rdb_probe::DumpValue::Set(expected_set),
             ),
@@ -1479,14 +1479,17 @@ mod exactly_once {
                 &dump,
                 &[
                     (
+                        0,
                         b"h0".to_vec(),
                         crate::rdb_probe::DumpValue::Hash(pre_hash0),
                     ),
                     (
+                        0,
                         b"h1".to_vec(),
                         crate::rdb_probe::DumpValue::Hash(pre_hash1),
                     ),
                     (
+                        0,
                         b"s0".to_vec(),
                         crate::rdb_probe::DumpValue::Set(pre_set),
                     ),
