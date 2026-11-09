@@ -3006,7 +3006,7 @@ mod clone_writer_tests {
     }
 
     /// Attach the already-built hash `h` to a fresh `Run`.
-    fn attach_existing_hash(store: &mut KvStore) -> (view::Run, Arc<view::CloneInbox>) {
+    fn attach_existing(store: &mut KvStore) -> (view::Run, Arc<view::CloneInbox>) {
         let run = view::new_run();
         let batches = Arc::new(Mutex::new(Vec::new()));
         store.db(0).expect("db").start_snapshot_run(
@@ -3027,6 +3027,20 @@ mod clone_writer_tests {
         (run, inbox)
     }
 
+    /// Build a set of large members (each >= 64 KiB, so each becomes one
+    /// single-member item) and attach it to a fresh `Run`.
+    fn attach_big_set(store: &mut KvStore, members: &[Vec<u8>]) -> (view::Run, Arc<view::CloneInbox>) {
+        {
+            let db = store.db(0).expect("db");
+            let mut w = db.set_create_for_add(b"s", &members[0], members.len());
+            assert!(w.add(&members[0]));
+            for member in &members[1..] {
+                assert!(w.add(member));
+            }
+        }
+        attach_existing(store)
+    }
+
     /// Build a hashtable hash (fields are 20 KiB so the table crosses 64 KiB and
     /// is indexed) and attach it to a fresh `Run`.
     fn attach_hash(
@@ -3040,7 +3054,7 @@ mod clone_writer_tests {
                 h.set(f, v, -1, false);
             }
         }
-        attach_existing_hash(store)
+        attach_existing(store)
     }
 
     const FIELD: usize = 20 * 1024;
@@ -3215,7 +3229,7 @@ mod clone_writer_tests {
                 h.set(f, v, -1, false);
             }
         }
-        let (run, inbox) = attach_existing_hash(&mut store);
+        let (run, inbox) = attach_existing(&mut store);
         let shared = super::streamed_head_tests::test_shared(false);
         let mut counts = [(0usize, 0usize); 16];
         counts[0] = (1, 0);
@@ -3304,6 +3318,98 @@ mod clone_writer_tests {
         finish(&mut store);
     }
 
+    /// A sink that holds the writer at its SECOND `put` (the first item) so a
+    /// sink abort can land while a sealed inbox is still draining.
+    struct SecondPutSink {
+        started: Option<std::sync::mpsc::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+        puts: usize,
+        discarded: usize,
+    }
+    impl ItemSink for SecondPutSink {
+        fn put(&mut self, _shared: &Shared, _bytes: &[u8]) -> io::Result<()> {
+            self.puts += 1;
+            if self.puts == 2 {
+                let _ = self.started.take().expect("started sender").send(());
+                let _ = self.release.recv();
+            }
+            Ok(())
+        }
+        fn discard(&mut self, items: Vec<view::Item>) {
+            self.discarded += items.len();
+            drop(items);
+        }
+    }
+
+    /// M3: a sink abort that lands while the writer is draining a SEALED inbox
+    /// is caught by the in-loop re-check after `pop_wait`: the current item is
+    /// written, the rest are discarded, and the writer fails "clone aborted"
+    /// instead of writing the whole clone. Guard: the in-loop
+    /// `shared.is_aborted()` check; without it the remaining item is written
+    /// and `write_clone` returns `Ok`.
+    #[test]
+    fn abort_during_sealed_drain_discards_remaining_items() {
+        let mut store = KvStore::new();
+        let (run, inbox) = attach_big_set(
+            &mut store,
+            &[vec![b'a'; 70 * 1024], vec![b'b'; 70 * 1024]],
+        );
+        // Seal the clone with both one-member items still queued.
+        let end = deadline();
+        while view::run_open(run.id()) > 0 {
+            assert!(Instant::now() < end, "the clone never sealed");
+            store.snapshot_pump(Instant::now());
+        }
+        assert!(inbox.is_sealed(), "the inbox is sealed");
+        assert_eq!(inbox.queued(), 2, "two big members are two items");
+        let shared = super::streamed_head_tests::test_shared(false);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_inbox = Arc::clone(&inbox);
+        let writer_shared = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || {
+            let mut sink = SecondPutSink {
+                started: Some(started_tx),
+                release: release_rx,
+                puts: 0,
+                discarded: 0,
+            };
+            let result = write_clone(&mut sink, &writer_shared, 0, b"s", None, &writer_inbox);
+            (result, sink)
+        });
+        let wait = Duration::from_secs(if cfg!(miri) {
+            crate::MIRI_WAIT_SECS
+        } else {
+            10
+        });
+        started_rx
+            .recv_timeout(wait)
+            .expect("the writer reached its second put with an item still queued");
+        assert_eq!(
+            inbox.queued(),
+            1,
+            "one item is still queued behind the one being written"
+        );
+        shared.abort_sink();
+        release_tx.send(()).expect("release the writer");
+        let (result, sink) = join_bound(writer);
+        let err = result.expect_err("the in-loop re-check sees the sink abort");
+        assert!(
+            err.to_string().contains("clone aborted"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            sink.puts, 2,
+            "only the header and the one in-flight item were written"
+        );
+        assert_eq!(sink.discarded, 1, "the remaining queued item was discarded");
+        assert_eq!(inbox.queued(), 0, "the inbox was drained");
+        drop(sink);
+        assert_eq!(run.bytes(), 0, "every charge discharged");
+        assert_eq!(view::open_count(), 0);
+        finish(&mut store);
+    }
+
     /// A compressible 2 MiB field is written raw (length prefix + bytes), never
     /// through the LZF scratch (`§2.6`). Guard: the `> 1 MiB` raw path; routing
     /// it through `rdb_raw_string_dump` LZF-compresses it and the raw tail is
@@ -3355,7 +3461,7 @@ mod clone_writer_tests {
                 h.set(f, v, -1, false);
             }
         }
-        let (run, inbox) = attach_existing_hash(&mut store);
+        let (run, inbox) = attach_existing(&mut store);
         let shared = super::streamed_head_tests::test_shared(false);
         let writer = spawn_writer(Arc::clone(&inbox), Arc::clone(&shared));
         let end = deadline();
@@ -3391,7 +3497,7 @@ mod clone_writer_tests {
                 h.set(f, v, -1, false);
             }
         }
-        let (run, inbox) = attach_existing_hash(&mut store);
+        let (run, inbox) = attach_existing(&mut store);
         let shared = super::streamed_head_tests::test_shared(false);
         let writer = spawn_writer(Arc::clone(&inbox), Arc::clone(&shared));
         // Abort while the writer is inside `write_clone` (parked or draining).
@@ -3706,7 +3812,7 @@ mod clone_writer_tests {
                 h.set(f, v, -1, false);
             }
         }
-        let (run, inbox) = attach_existing_hash(&mut store);
+        let (run, inbox) = attach_existing(&mut store);
         let shared = super::streamed_head_tests::test_shared(false);
         let writer = spawn_writer(Arc::clone(&inbox), Arc::clone(&shared));
         // Adopt the attached table on the executor.
