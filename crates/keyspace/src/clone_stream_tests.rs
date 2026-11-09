@@ -113,6 +113,20 @@ fn make_listpack_hash(db: &mut Db, key: &[u8]) {
     h.set(b"b", b"2", -1, false);
 }
 
+/// A small intset-encoded set (integer members only, few of them).
+fn make_intset(db: &mut Db, key: &[u8]) {
+    let mut w = db.set_create_for_add(key, b"1", 3);
+    assert!(w.add(b"2"));
+    assert!(w.add(b"3"));
+}
+
+/// A small listpack-encoded set (a non-integer member forces listpack).
+fn make_listpack_set(db: &mut Db, key: &[u8]) {
+    let mut w = db.set_create_for_add(key, b"alpha", 3);
+    assert!(w.add(b"beta"));
+    assert!(w.add(b"gamma"));
+}
+
 fn make_set(db: &mut Db, key: &[u8], members: usize, big: bool) {
     let first = if big {
         vec![b's'; 70 * 1024]
@@ -674,27 +688,39 @@ fn abort_snapshot_tail_still_aborts_clones() {
 // ---------------------------------------------------------------------------
 
 /// The server hands every Db a `DbSink` sharing one writer. This test double
-/// does the same: one `StreamSink` behind an `Rc<RefCell<..>>`, one forwarding
-/// box per Db.
-struct SharedForwardSink(Rc<RefCell<Box<dyn SnapshotSink>>>);
+/// mirrors that shape: one `StreamSink` behind an `Rc<RefCell<..>>`, one
+/// forwarding box per Db, and `finish(true)` is a no-op — only a failure sets
+/// `cancelled`; the shared sink is finished ONCE after the last Db.
+struct SharedForwardSink {
+    shared: Rc<RefCell<Box<dyn SnapshotSink>>>,
+    cancelled: Rc<std::cell::Cell<bool>>,
+}
+impl SharedForwardSink {
+    fn new(
+        shared: Rc<RefCell<Box<dyn SnapshotSink>>>,
+        cancelled: Rc<std::cell::Cell<bool>>,
+    ) -> Self {
+        Self { shared, cancelled }
+    }
+}
 impl SnapshotSink for SharedForwardSink {
     fn record(&mut self, record: Record) {
-        self.0.borrow_mut().record(record);
+        self.shared.borrow_mut().record(record);
     }
     fn supports_clones(&self) -> bool {
-        self.0.borrow().supports_clones()
+        self.shared.borrow().supports_clones()
     }
     fn record_clones(&mut self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
-        self.0.borrow_mut().record_clones(batch)
+        self.shared.borrow_mut().record_clones(batch)
     }
     fn record_streamed(
         &mut self,
         record: Box<dyn crate::StreamedRecord>,
     ) -> snapshot_stream::StreamedStatus {
-        self.0.borrow_mut().record_streamed(record)
+        self.shared.borrow_mut().record_streamed(record)
     }
     fn blob_format(&self) -> BlobFormat {
-        self.0.borrow().blob_format()
+        self.shared.borrow().blob_format()
     }
     fn record_encoded(
         &mut self,
@@ -704,15 +730,15 @@ impl SnapshotSink for SharedForwardSink {
         encoded: Vec<u8>,
         slot: Option<snapshot_stream::OverCapSlot>,
     ) {
-        self.0
+        self.shared
             .borrow_mut()
             .record_encoded(db, key, expire, encoded, slot);
     }
     fn hard_cap(&self) -> usize {
-        self.0.borrow().hard_cap()
+        self.shared.borrow().hard_cap()
     }
     fn try_acquire_slot(&self) -> snapshot_stream::Acquire {
-        self.0.borrow().try_acquire_slot()
+        self.shared.borrow().try_acquire_slot()
     }
     fn record_raw(
         &mut self,
@@ -721,47 +747,44 @@ impl SnapshotSink for SharedForwardSink {
         value: ValueRef<'_>,
         expire: Option<i64>,
     ) -> snapshot_stream::SinkRecord {
-        self.0.borrow_mut().record_raw(db, key, value, expire)
+        self.shared.borrow_mut().record_raw(db, key, value, expire)
     }
     fn backpressured(&self) -> bool {
-        self.0.borrow().backpressured()
+        self.shared.borrow().backpressured()
     }
     fn hard_blocked(&self) -> bool {
-        self.0.borrow().hard_blocked()
+        self.shared.borrow().hard_blocked()
     }
     fn wait_not_hard_blocked(&self) -> bool {
-        self.0.borrow().wait_not_hard_blocked()
+        self.shared.borrow().wait_not_hard_blocked()
     }
     fn abort_sink(&self) {
-        self.0.borrow().abort_sink();
+        self.shared.borrow().abort_sink();
     }
     fn aborted(&self) -> bool {
-        self.0.borrow().aborted()
+        self.shared.borrow().aborted()
     }
     fn hard_wait_handle(&self) -> Option<snapshot_stream::HardWaitHandle> {
-        self.0.borrow().hard_wait_handle()
+        self.shared.borrow().hard_wait_handle()
     }
     fn reader_backpressured(&self) -> bool {
-        self.0.borrow().reader_backpressured()
+        self.shared.borrow().reader_backpressured()
     }
     fn failed(&self) -> bool {
-        self.0.borrow().failed()
+        self.cancelled.get() || self.shared.borrow().failed()
     }
     #[cfg(any(test, feature = "test-hooks"))]
     fn set_clone_head(&self, head: usize) {
-        self.0.borrow().set_clone_head(head);
+        self.shared.borrow().set_clone_head(head);
     }
     fn finish(&mut self, success: bool) {
-        self.0.borrow_mut().finish(success);
+        // Mirror the server's `DbSink::finish`: a success is a no-op (the
+        // shared sink is finished once after the last Db); only a failure
+        // cancels this Db.
+        if !success {
+            self.cancelled.set(true);
+        }
     }
-}
-
-fn counts_for_dbs(dbs: &[u32]) -> [(usize, usize); 16] {
-    let mut counts = [(0, 0); 16];
-    for &db in dbs {
-        counts[db as usize] = (2, 0);
-    }
-    counts
 }
 
 /// H1: the server starts ONE run and attaches once per Db in `dbs` order. The
@@ -783,6 +806,17 @@ fn attach_across_dbs_in_one_run() {
         make_hash(store.db(db).expect("db"), b"h", 4, true);
         make_set(store.db(db).expect("db"), b"s", 4, true);
     }
+    // Non-attached small keys in the later Dbs: a hash listpack, an intset, a
+    // listpack set and a string. Their whole-value traversal records only land
+    // after the later Db's SELECTDB, so the shared sink must stay open past
+    // Db 0 (the server `DbSink::finish(true)` no-op shape).
+    for db in [1u32, 2] {
+        let d = store.db(db).expect("db");
+        make_listpack_hash(d, b"lph");
+        make_intset(d, b"is");
+        make_listpack_set(d, b"lps");
+        d.set(b"str", b"small", None);
+    }
     // Capture the pre-images before attach.
     let mut pre: Vec<(u32, Vec<u8>, crate::rdb_probe::DumpValue)> = Vec::new();
     for &db in &dbs {
@@ -802,13 +836,45 @@ fn attach_across_dbs_in_one_run() {
             pre.push((db, key.to_vec(), value));
         }
     }
-    let (sink, handle) = writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for_dbs(&dbs), None)
-        .expect("rdb writer");
+    for db in [1u32, 2] {
+        let d = store.db(db).expect("db");
+        pre.push((
+            db,
+            b"lph".to_vec(),
+            crate::rdb_probe::DumpValue::Hash(crate::rdb_probe::expected_hash(d, b"lph")),
+        ));
+        pre.push((
+            db,
+            b"is".to_vec(),
+            crate::rdb_probe::DumpValue::Set(crate::rdb_probe::expected_set(d, b"is")),
+        ));
+        pre.push((
+            db,
+            b"lps".to_vec(),
+            crate::rdb_probe::DumpValue::Set(crate::rdb_probe::expected_set(d, b"lps")),
+        ));
+        pre.push((
+            db,
+            b"str".to_vec(),
+            crate::rdb_probe::DumpValue::String(b"small".to_vec()),
+        ));
+    }
+    let mut counts = [(0usize, 0usize); 16];
+    for &db in &dbs {
+        let d = store.db(db).expect("db");
+        counts[db as usize] = (d.len(), d.expire_count());
+    }
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts, None).expect("rdb writer");
     let sink = Rc::new(RefCell::new(sink));
+    let cancelled = Rc::new(std::cell::Cell::new(false));
     let run = view::new_run();
     for &db in &dbs {
         store.db(db).expect("db").start_snapshot_run(
-            Box::new(SharedForwardSink(Rc::clone(&sink))),
+            Box::new(SharedForwardSink::new(
+                Rc::clone(&sink),
+                Rc::clone(&cancelled),
+            )),
             DEFAULT_CLONE_MAX_BYTES,
             &run,
         );
@@ -835,13 +901,21 @@ fn attach_across_dbs_in_one_run() {
             store.snapshot_pump(Instant::now() + Duration::from_millis(20));
         }
     }
+    assert!(
+        !cancelled.get(),
+        "no Db cancelled the save (finish(true) is a no-op)"
+    );
+    // The server finishes the SHARED sink once, after the last Db.
+    sink.borrow_mut().finish(true);
     handle.wait().expect("dump commits");
     drop(finished);
     drop(sink);
     let dump = std::fs::read(&path).expect("dump");
-    let (by_key, db_order) =
+    let (_, db_order) =
         crate::rdb_probe::records_by_key(&dump).expect("parse the multi-Db dump");
-    // Value records appear grouped by Db in attach order.
+    // The clone placeholders span the Dbs in attach order (invariant #3). The
+    // later Dbs' traversal records follow them, so the full group sequence is
+    // not simply `dbs`; the first `dbs.len()` groups still are.
     let mut groups = Vec::new();
     for db in db_order {
         if groups.last() != Some(&db) {
@@ -849,31 +923,17 @@ fn attach_across_dbs_in_one_run() {
         }
     }
     assert_eq!(
-        groups,
-        dbs.to_vec(),
-        "value records span Dbs in attach order"
+        &groups[..dbs.len()],
+        &dbs[..],
+        "clone placeholders span Dbs in attach order"
     );
-    assert_eq!(
-        by_key.len(),
-        pre.len(),
-        "no record for a key outside the pre-image"
-    );
-    for (db, key, want) in pre {
-        let recs = by_key
-            .get(&(db, key.clone()))
-            .expect("pre-image (db, key) in dump");
-        assert_eq!(recs.len(), 1, "key {key:?} appears exactly once in its Db");
-        assert_eq!(recs[0].db, db, "key {key:?} under its Db");
-        match (&recs[0].value, &want) {
-            (crate::rdb_probe::DumpValue::Hash(got), crate::rdb_probe::DumpValue::Hash(want)) => {
-                assert_eq!(got, want, "hash {key:?} pre-image")
-            }
-            (crate::rdb_probe::DumpValue::Set(got), crate::rdb_probe::DumpValue::Set(want)) => {
-                assert_eq!(got, want, "set {key:?} pre-image")
-            }
-            _ => panic!("key {key:?} changed type"),
-        }
+    for &db in &dbs {
+        assert!(groups.contains(&db), "Db {db} has value records");
     }
+    // Every pre-image `(db, key)` exactly once, no other record, equal content
+    // (the db-aware exactly-once check exercises the later-Db SELECTDB and
+    // traversal records, including the small encodings).
+    assert_dump_preimage(&dump, &pre);
     assert_eq!(run.bytes(), 0, "every charge discharged");
     assert_eq!(run.pin(), 0);
     assert_eq!(view::open_count(), 0, "no clone left open");
