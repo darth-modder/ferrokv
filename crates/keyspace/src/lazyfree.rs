@@ -454,9 +454,8 @@ pub fn install_view_bio_hooks() -> Result<(), view::BioHooksConflict> {
     let result = *INSTALL.get_or_init(|| {
         // SAFETY: the two submit functions push the exclusively owned payload
         // into the process-global bio queue; the worker is their sole freer.
-        let result = unsafe {
-            view::set_bio_free_hooks(Some(submit_entries_free), Some(submit_table_free))
-        };
+        let result =
+            unsafe { view::set_bio_free_hooks(Some(submit_entries_free), Some(submit_table_free)) };
         // SAFETY: `submit_clone_items` takes exclusive ownership of the items
         // and hands them to the worker (or frees them inline after shutdown).
         // The first install wins; a foreign hook set is reported by `result`.

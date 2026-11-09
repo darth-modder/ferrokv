@@ -678,8 +678,11 @@ impl Server {
                 .store
                 .db(index)
                 .is_some_and(|database| database.snapshot_present()),
-            None => (0..DB_COUNT as u32)
-                .any(|index| self.store.db(index).is_some_and(|database| database.snapshot_present())),
+            None => (0..DB_COUNT as u32).any(|index| {
+                self.store
+                    .db(index)
+                    .is_some_and(|database| database.snapshot_present())
+            }),
         };
         if !affected && keyspace::view::open_count() == 0 {
             return;
@@ -1490,11 +1493,12 @@ mod clone_server_tests {
     fn tick_until_tail(server: &mut Server) {
         let end = Instant::now() + Duration::from_secs(60);
         loop {
-            assert!(
-                Instant::now() < end,
-                "BGSAVE never reached the clone tail"
-            );
-            if server.snapshot.as_ref().is_none_or(|run| run.traversal_done) {
+            assert!(Instant::now() < end, "BGSAVE never reached the clone tail");
+            if server
+                .snapshot
+                .as_ref()
+                .is_none_or(|run| run.traversal_done)
+            {
                 break;
             }
             server.snapshot_tick(false);
@@ -1604,7 +1608,9 @@ mod clone_server_tests {
         keyspace::view::abort_run(run.id());
         shared.borrow_mut().finish(false);
         drop(db);
-        handle.wait().expect_err("the aborted writer reports the abort");
+        handle
+            .wait()
+            .expect_err("the aborted writer reports the abort");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1633,11 +1639,7 @@ mod clone_server_tests {
         let run = keyspace::view::new_run();
         {
             let db = server.store.db(0).expect("db");
-            db.start_snapshot_run(
-                Box::new(CloneSink),
-                keyspace::DEFAULT_CLONE_MAX_BYTES,
-                &run,
-            );
+            db.start_snapshot_run(Box::new(CloneSink), keyspace::DEFAULT_CLONE_MAX_BYTES, &run);
             finish_db_traversal(db);
         }
         assert_eq!(
@@ -1647,7 +1649,9 @@ mod clone_server_tests {
         );
         crate::commands::take_notice_log();
         server.clone_attach = true;
-        server.start_bgsave().expect("BGSAVE starts without attaching");
+        server
+            .start_bgsave()
+            .expect("BGSAVE starts without attaching");
         let log = crate::commands::take_notice_log();
         assert!(
             log.iter().any(|line| line.contains("clone attach refused")),
@@ -1689,11 +1693,7 @@ mod clone_server_tests {
         let run = keyspace::view::new_run();
         {
             let db = server.store.db(0).expect("db");
-            db.start_snapshot_run(
-                Box::new(CloneSink),
-                keyspace::DEFAULT_CLONE_MAX_BYTES,
-                &run,
-            );
+            db.start_snapshot_run(Box::new(CloneSink), keyspace::DEFAULT_CLONE_MAX_BYTES, &run);
             // Queue items but leave the clone open (one zero-budget step).
             let end = Instant::now() + Duration::from_secs(60);
             while keyspace::view::run_open(run.id()) == 0 {
@@ -1708,8 +1708,9 @@ mod clone_server_tests {
             "a clone is open at shutdown"
         );
         assert!(run.bytes() > 0, "the clone has queued charged items");
-        let shared = Rc::new(RefCell::new(Box::new(keyspace::VecSink(Vec::new()))
-            as Box<dyn SnapshotSink>));
+        let shared = Rc::new(RefCell::new(
+            Box::new(keyspace::VecSink(Vec::new())) as Box<dyn SnapshotSink>
+        ));
         server.snapshot = Some(SnapshotRun {
             sink: shared,
             cancelled: Rc::new(Cell::new(false)),
@@ -1922,24 +1923,14 @@ mod clone_server_tests {
                     );
                 } else {
                     assert!(
-                        server
-                            .store
-                            .db(0)
-                            .expect("db")
-                            .snapshot_present(),
+                        server.store.db(0).expect("db").snapshot_present(),
                         "{command}: the traversal has an unfinished Db"
                     );
                 }
                 let reply = match command {
-                    "FLUSHALL" => {
-                        server.flush(0, "flushall", &args(&[b"FLUSHALL", b"ASYNC"]))
-                    }
-                    "FLUSHDB-SYNC" => {
-                        server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"SYNC"]))
-                    }
-                    "FLUSHDB-ASYNC" => {
-                        server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"ASYNC"]))
-                    }
+                    "FLUSHALL" => server.flush(0, "flushall", &args(&[b"FLUSHALL", b"ASYNC"])),
+                    "FLUSHDB-SYNC" => server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"SYNC"])),
+                    "FLUSHDB-ASYNC" => server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"ASYNC"])),
                     "SWAPDB" => {
                         let mut c = client();
                         run(&mut server, &mut c, &[b"SWAPDB", b"0", b"1"])
@@ -1960,10 +1951,7 @@ mod clone_server_tests {
                 // not reset or subtract them when the run ends.
                 let dirty_after_command = server.rdb_changes_since_last_save;
                 tick_to_end(&mut server);
-                assert!(
-                    server.rdb_last_bgsave_ok,
-                    "{command}: status unchanged"
-                );
+                assert!(server.rdb_last_bgsave_ok, "{command}: status unchanged");
                 assert_eq!(
                     server.rdb_last_save_time, 12345,
                     "{command}: lastsave unchanged"
@@ -2005,11 +1993,7 @@ mod clone_server_tests {
             big_hash(&mut server, 0, b"h");
             start_attached(&mut server, &dir);
             assert!(
-                server
-                    .store
-                    .db(0)
-                    .expect("db")
-                    .snapshot_present(),
+                server.store.db(0).expect("db").snapshot_present(),
                 "{command}: a run is in the traversal phase"
             );
             crate::commands::take_notice_log();
@@ -2025,7 +2009,8 @@ mod clone_server_tests {
             assert_eq!(reply, b"+OK\r\n".to_vec());
             let log = crate::commands::take_notice_log();
             assert!(
-                log.iter().any(|line| line.contains(cause) && line.contains(index)),
+                log.iter()
+                    .any(|line| line.contains(cause) && line.contains(index)),
                 "{command}: notice line has the cause and db: {log:?}"
             );
             tick_to_end(&mut server);
@@ -2261,7 +2246,9 @@ mod clone_server_tests {
             "clone records carry RDB hash/set types"
         );
         assert!(
-            records[..7].iter().all(|(_, key, _)| !key.starts_with(b"small")),
+            records[..7]
+                .iter()
+                .all(|(_, key, _)| !key.starts_with(b"small")),
             "no traversal record precedes the clones"
         );
         assert_eq!(
