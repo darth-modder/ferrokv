@@ -1629,6 +1629,51 @@ mod clone_server_tests {
         large_hash(db, key, 1200, 512, None);
     }
 
+    /// A clone-capable sink that refuses its batch must fail the save (and the
+    /// attach guard must unmark everything). Guard: the tick's cancel/fail end
+    /// block; without it the aborted run never becomes traversal-done and the
+    /// test times out.
+    #[test]
+    fn clone_sink_refusal_fails_the_save() {
+        let _serial = serial();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut server = Server::new();
+            let dir = fresh_dir("refuse-save");
+            big_hash(&mut server, 0, b"h");
+            keyspace::snapshot_stream::set_clone_record_refusal(true);
+            server.clone_attach = true;
+            server.snapshot_dir = dir.clone();
+            server.start_bgsave().expect("the reply is still started");
+            keyspace::snapshot_stream::set_clone_record_refusal(false);
+            assert!(
+                server
+                    .snapshot
+                    .as_ref()
+                    .expect("run")
+                    .sink
+                    .borrow()
+                    .aborted(),
+                "the refusal aborted the shared sink"
+            );
+            assert_eq!(
+                keyspace::view::open_count(),
+                0,
+                "the attach guard unmarked every table"
+            );
+            tick_to_end(&mut server);
+            assert!(
+                !server.rdb_last_bgsave_ok,
+                "a refused attach fails the save"
+            );
+            assert_eq!(clone_counters(&mut server), (0, 0, 0));
+            std::fs::remove_dir_all(&dir).ok();
+        }));
+        keyspace::snapshot_stream::set_clone_record_refusal(false);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Release-mode run-start check (Opus item 3 / L2)
     // ---------------------------------------------------------------------

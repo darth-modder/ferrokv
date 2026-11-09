@@ -1162,6 +1162,10 @@ impl SnapshotSink for StreamSink {
         self.shared.head_inbox.store(head, Ordering::Relaxed);
     }
     fn record_clones(&mut self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if REFUSE_CLONES.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(batch);
+        }
         if !self.supports_clones() || self.completed || self.failed() || self.shared.is_aborted() {
             return Err(batch);
         }
@@ -2427,6 +2431,17 @@ static CLONE_ITEM_COUNT_LIE: std::sync::atomic::AtomicUsize =
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn set_clone_item_count_lie(n: usize) {
     CLONE_ITEM_COUNT_LIE.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Test-only: make the next `StreamSink::record_clones` refuse its batch.
+#[cfg(any(test, feature = "test-hooks"))]
+static REFUSE_CLONES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test-only: refuse clone batches (a clone-capable sink that says no). The
+/// caller's attach guard aborts and the save must fail.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_clone_record_refusal(on: bool) {
+    REFUSE_CLONES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The item count the encoder *claims* for `item`. Under test hooks an env

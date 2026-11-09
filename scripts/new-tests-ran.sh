@@ -308,6 +308,7 @@ tests=(
   # ADR-0010 (c) 2a-iii: server wiring, kill semantics, tick pump
   abort_run_sends_queued_clone_items_to_bio
   db_sink_forwards_clone_sink_methods
+  clone_sink_refusal_fails_the_save
   leaked_foreign_clone_is_logged_and_aborted
   shutdown_aborts_clones_before_bio_shutdown
   flush_async_in_clone_tail
