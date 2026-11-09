@@ -249,6 +249,7 @@ after-open()==0	1	crates/server/src/aof/mod.rs	shutdown	let _ = thread.join();	b
 executor-pumps	1	crates/server/src/commands.rs	debug	std::thread::sleep(Duration::from_secs_f64(seconds));	DEBUG SLEEP §2.5(b); 2b steps it (1a: no runs exist)
 not-executor	1	crates/server/src/commands.rs	run_bgsave_to_end	std::thread::yield_now();	test helper
 not-executor	1	crates/server/src/main.rs	bgsave_slice_deadline_binds_not_a_bucket_cap	std::thread::sleep(std::time::Duration::from_millis(1));	cfg(test) driver helper
+not-executor	1	crates/server/src/main.rs	bgsave_storm_over_sets_keeps_prewrite_digest	std::thread::yield_now();	cfg(test) driver helper (H1 storm completion)
 not-executor	1	crates/server/src/main.rs	bgsave_thread_keeps_prewrite_string_in_rdb	std::thread::yield_now();	cfg(test) driver helper
 not-executor	1	crates/server/src/main.rs	bgsave_writes_one_rdb_with_multiple_databases	std::thread::sleep(std::time::Duration::from_millis(1));	cfg(test) driver helper
 not-executor	1	crates/server/src/main.rs	finish_bgsave	std::thread::yield_now();	cfg(test) driver helper

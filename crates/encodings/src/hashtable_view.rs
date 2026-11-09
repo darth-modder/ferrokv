@@ -4366,7 +4366,6 @@ mod tests {
             let ht = hashtable_create(ty);
             let mut tm = TableMut::__mint(ht);
             h_set(&mut tm, b"f", b"v", EXPIRY_NONE);
-            drop(tm);
             let _inbox = attach_ht(ht, false);
             assert_eq!(open_count(), 1);
             AFTER.with(|a| {

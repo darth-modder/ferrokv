@@ -96,16 +96,16 @@
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(600_000 + i)));
 3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(i)));
 21	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(v)));
-3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht1, mk(v)));
-2	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(100 + v)));
+4	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht1, mk(v)));
+3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(100 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(1000 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(v)));
 1	crates/encodings/src/hashtable_view.rs	let _c = ChainMut::raw(ht, table, head, root, 0);
-46	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
-2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht1);
+48	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
+3	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht1);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht2);
 1	crates/encodings/src/hashtable_view.rs	let r = super::super::hashtable_defrag_tables(ht, mover);
-7	crates/encodings/src/hashtable_view.rs	let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
+8	crates/encodings/src/hashtable_view.rs	let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
 1	crates/encodings/src/hashtable_view.rs	tm: TableMut::__mint(ht2),
 1	crates/encodings/tests/ui/gated_seam.rs	// ERROR: no such function downstream — the `__from_raw` gate holds.
 1	crates/encodings/tests/ui/gated_seam.rs	// ERROR: no such function downstream — the `__mint_unchecked` gate holds.
