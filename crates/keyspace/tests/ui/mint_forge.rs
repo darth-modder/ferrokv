@@ -8,7 +8,8 @@
 // - `TableMut::mint`: direct call, alias call (`TM::mint`), `<Type>::` call,
 //   and all three as *values* (`let f = TM::mint; f(...)`);
 // - `hashtable_add` / `hashtable_add_or_find`: call and as-value;
-// - `chain_mut`: call (via the minted handle above) and as-value.
+// - `chain_mut`: call (via the minted handle above) and as-value;
+// - `Db::start_snapshot_run` (2a-ii M1/L11): as-value, plain and UFCS.
 // The gated raw mints live in `gated_seam_forge.rs` (same script): they do
 // not resolve in this build, and resolution failures suppress clippy's lint
 // pass, so they must be a separate file from the disallowed-denial cases.
@@ -71,4 +72,17 @@ fn forge_add_or_find_fnptr(ht: *mut encodings::hashtable::Hashtable, e: *mut c_v
 fn forge_chain_mut_fnptr(tm: &mut encodings::hashtable::TableMut<'_>) {
     let f = encodings::hashtable::chain_mut;
     let _cm = unsafe { f(tm, 0, 0) };
+}
+
+fn forge_start_snapshot_run_value() {
+    // As-value spelling of the keyspace attach ban: the path still resolves
+    // to the banned callee even when it is not called here.
+    let f = keyspace::Db::start_snapshot_run;
+    let _ = f;
+}
+
+fn forge_start_snapshot_run_ufcs_value() {
+    // UFCS path as a value: same callee, same denial.
+    let f = <keyspace::Db>::start_snapshot_run;
+    let _ = f;
 }

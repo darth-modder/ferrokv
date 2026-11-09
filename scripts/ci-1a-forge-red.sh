@@ -91,7 +91,8 @@ for enc in $(ls -t "$deps"/libencodings-*.rlib 2>/dev/null); do
         "encodings::hashtable::TableMut::mint" \
         "encodings::hashtable::chain_mut" \
         "encodings::hashtable::hashtable_add" \
-        "encodings::hashtable::hashtable_add_or_find"; then
+        "encodings::hashtable::hashtable_add_or_find" \
+        "keyspace::Db::start_snapshot_run"; then
         exit 1
     fi
     echo "ci-1a-forge-red: ok run A (production bans denied in all spellings)"
