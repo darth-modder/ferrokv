@@ -1,0 +1,635 @@
+//! ADR-0010 (c) step 2a-ii: keyspace-level attach, the clone write/charge
+//! protocol, C1 site coverage, G7, and the exactly-once proptest.
+//!
+//! Tests drive `Db::start_snapshot_run` with a real `StreamSink` writer and
+//! `KvStore::snapshot_pump`; the clone items stream through `write_clone`.
+#![allow(clippy::disallowed_methods)] // FUNNEL TEST: direct attach in the marked-skip case.
+
+use super::*;
+use crate::hash::ExpireFlag;
+use crate::lazyfree;
+use crate::snapshot_stream::{self, StreamHandle, writer_rdb_with_cap};
+use alloc_acct::{Category, category_bytes};
+use encodings::hashtable::Hashtable;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+fn deadline() -> Instant {
+    let secs = if cfg!(miri) {
+        crate::MIRI_WAIT_SECS
+    } else {
+        120
+    };
+    Instant::now() + Duration::from_secs(secs)
+}
+
+fn artifact(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../artifacts/adr-0010/c/step2a-ii/scratch/test-files");
+    std::fs::create_dir_all(&dir).expect("create test artifact directory");
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!(
+        "{name}-{}-{n}-{:016x}.rdb",
+        std::process::id(),
+        crate::test_seed_unique()
+    ))
+}
+
+fn counts_for(n: usize) -> [(usize, usize); 16] {
+    let mut counts = [(0, 0); 16];
+    counts[0] = (n, 0);
+    counts
+}
+
+fn make_hash(db: &mut Db, key: &[u8], fields: usize, big: bool) {
+    let mut h = db.hash_create(key);
+    for i in 0..fields {
+        let value = if big && i == 0 {
+            vec![b'v'; 70 * 1024]
+        } else {
+            format!("value-{i}").into_bytes()
+        };
+        h.set(format!("f{i}").as_bytes(), &value, -1, false);
+    }
+}
+
+/// A hashtable hash below the attach threshold (a 1 KiB value forces the
+/// hashtable encoding while the total stays under 64 KiB).
+fn make_small_hashtable_hash(db: &mut Db, key: &[u8]) {
+    let mut h = db.hash_create(key);
+    h.set(b"small", &vec![b'v'; 1024], -1, false);
+}
+
+fn make_listpack_hash(db: &mut Db, key: &[u8]) {
+    let mut h = db.hash_create(key);
+    h.set(b"a", b"1", -1, false);
+    h.set(b"b", b"2", -1, false);
+}
+
+fn make_set(db: &mut Db, key: &[u8], members: usize, big: bool) {
+    let first = if big {
+        vec![b's'; 70 * 1024]
+    } else {
+        b"m0".to_vec()
+    };
+    let mut w = db.set_create_for_add(key, &first, members);
+    for i in 1..members {
+        let m = if big && i == 1 {
+            vec![b't'; 70 * 1024]
+        } else {
+            format!("m{i}").into_bytes()
+        };
+        w.add(&m);
+    }
+}
+
+fn finish_with_writer(db: &mut Db) {
+    let end = deadline();
+    loop {
+        if db.finish_snapshot().is_some() {
+            return;
+        }
+        assert!(Instant::now() < end, "finish_snapshot never completed");
+        std::thread::yield_now();
+    }
+}
+
+fn expect_record(dump: &[u8], record: &[u8]) {
+    assert!(
+        dump.windows(record.len()).any(|w| w == record),
+        "the dump is missing an expected pre-image record"
+    );
+}
+
+fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    haystack
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
+}
+
+/// A sink wrapper that forwards to a real `StreamSink` and separately retains
+/// the attached inboxes. Retaining them makes "discard must take the items"
+/// observable: dropping only the chunk's `Arc` would leave the items owned by
+/// this wrapper (ADR §2.6 `discard_queued`).
+struct ForwardSink {
+    inner: Box<dyn SnapshotSink>,
+    kept: Arc<std::sync::Mutex<Vec<Arc<view::CloneInbox>>>>,
+}
+
+impl SnapshotSink for ForwardSink {
+    fn record(&mut self, record: Record) {
+        self.inner.record(record);
+    }
+    fn supports_clones(&self) -> bool {
+        self.inner.supports_clones()
+    }
+    fn record_clones(&mut self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
+        // Retain the inboxes before forwarding: the inner sink moves its copies
+        // into `Chunk::Clone`s, so this wrapper stays a second owner.
+        self.kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(batch.iter().map(|r| Arc::clone(&r.inbox)));
+        self.inner.record_clones(batch)
+    }
+    fn blob_format(&self) -> BlobFormat {
+        self.inner.blob_format()
+    }
+    fn record_encoded(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        expire: Option<i64>,
+        encoded: Vec<u8>,
+        slot: Option<snapshot_stream::OverCapSlot>,
+    ) {
+        self.inner.record_encoded(db, key, expire, encoded, slot);
+    }
+    fn record_streamed(
+        &mut self,
+        record: Box<dyn StreamedRecord>,
+    ) -> snapshot_stream::StreamedStatus {
+        self.inner.record_streamed(record)
+    }
+    fn hard_cap(&self) -> usize {
+        self.inner.hard_cap()
+    }
+    fn try_acquire_slot(&self) -> snapshot_stream::Acquire {
+        self.inner.try_acquire_slot()
+    }
+    fn record_raw(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        value: ValueRef<'_>,
+        expire: Option<i64>,
+    ) -> snapshot_stream::SinkRecord {
+        self.inner.record_raw(db, key, value, expire)
+    }
+    fn backpressured(&self) -> bool {
+        self.inner.backpressured()
+    }
+    fn hard_blocked(&self) -> bool {
+        self.inner.hard_blocked()
+    }
+    fn wait_not_hard_blocked(&self) -> bool {
+        self.inner.wait_not_hard_blocked()
+    }
+    fn abort_sink(&self) {
+        self.inner.abort_sink();
+    }
+    fn aborted(&self) -> bool {
+        self.inner.aborted()
+    }
+    fn hard_wait_handle(&self) -> Option<snapshot_stream::HardWaitHandle> {
+        self.inner.hard_wait_handle()
+    }
+    fn reader_backpressured(&self) -> bool {
+        self.inner.reader_backpressured()
+    }
+    fn failed(&self) -> bool {
+        self.inner.failed()
+    }
+    fn finish(&mut self, success: bool) {
+        self.inner.finish(success);
+    }
+}
+
+/// A `Send` wrapper for a raw table pointer handed to another thread once, for
+/// the cross-thread "already marked" attach case. The channel orders every
+/// access, so the pointer is never used by two threads at once.
+struct SendPtr(*mut Hashtable);
+// SAFETY: see the type comment; the pointer is not `Sync`, and this test moves
+// it to exactly one other thread.
+unsafe impl Send for SendPtr {}
+impl SendPtr {
+    fn into_ptr(self) -> *mut Hashtable {
+        self.0
+    }
+}
+
+/// A sink whose `record_clones` always refuses, to prove the attach guard
+/// unmarks every table it attached and leaves `open_count() == 0`.
+struct RefuseSink;
+impl SnapshotSink for RefuseSink {
+    fn record(&mut self, _record: Record) {}
+    fn supports_clones(&self) -> bool {
+        true
+    }
+    fn record_clones(&mut self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
+        Err(batch)
+    }
+}
+
+/// A sink that captures the clone batch and writes nothing.
+struct CaptureSink {
+    batches: Arc<std::sync::Mutex<Vec<Vec<CloneRecord>>>>,
+}
+impl SnapshotSink for CaptureSink {
+    fn record(&mut self, _record: Record) {}
+    fn supports_clones(&self) -> bool {
+        true
+    }
+    fn record_clones(&mut self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
+        self.batches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(batch);
+        Ok(())
+    }
+}
+
+/// The attach guard: a sink refusal aborts the run and unmarks every table
+/// attached so far. Guard: `AttachGuard`'s `Drop`/refusal abort; without it
+/// `open_count()` stays 1 and the table stays marked.
+#[test]
+fn attach_guard_on_sink_refusal() {
+    let mut db = Db::new();
+    make_hash(&mut db, b"h", 4, true);
+    assert!(db.large.contains(b"h".as_slice()), "the key is indexed");
+    let entry = db.keys.get(b"h").expect("hash");
+    let ht = entry.value_ptr().as_ptr() as *const Hashtable;
+    let run = view::new_run();
+    db.start_snapshot_run(
+        Box::new(RefuseSink),
+        DEFAULT_CLONE_MAX_BYTES,
+        &run,
+    );
+    assert_eq!(view::open_count(), 0, "the guard aborts the run");
+    assert_eq!(view::run_open(run.id()), 0);
+    // SAFETY: the table is live and owned by `db`.
+    assert!(
+        !unsafe { view::hashtable_is_marked(ht) },
+        "the refused table is unmarked"
+    );
+    assert_eq!(run.bytes(), 0, "no clone charge survives the refusal");
+    let _ = db.abort_snapshot();
+}
+
+/// Attach re-validates every index entry and SKIPS, never asserts, a stale one:
+/// shrunk below the threshold, listpack-encoded, deleted, and one that another
+/// thread's registry already marked (the MOVEd-in shape). Only the real large
+/// hashtable is attached.
+#[test]
+fn attach_skips_stale_index_keys() {
+    // The cross-thread attach hits `attach_in`'s production debug assertion
+    // that the process-global bio hooks are installed; install them first.
+    let _ = lazyfree::install_view_bio_hooks().expect("install view bio hooks");
+    let mut db = Db::new();
+    make_hash(&mut db, b"real", 4, true);
+    make_small_hashtable_hash(&mut db, b"small");
+    make_listpack_hash(&mut db, b"lp");
+    db.large.insert(b"small".to_vec().into_boxed_slice());
+    db.large.insert(b"lp".to_vec().into_boxed_slice());
+    db.large.insert(b"gone".to_vec().into_boxed_slice());
+
+    // A table another thread has marked: it is indexed here but must be
+    // skipped (the destination Db did not attach it).
+    make_hash(&mut db, b"marked", 4, true);
+    let marked_ptr = db
+        .keys
+        .get(b"marked")
+        .expect("marked hash")
+        .value_ptr()
+        .as_ptr() as *mut Hashtable;
+    let marked_run = view::new_run();
+    let (attached_tx, attached_rx) = std::sync::mpsc::channel();
+    let (abort_tx, abort_rx) = std::sync::mpsc::channel();
+    let p = SendPtr(marked_ptr);
+    let other = std::thread::spawn(move || {
+        // `into_ptr` consumes the wrapper, so the closure captures the `Send`
+        // wrapper rather than its raw `Copy` field (disjoint capture).
+        let ht = p.into_ptr();
+        // SAFETY: the table is live and owned by the main thread's `Db`; no
+        // write handle is live, and this thread only attaches then aborts.
+        let _inbox = unsafe {
+            view::attach_in(
+                ht,
+                &marked_run,
+                view::CloneHead {
+                    type_byte: hash::RDB_TYPE_HASH,
+                    len: 5,
+                    with_expiry: false,
+                },
+            )
+        };
+        attached_tx.send(()).expect("signal attach");
+        abort_rx.recv().expect("wait for abort");
+        view::abort_run(marked_run.id());
+    });
+    attached_rx.recv().expect("other thread attached");
+
+    let run = view::new_run();
+    let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    db.start_snapshot_run(
+        Box::new(CaptureSink {
+            batches: Arc::clone(&batches),
+        }),
+        DEFAULT_CLONE_MAX_BYTES,
+        &run,
+    );
+    let batch = {
+        let guard = batches.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .flat_map(|b| {
+                b.iter().map(|r| CloneRecord {
+                    db: r.db,
+                    key: r.key.clone(),
+                    expire: r.expire,
+                    inbox: Arc::clone(&r.inbox),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(batch.len(), 1, "only the real large hashtable attaches");
+    assert_eq!(batch[0].key.as_ref(), b"real");
+    assert_eq!(view::run_open(run.id()), 1);
+    view::abort_run(run.id());
+    assert_eq!(view::open_count(), 0);
+    abort_tx.send(()).expect("tell the other thread to abort");
+    other.join().expect("attach thread");
+    assert_eq!(view::open_count(), 0, "the other thread's clone is closed");
+}
+
+/// A non-clone sink (KSS) never attaches: it encodes the collection inline and
+/// the dump holds a whole-value record (invariant #10). Guard: `supports_clones`
+/// returning false for KSS; with it true the attach would open a clone.
+#[test]
+fn kss_sink_never_attaches() {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _bio = lazyfree::BioGuard::new();
+    let path = artifact("kss-no-attach");
+    let mut db = Db::new();
+    make_hash(&mut db, b"h", 4, true);
+    let (sink, handle) =
+        snapshot_stream::writer_with_cap(&path, 8 << 20, 512 << 20).expect("kss writer");
+    let run = view::new_run();
+    db.start_snapshot_run(sink, DEFAULT_CLONE_MAX_BYTES, &run);
+    assert_eq!(view::open_count(), 0, "a KSS sink never attaches");
+    assert_eq!(db.snapshot_views_attached(), 0);
+    finish_with_writer(&mut db);
+    handle.wait().expect("kss dump commits");
+    let records = snapshot_stream::load(&path).expect("load kss");
+    assert_eq!(records.len(), 1, "the hash is written as one whole record");
+    assert_eq!(records[0].key, b"h");
+    assert!(!records[0].value.is_empty());
+    assert_eq!(run.bytes(), 0);
+    std::fs::remove_file(&path).expect("remove dump");
+}
+
+/// Invariant #12: back-pressure counts unwritten clone bytes, not the pin. A
+/// deleted 8 MiB attached hash is fully pinned, so with a 1 MiB limit the sink
+/// must NOT report back-pressure. Guard: `clone_unwritten` (bytes - pin); using
+/// the run's total bytes makes this back-pressured.
+#[cfg(not(miri))]
+#[test]
+fn pin_does_not_backpressure() {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _bio = lazyfree::BioGuard::new();
+    lazyfree::ensure_started();
+    let path = artifact("pin-no-bp");
+    let mut store = KvStore::new();
+    {
+        let db = store.db(0).expect("db");
+        let mut h = db.hash_create(b"h");
+        for i in 0..8 {
+            h.set(format!("f{i}").as_bytes(), &vec![b'p'; 1024 * 1024], -1, false);
+        }
+    }
+    let (sink, handle) = writer_rdb_with_cap(&path, 1 << 20, 512 << 20, counts_for(1), None)
+        .expect("rdb writer");
+    let run = view::new_run();
+    store
+        .db(0)
+        .expect("db")
+        .start_snapshot_run(sink, DEFAULT_CLONE_MAX_BYTES, &run);
+    {
+        let db = store.db(0).expect("db");
+        db.set_allow_async(true);
+        assert!(db.delete(b"h"), "the attached hash is deleted");
+    }
+    assert!(run.pin() > 0, "the adopted table is pinned");
+    assert!(
+        run.unwritten() < 1 << 20,
+        "the pin is not part of the unwritten total"
+    );
+    assert!(
+        !store.db(0).expect("db").snapshot_backpressured(),
+        "a pinned table does not back-pressure"
+    );
+    // Drive traversal AND keep pumping the pinned reclaim: `finish_snapshot`
+    // can commit while the pinned clone is still reclaiming, and the writer
+    // then blocks on that clone until the pump seals it.
+    let end = deadline();
+    loop {
+        if store.db(0).expect("db").snapshot_scan_finished()
+            && view::run_open(run.id()) == 0
+        {
+            break;
+        }
+        assert!(Instant::now() < end, "pinned clone never finished");
+        store.snapshot_pump(Instant::now() + Duration::from_millis(20));
+        if !store.db(0).expect("db").snapshot_scan_finished() {
+            store.db(0).expect("db").snapshot_step();
+        }
+    }
+    // Finish may still report "active" while the writer drains the last
+    // unwritten clone items; retry instead of committing under a live writer.
+    loop {
+        if store.db(0).expect("db").finish_snapshot().is_some() {
+            break;
+        }
+        assert!(Instant::now() < end, "finish never completed");
+        std::thread::yield_now();
+    }
+    handle.wait().expect("dump commits");
+    assert!(lazyfree::drain(Duration::from_secs(60)));
+    assert_eq!(run.bytes(), 0);
+    assert_eq!(run.pin(), 0);
+    std::fs::remove_file(&path).expect("remove dump");
+}
+
+/// Aborting with items still queued discharges every charge: after the bio
+/// drain `run.bytes() == 0` and `SnapshotBuffer` is at baseline. The wrapper
+/// retains the inboxes, so this only holds if `discard_queued` takes the items
+/// (`take_items`) instead of dropping the `Arc`. Guard: the `Chunk::Clone` arm
+/// of `discard_queued`.
+#[test]
+fn abort_leaves_charge() {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _bio = lazyfree::BioGuard::new();
+    lazyfree::ensure_started();
+    let path = artifact("abort-charge");
+    let mut store = KvStore::new();
+    make_hash(store.db(0).expect("db"), b"h", 4, true);
+    let baseline = category_bytes(Category::SnapshotBuffer);
+    let (sink, handle) = writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None)
+        .expect("rdb writer");
+    // Keep the writer from popping the placeholder, so the items pile up in the
+    // inbox while the executor pumps to seal.
+    handle.test_hold_writer(true);
+    let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wrapped = ForwardSink {
+        inner: sink,
+        kept: Arc::clone(&kept),
+    };
+    let run = view::new_run();
+    store
+        .db(0)
+        .expect("db")
+        .start_snapshot_run(Box::new(wrapped), DEFAULT_CLONE_MAX_BYTES, &run);
+    let end = deadline();
+    while view::run_open(run.id()) > 0 {
+        assert!(Instant::now() < end, "clone never sealed");
+        store.snapshot_pump(Instant::now() + Duration::from_millis(20));
+    }
+    assert!(kept.lock().unwrap()[0].queued() > 0, "items are queued");
+    // Abort the snapshot and its queued clone chunk.
+    let sink = store.db(0).expect("db").abort_snapshot();
+    assert!(sink.is_some(), "the snapshot was still active");
+    drop(sink);
+    handle.test_hold_writer(false);
+    let _ = handle.wait();
+    assert!(lazyfree::drain(Duration::from_secs(if cfg!(miri) {
+        crate::MIRI_WAIT_SECS
+    } else {
+        30
+    })));
+    assert_eq!(run.bytes(), 0, "discarded items discharged on bio");
+    assert_eq!(
+        category_bytes(Category::SnapshotBuffer),
+        baseline,
+        "SnapshotBuffer is back at baseline"
+    );
+    assert_eq!(view::open_count(), 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A writer parked in `pop_wait` on an unsealed, empty inbox exits with "clone
+/// aborted" after `abort_run`. Guard: the per-wait `inbox.is_aborted()` re-check
+/// (and its `Pop::Aborted` return); without it the writer spins and the bounded
+/// wait fails (5 s native / `MIRI_WAIT_SECS` under Miri).
+#[test]
+fn abort_with_parked_writer() {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _bio = lazyfree::BioGuard::new();
+    lazyfree::ensure_started();
+    let path = artifact("parked-writer");
+    let mut store = KvStore::new();
+    make_hash(store.db(0).expect("db"), b"h", 4, true);
+    let (sink, handle) = writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None)
+        .expect("rdb writer");
+    let run = view::new_run();
+    store
+        .db(0)
+        .expect("db")
+        .start_snapshot_run(sink, DEFAULT_CLONE_MAX_BYTES, &run);
+    // Wait until the writer is provably inside `write_clone`, parked on the
+    // empty inbox (do NOT pump: the clone stays unsealed).
+    let end = Instant::now()
+        + Duration::from_secs(if cfg!(miri) {
+            crate::MIRI_WAIT_SECS
+        } else {
+            5
+        });
+    while handle.test_clone_parks() == 0 {
+        assert!(
+            Instant::now() < end,
+            "the writer never parked in the clone inbox"
+        );
+        std::thread::yield_now();
+    }
+    view::abort_run(run.id());
+    while !handle.is_finished() {
+        assert!(Instant::now() < end, "the aborted writer never exited");
+        std::thread::yield_now();
+    }
+    let err = handle.wait().expect_err("an aborted clone fails the dump");
+    assert!(
+        err.to_string().contains("clone aborted"),
+        "unexpected writer error: {err}"
+    );
+    let _ = store.db(0).expect("db").abort_snapshot();
+    assert!(lazyfree::drain(Duration::from_secs(if cfg!(miri) {
+        crate::MIRI_WAIT_SECS
+    } else {
+        30
+    })));
+    assert_eq!(run.bytes(), 0);
+    assert_eq!(view::open_count(), 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// C1: FLUSHDB (sync) with an attached table aborts it, so `open_count() == 0`
+/// before the old Db frees its tables inline.
+#[test]
+fn flush_sync_aborts_attached_table() {
+    let mut db = Db::new();
+    make_hash(&mut db, b"h", 4, true);
+    let run = view::new_run();
+    let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    db.start_snapshot_run(
+        Box::new(CaptureSink {
+            batches: Arc::clone(&batches),
+        }),
+        DEFAULT_CLONE_MAX_BYTES,
+        &run,
+    );
+    assert_eq!(view::run_open(run.id()), 1);
+    db.flush();
+    assert_eq!(view::open_count(), 0, "flush aborts the clone");
+    assert_eq!(view::run_open(run.id()), 0);
+    assert!(db.large.is_empty(), "the flushed Db starts empty");
+    assert_eq!(run.bytes(), 0);
+}
+
+/// C1: SWAPDB with an attached table aborts it before the Db structs move.
+#[test]
+fn swapdb_aborts_attached_table() {
+    let mut store = KvStore::new();
+    make_hash(store.db(0).expect("db"), b"h", 4, true);
+    let run = view::new_run();
+    let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    store.db(0).expect("db").start_snapshot_run(
+        Box::new(CaptureSink {
+            batches: Arc::clone(&batches),
+        }),
+        DEFAULT_CLONE_MAX_BYTES,
+        &run,
+    );
+    assert_eq!(view::run_open(run.id()), 1);
+    assert!(store.swap_dbs(0, 1));
+    assert_eq!(view::open_count(), 0, "SWAPDB aborts the clone");
+    assert_eq!(view::run_open(run.id()), 0);
+    assert_eq!(run.bytes(), 0);
+}
+
+/// C1 tail case: `abort_snapshot()` with `self.snapshot == None` still aborts
+/// the clones (they outlive `finish_snapshot`).
+#[test]
+fn abort_snapshot_tail_still_aborts_clones() {
+    let mut db = Db::new();
+    make_hash(&mut db, b"h", 4, true);
+    let path = artifact("tail-abort");
+    let (sink, handle) = writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None)
+        .expect("rdb writer");
+    let run = view::new_run();
+    db.start_snapshot_run(sink, DEFAULT_CLONE_MAX_BYTES, &run);
+    assert_eq!(view::run_open(run.id()), 1);
+    // Commit the traversal; the clone is still open (unsealed).
+    let _sink = db.finish_snapshot().expect("finish commits");
+    assert!(db.snapshot.is_none());
+    assert_eq!(view::run_open(run.id()), 1, "the clone is still open in the tail");
+    // The snapshot is gone; a plain abort must still reach the clone.
+    let tail = db.abort_snapshot();
+    assert!(tail.is_none(), "there is no Db snapshot left to take");
+    assert_eq!(view::open_count(), 0, "the tail abort closes the clone");
+    let _ = handle.wait();
+    let _ = std::fs::remove_file(&path);
+}
