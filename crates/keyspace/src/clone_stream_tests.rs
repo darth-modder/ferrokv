@@ -299,7 +299,10 @@ impl SendPtr {
 
 /// A sink whose `record_clones` always refuses, to prove the attach guard
 /// unmarks every table it attached and leaves `open_count() == 0`.
-struct RefuseSink;
+#[derive(Default)]
+struct RefuseSink {
+    aborted: std::sync::atomic::AtomicBool,
+}
 impl SnapshotSink for RefuseSink {
     fn record(&mut self, _record: Record) {}
     fn supports_clones(&self) -> bool {
@@ -307,6 +310,13 @@ impl SnapshotSink for RefuseSink {
     }
     fn record_clones(&mut self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
         Err(batch)
+    }
+    fn abort_sink(&self) {
+        self.aborted
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    fn aborted(&self) -> bool {
+        self.aborted.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -339,7 +349,7 @@ fn attach_guard_on_sink_refusal() {
     let entry = db.keys.get(b"h").expect("hash");
     let ht = entry.value_ptr().as_ptr() as *const Hashtable;
     let run = view::new_run();
-    db.start_snapshot_run(Box::new(RefuseSink), DEFAULT_CLONE_MAX_BYTES, &run);
+    db.start_snapshot_run(Box::new(RefuseSink::default()), DEFAULT_CLONE_MAX_BYTES, &run);
     assert_eq!(view::open_count(), 0, "the guard aborts the run");
     assert_eq!(view::run_open(run.id()), 0);
     // SAFETY: the table is live and owned by `db`.
@@ -1052,6 +1062,9 @@ fn view_bio_hook_conflict_reports_once() {
     lazyfree::force_view_bio_hook_conflict();
     let reports0 = hook_conflict_reports();
     let prints0 = hook_conflict_prints();
+    // The print gate is process-wide, so an earlier test may already have
+    // printed. Measure the deltas: every conflict branch is reached, but at
+    // most one print happens over the whole process (order-independent).
     for i in 0..2u8 {
         let mut store = KvStore::new();
         make_hash(
@@ -1080,11 +1093,14 @@ fn view_bio_hook_conflict_reports_once() {
         2,
         "both Dbs reached the conflict branch"
     );
-    assert_eq!(
-        hook_conflict_prints() - prints0,
-        1,
-        "the report prints at most once per process"
+    let prints = hook_conflict_prints() - prints0;
+    assert!(
+        prints <= 1,
+        "the report prints at most once per process (delta {prints})"
     );
+    if prints0 == 0 {
+        assert_eq!(prints, 1, "the first conflict in the process prints");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,6 +1327,9 @@ fn g7_rename_hash() {
             let db = store.db(0).expect("db");
             let obj = db.take_object(b"h").expect("take");
             db.set_owned_object(b"h2", obj, None);
+            // Post-image: the old key is gone and the new one is live.
+            assert!(db.object(b"h").is_none(), "the renamed key is gone");
+            assert!(db.object(b"h2").is_some(), "the destination key is live");
         },
     );
 }
@@ -1323,6 +1342,15 @@ fn g7_move_hash_to_another_db() {
         |store| {
             let obj = store.db(0).expect("db").take_object(b"h").expect("take");
             store.db(1).expect("db1").set_owned_object(b"h", obj, None);
+            // Post-image: the source Db lost the key; the destination has it.
+            assert!(
+                store.db(0).expect("db0").object(b"h").is_none(),
+                "the moved key left the source Db"
+            );
+            assert!(
+                store.db(1).expect("db1").object(b"h").is_some(),
+                "the moved key is live in the destination Db"
+            );
         },
     );
 }
@@ -1333,11 +1361,12 @@ fn g7_expire_key() {
         "g7-expire",
         |_| {},
         |store| {
-            assert!(
-                store
-                    .db(0)
-                    .expect("db")
-                    .set_expire(b"h", Some(4_000_000_000_000))
+            let db = store.db(0).expect("db");
+            assert!(db.set_expire(b"h", Some(4_000_000_000_000)));
+            assert_eq!(
+                db.expire(b"h"),
+                Some(4_000_000_000_000),
+                "post-image: the key is volatile"
             );
         },
     );
@@ -1349,7 +1378,9 @@ fn g7_persist_key() {
         "g7-persist",
         |db| assert!(db.set_expire(b"h", Some(4_000_000_000_000))),
         |store| {
-            assert!(store.db(0).expect("db").set_expire(b"h", None));
+            let db = store.db(0).expect("db");
+            assert!(db.set_expire(b"h", None));
+            assert_eq!(db.expire(b"h"), None, "post-image: the key is persistent");
         },
     );
 }
@@ -1414,6 +1445,7 @@ fn g7_srem() {
                 .expect("set")
                 .expect("live");
             assert!(w.remove(b"m2"));
+            assert!(!w.contains(b"m2"), "post-image: the member is gone");
         },
     );
 }
@@ -1430,7 +1462,11 @@ fn g7_spop() {
                 .set_write(b"s")
                 .expect("set")
                 .expect("live");
-            assert!(w.pop_random().is_some());
+            let popped = w.pop_random().expect("the set is non-empty");
+            assert!(
+                !w.contains(&popped),
+                "post-image: the popped member is gone"
+            );
         },
     );
 }

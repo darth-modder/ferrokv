@@ -285,6 +285,9 @@ tests=(
   abort_with_parked_writer
   abort_leaves_charge
   abort_after_seal_discards_queued
+  writer_failure_does_not_strand_clone_charges
+  abort_during_sealed_drain_discards_remaining_items
+  clone_items_inline_after_shutdown
   attach_guard_on_sink_refusal
   attach_skips_stale_index_keys
   kss_sink_never_attaches
@@ -293,8 +296,8 @@ tests=(
   clone_matches_rdb_dump_for_hash2_and_set
   proptest_clone_exactly_once
   miri_two_thread_clone_writer_drains_while_executor_pumps
-  miri_two_thread_clone_abort_mid_item
-  miri_two_thread_clone_take_items_races_abort
+  miri_two_thread_clone_abort_during_drain
+  miri_two_thread_clone_take_items_discards_queued
   miri_two_thread_clone_pin_handoff
   attach_across_dbs_in_one_run
   attach_with_another_runs_clone_open_panics

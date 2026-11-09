@@ -2296,6 +2296,14 @@ impl Db {
                 // abort the run (unmarking every table attached above).
                 if let Some(s) = self.snapshot.as_ref() {
                     s.sink.abort_sink();
+                    // A clone-capable sink that refuses a batch must mark
+                    // itself abort/failed: the entries are already at the new
+                    // epoch, so a silent refusal would drop them from the dump
+                    // while the traversal skipped them (2a-ii L1).
+                    debug_assert!(
+                        s.sink.aborted() || s.sink.failed(),
+                        "a sink that refuses record_clones must abort or fail"
+                    );
                 }
             }
         }

@@ -781,6 +781,10 @@ impl CloneInbox {
     /// amount. A pin is pre-existing memory that waiting cannot reduce, so it is
     /// excluded (the legacy `attach` path has no pin counter and is fully
     /// unwritten).
+    ///
+    /// The two counters are read separately with `Relaxed` ordering, so the
+    /// result can straddle an update. It is benign: this only feeds
+    /// back-pressure and the subtraction saturates.
     pub fn run_unwritten(&self) -> usize {
         let pin = self
             .pin_bytes

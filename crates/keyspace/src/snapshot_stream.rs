@@ -3481,6 +3481,12 @@ mod clone_writer_tests {
             sink.bytes.ends_with(&want),
             "a > 1 MiB field must be length-prefixed raw (no LZF)"
         );
+        // L9: decode the dump and prove the 2 MiB field loads equal.
+        let rec = crate::rdb_probe::hash_record_at(&sink.bytes, 0).expect("decode the clone record");
+        assert_eq!(rec.key.as_slice(), b"h");
+        let (value, expiry) = rec.map.get(b"big".as_slice()).expect("the big field");
+        assert_eq!(value, &vec![b'x'; BIG], "the 2 MiB field decodes equal");
+        assert_eq!(*expiry, None);
         assert_eq!(sink.discarded, 0);
         finish(&mut store);
         drop(sink);
@@ -3575,15 +3581,15 @@ mod clone_writer_tests {
         }
     }
 
-    /// (c) `write_clone`'s discard races the executor's `abort_run` on the
-    /// SAME, still-unsealed inbox: the clone is in the registry when the
-    /// abort lands. The writer is held in the header write so items are
-    /// provably still queued; after the abort it must `take_items` them
-    /// (never write them), leaving no charge leak or double discharge.
-    /// Guard: the abort/discard path calling `inbox.take_items`; without it
-    /// the queued items are never taken and the counter/queue assertions fail.
+    /// (c) The discard path takes items out of a still-unsealed inbox when an
+    /// `abort_run` lands on the executor. The writer is channel-sequenced (held
+    /// in the header write), so the test pins `take_items` rather than a true
+    /// race: both `discard_queued` and `abort_run` run on the executor, so the
+    /// seeds here explore nothing (2a-ii L7). Guard: the abort/discard path
+    /// calling `inbox.take_items`; without it the queued items are never taken
+    /// and the counter/queue assertions fail.
     #[test]
-    fn miri_two_thread_clone_take_items_races_abort() {
+    fn miri_two_thread_clone_take_items_discards_queued() {
         let mut store = KvStore::new();
         // Two fields larger than a copy step (256 KiB native / 16 KiB under
         // Miri): completing the first one queues an item, while the second
