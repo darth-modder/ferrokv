@@ -2379,6 +2379,26 @@ pub(crate) fn duplicate_value_injection() -> bool {
     *ON.get_or_init(|| std::env::var_os("CLONE_DUP_INJECT").is_some())
 }
 
+// Test-only L10 fault injection: a per-thread extra count added to the
+// *running total* check, so a test can force an item to overshoot the frozen
+// head length and prove no item bytes are written before the check. Thread
+// local, so a writer thread (default 0) is never affected.
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static CLONE_ITEM_OVERFLOW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(dead_code)] // Setter used only by the in-crate L10 test.
+pub(crate) fn set_clone_item_overflow(n: usize) {
+    CLONE_ITEM_OVERFLOW.with(|c| c.set(n));
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn clone_item_overflow() -> usize {
+    CLONE_ITEM_OVERFLOW.with(|c| c.get())
+}
+
 /// The item count the encoder *claims* for `item`. Under test hooks an env
 /// `CLONE_ITEM_COUNT_LIE=<n>` inflates the claim, so the writer's independent
 /// decoded-count check (M5) can be shown to reject a lying item.
@@ -2476,9 +2496,22 @@ fn write_clone(
         }
         match pop {
             view::Pop::Item(item) => {
-                // M5: use the number of fields/members actually decoded from
-                // the payload, never the encoder's claimed `count()` alone.
-                let n = match write_clone_item(out, shared, &head, item.data()) {
+                // M5/L10: count the fields/members actually decoded from the
+                // payload and check the running total BEFORE writing anything.
+                // An item that would overshoot `head.len` must not put a single
+                // byte, so the writer never does pointless I/O for it.
+                let mut n = count_clone_item(&head, item.data());
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    n = n.saturating_add(clone_item_overflow());
+                }
+                if decoded.saturating_add(n) > head.len {
+                    let mut rest = vec![item];
+                    rest.extend(inbox.take_items());
+                    out.discard(rest);
+                    return Err(io::Error::other("clone item count"));
+                }
+                let written = match write_clone_item(out, shared, &head, item.data()) {
                     Ok(n) => n,
                     Err(e) => {
                         let mut rest = vec![item];
@@ -2489,17 +2522,11 @@ fn write_clone(
                 };
                 debug_assert_eq!(
                     clone_item_claimed_count(&item),
-                    n,
-                    "clone item count: item.count() {} != decoded {n}",
+                    written,
+                    "clone item count: item.count() {} != decoded {written}",
                     clone_item_claimed_count(&item)
                 );
-                decoded += n;
-                if decoded > head.len {
-                    let mut rest = vec![item];
-                    rest.extend(inbox.take_items());
-                    out.discard(rest);
-                    return Err(io::Error::other("clone item count"));
-                }
+                decoded += written;
                 // `item` drops here; its charge discharges after the write.
             }
             view::Pop::Empty => {
@@ -2551,6 +2578,22 @@ fn discard_clone(out: &mut impl ItemSink, inbox: &view::CloneInbox, pop: view::P
     };
     rest.extend(inbox.take_items());
     out.discard(rest);
+}
+
+/// Count the fields/members in one item payload without writing it, so the
+/// writer can check the running total before putting any bytes (L10).
+fn count_clone_item(head: &view::CloneHead, data: &[u8]) -> usize {
+    let mut n = 0usize;
+    match head.type_byte {
+        crate::hash::RDB_TYPE_HASH | crate::hash::RDB_TYPE_HASH_2 => {
+            view::for_each_hash_item(data, head.with_expiry, |_, _, _| n += 1);
+        }
+        crate::set::RDB_TYPE_SET => {
+            view::for_each_set_item(data, |_| n += 1);
+        }
+        _ => {}
+    }
+    n
 }
 
 /// Write one item payload (a concatenation of whole hash/set items) through the
@@ -2870,10 +2913,12 @@ mod clone_writer_tests {
     #[derive(Default)]
     struct VecSink {
         bytes: Vec<u8>,
+        puts: usize,
         discarded: usize,
     }
     impl ItemSink for VecSink {
         fn put(&mut self, _shared: &Shared, bytes: &[u8]) -> io::Result<()> {
+            self.puts += 1;
             self.bytes.extend_from_slice(bytes);
             Ok(())
         }
@@ -2984,6 +3029,37 @@ mod clone_writer_tests {
         );
         finish(&mut store);
         assert_eq!(run.bytes(), 0, "every item charge discharged");
+    }
+
+    /// L10: an item that would overshoot the frozen head length is rejected
+    /// BEFORE any of its bytes are written. The header is the only put; the
+    /// test-only per-thread overflow forces the first item over the limit.
+    /// Guard: the running-total check before `write_clone_item`.
+    #[test]
+    fn overshoot_writes_no_item_bytes() {
+        let mut store = KvStore::new();
+        let (run, inbox) = attach_hash(&mut store, &fields4());
+        seal(&mut store, &run);
+        assert_eq!(view::run_open(run.id()), 0, "the clone sealed");
+        assert!(inbox.queued() > 0, "items are queued");
+        let shared = super::streamed_head_tests::test_shared(false);
+        let mut sink = VecSink::default();
+        super::set_clone_item_overflow(99);
+        let result = write_clone(&mut sink, &shared, 0, b"h", None, &inbox);
+        super::set_clone_item_overflow(0);
+        let err = result.expect_err("an overshooting item must fail");
+        assert!(
+            err.to_string().contains("clone item count"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            sink.puts, 1,
+            "only the header was written; the overshooting item wrote no bytes"
+        );
+        assert!(sink.discarded > 0, "the item and the rest were discarded");
+        drop(sink);
+        finish(&mut store);
+        assert_eq!(run.bytes(), 0, "discarded items discharged");
     }
 
     /// A sealed clone with items still queued, then a sink abort: the writer
