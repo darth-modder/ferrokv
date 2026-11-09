@@ -287,6 +287,7 @@ tests=(
   abort_after_seal_discards_queued
   writer_failure_does_not_strand_clone_charges
   abort_during_sealed_drain_discards_remaining_items
+  fail_during_sealed_drain_discards_remaining_items
   clone_items_inline_after_shutdown
   attach_guard_on_sink_refusal
   attach_skips_stale_index_keys

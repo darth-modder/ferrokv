@@ -3452,6 +3452,64 @@ mod clone_writer_tests {
         finish(&mut store);
     }
 
+    /// The M3 shape with an executor-side `shared.fail` (the hard cap trips on
+    /// the executor) instead of `abort_sink`. Guard: the in-loop
+    /// `shared.is_failed()` check after `pop_wait`; without it the remaining
+    /// item is written and `write_clone` returns `Ok`.
+    #[test]
+    fn fail_during_sealed_drain_discards_remaining_items() {
+        let mut store = KvStore::new();
+        let (run, inbox) =
+            attach_big_set(&mut store, &[vec![b'a'; 70 * 1024], vec![b'b'; 70 * 1024]]);
+        let end = deadline();
+        while view::run_open(run.id()) > 0 {
+            assert!(Instant::now() < end, "the clone never sealed");
+            store.snapshot_pump(Instant::now());
+        }
+        assert_eq!(inbox.queued(), 2, "two big members are two items");
+        let shared = super::streamed_head_tests::test_shared(false);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_inbox = Arc::clone(&inbox);
+        let writer_shared = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || {
+            let mut sink = SecondPutSink {
+                started: Some(started_tx),
+                release: release_rx,
+                puts: 0,
+                discarded: 0,
+            };
+            let result = write_clone(&mut sink, &writer_shared, 0, b"s", None, &writer_inbox);
+            (result, sink)
+        });
+        let wait = Duration::from_secs(if cfg!(miri) {
+            crate::MIRI_WAIT_SECS
+        } else {
+            10
+        });
+        started_rx
+            .recv_timeout(wait)
+            .expect("the writer reached its second put with an item still queued");
+        shared.fail("executor-side hard cap");
+        release_tx.send(()).expect("release the writer");
+        let (result, sink) = join_bound(writer);
+        let err = result.expect_err("the in-loop re-check sees the failure");
+        assert!(
+            err.to_string().contains("snapshot writer failed"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            sink.puts, 2,
+            "only the header and the one in-flight item were written"
+        );
+        assert_eq!(sink.discarded, 1, "the remaining queued item was discarded");
+        assert_eq!(inbox.queued(), 0, "the inbox was drained");
+        drop(sink);
+        assert_eq!(run.bytes(), 0, "every charge discharged");
+        assert_eq!(view::open_count(), 0);
+        finish(&mut store);
+    }
+
     /// A compressible 2 MiB field is written raw (length prefix + bytes), never
     /// through the LZF scratch (`§2.6`). Guard: the `> 1 MiB` raw path; routing
     /// it through `rdb_raw_string_dump` LZF-compresses it and the raw tail is
@@ -3518,39 +3576,45 @@ mod clone_writer_tests {
     }
 
     /// (b) The executor aborts while the writer is genuinely draining items
-    /// the pump is still producing (map §E(b)): up to six single-step pumps
-    /// run with the writer live, then `abort_run`. The writer may finish `Ok`
-    /// only if the clone sealed before the abort; otherwise it must report
-    /// "clone aborted". Either way nothing stays queued or charged.
+    /// the pump is still producing (map §E(b)): six single-step pumps run with
+    /// the writer live, then `abort_run` lands on a clone that is still OPEN
+    /// (asserted, so the test cannot degenerate into a drain of a sealed
+    /// clone: 64 fields of 1280 B stay open over six steps, while 4 x 20 KiB
+    /// sealed on the first pump). The writer must report "clone aborted", and
+    /// nothing stays queued or charged.
     #[test]
     fn miri_two_thread_clone_abort_during_drain() {
         let mut store = KvStore::new();
-        let (run, inbox) = attach_hash(&mut store, &fields4());
+        {
+            let db = store.db(0).expect("db");
+            let mut h = db.hash_create(b"h");
+            for i in 0..64 {
+                h.set(format!("f{i}").as_bytes(), &[b'a'; 1280], -1, false);
+            }
+        }
+        let (run, inbox) = attach_existing(&mut store);
         let shared = super::streamed_head_tests::test_shared(false);
         let writer = spawn_writer(Arc::clone(&inbox), Arc::clone(&shared));
         let end = deadline();
-        let mut steps = 0;
         // Single-step pumps: the writer drains concurrently and may park on an
         // empty inbox between items.
-        while view::run_open(run.id()) > 0 && steps < 6 {
+        for _ in 0..6 {
             assert!(Instant::now() < end, "the clone never made progress");
             store.snapshot_pump(Instant::now());
-            steps += 1;
             std::thread::yield_now();
         }
-        let sealed_before = inbox.is_sealed();
+        assert_eq!(
+            view::run_open(run.id()),
+            1,
+            "the abort must land while the clone is open"
+        );
         view::abort_run(run.id());
         let (result, sink) = join_bound(writer);
-        match &result {
-            Ok(()) => assert!(
-                sealed_before,
-                "Ok only if the clone sealed before the abort"
-            ),
-            Err(e) => assert!(
-                e.to_string().contains("clone aborted"),
-                "unexpected error: {e}"
-            ),
-        }
+        let err = result.expect_err("an abort of an open clone must fail the writer");
+        assert!(
+            err.to_string().contains("clone aborted"),
+            "unexpected error: {err}"
+        );
         drop(sink);
         assert_eq!(inbox.queued(), 0, "nothing left queued");
         assert_eq!(run.bytes(), 0, "no charge leak after abort during drain");
