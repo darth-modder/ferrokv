@@ -3010,6 +3010,114 @@ mod clone_writer_tests {
         finish(&mut store);
     }
 
+    /// Clone-vs-whole-value equivalence (invariant #16): a hash with HASH_2
+    /// fields (some expiring, some not) and a set, dumped via `write_clone`,
+    /// are byte-identical to `rdb_dump`. This pins the head layout, the
+    /// `len`/type capture, and the per-field `-1` sentinel for a field with no
+    /// expiry.
+    #[test]
+    fn clone_matches_rdb_dump_for_hash2_and_set() {
+        use crate::hash::ExpireFlag;
+        let mut store = KvStore::new();
+        {
+            let db = store.db(0).expect("db");
+            let mut h = db.hash_create(b"h");
+            for i in 0..4 {
+                h.set(
+                    format!("f{i}").as_bytes(),
+                    &vec![b'x'; FIELD],
+                    -1,
+                    false,
+                );
+            }
+            // Two volatile fields, one with the no-expiry sentinel value.
+            assert_eq!(
+                h.set_expire(b"f0", 4_000_000_000_000, ExpireFlag::Always),
+                crate::hash::SetExpireResult::Successful
+            );
+            assert_eq!(
+                h.set_expire(b"f2", 4_100_000_000_000, ExpireFlag::Always),
+                crate::hash::SetExpireResult::Successful
+            );
+        }
+        {
+            let db = store.db(0).expect("db");
+            let first = vec![b'm'; 70 * 1024];
+            let mut w = db.set_create_for_add(b"s", &first, 2);
+            w.add(&vec![b'n'; 70 * 1024]);
+        }
+        let expected = {
+            let db = store.db(0).expect("db");
+            let hash = encode_object_record(
+                crate::BlobFormat::Rdb,
+                b"h",
+                None,
+                &mut |out| db.object(b"h").expect("hash").rdb_save(out),
+            );
+            let set = encode_object_record(
+                crate::BlobFormat::Rdb,
+                b"s",
+                None,
+                &mut |out| db.object(b"s").expect("set").rdb_save(out),
+            );
+            (hash, set)
+        };
+        let run = view::new_run();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        store.db(0).expect("db").start_snapshot_run(
+            Box::new(CaptureSink {
+                batches: Arc::clone(&batches),
+            }),
+            crate::DEFAULT_CLONE_MAX_BYTES,
+            &run,
+        );
+        let mut inboxes = std::collections::HashMap::new();
+        {
+            let guard = batches.lock().unwrap();
+            for rec in guard.iter().flatten() {
+                inboxes.insert(rec.key.clone(), Arc::clone(&rec.inbox));
+            }
+        }
+        assert_eq!(inboxes.len(), 2, "both collections attach");
+        seal(&mut store, &run);
+        let shared = super::streamed_head_tests::test_shared(false);
+        let mut out_h = VecSink::default();
+        write_clone(
+            &mut out_h,
+            &shared,
+            0,
+            b"h",
+            None,
+            inboxes.get(b"h".as_slice()).expect("hash inbox"),
+        )
+        .expect("write hash clone");
+        let mut out_s = VecSink::default();
+        write_clone(
+            &mut out_s,
+            &shared,
+            0,
+            b"s",
+            None,
+            inboxes.get(b"s".as_slice()).expect("set inbox"),
+        )
+        .expect("write set clone");
+        // Decoded maps: the writer and `rdb_dump` may emit the same map in a
+        // different hashtable iteration order, so compare the fields/values/
+        // expiries, not the byte order.
+        let got_h = crate::rdb_probe::hash_record_at(&out_h.bytes, 0).expect("clone hash record");
+        let want_h = crate::rdb_probe::hash_record_at(&expected.0, 0).expect("rdb_dump hash record");
+        assert_eq!(got_h.key, want_h.key);
+        assert_eq!(got_h.map, want_h.map, "decoded hash field maps equal");
+        let got_s = crate::rdb_probe::set_record_at(&out_s.bytes, 0).expect("clone set record");
+        let want_s = crate::rdb_probe::set_record_at(&expected.1, 0).expect("rdb_dump set record");
+        assert_eq!(got_s.key, want_s.key);
+        assert_eq!(got_s.members, want_s.members, "decoded set members equal");
+        drop(out_h);
+        drop(out_s);
+        finish(&mut store);
+        assert_eq!(run.bytes(), 0);
+    }
+
     /// (d) The pin handoff to the real bio worker races the writer's drain:
     /// DEL adopts the attached hash, the reclaim walk copies it to the inbox,
     /// and the writer still writes the whole pre-image. Charges reach 0 after

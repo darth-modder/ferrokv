@@ -26,6 +26,8 @@ pub(crate) fn test_seed_unique() -> u64 {
 }
 
 #[cfg(test)]
+mod rdb_probe;
+#[cfg(test)]
 mod large_index_tests;
 #[cfg(all(test, not(feature = "snapshot-thread")))]
 mod clone_stream_tests;

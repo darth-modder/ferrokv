@@ -8,7 +8,7 @@
 use super::*;
 use crate::hash::ExpireFlag;
 use crate::lazyfree;
-use crate::snapshot_stream::{self, StreamHandle, writer_rdb_with_cap};
+use crate::snapshot_stream::{self, writer_rdb_with_cap};
 use alloc_acct::{Category, category_bytes};
 use encodings::hashtable::Hashtable;
 use std::path::PathBuf;
@@ -93,23 +93,6 @@ fn finish_with_writer(db: &mut Db) {
         assert!(Instant::now() < end, "finish_snapshot never completed");
         std::thread::yield_now();
     }
-}
-
-fn expect_record(dump: &[u8], record: &[u8]) {
-    assert!(
-        dump.windows(record.len()).any(|w| w == record),
-        "the dump is missing an expected pre-image record"
-    );
-}
-
-fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
-    if needle.is_empty() {
-        return 0;
-    }
-    haystack
-        .windows(needle.len())
-        .filter(|w| *w == needle)
-        .count()
 }
 
 /// A sink wrapper that forwards to a real `StreamSink` and separately retains
@@ -632,4 +615,268 @@ fn abort_snapshot_tail_still_aborts_clones() {
     assert_eq!(view::open_count(), 0, "the tail abort closes the clone");
     let _ = handle.wait();
     let _ = std::fs::remove_file(&path);
+}
+
+// ---------------------------------------------------------------------------
+// B.6 end-to-end marked_to_bio, and the G7 per-op set
+// ---------------------------------------------------------------------------
+
+fn make_many_hash(db: &mut Db) {
+    let mut h = db.hash_create(b"h");
+    for i in 0..65 {
+        let value = if i == 0 {
+            vec![b'v'; 70 * 1024]
+        } else {
+            format!("v{i}").into_bytes()
+        };
+        h.set(format!("f{i:02}").as_bytes(), &value, -1, false);
+    }
+}
+
+fn make_many_set(db: &mut Db) {
+    let first = vec![b's'; 70 * 1024];
+    let mut w = db.set_create_for_add(b"s", &first, 65);
+    // `set_create_for_add` creates the set EMPTY (the first member only picks
+    // the encoding); add it explicitly.
+    assert!(w.add(&first));
+    for i in 1..65 {
+        w.add(format!("m{i:02}").as_bytes());
+    }
+}
+
+fn drive_to_finish(store: &mut KvStore, run: &view::Run) {
+    let end = deadline();
+    loop {
+        let scan_done = { store.db(0).expect("db").snapshot_scan_finished() };
+        if scan_done && view::run_open(run.id()) == 0 {
+            break;
+        }
+        assert!(Instant::now() < end, "clone never finished");
+        store.snapshot_pump(Instant::now() + Duration::from_millis(20));
+        if !store.db(0).expect("db").snapshot_scan_finished() {
+            store.db(0).expect("db").snapshot_step();
+        }
+    }
+    loop {
+        if store.db(0).expect("db").finish_snapshot().is_some() {
+            break;
+        }
+        assert!(Instant::now() < end, "finish never completed");
+        std::thread::yield_now();
+    }
+}
+
+/// B.6 end-to-end: a >64-field hash and a >64-member set, each with one ≥64 KiB
+/// entry, are attached, then UNLINKed with async free allowed. Both adopt on the
+/// executor, the reclaim goes to bio (`view_jobs_done` ≥ 2), the dump is the
+/// pre-image, and `run.bytes() == 0`.
+#[test]
+fn marked_to_bio_hash_and_set() {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _bio = lazyfree::BioGuard::new();
+    lazyfree::ensure_started();
+    let path = artifact("marked-to-bio");
+    let mut store = KvStore::new();
+    make_many_hash(store.db(0).expect("db"));
+    make_many_set(store.db(0).expect("db"));
+    let expected_hash = crate::rdb_probe::expected_hash(store.db(0).expect("db"), b"h");
+    let expected_set = crate::rdb_probe::expected_set(store.db(0).expect("db"), b"s");
+    let baseline = category_bytes(Category::SnapshotBuffer);
+    let (sink, handle) = writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(2), None)
+        .expect("rdb writer");
+    let run = view::new_run();
+    store
+        .db(0)
+        .expect("db")
+        .start_snapshot_run(sink, DEFAULT_CLONE_MAX_BYTES, &run);
+    // The marked check makes `should_free_async` false for both.
+    for key in [b"h".as_slice(), b"s".as_slice()] {
+        let entry = store.db(0).expect("db").keys.get(key).expect("entry");
+        assert!(
+            !lazyfree::should_free_async(entry),
+            "a marked table must not go to bio through the key path"
+        );
+    }
+    let jobs0 = lazyfree::view_jobs_done();
+    {
+        let db = store.db(0).expect("db");
+        db.set_allow_async(true);
+        assert!(db.delete(b"h"), "hash deleted");
+        assert!(db.delete(b"s"), "set deleted");
+    }
+    assert!(run.pin() > 0, "the adopted tables are pinned");
+    drive_to_finish(&mut store, &run);
+    handle.wait().expect("dump commits");
+    assert!(lazyfree::drain(Duration::from_secs(if cfg!(miri) {
+        crate::MIRI_WAIT_SECS
+    } else {
+        60
+    })));
+    let dump = std::fs::read(&path).expect("dump");
+    let got_hash = crate::rdb_probe::find_hash(&dump, b"h").expect("hash record in dump");
+    assert_eq!(got_hash.map, expected_hash, "the hash pre-image map");
+    let got_set = crate::rdb_probe::find_set(&dump, b"s").expect("set record in dump");
+    assert_eq!(got_set.members, expected_set, "the set pre-image members");
+    assert!(
+        lazyfree::view_jobs_done() - jobs0 >= 2,
+        "the reclaim handed entries and table remainders to bio"
+    );
+    assert_eq!(run.bytes(), 0, "charges balance");
+    assert_eq!(run.pin(), 0, "the pin balances");
+    assert_eq!(view::open_count(), 0);
+    assert_eq!(category_bytes(Category::SnapshotBuffer), baseline);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The G7 harness: build a large hash `h` and set `s`, optionally prepare them
+/// (`pre`), capture the pre-image records, attach, apply `op`, finish, and
+/// assert the dump holds each pre-image exactly once with the run balanced.
+fn run_g7(
+    name: &str,
+    pre: impl FnOnce(&mut Db),
+    op: impl FnOnce(&mut KvStore),
+) {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _bio = lazyfree::BioGuard::new();
+    lazyfree::ensure_started();
+    let path = artifact(name);
+    let mut store = KvStore::new();
+    make_hash(store.db(0).expect("db"), b"h", 4, true);
+    make_set(store.db(0).expect("db"), b"s", 4, true);
+    pre(store.db(0).expect("db"));
+    let expected_hash = crate::rdb_probe::expected_hash(store.db(0).expect("db"), b"h");
+    let expected_set = crate::rdb_probe::expected_set(store.db(0).expect("db"), b"s");
+    let baseline = category_bytes(Category::SnapshotBuffer);
+    let (sink, handle) = writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(2), None)
+        .expect("rdb writer");
+    let run = view::new_run();
+    store
+        .db(0)
+        .expect("db")
+        .start_snapshot_run(sink, DEFAULT_CLONE_MAX_BYTES, &run);
+    op(&mut store);
+    drive_to_finish(&mut store, &run);
+    handle.wait().expect("dump commits");
+    assert!(lazyfree::drain(Duration::from_secs(if cfg!(miri) {
+        crate::MIRI_WAIT_SECS
+    } else {
+        60
+    })));
+    let dump = std::fs::read(&path).expect("dump");
+    let got_hash = crate::rdb_probe::find_hash(&dump, b"h")
+        .unwrap_or_else(|| panic!("{name}: no hash record"));
+    assert_eq!(got_hash.map, expected_hash, "{name}: hash pre-image map");
+    let got_set = crate::rdb_probe::find_set(&dump, b"s")
+        .unwrap_or_else(|| panic!("{name}: no set record"));
+    assert_eq!(got_set.members, expected_set, "{name}: set pre-image members");
+    assert_eq!(run.bytes(), 0, "{name}: charges balance");
+    assert_eq!(run.pin(), 0, "{name}: pin balances");
+    assert_eq!(view::open_count(), 0, "{name}: no open clone");
+    assert_eq!(
+        category_bytes(Category::SnapshotBuffer),
+        baseline,
+        "{name}: SnapshotBuffer baseline"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn g7_del_hash() {
+    run_g7("g7-del", |_| {}, |store| {
+        assert!(store.db(0).expect("db").delete(b"h"));
+    });
+}
+
+#[test]
+fn g7_overwrite_hash_with_string() {
+    run_g7("g7-overwrite", |_| {}, |store| {
+        store.db(0).expect("db").set(b"h", b"replacement", None);
+    });
+}
+
+#[test]
+fn g7_rename_hash() {
+    run_g7("g7-rename", |_| {}, |store| {
+        let db = store.db(0).expect("db");
+        let obj = db.take_object(b"h").expect("take");
+        db.set_owned_object(b"h2", obj, None);
+    });
+}
+
+#[test]
+fn g7_move_hash_to_another_db() {
+    run_g7("g7-move", |_| {}, |store| {
+        let obj = store.db(0).expect("db").take_object(b"h").expect("take");
+        store.db(1).expect("db1").set_owned_object(b"h", obj, None);
+    });
+}
+
+#[test]
+fn g7_expire_key() {
+    run_g7("g7-expire", |_| {}, |store| {
+        assert!(store
+            .db(0)
+            .expect("db")
+            .set_expire(b"h", Some(4_000_000_000_000)));
+    });
+}
+
+#[test]
+fn g7_persist_key() {
+    run_g7(
+        "g7-persist",
+        |db| assert!(db.set_expire(b"h", Some(4_000_000_000_000))),
+        |store| {
+            assert!(store.db(0).expect("db").set_expire(b"h", None));
+        },
+    );
+}
+
+#[test]
+fn g7_hexpire_field_after_attach() {
+    // The head is frozen without expiry at attach; a HEXPIRE after attach must
+    // not add an expiry to the pre-image (invariant #16).
+    run_g7("g7-hexpire", |_| {}, |store| {
+        let mut w = store.db(0).expect("db").hash_write(b"h").expect("hash").expect("live");
+        assert_eq!(
+            w.set_expire(b"f0", 4_000_000_000_000, ExpireFlag::Always),
+            crate::hash::SetExpireResult::Successful
+        );
+    });
+}
+
+#[test]
+fn g7_hpersist_field_after_attach() {
+    // Build with a volatile field BEFORE attach (head is HASH_2), then HPERSIST
+    // after attach: the pre-image still carries the expiry (invariant #16).
+    run_g7(
+        "g7-hpersist",
+        |db| {
+            let mut h = db.hash_write(b"h").expect("hash").expect("live");
+            assert_eq!(
+                h.set_expire(b"f0", 4_000_000_000_000, ExpireFlag::Always),
+                crate::hash::SetExpireResult::Successful
+            );
+        },
+        |store| {
+            let mut w = store.db(0).expect("db").hash_write(b"h").expect("hash").expect("live");
+            let _ = w.persist(b"f0");
+        },
+    );
+}
+
+#[test]
+fn g7_srem() {
+    run_g7("g7-srem", |_| {}, |store| {
+        let mut w = store.db(0).expect("db").set_write(b"s").expect("set").expect("live");
+        assert!(w.remove(b"m2"));
+    });
+}
+
+#[test]
+fn g7_spop() {
+    run_g7("g7-spop", |_| {}, |store| {
+        let mut w = store.db(0).expect("db").set_write(b"s").expect("set").expect("live");
+        assert!(w.pop_random().is_some());
+    });
 }

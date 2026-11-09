@@ -34,6 +34,10 @@ const CASES: &[Case] = &[
         file: "lifetime_forge.rs",
         expect: &["may not live long enough"],
     },
+    Case {
+        file: "pump_with_live_handle.rs",
+        expect: &["cannot borrow", "more than once at a time", "E0499"],
+    },
 ];
 
 /// The profile dir (`<target>/<profile>`) this test binary was built into,
