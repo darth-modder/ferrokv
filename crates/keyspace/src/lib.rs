@@ -133,8 +133,50 @@ pub trait StreamedRecord: Send {
     -> std::io::Result<()>;
 }
 
+/// One start-of-save clone placeholder (ADR §2.2, 2a-ii): the db, the key and
+/// its expire captured at attach, and the inbox the writer will drain. The
+/// keyspace builds these in `Db::start_snapshot_run`; only a clone-capable sink
+/// (`supports_clones`) ever sees one.
+pub struct CloneRecord {
+    pub db: u32,
+    pub key: Box<[u8]>,
+    pub expire: Option<i64>,
+    pub inbox: Arc<view::CloneInbox>,
+}
+
+/// RAII guard for start-of-save attach (ADR §2.2 N21): unless disarmed, it
+/// aborts the whole run on drop, so a sink refusal, a panic mid-attach, or an
+/// unwind leaves `open_count() == 0` and every table attached so far
+/// unmarked. Disarmed only after `record_clones` succeeds.
+struct AttachGuard {
+    run: view::RunId,
+    armed: bool,
+}
+
+impl Drop for AttachGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            view::abort_run(self.run);
+        }
+    }
+}
+
 pub trait SnapshotSink {
     fn record(&mut self, record: Record);
+    /// Whether this sink can write clone placeholders (a writer that drains an
+    /// inbox). The KSS and in-memory sinks cannot: they encode the body inline
+    /// on the caller's thread, which would block the executor on an inbox, so
+    /// they must never attach (invariant #10). Defaults to `false`.
+    fn supports_clones(&self) -> bool {
+        false
+    }
+    /// Hand a start-of-save clone batch to the sink, in attach order, before the
+    /// first traversal record. Returns the batch back when the sink refuses
+    /// (not clone-capable, failed, or aborted), so the caller can abort the run
+    /// and unmark every table it attached. The default refuses every batch.
+    fn record_clones(&mut self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
+        Err(batch)
+    }
     /// Appends a record whose body is written in pieces later, by the sink's writer. O(1) in the
     /// record size. A record that was not admitted comes back, so the caller frees it outside
     /// the sink lock: `Busy` (the over-cap slot is held: wait with no sink lock held, then
@@ -1063,6 +1105,10 @@ impl Db {
             return;
         }
         let _ = charged;
+        // Invariant #4: computed before borrowing the snapshot; asserted only in
+        // the `version < epoch` arm below (a write to an attached key sees the
+        // marked old entry, but it is already visited and skips the encode).
+        let marked = Self::entry_is_marked(entry);
         if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
             self.abort_snapshot();
             return;
@@ -1101,6 +1147,10 @@ impl Db {
         if let Some(s) = &mut self.snapshot
             && entry.version() < s.epoch
         {
+            debug_assert!(
+                !marked,
+                "attached ⇒ visited: pre-image encode of a marked table"
+            );
             // `record_raw` never parks: on `Busy` (the over-cap slot is held) wait with
             // no sink lock held and retry. This runs on the executor without holding any
             // sink mutex or `RefCell` borrow (see `DbSink::wait_not_hard_blocked`), so
@@ -1817,6 +1867,12 @@ impl Db {
             }
         }
         let object = if frozen {
+            // Invariant #4: an attached value is visited, so the copy path must
+            // never run on a marked table (the clone owns the pre-image).
+            debug_assert!(
+                !Self::entry_is_marked(entry),
+                "attached ⇒ visited: take_object copy of a marked table"
+            );
             // SAFETY: as in `dup_object`; the original stays with the entry for the reader.
             let copy = unsafe { value::ops_for(ty, enc).clone_value(entry.value_ptr()) };
             // SAFETY: an independent object of the same layout.
@@ -2072,7 +2128,127 @@ impl Db {
     }
     /// [`Db::start_snapshot`] with an explicit `snapshot-clone-max-bytes` threshold: quicklists
     /// above it are attached as writer-streamed spine views (ADR-0008 step 4).
+    ///
+    /// This wrapper never attaches large hashtable clones: v1 is scheme C only,
+    /// and production reaches attach exclusively through
+    /// [`Db::start_snapshot_run`] (2a-iii wires it; until then it has no
+    /// production caller).
     pub fn start_snapshot_with_clone_max(&mut self, sink: Box<dyn SnapshotSink>, clone_max: usize) {
+        self.begin_snapshot(sink, clone_max);
+    }
+    /// Start a scheme-C snapshot that also attaches every large hashtable
+    /// hash/set in `self.large` to `run` (ADR §2.2, 2a-ii).
+    ///
+    /// Every key is **re-validated** before attach: it still exists, its value
+    /// is still a hashtable hash/set, it is still over 64 KiB, and it is not
+    /// already marked. A key that fails any check is skipped and takes the
+    /// small path — never asserted: `Db.large` is a superset (an unobserved
+    /// shrink can leave a stale key, and a marked table MOVEd into this Db is
+    /// indexed at the destination).
+    ///
+    /// A scope guard aborts the whole run if the sink refuses the batch (or a
+    /// panic unwinds), so every table attached so far is unmarked and
+    /// `view::open_count() == 0`. On success it is disarmed.
+    ///
+    /// SAFETY-adjacent: attach requires no keyspace write handle live on this
+    /// thread and runs only at snapshot start, before the first traversal step.
+    #[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned start-of-save attach_in site (2a-ii).
+    pub fn start_snapshot_run(
+        &mut self,
+        sink: Box<dyn SnapshotSink>,
+        clone_max: usize,
+        run: &view::Run,
+    ) {
+        self.begin_snapshot(sink, clone_max);
+        let supports = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.sink.supports_clones());
+        if !supports {
+            return;
+        }
+        // Cheap and spawns no thread; `attach_in` debug-asserts the hooks are
+        // installed. `Err` means a hook set was already installed in this
+        // process (the first set stays in force), which is exactly what attach
+        // needs.
+        let _ = lazyfree::install_view_bio_hooks();
+        // A1.3 / Fable §2: there is no `Db.clone_run`; a new run may start only
+        // when the previous run's clones are all closed on this thread.
+        debug_assert_eq!(
+            view::open_count(),
+            0,
+            "start_snapshot_run with clones still open"
+        );
+        let epoch = self.snapshot.as_ref().expect("active snapshot").epoch;
+        let keys: Vec<Box<[u8]>> = self.large.iter().cloned().collect();
+        let mut batch: Vec<CloneRecord> = Vec::new();
+        let mut guard = AttachGuard {
+            run: run.id(),
+            armed: true,
+        };
+        for key in keys {
+            let Some(entry) = self.keys.get(&key) else {
+                continue;
+            };
+            if entry.is_string() {
+                continue;
+            }
+            let (ty, enc) = (entry.obj_type(), entry.encoding());
+            if !Self::is_large_collection(ty, enc) {
+                continue;
+            }
+            if entry.allocation_bytes() <= 64 * 1024 {
+                continue;
+            }
+            // SAFETY: a non-string entry's value is its live table.
+            let ht = entry.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable;
+            // Already attached (e.g. a marked table MOVEd in and indexed here):
+            // skip it; the destination is not this attach.
+            // SAFETY: `ht` is a live table.
+            if unsafe { view::hashtable_is_marked(ht) } {
+                continue;
+            }
+            // SAFETY: `ht` is live; the executor owns the entry and no write
+            // handle is live across the attach.
+            let head = unsafe {
+                if ty == ObjType::Hash {
+                    hash::clone_head(ht)
+                } else {
+                    set::clone_head(ht)
+                }
+            };
+            // SAFETY: same as `head`; the table stays live and unreachable to
+            // commands until the clone is sealed or aborted.
+            let inbox = unsafe { view::attach_in(ht, run, head) };
+            // Invariant #4: visited at attach, before the batch is recorded.
+            entry.set_version(epoch);
+            batch.push(CloneRecord {
+                db: self.db_index,
+                key,
+                expire: entry.expire(),
+                inbox,
+            });
+        }
+        let recorded = self
+            .snapshot
+            .as_mut()
+            .expect("active snapshot")
+            .sink
+            .record_clones(batch);
+        match recorded {
+            Ok(()) => guard.armed = false,
+            Err(_batch) => {
+                // The sink aborted/refused: mark it terminal and let the guard
+                // abort the run (unmarking every table attached above).
+                if let Some(s) = self.snapshot.as_ref() {
+                    s.sink.abort_sink();
+                }
+            }
+        }
+    }
+    /// The shared snapshot setup (ADR-0008 / §2.2): arm the policy, bump the
+    /// epoch and install an empty `Snapshot`.
+    fn begin_snapshot(&mut self, sink: Box<dyn SnapshotSink>, clone_max: usize) {
         assert!(self.snapshot.is_none());
         // A new snapshot begins: restart the orphan high-water mark (INFO
         // `snapshot_orphan_bytes_peak`), as the thread build does in
@@ -2104,6 +2280,24 @@ impl Db {
             views_attached: 0,
         });
     }
+    /// Whether `entry`'s value is a marked (attached) hashtable hash/set. Used
+    /// only by `debug_assert!`s that pin "attached ⇒ visited" (invariant #4).
+    fn entry_is_marked(entry: EntryPtr) -> bool {
+        if entry.is_string() {
+            return false;
+        }
+        let (ty, enc) = (entry.obj_type(), entry.encoding());
+        if !Self::is_large_collection(ty, enc) {
+            return false;
+        }
+        let Some(value) = entry.value_ptr_opt() else {
+            return false;
+        };
+        // SAFETY: a non-string entry's value is its live table.
+        unsafe {
+            view::hashtable_is_marked(value.as_ptr() as *const encodings::hashtable::Hashtable)
+        }
+    }
     pub fn snapshot_step(&mut self) -> bool {
         let Some(s) = &self.snapshot else {
             return false;
@@ -2129,6 +2323,12 @@ impl Db {
         let s = self.snapshot.as_mut().expect("active snapshot");
         for e in to_record {
             if e.version() < s.epoch {
+                // Invariant #4: an attached table is visited at attach, so the
+                // whole-value encode below must never run on it.
+                debug_assert!(
+                    !Self::entry_is_marked(e),
+                    "attached ⇒ visited: whole-value encode of a marked table"
+                );
                 if s.sink.hard_blocked() {
                     // Leave `e` unvisited and the cursor unadvanced for the retry.
                     return true;
@@ -2723,6 +2923,24 @@ impl KvStore {
     }
     pub fn db(&mut self, index: u32) -> Option<&mut Db> {
         self.dbs.get_mut(index as usize)
+    }
+    /// The only safe entry to `view::pump` (ADR §2.5 I14, 2a-ii): runs the
+    /// clone copy/reclaim walks until `deadline` and returns the elapsed time.
+    ///
+    /// # Safety premise (documented, not machine-checked)
+    ///
+    /// `&mut self` proves no write handle minted from **this** store is live.
+    /// It is sound only under the additional premise that **every table
+    /// attached on this executor thread belongs to this store**: a second
+    /// `KvStore` on the same thread could hold a live `HashWrite` on another
+    /// table the pump would touch. The server satisfies the premise trivially
+    /// (one store per executor thread). Tests that attach through
+    /// `Db::start_snapshot_run` do too.
+    #[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned safe pump wrapper (2a-ii).
+    pub fn snapshot_pump(&mut self, deadline: std::time::Instant) -> std::time::Duration {
+        // SAFETY: per the premise above, no keyspace write handle is live on
+        // this thread and all attached tables belong to `self`.
+        unsafe { view::pump(deadline) }
     }
     pub fn swap_dbs(&mut self, first: u32, second: u32) -> bool {
         let (Some(_), Some(_)) = (self.dbs.get(first as usize), self.dbs.get(second as usize))

@@ -141,6 +141,22 @@ fn set_snapshot_alloc_bytes(ht: *const ht::Hashtable) -> usize {
     unsafe { ht::hashtable_mem_usage(ht) + entries_bytes(ht as *mut ht::Hashtable) as usize }
 }
 
+/// ADR-0010 (c) §2.2/§2.6: the frozen clone head captured at attach. Sets
+/// carry no per-member expiry, so the type is `SET` and `with_expiry` is false.
+///
+/// # Safety
+/// `ht` is a live hashtable set.
+pub(crate) unsafe fn clone_head(ht: *mut ht::Hashtable) -> ht::view::CloneHead {
+    // SAFETY: by the contract; only reads the size.
+    unsafe {
+        ht::view::CloneHead {
+            type_byte: RDB_TYPE_SET,
+            len: ht::hashtable_size(ht as *const ht::Hashtable),
+            with_expiry: false,
+        }
+    }
+}
+
 /// Step 1d: per-member accounted bytes (`sds_alloc`), matching the members
 /// counter.
 fn set_snapshot_entry_usage(entry: *const c_void) -> usize {

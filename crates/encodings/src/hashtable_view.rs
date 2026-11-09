@@ -628,10 +628,18 @@ pub struct CloneInbox {
     state: Mutex<InboxState>,
     wake: Condvar,
     clone_bytes: Arc<AtomicUsize>,
+    /// The run's pin counter for a `Run`-attached clone (`None` on the legacy
+    /// `attach(RunId)` path). With `clone_bytes` it gives the sink the run's
+    /// **unwritten** total for back-pressure (A6): pins do not back-pressure.
+    pin_bytes: Option<Arc<AtomicUsize>>,
 }
 
 impl CloneInbox {
-    fn new(head: CloneHead, clone_bytes: &Arc<AtomicUsize>) -> CloneInbox {
+    fn new(
+        head: CloneHead,
+        clone_bytes: &Arc<AtomicUsize>,
+        pin_bytes: Option<Arc<AtomicUsize>>,
+    ) -> CloneInbox {
         CloneInbox {
             head,
             state: Mutex::new(InboxState {
@@ -643,6 +651,7 @@ impl CloneInbox {
             }),
             wake: Condvar::new(),
             clone_bytes: Arc::clone(clone_bytes),
+            pin_bytes,
         }
     }
 
@@ -726,6 +735,18 @@ impl CloneInbox {
     /// Run-wide charged clone bytes.
     pub fn run_bytes(&self) -> usize {
         self.clone_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Run-wide **unwritten** clone bytes (`bytes - pin`, A6): the back-pressure
+    /// amount. A pin is pre-existing memory that waiting cannot reduce, so it is
+    /// excluded (the legacy `attach` path has no pin counter and is fully
+    /// unwritten).
+    pub fn run_unwritten(&self) -> usize {
+        let pin = self
+            .pin_bytes
+            .as_ref()
+            .map_or(0, |p| p.load(Ordering::Relaxed));
+        self.run_bytes().saturating_sub(pin)
     }
 
     /// Seal: no more items will arrive; the writer drains what is queued.
@@ -1149,6 +1170,25 @@ pub fn run_open(run: RunId) -> usize {
         .unwrap_or(0)
 }
 
+/// Test observability (2a-ii B.7, invariant #3): the inbox addresses of the
+/// open clones on this thread, in registry `open` order (oldest first). The
+/// keyspace uses it to prove that a `record_clones` batch is enqueued in the
+/// same order the clones were attached, which is what makes `open[0]` the
+/// clone the writer is blocked on. Read-only and teardown-safe (empty after
+/// TLS teardown).
+#[doc(hidden)]
+pub fn debug_open_inboxes() -> Vec<usize> {
+    VIEWS
+        .try_with(|r| {
+            let reg = r.borrow();
+            reg.open
+                .iter()
+                .filter_map(|k| reg.by_table.get(k).map(|st| Arc::as_ptr(&st.inbox) as usize))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 // ---------------------------------------------------------------------------------------
 // Thread-local resize-policy holds (§4)
 // ---------------------------------------------------------------------------------------
@@ -1516,7 +1556,11 @@ unsafe fn attach_impl(
                 bits_c: None,
             });
         }
-        let inbox = Arc::new(CloneInbox::new(head, &run_bytes));
+        let inbox = Arc::new(CloneInbox::new(
+            head,
+            &run_bytes,
+            pin_bytes.as_ref().map(Arc::clone),
+        ));
         let clone_bytes = Arc::clone(&inbox.clone_bytes);
         let key = ht as usize;
         with_registry(|reg| {
@@ -4288,31 +4332,63 @@ mod tests {
             let run2 = new_run();
             let inbox1 = attach_in(ht1, &run1, head(10, false));
             let inbox2 = attach_in(ht2, &run2, head(10, false));
-            // Copy one entry so abort has a pending charge to discard.
-            let mut tm = TableMut::__mint(ht1);
-            let (_b, k) = key_of(0);
-            match hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Replace) {
-                Target::PresentMut(em) => {
-                    let old = em.as_ptr();
-                    let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
-                    hashtable_replace_reallocated_entry(&mut tm, old, rebuilt).ok();
+            // Copy one entry in EACH run so both have a non-zero pending
+            // charge for the abort to discharge (a vacuous run2=0 discharge
+            // would not prove anything).
+            for (ht, k) in [(ht1, 0u64), (ht2, 100u64)] {
+                let mut tm = TableMut::__mint(ht);
+                let (_b, k) = key_of(k);
+                match hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Replace) {
+                    Target::PresentMut(em) => {
+                        let old = em.as_ptr();
+                        let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
+                        hashtable_replace_reallocated_entry(&mut tm, old, rebuilt).ok();
+                    }
+                    _ => panic!("missing"),
                 }
-                _ => panic!("missing"),
+                drop(Box::from_raw(_b));
             }
-            drop(Box::from_raw(_b));
+            assert!(run1.bytes() > 0, "run 1 carries a pending charge");
+            assert!(run2.bytes() > 0, "run 2 carries a pending charge");
             assert_eq!(open_count(), 2);
             abort_all();
             assert_eq!(open_count(), 0, "abort_all aborts every clone");
             assert!(inbox1.is_aborted() && inbox2.is_aborted());
             assert_eq!(run1.bytes(), 0, "run 1 charges discharged");
             assert_eq!(run2.bytes(), 0, "run 2 charges discharged");
-            // Idempotent: a second abort has no victims and must be a no-op.
+            // Idempotent: a second abort visits no clone and is a no-op.
             abort_all();
             assert_eq!(open_count(), 0);
             assert_eq!(run1.bytes(), 0);
             assert_eq!(run2.bytes(), 0);
             hashtable_release(ht1);
             hashtable_release(ht2);
+        }
+    }
+
+    /// Invariant #13 (Opus §D): `abort_run` with a stale (unattached) run id is
+    /// a no-op — it must not touch another run's clones. Guard: the run filter
+    /// in `abort_impl`; with the filter removed the live clone dies too.
+    #[test]
+    fn abort_run_stale_id_is_a_noop() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = new_u64_ht(&raw mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht, mk(v)));
+            }
+            let run = new_run();
+            let inbox = attach_in(ht, &run, head(10, false));
+            assert_eq!(open_count(), 1);
+            let stale = new_run();
+            abort_run(stale.id());
+            assert_eq!(open_count(), 1, "a stale id aborts nothing");
+            assert!(!inbox.is_aborted(), "the live clone is untouched");
+            assert_eq!(run_open(run.id()), 1);
+            abort_run(run.id());
+            assert_eq!(open_count(), 0, "the live id still aborts");
+            assert!(inbox.is_aborted());
+            hashtable_release(ht);
         }
     }
 
@@ -4675,7 +4751,7 @@ mod tests {
     fn inbox_pop_wait_take_items_and_abort_reason() {
         let run = next_run_id();
         let bytes = super::run_bytes_for(run);
-        let inbox = super::CloneInbox::new(head(2, false), &bytes);
+        let inbox = super::CloneInbox::new(head(2, false), &bytes, None);
         let c = super::Charge::new(3, &bytes);
         inbox.push(super::Item::bytes(vec![1, 2, 3], 1, c));
         match inbox.pop_wait(Duration::ZERO) {
@@ -7344,10 +7420,13 @@ mod tests {
     }
 
     /// FU-1C-RUNBYTES (A6): `attach_in` binds the run's own `bytes` and `pin`
-    /// counters. Attach alone does not pin; the marked release adopts and
-    /// seeds a pin charge that is a subset of `bytes`, so `unwritten` is
-    /// exactly `bytes - pin`. After the reclaim walk, the queued items and the
-    /// table handoff discharge their charges, and both counters reach 0.
+    /// counters. Attach alone does not pin; each marked release adopts and
+    /// seeds a pin charge that is a subset of `bytes`. This test attaches
+    /// **two** tables into one `Run` (so `bytes` covers both) and pins both,
+    /// then checks the non-trivial `unwritten = bytes - pin` relationship
+    /// (strictly less than `bytes` while a pin exists). After the reclaim
+    /// walks, the queued items and the table handoffs discharge, and both
+    /// counters reach 0.
     ///
     /// Guards: `Charge::new_pin`'s `pin.fetch_add` (with it removed the pin
     /// stays 0), and the pin decrements in `Charge::shrink`/`Drop` (with them
@@ -7357,7 +7436,9 @@ mod tests {
         unsafe {
             let _cap = BioCapture::install();
             let mut ty = h_type();
+            let mut ty2 = h_type();
             let ht = hashtable_create(&raw mut ty);
+            let ht2 = hashtable_create(&raw mut ty2);
             let mut tm = TableMut::__mint(ht);
             for i in 0..12u32 {
                 h_set(
@@ -7367,27 +7448,45 @@ mod tests {
                     EXPIRY_NONE,
                 );
             }
+            let mut tm2 = TableMut::__mint(ht2);
+            for i in 0..5u32 {
+                h_set(
+                    &mut tm2,
+                    format!("g{i:02}").as_bytes(),
+                    b"other",
+                    EXPIRY_NONE,
+                );
+            }
             let run = new_run();
             let inbox = attach_in(ht, &run, head(12, false));
+            let inbox2 = attach_in(ht2, &run, head(5, false));
             assert_eq!(run.pin(), 0, "attach alone does not pin");
             assert_eq!(run.unwritten(), run.bytes(), "nothing is pinned yet");
+            // Two marks in ONE run: both releases seed the same run counters.
             hashtable_release(ht);
+            hashtable_release(ht2);
             let pin = run.pin();
             let bytes = run.bytes();
-            assert!(pin > 0, "the marked release adopts and seeds the pin");
+            assert!(pin > 0, "each marked release adopts and seeds the pin");
             assert!(bytes >= pin, "the pin is part of the run-wide bytes");
+            assert!(
+                run.unwritten() < run.bytes(),
+                "the pinned share is still in bytes, so unwritten is strictly less"
+            );
             assert_eq!(
                 run.unwritten(),
-                bytes - pin,
-                "unwritten is exactly bytes - pin"
+                run.bytes() - run.pin(),
+                "unwritten is the unwritten (non-pinned) share"
             );
             pump_until_drained();
-            assert_eq!(open_count(), 0);
+            assert_eq!(open_count(), 0, "both clones seal");
             let jobs = take_bio_jobs();
             let got = drain_hash(&inbox);
-            assert_eq!(got.len(), 12, "every field of the pre-image");
+            let got2 = drain_hash(&inbox2);
+            assert_eq!(got.len(), 12, "every field of the first pre-image");
+            assert_eq!(got2.len(), 5, "every field of the second pre-image");
             run_jobs(jobs);
-            assert_eq!(run.bytes(), 0, "bytes balance after the drain");
+            assert_eq!(run.bytes(), 0, "bytes cover both attaches and balance");
             assert_eq!(run.pin(), 0, "pin balances after the drain");
         }
     }

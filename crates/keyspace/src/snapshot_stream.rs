@@ -1,8 +1,9 @@
 // Copyright (c) 2006-2020, Redis Ltd. All rights reserved.
 // Copyright (c) 2024-present, Valkey contributors. All rights reserved.
 //! Fork-free scheme-C snapshot stream with internal KSS and Valkey RDB framing.
-use crate::{BlobFormat, RawValue, Record, SnapshotSink, StreamedRecord, ValueRef};
+use crate::{BlobFormat, CloneRecord, RawValue, Record, SnapshotSink, StreamedRecord, ValueRef};
 use alloc_acct::{Category, charge, discharge};
+use encodings::hashtable::view;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, remove_file};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -316,6 +317,16 @@ enum Chunk {
         record: Box<dyn StreamedRecord>,
         est: usize,
     },
+    /// A start-of-save clone placeholder (ADR-0010 (c) §2.2, 2a-ii). It holds
+    /// no encoded bytes: the writer drains `inbox`, whose items carry their own
+    /// `Charge`s. It never passes through the hard cap or the over-cap slot
+    /// (§7 N17).
+    Clone {
+        db: u32,
+        key: Box<[u8]>,
+        expire: Option<i64>,
+        inbox: Arc<view::CloneInbox>,
+    },
 }
 impl Chunk {
     /// Bytes this chunk holds in memory (the snapshot-buffer account and the hard cap). A view
@@ -325,6 +336,9 @@ impl Chunk {
             Self::Bytes { data, .. } => data.len(),
             Self::Moved { header, value, .. } => header.len() + value.allocation_bytes(),
             Self::View { .. } => 0,
+            // Clone items are charged by their own `Charge`s, never by the
+            // sink's buffer account (ADR §7: `Chunk::Clone.bytes() == 0`).
+            Self::Clone { .. } => 0,
         }
     }
 }
@@ -359,6 +373,13 @@ struct Shared {
     /// of sleeping a fixed time and assuming it has arrived.
     #[cfg(feature = "test-hooks")]
     gate_parks: AtomicUsize,
+    /// Test-only (2a-ii): clone records the writer started, and empty `pop_wait`
+    /// returns (the writer parked on an unsealed, empty clone inbox). Lets a test
+    /// wait until the writer is provably inside the clone wait before aborting.
+    #[cfg(feature = "test-hooks")]
+    clone_writes: AtomicUsize,
+    #[cfg(feature = "test-hooks")]
+    clone_parks: AtomicUsize,
     hard_cap: usize,
     /// Bytes of queued chunks that count toward `hard_cap`: those no larger than the cap. The
     /// cap bounds how much *accumulates*; a single record bigger than the cap is already fully
@@ -497,6 +518,14 @@ impl Shared {
                         drop(data);
                     }
                 }
+                Chunk::Clone { inbox, .. } => {
+                    // Drain under the inbox lock and hand the items to bio, so
+                    // their charges discharge even while the executor's
+                    // `CloneState` (another `Arc`) still holds the inbox open.
+                    // Dropping only the `Arc` would free nothing in that case.
+                    crate::lazyfree::submit_clone_items(inbox.take_items());
+                    drop(inbox);
+                }
             }
         }
     }
@@ -591,6 +620,10 @@ impl Shared {
                     );
                     Chunk::View { record, est }
                 }
+                c @ Chunk::Clone { .. } => {
+                    debug_assert!(false, "a clone chunk carries no over-cap bytes");
+                    c
+                }
             };
             self.over_cap_bytes.fetch_add(len, Ordering::Relaxed);
             self.over_cap_bytes_peak.fetch_max(
@@ -627,6 +660,7 @@ impl Shared {
                 slot: None,
             },
             v @ Chunk::View { .. } => v,
+            c @ Chunk::Clone { .. } => c,
         };
         if self.capped.load(Ordering::Acquire).saturating_add(len) > self.hard_cap {
             self.fail("snapshot hard buffer cap exceeded");
@@ -796,6 +830,10 @@ pub struct StreamSink {
     limit: usize,
     completed: bool,
     format: StreamFormat,
+    /// One inbox of the attached clone run, kept so `backpressured` can read the
+    /// run's **unwritten** total (`bytes - pin`, A6). `None` until
+    /// `record_clones` runs; all clones of a run share the same counters.
+    clone_probe: Option<Arc<view::CloneInbox>>,
 }
 impl StreamSink {
     /// Clones the over-cap wait/abort handle, so a caller can park or abort without
@@ -804,6 +842,14 @@ impl StreamSink {
         HardWaitHandle {
             shared: Arc::clone(&self.shared),
         }
+    }
+    /// Run-wide unwritten clone bytes (`bytes - pin`, A6): back-pressure counts
+    /// what the writer still has to write, not the pin (pre-existing memory that
+    /// waiting cannot reduce).
+    fn clone_unwritten(&self) -> usize {
+        self.clone_probe
+            .as_ref()
+            .map_or(0, |inbox| inbox.run_unwritten())
     }
     fn flush_pending(&mut self) -> bool {
         if self.pending.is_empty() {
@@ -1081,6 +1127,71 @@ impl StreamSink {
     }
 }
 impl SnapshotSink for StreamSink {
+    fn supports_clones(&self) -> bool {
+        // KSS encodes streamed bodies inline on the caller's thread, which would
+        // block the executor on an inbox; only the RDB writer streams clones.
+        matches!(self.format, StreamFormat::Rdb { .. })
+    }
+    fn record_clones(&mut self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
+        if !self.supports_clones() || self.completed || self.failed() || self.shared.is_aborted() {
+            return Err(batch);
+        }
+        // Back-pressure reads the run's unwritten total from any one inbox of
+        // the run (all clones share the run counters). Keep the first.
+        if self.clone_probe.is_none() {
+            self.clone_probe = batch.first().map(|r| Arc::clone(&r.inbox));
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        let batch_ptrs: Vec<usize> = batch
+            .iter()
+            .map(|r| Arc::as_ptr(&r.inbox) as usize)
+            .collect();
+        let mut iter = batch.into_iter();
+        while let Some(rec) = iter.next() {
+            if self.completed || self.failed() || self.shared.is_aborted() {
+                // Give the unprocessed rest back so the caller can abort the run.
+                let mut rest = vec![rec];
+                rest.extend(iter);
+                return Err(rest);
+            }
+            self.select_db(rec.db);
+            // Every earlier record (including SELECTDB) must precede the
+            // placeholder, whose body the writer produces later.
+            if !self.flush_pending() {
+                let mut rest = vec![rec];
+                rest.extend(iter);
+                return Err(rest);
+            }
+            let chunk = Chunk::Clone {
+                db: rec.db,
+                key: rec.key,
+                expire: rec.expire,
+                inbox: rec.inbox,
+            };
+            if self.shared.enqueue(chunk).is_err() {
+                let mut rest = Vec::new();
+                rest.extend(iter);
+                return Err(rest);
+            }
+            self.shared.records.fetch_add(1, Ordering::Relaxed);
+        }
+        // Invariant #3 (B.7): the placeholders are enqueued in the same order
+        // the registry opened the clones (one executor sequence: attach then
+        // record per Db). This is what makes `open[0]` the clone the writer is
+        // blocked on. The batch is a suffix of `open`: it holds this Db's
+        // clones after any earlier Dbs' still-open ones.
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let open = view::debug_open_inboxes();
+            let start = open.len().saturating_sub(batch_ptrs.len());
+            debug_assert_eq!(
+                &open[start..],
+                &batch_ptrs[..],
+                "clone batch order != registry open order"
+            );
+        }
+        Ok(())
+    }
     fn record(&mut self, record: Record) {
         // `Bytes` values never touch the over-cap slot, so `record_raw` cannot return
         // `Busy` here; a `Failed` sink drops the record, as before.
@@ -1342,6 +1453,7 @@ impl SnapshotSink for StreamSink {
                 + self.shared.view_est.load(Ordering::Relaxed)
                 + encodings::quicklist::orphan_bytes()
                 + self.pending.len()
+                + self.clone_unwritten()
                 >= self.limit
     }
     fn reader_backpressured(&self) -> bool {
@@ -1351,6 +1463,7 @@ impl SnapshotSink for StreamSink {
         self.shared.bytes.load(Ordering::Relaxed)
             + self.shared.view_est.load(Ordering::Relaxed)
             + self.pending.len()
+            + self.clone_unwritten()
             >= self.limit
     }
     fn failed(&self) -> bool {
@@ -1450,6 +1563,19 @@ impl StreamHandle {
     #[doc(hidden)]
     pub fn test_gate_parks(&self) -> usize {
         self.shared.gate_parks.load(Ordering::Acquire)
+    }
+    /// Test-only (2a-ii): clone records the writer has started.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_clone_writes(&self) -> usize {
+        self.shared.clone_writes.load(Ordering::Acquire)
+    }
+    /// Test-only (2a-ii): empty `pop_wait` returns in `write_clone` (the writer
+    /// parked on an unsealed, empty clone inbox).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_clone_parks(&self) -> usize {
+        self.shared.clone_parks.load(Ordering::Acquire)
     }
     /// Test-only: back-pressure estimate of the streamed records not yet written.
     #[cfg(feature = "test-hooks")]
@@ -1776,6 +1902,10 @@ fn writer_format(
         hold_in_view: std::sync::atomic::AtomicBool::new(false),
         #[cfg(feature = "test-hooks")]
         gate_parks: AtomicUsize::new(0),
+        #[cfg(feature = "test-hooks")]
+        clone_writes: AtomicUsize::new(0),
+        #[cfg(feature = "test-hooks")]
+        clone_parks: AtomicUsize::new(0),
         hard_cap,
         capped: AtomicUsize::new(0),
         over_cap: AtomicUsize::new(0),
@@ -1862,6 +1992,7 @@ fn writer_format(
             limit,
             completed: false,
             format,
+            clone_probe: None,
         }),
         StreamHandle {
             shared,
@@ -2022,6 +2153,15 @@ fn write_loop_inner(
                     // The writer drops the view here: its slot closes and its orphans are
                     // freed on this thread, whether the write succeeded or not.
                     drop(record);
+                    (result, None)
+                }
+                Chunk::Clone {
+                    db,
+                    key,
+                    expire,
+                    inbox,
+                } => {
+                    let result = write_clone(&mut out, shared, db, &key, expire, &inbox);
                     (result, None)
                 }
             };
@@ -2195,6 +2335,193 @@ fn write_streamed(
     })
 }
 
+/// Each `pop_wait` in `write_clone` waits at most this long (invariant #6).
+const CLONE_POP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Strings above this are written raw (no LZF scratch); §2.6 / G10.
+const CLONE_RAW_STRING_MIN: usize = 1024 * 1024;
+
+/// The writer's output for a clone placeholder: `Out` in production, a byte
+/// vector in the two-thread Miri tests. `discard` hands the items of an aborted
+/// clone to their owner (bio in production, a collector in tests) so their
+/// `Charge`s always discharge.
+trait ItemSink {
+    fn put(&mut self, shared: &Shared, bytes: &[u8]) -> io::Result<()>;
+    fn discard(&mut self, items: Vec<view::Item>);
+}
+
+impl ItemSink for Out {
+    fn put(&mut self, shared: &Shared, bytes: &[u8]) -> io::Result<()> {
+        Out::put(self, shared, bytes)
+    }
+    fn discard(&mut self, items: Vec<view::Item>) {
+        crate::lazyfree::submit_clone_items(items);
+    }
+}
+
+/// Write one clone record (ADR §2.6): the frozen head, then every item drained
+/// from `inbox`. Re-checks `shared.failed`, `shared.aborted` and
+/// `inbox.is_aborted()` after every `pop_wait`, and on abort discards the queued
+/// items (they are never written) instead of dropping only the `Arc`.
+fn write_clone(
+    out: &mut impl ItemSink,
+    shared: &Shared,
+    _db: u32,
+    key: &[u8],
+    expire: Option<i64>,
+    inbox: &view::CloneInbox,
+) -> io::Result<()> {
+    #[cfg(feature = "test-hooks")]
+    shared.clone_writes.fetch_add(1, Ordering::Relaxed);
+    let head = inbox.head();
+    // Head: [0xFC ms] type, rdb string key, rdb_length(len). The expire and the
+    // type are frozen at attach (invariant #16).
+    let mut header = Vec::with_capacity(key.len() + 20);
+    if let Some(ms) = expire {
+        header.push(0xfc);
+        header.extend_from_slice(&ms.to_le_bytes());
+    }
+    header.push(head.type_byte);
+    rdb_length(&mut header, key.len());
+    header.extend_from_slice(key);
+    rdb_length(&mut header, head.len);
+    out.put(shared, &header)?;
+
+    let mut decoded = 0usize;
+    loop {
+        let pop = inbox.pop_wait(CLONE_POP_TIMEOUT);
+        // Invariant #6 / the writer protocol: on EVERY return from `pop_wait`,
+        // re-check the sink and the inbox. The sink abort is what discards a
+        // sealed inbox that is no longer in the registry (it survives
+        // `abort_run`), and the inbox abort releases a writer parked here.
+        if shared.is_failed() {
+            discard_clone(out, inbox, pop);
+            return Err(io::Error::other("snapshot writer failed"));
+        }
+        if shared.is_aborted() || inbox.is_aborted() {
+            discard_clone(out, inbox, pop);
+            let reason = inbox.reason().unwrap_or("aborted");
+            return Err(io::Error::other(format!("clone aborted: {reason}")));
+        }
+        match pop {
+            view::Pop::Item(item) => {
+                decoded += item.count() as usize;
+                if decoded > head.len {
+                    let mut rest = vec![item];
+                    rest.extend(inbox.take_items());
+                    out.discard(rest);
+                    return Err(io::Error::other("clone item count"));
+                }
+                write_clone_item(out, shared, &head, item.data())?;
+                // `item` drops here; its charge discharges after the write.
+            }
+            view::Pop::Empty => {
+                // Transient: the re-checks above already ran on this return.
+                #[cfg(feature = "test-hooks")]
+                shared.clone_parks.fetch_add(1, Ordering::Relaxed);
+            }
+            view::Pop::Sealed => {
+                if decoded != head.len {
+                    return Err(io::Error::other("clone item count"));
+                }
+                return Ok(());
+            }
+            view::Pop::Aborted(reason) => {
+                discard_clone(out, inbox, view::Pop::Empty);
+                return Err(io::Error::other(format!("clone aborted: {reason}")));
+            }
+        }
+    }
+}
+
+/// Hand a clone's still-queued items to their owner. `pop` is the item returned
+/// by the last wait (if any), so an item popped just as the abort was observed
+/// is discarded too instead of written.
+fn discard_clone(out: &mut impl ItemSink, inbox: &view::CloneInbox, pop: view::Pop) {
+    let mut rest = match pop {
+        view::Pop::Item(item) => vec![item],
+        _ => Vec::new(),
+    };
+    rest.extend(inbox.take_items());
+    out.discard(rest);
+}
+
+/// Write one item payload (a concatenation of whole hash/set items) through the
+/// matching decoder, exactly as `HashOps::rdb_dump`/`SetOps::rdb_dump` encode.
+fn write_clone_item(
+    out: &mut impl ItemSink,
+    shared: &Shared,
+    head: &view::CloneHead,
+    data: &[u8],
+) -> io::Result<()> {
+    let mut err: Option<io::Error> = None;
+    match head.type_byte {
+        crate::hash::RDB_TYPE_HASH | crate::hash::RDB_TYPE_HASH_2 => {
+            let with_expiry = head.with_expiry;
+            view::for_each_hash_item(data, with_expiry, |field, value, expiry| {
+                if err.is_some() {
+                    return;
+                }
+                let r = write_clone_string(out, shared, field)
+                    .and_then(|()| write_clone_string(out, shared, value))
+                    .and_then(|()| {
+                        if with_expiry {
+                            // `with_expiry` decodes a sentinel (`EXPIRY_NONE`) for a
+                            // field with no expiry; emit it as `rdb_dump` does.
+                            let mut b = Vec::with_capacity(8);
+                            rdb_millisecond_time(&mut b, expiry.expect("with_expiry ⇒ Some"));
+                            out.put(shared, &b)
+                        } else {
+                            Ok(())
+                        }
+                    });
+                if let Err(e) = r {
+                    err = Some(e);
+                }
+            });
+        }
+        crate::set::RDB_TYPE_SET => {
+            view::for_each_set_item(data, |member| {
+                if err.is_some() {
+                    return;
+                }
+                if let Err(e) = write_clone_string(out, shared, member) {
+                    err = Some(e);
+                }
+            });
+        }
+        other => {
+            return Err(io::Error::other(format!(
+                "clone item stream of RDB type {other}"
+            )));
+        }
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Write one clone string: an RDB string (integer/LZF/raw) for ≤ 1 MiB, and a
+/// length-prefixed raw string above it so the LZF scratch is never allocated
+/// (§2.6).
+fn write_clone_string(
+    out: &mut impl ItemSink,
+    shared: &Shared,
+    value: &[u8],
+) -> io::Result<()> {
+    if value.len() > CLONE_RAW_STRING_MIN {
+        let mut len = Vec::with_capacity(9);
+        rdb_length(&mut len, value.len());
+        out.put(shared, &len)?;
+        out.put(shared, value)
+    } else {
+        let mut encoded = Vec::with_capacity(value.len() + 9);
+        rdb_raw_string_dump(&mut encoded, value, rdb_compression());
+        out.put(shared, &encoded)
+    }
+}
+
 pub fn load(path: impl AsRef<Path>) -> io::Result<Vec<Record>> {
     let mut records = Vec::new();
     visit(path, |record| {
@@ -2349,6 +2676,10 @@ mod streamed_head_tests {
             hold_in_view: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-hooks")]
             gate_parks: AtomicUsize::new(0),
+            #[cfg(feature = "test-hooks")]
+            clone_writes: AtomicUsize::new(0),
+            #[cfg(feature = "test-hooks")]
+            clone_parks: AtomicUsize::new(0),
             hard_cap: 512 << 20,
             capped: AtomicUsize::new(0),
             over_cap: AtomicUsize::new(0),

@@ -103,6 +103,15 @@ pub fn vset_inline_drops() -> usize {
     VSET_INLINE_DROPS.load(Ordering::Relaxed)
 }
 
+/// Test hook (2a-ii): discarded clone-item batches dropped on the bio thread.
+#[cfg(any(test, feature = "test-hooks"))]
+static CLONE_ITEM_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn clone_item_jobs_done() -> usize {
+    CLONE_ITEM_JOBS.load(Ordering::Relaxed)
+}
+
 /// Test hook: entries destroyed on the calling thread (every `EntryPtr::destroy` outside
 /// the bio thread). Lets a test prove that an async delete freed nothing on the executor
 /// (`sync_freed` delta 0) without racing the bio thread on the `pending` count.
@@ -316,6 +325,10 @@ enum Job {
     /// dropped on bio so a hash with many volatile fields does not pay an
     /// O(vset) free on the executor.
     VsetPayload(encodings::vset::VsetPayload),
+    /// Step 2a-ii: a discarded clone's queued items (`Chunk::Clone` on an
+    /// aborted or failed snapshot). Dropping them discharges their charges
+    /// off the writer/executor thread (ADR §2.6 `discard_queued`).
+    CloneItems(Vec<view::Item>),
 }
 
 /// The two index tables of a flushed database (see `Db::flush_async`).
@@ -346,6 +359,11 @@ struct TablesJob {
 // Step 2a-i arm (M-e): `Job::VsetPayload` carries an exclusively detached vset
 // payload whose entry pointers are never dereferenced; dropping it frees only
 // the payload's own `Vec`/`HashSet`/`BTreeMap` storage.
+//
+// Step 2a-ii arm: `Job::CloneItems` carries items taken exclusively out of an
+// aborted clone's inbox (`take_items`). Each `Item` owns a `Vec<u8>` and its
+// `Charge` (two `Arc<AtomicUsize>`s), so it is already `Send`; dropping it on
+// bio only frees its own buffer and discharges the run counters.
 unsafe impl Send for Job {}
 
 struct Queue {
@@ -377,11 +395,14 @@ fn worker_cell() -> &'static std::sync::Mutex<Option<std::thread::JoinHandle<()>
 /// that never frees async never spawns it (in particular, Miri runs with no async free
 /// have no extra thread to join).
 pub fn ensure_started() {
-    // L-e: a (re)started worker makes submits queue normally again.
-    SHUT_DOWN.store(false, Ordering::Release);
     install_view_bio_hooks().expect("install the view bio hooks");
     let _ = queue();
     let mut guard = worker_cell().lock().unwrap_or_else(|e| e.into_inner());
+    // L-e: a (re)started worker makes submits queue normally again. Store the
+    // flag under the `worker_cell` guard (the same guard `shutdown` holds from
+    // the signal through the join and the final store), so a respawn racing a
+    // shutdown cannot end with a live worker while `SHUT_DOWN` reads true.
+    SHUT_DOWN.store(false, Ordering::Release);
     let needs_spawn = guard.as_ref().is_none_or(|h| h.is_finished());
     if needs_spawn {
         *guard = Some(
@@ -629,6 +650,14 @@ fn worker_loop() {
                 VSET_JOBS.fetch_add(1, Ordering::Relaxed);
                 drop(payload);
             }
+            Job::CloneItems(items) => {
+                // Step 2a-ii: an aborted snapshot's clone items. Dropping
+                // them here discharges their run/pin charges off the writer or
+                // executor thread (each `Item` owns its `Charge`).
+                #[cfg(any(test, feature = "test-hooks"))]
+                CLONE_ITEM_JOBS.fetch_add(1, Ordering::Relaxed);
+                drop(items);
+            }
             Job::ValueTable {
                 table,
                 free,
@@ -775,6 +804,26 @@ pub(crate) fn submit_vset(payload: encodings::vset::VsetPayload) {
 /// Views are not keys: the INFO pending/freed counts do not move.
 pub(crate) fn submit_view(record: Box<dyn crate::StreamedRecord>) {
     enqueue(Job::View(record));
+}
+
+/// Hands a discarded clone's queued items to the bio thread (2a-ii). The caller
+/// took them out of an inbox exclusively (see `discard_queued`/`write_clone`), so
+/// the worker is their sole dropper and their `Charge`s discharge here.
+///
+/// L-e / no-re-enqueue: after `shutdown`, or when already on the bio thread, drop
+/// them inline instead of going through `enqueue`/`ensure_started` (which would
+/// respawn the worker). `Item` is exclusively owned, so the inline drop is sound.
+pub(crate) fn submit_clone_items(items: Vec<view::Item>) {
+    if items.is_empty() {
+        return;
+    }
+    if is_shut_down() || is_bio_thread() {
+        drop(items);
+        #[cfg(any(test, feature = "test-hooks"))]
+        CLONE_ITEM_JOBS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    enqueue(Job::CloneItems(items));
 }
 
 /// Hands an aborted snapshot's large buffered chunk to the bio thread (same ownership

@@ -377,6 +377,29 @@ pub(crate) unsafe fn has_volatile_fields(ht: *mut ht::Hashtable) -> bool {
     }
 }
 
+/// ADR-0010 (c) §2.2/§2.6: the frozen clone head captured at attach. The RDB
+/// type is `HASH_2` iff the hash tracks field expiry at attach, and then every
+/// item carries a per-field expiry; otherwise `HASH`. The head never changes
+/// afterwards (invariant #16), even if a HEXPIRE lands after attach.
+///
+/// # Safety
+/// `ht` is a live hashtable hash.
+pub(crate) unsafe fn clone_head(ht: *mut ht::Hashtable) -> ht::view::CloneHead {
+    // SAFETY: by the contract; both helpers read only.
+    unsafe {
+        let volatile = has_volatile_fields(ht);
+        ht::view::CloneHead {
+            type_byte: if volatile {
+                RDB_TYPE_HASH_2
+            } else {
+                RDB_TYPE_HASH
+            },
+            len: ht::hashtable_size(ht as *const ht::Hashtable),
+            with_expiry: volatile,
+        }
+    }
+}
+
 // port of valkey-9.1.2 t_hash.c:hashTypeFreeVolatileSet
 /// Releases the volatile set and resets the table type (the hash no longer
 /// tracks expiry).
