@@ -305,6 +305,19 @@ tests=(
   overshoot_writes_no_item_bytes
   clone_head_hook_fires_on_out_of_order_inbox
   view_bio_hook_conflict_reports_once
+  # ADR-0010 (c) 2a-iii: server wiring, kill semantics, tick pump
+  abort_run_sends_queued_clone_items_to_bio
+  db_sink_forwards_clone_sink_methods
+  leaked_foreign_clone_is_logged_and_aborted
+  shutdown_aborts_clones_before_bio_shutdown
+  flush_async_in_clone_tail
+  writer_fail_in_clone_tail
+  bgsave_after_failed_tail
+  kill_keeps_dirty_lastsave
+  kill_logs_notice
+  multi_db_g12_layout_and_load
+  bgsave_with_clones_completes_under_save_rdb
+  debug_reload_nosave_during_clone_run
 )
 rc=0
 : > "$out"

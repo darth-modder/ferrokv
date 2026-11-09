@@ -2416,19 +2416,36 @@ fn clone_item_overflow() -> usize {
     CLONE_ITEM_OVERFLOW.with(|c| c.get())
 }
 
+/// Test-only process-wide count lie (2a-iii): lets a server test fail the
+/// writer after the traversal is done without touching the environment.
+#[cfg(any(test, feature = "test-hooks"))]
+static CLONE_ITEM_COUNT_LIE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Test-only: inflate every clone item's claimed count; the writer's count
+/// check must reject it. Zero restores the normal claim.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_clone_item_count_lie(n: usize) {
+    CLONE_ITEM_COUNT_LIE.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The item count the encoder *claims* for `item`. Under test hooks an env
-/// `CLONE_ITEM_COUNT_LIE=<n>` inflates the claim, so the writer's independent
-/// decoded-count check (M5) can be shown to reject a lying item.
+/// `CLONE_ITEM_COUNT_LIE=<n>` (or `set_clone_item_count_lie`) inflates the
+/// claim, so the writer's independent decoded-count check (M5) can be shown
+/// to reject a lying item.
 fn clone_item_claimed_count(item: &view::Item) -> usize {
     #[cfg(any(test, feature = "test-hooks"))]
     {
         static LIE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let lie = *LIE.get_or_init(|| {
+        let env_lie = *LIE.get_or_init(|| {
             std::env::var("CLONE_ITEM_COUNT_LIE")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0)
         });
+        let lie = CLONE_ITEM_COUNT_LIE
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(env_lie);
         item.count() as usize + lie
     }
     #[cfg(not(any(test, feature = "test-hooks")))]

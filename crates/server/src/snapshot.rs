@@ -1365,3 +1365,940 @@ mod fix2_bgsave_fs_tests {
         std::fs::remove_dir_all(&base).ok();
     }
 }
+
+/// ADR-0010 (c) step 2a-iii server clone tests (scheme C, attach switched on
+/// per test). Gated off the thread build, where 2a does not attach.
+#[cfg(all(test, not(feature = "snapshot-thread")))]
+mod clone_server_tests {
+    use super::*;
+    use crate::notify::tests::{client, run};
+    use crate::rdb_load::LoadOptions;
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    /// These tests share process-global clone state (the writer count lie and
+    /// the bio counters); keep them out of each other's way under `cargo test`.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn args(parts: &[&[u8]]) -> Vec<Vec<u8>> {
+        parts.iter().map(|part| part.to_vec()).collect()
+    }
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "ferrokv-clone-srv-{name}-{}-{n}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("fresh temp dir");
+        dir
+    }
+
+    fn info_field(server: &mut Server, section: &[u8], field: &str) -> String {
+        let reply = server.info(false, &args(&[b"INFO", section]));
+        let text = String::from_utf8_lossy(&reply).into_owned();
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{field}:")))
+            .unwrap_or_else(|| panic!("{field} missing in INFO"))
+            .to_string()
+    }
+
+    fn clone_counters(server: &mut Server) -> (usize, usize, usize) {
+        (
+            info_field(server, b"persistence", "snapshot_clone_bytes")
+                .parse()
+                .expect("clone bytes"),
+            info_field(server, b"persistence", "snapshot_clone_pin_bytes")
+                .parse()
+                .expect("clone pin bytes"),
+            info_field(server, b"persistence", "snapshot_clones_open")
+                .parse()
+                .expect("clones open"),
+        )
+    }
+
+    fn member(i: usize, len: usize) -> Vec<u8> {
+        let mut value = format!("m{i:06}").into_bytes();
+        value.resize(len, b'x');
+        value
+    }
+
+    /// A hashtable-encoded hash over 64 KiB (crosses the attach threshold).
+    /// `volatile_field` gives field 0 an absolute millisecond expiry, which
+    /// forces HASH_2 at attach (invariant #16).
+    fn large_hash(
+        db: &mut keyspace::Db,
+        key: &[u8],
+        fields: usize,
+        value_len: usize,
+        volatile_field: Option<i64>,
+    ) {
+        let mut hash = db.hash_create(key);
+        for i in 0..fields {
+            let field = format!("f{i:04}");
+            let expiry = if i == 0 {
+                volatile_field.unwrap_or(-1)
+            } else {
+                -1
+            };
+            hash.set(field.as_bytes(), &vec![b'x'; value_len], expiry, false);
+        }
+        drop(hash);
+        assert_eq!(
+            db.encoding(key),
+            Some(keyspace::Encoding::Hashtable),
+            "the test hash must be hashtable-encoded"
+        );
+    }
+
+    /// A hashtable-encoded set over 64 KiB.
+    fn large_set(db: &mut keyspace::Db, key: &[u8], members: usize, member_len: usize) {
+        let first = member(0, member_len);
+        let mut set = db.set_create_for_add(key, &first, members);
+        assert!(set.add(&first));
+        for i in 1..members {
+            assert!(set.add(&member(i, member_len)));
+        }
+        drop(set);
+        assert_eq!(
+            db.encoding(key),
+            Some(keyspace::Encoding::Hashtable),
+            "the test set must be hashtable-encoded"
+        );
+    }
+
+    fn big_hash(server: &mut Server, db: u32, key: &[u8]) {
+        large_hash(server.store.db(db).expect("db"), key, 1200, 512, None);
+    }
+
+    fn start_attached(server: &mut Server, dir: &Path) {
+        server.snapshot_dir = dir.to_path_buf();
+        server.clone_attach = true;
+        server.start_bgsave().expect("BGSAVE start");
+    }
+
+    /// Drives ticks until the traversal is done, leaving the clone tail.
+    fn tick_until_tail(server: &mut Server) {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(
+                Instant::now() < end,
+                "BGSAVE never reached the clone tail"
+            );
+            if server.snapshot.as_ref().is_none_or(|run| run.traversal_done) {
+                break;
+            }
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert!(server.snapshot.is_some(), "the run ended before the kill");
+    }
+
+    fn tick_to_end(server: &mut Server) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while server.snapshot.is_some() {
+            assert!(Instant::now() < end, "BGSAVE did not finish");
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+    }
+
+    /// A clone-capable sink for setting up a leaked clone without a server run.
+    struct CloneSink;
+    impl keyspace::SnapshotSink for CloneSink {
+        fn record(&mut self, _record: keyspace::Record) {}
+        fn supports_clones(&self) -> bool {
+            true
+        }
+        fn record_clones(
+            &mut self,
+            _batch: Vec<keyspace::CloneRecord>,
+        ) -> Result<(), Vec<keyspace::CloneRecord>> {
+            Ok(())
+        }
+    }
+
+    /// Finish only the Db traversal, leaving the attached clones open (the
+    /// clone-tail shape).
+    fn finish_db_traversal(db: &mut keyspace::Db) {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(Instant::now() < end, "traversal did not finish");
+            if let Some(sink) = db.finish_snapshot() {
+                drop(sink);
+                return;
+            }
+            if !db.snapshot_step() {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // DbSink forwarding (Opus item 4)
+    // ---------------------------------------------------------------------
+
+    /// `DbSink` forwards every clone-related `SnapshotSink` method. Guard: the
+    /// `supports_clones`/`record_clones` forwards in the `DbSink` impl; without
+    /// them `start_snapshot_run` never attaches, so `open_count()` stays 0.
+    #[test]
+    fn db_sink_forwards_clone_sink_methods() {
+        let _serial = serial();
+        let mut counts = [(0usize, 0usize); 16];
+        counts[0] = (1, 0);
+        let dir = fresh_dir("dbsink-fwd");
+        let path = dir.join("dump.rdb");
+        let (sink, handle) =
+            keyspace::snapshot_stream::writer_rdb_with_cap(&path, 1 << 20, 1 << 20, counts, None)
+                .expect("writer");
+        let shared = Rc::new(RefCell::new(sink));
+        let cancelled = Rc::new(Cell::new(false));
+        let mut db = keyspace::Db::new();
+        big_hash_db(&mut db, b"h");
+        let run = keyspace::view::new_run();
+        db.start_snapshot_run(
+            Box::new(DbSink {
+                shared: shared.clone(),
+                cancelled: cancelled.clone(),
+            }),
+            keyspace::DEFAULT_CLONE_MAX_BYTES,
+            &run,
+        );
+        assert!(
+            shared.borrow().supports_clones(),
+            "the RDB writer supports clones"
+        );
+        assert_eq!(
+            keyspace::view::open_count(),
+            1,
+            "DbSink must forward supports_clones/record_clones"
+        );
+        // `set_clone_head`/`abort_sink`/`aborted` forward too.
+        let probe = DbSink {
+            shared: shared.clone(),
+            cancelled: cancelled.clone(),
+        };
+        probe.set_clone_head(0x1234);
+        probe.abort_sink();
+        assert!(probe.aborted(), "abort_sink/aborted must forward");
+        // A cancelled wrapper refuses a batch (the caller's attach guard then
+        // aborts and unmarks).
+        cancelled.set(true);
+        let mut refused = DbSink {
+            shared: shared.clone(),
+            cancelled: cancelled.clone(),
+        };
+        assert!(
+            refused.record_clones(Vec::new()).is_err(),
+            "a cancelled DbSink must refuse a clone batch"
+        );
+        keyspace::view::abort_run(run.id());
+        shared.borrow_mut().finish(false);
+        drop(db);
+        handle.wait().expect_err("the aborted writer reports the abort");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn big_hash_db(db: &mut keyspace::Db, key: &[u8]) {
+        large_hash(db, key, 1200, 512, None);
+    }
+
+    // ---------------------------------------------------------------------
+    // Release-mode run-start check (Opus item 3 / L2)
+    // ---------------------------------------------------------------------
+
+    /// A leaked foreign clone at run start is logged and aborted; the attach is
+    /// refused and the save completes without hanging. Guard: the
+    /// `open_count() != 0` run-start check in `start_bgsave`; without it the
+    /// next `start_snapshot_run` hits the "another run's clones open" assert
+    /// (debug) or hangs the pump (release).
+    #[test]
+    fn leaked_foreign_clone_is_logged_and_aborted() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("run-start");
+        server.snapshot_dir = dir.clone();
+        big_hash(&mut server, 0, b"h");
+        // Attach a clone to a foreign run and finish only the traversal: the
+        // clone is open and the Db snapshot is gone.
+        let run = keyspace::view::new_run();
+        {
+            let db = server.store.db(0).expect("db");
+            db.start_snapshot_run(
+                Box::new(CloneSink),
+                keyspace::DEFAULT_CLONE_MAX_BYTES,
+                &run,
+            );
+            finish_db_traversal(db);
+        }
+        assert_eq!(
+            keyspace::view::open_count(),
+            1,
+            "the leaked clone is open at run start"
+        );
+        crate::commands::take_notice_log();
+        server.clone_attach = true;
+        server.start_bgsave().expect("BGSAVE starts without attaching");
+        let log = crate::commands::take_notice_log();
+        assert!(
+            log.iter().any(|line| line.contains("clone attach refused")),
+            "the run-start check logged the leak: {log:?}"
+        );
+        assert_eq!(
+            keyspace::view::open_count(),
+            0,
+            "the leaked clone was aborted"
+        );
+        assert!(
+            server.snapshot.as_ref().expect("run").run.is_none(),
+            "the refused attach skipped the clones"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the save still commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---------------------------------------------------------------------
+    // Shutdown ordering and L-a (Opus item 2)
+    // ---------------------------------------------------------------------
+
+    /// Shutdown aborts the run's clones (and sends their queued items to bio)
+    /// **before** `lazyfree::shutdown`. Guard: `abort_run` (with L-a's item
+    /// hand-off) in `abort_snapshot_for_shutdown`; without L-a the items free
+    /// inline and no bio job runs, and reordering past `lazyfree::shutdown`
+    /// would take the inline path.
+    #[test]
+    fn shutdown_aborts_clones_before_bio_shutdown() {
+        let _serial = serial();
+        let _bio_serial = keyspace::lazyfree::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bio = keyspace::lazyfree::BioGuard::new();
+        keyspace::lazyfree::ensure_started();
+        let mut server = Server::new();
+        big_hash(&mut server, 0, b"h");
+        let run = keyspace::view::new_run();
+        {
+            let db = server.store.db(0).expect("db");
+            db.start_snapshot_run(
+                Box::new(CloneSink),
+                keyspace::DEFAULT_CLONE_MAX_BYTES,
+                &run,
+            );
+            // Queue items but leave the clone open (one zero-budget step).
+            let end = Instant::now() + Duration::from_secs(60);
+            while keyspace::view::run_open(run.id()) == 0 {
+                assert!(Instant::now() < end, "the clone never opened");
+                server.store.snapshot_pump(Instant::now());
+            }
+            server.store.snapshot_pump(Instant::now());
+        }
+        assert_eq!(
+            keyspace::view::open_count(),
+            1,
+            "a clone is open at shutdown"
+        );
+        assert!(run.bytes() > 0, "the clone has queued charged items");
+        let shared = Rc::new(RefCell::new(Box::new(keyspace::VecSink(Vec::new()))
+            as Box<dyn SnapshotSink>));
+        server.snapshot = Some(SnapshotRun {
+            sink: shared,
+            cancelled: Rc::new(Cell::new(false)),
+            handle: None,
+            run: Some(run),
+            policy_hold: None,
+            dbs: vec![0],
+            next_db: 0,
+            started: Instant::now(),
+            traversal_done: false,
+            killed: false,
+            changes_at_start: 0,
+            total: 1,
+            traversal_ns: 0,
+        });
+        let jobs0 = keyspace::lazyfree::clone_item_jobs_done();
+        let inline0 = keyspace::lazyfree::clone_item_inline_drops();
+        server.finish_shutdown();
+        assert_eq!(
+            keyspace::view::open_count(),
+            0,
+            "shutdown aborted the clone before bio shutdown"
+        );
+        assert!(
+            keyspace::lazyfree::is_shut_down(),
+            "the bio worker was shut down after the abort"
+        );
+        assert!(
+            keyspace::lazyfree::clone_item_jobs_done() > jobs0,
+            "the queued items went to a bio CloneItems job before shutdown"
+        );
+        assert_eq!(
+            keyspace::lazyfree::clone_item_inline_drops(),
+            inline0,
+            "no item was dropped inline after the abort"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Clone-tail kill tests
+    // ---------------------------------------------------------------------
+
+    /// FLUSHALL ASYNC in the clone tail kills the save: the clones are gone
+    /// right after the command, the kill keeps the status and counters, and the
+    /// next BGSAVE succeeds. Guard: the pre-hoc `kill_snapshot_for` call (its
+    /// `killed` classification); without it the writer's clone abort reports
+    /// `lastbgsave_status=err`.
+    #[test]
+    fn flush_async_in_clone_tail() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("flush-tail");
+        big_hash(&mut server, 0, b"h");
+        server.rdb_last_bgsave_ok = true;
+        server.rdb_last_save_time = 12345;
+        server.rdb_changes_since_last_save = 7;
+        start_attached(&mut server, &dir);
+        tick_until_tail(&mut server);
+        assert!(
+            keyspace::view::open_count() > 0,
+            "a clone is open in the tail"
+        );
+        assert!(
+            server.snapshot.as_ref().expect("run").killed == false,
+            "the run is not yet killed"
+        );
+        let reply = server.flush(0, "flushall", &args(&[b"FLUSHALL", b"ASYNC"]));
+        assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert_eq!(
+            keyspace::view::open_count(),
+            0,
+            "FLUSHALL ASYNC aborted the clones"
+        );
+        assert!(
+            server.snapshot.as_ref().expect("run").killed,
+            "the tail kill is classified as a kill"
+        );
+        // The command itself counts one dirty change; the kill must not reset
+        // or subtract it when the run ends.
+        let dirty_after_command = server.rdb_changes_since_last_save;
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the kill keeps the status");
+        assert_eq!(server.rdb_last_save_time, 12345, "lastsave unchanged");
+        assert_eq!(
+            server.rdb_changes_since_last_save, dirty_after_command,
+            "the kill does not touch the dirty count"
+        );
+        assert_eq!(clone_counters(&mut server), (0, 0, 0), "counters reset");
+        // The next save succeeds and attaches again.
+        big_hash(&mut server, 0, b"h2");
+        server.start_bgsave().expect("second BGSAVE starts");
+        assert!(
+            server.snapshot.as_ref().expect("run").run.is_some(),
+            "the next save attaches"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the next BGSAVE succeeds");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A writer failure in the clone tail ends the run: the next tick aborts the
+    /// clones, the save reports err, and the charges return to 0. Guard: the
+    /// tick's cancel/fail end block (abort_run + finish(false)); without it the
+    /// run never becomes traversal-done and the test times out.
+    #[test]
+    fn writer_fail_in_clone_tail() {
+        let _serial = serial();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut server = Server::new();
+            let dir = fresh_dir("writer-fail-tail");
+            big_hash(&mut server, 0, b"h");
+            start_attached(&mut server, &dir);
+            tick_until_tail(&mut server);
+            assert!(
+                keyspace::view::open_count() > 0,
+                "a clone is open when the writer fails"
+            );
+            // Fail the writer only now, after the traversal is done, so the
+            // failure really lands in the clone tail.
+            keyspace::snapshot_stream::set_clone_item_count_lie(1);
+            let end = Instant::now() + Duration::from_secs(60);
+            while keyspace::view::open_count() > 0 {
+                assert!(
+                    Instant::now() < end,
+                    "the failing tick never aborted the clones"
+                );
+                server.snapshot_tick(false);
+                std::thread::yield_now();
+            }
+            tick_to_end(&mut server);
+            assert!(
+                !server.rdb_last_bgsave_ok,
+                "an unrequested writer failure reports err"
+            );
+            assert_eq!(clone_counters(&mut server), (0, 0, 0), "counters reset");
+            std::fs::remove_dir_all(&dir).ok();
+        }));
+        keyspace::snapshot_stream::set_clone_item_count_lie(0);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// After a writer failure in the tail, a later BGSAVE starts a fresh run and
+    /// attaches again. Guard: the tick abort block (the previous run must end
+    /// with `open_count()==0`); without it the save is still in progress.
+    #[test]
+    fn bgsave_after_failed_tail() {
+        let _serial = serial();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut server = Server::new();
+            let dir = fresh_dir("after-fail-tail");
+            big_hash(&mut server, 0, b"h");
+            start_attached(&mut server, &dir);
+            tick_until_tail(&mut server);
+            assert!(keyspace::view::open_count() > 0, "clone open in the tail");
+            keyspace::snapshot_stream::set_clone_item_count_lie(1);
+            let end = Instant::now() + Duration::from_secs(60);
+            while keyspace::view::open_count() > 0 {
+                assert!(
+                    Instant::now() < end,
+                    "the failing tick never aborted the clones"
+                );
+                server.snapshot_tick(false);
+                std::thread::yield_now();
+            }
+            tick_to_end(&mut server);
+            assert!(!server.rdb_last_bgsave_ok, "the first save failed");
+            keyspace::snapshot_stream::set_clone_item_count_lie(0);
+            // The failed run must have left no clone behind.
+            server.start_bgsave().expect("the next BGSAVE starts");
+            assert!(
+                server.snapshot.as_ref().expect("run").run.is_some(),
+                "the next save attaches a fresh run"
+            );
+            assert!(
+                keyspace::view::open_count() > 0,
+                "the next save opened a clone"
+            );
+            tick_to_end(&mut server);
+            assert!(server.rdb_last_bgsave_ok, "the next BGSAVE succeeds");
+            std::fs::remove_dir_all(&dir).ok();
+        }));
+        keyspace::snapshot_stream::set_clone_item_count_lie(0);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Every kill keeps the dirty count, lastsave and lastbgsave status, in both
+    /// phases and for all four commands. Guard: `run.killed = true` in
+    /// `kill_snapshot_for`; without it the writer's clone abort sets status err.
+    #[test]
+    fn kill_keeps_dirty_lastsave() {
+        let _serial = serial();
+        for phase in ["traversal", "tail"] {
+            for command in ["FLUSHALL", "FLUSHDB-SYNC", "FLUSHDB-ASYNC", "SWAPDB"] {
+                let mut server = Server::new();
+                let dir = fresh_dir(&format!("kill-{phase}-{command}"));
+                big_hash(&mut server, 0, b"h");
+                server.rdb_last_bgsave_ok = true;
+                server.rdb_last_save_time = 12345;
+                server.rdb_changes_since_last_save = 7;
+                start_attached(&mut server, &dir);
+                if phase == "tail" {
+                    tick_until_tail(&mut server);
+                    assert!(
+                        keyspace::view::open_count() > 0,
+                        "{command}: a clone is open in the tail"
+                    );
+                } else {
+                    assert!(
+                        server
+                            .store
+                            .db(0)
+                            .expect("db")
+                            .snapshot_present(),
+                        "{command}: the traversal has an unfinished Db"
+                    );
+                }
+                let reply = match command {
+                    "FLUSHALL" => {
+                        server.flush(0, "flushall", &args(&[b"FLUSHALL", b"ASYNC"]))
+                    }
+                    "FLUSHDB-SYNC" => {
+                        server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"SYNC"]))
+                    }
+                    "FLUSHDB-ASYNC" => {
+                        server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"ASYNC"]))
+                    }
+                    "SWAPDB" => {
+                        let mut c = client();
+                        run(&mut server, &mut c, &[b"SWAPDB", b"0", b"1"])
+                    }
+                    _ => unreachable!(),
+                };
+                assert_eq!(reply, b"+OK\r\n".to_vec(), "{command} reply");
+                assert_eq!(
+                    keyspace::view::open_count(),
+                    0,
+                    "{command} aborted every clone"
+                );
+                assert!(
+                    server.snapshot.as_ref().expect("run").killed,
+                    "{command} is classified as a kill"
+                );
+                // The command counts its own dirty change(s); the kill must
+                // not reset or subtract them when the run ends.
+                let dirty_after_command = server.rdb_changes_since_last_save;
+                tick_to_end(&mut server);
+                assert!(
+                    server.rdb_last_bgsave_ok,
+                    "{command}: status unchanged"
+                );
+                assert_eq!(
+                    server.rdb_last_save_time, 12345,
+                    "{command}: lastsave unchanged"
+                );
+                assert_eq!(
+                    server.rdb_changes_since_last_save, dirty_after_command,
+                    "{command}: the kill does not touch the dirty count"
+                );
+                assert!(
+                    server.rdb_last_bgsave_error.is_none(),
+                    "{command}: no error stored"
+                );
+                // Stop-writes would refuse writes after a bg-save error; a SET
+                // must still succeed.
+                let mut c = client();
+                assert_eq!(
+                    run(&mut server, &mut c, &[b"SET", b"still-writable", b"1"]),
+                    b"+OK\r\n".to_vec(),
+                    "{command}: writes stay enabled"
+                );
+                assert_eq!(clone_counters(&mut server), (0, 0, 0));
+                std::fs::remove_dir_all(&dir).ok();
+            }
+        }
+    }
+
+    /// The kill is logged at notice level with its cause and Db. Guard: the
+    /// `log_notice` call in `kill_snapshot_for`; without it the capture is empty.
+    #[test]
+    fn kill_logs_notice() {
+        let _serial = serial();
+        for (command, cause, index) in [
+            ("FLUSHALL", "FLUSHALL", "all"),
+            ("FLUSHDB", "FLUSHDB", "0"),
+            ("SWAPDB", "SWAPDB", "all"),
+        ] {
+            let mut server = Server::new();
+            let dir = fresh_dir(&format!("kill-log-{command}"));
+            big_hash(&mut server, 0, b"h");
+            start_attached(&mut server, &dir);
+            assert!(
+                server
+                    .store
+                    .db(0)
+                    .expect("db")
+                    .snapshot_present(),
+                "{command}: a run is in the traversal phase"
+            );
+            crate::commands::take_notice_log();
+            let reply = match command {
+                "FLUSHALL" => server.flush(0, "flushall", &args(&[b"FLUSHALL", b"SYNC"])),
+                "FLUSHDB" => server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"SYNC"])),
+                "SWAPDB" => {
+                    let mut c = client();
+                    run(&mut server, &mut c, &[b"SWAPDB", b"0", b"1"])
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(reply, b"+OK\r\n".to_vec());
+            let log = crate::commands::take_notice_log();
+            assert!(
+                log.iter().any(|line| line.contains(cause) && line.contains(index)),
+                "{command}: notice line has the cause and db: {log:?}"
+            );
+            tick_to_end(&mut server);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A BGSAVE with clones completes under the synchronous `save_rdb` path
+    /// too (the same ungated tick pump; without it `save_rdb` hangs).
+    #[test]
+    fn bgsave_with_clones_completes_under_save_rdb() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("save-rdb-clones");
+        server.snapshot_dir = dir.clone();
+        big_hash(&mut server, 0, b"h");
+        server.clone_attach = true;
+        server.save_rdb().expect("save_rdb with clones");
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        assert_eq!(keyspace::view::open_count(), 0, "every clone sealed");
+        assert_eq!(clone_counters(&mut server), (0, 0, 0));
+        let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
+        assert!(
+            bytes.windows(1).any(|w| w == b"h"),
+            "the dump holds the hash key"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `DEBUG RELOAD NOSAVE` during a clone run kills the run (not fails it) and
+    /// loads the previous dump. Guard: the `kill_snapshot_for` call in
+    /// `load_rdb`'s flush arm; without it the flush-aborted clone turns the
+    /// running save into `lastbgsave_status=err`.
+    #[test]
+    fn debug_reload_nosave_during_clone_run() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("reload-clone");
+        server.snapshot_dir = dir.clone();
+        big_hash(&mut server, 0, b"h");
+        // A complete dump to reload (the running save must not replace it).
+        server.clone_attach = false;
+        server.save_rdb().expect("seed dump");
+        server.clone_attach = true;
+        server.rdb_last_bgsave_ok = true;
+        let last_save = server.rdb_last_save_time;
+        server.start_bgsave().expect("attached BGSAVE starts");
+        assert!(
+            keyspace::view::open_count() > 0,
+            "a clone is open during the reload"
+        );
+        let reply = server.debug(0, &args(&[b"DEBUG", b"RELOAD", b"NOSAVE"]));
+        assert_eq!(reply, b"+OK\r\n".to_vec(), "DEBUG RELOAD NOSAVE");
+        assert_eq!(
+            keyspace::view::open_count(),
+            0,
+            "the reload killed the clones"
+        );
+        assert!(
+            server.snapshot.as_ref().expect("run").killed,
+            "the reload is classified as a kill"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the kill keeps the status");
+        assert_eq!(server.rdb_last_save_time, last_save, "lastsave unchanged");
+        assert!(
+            server.store.db(0).expect("db").len() >= 1,
+            "the previous dump loaded"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---------------------------------------------------------------------
+    // G12: multi-DB layout, load round trip, digest, Valkey oracle
+    // ---------------------------------------------------------------------
+
+    fn valkey_reference_dir() -> PathBuf {
+        std::env::var_os("FERROKV_VALKEY_REF_DIR").map_or_else(
+            || {
+                PathBuf::from(
+                    "/home/gomputer-server/workspace/general/git/valkey-rust-project/reference/valkey-9.1.2/src",
+                )
+            },
+            PathBuf::from,
+        )
+    }
+
+    /// `valkey-check-rdb` plus a real Valkey 9.1.2 load of the dump. Skips (and
+    /// says so) when the reference binaries are absent.
+    fn valkey_oracle(dir: &Path) {
+        let reference = valkey_reference_dir();
+        let check = reference.join("valkey-check-rdb");
+        let server = reference.join("valkey-server");
+        let cli = reference.join("valkey-cli");
+        if !check.exists() || !server.exists() || !cli.exists() {
+            eprintln!("SKIP valkey oracle: reference binaries absent at {reference:?}");
+            return;
+        }
+        let status = std::process::Command::new(&check)
+            .arg(dir.join("dump.rdb"))
+            .status()
+            .expect("run valkey-check-rdb");
+        assert!(status.success(), "valkey-check-rdb rejected the dump");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let port = port.to_string();
+        let mut child = std::process::Command::new(&server)
+            .args([
+                "--port",
+                &port,
+                "--dir",
+                dir.to_str().expect("utf8 dir"),
+                "--dbfilename",
+                "dump.rdb",
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+                "--protected-mode",
+                "no",
+                "--daemonize",
+                "no",
+                "--logfile",
+                "",
+            ])
+            .spawn()
+            .expect("spawn valkey-server");
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let ping = std::process::Command::new(&cli)
+                .args(["-p", &port, "PING"])
+                .output();
+            if ping.is_ok_and(|out| out.status.success()) {
+                break;
+            }
+            if Instant::now() > end {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("valkey-server did not start");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let dbsize = |db: &str| {
+            let out = std::process::Command::new(&cli)
+                .args(["-p", &port, "-n", db, "DBSIZE"])
+                .output()
+                .expect("valkey-cli dbsize");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(dbsize("0"), "3", "valkey db0 keys");
+        assert_eq!(dbsize("3"), "4", "valkey db3 keys (the MOVEd clone stays)");
+        assert_eq!(dbsize("7"), "3", "valkey db7 keys");
+        let _ = std::process::Command::new(&cli)
+            .args(["-p", &port, "SHUTDOWN", "NOSAVE"])
+            .status();
+        let _ = child.wait();
+    }
+
+    /// Map §B.7 / G12 multi-DB cell: large hashes and sets in Dbs 0, 3 and 7,
+    /// small keys, a TTL'd large key, HASH_2, and a MOVE of an attached table
+    /// into another Db during the run. Asserts the SELECTDB layout, a
+    /// `Server::load_rdb` round trip equal to the pre-image, DEBUG DIGEST
+    /// equality, and (when present) `valkey-check-rdb` plus a Valkey 9.1.2 load.
+    #[test]
+    fn multi_db_g12_layout_and_load() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("g12-multidb");
+        let now = unix_ms();
+        let future = now + 3_600_000;
+        {
+            let db0 = server.store.db(0).expect("db0");
+            large_hash(db0, b"h0", 1200, 512, None);
+            large_set(db0, b"s0", 1200, 512);
+            db0.set(b"small0", b"v0", None);
+        }
+        {
+            let db3 = server.store.db(3).expect("db3");
+            large_hash(db3, b"h3", 1200, 512, None);
+            large_set(db3, b"s3", 1200, 512);
+            large_hash(db3, b"t3", 1200, 512, None);
+            assert!(db3.set_expire(b"t3", Some(future)), "t3 gets a key TTL");
+            db3.set(b"small3", b"v3", None);
+        }
+        {
+            let db7 = server.store.db(7).expect("db7");
+            large_hash(db7, b"h7", 1200, 512, Some(future));
+            large_set(db7, b"s7", 1200, 512);
+            db7.set(b"small7", b"v7", None);
+        }
+        let pre = server.dataset_digest().expect("pre-image digest");
+        start_attached(&mut server, &dir);
+        // Move an attached table into a Db that is not in the run.
+        let mut c = client();
+        c.db = 3;
+        assert_eq!(
+            run(&mut server, &mut c, &[b"MOVE", b"h3", b"5"]),
+            b":1\r\n".to_vec(),
+            "MOVE of an attached table succeeds"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the multi-DB save commits");
+        let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
+
+        let (dbs, records) = keyspace::record_layout(&bytes).expect("parse the dump");
+        assert_eq!(
+            dbs,
+            vec![0u32, 3, 7, 0, 3, 7],
+            "SELECTDB: clone placeholders in run order, then traversal"
+        );
+        let clone_keys: HashSet<(u32, Vec<u8>)> = [
+            (0u32, b"h0".to_vec()),
+            (0, b"s0".to_vec()),
+            (3, b"h3".to_vec()),
+            (3, b"s3".to_vec()),
+            (3, b"t3".to_vec()),
+            (7, b"h7".to_vec()),
+            (7, b"s7".to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(records.len(), 10, "7 clones + 3 small traversal keys");
+        let first: HashSet<(u32, Vec<u8>)> = records[..7]
+            .iter()
+            .map(|(db, key, _)| (*db, key.clone()))
+            .collect();
+        assert_eq!(first, clone_keys, "the clone records come first");
+        assert!(
+            records[..7]
+                .iter()
+                .all(|(_, _, ty)| matches!(ty, 2 | 4 | 22)),
+            "clone records carry RDB hash/set types"
+        );
+        assert!(
+            records[..7].iter().all(|(_, key, _)| !key.starts_with(b"small")),
+            "no traversal record precedes the clones"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .find(|(db, key, _)| *db == 7 && key == b"h7")
+                .expect("h7 clone")
+                .2,
+            22,
+            "h7 is HASH_2 (a volatile field at attach)"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .find(|(db, key, _)| *db == 3 && key == b"t3")
+                .expect("t3 clone")
+                .1,
+            b"t3".to_vec()
+        );
+
+        let mut loaded = Server::new();
+        loaded.now_ms = server.now_ms;
+        loaded
+            .load_rdb(
+                &bytes[..],
+                LoadOptions {
+                    flush: true,
+                    allow_dup: false,
+                },
+            )
+            .expect("load the dump with Server::load_rdb");
+        assert_eq!(
+            loaded.dataset_digest().expect("loaded digest"),
+            pre,
+            "the dump loads back to the pre-image (including the MOVEd clone)"
+        );
+        valkey_oracle(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

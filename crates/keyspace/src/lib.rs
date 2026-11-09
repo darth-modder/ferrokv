@@ -69,8 +69,10 @@ mod list_tests;
 mod loom_tests;
 #[cfg(test)]
 mod object_tests;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 mod rdb_probe;
+#[cfg(feature = "test-hooks")]
+pub use rdb_probe::record_layout;
 pub mod set;
 pub mod snapshot_stream;
 #[cfg(feature = "snapshot-thread")]

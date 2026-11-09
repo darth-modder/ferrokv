@@ -263,12 +263,41 @@ pub(crate) struct DumpRecord {
 /// these tests emit: string, set, hash, HASH_2, set intset, set listpack and
 /// hash listpack.
 pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
+    let mut out = Vec::new();
+    walk_dump(
+        dump,
+        |_| {},
+        |record| {
+            out.push(record);
+        },
+    )?;
+    Ok(out)
+}
+
+/// The server-side G12 summary: every SELECTDB value in dump order (duplicates
+/// included) and every value record's `(db, key, type_byte)` in order.
+#[cfg(feature = "test-hooks")]
+pub fn record_layout(dump: &[u8]) -> Result<(Vec<u32>, Vec<(u32, Vec<u8>, u8)>), String> {
+    let mut dbs = Vec::new();
+    let mut records = Vec::new();
+    walk_dump(
+        dump,
+        |db| dbs.push(db),
+        |record| records.push((record.db, record.key, record.type_byte)),
+    )?;
+    Ok((dbs, records))
+}
+
+fn walk_dump(
+    dump: &[u8],
+    mut on_selectdb: impl FnMut(u32),
+    mut on_record: impl FnMut(DumpRecord),
+) -> Result<(), String> {
     if dump.len() < 9 {
         return Err("dump shorter than the RDB magic".into());
     }
     let mut at = 9usize;
     let mut db = 0u32;
-    let mut out = Vec::new();
     // An expire opcode applies to the value record that immediately follows.
     let mut pending_expire: Option<i64> = None;
     while at < dump.len() {
@@ -284,6 +313,7 @@ pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
                 at += 1;
                 let n = read_len(dump, &mut at).ok_or("selectdb")?;
                 db = u32::try_from(n).map_err(|_| "selectdb out of range")?;
+                on_selectdb(db);
             }
             0xfb => {
                 at += 1;
@@ -359,7 +389,7 @@ pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
                     }
                     other => return Err(format!("unsupported RDB value type {other}")),
                 };
-                out.push(DumpRecord {
+                on_record(DumpRecord {
                     db,
                     key,
                     value,
@@ -369,7 +399,7 @@ pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// All value records for one `(db, key)`, in dump order. Database-aware: two
