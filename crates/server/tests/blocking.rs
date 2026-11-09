@@ -616,8 +616,11 @@ fn client_no_touch_stops_reads_from_refreshing_the_idle_time() {
     assert_eq!(c.call(&["CLIENT", "NO-TOUCH", "OFF"]), "+OK");
     assert_eq!(c.call(&["GET", "s"]), "v");
     assert_eq!(c.call(&["LRANGE", "l", "0", "-1"]), "[a]");
-    assert_eq!(idle(&mut admin, "s"), 0);
-    assert_eq!(idle(&mut admin, "l"), 0);
+    // The LRU clock has 1 s resolution, so a second boundary between the GET and OBJECT
+    // IDLETIME reads 1 (seen under the parallel jemalloc nextest run); still below the >= 2
+    // the NO-TOUCH half proved.
+    assert!(idle(&mut admin, "s") <= 1);
+    assert!(idle(&mut admin, "l") <= 1);
 }
 
 #[test]
