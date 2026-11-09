@@ -2342,10 +2342,12 @@ impl Db {
             // Test-only fault injection for the exactly-once RED (M2): write a
             // SECOND whole-value record for an already-attached (marked) key.
             // Enabled only by the `CLONE_DUP_INJECT` env var under test hooks.
+            // `duplicate_value_injection()` is first so an unset env var short-circuits
+            // before `entry_is_marked` (no test-build timing change when off).
             #[cfg(any(test, feature = "test-hooks"))]
-            if e.version() >= s.epoch
+            if snapshot_stream::duplicate_value_injection()
+                && e.version() >= s.epoch
                 && Self::entry_is_marked(e)
-                && snapshot_stream::duplicate_value_injection()
             {
                 // SAFETY: the executor owns the entry and its table is live.
                 let value = unsafe { e.value_ref() };
