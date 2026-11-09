@@ -126,6 +126,7 @@ step "miri (keyspace)"
 # Miri is ~1000x slower and can exceed the default budget on a shared/contended host;
 # allow an override without weakening the checks.
 MIRI_TIMEOUT="${MIRI_TIMEOUT:-3600}"
+export MIRI_TIMEOUT
 MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
 MIRIFLAGS="$MIRIFLAGS" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace
 step "miri (keyspace, snapshot-thread)"

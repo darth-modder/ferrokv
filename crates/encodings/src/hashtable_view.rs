@@ -652,7 +652,7 @@ impl CloneInbox {
     }
 
     fn push(&self, item: Item) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.bytes += item.len();
         st.items.push_back(item);
         self.wake.notify_one();
@@ -660,7 +660,7 @@ impl CloneInbox {
 
     /// Non-blocking drain for step-1b tests (the blocking wait is step 2a).
     pub fn pop(&self) -> Option<Item> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let item = st.items.pop_front()?;
         st.bytes -= item.len();
         Some(item)
@@ -668,7 +668,12 @@ impl CloneInbox {
 
     /// Block for at most `timeout` for an item (§2.6 N6). Abort wins over a
     /// queued item so a dead record never writes more bytes.
+    ///
+    /// L-4: deadline-based, so a spurious wakeup re-waits only the remaining
+    /// time and the whole call never exceeds `timeout` (invariant #6: each
+    /// `pop_wait` ≤ 10 ms).
     pub fn pop_wait(&self, timeout: Duration) -> Pop {
+        let deadline = Instant::now() + timeout;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if st.aborted {
@@ -681,9 +686,13 @@ impl CloneInbox {
             if st.sealed {
                 return Pop::Sealed;
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Pop::Empty;
+            }
             let (next, wait) = self
                 .wake
-                .wait_timeout(st, timeout)
+                .wait_timeout(st, remaining)
                 .unwrap_or_else(|e| e.into_inner());
             st = next;
             if wait.timed_out() && st.items.is_empty() && !st.aborted && !st.sealed {
@@ -702,12 +711,16 @@ impl CloneInbox {
 
     /// Queued item count.
     pub fn queued(&self) -> usize {
-        self.state.lock().unwrap().items.len()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .len()
     }
 
     /// Queued payload bytes.
     pub fn queued_bytes(&self) -> usize {
-        self.state.lock().unwrap().bytes
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).bytes
     }
 
     /// Run-wide charged clone bytes.
@@ -717,7 +730,7 @@ impl CloneInbox {
 
     /// Seal: no more items will arrive; the writer drains what is queued.
     pub fn seal(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.sealed = true;
         self.wake.notify_all();
     }
@@ -749,12 +762,12 @@ impl CloneInbox {
 
     /// Whether the record is sealed.
     pub fn is_sealed(&self) -> bool {
-        self.state.lock().unwrap().sealed
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).sealed
     }
 
     /// Whether the record is aborted.
     pub fn is_aborted(&self) -> bool {
-        self.state.lock().unwrap().aborted
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).aborted
     }
 }
 

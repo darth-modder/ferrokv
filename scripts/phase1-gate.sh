@@ -50,6 +50,7 @@ VSRC=$VTREE/src
 TCL_PORT=${TCL_PORT:-17200}
 export ORACLE_PORT_BASE=${ORACLE_PORT_BASE:-17100}
 MIRI_TIMEOUT=${MIRI_TIMEOUT:-3600}
+export MIRI_TIMEOUT
 # Mutation floor (H4/H-A): >= 90% of non-equivalent mutants killed AND an
 # absolute minimum of 100 non-equivalent mutants, over the type's own modules
 # (set: keyspace/set.rs + server/set_cmds.rs; hash: keyspace/hash.rs +

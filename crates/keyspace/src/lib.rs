@@ -2462,8 +2462,13 @@ impl Db {
     /// tables inline (which adopts locally) and must not kill an unrelated
     /// live clone run on the same thread (Fable §2.4).
     pub fn abort_snapshot(&mut self) -> Option<Box<dyn SnapshotSink>> {
+        // L-1: abort the snapshot's own sink first, then the thread-wide
+        // clones, so a writer racing the end sees the sink abort before the
+        // clone teardown (Fable §2.2's "after abort_snapshot()'s own work").
+        // `abort_all` is still unconditional (the tail case).
+        let sink = self.abort_snapshot_only();
         view::abort_all();
-        self.abort_snapshot_only()
+        sink
     }
     /// Abort only this `Db`'s snapshot, leaving every clone on the thread
     /// alone. [`Db::drop`] uses this: inline destroy adopts marked tables
