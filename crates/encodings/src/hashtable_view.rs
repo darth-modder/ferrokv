@@ -2970,7 +2970,7 @@ mod tests {
         test_pause_rehash, test_resume_rehash,
     };
     use super::{
-        CloneHead, SetItem, U64Item, abort_run, attach, attach_in, new_run, next_run_id,
+        CloneHead, SetItem, U64Item, abort_all, abort_run, attach, attach_in, new_run, next_run_id,
         open_count, pump as view_pump, seal,
     };
 
@@ -2982,7 +2982,7 @@ mod tests {
     use crate::entry::{self, EXPIRY_NONE, Entry, Mstime, OwnedEntry, entry_create, entry_free};
     use std::ffi::c_void;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     // --- u64 entries (key == value) -----------------------------------------------------
@@ -4255,6 +4255,120 @@ mod tests {
             hashtable_release(ht1);
             hashtable_release(ht2);
         }
+    }
+
+    /// Invariant #13 (Opus §D): `abort_all` aborts every clone on the thread
+    /// whatever its run, and is idempotent — a second call after the registry
+    /// is empty is a no-op (no panic, no counter movement). Guards the
+    /// empty-victim early return plus the per-thread sweep.
+    #[test]
+    fn abort_all_is_idempotent() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht1 = new_u64_ht(&raw mut ty);
+            let ht2 = new_u64_ht(&raw mut ty);
+            for v in 0..10u64 {
+                assert!(hashtable_add(ht1, mk(v)));
+                assert!(hashtable_add(ht2, mk(100 + v)));
+            }
+            let run1 = new_run();
+            let run2 = new_run();
+            let inbox1 = attach_in(ht1, &run1, head(10, false));
+            let inbox2 = attach_in(ht2, &run2, head(10, false));
+            // Copy one entry so abort has a pending charge to discard.
+            let mut tm = TableMut::__mint(ht1);
+            let (_b, k) = key_of(0);
+            match hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Replace) {
+                Target::PresentMut(em) => {
+                    let old = em.as_ptr();
+                    let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
+                    hashtable_replace_reallocated_entry(&mut tm, old, rebuilt).ok();
+                }
+                _ => panic!("missing"),
+            }
+            drop(Box::from_raw(_b));
+            assert_eq!(open_count(), 2);
+            abort_all();
+            assert_eq!(open_count(), 0, "abort_all aborts every clone");
+            assert!(inbox1.is_aborted() && inbox2.is_aborted());
+            assert_eq!(run1.bytes(), 0, "run 1 charges discharged");
+            assert_eq!(run2.bytes(), 0, "run 2 charges discharged");
+            // Idempotent: a second abort has no victims and must be a no-op.
+            abort_all();
+            assert_eq!(open_count(), 0);
+            assert_eq!(run1.bytes(), 0);
+            assert_eq!(run2.bytes(), 0);
+            hashtable_release(ht1);
+            hashtable_release(ht2);
+        }
+    }
+
+    /// Invariant #13 (Opus §D): after the thread-local registry is torn down,
+    /// `abort_all` and `open_count` are still safe (no `with` panic; abort is
+    /// a no-op). Runs on a spawned thread so the real TLS destructor order
+    /// applies: `AFTER` is initialized before `VIEWS`, so `VIEWS` drops first
+    /// and `After::drop` calls the APIs with no registry.
+    #[test]
+    fn abort_all_is_teardown_safe() {
+        use std::cell::Cell;
+
+        static RAN: AtomicBool = AtomicBool::new(false);
+        static OPEN: AtomicUsize = AtomicUsize::new(usize::MAX);
+        thread_local! {
+            static AFTER: After = const { After {
+                ht: Cell::new(std::ptr::null_mut()),
+                ty: Cell::new(std::ptr::null_mut()),
+            } };
+        }
+        struct After {
+            ht: Cell<*mut Hashtable>,
+            ty: Cell<*mut HashtableType>,
+        }
+        impl Drop for After {
+            fn drop(&mut self) {
+                // `VIEWS` is already gone here: both calls must stay safe.
+                abort_all();
+                OPEN.store(open_count(), Ordering::SeqCst);
+                let ht = self.ht.replace(std::ptr::null_mut());
+                if !ht.is_null() {
+                    // SAFETY: `Registry::drop` already aborted the clone and
+                    // left the marker set; this is the orphan release path.
+                    // The boxed type outlives the release below.
+                    unsafe { hashtable_release(ht) };
+                }
+                let ty = self.ty.replace(std::ptr::null_mut());
+                if !ty.is_null() {
+                    // SAFETY: this thread allocated the box and the table
+                    // (released above) was its last user.
+                    unsafe { drop(Box::from_raw(ty)) };
+                }
+                RAN.store(true, Ordering::SeqCst);
+            }
+        }
+        std::thread::spawn(|| unsafe {
+            // Initialize AFTER first and VIEWS second (via attach): destructors
+            // run in reverse, so the registry is torn down before AFTER.
+            AFTER.with(|_| ());
+            let ty = Box::into_raw(Box::new(h_type()));
+            let ht = hashtable_create(ty);
+            let mut tm = TableMut::__mint(ht);
+            h_set(&mut tm, b"f", b"v", EXPIRY_NONE);
+            drop(tm);
+            let _inbox = attach_ht(ht, false);
+            assert_eq!(open_count(), 1);
+            AFTER.with(|a| {
+                a.ht.set(ht);
+                a.ty.set(ty);
+            });
+        })
+        .join()
+        .expect("teardown thread");
+        assert!(RAN.load(Ordering::SeqCst), "the teardown destructor ran");
+        assert_eq!(
+            OPEN.load(Ordering::SeqCst),
+            0,
+            "open_count is 0 after VIEWS teardown"
+        );
     }
 
     /// `run_bytes_shared`: every clone of a run shares one counter (M1, §2.1).

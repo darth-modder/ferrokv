@@ -144,6 +144,73 @@ fn index_remove_after_retire() {
     assert!(db.large.contains(b"dst".as_slice()));
 }
 
+/// The REMOVAL edge (Opus §D #9 / L-9): the proptest only checks the index is
+/// a superset, so a regression that never removes on a downward crossing of
+/// 32 KiB would pass it. Start with an indexed hashtable hash, shrink it below
+/// 32 KiB while keeping the key, and assert the key is gone from `large`.
+/// A hash never converts back to a listpack, so this is the encoding-preserving
+/// downward-crossing path; a small write below `LOW` must not re-hash it, and
+/// growing above `HIGH` must re-add it.
+///
+/// Guard: the remove branch of `note_large`. With it removed the key stays
+/// indexed after the table reached its small size.
+#[test]
+fn index_removes_on_downward_crossing() {
+    let mut db = Db::new();
+    {
+        let mut h = db.hash_create(b"h");
+        for i in 0..40 {
+            h.set(
+                format!("f{i:02}").as_bytes(),
+                &big(b'v', 4 * 1024),
+                -1,
+                false,
+            );
+        }
+    }
+    db.debug_check_large_index();
+    assert!(
+        db.large.contains(b"h".as_slice()),
+        "the big hash is indexed"
+    );
+
+    // Leave one 4 KiB field: still a hashtable hash, well below the 32 KiB
+    // removal edge.
+    for i in 0..39 {
+        hdel(&mut db, b"h", format!("f{i:02}").as_bytes());
+    }
+    assert!(db.contains(b"h"), "the key still exists");
+    assert_eq!(db.key_type(b"h"), Some(ObjType::Hash));
+    assert_eq!(db.encoding(b"h"), Some(Encoding::Hashtable));
+    assert!(
+        !db.large.contains(b"h".as_slice()),
+        "an indexed table that shrinks below 32 KiB must be removed"
+    );
+    db.debug_check_large_index();
+
+    // A write below LOW must not hash the key again (crossing-only note).
+    hset(&mut db, b"h", b"small", b"x");
+    assert!(
+        !db.large.contains(b"h".as_slice()),
+        "a small write must not re-index the key"
+    );
+
+    // Growing past HIGH re-adds it.
+    for i in 0..40 {
+        hset(
+            &mut db,
+            b"h",
+            format!("g{i:02}").as_bytes(),
+            &big(b'w', 4 * 1024),
+        );
+    }
+    assert!(
+        db.large.contains(b"h".as_slice()),
+        "crossing HIGH upward re-indexes the key"
+    );
+    db.debug_check_large_index();
+}
+
 /// C1 (Fable §2): a marked table MOVEd into a Db whose `clone_run` is (in the
 /// old design) `None` must not reach `submit_tables`. Attach directly with a
 /// test run, MOVE the table into another Db, then FLUSHDB ASYNC.
