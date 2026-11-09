@@ -430,6 +430,16 @@ pub fn ensure_started() {
 /// installed its own hooks" (benign) from "somebody else's hooks won" (the
 /// wiring bug to report).
 pub fn install_view_bio_hooks() -> Result<(), view::BioHooksConflict> {
+    // Test-only: force the conflict branch (a foreign hook set already won)
+    // without poisoning the process-global install. Thread-local so a test
+    // cannot affect other test threads.
+    #[cfg(any(test, feature = "test-hooks"))]
+    if view_bio_hook_conflict_forced() {
+        return Err(view::BioHooksConflict {
+            installed: (None, None),
+            attempted: (Some(submit_entries_free), Some(submit_table_free)),
+        });
+    }
     static INSTALL: OnceLock<Result<(), view::BioHooksConflict>> = OnceLock::new();
     let result = *INSTALL.get_or_init(|| {
         // SAFETY: the two submit functions push the exclusively owned payload
@@ -440,6 +450,29 @@ pub fn install_view_bio_hooks() -> Result<(), view::BioHooksConflict> {
         INSTALLED_BY_US.store(true, Ordering::Release);
     }
     result
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static FORCE_VIEW_BIO_HOOK_CONFLICT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Test-only: make [`install_view_bio_hooks`] return a conflict on this
+/// thread until [`clear_view_bio_hook_conflict`] (or the thread ends).
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn force_view_bio_hook_conflict() {
+    FORCE_VIEW_BIO_HOOK_CONFLICT.with(|c| c.set(true));
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn clear_view_bio_hook_conflict() {
+    FORCE_VIEW_BIO_HOOK_CONFLICT.with(|c| c.set(false));
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn view_bio_hook_conflict_forced() -> bool {
+    FORCE_VIEW_BIO_HOOK_CONFLICT.with(|c| c.get())
 }
 
 /// Whether keyspace's own memoised install succeeded. `BioHooksConflict` after

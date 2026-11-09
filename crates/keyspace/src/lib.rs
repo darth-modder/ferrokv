@@ -25,6 +25,40 @@ pub(crate) fn test_seed_unique() -> u64 {
     std::collections::hash_map::RandomState::new().hash_one(0u8)
 }
 
+/// Test-only counters for the L3 hook-conflict report: how many times the
+/// conflict branch was reached, and how many times it actually printed.
+#[cfg(any(test, feature = "test-hooks"))]
+static HOOK_CONFLICT_REPORTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(test, feature = "test-hooks"))]
+static HOOK_CONFLICT_PRINTS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(dead_code)] // Read only by the in-crate L3 report test.
+pub(crate) fn hook_conflict_reports() -> usize {
+    HOOK_CONFLICT_REPORTS.load(Ordering::Relaxed)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(dead_code)] // Read only by the in-crate L3 report test.
+pub(crate) fn hook_conflict_prints() -> usize {
+    HOOK_CONFLICT_PRINTS.load(Ordering::Relaxed)
+}
+
+/// Report a foreign bio-hook set. The report prints at most ONCE per process
+/// (a save has one Db per tick and must not spam), and the debug build still
+/// trips the assertion on every call so the wiring bug is never ignored.
+fn report_view_bio_hook_conflict(conflict: &view::BioHooksConflict) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    HOOK_CONFLICT_REPORTS.fetch_add(1, Ordering::Relaxed);
+    static PRINTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if PRINTED.set(()).is_ok() {
+        #[cfg(any(test, feature = "test-hooks"))]
+        HOOK_CONFLICT_PRINTS.fetch_add(1, Ordering::Relaxed);
+        eprintln!("snapshot attach: view bio hooks wiring bug: {conflict:?}");
+    }
+    debug_assert!(false, "view bio hooks wiring bug: {conflict:?}");
+}
+
 #[cfg(all(test, not(feature = "snapshot-thread")))]
 mod clone_stream_tests;
 #[cfg(test)]
@@ -2179,11 +2213,14 @@ impl Db {
         // other `Err` is a wiring bug that the hook contract says must be
         // reported, never ignored.
         if let Err(conflict) = lazyfree::install_view_bio_hooks() {
-            if lazyfree::view_bio_hooks_installed() {
+            #[cfg(any(test, feature = "test-hooks"))]
+            let forced = lazyfree::view_bio_hook_conflict_forced();
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let forced = false;
+            if !forced && lazyfree::view_bio_hooks_installed() {
                 // Our own earlier install: the first hook set stays in force.
             } else {
-                debug_assert!(false, "view bio hooks wiring bug: {conflict:?}");
-                eprintln!("snapshot attach: view bio hooks wiring bug: {conflict:?}");
+                report_view_bio_hook_conflict(&conflict);
             }
         }
         // A1.3 / Fable §2: there is no `Db.clone_run`, so every clone open on

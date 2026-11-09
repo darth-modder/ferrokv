@@ -972,6 +972,51 @@ fn attach_with_another_runs_clone_open_panics() {
     );
 }
 
+/// L3: a foreign bio-hook set is a wiring bug. The report prints at most once
+/// per process even though every Db of a save reaches the branch. Guard: the
+/// process-wide `OnceLock` print gate (and the test-hook forced conflict).
+#[cfg(debug_assertions)]
+#[test]
+fn view_bio_hook_conflict_reports_once() {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    lazyfree::force_view_bio_hook_conflict();
+    let reports0 = hook_conflict_reports();
+    let prints0 = hook_conflict_prints();
+    for i in 0..2u8 {
+        let mut store = KvStore::new();
+        make_hash(
+            store.db(0).expect("db"),
+            format!("hook{i}").as_bytes(),
+            4,
+            true,
+        );
+        let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let run = view::new_run();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.db(0).expect("db").start_snapshot_run(
+                Box::new(CaptureSink {
+                    batches: Arc::clone(&batches),
+                }),
+                DEFAULT_CLONE_MAX_BYTES,
+                &run,
+            );
+        }));
+        assert!(result.is_err(), "the wiring-bug debug_assert fires");
+        let _ = store.db(0).expect("db").abort_snapshot();
+    }
+    lazyfree::clear_view_bio_hook_conflict();
+    assert_eq!(
+        hook_conflict_reports() - reports0,
+        2,
+        "both Dbs reached the conflict branch"
+    );
+    assert_eq!(
+        hook_conflict_prints() - prints0,
+        1,
+        "the report prints at most once per process"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // B.6 end-to-end marked_to_bio, and the G7 per-op set
 // ---------------------------------------------------------------------------
