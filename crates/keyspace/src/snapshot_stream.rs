@@ -2548,11 +2548,11 @@ fn write_clone(
                 // payload and check the running total BEFORE writing anything.
                 // An item that would overshoot `head.len` must not put a single
                 // byte, so the writer never does pointless I/O for it.
-                let mut n = count_clone_item(&head, item.data());
+                let counted = count_clone_item(&head, item.data());
                 #[cfg(any(test, feature = "test-hooks"))]
-                {
-                    n = n.saturating_add(clone_item_overflow());
-                }
+                let n = counted.saturating_add(clone_item_overflow());
+                #[cfg(not(any(test, feature = "test-hooks")))]
+                let n = counted;
                 if decoded.saturating_add(n) > head.len {
                     let mut rest = vec![item];
                     rest.extend(take_discarded(shared, inbox));
@@ -2612,6 +2612,8 @@ fn take_discarded(shared: &Shared, inbox: &view::CloneInbox) -> Vec<view::Item> 
             .discarded_items
             .fetch_add(items.len(), Ordering::Relaxed);
     }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let _ = shared;
     items
 }
 
