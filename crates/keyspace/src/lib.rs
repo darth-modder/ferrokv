@@ -81,7 +81,7 @@ pub mod test_value;
 mod value;
 #[cfg(all(test, feature = "snapshot-thread"))]
 mod view_lifecycle_tests;
-use encodings::hashtable::view;
+pub use encodings::hashtable::view;
 use entry::StringSpec;
 pub use entry::{
     Encoding, ObjType, RawValue, SdsState, StrKind, lru_clock, no_touch, set_lru_clock,
@@ -2603,6 +2603,23 @@ impl Db {
         }
         true
     }
+    /// Whether an unfinished snapshot exists on this Db (scheme C or the
+    /// thread build). The server classifies a destructive command's kill
+    /// **before** the Db operation (ADR-0010 (c) G8/A2): a command that will
+    /// abort this Db's traversal is a kill, not a failure.
+    pub fn snapshot_present(&self) -> bool {
+        if self.snapshot.is_some() {
+            return true;
+        }
+        #[cfg(feature = "snapshot-thread")]
+        {
+            self.thread_snapshot.is_some()
+        }
+        #[cfg(not(feature = "snapshot-thread"))]
+        {
+            false
+        }
+    }
     pub fn snapshot_backpressured(&self) -> bool {
         self.snapshot
             .as_ref()
@@ -3015,6 +3032,10 @@ impl KvStore {
     }
     pub fn db(&mut self, index: u32) -> Option<&mut Db> {
         self.dbs.get_mut(index as usize)
+    }
+    /// Key bytes held by every Db's start-of-save large index (INFO, `&self`).
+    pub fn large_index_bytes(&self) -> usize {
+        self.dbs.iter().map(|db| db.memory().large_index).sum()
     }
     /// The only safe entry to `view::pump` (ADR §2.5 I14, 2a-ii): runs the
     /// clone copy/reclaim walks until `deadline` and returns the elapsed time.

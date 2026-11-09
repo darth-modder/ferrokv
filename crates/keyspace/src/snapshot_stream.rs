@@ -3362,6 +3362,64 @@ mod clone_writer_tests {
         finish(&mut store);
     }
 
+    /// L-a: aborting an open clone takes its queued items out of the inbox and
+    /// sends them to bio. Guard: the `take_items`+`submit_clone_items` in
+    /// `abort_impl`; without it the items stay in the inbox and free inline on
+    /// the executor when the registry's last `Arc` drops, so no bio
+    /// `CloneItems` job runs. The test first proves the clone is open and an
+    /// item is queued, so it cannot pass on an already-sealed clone.
+    #[test]
+    fn abort_run_sends_queued_clone_items_to_bio() {
+        let _serial = crate::lazyfree::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bio = crate::lazyfree::BioGuard::new();
+        crate::lazyfree::ensure_started();
+        let mut store = KvStore::new();
+        // Enough fields to spread over several buckets: one zero-budget pump
+        // copies one bucket, queues its items, and leaves the clone open.
+        let names: Vec<Vec<u8>> = (0..128).map(|i| format!("f{i}").into_bytes()).collect();
+        let fields: Vec<(&[u8], Vec<u8>)> = names
+            .iter()
+            .map(|name| (name.as_slice(), vec![b'x'; 512]))
+            .collect();
+        let (run, inbox) = attach_hash(&mut store, &fields);
+        let end = deadline();
+        while inbox.queued() == 0 {
+            assert!(Instant::now() < end, "the pump never queued an item");
+            store.snapshot_pump(Instant::now());
+        }
+        assert_eq!(
+            view::run_open(run.id()),
+            1,
+            "the clone is still open at the abort"
+        );
+        assert!(run.bytes() > 0, "the queued item is charged");
+        let jobs0 = crate::lazyfree::clone_item_jobs_done();
+        let inline0 = crate::lazyfree::clone_item_inline_drops();
+        drop(inbox);
+        view::abort_run(run.id());
+        assert_eq!(view::open_count(), 0, "the abort closed the clone");
+        while run.bytes() != 0 {
+            assert!(
+                Instant::now() < end,
+                "the bio thread never discharged the queued items"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            crate::lazyfree::clone_item_jobs_done(),
+            jobs0 + 1,
+            "the queued items went to a bio CloneItems job"
+        );
+        assert_eq!(
+            crate::lazyfree::clone_item_inline_drops(),
+            inline0,
+            "nothing was dropped inline on the executor"
+        );
+        finish(&mut store);
+    }
+
     /// A sink that holds the writer at its SECOND `put` (the first item) so a
     /// sink abort can land while a sealed inbox is still draining.
     struct SecondPutSink {

@@ -495,6 +495,31 @@ fn submit_table(job: TableFree) {
     }
 }
 
+/// Process-global submit hook for items taken out of an aborted clone inbox
+/// (2a-iii L-a). Keyspace installs it next to the two free hooks; without it
+/// the items are dropped inline (never-started or embedded use).
+static CLONE_ITEMS_HOOK: OnceLock<fn(Vec<Item>)> = OnceLock::new();
+
+/// Install the clone-items submit hook (2a-iii L-a). The first install wins;
+/// a second one returns `Err(())`, which the caller reports as a wiring bug.
+/// `None` is a no-op.
+pub unsafe fn set_clone_items_hook(hook: Option<fn(Vec<Item>)>) -> Result<(), ()> {
+    let Some(hook) = hook else {
+        return Ok(());
+    };
+    CLONE_ITEMS_HOOK.set(hook).map_err(|_| ())
+}
+
+fn submit_clone_items(items: Vec<Item>) {
+    if items.is_empty() {
+        return;
+    }
+    match CLONE_ITEMS_HOOK.get().copied() {
+        Some(submit) => submit(items),
+        None => drop(items),
+    }
+}
+
 /// A job collected under the registry borrow and submitted after it is
 /// dropped (the μ6/borrow rule).
 pub(crate) enum BioJob {
@@ -1314,6 +1339,32 @@ pub(crate) fn policy_release() {
         debug_assert!(holds > 0);
         p.set((base, holds.saturating_sub(1)));
     });
+}
+
+/// RAII hold on the executor thread's resize policy (§2.5 / §4): while any
+/// hold is live the effective policy is `Avoid`. The server takes one for the
+/// whole snapshot run (from `start_bgsave` to its end path), so no table can
+/// resize between the run's creation and the first attach and after the last
+/// clone seals. Dropped on every end path, including unwinds.
+pub struct PolicyHold {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl PolicyHold {
+    /// Take a hold on the calling thread's policy. Must be dropped (directly
+    /// or through `Drop`) on the same thread.
+    pub fn acquire() -> PolicyHold {
+        policy_hold();
+        PolicyHold {
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for PolicyHold {
+    fn drop(&mut self) {
+        policy_release();
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2805,6 +2856,7 @@ pub fn abort_all() {
 
 fn abort_impl(filter: Option<RunId>, reason: Option<&'static str>) {
     let mut states: Vec<CloneState> = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
     // L5/§13: `try_with`, never `with` — `Db::drop` can run during TLS
     // teardown, where `Registry::drop` has already aborted every clone.
     let _ = VIEWS.try_with(|r| {
@@ -2838,6 +2890,10 @@ fn abort_impl(filter: Option<RunId>, reason: Option<&'static str>) {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&key);
+                // L-a: take the queued items while the inbox lock still
+                // serialises the writer. Dropping only the state's `Arc` would
+                // free them inline on the executor once the last `Arc` went.
+                items.extend(st.inbox.take_items());
                 // L6/L7: drop outside the registry borrow. `CloneState::drop`
                 // hands a pinned table's remainder to bio (or frees inline).
                 states.push(st);
@@ -2857,6 +2913,7 @@ fn abort_impl(filter: Option<RunId>, reason: Option<&'static str>) {
         reg.sync_open();
     });
     drop(states);
+    submit_clone_items(items);
 }
 
 // ---------------------------------------------------------------------------------------
