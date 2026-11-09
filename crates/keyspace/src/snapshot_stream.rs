@@ -3298,11 +3298,18 @@ mod clone_writer_tests {
             let result = write_clone(&mut sink, &writer_shared, 0, b"h", None, &writer_inbox);
             (result, sink)
         });
-        let wait = Duration::from_secs(if cfg!(miri) { crate::MIRI_WAIT_SECS } else { 10 });
+        let wait = Duration::from_secs(if cfg!(miri) {
+            crate::MIRI_WAIT_SECS
+        } else {
+            10
+        });
         started_rx
             .recv_timeout(wait)
             .expect("the writer reached the header write with items still queued");
-        assert!(inbox.queued() > 0, "items are still queued when the abort lands");
+        assert!(
+            inbox.queued() > 0,
+            "items are still queued when the abort lands"
+        );
         // Abort while the writer is inside `write_clone`; `abort_with` takes
         // the inbox lock while the writer is about to `take_items`.
         view::abort_run(run.id());
@@ -3323,7 +3330,11 @@ mod clone_writer_tests {
             shared.discarded_items() > 0,
             "the abort/discard path took the queued items"
         );
-        assert_eq!(inbox.queued(), 0, "the abort/discard path drained the inbox");
+        assert_eq!(
+            inbox.queued(),
+            0,
+            "the abort/discard path drained the inbox"
+        );
         assert!(sink.discarded > 0, "the sink received the discarded items");
         drop(sink);
         assert_eq!(run.bytes(), 0, "no charge leak or double discharge");
@@ -3389,14 +3400,7 @@ mod clone_writer_tests {
             .head_inbox
             .store(Arc::as_ptr(&inboxes[0].1) as usize, Ordering::Relaxed);
         let mut sink = StopSink;
-        let _ = write_clone(
-            &mut sink,
-            &shared,
-            0,
-            &inboxes[1].0,
-            None,
-            &inboxes[1].1,
-        );
+        let _ = write_clone(&mut sink, &shared, 0, &inboxes[1].0, None, &inboxes[1].1);
         let _ = run;
     }
 

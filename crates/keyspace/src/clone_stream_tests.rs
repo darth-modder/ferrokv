@@ -911,8 +911,7 @@ fn attach_across_dbs_in_one_run() {
     drop(finished);
     drop(sink);
     let dump = std::fs::read(&path).expect("dump");
-    let (_, db_order) =
-        crate::rdb_probe::records_by_key(&dump).expect("parse the multi-Db dump");
+    let (_, db_order) = crate::rdb_probe::records_by_key(&dump).expect("parse the multi-Db dump");
     // The clone placeholders span the Dbs in attach order (invariant #3). The
     // later Dbs' traversal records follow them, so the full group sequence is
     // not simply `dbs`; the first `dbs.len()` groups still are.
