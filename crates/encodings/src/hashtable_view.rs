@@ -500,14 +500,14 @@ fn submit_table(job: TableFree) {
 /// the items are dropped inline (never-started or embedded use).
 static CLONE_ITEMS_HOOK: OnceLock<fn(Vec<Item>)> = OnceLock::new();
 
-/// Install the clone-items submit hook (2a-iii L-a). The first install wins;
-/// a second one returns `Err(())`, which the caller reports as a wiring bug.
-/// `None` is a no-op.
-pub unsafe fn set_clone_items_hook(hook: Option<fn(Vec<Item>)>) -> Result<(), ()> {
+/// Install the clone-items submit hook (2a-iii L-a). Returns false when a
+/// different hook already won (the caller reports it as a wiring bug). `None`
+/// is a no-op and returns true.
+pub unsafe fn set_clone_items_hook(hook: Option<fn(Vec<Item>)>) -> bool {
     let Some(hook) = hook else {
-        return Ok(());
+        return true;
     };
-    CLONE_ITEMS_HOOK.set(hook).map_err(|_| ())
+    CLONE_ITEMS_HOOK.set(hook).is_ok()
 }
 
 fn submit_clone_items(items: Vec<Item>) {
