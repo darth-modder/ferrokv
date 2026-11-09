@@ -3721,13 +3721,14 @@ mod clone_writer_tests {
         }
     }
 
-    /// (c) The discard path takes items out of a still-unsealed inbox when an
-    /// `abort_run` lands on the executor. The writer is channel-sequenced (held
-    /// in the header write), so the test pins `take_items` rather than a true
-    /// race: both `discard_queued` and `abort_run` run on the executor, so the
-    /// seeds here explore nothing (2a-ii L7). Guard: the abort/discard path
-    /// calling `inbox.take_items`; without it the queued items are never taken
-    /// and the counter/queue assertions fail.
+    /// (c) A two-thread abort of a still-unsealed clone whose writer is held in
+    /// the header write. 2a-iii L-a: `abort_impl` takes the queued items itself
+    /// while the writer is still live, so the writer's own discard finds the
+    /// inbox empty. Guard: the `take_items`+bio hand-off in `abort_impl`;
+    /// without it the released writer's discard is the one that takes the
+    /// items, so `discarded_items` is non-zero instead of zero. The channels
+    /// sequence the header write, so the abort always lands before the writer
+    /// drains (the many-seeds modes explore the same order, 2a-ii L7).
     #[test]
     fn miri_two_thread_clone_take_items_discards_queued() {
         let mut store = KvStore::new();
@@ -3793,18 +3794,16 @@ mod clone_writer_tests {
                 || err.to_string().contains("clone item count"),
             "unexpected error: {err}"
         );
-        // M1: the discard path actually took queued items (not just dropped
-        // the writer's `Arc`, which would leave them owned by the test's Arc).
-        assert!(
-            shared.discarded_items() > 0,
-            "the abort/discard path took the queued items"
-        );
+        // L-a: the abort took the queued items before the writer was released,
+        // so the writer's discard finds an empty inbox. Without the L-a
+        // hand-off the writer would take them and this counter would be > 0.
         assert_eq!(
-            inbox.queued(),
+            shared.discarded_items(),
             0,
-            "the abort/discard path drained the inbox"
+            "the abort took the queued items before the writer could discard them"
         );
-        assert!(sink.discarded > 0, "the sink received the discarded items");
+        assert_eq!(inbox.queued(), 0, "the abort drained the inbox");
+        assert_eq!(sink.discarded, 0, "the writer found nothing to discard");
         drop(sink);
         assert_eq!(run.bytes(), 0, "no charge leak or double discharge");
         assert_eq!(run.pin(), 0, "no pin leak");
