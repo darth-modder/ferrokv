@@ -3332,6 +3332,18 @@ mod clone_writer_tests {
         finish(&mut store);
     }
 
+    /// A sink that fails its first write, so removing the entry-time head
+    /// hook makes `write_clone` return promptly instead of hanging on an
+    /// unsealed inbox (a clean RED: the `should_panic` test then does not
+    /// panic).
+    struct StopSink;
+    impl ItemSink for StopSink {
+        fn put(&mut self, _shared: &Shared, _bytes: &[u8]) -> io::Result<()> {
+            Err(io::Error::other("stop"))
+        }
+        fn discard(&mut self, _items: Vec<view::Item>) {}
+    }
+
     /// B.7 hook, positive case: force the recorded head to a still-OPEN inbox
     /// and start the writer on a different still-open inbox. The debug hook
     /// must fire. Guard: the entry-time `debug_check_clone_head` assertion
@@ -3376,7 +3388,7 @@ mod clone_writer_tests {
         shared
             .head_inbox
             .store(Arc::as_ptr(&inboxes[0].1) as usize, Ordering::Relaxed);
-        let mut sink = VecSink::default();
+        let mut sink = StopSink;
         let _ = write_clone(
             &mut sink,
             &shared,
