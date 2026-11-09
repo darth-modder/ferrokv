@@ -1,3 +1,4 @@
+1	crates/keyspace/src/clone_stream_tests.rs	.as_ptr() as *mut Hashtable;
 1	crates/keyspace/src/default_view_tests.rs	NonNull::new(ptr as *mut u8).expect("non-null"),
 1	crates/keyspace/src/hash.rs	NonNull::new(fresh as *mut u8).expect("fresh hash table is non-null")
 1	crates/keyspace/src/hash.rs	NonNull::new(table as *mut u8).expect("built table is non-null"),
@@ -45,7 +46,7 @@
 1	crates/keyspace/src/lib.rs	.map(|p| p.as_ptr() as *mut encodings::hashtable::Hashtable)
 1	crates/keyspace/src/lib.rs	.remove(&(ptr.as_ptr() as *mut encodings::hashtable::Hashtable));
 1	crates/keyspace/src/lib.rs	copy.as_ptr() as *mut encodings::hashtable::Hashtable,
-2	crates/keyspace/src/lib.rs	let ht = entry.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable;
+3	crates/keyspace/src/lib.rs	let ht = entry.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable;
 1	crates/keyspace/src/lib.rs	old.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable
 1	crates/keyspace/src/lib.rs	ptr.as_ptr() as *mut encodings::hashtable::Hashtable,
 1	crates/keyspace/src/object_tests.rs	tv::bytes(std::ptr::NonNull::new(db.object(key).unwrap().as_ptr().cast_mut()).unwrap()).to_vec()

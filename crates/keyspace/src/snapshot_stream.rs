@@ -2505,11 +2505,7 @@ fn write_clone_item(
 /// Write one clone string: an RDB string (integer/LZF/raw) for ≤ 1 MiB, and a
 /// length-prefixed raw string above it so the LZF scratch is never allocated
 /// (§2.6).
-fn write_clone_string(
-    out: &mut impl ItemSink,
-    shared: &Shared,
-    value: &[u8],
-) -> io::Result<()> {
+fn write_clone_string(out: &mut impl ItemSink, shared: &Shared, value: &[u8]) -> io::Result<()> {
     if value.len() > CLONE_RAW_STRING_MIN {
         let mut len = Vec::with_capacity(9);
         rdb_length(&mut len, value.len());
@@ -3023,12 +3019,7 @@ mod clone_writer_tests {
             let db = store.db(0).expect("db");
             let mut h = db.hash_create(b"h");
             for i in 0..4 {
-                h.set(
-                    format!("f{i}").as_bytes(),
-                    &vec![b'x'; FIELD],
-                    -1,
-                    false,
-                );
+                h.set(format!("f{i}").as_bytes(), &vec![b'x'; FIELD], -1, false);
             }
             // Two volatile fields, one with the no-expiry sentinel value.
             assert_eq!(
@@ -3048,18 +3039,12 @@ mod clone_writer_tests {
         }
         let expected = {
             let db = store.db(0).expect("db");
-            let hash = encode_object_record(
-                crate::BlobFormat::Rdb,
-                b"h",
-                None,
-                &mut |out| db.object(b"h").expect("hash").rdb_save(out),
-            );
-            let set = encode_object_record(
-                crate::BlobFormat::Rdb,
-                b"s",
-                None,
-                &mut |out| db.object(b"s").expect("set").rdb_save(out),
-            );
+            let hash = encode_object_record(crate::BlobFormat::Rdb, b"h", None, &mut |out| {
+                db.object(b"h").expect("hash").rdb_save(out)
+            });
+            let set = encode_object_record(crate::BlobFormat::Rdb, b"s", None, &mut |out| {
+                db.object(b"s").expect("set").rdb_save(out)
+            });
             (hash, set)
         };
         let run = view::new_run();
@@ -3105,7 +3090,8 @@ mod clone_writer_tests {
         // different hashtable iteration order, so compare the fields/values/
         // expiries, not the byte order.
         let got_h = crate::rdb_probe::hash_record_at(&out_h.bytes, 0).expect("clone hash record");
-        let want_h = crate::rdb_probe::hash_record_at(&expected.0, 0).expect("rdb_dump hash record");
+        let want_h =
+            crate::rdb_probe::hash_record_at(&expected.0, 0).expect("rdb_dump hash record");
         assert_eq!(got_h.key, want_h.key);
         assert_eq!(got_h.map, want_h.map, "decoded hash field maps equal");
         let got_s = crate::rdb_probe::set_record_at(&out_s.bytes, 0).expect("clone set record");
@@ -3124,7 +3110,9 @@ mod clone_writer_tests {
     /// the bio drain.
     #[test]
     fn miri_two_thread_pin_handoff() {
-        let _serial = crate::lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = crate::lazyfree::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _bio = crate::lazyfree::BioGuard::new();
         crate::lazyfree::ensure_started();
         let mut store = KvStore::new();

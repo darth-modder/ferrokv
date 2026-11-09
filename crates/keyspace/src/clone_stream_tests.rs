@@ -238,11 +238,7 @@ fn attach_guard_on_sink_refusal() {
     let entry = db.keys.get(b"h").expect("hash");
     let ht = entry.value_ptr().as_ptr() as *const Hashtable;
     let run = view::new_run();
-    db.start_snapshot_run(
-        Box::new(RefuseSink),
-        DEFAULT_CLONE_MAX_BYTES,
-        &run,
-    );
+    db.start_snapshot_run(Box::new(RefuseSink), DEFAULT_CLONE_MAX_BYTES, &run);
     assert_eq!(view::open_count(), 0, "the guard aborts the run");
     assert_eq!(view::run_open(run.id()), 0);
     // SAFETY: the table is live and owned by `db`.
@@ -262,7 +258,7 @@ fn attach_guard_on_sink_refusal() {
 fn attach_skips_stale_index_keys() {
     // The cross-thread attach hits `attach_in`'s production debug assertion
     // that the process-global bio hooks are installed; install them first.
-    let _ = lazyfree::install_view_bio_hooks().expect("install view bio hooks");
+    lazyfree::install_view_bio_hooks().expect("install view bio hooks");
     let mut db = Db::new();
     make_hash(&mut db, b"real", 4, true);
     make_small_hashtable_hash(&mut db, b"small");
@@ -382,11 +378,16 @@ fn pin_does_not_backpressure() {
         let db = store.db(0).expect("db");
         let mut h = db.hash_create(b"h");
         for i in 0..8 {
-            h.set(format!("f{i}").as_bytes(), &vec![b'p'; 1024 * 1024], -1, false);
+            h.set(
+                format!("f{i}").as_bytes(),
+                &vec![b'p'; 1024 * 1024],
+                -1,
+                false,
+            );
         }
     }
-    let (sink, handle) = writer_rdb_with_cap(&path, 1 << 20, 512 << 20, counts_for(1), None)
-        .expect("rdb writer");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 1 << 20, 512 << 20, counts_for(1), None).expect("rdb writer");
     let run = view::new_run();
     store
         .db(0)
@@ -411,9 +412,7 @@ fn pin_does_not_backpressure() {
     // then blocks on that clone until the pump seals it.
     let end = deadline();
     loop {
-        if store.db(0).expect("db").snapshot_scan_finished()
-            && view::run_open(run.id()) == 0
-        {
+        if store.db(0).expect("db").snapshot_scan_finished() && view::run_open(run.id()) == 0 {
             break;
         }
         assert!(Instant::now() < end, "pinned clone never finished");
@@ -452,8 +451,8 @@ fn abort_leaves_charge() {
     let mut store = KvStore::new();
     make_hash(store.db(0).expect("db"), b"h", 4, true);
     let baseline = category_bytes(Category::SnapshotBuffer);
-    let (sink, handle) = writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None)
-        .expect("rdb writer");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None).expect("rdb writer");
     // Keep the writer from popping the placeholder, so the items pile up in the
     // inbox while the executor pumps to seal.
     handle.test_hold_writer(true);
@@ -506,8 +505,8 @@ fn abort_with_parked_writer() {
     let path = artifact("parked-writer");
     let mut store = KvStore::new();
     make_hash(store.db(0).expect("db"), b"h", 4, true);
-    let (sink, handle) = writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None)
-        .expect("rdb writer");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None).expect("rdb writer");
     let run = view::new_run();
     store
         .db(0)
@@ -515,12 +514,8 @@ fn abort_with_parked_writer() {
         .start_snapshot_run(sink, DEFAULT_CLONE_MAX_BYTES, &run);
     // Wait until the writer is provably inside `write_clone`, parked on the
     // empty inbox (do NOT pump: the clone stays unsealed).
-    let end = Instant::now()
-        + Duration::from_secs(if cfg!(miri) {
-            crate::MIRI_WAIT_SECS
-        } else {
-            5
-        });
+    let end =
+        Instant::now() + Duration::from_secs(if cfg!(miri) { crate::MIRI_WAIT_SECS } else { 5 });
     while handle.test_clone_parks() == 0 {
         assert!(
             Instant::now() < end,
@@ -600,15 +595,19 @@ fn abort_snapshot_tail_still_aborts_clones() {
     let mut db = Db::new();
     make_hash(&mut db, b"h", 4, true);
     let path = artifact("tail-abort");
-    let (sink, handle) = writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None)
-        .expect("rdb writer");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None).expect("rdb writer");
     let run = view::new_run();
     db.start_snapshot_run(sink, DEFAULT_CLONE_MAX_BYTES, &run);
     assert_eq!(view::run_open(run.id()), 1);
     // Commit the traversal; the clone is still open (unsealed).
     let _sink = db.finish_snapshot().expect("finish commits");
     assert!(db.snapshot.is_none());
-    assert_eq!(view::run_open(run.id()), 1, "the clone is still open in the tail");
+    assert_eq!(
+        view::run_open(run.id()),
+        1,
+        "the clone is still open in the tail"
+    );
     // The snapshot is gone; a plain abort must still reach the clone.
     let tail = db.abort_snapshot();
     assert!(tail.is_none(), "there is no Db snapshot left to take");
@@ -682,8 +681,8 @@ fn marked_to_bio_hash_and_set() {
     let expected_hash = crate::rdb_probe::expected_hash(store.db(0).expect("db"), b"h");
     let expected_set = crate::rdb_probe::expected_set(store.db(0).expect("db"), b"s");
     let baseline = category_bytes(Category::SnapshotBuffer);
-    let (sink, handle) = writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(2), None)
-        .expect("rdb writer");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(2), None).expect("rdb writer");
     let run = view::new_run();
     store
         .db(0)
@@ -731,11 +730,7 @@ fn marked_to_bio_hash_and_set() {
 /// The G7 harness: build a large hash `h` and set `s`, optionally prepare them
 /// (`pre`), capture the pre-image records, attach, apply `op`, finish, and
 /// assert the dump holds each pre-image exactly once with the run balanced.
-fn run_g7(
-    name: &str,
-    pre: impl FnOnce(&mut Db),
-    op: impl FnOnce(&mut KvStore),
-) {
+fn run_g7(name: &str, pre: impl FnOnce(&mut Db), op: impl FnOnce(&mut KvStore)) {
     let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _bio = lazyfree::BioGuard::new();
     lazyfree::ensure_started();
@@ -747,8 +742,8 @@ fn run_g7(
     let expected_hash = crate::rdb_probe::expected_hash(store.db(0).expect("db"), b"h");
     let expected_set = crate::rdb_probe::expected_set(store.db(0).expect("db"), b"s");
     let baseline = category_bytes(Category::SnapshotBuffer);
-    let (sink, handle) = writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(2), None)
-        .expect("rdb writer");
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(2), None).expect("rdb writer");
     let run = view::new_run();
     store
         .db(0)
@@ -766,9 +761,12 @@ fn run_g7(
     let got_hash = crate::rdb_probe::find_hash(&dump, b"h")
         .unwrap_or_else(|| panic!("{name}: no hash record"));
     assert_eq!(got_hash.map, expected_hash, "{name}: hash pre-image map");
-    let got_set = crate::rdb_probe::find_set(&dump, b"s")
-        .unwrap_or_else(|| panic!("{name}: no set record"));
-    assert_eq!(got_set.members, expected_set, "{name}: set pre-image members");
+    let got_set =
+        crate::rdb_probe::find_set(&dump, b"s").unwrap_or_else(|| panic!("{name}: no set record"));
+    assert_eq!(
+        got_set.members, expected_set,
+        "{name}: set pre-image members"
+    );
     assert_eq!(run.bytes(), 0, "{name}: charges balance");
     assert_eq!(run.pin(), 0, "{name}: pin balances");
     assert_eq!(view::open_count(), 0, "{name}: no open clone");
@@ -782,43 +780,65 @@ fn run_g7(
 
 #[test]
 fn g7_del_hash() {
-    run_g7("g7-del", |_| {}, |store| {
-        assert!(store.db(0).expect("db").delete(b"h"));
-    });
+    run_g7(
+        "g7-del",
+        |_| {},
+        |store| {
+            assert!(store.db(0).expect("db").delete(b"h"));
+        },
+    );
 }
 
 #[test]
 fn g7_overwrite_hash_with_string() {
-    run_g7("g7-overwrite", |_| {}, |store| {
-        store.db(0).expect("db").set(b"h", b"replacement", None);
-    });
+    run_g7(
+        "g7-overwrite",
+        |_| {},
+        |store| {
+            store.db(0).expect("db").set(b"h", b"replacement", None);
+        },
+    );
 }
 
 #[test]
 fn g7_rename_hash() {
-    run_g7("g7-rename", |_| {}, |store| {
-        let db = store.db(0).expect("db");
-        let obj = db.take_object(b"h").expect("take");
-        db.set_owned_object(b"h2", obj, None);
-    });
+    run_g7(
+        "g7-rename",
+        |_| {},
+        |store| {
+            let db = store.db(0).expect("db");
+            let obj = db.take_object(b"h").expect("take");
+            db.set_owned_object(b"h2", obj, None);
+        },
+    );
 }
 
 #[test]
 fn g7_move_hash_to_another_db() {
-    run_g7("g7-move", |_| {}, |store| {
-        let obj = store.db(0).expect("db").take_object(b"h").expect("take");
-        store.db(1).expect("db1").set_owned_object(b"h", obj, None);
-    });
+    run_g7(
+        "g7-move",
+        |_| {},
+        |store| {
+            let obj = store.db(0).expect("db").take_object(b"h").expect("take");
+            store.db(1).expect("db1").set_owned_object(b"h", obj, None);
+        },
+    );
 }
 
 #[test]
 fn g7_expire_key() {
-    run_g7("g7-expire", |_| {}, |store| {
-        assert!(store
-            .db(0)
-            .expect("db")
-            .set_expire(b"h", Some(4_000_000_000_000)));
-    });
+    run_g7(
+        "g7-expire",
+        |_| {},
+        |store| {
+            assert!(
+                store
+                    .db(0)
+                    .expect("db")
+                    .set_expire(b"h", Some(4_000_000_000_000))
+            );
+        },
+    );
 }
 
 #[test]
@@ -836,13 +856,22 @@ fn g7_persist_key() {
 fn g7_hexpire_field_after_attach() {
     // The head is frozen without expiry at attach; a HEXPIRE after attach must
     // not add an expiry to the pre-image (invariant #16).
-    run_g7("g7-hexpire", |_| {}, |store| {
-        let mut w = store.db(0).expect("db").hash_write(b"h").expect("hash").expect("live");
-        assert_eq!(
-            w.set_expire(b"f0", 4_000_000_000_000, ExpireFlag::Always),
-            crate::hash::SetExpireResult::Successful
-        );
-    });
+    run_g7(
+        "g7-hexpire",
+        |_| {},
+        |store| {
+            let mut w = store
+                .db(0)
+                .expect("db")
+                .hash_write(b"h")
+                .expect("hash")
+                .expect("live");
+            assert_eq!(
+                w.set_expire(b"f0", 4_000_000_000_000, ExpireFlag::Always),
+                crate::hash::SetExpireResult::Successful
+            );
+        },
+    );
 }
 
 #[test]
@@ -859,7 +888,12 @@ fn g7_hpersist_field_after_attach() {
             );
         },
         |store| {
-            let mut w = store.db(0).expect("db").hash_write(b"h").expect("hash").expect("live");
+            let mut w = store
+                .db(0)
+                .expect("db")
+                .hash_write(b"h")
+                .expect("hash")
+                .expect("live");
             let _ = w.persist(b"f0");
         },
     );
@@ -867,16 +901,282 @@ fn g7_hpersist_field_after_attach() {
 
 #[test]
 fn g7_srem() {
-    run_g7("g7-srem", |_| {}, |store| {
-        let mut w = store.db(0).expect("db").set_write(b"s").expect("set").expect("live");
-        assert!(w.remove(b"m2"));
-    });
+    run_g7(
+        "g7-srem",
+        |_| {},
+        |store| {
+            let mut w = store
+                .db(0)
+                .expect("db")
+                .set_write(b"s")
+                .expect("set")
+                .expect("live");
+            assert!(w.remove(b"m2"));
+        },
+    );
 }
 
 #[test]
 fn g7_spop() {
-    run_g7("g7-spop", |_| {}, |store| {
-        let mut w = store.db(0).expect("db").set_write(b"s").expect("set").expect("live");
-        assert!(w.pop_random().is_some());
-    });
+    run_g7(
+        "g7-spop",
+        |_| {},
+        |store| {
+            let mut w = store
+                .db(0)
+                .expect("db")
+                .set_write(b"s")
+                .expect("set")
+                .expect("live");
+            assert!(w.pop_random().is_some());
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Exactly-once at keyspace level: random G7 ops interleaved with the pump and
+// a real writer thread. Native-only (a real file writer per case).
+// ---------------------------------------------------------------------------
+
+#[cfg(not(miri))]
+mod exactly_once {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const CASES: u32 = 256;
+
+    #[derive(Clone)]
+    enum Model {
+        Hash(BTreeMap<Vec<u8>, Vec<u8>>),
+        Set(BTreeSet<Vec<u8>>),
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0.max(1);
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+    }
+
+    fn build(store: &mut KvStore) {
+        make_hash(store.db(0).expect("db"), b"h0", 4, true);
+        make_hash(store.db(0).expect("db"), b"h1", 4, true);
+        make_set(store.db(0).expect("db"), b"s0", 4, true);
+    }
+
+    fn model_of(db: &mut Db) -> BTreeMap<Vec<u8>, Model> {
+        let mut m = BTreeMap::new();
+        for key in [b"h0".as_slice(), b"h1".as_slice()] {
+            let fields = crate::rdb_probe::expected_hash(db, key)
+                .into_iter()
+                .map(|(f, (v, _))| (f, v))
+                .collect();
+            m.insert(key.to_vec(), Model::Hash(fields));
+        }
+        m.insert(
+            b"s0".to_vec(),
+            Model::Set(crate::rdb_probe::expected_set(db, b"s0")),
+        );
+        m
+    }
+
+    fn check_live(db: &mut Db, model: &BTreeMap<Vec<u8>, Model>) {
+        for (key, want) in model {
+            match want {
+                Model::Hash(fields) => {
+                    let h = db
+                        .hash_ref(key)
+                        .unwrap_or_else(|_| panic!("{:?} changed type", key))
+                        .unwrap_or_else(|| panic!("{:?} vanished", key));
+                    let mut got = BTreeMap::new();
+                    h.for_each(|f, v| {
+                        got.insert(f.to_vec(), v.to_vec());
+                    });
+                    assert_eq!(&got, fields, "live hash {:?}", key);
+                }
+                Model::Set(members) => {
+                    let s = db
+                        .set_ref(key)
+                        .unwrap_or_else(|_| panic!("{:?} changed type", key))
+                        .unwrap_or_else(|| panic!("{:?} vanished", key));
+                    let mut got = BTreeSet::new();
+                    s.for_each(|m| {
+                        got.insert(m.bytes());
+                    });
+                    assert_eq!(&got, members, "live set {:?}", key);
+                }
+            }
+        }
+    }
+
+    fn step(store: &mut KvStore, model: &mut BTreeMap<Vec<u8>, Model>, rng: &mut Rng) {
+        let live: Vec<Vec<u8>> = model.keys().cloned().collect();
+        let choice = rng.below(10);
+        let key = if live.is_empty() {
+            return;
+        } else {
+            live[rng.below(live.len() as u64) as usize].clone()
+        };
+        match choice {
+            // DEL / EXPIRE / PERSIST on the key.
+            0 => {
+                assert!(store.db(0).expect("db").delete(&key));
+                model.remove(&key);
+            }
+            1 => {
+                let _ = store
+                    .db(0)
+                    .expect("db")
+                    .set_expire(&key, Some(4_000_000_000_000));
+            }
+            2 => {
+                let _ = store.db(0).expect("db").set_expire(&key, None);
+            }
+            // Hash operations.
+            _ => match model.get_mut(&key) {
+                Some(Model::Hash(fields)) => match choice {
+                    3 | 4 => {
+                        let f = format!("n{}", rng.below(6));
+                        let v = format!("v{}", rng.below(1000)).into_bytes();
+                        let mut w = store
+                            .db(0)
+                            .expect("db")
+                            .hash_write(&key)
+                            .expect("hash")
+                            .expect("live");
+                        w.set(f.as_bytes(), &v, -1, false);
+                        fields.insert(f.into_bytes(), v);
+                    }
+                    5 => {
+                        if let Some(f) = fields.keys().next().cloned() {
+                            let mut w = store
+                                .db(0)
+                                .expect("db")
+                                .hash_write(&key)
+                                .expect("hash")
+                                .expect("live");
+                            let _ = w.delete(&f);
+                            fields.remove(&f);
+                        }
+                    }
+                    _ => {
+                        let f = fields.keys().next().cloned();
+                        if let Some(f) = f {
+                            let mut w = store
+                                .db(0)
+                                .expect("db")
+                                .hash_write(&key)
+                                .expect("hash")
+                                .expect("live");
+                            let _ = w.set_expire(&f, 4_000_000_000_000, ExpireFlag::Always);
+                        }
+                    }
+                },
+                Some(Model::Set(members)) => match choice {
+                    3 | 4 => {
+                        let m = format!("m{}", rng.below(1000)).into_bytes();
+                        let mut w = store
+                            .db(0)
+                            .expect("db")
+                            .set_write(&key)
+                            .expect("set")
+                            .expect("live");
+                        w.add(&m);
+                        members.insert(m);
+                    }
+                    5 => {
+                        if let Some(m) = members.iter().next().cloned() {
+                            let mut w = store
+                                .db(0)
+                                .expect("db")
+                                .set_write(&key)
+                                .expect("set")
+                                .expect("live");
+                            let _ = w.remove(&m);
+                            members.remove(&m);
+                        }
+                    }
+                    _ => {
+                        let mut w = store
+                            .db(0)
+                            .expect("db")
+                            .set_write(&key)
+                            .expect("set")
+                            .expect("live");
+                        if let Some(m) = w.pop_random() {
+                            members.remove(&m);
+                        }
+                    }
+                },
+                None => {}
+            },
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(CASES))]
+        #[test]
+        fn proptest_clone_exactly_once(seed in any::<u64>()) {
+            let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let _bio = lazyfree::BioGuard::new();
+            lazyfree::ensure_started();
+            let path = artifact("exactly-once");
+            let mut store = KvStore::new();
+            build(&mut store);
+            let pre_hash0 = crate::rdb_probe::expected_hash(store.db(0).expect("db"), b"h0");
+            let pre_hash1 = crate::rdb_probe::expected_hash(store.db(0).expect("db"), b"h1");
+            let pre_set = crate::rdb_probe::expected_set(store.db(0).expect("db"), b"s0");
+            let mut model = model_of(store.db(0).expect("db"));
+
+            let (sink, handle) =
+                writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(3), None)
+                    .expect("rdb writer");
+            let run = view::new_run();
+            store
+                .db(0)
+                .expect("db")
+                .start_snapshot_run(sink, DEFAULT_CLONE_MAX_BYTES, &run);
+            let mut rng = Rng(seed | 1);
+            let ops = 4 + rng.below(12);
+            for _ in 0..ops {
+                step(&mut store, &mut model, &mut rng);
+                // Interleave the executor pump and traversal with the ops.
+                store.snapshot_pump(Instant::now() + Duration::from_millis(1));
+                store.db(0).expect("db").snapshot_step();
+            }
+            check_live(store.db(0).expect("db"), &model);
+            drive_to_finish(&mut store, &run);
+            handle.wait().expect("dump commits");
+            assert!(lazyfree::drain(Duration::from_secs(60)));
+            let dump = std::fs::read(&path).expect("dump");
+            assert_eq!(
+                crate::rdb_probe::find_hash(&dump, b"h0").expect("h0").map,
+                pre_hash0,
+                "h0 pre-image exactly once"
+            );
+            assert_eq!(
+                crate::rdb_probe::find_hash(&dump, b"h1").expect("h1").map,
+                pre_hash1,
+                "h1 pre-image exactly once"
+            );
+            assert_eq!(
+                crate::rdb_probe::find_set(&dump, b"s0").expect("s0").members,
+                pre_set,
+                "s0 pre-image exactly once"
+            );
+            assert_eq!(run.bytes(), 0, "charges balance");
+            assert_eq!(run.pin(), 0, "pin balances");
+            assert_eq!(view::open_count(), 0, "no open clone");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }

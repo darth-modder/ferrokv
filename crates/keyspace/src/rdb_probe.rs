@@ -1,4 +1,5 @@
 //! Test-only minimal RDB value-record reader (ADR-0010 (c) step 2a-ii).
+#![allow(dead_code)] // Each helper is used by one of two test modules; not both compile in every feature set.
 //!
 //! The clone writer and `rdb_dump` may emit the same hash/set field/value map
 //! in a different order (hashtable iteration vs. copy-cursor order), so the
@@ -62,12 +63,16 @@ fn read_string(data: &[u8], at: &mut usize) -> Option<Vec<u8>> {
             1 => {
                 *at += 1;
                 let raw = take(data, at, 2)?;
-                Some(integer_string(i16::from_le_bytes(raw.try_into().ok()?) as i64))
+                Some(integer_string(
+                    i16::from_le_bytes(raw.try_into().ok()?) as i64
+                ))
             }
             2 => {
                 *at += 1;
                 let raw = take(data, at, 4)?;
-                Some(integer_string(i32::from_le_bytes(raw.try_into().ok()?) as i64))
+                Some(integer_string(
+                    i32::from_le_bytes(raw.try_into().ok()?) as i64
+                ))
             }
             3 => {
                 *at += 1;
@@ -165,7 +170,10 @@ pub(crate) fn find_set(dump: &[u8], key: &[u8]) -> Option<SetRecord> {
 }
 
 /// The expected hash map from the live key (pre-image): field -> (value, expiry).
-pub(crate) fn expected_hash(db: &mut crate::Db, key: &[u8]) -> BTreeMap<Vec<u8>, (Vec<u8>, Option<i64>)> {
+pub(crate) fn expected_hash(
+    db: &mut crate::Db,
+    key: &[u8],
+) -> BTreeMap<Vec<u8>, (Vec<u8>, Option<i64>)> {
     let h = db.hash_ref(key).expect("hash type").expect("hash present");
     let mut map = BTreeMap::new();
     h.for_each(|f, v| {

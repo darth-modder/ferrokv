@@ -25,18 +25,18 @@ pub(crate) fn test_seed_unique() -> u64 {
     std::collections::hash_map::RandomState::new().hash_one(0u8)
 }
 
-#[cfg(test)]
-mod rdb_probe;
-#[cfg(test)]
-mod large_index_tests;
 #[cfg(all(test, not(feature = "snapshot-thread")))]
 mod clone_stream_tests;
+#[cfg(test)]
+mod large_index_tests;
 #[cfg(test)]
 mod list_tests;
 #[cfg(all(test, loom))]
 mod loom_tests;
 #[cfg(test)]
 mod object_tests;
+#[cfg(test)]
+mod rdb_probe;
 pub mod set;
 pub mod snapshot_stream;
 #[cfg(feature = "snapshot-thread")]
@@ -2818,6 +2818,15 @@ impl Default for Db {
     }
 }
 impl Drop for Db {
+    /// Drops this Db's snapshot (snapshot-only abort) and destroys its tables
+    /// inline on the dropping thread.
+    ///
+    /// A Db that holds **marked** (attached) tables must be dropped on the
+    /// attaching (executor) thread, or after `view::abort_run`/`view::abort_all`:
+    /// an inline destroy on another thread classifies the release as `Foreign`
+    /// and aborts the process (the clone's registry is thread-local). The
+    /// server keeps one executor thread and drops its store there after
+    /// `abort_snapshot_for_shutdown`.
     fn drop(&mut self) {
         #[cfg(feature = "snapshot-thread")]
         self.abort_thread_snapshot();

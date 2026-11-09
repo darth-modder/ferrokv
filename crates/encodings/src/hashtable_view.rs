@@ -1183,7 +1183,11 @@ pub fn debug_open_inboxes() -> Vec<usize> {
             let reg = r.borrow();
             reg.open
                 .iter()
-                .filter_map(|k| reg.by_table.get(k).map(|st| Arc::as_ptr(&st.inbox) as usize))
+                .filter_map(|k| {
+                    reg.by_table
+                        .get(k)
+                        .map(|st| Arc::as_ptr(&st.inbox) as usize)
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -4338,7 +4342,8 @@ mod tests {
             for (ht, k) in [(ht1, 0u64), (ht2, 100u64)] {
                 let mut tm = TableMut::__mint(ht);
                 let (_b, k) = key_of(k);
-                match hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Replace) {
+                match hashtable_find_position_for_insert(&mut tm, k as *mut c_void, Intent::Replace)
+                {
                     Target::PresentMut(em) => {
                         let old = em.as_ptr();
                         let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
@@ -4384,7 +4389,7 @@ mod tests {
             abort_run(stale.id());
             assert_eq!(open_count(), 1, "a stale id aborts nothing");
             assert!(!inbox.is_aborted(), "the live clone is untouched");
-            assert_eq!(run_open(run.id()), 1);
+            assert_eq!(super::run_open(run.id()), 1);
             abort_run(run.id());
             assert_eq!(open_count(), 0, "the live id still aborts");
             assert!(inbox.is_aborted());

@@ -95,15 +95,16 @@
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(1)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(600_000 + i)));
 3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(i)));
-21	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(v)));
+22	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht, mk(v)));
 4	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht1, mk(v)));
 3	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(100 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(1000 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(v)));
 1	crates/encodings/src/hashtable_view.rs	let _c = ChainMut::raw(ht, table, head, root, 0);
-48	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
-3	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht1);
+49	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
+2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht1);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht2);
+1	crates/encodings/src/hashtable_view.rs	let mut tm2 = TableMut::__mint(ht2);
 1	crates/encodings/src/hashtable_view.rs	let r = super::super::hashtable_defrag_tables(ht, mover);
 8	crates/encodings/src/hashtable_view.rs	let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
 1	crates/encodings/src/hashtable_view.rs	tm: TableMut::__mint(ht2),
@@ -116,6 +117,7 @@
 1	crates/encodings/tests/ui/gated_seam.rs	let _tm = unsafe { encodings::hashtable::TableMut::__mint(ht) };
 1	crates/encodings/tests/ui/gated_seam.rs	unsafe { encodings::entry::OwnedEntry::__from_raw(e as *mut encodings::entry::Entry) };
 1	crates/encodings/tests/ui/lifetime_forge.rs	unsafe { encodings::hashtable::TableMut::mint(ht, tok) };
+1	crates/keyspace/src/clone_stream_tests.rs	#![allow(clippy::disallowed_methods)] // FUNNEL TEST: direct attach in the marked-skip case.
 10	crates/keyspace/src/hash.rs	#[allow(clippy::disallowed_methods)]
 1	crates/keyspace/src/hash.rs	/// `TableMut::mint(ht, &mut ())` witness around the funnel.
 1	crates/keyspace/src/hash.rs	/// a handle minted from it is live. Sanctioned `TableMut::mint` site
@@ -127,6 +129,8 @@
 1	crates/keyspace/src/lazyfree.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: direct view::attach (2a-i allowlist)
 2	crates/keyspace/src/lazyfree.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d R1 test-only Charge constructor
 1	crates/keyspace/src/lazyfree.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d test-only Charge constructor
+1	crates/keyspace/src/lib.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned safe pump wrapper (2a-ii).
+1	crates/keyspace/src/lib.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned start-of-save attach_in site (2a-ii).
 10	crates/keyspace/src/set.rs	#[allow(clippy::disallowed_methods)]
 1	crates/keyspace/src/set.rs	/// `TableMut::mint(ht, &mut ())` witness around the funnel.
 1	crates/keyspace/src/set.rs	/// a handle minted from it is live. Sanctioned `TableMut::mint` site
