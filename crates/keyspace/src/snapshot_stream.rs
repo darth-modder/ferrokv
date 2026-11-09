@@ -3659,6 +3659,10 @@ mod clone_writer_tests {
     /// nothing stays queued or charged.
     #[test]
     fn miri_two_thread_clone_abort_during_drain() {
+        let _serial = crate::lazyfree::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bio = crate::lazyfree::BioGuard::new();
         let mut store = KvStore::new();
         {
             let db = store.db(0).expect("db");
@@ -3692,7 +3696,16 @@ mod clone_writer_tests {
         );
         drop(sink);
         assert_eq!(inbox.queued(), 0, "nothing left queued");
-        assert_eq!(run.bytes(), 0, "no charge leak after abort during drain");
+        // L-a sends the taken items to bio, so the charges discharge
+        // asynchronously; wait (bounded) for the worker.
+        let end = deadline();
+        while run.bytes() != 0 {
+            assert!(
+                Instant::now() < end,
+                "the bio thread never drained the items"
+            );
+            std::thread::yield_now();
+        }
         assert_eq!(view::open_count(), 0);
         finish(&mut store);
     }
@@ -3731,6 +3744,10 @@ mod clone_writer_tests {
     /// drains (the many-seeds modes explore the same order, 2a-ii L7).
     #[test]
     fn miri_two_thread_clone_take_items_discards_queued() {
+        let _serial = crate::lazyfree::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bio = crate::lazyfree::BioGuard::new();
         let mut store = KvStore::new();
         // Two fields larger than a copy step (256 KiB native / 16 KiB under
         // Miri): completing the first one queues an item, while the second
@@ -3805,7 +3822,15 @@ mod clone_writer_tests {
         assert_eq!(inbox.queued(), 0, "the abort drained the inbox");
         assert_eq!(sink.discarded, 0, "the writer found nothing to discard");
         drop(sink);
-        assert_eq!(run.bytes(), 0, "no charge leak or double discharge");
+        // L-a hands the items to bio, so the charges discharge asynchronously.
+        let end = deadline();
+        while run.bytes() != 0 {
+            assert!(
+                Instant::now() < end,
+                "the bio thread never drained the items"
+            );
+            std::thread::yield_now();
+        }
         assert_eq!(run.pin(), 0, "no pin leak");
         assert_eq!(view::open_count(), 0, "the abort closed the clone");
         finish(&mut store);

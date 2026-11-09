@@ -277,7 +277,10 @@ pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
 /// The server-side G12 summary: every SELECTDB value in dump order (duplicates
 /// included) and every value record's `(db, key, type_byte)` in order.
 #[cfg(feature = "test-hooks")]
-pub fn record_layout(dump: &[u8]) -> Result<(Vec<u32>, Vec<(u32, Vec<u8>, u8)>), String> {
+pub type RecordLayout = (Vec<u32>, Vec<(u32, Vec<u8>, u8)>);
+
+#[cfg(feature = "test-hooks")]
+pub fn record_layout(dump: &[u8]) -> Result<RecordLayout, String> {
     let mut dbs = Vec::new();
     let mut records = Vec::new();
     walk_dump(

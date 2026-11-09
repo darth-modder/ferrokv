@@ -154,7 +154,8 @@ struct Server {
     snapshot: Option<snapshot::SnapshotRun>,
     /// ADR-0010 (c) 2a-iii: opt-in clone attach for the scheme-C save path.
     /// Production keeps `CLONE_ATTACH_DEFAULT` (false until 2b); only tests
-    /// set it to true.
+    /// set it to true. The thread build has no clone attach (scheme C only).
+    #[cfg_attr(feature = "snapshot-thread", allow(dead_code))]
     clone_attach: bool,
     snapshot_dir: std::path::PathBuf,
     /// `--snapshot-writer-cpu`: CPU for the RDB writer thread (`snapshot-writer`).

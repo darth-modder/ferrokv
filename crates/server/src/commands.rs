@@ -29,7 +29,7 @@ thread_local! {
     };
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "snapshot-thread")))]
 pub(super) fn take_notice_log() -> Vec<String> {
     NOTICE_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }

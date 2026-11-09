@@ -72,7 +72,7 @@ mod object_tests;
 #[cfg(any(test, feature = "test-hooks"))]
 mod rdb_probe;
 #[cfg(feature = "test-hooks")]
-pub use rdb_probe::record_layout;
+pub use rdb_probe::{RecordLayout, record_layout};
 pub mod set;
 pub mod snapshot_stream;
 #[cfg(feature = "snapshot-thread")]

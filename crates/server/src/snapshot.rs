@@ -563,8 +563,8 @@ impl Server {
         let Some(mut run) = self.snapshot.take() else {
             return;
         };
-        // Opus item 2: abort_run, then the shared `finish(false)`, then
-        // `handle.wait()`, and only then `lazyfree::shutdown()` (the caller).
+        // Opus item 2: abort_run, then the shared `finish(false)`, then the
+        // writer wait, and only then `lazyfree::shutdown()` (the caller).
         run.abort_clones();
         #[cfg(feature = "snapshot-thread")]
         {
@@ -1516,6 +1516,17 @@ mod clone_server_tests {
         }
     }
 
+    /// The sanctioned start-of-save attach entry for these tests (the production
+    /// call site is in `start_bgsave`; every other caller is denied).
+    #[allow(clippy::disallowed_methods)] // FUNNEL TEST: direct start-of-save attach (2a-iii server tests).
+    fn start_clone_run(
+        db: &mut keyspace::Db,
+        sink: Box<dyn keyspace::SnapshotSink>,
+        run: &keyspace::view::Run,
+    ) {
+        db.start_snapshot_run(sink, keyspace::DEFAULT_CLONE_MAX_BYTES, run);
+    }
+
     /// A clone-capable sink for setting up a leaked clone without a server run.
     struct CloneSink;
     impl keyspace::SnapshotSink for CloneSink {
@@ -1569,12 +1580,12 @@ mod clone_server_tests {
         let mut db = keyspace::Db::new();
         big_hash_db(&mut db, b"h");
         let run = keyspace::view::new_run();
-        db.start_snapshot_run(
+        start_clone_run(
+            &mut db,
             Box::new(DbSink {
                 shared: shared.clone(),
                 cancelled: cancelled.clone(),
             }),
-            keyspace::DEFAULT_CLONE_MAX_BYTES,
             &run,
         );
         assert!(
@@ -1639,7 +1650,7 @@ mod clone_server_tests {
         let run = keyspace::view::new_run();
         {
             let db = server.store.db(0).expect("db");
-            db.start_snapshot_run(Box::new(CloneSink), keyspace::DEFAULT_CLONE_MAX_BYTES, &run);
+            start_clone_run(db, Box::new(CloneSink), &run);
             finish_db_traversal(db);
         }
         assert_eq!(
@@ -1693,7 +1704,7 @@ mod clone_server_tests {
         let run = keyspace::view::new_run();
         {
             let db = server.store.db(0).expect("db");
-            db.start_snapshot_run(Box::new(CloneSink), keyspace::DEFAULT_CLONE_MAX_BYTES, &run);
+            start_clone_run(db, Box::new(CloneSink), &run);
             // Queue items but leave the clone open (one zero-budget step).
             let end = Instant::now() + Duration::from_secs(60);
             while keyspace::view::run_open(run.id()) == 0 {
@@ -1774,7 +1785,7 @@ mod clone_server_tests {
             "a clone is open in the tail"
         );
         assert!(
-            server.snapshot.as_ref().expect("run").killed == false,
+            !server.snapshot.as_ref().expect("run").killed,
             "the run is not yet killed"
         );
         let reply = server.flush(0, "flushall", &args(&[b"FLUSHALL", b"ASYNC"]));
@@ -2077,7 +2088,7 @@ mod clone_server_tests {
         assert!(server.rdb_last_bgsave_ok, "the kill keeps the status");
         assert_eq!(server.rdb_last_save_time, last_save, "lastsave unchanged");
         assert!(
-            server.store.db(0).expect("db").len() >= 1,
+            !server.store.db(0).expect("db").is_empty(),
             "the previous dump loaded"
         );
         std::fs::remove_dir_all(&dir).ok();
