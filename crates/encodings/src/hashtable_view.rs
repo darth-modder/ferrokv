@@ -2970,8 +2970,8 @@ mod tests {
         test_pause_rehash, test_resume_rehash,
     };
     use super::{
-        CloneHead, SetItem, U64Item, abort_run, attach, next_run_id, open_count, pump as view_pump,
-        seal,
+        CloneHead, SetItem, U64Item, abort_run, attach, attach_in, new_run, next_run_id,
+        open_count, pump as view_pump, seal,
     };
 
     /// Test wrapper: the production `pump` is `unsafe` (I14); the encodings
@@ -7206,6 +7206,55 @@ mod tests {
             while inbox.pop().is_some() {}
             run_jobs(jobs);
             assert_eq!(inbox.run_bytes(), 0, "pin reaches exactly 0");
+        }
+    }
+
+    /// FU-1C-RUNBYTES (A6): `attach_in` binds the run's own `bytes` and `pin`
+    /// counters. Attach alone does not pin; the marked release adopts and
+    /// seeds a pin charge that is a subset of `bytes`, so `unwritten` is
+    /// exactly `bytes - pin`. After the reclaim walk, the queued items and the
+    /// table handoff discharge their charges, and both counters reach 0.
+    ///
+    /// Guards: `Charge::new_pin`'s `pin.fetch_add` (with it removed the pin
+    /// stays 0), and the pin decrements in `Charge::shrink`/`Drop` (with them
+    /// removed the pin stays above 0 after the drain).
+    #[test]
+    fn run_pin_unwritten_and_balance() {
+        unsafe {
+            let _cap = BioCapture::install();
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..12u32 {
+                h_set(
+                    &mut tm,
+                    format!("f{i:02}").as_bytes(),
+                    b"value",
+                    EXPIRY_NONE,
+                );
+            }
+            let run = new_run();
+            let inbox = attach_in(ht, &run, head(12, false));
+            assert_eq!(run.pin(), 0, "attach alone does not pin");
+            assert_eq!(run.unwritten(), run.bytes(), "nothing is pinned yet");
+            hashtable_release(ht);
+            let pin = run.pin();
+            let bytes = run.bytes();
+            assert!(pin > 0, "the marked release adopts and seeds the pin");
+            assert!(bytes >= pin, "the pin is part of the run-wide bytes");
+            assert_eq!(
+                run.unwritten(),
+                bytes - pin,
+                "unwritten is exactly bytes - pin"
+            );
+            pump_until_drained();
+            assert_eq!(open_count(), 0);
+            let jobs = take_bio_jobs();
+            let got = drain_hash(&inbox);
+            assert_eq!(got.len(), 12, "every field of the pre-image");
+            run_jobs(jobs);
+            assert_eq!(run.bytes(), 0, "bytes balance after the drain");
+            assert_eq!(run.pin(), 0, "pin balances after the drain");
         }
     }
 

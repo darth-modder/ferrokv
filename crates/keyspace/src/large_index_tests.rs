@@ -200,6 +200,116 @@ fn flush_async_with_moved_marked_table() {
     let _ = lazyfree::drain(bound);
 }
 
+/// M1 / FU-1C-RUNBYTES: build a hash with `n` volatile fields, attach it to a
+/// fresh `Run`, and drop the owning `Db` on this thread. The drop must adopt
+/// the marked table (inline destroy), not abort it, so the run stays open.
+fn attach_marked_hash_then_drop_db(n: usize) -> (view::Run, std::sync::Arc<view::CloneInbox>) {
+    let mut a = Db::new();
+    {
+        let mut h = a.hash_create(b"h");
+        for i in 0..n {
+            h.set(
+                format!("f{i:04}").as_bytes(),
+                b"v",
+                4_000_000_000_000 + i as i64,
+                false,
+            );
+        }
+    }
+    let run = view::new_run();
+    let inbox = {
+        let entry = a.keys.get(b"h").expect("hash");
+        let ht = entry.value_ptr().as_ptr() as *mut Hashtable;
+        // SAFETY: the table is live and owned by `a`; the test holds no write
+        // handle across the attach. `Db::drop` below adopts it, so the clone
+        // outlives the Db and is pumped to a seal.
+        unsafe {
+            view::attach_in(
+                ht,
+                &run,
+                view::CloneHead {
+                    type_byte: hash::RDB_TYPE_HASH_2,
+                    len: n,
+                    with_expiry: true,
+                },
+            )
+        }
+    };
+    assert_eq!(view::run_open(run.id()), 1);
+    drop(a);
+    (run, inbox)
+}
+
+/// Pump the adopted clone to its seal and drain every queued item. Returns the
+/// number of fields decoded from the pre-image.
+fn pump_adopted_hash_to_seal(run: &view::Run, inbox: &view::CloneInbox) -> usize {
+    let mut got = 0usize;
+    for _ in 0..100_000 {
+        while let Some(item) = inbox.pop() {
+            view::for_each_hash_item(item.data(), true, |_, _, x| {
+                assert!(x.unwrap() >= 4_000_000_000_000);
+                got += 1;
+            });
+        }
+        if view::run_open(run.id()) == 0 {
+            break;
+        }
+        // SAFETY: no write handle is live; the attached table was adopted by
+        // the dropped Db on this thread.
+        unsafe {
+            view::pump(std::time::Instant::now() + std::time::Duration::from_millis(50));
+        }
+    }
+    while let Some(item) = inbox.pop() {
+        view::for_each_hash_item(item.data(), true, |_, _, _| got += 1);
+    }
+    got
+}
+
+/// M1 (Opus probe): a `Db` dropped while holding a marked table of a live run
+/// adopts it locally, so the run stays open and the clone seals instead of
+/// aborting. Guard: `Db::drop` calls the snapshot-only abort; with the
+/// thread-wide `view::abort_all()` the run closes under the drop.
+#[test]
+fn drop_db_with_marked_table_adopts() {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _shutdown = lazyfree::BioGuard::new();
+    lazyfree::ensure_started();
+    let n = 100usize;
+    let (run, inbox) = attach_marked_hash_then_drop_db(n);
+    assert_eq!(
+        view::run_open(run.id()),
+        1,
+        "Db::drop must adopt the marked table, not abort the run"
+    );
+    assert!(run.pin() > 0, "the adopted table is pinned");
+    let got = pump_adopted_hash_to_seal(&run, &inbox);
+    assert_eq!(view::run_open(run.id()), 0);
+    assert!(inbox.is_sealed(), "the clone sealed");
+    assert!(!inbox.is_aborted(), "the clone was not aborted");
+    assert_eq!(got, n, "every field of the pre-image");
+}
+
+/// M1 / FU-1C-RUNBYTES (Opus probe): the adopted table's charges (bytes and
+/// pin) both balance to 0 once the clone seals and the bio drain runs.
+/// Guard: the pin decrement in `Charge::drop`/`shrink`; removing it leaves the
+/// pin above 0 after the table job runs.
+#[test]
+fn drop_db_with_marked_table_pin_and_bytes_balance() {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _shutdown = lazyfree::BioGuard::new();
+    lazyfree::ensure_started();
+    let n = 100usize;
+    let (run, inbox) = attach_marked_hash_then_drop_db(n);
+    assert!(run.pin() > 0, "the adopted table is pinned");
+    assert!(run.bytes() >= run.pin(), "the pin is part of the bytes");
+    let got = pump_adopted_hash_to_seal(&run, &inbox);
+    assert_eq!(got, n, "every field of the pre-image");
+    lazyfree::shutdown();
+    assert_eq!(run.bytes(), 0, "charges balance after the bio drain");
+    assert_eq!(run.pin(), 0, "the pin balances after the bio drain");
+}
+
 /// C1 (Fable §2.4): dropping an unrelated scratch `Db` on the same thread must
 /// not abort a live clone run. Guard: `Db::drop` calls the snapshot-only
 /// abort; with the thread-wide `view::abort_all()` the run closes under it.
