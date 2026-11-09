@@ -3,11 +3,13 @@
 //!
 //! The clone writer and `rdb_dump` may emit the same hash/set field/value map
 //! in a different order (hashtable iteration vs. copy-cursor order), so the
-//! tests compare **decoded maps**, not byte sequences. This parser reads one
-//! hash (type 4/22) or set (type 2) value record starting at any offset; the
-//! caller scans for the record whose key matches. It handles the RDB string
-//! encodings `rdb_raw_string_dump` can emit: integer (0xC0-0xC2), LZF (0xC3)
-//! and raw length-prefixed strings.
+//! tests compare **decoded maps**, not byte sequences. `hash_record_at`/
+//! `set_record_at` read one hash (type 4/22) or set (type 2) value record
+//! starting at any offset; `dump_records` walks the whole dump sequentially and
+//! also decodes the small-value encodings the traversal emits (hash listpack
+//! type 16, set intset type 11, set listpack type 20). It handles the RDB
+//! string encodings `rdb_raw_string_dump` can emit: integer (0xC0-0xC2), LZF
+//! (0xC3) and raw length-prefixed strings.
 
 use std::collections::BTreeMap;
 
@@ -159,16 +161,6 @@ pub(crate) fn set_record_at(data: &[u8], at: usize) -> Option<SetRecord> {
     Some(SetRecord { key, members })
 }
 
-/// Find the decoded hash record for `key` anywhere in `dump`.
-pub(crate) fn find_hash(dump: &[u8], key: &[u8]) -> Option<HashRecord> {
-    (0..dump.len()).find_map(|at| hash_record_at(dump, at).filter(|r| r.key == key))
-}
-
-/// Find the decoded set record for `key` anywhere in `dump`.
-pub(crate) fn find_set(dump: &[u8], key: &[u8]) -> Option<SetRecord> {
-    (0..dump.len()).find_map(|at| set_record_at(dump, at).filter(|r| r.key == key))
-}
-
 /// The expected hash map from the live key (pre-image): field -> (value, expiry).
 pub(crate) fn expected_hash(
     db: &mut crate::Db,
@@ -209,10 +201,10 @@ pub(crate) struct DumpRecord {
 }
 
 /// Walk an RDB dump sequentially (magic, aux, SELECTDB/RESIZEDB, expire
-/// prefixes, value records, EOF) and return every value record. Unlike
-/// `find_hash`/`find_set`, which scan every offset and return the first match,
-/// this proves there is exactly one record per key. Supports the types these
-/// tests emit: string, set, hash and HASH_2.
+/// prefixes, value records, EOF) and return every value record, so the caller
+/// can prove there is exactly one record per `(db, key)`. Supports the types
+/// these tests emit: string, set, hash, HASH_2, set intset, set listpack and
+/// hash listpack.
 pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
     if dump.len() < 9 {
         return Err("dump shorter than the RDB magic".into());
