@@ -3449,19 +3449,7 @@ mod clone_writer_tests {
     #[test]
     fn miri_two_thread_clone_writer_drains_while_executor_pumps() {
         let mut store = KvStore::new();
-        // Many fields keep the clone open across the pumps below (a 4-field
-        // table can seal in one pump).
-        let fields: Vec<(Vec<u8>, Vec<u8>)> = (0..40)
-            .map(|i| (format!("f{i}").into_bytes(), vec![b'a'; FIELD]))
-            .collect();
-        {
-            let db = store.db(0).expect("db");
-            let mut h = db.hash_create(b"h");
-            for (f, v) in &fields {
-                h.set(f, v, -1, false);
-            }
-        }
-        let (run, inbox) = attach_existing(&mut store);
+        let (run, inbox) = attach_hash(&mut store, &fields4());
         let shared = super::streamed_head_tests::test_shared(false);
         let writer = spawn_writer(Arc::clone(&inbox), Arc::clone(&shared));
         let end = deadline();
@@ -3480,36 +3468,44 @@ mod clone_writer_tests {
         finish(&mut store);
     }
 
-    /// (b) The same while the executor aborts the run mid-drain: the writer
-    /// exits with "clone aborted" and never blocks.
+    /// (b) The executor aborts while the writer is genuinely draining items
+    /// the pump is still producing (map §E(b)): up to six single-step pumps
+    /// run with the writer live, then `abort_run`. The writer may finish `Ok`
+    /// only if the clone sealed before the abort; otherwise it must report
+    /// "clone aborted". Either way nothing stays queued or charged.
     #[test]
-    fn miri_two_thread_clone_abort_mid_item() {
+    fn miri_two_thread_clone_abort_during_drain() {
         let mut store = KvStore::new();
-        // Many fields keep the clone open across the pumps below (a 4-field
-        // table can seal in one pump).
-        let fields: Vec<(Vec<u8>, Vec<u8>)> = (0..40)
-            .map(|i| (format!("f{i}").into_bytes(), vec![b'a'; FIELD]))
-            .collect();
-        {
-            let db = store.db(0).expect("db");
-            let mut h = db.hash_create(b"h");
-            for (f, v) in &fields {
-                h.set(f, v, -1, false);
-            }
-        }
-        let (run, inbox) = attach_existing(&mut store);
+        let (run, inbox) = attach_hash(&mut store, &fields4());
         let shared = super::streamed_head_tests::test_shared(false);
         let writer = spawn_writer(Arc::clone(&inbox), Arc::clone(&shared));
-        // Abort while the writer is inside `write_clone` (parked or draining).
+        let end = deadline();
+        let mut steps = 0;
+        // Single-step pumps: the writer drains concurrently and may park on an
+        // empty inbox between items.
+        while view::run_open(run.id()) > 0 && steps < 6 {
+            assert!(Instant::now() < end, "the clone never made progress");
+            store.snapshot_pump(Instant::now());
+            steps += 1;
+            std::thread::yield_now();
+        }
+        let sealed_before = inbox.is_sealed();
         view::abort_run(run.id());
         let (result, sink) = join_bound(writer);
-        let err = result.expect_err("an aborted clone must fail");
-        assert!(
-            err.to_string().contains("clone aborted"),
-            "unexpected error: {err}"
-        );
+        match &result {
+            Ok(()) => assert!(
+                sealed_before,
+                "Ok only if the clone sealed before the abort"
+            ),
+            Err(e) => assert!(
+                e.to_string().contains("clone aborted"),
+                "unexpected error: {e}"
+            ),
+        }
         drop(sink);
-        assert_eq!(run.bytes(), 0, "all charges discharged after the abort");
+        assert_eq!(inbox.queued(), 0, "nothing left queued");
+        assert_eq!(run.bytes(), 0, "no charge leak after abort during drain");
+        assert_eq!(view::open_count(), 0);
         finish(&mut store);
     }
 
@@ -3800,19 +3796,7 @@ mod clone_writer_tests {
         let _bio = crate::lazyfree::BioGuard::new();
         crate::lazyfree::ensure_started();
         let mut store = KvStore::new();
-        // Many fields keep the clone open across the pumps below (a 4-field
-        // table can seal in one pump).
-        let fields: Vec<(Vec<u8>, Vec<u8>)> = (0..40)
-            .map(|i| (format!("f{i}").into_bytes(), vec![b'a'; FIELD]))
-            .collect();
-        {
-            let db = store.db(0).expect("db");
-            let mut h = db.hash_create(b"h");
-            for (f, v) in &fields {
-                h.set(f, v, -1, false);
-            }
-        }
-        let (run, inbox) = attach_existing(&mut store);
+        let (run, inbox) = attach_hash(&mut store, &fields4());
         let shared = super::streamed_head_tests::test_shared(false);
         let writer = spawn_writer(Arc::clone(&inbox), Arc::clone(&shared));
         // Adopt the attached table on the executor.
