@@ -842,9 +842,11 @@ mod tests {
             server.set_add(0, &args(&[b"SADD", b"big", tag.as_bytes()]), "sadd");
         }
         // Storm, part 2: tick the saver and keep writing while it is active,
-        // for a bounded number of rounds, then tick only until it finishes.
-        // Writing every round made termination a race between tick throughput
-        // and set growth (ci 37286bf: 100k rounds in 0.48 s, never done).
+        // for a bounded number of rounds, then tick (yielding) until it
+        // finishes. The bound is the 60 s deadline, not a round count: after
+        // the traversal ends, the writer thread still writes and fsyncs the
+        // dump (190-320 ms on a real disk), so a round cap ran out while the
+        // save was legitimately finishing (ci 37286bf on /mnt/d; Opus 2a-i).
         const STORM_ROUNDS: u32 = 200;
         let mut round = 0u32;
         let mut storm_writes = 0u32;
@@ -860,7 +862,9 @@ mod tests {
                 storm_writes += 1;
             }
             round += 1;
-            assert!(round < 1_000_000, "BGSAVE storm never finished");
+            if round >= STORM_ROUNDS {
+                std::thread::yield_now();
+            }
         }
         assert!(server.rdb_last_bgsave_ok);
         assert!(storm_writes > 0, "the storm must overlap an active save");
