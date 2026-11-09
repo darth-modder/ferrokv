@@ -311,6 +311,10 @@ pub trait SnapshotSink {
     fn failed(&self) -> bool {
         false
     }
+    /// B.7 test hook: the executor passes the run's first open clone inbox
+    /// address to the writer. Default no-op (sinks without clones).
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn set_clone_head(&self, _head: usize) {}
     fn finish(&mut self, _success: bool) {}
 }
 
@@ -1109,10 +1113,6 @@ impl Db {
             return;
         }
         let _ = charged;
-        // Invariant #4: computed before borrowing the snapshot; asserted only in
-        // the `version < epoch` arm below (a write to an attached key sees the
-        // marked old entry, but it is already visited and skips the encode).
-        let marked = Self::entry_is_marked(entry);
         if self.snapshot.as_ref().is_some_and(|s| s.sink.failed()) {
             self.abort_snapshot();
             return;
@@ -1151,8 +1151,11 @@ impl Db {
         if let Some(s) = &mut self.snapshot
             && entry.version() < s.epoch
         {
+            // Invariant #4: computed only on the pre-image path (a write to an
+            // attached key sees the marked old entry, but it is already visited
+            // and skips the encode).
             debug_assert!(
-                !marked,
+                !Self::entry_is_marked(entry),
                 "attached ⇒ visited: pre-image encode of a marked table"
             );
             // `record_raw` never parks: on `Busy` (the over-cap slot is held) wait with
@@ -2172,16 +2175,26 @@ impl Db {
             return;
         }
         // Cheap and spawns no thread; `attach_in` debug-asserts the hooks are
-        // installed. `Err` means a hook set was already installed in this
-        // process (the first set stays in force), which is exactly what attach
-        // needs.
-        let _ = lazyfree::install_view_bio_hooks();
-        // A1.3 / Fable §2: there is no `Db.clone_run`; a new run may start only
-        // when the previous run's clones are all closed on this thread.
+        // installed. `Ok` (including "already installed by us") is fine; any
+        // other `Err` is a wiring bug that the hook contract says must be
+        // reported, never ignored.
+        if let Err(conflict) = lazyfree::install_view_bio_hooks() {
+            if lazyfree::view_bio_hooks_installed() {
+                // Our own earlier install: the first hook set stays in force.
+            } else {
+                debug_assert!(false, "view bio hooks wiring bug: {conflict:?}");
+                eprintln!("snapshot attach: view bio hooks wiring bug: {conflict:?}");
+            }
+        }
+        // A1.3 / Fable §2: there is no `Db.clone_run`, so every clone open on
+        // this thread must belong to THIS run. A single `Run` spans every Db
+        // of one save (the server attaches one Db at a time in `dbs` order),
+        // but a *stale clone of another run* means the previous save has not
+        // finished; attaching then would mix two runs' inventory.
         debug_assert_eq!(
+            view::run_open(run.id()),
             view::open_count(),
-            0,
-            "start_snapshot_run with clones still open"
+            "start_snapshot_run with another run's clones open"
         );
         let epoch = self.snapshot.as_ref().expect("active snapshot").epoch;
         let keys: Vec<Box<[u8]>> = self.large.iter().cloned().collect();
@@ -2326,6 +2339,25 @@ impl Db {
         let (next, to_record) = self.keys.scan_collect(s.cursor);
         let s = self.snapshot.as_mut().expect("active snapshot");
         for e in to_record {
+            // Test-only fault injection for the exactly-once RED (M2): write a
+            // SECOND whole-value record for an already-attached (marked) key.
+            // Enabled only by the `CLONE_DUP_INJECT` env var under test hooks.
+            #[cfg(any(test, feature = "test-hooks"))]
+            if e.version() >= s.epoch
+                && Self::entry_is_marked(e)
+                && snapshot_stream::duplicate_value_injection()
+            {
+                // SAFETY: the executor owns the entry and its table is live.
+                let value = unsafe { e.value_ref() };
+                let encoded = snapshot_stream::encode_record(
+                    s.sink.blob_format(),
+                    e.key(),
+                    &value,
+                    e.expire(),
+                );
+                s.sink
+                    .record_encoded(self.db_index, e.key(), e.expire(), encoded, None);
+            }
             if e.version() < s.epoch {
                 // Invariant #4: an attached table is visited at attach, so the
                 // whole-value encode below must never run on it.
@@ -2953,7 +2985,19 @@ impl KvStore {
     pub fn snapshot_pump(&mut self, deadline: std::time::Instant) -> std::time::Duration {
         // SAFETY: per the premise above, no keyspace write handle is live on
         // this thread and all attached tables belong to `self`.
-        unsafe { view::pump(deadline) }
+        let elapsed = unsafe { view::pump(deadline) };
+        // B.7 writer-side head hook: refresh every clone writer's expected head
+        // after the pump sealed the previous one (the registry is thread-local,
+        // so the writer thread cannot read it itself).
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(&head) = view::debug_open_inboxes().first() {
+            for db in &self.dbs {
+                if let Some(snapshot) = &db.snapshot {
+                    snapshot.sink.set_clone_head(head);
+                }
+            }
+        }
+        elapsed
     }
     pub fn swap_dbs(&mut self, first: u32, second: u32) -> bool {
         let (Some(_), Some(_)) = (self.dbs.get(first as usize), self.dbs.get(second as usize))

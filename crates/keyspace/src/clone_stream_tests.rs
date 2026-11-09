@@ -11,7 +11,9 @@ use crate::lazyfree;
 use crate::snapshot_stream::{self, writer_rdb_with_cap};
 use alloc_acct::{Category, category_bytes};
 use encodings::hashtable::Hashtable;
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 fn deadline() -> Instant {
@@ -40,9 +42,12 @@ fn wait_charges_zero(run: &view::Run) {
 }
 
 fn artifact(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../artifacts/adr-0010/c/step2a-ii/scratch/test-files");
-    std::fs::create_dir_all(&dir).expect("create test artifact directory");
+    // L5: no repo-relative `artifacts/` path (a clean checkout/CI has none).
+    // The crate's test-scratch convention is a per-process temp directory with
+    // `test_seed_unique()` in the file name (many-seeds runs share a host
+    // process, so the pid alone is not unique).
+    let dir = std::env::temp_dir().join("ferro-clone-stream-tests");
+    std::fs::create_dir_all(&dir).expect("create test scratch directory");
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     dir.join(format!(
@@ -56,6 +61,29 @@ fn counts_for(n: usize) -> [(usize, usize); 16] {
     let mut counts = [(0, 0); 16];
     counts[0] = (n, 0);
     counts
+}
+
+/// M2: the exactly-once check. Parse the whole dump sequentially (not
+/// `find_*`, which returns the first match), then require exactly one value
+/// record per pre-image key, no record for any other key, and equal decoded
+/// content.
+fn assert_dump_preimage(dump: &[u8], expected: &[(Vec<u8>, crate::rdb_probe::DumpValue)]) {
+    let (by_key, _) = crate::rdb_probe::records_by_key(dump).expect("parse the dump sequentially");
+    assert_eq!(
+        by_key.len(),
+        expected.len(),
+        "dump has a record for a key outside the pre-image"
+    );
+    for (key, want) in expected {
+        let recs = by_key
+            .get(key)
+            .unwrap_or_else(|| panic!("no record for pre-image key {key:?}"));
+        assert_eq!(recs.len(), 1, "key {key:?} appears exactly once");
+        assert_eq!(
+            &recs[0].value, want,
+            "key {key:?} decoded content is the pre-image"
+        );
+    }
 }
 
 fn make_hash(db: &mut Db, key: &[u8], fields: usize, big: bool) {
@@ -636,6 +664,251 @@ fn abort_snapshot_tail_still_aborts_clones() {
 }
 
 // ---------------------------------------------------------------------------
+// H1: one Run spans the whole save (one attach per Db)
+// ---------------------------------------------------------------------------
+
+/// The server hands every Db a `DbSink` sharing one writer. This test double
+/// does the same: one `StreamSink` behind an `Rc<RefCell<..>>`, one forwarding
+/// box per Db.
+struct SharedForwardSink(Rc<RefCell<Box<dyn SnapshotSink>>>);
+impl SnapshotSink for SharedForwardSink {
+    fn record(&mut self, record: Record) {
+        self.0.borrow_mut().record(record);
+    }
+    fn supports_clones(&self) -> bool {
+        self.0.borrow().supports_clones()
+    }
+    fn record_clones(&mut self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
+        self.0.borrow_mut().record_clones(batch)
+    }
+    fn record_streamed(
+        &mut self,
+        record: Box<dyn crate::StreamedRecord>,
+    ) -> snapshot_stream::StreamedStatus {
+        self.0.borrow_mut().record_streamed(record)
+    }
+    fn blob_format(&self) -> BlobFormat {
+        self.0.borrow().blob_format()
+    }
+    fn record_encoded(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        expire: Option<i64>,
+        encoded: Vec<u8>,
+        slot: Option<snapshot_stream::OverCapSlot>,
+    ) {
+        self.0
+            .borrow_mut()
+            .record_encoded(db, key, expire, encoded, slot);
+    }
+    fn hard_cap(&self) -> usize {
+        self.0.borrow().hard_cap()
+    }
+    fn try_acquire_slot(&self) -> snapshot_stream::Acquire {
+        self.0.borrow().try_acquire_slot()
+    }
+    fn record_raw(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        value: ValueRef<'_>,
+        expire: Option<i64>,
+    ) -> snapshot_stream::SinkRecord {
+        self.0.borrow_mut().record_raw(db, key, value, expire)
+    }
+    fn backpressured(&self) -> bool {
+        self.0.borrow().backpressured()
+    }
+    fn hard_blocked(&self) -> bool {
+        self.0.borrow().hard_blocked()
+    }
+    fn wait_not_hard_blocked(&self) -> bool {
+        self.0.borrow().wait_not_hard_blocked()
+    }
+    fn abort_sink(&self) {
+        self.0.borrow().abort_sink();
+    }
+    fn aborted(&self) -> bool {
+        self.0.borrow().aborted()
+    }
+    fn hard_wait_handle(&self) -> Option<snapshot_stream::HardWaitHandle> {
+        self.0.borrow().hard_wait_handle()
+    }
+    fn reader_backpressured(&self) -> bool {
+        self.0.borrow().reader_backpressured()
+    }
+    fn failed(&self) -> bool {
+        self.0.borrow().failed()
+    }
+    fn finish(&mut self, success: bool) {
+        self.0.borrow_mut().finish(success);
+    }
+}
+
+fn counts_for_dbs(dbs: &[u32]) -> [(usize, usize); 16] {
+    let mut counts = [(0, 0); 16];
+    for &db in dbs {
+        counts[db as usize] = (2, 0);
+    }
+    counts
+}
+
+/// H1: the server starts ONE run and attaches once per Db in `dbs` order. The
+/// second and third `start_snapshot_run` must see the earlier Dbs' clones (same
+/// run), not a stale/foreign set. The StreamSink enqueues each batch as
+/// `Chunk::Clone` in attach order, so the dump's value records span the Dbs in
+/// attach order and every key appears exactly once.
+#[test]
+fn attach_across_dbs_in_one_run() {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _bio = lazyfree::BioGuard::new();
+    lazyfree::ensure_started();
+    let path = artifact("multi-db");
+    let dbs = [0u32, 1, 2];
+    let mut store = KvStore::new();
+    for &db in &dbs {
+        make_hash(
+            store.db(db).expect("db"),
+            format!("h{db}").as_bytes(),
+            4,
+            true,
+        );
+        make_set(
+            store.db(db).expect("db"),
+            format!("s{db}").as_bytes(),
+            4,
+            true,
+        );
+    }
+    // Capture the pre-images before attach.
+    let mut pre: Vec<(u32, Vec<u8>, crate::rdb_probe::DumpValue)> = Vec::new();
+    for &db in &dbs {
+        for prefix in [b'h', b's'] {
+            let key = [prefix, b'0' + db as u8];
+            let value = if prefix == b'h' {
+                crate::rdb_probe::DumpValue::Hash(crate::rdb_probe::expected_hash(
+                    store.db(db).expect("db"),
+                    &key,
+                ))
+            } else {
+                crate::rdb_probe::DumpValue::Set(crate::rdb_probe::expected_set(
+                    store.db(db).expect("db"),
+                    &key,
+                ))
+            };
+            pre.push((db, key.to_vec(), value));
+        }
+    }
+    let (sink, handle) = writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for_dbs(&dbs), None)
+        .expect("rdb writer");
+    let sink = Rc::new(RefCell::new(sink));
+    let run = view::new_run();
+    for &db in &dbs {
+        store.db(db).expect("db").start_snapshot_run(
+            Box::new(SharedForwardSink(Rc::clone(&sink))),
+            DEFAULT_CLONE_MAX_BYTES,
+            &run,
+        );
+    }
+    assert_eq!(
+        view::run_open(run.id()),
+        6,
+        "all six clones belong to the run"
+    );
+    assert_eq!(view::open_count(), 6);
+    let end = deadline();
+    while view::run_open(run.id()) > 0 {
+        assert!(Instant::now() < end, "clones never sealed");
+        store.snapshot_pump(Instant::now() + Duration::from_millis(20));
+    }
+    let mut finished = Vec::new();
+    for &db in &dbs {
+        loop {
+            if let Some(s) = store.db(db).expect("db").finish_snapshot() {
+                finished.push(s);
+                break;
+            }
+            assert!(Instant::now() < end, "finish never completed");
+            store.snapshot_pump(Instant::now() + Duration::from_millis(20));
+        }
+    }
+    handle.wait().expect("dump commits");
+    drop(finished);
+    drop(sink);
+    let dump = std::fs::read(&path).expect("dump");
+    let (by_key, db_order) =
+        crate::rdb_probe::records_by_key(&dump).expect("parse the multi-Db dump");
+    // Value records appear grouped by Db in attach order.
+    let mut groups = Vec::new();
+    for db in db_order {
+        if groups.last() != Some(&db) {
+            groups.push(db);
+        }
+    }
+    assert_eq!(
+        groups,
+        dbs.to_vec(),
+        "value records span Dbs in attach order"
+    );
+    assert_eq!(
+        by_key.len(),
+        pre.len(),
+        "no record for a key outside the pre-image"
+    );
+    for (db, key, want) in pre {
+        let recs = by_key.get(&key).expect("pre-image key in dump");
+        assert_eq!(recs.len(), 1, "key {key:?} appears exactly once");
+        assert_eq!(recs[0].db, db, "key {key:?} under its Db");
+        match (&recs[0].value, &want) {
+            (crate::rdb_probe::DumpValue::Hash(got), crate::rdb_probe::DumpValue::Hash(want)) => {
+                assert_eq!(got, want, "hash {key:?} pre-image")
+            }
+            (crate::rdb_probe::DumpValue::Set(got), crate::rdb_probe::DumpValue::Set(want)) => {
+                assert_eq!(got, want, "set {key:?} pre-image")
+            }
+            _ => panic!("key {key:?} changed type"),
+        }
+    }
+    assert_eq!(run.bytes(), 0, "every charge discharged");
+    assert_eq!(run.pin(), 0);
+    assert_eq!(view::open_count(), 0, "no clone left open");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// H1 companion: a clone left open by ANOTHER run means the previous save has
+/// not finished; attaching here would mix two runs' inventories, so the
+/// start-of-run assertion fires. Guard: the `run_open(run.id()) == open_count()`
+/// check; with the old unconditional `open_count() == 0` this test could not
+/// even reach a second Db.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "another run's clones open")]
+fn attach_with_another_runs_clone_open_panics() {
+    let mut store = KvStore::new();
+    make_hash(store.db(0).expect("db"), b"h0", 4, true);
+    make_hash(store.db(1).expect("db"), b"h1", 4, true);
+    let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stale = view::new_run();
+    store.db(0).expect("db").start_snapshot_run(
+        Box::new(CaptureSink {
+            batches: Arc::clone(&batches),
+        }),
+        DEFAULT_CLONE_MAX_BYTES,
+        &stale,
+    );
+    assert_eq!(view::run_open(stale.id()), 1, "the stale clone is open");
+    let run = view::new_run();
+    store.db(1).expect("db").start_snapshot_run(
+        Box::new(CaptureSink {
+            batches: Arc::clone(&batches),
+        }),
+        DEFAULT_CLONE_MAX_BYTES,
+        &run,
+    );
+}
+
+// ---------------------------------------------------------------------------
 // B.6 end-to-end marked_to_bio, and the G7 per-op set
 // ---------------------------------------------------------------------------
 
@@ -732,10 +1005,19 @@ fn marked_to_bio_hash_and_set() {
     })));
     wait_charges_zero(&run);
     let dump = std::fs::read(&path).expect("dump");
-    let got_hash = crate::rdb_probe::find_hash(&dump, b"h").expect("hash record in dump");
-    assert_eq!(got_hash.map, expected_hash, "the hash pre-image map");
-    let got_set = crate::rdb_probe::find_set(&dump, b"s").expect("set record in dump");
-    assert_eq!(got_set.members, expected_set, "the set pre-image members");
+    assert_dump_preimage(
+        &dump,
+        &[
+            (
+                b"h".to_vec(),
+                crate::rdb_probe::DumpValue::Hash(expected_hash),
+            ),
+            (
+                b"s".to_vec(),
+                crate::rdb_probe::DumpValue::Set(expected_set),
+            ),
+        ],
+    );
     assert!(
         lazyfree::view_jobs_done() - jobs0 >= 2,
         "the reclaim handed entries and table remainders to bio"
@@ -779,16 +1061,21 @@ fn run_g7(name: &str, pre: impl FnOnce(&mut Db), op: impl FnOnce(&mut KvStore)) 
     })));
     wait_charges_zero(&run);
     let dump = std::fs::read(&path).expect("dump");
-    let got_hash = crate::rdb_probe::find_hash(&dump, b"h")
-        .unwrap_or_else(|| panic!("{name}: no hash record"));
-    assert_eq!(got_hash.map, expected_hash, "{name}: hash pre-image map");
-    let got_set =
-        crate::rdb_probe::find_set(&dump, b"s").unwrap_or_else(|| panic!("{name}: no set record"));
-    assert_eq!(
-        got_set.members, expected_set,
-        "{name}: set pre-image members"
+    let _ = name;
+    assert_dump_preimage(
+        &dump,
+        &[
+            (
+                b"h".to_vec(),
+                crate::rdb_probe::DumpValue::Hash(expected_hash),
+            ),
+            (
+                b"s".to_vec(),
+                crate::rdb_probe::DumpValue::Set(expected_set),
+            ),
+        ],
     );
-    assert_eq!(run.bytes(), 0, "{name}: charges balance");
+    assert_eq!(run.bytes(), 0, "charges balance");
     assert_eq!(run.pin(), 0, "{name}: pin balances");
     assert_eq!(view::open_count(), 0, "{name}: no open clone");
     assert_eq!(
@@ -1180,22 +1467,24 @@ mod exactly_once {
             assert!(lazyfree::drain(Duration::from_secs(60)));
             wait_charges_zero(&run);
             let dump = std::fs::read(&path).expect("dump");
-            assert_eq!(
-                crate::rdb_probe::find_hash(&dump, b"h0").expect("h0").map,
-                pre_hash0,
-                "h0 pre-image exactly once"
+            assert_dump_preimage(
+                &dump,
+                &[
+                    (
+                        b"h0".to_vec(),
+                        crate::rdb_probe::DumpValue::Hash(pre_hash0),
+                    ),
+                    (
+                        b"h1".to_vec(),
+                        crate::rdb_probe::DumpValue::Hash(pre_hash1),
+                    ),
+                    (
+                        b"s0".to_vec(),
+                        crate::rdb_probe::DumpValue::Set(pre_set),
+                    ),
+                ],
             );
-            assert_eq!(
-                crate::rdb_probe::find_hash(&dump, b"h1").expect("h1").map,
-                pre_hash1,
-                "h1 pre-image exactly once"
-            );
-            assert_eq!(
-                crate::rdb_probe::find_set(&dump, b"s0").expect("s0").members,
-                pre_set,
-                "s0 pre-image exactly once"
-            );
-            assert_eq!(run.bytes(), 0, "charges balance");
+            assert_eq!(run.bytes(), 0, "charges balances");
             assert_eq!(run.pin(), 0, "pin balances");
             assert_eq!(view::open_count(), 0, "no open clone");
             let _ = std::fs::remove_file(&path);

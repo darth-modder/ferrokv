@@ -425,15 +425,30 @@ pub fn ensure_started() {
 ///
 /// Returns `Err` when a hook set was already installed in this process before
 /// keyspace's first install. The first set stays in force; the caller must
-/// report the wiring bug (never ignore it), in release too.
+/// report the wiring bug (never ignore it), in release too. A callback that
+/// sees `Err` can call [`view_bio_hooks_installed`] to tell "keyspace already
+/// installed its own hooks" (benign) from "somebody else's hooks won" (the
+/// wiring bug to report).
 pub fn install_view_bio_hooks() -> Result<(), view::BioHooksConflict> {
     static INSTALL: OnceLock<Result<(), view::BioHooksConflict>> = OnceLock::new();
-    *INSTALL.get_or_init(|| {
+    let result = *INSTALL.get_or_init(|| {
         // SAFETY: the two submit functions push the exclusively owned payload
         // into the process-global bio queue; the worker is their sole freer.
         unsafe { view::set_bio_free_hooks(Some(submit_entries_free), Some(submit_table_free)) }
-    })
+    });
+    if result.is_ok() {
+        INSTALLED_BY_US.store(true, Ordering::Release);
+    }
+    result
 }
+
+/// Whether keyspace's own memoised install succeeded. `BioHooksConflict` after
+/// this is true can only be a re-entrant/racing call, never a foreign set.
+pub fn view_bio_hooks_installed() -> bool {
+    INSTALLED_BY_US.load(Ordering::Acquire)
+}
+
+static INSTALLED_BY_US: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn submit_entries_free(job: view::EntriesFree) {
     // L-e: post-shutdown submits free inline (exclusive ownership, no worker).

@@ -39,9 +39,11 @@
 #    minted `ChainMut` seam — 1b's `touch` cannot see these moves, so step 1b
 #    must REFUSE a marked (attached/pinned) table at both sites (see the
 #    1b-discipline comments there). Pinned here until 1b lands that refusal.
-# E. Clippy ban list pins (H1/F1). The seven ban entries in `clippy.toml` are
-#    pinned by exact resolved path: deleting or renaming a ban entry changes
-#    this diff and fails. (The ban list itself is what makes renames and
+# E. Clippy ban list pins (H1/F1). Every `encodings::` and `keyspace::` ban
+#    entry in `clippy.toml` (including the 2a-ii `keyspace::Db::
+#    start_snapshot_run` attach ban) is pinned by exact resolved path:
+#    deleting or renaming a ban entry changes this diff and fails. (The ban
+#    list itself is what makes renames and
 #    `<Type>::` / alias / as-value spellings deny the same callee; the RED
 #    coverage lives in `ci-1a-forge-red.sh`.)
 # F. Broad-allow backstop (H1/F1, hard fail, not allowlisted). Silencing the
@@ -99,7 +101,7 @@ actual() {
             "$root/crates/platform/src" "$root/crates/resp/src" \
             "$root/crates/alloc-acct/src" \
             "$root/clippy.toml" 2>/dev/null || true
-        grep -En 'path = "encodings::' \
+        grep -En 'path = "(encodings|keyspace)::' \
             "$root/clippy.toml" 2>/dev/null | sed -E 's/^/clippy.toml:/' || true
     } | sed -E "s|^$root/||" \
       | sed -E 's/^([^:]+):[0-9]+:[[:space:]]*/\1\'"$TAB"'/' \

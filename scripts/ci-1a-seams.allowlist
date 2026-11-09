@@ -10,6 +10,7 @@
 1	clippy.toml	{ path = "encodings::hashtable::view::attach", reason = "ADR-0010 (c) 1d-ii L7/2a-i: attach only at snapshot start with no keyspace write handle live; production reaches it through Db::start_snapshot_run (2a-ii), never directly" },
 1	clippy.toml	{ path = "encodings::hashtable::view::attach_in", reason = "ADR-0010 (c) FU-1C-RUNBYTES/2a-i: the run-owned attach entry; like attach, start-of-save only with no keyspace write handle live" },
 1	clippy.toml	{ path = "encodings::hashtable::view::pump", reason = "ADR-0010 (c) I14/2a-i: pump is unsafe because a live keyspace write handle on any table of this thread would defeat the borrow discipline; the only safe production entry is KvStore::snapshot_pump(&mut self)" },
+1	clippy.toml	{ path = "keyspace::Db::start_snapshot_run", reason = "ADR-0010 (c) 2a-ii M1: attach is unreachable from production until 2a-iii wires every abort path; only keyspace start-of-save tests call it" },
 1	crates/encodings-oracle/tests/entry_oracle.rs	#![allow(clippy::disallowed_methods)]
 1	crates/encodings-oracle/tests/entry_oracle.rs	// no keyspace write handle, so it mints through the `__mint_unchecked` seam
 1	crates/encodings-oracle/tests/entry_oracle.rs	unsafe { rh::EntryMut::__mint_unchecked(e as *mut c_void) }
@@ -139,6 +140,7 @@
 5	crates/keyspace/src/set.rs	if !ht::hashtable_add(table, owned as *mut c_void) {
 2	crates/keyspace/src/set.rs	let added = ht::hashtable_add(ht, owned as *mut c_void);
 1	crates/keyspace/src/set.rs	unsafe { ht::TableMut::mint(self.ht(), &mut self.w) }
+1	crates/keyspace/src/snapshot_stream.rs	#![allow(clippy::disallowed_methods)] // FUNNEL TEST: start-of-save attach driver (2a-ii M1).
 1	crates/keyspace/tests/ui/gated_seam_forge.rs	let _em = unsafe { encodings::hashtable::EntryMut::__mint_unchecked(e) };
 1	crates/keyspace/tests/ui/gated_seam_forge.rs	let _o = unsafe { encodings::entry::OwnedEntry::__from_raw(e) };
 1	crates/keyspace/tests/ui/gated_seam_forge.rs	let _tm = unsafe { encodings::hashtable::TableMut::__mint(ht) };

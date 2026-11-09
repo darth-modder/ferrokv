@@ -380,6 +380,16 @@ struct Shared {
     clone_writes: AtomicUsize,
     #[cfg(feature = "test-hooks")]
     clone_parks: AtomicUsize,
+    /// Test-only (2a-ii B.7): the address of the run's first open clone inbox,
+    /// set on the executor by `record_clones`/`KvStore::snapshot_pump` and read
+    /// by `write_clone` to pin "the writer is parked on the head clone". The
+    /// registry is thread-local, so it cannot be queried from the writer
+    /// thread; `clone_inboxes` lets the writer tell a stale (already sealed)
+    /// head from a genuinely out-of-order one.
+    #[cfg(any(test, feature = "test-hooks"))]
+    head_inbox: AtomicUsize,
+    #[cfg(any(test, feature = "test-hooks"))]
+    clone_inboxes: Mutex<std::collections::HashMap<usize, Arc<view::CloneInbox>>>,
     hard_cap: usize,
     /// Bytes of queued chunks that count toward `hard_cap`: those no larger than the cap. The
     /// cap bounds how much *accumulates*; a single record bigger than the cap is already fully
@@ -1132,6 +1142,10 @@ impl SnapshotSink for StreamSink {
         // block the executor on an inbox; only the RDB writer streams clones.
         matches!(self.format, StreamFormat::Rdb { .. })
     }
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn set_clone_head(&self, head: usize) {
+        self.shared.head_inbox.store(head, Ordering::Relaxed);
+    }
     fn record_clones(&mut self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
         if !self.supports_clones() || self.completed || self.failed() || self.shared.is_aborted() {
             return Err(batch);
@@ -1148,6 +1162,12 @@ impl SnapshotSink for StreamSink {
             .collect();
         let mut iter = batch.into_iter();
         while let Some(rec) = iter.next() {
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.shared
+                .clone_inboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(Arc::as_ptr(&rec.inbox) as usize, Arc::clone(&rec.inbox));
             if self.completed || self.failed() || self.shared.is_aborted() {
                 // Give the unprocessed rest back so the caller can abort the run.
                 let mut rest = vec![rec];
@@ -1189,6 +1209,11 @@ impl SnapshotSink for StreamSink {
                 &batch_ptrs[..],
                 "clone batch order != registry open order"
             );
+            // B.7 writer-side head hook: tell the writer which inbox is the
+            // run's first open one. The pump refreshes this after every step.
+            if let Some(&head) = open.first() {
+                self.shared.head_inbox.store(head, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
@@ -1906,6 +1931,10 @@ fn writer_format(
         clone_writes: AtomicUsize::new(0),
         #[cfg(feature = "test-hooks")]
         clone_parks: AtomicUsize::new(0),
+        #[cfg(any(test, feature = "test-hooks"))]
+        head_inbox: AtomicUsize::new(0),
+        #[cfg(any(test, feature = "test-hooks"))]
+        clone_inboxes: Mutex::new(std::collections::HashMap::new()),
         hard_cap,
         capped: AtomicUsize::new(0),
         over_cap: AtomicUsize::new(0),
@@ -2341,6 +2370,36 @@ const CLONE_POP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(
 /// Strings above this are written raw (no LZF scratch); §2.6 / G10.
 const CLONE_RAW_STRING_MIN: usize = 1024 * 1024;
 
+/// Test-only M2 fault injection: when `CLONE_DUP_INJECT` is set, the traversal
+/// additionally records a whole-value record for an attached key. The exactly-
+/// once assertion (a per-key record list, not `find_*`) must reject it.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn duplicate_value_injection() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CLONE_DUP_INJECT").is_some())
+}
+
+/// The item count the encoder *claims* for `item`. Under test hooks an env
+/// `CLONE_ITEM_COUNT_LIE=<n>` inflates the claim, so the writer's independent
+/// decoded-count check (M5) can be shown to reject a lying item.
+fn clone_item_claimed_count(item: &view::Item) -> usize {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        static LIE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let lie = *LIE.get_or_init(|| {
+            std::env::var("CLONE_ITEM_COUNT_LIE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0)
+        });
+        item.count() as usize + lie
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        item.count() as usize
+    }
+}
+
 /// The writer's output for a clone placeholder: `Out` in production, a byte
 /// vector in the two-thread Miri tests. `discard` hands the items of an aborted
 /// clone to their owner (bio in production, a collector in tests) so their
@@ -2374,6 +2433,18 @@ fn write_clone(
     #[cfg(feature = "test-hooks")]
     shared.clone_writes.fetch_add(1, Ordering::Relaxed);
     let head = inbox.head();
+    // Like `write_streamed`, check before writing anything: an aborted or
+    // failed clone must not leave even its head behind. Any item queued at
+    // this point is discarded (never written), so its charge still discharges.
+    if shared.is_failed() {
+        discard_clone(out, inbox, view::Pop::Empty);
+        return Err(io::Error::other("snapshot writer failed"));
+    }
+    if shared.is_aborted() || inbox.is_aborted() {
+        discard_clone(out, inbox, view::Pop::Empty);
+        let reason = inbox.reason().unwrap_or("aborted");
+        return Err(io::Error::other(format!("clone aborted: {reason}")));
+    }
     // Head: [0xFC ms] type, rdb string key, rdb_length(len). The expire and the
     // type are frozen at attach (invariant #16).
     let mut header = Vec::with_capacity(key.len() + 20);
@@ -2405,20 +2476,56 @@ fn write_clone(
         }
         match pop {
             view::Pop::Item(item) => {
-                decoded += item.count() as usize;
+                // M5: use the number of fields/members actually decoded from
+                // the payload, never the encoder's claimed `count()` alone.
+                let n = match write_clone_item(out, shared, &head, item.data()) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let mut rest = vec![item];
+                        rest.extend(inbox.take_items());
+                        out.discard(rest);
+                        return Err(e);
+                    }
+                };
+                debug_assert_eq!(
+                    clone_item_claimed_count(&item),
+                    n,
+                    "clone item count: item.count() {} != decoded {n}",
+                    clone_item_claimed_count(&item)
+                );
+                decoded += n;
                 if decoded > head.len {
                     let mut rest = vec![item];
                     rest.extend(inbox.take_items());
                     out.discard(rest);
                     return Err(io::Error::other("clone item count"));
                 }
-                write_clone_item(out, shared, &head, item.data())?;
                 // `item` drops here; its charge discharges after the write.
             }
             view::Pop::Empty => {
                 // Transient: the re-checks above already ran on this return.
                 #[cfg(feature = "test-hooks")]
                 shared.clone_parks.fetch_add(1, Ordering::Relaxed);
+                // B.7 writer-side head hook: while the writer is parked waiting
+                // for the pump, the clone it waits on must be the run's first
+                // open inbox. A head recorded earlier but already sealed
+                // (the executor sealed ahead) is stale, not a violation; the
+                // retained `Arc` tells the two apart.
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    let expected = shared.head_inbox.load(Ordering::Relaxed);
+                    let inn = inbox as *const view::CloneInbox as usize;
+                    if expected != 0 && expected != inn {
+                        let map = shared
+                            .clone_inboxes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let stale = map
+                            .get(&expected)
+                            .is_none_or(|a| a.is_sealed() || a.is_aborted());
+                        debug_assert!(stale, "clone writer parked on a non-head inbox");
+                    }
+                }
             }
             view::Pop::Sealed => {
                 if decoded != head.len {
@@ -2453,8 +2560,9 @@ fn write_clone_item(
     shared: &Shared,
     head: &view::CloneHead,
     data: &[u8],
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let mut err: Option<io::Error> = None;
+    let mut decoded = 0usize;
     match head.type_byte {
         crate::hash::RDB_TYPE_HASH | crate::hash::RDB_TYPE_HASH_2 => {
             let with_expiry = head.with_expiry;
@@ -2462,6 +2570,7 @@ fn write_clone_item(
                 if err.is_some() {
                     return;
                 }
+                decoded += 1;
                 let r = write_clone_string(out, shared, field)
                     .and_then(|()| write_clone_string(out, shared, value))
                     .and_then(|()| {
@@ -2485,6 +2594,7 @@ fn write_clone_item(
                 if err.is_some() {
                     return;
                 }
+                decoded += 1;
                 if let Err(e) = write_clone_string(out, shared, member) {
                     err = Some(e);
                 }
@@ -2498,7 +2608,7 @@ fn write_clone_item(
     }
     match err {
         Some(e) => Err(e),
-        None => Ok(()),
+        None => Ok(decoded),
     }
 }
 
@@ -2676,6 +2786,10 @@ mod streamed_head_tests {
             clone_writes: AtomicUsize::new(0),
             #[cfg(feature = "test-hooks")]
             clone_parks: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            head_inbox: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            clone_inboxes: Mutex::new(std::collections::HashMap::new()),
             hard_cap: 512 << 20,
             capped: AtomicUsize::new(0),
             over_cap: AtomicUsize::new(0),
@@ -2731,6 +2845,7 @@ mod streamed_head_tests {
 /// two-thread interactions with the executor pump/abort (map §D, §E).
 #[cfg(test)]
 mod clone_writer_tests {
+    #![allow(clippy::disallowed_methods)] // FUNNEL TEST: start-of-save attach driver (2a-ii M1).
     use super::*;
     use crate::{CloneRecord, KvStore, Record, SnapshotSink};
     use std::sync::Mutex;
@@ -2890,14 +3005,12 @@ mod clone_writer_tests {
             err.to_string().contains("clone aborted"),
             "unexpected error: {err}"
         );
-        // Only the head was written; no item body reached the sink.
-        let head = inbox.head();
-        let mut want = Vec::new();
-        want.push(head.type_byte);
-        rdb_length(&mut want, 1);
-        want.extend_from_slice(b"h");
-        rdb_length(&mut want, head.len);
-        assert_eq!(sink.bytes, want, "an aborted clone writes only its head");
+        // M4: the abort is checked before the header is built, so an aborted
+        // clone writes NOTHING (not even its head).
+        assert!(
+            sink.bytes.is_empty(),
+            "an aborted clone writes nothing, not even its head"
+        );
         assert!(sink.discarded > 0, "the queued items were discarded");
         drop(sink);
         finish(&mut store);
@@ -2941,7 +3054,7 @@ mod clone_writer_tests {
 
     /// (a) The writer drains `Bytes` items while the executor pumps to seal.
     #[test]
-    fn miri_two_thread_writer_drains_while_executor_pumps() {
+    fn miri_two_thread_clone_writer_drains_while_executor_pumps() {
         let mut store = KvStore::new();
         let (run, inbox) = attach_hash(&mut store, &fields4());
         let shared = super::streamed_head_tests::test_shared(false);
@@ -2984,37 +3097,64 @@ mod clone_writer_tests {
     }
 
     /// (c) `write_clone`'s `take_items` discard races the executor's
-    /// `abort_run` on the same inbox lock. Both lock the inbox; neither panics
-    /// and every charge discharges.
+    /// `abort_run` on the SAME, still-unsealed inbox: the clone is in the
+    /// registry when the abort lands, so `abort_with` and the writer's
+    /// `take_items` contend on the inbox lock while items are queued. The
+    /// writer must exit, never write a complete record after the abort, and
+    /// leave no charge leak or double discharge.
     #[test]
-    fn miri_two_thread_take_items_races_abort() {
+    fn miri_two_thread_clone_take_items_races_abort() {
         let mut store = KvStore::new();
-        let (run, inbox) = attach_hash(&mut store, &fields4());
-        // Seal first, so the inbox holds items and is no longer in the registry
-        // (an `abort_run` cannot reach it; the sink abort is the only way).
-        seal(&mut store, &run);
-        assert!(inbox.queued() > 0);
+        // Two fields larger than a copy step (256 KiB native / 16 KiB under
+        // Miri): completing the first one queues an item, while the second
+        // slot is still uncaptured, so the clone stays unsealed.
+        let big0 = vec![b'a'; 300 * 1024];
+        let big1 = vec![b'b'; 300 * 1024];
+        let (run, inbox) = attach_hash(&mut store, &[(b"f0", big0), (b"f1", big1)]);
+        // Deadline `now` makes each pump take exactly one copy step, so queuing
+        // does not race the seal.
+        let end = deadline();
+        while inbox.queued() == 0 {
+            assert!(Instant::now() < end, "no clone item was ever queued");
+            assert!(
+                !inbox.is_sealed(),
+                "the clone sealed before an item was queued"
+            );
+            store.snapshot_pump(Instant::now());
+        }
+        assert!(
+            !inbox.is_sealed(),
+            "the inbox must be unsealed for the race"
+        );
         let shared = super::streamed_head_tests::test_shared(false);
         let writer = spawn_writer(Arc::clone(&inbox), Arc::clone(&shared));
-        // Race the writer's first pop/discard against the abort.
+        // Abort while the writer is draining the unsealed inbox. `abort_run`
+        // takes the inbox lock (abort_with) while the writer may be inside
+        // `take_items`; both must be sound.
         view::abort_run(run.id());
-        shared.abort_sink();
         let (result, sink) = join_bound(writer);
-        // Either outcome is sound and the point of the test is the race: the
-        // writer may drain every sealed item before the abort lands
-        // (`Ok`), or it may observe the abort and discard the rest through
-        // `take_items` (`Err`). Assert only that neither leaks a charge.
-        let _ = result;
+        // A never-sealed clone cannot complete: the writer either observed the
+        // abort or the discarded items left the count short ("clone item
+        // count"). Either way it must not report success.
+        let err = result.expect_err("an aborted, never-sealed clone must fail");
+        assert!(
+            err.to_string().contains("clone aborted")
+                || err.to_string().contains("clone item count"),
+            "unexpected error: {err}"
+        );
         drop(sink);
-        assert_eq!(run.bytes(), 0, "the take_items/abort race leaks nothing");
+        assert_eq!(run.bytes(), 0, "no charge leak or double discharge");
+        assert_eq!(run.pin(), 0, "no pin leak");
+        assert_eq!(view::open_count(), 0, "the abort closed the clone");
         finish(&mut store);
     }
 
     /// Clone-vs-whole-value equivalence (invariant #16): a hash with HASH_2
     /// fields (some expiring, some not) and a set, dumped via `write_clone`,
-    /// are byte-identical to `rdb_dump`. This pins the head layout, the
-    /// `len`/type capture, and the per-field `-1` sentinel for a field with no
-    /// expiry.
+    /// decode to the SAME field/value/expiry maps as `rdb_dump` (byte order
+    /// may differ because a hashtable iterates in its own order). This pins
+    /// the head layout, the `len`/type capture, and the per-field `-1`
+    /// sentinel for a field with no expiry.
     #[test]
     fn clone_matches_rdb_dump_for_hash2_and_set() {
         use crate::hash::ExpireFlag;
@@ -3113,7 +3253,7 @@ mod clone_writer_tests {
     /// and the writer still writes the whole pre-image. Charges reach 0 after
     /// the bio drain.
     #[test]
-    fn miri_two_thread_pin_handoff() {
+    fn miri_two_thread_clone_pin_handoff() {
         let _serial = crate::lazyfree::SERIAL
             .lock()
             .unwrap_or_else(|e| e.into_inner());

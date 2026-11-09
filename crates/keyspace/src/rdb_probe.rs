@@ -192,3 +192,111 @@ pub(crate) fn expected_set(db: &mut crate::Db, key: &[u8]) -> std::collections::
     });
     set
 }
+
+/// A value record decoded by the sequential dump reader.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DumpValue {
+    Hash(BTreeMap<Vec<u8>, (Vec<u8>, Option<i64>)>),
+    Set(std::collections::BTreeSet<Vec<u8>>),
+    String(Vec<u8>),
+}
+
+/// One value record plus the database it was selected under.
+pub(crate) struct DumpRecord {
+    pub(crate) db: u32,
+    pub(crate) key: Vec<u8>,
+    pub(crate) value: DumpValue,
+}
+
+/// Walk an RDB dump sequentially (magic, aux, SELECTDB/RESIZEDB, expire
+/// prefixes, value records, EOF) and return every value record. Unlike
+/// `find_hash`/`find_set`, which scan every offset and return the first match,
+/// this proves there is exactly one record per key. Supports the types these
+/// tests emit: string, set, hash and HASH_2.
+pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
+    if dump.len() < 9 {
+        return Err("dump shorter than the RDB magic".into());
+    }
+    let mut at = 9usize;
+    let mut db = 0u32;
+    let mut out = Vec::new();
+    while at < dump.len() {
+        let op = *dump.get(at).ok_or("offset past dump")?;
+        match op {
+            0xff => break,
+            0xfa => {
+                at += 1;
+                read_string(dump, &mut at).ok_or("aux name")?;
+                read_string(dump, &mut at).ok_or("aux value")?;
+            }
+            0xfe => {
+                at += 1;
+                let n = read_len(dump, &mut at).ok_or("selectdb")?;
+                db = u32::try_from(n).map_err(|_| "selectdb out of range")?;
+            }
+            0xfb => {
+                at += 1;
+                read_len(dump, &mut at).ok_or("resizedb keys")?;
+                read_len(dump, &mut at).ok_or("resizedb expires")?;
+            }
+            0xfc => {
+                at += 1;
+                if dump.len() < at + 8 {
+                    return Err("truncated expire".into());
+                }
+                at += 8;
+            }
+            op if op >= 0xf0 => return Err(format!("unsupported RDB opcode {op:#x}")),
+            ty => {
+                at += 1;
+                let key = read_string(dump, &mut at).ok_or("record key")?;
+                let value = match ty {
+                    0 => DumpValue::String(read_string(dump, &mut at).ok_or("string body")?),
+                    2 => {
+                        let n = read_len(dump, &mut at).ok_or("set len")?;
+                        let mut members = std::collections::BTreeSet::new();
+                        for _ in 0..n {
+                            members.insert(read_string(dump, &mut at).ok_or("set member")?);
+                        }
+                        DumpValue::Set(members)
+                    }
+                    4 | 22 => {
+                        let n = read_len(dump, &mut at).ok_or("hash len")?;
+                        let mut map = BTreeMap::new();
+                        for _ in 0..n {
+                            let field = read_string(dump, &mut at).ok_or("hash field")?;
+                            let value = read_string(dump, &mut at).ok_or("hash value")?;
+                            let expiry = if ty == 22 {
+                                let raw = take(dump, &mut at, 8).ok_or("hash expiry")?;
+                                let e = i64::from_le_bytes(raw.try_into().expect("8 bytes"));
+                                (e != -1).then_some(e)
+                            } else {
+                                None
+                            };
+                            map.insert(field, (value, expiry));
+                        }
+                        DumpValue::Hash(map)
+                    }
+                    other => return Err(format!("unsupported RDB value type {other}")),
+                };
+                out.push(DumpRecord { db, key, value });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// All value records for one key, in dump order.
+pub(crate) type RecordsByKey = BTreeMap<Vec<u8>, Vec<DumpRecord>>;
+
+/// Group a dump's value records by key, preserving each key's records in dump
+/// order, and return the database sequence the records appeared under.
+pub(crate) fn records_by_key(dump: &[u8]) -> Result<(RecordsByKey, Vec<u32>), String> {
+    let records = dump_records(dump)?;
+    let dbs = records.iter().map(|r| r.db).collect();
+    let mut by_key: RecordsByKey = BTreeMap::new();
+    for r in records {
+        by_key.entry(r.key.clone()).or_default().push(r);
+    }
+    Ok((by_key, dbs))
+}
