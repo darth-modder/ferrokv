@@ -784,7 +784,7 @@ fn attach_across_dbs_in_one_run() {
     // Capture the pre-images before attach.
     let mut pre: Vec<(u32, Vec<u8>, crate::rdb_probe::DumpValue)> = Vec::new();
     for &db in &dbs {
-        for prefix in [b'h', b's'] {
+        for &prefix in b"hs" {
             let key = [prefix, b'0' + db as u8];
             let value = if prefix == b'h' {
                 crate::rdb_probe::DumpValue::Hash(crate::rdb_probe::expected_hash(
