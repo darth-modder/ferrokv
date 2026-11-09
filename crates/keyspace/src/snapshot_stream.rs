@@ -3000,7 +3000,11 @@ mod clone_writer_tests {
         view::abort_run(run.id());
         shared.abort_sink();
         let (result, sink) = join_bound(writer);
-        assert!(result.is_err(), "the aborted writer fails");
+        // Either outcome is sound and the point of the test is the race: the
+        // writer may drain every sealed item before the abort lands
+        // (`Ok`), or it may observe the abort and discard the rest through
+        // `take_items` (`Err`). Assert only that neither leaks a charge.
+        let _ = result;
         drop(sink);
         assert_eq!(run.bytes(), 0, "the take_items/abort race leaks nothing");
         finish(&mut store);

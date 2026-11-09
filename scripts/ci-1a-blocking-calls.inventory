@@ -12,6 +12,7 @@ not-executor	1	crates/keyspace/src/clone_stream_tests.rs	pin_does_not_backpressu
 not-executor	1	crates/keyspace/src/clone_stream_tests.rs	pin_does_not_backpressure	std::thread::yield_now();	test-harness thread (2a-ii clone writer/pump driver; cfg(test))
 not-executor	1	crates/keyspace/src/clone_stream_tests.rs	proptest_clone_exactly_once	handle.wait().expect("dump commits");	test-harness thread (2a-ii clone writer/pump driver; cfg(test))
 not-executor	1	crates/keyspace/src/clone_stream_tests.rs	run_g7	handle.wait().expect("dump commits");	test-harness thread (2a-ii clone writer/pump driver; cfg(test))
+not-executor	2	crates/keyspace/src/clone_stream_tests.rs	wait_charges_zero	std::thread::yield_now();	test-harness thread (2a-ii clone writer/pump driver; cfg(test))
 not-executor	1	crates/keyspace/src/default_view_tests.rs	abort_queued_view_with_orphans_frees_on_bio_thread	let _ = tx.send(handle.wait());	test-harness thread (1a: no pumps anywhere)
 not-executor	2	crates/keyspace/src/default_view_tests.rs	abort_queued_view_with_orphans_frees_on_bio_thread	std::thread::sleep(std::time::Duration::from_millis(1));	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/keyspace/src/default_view_tests.rs	big_volatile_hash_records_before_write_under_snapshot	handle.wait().expect("the dump commits");	test-harness thread (1a: no pumps anywhere)
@@ -164,7 +165,7 @@ not-executor	1	crates/keyspace/src/snapshot_stream.rs	huge_string_lzf	std::threa
 not-executor	1	crates/keyspace/src/snapshot_stream.rs	join_bound	handle.join().expect("writer thread")	test-harness thread (2a-ii clone writer/pump driver; cfg(test))
 not-executor	1	crates/keyspace/src/snapshot_stream.rs	join_bound	std::thread::yield_now();	test-harness thread (2a-ii clone writer/pump driver; cfg(test))
 after-open()==0	1	crates/keyspace/src/snapshot_stream.rs	join_writer	.join()	post-run writer join/teardown
-not-executor	1	crates/keyspace/src/snapshot_stream.rs	miri_two_thread_pin_handoff	std::thread::yield_now();	test-harness thread (2a-ii clone writer/pump driver; cfg(test))
+not-executor	2	crates/keyspace/src/snapshot_stream.rs	miri_two_thread_pin_handoff	std::thread::yield_now();	test-harness thread (2a-ii clone writer/pump driver; cfg(test))
 not-executor	1	crates/keyspace/src/snapshot_stream.rs	miri_two_thread_writer_drains_while_executor_pumps	std::thread::yield_now();	test-harness thread (2a-ii clone writer/pump driver; cfg(test))
 executor-pumps	1	crates/keyspace/src/snapshot_stream.rs	wait_not_hard_blocked	.wait_timeout(queue, std::time::Duration::from_millis(10))	§2.5(b) site; 2b adds pump (1a: no runs exist)
 not-executor	1	crates/keyspace/src/snapshot_stream.rs	write_loop_inner	.wait_timeout(queue, std::time::Duration::from_millis(10))	writer chunk pump (writer thread waits for chunks)
