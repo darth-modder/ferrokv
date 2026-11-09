@@ -264,6 +264,14 @@ impl Server {
             ),
             1,
         )
+        .replacen(
+            "mem_overhead_db_hashtable_rehashing:0\r\n",
+            &format!(
+                "mem_overhead_db_hashtable_rehashing:0\r\ndb_large_index_bytes:{}\r\n",
+                self.store.large_index_bytes()
+            ),
+            1,
+        )
     }
 
     pub(super) fn info_persistence(&self) -> String {
@@ -346,8 +354,11 @@ impl Server {
                     let [sync, waits, wait_max_us, peak, uncharged_peak] = self.snapshot_counters();
                     let (orphans, orphan_peak) = keyspace::list::snapshot_orphan_bytes();
                     format!(
-                        "snapshot_writer_bytes:{}\r\nsnapshot_sync_records:{sync}\r\nsnapshot_limit_waits:{waits}\r\nsnapshot_limit_wait_max_us:{wait_max_us}\r\nsnapshot_retired_peak_bytes:{peak}\r\nsnapshot_uncharged_retired_peak_bytes:{uncharged_peak}\r\nsnapshot_orphan_bytes:{orphans}\r\nsnapshot_orphan_bytes_peak:{orphan_peak}\r\n",
-                        self.snapshot_writer_bytes()
+                        "snapshot_writer_bytes:{}\r\nsnapshot_clone_bytes:{}\r\nsnapshot_clone_pin_bytes:{}\r\nsnapshot_clones_open:{}\r\nsnapshot_sync_records:{sync}\r\nsnapshot_limit_waits:{waits}\r\nsnapshot_limit_wait_max_us:{wait_max_us}\r\nsnapshot_retired_peak_bytes:{peak}\r\nsnapshot_uncharged_retired_peak_bytes:{uncharged_peak}\r\nsnapshot_orphan_bytes:{orphans}\r\nsnapshot_orphan_bytes_peak:{orphan_peak}\r\n",
+                        self.snapshot_writer_bytes(),
+                        self.snapshot_clone_bytes(),
+                        self.snapshot_clone_pin_bytes(),
+                        self.snapshot_clones_open(),
                     )
                 },
             );

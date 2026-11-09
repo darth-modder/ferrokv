@@ -72,7 +72,7 @@ citations exist yet, so no row is `yes`.)
 ## Known deviations from valkey-9.1.2
 
 - **BGSAVE vs FLUSHDB / SWAPDB / FLUSHALL** (`crates/server/src/snapshot.rs`,
-  `note_snapshot_killed_by_command`). Valkey kills a running RDB child only for FLUSHALL
+  `kill_snapshot_for`). Valkey kills a running RDB child only for FLUSHALL
   (`db.c:flushAllDataAndResetRDB`); FLUSHDB and SWAPDB let it finish with the old data and
   report `rdb_last_bgsave_status:ok`. FerroKV's traversal cannot survive either command, so
   all three abort the save and mark it killed: status, last save time and dirty count stay
@@ -80,6 +80,12 @@ citations exist yet, so no row is `yes`.)
   from Valkey for FLUSHDB/SWAPDB only (no `ok`, no new `rdb_last_save_time`), because no
   dump of the old data exists to report. Valkey also writes a new `dump.rdb` with the
   pre-command data in that case; FerroKV keeps the old file on disk.
+  **FU-ADR10-FLUSHDB (widened kill, ADR-0010 (c) G8):** with clone attach on
+  (2a-iii/2b), FLUSHDB or SWAPDB of *any* DB kills whenever clones are open,
+  in either the traversal or the clone-tail phase; the kill is classified
+  before the Db operation so it leaves `lastbgsave_status` unchanged. This is
+  the same divergence as above, extended to the tail. Follow-up: "FLUSHDB/
+  SWAPDB survive a save".
 - **FLUSHALL with save params** saves synchronously in Valkey (`db.c:814-818`). FerroKV has
   no `save` configuration yet, so this is not ported (P1, with the `save` config).
 - **Quicklist node and header sizes.** A FerroKV node is 32 bytes and the header 48 (`sz` is 32

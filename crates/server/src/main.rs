@@ -152,6 +152,10 @@ struct Server {
     aof: Option<aof::Aof>,
     loading: bool,
     snapshot: Option<snapshot::SnapshotRun>,
+    /// ADR-0010 (c) 2a-iii: opt-in clone attach for the scheme-C save path.
+    /// Production keeps `CLONE_ATTACH_DEFAULT` (false until 2b); only tests
+    /// set it to true.
+    clone_attach: bool,
     snapshot_dir: std::path::PathBuf,
     /// `--snapshot-writer-cpu`: CPU for the RDB writer thread (`snapshot-writer`).
     snapshot_writer_cpu: Option<usize>,

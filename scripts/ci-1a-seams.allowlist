@@ -10,7 +10,7 @@
 1	clippy.toml	{ path = "encodings::hashtable::view::attach", reason = "ADR-0010 (c) 1d-ii L7/2a-i: attach only at snapshot start with no keyspace write handle live; production reaches it through Db::start_snapshot_run (2a-ii), never directly" },
 1	clippy.toml	{ path = "encodings::hashtable::view::attach_in", reason = "ADR-0010 (c) FU-1C-RUNBYTES/2a-i: the run-owned attach entry; like attach, start-of-save only with no keyspace write handle live" },
 1	clippy.toml	{ path = "encodings::hashtable::view::pump", reason = "ADR-0010 (c) I14/2a-i: pump is unsafe because a live keyspace write handle on any table of this thread would defeat the borrow discipline; the only safe production entry is KvStore::snapshot_pump(&mut self)" },
-1	clippy.toml	{ path = "keyspace::Db::start_snapshot_run", reason = "ADR-0010 (c) 2a-ii M1: attach is unreachable from production until 2a-iii wires every abort path; only keyspace start-of-save tests call it" },
+1	clippy.toml	{ path = "keyspace::Db::start_snapshot_run", reason = "ADR-0010 (c) 2a-iii: attach at start is allowed only at the single sanctioned Server::start_bgsave site (behind CLONE_ATTACH_DEFAULT=false); every other caller is denied" },
 1	crates/encodings-oracle/tests/entry_oracle.rs	#![allow(clippy::disallowed_methods)]
 1	crates/encodings-oracle/tests/entry_oracle.rs	// no keyspace write handle, so it mints through the `__mint_unchecked` seam
 1	crates/encodings-oracle/tests/entry_oracle.rs	unsafe { rh::EntryMut::__mint_unchecked(e as *mut c_void) }
@@ -151,3 +151,4 @@
 1	crates/keyspace/tests/ui/mint_forge.rs	let _cm = unsafe { encodings::hashtable::chain_mut(&mut tm, 0, 0) };
 1	crates/keyspace/tests/ui/mint_forge.rs	let f = encodings::hashtable::TableMut::mint;
 1	crates/keyspace/tests/ui/write_held.rs	let mut cm = unsafe { encodings::hashtable::chain_mut(&mut tm, 0, 0) };
+1	crates/server/src/snapshot.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: the single sanctioned server attach site (2a-iii).

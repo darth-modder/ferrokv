@@ -14,10 +14,22 @@ use keyspace::{Record, ValueRef};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+/// ADR-0010 (c) 2a-iii: production clone attach stays off until 2b adds the
+/// wait-loop pumps. Only tests set `Server.clone_attach`.
+pub(super) const CLONE_ATTACH_DEFAULT: bool = false;
+
 pub(super) struct SnapshotRun {
     sink: Rc<RefCell<Box<dyn SnapshotSink>>>,
     cancelled: Rc<Cell<bool>>,
     handle: Option<StreamHandle>,
+    /// The run owning every clone attached by this save (one `Run` spans all
+    /// Dbs). `None` when this save did not attach (attach off, or the thread
+    /// build).
+    run: Option<keyspace::view::Run>,
+    /// RAII resize-policy hold for the whole run, released with it on every
+    /// end path.
+    #[allow(dead_code)] // Held only for its `Drop`.
+    policy_hold: Option<keyspace::view::PolicyHold>,
     dbs: Vec<u32>,
     next_db: usize,
     started: Instant,
@@ -31,6 +43,17 @@ pub(super) struct SnapshotRun {
     traversal_ns: u64,
     #[cfg(feature = "snapshot-thread")]
     thread: Option<ThreadHandle>,
+}
+
+impl SnapshotRun {
+    /// Abort every clone of this run (no-op when it never attached). Called on
+    /// every end path **before** `sink.finish(false)` and before any pump on
+    /// the failing tick (Opus item 1).
+    fn abort_clones(&self) {
+        if let Some(run) = &self.run {
+            keyspace::view::abort_run(run.id());
+        }
+    }
 }
 
 /// More buckets than any table has: the slice deadline, not a bucket count, ends a slice.
@@ -110,6 +133,24 @@ impl SnapshotSink for DbSink {
     ) -> keyspace::snapshot_stream::StreamedStatus {
         self.shared.borrow_mut().record_streamed(record)
     }
+    fn supports_clones(&self) -> bool {
+        self.shared.borrow().supports_clones()
+    }
+    fn record_clones(
+        &mut self,
+        batch: Vec<keyspace::CloneRecord>,
+    ) -> Result<(), Vec<keyspace::CloneRecord>> {
+        // A cancelled run refuses like an aborted sink: the caller's attach
+        // guard then aborts and unmarks everything it attached.
+        if self.cancelled.get() {
+            return Err(batch);
+        }
+        self.shared.borrow_mut().record_clones(batch)
+    }
+    #[cfg(test)]
+    fn set_clone_head(&self, head: usize) {
+        self.shared.borrow().set_clone_head(head);
+    }
     fn blob_format(&self) -> keyspace::BlobFormat {
         self.shared.borrow().blob_format()
     }
@@ -184,6 +225,7 @@ impl Server {
         }
     }
     // port of valkey-9.1.2 rdb.c:bgsaveCommand (scheme-C traversal replaces fork)
+    #[allow(clippy::disallowed_methods)] // FUNNEL: the single sanctioned server attach site (2a-iii).
     pub(super) fn start_bgsave(&mut self) -> io::Result<()> {
         if self.snapshot.is_some() {
             return Err(io::Error::other("Background save already in progress"));
@@ -257,6 +299,8 @@ impl Server {
                 sink: Rc::new(RefCell::new(Box::new(keyspace::VecSink(Vec::new())))),
                 cancelled: Rc::new(Cell::new(false)),
                 handle: Some(handle),
+                run: None,
+                policy_hold: None,
                 dbs,
                 next_db: 0,
                 started: Instant::now(),
@@ -298,22 +342,45 @@ impl Server {
                 .and_then(|v| i64v(v))
                 .map_or(keyspace::DEFAULT_CLONE_MAX_BYTES, |v| v.max(0) as usize)
                 .min(512 * 1024 * 1024);
-            for &db in &dbs {
-                self.store
-                    .db(db)
-                    .expect("database index")
-                    .start_snapshot_with_clone_max(
-                        Box::new(DbSink {
-                            shared: shared.clone(),
-                            cancelled: cancelled.clone(),
-                        }),
-                        clone_max,
-                    );
+            // Opus item 3 / L2: a release-mode run-start check. A clone left
+            // open by a previous run (writer failure, a leaked foreign run)
+            // would mix two runs' inventory (the attach debug assert) and the
+            // pump only copies `open[0]`, so the new save would hang. Abort it,
+            // log, and refuse the attach for this save; never hang.
+            let mut run = None;
+            let mut policy_hold = None;
+            if self.clone_attach {
+                let open = keyspace::view::open_count();
+                if open != 0 {
+                    self.log_notice(&format!(
+                        "clone attach refused: {open} clone(s) from a previous run are still open; aborting them"
+                    ));
+                    keyspace::view::abort_all();
+                } else {
+                    run = Some(keyspace::view::new_run());
+                    policy_hold = Some(keyspace::view::PolicyHold::acquire());
+                }
             }
+            for &db in &dbs {
+                let sink = Box::new(DbSink {
+                    shared: shared.clone(),
+                    cancelled: cancelled.clone(),
+                });
+                let db = self.store.db(db).expect("database index");
+                match &run {
+                    Some(run) => db.start_snapshot_run(sink, clone_max, run),
+                    None => db.start_snapshot_with_clone_max(sink, clone_max),
+                }
+            }
+            // A sink refusal aborted the shared sink (and the Db side aborted
+            // the run's clones); the stored run lets `snapshot_tick` end it
+            // with `lastbgsave_status=err`, so a refusal fails the save.
             self.snapshot = Some(SnapshotRun {
                 sink: shared,
                 cancelled,
                 handle: Some(handle),
+                run,
+                policy_hold,
                 dbs,
                 next_db: 0,
                 started: Instant::now(),
@@ -331,6 +398,16 @@ impl Server {
         let Some(run) = self.snapshot.as_mut() else {
             return;
         };
+        // Invariant #14: the minimal clone pump is UNGATED. It does not depend
+        // on `traversal_done`, `next_db`, the hard gate or back-pressure. In
+        // the clone tail the writer is blocked on an inbox that only this pump
+        // fills, so without it the save (and every shutdown/kill wait) hangs.
+        // `snapshot_pump` is the only safe entry (I14); never `view::pump`.
+        if keyspace::view::open_count() > 0 {
+            let slice = Duration::from_micros(if idle { 200 } else { self.snapshot_slice_us });
+            let elapsed = self.store.snapshot_pump(Instant::now() + slice);
+            run.traversal_ns += elapsed.as_nanos() as u64;
+        }
         #[cfg(feature = "snapshot-thread")]
         if let Some(thread) = run.thread.as_ref() {
             if thread.is_scan_done() && !run.traversal_done {
@@ -354,6 +431,9 @@ impl Server {
             }
         }
         if run.cancelled.get() || run.sink.borrow().failed() || run.sink.borrow().aborted() {
+            // Opus item 1: abort the run's clones before finishing the sink
+            // and before any pump on this failing tick.
+            run.abort_clones();
             for &db in &run.dbs {
                 self.store.db(db).expect("database index").abort_snapshot();
             }
@@ -394,6 +474,9 @@ impl Server {
                         || run.sink.borrow().failed()
                         || run.sink.borrow().aborted()
                     {
+                        // Opus item 1: abort the run's clones before finishing
+                        // the sink, on the same failing tick.
+                        run.abort_clones();
                         for &db in &run.dbs {
                             self.store.db(db).expect("database index").abort_snapshot();
                         }
@@ -419,6 +502,15 @@ impl Server {
         }
         if run.traversal_done && run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
             let mut run = self.snapshot.take().expect("active snapshot");
+            // A finished writer wrote every clone placeholder, so every clone
+            // must be closed before the join. A kill path aborted them above.
+            if let Some(clones) = &run.run {
+                debug_assert_eq!(
+                    keyspace::view::run_open(clones.id()),
+                    0,
+                    "writer finished with clones still open"
+                );
+            }
             let handle = run.handle.take().expect("writer handle");
             let (result, written) = handle.wait_counted();
             self.snapshot_writer_bytes_done += written as u64;
@@ -471,6 +563,9 @@ impl Server {
         let Some(mut run) = self.snapshot.take() else {
             return;
         };
+        // Opus item 2: abort_run, then the shared `finish(false)`, then
+        // `handle.wait()`, and only then `lazyfree::shutdown()` (the caller).
+        run.abort_clones();
         #[cfg(feature = "snapshot-thread")]
         {
             for &db in &run.dbs {
@@ -499,6 +594,7 @@ impl Server {
         if let Some(handle) = run.handle.take() {
             let _ = handle.wait();
         }
+        // `run` (and its `PolicyHold`) drops here, on the executor thread.
     }
 
     // port of valkey-9.1.2 rdb.c:saveCommand (wait for the active snapshot mode)
@@ -554,8 +650,13 @@ impl Server {
             run.cancelled.get() || run.sink.borrow().failed() || run.sink.borrow().aborted()
         })
     }
-    /// Called after FLUSHALL, FLUSHDB or SWAPDB with `snapshot_aborted()` as it was before:
-    /// a snapshot that this command aborted counts as killed, not as failed.
+    /// Classify a destructive command as a **kill** *before* the Db operation
+    /// (G8/A2, Fable §3). `db = Some(i)` checks only Db `i`; `None` checks
+    /// every Db (FLUSHALL, SWAPDB and a flushing load). It kills when a run is
+    /// active, it is not already aborted, and either an affected Db still has
+    /// an unfinished snapshot (traversal phase) or clones are open (clone
+    /// tail). `killed` is set before `abort_run`, so the writer's "clone
+    /// aborted" never becomes `lastbgsave_status=err`.
     // port of valkey-9.1.2 db.c:flushAllDataAndResetRDB (killRDBChild)
     //
     // deviation from valkey-9.1.2 db.c:810-812, db.c:831-850 and db.c:1844: only FLUSHALL
@@ -564,16 +665,53 @@ impl Server {
     // updated). Here the traversal cannot survive either command (they free or swap the
     // tables it walks), so they abort the save too. We mark it killed, not failed, so
     // INFO keeps the previous status, last save time and dirty count; reporting `ok`
-    // would claim a durable save of data that was never written. Also not ported:
+    // would claim a durable save of data that was never written. With clones open,
+    // FLUSHDB/SWAPDB of *any* Db kill in either phase (FU-ADR10-FLUSHDB). Also not ported:
     // FLUSHALL's synchronous rdbSave when save params are set (db.c:814-818); FerroKV has
     // no `save` config yet, so that is P1 work (see PORT-MAP.md).
-    pub(super) fn note_snapshot_killed_by_command(&mut self, aborted_before: bool) {
-        if !aborted_before
-            && self.snapshot_aborted()
-            && let Some(run) = self.snapshot.as_mut()
-        {
-            run.killed = true;
+    pub(super) fn kill_snapshot_for(&mut self, cause: &str, db: Option<u32>) {
+        if self.snapshot.is_none() || self.snapshot_aborted() {
+            return;
         }
+        let affected = match db {
+            Some(index) => self
+                .store
+                .db(index)
+                .is_some_and(|database| database.snapshot_present()),
+            None => (0..DB_COUNT as u32)
+                .any(|index| self.store.db(index).is_some_and(|database| database.snapshot_present())),
+        };
+        if !affected && keyspace::view::open_count() == 0 {
+            return;
+        }
+        let label = db.map_or_else(|| "all".to_string(), |index| index.to_string());
+        {
+            let run = self.snapshot.as_mut().expect("active snapshot");
+            run.killed = true;
+            run.cancelled.set(true);
+            run.abort_clones();
+            run.sink.borrow_mut().finish(false);
+        }
+        self.log_notice(&format!("snapshot killed by {cause} (db {label})"));
+    }
+
+    /// Run-wide charged clone bytes (INFO `snapshot_clone_bytes`).
+    pub(super) fn snapshot_clone_bytes(&self) -> usize {
+        self.snapshot
+            .as_ref()
+            .and_then(|run| run.run.as_ref())
+            .map_or(0, keyspace::view::Run::bytes)
+    }
+    /// Run-wide pinned clone bytes (INFO `snapshot_clone_pin_bytes`).
+    pub(super) fn snapshot_clone_pin_bytes(&self) -> usize {
+        self.snapshot
+            .as_ref()
+            .and_then(|run| run.run.as_ref())
+            .map_or(0, keyspace::view::Run::pin)
+    }
+    /// Open clones on the executor thread (INFO `snapshot_clones_open`).
+    pub(super) fn snapshot_clones_open(&self) -> usize {
+        keyspace::view::open_count()
     }
 
     /// CPU for the traversal thread: `--snapshot-reader-cpu`, else the writer CPU (so the
@@ -995,6 +1133,8 @@ mod tests {
             sink: shared.clone(),
             cancelled: cancelled.clone(),
             handle: Some(handle),
+            run: None,
+            policy_hold: None,
             dbs: vec![0],
             next_db: 0,
             started: std::time::Instant::now(),

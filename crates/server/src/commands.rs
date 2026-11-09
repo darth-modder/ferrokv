@@ -21,6 +21,19 @@ impl Current {
     }
 }
 
+// Test-only capture of the notice log (2a-iii A8 / `kill_logs_notice`).
+#[cfg(test)]
+thread_local! {
+    static NOTICE_LOG: std::cell::RefCell<Vec<String>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+#[cfg(test)]
+pub(super) fn take_notice_log() -> Vec<String> {
+    NOTICE_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
 // port of valkey-9.1.2 object.c:objectComputeSize (strings)
 fn object_compute_size(layout: &keyspace::ObjectLayout) -> usize {
     let mut size = jemalloc_size_class(layout.object_size);
@@ -152,6 +165,7 @@ impl Server {
             aof: None,
             loading: false,
             snapshot: None,
+            clone_attach: snapshot::CLONE_ATTACH_DEFAULT,
             snapshot_dir: std::env::current_dir().unwrap_or_else(|_| ".".into()),
             snapshot_writer_cpu: None,
             snapshot_reader_cpu: None,
@@ -2440,7 +2454,14 @@ impl Server {
                 .get(b"lazyfree-lazy-user-flush".as_slice())
                 .is_some_and(|v| eq(v, b"yes")),
         };
-        let aborted_before = self.snapshot_aborted();
+        // A2/Fable §3: classify the kill BEFORE any Db operation. FLUSHALL
+        // affects every Db; FLUSHDB only its own.
+        let (cause, affected) = if n == "flushall" {
+            ("FLUSHALL", None)
+        } else {
+            ("FLUSHDB", Some(db))
+        };
+        self.kill_snapshot_for(cause, affected);
         for i in start..end {
             self.touch_all_watched_keys_in_db(i as u32, None);
             if asynchronous {
@@ -2452,7 +2473,6 @@ impl Server {
                 self.store.db(i as u32).unwrap().flush();
             }
         }
-        self.note_snapshot_killed_by_command(aborted_before);
         self.fixture_types.retain(|(fixture_db, _), _| {
             (*fixture_db as usize) < start || (*fixture_db as usize) >= end
         });
@@ -2725,11 +2745,12 @@ impl Server {
         if y >= 16 {
             return err(b"ERR DB index is out of range");
         }
-        let aborted_before = self.snapshot_aborted();
+        // A2/Fable §3: `swap_dbs` aborts every Db's snapshot, so a swap while
+        // a run is active is a kill regardless of which Dbs it names.
+        self.kill_snapshot_for("SWAPDB", None);
         self.touch_all_watched_keys_in_db(x as u32, Some(y as u32));
         self.touch_all_watched_keys_in_db(y as u32, Some(x as u32));
         self.store.swap_dbs(x as u32, y as u32);
-        self.note_snapshot_killed_by_command(aborted_before);
         // port of valkey-9.1.2 db.c:dbSwapDatabases (scanDatabaseForReadyKeys)
         self.scan_database_for_ready_keys(x as u32);
         self.scan_database_for_ready_keys(y as u32);
@@ -3722,6 +3743,16 @@ impl Server {
             eprintln!("{}:M {}", std::process::id(), message);
         }
     }
+    /// `serverLog(LL_NOTICE, ...)`: printed unless `loglevel` is `warning` or
+    /// `nothing`. Test builds capture every notice for `kill_logs_notice`.
+    pub(crate) fn log_notice(&self, message: &str) {
+        #[cfg(test)]
+        NOTICE_LOG.with(|log| log.borrow_mut().push(message.to_string()));
+        let level = self.config.get(b"loglevel".as_slice());
+        if !level.is_some_and(|v| eq(v, b"warning") || eq(v, b"nothing")) {
+            eprintln!("{}:N {}", std::process::id(), message);
+        }
+    }
     // port of valkey-9.1.2 debug.c:debugCommand
     pub(super) fn debug(&mut self, db: u32, a: &[Vec<u8>]) -> Vec<u8> {
         // port of valkey-9.1.2 debug.c:debugCommand (set-skip-checksum-validation): atoi
@@ -3878,15 +3909,12 @@ impl Server {
             Ok(file) => file,
             Err(_) => return err(b"ERR Error trying to load the RDB dump, check server logs."),
         };
-        // Flushing kills a running BGSAVE, as `emptyData` does.
-        let aborted_before = self.snapshot_aborted();
+        // Flushing kills a running BGSAVE, as `emptyData` does. The kill is
+        // classified inside `load_rdb` before its flush loop (A2/Fable §3).
         let result = self.load_rdb(
             std::io::BufReader::with_capacity(1 << 20, file),
             rdb_load::LoadOptions { flush, allow_dup },
         );
-        if flush {
-            self.note_snapshot_killed_by_command(aborted_before);
-        }
         match result {
             Ok(stats) => {
                 self.rdb_last_load = stats;
