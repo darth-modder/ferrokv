@@ -380,6 +380,11 @@ struct Shared {
     clone_writes: AtomicUsize,
     #[cfg(feature = "test-hooks")]
     clone_parks: AtomicUsize,
+    /// Test-only (2a-ii M1): items the abort/discard path took out of an inbox
+    /// that still held queued items. Lets the race test prove the discard
+    /// actually ran with items queued, instead of inferring it from charges.
+    #[cfg(any(test, feature = "test-hooks"))]
+    discarded_items: AtomicUsize,
     /// Test-only (2a-ii B.7): the address of the run's first open clone inbox,
     /// set on the executor by `record_clones`/`KvStore::snapshot_pump` and read
     /// by `write_clone` to pin "the writer is parked on the head clone". The
@@ -533,7 +538,8 @@ impl Shared {
                     // their charges discharge even while the executor's
                     // `CloneState` (another `Arc`) still holds the inbox open.
                     // Dropping only the `Arc` would free nothing in that case.
-                    crate::lazyfree::submit_clone_items(inbox.take_items());
+                    let items = take_discarded(self, &inbox);
+                    crate::lazyfree::submit_clone_items(items);
                     drop(inbox);
                 }
             }
@@ -570,6 +576,11 @@ impl Shared {
     }
     pub fn is_aborted(&self) -> bool {
         self.aborted.load(Ordering::Acquire)
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(dead_code)] // Read only by the in-crate M1 race test.
+    fn discarded_items(&self) -> usize {
+        self.discarded_items.load(Ordering::Relaxed)
     }
     fn enqueue(&self, chunk: Chunk) -> Result<(), Chunk> {
         self.enqueue_checked(chunk, false, None)
@@ -1932,6 +1943,8 @@ fn writer_format(
         #[cfg(feature = "test-hooks")]
         clone_parks: AtomicUsize::new(0),
         #[cfg(any(test, feature = "test-hooks"))]
+        discarded_items: AtomicUsize::new(0),
+        #[cfg(any(test, feature = "test-hooks"))]
         head_inbox: AtomicUsize::new(0),
         #[cfg(any(test, feature = "test-hooks"))]
         clone_inboxes: Mutex::new(std::collections::HashMap::new()),
@@ -2457,11 +2470,11 @@ fn write_clone(
     // failed clone must not leave even its head behind. Any item queued at
     // this point is discarded (never written), so its charge still discharges.
     if shared.is_failed() {
-        discard_clone(out, inbox, view::Pop::Empty);
+        discard_clone(out, shared, inbox, view::Pop::Empty);
         return Err(io::Error::other("snapshot writer failed"));
     }
     if shared.is_aborted() || inbox.is_aborted() {
-        discard_clone(out, inbox, view::Pop::Empty);
+        discard_clone(out, shared, inbox, view::Pop::Empty);
         let reason = inbox.reason().unwrap_or("aborted");
         return Err(io::Error::other(format!("clone aborted: {reason}")));
     }
@@ -2486,11 +2499,11 @@ fn write_clone(
         // sealed inbox that is no longer in the registry (it survives
         // `abort_run`), and the inbox abort releases a writer parked here.
         if shared.is_failed() {
-            discard_clone(out, inbox, pop);
+            discard_clone(out, shared, inbox, pop);
             return Err(io::Error::other("snapshot writer failed"));
         }
         if shared.is_aborted() || inbox.is_aborted() {
-            discard_clone(out, inbox, pop);
+            discard_clone(out, shared, inbox, pop);
             let reason = inbox.reason().unwrap_or("aborted");
             return Err(io::Error::other(format!("clone aborted: {reason}")));
         }
@@ -2507,7 +2520,7 @@ fn write_clone(
                 }
                 if decoded.saturating_add(n) > head.len {
                     let mut rest = vec![item];
-                    rest.extend(inbox.take_items());
+                    rest.extend(take_discarded(shared, inbox));
                     out.discard(rest);
                     return Err(io::Error::other("clone item count"));
                 }
@@ -2515,7 +2528,7 @@ fn write_clone(
                     Ok(n) => n,
                     Err(e) => {
                         let mut rest = vec![item];
-                        rest.extend(inbox.take_items());
+                        rest.extend(take_discarded(shared, inbox));
                         out.discard(rest);
                         return Err(e);
                     }
@@ -2561,22 +2574,41 @@ fn write_clone(
                 return Ok(());
             }
             view::Pop::Aborted(reason) => {
-                discard_clone(out, inbox, view::Pop::Empty);
+                discard_clone(out, shared, inbox, view::Pop::Empty);
                 return Err(io::Error::other(format!("clone aborted: {reason}")));
             }
         }
     }
 }
 
+/// Take every queued item out of an inbox for the abort/discard path, counting
+/// them under test hooks so a test can prove the discard ran while items were
+/// still queued (M1). Dropping them discharges their charges.
+fn take_discarded(shared: &Shared, inbox: &view::CloneInbox) -> Vec<view::Item> {
+    let items = inbox.take_items();
+    #[cfg(any(test, feature = "test-hooks"))]
+    if !items.is_empty() {
+        shared
+            .discarded_items
+            .fetch_add(items.len(), Ordering::Relaxed);
+    }
+    items
+}
+
 /// Hand a clone's still-queued items to their owner. `pop` is the item returned
 /// by the last wait (if any), so an item popped just as the abort was observed
 /// is discarded too instead of written.
-fn discard_clone(out: &mut impl ItemSink, inbox: &view::CloneInbox, pop: view::Pop) {
+fn discard_clone(
+    out: &mut impl ItemSink,
+    shared: &Shared,
+    inbox: &view::CloneInbox,
+    pop: view::Pop,
+) {
     let mut rest = match pop {
         view::Pop::Item(item) => vec![item],
         _ => Vec::new(),
     };
-    rest.extend(inbox.take_items());
+    rest.extend(take_discarded(shared, inbox));
     out.discard(rest);
 }
 
@@ -2829,6 +2861,8 @@ mod streamed_head_tests {
             clone_writes: AtomicUsize::new(0),
             #[cfg(feature = "test-hooks")]
             clone_parks: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            discarded_items: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             head_inbox: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -3172,12 +3206,37 @@ mod clone_writer_tests {
         finish(&mut store);
     }
 
-    /// (c) `write_clone`'s `take_items` discard races the executor's
-    /// `abort_run` on the SAME, still-unsealed inbox: the clone is in the
-    /// registry when the abort lands, so `abort_with` and the writer's
-    /// `take_items` contend on the inbox lock while items are queued. The
-    /// writer must exit, never write a complete record after the abort, and
-    /// leave no charge leak or double discharge.
+    /// A sink that holds the writer in the header `put` until the test
+    /// releases it, so the abort deterministically lands while items are
+    /// still queued (the writer cannot have drained them yet).
+    struct BlockingSink {
+        started: Option<std::sync::mpsc::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+        bytes: usize,
+        discarded: usize,
+    }
+    impl ItemSink for BlockingSink {
+        fn put(&mut self, _shared: &Shared, bytes: &[u8]) -> io::Result<()> {
+            if let Some(tx) = self.started.take() {
+                let _ = tx.send(());
+                let _ = self.release.recv();
+            }
+            self.bytes += bytes.len();
+            Ok(())
+        }
+        fn discard(&mut self, items: Vec<view::Item>) {
+            self.discarded += items.len();
+            drop(items);
+        }
+    }
+
+    /// (c) `write_clone`'s discard races the executor's `abort_run` on the
+    /// SAME, still-unsealed inbox: the clone is in the registry when the
+    /// abort lands. The writer is held in the header write so items are
+    /// provably still queued; after the abort it must `take_items` them
+    /// (never write them), leaving no charge leak or double discharge.
+    /// Guard: the abort/discard path calling `inbox.take_items`; without it
+    /// the queued items are never taken and the counter/queue assertions fail.
     #[test]
     fn miri_two_thread_clone_take_items_races_abort() {
         let mut store = KvStore::new();
@@ -3203,11 +3262,29 @@ mod clone_writer_tests {
             "the inbox must be unsealed for the race"
         );
         let shared = super::streamed_head_tests::test_shared(false);
-        let writer = spawn_writer(Arc::clone(&inbox), Arc::clone(&shared));
-        // Abort while the writer is draining the unsealed inbox. `abort_run`
-        // takes the inbox lock (abort_with) while the writer may be inside
-        // `take_items`; both must be sound.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_inbox = Arc::clone(&inbox);
+        let writer_shared = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || {
+            let mut sink = BlockingSink {
+                started: Some(started_tx),
+                release: release_rx,
+                bytes: 0,
+                discarded: 0,
+            };
+            let result = write_clone(&mut sink, &writer_shared, 0, b"h", None, &writer_inbox);
+            (result, sink)
+        });
+        let wait = Duration::from_secs(if cfg!(miri) { crate::MIRI_WAIT_SECS } else { 10 });
+        started_rx
+            .recv_timeout(wait)
+            .expect("the writer reached the header write with items still queued");
+        assert!(inbox.queued() > 0, "items are still queued when the abort lands");
+        // Abort while the writer is inside `write_clone`; `abort_with` takes
+        // the inbox lock while the writer is about to `take_items`.
         view::abort_run(run.id());
+        release_tx.send(()).expect("release the writer");
         let (result, sink) = join_bound(writer);
         // A never-sealed clone cannot complete: the writer either observed the
         // abort or the discarded items left the count short ("clone item
@@ -3218,6 +3295,14 @@ mod clone_writer_tests {
                 || err.to_string().contains("clone item count"),
             "unexpected error: {err}"
         );
+        // M1: the discard path actually took queued items (not just dropped
+        // the writer's `Arc`, which would leave them owned by the test's Arc).
+        assert!(
+            shared.discarded_items() > 0,
+            "the abort/discard path took the queued items"
+        );
+        assert_eq!(inbox.queued(), 0, "the abort/discard path drained the inbox");
+        assert!(sink.discarded > 0, "the sink received the discarded items");
         drop(sink);
         assert_eq!(run.bytes(), 0, "no charge leak or double discharge");
         assert_eq!(run.pin(), 0, "no pin leak");
