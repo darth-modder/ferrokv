@@ -574,6 +574,8 @@ fn abort_leaves_charge() {
         store.snapshot_pump(Instant::now() + Duration::from_millis(20));
     }
     assert!(kept.lock().unwrap()[0].queued() > 0, "items are queued");
+    let jobs0 = lazyfree::clone_item_jobs_done();
+    let inline0 = lazyfree::clone_item_inline_drops();
     // Abort the snapshot and its queued clone chunk.
     let sink = store.db(0).expect("db").abort_snapshot();
     assert!(sink.is_some(), "the snapshot was still active");
@@ -587,6 +589,15 @@ fn abort_leaves_charge() {
     })));
     wait_charges_zero(&run);
     assert_eq!(run.bytes(), 0, "discarded items discharged on bio");
+    assert!(
+        lazyfree::clone_item_jobs_done() - jobs0 >= 1,
+        "the discarded items ran as a bio CloneItems job"
+    );
+    assert_eq!(
+        lazyfree::clone_item_inline_drops(),
+        inline0,
+        "the items were not dropped inline on the executor"
+    );
     assert_eq!(
         category_bytes(Category::SnapshotBuffer),
         baseline,

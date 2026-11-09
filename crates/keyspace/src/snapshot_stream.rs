@@ -3318,6 +3318,48 @@ mod clone_writer_tests {
         finish(&mut store);
     }
 
+    /// M6: after `shutdown`, `submit_clone_items` must drop the items inline
+    /// instead of going through `enqueue`/`ensure_started` (which would clear
+    /// `SHUT_DOWN` and respawn the worker). Charges still discharge, no bio
+    /// job runs, and the inline counter moves. Guard: the `is_shut_down()` arm
+    /// of `submit_clone_items`; without it the worker respawns and the batch
+    /// lands in a `CloneItems` bio job.
+    #[test]
+    fn clone_items_inline_after_shutdown() {
+        let _serial = crate::lazyfree::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bio = crate::lazyfree::BioGuard::new();
+        crate::lazyfree::ensure_started();
+        let mut store = KvStore::new();
+        let (run, inbox) = attach_hash(&mut store, &fields4());
+        seal(&mut store, &run);
+        let items = inbox.take_items();
+        assert!(!items.is_empty(), "the sealed clone has queued items");
+        assert!(run.bytes() > 0, "the items are charged");
+        let jobs0 = crate::lazyfree::clone_item_jobs_done();
+        let inline0 = crate::lazyfree::clone_item_inline_drops();
+        crate::lazyfree::shutdown();
+        assert!(crate::lazyfree::is_shut_down(), "the worker is shut down");
+        crate::lazyfree::submit_clone_items(items);
+        assert_eq!(run.bytes(), 0, "the inline drop discharged the charges");
+        assert_eq!(
+            crate::lazyfree::clone_item_jobs_done(),
+            jobs0,
+            "no bio CloneItems job was queued"
+        );
+        assert_eq!(
+            crate::lazyfree::clone_item_inline_drops(),
+            inline0 + 1,
+            "the inline shutdown arm ran"
+        );
+        assert!(
+            crate::lazyfree::is_shut_down(),
+            "submit after shutdown did not respawn the worker"
+        );
+        finish(&mut store);
+    }
+
     /// A sink that holds the writer at its SECOND `put` (the first item) so a
     /// sink abort can land while a sealed inbox is still draining.
     struct SecondPutSink {

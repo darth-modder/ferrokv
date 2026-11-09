@@ -112,6 +112,16 @@ pub fn clone_item_jobs_done() -> usize {
     CLONE_ITEM_JOBS.load(Ordering::Relaxed)
 }
 
+/// Test hook (2a-ii M6): discarded clone-item batches dropped inline on the
+/// caller because the bio worker is shut down (or the caller is bio itself).
+#[cfg(any(test, feature = "test-hooks"))]
+static CLONE_ITEM_INLINE: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn clone_item_inline_drops() -> usize {
+    CLONE_ITEM_INLINE.load(Ordering::Relaxed)
+}
+
 /// Test hook: entries destroyed on the calling thread (every `EntryPtr::destroy` outside
 /// the bio thread). Lets a test prove that an async delete freed nothing on the executor
 /// (`sync_freed` delta 0) without racing the bio thread on the `pending` count.
@@ -868,7 +878,7 @@ pub(crate) fn submit_clone_items(items: Vec<view::Item>) {
     if is_shut_down() || is_bio_thread() {
         drop(items);
         #[cfg(any(test, feature = "test-hooks"))]
-        CLONE_ITEM_JOBS.fetch_add(1, Ordering::Relaxed);
+        CLONE_ITEM_INLINE.fetch_add(1, Ordering::Relaxed);
         return;
     }
     enqueue(Job::CloneItems(items));
