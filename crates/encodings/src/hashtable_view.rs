@@ -4326,6 +4326,7 @@ mod tests {
         use std::cell::Cell;
 
         static RAN: AtomicBool = AtomicBool::new(false);
+        static VIEWS_GONE: AtomicBool = AtomicBool::new(false);
         static OPEN: AtomicUsize = AtomicUsize::new(usize::MAX);
         thread_local! {
             static AFTER: After = const { After {
@@ -4339,13 +4340,16 @@ mod tests {
         }
         impl Drop for After {
             fn drop(&mut self) {
-                // `VIEWS` is already gone here: both calls must stay safe.
+                // `VIEWS` must already be gone here (the test's premise, checked
+                // below): both calls must stay safe without a registry.
+                VIEWS_GONE.store(super::VIEWS.try_with(|_| ()).is_err(), Ordering::SeqCst);
                 abort_all();
                 OPEN.store(open_count(), Ordering::SeqCst);
                 let ht = self.ht.replace(std::ptr::null_mut());
                 if !ht.is_null() {
                     // SAFETY: `Registry::drop` already aborted the clone and
-                    // left the marker set; this is the orphan release path.
+                    // removed the table from `MARKED`; its marker byte stays
+                    // set, so this is the orphan release path.
                     // The boxed type outlives the release below.
                     unsafe { hashtable_release(ht) };
                 }
@@ -4376,6 +4380,10 @@ mod tests {
         .join()
         .expect("teardown thread");
         assert!(RAN.load(Ordering::SeqCst), "the teardown destructor ran");
+        assert!(
+            VIEWS_GONE.load(Ordering::SeqCst),
+            "premise: VIEWS was torn down before After::drop ran"
+        );
         assert_eq!(
             OPEN.load(Ordering::SeqCst),
             0,

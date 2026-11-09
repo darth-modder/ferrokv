@@ -17,16 +17,17 @@ cannot drift from the shell:
   shard 6: does not contain "hashtable::"
 
 Shard 4 (the old catch-all) is split into shards 4/7/8 by test-name group so
-each invocation fits its own MIRI_TIMEOUT. The split uses the laptop per-test
-timings recorded in report-fix2-2a-i.md.
+each invocation fits its own MIRI_TIMEOUT. The split is by laptop per-test Miri
+timings (2026-11-09; shard 4 ~1745 s, shard 7 ~957 s, shard 8 ~300 s).
 
 It fails if a test would run in more than one shard (a double-match), if a
 test would run in none (an escape), if the documented
 `proptest_exactly_once` skip is not actually skipped, or if any shard is
 empty.
 
-All shard patterns are passed as arguments so the shell and this guard cannot
-drift apart.
+The shard name groups for 4/7/8 are passed as arguments, so the shell and this
+guard share them; the retire, partial, view-root and proptest literals are
+still duplicated here and in miri-encodings-shard.sh, so keep the two in step.
 """
 import argparse
 import sys

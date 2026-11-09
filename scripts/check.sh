@@ -148,11 +148,12 @@ scripts/loom.sh
 step "miri (encodings unit tests, sharded; encodings-oracle is a C-linked test crate, not run under Miri)"
 # ADR-0010 (c) 2a-i gate infrastructure: eight disjoint shards, each with its
 # own MIRI_TIMEOUT, plus a coverage guard that every test lands in exactly one
-# shard. The old catch-all shard 4 was split into 4/7/8 by the laptop timings. The ADR-0010 exactly-once proptest is skipped here: under Miri even 2
-# cases x 50 ops of the default value generator run for tens of minutes. Its
-# tree-borrows 500-op run is the dedicated PC gate
-# (artifacts/adr-0010/c/step1c/pc-miri-gate.sh, -Zmiri-disable-isolation so the
-# VIEW_PROPTEST_* knobs apply). The guard still assigns it to shard 4.
+# shard. The old catch-all shard 4 was split into 4/7/8 by name group.
+# The ADR-0010 exactly-once proptest runs in no shard (shard 8 skips it): under
+# Miri even 2 cases x 50 ops of the default value generator run for tens of
+# minutes. Its tree-borrows 500-op run is the dedicated PC gate
+# (pc-miri-gate.sh, -Zmiri-disable-isolation so the VIEW_PROPTEST_* knobs
+# apply); the guard accepts exactly that one test in no shard.
 bash scripts/miri-encodings-shard.sh guard
 for shard in 1 2 3 4 5 6 7 8; do
   MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" bash scripts/miri-encodings-shard.sh "$shard"

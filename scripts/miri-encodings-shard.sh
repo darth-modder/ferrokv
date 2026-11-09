@@ -10,8 +10,8 @@
 # skips every view test; shard 6 skips every hashtable test).
 #
 # The old shard-4 catch-all is split into three name groups (shards 4, 7 and
-# 8) because it no longer fit one budget on the laptop. The grouping uses the
-# per-test laptop Miri timings in report-fix2-2a-i.md: shard 4 holds the
+# 8) because it no longer fit one budget on the laptop. Grouped by laptop
+# per-test Miri timings (2026-11-09; the PC runs ~2-3x faster): shard 4 holds the
 # abort-shrink/shrink family (~1745 s), shard 7 the block-by-index/copy-step
 # family (~957 s), and shard 8 the remainder (~300 s).
 #
