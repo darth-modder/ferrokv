@@ -2451,6 +2451,38 @@ impl ItemSink for Out {
     }
 }
 
+/// B.7 writer-side head hook (test/test-hooks only). The run's oldest still-open
+/// inbox is recorded by the executor (`record_clones` / `snapshot_pump`). A
+/// writer that starts (or parks on) a *different still-open* inbox is out of
+/// order; a clone the executor already sealed/aborted is legitimate (it left
+/// the registry but its queued chunk survives). It cannot catch a wrong head
+/// that was never recorded (0), nor a swap where every involved clone was
+/// sealed before the writer reached it.
+#[cfg(any(test, feature = "test-hooks"))]
+fn debug_check_clone_head(shared: &Shared, inbox: &view::CloneInbox, parked: bool) {
+    let expected = shared.head_inbox.load(Ordering::Relaxed);
+    if expected == 0 {
+        return;
+    }
+    let inn = inbox as *const view::CloneInbox as usize;
+    if expected == inn || inbox.is_sealed() || inbox.is_aborted() {
+        return;
+    }
+    let map = shared
+        .clone_inboxes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let stale = map
+        .get(&expected)
+        .is_none_or(|a| a.is_sealed() || a.is_aborted());
+    drop(map);
+    debug_assert!(
+        stale,
+        "clone writer {} on a non-head inbox (expected {expected:#x}, got {inn:#x})",
+        if parked { "parked" } else { "starting" }
+    );
+}
+
 /// Write one clone record (ADR §2.6): the frozen head, then every item drained
 /// from `inbox`. Re-checks `shared.failed`, `shared.aborted` and
 /// `inbox.is_aborted()` after every `pop_wait`, and on abort discards the queued
@@ -2478,6 +2510,9 @@ fn write_clone(
         let reason = inbox.reason().unwrap_or("aborted");
         return Err(io::Error::other(format!("clone aborted: {reason}")));
     }
+    // B.7: the writer must start the oldest still-open clone.
+    #[cfg(any(test, feature = "test-hooks"))]
+    debug_check_clone_head(shared, inbox, false);
     // Head: [0xFC ms] type, rdb string key, rdb_length(len). The expire and the
     // type are frozen at attach (invariant #16).
     let mut header = Vec::with_capacity(key.len() + 20);
@@ -2548,24 +2583,9 @@ fn write_clone(
                 shared.clone_parks.fetch_add(1, Ordering::Relaxed);
                 // B.7 writer-side head hook: while the writer is parked waiting
                 // for the pump, the clone it waits on must be the run's first
-                // open inbox. A head recorded earlier but already sealed
-                // (the executor sealed ahead) is stale, not a violation; the
-                // retained `Arc` tells the two apart.
+                // open inbox (see `debug_check_clone_head`).
                 #[cfg(any(test, feature = "test-hooks"))]
-                {
-                    let expected = shared.head_inbox.load(Ordering::Relaxed);
-                    let inn = inbox as *const view::CloneInbox as usize;
-                    if expected != 0 && expected != inn {
-                        let map = shared
-                            .clone_inboxes
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let stale = map
-                            .get(&expected)
-                            .is_none_or(|a| a.is_sealed() || a.is_aborted());
-                        debug_assert!(stale, "clone writer parked on a non-head inbox");
-                    }
-                }
+                debug_check_clone_head(shared, inbox, true);
             }
             view::Pop::Sealed => {
                 if decoded != head.len {
@@ -3308,6 +3328,62 @@ mod clone_writer_tests {
         assert_eq!(run.pin(), 0, "no pin leak");
         assert_eq!(view::open_count(), 0, "the abort closed the clone");
         finish(&mut store);
+    }
+
+    /// B.7 hook, positive case: force the recorded head to a still-OPEN inbox
+    /// and start the writer on a different still-open inbox. The debug hook
+    /// must fire. Guard: the entry-time `debug_check_clone_head` assertion
+    /// (with no park needed, and with the recorded head still open).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "non-head inbox")]
+    fn clone_head_hook_fires_on_out_of_order_inbox() {
+        let mut store = KvStore::new();
+        for key in [b"h0".as_slice(), b"h1".as_slice()] {
+            let mut h = store.db(0).expect("db").hash_create(key);
+            for (f, v) in fields4() {
+                h.set(f, &v, -1, false);
+            }
+        }
+        let run = view::new_run();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        store.db(0).expect("db").start_snapshot_run(
+            Box::new(CaptureSink {
+                batches: Arc::clone(&batches),
+            }),
+            crate::DEFAULT_CLONE_MAX_BYTES,
+            &run,
+        );
+        let inboxes = {
+            let guard = batches.lock().unwrap();
+            guard[0]
+                .iter()
+                .map(|r| (r.key.clone(), Arc::clone(&r.inbox)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(inboxes.len(), 2, "both hashes attach");
+        let shared = super::streamed_head_tests::test_shared(false);
+        {
+            let mut map = shared.clone_inboxes.lock().unwrap();
+            for (_, inbox) in &inboxes {
+                map.insert(Arc::as_ptr(inbox) as usize, Arc::clone(inbox));
+            }
+        }
+        // The recorded head is inbox 0 and is still open; the writer starts on
+        // inbox 1, which is also open and unsealed: an out-of-order write.
+        shared
+            .head_inbox
+            .store(Arc::as_ptr(&inboxes[0].1) as usize, Ordering::Relaxed);
+        let mut sink = VecSink::default();
+        let _ = write_clone(
+            &mut sink,
+            &shared,
+            0,
+            &inboxes[1].0,
+            None,
+            &inboxes[1].1,
+        );
+        let _ = run;
     }
 
     /// Clone-vs-whole-value equivalence (invariant #16): a hash with HASH_2

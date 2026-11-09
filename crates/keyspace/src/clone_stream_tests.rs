@@ -222,6 +222,10 @@ impl SnapshotSink for ForwardSink {
     fn failed(&self) -> bool {
         self.inner.failed()
     }
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn set_clone_head(&self, head: usize) {
+        self.inner.set_clone_head(head);
+    }
     fn finish(&mut self, success: bool) {
         self.inner.finish(success);
     }
@@ -740,6 +744,10 @@ impl SnapshotSink for SharedForwardSink {
     }
     fn failed(&self) -> bool {
         self.0.borrow().failed()
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn set_clone_head(&self, head: usize) {
+        self.0.borrow().set_clone_head(head);
     }
     fn finish(&mut self, success: bool) {
         self.0.borrow_mut().finish(success);
