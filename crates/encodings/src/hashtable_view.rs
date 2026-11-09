@@ -101,10 +101,7 @@ impl RunCounters {
     /// [`Run::unwritten`], it reads two `Relaxed` counters non-atomically;
     /// the result is saturating and only drives back-pressure.
     pub fn unwritten(&self) -> usize {
-        let pin = self
-            .pin
-            .as_ref()
-            .map_or(0, |p| p.load(Ordering::Relaxed));
+        let pin = self.pin.as_ref().map_or(0, |p| p.load(Ordering::Relaxed));
         self.bytes.load(Ordering::Relaxed).saturating_sub(pin)
     }
 }

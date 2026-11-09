@@ -3029,7 +3029,10 @@ mod clone_writer_tests {
 
     /// Build a set of large members (each >= 64 KiB, so each becomes one
     /// single-member item) and attach it to a fresh `Run`.
-    fn attach_big_set(store: &mut KvStore, members: &[Vec<u8>]) -> (view::Run, Arc<view::CloneInbox>) {
+    fn attach_big_set(
+        store: &mut KvStore,
+        members: &[Vec<u8>],
+    ) -> (view::Run, Arc<view::CloneInbox>) {
         {
             let db = store.db(0).expect("db");
             let mut w = db.set_create_for_add(b"s", &members[0], members.len());
@@ -3278,8 +3281,7 @@ mod clone_writer_tests {
         assert!(popped_clone, "the clone placeholder was queued");
         let jobs0 = crate::lazyfree::clone_item_jobs_done();
         let mut fail = HeaderFailSink { discarded: 0 };
-        let err =
-            write_clone(&mut fail, &shared, 0, b"h", None, &inbox).expect_err("header fails");
+        let err = write_clone(&mut fail, &shared, 0, b"h", None, &inbox).expect_err("header fails");
         assert!(
             err.to_string().contains("injected header failure"),
             "unexpected error: {err}"
@@ -3392,10 +3394,8 @@ mod clone_writer_tests {
     #[test]
     fn abort_during_sealed_drain_discards_remaining_items() {
         let mut store = KvStore::new();
-        let (run, inbox) = attach_big_set(
-            &mut store,
-            &[vec![b'a'; 70 * 1024], vec![b'b'; 70 * 1024]],
-        );
+        let (run, inbox) =
+            attach_big_set(&mut store, &[vec![b'a'; 70 * 1024], vec![b'b'; 70 * 1024]]);
         // Seal the clone with both one-member items still queued.
         let end = deadline();
         while view::run_open(run.id()) > 0 {
@@ -3482,7 +3482,8 @@ mod clone_writer_tests {
             "a > 1 MiB field must be length-prefixed raw (no LZF)"
         );
         // L9: decode the dump and prove the 2 MiB field loads equal.
-        let rec = crate::rdb_probe::hash_record_at(&sink.bytes, 0).expect("decode the clone record");
+        let rec =
+            crate::rdb_probe::hash_record_at(&sink.bytes, 0).expect("decode the clone record");
         assert_eq!(rec.key.as_slice(), b"h");
         let (value, expiry) = rec.map.get(b"big".as_slice()).expect("the big field");
         assert_eq!(value, &vec![b'x'; BIG], "the 2 MiB field decodes equal");

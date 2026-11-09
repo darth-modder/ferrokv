@@ -106,7 +106,11 @@ fn assert_dump_preimage(dump: &[u8], expected: &[Expected]) {
             want.key,
             want.db
         );
-        assert_eq!(recs[0].db, want.db, "key {:?} under db {}", want.key, want.db);
+        assert_eq!(
+            recs[0].db, want.db,
+            "key {:?} under db {}",
+            want.key, want.db
+        );
         assert_eq!(
             &recs[0].value, &want.value,
             "key {:?} decoded content is the pre-image in db {}",
@@ -349,7 +353,11 @@ fn attach_guard_on_sink_refusal() {
     let entry = db.keys.get(b"h").expect("hash");
     let ht = entry.value_ptr().as_ptr() as *const Hashtable;
     let run = view::new_run();
-    db.start_snapshot_run(Box::new(RefuseSink::default()), DEFAULT_CLONE_MAX_BYTES, &run);
+    db.start_snapshot_run(
+        Box::new(RefuseSink::default()),
+        DEFAULT_CLONE_MAX_BYTES,
+        &run,
+    );
     assert_eq!(view::open_count(), 0, "the guard aborts the run");
     assert_eq!(view::run_open(run.id()), 0);
     // SAFETY: the table is live and owned by `db`.
