@@ -93,6 +93,16 @@ pub fn vset_jobs_done() -> usize {
     VSET_JOBS.load(Ordering::Relaxed)
 }
 
+/// Test hook (2a-i fix2): vset payloads freed inline after `shutdown` instead
+/// of being queued for the (respawned) bio worker.
+#[cfg(any(test, feature = "test-hooks"))]
+static VSET_INLINE_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn vset_inline_drops() -> usize {
+    VSET_INLINE_DROPS.load(Ordering::Relaxed)
+}
+
 /// Test hook: entries destroyed on the calling thread (every `EntryPtr::destroy` outside
 /// the bio thread). Lets a test prove that an async delete freed nothing on the executor
 /// (`sync_freed` delta 0) without racing the bio thread on the `pending` count.
@@ -745,7 +755,18 @@ pub(crate) fn submit_tables(keys: HashTable, expires: HashTable, count: usize) {
 
 /// Hands a detached vset payload (already taken out of the hash metadata) to
 /// the bio thread (ADR §5.2 M-e). Push-then-ensure, like `submit`.
+///
+/// L-e: after `shutdown`, a vset free must not go through `enqueue` /
+/// `ensure_started` (which would clear `SHUT_DOWN` and respawn the bio
+/// worker). The payload is exclusively owned, so free it inline instead — the
+/// same rule the view bio hooks follow.
 pub(crate) fn submit_vset(payload: encodings::vset::VsetPayload) {
+    if is_shut_down() {
+        drop(payload);
+        #[cfg(any(test, feature = "test-hooks"))]
+        VSET_INLINE_DROPS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     enqueue(Job::VsetPayload(payload));
 }
 
@@ -1354,6 +1375,52 @@ mod tests {
             view_jobs_done(),
             jobs0,
             "no worker ran: the post-shutdown submits freed inline"
+        );
+    }
+
+    /// M-a / L-e: after `shutdown`, freeing a hash with a large vset detaches
+    /// the payload and submits it through `submit_vset`. It must free inline
+    /// (like the view hooks) instead of `enqueue` → `ensure_started`, which
+    /// would clear `SHUT_DOWN` and respawn the bio worker.
+    ///
+    /// Guard: the `is_shut_down()` inline branch in `submit_vset`. Without it
+    /// `is_shut_down()` flips back to false, the payload is queued, and the
+    /// inline-drop counter does not move.
+    #[test]
+    fn vset_submit_after_shutdown_drops_inline() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _shutdown = BioGuard::new();
+        ensure_started();
+        shutdown();
+        assert!(is_shut_down(), "shutdown marks the bio thread down");
+        let (inline0, jobs0) = (vset_inline_drops(), vset_jobs_done());
+        let mut db = Db::new();
+        {
+            let mut h = db.hash_create(b"h");
+            for i in 0..70 {
+                h.set(
+                    format!("f{i:02}").as_bytes(),
+                    b"v",
+                    10_000 + i as i64,
+                    false,
+                );
+            }
+        }
+        db.set_allow_async(false);
+        assert!(db.delete(b"h"));
+        assert!(
+            is_shut_down(),
+            "a post-shutdown vset free must not respawn the bio worker"
+        );
+        assert_eq!(
+            vset_inline_drops(),
+            inline0 + 1,
+            "the detached vset payload was freed inline"
+        );
+        assert_eq!(
+            vset_jobs_done(),
+            jobs0,
+            "no vset job was queued for a worker"
         );
     }
 
