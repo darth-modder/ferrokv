@@ -185,6 +185,59 @@ pub(crate) fn expected_set(db: &mut crate::Db, key: &[u8]) -> std::collections::
     set
 }
 
+/// Decode a listpack blob into its entries (integers as decimal text).
+fn listpack_entries(blob: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let lp = encodings::listpack::lp_from_bytes(blob);
+    if lp.is_null() {
+        return None;
+    }
+    // SAFETY: `lp` is a fresh block of `blob.len()` bytes; validate it before
+    // any navigation reads.
+    if unsafe { !encodings::listpack::lp_validate_integrity(lp, blob.len(), None) } {
+        // SAFETY: a live block owns this allocation.
+        unsafe { encodings::listpack::lp_free(lp) };
+        return None;
+    }
+    let mut out = Vec::new();
+    // SAFETY: a validated listpack; every pointer comes from lp_first/lp_next.
+    unsafe {
+        let mut p = encodings::listpack::lp_first(lp);
+        while !p.is_null() {
+            match encodings::listpack::lp_value(p) {
+                encodings::listpack::Value::Str(s) => out.push(s.to_vec()),
+                encodings::listpack::Value::Int(n) => out.push(n.to_string().into_bytes()),
+            }
+            p = encodings::listpack::lp_next(lp, p);
+        }
+        encodings::listpack::lp_free(lp);
+    }
+    Some(out)
+}
+
+/// Decode an intset blob into decimal-text members.
+fn intset_members(blob: &[u8]) -> Option<Vec<Vec<u8>>> {
+    // SAFETY: `blob` is readable for the call; `is_from_bytes` validates and
+    // copies into a fresh owned block.
+    let is = encodings::intset::is_from_bytes(blob);
+    if is.is_null() {
+        return None;
+    }
+    let mut out = Vec::new();
+    // SAFETY: a validated intset owned here; `is_get`/`is_len` only read it.
+    unsafe {
+        let n = encodings::intset::is_len(is);
+        let mut i = 0u32;
+        let mut v = 0i64;
+        while encodings::intset::is_get(is, i, &mut v) != 0 {
+            out.push(v.to_string().into_bytes());
+            i += 1;
+        }
+        debug_assert_eq!(i, n, "intset length matches the decoded members");
+        encodings::intset::is_free(is);
+    }
+    Some(out)
+}
+
 /// A value record decoded by the sequential dump reader.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DumpValue {
@@ -251,6 +304,32 @@ pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
                             members.insert(read_string(dump, &mut at).ok_or("set member")?);
                         }
                         DumpValue::Set(members)
+                    }
+                    11 => {
+                        // Set, intset: one raw string blob.
+                        let blob = read_string(dump, &mut at).ok_or("intset body")?;
+                        let members = intset_members(&blob).ok_or("intset blob")?;
+                        DumpValue::Set(members.into_iter().collect())
+                    }
+                    20 => {
+                        // Set, listpack: one raw string blob.
+                        let blob = read_string(dump, &mut at).ok_or("set listpack body")?;
+                        let members = listpack_entries(&blob).ok_or("set listpack blob")?;
+                        DumpValue::Set(members.into_iter().collect())
+                    }
+                    16 => {
+                        // Hash, listpack: one raw string blob of alternating
+                        // field/value entries.
+                        let blob = read_string(dump, &mut at).ok_or("hash listpack body")?;
+                        let entries = listpack_entries(&blob).ok_or("hash listpack blob")?;
+                        if entries.len() % 2 != 0 {
+                            return Err("hash listpack has an odd entry count".into());
+                        }
+                        let mut map = BTreeMap::new();
+                        for pair in entries.chunks(2) {
+                            map.insert(pair[0].clone(), (pair[1].clone(), None));
+                        }
+                        DumpValue::Hash(map)
                     }
                     4 | 22 => {
                         let n = read_len(dump, &mut at).ok_or("hash len")?;
