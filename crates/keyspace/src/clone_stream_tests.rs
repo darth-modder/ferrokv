@@ -1459,9 +1459,11 @@ mod exactly_once {
     }
 
     fn build(store: &mut KvStore) {
-        make_hash(store.db(0).expect("db"), b"h0", 4, true);
-        make_hash(store.db(0).expect("db"), b"h1", 4, true);
-        make_set(store.db(0).expect("db"), b"s0", 4, true);
+        // 40 entries keep the clone open across many single-step pumps, so ops
+        // land on a clone that is genuinely part-way through its copy (M4).
+        make_hash(store.db(0).expect("db"), b"h0", 40, true);
+        make_hash(store.db(0).expect("db"), b"h1", 40, true);
+        make_set(store.db(0).expect("db"), b"s0", 40, true);
     }
 
     fn model_of(db: &mut Db) -> BTreeMap<Vec<u8>, Model> {
@@ -1646,13 +1648,26 @@ mod exactly_once {
                 .expect("db")
                 .start_snapshot_run(sink, DEFAULT_CLONE_MAX_BYTES, &run);
             let mut rng = Rng(seed | 1);
-            let ops = 4 + rng.below(12);
+            let ops = 20 + rng.below(40);
+            let mut mid_copy_ops = 0usize;
             for _ in 0..ops {
+                // M4: count this op if a clone of the run is open and has
+                // actually started copying (cursor moved or an item queued).
+                let (started, open) = view::debug_run_copy_started(run.id());
+                if open > 0 && started > 0 {
+                    mid_copy_ops += 1;
+                }
                 step(&mut store, &mut model, &mut rng);
-                // Interleave the executor pump and traversal with the ops.
-                store.snapshot_pump(Instant::now() + Duration::from_millis(1));
+                // Interleave the executor pump and traversal with the ops. One
+                // copy step per pump keeps clones part-copied across ops.
+                store.snapshot_pump(Instant::now());
                 store.db(0).expect("db").snapshot_step();
             }
+            assert!(
+                mid_copy_ops > 0,
+                "the proptest never wrote to a clone that was open and partly copied"
+            );
+            eprintln!("MID_COPY_OPS {mid_copy_ops} of {ops}");
             check_live(store.db(0).expect("db"), &model);
             drive_to_finish(&mut store, &run);
             handle.wait().expect("dump commits");
