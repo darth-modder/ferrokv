@@ -9,25 +9,36 @@ cannot drift from the shell:
   shard 1: contains "hashtable::view::tests::retire_"
   shard 2: contains "hashtable::view::tests::partial_"
   shard 3: contains any shard-3 pattern (passed as arguments)
-  shard 4: contains "hashtable::view::tests::" and none of the shard 1/2/3
+  shard 4: contains any shard-4 pattern (the heavy abort-shrink/shrink family)
+  shard 7: contains any shard-7 pattern (the block-by-index/copy-step family)
+  shard 8: contains "hashtable::view::tests::" and none of the shard 1/2/3/4/7
            substrings, and does not contain the proptest skip
   shard 5: contains "hashtable::" and not "hashtable::view::tests::"
   shard 6: does not contain "hashtable::"
+
+Shard 4 (the old catch-all) is split into shards 4/7/8 by test-name group so
+each invocation fits its own MIRI_TIMEOUT. The split uses the laptop per-test
+timings recorded in report-fix2-2a-i.md.
 
 It fails if a test would run in more than one shard (a double-match), if a
 test would run in none (an escape), if the documented
 `proptest_exactly_once` skip is not actually skipped, or if any shard is
 empty.
 
-The shard-3 patterns are passed as arguments so the shell and this guard
-cannot drift apart.
+All shard patterns are passed as arguments so the shell and this guard cannot
+drift apart.
 """
+import argparse
 import sys
 
-SHARD3 = sys.argv[1:]
-if not SHARD3:
-    print("miri-encodings-shard-guard: no shard-3 patterns", file=sys.stderr)
-    raise SystemExit(2)
+parser = argparse.ArgumentParser()
+for shard in (3, 4, 7):
+    parser.add_argument(f"--shard{shard}", nargs="+", required=True)
+args = parser.parse_args()
+SHARD3 = args.shard3
+SHARD4 = args.shard4
+SHARD7 = args.shard7
+SHARDS = (1, 2, 3, 4, 5, 6, 7, 8)
 
 tests = [line.strip() for line in sys.stdin if line.strip()]
 if not tests:
@@ -49,14 +60,20 @@ def run_shards(t):
         shards.add(2)
     if any(p in t for p in SHARD3):
         shards.add(3)
+    if any(p in t for p in SHARD4):
+        shards.add(4)
+    if any(p in t for p in SHARD7):
+        shards.add(7)
     if (
         VIEW_ROOT in t
         and VIEW_RETIRE not in t
         and VIEW_PARTIAL not in t
         and not any(p in t for p in SHARD3)
+        and not any(p in t for p in SHARD4)
+        and not any(p in t for p in SHARD7)
         and PROPTEST not in t
     ):
-        shards.add(4)
+        shards.add(8)
     if "hashtable::" in t and VIEW_ROOT not in t:
         shards.add(5)
     if "hashtable::" not in t:
@@ -64,12 +81,12 @@ def run_shards(t):
     return shards
 
 
-counts = {n: 0 for n in range(1, 7)}
+counts = {n: 0 for n in SHARDS}
 errors = []
 for t in tests:
     shards = run_shards(t)
     if t == PROPTEST:
-        # The documented PC tree-borrows gate: shard 4 deliberately skips it,
+        # The documented PC tree-borrows gate: shard 8 deliberately skips it,
         # so it must be in no shard. Anything else with the same name would be
         # skipped by the same substring rule and must be reported below.
         if shards:
@@ -88,7 +105,7 @@ for shard, count in counts.items():
 
 print(
     "miri-encodings-shard-guard: "
-    + " ".join(f"s{n}={counts[n]}" for n in range(1, 7))
+    + " ".join(f"s{n}={counts[n]}" for n in SHARDS)
     + f" (proptest skip: {'yes' if PROPTEST in tests else 'absent'})"
 )
 if errors:

@@ -376,11 +376,11 @@ else
     if [[ -d "$SEC/mutation" ]]; then write_identity mutation; fi
   fi
   if ! reuse_sec miri; then
-    log "(f) miri (encodings unit tests, 6 shards)"
+    log "(f) miri (encodings unit tests, 8 shards)"
     mkdir -p "$SEC/miri"
     enc_rc=0
     bash "$REPO/scripts/miri-encodings-shard.sh" guard > "$SEC/miri/encodings.log" 2>&1 || enc_rc=$?
-    for shard in 1 2 3 4 5 6; do
+    for shard in 1 2 3 4 5 6 7 8; do
       MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance" \
         bash "$REPO/scripts/miri-encodings-shard.sh" "$shard" >> "$SEC/miri/encodings.log" 2>&1 || enc_rc=$?
     done
