@@ -246,11 +246,15 @@ pub(crate) enum DumpValue {
     String(Vec<u8>),
 }
 
-/// One value record plus the database it was selected under.
+/// One value record plus the database it was selected under, its frozen key
+/// expire prefix and its RDB type byte. The last two let a test pin the
+/// attach-time TTL (`0xFC`) and the frozen hash encoding (`HASH` vs `HASH_2`).
 pub(crate) struct DumpRecord {
     pub(crate) db: u32,
     pub(crate) key: Vec<u8>,
     pub(crate) value: DumpValue,
+    pub(crate) expire: Option<i64>,
+    pub(crate) type_byte: u8,
 }
 
 /// Walk an RDB dump sequentially (magic, aux, SELECTDB/RESIZEDB, expire
@@ -265,6 +269,8 @@ pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
     let mut at = 9usize;
     let mut db = 0u32;
     let mut out = Vec::new();
+    // An expire opcode applies to the value record that immediately follows.
+    let mut pending_expire: Option<i64> = None;
     while at < dump.len() {
         let op = *dump.get(at).ok_or("offset past dump")?;
         match op {
@@ -289,6 +295,9 @@ pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
                 if dump.len() < at + 8 {
                     return Err("truncated expire".into());
                 }
+                pending_expire = Some(i64::from_le_bytes(
+                    dump[at..at + 8].try_into().expect("8 bytes"),
+                ));
                 at += 8;
             }
             op if op >= 0xf0 => return Err(format!("unsupported RDB opcode {op:#x}")),
@@ -350,7 +359,13 @@ pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
                     }
                     other => return Err(format!("unsupported RDB value type {other}")),
                 };
-                out.push(DumpRecord { db, key, value });
+                out.push(DumpRecord {
+                    db,
+                    key,
+                    value,
+                    expire: pending_expire.take(),
+                    type_byte: ty,
+                });
             }
         }
     }

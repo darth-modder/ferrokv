@@ -63,27 +63,64 @@ fn counts_for(n: usize) -> [(usize, usize); 16] {
     counts
 }
 
+/// One expected pre-image record: its decoded value plus the two header facts
+/// the clone freezes at attach, the key TTL (`0xFC`) and the RDB type byte.
+struct Expected {
+    db: u32,
+    key: Vec<u8>,
+    value: crate::rdb_probe::DumpValue,
+    expire: Option<i64>,
+    type_byte: u8,
+}
+
+/// The RDB type byte for a hash pre-image: `HASH_2` (22) if any field is
+/// volatile at attach, else `HASH` (4).
+fn hash_type_byte(map: &std::collections::BTreeMap<Vec<u8>, (Vec<u8>, Option<i64>)>) -> u8 {
+    if map.values().any(|(_, expiry)| expiry.is_some()) {
+        crate::hash::RDB_TYPE_HASH_2
+    } else {
+        crate::hash::RDB_TYPE_HASH
+    }
+}
+
 /// M2: the exactly-once check. Parse the whole dump sequentially (not
 /// `find_*`, which returns the first match), then require exactly one value
-/// record per pre-image key, no record for any other key, and equal decoded
-/// content.
-fn assert_dump_preimage(dump: &[u8], expected: &[(u32, Vec<u8>, crate::rdb_probe::DumpValue)]) {
+/// record per pre-image key, no record for any other key, equal decoded
+/// content, and the same frozen key TTL and RDB type byte.
+fn assert_dump_preimage(dump: &[u8], expected: &[Expected]) {
     let (by_key, _) = crate::rdb_probe::records_by_key(dump).expect("parse the dump sequentially");
     assert_eq!(
         by_key.len(),
         expected.len(),
         "dump has a record for a (db, key) outside the pre-image"
     );
-    for (db, key, want) in expected {
-        let id = (*db, key.clone());
+    for want in expected {
+        let id = (want.db, want.key.clone());
         let recs = by_key
             .get(&id)
-            .unwrap_or_else(|| panic!("no record for pre-image key {key:?} in db {db}"));
-        assert_eq!(recs.len(), 1, "key {key:?} appears exactly once in db {db}");
-        assert_eq!(recs[0].db, *db, "key {key:?} under db {db}");
+            .unwrap_or_else(|| panic!("no record for pre-image key {:?}", want.key));
         assert_eq!(
-            &recs[0].value, want,
-            "key {key:?} decoded content is the pre-image in db {db}"
+            recs.len(),
+            1,
+            "key {:?} appears exactly once in db {}",
+            want.key,
+            want.db
+        );
+        assert_eq!(recs[0].db, want.db, "key {:?} under db {}", want.key, want.db);
+        assert_eq!(
+            &recs[0].value, &want.value,
+            "key {:?} decoded content is the pre-image in db {}",
+            want.key, want.db
+        );
+        assert_eq!(
+            recs[0].expire, want.expire,
+            "key {:?} key TTL is the pre-image in db {}",
+            want.key, want.db
+        );
+        assert_eq!(
+            recs[0].type_byte, want.type_byte,
+            "key {:?} frozen RDB type byte in db {}",
+            want.key, want.db
         );
     }
 }
@@ -818,10 +855,11 @@ fn attach_across_dbs_in_one_run() {
         d.set(b"str", b"small", None);
     }
     // Capture the pre-images before attach.
-    let mut pre: Vec<(u32, Vec<u8>, crate::rdb_probe::DumpValue)> = Vec::new();
+    let mut pre: Vec<Expected> = Vec::new();
     for &db in &dbs {
         for &prefix in b"hs" {
             let key = [prefix];
+            let expire = store.db(db).expect("db").expire(&key);
             let value = if prefix == b'h' {
                 crate::rdb_probe::DumpValue::Hash(crate::rdb_probe::expected_hash(
                     store.db(db).expect("db"),
@@ -833,31 +871,53 @@ fn attach_across_dbs_in_one_run() {
                     &key,
                 ))
             };
-            pre.push((db, key.to_vec(), value));
+            let type_byte = match &value {
+                crate::rdb_probe::DumpValue::Hash(map) => hash_type_byte(map),
+                _ => crate::set::RDB_TYPE_SET,
+            };
+            pre.push(Expected {
+                db,
+                key: key.to_vec(),
+                value,
+                expire,
+                type_byte,
+            });
         }
     }
     for db in [1u32, 2] {
         let d = store.db(db).expect("db");
-        pre.push((
+        let expire = d.expire(b"lph");
+        pre.push(Expected {
             db,
-            b"lph".to_vec(),
-            crate::rdb_probe::DumpValue::Hash(crate::rdb_probe::expected_hash(d, b"lph")),
-        ));
-        pre.push((
+            key: b"lph".to_vec(),
+            value: crate::rdb_probe::DumpValue::Hash(crate::rdb_probe::expected_hash(d, b"lph")),
+            expire,
+            type_byte: 16,
+        });
+        let expire = d.expire(b"is");
+        pre.push(Expected {
             db,
-            b"is".to_vec(),
-            crate::rdb_probe::DumpValue::Set(crate::rdb_probe::expected_set(d, b"is")),
-        ));
-        pre.push((
+            key: b"is".to_vec(),
+            value: crate::rdb_probe::DumpValue::Set(crate::rdb_probe::expected_set(d, b"is")),
+            expire,
+            type_byte: 11,
+        });
+        let expire = d.expire(b"lps");
+        pre.push(Expected {
             db,
-            b"lps".to_vec(),
-            crate::rdb_probe::DumpValue::Set(crate::rdb_probe::expected_set(d, b"lps")),
-        ));
-        pre.push((
+            key: b"lps".to_vec(),
+            value: crate::rdb_probe::DumpValue::Set(crate::rdb_probe::expected_set(d, b"lps")),
+            expire,
+            type_byte: 20,
+        });
+        let expire = d.expire(b"str");
+        pre.push(Expected {
             db,
-            b"str".to_vec(),
-            crate::rdb_probe::DumpValue::String(b"small".to_vec()),
-        ));
+            key: b"str".to_vec(),
+            value: crate::rdb_probe::DumpValue::String(b"small".to_vec()),
+            expire,
+            type_byte: 0,
+        });
     }
     let mut counts = [(0usize, 0usize); 16];
     for &db in &dbs {
@@ -1116,16 +1176,20 @@ fn marked_to_bio_hash_and_set() {
     assert_dump_preimage(
         &dump,
         &[
-            (
-                0,
-                b"h".to_vec(),
-                crate::rdb_probe::DumpValue::Hash(expected_hash),
-            ),
-            (
-                0,
-                b"s".to_vec(),
-                crate::rdb_probe::DumpValue::Set(expected_set),
-            ),
+            Expected {
+                db: 0,
+                key: b"h".to_vec(),
+                value: crate::rdb_probe::DumpValue::Hash(expected_hash),
+                expire: None,
+                type_byte: 4,
+            },
+            Expected {
+                db: 0,
+                key: b"s".to_vec(),
+                value: crate::rdb_probe::DumpValue::Set(expected_set),
+                expire: None,
+                type_byte: 2,
+            },
         ],
     );
     assert!(
@@ -1153,6 +1217,9 @@ fn run_g7(name: &str, pre: impl FnOnce(&mut Db), op: impl FnOnce(&mut KvStore)) 
     pre(store.db(0).expect("db"));
     let expected_hash = crate::rdb_probe::expected_hash(store.db(0).expect("db"), b"h");
     let expected_set = crate::rdb_probe::expected_set(store.db(0).expect("db"), b"s");
+    let hash_type = hash_type_byte(&expected_hash);
+    let expire_h = store.db(0).expect("db").expire(b"h");
+    let expire_s = store.db(0).expect("db").expire(b"s");
     let baseline = category_bytes(Category::SnapshotBuffer);
     let (sink, handle) =
         writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(2), None).expect("rdb writer");
@@ -1175,16 +1242,20 @@ fn run_g7(name: &str, pre: impl FnOnce(&mut Db), op: impl FnOnce(&mut KvStore)) 
     assert_dump_preimage(
         &dump,
         &[
-            (
-                0,
-                b"h".to_vec(),
-                crate::rdb_probe::DumpValue::Hash(expected_hash),
-            ),
-            (
-                0,
-                b"s".to_vec(),
-                crate::rdb_probe::DumpValue::Set(expected_set),
-            ),
+            Expected {
+                db: 0,
+                key: b"h".to_vec(),
+                value: crate::rdb_probe::DumpValue::Hash(expected_hash),
+                expire: expire_h,
+                type_byte: hash_type,
+            },
+            Expected {
+                db: 0,
+                key: b"s".to_vec(),
+                value: crate::rdb_probe::DumpValue::Set(expected_set),
+                expire: expire_s,
+                type_byte: 2,
+            },
         ],
     );
     assert_eq!(run.bytes(), 0, "charges balance");
@@ -1552,9 +1623,18 @@ mod exactly_once {
             let path = artifact("exactly-once");
             let mut store = KvStore::new();
             build(&mut store);
+            // Pin M2: a key TTL present BEFORE attach must survive into the
+            // dump even though the ops below may PERSIST the live key.
+            assert!(store
+                .db(0)
+                .expect("db")
+                .set_expire(b"h0", Some(4_000_000_000_000)));
             let pre_hash0 = crate::rdb_probe::expected_hash(store.db(0).expect("db"), b"h0");
             let pre_hash1 = crate::rdb_probe::expected_hash(store.db(0).expect("db"), b"h1");
             let pre_set = crate::rdb_probe::expected_set(store.db(0).expect("db"), b"s0");
+            let pre_expire0 = store.db(0).expect("db").expire(b"h0");
+            let pre_expire1 = store.db(0).expect("db").expire(b"h1");
+            let pre_expire_set = store.db(0).expect("db").expire(b"s0");
             let mut model = model_of(store.db(0).expect("db"));
 
             let (sink, handle) =
@@ -1582,21 +1662,27 @@ mod exactly_once {
             assert_dump_preimage(
                 &dump,
                 &[
-                    (
-                        0,
-                        b"h0".to_vec(),
-                        crate::rdb_probe::DumpValue::Hash(pre_hash0),
-                    ),
-                    (
-                        0,
-                        b"h1".to_vec(),
-                        crate::rdb_probe::DumpValue::Hash(pre_hash1),
-                    ),
-                    (
-                        0,
-                        b"s0".to_vec(),
-                        crate::rdb_probe::DumpValue::Set(pre_set),
-                    ),
+                    Expected {
+                        db: 0,
+                        key: b"h0".to_vec(),
+                        value: crate::rdb_probe::DumpValue::Hash(pre_hash0),
+                        expire: pre_expire0,
+                        type_byte: 4,
+                    },
+                    Expected {
+                        db: 0,
+                        key: b"h1".to_vec(),
+                        value: crate::rdb_probe::DumpValue::Hash(pre_hash1),
+                        expire: pre_expire1,
+                        type_byte: 4,
+                    },
+                    Expected {
+                        db: 0,
+                        key: b"s0".to_vec(),
+                        value: crate::rdb_probe::DumpValue::Set(pre_set),
+                        expire: pre_expire_set,
+                        type_byte: 2,
+                    },
                 ],
             );
             assert_eq!(run.bytes(), 0, "charges balances");
