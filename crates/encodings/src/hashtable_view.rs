@@ -74,8 +74,38 @@ impl Run {
     }
 
     /// Unwritten clone bytes: `bytes - pin` (A6, §2.5 back-pressure).
+    ///
+    /// The two counters are read separately with `Relaxed` ordering, so this
+    /// can observe a transient where one has moved and the other has not. It
+    /// is benign: the result only feeds back-pressure and the subtraction
+    /// saturates, so it can never underflow or affect correctness.
     pub fn unwritten(&self) -> usize {
         self.bytes().saturating_sub(self.pin())
+    }
+}
+
+/// The run-wide counters of one clone run, cloned out of a [`CloneInbox`].
+///
+/// A writer sink that needs the run's unwritten total keeps these instead of
+/// an `Arc<CloneInbox>`: holding an inbox across a writer failure would pin
+/// the items queued after the writer stopped, stranding their charges until
+/// the sink dropped. The counters are the only part the sink needs.
+#[derive(Clone)]
+pub struct RunCounters {
+    bytes: Arc<AtomicUsize>,
+    pin: Option<Arc<AtomicUsize>>,
+}
+
+impl RunCounters {
+    /// Run-wide **unwritten** clone bytes (`bytes - pin`, A6). As
+    /// [`Run::unwritten`], it reads two `Relaxed` counters non-atomically;
+    /// the result is saturating and only drives back-pressure.
+    pub fn unwritten(&self) -> usize {
+        let pin = self
+            .pin
+            .as_ref()
+            .map_or(0, |p| p.load(Ordering::Relaxed));
+        self.bytes.load(Ordering::Relaxed).saturating_sub(pin)
     }
 }
 
@@ -737,6 +767,16 @@ impl CloneInbox {
         self.clone_bytes.load(Ordering::Relaxed)
     }
 
+    /// The run-wide counters a sink may clone instead of holding this inbox
+    /// (2a-ii M1). The counters outlive the inbox; the inbox itself must not
+    /// be pinned by a writer sink.
+    pub fn run_counters(&self) -> RunCounters {
+        RunCounters {
+            bytes: Arc::clone(&self.clone_bytes),
+            pin: self.pin_bytes.as_ref().map(Arc::clone),
+        }
+    }
+
     /// Run-wide **unwritten** clone bytes (`bytes - pin`, A6): the back-pressure
     /// amount. A pin is pre-existing memory that waiting cannot reduce, so it is
     /// excluded (the legacy `attach` path has no pin counter and is fully
@@ -1191,6 +1231,30 @@ pub fn debug_open_inboxes() -> Vec<usize> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Test observability (2a-ii M4): of `run`'s open clones on this thread,
+/// return `(started, open)` where `started` counts clones that have begun
+/// copying (their cursor moved past the first slot or an item is queued).
+/// The keyspace proptest uses it to prove an op ran against a clone that was
+/// open AND part-way through its copy, so the test cannot silently degenerate
+/// to whole-clone pumps again. Read-only and teardown-safe.
+#[doc(hidden)]
+pub fn debug_run_copy_started(run: RunId) -> (usize, usize) {
+    VIEWS
+        .try_with(|r| {
+            let reg = r.borrow();
+            let mut started = 0;
+            let mut open = 0;
+            for st in reg.by_table.values().filter(|st| st.run == run) {
+                open += 1;
+                if st.cursor != (0, 0) || st.inbox.queued() > 0 {
+                    started += 1;
+                }
+            }
+            (started, open)
+        })
+        .unwrap_or((0, 0))
 }
 
 // ---------------------------------------------------------------------------------------

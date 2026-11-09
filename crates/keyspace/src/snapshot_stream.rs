@@ -393,8 +393,10 @@ struct Shared {
     /// head from a genuinely out-of-order one.
     #[cfg(any(test, feature = "test-hooks"))]
     head_inbox: AtomicUsize,
+    /// Weak on purpose: this test-only map must not keep an inbox (and the
+    /// items queued after a writer failure) alive past `abort_run`.
     #[cfg(any(test, feature = "test-hooks"))]
-    clone_inboxes: Mutex<std::collections::HashMap<usize, Arc<view::CloneInbox>>>,
+    clone_inboxes: Mutex<std::collections::HashMap<usize, std::sync::Weak<view::CloneInbox>>>,
     hard_cap: usize,
     /// Bytes of queued chunks that count toward `hard_cap`: those no larger than the cap. The
     /// cap bounds how much *accumulates*; a single record bigger than the cap is already fully
@@ -851,10 +853,12 @@ pub struct StreamSink {
     limit: usize,
     completed: bool,
     format: StreamFormat,
-    /// One inbox of the attached clone run, kept so `backpressured` can read the
-    /// run's **unwritten** total (`bytes - pin`, A6). `None` until
-    /// `record_clones` runs; all clones of a run share the same counters.
-    clone_probe: Option<Arc<view::CloneInbox>>,
+    /// One run's counters, kept so `backpressured` can read the **unwritten**
+    /// total (`bytes - pin`, A6). `None` until `record_clones` runs; all clones
+    /// of a run share the same counters. Deliberately NOT an inbox: holding an
+    /// inbox here would pin items queued after a writer failure until the sink
+    /// dropped (2a-ii M1).
+    clone_probe: Option<view::RunCounters>,
 }
 impl StreamSink {
     /// Clones the over-cap wait/abort handle, so a caller can park or abort without
@@ -870,7 +874,7 @@ impl StreamSink {
     fn clone_unwritten(&self) -> usize {
         self.clone_probe
             .as_ref()
-            .map_or(0, |inbox| inbox.run_unwritten())
+            .map_or(0, view::RunCounters::unwritten)
     }
     fn flush_pending(&mut self) -> bool {
         if self.pending.is_empty() {
@@ -1164,7 +1168,7 @@ impl SnapshotSink for StreamSink {
         // Back-pressure reads the run's unwritten total from any one inbox of
         // the run (all clones share the run counters). Keep the first.
         if self.clone_probe.is_none() {
-            self.clone_probe = batch.first().map(|r| Arc::clone(&r.inbox));
+            self.clone_probe = batch.first().map(|r| r.inbox.run_counters());
         }
         #[cfg(any(test, feature = "test-hooks"))]
         let batch_ptrs: Vec<usize> = batch
@@ -1178,7 +1182,7 @@ impl SnapshotSink for StreamSink {
                 .clone_inboxes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(Arc::as_ptr(&rec.inbox) as usize, Arc::clone(&rec.inbox));
+                .insert(Arc::as_ptr(&rec.inbox) as usize, Arc::downgrade(&rec.inbox));
             if self.completed || self.failed() || self.shared.is_aborted() {
                 // Give the unprocessed rest back so the caller can abort the run.
                 let mut rest = vec![rec];
@@ -2472,8 +2476,10 @@ fn debug_check_clone_head(shared: &Shared, inbox: &view::CloneInbox, parked: boo
         .clone_inboxes
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // The map is weak, so an inbox that already dropped is stale too.
     let stale = map
         .get(&expected)
+        .and_then(std::sync::Weak::upgrade)
         .is_none_or(|a| a.is_sealed() || a.is_aborted());
     drop(map);
     debug_assert!(
@@ -2524,7 +2530,13 @@ fn write_clone(
     rdb_length(&mut header, key.len());
     header.extend_from_slice(key);
     rdb_length(&mut header, head.len);
-    out.put(shared, &header)?;
+    // A writer error here must not strand the items already queued: hand them
+    // to their owner (bio in production) so their charges discharge even while
+    // the sink and the executor still hold the inbox (2a-ii M1).
+    if let Err(e) = out.put(shared, &header) {
+        discard_clone(out, shared, inbox, view::Pop::Empty);
+        return Err(e);
+    }
 
     let mut decoded = 0usize;
     loop {
@@ -2993,6 +3005,28 @@ mod clone_writer_tests {
         Instant::now() + Duration::from_secs(secs)
     }
 
+    /// Attach the already-built hash `h` to a fresh `Run`.
+    fn attach_existing_hash(store: &mut KvStore) -> (view::Run, Arc<view::CloneInbox>) {
+        let run = view::new_run();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        store.db(0).expect("db").start_snapshot_run(
+            Box::new(CaptureSink {
+                batches: Arc::clone(&batches),
+            }),
+            crate::DEFAULT_CLONE_MAX_BYTES,
+            &run,
+        );
+        let inbox = {
+            let mut batches = batches.lock().unwrap();
+            let inbox = batches[0][0].inbox.clone();
+            // The capture sink lives in the Db snapshot; drop its copy so it is
+            // not an extra inbox owner in charge/abort tests.
+            batches.clear();
+            inbox
+        };
+        (run, inbox)
+    }
+
     /// Build a hashtable hash (fields are 20 KiB so the table crosses 64 KiB and
     /// is indexed) and attach it to a fresh `Run`.
     fn attach_hash(
@@ -3006,17 +3040,7 @@ mod clone_writer_tests {
                 h.set(f, v, -1, false);
             }
         }
-        let run = view::new_run();
-        let batches = Arc::new(Mutex::new(Vec::new()));
-        store.db(0).expect("db").start_snapshot_run(
-            Box::new(CaptureSink {
-                batches: Arc::clone(&batches),
-            }),
-            crate::DEFAULT_CLONE_MAX_BYTES,
-            &run,
-        );
-        let inbox = batches.lock().unwrap()[0][0].inbox.clone();
-        (run, inbox)
+        attach_existing_hash(store)
     }
 
     const FIELD: usize = 20 * 1024;
@@ -3149,6 +3173,137 @@ mod clone_writer_tests {
         assert_eq!(run.bytes(), 0, "discarded items discharged");
     }
 
+    /// A sink that fails every `put` (the header) and hands discarded items to
+    /// bio exactly as the production `Out` does.
+    struct HeaderFailSink {
+        discarded: usize,
+    }
+    impl ItemSink for HeaderFailSink {
+        fn put(&mut self, _shared: &Shared, _bytes: &[u8]) -> io::Result<()> {
+            Err(io::Error::other("injected header failure"))
+        }
+        fn discard(&mut self, items: Vec<view::Item>) {
+            self.discarded += items.len();
+            crate::lazyfree::submit_clone_items(items);
+        }
+    }
+
+    /// M1: a writer failure must not strand clone charges behind a live sink.
+    /// The header `put` fails, so the failure path hands the queued items to
+    /// bio; the writer then stops while the clone stays open. Items queued by
+    /// later pumps are freed when `abort_run` drops the registry, even though
+    /// the `StreamSink` is STILL ALIVE. Guard: the sink keeps the run's
+    /// counters, not an `Arc<CloneInbox>`; with the old probe the later items
+    /// stay charged until the sink drops.
+    #[test]
+    fn writer_failure_does_not_strand_clone_charges() {
+        let _serial = crate::lazyfree::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bio = crate::lazyfree::BioGuard::new();
+        crate::lazyfree::ensure_started();
+        let mut store = KvStore::new();
+        // Many fields keep the clone open across the pumps below (a 4-field
+        // table can seal in one pump).
+        let fields: Vec<(Vec<u8>, Vec<u8>)> = (0..40)
+            .map(|i| (format!("f{i}").into_bytes(), vec![b'a'; FIELD]))
+            .collect();
+        {
+            let db = store.db(0).expect("db");
+            let mut h = db.hash_create(b"h");
+            for (f, v) in &fields {
+                h.set(f, v, -1, false);
+            }
+        }
+        let (run, inbox) = attach_existing_hash(&mut store);
+        let shared = super::streamed_head_tests::test_shared(false);
+        let mut counts = [(0usize, 0usize); 16];
+        counts[0] = (1, 0);
+        let mut sink = StreamSink {
+            shared: Arc::clone(&shared),
+            pending: Vec::new(),
+            pending_records: 0,
+            db: None,
+            limit: 8 << 20,
+            completed: false,
+            format: StreamFormat::Rdb {
+                counts: Arc::new(counts),
+            },
+            clone_probe: None,
+        };
+        sink.record_clones(vec![CloneRecord {
+            db: 0,
+            key: b"h".to_vec().into_boxed_slice(),
+            expire: None,
+            inbox: Arc::clone(&inbox),
+        }])
+        .map_err(|_| "the clone is recorded")
+        .expect("the clone is recorded");
+        // One copy step queues items but leaves the clone open.
+        let end = deadline();
+        while inbox.queued() == 0 {
+            assert!(Instant::now() < end, "the pump never queued an item");
+            assert_eq!(view::run_open(run.id()), 1, "the clone stays open");
+            store.snapshot_pump(Instant::now());
+        }
+        assert_eq!(view::run_open(run.id()), 1, "the clone is still open");
+        // The writer took every queued chunk (the SELECTDB buffer and the
+        // clone placeholder) and its header write now fails. Release the
+        // chunk accounting as the writer does.
+        let mut popped_clone = false;
+        loop {
+            let chunk = shared.lock_queue().chunks.pop_front();
+            let Some(chunk) = chunk else { break };
+            let len = chunk.bytes();
+            if matches!(chunk, Chunk::Clone { .. }) {
+                popped_clone = true;
+            }
+            shared.release(len);
+            drop(chunk);
+        }
+        assert!(popped_clone, "the clone placeholder was queued");
+        let jobs0 = crate::lazyfree::clone_item_jobs_done();
+        let mut fail = HeaderFailSink { discarded: 0 };
+        let err =
+            write_clone(&mut fail, &shared, 0, b"h", None, &inbox).expect_err("header fails");
+        assert!(
+            err.to_string().contains("injected header failure"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            fail.discarded > 0,
+            "the header error path discarded the queued items"
+        );
+        assert_eq!(inbox.queued(), 0, "the failure path drained the inbox");
+        let end = deadline();
+        while crate::lazyfree::clone_item_jobs_done() == jobs0 {
+            assert!(Instant::now() < end, "bio never ran the discarded items");
+            std::thread::yield_now();
+        }
+        // The writer is dead; a later pump still queues into the open clone.
+        shared.fail("injected writer failure");
+        while inbox.queued() == 0 {
+            assert!(Instant::now() < end, "the pump never queued a late item");
+            store.snapshot_pump(Instant::now());
+        }
+        // Drop the test's own Arc so only the registry (and, on the old code,
+        // the sink's probe) can own the inbox.
+        drop(inbox);
+        view::abort_run(run.id());
+        while run.bytes() != 0 {
+            assert!(
+                Instant::now() < end,
+                "a charge is stranded while the sink is still alive"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(run.bytes(), 0, "no charge is stranded behind the live sink");
+        assert_eq!(view::open_count(), 0, "the abort closed the clone");
+        // The sink is STILL ALIVE here; only now may it drop.
+        drop(sink);
+        finish(&mut store);
+    }
+
     /// A compressible 2 MiB field is written raw (length prefix + bytes), never
     /// through the LZF scratch (`§2.6`). Guard: the `> 1 MiB` raw path; routing
     /// it through `rdb_raw_string_dump` LZF-compresses it and the raw tail is
@@ -3188,7 +3343,19 @@ mod clone_writer_tests {
     #[test]
     fn miri_two_thread_clone_writer_drains_while_executor_pumps() {
         let mut store = KvStore::new();
-        let (run, inbox) = attach_hash(&mut store, &fields4());
+        // Many fields keep the clone open across the pumps below (a 4-field
+        // table can seal in one pump).
+        let fields: Vec<(Vec<u8>, Vec<u8>)> = (0..40)
+            .map(|i| (format!("f{i}").into_bytes(), vec![b'a'; FIELD]))
+            .collect();
+        {
+            let db = store.db(0).expect("db");
+            let mut h = db.hash_create(b"h");
+            for (f, v) in &fields {
+                h.set(f, v, -1, false);
+            }
+        }
+        let (run, inbox) = attach_existing_hash(&mut store);
         let shared = super::streamed_head_tests::test_shared(false);
         let writer = spawn_writer(Arc::clone(&inbox), Arc::clone(&shared));
         let end = deadline();
@@ -3212,7 +3379,19 @@ mod clone_writer_tests {
     #[test]
     fn miri_two_thread_clone_abort_mid_item() {
         let mut store = KvStore::new();
-        let (run, inbox) = attach_hash(&mut store, &fields4());
+        // Many fields keep the clone open across the pumps below (a 4-field
+        // table can seal in one pump).
+        let fields: Vec<(Vec<u8>, Vec<u8>)> = (0..40)
+            .map(|i| (format!("f{i}").into_bytes(), vec![b'a'; FIELD]))
+            .collect();
+        {
+            let db = store.db(0).expect("db");
+            let mut h = db.hash_create(b"h");
+            for (f, v) in &fields {
+                h.set(f, v, -1, false);
+            }
+        }
+        let (run, inbox) = attach_existing_hash(&mut store);
         let shared = super::streamed_head_tests::test_shared(false);
         let writer = spawn_writer(Arc::clone(&inbox), Arc::clone(&shared));
         // Abort while the writer is inside `write_clone` (parked or draining).
@@ -3391,7 +3570,7 @@ mod clone_writer_tests {
         {
             let mut map = shared.clone_inboxes.lock().unwrap();
             for (_, inbox) in &inboxes {
-                map.insert(Arc::as_ptr(inbox) as usize, Arc::clone(inbox));
+                map.insert(Arc::as_ptr(inbox) as usize, Arc::downgrade(inbox));
             }
         }
         // The recorded head is inbox 0 and is still open; the writer starts on
@@ -3515,7 +3694,19 @@ mod clone_writer_tests {
         let _bio = crate::lazyfree::BioGuard::new();
         crate::lazyfree::ensure_started();
         let mut store = KvStore::new();
-        let (run, inbox) = attach_hash(&mut store, &fields4());
+        // Many fields keep the clone open across the pumps below (a 4-field
+        // table can seal in one pump).
+        let fields: Vec<(Vec<u8>, Vec<u8>)> = (0..40)
+            .map(|i| (format!("f{i}").into_bytes(), vec![b'a'; FIELD]))
+            .collect();
+        {
+            let db = store.db(0).expect("db");
+            let mut h = db.hash_create(b"h");
+            for (f, v) in &fields {
+                h.set(f, v, -1, false);
+            }
+        }
+        let (run, inbox) = attach_existing_hash(&mut store);
         let shared = super::streamed_head_tests::test_shared(false);
         let writer = spawn_writer(Arc::clone(&inbox), Arc::clone(&shared));
         // Adopt the attached table on the executor.
