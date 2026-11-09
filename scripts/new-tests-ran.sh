@@ -292,10 +292,12 @@ tests=(
   marked_to_bio_hash_and_set
   clone_matches_rdb_dump_for_hash2_and_set
   proptest_clone_exactly_once
-  miri_two_thread_writer_drains_while_executor_pumps
+  miri_two_thread_clone_writer_drains_while_executor_pumps
   miri_two_thread_clone_abort_mid_item
-  miri_two_thread_take_items_races_abort
-  miri_two_thread_pin_handoff
+  miri_two_thread_clone_take_items_races_abort
+  miri_two_thread_clone_pin_handoff
+  attach_across_dbs_in_one_run
+  attach_with_another_runs_clone_open_panics
 )
 rc=0
 : > "$out"
