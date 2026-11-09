@@ -3142,6 +3142,13 @@ mod clone_writer_tests {
         } else {
             30
         })));
+        // `drain` only waits for key frees; the view jobs (`Job::Entries` /
+        // `ValueTable`) hold the pin charge. Wait (bounded) for them to run.
+        let end = deadline();
+        while run.bytes() != 0 || run.pin() != 0 {
+            assert!(Instant::now() < end, "bio view jobs never drained");
+            std::thread::yield_now();
+        }
         assert_eq!(run.bytes(), 0, "bytes balance after the bio drain");
         assert_eq!(run.pin(), 0, "the pin balances after the bio drain");
         assert_eq!(view::open_count(), 0);

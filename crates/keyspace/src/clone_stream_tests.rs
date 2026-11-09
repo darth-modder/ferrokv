@@ -23,6 +23,22 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(secs)
 }
 
+/// Wait (bounded by `deadline()`) until every clone charge has discharged.
+/// `lazyfree::drain` only waits for key frees (`PENDING`); the view jobs
+/// (`Job::Entries`/`ValueTable`/`CloneItems`) do not move `PENDING`, so a
+/// parallel test can observe the charges briefly after `drain` returns.
+fn wait_charges_zero(run: &view::Run) {
+    let end = deadline();
+    while run.bytes() != 0 {
+        assert!(Instant::now() < end, "run charges never drained");
+        std::thread::yield_now();
+    }
+    while run.pin() != 0 {
+        assert!(Instant::now() < end, "run pin never drained");
+        std::thread::yield_now();
+    }
+}
+
 fn artifact(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../artifacts/adr-0010/c/step2a-ii/scratch/test-files");
@@ -432,6 +448,7 @@ fn pin_does_not_backpressure() {
     }
     handle.wait().expect("dump commits");
     assert!(lazyfree::drain(Duration::from_secs(60)));
+    wait_charges_zero(&run);
     assert_eq!(run.bytes(), 0);
     assert_eq!(run.pin(), 0);
     std::fs::remove_file(&path).expect("remove dump");
@@ -483,6 +500,7 @@ fn abort_leaves_charge() {
     } else {
         30
     })));
+    wait_charges_zero(&run);
     assert_eq!(run.bytes(), 0, "discarded items discharged on bio");
     assert_eq!(
         category_bytes(Category::SnapshotBuffer),
@@ -539,6 +557,7 @@ fn abort_with_parked_writer() {
     } else {
         30
     })));
+    wait_charges_zero(&run);
     assert_eq!(run.bytes(), 0);
     assert_eq!(view::open_count(), 0);
     let _ = std::fs::remove_file(&path);
@@ -711,6 +730,7 @@ fn marked_to_bio_hash_and_set() {
     } else {
         60
     })));
+    wait_charges_zero(&run);
     let dump = std::fs::read(&path).expect("dump");
     let got_hash = crate::rdb_probe::find_hash(&dump, b"h").expect("hash record in dump");
     assert_eq!(got_hash.map, expected_hash, "the hash pre-image map");
@@ -757,6 +777,7 @@ fn run_g7(name: &str, pre: impl FnOnce(&mut Db), op: impl FnOnce(&mut KvStore)) 
     } else {
         60
     })));
+    wait_charges_zero(&run);
     let dump = std::fs::read(&path).expect("dump");
     let got_hash = crate::rdb_probe::find_hash(&dump, b"h")
         .unwrap_or_else(|| panic!("{name}: no hash record"));
@@ -1157,6 +1178,7 @@ mod exactly_once {
             drive_to_finish(&mut store, &run);
             handle.wait().expect("dump commits");
             assert!(lazyfree::drain(Duration::from_secs(60)));
+            wait_charges_zero(&run);
             let dump = std::fs::read(&path).expect("dump");
             assert_eq!(
                 crate::rdb_probe::find_hash(&dump, b"h0").expect("h0").map,

@@ -281,6 +281,21 @@ tests=(
   hash_seed_getter_returns_a_copy
   create_with_empty_value_is_in_bounds
   value_sds_alloc_records_usable_size
+  # ADR-0010 (c) 2a-ii: clone attach/write protocol, C1 sites, G7, exactly-once
+  abort_with_parked_writer
+  abort_leaves_charge
+  abort_after_seal_discards_queued
+  attach_guard_on_sink_refusal
+  attach_skips_stale_index_keys
+  kss_sink_never_attaches
+  pin_does_not_backpressure
+  marked_to_bio_hash_and_set
+  clone_matches_rdb_dump_for_hash2_and_set
+  proptest_clone_exactly_once
+  miri_two_thread_writer_drains_while_executor_pumps
+  miri_two_thread_clone_abort_mid_item
+  miri_two_thread_take_items_races_abort
+  miri_two_thread_pin_handoff
 )
 rc=0
 : > "$out"
