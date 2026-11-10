@@ -46,9 +46,18 @@ DESTRUCTIVE = re.compile(
     r"|\.swap_dbs\s*\("
     r"|\b(?:Db|KvStore)::(?:flush|flush_async|swap_dbs)\b"
     r"|\b(?:flush_async|swap_dbs)\s*\("
+    # L2: replacing a Db (or the store) in place is just as destructive as a
+    # flush for a running clone: the snapshot follows the Db struct.
+    r"|\*\s*[^;{}\n=]*?(?:\bdb[A-Za-z0-9_]*\b|\bDb\b|\bstore\b|\bdbs\b|\bKvStore\b)[^;{}\n=]*?=[^=]"
+    r"|\b(?:std\s*::\s*)?mem\s*::\s*swap\s*\(\s*&?\s*mut\s+[^,)]*(?:db|store|Db|KvStore)"
+    r"|\bdbs\s*\.\s*swap\s*\("
 )
 KILL = re.compile(r"\bkill_snapshot_for\s*\(")
 FN = re.compile(r"\bfn\s+([A-Za-z0-9_]+)")
+# L2: a closure body is conditional. A braced body is covered by the block
+# stack; a brace-less body (`rare.then(|| kill)`, `let f = || kill;`) is one
+# expression, so compute its span and treat kills inside it as conditional.
+CLOSURE = re.compile(r"(?:\bmove\s+)?(?:\|\||\|[A-Za-z0-9_&:,<>' ]+\|)\s*")
 
 
 def strip(src: str) -> str:
@@ -114,9 +123,50 @@ def strip(src: str) -> str:
     return "".join(out)
 
 
+def closure_ranges(text: str):
+    """Spans [start, end) of brace-less closure bodies in `text`.
+
+    A braced body is already conditional through the block stack; a brace-less
+    body is a single expression, so we span it up to the next `;`/`,` at the
+    body's own nesting depth (or an unmatched closer).
+    """
+    ranges = []
+    for m in CLOSURE.finditer(text):
+        # Reject a bitwise `a | b | c`: the match must start at an expression
+        # position, not directly after an identifier.
+        before = text[: m.start()].rstrip()
+        if before and (before[-1].isalnum() or before[-1] == "_"):
+            continue
+        body = m.end()
+        if body < len(text) and text[body] == "{":
+            continue
+        depth = 0
+        i = body
+        while i < len(text):
+            c = text[i]
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and c in ";,":
+                break
+            i += 1
+        ranges.append((m.start(), i))
+    return ranges
+
+
 def analyze(src: str):
     """Return [(line, fn, text)] for destructive calls with no dominating kill."""
-    lines = strip(src).split("\n")
+    text = strip(src)
+    lines = text.split("\n")
+    starts = []
+    offset = 0
+    for line in lines:
+        starts.append(offset)
+        offset += len(line) + 1
+    closures = closure_ranges(text)
     stack = []
     next_id = 0
     fn = "<module>"
@@ -145,7 +195,13 @@ def analyze(src: str):
             mk = KILL.match(line, i)
             if mk:
                 seq += 1
-                kills.append((seq, tuple(stack), fn))
+                absolute = starts[ln - 1] + i
+                conditional = any(a <= absolute < b for (a, b) in closures)
+                if not conditional:
+                    kills.append((seq, tuple(stack), fn))
+                else:
+                    # A conditional kill never dominates a later call.
+                    kills.append((seq, tuple(stack) + (-1,), fn))
                 i = mk.end()
                 continue
             md = DESTRUCTIVE.match(line, i)
@@ -245,6 +301,56 @@ def selftest():
         (
             "fn f() { self.kill_snapshot_for(\"x\", None); "
             "if rare { self.store.db(0).unwrap().flush(); } }",
+            False,
+        ),
+        # L2 review bypass shapes: a kill inside a brace-less closure is
+        # conditional (it may never run), so it cannot dominate a later flush.
+        (
+            "fn f() { let _ = rare.then(|| self.kill_snapshot_for(\"x\", None)); "
+            "self.store.db(0).unwrap().flush(); }",
+            True,
+        ),
+        (
+            "fn f() { let _g = move || self.kill_snapshot_for(\"x\", None); "
+            "self.store.db(0).unwrap().flush(); }",
+            True,
+        ),
+        (
+            # ...but a braced closure body already cannot dominate (block stack).
+            "fn f() { let _g = || { self.kill_snapshot_for(\"x\", None); }; "
+            "self.store.db(0).unwrap().flush(); }",
+            True,
+        ),
+        # L2: Db replacement and mem::swap of a Db/store need a kill too.
+        (
+            "fn f() { *self.store.db(0).unwrap() = Db::new(); }",
+            True,
+        ),
+        (
+            "fn f() { if a { self.kill_snapshot_for(\"x\", None); } "
+            "*self.store.db(0).unwrap() = Db::new(); }",
+            True,
+        ),
+        (
+            "fn f() { std::mem::swap(&mut self.store, &mut other); }",
+            True,
+        ),
+        (
+            "fn f() { mem::swap(&mut self.store.db(0).unwrap(), &mut db); }",
+            True,
+        ),
+        (
+            "fn f() { self.dbs.swap(0, 1); }",
+            True,
+        ),
+        (
+            "fn f() { self.kill_snapshot_for(\"x\", None); "
+            "*self.store.db(0).unwrap() = Db::new(); }",
+            False,
+        ),
+        (
+            "fn f() { self.kill_snapshot_for(\"x\", None); "
+            "std::mem::swap(&mut self.store, &mut other); }",
             False,
         ),
     ]
