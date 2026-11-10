@@ -1856,6 +1856,16 @@ mod clone_server_tests {
             keyspace::lazyfree::is_shut_down(),
             "the bio worker was shut down after the abort"
         );
+        // Poll the job counter itself: the run's charge drain and the bio job
+        // count have no happens-before edge (M2; the counter is Relaxed).
+        let end = Instant::now() + Duration::from_secs(60);
+        while keyspace::lazyfree::clone_item_jobs_done() <= jobs0 {
+            assert!(
+                Instant::now() < end,
+                "the queued items never reached a bio CloneItems job"
+            );
+            std::thread::yield_now();
+        }
         assert!(
             keyspace::lazyfree::clone_item_jobs_done() > jobs0,
             "the queued items went to a bio CloneItems job before shutdown"

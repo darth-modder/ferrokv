@@ -3439,6 +3439,17 @@ mod clone_writer_tests {
             );
             std::thread::yield_now();
         }
+        // Miri-robust: `run.bytes()` reaching 0 and the bio job count have no
+        // happens-before edge (the job counter is Relaxed and the charge is
+        // released after it). Poll the counter itself instead of asserting it
+        // in the same instant (Opus 2a-iii M2; Miri TB/SB failed here).
+        while crate::lazyfree::clone_item_jobs_done() == jobs0 {
+            assert!(
+                Instant::now() < end,
+                "the queued items never reached a bio CloneItems job"
+            );
+            std::thread::yield_now();
+        }
         assert_eq!(
             crate::lazyfree::clone_item_jobs_done(),
             jobs0 + 1,
