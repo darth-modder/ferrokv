@@ -3843,7 +3843,16 @@ impl Server {
             // I14 SAFETY: `debug` holds `&mut Server`, not a `Db` or a write
             // handle; `snapshot_pump_wait` takes `&mut self.store`, so no
             // keyspace write handle can be live.
-            let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+            // L6: a huge DEBUG SLEEP must not panic. `Duration` itself
+            // overflows above ~1.8e19 s, and `Instant::now() + Duration`
+            // panics for 9.2e18 < s < 1.8e19; both become an immediate OK
+            // (an unrepresentable sleep is not a meaningful command).
+            let Ok(sleep) = Duration::try_from_secs_f64(seconds) else {
+                return simple(b"OK");
+            };
+            let Some(deadline) = Instant::now().checked_add(sleep) else {
+                return simple(b"OK");
+            };
             loop {
                 if keyspace::open_count() > 0 {
                     self.store.snapshot_pump_wait();
@@ -7005,5 +7014,33 @@ mod lua_1a_tests {
         // EXEC, and the next top-level command sets the globals afresh.
         assert_eq!(run(&mut server, 7, &[b"SET", b"k", b"v"]), simple(b"OK"));
         assert_eq!(server.propagation_db, 1);
+    }
+}
+
+#[cfg(test)]
+mod debug_sleep_overflow_tests {
+    use super::*;
+
+    /// L6: a huge DEBUG SLEEP must not panic in `Instant::now() + Duration`
+    /// (the 9.2e18 < s < 1.8e19 window) or in `Duration::from_secs_f64`
+    /// (above ~1.8e19). An unrepresentable sleep returns OK immediately.
+    #[test]
+    fn debug_sleep_with_an_unrepresentable_duration_returns_ok_instead_of_panicking() {
+        let mut server = Server::new();
+        for text in ["1e19", "1e300"] {
+            let reply = server.debug(
+                0,
+                &[
+                    b"DEBUG".to_vec(),
+                    b"SLEEP".to_vec(),
+                    text.as_bytes().to_vec(),
+                ],
+            );
+            assert_eq!(
+                reply,
+                b"+OK\r\n".to_vec(),
+                "DEBUG SLEEP {text} must not panic"
+            );
+        }
     }
 }
