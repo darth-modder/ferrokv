@@ -163,10 +163,16 @@ fn write_hooks_attach_views_instead_of_encoding_whole() {
     assert!(db.delete(b"renamed"));
 }
 
+/// Test scratch under the platform temp directory (L5): no repo-relative
+/// `artifacts/` path, so a clean checkout and CI work without the sibling tree.
+fn test_workdir() -> PathBuf {
+    let dir = std::env::temp_dir().join("ferro-default-view-tests");
+    std::fs::create_dir_all(&dir).expect("create test scratch directory");
+    dir
+}
+
 fn artifact(name: &str) -> PathBuf {
-    let dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d4/test-files");
-    std::fs::create_dir_all(&dir).expect("create test artifact directory");
+    let dir = test_workdir();
     // Unique per call and per Miri seed: the many-seeds mode runs each seed as a separate
     // interpreter in one host process, so statics restart at 0 in every seed and only the
     // clock tells them apart.
@@ -1069,8 +1075,7 @@ fn digest_under_a_write_storm_matches_the_pre_image() {
         }
         panic!("valkey-server did not start after 10 ports");
     }
-    let workdir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d4/test-files");
+    let workdir = test_workdir();
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -1911,8 +1916,7 @@ fn hash_digest_under_a_write_storm_matches_the_pre_image() {
         }
         panic!("valkey-server did not start after 10 ports");
     }
-    let workdir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d4/test-files");
+    let workdir = test_workdir();
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()

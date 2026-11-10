@@ -1325,6 +1325,12 @@ pub fn debug_run_copy_started(run: RunId) -> (usize, usize) {
 /// instead of any clone (the pump serves the head first). Read-only (the
 /// pointer is only a map key, never dereferenced) and teardown-safe; always
 /// compiled like `debug_policy_holds`, so no `encodings` test feature exists.
+///
+/// Accepted exception (2b L3): the "test-only items are gated" hygiene rule is
+/// satisfied by `#[doc(hidden)]` + read-only instead of a cargo feature. The
+/// `encodings` test-hooks feature was removed deliberately (a dev-dependency
+/// feature would make the keyspace tests build a second `encodings` with a
+/// different feature set); this is the documented trade-off.
 #[doc(hidden)]
 pub fn debug_table_copy_started(table: *const Hashtable) -> bool {
     VIEWS

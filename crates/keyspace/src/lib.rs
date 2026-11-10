@@ -119,14 +119,25 @@ pub(crate) mod reference_paths {
     use std::path::{Path, PathBuf};
 
     /// The reference Valkey 9.1.2 tree (`.../src`).
+    ///
+    /// L5: no repo-relative `reference/` fallback (the rule forbids a path from
+    /// inside the repo to the sibling tree). `FERROKV_VALKEY_REF_DIR` names it;
+    /// `VALKEY_SERVER` alone is accepted by deriving the directory from the
+    /// binary. The oracle tests fail with this message when neither is set,
+    /// rather than silently using a path that may not exist.
     #[allow(dead_code)] // Used by the non-Miri oracle tests.
     pub(crate) fn dir() -> PathBuf {
-        std::env::var_os("FERROKV_VALKEY_REF_DIR").map_or_else(
-            || {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../../reference/valkey-9.1.2/src")
-            },
-            PathBuf::from,
+        if let Some(dir) = std::env::var_os("FERROKV_VALKEY_REF_DIR") {
+            return PathBuf::from(dir);
+        }
+        if let Some(server) = std::env::var_os("VALKEY_SERVER") {
+            return PathBuf::from(server)
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        }
+        panic!(
+            "the keyspace oracle tests need FERROKV_VALKEY_REF_DIR (the Valkey 9.1.2 src tree) \
+             or VALKEY_SERVER"
         )
     }
 
@@ -822,13 +833,12 @@ impl Db {
     /// exists.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn debug_check_large_index(&self) {
-        // The checks below are `debug_assert!`s: in release there is nothing
-        // to check, so do not pay the O(n) scan (M2 release gate).
-        if !cfg!(debug_assertions) {
-            return;
-        }
+        // L4: this is a test-only method (`cfg(test)`/`test-hooks`), so run the
+        // O(n) walk in release test builds too. It is the only release-mode
+        // cross-check of the maintained `large_index_charged` counter; the
+        // normal build compiles none of this, so production pays nothing.
         let counted: usize = self.large.iter().map(|k| Self::large_key_charge(k)).sum();
-        debug_assert_eq!(
+        assert_eq!(
             counted, self.large_index_charged,
             "maintained large-index byte counter drifted"
         );
@@ -838,14 +848,14 @@ impl Db {
             if Self::is_large_collection(e.obj_type(), e.encoding())
                 && e.allocation_bytes() > 96 * 1024
             {
-                debug_assert!(
+                assert!(
                     self.large.contains(e.key()),
                     "large index missing a collection table above 96 KiB"
                 );
             }
         });
         for k in &self.large {
-            debug_assert!(
+            assert!(
                 existing.contains(k),
                 "large index holds a key that no longer exists"
             );

@@ -373,6 +373,11 @@ struct Shared {
     /// of sleeping a fixed time and assuming it has arrived.
     #[cfg(feature = "test-hooks")]
     gate_parks: AtomicUsize,
+    /// Test-only (2b L2): a `wait_timeout` that actually returned in the
+    /// over-cap gate. `gate_parks` counts entry *before* the park; this proves
+    /// a real park happened and woke, not just that the branch was entered.
+    #[cfg(feature = "test-hooks")]
+    gate_wakes: AtomicUsize,
     /// Test-only (2a-ii): clone records the writer started, and empty `pop_wait`
     /// returns (the writer parked on an unsealed, empty clone inbox). Lets a test
     /// wait until the writer is provably inside the clone wait before aborting.
@@ -461,6 +466,8 @@ impl Shared {
             .wait_timeout(queue, std::time::Duration::from_millis(1))
             .unwrap_or_else(|e| e.into_inner());
         queue = timed.0;
+        #[cfg(feature = "test-hooks")]
+        self.gate_wakes.fetch_add(1, Ordering::Relaxed);
         drop(queue);
         !(self.is_failed() || self.aborted.load(Ordering::Acquire))
     }
@@ -516,6 +523,8 @@ impl Shared {
                 .wait_timeout(queue, std::time::Duration::from_millis(1))
                 .unwrap_or_else(|e| e.into_inner());
             queue = timed.0;
+            #[cfg(feature = "test-hooks")]
+            self.gate_wakes.fetch_add(1, Ordering::Relaxed);
         }
     }
     /// Non-blocking attempt to own the one over-cap slot. `Got` owns it (release by drop),
@@ -939,6 +948,13 @@ impl HardWaitHandle {
     #[doc(hidden)]
     pub fn test_gate_parks(&self) -> usize {
         self.shared.gate_parks.load(Ordering::Acquire)
+    }
+    /// Test-only (2b L2): how often a `wait_timeout` in the over-cap gate
+    /// actually returned (a real park, not just entering the branch).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_gate_wakes(&self) -> usize {
+        self.shared.gate_wakes.load(Ordering::Acquire)
     }
 }
 
@@ -2052,6 +2068,8 @@ fn writer_format(
         #[cfg(feature = "test-hooks")]
         gate_parks: AtomicUsize::new(0),
         #[cfg(feature = "test-hooks")]
+        gate_wakes: AtomicUsize::new(0),
+        #[cfg(feature = "test-hooks")]
         clone_writes: AtomicUsize::new(0),
         #[cfg(feature = "test-hooks")]
         clone_parks: AtomicUsize::new(0),
@@ -3039,6 +3057,8 @@ mod streamed_head_tests {
             hold_in_view: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-hooks")]
             gate_parks: AtomicUsize::new(0),
+            #[cfg(feature = "test-hooks")]
+            gate_wakes: AtomicUsize::new(0),
             #[cfg(feature = "test-hooks")]
             clone_writes: AtomicUsize::new(0),
             #[cfg(feature = "test-hooks")]

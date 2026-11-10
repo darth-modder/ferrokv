@@ -640,6 +640,7 @@ fn g14_parked_executor_pumps_the_head_clone() {
         "the executor's next over-cap record must park"
     );
     let parks0 = wait.test_gate_parks();
+    let wakes0 = wait.test_gate_wakes();
     // Bounded RED: with the pump removed the wait parks until this deadline and
     // returns false, so the test fails in <= 5 s instead of hanging CI. Miri is
     // not wall-clock timeable, so it gets the Miri wait budget instead.
@@ -660,6 +661,10 @@ fn g14_parked_executor_pumps_the_head_clone() {
     assert!(
         wait.test_gate_parks() > parks0,
         "the executor actually parked in wait_not_hard_blocked"
+    );
+    assert!(
+        wait.test_gate_wakes() > wakes0,
+        "a wait_timeout in the over-cap gate actually returned (a real park, not just entering the branch)"
     );
     assert_eq!(
         view::run_open(run.id()),

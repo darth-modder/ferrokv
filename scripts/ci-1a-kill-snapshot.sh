@@ -3,9 +3,9 @@
 #
 # Every server flush, swap or load path must classify the kill BEFORE the Db
 # changes, so a running save is marked `killed` instead of turning the writer's
-# clone abort into `lastbgsave_status=err` (G8/A2). The production sites in
-# server/src are:
-#   - commands.rs `flush`      (FLUSHALL/FLUSHDB sync and async)
+# clone abort into `lastbgsave_status=err` (G8/A2). There are three functions
+# and four call arms in server/src:
+#   - commands.rs `flush`      (FLUSHALL/FLUSHDB, sync arm and async arm)
 #   - commands.rs `swapdb`     (SWAPDB)
 #   - rdb_load.rs `load_rdb`   (a flushing load; DEBUG RELOAD goes through it)
 #

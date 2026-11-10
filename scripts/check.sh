@@ -4,6 +4,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_HOME="${CARGO_HOME:-$PWD/../artifacts/p0-4/cargo-home}"
+# L5: the keyspace oracle tests read the reference tree from the environment
+# (the source has no repo-relative fallback). Point it at the sibling checkout
+# when the caller did not set it.
+if [ -z "${FERROKV_VALKEY_REF_DIR:-}" ] && [ -d "$PWD/../reference/valkey-9.1.2/src" ]; then
+    export FERROKV_VALKEY_REF_DIR="$(cd "$PWD/../reference/valkey-9.1.2/src" && pwd)"
+fi
 step() { echo; echo "=== $* ==="; }
 
 step "quicklist unshare/release sites (ADR-0008 CI grep)"
