@@ -1550,6 +1550,45 @@ mod clone_server_tests {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Bounds a call that would otherwise hang forever if its guard is removed
+    /// (M4). After `timeout` an armed watchdog aborts the test process; nextest
+    /// runs one process per test, so this is a clean failure, not a CI hang.
+    /// Disarmed by `Drop` on the normal path.
+    struct HangWatchdog {
+        armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl HangWatchdog {
+        fn arm(name: &'static str, timeout: Duration) -> Self {
+            let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let flag = std::sync::Arc::clone(&armed);
+            let handle = std::thread::spawn(move || {
+                let start = Instant::now();
+                while flag.load(std::sync::atomic::Ordering::Acquire) {
+                    if start.elapsed() >= timeout {
+                        eprintln!(
+                            "{name}: watchdog fired after {timeout:?}; a missing pump hangs here"
+                        );
+                        std::process::abort();
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            Self {
+                armed,
+                handle: Some(handle),
+            }
+        }
+    }
+    impl Drop for HangWatchdog {
+        fn drop(&mut self) {
+            self.armed.store(false, std::sync::atomic::Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     fn args(parts: &[&[u8]]) -> Vec<Vec<u8>> {
         parts.iter().map(|part| part.to_vec()).collect()
     }
@@ -2792,6 +2831,13 @@ mod clone_server_tests {
     #[test]
     fn bgsave_with_clones_completes_under_save_rdb() {
         let _serial = serial();
+        // M4: `save_rdb` has no internal deadline, so a missing tick pump would
+        // hang the test (and CI). The watchdog turns that into a bounded
+        // process abort; on the green path `Drop` disarms it.
+        let _watchdog = HangWatchdog::arm(
+            "bgsave_with_clones_completes_under_save_rdb",
+            Duration::from_secs(30),
+        );
         let mut server = Server::new();
         let dir = fresh_dir("save-rdb-clones");
         server.snapshot_dir = dir.clone();

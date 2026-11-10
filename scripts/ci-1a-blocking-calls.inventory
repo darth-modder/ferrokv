@@ -511,6 +511,7 @@ not-executor	1	crates/server/src/main.rs	wait_for_thread_cpus	std::thread::sleep
 not-executor	1	crates/server/src/rdb_load.rs	merge_overwrite_frees_synchronously	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 after-open()==0	1	crates/server/src/snapshot.rs	abort_snapshot_for_shutdown	let _ = handle.wait();	abort/shutdown writer wait (brief L10)
 after-open()==0	1	crates/server/src/snapshot.rs	abort_snapshot_for_shutdown	let _ = thread.join();	abort/shutdown traversal join (brief)
+not-executor	1	crates/server/src/snapshot.rs	arm	std::thread::sleep(Duration::from_millis(10));	M4 test watchdog poll (test-harness thread; not an executor pump wait)
 not-executor	1	crates/server/src/snapshot.rs	assert_run_charges_drained	std::thread::sleep(Duration::from_millis(1));	test-only bounded wait for bio to discharge clone charges (cfg(test))
 not-executor	1	crates/server/src/snapshot.rs	bgsave_after_failed_tail	std::thread::yield_now();	test-harness thread: bounded yield driving ticks
 not-executor	1	crates/server/src/snapshot.rs	bgsave_waiting_on_held_view_polls_nonzero_and_completes	std::thread::sleep(std::time::Duration::from_millis(1));	test-harness thread (1a: no pumps anywhere)
@@ -525,6 +526,7 @@ not-executor	1	crates/server/src/snapshot.rs	db_sink_streams_large_lists_as_view
 not-executor	1	crates/server/src/snapshot.rs	db_sink_streams_large_lists_as_views	std::thread::yield_now();	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/server/src/snapshot.rs	deficit_budget_reaches_min_duty_for_a_busy_executor	std::thread::sleep(Duration::from_millis(8));	2b test-harness busy-executor driver sleep (not an executor pump wait)
 not-executor	1	crates/server/src/snapshot.rs	drop	let _ = child.wait();	external reference process: reap valkey-server (test-only oracle, not the executor)
+not-executor	1	crates/server/src/snapshot.rs	drop	let _ = handle.join();	M4 watchdog thread join on test teardown
 not-executor	1	crates/server/src/snapshot.rs	drop_closes_clones_on_unwind	let _ = writer.wait();	test-harness: reap the aborted writer after the simulated unwind (cfg(test))
 executor-pumps	1	crates/server/src/snapshot.rs	end_block_window	std::thread::yield_now();	test-only M3 end-block window: waits for the writer on the executor and pumps while waiting (never production)
 not-executor	1	crates/server/src/snapshot.rs	finish_db_traversal	std::thread::yield_now();	test-harness thread: bounded yield driving traversal
