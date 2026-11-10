@@ -333,8 +333,10 @@ tests=(
   debug_sleep_pumps_open_clones
   deficit_budget_reaches_min_duty_for_a_busy_executor
   # ADR-0010 (c) 2b fix1
-  idle_tick_respects_pump_cap_and_cap_is_clamped_to_the_slice
-  realised_duty_reaches_min_duty_for_a_busy_executor
+  idle_tick_respects_pump_cap_and_effective_cap_is_max_of_cap_and_slice
+  g14_production_dbsink_over_cap_wait_pumps_head_clone
+  trait_wait_not_hard_blocked_never_pumps_with_a_live_write_handle
+  debug_sleep_with_an_unrepresentable_duration_returns_ok_instead_of_panicking
   snapshot_clone_attach_config_rolls_back
   idle_tick_drains_the_wait_pump_counter_with_no_run
   ui_1a_keyspace_reds
