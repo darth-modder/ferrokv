@@ -1809,6 +1809,98 @@ mod clone_server_tests {
     // Clone-tail kill tests
     // ---------------------------------------------------------------------
 
+    /// The M2 recording sink: records every `finish(false)` and asserts, **inside
+    /// that call**, that `abort_run` already closed every clone. This is the
+    /// one place the server's "abort_run before sink.finish(false)" ordering is
+    /// observable: the flush/swap/load/tick/shutdown paths also run a Db-level
+    /// `abort_snapshot` (which calls `abort_all`) before finishing, so removing
+    /// only the Run-level abort there is masked; `kill_snapshot_for` has no Db
+    /// abort between the two calls.
+    struct RecordingFinishSink {
+        false_finishes: Rc<Cell<usize>>,
+        open_at_false: Rc<Cell<usize>>,
+    }
+
+    impl keyspace::SnapshotSink for RecordingFinishSink {
+        fn record(&mut self, _record: keyspace::Record) {}
+        fn finish(&mut self, success: bool) {
+            if !success {
+                let open = keyspace::view::open_count();
+                self.open_at_false.set(open);
+                self.false_finishes.set(self.false_finishes.get() + 1);
+                assert_eq!(
+                    open, 0,
+                    "sink.finish(false) ran before every clone was aborted"
+                );
+            }
+        }
+    }
+
+    /// Guard: `run.abort_clones()` in `kill_snapshot_for` before
+    /// `run.sink.finish(false)`. The recording sink fails inside `finish(false)`
+    /// if a clone is still open at that point (the clone tail).
+    #[test]
+    fn kill_aborts_clones_before_sink_finish_false() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("kill-finish-order");
+        big_hash(&mut server, 0, b"h");
+        let run = keyspace::view::new_run();
+        {
+            let db = server.store.db(0).expect("db");
+            start_clone_run(db, Box::new(CloneSink), &run);
+            finish_db_traversal(db);
+        }
+        assert_eq!(
+            keyspace::view::open_count(),
+            1,
+            "a clone is open when the kill runs"
+        );
+        assert!(
+            !server.store.db(0).expect("db").snapshot_present(),
+            "the run is in the clone tail"
+        );
+        let false_finishes = Rc::new(Cell::new(0));
+        let open_at_false = Rc::new(Cell::new(usize::MAX));
+        server.snapshot = Some(SnapshotRun {
+            sink: Rc::new(RefCell::new(Box::new(RecordingFinishSink {
+                false_finishes: false_finishes.clone(),
+                open_at_false: open_at_false.clone(),
+            }))),
+            cancelled: Rc::new(Cell::new(false)),
+            handle: None,
+            run: Some(run),
+            policy_hold: None,
+            dbs: vec![0],
+            next_db: 0,
+            started: Instant::now(),
+            traversal_done: false,
+            killed: false,
+            changes_at_start: 0,
+            total: 1,
+            traversal_ns: 0,
+        });
+        let reply = server.flush(0, "flushall", &args(&[b"FLUSHALL", b"ASYNC"]));
+        assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert_eq!(
+            false_finishes.get(),
+            1,
+            "the kill path reached sink.finish(false)"
+        );
+        assert_eq!(
+            open_at_false.get(),
+            0,
+            "the kill aborted the clones before finish(false)"
+        );
+        assert_eq!(
+            keyspace::view::open_count(),
+            0,
+            "no clone survives the kill"
+        );
+        drop(server.snapshot.take());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// FLUSHALL ASYNC in the clone tail kills the save: the clones are gone
     /// right after the command, the kill keeps the status and counters, and the
     /// next BGSAVE succeeds. Guard: the pre-hoc `kill_snapshot_for` call (its
