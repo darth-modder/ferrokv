@@ -177,6 +177,8 @@ impl Server {
             snapshot_pump_cap_us: 500,
             snapshot_backpressure_skipped_ticks: 0,
             snapshot_hardcap_blocked_ticks: 0,
+            #[cfg(test)]
+            snapshot_last_pump_budget_us: 0,
             snapshot_writer_bytes_done: 0,
             snapshot_counters: [0; 5],
             rdb_last_save_time: unix_ms() / 1000,

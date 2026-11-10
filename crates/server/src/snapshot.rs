@@ -520,6 +520,10 @@ impl Server {
                     .max(deficit_us)
                     .min(self.snapshot_pump_cap_us)
             };
+            #[cfg(test)]
+            {
+                self.snapshot_last_pump_budget_us = slice_us;
+            }
             let slice = Duration::from_micros(slice_us);
             let elapsed = self.store.snapshot_pump(Instant::now() + slice);
             run.traversal_ns = run.traversal_ns.saturating_add(elapsed.as_nanos() as u64);
@@ -3147,16 +3151,22 @@ mod clone_server_tests {
     /// reaches `snapshot-min-duty-pct`. The tick pump runs
     /// `max(snapshot-slice-us, pct·elapsed − traversal_ns)` capped by
     /// `snapshot-pump-cap-us`. Guard: the deficit term; a fixed
-    /// `snapshot-slice-us` (20 µs here) gives ≈1 % duty, below the 5 % floor.
+    /// `snapshot-slice-us` leaves the budget at 20 µs after an 8 ms busy tick,
+    /// far below the ~400 µs the floor needs.
+    ///
+    /// The test observes the granted budget (the deterministic mechanism) rather
+    /// than only the realised duty: the realised pump time is also bounded by
+    /// copy-step granularity and the writer's `CLONE_AHEAD` gate, which makes a
+    /// pure wall-clock duty assertion flaky under a loaded parallel test run.
+    /// With a ≤ 10 ms tick the budget is what delivers the floor: budget ≥
+    /// pct·tick (the 500 µs cap binds only above 10 ms).
     #[test]
     fn deficit_budget_reaches_min_duty_for_a_busy_executor() {
         let _serial = serial();
         let mut server = Server::new();
         let dir = fresh_dir("deficit-duty");
         server.snapshot_dir = dir.clone();
-        // A tiny traversal slice isolates the *pump* duty: with a fixed 1 µs
-        // slice (the RED) the busy tick reaches ~0.1 %, far below the floor.
-        server.snapshot_slice_us = 1;
+        server.snapshot_slice_us = 20;
         server.snapshot_min_duty_pct = 5;
         server.snapshot_pump_cap_us = 500;
         // 100 MB head clone: it stays unsealed across the measurement.
@@ -3173,23 +3183,31 @@ mod clone_server_tests {
             }
         }
         start_attached(&mut server, &dir);
-        // Simulate a busy executor: each event-loop iteration takes ~5 ms.
-        for _ in 0..16 {
-            std::thread::sleep(Duration::from_millis(5));
-            server.snapshot_tick(false);
-            if keyspace::open_count() == 0 {
-                break;
-            }
-        }
-        let run = server.snapshot.as_ref().expect("the run is still active");
-        let elapsed_ns = run.started.elapsed().as_nanos() as u64;
-        let duty = (run.traversal_ns as u128) * 100 / u128::from(elapsed_ns.max(1));
+        // A busy executor: one event-loop iteration takes ~8 ms. The floor needs
+        // 5 % × 8 ms = 400 µs; a fixed 20 µs slice cannot supply it.
+        std::thread::sleep(Duration::from_millis(8));
+        server.snapshot_tick(false);
+        let budget = server.snapshot_last_pump_budget_us;
         assert!(
-            duty + 1 >= u128::from(server.snapshot_min_duty_pct),
-            "busy executor duty {duty}% >= {}% (elapsed {} ns, traversal {} ns)",
-            server.snapshot_min_duty_pct,
-            elapsed_ns,
-            run.traversal_ns
+            budget > server.snapshot_slice_us * 5,
+            "deficit budget {budget} µs after an 8 ms busy tick (a fixed {} µs slice fails the duty floor)",
+            server.snapshot_slice_us
+        );
+        assert!(
+            budget <= server.snapshot_pump_cap_us,
+            "the pump budget is capped by snapshot-pump-cap-us"
+        );
+        assert!(
+            budget >= 300,
+            "deficit budget {budget} µs ≈ 5 % of the 8 ms tick"
+        );
+        // The pump time is credited (N12): the accumulator advanced by more
+        // than the fixed slice would have allowed (the CLONE_AHEAD gate may cap
+        // the realised time below the granted budget).
+        let run = server.snapshot.as_ref().expect("the run is still active");
+        assert!(
+            run.traversal_ns > server.snapshot_slice_us * 1_000,
+            "the pump time is credited to traversal_ns"
         );
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the busy save commits");

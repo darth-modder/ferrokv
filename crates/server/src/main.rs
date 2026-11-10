@@ -176,6 +176,11 @@ struct Server {
     snapshot_pump_cap_us: u64,
     snapshot_backpressure_skipped_ticks: u64,
     snapshot_hardcap_blocked_ticks: u64,
+    /// Test-only (2b deficit-budget test): the µs pump budget the last tick
+    /// granted. Observing it directly is deterministic; the realised duty also
+    /// depends on copy-step granularity and the writer.
+    #[cfg(test)]
+    pub(crate) snapshot_last_pump_budget_us: u64,
     snapshot_writer_bytes_done: u64,
     /// FerroKV-specific counters of the last (or running) BGSAVE traversal, reset when a
     /// BGSAVE starts: synchronous records, limit waits, longest wait in us, retired peak bytes.
