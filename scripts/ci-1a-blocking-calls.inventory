@@ -284,7 +284,7 @@ after-open()==0	1	crates/server/src/snapshot.rs	abort_snapshot_for_shutdown	let 
 not-executor	1	crates/server/src/snapshot.rs	assert_run_charges_drained	std::thread::sleep(Duration::from_millis(1));	
 not-executor	1	crates/server/src/snapshot.rs	bgsave_after_failed_tail	std::thread::yield_now();	test-harness thread: bounded yield driving ticks
 not-executor	1	crates/server/src/snapshot.rs	bgsave_waiting_on_held_view_polls_nonzero_and_completes	std::thread::sleep(std::time::Duration::from_millis(1));	test-harness thread (1a: no pumps anywhere)
-UNTAGGED	1	crates/server/src/snapshot.rs	clone_bgsave_completes_under_writer_backpressure	std::thread::yield_now();	
+not-executor	1	crates/server/src/snapshot.rs	clone_bgsave_completes_under_writer_backpressure	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
 not-executor	1	crates/server/src/snapshot.rs	db_sink_forwards_capped_sink_through_snapshot_step	.wait()	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/server/src/snapshot.rs	db_sink_forwards_capped_sink_through_snapshot_step	None => std::thread::yield_now(),	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/server/src/snapshot.rs	db_sink_forwards_capped_sink_through_snapshot_step	handle.wait().expect("dump commits");	test-harness thread (1a: no pumps anywhere)
@@ -294,17 +294,17 @@ not-executor	1	crates/server/src/snapshot.rs	db_sink_streams_large_lists_as_view
 not-executor	1	crates/server/src/snapshot.rs	db_sink_streams_large_lists_as_views	handle.wait().expect("dump commits");	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/server/src/snapshot.rs	db_sink_streams_large_lists_as_views	std::thread::yield_now();	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/server/src/snapshot.rs	drop	let _ = child.wait();	
-UNTAGGED	1	crates/server/src/snapshot.rs	end_block_window	std::thread::yield_now();	
+executor-pumps	1	crates/server/src/snapshot.rs	end_block_window	std::thread::yield_now();	test-only M3 end-block window: deliberately waits for the writer on the executor (never production)
 not-executor	1	crates/server/src/snapshot.rs	finish_db_traversal	std::thread::yield_now();	test-harness thread: bounded yield driving traversal
-UNTAGGED	1	crates/server/src/snapshot.rs	flushall_after_traversal_done_while_writer_held_is_not_a_kill	std::thread::yield_now();	
-UNTAGGED	1	crates/server/src/snapshot.rs	multi_db_g12_layout_and_load	std::thread::yield_now();	
+not-executor	1	crates/server/src/snapshot.rs	flushall_after_traversal_done_while_writer_held_is_not_a_kill	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
+not-executor	1	crates/server/src/snapshot.rs	multi_db_g12_layout_and_load	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
 not-executor	1	crates/server/src/snapshot.rs	run_bgsave_to_end	std::thread::yield_now();	test-harness thread
 not-executor	1	crates/server/src/snapshot.rs	save_completes_while_writer_held	releaser.join().expect("releaser joins");	test-harness thread
 not-executor	1	crates/server/src/snapshot.rs	save_completes_while_writer_held	std::thread::sleep(std::time::Duration::from_millis(300));	test-harness thread
 not-executor	1	crates/server/src/snapshot.rs	save_completes_while_writer_held	std::thread::sleep(std::time::Duration::from_millis(5));	test-harness thread
 executor-pumps	1	crates/server/src/snapshot.rs	save_rdb	std::thread::sleep(std::time::Duration::from_millis(1));	§2.5 save_rdb ticks; 2b covers (1a: no runs exist)
-UNTAGGED	1	crates/server/src/snapshot.rs	shutdown_aborts_clones_before_bio_shutdown	std::thread::yield_now();	
-UNTAGGED	1	crates/server/src/snapshot.rs	shutdown_with_real_writer_aborts_clone	std::thread::yield_now();	
+not-executor	1	crates/server/src/snapshot.rs	shutdown_aborts_clones_before_bio_shutdown	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
+not-executor	1	crates/server/src/snapshot.rs	shutdown_with_real_writer_aborts_clone	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
 after-open()==0	1	crates/server/src/snapshot.rs	snapshot_tick	if thread.join().is_err() {	post-run traversal join (brief)
 not-executor	1	crates/server/src/snapshot.rs	tick_to_end	std::thread::yield_now();	test-harness thread: bounded yield driving ticks
 not-executor	1	crates/server/src/snapshot.rs	tick_until_tail	std::thread::yield_now();	test-harness thread: bounded yield driving ticks
