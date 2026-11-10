@@ -532,6 +532,10 @@ impl Server {
         }
         if run.traversal_done && run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
             let mut run = self.snapshot.take().expect("active snapshot");
+            #[cfg(test)]
+            if let Some(active) = &run.run {
+                self.snapshot_last_run_counters = Some(active.counters());
+            }
             // A finished writer wrote every clone placeholder, so every clone
             // must be closed before the join. A kill path aborted them above.
             if let Some(clones) = &run.run {
@@ -593,6 +597,10 @@ impl Server {
         let Some(mut run) = self.snapshot.take() else {
             return;
         };
+        #[cfg(test)]
+        if let Some(active) = &run.run {
+            self.snapshot_last_run_counters = Some(active.counters());
+        }
         // Opus item 2: abort_run, then the shared `finish(false)`, then the
         // writer wait, and only then `lazyfree::shutdown()` (the caller).
         run.abort_clones();
@@ -1459,6 +1467,31 @@ mod clone_server_tests {
         )
     }
 
+    /// The M3 assertion: the **Run's own** counters (a handle kept after the
+    /// server took the run) end at zero. Unlike the INFO fields, which read
+    /// `self.snapshot.run` (already `None`), these counters cannot be vacuous.
+    /// Bio may still be draining the abort's queued items: wait (bounded).
+    fn assert_run_charges_drained(server: &Server, context: &str) {
+        let counters = server
+            .snapshot_last_run_counters
+            .as_ref()
+            .unwrap_or_else(|| {
+                panic!("{context}: a finished attached run must record its counters")
+            });
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (bytes, pin) = (counters.bytes(), counters.pin());
+            if bytes == 0 && pin == 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "{context}: the run's clone charges did not drain: bytes={bytes} pin={pin}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn member(i: usize, len: usize) -> Vec<u8> {
         let mut value = format!("m{i:06}").into_bytes();
         value.resize(len, b'x');
@@ -1696,6 +1729,7 @@ mod clone_server_tests {
                 "a refused attach fails the save"
             );
             assert_eq!(clone_counters(&mut server), (0, 0, 0));
+            assert_run_charges_drained(&server, "refused save");
             std::fs::remove_dir_all(&dir).ok();
         }));
         keyspace::snapshot_stream::set_clone_record_refusal(false);
@@ -1825,6 +1859,7 @@ mod clone_server_tests {
             inline0,
             "no item was dropped inline after the abort"
         );
+        assert_run_charges_drained(&server, "shutdown");
     }
 
     // ---------------------------------------------------------------------
@@ -1962,6 +1997,7 @@ mod clone_server_tests {
             "the kill does not touch the dirty count"
         );
         assert_eq!(clone_counters(&mut server), (0, 0, 0), "counters reset");
+        assert_run_charges_drained(&server, "clone-tail FLUSHALL kill");
         // The next save succeeds and attaches again.
         big_hash(&mut server, 0, b"h2");
         server.start_bgsave().expect("second BGSAVE starts");
@@ -1971,6 +2007,7 @@ mod clone_server_tests {
         );
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the next BGSAVE succeeds");
+        assert_run_charges_drained(&server, "the next attached BGSAVE");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2009,6 +2046,7 @@ mod clone_server_tests {
                 "an unrequested writer failure reports err"
             );
             assert_eq!(clone_counters(&mut server), (0, 0, 0), "counters reset");
+            assert_run_charges_drained(&server, "writer failure in the clone tail");
             std::fs::remove_dir_all(&dir).ok();
         }));
         keyspace::snapshot_stream::set_clone_item_count_lie(0);
@@ -2042,6 +2080,7 @@ mod clone_server_tests {
             }
             tick_to_end(&mut server);
             assert!(!server.rdb_last_bgsave_ok, "the first save failed");
+            assert_run_charges_drained(&server, "failed first tail");
             keyspace::snapshot_stream::set_clone_item_count_lie(0);
             // The failed run must have left no clone behind.
             server.start_bgsave().expect("the next BGSAVE starts");
@@ -2052,6 +2091,7 @@ mod clone_server_tests {
             assert!(keyspace::open_count() > 0, "the next save opened a clone");
             tick_to_end(&mut server);
             assert!(server.rdb_last_bgsave_ok, "the next BGSAVE succeeds");
+            assert_run_charges_drained(&server, "second BGSAVE after a failed tail");
             std::fs::remove_dir_all(&dir).ok();
         }));
         keyspace::snapshot_stream::set_clone_item_count_lie(0);
@@ -2129,6 +2169,7 @@ mod clone_server_tests {
                     "{command}: writes stay enabled"
                 );
                 assert_eq!(clone_counters(&mut server), (0, 0, 0));
+                assert_run_charges_drained(&server, command);
                 std::fs::remove_dir_all(&dir).ok();
             }
         }
@@ -2193,6 +2234,7 @@ mod clone_server_tests {
         assert!(server.rdb_last_bgsave_ok, "the save commits");
         assert_eq!(keyspace::open_count(), 0, "every clone sealed");
         assert_eq!(clone_counters(&mut server), (0, 0, 0));
+        assert_run_charges_drained(&server, "save_rdb with clones");
         let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
         let (_, records) = keyspace::record_layout(&bytes).expect("parse the dump");
         assert_eq!(records.len(), 1, "the clone placeholder, not a duplicate");
@@ -2244,6 +2286,7 @@ mod clone_server_tests {
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the kill keeps the status");
         assert_eq!(server.rdb_last_save_time, last_save, "lastsave unchanged");
+        assert_run_charges_drained(&server, "DEBUG RELOAD during a clone run");
         assert!(
             !server.store.db(0).expect("db").is_empty(),
             "the previous dump loaded"
@@ -2467,6 +2510,7 @@ mod clone_server_tests {
         );
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the multi-DB save commits");
+        assert_run_charges_drained(&server, "multi-DB G12");
         let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
 
         let (dbs, records) = keyspace::record_layout(&bytes).expect("parse the dump");

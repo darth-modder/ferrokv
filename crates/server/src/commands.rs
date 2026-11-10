@@ -165,6 +165,8 @@ impl Server {
             aof: None,
             loading: false,
             snapshot: None,
+            #[cfg(test)]
+            snapshot_last_run_counters: None,
             clone_attach: snapshot::CLONE_ATTACH_DEFAULT,
             snapshot_dir: std::env::current_dir().unwrap_or_else(|_| ".".into()),
             snapshot_writer_cpu: None,

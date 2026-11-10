@@ -82,6 +82,16 @@ impl Run {
     pub fn unwritten(&self) -> usize {
         self.bytes().saturating_sub(self.pin())
     }
+
+    /// A clone of this run's counters that outlives the `Run` itself. Tests
+    /// keep it after the server has taken (and dropped) the run, so the final
+    /// charge balance can be asserted rather than read through a `None` slot.
+    pub fn counters(&self) -> RunCounters {
+        RunCounters {
+            bytes: Arc::clone(&self.bytes),
+            pin: Some(Arc::clone(&self.pin)),
+        }
+    }
 }
 
 /// The run-wide counters of one clone run, cloned out of a [`CloneInbox`].
@@ -97,12 +107,21 @@ pub struct RunCounters {
 }
 
 impl RunCounters {
+    /// Run-wide charged clone bytes.
+    pub fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Run-wide pinned clone bytes (`0` on the legacy no-pin attach path).
+    pub fn pin(&self) -> usize {
+        self.pin.as_ref().map_or(0, |p| p.load(Ordering::Relaxed))
+    }
+
     /// Run-wide **unwritten** clone bytes (`bytes - pin`, A6). As
     /// [`Run::unwritten`], it reads two `Relaxed` counters non-atomically;
     /// the result is saturating and only drives back-pressure.
     pub fn unwritten(&self) -> usize {
-        let pin = self.pin.as_ref().map_or(0, |p| p.load(Ordering::Relaxed));
-        self.bytes.load(Ordering::Relaxed).saturating_sub(pin)
+        self.bytes().saturating_sub(self.pin())
     }
 }
 

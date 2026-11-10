@@ -152,6 +152,11 @@ struct Server {
     aof: Option<aof::Aof>,
     loading: bool,
     snapshot: Option<snapshot::SnapshotRun>,
+    /// Test-only: a clone of the last ended attached run's counters, kept after
+    /// `snapshot` is taken so a test can assert the final `bytes == 0 && pin == 0`
+    /// balance directly on the `Run`, not through a vacuous `None` read.
+    #[cfg(test)]
+    snapshot_last_run_counters: Option<keyspace::RunCounters>,
     /// ADR-0010 (c) 2a-iii: opt-in clone attach for the scheme-C save path.
     /// Production keeps `CLONE_ATTACH_DEFAULT` (false until 2b); only tests
     /// set it to true. The thread build has no clone attach (scheme C only).
