@@ -552,6 +552,7 @@ not-executor	1	crates/server/src/snapshot.rs	finish_db_traversal	std::thread::yi
 not-executor	1	crates/server/src/snapshot.rs	flushall_after_traversal_done_while_writer_held_is_not_a_kill	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
 not-executor	1	crates/server/src/snapshot.rs	held_writer_handle	HELD_WRITER_HANDLE.lock().unwrap_or_else(|e| e.into_inner())	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/server/src/snapshot.rs	multi_db_g12_layout_and_load	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
+executor-pumps	1	crates/server/src/snapshot.rs	park_not_hard_blocked	Some(h) => h.park_not_hard_blocked(),	production DbSink one-park; the executor caller wait_sink_pumping pumps between parks (H1)
 not-executor	1	crates/server/src/snapshot.rs	production_g14_head_clone	std::thread::yield_now();	test-harness bounded yield driving the save ticks
 not-executor	1	crates/server/src/snapshot.rs	pump_gated_by_backpressure	std::thread::yield_now();	2b test-harness thread/driver (bounded wait or driver sleep; not an executor pump wait)
 not-executor	1	crates/server/src/snapshot.rs	pump_gated_by_hardcap	std::thread::yield_now();	2b test-harness thread/driver (bounded wait or driver sleep; not an executor pump wait)
@@ -574,4 +575,4 @@ not-executor	1	crates/server/src/snapshot.rs	tick_until_tail	std::thread::yield_
 not-executor	1	crates/server/src/snapshot.rs	valkey_oracle	child.wait();	external reference process: reap valkey-server (test-only oracle, not the executor)
 not-executor	1	crates/server/src/snapshot.rs	valkey_oracle	std::thread::sleep(Duration::from_millis(50));	external reference process: wait for valkey-cli/valkey-server (not the executor)
 not-executor	1	crates/server/src/snapshot.rs	wait	let _ = child.wait();	external reference process: reap valkey-server (test-only oracle, not the executor)
-executor-pumps	1	crates/server/src/snapshot.rs	wait_not_hard_blocked	Some(h) => h.park_not_hard_blocked(),	production DbSink one-park; the executor caller wait_sink_pumping pumps between parks (H1)
+not-executor	1	crates/server/src/snapshot.rs	wait_not_hard_blocked	self.park_not_hard_blocked()	DbSink one-park wait forward; production reaches park via wait_sink_pumping, which pumps
