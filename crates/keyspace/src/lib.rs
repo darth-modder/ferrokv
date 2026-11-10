@@ -445,24 +445,35 @@ pub trait SnapshotSink {
     fn hard_blocked(&self) -> bool {
         false
     }
-    /// Parks until `hard_blocked()` clears or the snapshot fails/aborts. Returns false when
-    /// the caller must abort instead of encoding. Never holds the sink lock while parked;
-    /// the writer releases the slot without it. The default never blocks.
+    /// Waits until `hard_blocked()` clears or the snapshot fails/aborts, by looping over
+    /// non-pumping [`park_not_hard_blocked`](Self::park_not_hard_blocked) calls. Returns
+    /// false when the caller must abort; true means the gate cleared (or never existed).
     ///
-    /// The executor pump is **not** part of this call: a sink may be reached from a
-    /// context without a `&mut Db` witness (the server `DbSink`), so the pump lives in
-    /// `wait_sink_pumping`, where the premise is provable (I14). Implementors that do
-    /// pump must override `park_not_hard_blocked` instead.
+    /// **Never pumps.** This is a public safe trait method, so it is reachable from a
+    /// downstream crate that may hold a keyspace write handle. The pump requires the I14
+    /// premise (`&mut Db`/`&mut KvStore`), which a sink method cannot demand; the executor
+    /// wait sites pump in `wait_sink_pumping` (the keyspace `&mut Db` path) between these
+    /// parks. One-park contract, not a pumping wait.
     fn wait_not_hard_blocked(&self) -> bool {
-        true
+        loop {
+            if self.failed() || self.aborted() {
+                return false;
+            }
+            if !self.hard_blocked() {
+                return true;
+            }
+            if !self.park_not_hard_blocked() {
+                return false;
+            }
+        }
     }
-    /// One ≤ 1 ms park on the over-cap gate, with no pump (I14: the pump needs a
+    /// One ≤ 1 ms park on the over-cap gate, with **no pump** (I14: the pump needs a
     /// `&mut Db`/`&mut KvStore` witness that a sink method cannot demand). Returns false
     /// only when the caller must abort; true means "retry, the slot may still be held".
-    /// The default delegates to `wait_not_hard_blocked`, so sinks whose wait already
-    /// loops and pumps keep working.
+    /// The default is a no-op: a sink with no gate never blocks. A sink with a real gate
+    /// must override this (the trait wait loops over it).
     fn park_not_hard_blocked(&self) -> bool {
-        self.wait_not_hard_blocked()
+        true
     }
     /// Marks the sink aborted and wakes any `wait_not_hard_blocked` waiter. Lock-free with
     /// respect to the sink lock: setting the flag then notifying cannot block the aborter

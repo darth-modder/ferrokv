@@ -140,6 +140,9 @@ impl SnapshotSink for GatedSink {
     fn hard_blocked(&self) -> bool {
         self.inner.hard_blocked()
     }
+    fn park_not_hard_blocked(&self) -> bool {
+        self.inner.park_not_hard_blocked()
+    }
     fn wait_not_hard_blocked(&self) -> bool {
         self.inner.wait_not_hard_blocked()
     }

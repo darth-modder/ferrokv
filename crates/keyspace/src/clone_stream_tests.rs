@@ -261,6 +261,9 @@ impl SnapshotSink for ForwardSink {
     fn hard_blocked(&self) -> bool {
         self.inner.hard_blocked()
     }
+    fn park_not_hard_blocked(&self) -> bool {
+        self.inner.park_not_hard_blocked()
+    }
     fn wait_not_hard_blocked(&self) -> bool {
         self.inner.wait_not_hard_blocked()
     }
@@ -976,6 +979,9 @@ impl SnapshotSink for SharedForwardSink {
     }
     fn hard_blocked(&self) -> bool {
         self.shared.borrow().hard_blocked()
+    }
+    fn park_not_hard_blocked(&self) -> bool {
+        self.shared.borrow().park_not_hard_blocked()
     }
     fn wait_not_hard_blocked(&self) -> bool {
         self.shared.borrow().wait_not_hard_blocked()
