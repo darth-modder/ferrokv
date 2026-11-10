@@ -10,15 +10,17 @@
 # `uniq -c`, like the free-sites/ptr-casts greps, so a second identical line in
 # the same function is its own key instead of inheriting the first line's tag)
 # and must carry exactly one tag: `executor-pumps`, `executor-fsync`,
-# `not-executor` or `after-open()==0`. An untagged hit, a stale entry, or a bad
-# tag fails CI.
+# `step3-pump`, `not-executor` or `after-open()==0`. An untagged hit, a stale
+# entry, or a bad tag fails CI.
 #
 # Tags after 2b: `executor-pumps` is a §2.5(b) executor wait site that pumps
 # open clones; `executor-fsync` is a finite synchronous executor fsync that
-# never waits on a clone (so it needs no pump); `not-executor` covers the
-# reader/writer/bio/main/test threads, bounded spins and scoped locks/
-# channels/iterator drains; `after-open()==0` covers post-run/shutdown joins and
-# the AOF shutdown sync (now after the snapshot abort, M2).
+# never waits on a clone (so it needs no pump); `step3-pump` is a thread-build
+# (snapshot-thread) wait that needs no pump in 2b because scheme C attaches no
+# clones in the thread build until step 3; `not-executor` covers the reader/
+# writer/bio/main/test threads, bounded spins and scoped locks/channels/iterator
+# drains; `after-open()==0` covers post-run/shutdown joins and the AOF shutdown
+# sync (now after the snapshot abort, M2).
 #
 # With REGEN=1, rebuilds the inventory, preserving tags+reasons for surviving
 # keys and marking new keys UNTAGGED (triage them; UNTAGGED fails the check).
@@ -89,7 +91,7 @@ if stale=$(comm -13 <(printf '%s\n' "$curkeys") <(printf '%s\n' "$invkeys")); [ 
     printf '%s\n' "$stale"
     fail=1
 fi
-if bad=$(tail -n +2 "$inv" | awk -F'\t' '$1 !~ /^(executor-pumps|executor-fsync|not-executor|after-open\(\)==0)$/'); [ -n "$bad" ]; then
+if bad=$(tail -n +2 "$inv" | awk -F'\t' '$1 !~ /^(executor-pumps|executor-fsync|step3-pump|not-executor|after-open\(\)==0)$/'); [ -n "$bad" ]; then
     echo "ci-1a-blocking-calls: bad or UNTAGGED tags:"
     printf '%s\n' "$bad"
     fail=1
