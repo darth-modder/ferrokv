@@ -1476,8 +1476,7 @@ mod tests {
         let shared = Rc::new(RefCell::new(sink));
         let cancelled = Rc::new(Cell::new(false));
         let run = keyspace::new_run();
-        #[allow(clippy::disallowed_methods)]
-        // FUNNEL TEST: direct start-of-save attach (P2/2b H1).
+        #[allow(clippy::disallowed_methods)] // FUNNEL TEST: direct attach (H1).
         server.store.db(0).expect("db0").start_snapshot_run(
             Box::new(DbSink {
                 shared: shared.clone(),
