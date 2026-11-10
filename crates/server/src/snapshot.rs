@@ -1841,6 +1841,7 @@ mod clone_server_tests {
         let jobs0 = keyspace::lazyfree::clone_item_jobs_done();
         let inline0 = keyspace::lazyfree::clone_item_inline_drops();
         server.finish_shutdown();
+        assert_run_charges_drained(&server, "shutdown");
         assert_eq!(
             keyspace::open_count(),
             0,
@@ -1859,7 +1860,6 @@ mod clone_server_tests {
             inline0,
             "no item was dropped inline after the abort"
         );
-        assert_run_charges_drained(&server, "shutdown");
     }
 
     // ---------------------------------------------------------------------
