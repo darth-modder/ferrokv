@@ -130,12 +130,14 @@ pub(crate) mod reference_paths {
     }
 
     /// The `valkey-server` binary: `VALKEY_SERVER` when set, else in `dir`.
+    #[allow(dead_code)] // Used by the non-Miri oracle tests.
     pub(crate) fn server(dir: &Path) -> PathBuf {
         std::env::var_os("VALKEY_SERVER").map_or_else(|| dir.join("valkey-server"), PathBuf::from)
     }
 
     /// The `valkey-check-rdb` binary: beside `VALKEY_SERVER` when set, else in
     /// `dir`.
+    #[allow(dead_code)] // Used by the non-Miri oracle tests.
     pub(crate) fn check_rdb(dir: &Path) -> PathBuf {
         std::env::var_os("VALKEY_SERVER").map_or_else(
             || dir.join("valkey-check-rdb"),

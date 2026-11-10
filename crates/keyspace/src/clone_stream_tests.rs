@@ -640,12 +640,17 @@ fn g14_parked_executor_pumps_the_head_clone() {
         "the executor's next over-cap record must park"
     );
     let parks0 = wait.test_gate_parks();
+    // Bounded RED: with the pump removed the wait parks until this deadline and
+    // returns false, so the test fails in <= 5 s instead of hanging CI.
+    snapshot_stream::set_test_wait_deadline(Some(Instant::now() + Duration::from_secs(5)));
     let started = Instant::now();
-    assert!(
-        wait.wait_not_hard_blocked(),
-        "the wait-loop pump released the slot"
-    );
+    let released = wait.wait_not_hard_blocked();
+    snapshot_stream::set_test_wait_deadline(None);
     let elapsed = started.elapsed();
+    assert!(
+        released,
+        "G14 bounded: the wait-loop pump released the slot within 5 s (a pump-less wait times out)"
+    );
     assert!(
         wait.test_gate_parks() > parks0,
         "the executor actually parked in wait_not_hard_blocked"
@@ -655,24 +660,20 @@ fn g14_parked_executor_pumps_the_head_clone() {
         0,
         "the head clone sealed while the executor was parked"
     );
+    // G14's acceptance bound is native (release). Debug builds are ~3x slower
+    // on the 100 MB copy, and Miri is not wall-clock timeable, so both keep the
+    // 5 s RED deadline / the Miri wait budget instead.
+    let bound = if cfg!(miri) {
+        Duration::from_secs(crate::MIRI_WAIT_SECS)
+    } else if cfg!(debug_assertions) {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(1)
+    };
     assert!(
-        elapsed < Duration::from_secs(5),
-        "G14 bounded: the wait returned in {elapsed:?} (a pump-less wait never returns)"
+        elapsed < bound,
+        "G14: a 100 MB head clone completes in < {bound:?}, took {elapsed:?}"
     );
-    if !cfg!(miri) {
-        // G14's acceptance bound is native (release). Debug builds are ~3x
-        // slower on the 100 MB copy; keep them bounded by the same 5 s RED
-        // deadline instead of failing the debug suite.
-        let bound = if cfg!(debug_assertions) {
-            Duration::from_secs(5)
-        } else {
-            Duration::from_secs(1)
-        };
-        assert!(
-            elapsed < bound,
-            "G14: a 100 MB head clone completes in < {bound:?}, took {elapsed:?}"
-        );
-    }
     // The second record is admitted now that the writer popped the first.
     assert_eq!(
         shared

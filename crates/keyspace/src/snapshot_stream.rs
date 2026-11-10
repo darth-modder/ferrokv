@@ -456,6 +456,16 @@ impl Shared {
             if self.over_cap.load(Ordering::Acquire) == 0 {
                 return true;
             }
+            #[cfg(any(test, feature = "test-hooks"))]
+            if TEST_WAIT_DEADLINE
+                .try_with(|cell| {
+                    cell.get()
+                        .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                })
+                .unwrap_or(false)
+            {
+                return false;
+            }
             #[cfg(feature = "test-hooks")]
             self.gate_parks.fetch_add(1, Ordering::Relaxed);
             // Release the queue lock for the pump (the pump may seal the head clone the
@@ -808,6 +818,22 @@ pub enum StreamedStatus {
     Admitted,
     Busy(Box<dyn StreamedRecord>),
     Failed(Box<dyn StreamedRecord>),
+}
+
+/// Test-only bound on an over-cap wait (2b REDs): when set, `wait_not_hard_blocked`
+/// returns false once the deadline passes instead of parking forever, so a test whose
+/// pump was removed fails in bounded time rather than hanging CI.
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static TEST_WAIT_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Set or clear this thread's test-only over-cap wait deadline.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn set_test_wait_deadline(deadline: Option<std::time::Instant>) {
+    let _ = TEST_WAIT_DEADLINE.try_with(|cell| cell.set(deadline));
 }
 
 /// Cloneable wait/abort handle for the over-cap slot. Lets the traversal thread park on
