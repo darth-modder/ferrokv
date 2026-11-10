@@ -144,6 +144,18 @@ pub(super) fn floor_due(traversal_ns: u64, elapsed_ns: u64, pct: u64) -> bool {
     u128::from(traversal_ns) * 100 < u128::from(elapsed_ns) * u128::from(pct)
 }
 
+/// The single sanctioned server attach call. The `disallowed_methods` allow is
+/// scoped to this three-line helper, not to all of `start_bgsave` (L5).
+#[allow(clippy::disallowed_methods)] // FUNNEL: the single sanctioned server attach site (2a-iii).
+fn attach_snapshot_run(
+    db: &mut keyspace::Db,
+    sink: Box<dyn keyspace::SnapshotSink>,
+    clone_max: usize,
+    run: &keyspace::Run,
+) {
+    db.start_snapshot_run(sink, clone_max, run);
+}
+
 #[cfg(not(feature = "snapshot-thread"))]
 struct DbSink {
     shared: Rc<RefCell<Box<dyn SnapshotSink>>>,
@@ -273,7 +285,6 @@ impl Server {
         }
     }
     // port of valkey-9.1.2 rdb.c:bgsaveCommand (scheme-C traversal replaces fork)
-    #[allow(clippy::disallowed_methods)] // FUNNEL: the single sanctioned server attach site (2a-iii).
     pub(super) fn start_bgsave(&mut self) -> io::Result<()> {
         if self.snapshot.is_some() {
             return Err(io::Error::other("Background save already in progress"));
@@ -416,7 +427,7 @@ impl Server {
                 });
                 let db = self.store.db(db).expect("database index");
                 match &run {
-                    Some(run) => db.start_snapshot_run(sink, clone_max, run),
+                    Some(run) => attach_snapshot_run(db, sink, clone_max, run),
                     None => db.start_snapshot_with_clone_max(sink, clone_max),
                 }
             }
@@ -1718,19 +1729,48 @@ mod clone_server_tests {
             cancelled: cancelled.clone(),
         };
         probe.set_clone_head(0x1234);
+        assert_eq!(
+            handle.test_clone_head(),
+            0x1234,
+            "set_clone_head must forward to the inner sink"
+        );
         probe.abort_sink();
         assert!(probe.aborted(), "abort_sink/aborted must forward");
-        // A cancelled wrapper refuses a batch (the caller's attach guard then
-        // aborts and unmarks).
-        cancelled.set(true);
+        // A cancelled wrapper refuses a batch even when its shared sink is
+        // fresh and NOT aborted, so the refusal really comes from `cancelled`
+        // (the caller's attach guard then aborts and unmarks).
+        let fresh_path = dir.join("dump-fresh.rdb");
+        let (fresh_sink, fresh_handle) = keyspace::snapshot_stream::writer_rdb_with_cap(
+            &fresh_path,
+            1 << 20,
+            1 << 20,
+            [(0usize, 0usize); 16],
+            None,
+        )
+        .expect("fresh writer");
+        let fresh = Rc::new(RefCell::new(fresh_sink));
+        assert!(
+            !fresh.borrow().aborted(),
+            "the fresh shared sink starts un-aborted"
+        );
         let mut refused = DbSink {
-            shared: shared.clone(),
-            cancelled: cancelled.clone(),
+            shared: fresh.clone(),
+            cancelled: Rc::new(Cell::new(true)),
         };
         assert!(
             refused.record_clones(Vec::new()).is_err(),
             "a cancelled DbSink must refuse a clone batch"
         );
+        assert!(
+            !fresh.borrow().aborted(),
+            "the refusal came from `cancelled`, not an aborted inner sink"
+        );
+        fresh.borrow_mut().finish(false);
+        drop(refused);
+        drop(fresh);
+        fresh_handle
+            .wait()
+            .expect_err("the aborted fresh writer reports the abort");
         keyspace::abort_run(run.id());
         shared.borrow_mut().finish(false);
         drop(db);
@@ -1922,6 +1962,98 @@ mod clone_server_tests {
             inline0,
             "no item was dropped inline after the abort"
         );
+    }
+
+    /// Same shutdown ordering with a **real writer mid-clone** (not
+    /// `handle: None`): the abort reaches a live writer, the join returns, and
+    /// the queued items still go to bio before `lazyfree::shutdown` (L4).
+    #[test]
+    fn shutdown_with_real_writer_aborts_clone() {
+        let _serial = serial();
+        let _bio_serial = keyspace::lazyfree::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bio = keyspace::lazyfree::BioGuard::new();
+        keyspace::lazyfree::ensure_started();
+        let mut server = Server::new();
+        let dir = fresh_dir("shutdown-writer");
+        big_hash(&mut server, 0, b"h");
+        let path = dir.join("dump.rdb");
+        let mut counts = [(0usize, 0usize); 16];
+        counts[0] = (1, 0);
+        let (sink, handle) = keyspace::snapshot_stream::writer_rdb_with_cap(
+            &path,
+            1 << 20,
+            512 * 1024 * 1024,
+            counts,
+            None,
+        )
+        .expect("writer");
+        let shared = Rc::new(RefCell::new(sink));
+        let cancelled = Rc::new(Cell::new(false));
+        let run = keyspace::new_run();
+        {
+            let db = server.store.db(0).expect("db0");
+            start_clone_run(
+                db,
+                Box::new(DbSink {
+                    shared: shared.clone(),
+                    cancelled: cancelled.clone(),
+                }),
+                &run,
+            );
+            let end = Instant::now() + Duration::from_secs(60);
+            while keyspace::run_open(run.id()) == 0 {
+                assert!(Instant::now() < end, "the clone never opened");
+                server.store.snapshot_pump(Instant::now());
+            }
+            // Queue items but leave the clone open for the shutdown abort.
+            server.store.snapshot_pump(Instant::now());
+        }
+        assert_eq!(keyspace::open_count(), 1, "a clone is open at shutdown");
+        assert!(run.bytes() > 0, "the clone has queued charged items");
+        server.snapshot = Some(SnapshotRun {
+            sink: shared,
+            cancelled,
+            handle: Some(handle),
+            run: Some(run),
+            policy_hold: Some(keyspace::PolicyHold::acquire()),
+            dbs: vec![0],
+            next_db: 0,
+            started: Instant::now(),
+            traversal_done: false,
+            killed: false,
+            changes_at_start: 0,
+            total: 1,
+            traversal_ns: 0,
+        });
+        let jobs0 = keyspace::lazyfree::clone_item_jobs_done();
+        let inline0 = keyspace::lazyfree::clone_item_inline_drops();
+        server.finish_shutdown();
+        assert_run_charges_drained(&server, "shutdown with a real writer");
+        assert_eq!(
+            keyspace::open_count(),
+            0,
+            "the live writer saw the abort and no clone survived"
+        );
+        assert!(
+            keyspace::lazyfree::is_shut_down(),
+            "the bio worker was shut down after the join"
+        );
+        let end = Instant::now() + Duration::from_secs(60);
+        while keyspace::lazyfree::clone_item_jobs_done() <= jobs0 {
+            assert!(
+                Instant::now() < end,
+                "the queued items never reached a bio CloneItems job"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            keyspace::lazyfree::clone_item_inline_drops(),
+            inline0,
+            "no item was dropped inline after the abort"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // ---------------------------------------------------------------------
@@ -2943,6 +3075,35 @@ mod clone_server_tests {
         }
         let pre = server.dataset_digest().expect("pre-image digest");
         start_attached(&mut server, &dir);
+        // L3: let the clone copy start before the MOVE, so the MOVE really lands
+        // on an attached table that is mid-copy (not one that never started).
+        let run_id = server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .run
+            .as_ref()
+            .expect("attached run")
+            .id();
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let run = server
+                .snapshot
+                .as_ref()
+                .expect("run ended before the clone started")
+                .run
+                .as_ref()
+                .expect("attached run");
+            if run.bytes() > 0 && keyspace::run_open(run_id) >= 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "the clone never started copying before the MOVE"
+            );
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
         // Move an attached table into a Db that is not in the run.
         let mut c = client();
         c.db = 3;
@@ -2950,6 +3111,14 @@ mod clone_server_tests {
             run(&mut server, &mut c, &[b"MOVE", b"h3", b"5"]),
             b":1\r\n".to_vec(),
             "MOVE of an attached table succeeds"
+        );
+        assert!(
+            !server.store.db(3).expect("db3").contains(b"h3"),
+            "h3 left Db 3"
+        );
+        assert!(
+            server.store.db(5).expect("db5").contains(b"h3"),
+            "the attached table is in Db 5 after the MOVE"
         );
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the multi-DB save commits");

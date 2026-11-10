@@ -1627,6 +1627,12 @@ impl StreamHandle {
     pub fn test_view_estimate(&self) -> usize {
         self.shared.view_est.load(Ordering::Relaxed)
     }
+    /// Test-only: the head inbox the writer expects (`set_clone_head` forwarding).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_clone_head(&self) -> usize {
+        self.shared.head_inbox.load(Ordering::Relaxed)
+    }
     /// High-water mark of encoded-but-unwritten over-cap bytes: at most one record's worth
     /// is ever in flight (the hard gate before encoding guarantees it). Replaces the
     /// tautological 0/1 `over_cap_peak`.

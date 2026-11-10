@@ -320,6 +320,12 @@ tests=(
   multi_db_g12_layout_and_load
   bgsave_with_clones_completes_under_save_rdb
   debug_reload_nosave_during_clone_run
+  # ADR-0010 (c) 2a-iii fix2
+  unaffected_flushdb_is_not_a_kill
+  flushall_after_traversal_done_while_writer_held_is_not_a_kill
+  clone_bgsave_completes_under_writer_backpressure
+  policy_hold_returns_to_base_on_every_end_path
+  shutdown_with_real_writer_aborts_clone
 )
 rc=0
 : > "$out"

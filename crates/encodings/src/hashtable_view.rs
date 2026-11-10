@@ -1375,6 +1375,7 @@ pub fn debug_policy_holds() -> u32 {
 /// whole snapshot run (from `start_bgsave` to its end path), so no table can
 /// resize between the run's creation and the first attach and after the last
 /// clone seals. Dropped on every end path, including unwinds.
+#[must_use = "a dropped PolicyHold releases the run's resize hold immediately"]
 pub struct PolicyHold {
     _not_send: std::marker::PhantomData<*const ()>,
 }
