@@ -56,6 +56,39 @@ impl SnapshotRun {
     }
 }
 
+/// Covers unwinds and any end path that forgets the explicit abort: a dropped
+/// run leaves no clone open (M3). `abort_run` is idempotent, and `Drop` does
+/// not touch the sink or the `PolicyHold`, so an explicit end path never
+/// double-finishes the writer or double-releases the hold.
+impl Drop for SnapshotRun {
+    fn drop(&mut self) {
+        self.abort_clones();
+    }
+}
+
+/// Test-only window: armed by a tail test to fail the writer **after** the
+/// tick's post-pump failure check (so the failure lands between that check and
+/// the end block). The hook waits on the real writer state, never a sleep, so
+/// the M3 race is exact. Only the default build is instrumented.
+#[cfg(all(test, not(feature = "snapshot-thread")))]
+static END_BLOCK_WINDOW: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(all(test, not(feature = "snapshot-thread")))]
+fn end_block_window(run: &SnapshotRun) {
+    if !END_BLOCK_WINDOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    keyspace::snapshot_stream::set_clone_item_count_lie(1);
+    let end = Instant::now() + Duration::from_secs(60);
+    while !run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
+        assert!(
+            Instant::now() < end,
+            "the writer did not fail inside the end-block window"
+        );
+        std::thread::yield_now();
+    }
+}
+
 /// More buckets than any table has: the slice deadline, not a bucket count, ends a slice.
 const SLICE_BUCKETS: usize = usize::MAX;
 /// A busy event-loop iteration runs at most this many slices (each at most `snapshot-slice-us`).
@@ -475,6 +508,8 @@ impl Server {
             run.sink.borrow_mut().finish(false);
             run.traversal_done = true;
         }
+        #[cfg(all(test, not(feature = "snapshot-thread")))]
+        end_block_window(run);
         if !run.traversal_done && run.next_db < run.dbs.len() {
             let index = run.dbs[run.next_db];
             let db = self.store.db(index).expect("database index");
@@ -541,19 +576,31 @@ impl Server {
             if let Some(active) = &run.run {
                 self.snapshot_last_run_counters = Some(active.counters());
             }
-            // A finished writer wrote every clone placeholder, so every clone
-            // must be closed before the join. A kill path aborted them above.
-            if let Some(clones) = &run.run {
-                debug_assert_eq!(
-                    keyspace::run_open(clones.id()),
-                    0,
-                    "writer finished with clones still open"
-                );
+            // M3: a writer can fail between the post-pump check above and this
+            // end block (e.g. it exits right after that check). Abort this run's
+            // clones and every Db's snapshot unconditionally before the join so
+            // nothing stays marked/charged. A success has already closed every
+            // clone in the writer, so this is a no-op there; a kill path aborted
+            // them above (also a no-op). `Drop for SnapshotRun` covers unwinds.
+            run.abort_clones();
+            for &db in &run.dbs {
+                self.store.db(db).expect("database index").abort_snapshot();
             }
             let handle = run.handle.take().expect("writer handle");
             let (result, written) = handle.wait_counted();
             self.snapshot_writer_bytes_done += written as u64;
             let ok = result.is_ok() && !run.cancelled.get();
+            // Only a clean writer is expected to have sealed every clone on its
+            // own; a failure/abort is handled by the unconditional abort above.
+            if ok {
+                if let Some(clones) = &run.run {
+                    debug_assert_eq!(
+                        keyspace::run_open(clones.id()),
+                        0,
+                        "writer finished with clones still open"
+                    );
+                }
+            }
             // Valkey sets rdb_save_time_last for every ending child, killed or not.
             self.rdb_last_bgsave_time_sec = run.started.elapsed().as_secs() as i64;
             // port of valkey-9.1.2 rdb.c:backgroundSaveDoneHandlerDisk (a child killed with
@@ -1965,7 +2012,13 @@ mod clone_server_tests {
             "the kill aborted the clones before finish(false)"
         );
         assert_eq!(keyspace::open_count(), 0, "no clone survives the kill");
+        // `Drop for SnapshotRun` re-runs the idempotent abort, never `finish`.
         drop(server.snapshot.take());
+        assert_eq!(
+            false_finishes.get(),
+            1,
+            "Drop did not finish the sink a second time"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2026,10 +2079,14 @@ mod clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A writer failure in the clone tail ends the run: the next tick aborts the
-    /// clones, the save reports err, and the charges return to 0. Guard: the
-    /// tick's cancel/fail end block (abort_run + finish(false)); without it the
-    /// run never becomes traversal-done and the test times out.
+    /// A writer that fails **between the post-pump check and the end block**
+    /// still ends the run with no clone open. Guard: the end block's
+    /// unconditional `run.abort_clones()` + Db `abort_snapshot()` before
+    /// `wait_counted` (M3). The window hook fails the writer after the check
+    /// and waits for the real writer to exit (not a sleep); with the end-block
+    /// abort removed, the old unconditional debug assert fires with "writer
+    /// finished with clones still open", and without any end-block cleanup the
+    /// clones stay open and charged.
     #[test]
     fn writer_fail_in_clone_tail() {
         let _serial = serial();
@@ -2043,18 +2100,15 @@ mod clone_server_tests {
                 keyspace::open_count() > 0,
                 "a clone is open when the writer fails"
             );
-            // Fail the writer only now, after the traversal is done, so the
-            // failure really lands in the clone tail.
-            keyspace::snapshot_stream::set_clone_item_count_lie(1);
-            let end = Instant::now() + Duration::from_secs(60);
-            while keyspace::open_count() > 0 {
-                assert!(
-                    Instant::now() < end,
-                    "the failing tick never aborted the clones"
-                );
-                server.snapshot_tick(false);
-                std::thread::yield_now();
-            }
+            // The hook fails the writer only after this tick's post-pump
+            // check, exactly the window where the run's clones would leak.
+            END_BLOCK_WINDOW.store(true, std::sync::atomic::Ordering::Release);
+            server.snapshot_tick(false);
+            assert_eq!(
+                keyspace::open_count(),
+                0,
+                "the end block aborted the clones before the join"
+            );
             tick_to_end(&mut server);
             assert!(
                 !server.rdb_last_bgsave_ok,
@@ -2065,6 +2119,7 @@ mod clone_server_tests {
             std::fs::remove_dir_all(&dir).ok();
         }));
         keyspace::snapshot_stream::set_clone_item_count_lie(0);
+        END_BLOCK_WINDOW.store(false, std::sync::atomic::Ordering::Release);
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }
