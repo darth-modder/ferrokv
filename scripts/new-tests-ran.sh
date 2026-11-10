@@ -326,6 +326,12 @@ tests=(
   clone_bgsave_completes_under_writer_backpressure
   policy_hold_returns_to_base_on_every_end_path
   shutdown_with_real_writer_aborts_clone
+  # ADR-0010 (c) 2b: pumps and attach default
+  g14_parked_executor_pumps_the_head_clone
+  pump_gated_by_backpressure
+  pump_gated_by_hardcap
+  debug_sleep_pumps_open_clones
+  deficit_budget_reaches_min_duty_for_a_busy_executor
 )
 rc=0
 : > "$out"

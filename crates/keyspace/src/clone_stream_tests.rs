@@ -382,9 +382,9 @@ fn attach_skips_stale_index_keys() {
     make_hash(&mut db, b"real", 4, true);
     make_small_hashtable_hash(&mut db, b"small");
     make_listpack_hash(&mut db, b"lp");
-    db.large.insert(b"small".to_vec().into_boxed_slice());
-    db.large.insert(b"lp".to_vec().into_boxed_slice());
-    db.large.insert(b"gone".to_vec().into_boxed_slice());
+    db.debug_index_large_key(b"small");
+    db.debug_index_large_key(b"lp");
+    db.debug_index_large_key(b"gone");
 
     // A table another thread has marked: it is indexed here but must be
     // skipped (the destination Db did not attach it).
@@ -555,6 +555,143 @@ fn pin_does_not_backpressure() {
     assert_eq!(run.bytes(), 0);
     assert_eq!(run.pin(), 0);
     std::fs::remove_file(&path).expect("remove dump");
+}
+
+/// G14 / C5 (2b): a parked executor pumps the head clone. A 100 MB head clone
+/// is unsealed; an over-cap record queued behind it holds the writer's over-cap
+/// slot, so the executor's next over-cap record parks in
+/// `wait_not_hard_blocked`. The pump inside that wait seals the clone, the
+/// writer reaches the slot, and the wait returns. Guard: the `pump_in_wait()`
+/// call in `Shared::wait_not_hard_blocked`; without it the wait never returns
+/// (the test's own 5 s bound fails) because nothing else pumps.
+#[test]
+fn g14_parked_executor_pumps_the_head_clone() {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _bio = lazyfree::BioGuard::new();
+    lazyfree::ensure_started();
+    let path = artifact("g14-parked");
+    // Native: 200 × 512 KiB ≈ 100 MiB. Miri: 8 × 16 KiB = 128 KiB (the copy
+    // step and the whole test stay bounded).
+    let (fields, value_len) = if cfg!(miri) {
+        (8, 16 * 1024)
+    } else {
+        (200, 512 * 1024)
+    };
+    let mut store = KvStore::new();
+    {
+        let db = store.db(0).expect("db");
+        let mut h = db.hash_create(b"h");
+        for i in 0..fields {
+            h.set(
+                format!("f{i:04}").as_bytes(),
+                &vec![b'v'; value_len],
+                -1,
+                false,
+            );
+        }
+    }
+    // A small hard cap makes the two trailing strings over-cap records; they
+    // are queued *behind* the head clone.
+    // `writer_rdb_with_cap(path, limit, hard_cap, ..)`: the hard cap makes the
+    // trailing strings over-cap records; the large limit keeps back-pressure out.
+    let (sink, handle) =
+        writer_rdb_with_cap(&path, 512 << 20, 64 * 1024, counts_for(3), None).expect("rdb writer");
+    let wait = sink.hard_wait_handle().expect("writer has a wait handle");
+    let shared: Rc<RefCell<Box<dyn SnapshotSink>>> = Rc::new(RefCell::new(sink));
+    let cancelled = Rc::new(std::cell::Cell::new(false));
+    let run = view::new_run();
+    store.db(0).expect("db").start_snapshot_run(
+        Box::new(SharedForwardSink::new(shared.clone(), cancelled.clone())),
+        DEFAULT_CLONE_MAX_BYTES,
+        &run,
+    );
+    assert_eq!(view::run_open(run.id()), 1, "the head clone is open");
+    // Incompressible payloads: an all-'x' value would LZF below the 64 KiB cap
+    // and never hold the over-cap slot.
+    let mut x = 0x9e37_79b9u32;
+    let mut incompressible = |len: usize| {
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x & 0xff) as u8
+            })
+            .collect::<Vec<u8>>()
+    };
+    let big1 = incompressible(128 * 1024);
+    assert_eq!(
+        shared
+            .borrow_mut()
+            .record_raw(0, b"big1", ValueRef::Bytes(&big1), None),
+        snapshot_stream::SinkRecord::Admitted,
+        "the first over-cap record owns the slot behind the unsealed clone"
+    );
+    assert!(
+        shared.borrow().hard_blocked(),
+        "the over-cap slot is held by a record behind the unsealed clone"
+    );
+    let big2 = incompressible(128 * 1024);
+    assert_eq!(
+        shared
+            .borrow_mut()
+            .record_raw(0, b"big2", ValueRef::Bytes(&big2), None),
+        snapshot_stream::SinkRecord::Busy,
+        "the executor's next over-cap record must park"
+    );
+    let parks0 = wait.test_gate_parks();
+    let started = Instant::now();
+    assert!(
+        wait.wait_not_hard_blocked(),
+        "the wait-loop pump released the slot"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        wait.test_gate_parks() > parks0,
+        "the executor actually parked in wait_not_hard_blocked"
+    );
+    assert_eq!(
+        view::run_open(run.id()),
+        0,
+        "the head clone sealed while the executor was parked"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "G14 bounded: the wait returned in {elapsed:?} (a pump-less wait never returns)"
+    );
+    if !cfg!(miri) {
+        // G14's acceptance bound is native (release). Debug builds are ~3x
+        // slower on the 100 MB copy; keep them bounded by the same 5 s RED
+        // deadline instead of failing the debug suite.
+        let bound = if cfg!(debug_assertions) {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(1)
+        };
+        assert!(
+            elapsed < bound,
+            "G14: a 100 MB head clone completes in < {bound:?}, took {elapsed:?}"
+        );
+    }
+    // The second record is admitted now that the writer popped the first.
+    assert_eq!(
+        shared
+            .borrow_mut()
+            .record_raw(0, b"big2", ValueRef::Bytes(&big2), None),
+        snapshot_stream::SinkRecord::Admitted
+    );
+    // Clean up: abort the traversal, discard the queued records, join the writer.
+    let sink = store.db(0).expect("db").abort_snapshot();
+    assert!(sink.is_some(), "the traversal snapshot was still active");
+    shared.borrow_mut().finish(false);
+    drop(sink);
+    drop(shared);
+    drop(cancelled);
+    let _ = handle.wait();
+    assert_eq!(view::open_count(), 0, "abort left no clone open");
+    wait_charges_zero(&run);
+    // The run was aborted, so no dump was committed.
+    let _ = std::fs::remove_file(&path);
 }
 
 /// Aborting with items still queued discharges every charge: after the bio

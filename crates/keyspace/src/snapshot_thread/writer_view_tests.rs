@@ -986,9 +986,8 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
     );
     assert_eq!(control.open_views(), 0);
     // valkey-check-rdb from the read-only Valkey 9.1.2 reference.
-    let vsrc =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/valkey-9.1.2/src");
-    let check = vsrc.join("valkey-check-rdb");
+    let vsrc = crate::reference_paths::dir();
+    let check = crate::reference_paths::check_rdb(&vsrc);
     assert!(check.exists(), "missing {}", check.display());
     let out = Command::new(&check)
         .arg(&dump_path)
@@ -1065,7 +1064,7 @@ fn writer_streamed_lzf_plain_multidb_digest_matches_valkey() {
     fn try_start_valkey(vsrc: &std::path::Path, port: u16, dir: &PathBuf) -> Option<Guard> {
         std::fs::create_dir_all(dir).expect("dir");
         let log = dir.join("log");
-        let mut child: Child = Command::new(vsrc.join("valkey-server"))
+        let mut child: Child = Command::new(crate::reference_paths::server(vsrc))
             .args([
                 "--port",
                 &port.to_string(),
@@ -1863,9 +1862,8 @@ fn thread_hash_digest_under_a_write_storm_matches_the_pre_image() {
     handle.wait().expect("the dump commits");
     assert_eq!(control.open_views(), 0);
     // valkey-check-rdb from the read-only Valkey 9.1.2 reference.
-    let vsrc =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/valkey-9.1.2/src");
-    let check = vsrc.join("valkey-check-rdb");
+    let vsrc = crate::reference_paths::dir();
+    let check = crate::reference_paths::check_rdb(&vsrc);
     assert!(check.exists(), "missing {}", check.display());
     let out = Command::new(&check)
         .arg(&dump_path)
@@ -1942,7 +1940,7 @@ fn thread_hash_digest_under_a_write_storm_matches_the_pre_image() {
     fn try_start_valkey(vsrc: &std::path::Path, port: u16, dir: &PathBuf) -> Option<Guard> {
         std::fs::create_dir_all(dir).expect("dir");
         let log = dir.join("log");
-        let mut child: Child = Command::new(vsrc.join("valkey-server"))
+        let mut child: Child = Command::new(crate::reference_paths::server(vsrc))
             .args([
                 "--port",
                 &port.to_string(),
@@ -2762,7 +2760,7 @@ fn thread_hash_digest_under_a_read_storm_matches_the_pre_image() {
     fn try_start_valkey(vsrc: &std::path::Path, port: u16, dir: &std::path::Path) -> Option<Guard> {
         std::fs::create_dir_all(dir).expect("dir");
         let log = dir.join("log");
-        let mut child: Child = Command::new(vsrc.join("valkey-server"))
+        let mut child: Child = Command::new(crate::reference_paths::server(vsrc))
             .args([
                 "--port",
                 &port.to_string(),
@@ -2822,8 +2820,7 @@ fn thread_hash_digest_under_a_read_storm_matches_the_pre_image() {
         }
         panic!("valkey-server did not start after 10 ports");
     }
-    let vsrc =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/valkey-9.1.2/src");
+    let vsrc = crate::reference_paths::dir();
     let workdir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p1-1d5b/test-files");
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2983,9 +2980,8 @@ fn thread_rename_large_hash_during_snapshot_does_not_clone() {
     #[cfg(all(not(miri), target_os = "linux"))]
     {
         // The dump is a valid RDB file (the pre-image under the old name).
-        let vsrc = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../reference/valkey-9.1.2/src");
-        let out = std::process::Command::new(vsrc.join("valkey-check-rdb"))
+        let vsrc = crate::reference_paths::dir();
+        let out = std::process::Command::new(crate::reference_paths::check_rdb(&vsrc))
             .arg(&dump_path)
             .output()
             .expect("run valkey-check-rdb");

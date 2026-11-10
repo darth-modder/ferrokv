@@ -927,9 +927,8 @@ fn digest_under_a_write_storm_matches_the_pre_image() {
         "no view is open once the dump commits"
     );
     // valkey-check-rdb from the read-only Valkey 9.1.2 reference.
-    let vsrc =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/valkey-9.1.2/src");
-    let check = vsrc.join("valkey-check-rdb");
+    let vsrc = crate::reference_paths::dir();
+    let check = crate::reference_paths::check_rdb(&vsrc);
     assert!(check.exists(), "missing {}", check.display());
     let out = Command::new(&check)
         .arg(&dump_path)
@@ -1006,7 +1005,7 @@ fn digest_under_a_write_storm_matches_the_pre_image() {
     fn try_start_valkey(vsrc: &std::path::Path, port: u16, dir: &PathBuf) -> Option<Guard> {
         std::fs::create_dir_all(dir).expect("dir");
         let log = dir.join("log");
-        let mut child: Child = Command::new(vsrc.join("valkey-server"))
+        let mut child: Child = Command::new(crate::reference_paths::server(vsrc))
             .args([
                 "--port",
                 &port.to_string(),
@@ -1629,9 +1628,8 @@ fn big_volatile_hash_records_before_write_under_snapshot() {
         assert!(db.has_volatile(b"big"));
     }
     // valkey-check-rdb from the read-only Valkey 9.1.2 reference.
-    let vsrc =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/valkey-9.1.2/src");
-    let check = vsrc.join("valkey-check-rdb");
+    let vsrc = crate::reference_paths::dir();
+    let check = crate::reference_paths::check_rdb(&vsrc);
     assert!(check.exists(), "missing {}", check.display());
     let out = Command::new(&check)
         .arg(&dump_path)
@@ -1771,9 +1769,8 @@ fn hash_digest_under_a_write_storm_matches_the_pre_image() {
         "no view is open once the dump commits"
     );
     // valkey-check-rdb from the read-only Valkey 9.1.2 reference.
-    let vsrc =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/valkey-9.1.2/src");
-    let check = vsrc.join("valkey-check-rdb");
+    let vsrc = crate::reference_paths::dir();
+    let check = crate::reference_paths::check_rdb(&vsrc);
     assert!(check.exists(), "missing {}", check.display());
     let out = Command::new(&check)
         .arg(&dump_path)
@@ -1850,7 +1847,7 @@ fn hash_digest_under_a_write_storm_matches_the_pre_image() {
     fn try_start_valkey(vsrc: &std::path::Path, port: u16, dir: &PathBuf) -> Option<Guard> {
         std::fs::create_dir_all(dir).expect("dir");
         let log = dir.join("log");
-        let mut child: Child = Command::new(vsrc.join("valkey-server"))
+        let mut child: Child = Command::new(crate::reference_paths::server(vsrc))
             .args([
                 "--port",
                 &port.to_string(),
