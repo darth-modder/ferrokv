@@ -132,7 +132,9 @@ const DEFS: &[Def] = &[
         immutable: false,
     },
     // ADR §2.5(a) (M9): the per-tick pump budget cap, independent of
-    // `MAX_SLICES_PER_TICK`. FerroKV-specific.
+    // `MAX_SLICES_PER_TICK`. FerroKV-specific. Clamped up to at least
+    // `snapshot-slice-us` (M1/L6): a smaller cap cannot satisfy the duty floor
+    // and would starve the save on a busy executor.
     Def {
         name: "snapshot-pump-cap-us",
         alias: None,
@@ -618,7 +620,15 @@ impl Server {
             .get(b"snapshot-pump-cap-us".as_slice())
             .and_then(|v| i64v(v))
         {
-            self.snapshot_pump_cap_us = cap as u64;
+            // M1/L6: a cap below `snapshot-slice-us` would starve the duty floor
+            // (the pump budget is `max(slice, deficit)` capped here). Clamp it to
+            // the slice and write the effective value back so CONFIG GET agrees.
+            let cap = (cap as u64).max(self.snapshot_slice_us);
+            self.snapshot_pump_cap_us = cap;
+            self.config.insert(
+                b"snapshot-pump-cap-us".to_vec(),
+                cap.to_string().into_bytes(),
+            );
         }
         // port of valkey-9.1.2 config.c:standardConfig (hash limits are plain ints
         // read when a hash is created or converted): they apply to new hashes only.

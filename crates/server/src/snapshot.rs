@@ -521,8 +521,11 @@ impl Server {
             // L6: a busy tick can therefore run one pump (≤ 500 µs by default)
             // plus `MAX_SLICES_PER_TICK` traversal slices (4 × `snapshot-slice-us`);
             // the pump cap is a separate bound, not a fifth traversal slice.
+            // An idle tick (the synchronous SAVE) keeps the 200 µs slice, but it
+            // must still respect `snapshot-pump-cap-us` (M1): a configured cap
+            // below 200 µs bounds the idle pump too.
             let slice_us = if idle {
-                200
+                200.min(self.snapshot_pump_cap_us)
             } else {
                 let elapsed_ns = run.started.elapsed().as_nanos() as u64;
                 let target_ns = ((u128::from(elapsed_ns) * u128::from(self.snapshot_min_duty_pct))
@@ -3228,6 +3231,69 @@ mod clone_server_tests {
         );
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the busy save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// M1/L6: the idle tick respects `snapshot-pump-cap-us` (it used to hard-code
+    /// 200 µs), and a configured cap below `snapshot-slice-us` is clamped up to
+    /// the slice so it cannot starve the duty floor. Guard: the
+    /// `200.min(self.snapshot_pump_cap_us)` in the idle branch of
+    /// `snapshot_tick` and the `.max(self.snapshot_slice_us)` clamp in
+    /// `config_set`'s apply step; removing either makes the budget assertions
+    /// fail (the idle tick would pump 200 µs, and the cap would stay at 1).
+    #[test]
+    fn idle_tick_respects_pump_cap_and_cap_is_clamped_to_the_slice() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("idle-pump-cap");
+        server.snapshot_dir = dir.clone();
+        server.snapshot_slice_us = 20;
+        server.snapshot_pump_cap_us = 100;
+        big_hash(&mut server, 0, b"h");
+        server.clone_attach = true;
+        server.start_bgsave().expect("BGSAVE start");
+        assert!(keyspace::open_count() > 0, "a clone is open");
+        server.snapshot_tick(true);
+        assert_eq!(
+            server.snapshot_last_pump_budget_us, 100,
+            "an idle tick is capped by snapshot-pump-cap-us, not fixed at 200 µs"
+        );
+        // CONFIG SET a cap below the slice: it is clamped up to the slice and the
+        // effective value is what CONFIG GET reports.
+        let reply = server.config_set(&[
+            b"CONFIG".to_vec(),
+            b"SET".to_vec(),
+            b"snapshot-pump-cap-us".to_vec(),
+            b"1".to_vec(),
+        ]);
+        assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert_eq!(
+            server.snapshot_pump_cap_us, server.snapshot_slice_us,
+            "a cap below snapshot-slice-us is clamped up to the slice"
+        );
+        let effective = server.snapshot_slice_us.to_string();
+        assert_eq!(
+            server
+                .config
+                .get(b"snapshot-pump-cap-us".as_slice())
+                .map(Vec::as_slice),
+            Some(effective.as_bytes()),
+            "CONFIG GET reports the effective (clamped) cap"
+        );
+        // Raising the slice lifts the cap's floor with it.
+        let reply = server.config_set(&[
+            b"CONFIG".to_vec(),
+            b"SET".to_vec(),
+            b"snapshot-slice-us".to_vec(),
+            b"300".to_vec(),
+        ]);
+        assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert_eq!(
+            server.snapshot_pump_cap_us, 300,
+            "the cap tracks the snapshot-slice-us floor"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
         std::fs::remove_dir_all(&dir).ok();
     }
 
