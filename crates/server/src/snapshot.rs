@@ -250,7 +250,7 @@ impl SnapshotSink for DbSink {
     fn hard_blocked(&self) -> bool {
         self.shared.borrow().hard_blocked()
     }
-    fn wait_not_hard_blocked(&self) -> bool {
+    fn park_not_hard_blocked(&self) -> bool {
         // Clone the wait handle under a short borrow, then park without holding the
         // `RefCell` borrow: the writer releases the slot without it. The borrow must
         // never be held across the wait: the default sink is `Rc<RefCell<...>>`, and
@@ -265,6 +265,11 @@ impl SnapshotSink for DbSink {
             Some(h) => h.park_not_hard_blocked(),
             None => !self.shared.borrow().failed(),
         }
+    }
+    fn wait_not_hard_blocked(&self) -> bool {
+        // One park. The trait default loops over `park_not_hard_blocked`; this
+        // explicit forward keeps the `DbSink` wait identical to its park (H2).
+        self.park_not_hard_blocked()
     }
     fn abort_sink(&self) {
         self.shared.borrow().abort_sink();
