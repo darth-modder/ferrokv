@@ -1594,7 +1594,8 @@ mod clone_server_tests {
     }
     impl Drop for HangWatchdog {
         fn drop(&mut self) {
-            self.armed.store(false, std::sync::atomic::Ordering::Release);
+            self.armed
+                .store(false, std::sync::atomic::Ordering::Release);
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
@@ -3483,10 +3484,7 @@ mod clone_server_tests {
         }
         start_attached(&mut server, &dir);
         tick_until_tail(&mut server);
-        assert!(
-            keyspace::open_count() > 0,
-            "a clone is open in the tail"
-        );
+        assert!(keyspace::open_count() > 0, "a clone is open in the tail");
         // Build a positive deficit: the tail advances elapsed while
         // `traversal_ns` stays fixed, so `pct·elapsed − traversal_ns > 0`.
         std::thread::sleep(Duration::from_secs(2));

@@ -1407,10 +1407,7 @@ impl Db {
                     > s.sink.hard_cap();
             // SAFETY: `record_before_write` holds `&mut Db`; no write handle is
             // live, and every attached table belongs to this executor's store.
-            if over_cap_string
-                && s.sink.hard_blocked()
-                && !unsafe { wait_sink_pumping(&*s.sink) }
-            {
+            if over_cap_string && s.sink.hard_blocked() && !unsafe { wait_sink_pumping(&*s.sink) } {
                 abort = true;
             } else {
                 let value = if move_value && entry.value_len() >= snapshot_stream::MOVE_MIN_BYTES {
