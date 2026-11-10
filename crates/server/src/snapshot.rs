@@ -3457,8 +3457,8 @@ mod clone_server_tests {
     /// executor advances wall time without traversing, so the deficit budget
     /// must actually deliver `snapshot-min-duty-pct` of pump time. Guard: the
     /// deficit term in `snapshot_tick`; a fixed `snapshot-slice-us` (20 µs per
-    /// 5 ms busy tick ≈ 0.4 %) fails the 5 % − tolerance assertion. Bounded:
-    /// 30 ticks × 5 ms.
+    /// 20 ms busy tick ≈ 0.1 %, even with copy-step overshoot) fails the 5 % −
+    /// tolerance assertion. Bounded: 15 ticks × 20 ms.
     #[test]
     fn realised_duty_reaches_min_duty_for_a_busy_executor() {
         let _serial = serial();
@@ -3467,7 +3467,7 @@ mod clone_server_tests {
         server.snapshot_dir = dir.clone();
         server.snapshot_slice_us = 20;
         server.snapshot_min_duty_pct = 5;
-        server.snapshot_pump_cap_us = 500;
+        server.snapshot_pump_cap_us = 2_000;
         // A 100 MB head clone: it stays unsealed across the measurement window.
         {
             let db = server.store.db(0).expect("db0");
@@ -3491,10 +3491,10 @@ mod clone_server_tests {
         // `traversal_ns` stays fixed, so `pct·elapsed − traversal_ns > 0`.
         std::thread::sleep(Duration::from_secs(2));
         let before_ns = server.snapshot.as_ref().expect("run").traversal_ns;
-        const TICKS: usize = 30;
+        const TICKS: usize = 15;
         let wall = Instant::now();
         for _ in 0..TICKS {
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(20));
             server.snapshot_tick(false);
             assert!(
                 server.snapshot.is_some(),
