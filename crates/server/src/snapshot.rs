@@ -422,7 +422,12 @@ impl Server {
                 self.store.db(db).expect("database index").abort_snapshot();
             }
             run.sink.borrow_mut().finish(false);
-            run.traversal_done = true;
+            // The thread build still has to stop and join its traversal thread,
+            // so leave `traversal_done` to the post-join end path there.
+            #[cfg(not(feature = "snapshot-thread"))]
+            {
+                run.traversal_done = true;
+            }
         }
         // Invariant #14: the minimal clone pump is UNGATED. It does not depend
         // on `traversal_done`, `next_db`, the hard gate or back-pressure. In
