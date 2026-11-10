@@ -536,17 +536,19 @@ impl Server {
             // An idle tick (the synchronous SAVE) keeps the 200 µs slice, but it
             // must still respect `snapshot-pump-cap-us` (M1): a configured cap
             // below 200 µs bounds the idle pump too.
+            // L1: `snapshot-pump-cap-us` is stored as the operator set it; the
+            // effective cap is `max(cap, slice)` so a cap below the slice cannot
+            // starve the duty floor.
+            let effective_cap = self.snapshot_pump_cap_us.max(self.snapshot_slice_us);
             let slice_us = if idle {
-                200.min(self.snapshot_pump_cap_us)
+                200.min(effective_cap)
             } else {
                 let elapsed_ns = run.started.elapsed().as_nanos() as u64;
                 let target_ns = ((u128::from(elapsed_ns) * u128::from(self.snapshot_min_duty_pct))
                     / 100) as u64;
                 let deficit_ns = target_ns.saturating_sub(run.traversal_ns);
                 let deficit_us = deficit_ns / 1_000;
-                self.snapshot_slice_us
-                    .max(deficit_us)
-                    .min(self.snapshot_pump_cap_us)
+                self.snapshot_slice_us.max(deficit_us).min(effective_cap)
             };
             #[cfg(test)]
             {
@@ -3558,32 +3560,43 @@ mod clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// M1/L6: the idle tick respects `snapshot-pump-cap-us` (it used to hard-code
-    /// 200 µs), and a configured cap below `snapshot-slice-us` is clamped up to
-    /// the slice so it cannot starve the duty floor. Guard: the
-    /// `200.min(self.snapshot_pump_cap_us)` in the idle branch of
-    /// `snapshot_tick` and the `.max(self.snapshot_slice_us)` clamp in
-    /// `config_set`'s apply step; removing either makes the budget assertions
-    /// fail (the idle tick would pump 200 µs, and the cap would stay at 1).
+    /// M1/L6/L1: the idle tick respects `snapshot-pump-cap-us`, and the cap is
+    /// stored exactly as the operator set it: the effective cap is
+    /// `max(cap, slice)` computed at use. Guard: the `200.min(effective_cap)`
+    /// idle branch, the `effective_cap` at use, and the apply step storing the
+    /// value verbatim. A write-back clamp (the old behaviour) makes CONFIG GET
+    /// disagree with the SET and a slice change rewrite the cap.
     #[test]
-    fn idle_tick_respects_pump_cap_and_cap_is_clamped_to_the_slice() {
+    fn idle_tick_respects_pump_cap_and_effective_cap_is_max_of_cap_and_slice() {
         let _serial = serial();
         let mut server = Server::new();
         let dir = fresh_dir("idle-pump-cap");
         server.snapshot_dir = dir.clone();
         server.snapshot_slice_us = 20;
         server.snapshot_pump_cap_us = 100;
-        big_hash(&mut server, 0, b"h");
-        set_clone_attach(&mut server, true);
-        server.start_bgsave().expect("BGSAVE start");
+        // A 100 MB head clone stays unsealed across the three idle ticks.
+        {
+            let db = server.store.db(0).expect("db0");
+            let mut h = db.hash_create(b"h");
+            for i in 0..200 {
+                h.set(
+                    format!("f{i:04}").as_bytes(),
+                    &vec![b'v'; 512 * 1024],
+                    -1,
+                    false,
+                );
+            }
+        }
+        start_attached(&mut server, &dir);
         assert!(keyspace::open_count() > 0, "a clone is open");
         server.snapshot_tick(true);
         assert_eq!(
             server.snapshot_last_pump_budget_us, 100,
             "an idle tick is capped by snapshot-pump-cap-us, not fixed at 200 µs"
         );
-        // CONFIG SET a cap below the slice: it is clamped up to the slice and the
-        // effective value is what CONFIG GET reports.
+        assert!(keyspace::open_count() > 0, "the head clone is still open");
+        // CONFIG SET a cap below the slice: it is stored as set (CONFIG GET
+        // returns the operator's value); the effective cap is the slice.
         let reply = server.config_set(&[
             b"CONFIG".to_vec(),
             b"SET".to_vec(),
@@ -3592,19 +3605,25 @@ mod clone_server_tests {
         ]);
         assert_eq!(reply, b"+OK\r\n".to_vec());
         assert_eq!(
-            server.snapshot_pump_cap_us, server.snapshot_slice_us,
-            "a cap below snapshot-slice-us is clamped up to the slice"
+            server.snapshot_pump_cap_us, 1,
+            "the cap is stored exactly as set, not clamped"
         );
-        let effective = server.snapshot_slice_us.to_string();
         assert_eq!(
             server
                 .config
                 .get(b"snapshot-pump-cap-us".as_slice())
                 .map(Vec::as_slice),
-            Some(effective.as_bytes()),
-            "CONFIG GET reports the effective (clamped) cap"
+            Some(b"1".as_slice()),
+            "CONFIG GET reports the operator's value"
         );
-        // Raising the slice lifts the cap's floor with it.
+        server.snapshot_tick(true);
+        assert_eq!(
+            server.snapshot_last_pump_budget_us, server.snapshot_slice_us,
+            "the effective cap is max(cap, slice): a 1 µs cap still grants the 20 µs slice"
+        );
+        assert!(keyspace::open_count() > 0, "the head clone is still open");
+        // Raising the slice does not rewrite the stored cap; the effective cap
+        // becomes the new slice floor.
         let reply = server.config_set(&[
             b"CONFIG".to_vec(),
             b"SET".to_vec(),
@@ -3612,9 +3631,23 @@ mod clone_server_tests {
             b"300".to_vec(),
         ]);
         assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert_eq!(server.snapshot_slice_us, 300);
         assert_eq!(
-            server.snapshot_pump_cap_us, 300,
-            "the cap tracks the snapshot-slice-us floor"
+            server.snapshot_pump_cap_us, 1,
+            "a slice change does not rewrite snapshot-pump-cap-us"
+        );
+        assert_eq!(
+            server
+                .config
+                .get(b"snapshot-pump-cap-us".as_slice())
+                .map(Vec::as_slice),
+            Some(b"1".as_slice()),
+            "CONFIG GET still reports the operator's value after the slice change"
+        );
+        server.snapshot_tick(true);
+        assert_eq!(
+            server.snapshot_last_pump_budget_us, 200,
+            "the idle budget is 200 µs (min(200, max(1, 300)))"
         );
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the save commits");

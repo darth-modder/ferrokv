@@ -629,15 +629,12 @@ impl Server {
             .get(b"snapshot-pump-cap-us".as_slice())
             .and_then(|v| i64v(v))
         {
-            // M1/L6: a cap below `snapshot-slice-us` would starve the duty floor
-            // (the pump budget is `max(slice, deficit)` capped here). Clamp it to
-            // the slice and write the effective value back so CONFIG GET agrees.
-            let cap = (cap as u64).max(self.snapshot_slice_us);
-            self.snapshot_pump_cap_us = cap;
-            self.config.insert(
-                b"snapshot-pump-cap-us".to_vec(),
-                cap.to_string().into_bytes(),
-            );
+            // M1/L6/L1: store the operator's value as set. A cap below
+            // `snapshot-slice-us` cannot starve the duty floor because the
+            // effective cap is `max(cap, slice)`, computed at use in
+            // `snapshot_tick`. CONFIG GET therefore reports the operator's
+            // value, and a later slice change does not rewrite it.
+            self.snapshot_pump_cap_us = cap as u64;
         }
         // M8: the clone-attach rollback. `start_bgsave` also re-reads it so the
         // next save honours an operator SET.
