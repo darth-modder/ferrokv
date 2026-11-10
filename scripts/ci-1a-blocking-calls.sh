@@ -5,7 +5,10 @@
 # server/src (the ADR pattern `sleep|yield_now|park|spin_loop|wait(|
 # wait_timeout(|join(`, operationalized to call shapes so doc prose does not
 # match; recorded deviation, see the step report) plus the ADR M3 carry
-# `.lock(`/`recv(`/`drain(` and (2b M2) a synchronous `.sync_data(`. Every hit
+# `.lock(`/`recv(`/`drain(` and (2b M2) a synchronous `.sync_data(`, plus (2b
+# fix2 M1) the over-cap wait primitives `.park_not_hard_blocked(` and
+# `.wait_not_hard_blocked(` so a new non-pumping executor wait loop (the A3
+# deadlock shape) needs an explicit tag. Every hit
 # is keyed by file + enclosing fn + normalized line + occurrence count (M7:
 # `uniq -c`, like the free-sites/ptr-casts greps, so a second identical line in
 # the same function is its own key instead of inheriting the first line's tag)
@@ -30,7 +33,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 inv=$here/ci-1a-blocking-calls.inventory
 TAB=$(printf '\t')
-PATTERN='sleep\(|yield_now|thread::park|\.park\(|spin_loop|wait_timeout\(|\.wait\(|\.join\(\)|\.lock\(|\.recv\(|\.drain\(|\.sync_data\('
+PATTERN='sleep\(|yield_now|thread::park|\.park\(|spin_loop|wait_timeout\(|\.wait\(|\.join\(\)|\.lock\(|\.recv\(|\.drain\(|\.sync_data\(|\.park_not_hard_blocked\(|\.wait_not_hard_blocked\('
 
 current_keys() {
     for f in $(cd "$root" && grep -rEl "$PATTERN" crates/keyspace/src crates/server/src | sort); do

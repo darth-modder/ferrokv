@@ -199,7 +199,7 @@ pub(crate) unsafe fn pump_in_wait() {
 /// The caller holds `&mut Db` for the whole wait (the lib.rs
 /// `record_before_write`/`attach_legacy_view` sites), so no keyspace write
 /// handle is live and every attached table belongs to the one store on this
-/// executor thread. `sink.park_not_hard_blocked()` is a single ≤ 1 ms park
+/// executor thread. A `sink.park_not_hard_blocked` call is a single ≤ 1 ms park
 /// with no pump of its own (the server `DbSink` cannot hold the witness), so
 /// this loop supplies the pump between parks.
 #[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
