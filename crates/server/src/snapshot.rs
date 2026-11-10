@@ -486,14 +486,19 @@ impl Server {
     }
 
     pub(super) fn snapshot_tick(&mut self, idle: bool) {
+        // N12/M9: drain the wait-pump counter even when no run is active. A
+        // `DEBUG SLEEP` pump that finishes after the run ends would otherwise
+        // leave `WAIT_PUMP_NS` set, and the next BGSAVE would credit it to its
+        // own `traversal_ns` (shrinking its deficit and under-pumping).
+        let wait_pump_ns = keyspace::take_pump_ns();
         let Some(run) = self.snapshot.as_mut() else {
             return;
         };
-        // N12: credit pump time spent in executor wait loops (over-cap gates,
+        // Credit pump time spent in executor wait loops (over-cap gates,
         // DEBUG SLEEP, a synchronous SAVE) since the previous tick, so the duty
         // floor sees it. Taken even when no clone is open: a wait pump may have
         // sealed the last one after traversal records were still pending.
-        run.traversal_ns = run.traversal_ns.saturating_add(keyspace::take_pump_ns());
+        run.traversal_ns = run.traversal_ns.saturating_add(wait_pump_ns);
         // Opus item 1 / L1: a failed or aborted run ends **before any pump on
         // the failing tick**. The traversal thread may learn of a cancellation
         // only in the block below; the thread build re-checks there.
@@ -3464,6 +3469,33 @@ mod clone_server_tests {
         );
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the busy save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// M9: `snapshot_tick` drains the wait-pump counter even with no active
+    /// run, so a run never inherits wait-pump time from before it started.
+    /// Guard: taking `take_pump_ns()` before the `self.snapshot` early return;
+    /// without it the counter stays set and the next BGSAVE would credit it.
+    #[test]
+    fn idle_tick_drains_the_wait_pump_counter_with_no_run() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("wait-pump-drain");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        assert!(keyspace::open_count() > 0, "a clone is open");
+        // Record real wait-pump time (200 us while the clone is open).
+        server.store.snapshot_pump_wait();
+        // End the run without ticking: the TLS counter stays set.
+        server.abort_snapshot_for_shutdown();
+        assert!(server.snapshot.is_none(), "the run ended");
+        // A tick with no run must still drain the counter (M9).
+        server.snapshot_tick(false);
+        assert_eq!(
+            keyspace::take_pump_ns(),
+            0,
+            "the no-run tick drained the wait-pump counter (a new run cannot inherit it)"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
