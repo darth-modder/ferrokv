@@ -29,12 +29,24 @@ fn unique_dir(name: &str) -> std::path::PathBuf {
 #[test]
 fn trait_wait_not_hard_blocked_never_pumps_with_a_live_write_handle() {
     let dir = unique_dir("no-pump");
+    // Miri: a small table keeps the interpreter bounded; the shape (live write
+    // handle + trait wait on a held over-cap slot) is identical.
+    let (fields, value_len) = if cfg!(miri) {
+        (8, 16 * 1024)
+    } else {
+        (1200, 512)
+    };
     let mut store = KvStore::new();
     let db = store.db(0).expect("db0");
     {
         let mut h = db.hash_create(b"h");
-        for i in 0..1200 {
-            h.set(format!("f{i:04}").as_bytes(), &[b'x'; 512], -1, false);
+        for i in 0..fields {
+            h.set(
+                format!("f{i:04}").as_bytes(),
+                &vec![b'x'; value_len],
+                -1,
+                false,
+            );
         }
     }
     let mut counts = [(0usize, 0usize); 16];
