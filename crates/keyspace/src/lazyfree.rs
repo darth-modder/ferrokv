@@ -458,8 +458,17 @@ pub fn install_view_bio_hooks() -> Result<(), view::BioHooksConflict> {
             unsafe { view::set_bio_free_hooks(Some(submit_entries_free), Some(submit_table_free)) };
         // SAFETY: `submit_clone_items` takes exclusive ownership of the items
         // and hands them to the worker (or frees them inline after shutdown).
-        // The first install wins; a foreign hook set is reported by `result`.
-        let _ = unsafe { view::set_clone_items_hook(Some(submit_clone_items)) };
+        // The first install wins; a foreign hook set is reported here (L8), not
+        // silently ignored.
+        if !unsafe { view::set_clone_items_hook(Some(submit_clone_items)) } {
+            static REPORTED: OnceLock<()> = OnceLock::new();
+            if REPORTED.set(()).is_ok() {
+                eprintln!(
+                    "snapshot attach: view clone-items bio hook wiring bug: a foreign hook already won"
+                );
+            }
+            debug_assert!(false, "view clone-items bio hook wiring bug");
+        }
         result
     });
     if result.is_ok() {

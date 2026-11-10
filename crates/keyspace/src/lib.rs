@@ -83,7 +83,10 @@ pub mod test_value;
 mod value;
 #[cfg(all(test, feature = "snapshot-thread"))]
 mod view_lifecycle_tests;
-pub use encodings::hashtable::view;
+use encodings::hashtable::view;
+pub use encodings::hashtable::view::{
+    PolicyHold, Run, RunCounters, abort_all, abort_run, new_run, open_count, run_open,
+};
 use entry::StringSpec;
 pub use entry::{
     Encoding, ObjType, RawValue, SdsState, StrKind, lru_clock, no_touch, set_lru_clock,
@@ -2174,8 +2177,8 @@ impl Db {
     ///
     /// This wrapper never attaches large hashtable clones: v1 is scheme C only,
     /// and production reaches attach exclusively through
-    /// [`Db::start_snapshot_run`] (2a-iii wires it; until then it has no
-    /// production caller).
+    /// [`Db::start_snapshot_run`]. The server calls this wrapper when
+    /// `clone_attach` is off (the default).
     pub fn start_snapshot_with_clone_max(&mut self, sink: Box<dyn SnapshotSink>, clone_max: usize) {
         self.begin_snapshot(sink, clone_max);
     }

@@ -289,12 +289,7 @@ pub fn record_layout(dump: &[u8]) -> Result<RecordLayout, String> {
         dump,
         |db| dbs.push(db),
         |record| {
-            records.push((
-                record.db,
-                record.key,
-                record.type_byte,
-                record.expire,
-            ));
+            records.push((record.db, record.key, record.type_byte, record.expire));
         },
     )?;
     Ok((dbs, records))

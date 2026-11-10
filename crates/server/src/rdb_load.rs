@@ -44,12 +44,26 @@ const RDB_FOREIGN_TYPE_MIN: u8 = 22;
 const RDB_FOREIGN_TYPE_MAX: u8 = 243;
 
 /// How a load treats the existing data (the `DEBUG RELOAD` options).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct LoadOptions {
     /// Empty every database first (`RDBFLAGS_EMPTY_DATA`).
     pub flush: bool,
     /// Let a loaded key replace an existing one (`RDBFLAGS_ALLOW_DUP`, `DEBUG RELOAD MERGE`).
     pub allow_dup: bool,
+    /// The cause recorded when a flushing load kills a running save (A2/A8).
+    /// `DEBUG RELOAD` is the only flushing caller today; a future one passes
+    /// its own name instead of inheriting a wrong log line.
+    pub kill_cause: &'static str,
+}
+
+impl Default for LoadOptions {
+    fn default() -> LoadOptions {
+        LoadOptions {
+            flush: false,
+            allow_dup: false,
+            kill_cause: "LOAD",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -472,7 +486,7 @@ impl Server {
         if options.flush {
             // A2/Fable §3: classify the kill before the flush loop. A load
             // that flushes data kills a running save (all Dbs affected).
-            self.kill_snapshot_for("DEBUG RELOAD", None);
+            self.kill_snapshot_for(options.kill_cause, None);
             for index in 0..DB_COUNT {
                 self.store.db(index as u32).expect("database index").flush();
             }
@@ -765,6 +779,7 @@ mod tests {
         let flush = LoadOptions {
             flush: true,
             allow_dup: false,
+            ..LoadOptions::default()
         };
         server.load_rdb(&dump[..], flush).unwrap();
         assert_eq!(run(&mut server, &mut c, &[b"TYPE", b"l"]), b"+none\r\n");
@@ -776,6 +791,7 @@ mod tests {
         let options = LoadOptions {
             flush: false,
             allow_dup: true,
+            ..LoadOptions::default()
         };
         server.load_rdb(&merge[..], options).unwrap();
         assert_eq!(run(&mut server, &mut c, &[b"TYPE", b"m"]), b"+string\r\n");
@@ -814,6 +830,7 @@ mod tests {
         let options = LoadOptions {
             flush: false,
             allow_dup: true,
+            ..LoadOptions::default()
         };
         // Both sides of the switch free synchronously on the executor, for both the
         // string (`Loaded::Str`) and the list (`Loaded::List`) replacement.
@@ -1299,6 +1316,7 @@ mod tests {
                 LoadOptions {
                     flush: false,
                     allow_dup: true,
+                    ..LoadOptions::default()
                 },
             )
             .unwrap();
@@ -1308,6 +1326,7 @@ mod tests {
                 LoadOptions {
                     flush: true,
                     allow_dup: false,
+                    ..LoadOptions::default()
                 },
             )
             .unwrap();

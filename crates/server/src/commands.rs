@@ -3913,7 +3913,11 @@ impl Server {
         // classified inside `load_rdb` before its flush loop (A2/Fable §3).
         let result = self.load_rdb(
             std::io::BufReader::with_capacity(1 << 20, file),
-            rdb_load::LoadOptions { flush, allow_dup },
+            rdb_load::LoadOptions {
+                flush,
+                allow_dup,
+                kill_cause: "DEBUG RELOAD",
+            },
         );
         match result {
             Ok(stats) => {
@@ -6224,6 +6228,7 @@ mod snapshot_kill_tests {
                 LoadOptions {
                     flush: true,
                     allow_dup: false,
+                    ..LoadOptions::default()
                 },
             )
             .unwrap();

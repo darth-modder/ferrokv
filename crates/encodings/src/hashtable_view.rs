@@ -1640,16 +1640,16 @@ unsafe fn attach_impl(
         #[cfg(not(test))]
         debug_assert!(
             BIO_HOOKS.get().is_some(),
-            "view::attach before the bio hooks were installed"
+            "attach before the bio hooks were installed"
         );
         assert!(
             !(*ht).view_is_marked(),
-            "view::attach on an attached table (double attach)"
+            "attach on an attached table (double attach)"
         );
         let (item_len, copy_range) = (*ht).view_snapshot_fns();
         assert!(
             item_len.is_some() && copy_range.is_some(),
-            "view::attach needs snapshot_item_len/snapshot_copy_range on the type"
+            "attach needs snapshot_item_len/snapshot_copy_range on the type"
         );
         let rehashing = super::is_rehashing(ht);
         let mut blocks: [Option<AttachBlock>; 2] = [None, None];

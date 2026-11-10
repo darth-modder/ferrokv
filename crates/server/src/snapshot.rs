@@ -25,11 +25,11 @@ pub(super) struct SnapshotRun {
     /// The run owning every clone attached by this save (one `Run` spans all
     /// Dbs). `None` when this save did not attach (attach off, or the thread
     /// build).
-    run: Option<keyspace::view::Run>,
+    run: Option<keyspace::Run>,
     /// RAII resize-policy hold for the whole run, released with it on every
     /// end path.
     #[allow(dead_code)] // Held only for its `Drop`.
-    policy_hold: Option<keyspace::view::PolicyHold>,
+    policy_hold: Option<keyspace::PolicyHold>,
     dbs: Vec<u32>,
     next_db: usize,
     started: Instant,
@@ -51,7 +51,7 @@ impl SnapshotRun {
     /// the failing tick (Opus item 1).
     fn abort_clones(&self) {
         if let Some(run) = &self.run {
-            keyspace::view::abort_run(run.id());
+            keyspace::abort_run(run.id());
         }
     }
 }
@@ -78,6 +78,21 @@ fn hold_next_bgsave_writer() -> bool {
 fn held_writer_handle()
 -> std::sync::MutexGuard<'static, Option<keyspace::snapshot_stream::HardWaitHandle>> {
     HELD_WRITER_HANDLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test-only: set by a tick pump that ran while a clone was open, so the
+/// `save_rdb` completion test can prove the clones were live during the save
+/// (not only present in the finished dump).
+#[cfg(all(test, not(feature = "snapshot-thread")))]
+static TICK_PUMP_SAW_CLONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(all(test, not(feature = "snapshot-thread")))]
+fn reset_tick_pump_saw_clone() {
+    TICK_PUMP_SAW_CLONE.store(false, std::sync::atomic::Ordering::Release);
+}
+#[cfg(all(test, not(feature = "snapshot-thread")))]
+fn tick_pump_saw_clone() -> bool {
+    TICK_PUMP_SAW_CLONE.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[cfg(feature = "snapshot-thread")]
@@ -350,15 +365,15 @@ impl Server {
             let mut run = None;
             let mut policy_hold = None;
             if self.clone_attach {
-                let open = keyspace::view::open_count();
+                let open = keyspace::open_count();
                 if open != 0 {
                     self.log_notice(&format!(
                         "clone attach refused: {open} clone(s) from a previous run are still open; aborting them"
                     ));
-                    keyspace::view::abort_all();
+                    keyspace::abort_all();
                 } else {
-                    run = Some(keyspace::view::new_run());
-                    policy_hold = Some(keyspace::view::PolicyHold::acquire());
+                    run = Some(keyspace::new_run());
+                    policy_hold = Some(keyspace::PolicyHold::acquire());
                 }
             }
             for &db in &dbs {
@@ -398,12 +413,25 @@ impl Server {
         let Some(run) = self.snapshot.as_mut() else {
             return;
         };
+        // Opus item 1 / L1: a failed or aborted run ends **before any pump on
+        // the failing tick**. The traversal thread may learn of a cancellation
+        // only in the block below; the thread build re-checks there.
+        if run.cancelled.get() || run.sink.borrow().failed() || run.sink.borrow().aborted() {
+            run.abort_clones();
+            for &db in &run.dbs {
+                self.store.db(db).expect("database index").abort_snapshot();
+            }
+            run.sink.borrow_mut().finish(false);
+            run.traversal_done = true;
+        }
         // Invariant #14: the minimal clone pump is UNGATED. It does not depend
         // on `traversal_done`, `next_db`, the hard gate or back-pressure. In
         // the clone tail the writer is blocked on an inbox that only this pump
         // fills, so without it the save (and every shutdown/kill wait) hangs.
         // `snapshot_pump` is the only safe entry (I14); never `view::pump`.
-        if keyspace::view::open_count() > 0 {
+        if keyspace::open_count() > 0 {
+            #[cfg(all(test, not(feature = "snapshot-thread")))]
+            TICK_PUMP_SAW_CLONE.store(true, std::sync::atomic::Ordering::Release);
             let slice = Duration::from_micros(if idle { 200 } else { self.snapshot_slice_us });
             let elapsed = self.store.snapshot_pump(Instant::now() + slice);
             run.traversal_ns += elapsed.as_nanos() as u64;
@@ -430,9 +458,11 @@ impl Server {
                 return;
             }
         }
+        // A failure that appeared during the pump (a writer that only noticed
+        // the bad record while draining this tick) or a cancellation the
+        // traversal thread reported on join must also end the run before the
+        // success finish below.
         if run.cancelled.get() || run.sink.borrow().failed() || run.sink.borrow().aborted() {
-            // Opus item 1: abort the run's clones before finishing the sink
-            // and before any pump on this failing tick.
             run.abort_clones();
             for &db in &run.dbs {
                 self.store.db(db).expect("database index").abort_snapshot();
@@ -506,7 +536,7 @@ impl Server {
             // must be closed before the join. A kill path aborted them above.
             if let Some(clones) = &run.run {
                 debug_assert_eq!(
-                    keyspace::view::run_open(clones.id()),
+                    keyspace::run_open(clones.id()),
                     0,
                     "writer finished with clones still open"
                 );
@@ -684,7 +714,7 @@ impl Server {
                     .is_some_and(|database| database.snapshot_present())
             }),
         };
-        if !affected && keyspace::view::open_count() == 0 {
+        if !affected && keyspace::open_count() == 0 {
             return;
         }
         let label = db.map_or_else(|| "all".to_string(), |index| index.to_string());
@@ -703,18 +733,18 @@ impl Server {
         self.snapshot
             .as_ref()
             .and_then(|run| run.run.as_ref())
-            .map_or(0, keyspace::view::Run::bytes)
+            .map_or(0, keyspace::Run::bytes)
     }
     /// Run-wide pinned clone bytes (INFO `snapshot_clone_pin_bytes`).
     pub(super) fn snapshot_clone_pin_bytes(&self) -> usize {
         self.snapshot
             .as_ref()
             .and_then(|run| run.run.as_ref())
-            .map_or(0, keyspace::view::Run::pin)
+            .map_or(0, keyspace::Run::pin)
     }
     /// Open clones on the executor thread (INFO `snapshot_clones_open`).
     pub(super) fn snapshot_clones_open(&self) -> usize {
-        keyspace::view::open_count()
+        keyspace::open_count()
     }
 
     /// CPU for the traversal thread: `--snapshot-reader-cpu`, else the writer CPU (so the
@@ -1522,7 +1552,7 @@ mod clone_server_tests {
     fn start_clone_run(
         db: &mut keyspace::Db,
         sink: Box<dyn keyspace::SnapshotSink>,
-        run: &keyspace::view::Run,
+        run: &keyspace::Run,
     ) {
         db.start_snapshot_run(sink, keyspace::DEFAULT_CLONE_MAX_BYTES, run);
     }
@@ -1579,7 +1609,7 @@ mod clone_server_tests {
         let cancelled = Rc::new(Cell::new(false));
         let mut db = keyspace::Db::new();
         big_hash_db(&mut db, b"h");
-        let run = keyspace::view::new_run();
+        let run = keyspace::new_run();
         start_clone_run(
             &mut db,
             Box::new(DbSink {
@@ -1593,7 +1623,7 @@ mod clone_server_tests {
             "the RDB writer supports clones"
         );
         assert_eq!(
-            keyspace::view::open_count(),
+            keyspace::open_count(),
             1,
             "DbSink must forward supports_clones/record_clones"
         );
@@ -1616,7 +1646,7 @@ mod clone_server_tests {
             refused.record_clones(Vec::new()).is_err(),
             "a cancelled DbSink must refuse a clone batch"
         );
-        keyspace::view::abort_run(run.id());
+        keyspace::abort_run(run.id());
         shared.borrow_mut().finish(false);
         drop(db);
         handle
@@ -1630,9 +1660,9 @@ mod clone_server_tests {
     }
 
     /// A clone-capable sink that refuses its batch must fail the save (and the
-    /// attach guard must unmark everything). Guard: the tick's cancel/fail end
-    /// block; without it the aborted run never becomes traversal-done and the
-    /// test times out.
+    /// attach guard must unmark everything). Guard: the refusal arm in
+    /// `Db::start_snapshot_run` (`sink.abort_sink()` plus the attach guard's
+    /// `abort_run`); without it a dump missing the attached keys is committed.
     #[test]
     fn clone_sink_refusal_fails_the_save() {
         let _serial = serial();
@@ -1656,7 +1686,7 @@ mod clone_server_tests {
                 "the refusal aborted the shared sink"
             );
             assert_eq!(
-                keyspace::view::open_count(),
+                keyspace::open_count(),
                 0,
                 "the attach guard unmarked every table"
             );
@@ -1692,14 +1722,14 @@ mod clone_server_tests {
         big_hash(&mut server, 0, b"h");
         // Attach a clone to a foreign run and finish only the traversal: the
         // clone is open and the Db snapshot is gone.
-        let run = keyspace::view::new_run();
+        let run = keyspace::new_run();
         {
             let db = server.store.db(0).expect("db");
             start_clone_run(db, Box::new(CloneSink), &run);
             finish_db_traversal(db);
         }
         assert_eq!(
-            keyspace::view::open_count(),
+            keyspace::open_count(),
             1,
             "the leaked clone is open at run start"
         );
@@ -1713,11 +1743,7 @@ mod clone_server_tests {
             log.iter().any(|line| line.contains("clone attach refused")),
             "the run-start check logged the leak: {log:?}"
         );
-        assert_eq!(
-            keyspace::view::open_count(),
-            0,
-            "the leaked clone was aborted"
-        );
+        assert_eq!(keyspace::open_count(), 0, "the leaked clone was aborted");
         assert!(
             server.snapshot.as_ref().expect("run").run.is_none(),
             "the refused attach skipped the clones"
@@ -1746,23 +1772,19 @@ mod clone_server_tests {
         keyspace::lazyfree::ensure_started();
         let mut server = Server::new();
         big_hash(&mut server, 0, b"h");
-        let run = keyspace::view::new_run();
+        let run = keyspace::new_run();
         {
             let db = server.store.db(0).expect("db");
             start_clone_run(db, Box::new(CloneSink), &run);
             // Queue items but leave the clone open (one zero-budget step).
             let end = Instant::now() + Duration::from_secs(60);
-            while keyspace::view::run_open(run.id()) == 0 {
+            while keyspace::run_open(run.id()) == 0 {
                 assert!(Instant::now() < end, "the clone never opened");
                 server.store.snapshot_pump(Instant::now());
             }
             server.store.snapshot_pump(Instant::now());
         }
-        assert_eq!(
-            keyspace::view::open_count(),
-            1,
-            "a clone is open at shutdown"
-        );
+        assert_eq!(keyspace::open_count(), 1, "a clone is open at shutdown");
         assert!(run.bytes() > 0, "the clone has queued charged items");
         let shared = Rc::new(RefCell::new(
             Box::new(keyspace::VecSink(Vec::new())) as Box<dyn SnapshotSink>
@@ -1786,7 +1808,7 @@ mod clone_server_tests {
         let inline0 = keyspace::lazyfree::clone_item_inline_drops();
         server.finish_shutdown();
         assert_eq!(
-            keyspace::view::open_count(),
+            keyspace::open_count(),
             0,
             "shutdown aborted the clone before bio shutdown"
         );
@@ -1825,7 +1847,7 @@ mod clone_server_tests {
         fn record(&mut self, _record: keyspace::Record) {}
         fn finish(&mut self, success: bool) {
             if !success {
-                let open = keyspace::view::open_count();
+                let open = keyspace::open_count();
                 self.open_at_false.set(open);
                 self.false_finishes.set(self.false_finishes.get() + 1);
                 assert_eq!(
@@ -1845,14 +1867,14 @@ mod clone_server_tests {
         let mut server = Server::new();
         let dir = fresh_dir("kill-finish-order");
         big_hash(&mut server, 0, b"h");
-        let run = keyspace::view::new_run();
+        let run = keyspace::new_run();
         {
             let db = server.store.db(0).expect("db");
             start_clone_run(db, Box::new(CloneSink), &run);
             finish_db_traversal(db);
         }
         assert_eq!(
-            keyspace::view::open_count(),
+            keyspace::open_count(),
             1,
             "a clone is open when the kill runs"
         );
@@ -1892,11 +1914,7 @@ mod clone_server_tests {
             0,
             "the kill aborted the clones before finish(false)"
         );
-        assert_eq!(
-            keyspace::view::open_count(),
-            0,
-            "no clone survives the kill"
-        );
+        assert_eq!(keyspace::open_count(), 0, "no clone survives the kill");
         drop(server.snapshot.take());
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1917,10 +1935,7 @@ mod clone_server_tests {
         server.rdb_changes_since_last_save = 7;
         start_attached(&mut server, &dir);
         tick_until_tail(&mut server);
-        assert!(
-            keyspace::view::open_count() > 0,
-            "a clone is open in the tail"
-        );
+        assert!(keyspace::open_count() > 0, "a clone is open in the tail");
         assert!(
             !server.snapshot.as_ref().expect("run").killed,
             "the run is not yet killed"
@@ -1928,7 +1943,7 @@ mod clone_server_tests {
         let reply = server.flush(0, "flushall", &args(&[b"FLUSHALL", b"ASYNC"]));
         assert_eq!(reply, b"+OK\r\n".to_vec());
         assert_eq!(
-            keyspace::view::open_count(),
+            keyspace::open_count(),
             0,
             "FLUSHALL ASYNC aborted the clones"
         );
@@ -1973,14 +1988,14 @@ mod clone_server_tests {
             start_attached(&mut server, &dir);
             tick_until_tail(&mut server);
             assert!(
-                keyspace::view::open_count() > 0,
+                keyspace::open_count() > 0,
                 "a clone is open when the writer fails"
             );
             // Fail the writer only now, after the traversal is done, so the
             // failure really lands in the clone tail.
             keyspace::snapshot_stream::set_clone_item_count_lie(1);
             let end = Instant::now() + Duration::from_secs(60);
-            while keyspace::view::open_count() > 0 {
+            while keyspace::open_count() > 0 {
                 assert!(
                     Instant::now() < end,
                     "the failing tick never aborted the clones"
@@ -2014,10 +2029,10 @@ mod clone_server_tests {
             big_hash(&mut server, 0, b"h");
             start_attached(&mut server, &dir);
             tick_until_tail(&mut server);
-            assert!(keyspace::view::open_count() > 0, "clone open in the tail");
+            assert!(keyspace::open_count() > 0, "clone open in the tail");
             keyspace::snapshot_stream::set_clone_item_count_lie(1);
             let end = Instant::now() + Duration::from_secs(60);
-            while keyspace::view::open_count() > 0 {
+            while keyspace::open_count() > 0 {
                 assert!(
                     Instant::now() < end,
                     "the failing tick never aborted the clones"
@@ -2034,10 +2049,7 @@ mod clone_server_tests {
                 server.snapshot.as_ref().expect("run").run.is_some(),
                 "the next save attaches a fresh run"
             );
-            assert!(
-                keyspace::view::open_count() > 0,
-                "the next save opened a clone"
-            );
+            assert!(keyspace::open_count() > 0, "the next save opened a clone");
             tick_to_end(&mut server);
             assert!(server.rdb_last_bgsave_ok, "the next BGSAVE succeeds");
             std::fs::remove_dir_all(&dir).ok();
@@ -2066,7 +2078,7 @@ mod clone_server_tests {
                 if phase == "tail" {
                     tick_until_tail(&mut server);
                     assert!(
-                        keyspace::view::open_count() > 0,
+                        keyspace::open_count() > 0,
                         "{command}: a clone is open in the tail"
                     );
                 } else {
@@ -2086,11 +2098,7 @@ mod clone_server_tests {
                     _ => unreachable!(),
                 };
                 assert_eq!(reply, b"+OK\r\n".to_vec(), "{command} reply");
-                assert_eq!(
-                    keyspace::view::open_count(),
-                    0,
-                    "{command} aborted every clone"
-                );
+                assert_eq!(keyspace::open_count(), 0, "{command} aborted every clone");
                 assert!(
                     server.snapshot.as_ref().expect("run").killed,
                     "{command} is classified as a kill"
@@ -2176,15 +2184,25 @@ mod clone_server_tests {
         server.snapshot_dir = dir.clone();
         big_hash(&mut server, 0, b"h");
         server.clone_attach = true;
+        reset_tick_pump_saw_clone();
         server.save_rdb().expect("save_rdb with clones");
+        assert!(
+            tick_pump_saw_clone(),
+            "a clone was open when the save's tick pump ran"
+        );
         assert!(server.rdb_last_bgsave_ok, "the save commits");
-        assert_eq!(keyspace::view::open_count(), 0, "every clone sealed");
+        assert_eq!(keyspace::open_count(), 0, "every clone sealed");
         assert_eq!(clone_counters(&mut server), (0, 0, 0));
         let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
+        let (_, records) = keyspace::record_layout(&bytes).expect("parse the dump");
+        assert_eq!(records.len(), 1, "the clone placeholder, not a duplicate");
+        let (db, key, ty, expire) = &records[0];
+        assert_eq!((*db, key.as_slice()), (0, b"h".as_slice()));
         assert!(
-            bytes.windows(1).any(|w| w == b"h"),
-            "the dump holds the hash key"
+            matches!(ty, 4 | 22),
+            "the hash clone record has an RDB hash type: {ty}"
         );
+        assert_eq!(*expire, None, "the hash key has no TTL");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2207,16 +2225,18 @@ mod clone_server_tests {
         let last_save = server.rdb_last_save_time;
         server.start_bgsave().expect("attached BGSAVE starts");
         assert!(
-            keyspace::view::open_count() > 0,
+            keyspace::open_count() > 0,
             "a clone is open during the reload"
         );
+        crate::commands::take_notice_log();
         let reply = server.debug(0, &args(&[b"DEBUG", b"RELOAD", b"NOSAVE"]));
         assert_eq!(reply, b"+OK\r\n".to_vec(), "DEBUG RELOAD NOSAVE");
-        assert_eq!(
-            keyspace::view::open_count(),
-            0,
-            "the reload killed the clones"
+        let log = crate::commands::take_notice_log();
+        assert!(
+            log.iter().any(|line| line.contains("DEBUG RELOAD")),
+            "the kill cause comes from LoadOptions: {log:?}"
         );
+        assert_eq!(keyspace::open_count(), 0, "the reload killed the clones");
         assert!(
             server.snapshot.as_ref().expect("run").killed,
             "the reload is classified as a kill"
@@ -2347,7 +2367,12 @@ mod clone_server_tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         let cli_out = |db: &str, command: &[&str]| {
-            let mut args = vec!["-p".to_string(), port.clone(), "-n".to_string(), db.to_string()];
+            let mut args = vec![
+                "-p".to_string(),
+                port.clone(),
+                "-n".to_string(),
+                db.to_string(),
+            ];
             args.extend(command.iter().map(ToString::to_string));
             let out = std::process::Command::new(&cli)
                 .args(&args)
@@ -2493,11 +2518,7 @@ mod clone_server_tests {
             .find(|(db, key, _, _)| *db == 3 && key == b"t3")
             .expect("t3 clone");
         assert_eq!(t3.1, b"t3".to_vec());
-        assert_eq!(
-            t3.3,
-            Some(future),
-            "t3's clone record carries its key TTL"
-        );
+        assert_eq!(t3.3, Some(future), "t3's clone record carries its key TTL");
 
         let mut loaded = Server::new();
         loaded.now_ms = server.now_ms;
@@ -2507,6 +2528,7 @@ mod clone_server_tests {
                 LoadOptions {
                     flush: true,
                     allow_dup: false,
+                    kill_cause: "G12 LOAD",
                 },
             )
             .expect("load the dump with Server::load_rdb");

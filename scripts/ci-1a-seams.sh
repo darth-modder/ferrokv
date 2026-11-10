@@ -66,9 +66,9 @@
 #    forge would slip past both the lint and the call-position greps above.
 #    This fails on any banned path (`::mint`, `::__mint`,
 #    `::__mint_unchecked`, `::__from_raw`, `::hashtable_add`,
-#    `::hashtable_add_or_find`, `::chain_mut`, `::start_snapshot_run` —
-#    alias-aware: any identifier may precede the `::`) in a non-call position
-#    in production code.
+#    `::hashtable_add_or_find`, `::chain_mut`, `::start_snapshot_run`,
+#    `::attach`, `::attach_in`, `::pump` — alias-aware: any identifier may
+#    precede the `::`) in a non-call position in production code.
 #    `//` comments are stripped before matching (docs name these paths
 #    freely); the forge RED files under `tests/` are intentionally NOT
 #    scanned (they are the RED, pinned by `ci-1a-forge-red.sh` instead).
@@ -162,15 +162,15 @@ value_uses() {
     # Banned path in a non-call position: strip `//` comments, drop emptied
     # lines, keep rows where a banned `::ident` is NOT followed by `(`.
     # Scans the funnel crates plus platform/resp/alloc-acct (1b carry).
-    grep -rEn "::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run)\\b" \
+    grep -rEn "::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump)\\b" \
         "$root/crates/encodings/src" "$root/crates/keyspace/src" \
         "$root/crates/server/src" "$root/crates/encodings-oracle" \
         "$root/crates/platform/src" "$root/crates/resp/src" \
         "$root/crates/alloc-acct/src" 2>/dev/null \
     | sed -E 's|//.*$||' \
     | awk -F: '{line=$0; sub(/^[^:]+:[0-9]+:/,"",line); \
-        if (line ~ /[^[:space:]]/ && \
-            line !~ /::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run)[[:space:]]*\(/) print $0}' \
+        if (line ~ /::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump)\b/ && \
+            line !~ /::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump)[[:space:]]*\(/) print $0}' \
     || true
 }
 if [ "${REGEN:-0}" = 1 ]; then
