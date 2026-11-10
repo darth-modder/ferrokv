@@ -173,7 +173,8 @@ pub(crate) mod reference_paths {
 /// 1. no keyspace write handle (`HashWrite`/`SetWrite`/`ObjWrite`/`TableMut`
 ///    or anything minted from one) is live on this thread; and
 /// 2. every table attached on this thread belongs to the store whose `&mut`
-///    the caller holds (one store per executor thread).
+///    the caller holds (one store per executor thread; L7: a convention, not
+///    machine-checked — see `KvStore::snapshot_pump`).
 ///
 /// A live write handle on any attached table defeats the borrow discipline the
 /// pump relies on. The sanctioned callers are the executor wait sites that
@@ -3264,6 +3265,14 @@ impl KvStore {
     /// table the pump would touch. The server satisfies the premise trivially
     /// (one store per executor thread). Tests that attach through
     /// `Db::start_snapshot_run` do too.
+    ///
+    /// **Half 2 is a convention, not machine-checked** (L7). It rests on two
+    /// facts: (a) the server owns exactly one `KvStore` per executor thread and
+    /// never constructs a second one, and (b) the clippy ban on `view::pump` /
+    /// `pump_in_wait` stops a new safe wrapper from dropping the `&mut` witness.
+    /// Server code must not create a second `KvStore` on the executor thread:
+    /// if it pumped while the first store held a live write handle on an
+    /// attached table, the borrow discipline the pump relies on would be gone.
     #[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned safe pump wrapper (2a-ii).
     pub fn snapshot_pump(&mut self, deadline: std::time::Instant) -> std::time::Duration {
         // SAFETY: per the premise above, no keyspace write handle is live on
