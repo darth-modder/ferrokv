@@ -1412,6 +1412,159 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).ok();
     }
+
+    /// Incompressible bytes for the over-cap record (never LZF-shrunk below the cap).
+    fn production_g14_payload(len: usize, mut x: u32) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x & 0xff) as u8
+            })
+            .collect()
+    }
+
+    /// H1 (Opus final 2b P2): the REAL production over-cap wait pumps the head
+    /// clone. `Db::set` → `record_before_write` → `wait_sink_pumping` →
+    /// `DbSink::park_not_hard_blocked`; the pump seals the unsealed head clone,
+    /// the writer reaches the queued over-cap record and releases the slot.
+    ///
+    /// Guard: the `unsafe { pump_in_wait() }` in `wait_sink_pumping`. Removing
+    /// it deadlocks this executor wait (the test's 10 s `set_test_wait_deadline`
+    /// ends it and the assertions fail) — the A3/C5 production shape.
+    fn production_g14_head_clone(fields: usize, value_len: usize) {
+        let dir = temp_path(&format!("g14-production-{fields}-{value_len}"));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let mut server = Server::new();
+        server.snapshot_dir = dir.clone();
+        {
+            let db = server.store.db(0).expect("db0");
+            let mut h = db.hash_create(b"h");
+            for i in 0..fields {
+                h.set(
+                    format!("f{i:04}").as_bytes(),
+                    &vec![b'x'; value_len],
+                    -1,
+                    false,
+                );
+            }
+            drop(h);
+            // The old value is over-cap, so replacing it hits the executor's
+            // over-cap wait in `record_before_write`.
+            db.set_raw(b"s", &production_g14_payload(8 * 1024, 0x1234_5678), None);
+        }
+        let mut counts = [(0usize, 0usize); 16];
+        counts[0] = (3, 0);
+        // A small hard cap makes the 8 KiB records over-cap.
+        let (sink, handle) = keyspace::snapshot_stream::writer_rdb_with_cap(
+            dir.join("dump.rdb"),
+            512 * 1024 * 1024,
+            1024,
+            counts,
+            None,
+        )
+        .expect("writer");
+        let wait = sink.hard_wait_handle().expect("wait handle");
+        let shared = Rc::new(RefCell::new(sink));
+        let cancelled = Rc::new(Cell::new(false));
+        let run = keyspace::new_run();
+        #[allow(clippy::disallowed_methods)]
+        // FUNNEL TEST: direct start-of-save attach (P2/2b H1).
+        server.store.db(0).expect("db0").start_snapshot_run(
+            Box::new(DbSink {
+                shared: shared.clone(),
+                cancelled: cancelled.clone(),
+            }),
+            keyspace::DEFAULT_CLONE_MAX_BYTES,
+            &run,
+        );
+        assert_eq!(keyspace::run_open(run.id()), 1, "head clone open");
+        // Queue an over-cap record behind the still-unsealed head clone: the
+        // slot is held, so the executor's own write has to park in the gate.
+        let big1 = production_g14_payload(8 * 1024, 0x9e37_79b9);
+        assert_eq!(
+            shared
+                .borrow_mut()
+                .record_raw(0, b"big1", keyspace::ValueRef::Bytes(&big1), None),
+            keyspace::snapshot_stream::SinkRecord::Admitted
+        );
+        assert!(
+            shared.borrow().hard_blocked(),
+            "slot held behind the unsealed clone"
+        );
+        let parks0 = wait.test_gate_parks();
+        let wakes0 = wait.test_gate_wakes();
+        keyspace::snapshot_stream::set_test_wait_deadline(Some(
+            Instant::now() + Duration::from_secs(10),
+        ));
+        let t0 = Instant::now();
+        // The executor's own write through the production path.
+        server.store.db(0).expect("db0").set(b"s", b"new", None);
+        let elapsed = t0.elapsed();
+        keyspace::snapshot_stream::set_test_wait_deadline(None);
+        let parks = wait.test_gate_parks() - parks0;
+        let wakes = wait.test_gate_wakes() - wakes0;
+        let aborted = shared.borrow().aborted()
+            || cancelled.get()
+            || !server.store.db(0).expect("db0").snapshot_present();
+        eprintln!(
+            "G14 production: fields={fields} value_len={value_len} elapsed={elapsed:?} parks={parks} wakes={wakes} open={} aborted={aborted}",
+            keyspace::open_count()
+        );
+        assert!(
+            parks > 0 && wakes > 0,
+            "the executor really parked (and woke) in the DbSink gate: parks={parks} wakes={wakes}"
+        );
+        assert!(
+            !aborted,
+            "the executor's over-cap wait was released (not timed out/aborted)"
+        );
+        assert_eq!(
+            keyspace::open_count(),
+            0,
+            "the wait pump sealed the head clone"
+        );
+        // Finish the save through the production tick.
+        server.snapshot = Some(SnapshotRun {
+            sink: shared.clone(),
+            cancelled,
+            handle: Some(handle),
+            run: Some(run),
+            policy_hold: Some(keyspace::PolicyHold::acquire()),
+            dbs: vec![0],
+            next_db: 0,
+            started: Instant::now(),
+            traversal_done: false,
+            killed: false,
+            changes_at_start: server.rdb_changes_since_last_save,
+            total: 3,
+            traversal_ns: 0,
+        });
+        let end = Instant::now() + Duration::from_secs(60);
+        while server.snapshot.is_some() {
+            assert!(Instant::now() < end, "save did not finish");
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The gate-sized production G14 shape: ~1 MiB head clone.
+    #[test]
+    fn g14_production_dbsink_over_cap_wait_pumps_head_clone() {
+        production_g14_head_clone(2000, 512);
+    }
+
+    /// The true production G14 scale: 200 × 512 KiB = 100 MiB head clone.
+    /// Ignored by default (too slow for the per-profile gates); run explicitly
+    /// in release to record the production number.
+    #[test]
+    #[ignore = "100 MiB production G14 measurement; run explicitly in release"]
+    fn g14_production_dbsink_over_cap_wait_pumps_head_clone_100mb() {
+        production_g14_head_clone(200, 512 * 1024);
+    }
 }
 
 /// Fix2 (both builds): BGSAVE does no filesystem work on the event loop. Fresh temp
