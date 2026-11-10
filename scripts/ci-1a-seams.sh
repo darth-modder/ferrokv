@@ -169,12 +169,12 @@ value_uses_filter() {
     # trailer silently matches nothing and kills this whole guard (M1).
     sed -E 's|//.*$||' \
     | awk -F: '{line=$0; sub(/^[^:]+:[0-9]+:/,"",line); \
-        if (line ~ /::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump)([^A-Za-z0-9_]|$)/ && \
-            line !~ /::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump)[[:space:]]*\(/) print $0}'
+        if (line ~ /::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump_in_wait|wait_sink_pumping|pump)([^A-Za-z0-9_]|$)/ && \
+            line !~ /::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump_in_wait|wait_sink_pumping|pump)[[:space:]]*\(/) print $0}'
 }
 value_uses() {
     # Scans the funnel crates plus platform/resp/alloc-acct (1b carry).
-    grep -rEn "::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump)([^A-Za-z0-9_]|$)" \
+    grep -rEn "::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump_in_wait|wait_sink_pumping|pump)([^A-Za-z0-9_]|$)" \
         "$root/crates/encodings/src" "$root/crates/keyspace/src" \
         "$root/crates/server/src" "$root/crates/encodings-oracle" \
         "$root/crates/platform/src" "$root/crates/resp/src" \

@@ -157,18 +157,56 @@ pub(crate) mod reference_paths {
 ///
 /// # Safety (I14)
 ///
-/// Every caller is a wait site reached only through `&mut Db` (or the
-/// thread-build reader, whose TLS registry is empty), so no keyspace write
-/// handle (`HashWrite`/`SetWrite`/`ObjWrite`/`TableMut`) is live on this
-/// thread when the pump runs. Every table attached on this thread belongs to
-/// the one store that `&mut Db` came from (one store per executor thread).
+/// The caller must prove **both** halves of the I14 premise before calling:
+///
+/// 1. no keyspace write handle (`HashWrite`/`SetWrite`/`ObjWrite`/`TableMut`
+///    or anything minted from one) is live on this thread; and
+/// 2. every table attached on this thread belongs to the store whose `&mut`
+///    the caller holds (one store per executor thread).
+///
+/// A live write handle on any attached table defeats the borrow discipline the
+/// pump relies on. The sanctioned callers are the executor wait sites that
+/// hold `&mut Db` (the lib.rs `record_before_write`/`attach_legacy_view` waits
+/// and `wait_sink_pumping`), the thread-build reader (whose TLS registry is
+/// empty, so its pump is a no-op), and `KvStore::snapshot_pump`/`_wait`
+/// (`&mut self`). This function is `unsafe` and clippy-banned outside those
+/// sites so a new safe wrapper cannot silently drop the premise.
 #[allow(clippy::disallowed_methods)] // FUNNEL: pump from an executor wait loop (2b §2.5(b)).
-pub(crate) fn pump_in_wait() {
+pub(crate) unsafe fn pump_in_wait() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_micros(200);
-    // SAFETY: per the I14 argument above, no write handle is live and all
-    // attached tables belong to the store behind the caller's `&mut Db`.
+    // SAFETY: the caller's I14 contract above is the premise `view::pump`
+    // needs; this function adds no further unsafe operation.
     let elapsed = unsafe { view::pump(deadline) };
     record_wait_pump(elapsed);
+}
+
+/// Wait for the sink's over-cap slot from an executor wait loop, pumping open
+/// clones each iteration (§2.5(b)).
+///
+/// # Safety (I14)
+///
+/// The caller holds `&mut Db` for the whole wait (the lib.rs
+/// `record_before_write`/`attach_legacy_view` sites), so no keyspace write
+/// handle is live and every attached table belongs to the one store on this
+/// executor thread. `sink.park_not_hard_blocked()` is a single ≤ 1 ms park
+/// with no pump of its own (the server `DbSink` cannot hold the witness), so
+/// this loop supplies the pump between parks.
+#[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
+unsafe fn wait_sink_pumping(sink: &dyn SnapshotSink) -> bool {
+    loop {
+        if sink.failed() || sink.aborted() {
+            return false;
+        }
+        if !sink.hard_blocked() {
+            return true;
+        }
+        // SAFETY: per the I14 contract above, the caller holds `&mut Db` and
+        // no write handle is live on this thread.
+        unsafe { pump_in_wait() };
+        if !sink.park_not_hard_blocked() {
+            return false;
+        }
+    }
 }
 
 use entry::StringSpec;
@@ -399,8 +437,21 @@ pub trait SnapshotSink {
     /// Parks until `hard_blocked()` clears or the snapshot fails/aborts. Returns false when
     /// the caller must abort instead of encoding. Never holds the sink lock while parked;
     /// the writer releases the slot without it. The default never blocks.
+    ///
+    /// The executor pump is **not** part of this call: a sink may be reached from a
+    /// context without a `&mut Db` witness (the server `DbSink`), so the pump lives in
+    /// `wait_sink_pumping`, where the premise is provable (I14). Implementors that do
+    /// pump must override `park_not_hard_blocked` instead.
     fn wait_not_hard_blocked(&self) -> bool {
         true
+    }
+    /// One ≤ 1 ms park on the over-cap gate, with no pump (I14: the pump needs a
+    /// `&mut Db`/`&mut KvStore` witness that a sink method cannot demand). Returns false
+    /// only when the caller must abort; true means "retry, the slot may still be held".
+    /// The default delegates to `wait_not_hard_blocked`, so sinks whose wait already
+    /// loops and pumps keep working.
+    fn park_not_hard_blocked(&self) -> bool {
+        self.wait_not_hard_blocked()
     }
     /// Marks the sink aborted and wakes any `wait_not_hard_blocked` waiter. Lock-free with
     /// respect to the sink lock: setting the flag then notifying cannot block the aborter
@@ -1218,6 +1269,7 @@ impl Db {
     ///
     /// The caller checked the entry is unvisited, a large quicklist, and carries no live tag
     /// of a previous snapshot (a live tag is never overwritten: I1).
+    #[allow(clippy::disallowed_methods)] // FUNNEL: I14 wait pump; reached only with `&mut Db`.
     fn attach_legacy_view(snapshot: &mut Snapshot, db: u32, entry: EntryPtr) {
         // A write hook never parks, so it attaches regardless of back-pressure: the enqueue
         // below never waits, and the view's estimate charges it exactly as in 5b.
@@ -1241,7 +1293,9 @@ impl Db {
             match snapshot.sink.record_streamed(record) {
                 snapshot_stream::StreamedStatus::Admitted => entry.set_version(epoch),
                 snapshot_stream::StreamedStatus::Busy(record) => {
-                    if snapshot.sink.wait_not_hard_blocked() {
+                    // SAFETY: `attach_legacy_view` is reached only from
+                    // `record_before_write` with `&mut Db`; no write handle is live.
+                    if unsafe { wait_sink_pumping(&*snapshot.sink) } {
                         pending = Some(record);
                         continue;
                     }
@@ -1261,6 +1315,7 @@ impl Db {
     /// the whole object is retired and the reader still has it queued (ADR-0007 section 3),
     /// so there is no synchronous record and nothing is charged against the limit. A legacy
     /// (executor-driven) snapshot has no reader and always records here.
+    #[allow(clippy::disallowed_methods)] // FUNNEL: I14 wait pump; `&mut self` is the witness.
     fn record_before_write(&mut self, entry: EntryPtr, move_value: bool, charged: bool) {
         #[cfg(feature = "snapshot-thread")]
         if let Some(snapshot) = &self.thread_snapshot {
@@ -1340,7 +1395,12 @@ impl Db {
                     .saturating_add(entry.key().len())
                     .saturating_add(64)
                     > s.sink.hard_cap();
-            if over_cap_string && s.sink.hard_blocked() && !s.sink.wait_not_hard_blocked() {
+            // SAFETY: `record_before_write` holds `&mut Db`; no write handle is
+            // live, and every attached table belongs to this executor's store.
+            if over_cap_string
+                && s.sink.hard_blocked()
+                && !unsafe { wait_sink_pumping(&*s.sink) }
+            {
                 abort = true;
             } else {
                 let value = if move_value && entry.value_len() >= snapshot_stream::MOVE_MIN_BYTES {
@@ -1374,7 +1434,8 @@ impl Db {
                                 break;
                             }
                             SinkRecord::Busy => {
-                                if s.sink.wait_not_hard_blocked() {
+                                // SAFETY: `record_before_write` holds `&mut Db`.
+                                if unsafe { wait_sink_pumping(&*s.sink) } {
                                     continue;
                                 }
                                 abort = true;

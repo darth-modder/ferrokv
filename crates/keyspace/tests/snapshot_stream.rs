@@ -2702,7 +2702,9 @@ fn miri_two_thread_over_cap_wait_admits_one_at_a_time() {
                 Acquire::Got(s) => break Some(s),
                 Acquire::Busy => {
                     let h = sink2.lock().unwrap().hard_wait_handle().unwrap();
-                    if !h.wait_not_hard_blocked() {
+                    // Test-harness thread (empty registry): a non-pumping park is
+                    // enough; the production pump needs the executor `&mut Db`.
+                    if !h.park_not_hard_blocked() {
                         return;
                     }
                     continue;
@@ -2780,7 +2782,8 @@ fn failed_sink_with_free_slot_reports_failed_not_busy() {
                     break true;
                 }
                 Acquire::Busy => {
-                    if !hard_wait.wait_not_hard_blocked() {
+                    // Test-harness thread: park only (no attached tables to pump).
+                    if !hard_wait.park_not_hard_blocked() {
                         break false;
                     }
                 }

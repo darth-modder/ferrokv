@@ -256,9 +256,13 @@ impl SnapshotSink for DbSink {
         // never be held across the wait: the default sink is `Rc<RefCell<...>>`, and
         // parking while borrowed would reintroduce the fix5 HIGH (a waiter holding the
         // borrow while the slot releaser needs the sink).
+        //
+        // I14: `DbSink` has no `&mut Db`/`&mut KvStore` witness, so it must not pump.
+        // The keyspace wait loop (`wait_sink_pumping`) pumps between these ≤ 1 ms
+        // parks; this is one park, not the old pumping loop.
         let handle = self.shared.borrow().hard_wait_handle();
         match handle {
-            Some(h) => h.wait_not_hard_blocked(),
+            Some(h) => h.park_not_hard_blocked(),
             None => !self.shared.borrow().failed(),
         }
     }

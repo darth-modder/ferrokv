@@ -429,6 +429,41 @@ impl Shared {
     fn hard_blocked(&self) -> bool {
         self.over_cap.load(Ordering::Acquire) != 0
     }
+    /// One ≤ 1 ms park on the over-cap gate, **without** the executor pump (I14).
+    ///
+    /// A sink method cannot demand the `&mut Db`/`&mut KvStore` witness the pump
+    /// needs, so the server `DbSink` uses this through [`HardWaitHandle`] and the
+    /// keyspace wait loops (`wait_sink_pumping`) supply the pump between parks.
+    /// Returns false only when the caller must abort; true means "retry, the slot
+    /// may still be held".
+    fn park_not_hard_blocked(&self) -> bool {
+        let mut queue = self.lock_queue();
+        if self.is_failed() || self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.over_cap.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if TEST_WAIT_DEADLINE
+            .try_with(|cell| {
+                cell.get()
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            })
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        #[cfg(feature = "test-hooks")]
+        self.gate_parks.fetch_add(1, Ordering::Relaxed);
+        let timed = self
+            .wake
+            .wait_timeout(queue, std::time::Duration::from_millis(1))
+            .unwrap_or_else(|e| e.into_inner());
+        queue = timed.0;
+        drop(queue);
+        !(self.is_failed() || self.aborted.load(Ordering::Acquire))
+    }
     /// Parks on `wake` (holding only the queue lock, released while parked) until the
     /// over-cap slot frees or the snapshot fails/aborts. Returns false when the caller must
     /// abort instead of encoding. The writer's slot release needs no sink lock, so waiting
@@ -442,11 +477,11 @@ impl Shared {
     /// deadlocks (the G14/C5 shape).
     ///
     /// # Safety (I14)
-    /// Every executor caller reaches this through `&mut Db` (the lib.rs
-    /// `record_before_write`/`attach_legacy_view` waits and `DbSink`), so no keyspace
-    /// write handle is live on this thread; the thread-build reader's TLS registry is
-    /// empty, so its pump is a no-op. All attached tables on this thread belong to the
-    /// store behind that `&mut Db` (one store per executor thread).
+    /// Every caller is a keyspace wait site reached through `&mut Db` (or the
+    /// thread-build reader, whose TLS registry is empty so its pump is a no-op).
+    /// This method is `pub(crate)`-only through [`HardWaitHandle::wait_not_hard_blocked`];
+    /// the safe public entry is `KvStore::snapshot_pump`.
+    #[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
     fn wait_not_hard_blocked(&self) -> bool {
         let mut queue = self.lock_queue();
         loop {
@@ -472,7 +507,9 @@ impl Shared {
             // writer is blocked on, which lets it pop the over-cap record and release the
             // slot); then park with a ≤ 1 ms timeout.
             drop(queue);
-            crate::pump_in_wait();
+            // SAFETY: the caller is a keyspace executor wait site with `&mut Db`
+            // (or the thread-build reader, whose registry is empty).
+            unsafe { crate::pump_in_wait() };
             queue = self.lock_queue();
             let timed = self
                 .wake
@@ -849,9 +886,27 @@ impl HardWaitHandle {
     pub fn hard_blocked(&self) -> bool {
         self.shared.hard_blocked()
     }
-    /// Parks (10 ms timeout loop) until the slot frees or the snapshot fails/aborts;
-    /// false means abort.
-    pub fn wait_not_hard_blocked(&self) -> bool {
+    /// One ≤ 1 ms park on the over-cap gate, with no pump. Safe: it runs no clone
+    /// copy, so it cannot violate I14. The server `DbSink` uses this (it has no
+    /// `&mut Db`/`&mut KvStore` witness to pump with); keyspace wait loops pump
+    /// around it via `wait_sink_pumping`.
+    pub fn park_not_hard_blocked(&self) -> bool {
+        self.shared.park_not_hard_blocked()
+    }
+    /// Parks (1 ms timeout loop) until the slot frees or the snapshot fails/aborts,
+    /// pumping open clones each iteration; false means abort.
+    ///
+    /// Crate-internal: the pump requires the I14 premise (no live keyspace write
+    /// handle, all attached tables behind the caller's `&mut Db`), which only the
+    /// keyspace wait sites and the thread-build reader satisfy. Downstream crates
+    /// use [`HardWaitHandle::park_not_hard_blocked`] (no pump) or, on the
+    /// executor, `KvStore::snapshot_pump`.
+    #[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
+    #[cfg_attr(
+        not(any(test, feature = "snapshot-thread")),
+        allow(dead_code) // used by keyspace tests and the thread-build reader only
+    )]
+    pub(crate) fn wait_not_hard_blocked(&self) -> bool {
         self.shared.wait_not_hard_blocked()
     }
     /// Non-blocking attempt to own the slot for an encode that has not happened yet.

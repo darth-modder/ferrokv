@@ -38,6 +38,10 @@ const CASES: &[Case] = &[
         file: "pump_with_live_handle.rs",
         expect: &["cannot borrow", "more than once at a time", "E0499"],
     },
+    Case {
+        file: "wait_with_live_handle.rs",
+        expect: &["private", "E0624"],
+    },
 ];
 
 /// The profile dir (`<target>/<profile>`) this test binary was built into,

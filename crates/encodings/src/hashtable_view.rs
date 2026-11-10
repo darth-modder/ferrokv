@@ -2147,9 +2147,11 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
 /// or anything minted from one) may be live on this thread, and every table
 /// attached on this thread must belong to the store whose `&mut` the caller
 /// holds (I14, §2.5). `pump` reads and rewrites buckets under the registry,
-/// so a live handle would defeat the borrow discipline. The only safe
-/// production entry is `KvStore::snapshot_pump(&mut self, deadline)`; clippy
-/// bans the raw call outside the sanctioned sites.
+/// so a live handle would defeat the borrow discipline. The safe production
+/// entries are `KvStore::snapshot_pump(&mut self, deadline)` /
+/// `KvStore::snapshot_pump_wait(&mut self)`; the keyspace-internal wait pump
+/// (`keyspace::pump_in_wait`) is `unsafe` and clippy-banned outside the
+/// executor wait sites that hold `&mut Db`. Clippy bans the raw call here.
 #[allow(dead_code)] // 2a-ii: production callers land there.
 pub unsafe fn pump(deadline: Instant) -> Duration {
     let t0 = Instant::now();
