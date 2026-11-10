@@ -5,19 +5,20 @@
 # server/src (the ADR pattern `sleep|yield_now|park|spin_loop|wait(|
 # wait_timeout(|join(`, operationalized to call shapes so doc prose does not
 # match; recorded deviation, see the step report) plus the ADR M3 carry
-# `.lock(`/`recv(`/`drain(`. Every hit is keyed by
-# file + enclosing fn + normalized line + occurrence count (M7: `uniq -c`, like
-# the free-sites/ptr-casts greps, so a second identical line in the same
-# function is its own key instead of inheriting the first line's tag) and must
-# carry exactly one tag: `executor-pumps`, `not-executor` or
-# `after-open()==0`. An untagged hit, a stale entry, or a bad tag fails CI.
+# `.lock(`/`recv(`/`drain(` and (2b M2) a synchronous `.sync_data(`. Every hit
+# is keyed by file + enclosing fn + normalized line + occurrence count (M7:
+# `uniq -c`, like the free-sites/ptr-casts greps, so a second identical line in
+# the same function is its own key instead of inheriting the first line's tag)
+# and must carry exactly one tag: `executor-pumps`, `executor-fsync`,
+# `not-executor` or `after-open()==0`. An untagged hit, a stale entry, or a bad
+# tag fails CI.
 #
-# Tags in step 1a: no pump exists yet (pumps land in 2b) and no clone run can
-# be open (no view module), so `executor-pumps` marks the §2.5(b) sites that 2b
-# must convert (the tag stays, the pump is added); everything else is
-# `not-executor` (reader/writer/bio/main/test threads, bounded spins,
-# scoped locks/channels/iterator drains) or `after-open()==0` (post-run/
-# shutdown joins).
+# Tags after 2b: `executor-pumps` is a §2.5(b) executor wait site that pumps
+# open clones; `executor-fsync` is a finite synchronous executor fsync that
+# never waits on a clone (so it needs no pump); `not-executor` covers the
+# reader/writer/bio/main/test threads, bounded spins and scoped locks/
+# channels/iterator drains; `after-open()==0` covers post-run/shutdown joins and
+# the AOF shutdown sync (now after the snapshot abort, M2).
 #
 # With REGEN=1, rebuilds the inventory, preserving tags+reasons for surviving
 # keys and marking new keys UNTAGGED (triage them; UNTAGGED fails the check).
@@ -27,7 +28,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 inv=$here/ci-1a-blocking-calls.inventory
 TAB=$(printf '\t')
-PATTERN='sleep\(|yield_now|thread::park|\.park\(|spin_loop|wait_timeout\(|\.wait\(|\.join\(\)|\.lock\(|\.recv\(|\.drain\('
+PATTERN='sleep\(|yield_now|thread::park|\.park\(|spin_loop|wait_timeout\(|\.wait\(|\.join\(\)|\.lock\(|\.recv\(|\.drain\(|\.sync_data\('
 
 current_keys() {
     for f in $(cd "$root" && grep -rEl "$PATTERN" crates/keyspace/src crates/server/src | sort); do
@@ -88,7 +89,7 @@ if stale=$(comm -13 <(printf '%s\n' "$curkeys") <(printf '%s\n' "$invkeys")); [ 
     printf '%s\n' "$stale"
     fail=1
 fi
-if bad=$(tail -n +2 "$inv" | awk -F'\t' '$1 !~ /^(executor-pumps|not-executor|after-open\(\)==0)$/'); [ -n "$bad" ]; then
+if bad=$(tail -n +2 "$inv" | awk -F'\t' '$1 !~ /^(executor-pumps|executor-fsync|not-executor|after-open\(\)==0)$/'); [ -n "$bad" ]; then
     echo "ci-1a-blocking-calls: bad or UNTAGGED tags:"
     printf '%s\n' "$bad"
     fail=1

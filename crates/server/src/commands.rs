@@ -415,6 +415,16 @@ impl Server {
     // port of valkey-9.1.2 server.c:prepareForShutdown (the synchronous half;
     // step 3 calls it from the SHUTDOWN-while-busy path too).
     pub(super) fn finish_shutdown(&mut self) {
+        // M2: abort and join the snapshot writer **before** the AOF shutdown.
+        // The AOF thread is independent, but aborting the snapshot first makes
+        // the inventory's `after-open()==0` claim true for the AOF join and
+        // its synchronous `sync_data()`: both now run with no clone open. It
+        // also keeps the "nothing submits past this point" contract: every
+        // snapshot-writer `discard_queued` submit happens-before the AOF
+        // shutdown and the lazyfree drain below. Ordering AOF after the
+        // snapshot does not change AOF semantics: the snapshot abort writes no
+        // AOF, and the buffered AOF bytes are still flushed and fsynced.
+        self.abort_snapshot_for_shutdown();
         if let Some(aof) = &mut self.aof {
             aof.shutdown(self.now_ms);
         }
@@ -425,12 +435,11 @@ impl Server {
         // free (and its allocator accounting) complete at exit.
         //
         // The contract "nothing submits past this point" is established by the
-        // two lines below, in this order: `abort_snapshot_for_shutdown` aborts
-        // and joins the snapshot writer first, so any `discard_queued` submit
-        // from a failing writer happens-before the lazyfree drain, and no
-        // detached writer (`StreamHandle::drop`) is left that could submit
-        // afterwards. The event loop itself runs no more commands after this.
-        self.abort_snapshot_for_shutdown();
+        // order above: `abort_snapshot_for_shutdown` aborts and joins the
+        // snapshot writer first, so any `discard_queued` submit from a failing
+        // writer happens-before the lazyfree drain, and no detached writer
+        // (`StreamHandle::drop`) is left that could submit afterwards. The
+        // event loop itself runs no more commands after this.
         keyspace::lazyfree::shutdown();
     }
     // Offset-tagged release: a reply produced now depends on every AOF byte
