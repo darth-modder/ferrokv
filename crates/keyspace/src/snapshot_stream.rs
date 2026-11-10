@@ -2618,11 +2618,22 @@ fn write_clone(
                         return Err(e);
                     }
                 };
+                let claimed = clone_item_claimed_count(&item);
+                // Under test hooks a lying claim fails the writer in every
+                // profile, so the count-lie injection also works in release
+                // test runs (a `debug_assert!` alone is compiled out there).
+                #[cfg(any(test, feature = "test-hooks"))]
+                if claimed != written {
+                    let mut rest = vec![item];
+                    rest.extend(take_discarded(shared, inbox));
+                    out.discard(rest);
+                    return Err(io::Error::other(format!(
+                        "clone item count: item.count() {claimed} != decoded {written}"
+                    )));
+                }
                 debug_assert_eq!(
-                    clone_item_claimed_count(&item),
-                    written,
-                    "clone item count: item.count() {} != decoded {written}",
-                    clone_item_claimed_count(&item)
+                    claimed, written,
+                    "clone item count: item.count() {claimed} != decoded {written}"
                 );
                 decoded += written;
                 // `item` drops here; its charge discharges after the write.
