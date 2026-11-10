@@ -112,6 +112,9 @@ fn is_skew(stderr: &str) -> bool {
         "E0463",
         "possibly newer version",
         "can't find crate",
+        // Two `encodings` builds (different feature sets) in one graph: the
+        // case's types come from the wrong candidate, so try the next one.
+        "different versions of crate",
     ]
     .iter()
     .any(|n| stderr.contains(n))
