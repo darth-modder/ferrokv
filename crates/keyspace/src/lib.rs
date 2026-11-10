@@ -84,12 +84,12 @@ mod value;
 #[cfg(all(test, feature = "snapshot-thread"))]
 mod view_lifecycle_tests;
 use encodings::hashtable::view;
-pub use encodings::hashtable::view::{
-    PolicyHold, Run, RunCounters, abort_all, abort_run, new_run, open_count, run_open,
-};
 /// Test-only (invariant #15): this thread's live policy-hold count.
 #[cfg(any(test, feature = "test-hooks"))]
 pub use encodings::hashtable::view::debug_policy_holds;
+pub use encodings::hashtable::view::{
+    PolicyHold, Run, RunCounters, abort_all, abort_run, new_run, open_count, run_open,
+};
 use entry::StringSpec;
 pub use entry::{
     Encoding, ObjType, RawValue, SdsState, StrKind, lru_clock, no_touch, set_lru_clock,

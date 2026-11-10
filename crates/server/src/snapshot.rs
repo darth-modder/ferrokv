@@ -71,8 +71,7 @@ impl Drop for SnapshotRun {
 /// the end block). The hook waits on the real writer state, never a sleep, so
 /// the M3 race is exact. Only the default build is instrumented.
 #[cfg(all(test, not(feature = "snapshot-thread")))]
-static END_BLOCK_WINDOW: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static END_BLOCK_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(all(test, not(feature = "snapshot-thread")))]
 fn end_block_window(run: &SnapshotRun) {
     if !END_BLOCK_WINDOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -2343,7 +2342,10 @@ mod clone_server_tests {
             );
             let dirty_after_command = server.rdb_changes_since_last_save;
             tick_to_end(&mut server);
-            assert!(server.rdb_last_bgsave_ok, "attach={attach}: the save commits");
+            assert!(
+                server.rdb_last_bgsave_ok,
+                "attach={attach}: the save commits"
+            );
             assert!(
                 server.rdb_last_save_time > 12345,
                 "attach={attach}: lastsave advances"
@@ -2457,10 +2459,7 @@ mod clone_server_tests {
             .test_hold_writer(false);
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the buffered save commits");
-        assert!(
-            server.rdb_last_save_time > 12345,
-            "lastsave advances"
-        );
+        assert!(server.rdb_last_save_time > 12345, "lastsave advances");
         assert_eq!(
             server.rdb_changes_since_last_save,
             dirty_after_command.saturating_sub(7),
