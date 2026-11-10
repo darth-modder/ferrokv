@@ -63,7 +63,9 @@ fn seed_unique() -> u64 {
 }
 
 fn artifact_path(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/p0-5b/test-files");
+    // L4: a temp dir, not a repo-relative artifacts path (no path from inside
+    // the repo to a sibling tree). The file name is unique per call.
+    let dir = std::env::temp_dir().join("ferrokv-keyspace-test-files");
     std::fs::create_dir_all(&dir).expect("create test artifact directory");
     // Unique per call and per Miri seed: the many-seeds mode runs each seed as a separate
     // interpreter in one host process, so statics restart at 0 in every seed and only the

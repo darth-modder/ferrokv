@@ -10,6 +10,11 @@ export CARGO_HOME="${CARGO_HOME:-$PWD/../artifacts/p0-4/cargo-home}"
 if [ -z "${FERROKV_VALKEY_REF_DIR:-}" ] && [ -d "$PWD/../reference/valkey-9.1.2/src" ]; then
     export FERROKV_VALKEY_REF_DIR="$(cd "$PWD/../reference/valkey-9.1.2/src" && pwd)"
 fi
+# L4: the server oracle/parity tests (hexpire_parity, the G12 oracle) take the
+# binary from VALKEY_SERVER with no repo-relative fallback.
+if [ -z "${VALKEY_SERVER:-}" ] && [ -x "$PWD/../reference/valkey-9.1.2/src/valkey-server" ]; then
+    export VALKEY_SERVER="$(cd "$PWD/../reference/valkey-9.1.2/src" && pwd)/valkey-server"
+fi
 step() { echo; echo "=== $* ==="; }
 
 step "quicklist unshare/release sites (ADR-0008 CI grep)"

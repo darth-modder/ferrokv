@@ -4,8 +4,8 @@
 //! the HINCRBY/HINCRBYFLOAT TTL preservation. Linux-only (spawns both
 //! servers); skipped when no valkey-server binary is found.
 //!
-//! `VALKEY_SERVER` names the valkey-server binary, defaulting to the
-//! reference tree next to this worktree.
+//! `VALKEY_SERVER` names the valkey-server binary (L4: no repo-relative
+//! fallback; `scripts/check.sh` sets it when the sibling checkout exists).
 #![cfg(target_os = "linux")]
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -137,14 +137,7 @@ impl Drop for Proc {
 }
 
 fn valkey_binary() -> Option<PathBuf> {
-    if let Ok(v) = std::env::var("VALKEY_SERVER") {
-        let p = PathBuf::from(v);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../reference/valkey-9.1.2/src/valkey-server");
+    let p = PathBuf::from(std::env::var("VALKEY_SERVER").ok()?);
     p.is_file().then_some(p)
 }
 

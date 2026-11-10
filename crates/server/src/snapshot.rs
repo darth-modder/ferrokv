@@ -3893,21 +3893,11 @@ mod clone_server_tests {
     // G12: multi-DB layout, load round trip, digest, Valkey oracle
     // ---------------------------------------------------------------------
 
-    /// The reference Valkey tree: `FERROKV_VALKEY_REF_DIR` when set (an
-    /// explicit override, which must be complete), else the repo-relative
-    /// default every other oracle uses. The second value says whether the
-    /// path came from the environment.
-    fn valkey_reference_dir() -> (PathBuf, bool) {
-        std::env::var_os("FERROKV_VALKEY_REF_DIR").map_or_else(
-            || {
-                (
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../../reference/valkey-9.1.2/src"),
-                    false,
-                )
-            },
-            |dir| (PathBuf::from(dir), true),
-        )
+    /// The reference Valkey tree from `FERROKV_VALKEY_REF_DIR` (L4: no
+    /// repo-relative fallback; `scripts/check.sh` sets it when the sibling
+    /// checkout exists). `None` skips the oracle.
+    fn valkey_reference_dir() -> Option<PathBuf> {
+        std::env::var_os("FERROKV_VALKEY_REF_DIR").map(PathBuf::from)
     }
 
     /// An oracle child that is always reaped: `Drop` kills and waits, so a
@@ -3939,11 +3929,14 @@ mod clone_server_tests {
 
     /// `valkey-check-rdb` plus a real Valkey 9.1.2 load of the dump: every Db's
     /// size, `t3`'s key TTL, and a value for each attached type (hash field,
-    /// set member, small string). Skips (and says so) only when the default
-    /// reference tree is absent; an explicit `FERROKV_VALKEY_REF_DIR` with a
-    /// missing binary is a configuration error and fails.
+    /// set member, small string). Skips (and says so) when
+    /// `FERROKV_VALKEY_REF_DIR` is unset; a set but incomplete reference tree
+    /// is a configuration error and fails.
     fn valkey_oracle(dir: &Path) {
-        let (reference, overridden) = valkey_reference_dir();
+        let Some(reference) = valkey_reference_dir() else {
+            eprintln!("SKIP valkey oracle: FERROKV_VALKEY_REF_DIR is not set");
+            return;
+        };
         let check = reference.join("valkey-check-rdb");
         let server = reference.join("valkey-server");
         let cli = reference.join("valkey-cli");
@@ -3953,12 +3946,9 @@ mod clone_server_tests {
             .map(PathBuf::as_path)
             .collect();
         if !missing.is_empty() {
-            assert!(
-                !overridden,
+            panic!(
                 "FERROKV_VALKEY_REF_DIR is set but its binaries are missing at {reference:?}: {missing:?}"
             );
-            eprintln!("SKIP valkey oracle: reference binaries absent at {reference:?}");
-            return;
         }
         let status = std::process::Command::new(&check)
             .arg(dir.join("dump.rdb"))
