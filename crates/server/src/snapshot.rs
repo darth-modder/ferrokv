@@ -2170,6 +2170,173 @@ mod clone_server_tests {
         }
     }
 
+    /// The negative half of the kill predicate: an unaffected FLUSHDB during a
+    /// BGSAVE is **not** a kill, with attach off and with attach on but no clone
+    /// open. The save commits, lastsave advances and dirty is subtracted as on
+    /// main. Guard: `if !affected && keyspace::open_count() == 0 { return }` in
+    /// `kill_snapshot_for`; removing it kills every save during any FLUSHDB.
+    #[test]
+    fn unaffected_flushdb_is_not_a_kill() {
+        let _serial = serial();
+        for attach in [false, true] {
+            let mut server = Server::new();
+            let dir = fresh_dir(&format!("flushdb9-{attach}"));
+            server.snapshot_dir = dir.clone();
+            for i in 0..100 {
+                server.store.db(0).expect("db0").set(
+                    format!("k{i}").as_bytes(),
+                    &vec![b'v'; 200],
+                    None,
+                );
+            }
+            server.rdb_last_bgsave_ok = true;
+            server.rdb_last_save_time = 12345;
+            server.rdb_changes_since_last_save = 7;
+            server.clone_attach = attach;
+            server.start_bgsave().expect("BGSAVE start");
+            assert!(
+                server.store.db(0).expect("db0").snapshot_present(),
+                "attach={attach}: the save is still traversing Db 0"
+            );
+            assert_eq!(
+                keyspace::open_count(),
+                0,
+                "attach={attach}: no clone is open (small keys only)"
+            );
+            let reply = server.flush(9, "flushdb", &args(&[b"FLUSHDB", b"SYNC"]));
+            assert_eq!(reply, b"+OK\r\n".to_vec(), "attach={attach}: FLUSHDB 9");
+            assert!(
+                !server.snapshot.as_ref().expect("run").killed,
+                "attach={attach}: an unaffected FLUSHDB is not a kill"
+            );
+            let dirty_after_command = server.rdb_changes_since_last_save;
+            tick_to_end(&mut server);
+            assert!(server.rdb_last_bgsave_ok, "attach={attach}: the save commits");
+            assert!(
+                server.rdb_last_save_time > 12345,
+                "attach={attach}: lastsave advances"
+            );
+            assert_eq!(
+                server.rdb_changes_since_last_save,
+                dirty_after_command.saturating_sub(7),
+                "attach={attach}: dirty is updated as on main"
+            );
+            if attach {
+                assert_run_charges_drained(&server, "unaffected FLUSHDB");
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// FLUSHALL after traversal finished while the writer still drains is not a
+    /// kill: every Db's snapshot is gone and no clone is open, so the writer
+    /// commits the buffered dump. Guard: the same negative half of the kill
+    /// predicate; removing it kills the save and leaves lastsave/dirty untouched.
+    #[test]
+    fn flushall_after_traversal_done_while_writer_held_is_not_a_kill() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("flushall-held");
+        server.snapshot_dir = dir.clone();
+        for i in 0..64 {
+            server.store.db(0).expect("db0").set(
+                format!("k{i}").as_bytes(),
+                &vec![b'v'; 200],
+                None,
+            );
+        }
+        server.rdb_last_bgsave_ok = true;
+        server.rdb_last_save_time = 12345;
+        server.rdb_changes_since_last_save = 7;
+        let mut counts = [(0usize, 0usize); 16];
+        counts[0] = (64, 0);
+        let path = dir.join("dump.rdb");
+        let (sink, handle) = keyspace::snapshot_stream::writer_rdb_with_cap(
+            &path,
+            1 << 20,
+            512 * 1024 * 1024,
+            counts,
+            None,
+        )
+        .expect("writer");
+        // Park the writer before it consumes any chunk, so traversal can finish
+        // with the whole dump still buffered (the post-traversal drain).
+        handle.test_hold_writer(true);
+        let shared = Rc::new(RefCell::new(sink));
+        let cancelled = Rc::new(Cell::new(false));
+        server
+            .store
+            .db(0)
+            .expect("db0")
+            .start_snapshot_with_clone_max(
+                Box::new(DbSink {
+                    shared: shared.clone(),
+                    cancelled: cancelled.clone(),
+                }),
+                keyspace::DEFAULT_CLONE_MAX_BYTES,
+            );
+        server.snapshot = Some(SnapshotRun {
+            sink: shared,
+            cancelled,
+            handle: Some(handle),
+            run: None,
+            policy_hold: None,
+            dbs: vec![0],
+            next_db: 0,
+            started: Instant::now(),
+            traversal_done: false,
+            killed: false,
+            changes_at_start: server.rdb_changes_since_last_save,
+            total: 64,
+            traversal_ns: 0,
+        });
+        let end = Instant::now() + Duration::from_secs(60);
+        while !server.snapshot.as_ref().expect("run").traversal_done {
+            assert!(
+                Instant::now() < end,
+                "traversal never finished with the writer held"
+            );
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert!(
+            !server.store.db(0).expect("db0").snapshot_present(),
+            "every Db traversal is finished"
+        );
+        assert_eq!(
+            keyspace::open_count(),
+            0,
+            "no clone is open after traversal"
+        );
+        let reply = server.flush(0, "flushall", &args(&[b"FLUSHALL", b"SYNC"]));
+        assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert!(
+            !server.snapshot.as_ref().expect("run").killed,
+            "a post-traversal FLUSHALL while the writer drains is not a kill"
+        );
+        let dirty_after_command = server.rdb_changes_since_last_save;
+        server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle")
+            .test_hold_writer(false);
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the buffered save commits");
+        assert!(
+            server.rdb_last_save_time > 12345,
+            "lastsave advances"
+        );
+        assert_eq!(
+            server.rdb_changes_since_last_save,
+            dirty_after_command.saturating_sub(7),
+            "dirty is updated as on main"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Every kill keeps the dirty count, lastsave and lastbgsave status, in both
     /// phases and for all four commands. Guard: `run.killed = true` in
     /// `kill_snapshot_for`; without it the writer's clone abort sets status err.
