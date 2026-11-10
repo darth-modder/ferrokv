@@ -145,6 +145,7 @@ pub(super) fn floor_due(traversal_ns: u64, elapsed_ns: u64, pct: u64) -> bool {
 
 /// The single sanctioned server attach call. The `disallowed_methods` allow is
 /// scoped to this three-line helper, not to all of `start_bgsave` (L5).
+#[cfg(not(feature = "snapshot-thread"))]
 #[allow(clippy::disallowed_methods)] // FUNNEL: the single sanctioned server attach site (2a-iii).
 fn attach_snapshot_run(
     db: &mut keyspace::Db,
@@ -602,14 +603,12 @@ impl Server {
             let ok = result.is_ok() && !run.cancelled.get();
             // Only a clean writer is expected to have sealed every clone on its
             // own; a failure/abort is handled by the unconditional abort above.
-            if ok {
-                if let Some(clones) = &run.run {
-                    debug_assert_eq!(
-                        keyspace::run_open(clones.id()),
-                        0,
-                        "writer finished with clones still open"
-                    );
-                }
+            if ok && let Some(clones) = &run.run {
+                debug_assert_eq!(
+                    keyspace::run_open(clones.id()),
+                    0,
+                    "writer finished with clones still open"
+                );
             }
             // Valkey sets rdb_save_time_last for every ending child, killed or not.
             self.rdb_last_bgsave_time_sec = run.started.elapsed().as_secs() as i64;
@@ -2316,7 +2315,7 @@ mod clone_server_tests {
             for i in 0..100 {
                 server.store.db(0).expect("db0").set(
                     format!("k{i}").as_bytes(),
-                    &vec![b'v'; 200],
+                    &[b'v'; 200],
                     None,
                 );
             }
@@ -2373,11 +2372,11 @@ mod clone_server_tests {
         let dir = fresh_dir("flushall-held");
         server.snapshot_dir = dir.clone();
         for i in 0..64 {
-            server.store.db(0).expect("db0").set(
-                format!("k{i}").as_bytes(),
-                &vec![b'v'; 200],
-                None,
-            );
+            server
+                .store
+                .db(0)
+                .expect("db0")
+                .set(format!("k{i}").as_bytes(), &[b'v'; 200], None);
         }
         server.rdb_last_bgsave_ok = true;
         server.rdb_last_save_time = 12345;
