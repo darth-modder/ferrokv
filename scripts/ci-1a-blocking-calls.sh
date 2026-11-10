@@ -4,7 +4,8 @@
 # The grep covers the call-shaped blocking primitives in keyspace/src and
 # server/src (the ADR pattern `sleep|yield_now|park|spin_loop|wait(|
 # wait_timeout(|join(`, operationalized to call shapes so doc prose does not
-# match; recorded deviation, see the step report). Every hit is keyed by
+# match; recorded deviation, see the step report) plus the ADR M3 carry
+# `.lock(`/`recv(`/`drain(`. Every hit is keyed by
 # file + enclosing fn + normalized line + occurrence count (M7: `uniq -c`, like
 # the free-sites/ptr-casts greps, so a second identical line in the same
 # function is its own key instead of inheriting the first line's tag) and must
@@ -14,8 +15,9 @@
 # Tags in step 1a: no pump exists yet (pumps land in 2b) and no clone run can
 # be open (no view module), so `executor-pumps` marks the §2.5(b) sites that 2b
 # must convert (the tag stays, the pump is added); everything else is
-# `not-executor` (reader/writer/bio/main/test threads, bounded spins) or
-# `after-open()==0` (post-run/shutdown joins).
+# `not-executor` (reader/writer/bio/main/test threads, bounded spins,
+# scoped locks/channels/iterator drains) or `after-open()==0` (post-run/
+# shutdown joins).
 #
 # With REGEN=1, rebuilds the inventory, preserving tags+reasons for surviving
 # keys and marking new keys UNTAGGED (triage them; UNTAGGED fails the check).
@@ -25,7 +27,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 inv=$here/ci-1a-blocking-calls.inventory
 TAB=$(printf '\t')
-PATTERN='thread::sleep|yield_now\(\)|thread::park|\.park\(\)|spin_loop\(\)|\.wait\(|\.wait_timeout\(|\.join\(\)'
+PATTERN='sleep\(|yield_now|thread::park|\.park\(|spin_loop|wait_timeout\(|\.wait\(|\.join\(\)|\.lock\(|\.recv\(|\.drain\('
 
 current_keys() {
     for f in $(cd "$root" && grep -rEl "$PATTERN" crates/keyspace/src crates/server/src | sort); do
