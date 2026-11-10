@@ -328,6 +328,13 @@ impl Server {
                 .get(b"rdbcompression".as_slice())
                 .is_none_or(|v| eq(v, b"yes")),
         );
+        // M8: `snapshot-clone-attach` is the operator rollback. Read it at save
+        // start (default yes) so a CONFIG SET applies to the next BGSAVE even
+        // if it arrived while a save was running.
+        self.clone_attach = self
+            .config
+            .get(b"snapshot-clone-attach".as_slice())
+            .is_none_or(|v| eq(v, b"yes"));
         let path = self.rdb_path();
         let mut counts = [(0, 0); DB_COUNT];
         let mut dbs = Vec::new();
@@ -1711,8 +1718,18 @@ mod clone_server_tests {
 
     fn start_attached(server: &mut Server, dir: &Path) {
         server.snapshot_dir = dir.to_path_buf();
-        server.clone_attach = true;
+        set_clone_attach(server, true);
         server.start_bgsave().expect("BGSAVE start");
+    }
+
+    /// M8: `start_bgsave` re-reads `snapshot-clone-attach`, so a test that wants
+    /// the attach-off path must set the config, not only the runtime field.
+    fn set_clone_attach(server: &mut Server, on: bool) {
+        server.clone_attach = on;
+        server.config.insert(
+            b"snapshot-clone-attach".to_vec(),
+            if on { b"yes".to_vec() } else { b"no".to_vec() },
+        );
     }
 
     /// Drives ticks until the traversal is done, leaving the clone tail.
@@ -1896,7 +1913,7 @@ mod clone_server_tests {
             let dir = fresh_dir("refuse-save");
             big_hash(&mut server, 0, b"h");
             keyspace::snapshot_stream::set_clone_record_refusal(true);
-            server.clone_attach = true;
+            set_clone_attach(&mut server, true);
             server.snapshot_dir = dir.clone();
             server.start_bgsave().expect("the reply is still started");
             keyspace::snapshot_stream::set_clone_record_refusal(false);
@@ -1960,7 +1977,7 @@ mod clone_server_tests {
             "the leaked clone is open at run start"
         );
         crate::commands::take_notice_log();
-        server.clone_attach = true;
+        set_clone_attach(&mut server, true);
         server
             .start_bgsave()
             .expect("BGSAVE starts without attaching");
@@ -2566,7 +2583,7 @@ mod clone_server_tests {
             server.rdb_last_bgsave_ok = true;
             server.rdb_last_save_time = 12345;
             server.rdb_changes_since_last_save = 7;
-            server.clone_attach = attach;
+            set_clone_attach(&mut server, attach);
             server.start_bgsave().expect("BGSAVE start");
             assert!(
                 server.store.db(0).expect("db0").snapshot_present(),
@@ -2601,6 +2618,47 @@ mod clone_server_tests {
             if attach {
                 assert_run_charges_drained(&server, "unaffected FLUSHDB");
             }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// M8: `snapshot-clone-attach` is the operator rollback. `no` is exactly
+    /// the 2a-iii attach-off path (no clones, the save still succeeds); `yes`
+    /// attaches. Guard: `start_bgsave` reading the config and the CONFIG SET
+    /// apply; without either the `no` case would still attach.
+    #[test]
+    fn snapshot_clone_attach_config_rolls_back() {
+        let _serial = serial();
+        for (on, want_clones) in [(false, false), (true, true)] {
+            let mut server = Server::new();
+            let dir = fresh_dir(&format!("clone-attach-{on}"));
+            server.snapshot_dir = dir.clone();
+            assert_eq!(
+                server.config.get(b"snapshot-clone-attach".as_slice()),
+                Some(&b"yes".to_vec()),
+                "the default is yes"
+            );
+            big_hash(&mut server, 0, b"h");
+            let reply = server.config_set(&[
+                b"CONFIG".to_vec(),
+                b"SET".to_vec(),
+                b"snapshot-clone-attach".to_vec(),
+                if on { b"yes".to_vec() } else { b"no".to_vec() },
+            ]);
+            assert_eq!(reply, b"+OK\r\n".to_vec());
+            assert_eq!(server.clone_attach, on, "CONFIG SET applies immediately");
+            server.start_bgsave().expect("BGSAVE start");
+            assert_eq!(
+                keyspace::open_count() > 0,
+                want_clones,
+                "attach={on}: clone count after start"
+            );
+            tick_to_end(&mut server);
+            assert!(server.rdb_last_bgsave_ok, "attach={on}: the save succeeds");
+            assert_eq!(keyspace::open_count(), 0, "attach={on}: no clone survives");
+            let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
+            let (_, records) = keyspace::record_layout(&bytes).expect("parse the dump");
+            assert_eq!(records.len(), 1, "attach={on}: one hash record");
             std::fs::remove_dir_all(&dir).ok();
         }
     }
@@ -2842,7 +2900,7 @@ mod clone_server_tests {
         let dir = fresh_dir("save-rdb-clones");
         server.snapshot_dir = dir.clone();
         big_hash(&mut server, 0, b"h");
-        server.clone_attach = true;
+        set_clone_attach(&mut server, true);
         reset_tick_pump_saw_clone();
         server.save_rdb().expect("save_rdb with clones");
         assert!(
@@ -2878,9 +2936,9 @@ mod clone_server_tests {
         server.snapshot_dir = dir.clone();
         big_hash(&mut server, 0, b"h");
         // A complete dump to reload (the running save must not replace it).
-        server.clone_attach = false;
+        set_clone_attach(&mut server, false);
         server.save_rdb().expect("seed dump");
-        server.clone_attach = true;
+        set_clone_attach(&mut server, true);
         server.rdb_last_bgsave_ok = true;
         let last_save = server.rdb_last_save_time;
         server.start_bgsave().expect("attached BGSAVE starts");
@@ -3296,7 +3354,7 @@ mod clone_server_tests {
         server.snapshot_slice_us = 20;
         server.snapshot_pump_cap_us = 100;
         big_hash(&mut server, 0, b"h");
-        server.clone_attach = true;
+        set_clone_attach(&mut server, true);
         server.start_bgsave().expect("BGSAVE start");
         assert!(keyspace::open_count() > 0, "a clone is open");
         server.snapshot_tick(true);
@@ -3423,7 +3481,7 @@ mod clone_server_tests {
             let dir = fresh_dir("hold-ok");
             server.snapshot_dir = dir.clone();
             big_hash(&mut server, 0, b"h");
-            server.clone_attach = true;
+            set_clone_attach(&mut server, true);
             server.start_bgsave().expect("BGSAVE start");
             assert!(
                 keyspace::debug_policy_holds() > base,

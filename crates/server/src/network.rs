@@ -171,6 +171,7 @@ pub(super) fn run() -> io::Result<()> {
     let mut protected_options: Vec<(String, String)> = Vec::new();
     let mut snapshot_slice_us = 20;
     let mut snapshot_min_duty_pct = 5;
+    let mut snapshot_clone_attach = true;
     let mut snapshot_writer_cpu = None;
     let mut snapshot_reader_cpu = None;
     let mut hash_max_listpack_entries: Option<i64> = None;
@@ -260,6 +261,22 @@ pub(super) fn run() -> io::Result<()> {
                     ));
                 };
                 snapshot_slice_us = value;
+            }
+            // `--snapshot-clone-attach yes|no` (M8): the operator rollback for
+            // the copy-on-write clone snapshot; `no` is the 2a-iii attach-off
+            // path (no clones, the save still succeeds).
+            "--snapshot-clone-attach" => {
+                let Some(value) = it
+                    .next()
+                    .map(|v| v.to_ascii_lowercase())
+                    .filter(|v| matches!(v.as_str(), "no" | "yes"))
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "snapshot-clone-attach must be yes or no",
+                    ));
+                };
+                snapshot_clone_attach = value == "yes";
             }
             "--snapshot-min-duty-pct" => {
                 let Some(value) = it
@@ -398,6 +415,16 @@ pub(super) fn run() -> io::Result<()> {
     server.config.insert(
         b"snapshot-min-duty-pct".to_vec(),
         snapshot_min_duty_pct.to_string().into_bytes(),
+    );
+    server.clone_attach = snapshot_clone_attach;
+    server.config.insert(
+        b"snapshot-clone-attach".to_vec(),
+        if snapshot_clone_attach {
+            b"yes".as_slice()
+        } else {
+            b"no".as_slice()
+        }
+        .to_vec(),
     );
     server.snapshot_writer_cpu = snapshot_writer_cpu;
     server.snapshot_reader_cpu = snapshot_reader_cpu;

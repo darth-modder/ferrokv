@@ -117,6 +117,15 @@ const DEFS: &[Def] = &[
         kind: Kind::Int(0, i64::MAX),
         immutable: false,
     },
+    // ADR-0010 (c) 2b M8: the operator rollback for the copy-on-write clone
+    // snapshot. `yes` (default) attaches clones at BGSAVE start; `no` uses the
+    // 2a-iii attach-off path (no clones, the save still succeeds).
+    Def {
+        name: "snapshot-clone-attach",
+        alias: None,
+        kind: Kind::Bool,
+        immutable: false,
+    },
     // Valkey's hidden DEBUG_CONFIG of the same name: microseconds the snapshot writer sleeps per
     // saved key. Used by the big-list latency harness to model a slow disk.
     Def {
@@ -629,6 +638,11 @@ impl Server {
                 b"snapshot-pump-cap-us".to_vec(),
                 cap.to_string().into_bytes(),
             );
+        }
+        // M8: the clone-attach rollback. `start_bgsave` also re-reads it so the
+        // next save honours an operator SET.
+        if let Some(value) = self.config.get(b"snapshot-clone-attach".as_slice()) {
+            self.clone_attach = eq(value, b"yes");
         }
         // port of valkey-9.1.2 config.c:standardConfig (hash limits are plain ints
         // read when a hash is created or converted): they apply to new hashes only.

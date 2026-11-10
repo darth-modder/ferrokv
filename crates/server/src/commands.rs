@@ -149,6 +149,7 @@ impl Server {
                 (b"loglevel".to_vec(), b"notice".to_vec()),
                 (b"snapshot-slice-us".to_vec(), b"20".to_vec()),
                 (b"snapshot-clone-max-bytes".to_vec(), b"65536".to_vec()),
+                (b"snapshot-clone-attach".to_vec(), b"yes".to_vec()),
                 (b"snapshot-min-duty-pct".to_vec(), b"5".to_vec()),
                 (b"snapshot-pump-cap-us".to_vec(), b"500".to_vec()),
                 (b"rdb-key-save-delay".to_vec(), b"0".to_vec()),
