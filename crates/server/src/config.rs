@@ -141,9 +141,9 @@ const DEFS: &[Def] = &[
         immutable: false,
     },
     // ADR §2.5(a) (M9): the per-tick pump budget cap, independent of
-    // `MAX_SLICES_PER_TICK`. FerroKV-specific. Clamped up to at least
-    // `snapshot-slice-us` (M1/L6): a smaller cap cannot satisfy the duty floor
-    // and would starve the save on a busy executor.
+    // `MAX_SLICES_PER_TICK`. FerroKV-specific. Stored as set; the tick uses
+    // `max(cap, snapshot-slice-us)` (M1/L6/L1), so a smaller cap cannot starve
+    // the save on a busy executor.
     Def {
         name: "snapshot-pump-cap-us",
         alias: None,

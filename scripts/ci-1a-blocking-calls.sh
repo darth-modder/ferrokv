@@ -33,7 +33,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 inv=$here/ci-1a-blocking-calls.inventory
 TAB=$(printf '\t')
-PATTERN='sleep\(|yield_now|thread::park|\.park\(|spin_loop|wait_timeout\(|\.wait\(|\.join\(\)|\.lock\(|\.recv\(|\.drain\(|\.sync_data\(|\.park_not_hard_blocked\(|\.wait_not_hard_blocked\('
+PATTERN='sleep\(|yield_now|thread::park|\.park\(|spin_loop|wait_timeout\(|\.wait\(|\.join\(\)|\.lock\(|\.recv\(|\.drain\(|\.sync_data\(|(\.|::)[[:space:]]*(park|wait)_not_hard_blocked([^A-Za-z0-9_]|$)'
 
 current_keys() {
     for f in $(cd "$root" && grep -rEl "$PATTERN" crates/keyspace/src crates/server/src | sort); do
@@ -41,6 +41,7 @@ current_keys() {
             /^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(unsafe[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+[A-Za-z0-9_]+/ {
                 line=$0; sub(/.*fn[[:space:]]+/, "", line); sub(/[^A-Za-z0-9_].*/, "", line); fn=line
             }
+            /^[[:space:]]*\/\// { next }
             /'"$PATTERN"'/ {
                 line=$0; sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
                 print file "'"$TAB"'" fn "'"$TAB"'" line

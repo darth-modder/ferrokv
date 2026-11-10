@@ -471,10 +471,12 @@ pub trait SnapshotSink {
     /// One ≤ 1 ms park on the over-cap gate, with **no pump** (I14: the pump needs a
     /// `&mut Db`/`&mut KvStore` witness that a sink method cannot demand). Returns false
     /// only when the caller must abort; true means "retry, the slot may still be held".
-    /// The default is a no-op: a sink with no gate never blocks. A sink with a real gate
-    /// must override this (the trait wait loops over it).
+    /// The default sleeps 1 ms (non-pumping, so I14-safe): a sink that overrides
+    /// `hard_blocked` but forgets this method then parks instead of spinning. A sink with
+    /// a real gate should override it to wake on the gate.
     fn park_not_hard_blocked(&self) -> bool {
-        true
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        !(self.failed() || self.aborted())
     }
     /// Marks the sink aborted and wakes any `wait_not_hard_blocked` waiter. Lock-free with
     /// respect to the sink lock: setting the flag then notifying cannot block the aborter
@@ -1403,7 +1405,7 @@ impl Db {
             );
             // `record_raw` never parks: on `Busy` (the over-cap slot is held) wait with
             // no sink lock held and retry. This runs on the executor without holding any
-            // sink mutex or `RefCell` borrow (see `DbSink::wait_not_hard_blocked`), so
+            // sink mutex or `RefCell` borrow (see `DbSink::park_not_hard_blocked`), so
             // the wait cannot deadlock a token holder. Objects loop below; over-cap
             // strings pre-wait before detaching (a `Busy` retry must never lose a moved
             // SDS), so their single `record_raw` owns the slot on this single-producer

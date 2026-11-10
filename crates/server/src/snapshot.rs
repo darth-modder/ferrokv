@@ -266,11 +266,6 @@ impl SnapshotSink for DbSink {
             None => !self.shared.borrow().failed(),
         }
     }
-    fn wait_not_hard_blocked(&self) -> bool {
-        // One park. The trait default loops over `park_not_hard_blocked`; this
-        // explicit forward keeps the `DbSink` wait identical to its park (H2).
-        self.park_not_hard_blocked()
-    }
     fn abort_sink(&self) {
         self.shared.borrow().abort_sink();
     }
@@ -3519,9 +3514,14 @@ mod clone_server_tests {
             }
         }
         start_attached(&mut server, &dir);
-        // Steady state: with no deficit the tick grants exactly the slice. Reset
-        // the run clock for a deterministic elapsed ≈ 0.
-        server.snapshot.as_mut().expect("run").started = Instant::now();
+        // Steady state: with no deficit the tick grants exactly the slice. The
+        // deficit is pct·elapsed − traversal_ns; a huge traversal_ns makes it 0 by
+        // construction, so a deschedule before the tick cannot grow it.
+        {
+            let run = server.snapshot.as_mut().expect("run");
+            run.started = Instant::now();
+            run.traversal_ns = u64::MAX / 4;
+        }
         server.snapshot_tick(false);
         assert_eq!(
             server.snapshot_last_pump_budget_us, server.snapshot_slice_us,
