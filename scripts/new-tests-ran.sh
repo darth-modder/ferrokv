@@ -312,6 +312,7 @@ tests=(
   leaked_foreign_clone_is_logged_and_aborted
   shutdown_aborts_clones_before_bio_shutdown
   flush_async_in_clone_tail
+  kill_aborts_clones_before_sink_finish_false
   writer_fail_in_clone_tail
   bgsave_after_failed_tail
   kill_keeps_dirty_lastsave
