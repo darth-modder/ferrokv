@@ -3154,7 +3154,9 @@ mod clone_server_tests {
         let mut server = Server::new();
         let dir = fresh_dir("deficit-duty");
         server.snapshot_dir = dir.clone();
-        server.snapshot_slice_us = 20;
+        // A tiny traversal slice isolates the *pump* duty: with a fixed 1 µs
+        // slice (the RED) the busy tick reaches ~0.1 %, far below the floor.
+        server.snapshot_slice_us = 1;
         server.snapshot_min_duty_pct = 5;
         server.snapshot_pump_cap_us = 500;
         // 100 MB head clone: it stays unsealed across the measurement.
@@ -3171,9 +3173,9 @@ mod clone_server_tests {
             }
         }
         start_attached(&mut server, &dir);
-        // Simulate a busy executor: each event-loop iteration takes ~2 ms.
-        for _ in 0..40 {
-            std::thread::sleep(Duration::from_millis(2));
+        // Simulate a busy executor: each event-loop iteration takes ~5 ms.
+        for _ in 0..16 {
+            std::thread::sleep(Duration::from_millis(5));
             server.snapshot_tick(false);
             if keyspace::open_count() == 0 {
                 break;
