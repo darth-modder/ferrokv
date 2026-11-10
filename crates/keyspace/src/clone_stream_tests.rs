@@ -666,19 +666,26 @@ fn g14_parked_executor_pumps_the_head_clone() {
         0,
         "the head clone sealed while the executor was parked"
     );
-    // G14's acceptance bound is native (release). Debug builds are ~3x slower
-    // on the 100 MB copy, and Miri is not wall-clock timeable, so both keep the
-    // 5 s RED deadline / the Miri wait budget instead.
-    let bound = if cfg!(miri) {
-        Duration::from_secs(crate::MIRI_WAIT_SECS)
-    } else if cfg!(debug_assertions) {
-        Duration::from_secs(5)
-    } else {
-        Duration::from_secs(1)
-    };
+    // M5 (architect decision): the ADR's "< 1 s" acceptance is a RELEASE
+    // criterion. The unoptimised debug copy is ~3x slower, so debug keeps a 5 s
+    // regression bound; Miri is not wall-clock timeable and keeps the Miri wait
+    // budget. Separate cfg blocks make the release criterion explicit instead
+    // of hiding it behind a runtime `if`.
+    #[cfg(all(not(debug_assertions), not(miri)))]
     assert!(
-        elapsed < bound,
-        "G14: a 100 MB head clone completes in < {bound:?}, took {elapsed:?}"
+        elapsed < Duration::from_secs(1),
+        "G14 release acceptance: a 100 MB head clone completes in < 1 s, took {elapsed:?}"
+    );
+    #[cfg(all(debug_assertions, not(miri)))]
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "G14 debug regression bound: a 100 MB head clone completes in < 5 s, took {elapsed:?}"
+    );
+    #[cfg(miri)]
+    assert!(
+        elapsed < Duration::from_secs(crate::MIRI_WAIT_SECS),
+        "G14 Miri bound: a 100 MB head clone completes in < {} s, took {elapsed:?}",
+        crate::MIRI_WAIT_SECS
     );
     // The second record is admitted now that the writer popped the first.
     assert_eq!(
