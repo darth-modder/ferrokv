@@ -820,9 +820,9 @@ pub enum StreamedStatus {
     Failed(Box<dyn StreamedRecord>),
 }
 
-/// Test-only bound on an over-cap wait (2b REDs): when set, `wait_not_hard_blocked`
-/// returns false once the deadline passes instead of parking forever, so a test whose
-/// pump was removed fails in bounded time rather than hanging CI.
+// Test-only bound on an over-cap wait (2b REDs): when set, `wait_not_hard_blocked`
+// returns false once the deadline passes instead of parking forever, so a test whose
+// pump was removed fails in bounded time rather than hanging CI.
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_WAIT_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =

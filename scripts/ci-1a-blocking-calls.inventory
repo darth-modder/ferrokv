@@ -518,7 +518,7 @@ not-executor	2	crates/server/src/snapshot.rs	db_sink_forwards_clone_sink_methods
 not-executor	1	crates/server/src/snapshot.rs	db_sink_streams_large_lists_as_views	None => std::thread::yield_now(),	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/server/src/snapshot.rs	db_sink_streams_large_lists_as_views	handle.wait().expect("dump commits");	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/server/src/snapshot.rs	db_sink_streams_large_lists_as_views	std::thread::yield_now();	test-harness thread (1a: no pumps anywhere)
-not-executor	1	crates/server/src/snapshot.rs	deficit_budget_reaches_min_duty_for_a_busy_executor	std::thread::sleep(Duration::from_millis(2));	2b test-harness thread/driver (bounded wait or driver sleep; not an executor pump wait)
+not-executor	1	crates/server/src/snapshot.rs	deficit_budget_reaches_min_duty_for_a_busy_executor	std::thread::sleep(Duration::from_millis(5));	2b test-harness busy-executor driver sleep (not an executor pump wait)
 not-executor	1	crates/server/src/snapshot.rs	drop	let _ = child.wait();	external reference process: reap valkey-server (test-only oracle, not the executor)
 not-executor	1	crates/server/src/snapshot.rs	drop_closes_clones_on_unwind	let _ = writer.wait();	test-harness: reap the aborted writer after the simulated unwind (cfg(test))
 executor-pumps	1	crates/server/src/snapshot.rs	end_block_window	std::thread::yield_now();	test-only M3 end-block window: waits for the writer on the executor and pumps while waiting (never production)
