@@ -535,6 +535,8 @@ not-executor	1	crates/server/src/snapshot.rs	held_writer_handle	HELD_WRITER_HAND
 not-executor	1	crates/server/src/snapshot.rs	multi_db_g12_layout_and_load	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
 not-executor	1	crates/server/src/snapshot.rs	pump_gated_by_backpressure	std::thread::yield_now();	2b test-harness thread/driver (bounded wait or driver sleep; not an executor pump wait)
 not-executor	1	crates/server/src/snapshot.rs	pump_gated_by_hardcap	std::thread::yield_now();	2b test-harness thread/driver (bounded wait or driver sleep; not an executor pump wait)
+not-executor	1	crates/server/src/snapshot.rs	realised_duty_reaches_min_duty_for_a_busy_executor	std::thread::sleep(Duration::from_millis(5));	M6 test-harness busy-executor gap (not an executor pump wait)
+not-executor	1	crates/server/src/snapshot.rs	realised_duty_reaches_min_duty_for_a_busy_executor	std::thread::sleep(Duration::from_secs(2));	M6 test-harness busy-executor gap (not an executor pump wait)
 not-executor	1	crates/server/src/snapshot.rs	run_bgsave_to_end	std::thread::yield_now();	test-harness thread
 not-executor	1	crates/server/src/snapshot.rs	save_completes_while_writer_held	releaser.join().expect("releaser joins");	test-harness thread
 not-executor	1	crates/server/src/snapshot.rs	save_completes_while_writer_held	std::thread::sleep(std::time::Duration::from_millis(300));	test-harness thread

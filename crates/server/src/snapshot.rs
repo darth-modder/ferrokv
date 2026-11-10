@@ -3343,6 +3343,72 @@ mod clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// M6: realised duty, not just the granted budget. In the clone tail the
+    /// executor advances wall time without traversing, so the deficit budget
+    /// must actually deliver `snapshot-min-duty-pct` of pump time. Guard: the
+    /// deficit term in `snapshot_tick`; a fixed `snapshot-slice-us` (20 µs per
+    /// 5 ms busy tick ≈ 0.4 %) fails the 5 % − tolerance assertion. Bounded:
+    /// 30 ticks × 5 ms.
+    #[test]
+    fn realised_duty_reaches_min_duty_for_a_busy_executor() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("realised-duty");
+        server.snapshot_dir = dir.clone();
+        server.snapshot_slice_us = 20;
+        server.snapshot_min_duty_pct = 5;
+        server.snapshot_pump_cap_us = 500;
+        // A 100 MB head clone: it stays unsealed across the measurement window.
+        {
+            let db = server.store.db(0).expect("db0");
+            let mut h = db.hash_create(b"h");
+            for i in 0..200 {
+                h.set(
+                    format!("f{i:04}").as_bytes(),
+                    &vec![b'v'; 512 * 1024],
+                    -1,
+                    false,
+                );
+            }
+        }
+        start_attached(&mut server, &dir);
+        tick_until_tail(&mut server);
+        assert!(
+            keyspace::open_count() > 0,
+            "a clone is open in the tail"
+        );
+        // Build a positive deficit: the tail advances elapsed while
+        // `traversal_ns` stays fixed, so `pct·elapsed − traversal_ns > 0`.
+        std::thread::sleep(Duration::from_secs(2));
+        let before_ns = server.snapshot.as_ref().expect("run").traversal_ns;
+        const TICKS: usize = 30;
+        let wall = Instant::now();
+        for _ in 0..TICKS {
+            std::thread::sleep(Duration::from_millis(5));
+            server.snapshot_tick(false);
+            assert!(
+                server.snapshot.is_some(),
+                "the 100 MB clone outlives the measurement window"
+            );
+        }
+        let elapsed = wall.elapsed();
+        let after_ns = server.snapshot.as_ref().expect("run").traversal_ns;
+        let pumped_ns = after_ns.saturating_sub(before_ns);
+        let realised_pct = pumped_ns as f64 / elapsed.as_nanos() as f64 * 100.0;
+        let pct = server.snapshot_min_duty_pct as f64;
+        // Copy-step granularity: a pump can stop between steps, and the writer
+        // gate can cut a step short, so allow a 2-point tolerance.
+        let tolerance = 2.0;
+        assert!(
+            realised_pct >= pct - tolerance,
+            "realised duty {realised_pct:.2} % < {pct} % - {tolerance} % \
+             (pumped {pumped_ns} ns over {elapsed:?}); a fixed slice fails this"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the busy save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Invariant #15: a `PolicyHold` is taken for the run and released on every
     /// end path: success, a tail kill, a tail writer failure, a start refusal
     /// and shutdown. Guard: `PolicyHold` ownership in `SnapshotRun` (and its
