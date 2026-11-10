@@ -105,7 +105,10 @@ fn trait_wait_not_hard_blocked_never_pumps_with_a_live_write_handle() {
         (0, 1),
         "no clone copy started during the trait wait"
     );
-    drop(tm);
+    // The `TableMut` value stayed live across the call (the point of the
+    // test); its last use lets the `HashWrite` borrow end, and `HashWrite`
+    // has a destructor so dropping it ends the store borrow.
+    let _ = &tm;
     drop(hw);
     drop(slot);
     let db = store.db(0).expect("db0");
