@@ -110,6 +110,9 @@ fn is_skew(stderr: &str) -> bool {
         "E0460",
         "E0461",
         "E0463",
+        // E0308 across two `encodings` rlibs (one feature build each) is the
+        // same skew: try the next candidate instead of failing the diagnostic.
+        "multiple different versions of crate",
         "possibly newer version",
         "can't find crate",
     ]
