@@ -275,9 +275,11 @@ pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
 }
 
 /// The server-side G12 summary: every SELECTDB value in dump order (duplicates
-/// included) and every value record's `(db, key, type_byte)` in order.
+/// included) and every value record's `(db, key, type_byte, expire)` in order.
+/// `expire` is the absolute millisecond TTL prefix (`0xFC`), so a test can
+/// prove an attached key's TTL round-tripped, not only its value.
 #[cfg(feature = "test-hooks")]
-pub type RecordLayout = (Vec<u32>, Vec<(u32, Vec<u8>, u8)>);
+pub type RecordLayout = (Vec<u32>, Vec<(u32, Vec<u8>, u8, Option<i64>)>);
 
 #[cfg(feature = "test-hooks")]
 pub fn record_layout(dump: &[u8]) -> Result<RecordLayout, String> {
@@ -286,7 +288,14 @@ pub fn record_layout(dump: &[u8]) -> Result<RecordLayout, String> {
     walk_dump(
         dump,
         |db| dbs.push(db),
-        |record| records.push((record.db, record.key, record.type_byte)),
+        |record| {
+            records.push((
+                record.db,
+                record.key,
+                record.type_byte,
+                record.expire,
+            ));
+        },
     )?;
     Ok((dbs, records))
 }

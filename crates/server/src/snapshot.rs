@@ -2143,25 +2143,70 @@ mod clone_server_tests {
     // G12: multi-DB layout, load round trip, digest, Valkey oracle
     // ---------------------------------------------------------------------
 
-    fn valkey_reference_dir() -> PathBuf {
+    /// The reference Valkey tree: `FERROKV_VALKEY_REF_DIR` when set (an
+    /// explicit override, which must be complete), else the repo-relative
+    /// default every other oracle uses. The second value says whether the
+    /// path came from the environment.
+    fn valkey_reference_dir() -> (PathBuf, bool) {
         std::env::var_os("FERROKV_VALKEY_REF_DIR").map_or_else(
             || {
-                PathBuf::from(
-                    "/home/gomputer-server/workspace/general/git/valkey-rust-project/reference/valkey-9.1.2/src",
+                (
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../../reference/valkey-9.1.2/src"),
+                    false,
                 )
             },
-            PathBuf::from,
+            |dir| (PathBuf::from(dir), true),
         )
     }
 
-    /// `valkey-check-rdb` plus a real Valkey 9.1.2 load of the dump. Skips (and
-    /// says so) when the reference binaries are absent.
+    /// An oracle child that is always reaped: `Drop` kills and waits, so a
+    /// panic (an assertion, a CLI failure) never leaves a `valkey-server`
+    /// running on the test host.
+    struct ValkeyChild(Option<std::process::Child>);
+
+    impl ValkeyChild {
+        fn new(child: std::process::Child) -> ValkeyChild {
+            ValkeyChild(Some(child))
+        }
+
+        /// Waits for an already-requested shutdown. `Drop` then sees no child.
+        fn wait(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for ValkeyChild {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// `valkey-check-rdb` plus a real Valkey 9.1.2 load of the dump: every Db's
+    /// size, `t3`'s key TTL, and a value for each attached type (hash field,
+    /// set member, small string). Skips (and says so) only when the default
+    /// reference tree is absent; an explicit `FERROKV_VALKEY_REF_DIR` with a
+    /// missing binary is a configuration error and fails.
     fn valkey_oracle(dir: &Path) {
-        let reference = valkey_reference_dir();
+        let (reference, overridden) = valkey_reference_dir();
         let check = reference.join("valkey-check-rdb");
         let server = reference.join("valkey-server");
         let cli = reference.join("valkey-cli");
-        if !check.exists() || !server.exists() || !cli.exists() {
+        let missing: Vec<&Path> = [&check, &server, &cli]
+            .into_iter()
+            .filter(|path| !path.exists())
+            .map(PathBuf::as_path)
+            .collect();
+        if !missing.is_empty() {
+            assert!(
+                !overridden,
+                "FERROKV_VALKEY_REF_DIR is set but its binaries are missing at {reference:?}: {missing:?}"
+            );
             eprintln!("SKIP valkey oracle: reference binaries absent at {reference:?}");
             return;
         }
@@ -2174,7 +2219,7 @@ mod clone_server_tests {
         let port = listener.local_addr().expect("addr").port();
         drop(listener);
         let port = port.to_string();
-        let mut child = std::process::Command::new(&server)
+        let child = std::process::Command::new(&server)
             .args([
                 "--port",
                 &port,
@@ -2195,6 +2240,7 @@ mod clone_server_tests {
             ])
             .spawn()
             .expect("spawn valkey-server");
+        let mut child = ValkeyChild::new(child);
         let end = Instant::now() + Duration::from_secs(30);
         loop {
             let ping = std::process::Command::new(&cli)
@@ -2204,26 +2250,60 @@ mod clone_server_tests {
                 break;
             }
             if Instant::now() > end {
-                let _ = child.kill();
-                let _ = child.wait();
                 panic!("valkey-server did not start");
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let dbsize = |db: &str| {
+        let cli_out = |db: &str, command: &[&str]| {
+            let mut args = vec!["-p".to_string(), port.clone(), "-n".to_string(), db.to_string()];
+            args.extend(command.iter().map(ToString::to_string));
             let out = std::process::Command::new(&cli)
-                .args(["-p", &port, "-n", db, "DBSIZE"])
+                .args(&args)
                 .output()
-                .expect("valkey-cli dbsize");
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
+                .expect("run valkey-cli");
+            assert!(
+                out.status.success(),
+                "valkey-cli {command:?} in db {db} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\n', '\r'])
+                .to_string()
         };
+        let dbsize = |db: &str| cli_out(db, &["DBSIZE"]);
         assert_eq!(dbsize("0"), "3", "valkey db0 keys");
         assert_eq!(dbsize("3"), "4", "valkey db3 keys (the MOVEd clone stays)");
         assert_eq!(dbsize("7"), "3", "valkey db7 keys");
+        let ttl: i64 = cli_out("3", &["TTL", "t3"]).parse().expect("TTL");
+        assert!(ttl > 0, "valkey sees t3's key TTL: {ttl}");
+        assert_eq!(
+            cli_out("3", &["HGET", "h3", "f0000"]),
+            "x".repeat(512),
+            "valkey reads the cloned hash field value"
+        );
+        let mut first_member = format!("m{:06}", 0).into_bytes();
+        first_member.resize(512, b'x');
+        assert_eq!(
+            cli_out(
+                "3",
+                &[
+                    "SISMEMBER",
+                    "s3",
+                    std::str::from_utf8(&first_member).expect("ascii set member"),
+                ]
+            ),
+            "1",
+            "valkey reads a cloned set member"
+        );
+        assert_eq!(
+            cli_out("3", &["GET", "small3"]),
+            "v3",
+            "valkey reads a traversal string"
+        );
         let _ = std::process::Command::new(&cli)
             .args(["-p", &port, "SHUTDOWN", "NOSAVE"])
             .status();
-        let _ = child.wait();
+        child.wait();
     }
 
     /// Map §B.7 / G12 multi-DB cell: large hashes and sets in Dbs 0, 3 and 7,
@@ -2292,37 +2372,39 @@ mod clone_server_tests {
         assert_eq!(records.len(), 10, "7 clones + 3 small traversal keys");
         let first: HashSet<(u32, Vec<u8>)> = records[..7]
             .iter()
-            .map(|(db, key, _)| (*db, key.clone()))
+            .map(|(db, key, _, _)| (*db, key.clone()))
             .collect();
         assert_eq!(first, clone_keys, "the clone records come first");
         assert!(
             records[..7]
                 .iter()
-                .all(|(_, _, ty)| matches!(ty, 2 | 4 | 22)),
+                .all(|(_, _, ty, _)| matches!(ty, 2 | 4 | 22)),
             "clone records carry RDB hash/set types"
         );
         assert!(
             records[..7]
                 .iter()
-                .all(|(_, key, _)| !key.starts_with(b"small")),
+                .all(|(_, key, _, _)| !key.starts_with(b"small")),
             "no traversal record precedes the clones"
         );
         assert_eq!(
             records
                 .iter()
-                .find(|(db, key, _)| *db == 7 && key == b"h7")
+                .find(|(db, key, _, _)| *db == 7 && key == b"h7")
                 .expect("h7 clone")
                 .2,
             22,
             "h7 is HASH_2 (a volatile field at attach)"
         );
+        let t3 = records
+            .iter()
+            .find(|(db, key, _, _)| *db == 3 && key == b"t3")
+            .expect("t3 clone");
+        assert_eq!(t3.1, b"t3".to_vec());
         assert_eq!(
-            records
-                .iter()
-                .find(|(db, key, _)| *db == 3 && key == b"t3")
-                .expect("t3 clone")
-                .1,
-            b"t3".to_vec()
+            t3.3,
+            Some(future),
+            "t3's clone record carries its key TTL"
         );
 
         let mut loaded = Server::new();
