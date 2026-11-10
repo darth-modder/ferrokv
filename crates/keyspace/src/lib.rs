@@ -119,6 +119,7 @@ pub(crate) mod reference_paths {
     use std::path::{Path, PathBuf};
 
     /// The reference Valkey 9.1.2 tree (`.../src`).
+    #[allow(dead_code)] // Used by the non-Miri oracle tests.
     pub(crate) fn dir() -> PathBuf {
         std::env::var_os("FERROKV_VALKEY_REF_DIR").map_or_else(
             || {

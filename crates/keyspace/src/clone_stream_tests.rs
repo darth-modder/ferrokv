@@ -641,8 +641,14 @@ fn g14_parked_executor_pumps_the_head_clone() {
     );
     let parks0 = wait.test_gate_parks();
     // Bounded RED: with the pump removed the wait parks until this deadline and
-    // returns false, so the test fails in <= 5 s instead of hanging CI.
-    snapshot_stream::set_test_wait_deadline(Some(Instant::now() + Duration::from_secs(5)));
+    // returns false, so the test fails in <= 5 s instead of hanging CI. Miri is
+    // not wall-clock timeable, so it gets the Miri wait budget instead.
+    let wait_bound = if cfg!(miri) {
+        Duration::from_secs(crate::MIRI_WAIT_SECS)
+    } else {
+        Duration::from_secs(5)
+    };
+    snapshot_stream::set_test_wait_deadline(Some(Instant::now() + wait_bound));
     let started = Instant::now();
     let released = wait.wait_not_hard_blocked();
     snapshot_stream::set_test_wait_deadline(None);
