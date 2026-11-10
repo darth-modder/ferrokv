@@ -72,6 +72,9 @@
 #    `//` comments are stripped before matching (docs name these paths
 #    freely); the forge RED files under `tests/` are intentionally NOT
 #    scanned (they are the RED, pinned by `ci-1a-forge-red.sh` instead).
+#    The trailer is `([^A-Za-z0-9_]|$)`, never `\b` (gawk/mawk read `\b` as a
+#    backspace). `value_uses_selftest` feeds a planted as-value row through
+#    the same matcher on every run, so the guard cannot go dead again (M1).
 set -u
 # Byte-wise sort order: under a UTF-8 locale, `sort` collation can order two
 # byte-identical lines apart from their twins (observed: a 4-group split into
@@ -158,20 +161,49 @@ cargo_config_allow() {
         grep -rEn 'cap-lints' "$root/.cargo"/config* 2>/dev/null || true
     }
 }
+value_uses_filter() {
+    # Shared by the scan and its self-test. Banned path in a non-call position:
+    # strip `//` comments, keep rows where a banned `::ident` is NOT followed
+    # by `(`. The trailer is `([^A-Za-z0-9_]|$)`, never `\b`: in gawk and mawk
+    # `\b` inside a regex is a backspace, not a word boundary, so a `\b`
+    # trailer silently matches nothing and kills this whole guard (M1).
+    sed -E 's|//.*$||' \
+    | awk -F: '{line=$0; sub(/^[^:]+:[0-9]+:/,"",line); \
+        if (line ~ /::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump)([^A-Za-z0-9_]|$)/ && \
+            line !~ /::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump)[[:space:]]*\(/) print $0}'
+}
 value_uses() {
-    # Banned path in a non-call position: strip `//` comments, drop emptied
-    # lines, keep rows where a banned `::ident` is NOT followed by `(`.
     # Scans the funnel crates plus platform/resp/alloc-acct (1b carry).
-    grep -rEn "::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump)\\b" \
+    grep -rEn "::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump)([^A-Za-z0-9_]|$)" \
         "$root/crates/encodings/src" "$root/crates/keyspace/src" \
         "$root/crates/server/src" "$root/crates/encodings-oracle" \
         "$root/crates/platform/src" "$root/crates/resp/src" \
         "$root/crates/alloc-acct/src" 2>/dev/null \
-    | sed -E 's|//.*$||' \
-    | awk -F: '{line=$0; sub(/^[^:]+:[0-9]+:/,"",line); \
-        if (line ~ /::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump)\b/ && \
-            line !~ /::(__mint_unchecked|__from_raw|hashtable_add_or_find|hashtable_add|__mint|chain_mut|mint|start_snapshot_run|attach_in|attach|pump)[[:space:]]*\(/) print $0}' \
+    | value_uses_filter \
     || true
+}
+# RED that cannot go dead: feed the exact as-value forge shape to the shared
+# matcher on every run. With the old `\b` trailer the two planted rows match
+# nothing, so this fails instead of letting §G rot silently (M1).
+value_uses_selftest() {
+    local planted count
+    planted=$(printf '%s\n' \
+        'server/src/snapshot.rs:1:    let _f = keyspace::Db::start_snapshot_run;' \
+        'server/src/snapshot.rs:2:    let _g = encodings::hashtable::view::pump;' \
+        | value_uses_filter)
+    count=$(printf '%s\n' "$planted" | sed '/^$/d' | wc -l)
+    if [ "$count" -ne 2 ]; then
+        echo "value_uses_selftest: the planted as-value rows were not detected (got $count, want 2)"
+        return 1
+    fi
+    planted=$(printf '%s\n' \
+        'server/src/snapshot.rs:3:    keyspace::Db::start_snapshot_run(sink, cap, run);' \
+        | value_uses_filter)
+    if [ -n "$planted" ]; then
+        echo "value_uses_selftest: a call-position use was misreported as an as-value"
+        return 1
+    fi
+    return 0
 }
 if [ "${REGEN:-0}" = 1 ]; then
     actual > "$allow"
@@ -179,6 +211,10 @@ if [ "${REGEN:-0}" = 1 ]; then
     exit 0
 fi
 fail=0
+if ! value_uses_selftest; then
+    echo "ci-1a-seams: VALUE-POSITION SELF-TEST failed (the as-value guard is dead; fix the matcher)"
+    fail=1
+fi
 if hits=$(broad_allow); [ -n "$hits" ]; then
     echo "ci-1a-seams: BROAD ALLOW silences the funnel bans (fails CI until removed):"
     printf '%s\n' "$hits"
