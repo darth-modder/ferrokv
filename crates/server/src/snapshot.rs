@@ -2024,15 +2024,28 @@ mod clone_server_tests {
         {
             let db = server.store.db(0).expect("db");
             start_clone_run(db, Box::new(CloneSink), &run);
-            // Queue items but leave the clone open (one zero-budget step).
+            // M10: pump until a *whole* item is queued in the inbox. `run.bytes()`
+            // also counts an empty pending buffer's capacity, so it is not enough
+            // to prove the abort has an item to hand to bio (that was the flake:
+            // the abort took no item, and the state drop discharged the buffer).
             let end = Instant::now() + Duration::from_secs(60);
-            while keyspace::run_open(run.id()) == 0 {
-                assert!(Instant::now() < end, "the clone never opened");
+            while keyspace::run_open(run.id()) == 0
+                || encodings::hashtable::view::debug_open_inbox_queued() == 0
+            {
+                assert!(
+                    Instant::now() < end,
+                    "the clone never opened and queued a whole item"
+                );
                 server.store.snapshot_pump(Instant::now());
             }
             server.store.snapshot_pump(Instant::now());
         }
         assert_eq!(keyspace::open_count(), 1, "a clone is open at shutdown");
+        assert_eq!(
+            keyspace::run_open(run.id()),
+            1,
+            "the open clone belongs to this run (not a leaked foreign run)"
+        );
         assert!(run.bytes() > 0, "the clone has queued charged items");
         let shared = Rc::new(RefCell::new(
             Box::new(keyspace::VecSink(Vec::new())) as Box<dyn SnapshotSink>
@@ -2054,6 +2067,15 @@ mod clone_server_tests {
         });
         let jobs0 = keyspace::lazyfree::clone_item_jobs_done();
         let inline0 = keyspace::lazyfree::clone_item_inline_drops();
+        let submits0 = keyspace::lazyfree::clone_item_submits();
+        // M10: the bio worker must be live here. A leaked process-global
+        // `SHUT_DOWN` (e.g. a same-process test's earlier shutdown) would make
+        // `submit_clone_items` take the inline branch and this test would time
+        // out instead of reporting the real cause.
+        assert!(
+            !keyspace::lazyfree::is_shut_down(),
+            "the bio worker must be running before shutdown (SHUT_DOWN leaked)"
+        );
         server.finish_shutdown();
         assert_run_charges_drained(&server, "shutdown");
         assert_eq!(
@@ -2065,13 +2087,24 @@ mod clone_server_tests {
             keyspace::lazyfree::is_shut_down(),
             "the bio worker was shut down after the abort"
         );
-        // Poll the job counter itself: the run's charge drain and the bio job
-        // count have no happens-before edge (M2; the counter is Relaxed).
+        // Poll the job counter itself. `lazyfree::shutdown` joined the worker,
+        // which is a happens-before edge, so the Relaxed increment is visible;
+        // poll anyway so a lost job is a bounded failure. Fail fast on an inline
+        // drop: that is the M10 signature (the job never reached the worker).
         let end = Instant::now() + Duration::from_secs(60);
         while keyspace::lazyfree::clone_item_jobs_done() <= jobs0 {
+            assert_eq!(
+                keyspace::lazyfree::clone_item_inline_drops(),
+                inline0,
+                "the queued items were dropped inline instead of reaching a bio CloneItems job"
+            );
             assert!(
                 Instant::now() < end,
-                "the queued items never reached a bio CloneItems job"
+                "the queued items never reached a bio CloneItems job (jobs={}, inline={}, submits={}, hooks={})",
+                keyspace::lazyfree::clone_item_jobs_done() - jobs0,
+                keyspace::lazyfree::clone_item_inline_drops() - inline0,
+                keyspace::lazyfree::clone_item_submits() - submits0,
+                keyspace::lazyfree::view_bio_hooks_installed()
             );
             std::thread::yield_now();
         }
@@ -2133,6 +2166,11 @@ mod clone_server_tests {
             server.store.snapshot_pump(Instant::now());
         }
         assert_eq!(keyspace::open_count(), 1, "a clone is open at shutdown");
+        assert_eq!(
+            keyspace::run_open(run.id()),
+            1,
+            "the open clone belongs to this run (not a leaked foreign run)"
+        );
         assert!(run.bytes() > 0, "the clone has queued charged items");
         server.snapshot = Some(SnapshotRun {
             sink: shared,
@@ -2151,6 +2189,11 @@ mod clone_server_tests {
         });
         let jobs0 = keyspace::lazyfree::clone_item_jobs_done();
         let inline0 = keyspace::lazyfree::clone_item_inline_drops();
+        let submits0 = keyspace::lazyfree::clone_item_submits();
+        assert!(
+            !keyspace::lazyfree::is_shut_down(),
+            "the bio worker must be running before shutdown (SHUT_DOWN leaked)"
+        );
         server.finish_shutdown();
         assert_run_charges_drained(&server, "shutdown with a real writer");
         assert_eq!(
@@ -2166,7 +2209,11 @@ mod clone_server_tests {
         while keyspace::lazyfree::clone_item_jobs_done() <= jobs0 {
             assert!(
                 Instant::now() < end,
-                "the queued items never reached a bio CloneItems job"
+                "the queued items never reached a bio CloneItems job (jobs={}, inline={}, submits={}, hooks={})",
+                keyspace::lazyfree::clone_item_jobs_done() - jobs0,
+                keyspace::lazyfree::clone_item_inline_drops() - inline0,
+                keyspace::lazyfree::clone_item_submits() - submits0,
+                keyspace::lazyfree::view_bio_hooks_installed()
             );
             std::thread::yield_now();
         }

@@ -1278,6 +1278,23 @@ pub fn debug_open_inboxes() -> Vec<usize> {
         .unwrap_or_default()
 }
 
+/// Test observability (2b M10): whole clone items currently queued in every
+/// open inbox on this thread. `Run::bytes()` also counts an empty pending
+/// buffer's capacity, so it is not a reliable "a whole item is queued"
+/// signal; this is. Read-only, teardown-safe and always compiled.
+#[doc(hidden)]
+pub fn debug_open_inbox_queued() -> usize {
+    VIEWS
+        .try_with(|r| {
+            r.borrow()
+                .by_table
+                .values()
+                .map(|st| st.inbox.queued())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 /// Test observability (2a-ii M4): of `run`'s open clones on this thread,
 /// return `(started, open)` where `started` counts clones that have begun
 /// copying (their cursor moved past the first slot or an item is queued).

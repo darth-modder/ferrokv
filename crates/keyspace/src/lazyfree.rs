@@ -122,6 +122,18 @@ pub fn clone_item_inline_drops() -> usize {
     CLONE_ITEM_INLINE.load(Ordering::Relaxed)
 }
 
+/// Test hook (2b M10): clone-item batches that entered `submit_clone_items`
+/// (the encodings hook fired) and were enqueued for the bio worker. A zero
+/// delta with a zero job/inline delta means the encodings hook was not
+/// installed, so the items were dropped by the encodings fallback.
+#[cfg(any(test, feature = "test-hooks"))]
+static CLONE_ITEM_SUBMITS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn clone_item_submits() -> usize {
+    CLONE_ITEM_SUBMITS.load(Ordering::Relaxed)
+}
+
 /// Test hook: entries destroyed on the calling thread (every `EntryPtr::destroy` outside
 /// the bio thread). Lets a test prove that an async delete freed nothing on the executor
 /// (`sync_freed` delta 0) without racing the bio thread on the `pending` count.
@@ -890,6 +902,8 @@ pub(crate) fn submit_clone_items(items: Vec<view::Item>) {
     if items.is_empty() {
         return;
     }
+    #[cfg(any(test, feature = "test-hooks"))]
+    CLONE_ITEM_SUBMITS.fetch_add(1, Ordering::Relaxed);
     if is_shut_down() || is_bio_thread() {
         drop(items);
         #[cfg(any(test, feature = "test-hooks"))]
