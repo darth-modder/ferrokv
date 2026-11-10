@@ -90,6 +90,84 @@ pub use encodings::hashtable::view::debug_policy_holds;
 pub use encodings::hashtable::view::{
     PolicyHold, Run, RunCounters, abort_all, abort_run, new_run, open_count, run_open,
 };
+
+thread_local! {
+    /// Nanoseconds spent inside executor wait-loop pumps since the last
+    /// `snapshot_tick` took them (ADR §2.5(b), N12). Teardown-safe: a read
+    /// after TLS teardown reports 0.
+    static WAIT_PUMP_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Credit one wait-loop pump to this thread's duty-floor accounting.
+fn record_wait_pump(elapsed: std::time::Duration) {
+    let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+    let _ = WAIT_PUMP_NS.try_with(|cell| cell.set(cell.get().saturating_add(ns)));
+}
+
+/// Take the wait-loop pump nanoseconds accumulated on this thread since the
+/// last call (N12). `snapshot_tick` adds them to `run.traversal_ns`, so a
+/// parked executor's pumps count towards `snapshot-min-duty-pct`.
+pub fn take_pump_ns() -> u64 {
+    WAIT_PUMP_NS.try_with(|cell| cell.replace(0)).unwrap_or(0)
+}
+
+/// Reference Valkey paths for the keyspace oracle tests (2b L-e): honour
+/// `FERROKV_VALKEY_REF_DIR` / `VALKEY_SERVER` instead of a hard-coded
+/// repo-relative path.
+#[cfg(test)]
+pub(crate) mod reference_paths {
+    use std::path::{Path, PathBuf};
+
+    /// The reference Valkey 9.1.2 tree (`.../src`).
+    pub(crate) fn dir() -> PathBuf {
+        std::env::var_os("FERROKV_VALKEY_REF_DIR").map_or_else(
+            || {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../reference/valkey-9.1.2/src")
+            },
+            PathBuf::from,
+        )
+    }
+
+    /// The `valkey-server` binary: `VALKEY_SERVER` when set, else in `dir`.
+    pub(crate) fn server(dir: &Path) -> PathBuf {
+        std::env::var_os("VALKEY_SERVER").map_or_else(|| dir.join("valkey-server"), PathBuf::from)
+    }
+
+    /// The `valkey-check-rdb` binary: beside `VALKEY_SERVER` when set, else in
+    /// `dir`.
+    pub(crate) fn check_rdb(dir: &Path) -> PathBuf {
+        std::env::var_os("VALKEY_SERVER").map_or_else(
+            || dir.join("valkey-check-rdb"),
+            |server| {
+                PathBuf::from(server).parent().map_or_else(
+                    || dir.join("valkey-check-rdb"),
+                    |p| p.join("valkey-check-rdb"),
+                )
+            },
+        )
+    }
+}
+
+/// Pump the open clones from an executor wait loop (§2.5(b)): 200 µs of copy,
+/// with the elapsed time published to [`take_pump_ns`].
+///
+/// # Safety (I14)
+///
+/// Every caller is a wait site reached only through `&mut Db` (or the
+/// thread-build reader, whose TLS registry is empty), so no keyspace write
+/// handle (`HashWrite`/`SetWrite`/`ObjWrite`/`TableMut`) is live on this
+/// thread when the pump runs. Every table attached on this thread belongs to
+/// the one store that `&mut Db` came from (one store per executor thread).
+#[allow(clippy::disallowed_methods)] // FUNNEL: pump from an executor wait loop (2b §2.5(b)).
+pub(crate) fn pump_in_wait() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_micros(200);
+    // SAFETY: per the I14 argument above, no write handle is live and all
+    // attached tables belong to the store behind the caller's `&mut Db`.
+    let elapsed = unsafe { view::pump(deadline) };
+    record_wait_pump(elapsed);
+}
+
 use entry::StringSpec;
 pub use entry::{
     Encoding, ObjType, RawValue, SdsState, StrKind, lru_clock, no_touch, set_lru_clock,
@@ -567,6 +645,10 @@ pub struct Db {
     /// or RENAME moves it like any other key. Hysteresis: insert above
     /// 64 KiB, remove below 32 KiB, on an encoding change, or on unlink.
     large: std::collections::HashSet<Box<[u8]>>,
+    /// Maintained charged bytes of `large` (`key.len() + Box overhead`), so
+    /// `INFO memory`/`MEMORY` do not walk the index on every call (2b Opus L7).
+    /// Updated on every insert/remove and reset with the Db on flush.
+    large_index_charged: usize,
     epoch: u32,
     snapshot: Option<Snapshot>,
     #[cfg(feature = "snapshot-thread")]
@@ -611,6 +693,7 @@ impl Db {
             #[cfg(any(test, feature = "test-hooks"))]
             set_probe_count: 0,
             large: std::collections::HashSet::new(),
+            large_index_charged: 0,
             epoch: 0,
             snapshot: None,
             #[cfg(feature = "snapshot-thread")]
@@ -648,20 +731,36 @@ impl Db {
         // small write never hashes a key when no large collection exists
         // (G13 insurance).
         if collection && after > HIGH && before <= HIGH {
-            self.large.insert(key.into());
-        } else if !self.large.is_empty() && remove {
-            self.large.remove(key);
+            if self.large.insert(key.into()) {
+                self.large_index_charged += Self::large_key_charge(key);
+            }
+        } else if !self.large.is_empty() && remove && self.large.remove(key) {
+            self.large_index_charged = self
+                .large_index_charged
+                .saturating_sub(Self::large_key_charge(key));
         }
     }
 
-    /// The key index's charged bytes for `MEMORY` accounting: key length plus
-    /// the per-element `Box<[u8]>`/hash-bucket overhead (rough, like the other
-    /// `Memory` estimates).
+    /// Charged bytes for one `large` index entry (2b Opus L7).
+    fn large_key_charge(key: &[u8]) -> usize {
+        key.len() + std::mem::size_of::<Box<[u8]>>()
+    }
+
+    /// Test-hooks helper: index `key` as a stale/artificial large entry while
+    /// keeping the maintained byte counter consistent (the production insert
+    /// path is `note_large`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(dead_code)] // used only by the non-thread clone tests / external test-hooks drivers.
+    pub(crate) fn debug_index_large_key(&mut self, key: &[u8]) {
+        if self.large.insert(key.into()) {
+            self.large_index_charged += Self::large_key_charge(key);
+        }
+    }
+
+    /// The key index's charged bytes for `MEMORY` accounting: a maintained
+    /// counter (not an O(|large|) walk per INFO; 2b Opus L7).
     fn large_index_bytes(&self) -> usize {
-        self.large
-            .iter()
-            .map(|k| k.len() + std::mem::size_of::<Box<[u8]>>())
-            .sum()
+        self.large_index_charged
     }
 
     /// O(n) test-hooks invariant (ADR §2.2, I13/I15): every hashtable hash or
@@ -674,6 +773,11 @@ impl Db {
         if !cfg!(debug_assertions) {
             return;
         }
+        let counted: usize = self.large.iter().map(|k| Self::large_key_charge(k)).sum();
+        debug_assert_eq!(
+            counted, self.large_index_charged,
+            "maintained large-index byte counter drifted"
+        );
         let mut existing = std::collections::HashSet::new();
         self.keys.for_each(|e| {
             existing.insert(e.key().to_vec().into_boxed_slice());
@@ -692,6 +796,23 @@ impl Db {
                 "large index holds a key that no longer exists"
             );
         }
+    }
+
+    /// Test hook (2b L-c): whether the clone attached to `key`'s value table
+    /// has started copying. The G12 MOVE test uses it to ensure the MOVE lands
+    /// on an already-started Db-3 clone, not merely on any clone.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn debug_clone_started_for(&mut self, key: &[u8]) -> bool {
+        let Some(entry) = self.keys.get(key) else {
+            return false;
+        };
+        if entry.is_string() {
+            return false;
+        }
+        // SAFETY: a non-string entry's value is its live table; the hook only
+        // reads the executor-owned clone registry.
+        let table = entry.value_ptr().as_ptr() as *const encodings::hashtable::Hashtable;
+        view::debug_table_copy_started(table)
     }
 
     /// The free effort of the value at `key` (`None` for a missing key): the
@@ -1291,8 +1412,10 @@ impl Db {
         // ADR-0010 (c) §2.2: first statement, key argument only, before both
         // the retire branch and the destroy (the index never holds a pointer
         // into the value). Guarded so the common path pays no SipHash.
-        if !self.large.is_empty() {
-            self.large.remove(key);
+        if !self.large.is_empty() && self.large.remove(key) {
+            self.large_index_charged = self
+                .large_index_charged
+                .saturating_sub(Self::large_key_charge(key));
         }
         #[cfg(feature = "snapshot-thread")]
         if let Some(snapshot) = &self.thread_snapshot {
@@ -1845,8 +1968,10 @@ impl Db {
         // ADR-0010 (c) §2.2: after the missing/string early returns and
         // before `record_before_write`/`detach_value` (A7). The value leaves
         // this key; `set_object` re-notes it at the destination.
-        if !self.large.is_empty() {
-            self.large.remove(key);
+        if !self.large.is_empty() && self.large.remove(key) {
+            self.large_index_charged = self
+                .large_index_charged
+                .saturating_sub(Self::large_key_charge(key));
         }
         let (ty, enc) = (entry.obj_type(), entry.encoding());
         #[cfg(feature = "snapshot-thread")]
@@ -3073,6 +3198,15 @@ impl KvStore {
                 }
             }
         }
+        elapsed
+    }
+    /// Pump 200 µs from an executor wait loop and publish the elapsed time to
+    /// [`take_pump_ns`] (§2.5(b), N12). Safe: `&mut self` is the same premise
+    /// as [`KvStore::snapshot_pump`].
+    pub fn snapshot_pump_wait(&mut self) -> std::time::Duration {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_micros(200);
+        let elapsed = self.snapshot_pump(deadline);
+        record_wait_pump(elapsed);
         elapsed
     }
     pub fn swap_dbs(&mut self, first: u32, second: u32) -> bool {

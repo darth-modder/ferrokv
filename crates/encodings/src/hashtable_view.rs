@@ -1302,6 +1302,24 @@ pub fn debug_run_copy_started(run: RunId) -> (usize, usize) {
         .unwrap_or((0, 0))
 }
 
+/// Test observability (2b L-c): whether the clone attached to `table` has
+/// begun copying (its cursor moved off the first slot or it queued an item).
+/// Lets the G12 MOVE test wait for a *specific* Db-3 clone to have started,
+/// instead of any clone (the pump serves the head first). Read-only and
+/// teardown-safe.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn debug_table_copy_started(table: *const Hashtable) -> bool {
+    VIEWS
+        .try_with(|r| {
+            r.borrow()
+                .by_table
+                .get(&(table as usize))
+                .is_some_and(|st| st.cursor != (0, 0) || st.inbox.queued() > 0)
+        })
+        .unwrap_or(false)
+}
+
 // ---------------------------------------------------------------------------------------
 // Thread-local resize-policy holds (§4)
 // ---------------------------------------------------------------------------------------

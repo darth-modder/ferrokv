@@ -9,8 +9,8 @@
 1	clippy.toml	{ path = "encodings::hashtable::view::Charge::__for_job_test", reason = "TEST ONLY (ADR-0010 (c) step 1d R1): standalone Charge for the direct bio-job test; production charges ride on real clone items" },
 1	clippy.toml	{ path = "encodings::hashtable::view::attach", reason = "ADR-0010 (c) 1d-ii L7/2a-i: attach only at snapshot start with no keyspace write handle live; production reaches it through Db::start_snapshot_run (2a-ii), never directly" },
 1	clippy.toml	{ path = "encodings::hashtable::view::attach_in", reason = "ADR-0010 (c) FU-1C-RUNBYTES/2a-i: the run-owned attach entry; like attach, start-of-save only with no keyspace write handle live" },
-1	clippy.toml	{ path = "encodings::hashtable::view::pump", reason = "ADR-0010 (c) I14/2a-i: pump is unsafe because a live keyspace write handle on any table of this thread would defeat the borrow discipline; the only safe production entry is KvStore::snapshot_pump(&mut self)" },
-1	clippy.toml	{ path = "keyspace::Db::start_snapshot_run", reason = "ADR-0010 (c) 2a-iii: attach at start is allowed only at the single sanctioned Server::start_bgsave site (behind CLONE_ATTACH_DEFAULT=false); every other caller is denied" },
+1	clippy.toml	{ path = "encodings::hashtable::view::pump", reason = "ADR-0010 (c) I14/2a-i/2b: pump is unsafe because a live keyspace write handle on any table of this thread would defeat the borrow discipline; sanctioned safe entries are KvStore::snapshot_pump / snapshot_pump_wait (&mut self) and the keyspace-internal wait-loop pump_in_wait" },
+1	clippy.toml	{ path = "keyspace::Db::start_snapshot_run", reason = "ADR-0010 (c) 2a-iii/2b: attach at start is allowed only at the single sanctioned Server::start_bgsave site (CLONE_ATTACH_DEFAULT=true since 2b); every other caller is denied" },
 1	crates/encodings-oracle/tests/entry_oracle.rs	#![allow(clippy::disallowed_methods)]
 1	crates/encodings-oracle/tests/entry_oracle.rs	// no keyspace write handle, so it mints through the `__mint_unchecked` seam
 1	crates/encodings-oracle/tests/entry_oracle.rs	unsafe { rh::EntryMut::__mint_unchecked(e as *mut c_void) }
@@ -130,6 +130,7 @@
 1	crates/keyspace/src/lazyfree.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: direct view::attach (2a-i allowlist)
 2	crates/keyspace/src/lazyfree.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d R1 test-only Charge constructor
 1	crates/keyspace/src/lazyfree.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: step 1d test-only Charge constructor
+1	crates/keyspace/src/lib.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: pump from an executor wait loop (2b §2.5(b)).
 1	crates/keyspace/src/lib.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned safe pump wrapper (2a-ii).
 1	crates/keyspace/src/lib.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned start-of-save attach_in site (2a-ii).
 10	crates/keyspace/src/set.rs	#[allow(clippy::disallowed_methods)]

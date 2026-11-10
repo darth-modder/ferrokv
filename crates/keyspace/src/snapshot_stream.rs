@@ -432,9 +432,21 @@ impl Shared {
     /// Parks on `wake` (holding only the queue lock, released while parked) until the
     /// over-cap slot frees or the snapshot fails/aborts. Returns false when the caller must
     /// abort instead of encoding. The writer's slot release needs no sink lock, so waiting
-    /// here never holds the sink mutex or the event loop. Every wait is a 10 ms timeout
+    /// here never holds the sink mutex or the event loop. Every wait is a 1 ms timeout
     /// loop that re-checks the predicate, `failed` and `aborted`, so a missed notify can
-    /// only delay progress by 10 ms, never hang it.
+    /// only delay progress by 1 ms, never hang it.
+    ///
+    /// §2.5(b): each iteration pumps the open clones (200 µs) before parking. The
+    /// executor can be parked here on an over-cap slot that sits behind an unsealed
+    /// head clone; without the pump the writer never reaches the slot and the save
+    /// deadlocks (the G14/C5 shape).
+    ///
+    /// # Safety (I14)
+    /// Every executor caller reaches this through `&mut Db` (the lib.rs
+    /// `record_before_write`/`attach_legacy_view` waits and `DbSink`), so no keyspace
+    /// write handle is live on this thread; the thread-build reader's TLS registry is
+    /// empty, so its pump is a no-op. All attached tables on this thread belong to the
+    /// store behind that `&mut Db` (one store per executor thread).
     fn wait_not_hard_blocked(&self) -> bool {
         let mut queue = self.lock_queue();
         loop {
@@ -446,9 +458,15 @@ impl Shared {
             }
             #[cfg(feature = "test-hooks")]
             self.gate_parks.fetch_add(1, Ordering::Relaxed);
+            // Release the queue lock for the pump (the pump may seal the head clone the
+            // writer is blocked on, which lets it pop the over-cap record and release the
+            // slot); then park with a ≤ 1 ms timeout.
+            drop(queue);
+            crate::pump_in_wait();
+            queue = self.lock_queue();
             let timed = self
                 .wake
-                .wait_timeout(queue, std::time::Duration::from_millis(10))
+                .wait_timeout(queue, std::time::Duration::from_millis(1))
                 .unwrap_or_else(|e| e.into_inner());
             queue = timed.0;
         }

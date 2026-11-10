@@ -28,6 +28,6 @@ disallowed-methods = [
   { path = "encodings::hashtable::view::Charge::__for_job_test", reason = "TEST ONLY (ADR-0010 (c) step 1d R1): standalone Charge for the direct bio-job test; production charges ride on real clone items" },
   { path = "encodings::hashtable::view::attach", reason = "ADR-0010 (c) 1d-ii L7/2a-i: attach only at snapshot start with no keyspace write handle live; production reaches it through Db::start_snapshot_run (2a-ii), never directly" },
   { path = "encodings::hashtable::view::attach_in", reason = "ADR-0010 (c) FU-1C-RUNBYTES/2a-i: the run-owned attach entry; like attach, start-of-save only with no keyspace write handle live" },
-  { path = "encodings::hashtable::view::pump", reason = "ADR-0010 (c) I14/2a-i: pump is unsafe because a live keyspace write handle on any table of this thread would defeat the borrow discipline; the only safe production entry is KvStore::snapshot_pump(&mut self)" },
-  { path = "keyspace::Db::start_snapshot_run", reason = "ADR-0010 (c) 2a-iii: attach at start is allowed only at the single sanctioned Server::start_bgsave site (behind CLONE_ATTACH_DEFAULT=false); every other caller is denied" },
+  { path = "encodings::hashtable::view::pump", reason = "ADR-0010 (c) I14/2a-i/2b: pump is unsafe because a live keyspace write handle on any table of this thread would defeat the borrow discipline; sanctioned safe entries are KvStore::snapshot_pump / snapshot_pump_wait (&mut self) and the keyspace-internal wait-loop pump_in_wait" },
+  { path = "keyspace::Db::start_snapshot_run", reason = "ADR-0010 (c) 2a-iii/2b: attach at start is allowed only at the single sanctioned Server::start_bgsave site (CLONE_ATTACH_DEFAULT=true since 2b); every other caller is denied" },
 ]

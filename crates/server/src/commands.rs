@@ -150,6 +150,7 @@ impl Server {
                 (b"snapshot-slice-us".to_vec(), b"20".to_vec()),
                 (b"snapshot-clone-max-bytes".to_vec(), b"65536".to_vec()),
                 (b"snapshot-min-duty-pct".to_vec(), b"5".to_vec()),
+                (b"snapshot-pump-cap-us".to_vec(), b"500".to_vec()),
                 (b"rdb-key-save-delay".to_vec(), b"0".to_vec()),
                 (b"hash-max-listpack-entries".to_vec(), b"512".to_vec()),
                 (b"hash-max-listpack-value".to_vec(), b"64".to_vec()),
@@ -173,6 +174,7 @@ impl Server {
             snapshot_reader_cpu: None,
             snapshot_slice_us: 20,
             snapshot_min_duty_pct: 5,
+            snapshot_pump_cap_us: 500,
             snapshot_backpressure_skipped_ticks: 0,
             snapshot_hardcap_blocked_ticks: 0,
             snapshot_writer_bytes_done: 0,
@@ -3747,12 +3749,14 @@ impl Server {
     }
     /// `serverLog(LL_NOTICE, ...)`: printed unless `loglevel` is `warning` or
     /// `nothing`. Test builds capture every notice for `kill_logs_notice`.
+    /// The `M` after the pid is Valkey's role slot (`server.c:serverLog`), not
+    /// a level letter (Opus L2).
     pub(crate) fn log_notice(&self, message: &str) {
         #[cfg(test)]
         NOTICE_LOG.with(|log| log.borrow_mut().push(message.to_string()));
         let level = self.config.get(b"loglevel".as_slice());
         if !level.is_some_and(|v| eq(v, b"warning") || eq(v, b"nothing")) {
-            eprintln!("{}:N {}", std::process::id(), message);
+            eprintln!("{}:M {}", std::process::id(), message);
         }
     }
     // port of valkey-9.1.2 debug.c:debugCommand
@@ -3821,7 +3825,23 @@ impl Server {
                 .and_then(|text| text.parse::<f64>().ok())
                 .filter(|s| s.is_finite() && *s >= 0.0)
                 .unwrap_or(0.0);
-            std::thread::sleep(Duration::from_secs_f64(seconds));
+            // ADR §2.5(b): a sleeping executor must still pump open clones, in
+            // ≤ 1 ms steps. Without the pump a BGSAVE whose only writer input is
+            // a clone inbox stalls for the whole sleep.
+            // I14 SAFETY: `debug` holds `&mut Server`, not a `Db` or a write
+            // handle; `snapshot_pump_wait` takes `&mut self.store`, so no
+            // keyspace write handle can be live.
+            let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+            loop {
+                if keyspace::open_count() > 0 {
+                    self.store.snapshot_pump_wait();
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(1)));
+            }
             return simple(b"OK");
         }
         if a.len() == 2 && eq(&a[1], b"digest") {

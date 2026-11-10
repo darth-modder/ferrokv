@@ -14,9 +14,11 @@ use keyspace::{Record, ValueRef};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// ADR-0010 (c) 2a-iii: production clone attach stays off until 2b adds the
-/// wait-loop pumps. Only tests set `Server.clone_attach`.
-pub(super) const CLONE_ATTACH_DEFAULT: bool = false;
+/// ADR-0010 (c) 2b: production clone attach is ON. The wait-loop pumps
+/// (`wait_not_hard_blocked`, `DEBUG SLEEP`, the tick) and the synchronous SAVE
+/// now keep an attached clone live, so no deadlocking path is reachable. Only
+/// tests set `Server.clone_attach` explicitly (to drive both modes).
+pub(super) const CLONE_ATTACH_DEFAULT: bool = true;
 
 pub(super) struct SnapshotRun {
     sink: Rc<RefCell<Box<dyn SnapshotSink>>>,
@@ -467,6 +469,11 @@ impl Server {
         let Some(run) = self.snapshot.as_mut() else {
             return;
         };
+        // N12: credit pump time spent in executor wait loops (over-cap gates,
+        // DEBUG SLEEP, a synchronous SAVE) since the previous tick, so the duty
+        // floor sees it. Taken even when no clone is open: a wait pump may have
+        // sealed the last one after traversal records were still pending.
+        run.traversal_ns = run.traversal_ns.saturating_add(keyspace::take_pump_ns());
         // Opus item 1 / L1: a failed or aborted run ends **before any pump on
         // the failing tick**. The traversal thread may learn of a cancellation
         // only in the block below; the thread build re-checks there.
@@ -491,9 +498,31 @@ impl Server {
         if keyspace::open_count() > 0 {
             #[cfg(all(test, not(feature = "snapshot-thread")))]
             TICK_PUMP_SAW_CLONE.store(true, std::sync::atomic::Ordering::Release);
-            let slice = Duration::from_micros(if idle { 200 } else { self.snapshot_slice_us });
+            // §2.5(a)/(M9): `max(snapshot-slice-us, deficit)` capped by
+            // `snapshot-pump-cap-us`, where the deficit is the duty-floor
+            // shortfall (`pct·elapsed − traversal_ns`, the `floor_due`
+            // quantity). A busy executor whose loop iterations take
+            // milliseconds therefore still reaches `snapshot-min-duty-pct`.
+            // An idle tick (the synchronous SAVE) keeps the 200 µs slice.
+            //
+            // L6: a busy tick can therefore run one pump (≤ 500 µs by default)
+            // plus `MAX_SLICES_PER_TICK` traversal slices (4 × `snapshot-slice-us`);
+            // the pump cap is a separate bound, not a fifth traversal slice.
+            let slice_us = if idle {
+                200
+            } else {
+                let elapsed_ns = run.started.elapsed().as_nanos() as u64;
+                let target_ns = ((u128::from(elapsed_ns) * u128::from(self.snapshot_min_duty_pct))
+                    / 100) as u64;
+                let deficit_ns = target_ns.saturating_sub(run.traversal_ns);
+                let deficit_us = deficit_ns / 1_000;
+                self.snapshot_slice_us
+                    .max(deficit_us)
+                    .min(self.snapshot_pump_cap_us)
+            };
+            let slice = Duration::from_micros(slice_us);
             let elapsed = self.store.snapshot_pump(Instant::now() + slice);
-            run.traversal_ns += elapsed.as_nanos() as u64;
+            run.traversal_ns = run.traversal_ns.saturating_add(elapsed.as_nanos() as u64);
         }
         #[cfg(feature = "snapshot-thread")]
         if let Some(thread) = run.thread.as_ref() {
@@ -708,6 +737,11 @@ impl Server {
     // port of valkey-9.1.2 rdb.c:saveCommand (wait for the active snapshot mode)
     pub(super) fn save_rdb(&mut self) -> io::Result<()> {
         self.start_bgsave()?;
+        // §2.5(b): the synchronous SAVE's wait loop pumps through
+        // `snapshot_tick(true)` (the ungated clone pump, 200 µs per idle tick)
+        // with a ≤ 1 ms sleep when the run is stalled; `snapshot_tick` also
+        // credits any wait-loop pump time via `take_pump_ns`. Without the tick's
+        // pump this loop hangs on an unsealed clone.
         while self.snapshot.is_some() {
             self.snapshot_tick(true);
             // The synchronous SAVE waits on background work (the writer draining views or
@@ -2909,6 +2943,257 @@ mod clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// ADR Appendix A `pump_gated_by_backpressure` (2b): the tick pump must run
+    /// while the writer is back-pressured. Guard: the ungated
+    /// `keyspace::open_count() > 0` pump in `snapshot_tick`; gating it on
+    /// `snapshot_backpressured()` makes this clone never seal (the 60 s bound
+    /// fails).
+    #[test]
+    fn pump_gated_by_backpressure() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("pump-bp");
+        server.snapshot_dir = dir.clone();
+        big_hash(&mut server, 0, b"h");
+        let mut counts = [(0usize, 0usize); 16];
+        counts[0] = (1, 0);
+        let path = dir.join("dump.rdb");
+        let (sink, handle) = keyspace::snapshot_stream::writer_rdb_with_cap(
+            &path,
+            1024,
+            512 * 1024 * 1024,
+            counts,
+            None,
+        )
+        .expect("writer");
+        handle.test_hold_writer(true);
+        let shared = Rc::new(RefCell::new(sink));
+        let cancelled = Rc::new(Cell::new(false));
+        let run = keyspace::new_run();
+        {
+            let db = server.store.db(0).expect("db0");
+            start_clone_run(
+                db,
+                Box::new(DbSink {
+                    shared: shared.clone(),
+                    cancelled: cancelled.clone(),
+                }),
+                &run,
+            );
+        }
+        server.snapshot = Some(SnapshotRun {
+            sink: shared.clone(),
+            cancelled,
+            handle: Some(handle),
+            run: Some(run),
+            policy_hold: Some(keyspace::PolicyHold::acquire()),
+            dbs: vec![0],
+            next_db: 0,
+            started: Instant::now(),
+            traversal_done: false,
+            killed: false,
+            changes_at_start: server.rdb_changes_since_last_save,
+            total: 1,
+            traversal_ns: 0,
+        });
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut observed = false;
+        while keyspace::open_count() > 0 {
+            assert!(
+                Instant::now() < end,
+                "the back-pressured clone never finished copying (pump gated on back-pressure?)"
+            );
+            if server
+                .store
+                .db(0)
+                .is_some_and(|db| db.snapshot_backpressured())
+                || shared.borrow().backpressured()
+            {
+                observed = true;
+            }
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert!(
+            observed,
+            "the writer was actually back-pressured while the clone copied"
+        );
+        server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle")
+            .test_hold_writer(false);
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the back-pressured save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR Appendix A `pump_gated_by_hardcap` (2b): the tick pump must run while
+    /// the current Db is hard-blocked on the over-cap gate. Guard: the pump sits
+    /// *before* the hard-gate check in `snapshot_tick`; moving it after the
+    /// gate (or gating it on `snapshot_hard_blocked()`) leaves the clone open
+    /// (the 60 s bound fails).
+    #[test]
+    fn pump_gated_by_hardcap() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("pump-hardcap");
+        server.snapshot_dir = dir.clone();
+        big_hash(&mut server, 0, b"h");
+        let mut counts = [(0usize, 0usize); 16];
+        counts[0] = (1, 0);
+        let path = dir.join("dump.rdb");
+        // `writer_rdb_with_cap(path, limit, hard_cap, ..)`: a 1 KiB hard cap
+        // makes the slot meaningful; the large limit keeps back-pressure out.
+        let (sink, handle) = keyspace::snapshot_stream::writer_rdb_with_cap(
+            &path,
+            512 * 1024 * 1024,
+            1024,
+            counts,
+            None,
+        )
+        .expect("writer");
+        let wait = sink.hard_wait_handle().expect("writer has a wait handle");
+        let shared = Rc::new(RefCell::new(sink));
+        let cancelled = Rc::new(Cell::new(false));
+        let run = keyspace::new_run();
+        {
+            let db = server.store.db(0).expect("db0");
+            start_clone_run(
+                db,
+                Box::new(DbSink {
+                    shared: shared.clone(),
+                    cancelled: cancelled.clone(),
+                }),
+                &run,
+            );
+        }
+        server.snapshot = Some(SnapshotRun {
+            sink: shared.clone(),
+            cancelled,
+            handle: Some(handle),
+            run: Some(run),
+            policy_hold: Some(keyspace::PolicyHold::acquire()),
+            dbs: vec![0],
+            next_db: 0,
+            started: Instant::now(),
+            traversal_done: false,
+            killed: false,
+            changes_at_start: server.rdb_changes_since_last_save,
+            total: 1,
+            traversal_ns: 0,
+        });
+        // Hold the one over-cap slot for the whole copy: the current Db is now
+        // hard-blocked, so the traversal would refuse to step. The pump must
+        // still run.
+        let slot = match wait.try_acquire_slot() {
+            keyspace::snapshot_stream::Acquire::Got(slot) => slot,
+            _ => panic!("the over-cap slot starts free"),
+        };
+        assert!(
+            server.store.db(0).expect("db0").snapshot_hard_blocked(),
+            "the hard gate is closed"
+        );
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut observed = false;
+        while keyspace::open_count() > 0 {
+            assert!(
+                Instant::now() < end,
+                "the hard-blocked clone never finished copying (pump gated on the hard cap?)"
+            );
+            if server.store.db(0).expect("db0").snapshot_hard_blocked() {
+                observed = true;
+            }
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert!(observed, "the clone copied while the hard gate was closed");
+        drop(slot);
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the hard-cap save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR §2.5(b) / wait-loop RED: `DEBUG SLEEP` pumps open clones in ≤ 1 ms
+    /// steps. Guard: the `snapshot_pump_wait()` call in `Debug::sleep`; a plain
+    /// sleep leaves the clone open for the whole sleep (the assertion fails).
+    #[test]
+    fn debug_sleep_pumps_open_clones() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("debug-sleep-pump");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        assert!(
+            keyspace::open_count() > 0,
+            "a clone is open before DEBUG SLEEP"
+        );
+        let reply = server.debug(0, &[b"DEBUG".to_vec(), b"SLEEP".to_vec(), b"0.3".to_vec()]);
+        assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert_eq!(
+            keyspace::open_count(),
+            0,
+            "the clone progressed and sealed during DEBUG SLEEP (the sleep pumped it)"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR §2.5(a) deficit budget (M9): a busy executor with long ticks still
+    /// reaches `snapshot-min-duty-pct`. The tick pump runs
+    /// `max(snapshot-slice-us, pct·elapsed − traversal_ns)` capped by
+    /// `snapshot-pump-cap-us`. Guard: the deficit term; a fixed
+    /// `snapshot-slice-us` (20 µs here) gives ≈1 % duty, below the 5 % floor.
+    #[test]
+    fn deficit_budget_reaches_min_duty_for_a_busy_executor() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("deficit-duty");
+        server.snapshot_dir = dir.clone();
+        server.snapshot_slice_us = 20;
+        server.snapshot_min_duty_pct = 5;
+        server.snapshot_pump_cap_us = 500;
+        // 100 MB head clone: it stays unsealed across the measurement.
+        {
+            let db = server.store.db(0).expect("db0");
+            let mut h = db.hash_create(b"h");
+            for i in 0..200 {
+                h.set(
+                    format!("f{i:04}").as_bytes(),
+                    &vec![b'v'; 512 * 1024],
+                    -1,
+                    false,
+                );
+            }
+        }
+        start_attached(&mut server, &dir);
+        // Simulate a busy executor: each event-loop iteration takes ~2 ms.
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(2));
+            server.snapshot_tick(false);
+            if keyspace::open_count() == 0 {
+                break;
+            }
+        }
+        let run = server.snapshot.as_ref().expect("the run is still active");
+        let elapsed_ns = run.started.elapsed().as_nanos() as u64;
+        let duty = (run.traversal_ns as u128) * 100 / u128::from(elapsed_ns.max(1));
+        assert!(
+            duty + 1 >= u128::from(server.snapshot_min_duty_pct),
+            "busy executor duty {duty}% >= {}% (elapsed {} ns, traversal {} ns)",
+            server.snapshot_min_duty_pct,
+            elapsed_ns,
+            run.traversal_ns
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the busy save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Invariant #15: a `PolicyHold` is taken for the run and released on every
     /// end path: success, a tail kill, a tail writer failure, a start refusal
     /// and shutdown. Guard: `PolicyHold` ownership in `SnapshotRun` (and its
@@ -3221,8 +3506,10 @@ mod clone_server_tests {
         }
         let pre = server.dataset_digest().expect("pre-image digest");
         start_attached(&mut server, &dir);
-        // L3: let the clone copy start before the MOVE, so the MOVE really lands
-        // on an attached table that is mid-copy (not one that never started).
+        // L-c: let the *Db-3* clone start copying before the MOVE, so the MOVE
+        // really lands on an attached table that is mid-copy. Waiting for "any
+        // clone started" is too weak: the pump serves the head clone first, so
+        // at that point only Db 0's clone has started.
         let run_id = server
             .snapshot
             .as_ref()
@@ -3233,23 +3520,29 @@ mod clone_server_tests {
             .id();
         let end = Instant::now() + Duration::from_secs(60);
         loop {
-            let run = server
-                .snapshot
-                .as_ref()
-                .expect("run ended before the clone started")
-                .run
-                .as_ref()
-                .expect("attached run");
-            if run.bytes() > 0 && keyspace::run_open(run_id) >= 1 {
+            assert!(
+                server.snapshot.is_some(),
+                "run ended before the Db-3 clone started"
+            );
+            if server
+                .store
+                .db(3)
+                .expect("db3")
+                .debug_clone_started_for(b"h3")
+            {
                 break;
             }
             assert!(
                 Instant::now() < end,
-                "the clone never started copying before the MOVE"
+                "the Db-3 clone never started copying before the MOVE"
             );
             server.snapshot_tick(false);
             std::thread::yield_now();
         }
+        assert!(
+            keyspace::run_open(run_id) >= 1,
+            "the Db-3 clone is open and started"
+        );
         // Move an attached table into a Db that is not in the run.
         let mut c = client();
         c.db = 3;

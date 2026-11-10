@@ -157,9 +157,9 @@ struct Server {
     /// balance directly on the `Run`, not through a vacuous `None` read.
     #[cfg(test)]
     snapshot_last_run_counters: Option<keyspace::RunCounters>,
-    /// ADR-0010 (c) 2a-iii: opt-in clone attach for the scheme-C save path.
-    /// Production keeps `CLONE_ATTACH_DEFAULT` (false until 2b); only tests
-    /// set it to true. The thread build has no clone attach (scheme C only).
+    /// ADR-0010 (c) 2b: production clone attach is ON. The wait-loop pumps keep
+    /// an attached clone live from every executor state, so no deadlocking path
+    /// is reachable. The thread build has no clone attach (scheme C only).
     #[cfg_attr(feature = "snapshot-thread", allow(dead_code))]
     clone_attach: bool,
     snapshot_dir: std::path::PathBuf,
@@ -171,6 +171,9 @@ struct Server {
     snapshot_reader_cpu: Option<usize>,
     snapshot_slice_us: u64,
     snapshot_min_duty_pct: u64,
+    /// ADR §2.5(a) (M9): the per-tick pump budget cap. The pump runs
+    /// `max(snapshot-slice-us, duty deficit)` µs, never more than this.
+    snapshot_pump_cap_us: u64,
     snapshot_backpressure_skipped_ticks: u64,
     snapshot_hardcap_blocked_ticks: u64,
     snapshot_writer_bytes_done: u64,
