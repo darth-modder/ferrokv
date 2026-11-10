@@ -127,3 +127,23 @@ citations exist yet, so no row is `yes`.)
 - **unit/multi** runs in the Tcl gate with `valkey-9.1.2/multi-skipfile.txt`, which skips the
   tests that need SPOP, SCRIPT, XGROUP, replication streams, maxmemory, SAVE/SHUTDOWN/
   BGREWRITEAOF inside MULTI, CLIENT REPLY or AUTH.
+
+## FerroKV-specific configuration (ADR-0010 (c) 2b)
+
+These options have no Valkey counterpart; they are documented here so the
+operator surface is not a hidden footgun.
+
+- **`snapshot-clone-attach`** (`yes`/`no`, default `yes`; `--snapshot-clone-attach`).
+  The rollback switch for the copy-on-write clone snapshot. `no` restores the
+  2a-iii attach-off path: no clones are attached at BGSAVE start and the save
+  still succeeds (slower writer, no clone tail). With `yes` the widened kill for
+  FLUSHDB/SWAPDB is active; see **FU-ADR10-FLUSHDB** under "Known deviations"
+  above (`crates/server/src/snapshot.rs`, `kill_snapshot_for`).
+- **`snapshot-pump-cap-us`** (integer, default `500`; no CLI flag). The per-tick
+  cap on the clone pump budget, independent of `MAX_SLICES_PER_TICK`. The tick
+  runs `max(snapshot-slice-us, deficit)` µs capped by the effective cap
+  `max(snapshot-pump-cap-us, snapshot-slice-us)` (computed at use, so a cap below
+  the slice cannot starve the duty floor and CONFIG GET reports the value as
+  set). An idle tick stays at 200 µs (also capped). A tick longer than
+  `effective cap / snapshot-min-duty-pct` cannot reach the duty floor: with the
+  defaults (500 µs, 5 %) that limit is 10 ms.
