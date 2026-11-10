@@ -18,9 +18,6 @@ size-check = []
 # Test-only: exposes `ZslMut::mint` and other oracle seams for the C-parity harness.
 # Never enabled in production builds (the encodings-oracle crate is dev-only).
 oracle-seams = []
-# Test-only: exposes read-only debug hooks used by the keyspace/server tests
-# (e.g. `view::debug_policy_holds`). Never enabled in production builds.
-test-hooks = []
 
 [dependencies]
 alloc-acct = { path = "../alloc-acct" }

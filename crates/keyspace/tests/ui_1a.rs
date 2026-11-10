@@ -110,11 +110,12 @@ fn is_skew(stderr: &str) -> bool {
         "E0460",
         "E0461",
         "E0463",
-        // E0308 across two `encodings` rlibs (one feature build each) is the
-        // same skew: try the next candidate instead of failing the diagnostic.
-        "multiple different versions of crate",
         "possibly newer version",
         "can't find crate",
+        // E0308 across two `encodings` builds (different feature sets) in one
+        // graph: the case's types come from the wrong candidate, so try the
+        // next one ("multiple/two different versions of crate").
+        "different versions of crate",
     ]
     .iter()
     .any(|n| stderr.contains(n))

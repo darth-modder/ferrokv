@@ -1305,9 +1305,9 @@ pub fn debug_run_copy_started(run: RunId) -> (usize, usize) {
 /// Test observability (2b L-c): whether the clone attached to `table` has
 /// begun copying (its cursor moved off the first slot or it queued an item).
 /// Lets the G12 MOVE test wait for a *specific* Db-3 clone to have started,
-/// instead of any clone (the pump serves the head first). Read-only and
-/// teardown-safe.
-#[cfg(any(test, feature = "test-hooks"))]
+/// instead of any clone (the pump serves the head first). Read-only (the
+/// pointer is only a map key, never dereferenced) and teardown-safe; always
+/// compiled like `debug_policy_holds`, so no `encodings` test feature exists.
 #[doc(hidden)]
 pub fn debug_table_copy_started(table: *const Hashtable) -> bool {
     VIEWS
@@ -1381,8 +1381,10 @@ pub(crate) fn policy_release() {
 /// Test observability (2a-iii invariant #15): this thread's live policy-hold
 /// count. Back at the base on every run end path (success, kill, writer
 /// failure, refusal, shutdown); a leaked `PolicyHold` makes it non-base.
-/// Teardown-safe (0 after TLS teardown).
-#[cfg(any(test, feature = "test-hooks"))]
+/// Teardown-safe (0 after TLS teardown). Read-only and always compiled, like
+/// `debug_open_inboxes`: a feature for it would make the keyspace tests build a
+/// second `encodings` with a different feature set (a test seam through a
+/// dev-dependency).
 #[doc(hidden)]
 pub fn debug_policy_holds() -> u32 {
     POLICY.try_with(|p| p.get().1).unwrap_or(0)

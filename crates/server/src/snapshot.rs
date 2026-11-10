@@ -83,13 +83,22 @@ fn end_block_window(run: &SnapshotRun, store: &mut keyspace::KvStore) {
         return;
     }
     keyspace::snapshot_stream::set_clone_item_count_lie(1);
+    let counters = run.run.as_ref().map(keyspace::Run::counters);
     let end = Instant::now() + Duration::from_secs(60);
     while !run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
         assert!(
             Instant::now() < end,
             "the writer did not fail inside the end-block window"
         );
-        let _ = store.snapshot_pump(Instant::now() + Duration::from_micros(200));
+        // Single copy steps until the run holds about two items of unwritten
+        // bytes, then no more pumping: the writer always has an item to fail
+        // on, and since only a pump copies, the clone cannot seal meanwhile.
+        let unwritten = counters
+            .as_ref()
+            .map_or(0, |c| c.bytes().saturating_sub(c.pin()));
+        if unwritten < 128 * 1024 {
+            let _ = store.snapshot_pump(Instant::now());
+        }
         std::thread::yield_now();
     }
     assert!(
@@ -2270,7 +2279,11 @@ mod clone_server_tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut server = Server::new();
             let dir = fresh_dir("writer-fail-tail");
-            big_hash(&mut server, 0, b"h");
+            // ~10 MB, far more than one clone item (~64 KiB): the tail still
+            // has most of the clone uncopied, so the window's single copy
+            // steps produce an item long before the clone could seal (a
+            // ~600 KB clone sealed inside the window in release builds).
+            large_hash(server.store.db(0).expect("db"), b"h", 20_000, 512, None);
             start_attached(&mut server, &dir);
             tick_until_tail(&mut server);
             assert!(
