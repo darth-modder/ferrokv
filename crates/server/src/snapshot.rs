@@ -2531,6 +2531,212 @@ mod clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Invariant #14: the tick pump is UNGATED. A clone BGSAVE whose writer is
+    /// actually back-pressured (a 1 KiB writer limit) still completes, because
+    /// the pump runs while the writer queue is full. Guard: the
+    /// `keyspace::open_count() > 0` pump in `snapshot_tick` with no
+    /// back-pressure/hard-gate condition; gating it on back-pressure hangs this
+    /// save (the writer waits for the inbox only the pump fills).
+    #[test]
+    fn clone_bgsave_completes_under_writer_backpressure() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("bp-clone");
+        server.snapshot_dir = dir.clone();
+        // Tiny slices keep the clone copying past the traversal's end, so the
+        // test really exercises the ungated tail pump (not a pump that already
+        // sealed the clone during traversal).
+        server.snapshot_slice_us = 1;
+        big_hash(&mut server, 0, b"h");
+        let mut counts = [(0usize, 0usize); 16];
+        counts[0] = (1, 0);
+        let path = dir.join("dump.rdb");
+        let (sink, handle) = keyspace::snapshot_stream::writer_rdb_with_cap(
+            &path,
+            1024,
+            512 * 1024 * 1024,
+            counts,
+            None,
+        )
+        .expect("writer");
+        // Park the writer so the clone queue stays back-pressured while the
+        // pump copies: the copy must finish under pressure, not after it lifts.
+        handle.test_hold_writer(true);
+        let shared = Rc::new(RefCell::new(sink));
+        let cancelled = Rc::new(Cell::new(false));
+        let run = keyspace::new_run();
+        {
+            let db = server.store.db(0).expect("db0");
+            start_clone_run(
+                db,
+                Box::new(DbSink {
+                    shared: shared.clone(),
+                    cancelled: cancelled.clone(),
+                }),
+                &run,
+            );
+        }
+        server.snapshot = Some(SnapshotRun {
+            sink: shared.clone(),
+            cancelled,
+            handle: Some(handle),
+            run: Some(run),
+            policy_hold: Some(keyspace::PolicyHold::acquire()),
+            dbs: vec![0],
+            next_db: 0,
+            started: Instant::now(),
+            traversal_done: false,
+            killed: false,
+            changes_at_start: server.rdb_changes_since_last_save,
+            total: 1,
+            traversal_ns: 0,
+        });
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut observed = false;
+        while keyspace::open_count() > 0 {
+            assert!(
+                Instant::now() < end,
+                "the back-pressured clone never finished copying"
+            );
+            if server
+                .store
+                .db(0)
+                .is_some_and(|db| db.snapshot_backpressured())
+                || shared.borrow().backpressured()
+            {
+                observed = true;
+            }
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert!(
+            observed,
+            "the writer was actually back-pressured while the clone copied"
+        );
+        assert!(
+            server.snapshot.is_some(),
+            "the save is still draining its held writer"
+        );
+        server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle")
+            .test_hold_writer(false);
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the back-pressured save commits");
+        assert_eq!(keyspace::open_count(), 0, "every clone sealed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Invariant #15: a `PolicyHold` is taken for the run and released on every
+    /// end path: success, a tail kill, a tail writer failure, a start refusal
+    /// and shutdown. Guard: `PolicyHold` ownership in `SnapshotRun` (and its
+    /// `Drop`); a leaked hold leaves the count above the base on that path.
+    #[test]
+    fn policy_hold_returns_to_base_on_every_end_path() {
+        let _serial = serial();
+        let base = keyspace::debug_policy_holds();
+        // Success.
+        {
+            let mut server = Server::new();
+            let dir = fresh_dir("hold-ok");
+            server.snapshot_dir = dir.clone();
+            big_hash(&mut server, 0, b"h");
+            server.clone_attach = true;
+            server.start_bgsave().expect("BGSAVE start");
+            assert!(
+                keyspace::debug_policy_holds() > base,
+                "the run took a policy hold"
+            );
+            tick_to_end(&mut server);
+            assert!(server.rdb_last_bgsave_ok, "success commits");
+            assert_eq!(
+                keyspace::debug_policy_holds(),
+                base,
+                "success releases the hold"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        // Kill in the tail.
+        {
+            let mut server = Server::new();
+            let dir = fresh_dir("hold-kill");
+            big_hash(&mut server, 0, b"h");
+            start_attached(&mut server, &dir);
+            tick_until_tail(&mut server);
+            assert_eq!(keyspace::open_count(), 1, "a clone is open in the tail");
+            server.flush(0, "flushall", &args(&[b"FLUSHALL"]));
+            tick_to_end(&mut server);
+            assert_eq!(
+                keyspace::debug_policy_holds(),
+                base,
+                "a tail kill releases the hold"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        // Writer failure in the tail.
+        {
+            let mut server = Server::new();
+            let dir = fresh_dir("hold-fail");
+            big_hash(&mut server, 0, b"h");
+            start_attached(&mut server, &dir);
+            tick_until_tail(&mut server);
+            keyspace::snapshot_stream::set_clone_item_count_lie(1);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tick_to_end(&mut server);
+            }));
+            keyspace::snapshot_stream::set_clone_item_count_lie(0);
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic);
+            }
+            assert!(!server.rdb_last_bgsave_ok, "the writer failure reports err");
+            assert_eq!(
+                keyspace::debug_policy_holds(),
+                base,
+                "a tail writer failure releases the hold"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        // Refusal at start.
+        {
+            let mut server = Server::new();
+            let dir = fresh_dir("hold-refuse");
+            big_hash(&mut server, 0, b"h");
+            keyspace::snapshot_stream::set_clone_record_refusal(true);
+            start_attached(&mut server, &dir);
+            keyspace::snapshot_stream::set_clone_record_refusal(false);
+            tick_to_end(&mut server);
+            assert!(!server.rdb_last_bgsave_ok, "the refusal fails the save");
+            assert_eq!(
+                keyspace::debug_policy_holds(),
+                base,
+                "a start refusal releases the hold"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        // Shutdown mid-run.
+        {
+            let mut server = Server::new();
+            let dir = fresh_dir("hold-shut");
+            big_hash(&mut server, 0, b"h");
+            start_attached(&mut server, &dir);
+            assert!(
+                keyspace::debug_policy_holds() > base,
+                "the shutdown path starts with a hold"
+            );
+            server.abort_snapshot_for_shutdown();
+            assert_eq!(
+                keyspace::debug_policy_holds(),
+                base,
+                "shutdown releases the hold"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     // ---------------------------------------------------------------------
     // G12: multi-DB layout, load round trip, digest, Valkey oracle
     // ---------------------------------------------------------------------

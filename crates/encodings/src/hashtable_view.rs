@@ -1360,6 +1360,16 @@ pub(crate) fn policy_release() {
     });
 }
 
+/// Test observability (2a-iii invariant #15): this thread's live policy-hold
+/// count. Back at the base on every run end path (success, kill, writer
+/// failure, refusal, shutdown); a leaked `PolicyHold` makes it non-base.
+/// Teardown-safe (0 after TLS teardown).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn debug_policy_holds() -> u32 {
+    POLICY.try_with(|p| p.get().1).unwrap_or(0)
+}
+
 /// RAII hold on the executor thread's resize policy (§2.5 / §4): while any
 /// hold is live the effective policy is `Avoid`. The server takes one for the
 /// whole snapshot run (from `start_bgsave` to its end path), so no table can

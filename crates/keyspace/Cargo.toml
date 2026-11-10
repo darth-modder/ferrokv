@@ -15,7 +15,7 @@ no-dismiss = []
 mimalloc = ["alloc-acct/mimalloc", "encodings/mimalloc"]
 # Test-only fault-injection hooks on StreamHandle; enabled for this crate's own tests via
 # the self dev-dependency below, never in a normal build.
-test-hooks = []
+test-hooks = ["encodings/test-hooks"]
 snapshot-thread = []
 
 [dependencies]
