@@ -33,12 +33,32 @@ export MIRI_TIMEOUT
 MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
 
 HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+# L5: markers are written under CHECK_STATE_DIR; a relative value would move
+# with the caller's cwd. Require an absolute path.
+if [ -n "${CHECK_STATE_DIR:-}" ] && [ "${CHECK_STATE_DIR#/}" = "$CHECK_STATE_DIR" ]; then
+  echo "check.sh: CHECK_STATE_DIR must be an absolute path: $CHECK_STATE_DIR" >&2
+  exit 2
+fi
 # L1: an empty HEAD must never match an empty marker. Only refuse when a marker
 # or resume was actually requested; the plain gate keeps its old behaviour.
 if [ -z "$HEAD_SHA" ] && { [ -n "${CHECK_STATE_DIR:-}" ] || [ "${CHECK_RESUME:-0}" = "1" ]; }; then
   echo "check.sh: cannot resolve HEAD, but CHECK_STATE_DIR/CHECK_RESUME is set; refusing" >&2
   exit 2
 fi
+# M5: a resumed/stateful run must describe exactly this tree. Refuse a dirty
+# worktree up front, and re-check before every success marker, so a step that
+# passed on a different tree can never be skipped (a false green).
+ensure_clean_tree() {
+  [ -n "${CHECK_STATE_DIR:-}" ] || [ "${CHECK_RESUME:-0}" = "1" ] || return 0
+  local dirty
+  dirty=$(git status --porcelain 2>/dev/null || true)
+  if [ -n "$dirty" ]; then
+    echo "check.sh: working tree is dirty; refusing (a skipped step would not describe this tree)" >&2
+    printf '%s\n' "$dirty" >&2
+    exit 2
+  fi
+}
+ensure_clean_tree
 # M4: a marker also names the exact gate that wrote it. A step is skipped only
 # when both the HEAD sha and this script's hash match; an edited check.sh at the
 # same sha therefore re-runs instead of skipping.
@@ -65,6 +85,7 @@ marker_matches() { # dir num slug
 
 write_marker() { # dir num slug
   [ -n "${CHECK_STATE_DIR:-}" ] || return 0
+  ensure_clean_tree
   mkdir -p "$CHECK_STATE_DIR"
   printf '%s\n' "$(marker_payload)" > "$(step_marker_path "$1" "$2" "$3")"
 }
@@ -75,16 +96,22 @@ substep_done() { # dir num slug sub
 
 mark_substep_done() { # dir num slug sub
   [ -n "${CHECK_STATE_DIR:-}" ] || return 0
+  ensure_clean_tree
   mkdir -p "$CHECK_STATE_DIR"
   printf '%s\n' "$(marker_payload)" > "$(substep_marker_path "$1" "$2" "$3" "$4")"
 }
 
+# L7: run_step must be called at top level, never inside `if`, `||` or `!`.
+# Those contexts suspend `set -e`, so a failing step could fall through to the
+# next call (and its success marker).
+matched_steps=0
 run_step() { # slug title function
   local slug=$1 title=$2 fn=$3
   step_num=$((step_num + 1))
   if [ -n "${CHECK_ONLY:-}" ] && ! [[ "$slug $title" =~ $CHECK_ONLY ]]; then
     return 0
   fi
+  matched_steps=$((matched_steps + 1))
   step_slug=$slug
   if resume_enabled && marker_matches "$CHECK_STATE_DIR" "$step_num" "$slug"; then
     step "$title"
@@ -379,7 +406,13 @@ run_step miri-keyspace-clone-writer "miri (keyspace, clone writer two-thread tes
 run_step loom "loom (green run and every RED must fail)" step_33_loom
 run_step miri-encodings-shards "miri (encodings unit tests, sharded; encodings-oracle is a C-linked test crate, not run under Miri)" step_34_miri_encodings_shards
 # M8: a CHECK_ONLY run tested only the selected steps; never claim the full gate.
+# M6: a CHECK_ONLY filter that matches nothing (including an invalid regex) is
+# a failed run, not a vacuous success.
 if [ -n "${CHECK_ONLY:-}" ]; then
+  if [ "$matched_steps" -eq 0 ]; then
+    echo "check.sh: CHECK_ONLY matched no steps ($CHECK_ONLY); failing" >&2
+    exit 3
+  fi
   echo; echo "check.sh: ALL SELECTED STEPS PASSED"
 else
   echo; echo "check.sh: ALL PASSED"
