@@ -1,0 +1,25 @@
+# Per-test wall-time bound for every CI nextest run (Linux check.sh and the
+# Windows win-template.cmd clone both use the default profile).
+#
+# `slow-timeout` logs a SLOW line after each `period` and terminates a test
+# after `terminate-after` periods. The global bound is 8 x 60 s = 8 min:
+# the slowest non-overridden native test observed on the laptop (release and
+# debug) is keyspace::properties scan_guarantee at 143.35 s, so 8 min is a
+# 3.35x headroom. Tests that legitimately run longer get an explicit per-test
+# override below instead of loosening the global bound.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 8 }
+
+# Debug build of the snapshot-stream exactly-once proptest: 414.40 s observed.
+# 21 x 60 s = 21 min = 3.04x headroom.
+[[profile.default.overrides]]
+filter = 'binary_id(=keyspace::snapshot_stream) & test(=proptest_exactly_once_structural)'
+slow-timeout = { period = "60s", terminate-after = 21 }
+
+# The C-differential fuzzes are legitimately long (release, laptop).
+# Slowest observed: encodings-oracle::quicklist_oracle ql_fuzz_one_million_ops
+# at 732.48 s. 39 x 60 s = 39 min = 3.19x headroom, still below the 2400 s
+# outer `timeout` in check.sh.
+[[profile.default.overrides]]
+filter = 'package(encodings-oracle) & test(/^(fuzz_one_million_ops|sequences_across_the_count_sentinel|sequences_from_empty_are_byte_identical|ql_fuzz_one_million_ops|sequences_with_compression_match_c|sequences_without_compression_match_c|views_attached_at_random_points_with_compression|views_attached_at_random_points_without_compression|views_on_fill_minus_2_and_minus_5_with_plain_nodes)$/)'
+slow-timeout = { period = "60s", terminate-after = 39 }
