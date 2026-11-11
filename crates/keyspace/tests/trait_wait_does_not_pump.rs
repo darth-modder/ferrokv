@@ -14,6 +14,12 @@ use keyspace::snapshot_stream::{Acquire, writer_rdb_with_cap};
 use keyspace::{KvStore, SnapshotSink};
 use std::time::{Duration, Instant};
 
+// The jemalloc/mimalloc runs query block size classes, which is only defined for blocks
+// from AccountedAllocator, so the test binary installs it globally like the lib tests;
+// under Miri (or without those features) the macro is a no-op.
+#[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
+alloc_acct::install_global_allocator!();
+
 fn unique_dir(name: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
