@@ -2275,8 +2275,12 @@ mod clone_server_tests {
     }
 
     /// Same shutdown ordering with a **real writer mid-clone** (not
-    /// `handle: None`): the abort reaches a live writer, the join returns, and
-    /// the queued items still go to bio before `lazyfree::shutdown` (L4).
+    /// `handle: None`): the abort reaches a live writer, the join returns, no
+    /// clone survives and no charge leaks (L4). The live writer may drain every
+    /// queued item before the abort lands, so this test does not require a bio
+    /// job; it requires that every batch the abort submitted ran on bio and none
+    /// was dropped inline. `shutdown_aborts_clones_before_bio_shutdown` (no
+    /// writer, items provably queued) pins "the queued items go to bio".
     #[test]
     fn shutdown_with_real_writer_aborts_clone() {
         let _serial = serial();
@@ -2360,11 +2364,16 @@ mod clone_server_tests {
             keyspace::lazyfree::is_shut_down(),
             "the bio worker was shut down after the join"
         );
+        // Every batch the abort submitted ran as a bio CloneItems job (zero
+        // batches is valid: the live writer may have drained them all first).
         let end = Instant::now() + Duration::from_secs(60);
-        while keyspace::lazyfree::clone_item_jobs_done() <= jobs0 {
+        while (keyspace::lazyfree::clone_item_jobs_done() - jobs0)
+            + (keyspace::lazyfree::clone_item_inline_drops() - inline0)
+            < keyspace::lazyfree::clone_item_submits() - submits0
+        {
             assert!(
                 Instant::now() < end,
-                "the queued items never reached a bio CloneItems job (jobs={}, inline={}, submits={}, hooks={})",
+                "a submitted clone batch never ran on bio (jobs={}, inline={}, submits={}, hooks={})",
                 keyspace::lazyfree::clone_item_jobs_done() - jobs0,
                 keyspace::lazyfree::clone_item_inline_drops() - inline0,
                 keyspace::lazyfree::clone_item_submits() - submits0,
