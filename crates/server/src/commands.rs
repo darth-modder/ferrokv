@@ -7027,7 +7027,10 @@ mod debug_sleep_overflow_tests {
     #[test]
     fn debug_sleep_with_an_unrepresentable_duration_returns_ok_instead_of_panicking() {
         let mut server = Server::new();
-        for text in ["1e19", "1e300"] {
+        // Both exceed Duration::MAX (~1.8e19 s), so they are unrepresentable on
+        // every platform. 1e19 s fits a Windows `Instant` (u64 seconds) but not a
+        // Linux one (i64 seconds): with it the Windows run slept for hours.
+        for text in ["1e20", "1e300"] {
             let reply = server.debug(
                 0,
                 &[
