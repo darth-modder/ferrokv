@@ -65,6 +65,14 @@ jobs:
       - name: Link Valkey reference tree (ubuntu only)
         if: matrix.os == 'ubuntu-latest'
         run: mkdir -p ../reference && ln -sfn "$PWD/valkey-${VALKEY_VERSION}" "../reference/valkey-${VALKEY_VERSION}"
+      - name: Valkey reference env for the oracle tests (ubuntu only)
+        # The keyspace/server oracle tests take the reference tree from the
+        # environment only (no repo-relative fallback since 2b L4/L5); without it
+        # they panic. scripts/check.sh exports the same two variables on the PC.
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          echo "FERROKV_VALKEY_REF_DIR=$PWD/valkey-${VALKEY_VERSION}/src" >> "$GITHUB_ENV"
+          echo "VALKEY_SERVER=$PWD/valkey-${VALKEY_VERSION}/src/valkey-server" >> "$GITHUB_ENV"
       - name: Build release
         run: cargo build --release
       - name: Oracle seams absent from production graph (ADR-0010 (c) step 1a H1b / 1d R1)
