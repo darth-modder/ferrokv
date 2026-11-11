@@ -33,6 +33,18 @@ export MIRI_TIMEOUT
 MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
 
 HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+# L1: an empty HEAD must never match an empty marker. Only refuse when a marker
+# or resume was actually requested; the plain gate keeps its old behaviour.
+if [ -z "$HEAD_SHA" ] && { [ -n "${CHECK_STATE_DIR:-}" ] || [ "${CHECK_RESUME:-0}" = "1" ]; }; then
+  echo "check.sh: cannot resolve HEAD, but CHECK_STATE_DIR/CHECK_RESUME is set; refusing" >&2
+  exit 2
+fi
+# M4: a marker also names the exact gate that wrote it. A step is skipped only
+# when both the HEAD sha and this script's hash match; an edited check.sh at the
+# same sha therefore re-runs instead of skipping.
+CHECK_SCRIPT_HASH="$(sha256sum scripts/check.sh 2>/dev/null | awk '{print $1}')"
+[ -n "$CHECK_SCRIPT_HASH" ] || CHECK_SCRIPT_HASH="unknown"
+marker_payload() { printf '%s %s' "$HEAD_SHA" "$CHECK_SCRIPT_HASH"; }
 step_num=0
 step_slug=""
 
@@ -43,28 +55,28 @@ substep_marker_path() { printf '%s/%02d-%s.%s.ok' "$1" "$2" "$3" "$4"; }
 
 resume_enabled() { [ "${CHECK_RESUME:-0}" = "1" ] && [ -n "${CHECK_STATE_DIR:-}" ]; }
 
+marker_ok() { # path
+  [ -n "${CHECK_STATE_DIR:-}" ] && [ -f "$1" ] && [ "$(cat "$1" 2>/dev/null)" = "$(marker_payload)" ]
+}
+
 marker_matches() { # dir num slug
-  local m
-  m=$(step_marker_path "$1" "$2" "$3")
-  [ -n "${CHECK_STATE_DIR:-}" ] && [ -f "$m" ] && [ "$(cat "$m" 2>/dev/null)" = "$HEAD_SHA" ]
+  marker_ok "$(step_marker_path "$1" "$2" "$3")"
 }
 
 write_marker() { # dir num slug
   [ -n "${CHECK_STATE_DIR:-}" ] || return 0
   mkdir -p "$CHECK_STATE_DIR"
-  printf '%s\n' "$HEAD_SHA" > "$(step_marker_path "$1" "$2" "$3")"
+  printf '%s\n' "$(marker_payload)" > "$(step_marker_path "$1" "$2" "$3")"
 }
 
 substep_done() { # dir num slug sub
-  local m
-  m=$(substep_marker_path "$1" "$2" "$3" "$4")
-  [ -n "${CHECK_STATE_DIR:-}" ] && [ -f "$m" ] && [ "$(cat "$m" 2>/dev/null)" = "$HEAD_SHA" ]
+  marker_ok "$(substep_marker_path "$1" "$2" "$3" "$4")"
 }
 
 mark_substep_done() { # dir num slug sub
   [ -n "${CHECK_STATE_DIR:-}" ] || return 0
   mkdir -p "$CHECK_STATE_DIR"
-  printf '%s\n' "$HEAD_SHA" > "$(substep_marker_path "$1" "$2" "$3" "$4")"
+  printf '%s\n' "$(marker_payload)" > "$(substep_marker_path "$1" "$2" "$3" "$4")"
 }
 
 run_step() { # slug title function
@@ -118,7 +130,15 @@ step_05_port_citations() {
 step_06_oracle_seams_isolation() {
   # Root resolve with no -p: the inverted feature tree of encodings must not
   # mention the dev-only oracle crate or its oracle-seams feature.
-  if cargo tree -e features -i encodings | grep -E "encodings-oracle|oracle-seams"; then
+  # M1: capture cargo's own status first. `if cargo tree ... | grep` would treat
+  # a failed cargo (empty stdout, grep exit 1) as "no violation" and write the
+  # success marker; that is a false green. Step 07 has always done it this way.
+  local tree_out
+  if ! tree_out=$(cargo tree -e features -i encodings); then
+    echo "cargo tree -e features -i encodings failed" >&2
+    return 1
+  fi
+  if printf '%s\n' "$tree_out" | grep -E "encodings-oracle|oracle-seams"; then
     echo "H2 violation: default-members pulls oracle-seams into normal builds" >&2
     exit 1
   fi
@@ -358,4 +378,9 @@ run_step miri-keyspace-two-thread-64 "miri (keyspace, snapshot-thread two-thread
 run_step miri-keyspace-clone-writer "miri (keyspace, clone writer two-thread tests, SB 64 seeds and TB 16 seeds)" step_32_miri_keyspace_clone_writer
 run_step loom "loom (green run and every RED must fail)" step_33_loom
 run_step miri-encodings-shards "miri (encodings unit tests, sharded; encodings-oracle is a C-linked test crate, not run under Miri)" step_34_miri_encodings_shards
-echo; echo "check.sh: ALL PASSED"
+# M8: a CHECK_ONLY run tested only the selected steps; never claim the full gate.
+if [ -n "${CHECK_ONLY:-}" ]; then
+  echo; echo "check.sh: ALL SELECTED STEPS PASSED"
+else
+  echo; echo "check.sh: ALL PASSED"
+fi

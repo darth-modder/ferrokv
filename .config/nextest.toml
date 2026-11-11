@@ -16,6 +16,33 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 filter = 'package(keyspace) & test(=proptest_exactly_once_structural)'
 slow-timeout = { period = "60s", terminate-after = 21 }
 
+# M5: the two slowest non-overridden debug keyspace tests. Laptop times under
+# `cargo nextest run -j 2 -p keyspace -p server`: 73.49 s and 88.97 s. The PC
+# runs the WSL and Windows nextest halves concurrently (12 threads), so give
+# them 15 x 60 s = 15 min (10.1x) rather than relying on the 8-min global.
+[[profile.default.overrides]]
+filter = 'package(keyspace) & test(=default_view_tests::miri_two_thread_executor_mutates_while_writer_streams_view)'
+slow-timeout = { period = "60s", terminate-after = 15 }
+
+[[profile.default.overrides]]
+filter = 'package(keyspace) & test(=scan_guarantee)'
+slow-timeout = { period = "60s", terminate-after = 15 }
+
+# M5: step 25 (debug; LP_PROPTEST_CASES=2000 QL_PROPTEST_CASES=1000
+# LZF_PROPTEST_CASES=2000) laptop times: ziplist_oracle valid_blobs_agree
+# 96.50 s, build_matches_c 66.47 s, mutated_blobs_agree 18.82 s,
+# every_byte_every_position_agrees 5.50 s, and encodings
+# hashtable::view::tests::proptest_exactly_once 55.21 s. The other long step-25
+# tests already match the 39-minute C-oracle override above. 15 min gives at
+# least 9.3x headroom over the slowest.
+[[profile.default.overrides]]
+filter = 'package(encodings-oracle) & (test(=valid_blobs_agree) | test(=build_matches_c) | test(=mutated_blobs_agree) | test(=every_byte_every_position_agrees))'
+slow-timeout = { period = "60s", terminate-after = 15 }
+
+[[profile.default.overrides]]
+filter = 'package(encodings) & test(=hashtable::view::tests::proptest_exactly_once)'
+slow-timeout = { period = "60s", terminate-after = 15 }
+
 # The C-differential fuzzes are legitimately long (release, laptop).
 # Slowest observed: encodings-oracle::quicklist_oracle ql_fuzz_one_million_ops
 # at 732.48 s. 39 x 60 s = 39 min = 3.19x headroom, still below the 2400 s
