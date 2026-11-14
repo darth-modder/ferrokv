@@ -1124,6 +1124,18 @@ fn miri_hash_fields() -> usize {
     900
 }
 
+#[cfg(miri)]
+fn miri_set_members() -> usize {
+    // 4 x 20 KiB stores ~60 KiB of accounted bytes, below the 64 KiB attach
+    // threshold; 6 crosses it under Miri's smaller scaling.
+    6
+}
+
+#[cfg(not(miri))]
+fn miri_set_members() -> usize {
+    900
+}
+
 #[test]
 fn miri_two_thread_rclone_reader_vs_del_attached_hash() {
     let _bound = WaitBound::new();
@@ -1136,6 +1148,7 @@ fn miri_two_thread_rclone_reader_vs_del_attached_hash() {
         .db(0)
         .expect("db0")
         .start_thread_snapshot_run(Arc::clone(&control), &run);
+    let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     {
         let db = store.db(0).expect("db0");
         assert!(
@@ -1147,7 +1160,6 @@ fn miri_two_thread_rclone_reader_vs_del_attached_hash() {
         view::run_open(run.id()) >= 1,
         "precondition: H's clone is open before the DEL"
     );
-    let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     assert!(store.db(0).expect("db0").delete(b"h"));
     drive_to_completion(&mut store, &run, &reader);
     end_all(&mut store, &[0]);
@@ -1171,12 +1183,13 @@ fn miri_two_thread_rclone_set_retire_paths() {
     let (control, handle, path) = control_and_writer("rclone-set-retire");
     let run = view::new_run();
     let mut store = KvStore::new();
-    make_set(store.db(0).expect("db0"), b"s", miri_hash_fields(), 20_000);
+    make_set(store.db(0).expect("db0"), b"s", miri_set_members(), 20_000);
     let want = set_preimage(store.db(0).unwrap(), b"s");
     let view = store
         .db(0)
         .expect("db0")
         .start_thread_snapshot_run(Arc::clone(&control), &run);
+    let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     {
         let db = store.db(0).expect("db0");
         assert!(
@@ -1188,7 +1201,6 @@ fn miri_two_thread_rclone_set_retire_paths() {
         view::run_open(run.id()) >= 1,
         "precondition: S's clone is open before the DEL"
     );
-    let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     // DEL the key, not just a member: the set detach and retire branch
     // (`value::ops_for(Set, Hashtable).free`) must run under Miri.
     assert!(store.db(0).expect("db0").delete(b"s"));
