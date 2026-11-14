@@ -238,6 +238,11 @@ pub struct ThreadControl {
     /// Set at the top of [`spawn`], before `thread::Builder::spawn`: an attach
     /// (`record_clones`) after this point could race a reader claim (A4).
     spawned: AtomicBool,
+    /// A4 gate: `spawn` sets `spawned` and an attach runs its check + attach +
+    /// `record_clones` under this one lock, so the two are serialised. It is a
+    /// dedicated lock, not the sink mutex, because tests may call `spawn` while
+    /// already holding the sink mutex (the no-sink-mutex-while-waiting test).
+    attach_gate: Mutex<()>,
     /// Production counters (reset by creating a fresh control at each BGSAVE start).
     /// Test hook: makes the next `drain` panic (reader death outside `catch_unwind`).
     #[cfg(test)]
@@ -351,6 +356,7 @@ impl ThreadControl {
             scan_done: AtomicBool::new(false),
             reader_exited: AtomicBool::new(false),
             spawned: AtomicBool::new(false),
+            attach_gate: Mutex::new(()),
             #[cfg(test)]
             inject_drain_panic: AtomicBool::new(false),
             #[cfg(test)]
@@ -423,15 +429,22 @@ impl ThreadControl {
         self.scan_done.load(Ordering::Acquire)
     }
 
-    /// The sink lock. [`spawn`] sets `spawned` under it, so an attach can hold
-    /// it across its check, `attach_large`, and the `record_clones` call: spawn
-    /// and attach share one critical section (A4).
+    /// The A4 gate. [`spawn`] sets `spawned` under it and an attach holds it
+    /// across its spawned/aborted/failed check, `attach_large`, and
+    /// `record_clones`, so spawn and attach share one critical section. It is
+    /// separate from the sink mutex so a caller that already holds the sink
+    /// mutex can still call [`spawn`].
+    pub(crate) fn lock_attach_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.attach_gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The sink lock, for the `record_clones` call under the A4 gate.
     pub(crate) fn lock_sink(&self) -> std::sync::MutexGuard<'_, Box<dyn SnapshotSink + Send>> {
         self.sink.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether [`spawn`] has been entered (A4). Read while holding
-    /// [`ThreadControl::lock_sink`] to serialise with `spawn`.
+    /// [`ThreadControl::lock_attach_gate`] to serialise with `spawn`.
     pub(crate) fn spawned(&self) -> bool {
         self.spawned.load(Ordering::Acquire)
     }
@@ -1501,10 +1514,10 @@ pub fn spawn(
     cpu: Option<usize>,
 ) -> io::Result<ThreadHandle> {
     // A4: refuse any attach after this point, before the OS thread exists. The
-    // store happens under the sink lock, the same critical section an attach
+    // store happens under the attach gate, the same critical section an attach
     // holds across its check and `record_clones`, so the two are serialised.
     {
-        let _sink = control.lock_sink();
+        let _gate = control.lock_attach_gate();
         control.spawned.store(true, Ordering::Release);
     }
     let reader_control = Arc::clone(&control);

@@ -1222,10 +1222,12 @@ impl Db {
             return view;
         }
         self.install_attach_bio_hooks();
-        // A4: spawn and attach share the sink lock, so a reader cannot appear
-        // between this check and `record_clones`. Refuse before marking anything.
-        // This must precede the run/owner assertion below: a second Db sharing
-        // the run after spawn sees the first owner's clone in `run_open`.
+        // A4: spawn and attach share the attach gate (and the sink lock is held
+        // for the sink call), so a reader cannot appear between this check and
+        // `record_clones`. Refuse before marking anything. This must precede the
+        // run/owner assertion below: a second Db sharing the run after spawn sees
+        // the first owner's clone in `run_open`.
+        let _gate = control.lock_attach_gate();
         let mut sink = control.lock_sink();
         if control.spawned() || control.is_aborted() || sink.failed() {
             drop(sink);
