@@ -144,6 +144,12 @@ impl PendingDrain<'_> {
             // SAFETY: the entry is no longer in either table, this reader has finished
             // any serialization, and no other thread is allowed to free retired entries.
             unsafe { item.entry.destroy() };
+            // Bumped only after a successful destroy, so a test that trusts this
+            // counter alone cannot pass on a panicking free.
+            #[cfg(any(test, feature = "test-hooks"))]
+            if item.done {
+                self.control.freed_done_ok.fetch_add(1, Ordering::Relaxed);
+            }
             let prev = self
                 .control
                 .retired_bytes
@@ -260,11 +266,15 @@ pub struct ThreadControl {
     limit_waits: AtomicU64,
     limit_wait_max_us: AtomicU64,
     retired_peak_bytes: AtomicUsize,
-    /// Test hook (T2 rule 5): a `done` entry was freed by the reader, in
-    /// [`PendingDrain::release_front`]; counts before the destroy so a broken
-    /// detach still shows the reader reached the free.
+    /// Test hook (T2 rule 5): a `done` entry **reached** the reader's free site,
+    /// in [`PendingDrain::release_front`]; counts before the destroy so a broken
+    /// detach still shows the reader reached the free and failed there.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) freed_done: AtomicUsize,
+    /// Test hook (T2 rule 5): a `done` entry was **successfully destroyed** by
+    /// the reader. Counts after `destroy`, so this alone proves the free ran.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) freed_done_ok: AtomicUsize,
     /// Test hook (T11/I13): an unvisited large collection was retired pending,
     /// counted in `Db::remove_entry`/`Db::swap_entry`.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -366,6 +376,8 @@ impl ThreadControl {
             #[cfg(any(test, feature = "test-hooks"))]
             freed_done: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
+            freed_done_ok: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
             pending_large_retires: AtomicUsize::new(0),
             #[cfg(test)]
             max_sync_ns: std::sync::atomic::AtomicU64::new(0),
@@ -411,6 +423,19 @@ impl ThreadControl {
         self.scan_done.load(Ordering::Acquire)
     }
 
+    /// The sink lock. [`spawn`] sets `spawned` under it, so an attach can hold
+    /// it across its check, `attach_large`, and the `record_clones` call: spawn
+    /// and attach share one critical section (A4).
+    pub(crate) fn lock_sink(&self) -> std::sync::MutexGuard<'_, Box<dyn SnapshotSink + Send>> {
+        self.sink.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether [`spawn`] has been entered (A4). Read while holding
+    /// [`ThreadControl::lock_sink`] to serialise with `spawn`.
+    pub(crate) fn spawned(&self) -> bool {
+        self.spawned.load(Ordering::Acquire)
+    }
+
     /// Whether this control's sink can stream clone placeholders. Under the
     /// sink lock, like [`ThreadControl::record_clones`].
     pub(crate) fn supports_clones(&self) -> bool {
@@ -423,9 +448,13 @@ impl ThreadControl {
     /// race a reader claim), when the snapshot was aborted, or when the sink
     /// failed. On `Err` the caller aborts the run so the attach guard unmarks
     /// every table it attached.
+    // The full entry point holds the sink lock across attach + record itself
+    // (`Db::start_thread_snapshot_run`), so only the refusal unit test calls
+    // this wrapper today; 3-iv may call it once the server wires attach.
+    #[allow(dead_code)]
     pub(crate) fn record_clones(&self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
         let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
-        if self.spawned.load(Ordering::Acquire) || self.is_aborted() || sink.failed() {
+        if self.spawned() || self.is_aborted() || sink.failed() {
             return Err(batch);
         }
         sink.record_clones(batch)
@@ -441,11 +470,18 @@ impl ThreadControl {
         sink.set_clone_head(head);
     }
 
-    /// Test hook: `done` entries the reader has freed.
+    /// Test hook: `done` entries the reader has freed (reached and destroyed).
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn freed_done(&self) -> usize {
         self.freed_done.load(Ordering::Acquire)
+    }
+
+    /// Test hook: `done` entries the reader successfully destroyed.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn freed_done_ok(&self) -> usize {
+        self.freed_done_ok.load(Ordering::Acquire)
     }
 
     /// Test hook (I13/T11): unvisited large collections retired pending.
@@ -1464,8 +1500,13 @@ pub fn spawn(
     control: Arc<ThreadControl>,
     cpu: Option<usize>,
 ) -> io::Result<ThreadHandle> {
-    // A4: refuse any attach after this point, before the OS thread exists.
-    control.spawned.store(true, Ordering::Release);
+    // A4: refuse any attach after this point, before the OS thread exists. The
+    // store happens under the sink lock, the same critical section an attach
+    // holds across its check and `record_clones`, so the two are serialised.
+    {
+        let _sink = control.lock_sink();
+        control.spawned.store(true, Ordering::Release);
+    }
     let reader_control = Arc::clone(&control);
     let thread = thread::Builder::new()
         .name("snapshot-traversal".into())

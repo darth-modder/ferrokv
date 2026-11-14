@@ -1202,9 +1202,15 @@ impl Db {
     /// 3-iv), so tests drive it directly.
     ///
     /// If the sink is not clone-capable (KSS), this is exactly
-    /// [`Db::start_thread_snapshot`] and nothing attaches (invariant #10). The
-    /// attach guard aborts the run when `record_clones` refuses (post-spawn,
-    /// aborted, or failed sink), so `open_count() == 0` afterwards.
+    /// [`Db::start_thread_snapshot`] and nothing attaches (invariant #10).
+    ///
+    /// A4: the `spawned` / aborted / failed-sink check, `attach_large` and the
+    /// sink's `record_clones` all run under the control's sink lock, the same
+    /// critical section [`snapshot_thread::spawn`] uses to set `spawned`. If the
+    /// reader already spawned (or the run is aborted/failed), **nothing** is
+    /// attached or marked: the control is aborted and the view is returned as is.
+    /// Otherwise the attach guard aborts the run when the sink refuses, so
+    /// `open_count() == 0` afterwards.
     #[cfg(feature = "snapshot-thread")]
     pub fn start_thread_snapshot_run(
         &mut self,
@@ -1216,6 +1222,16 @@ impl Db {
             return view;
         }
         self.install_attach_bio_hooks();
+        // A4: spawn and attach share the sink lock, so a reader cannot appear
+        // between this check and `record_clones`. Refuse before marking anything.
+        // This must precede the run/owner assertion below: a second Db sharing
+        // the run after spawn sees the first owner's clone in `run_open`.
+        let mut sink = control.lock_sink();
+        if control.spawned() || control.is_aborted() || sink.failed() {
+            drop(sink);
+            control.request_abort();
+            return view;
+        }
         // L3 (MED-1): scope to this store's owner, so a second store's live run
         // on the same thread does not trip the assertion.
         debug_assert_eq!(
@@ -1228,11 +1244,12 @@ impl Db {
             self.debug_check_large_index();
         }
         let (batch, mut guard) = self.attach_large(run, view.epoch);
-        match control.record_clones(batch) {
+        match sink.record_clones(batch) {
             Ok(()) => guard.armed = false,
             Err(_batch) => {
                 // Mark the control terminal and let the guard abort the run
                 // (unmarking every table attached above).
+                drop(sink);
                 control.request_abort();
             }
         }
@@ -2529,8 +2546,12 @@ impl Db {
         if let Some(snapshot) = &self.thread_snapshot {
             let control = Arc::clone(&snapshot.control);
             let (db, epoch) = (self.db_index, snapshot.epoch);
-            // The value is already null on this shell (`detach_value` above).
-            debug_assert!(!Self::entry_is_marked(entry));
+            // The value was moved to `new`, not freed: the old shell holds no
+            // value (so `entry_is_marked` is false for the wrong reason).
+            debug_assert!(
+                entry.value_ptr_opt().is_none(),
+                "a detached shell still holds its value"
+            );
             reference.replace_with(new, || control.retire(entry, shell, true, db, epoch));
             self.entry_bytes = self.entry_bytes - total + new.allocation_bytes();
             if expire.is_some() {
