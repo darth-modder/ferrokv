@@ -371,6 +371,15 @@ step_34_miri_encodings_shards() {
   done
 }
 
+step_35_nextest_g14_100mb() {
+  # L6: the Q8 ignored G14 acceptance tests (keyspace + server `/_100mb$/`)
+  # never ran automatically, and the server's `< 1 s` assert used to fire in
+  # the always-run 1 MiB release variant. Run the ignored 100 MiB tests once,
+  # serial (`-j 1`) and in release, at the very end so they do not overlap
+  # another heavy step.
+  timeout 2400 cargo nextest run --release -j 1 --run-ignored only -E 'test(/_100mb$/)'
+}
+
 run_step quicklist-sites "quicklist unshare/release sites (ADR-0008 CI grep)" step_01_quicklist
 run_step adr-0010-1a-guards "ADR-0010 (c) step 1a guards (funnel seams, forge REDs, free/ptr/blocking)" step_02_adr0010_1a
 run_step workflows-yaml "workflows are valid YAML" step_03_workflows_yaml
@@ -405,6 +414,7 @@ run_step miri-keyspace-two-thread-64 "miri (keyspace, snapshot-thread two-thread
 run_step miri-keyspace-clone-writer "miri (keyspace, clone writer two-thread tests, SB 64 seeds and TB 16 seeds)" step_32_miri_keyspace_clone_writer
 run_step loom "loom (green run and every RED must fail)" step_33_loom
 run_step miri-encodings-shards "miri (encodings unit tests, sharded; encodings-oracle is a C-linked test crate, not run under Miri)" step_34_miri_encodings_shards
+run_step nextest-g14-100mb "nextest (release, ignored 100 MiB G14 Q8 acceptance, serial, at the very end)" step_35_nextest_g14_100mb
 # M8: a CHECK_ONLY run tested only the selected steps; never claim the full gate.
 # M6: a CHECK_ONLY filter that matches nothing (including an invalid regex) is
 # a failed run, not a vacuous success.
