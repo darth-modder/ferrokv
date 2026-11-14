@@ -1517,12 +1517,6 @@ mod tests {
             parks > 0 && wakes > 0,
             "the executor really parked (and woke) in the DbSink gate: parks={parks} wakes={wakes}"
         );
-        // Q8: the 100 MiB release gate asserts the ADR's "< 1 s" acceptance.
-        #[cfg(all(not(miri), not(debug_assertions)))]
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "Q8 G14 acceptance: the over-cap wait pumps the head clone in < 1 s in release, took {elapsed:?}"
-        );
         assert!(
             !aborted,
             "the executor's over-cap wait was released (not timed out/aborted)"
@@ -1531,6 +1525,14 @@ mod tests {
             keyspace::open_count(),
             0,
             "the wait pump sealed the head clone"
+        );
+        // Q8: the 100 MiB release gate asserts the ADR's "< 1 s" acceptance,
+        // after the abort/release/completion checks so a timeout reports its
+        // cause instead of only "took 10s".
+        #[cfg(all(not(miri), not(debug_assertions)))]
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "Q8 G14 acceptance: the over-cap wait pumps the head clone in < 1 s in release, took {elapsed:?}"
         );
         // Finish the save through the production tick.
         server.snapshot = Some(SnapshotRun {
