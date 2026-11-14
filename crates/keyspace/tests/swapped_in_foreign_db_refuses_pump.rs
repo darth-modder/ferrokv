@@ -85,17 +85,19 @@ fn swapped_in_foreign_db_refuses_pump() {
     let before = keyspace::debug_pump_refusals();
     let spent = store_a.snapshot_pump(Instant::now());
     let (started, open) = encodings::hashtable::view::debug_run_copy_started(run_a.id());
-    assert_eq!(
-        spent,
-        Duration::ZERO,
-        "Q1(a): a store holding a foreign Db must refuse to pump; the unchecked \
-         pump copied {started} clone(s) and left {open} open"
-    );
+    // L7: assert the state the claim is about first, before the timing proxy
+    // (`spent == ZERO`), so a guard-removed run names the copy/abort failure.
     assert_eq!(started, 0, "Q1(a): the refusal must copy nothing");
     assert_eq!(
         keyspace::open_count(),
         0,
         "Q1(a): the refusal aborts every clone on the thread"
+    );
+    assert_eq!(
+        spent,
+        Duration::ZERO,
+        "Q1(a): a store holding a foreign Db must refuse to pump; the unchecked \
+         pump copied {started} clone(s) and left {open} open"
     );
     assert_eq!(
         keyspace::debug_pump_refusals() - before,
