@@ -379,10 +379,11 @@ impl SnapshotSink for HeadSink {
 /// (`debug_open_inboxes_for(self.owner)`). With `.first()`, `heads_a` gets B's
 /// inbox and the assertion fails.
 ///
-/// The two stores share one `Run`: `Db::start_snapshot_run` debug-asserts that
-/// a run owns every open clone on the thread, so two distinct runs cannot be
-/// live at once in a debug test. Sharing the run does not affect the head or
-/// owner question under test (each store keeps its own `Db` snapshot sink).
+/// L3: the two stores use two DISTINCT `Run`s, so the `start_snapshot_run`
+/// assertion must be owner-scoped (`open_count_for(self.owner)`). With the old
+/// thread-wide `open_count()` it would fire when store A starts while store B's
+/// clone of another run is open. The head/owner question under test is a
+/// separate concern (each store keeps its own `Db` snapshot sink).
 #[test]
 fn clone_head_hook_is_owner_scoped() {
     let mut store_a = KvStore::new();
@@ -391,7 +392,8 @@ fn clone_head_hook_is_owner_scoped() {
     let heads_a = Arc::new(std::sync::Mutex::new(Vec::new()));
     let inboxes_b = Arc::new(std::sync::Mutex::new(Vec::new()));
     let heads_b = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let run = view::new_run();
+    let run_a = view::new_run();
+    let run_b = view::new_run();
     // One field larger than a copy step, so the pump below opens a partial
     // instead of draining (and sealing) the clone: the head must still be open
     // when the hook runs.
@@ -408,7 +410,7 @@ fn clone_head_hook_is_owner_scoped() {
             heads: Arc::clone(&heads_b),
         }),
         DEFAULT_CLONE_MAX_BYTES,
-        &run,
+        &run_b,
     );
     make_head(&mut store_a, b"ha");
     store_a.db(0).expect("db").start_snapshot_run(
@@ -417,7 +419,7 @@ fn clone_head_hook_is_owner_scoped() {
             heads: Arc::clone(&heads_a),
         }),
         DEFAULT_CLONE_MAX_BYTES,
-        &run,
+        &run_a,
     );
     let inbox_a = inboxes_a.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let inbox_b = inboxes_b.lock().unwrap_or_else(|e| e.into_inner()).clone();
