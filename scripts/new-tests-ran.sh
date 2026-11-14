@@ -356,6 +356,7 @@ tests=(
   retire_unvisited_large
   volatile_order_on_attached_del
   attach_after_spawn_refused
+  attach_after_spawn_refused_at_entry
   reader_claims_attached
   attach_refusal_aborts_run
   shell_only_retire_charge

@@ -21,6 +21,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+/// Serialises every read of a process-global counter in this file.
+/// `category_bytes` is process-wide; libtest runs tests in one process, so a
+/// baseline/compare pair must hold this lock across both reads (nextest's
+/// one-process-per-test isolation is the only other safe option).
+static PROCESS_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn process_counter_lock() -> std::sync::MutexGuard<'static, ()> {
+    PROCESS_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn bound_secs() -> u64 {
     if cfg!(miri) {
         crate::MIRI_WAIT_SECS
@@ -446,6 +458,10 @@ fn reader_adopt_shape(shape: AdoptShape) {
     end_all(&mut store, &[0]);
     reader.stop();
     reader.join().expect("reader join");
+    assert!(
+        control.freed_done_ok() >= 1,
+        "the reader must have destroyed the retired shell before joining Ok"
+    );
     handle.wait().expect("writer commits");
 
     let dump = std::fs::read(&path).expect("dump");
@@ -568,8 +584,18 @@ fn retire_unvisited_large() {
             "precondition: {key:?} is attached"
         );
     }
-    // The sets are covered by the pending counter instead of an attach
-    // assertion: skipping their attach must fail on `pending_large_retires`.
+    // L6: the 65 KiB set is above the 64 KiB attach threshold but below the
+    // 96 KiB counter threshold, so asserting it is marked is the only way to
+    // see a 64-96 KiB set attachment regression (the counter stays 0). The
+    // > 96 KiB sets remain covered by the pending counter instead: skipping
+    // their attach must fail on `pending_large_retires`.
+    {
+        let db = store.db(0).expect("db0");
+        assert!(
+            Db::entry_is_marked(db.keys.get(b"s65").expect("s65")),
+            "precondition: the 65 KiB set is attached"
+        );
+    }
     let lp = store.db(0).expect("db0");
     let lp_entry = lp.keys.get(b"lp70").expect("lp70");
     assert!(
@@ -706,6 +732,78 @@ fn attach_after_spawn_refused() {
     ignore = "native 3-ii shape; the Miri targets are the scaled miri_two_thread_rclone_* tests"
 )]
 #[test]
+fn attach_after_spawn_refused_at_entry() {
+    let _bound = WaitBound::new();
+    let (control, handle, path) = control_and_writer("attach-after-spawn-entry");
+    let run = view::new_run();
+    let mut first = KvStore::new();
+    first.db(0).expect("db0").set(b"k", b"v", None);
+    make_hash(first.db(0).expect("db0"), b"a", 900, 96);
+    let v0 = first
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control), &run);
+    assert_eq!(view::run_open(run.id()), 1, "precondition: one clone open");
+    let reader = snapshot_thread::spawn(vec![v0], Arc::clone(&control), None).expect("spawn");
+    assert!(
+        control.debug_spawned(),
+        "precondition: the reader was spawned"
+    );
+
+    // A second Db (its own store, so its own attach tables and owner) shares the
+    // control and calls the FULL entry point after spawn. A4 says attach precedes
+    // spawn: it must attach nothing.
+    let mut second = KvStore::new();
+    make_hash(second.db(0).expect("db0"), b"h", 900, 96);
+    let owner = second.owner();
+    let open_before = view::open_count_for(owner);
+    assert_eq!(
+        open_before, 0,
+        "precondition: no clone for the second store"
+    );
+    let open_run_before = view::run_open(run.id());
+    let _v1 = second
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control), &run);
+
+    assert!(
+        control.is_aborted(),
+        "a post-spawn attach via the entry point must abort the control"
+    );
+    assert!(
+        !Db::entry_is_marked(second.db(0).expect("db0").keys.get(b"h").expect("h")),
+        "a post-spawn attach must mark no table"
+    );
+    assert_eq!(
+        view::open_count_for(owner),
+        open_before,
+        "a post-spawn attach must open no clone for the owner"
+    );
+    assert_eq!(
+        view::run_open(run.id()),
+        open_run_before,
+        "a post-spawn attach must add no clone to the run"
+    );
+
+    view::abort_run(run.id());
+    reader.stop();
+    reader
+        .join()
+        .expect_err("the save aborts after a post-spawn attach refusal");
+    first.db(0).expect("db0").end_thread_snapshot();
+    second.db(0).expect("db0").end_thread_snapshot();
+    drop(second);
+    drop(first);
+    drop(handle);
+    cleanup(&path);
+}
+
+#[cfg_attr(
+    miri,
+    ignore = "native 3-ii shape; the Miri targets are the scaled miri_two_thread_rclone_* tests"
+)]
+#[test]
 fn reader_claims_attached() {
     let _bound = WaitBound::new();
     let (control, handle, path) = control_and_writer("reader-claims-attached");
@@ -749,6 +847,8 @@ fn reader_claims_attached() {
 #[test]
 fn attach_refusal_aborts_run() {
     let _bound = WaitBound::new();
+    let _counters = process_counter_lock();
+    let baseline = category_bytes(Category::SnapshotBuffer);
     let control = snapshot_thread::ThreadControl::new(Box::new(RefuseSink));
     let run = view::new_run();
     let mut store = KvStore::new();
@@ -758,7 +858,18 @@ fn attach_refusal_aborts_run() {
         .expect("db0")
         .start_thread_snapshot_run(Arc::clone(&control), &run);
     assert!(control.is_aborted(), "a refusal aborts the control");
+    assert_eq!(run.bytes(), 0, "a refused attach leaves nothing charged");
+    assert_eq!(run.pin(), 0, "a refused attach pins nothing");
+    assert_eq!(
+        category_bytes(Category::SnapshotBuffer),
+        baseline,
+        "a refused attach leaves the SnapshotBuffer account at its baseline"
+    );
     let open_after_refusal = view::open_count();
+    // Spawn before the assertions and before abort_all: on a RED failure the
+    // reader is already there to acknowledge the abort, so `Db::drop`'s
+    // `abort_and_wait` returns instead of hanging until the nextest timeout.
+    let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     // Clean teardown before asserting, so the RED fails on the value, not on a
     // leaked clone during drop.
     view::abort_all();
@@ -768,7 +879,6 @@ fn attach_refusal_aborts_run() {
     );
     assert_eq!(view::run_open(run.id()), 0, "the run was aborted");
 
-    let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     reader.stop();
     reader
         .join()
@@ -840,6 +950,9 @@ fn shell_only_retire_charge() {
 #[test]
 fn thread_clone_charges_balance() {
     let _bound = WaitBound::new();
+    // The baseline and the final compare must be a delta read under one lock:
+    // `category_bytes` is process-wide and libtest runs tests in-process.
+    let _counters = process_counter_lock();
     let baseline = category_bytes(Category::SnapshotBuffer);
     let (control, handle, path) = control_and_writer("charges-balance");
     let run = view::new_run();
@@ -1029,12 +1142,27 @@ fn miri_two_thread_rclone_reader_vs_del_attached_hash() {
         .db(0)
         .expect("db0")
         .start_thread_snapshot_run(Arc::clone(&control), &run);
+    {
+        let db = store.db(0).expect("db0");
+        assert!(
+            Db::entry_is_marked(db.keys.get(b"h").expect("h")),
+            "precondition: h is attached (marked) before the DEL"
+        );
+    }
+    assert!(
+        view::run_open(run.id()) >= 1,
+        "precondition: H's clone is open before the DEL"
+    );
     let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     assert!(store.db(0).expect("db0").delete(b"h"));
     drive_to_completion(&mut store, &run, &reader);
     end_all(&mut store, &[0]);
     reader.stop();
     reader.join().expect("reader join");
+    assert!(
+        control.freed_done_ok() >= 1,
+        "the reader must have destroyed the retired shell (A1 detach) before joining Ok"
+    );
     handle.wait().expect("writer commits");
     let dump = std::fs::read(&path).expect("dump");
     assert_one_record(&dump, 0, b"h", &want);
@@ -1055,19 +1183,29 @@ fn miri_two_thread_rclone_set_retire_paths() {
         .db(0)
         .expect("db0")
         .start_thread_snapshot_run(Arc::clone(&control), &run);
-    let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     {
         let db = store.db(0).expect("db0");
-        let w = db.set_write(b"s").expect("set").expect("present");
-        let member = w.as_ref().members().into_iter().next().expect("member");
-        drop(w);
-        let mut w = db.set_write(b"s").expect("set").expect("present");
-        assert!(w.remove(&member));
+        assert!(
+            Db::entry_is_marked(db.keys.get(b"s").expect("s")),
+            "precondition: s is attached (marked) before the DEL"
+        );
     }
+    assert!(
+        view::run_open(run.id()) >= 1,
+        "precondition: S's clone is open before the DEL"
+    );
+    let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
+    // DEL the key, not just a member: the set detach and retire branch
+    // (`value::ops_for(Set, Hashtable).free`) must run under Miri.
+    assert!(store.db(0).expect("db0").delete(b"s"));
     drive_to_completion(&mut store, &run, &reader);
     end_all(&mut store, &[0]);
     reader.stop();
     reader.join().expect("reader join");
+    assert!(
+        control.freed_done_ok() >= 1,
+        "the reader must have destroyed the retired set shell (A1 detach) before joining Ok"
+    );
     handle.wait().expect("writer commits");
     let dump = std::fs::read(&path).expect("dump");
     assert_one_record(&dump, 0, b"s", &want);
