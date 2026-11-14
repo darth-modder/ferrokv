@@ -3483,6 +3483,17 @@ mod tests {
         }
     }
 
+    /// A process-wide immutable `HashtableType` for tests that ADOPT a table
+    /// (L2). Those tables can outlive the test's stack: the TLS `Registry`
+    /// releases them through the type's function pointers at thread exit, so a
+    /// stack `h_type()` is a use-after-scope (the old debug SIGSEGV). A
+    /// `Box::leak` keeps it alive but trips Miri's leak checker; a `static`
+    /// `OnceLock` lives in static storage (no heap) and is shared read-only.
+    fn shared_h_type() -> *mut HashtableType {
+        static TY: std::sync::OnceLock<HashtableType> = std::sync::OnceLock::new();
+        TY.get_or_init(h_type) as *const HashtableType as *mut HashtableType
+    }
+
     /// Transient lookup key for hash-entry tables (a bare field sds).
     struct TmpKey(*mut u8);
     fn tmp_key(field: &[u8]) -> TmpKey {
@@ -7671,10 +7682,10 @@ mod tests {
             // so A (the second pinned clone) still gets its one step. With the
             // filter removed, B takes the step and A is skipped at the deadline.
             {
-                // L2: leaked type (this scope adopts tables; a stack type that
-                // died before the TLS Registry::drop released them through it
-                // was the old debug-SIGSEGV cause, not a production bug).
-                let ty: &'static mut HashtableType = Box::leak(Box::new(h_type()));
+                // L2: a static type (this scope adopts tables; a stack type
+                // that died before the TLS Registry::drop released them through
+                // it was the old debug-SIGSEGV cause, not a production bug).
+                let ty = shared_h_type();
                 let ht_a = small_h_table(ty, 6);
                 let ht_b = small_h_table(ty, 6);
                 let _ib = attach_ht_owner(ht_b, false, owner_b);
@@ -7803,16 +7814,17 @@ mod tests {
     /// Now the pump takes exactly one root step with an expired deadline and
     /// the clone is asserted still open and partial before the abort.
     ///
-    /// L2: the `HashtableType` is leaked. A stack-allocated type that dies
-    /// before the TLS `Registry::drop` releases these adopted tables through it
-    /// was the debug SIGSEGV seen in the first 3-i RED; there is no production
-    /// bug, and leaking the type in tests that adopt removes it.
+    /// L2: a static `HashtableType`. A stack-allocated type that dies before
+    /// the TLS `Registry::drop` releases these adopted tables through it was the
+    /// debug SIGSEGV seen in the first 3-i RED; there is no production bug, and
+    /// a static type in tests that adopt removes it (and stays leak-free under
+    /// Miri, unlike `Box::leak`).
     #[test]
     fn reclaim_owner_then_abort_frees_once() {
         unsafe {
             let owner_a = new_owner();
             let owner_b = new_owner();
-            let ty: &'static mut HashtableType = Box::leak(Box::new(h_type()));
+            let ty = shared_h_type();
             let ht_a = small_h_table(ty, 6);
             let ht_b = small_h_table(ty, 6);
             let _ia = attach_ht_owner(ht_a, false, owner_a);
