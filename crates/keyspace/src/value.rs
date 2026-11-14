@@ -22,9 +22,12 @@ use std::sync::OnceLock;
 /// * `clone_value` returns an independent object that shares nothing mutable with the
 ///   original, and `free` releases everything `clone_value` or the constructor allocated;
 /// * the ops are called from the executor, the snapshot reader (`rdb_save`, read-only) and
-///   the background free thread (through raw pointers, never an `OwnedObject`), so they must
-///   not depend on thread-local state; the `OwnedObject` wrapper itself is `!Send` (it may
-///   carry a marked table pinned to its registry's thread).
+///   the background free thread (through raw pointers, never an `OwnedObject`). The bio
+///   thread only ever receives UNMARKED tables: `should_free_async` refuses a marked table
+///   (so it is released on its owner thread, where `hashtable_release` can adopt it) and
+///   `flush_async` aborts every clone before it submits tables. An op may therefore consult
+///   thread-local state for the tables the bio thread sees. The `OwnedObject` wrapper itself
+///   is `!Send` (it may carry a marked table pinned to its registry's thread).
 ///
 /// All methods are `unsafe` because `value` must be a live pointer of exactly the layout the
 /// ops were registered for; the keyspace guarantees that by routing on the header's
