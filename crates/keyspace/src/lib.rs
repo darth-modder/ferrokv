@@ -187,13 +187,25 @@ pub(crate) mod reference_paths {
 /// passes `None` and never calls this function. This function is `unsafe` and
 /// clippy-banned outside those sites so a new safe wrapper cannot silently
 /// drop the premise.
+///
+/// **A11 residual.** Premise 2 holds only while the `Db` has not been moved
+/// out of its store. A safe `std::mem::swap` can put an owner-A `Db` into
+/// store B, so a `wait` reached from that moved `Db` no longer proves which
+/// store holds the `&mut` for `owner`. That is the documented A11 residual
+/// (ADR-0010 (c) decision Q1(a)); `KvStore::snapshot_pump` catches it with its
+/// foreign-`Db` refusal, but this lower-level `Db`-witness path cannot prove
+/// it and is the documented convention.
 #[allow(clippy::disallowed_methods)] // FUNNEL: pump from an executor wait loop (2b §2.5(b)).
 pub(crate) unsafe fn pump_in_wait(owner: view::Owner) {
     // The reader must never pump (MED-1 / A6): its TLS registry belongs to the
     // executor thread, and a reader-side pump would be unscoped. The reader
     // passes `None` to every gate wait, so reaching here on the traversal
-    // thread is a wiring bug. Always-on (not a debug assert) so the release
-    // gate can pin it too; the name check is one thread-local lookup.
+    // thread is a wiring bug. This always-on check is a CANARY, not the
+    // soundness guard: it is keyed to the literal thread name, so a rename or
+    // thread reuse evades it. The real invariant lives in the `Option<Owner>`
+    // plumbing (`Role::Executor` is the only `Some`; see `pump_owner_for` and
+    // its unit test). It stays always-on so the release gate sees the same
+    // canary as debug; the name check is one thread-local lookup.
     assert!(
         std::thread::current().name() != Some("snapshot-traversal"),
         "the snapshot traversal thread must never pump clones"
@@ -216,6 +228,13 @@ pub(crate) unsafe fn pump_in_wait(owner: view::Owner) {
 /// `sink.park_not_hard_blocked` call is a single ≤ 1 ms park with no pump of
 /// its own (the server `DbSink` cannot hold the witness), so this loop supplies
 /// the pump between parks.
+///
+/// **A11 residual.** The witness is the `&mut Db`, so this holds only while
+/// the `Db` has not been moved out of its store. After a safe
+/// `std::mem::swap` of a `Db`, the owner and the store holding the witness can
+/// differ: that is the documented A11 residual (decision Q1(a)), caught by
+/// `KvStore::snapshot_pump`'s foreign-`Db` refusal but not provable on this
+/// lower-level path.
 #[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
 unsafe fn wait_sink_pumping(sink: &dyn SnapshotSink, owner: view::Owner) -> bool {
     loop {
@@ -3368,9 +3387,10 @@ impl KvStore {
         let elapsed = unsafe { view::pump(self.owner, deadline) };
         // B.7 writer-side head hook: refresh every clone writer's expected head
         // after the pump sealed the previous one (the registry is thread-local,
-        // so the writer thread cannot read it itself).
+        // so the writer thread cannot read it itself). Owner-scoped (MED-1): a
+        // second store on this thread must not publish its own head here.
         #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(&head) = view::debug_open_inboxes().first() {
+        if let Some(&head) = view::debug_open_inboxes_for(self.owner).first() {
             for db in &self.dbs {
                 if let Some(snapshot) = &db.snapshot {
                     snapshot.sink.set_clone_head(head);
