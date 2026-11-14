@@ -373,6 +373,7 @@ not-executor	1	crates/keyspace/src/snapshot_thread.rs	finish_sink	let mut sink =
 not-executor	1	crates/keyspace/src/snapshot_thread.rs	free_recorded	let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 after-open()==0	1	crates/keyspace/src/snapshot_thread.rs	join	.join()	post-run traversal join
 not-executor	1	crates/keyspace/src/snapshot_thread.rs	join	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
+not-executor	1	crates/keyspace/src/snapshot_thread.rs	lock_sink	self.sink.lock().unwrap_or_else(|e| e.into_inner())	3-ii fix1: short sink-lock critical section shared by spawn and attach (not a pump site)
 not-executor	1	crates/keyspace/src/snapshot_thread.rs	push_view	let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/keyspace/src/snapshot_thread.rs	record_clones	let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
 executor-pumps	1	crates/keyspace/src/snapshot_thread.rs	record_entry	&& !hard_wait.wait_not_hard_blocked(pump)	role-scoped wait: Executor passes Some(owner), Reader/Retired pass None (MED-1)
@@ -490,6 +491,7 @@ not-executor	1	crates/keyspace/src/table.rs	collect	std::thread::yield_now();	bo
 not-executor	2	crates/keyspace/src/table.rs	scan	for e in entries.drain(..) {	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	attach_after_spawn_refused	handle.wait().expect("writer commits");	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	attach_after_spawn_refused	reader.join().expect("reader join");	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
+not-executor	1	crates/keyspace/src/thread_clone_tests.rs	attach_after_spawn_refused_at_entry	.join()	3-ii fix1: test-harness wait (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	attach_refusal_aborts_run	.join()	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	drive_to_completion	std::thread::yield_now();	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	miri_two_thread_rclone_reader_vs_del_attached_hash	handle.wait().expect("writer commits");	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
@@ -497,6 +499,7 @@ not-executor	1	crates/keyspace/src/thread_clone_tests.rs	miri_two_thread_rclone_
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	miri_two_thread_rclone_set_retire_paths	handle.wait().expect("writer commits");	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	miri_two_thread_rclone_set_retire_paths	reader.join().expect("reader join");	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	park_not_hard_blocked	self.inner.park_not_hard_blocked()	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
+not-executor	1	crates/keyspace/src/thread_clone_tests.rs	process_counter_lock	.lock()	3-ii fix1: file-local counter lock (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	reader_adopt_shape	handle.wait().expect("writer commits");	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	reader_adopt_shape	reader.join().expect("reader join");	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	reader_claims_attached	handle.wait().expect("writer commits");	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
