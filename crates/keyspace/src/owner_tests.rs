@@ -3,15 +3,16 @@
 #![allow(clippy::disallowed_methods)] // FUNNEL TEST: proves the reader thread is refused by pump_in_wait.
 use encodings::hashtable::view;
 
-/// A6 / MED-1: the reader must never pump. `pump_in_wait` refuses to run on
-/// the `snapshot-traversal` thread (the reader passes `None` to every gate
-/// wait, so it can never reach the pump); the guard is an always-on assert so
-/// both the debug and release gates see it.
+/// A6 / MED-1: `pump_in_wait` refuses to run on the `snapshot-traversal`
+/// thread (the reader passes `None` to every gate wait, so it can never reach
+/// the pump). This pins the always-on **canary**; the real invariant is the
+/// role→`Option<Owner>` mapping in `snapshot_thread::pump_owner_for`, whose
+/// unit test pins the reader's `None`.
 ///
 /// Guard: the thread-name `assert!` at the top of `pump_in_wait`. With it
 /// removed, the call returns normally and this test fails.
 #[test]
-fn reader_never_pumps() {
+fn snapshot_traversal_thread_is_refused() {
     let owner = view::new_owner();
     let outcome = std::thread::Builder::new()
         .name("snapshot-traversal".into())

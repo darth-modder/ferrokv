@@ -50,6 +50,18 @@ enum Role {
     Retired,
 }
 
+/// MED-1 / A6: the one place that maps a [`Role`] to the owner whose clones a
+/// gate wait may pump. Only the executor carries an owner; the reader and the
+/// retired-entry path pass `None` and never pump. This mapping **is** the A6
+/// invariant (the thread-name assert in `pump_in_wait` is only a canary), so
+/// its unit test pins all three arms.
+fn pump_owner_for(role: Role) -> Option<encodings::hashtable::view::Owner> {
+    match role {
+        Role::Executor(owner) => Some(owner),
+        Role::Reader | Role::Retired => None,
+    }
+}
+
 /// What [`ThreadControl::record_entry`] did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Recorded {
@@ -785,10 +797,7 @@ impl ThreadControl {
     fn record_entry(&self, entry: EntryPtr, db: u32, epoch: u32, role: Role) -> Recorded {
         let wait_busy = matches!(role, Role::Executor(_));
         // MED-1 / A6: only the executor pumps, and only its own store's clones.
-        let pump = match role {
-            Role::Executor(owner) => Some(owner),
-            Role::Reader | Role::Retired => None,
-        };
+        let pump = pump_owner_for(role);
         loop {
             match entry.try_claim(epoch) {
                 Claim::Won => break,
@@ -1439,6 +1448,38 @@ pub fn spawn(
         control,
         thread: Some(thread),
     })
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    /// L2 / MED-1 / A6: the role→pump-owner mapping is the invariant behind the
+    /// `Option<Owner>` plumbing. Only the executor pumps, and only its own
+    /// store's clones; the reader and retired paths pass `None`.
+    ///
+    /// Guard: map `Role::Reader` (or `Retired`) to `Some(owner)` and this test
+    /// fails — that is the regression the renamed `snapshot_traversal_thread_is_refused`
+    /// cannot see, because it only exercises the thread-name canary.
+    #[test]
+    fn only_the_executor_maps_to_a_pump_owner() {
+        let owner = encodings::hashtable::view::new_owner();
+        assert_eq!(
+            pump_owner_for(Role::Reader),
+            None,
+            "the reader must never pump"
+        );
+        assert_eq!(
+            pump_owner_for(Role::Retired),
+            None,
+            "the retired-entry path must never pump"
+        );
+        assert_eq!(
+            pump_owner_for(Role::Executor(owner)),
+            Some(owner),
+            "the executor pumps its own store's clones"
+        );
+    }
 }
 
 #[cfg(test)]
