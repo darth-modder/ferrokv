@@ -547,16 +547,7 @@ fn retire_unvisited_large() {
     let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     wait_reader_parked(&probes);
     assert!(!reader.is_scan_done(), "the reader is parked mid-scan");
-    for key in [
-        b"h65".as_slice(),
-        b"s65",
-        b"h96",
-        b"s96",
-        b"h200",
-        b"s200",
-        b"h1m",
-        b"s1m",
-    ] {
+    for key in [b"h65".as_slice(), b"h96", b"h200", b"h1m"] {
         let db = store.db(0).expect("db0");
         let entry = db.keys.get(key).expect("large collection");
         assert!(
@@ -564,6 +555,8 @@ fn retire_unvisited_large() {
             "precondition: {key:?} is attached"
         );
     }
+    // The sets are covered by the pending counter instead of an attach
+    // assertion: skipping their attach must fail on `pending_large_retires`.
     let lp = store.db(0).expect("db0");
     let lp_entry = lp.keys.get(b"lp70").expect("lp70");
     assert!(
