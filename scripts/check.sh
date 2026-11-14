@@ -300,11 +300,9 @@ step_27_nextest_alloc_acct_guard() {
 step_28_nextest_snapshot_thread_debug() {
   # The release runs compile out debug_assert!, so run the thread snapshot tests once in the
   # debug profile to execute the debug-only invariants natively. `thread_` covers the 3-ii
-  # thread-build attach/detach tests; the server's thread_clone tests get their own run.
+  # thread-build attach/detach tests. 3-iv adds the server's real thread-build attach tests
+  # (and their own step); a zero-match server filter is not a gate today.
   timeout 2400 cargo nextest run -p keyspace --features snapshot-thread thread_
-  # 3-iv adds the server's thread-build attach tests; until then this staged
-  # filter matches nothing, so a zero-match run is not a gate failure.
-  timeout 2400 cargo nextest run -p server --features snapshot-thread thread_clone --no-tests=pass
 }
 
 step_29_miri_keyspace() {
