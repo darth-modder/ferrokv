@@ -21,6 +21,11 @@ use std::time::{Duration, Instant};
 #[cfg(all(any(feature = "jemalloc", feature = "mimalloc"), not(miri)))]
 alloc_acct::install_global_allocator!();
 
+/// `debug_cross_store_move_aborts` is process-global: under libtest's in-process
+/// harness (`cargo test`, `cargo miri test`) the control could observe the other
+/// test's abort, so the two tests take this lock.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn unique_dir(name: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -64,6 +69,7 @@ fn marked(db: &mut keyspace::Db, key: &[u8]) -> bool {
 
 #[test]
 fn cross_store_move_refuses() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = unique_dir("refuse");
     let mut store_a = KvStore::new();
     let mut store_b = KvStore::new();
@@ -191,6 +197,7 @@ fn cross_store_move_refuses() {
 
 #[test]
 fn same_store_move_does_not_abort() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = unique_dir("same");
     let mut store_a = KvStore::new();
     big_table(&mut store_a);
