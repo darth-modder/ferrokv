@@ -676,13 +676,15 @@ fn g14_parked_executor_pumps_the_head_clone() {
         0,
         "the head clone sealed while the executor was parked"
     );
-    // The ADR's "< 1 s" G14 acceptance is a gate-cell measurement on a quiet
-    // host (ADR §8, step 4 gate run), not a unit-test assertion: under a fully
-    // parallel test run (PC Windows release took 2.5 s) a 1 s wall-clock bound is
-    // flaky by construction. The test keeps a 5 s liveness/regression bound in
-    // every native build (a missing pump is the 5 s RED, a hang is far beyond it)
-    // and reports the time; Miri is not wall-clock timeable and keeps its budget.
+    // Q8: the 100 MiB release gate asserts the ADR's "< 1 s" acceptance. Debug
+    // keeps the 5 s liveness/regression bound (the unoptimised copy is slower);
+    // Miri is not wall-clock timeable and keeps its budget.
     eprintln!("G14 elapsed: {elapsed:?}");
+    #[cfg(all(not(miri), not(debug_assertions)))]
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "Q8 G14 acceptance: a 100 MB head clone completes in < 1 s in release, took {elapsed:?}"
+    );
     #[cfg(not(miri))]
     assert!(
         elapsed < Duration::from_secs(5),

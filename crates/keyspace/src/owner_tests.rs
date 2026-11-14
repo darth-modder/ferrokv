@@ -1,5 +1,6 @@
 //! ADR-0010 (c) step 3-i (MED-1): store-scoping unit pins that must run in
 //! both builds (the clone-stream module is default-build only).
+#![allow(clippy::disallowed_methods)] // FUNNEL TEST: proves the reader thread is refused by pump_in_wait.
 use encodings::hashtable::view;
 
 /// A6 / MED-1: the reader must never pump. `pump_in_wait` refuses to run on

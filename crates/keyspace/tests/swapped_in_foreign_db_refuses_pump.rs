@@ -83,7 +83,7 @@ fn swapped_in_foreign_db_refuses_pump() {
     let tm = hw.table();
 
     let before = keyspace::debug_pump_refusals();
-    let spent = store_a.snapshot_pump(Instant::now() + Duration::from_millis(20));
+    let spent = store_a.snapshot_pump(Instant::now());
     let (started, open) = encodings::hashtable::view::debug_run_copy_started(run_a.id());
     assert_eq!(
         spent,

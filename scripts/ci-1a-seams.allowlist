@@ -138,6 +138,7 @@
 1	crates/keyspace/src/lib.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: pump from an executor wait loop (2b §2.5(b)).
 1	crates/keyspace/src/lib.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned safe pump wrapper (2a-ii).
 1	crates/keyspace/src/lib.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned start-of-save attach_in site (2a-ii).
+1	crates/keyspace/src/owner_tests.rs	#![allow(clippy::disallowed_methods)] // FUNNEL TEST: proves the reader thread is refused by pump_in_wait.
 10	crates/keyspace/src/set.rs	#[allow(clippy::disallowed_methods)]
 1	crates/keyspace/src/set.rs	/// `TableMut::mint(ht, &mut ())` witness around the funnel.
 1	crates/keyspace/src/set.rs	/// a handle minted from it is live. Sanctioned `TableMut::mint` site
