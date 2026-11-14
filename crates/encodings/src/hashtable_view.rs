@@ -1275,7 +1275,10 @@ pub fn open_count() -> usize {
     VIEWS.try_with(|r| r.borrow().open.len()).unwrap_or(0)
 }
 
-/// Open clones of `owner` on this thread. Safe and teardown-safe.
+/// Open clones of `owner` on this thread. Safe and teardown-safe. Test
+/// observability only (MED-1): always compiled and `#[doc(hidden)]`, like
+/// [`debug_open_inboxes`], so no production call can grow a dependency on it.
+#[doc(hidden)]
 pub fn open_count_for(owner: Owner) -> usize {
     VIEWS
         .try_with(|r| {
@@ -1318,6 +1321,27 @@ pub fn debug_open_inboxes() -> Vec<usize> {
                     reg.by_table
                         .get(k)
                         .map(|st| Arc::as_ptr(&st.inbox) as usize)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Test observability (MED-1): like [`debug_open_inboxes`], but only the open
+/// clones of `owner`, in registry `open` order. The B.7 head hook uses it so
+/// one store's pump publishes that store's head, not whichever store's clone
+/// is thread-oldest. Read-only and teardown-safe (empty after TLS teardown).
+#[doc(hidden)]
+pub fn debug_open_inboxes_for(owner: Owner) -> Vec<usize> {
+    VIEWS
+        .try_with(|r| {
+            let reg = r.borrow();
+            reg.open
+                .iter()
+                .filter_map(|k| {
+                    reg.by_table
+                        .get(k)
+                        .and_then(|st| (st.owner == owner).then_some(Arc::as_ptr(&st.inbox) as usize))
                 })
                 .collect()
         })
@@ -7640,17 +7664,24 @@ mod tests {
                     "B pinned and not reclaimed yet"
                 );
                 view_pump(owner_a, Instant::now() + Duration::from_millis(200));
+                // L5: compute the observed state first, then abort, then assert.
+                // A failing RED must leave through abort_all (the normal
+                // teardown), not a panic while a pinned clone is still in the
+                // registry: unwinding that state used to free the adopted
+                // table outside the abort path and SIGSEGV in debug.
+                let reclaim_a = test_reclaim_state(ht_a).and_then(|s| s.1);
+                let reclaim_b = test_reclaim_state(ht_b).and_then(|s| s.1);
+                abort_all();
                 assert_ne!(
-                    test_reclaim_state(ht_a).and_then(|s| s.1),
+                    reclaim_a,
                     Some((0, 0)),
                     "pinned reclaim: pump(A) advances A's clone"
                 );
                 assert_eq!(
-                    test_reclaim_state(ht_b).and_then(|s| s.1),
+                    reclaim_b,
                     Some((0, 0)),
                     "pinned reclaim: pump(A) must not advance B's clone"
                 );
-                abort_all();
             }
 
             // (3) Pending flush: B has a copied-but-unflushed pending buffer.
@@ -7716,6 +7747,47 @@ mod tests {
                 hashtable_release(ht_a);
                 hashtable_release(ht_b);
             }
+        }
+    }
+
+    /// L5: reclaiming a pinned clone of the **correct** owner and then
+    /// `abort_all` frees the reclaimed table exactly once (no double-free).
+    /// A reclaim that already drained a table must not be freed again by the
+    /// abort; an abort that did would fault here.
+    #[test]
+    fn reclaim_owner_then_abort_frees_once() {
+        unsafe {
+            let owner_a = new_owner();
+            let owner_b = new_owner();
+            let mut ty = h_type();
+            let ht_a = small_h_table(&raw mut ty, 6);
+            let ht_b = small_h_table(&raw mut ty, 6);
+            let _ia = attach_ht_owner(ht_a, false, owner_a);
+            hashtable_release(ht_a);
+            let _ib = attach_ht_owner(ht_b, false, owner_b);
+            hashtable_release(ht_b);
+            assert_eq!(
+                test_reclaim_state(ht_a).and_then(|s| s.1),
+                Some((0, 0)),
+                "precondition: A is pinned and not reclaimed"
+            );
+            assert_eq!(
+                test_reclaim_state(ht_b).and_then(|s| s.1),
+                Some((0, 0)),
+                "precondition: B is pinned and not reclaimed"
+            );
+            view_pump(owner_a, Instant::now() + Duration::from_millis(200));
+            let reclaim_a = test_reclaim_state(ht_a).and_then(|s| s.1);
+            let reclaim_b = test_reclaim_state(ht_b).and_then(|s| s.1);
+            abort_all();
+            assert_ne!(
+                reclaim_a,
+                Some((0, 0)),
+                "A's own pump reclaimed A's pinned table"
+            );
+            assert_eq!(reclaim_b, Some((0, 0)), "B was not touched");
+            assert_eq!(open_count(), 0, "abort_all closes every remaining clone");
+            // No manual release: both tables were adopted, so abort owns them.
         }
     }
 
