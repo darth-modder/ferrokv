@@ -27,17 +27,30 @@ fail=0
 # Every tracked file under `crates/`, via `git grep`. `awk` strips `//`
 # comments, then keeps only lines that still mention `LEGACY_OWNER` outside the
 # one allowed file.
+#
+# L5: capture `git grep`'s status. Outside a git checkout it exits > 1 (e.g.
+# 128, "not a git repository"); the old `2>/dev/null | awk` pipeline saw empty
+# input and exited 0, failing open. Never accept > 1 as "no matches".
+grep_out=$(git grep -n "LEGACY_OWNER" -- crates 2>&1)
+grep_rc=$?
+if [ "$grep_rc" -gt 1 ]; then
+    echo "ci-1a-legacy-owner: git grep failed (rc=$grep_rc); refusing to fail open:" >&2
+    printf '%s\n' "$grep_out" >&2
+    exit 2
+fi
 outside=$(
-    git grep -n "LEGACY_OWNER" -- crates 2>/dev/null \
-        | awk -v allowed="$file" '
-            {
-                orig = $0
-                line = $0
-                sub(/\/\/.*/, "", line)
-                if (index(line, "LEGACY_OWNER") == 0) next
-                if (index(orig, allowed ":") == 1) next
-                print orig
-            }'
+    printf '%s\n' "$grep_out" | awk -v allowed="$file" '
+        {
+            orig = $0
+            line = $0
+            # L5: never strip `//` on a line containing a double quote: the
+            # pair may sit inside a string literal, and stripping would hide a
+            # real use after it. A false positive fails closed.
+            if (index(line, "\"") == 0) sub(/\/\/.*/, "", line)
+            if (index(line, "LEGACY_OWNER") == 0) next
+            if (index(orig, allowed ":") == 1) next
+            print orig
+        }'
 )
 if [ -n "$outside" ]; then
     echo "ci-1a-legacy-owner: LEGACY_OWNER used outside hashtable_view.rs (production must use a store owner):"
@@ -56,7 +69,9 @@ prod=$(
         /^mod tests \{/ { exit }
         {
             line = $0
-            sub(/\/\/.*/, "", line)
+            # L5: same rule as the `outside` pass: a line with a `"` may hold
+            # `//` inside a string, so do not strip it.
+            if (index(line, "\"") == 0) sub(/\/\/.*/, "", line)
             n = gsub(/LEGACY_OWNER/, "&", line)
             if (n > 0) { printf "%d: %s\n", FNR, line }
             total += n
