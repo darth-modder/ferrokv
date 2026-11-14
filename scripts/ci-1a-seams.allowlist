@@ -9,10 +9,10 @@
 1	clippy.toml	{ path = "encodings::hashtable::view::Charge::__for_job_test", reason = "TEST ONLY (ADR-0010 (c) step 1d R1): standalone Charge for the direct bio-job test; production charges ride on real clone items" },
 1	clippy.toml	{ path = "encodings::hashtable::view::attach", reason = "ADR-0010 (c) 1d-ii L7/2a-i: attach only at snapshot start with no keyspace write handle live; production reaches it through Db::start_snapshot_run (2a-ii), never directly" },
 1	clippy.toml	{ path = "encodings::hashtable::view::attach_in", reason = "ADR-0010 (c) FU-1C-RUNBYTES/2a-i: the run-owned attach entry; like attach, start-of-save only with no keyspace write handle live" },
-1	clippy.toml	{ path = "encodings::hashtable::view::pump", reason = "ADR-0010 (c) I14/2a-i/2b: pump is unsafe because a live keyspace write handle on any table of this thread would defeat the borrow discipline; sanctioned safe entries are KvStore::snapshot_pump / snapshot_pump_wait (&mut self) and the keyspace-internal unsafe wait-loop pump_in_wait" },
+1	clippy.toml	{ path = "encodings::hashtable::view::pump", reason = "ADR-0010 (c) I14/2a-i/2b/MED-1: pump(owner) is unsafe because a live keyspace write handle on any of that owner's tables would defeat the borrow discipline; it touches only clones of the given owner in all four passes; sanctioned safe entries are KvStore::snapshot_pump / snapshot_pump_wait (&mut self) and the keyspace-internal unsafe wait-loop pump_in_wait(owner)" },
 1	clippy.toml	{ path = "keyspace::Db::start_snapshot_run", reason = "ADR-0010 (c) 2a-iii/2b: attach at start is allowed only at the single sanctioned Server::start_bgsave site (CLONE_ATTACH_DEFAULT=true since 2b); every other caller is denied" },
-1	clippy.toml	{ path = "keyspace::pump_in_wait", allow-invalid = true, reason = "ADR-0010 (c) I14/2b H1: the unsafe executor wait pump requires no live keyspace write handle and one store per executor thread; only the keyspace wait sites that hold &mut Db (and the empty-registry thread reader) may call it" },
-1	clippy.toml	{ path = "keyspace::wait_sink_pumping", allow-invalid = true, reason = "ADR-0010 (c) I14/2b H1: the unsafe wait helper around pump_in_wait; only the keyspace wait sites that hold &mut Db may call it" },
+1	clippy.toml	{ path = "keyspace::pump_in_wait", allow-invalid = true, reason = "ADR-0010 (c) I14/2b H1/MED-1: the unsafe executor wait pump requires no live keyspace write handle and pumps only the named owner's clones; only the keyspace wait sites that hold &mut Db may call it (the reader passes None and never pumps)" },
+1	clippy.toml	{ path = "keyspace::wait_sink_pumping", allow-invalid = true, reason = "ADR-0010 (c) I14/2b H1/MED-1: the unsafe wait helper around pump_in_wait(owner); only the keyspace wait sites that hold &mut Db for that owner may call it" },
 1	crates/encodings-oracle/tests/entry_oracle.rs	#![allow(clippy::disallowed_methods)]
 1	crates/encodings-oracle/tests/entry_oracle.rs	// no keyspace write handle, so it mints through the `__mint_unchecked` seam
 1	crates/encodings-oracle/tests/entry_oracle.rs	unsafe { rh::EntryMut::__mint_unchecked(e as *mut c_void) }
@@ -104,7 +104,7 @@
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(1000 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(v)));
 1	crates/encodings/src/hashtable_view.rs	let _c = ChainMut::raw(ht, table, head, root, 0);
-49	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
+50	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht1);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht2);
 1	crates/encodings/src/hashtable_view.rs	let mut tm2 = TableMut::__mint(ht2);
@@ -148,8 +148,10 @@
 1	crates/keyspace/src/set.rs	unsafe { ht::TableMut::mint(self.ht(), &mut self.w) }
 1	crates/keyspace/src/snapshot_stream.rs	#![allow(clippy::disallowed_methods)] // FUNNEL TEST: start-of-save attach driver (2a-ii M1).
 2	crates/keyspace/src/snapshot_stream.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
+1	crates/keyspace/tests/swapped_in_foreign_db_refuses_pump.rs	#![allow(clippy::disallowed_methods)]
 1	crates/keyspace/tests/trait_wait_does_not_pump.rs	#![allow(clippy::disallowed_methods)]
 1	crates/keyspace/tests/trait_wait_does_not_pump.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: direct start-of-save attach (2b H2).
+1	crates/keyspace/tests/two_store_pump_scoped.rs	#![allow(clippy::disallowed_methods)]
 1	crates/keyspace/tests/ui/gated_seam_forge.rs	let _em = unsafe { encodings::hashtable::EntryMut::__mint_unchecked(e) };
 1	crates/keyspace/tests/ui/gated_seam_forge.rs	let _o = unsafe { encodings::entry::OwnedEntry::__from_raw(e) };
 1	crates/keyspace/tests/ui/gated_seam_forge.rs	let _tm = unsafe { encodings::hashtable::TableMut::__mint(ht) };

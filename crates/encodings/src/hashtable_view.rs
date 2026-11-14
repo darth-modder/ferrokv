@@ -15,9 +15,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::num::NonZeroU64;
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -42,6 +43,36 @@ static NEXT_RUN: AtomicUsize = AtomicUsize::new(1);
 pub fn next_run_id() -> RunId {
     RunId(NEXT_RUN.fetch_add(1, Ordering::Relaxed) as u64)
 }
+
+// ---------------------------------------------------------------------------------------
+// Owner identity (MED-1, I14 half 2)
+// ---------------------------------------------------------------------------------------
+
+/// The store a clone belongs to (ADR-0010 (c) step 3-i, MED-1).
+///
+/// Every clone records the owner passed to [`attach_in`]. [`pump`] takes an
+/// owner and touches only that owner's clones in **all four passes** (head
+/// selection, pinned reclaim, pending flush and seal), so a pump driven by one
+/// store's `&mut` cannot copy another store's attached table while that store
+/// holds a live write handle.
+#[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
+pub struct Owner(NonZeroU64);
+
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(2);
+
+/// A fresh owner identity. Every `Db`/`KvStore` gets one; ids are never reused.
+pub fn new_owner() -> Owner {
+    Owner(
+        NonZeroU64::new(NEXT_OWNER.fetch_add(1, Ordering::Relaxed))
+            .expect("owner ids start at 2 and wrap only after 2^64 attaches"),
+    )
+}
+
+/// Owner `1`, reserved for the legacy [`attach`] entry point used by the
+/// encodings unit tests. Production must never attach with it: production
+/// attaches through [`attach_in`] with the store's fresh owner. A CI grep
+/// (`scripts/ci-1a-legacy-owner.sh`) pins every use.
+pub const LEGACY_OWNER: Owner = Owner(NonZeroU64::new(1).unwrap());
 
 /// A run owns its charged-bytes and pin counters (FU-1C-RUNBYTES, A6).
 ///
@@ -960,6 +991,8 @@ fn unset_slots(blk: &AttachBlock) -> usize {
 /// One open clone (executor-owned, `!Send` by the raw table pointer).
 pub(crate) struct CloneState {
     run: RunId,
+    /// The store this clone belongs to (MED-1): every pump pass filters on it.
+    owner: Owner,
     table: *mut Hashtable,
     blocks: [Option<AttachBlock>; 2],
     /// Next copy slot: (block position, root index).
@@ -1240,6 +1273,19 @@ fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
 /// teardown, when there is no registry to drain).
 pub fn open_count() -> usize {
     VIEWS.try_with(|r| r.borrow().open.len()).unwrap_or(0)
+}
+
+/// Open clones of `owner` on this thread. Safe and teardown-safe.
+pub fn open_count_for(owner: Owner) -> usize {
+    VIEWS
+        .try_with(|r| {
+            r.borrow()
+                .by_table
+                .values()
+                .filter(|st| st.owner == owner)
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 /// Open clones of `run` on this thread. Safe and teardown-safe.
@@ -1675,22 +1721,32 @@ pub unsafe fn attach(ht: *mut Hashtable, run: RunId, head: CloneHead) -> Arc<Clo
     // Legacy path (§FU-1C-RUNBYTES: kept for the existing encodings tests):
     // the run id looks its counter up in the global map and there is no pin
     // counter. Production uses `attach_in` with a run-owned `Run`.
-    unsafe { attach_impl(ht, run, run_bytes_for(run), None, head) }
+    unsafe { attach_impl(ht, run, LEGACY_OWNER, run_bytes_for(run), None, head) }
 }
 
 /// Capture the attach geometry and open a clone for `run` (FU-1C-RUNBYTES).
 /// Production attaches only through this entry point, so the run's counters
 /// are the ones the caller owns and are never re-created.
 ///
+/// `owner` is the store this clone belongs to (MED-1): [`pump`] only touches
+/// clones of the owner it is given, so a store's `&mut` cannot copy another
+/// store's attached table.
+///
 /// # Safety
 /// Same as [`attach`]: `ht` is a live table owned by the calling executor,
 /// it stays live and unreachable to commands until the clone is sealed or
 /// aborted, and no keyspace writer handle on it is live on this thread.
-pub unsafe fn attach_in(ht: *mut Hashtable, run: &Run, head: CloneHead) -> Arc<CloneInbox> {
+pub unsafe fn attach_in(
+    ht: *mut Hashtable,
+    run: &Run,
+    owner: Owner,
+    head: CloneHead,
+) -> Arc<CloneInbox> {
     unsafe {
         attach_impl(
             ht,
             run.id,
+            owner,
             Arc::clone(&run.bytes),
             Some(Arc::clone(&run.pin)),
             head,
@@ -1701,6 +1757,7 @@ pub unsafe fn attach_in(ht: *mut Hashtable, run: &Run, head: CloneHead) -> Arc<C
 unsafe fn attach_impl(
     ht: *mut Hashtable,
     run: RunId,
+    owner: Owner,
     run_bytes: Arc<AtomicUsize>,
     pin_bytes: Option<Arc<AtomicUsize>>,
     head: CloneHead,
@@ -1764,6 +1821,7 @@ unsafe fn attach_impl(
                 key,
                 CloneState {
                     run,
+                    owner,
                     table: ht,
                     blocks,
                     cursor: (0, 0),
@@ -2167,23 +2225,31 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
 /// # Safety
 ///
 /// No keyspace write handle (`ObjWrite`, `HashWrite`, `SetWrite`, `TableMut`
-/// or anything minted from one) may be live on this thread, and every table
-/// attached on this thread must belong to the store whose `&mut` the caller
-/// holds (I14, §2.5). `pump` reads and rewrites buckets under the registry,
+/// or anything minted from one) may be live on this thread, and only clones of
+/// `owner` are touched (I14, §2.5, MED-1). The caller must hold the `&mut` of
+/// the store that `owner` identifies (all four passes filter on
+/// `CloneState::owner`). `pump` reads and rewrites buckets under the registry,
 /// so a live handle would defeat the borrow discipline. The safe production
 /// entries are `KvStore::snapshot_pump(&mut self, deadline)` /
 /// `KvStore::snapshot_pump_wait(&mut self)`; the keyspace-internal wait pump
 /// (`keyspace::pump_in_wait`) is `unsafe` and clippy-banned outside the
 /// executor wait sites that hold `&mut Db`. Clippy bans the raw call here.
 #[allow(dead_code)] // 2a-ii: production callers land there.
-pub unsafe fn pump(deadline: Instant) -> Duration {
+pub unsafe fn pump(owner: Owner, deadline: Instant) -> Duration {
     let t0 = Instant::now();
     let mut jobs: Vec<BioJob> = Vec::new();
     with_registry(|reg| {
         let budget = deadline.saturating_duration_since(t0);
         let head_budget = budget / 2;
         let head_deadline = t0 + head_budget;
-        if let Some(head_key) = reg.open.first().copied() {
+        // MED-1 head pass: the head is the first open clone of THIS owner, not
+        // the thread-wide oldest clone.
+        let head_key = reg
+            .open
+            .iter()
+            .copied()
+            .find(|key| reg.by_table.get(key).is_some_and(|st| st.owner == owner));
+        if let Some(head_key) = head_key {
             loop {
                 let out = match reg.by_table.get_mut(&head_key) {
                     None => break,
@@ -2228,6 +2294,7 @@ pub unsafe fn pump(deadline: Instant) -> Duration {
         for i in 0..reg.open.len() {
             let key = reg.open[i];
             if let Some(st) = reg.by_table.get_mut(&key)
+                && st.owner == owner
                 && st.pinned
             {
                 if pinned_seen && Instant::now() >= deadline {
@@ -2245,7 +2312,9 @@ pub unsafe fn pump(deadline: Instant) -> Duration {
         // `open.clone()`: one pass each, no allocation (N6).
         for i in 0..reg.open.len() {
             let key = reg.open[i];
-            if let Some(st) = reg.by_table.get_mut(&key) {
+            if let Some(st) = reg.by_table.get_mut(&key)
+                && st.owner == owner
+            {
                 st.flush_pending();
             }
         }
@@ -2253,6 +2322,7 @@ pub unsafe fn pump(deadline: Instant) -> Duration {
         for i in 0..reg.open.len() {
             let key = reg.open[i];
             if let Some(st) = reg.by_table.get(&key)
+                && st.owner == owner
                 && st.is_complete()
             {
                 #[cfg(debug_assertions)]
@@ -3228,14 +3298,15 @@ mod tests {
         test_pause_rehash, test_resume_rehash,
     };
     use super::{
-        CloneHead, SetItem, U64Item, abort_all, abort_run, attach, attach_in, new_run, next_run_id,
-        open_count, pump as view_pump, seal,
+        CloneHead, LEGACY_OWNER, SetItem, U64Item, abort_all, abort_run, attach, attach_in,
+        new_owner, new_run, next_run_id, open_count, open_count_for, pump as view_pump, seal,
     };
 
     /// Test wrapper: the production `pump` is `unsafe` (I14); the encodings
-    /// tests own their tables and hold no keyspace handle.
+    /// tests own their tables and hold no keyspace handle. Legacy `attach`
+    /// clones carry `LEGACY_OWNER`, so the wrapper pumps that owner.
     fn pump(deadline: Instant) -> Duration {
-        unsafe { view_pump(deadline) }
+        unsafe { view_pump(LEGACY_OWNER, deadline) }
     }
     use crate::entry::{self, EXPIRY_NONE, Entry, Mstime, OwnedEntry, entry_create, entry_free};
     use std::ffi::c_void;
@@ -4531,8 +4602,8 @@ mod tests {
             }
             let run1 = new_run();
             let run2 = new_run();
-            let inbox1 = attach_in(ht1, &run1, head(10, false));
-            let inbox2 = attach_in(ht2, &run2, head(10, false));
+            let inbox1 = attach_in(ht1, &run1, LEGACY_OWNER, head(10, false));
+            let inbox2 = attach_in(ht2, &run2, LEGACY_OWNER, head(10, false));
             // Copy one entry in EACH run so both have a non-zero pending
             // charge for the abort to discharge (a vacuous run2=0 discharge
             // would not prove anything).
@@ -4580,7 +4651,7 @@ mod tests {
                 assert!(hashtable_add(ht, mk(v)));
             }
             let run = new_run();
-            let inbox = attach_in(ht, &run, head(10, false));
+            let inbox = attach_in(ht, &run, LEGACY_OWNER, head(10, false));
             assert_eq!(open_count(), 1);
             let stale = new_run();
             abort_run(stale.id());
@@ -7481,6 +7552,173 @@ mod tests {
         }
     }
 
+    /// Attach with an explicit owner (MED-1 tests).
+    unsafe fn attach_ht_owner(
+        ht: *mut Hashtable,
+        wx: bool,
+        owner: super::Owner,
+    ) -> Arc<super::CloneInbox> {
+        unsafe {
+            let n = hashtable_size(ht);
+            attach_in(ht, &new_run(), owner, head(n, wx))
+        }
+    }
+
+    /// A hash table with `n` small fields spread over 16 roots, so one copy
+    /// step cannot drain (and seal) it.
+    unsafe fn small_h_table(ty: *mut HashtableType, n: usize) -> *mut Hashtable {
+        unsafe {
+            let ht = hashtable_create(ty);
+            assert!(hashtable_expand(ht, 16), "presize the owner-scoping table");
+            settle_rehash_h(ht);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..n {
+                h_set(
+                    &mut tm,
+                    format!("s{i:02}").as_bytes(),
+                    b"value",
+                    EXPIRY_NONE,
+                );
+            }
+            ht
+        }
+    }
+
+    /// MED-1 / T9: `pump(owner)` touches only that owner's clones in ALL FOUR
+    /// passes. One assertion per pass; dropping the owner filter in any single
+    /// pass makes exactly that assertion fail.
+    ///
+    /// Guards: the `st.owner == owner` filters in (1) head selection, (2) the
+    /// pinned reclaim loop, (3) the pending flush loop and (4) the seal scan
+    /// of `pump`.
+    #[test]
+    fn pump_scoped_to_owner() {
+        unsafe {
+            let owner_a = new_owner();
+            let owner_b = new_owner();
+
+            // (1) Head pass: B is the thread-wide head (attached first), but
+            // pump(A) must select A's clone, not B's.
+            {
+                let mut ty = h_type();
+                let ht_a = small_h_table(&raw mut ty, 6);
+                let ht_b = small_h_table(&raw mut ty, 6);
+                let _ib = attach_ht_owner(ht_b, false, owner_b);
+                let _ia = attach_ht_owner(ht_a, false, owner_a);
+                assert_eq!(open_count_for(owner_a), 1, "A's clone is open");
+                assert_eq!(open_count_for(owner_b), 1, "B's clone is open");
+                assert!(!super::debug_table_copy_started(ht_a), "A not started yet");
+                assert!(!super::debug_table_copy_started(ht_b), "B not started yet");
+                view_pump(owner_a, Instant::now());
+                assert!(
+                    super::debug_table_copy_started(ht_a),
+                    "head pass: pump(A) copies A's clone"
+                );
+                assert!(
+                    !super::debug_table_copy_started(ht_b),
+                    "head pass: pump(A) must not copy B's clone"
+                );
+                abort_all();
+                hashtable_release(ht_a);
+                hashtable_release(ht_b);
+            }
+
+            // (2) Pinned reclaim: both tables are adopted (pinned). A future
+            // deadline would let an unscoped pump step both; pump(A) steps
+            // only A.
+            {
+                let mut ty = h_type();
+                let ht_a = small_h_table(&raw mut ty, 6);
+                let ht_b = small_h_table(&raw mut ty, 6);
+                let _ia = attach_ht_owner(ht_a, false, owner_a);
+                hashtable_release(ht_a);
+                let _ib = attach_ht_owner(ht_b, false, owner_b);
+                hashtable_release(ht_b);
+                assert_eq!(
+                    test_reclaim_state(ht_b).and_then(|s| s.1),
+                    Some((0, 0)),
+                    "B pinned and not reclaimed yet"
+                );
+                view_pump(owner_a, Instant::now() + Duration::from_millis(200));
+                assert_ne!(
+                    test_reclaim_state(ht_a).and_then(|s| s.1),
+                    Some((0, 0)),
+                    "pinned reclaim: pump(A) advances A's clone"
+                );
+                assert_eq!(
+                    test_reclaim_state(ht_b).and_then(|s| s.1),
+                    Some((0, 0)),
+                    "pinned reclaim: pump(A) must not advance B's clone"
+                );
+                abort_all();
+            }
+
+            // (3) Pending flush: B has a copied-but-unflushed pending buffer.
+            // pump(A) flushes A and must leave B's buffer alone.
+            {
+                let mut ty = h_type();
+                let ht_a = small_h_table(&raw mut ty, 6);
+                let ht_b = small_h_table(&raw mut ty, 6);
+                let ia = attach_ht_owner(ht_a, false, owner_a);
+                let ib = attach_ht_owner(ht_b, false, owner_b);
+                // Fill B's pending buffer through the production copy step,
+                // without running a pump (which would flush it).
+                super::with_registry(|reg| {
+                    let st = reg.by_table.get_mut(&(ht_b as usize)).expect("B open");
+                    super::copy_step(st, Instant::now());
+                });
+                assert_eq!(ib.queued(), 0, "copy_step leaves items pending");
+                view_pump(owner_a, Instant::now());
+                assert!(
+                    ia.queued() > 0,
+                    "pending flush: pump(A) flushes A's pending buffer"
+                );
+                assert_eq!(
+                    ib.queued(),
+                    0,
+                    "pending flush: pump(A) must not flush B's pending buffer"
+                );
+                abort_all();
+                hashtable_release(ht_a);
+                hashtable_release(ht_b);
+            }
+
+            // (4) Seal: A is complete naturally; B is made complete without
+            // sealing (no blocks left, nothing to scan). pump(A) seals A and
+            // must leave B open.
+            {
+                let mut ty = h_type();
+                let ht_a = hashtable_create(&raw mut ty);
+                let ht_b = hashtable_create(&raw mut ty);
+                let _ia = attach_ht_owner(ht_a, false, owner_a);
+                let _ib = attach_ht_owner(ht_b, false, owner_b);
+                // B: a completed clone waiting to be sealed. Clearing the
+                // blocks keeps `debug_scan_remaining` == `remaining` (0).
+                super::with_registry(|reg| {
+                    let st = reg.by_table.get_mut(&(ht_b as usize)).expect("B open");
+                    st.blocks = [None, None];
+                    st.cursor = (2, 0);
+                    st.remaining = 0;
+                    assert!(st.is_complete(), "precondition: B is complete");
+                });
+                view_pump(owner_a, Instant::now() + Duration::from_millis(50));
+                assert_eq!(
+                    open_count_for(owner_a),
+                    0,
+                    "seal pass: pump(A) seals A's complete clone"
+                );
+                assert_eq!(
+                    open_count_for(owner_b),
+                    1,
+                    "seal pass: pump(A) must not seal B's complete clone"
+                );
+                abort_all();
+                hashtable_release(ht_a);
+                hashtable_release(ht_b);
+            }
+        }
+    }
+
     /// `reclaim_frees_uncaptured`: every 0-bit attach slot is copied before
     /// it is drained. Guard: the `copy_now` branch in `reclaim_step`.
     #[test]
@@ -7660,8 +7898,8 @@ mod tests {
                 );
             }
             let run = new_run();
-            let inbox = attach_in(ht, &run, head(12, false));
-            let inbox2 = attach_in(ht2, &run, head(5, false));
+            let inbox = attach_in(ht, &run, LEGACY_OWNER, head(12, false));
+            let inbox2 = attach_in(ht2, &run, LEGACY_OWNER, head(5, false));
             assert_eq!(run.pin(), 0, "attach alone does not pin");
             assert_eq!(run.unwritten(), run.bytes(), "nothing is pinned yet");
             // Two marks in ONE run: both releases seed the same run counters.

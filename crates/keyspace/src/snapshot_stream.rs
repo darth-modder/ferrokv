@@ -484,18 +484,21 @@ impl Shared {
     /// deadlocks (the G14/C5 shape).
     ///
     /// This is the crate-internal **pumping** loop, reached through
-    /// [`HardWaitHandle::wait_not_hard_blocked`] (keyspace-only) and the
-    /// thread-build reader. It is not the public safe trait method: the
-    /// `SnapshotSink::wait_not_hard_blocked` impl on `StreamSink` loops
-    /// non-pumping parks (H2), because downstream code may hold a write handle.
+    /// [`HardWaitHandle::wait_not_hard_blocked`] (keyspace-only). `pump` is
+    /// the owner whose clones may be touched; the thread-build reader and the
+    /// Retired role pass `None` and never pump (A6). It is not the public safe
+    /// trait method: the `SnapshotSink::wait_not_hard_blocked` impl on
+    /// `StreamSink` loops non-pumping parks (H2), because downstream code may
+    /// hold a write handle.
     ///
     /// # Safety (I14)
-    /// Every caller is a keyspace wait site reached through `&mut Db` (or the
-    /// thread-build reader, whose TLS registry is empty so its pump is a no-op).
+    /// Every caller is a keyspace wait site reached through `&mut Db` for the
+    /// store `pump` names (MED-1); a caller that passes `None` must not hold a
+    /// live write handle on any attached table.
     /// This method is `pub(crate)`-only through [`HardWaitHandle::wait_not_hard_blocked`];
     /// the safe public pump entry is `KvStore::snapshot_pump`.
     #[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
-    fn wait_not_hard_blocked(&self) -> bool {
+    fn wait_not_hard_blocked(&self, pump: Option<encodings::hashtable::view::Owner>) -> bool {
         let mut queue = self.lock_queue();
         loop {
             if self.is_failed() || self.aborted.load(Ordering::Acquire) {
@@ -520,9 +523,13 @@ impl Shared {
             // writer is blocked on, which lets it pop the over-cap record and release the
             // slot); then park with a ≤ 1 ms timeout.
             drop(queue);
-            // SAFETY: the caller is a keyspace executor wait site with `&mut Db`
-            // (or the thread-build reader, whose registry is empty).
-            unsafe { crate::pump_in_wait() };
+            // MED-1: pump only the caller's store. The thread-build reader
+            // passes `None` and never pumps (A6).
+            if let Some(owner) = pump {
+                // SAFETY: the caller is a keyspace executor wait site with
+                // `&mut Db` for `owner`.
+                unsafe { crate::pump_in_wait(owner) };
+            }
             queue = self.lock_queue();
             let timed = self
                 .wake
@@ -909,20 +916,24 @@ impl HardWaitHandle {
         self.shared.park_not_hard_blocked()
     }
     /// Parks (1 ms timeout loop) until the slot frees or the snapshot fails/aborts,
-    /// pumping open clones each iteration; false means abort.
+    /// pumping the clones of `pump` each iteration; `None` never pumps. False
+    /// means abort.
     ///
     /// Crate-internal: the pump requires the I14 premise (no live keyspace write
-    /// handle, all attached tables behind the caller's `&mut Db`), which only the
-    /// keyspace wait sites and the thread-build reader satisfy. Downstream crates
-    /// use [`HardWaitHandle::park_not_hard_blocked`] (no pump) or, on the
-    /// executor, `KvStore::snapshot_pump`.
+    /// handle, only the caller's store's clones touched), which only the
+    /// keyspace wait sites satisfy. Downstream crates use
+    /// [`HardWaitHandle::park_not_hard_blocked`] (no pump) or, on the executor,
+    /// `KvStore::snapshot_pump`.
     #[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
     #[cfg_attr(
         not(any(test, feature = "snapshot-thread")),
-        allow(dead_code) // used by keyspace tests and the thread-build reader only
+        allow(dead_code) // used by keyspace tests only outside the thread build
     )]
-    pub(crate) fn wait_not_hard_blocked(&self) -> bool {
-        self.shared.wait_not_hard_blocked()
+    pub(crate) fn wait_not_hard_blocked(
+        &self,
+        pump: Option<encodings::hashtable::view::Owner>,
+    ) -> bool {
+        self.shared.wait_not_hard_blocked(pump)
     }
     /// Non-blocking attempt to own the slot for an encode that has not happened yet.
     pub fn try_acquire_slot(&self) -> Acquire {

@@ -233,6 +233,7 @@ fn flush_async_with_moved_marked_table() {
         }
     }
     let run = view::new_run();
+    let owner = view::new_owner();
     {
         let entry = src.keys.get(b"h").expect("hash");
         let ht = entry.value_ptr().as_ptr() as *mut Hashtable;
@@ -242,6 +243,7 @@ fn flush_async_with_moved_marked_table() {
             view::attach_in(
                 ht,
                 &run,
+                owner,
                 view::CloneHead {
                     type_byte: hash::RDB_TYPE_HASH,
                     len: 600,
@@ -270,7 +272,9 @@ fn flush_async_with_moved_marked_table() {
 /// M1 / FU-1C-RUNBYTES: build a hash with `n` volatile fields, attach it to a
 /// fresh `Run`, and drop the owning `Db` on this thread. The drop must adopt
 /// the marked table (inline destroy), not abort it, so the run stays open.
-fn attach_marked_hash_then_drop_db(n: usize) -> (view::Run, std::sync::Arc<view::CloneInbox>) {
+fn attach_marked_hash_then_drop_db(
+    n: usize,
+) -> (view::Run, view::Owner, std::sync::Arc<view::CloneInbox>) {
     let mut a = Db::new();
     {
         let mut h = a.hash_create(b"h");
@@ -284,6 +288,7 @@ fn attach_marked_hash_then_drop_db(n: usize) -> (view::Run, std::sync::Arc<view:
         }
     }
     let run = view::new_run();
+    let owner = view::new_owner();
     let inbox = {
         let entry = a.keys.get(b"h").expect("hash");
         let ht = entry.value_ptr().as_ptr() as *mut Hashtable;
@@ -294,6 +299,7 @@ fn attach_marked_hash_then_drop_db(n: usize) -> (view::Run, std::sync::Arc<view:
             view::attach_in(
                 ht,
                 &run,
+                owner,
                 view::CloneHead {
                     type_byte: hash::RDB_TYPE_HASH_2,
                     len: n,
@@ -304,12 +310,16 @@ fn attach_marked_hash_then_drop_db(n: usize) -> (view::Run, std::sync::Arc<view:
     };
     assert_eq!(view::run_open(run.id()), 1);
     drop(a);
-    (run, inbox)
+    (run, owner, inbox)
 }
 
 /// Pump the adopted clone to its seal and drain every queued item. Returns the
 /// number of fields decoded from the pre-image.
-fn pump_adopted_hash_to_seal(run: &view::Run, inbox: &view::CloneInbox) -> usize {
+fn pump_adopted_hash_to_seal(
+    owner: view::Owner,
+    run: &view::Run,
+    inbox: &view::CloneInbox,
+) -> usize {
     let mut got = 0usize;
     for _ in 0..100_000 {
         while let Some(item) = inbox.pop() {
@@ -324,7 +334,10 @@ fn pump_adopted_hash_to_seal(run: &view::Run, inbox: &view::CloneInbox) -> usize
         // SAFETY: no write handle is live; the attached table was adopted by
         // the dropped Db on this thread.
         unsafe {
-            view::pump(std::time::Instant::now() + std::time::Duration::from_millis(50));
+            view::pump(
+                owner,
+                std::time::Instant::now() + std::time::Duration::from_millis(50),
+            );
         }
     }
     while let Some(item) = inbox.pop() {
@@ -343,14 +356,14 @@ fn drop_db_with_marked_table_adopts() {
     let _shutdown = lazyfree::BioGuard::new();
     lazyfree::ensure_started();
     let n = 100usize;
-    let (run, inbox) = attach_marked_hash_then_drop_db(n);
+    let (run, owner, inbox) = attach_marked_hash_then_drop_db(n);
     assert_eq!(
         view::run_open(run.id()),
         1,
         "Db::drop must adopt the marked table, not abort the run"
     );
     assert!(run.pin() > 0, "the adopted table is pinned");
-    let got = pump_adopted_hash_to_seal(&run, &inbox);
+    let got = pump_adopted_hash_to_seal(owner, &run, &inbox);
     assert_eq!(view::run_open(run.id()), 0);
     assert!(inbox.is_sealed(), "the clone sealed");
     assert!(!inbox.is_aborted(), "the clone was not aborted");
@@ -367,10 +380,10 @@ fn drop_db_with_marked_table_pin_and_bytes_balance() {
     let _shutdown = lazyfree::BioGuard::new();
     lazyfree::ensure_started();
     let n = 100usize;
-    let (run, inbox) = attach_marked_hash_then_drop_db(n);
+    let (run, owner, inbox) = attach_marked_hash_then_drop_db(n);
     assert!(run.pin() > 0, "the adopted table is pinned");
     assert!(run.bytes() >= run.pin(), "the pin is part of the bytes");
-    let got = pump_adopted_hash_to_seal(&run, &inbox);
+    let got = pump_adopted_hash_to_seal(owner, &run, &inbox);
     assert_eq!(got, n, "every field of the pre-image");
     lazyfree::shutdown();
     assert_eq!(run.bytes(), 0, "charges balance after the bio drain");
@@ -398,6 +411,7 @@ fn drop_scratch_db_keeps_other_run_open() {
         }
     }
     let run = view::new_run();
+    let owner = view::new_owner();
     let inbox = {
         let entry = a.keys.get(b"h").expect("hash");
         let ht = entry.value_ptr().as_ptr() as *mut Hashtable;
@@ -407,6 +421,7 @@ fn drop_scratch_db_keeps_other_run_open() {
             view::attach_in(
                 ht,
                 &run,
+                owner,
                 view::CloneHead {
                     type_byte: hash::RDB_TYPE_HASH,
                     len: 600,
@@ -435,7 +450,10 @@ fn drop_scratch_db_keeps_other_run_open() {
         }
         // SAFETY: no write handle is live; the attached table belongs to `a`.
         unsafe {
-            view::pump(std::time::Instant::now() + std::time::Duration::from_millis(50));
+            view::pump(
+                owner,
+                std::time::Instant::now() + std::time::Duration::from_millis(50),
+            );
         }
         while inbox.pop().is_some() {}
     }

@@ -69,6 +69,8 @@ mod list_tests;
 mod loom_tests;
 #[cfg(test)]
 mod object_tests;
+#[cfg(test)]
+mod owner_tests;
 #[cfg(any(test, feature = "test-hooks"))]
 mod rdb_probe;
 #[cfg(feature = "test-hooks")]
@@ -172,39 +174,50 @@ pub(crate) mod reference_paths {
 ///
 /// 1. no keyspace write handle (`HashWrite`/`SetWrite`/`ObjWrite`/`TableMut`
 ///    or anything minted from one) is live on this thread; and
-/// 2. every table attached on this thread belongs to the store whose `&mut`
-///    the caller holds (one store per executor thread; L7: a convention, not
-///    machine-checked — see `KvStore::snapshot_pump`).
+/// 2. `owner` is the store whose `&mut` the caller holds. Every clone carries
+///    the `Owner` it was attached with, and `view::pump(owner, ..)` touches
+///    only that owner's clones in all four passes (MED-1), so a second store
+///    on the same thread can no longer be copied by this pump.
 ///
-/// A live write handle on any attached table defeats the borrow discipline the
-/// pump relies on. The sanctioned callers are the executor wait sites that
-/// hold `&mut Db` (the lib.rs `record_before_write`/`attach_legacy_view` waits
-/// and `wait_sink_pumping`), the thread-build reader (whose TLS registry is
-/// empty, so its pump is a no-op), and `KvStore::snapshot_pump`/`_wait`
-/// (`&mut self`). This function is `unsafe` and clippy-banned outside those
-/// sites so a new safe wrapper cannot silently drop the premise.
+/// A live write handle on any of **this owner's** attached tables defeats the
+/// borrow discipline the pump relies on. The sanctioned callers are the
+/// executor wait sites that hold `&mut Db` (the lib.rs
+/// `record_before_write`/`attach_legacy_view` waits and `wait_sink_pumping`),
+/// and `KvStore::snapshot_pump`/`_wait` (`&mut self`). The thread-build reader
+/// passes `None` and never calls this function. This function is `unsafe` and
+/// clippy-banned outside those sites so a new safe wrapper cannot silently
+/// drop the premise.
 #[allow(clippy::disallowed_methods)] // FUNNEL: pump from an executor wait loop (2b §2.5(b)).
-pub(crate) unsafe fn pump_in_wait() {
+pub(crate) unsafe fn pump_in_wait(owner: view::Owner) {
+    // The reader must never pump (MED-1 / A6): its TLS registry belongs to the
+    // executor thread, and a reader-side pump would be unscoped. The reader
+    // passes `None` to every gate wait, so reaching here on the traversal
+    // thread is a wiring bug. Always-on (not a debug assert) so the release
+    // gate can pin it too; the name check is one thread-local lookup.
+    assert!(
+        std::thread::current().name() != Some("snapshot-traversal"),
+        "the snapshot traversal thread must never pump clones"
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_micros(200);
     // SAFETY: the caller's I14 contract above is the premise `view::pump`
     // needs; this function adds no further unsafe operation.
-    let elapsed = unsafe { view::pump(deadline) };
+    let elapsed = unsafe { view::pump(owner, deadline) };
     record_wait_pump(elapsed);
 }
 
-/// Wait for the sink's over-cap slot from an executor wait loop, pumping open
-/// clones each iteration (§2.5(b)).
+/// Wait for the sink's over-cap slot from an executor wait loop, pumping the
+/// caller's clones each iteration (§2.5(b)).
 ///
 /// # Safety (I14)
 ///
 /// The caller holds `&mut Db` for the whole wait (the lib.rs
 /// `record_before_write`/`attach_legacy_view` sites), so no keyspace write
-/// handle is live and every attached table belongs to the one store on this
-/// executor thread. A `sink.park_not_hard_blocked` call is a single ≤ 1 ms park
-/// with no pump of its own (the server `DbSink` cannot hold the witness), so
-/// this loop supplies the pump between parks.
+/// handle is live and `owner` is the store whose clones this pump may touch. A
+/// `sink.park_not_hard_blocked` call is a single ≤ 1 ms park with no pump of
+/// its own (the server `DbSink` cannot hold the witness), so this loop supplies
+/// the pump between parks.
 #[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
-unsafe fn wait_sink_pumping(sink: &dyn SnapshotSink) -> bool {
+unsafe fn wait_sink_pumping(sink: &dyn SnapshotSink, owner: view::Owner) -> bool {
     loop {
         if sink.failed() || sink.aborted() {
             return false;
@@ -214,7 +227,7 @@ unsafe fn wait_sink_pumping(sink: &dyn SnapshotSink) -> bool {
         }
         // SAFETY: per the I14 contract above, the caller holds `&mut Db` and
         // no write handle is live on this thread.
-        unsafe { pump_in_wait() };
+        unsafe { pump_in_wait(owner) };
         if !sink.park_not_hard_blocked() {
             return false;
         }
@@ -228,7 +241,7 @@ pub use entry::{
 };
 use entry::{EntryPtr, normalize_expire};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use table::HashTable;
 pub use table::ResizePolicy;
 /// `snapshot-clone-max-bytes`: values up to this many bytes are cloned before a write
@@ -687,6 +700,11 @@ impl VolKey {
 
 pub struct Db {
     db_index: u32,
+    /// The store this Db belongs to (MED-1). Every clone attached by this Db
+    /// carries this owner, and every pump filters on it. `KvStore` stamps all
+    /// sixteen Dbs with its own owner; a `Db` built standalone (`Db::new`) gets
+    /// a fresh one.
+    owner: view::Owner,
     keys: HashTable,
     expires: HashTable,
     /// Keys whose hash tracks field expiry (port of valkey-9.1.2
@@ -757,11 +775,17 @@ impl Db {
         Self::new_for_index(0)
     }
     fn new_for_index(db_index: u32) -> Self {
+        Self::new_for_index_owned(db_index, view::new_owner())
+    }
+    /// A Db stamped with an existing store owner (MED-1): `KvStore` uses one
+    /// owner for all sixteen Dbs, and `flush`/`flush_async` keep it.
+    fn new_for_index_owned(db_index: u32, owner: view::Owner) -> Self {
         list::ensure_registered();
         hash::ensure_registered();
         set::ensure_registered();
         Self {
             db_index,
+            owner,
             keys: HashTable::new(),
             expires: HashTable::new(),
             volatile_keys: volatile_index::VolatileKeys::new(),
@@ -784,6 +808,11 @@ impl Db {
             entry_bytes: 0,
             allow_async: false,
         }
+    }
+    /// Test-hooks: the owner this Db stamps on its clones (MED-1).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn owner(&self) -> view::Owner {
+        self.owner
     }
     /// Sets the async-free hint for the next mutating calls (see the field docs). The
     /// executor sets this from the owning `lazyfree-lazy-*` config per site.
@@ -1294,7 +1323,7 @@ impl Db {
     /// The caller checked the entry is unvisited, a large quicklist, and carries no live tag
     /// of a previous snapshot (a live tag is never overwritten: I1).
     #[allow(clippy::disallowed_methods)] // FUNNEL: I14 wait pump; reached only with `&mut Db`.
-    fn attach_legacy_view(snapshot: &mut Snapshot, db: u32, entry: EntryPtr) {
+    fn attach_legacy_view(snapshot: &mut Snapshot, db: u32, owner: view::Owner, entry: EntryPtr) {
         // A write hook never parks, so it attaches regardless of back-pressure: the enqueue
         // below never waits, and the view's estimate charges it exactly as in 5b.
         // SAFETY: the executor owns the list exclusively (`&mut self` at every caller), and
@@ -1319,7 +1348,7 @@ impl Db {
                 snapshot_stream::StreamedStatus::Busy(record) => {
                     // SAFETY: `attach_legacy_view` is reached only from
                     // `record_before_write` with `&mut Db`; no write handle is live.
-                    if unsafe { wait_sink_pumping(&*snapshot.sink) } {
+                    if unsafe { wait_sink_pumping(&*snapshot.sink, owner) } {
                         pending = Some(record);
                         continue;
                     }
@@ -1351,9 +1380,12 @@ impl Db {
                     .control
                     .would_exceed_limit(entry.allocation_bytes())
             {
-                snapshot
-                    .control
-                    .record_synchronously(entry, self.db_index, snapshot.epoch);
+                snapshot.control.record_synchronously(
+                    entry,
+                    self.db_index,
+                    snapshot.epoch,
+                    self.owner,
+                );
             }
             return;
         }
@@ -1375,8 +1407,9 @@ impl Db {
                 && unsafe { !list::has_live_view(entry.value_ptr()) }
         });
         if needs_view {
+            let owner = self.owner;
             if let Some(s) = &mut self.snapshot {
-                Self::attach_legacy_view(s, self.db_index, entry);
+                Self::attach_legacy_view(s, self.db_index, owner, entry);
             }
             if self
                 .snapshot
@@ -1421,7 +1454,10 @@ impl Db {
                     > s.sink.hard_cap();
             // SAFETY: `record_before_write` holds `&mut Db`; no write handle is
             // live, and every attached table belongs to this executor's store.
-            if over_cap_string && s.sink.hard_blocked() && !unsafe { wait_sink_pumping(&*s.sink) } {
+            if over_cap_string
+                && s.sink.hard_blocked()
+                && !unsafe { wait_sink_pumping(&*s.sink, self.owner) }
+            {
                 abort = true;
             } else {
                 let value = if move_value && entry.value_len() >= snapshot_stream::MOVE_MIN_BYTES {
@@ -1456,7 +1492,7 @@ impl Db {
                             }
                             SinkRecord::Busy => {
                                 // SAFETY: `record_before_write` holds `&mut Db`.
-                                if unsafe { wait_sink_pumping(&*s.sink) } {
+                                if unsafe { wait_sink_pumping(&*s.sink, self.owner) } {
                                     continue;
                                 }
                                 abort = true;
@@ -2076,7 +2112,9 @@ impl Db {
                 .expect("frozen implies a snapshot");
             let (control, epoch) = (Arc::clone(&snapshot.control), snapshot.epoch);
             if entry.allocation_bytes() > control.clone_max() {
-                if control.is_aborted() || !control.record_for_write(entry, self.db_index, epoch) {
+                if control.is_aborted()
+                    || !control.record_for_write(entry, self.db_index, epoch, self.owner)
+                {
                     self.abort_thread_snapshot();
                 }
                 frozen = false;
@@ -2093,7 +2131,9 @@ impl Db {
                 .expect("frozen implies a snapshot");
             let (control, epoch) = (Arc::clone(&snapshot.control), snapshot.epoch);
             if entry.allocation_bytes() > control.clone_max() {
-                if control.is_aborted() || !control.record_for_write(entry, self.db_index, epoch) {
+                if control.is_aborted()
+                    || !control.record_for_write(entry, self.db_index, epoch, self.owner)
+                {
                     self.abort_thread_snapshot();
                 } else {
                     // Recorded: the reader will skip it; the move path below releases
@@ -2115,7 +2155,9 @@ impl Db {
                 .expect("frozen implies a snapshot");
             let (control, epoch) = (Arc::clone(&snapshot.control), snapshot.epoch);
             if entry.allocation_bytes() > control.clone_max() {
-                if control.is_aborted() || !control.record_for_write(entry, self.db_index, epoch) {
+                if control.is_aborted()
+                    || !control.record_for_write(entry, self.db_index, epoch, self.owner)
+                {
                     self.abort_thread_snapshot();
                 } else {
                     // Recorded: the reader will skip it; the move path below releases
@@ -2223,7 +2265,7 @@ impl Db {
             if entry.allocation_bytes() <= control.clone_max() {
                 return self.clone_into_new_entry(key, entry, &control, epoch);
             }
-            if !control.record_for_write(entry, self.db_index, epoch) {
+            if !control.record_for_write(entry, self.db_index, epoch, self.owner) {
                 self.abort_thread_snapshot();
             } else {
                 // Recorded: the reader will skip it, so resume normal table behaviour.
@@ -2491,7 +2533,7 @@ impl Db {
             };
             // SAFETY: same as `head`; the table stays live and unreachable to
             // commands until the clone is sealed or aborted.
-            let inbox = unsafe { view::attach_in(ht, run, head) };
+            let inbox = unsafe { view::attach_in(ht, run, self.owner, head) };
             // Invariant #4: visited at attach, before the batch is recorded.
             entry.set_version(epoch);
             batch.push(CloneRecord {
@@ -2647,7 +2689,7 @@ impl Db {
                     if unsafe { list::has_live_view(e.value_ptr()) } || s.sink.backpressured() {
                         return true;
                     }
-                    Self::attach_legacy_view(s, self.db_index, e);
+                    Self::attach_legacy_view(s, self.db_index, self.owner, e);
                     if s.sink.failed() || s.sink.aborted() {
                         s.sink.abort_sink();
                         return true;
@@ -3005,7 +3047,7 @@ impl Db {
         // C1: abort every clone on this thread before the swap frees the old
         // Db's tables inline (a marked table must not be released here).
         view::abort_all();
-        let mut old = Self::new_for_index(self.db_index);
+        let mut old = Self::new_for_index_owned(self.db_index, self.owner);
         std::mem::swap(self, &mut old);
     }
     /// Port of valkey-9.1.2 lazyfree.c:`emptyDbAsync`: swap in empty tables on the executor
@@ -3021,7 +3063,7 @@ impl Db {
         // from a different run.
         view::abort_all();
         let count = self.keys.len();
-        let mut old = Self::new_for_index(self.db_index);
+        let mut old = Self::new_for_index_owned(self.db_index, self.owner);
         std::mem::swap(self, &mut old);
         let keys = std::mem::take(&mut old.keys);
         let expires = std::mem::take(&mut old.expires);
@@ -3239,17 +3281,60 @@ impl Drop for ObjWrite<'_> {
     }
 }
 
+/// Q1(a): the store-scoping refusal logs once per process (MED-1).
+static PUMP_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Test-hooks: how many times [`KvStore::snapshot_pump`] refused (the log is
+/// once-only, so a plain counter lets tests prove the refusal happened).
+#[cfg(any(test, feature = "test-hooks"))]
+static PUMP_REFUSALS: AtomicUsize = AtomicUsize::new(0);
+
+/// Test-hooks: the number of store-scoping refusals so far.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn debug_pump_refusals() -> usize {
+    PUMP_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// Refuse a pump when this store holds a Db whose owner is not its own
+/// (MED-1 residual, Q1(a)). That can only happen after safe code swapped a Db
+/// out of its store: the store's own attached tables then live elsewhere with
+/// no `&mut` witness here, so pumping would break I14. Abort every clone
+/// (thread-wide, like every other abort) and return `ZERO`.
+fn refuse_foreign_db_pump() -> std::time::Duration {
+    #[cfg(any(test, feature = "test-hooks"))]
+    PUMP_REFUSALS.fetch_add(1, Ordering::Relaxed);
+    if !PUMP_REFUSAL_LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "snapshot pump: refusing to pump a store that holds a Db from another owner \
+             (MED-1: a Db was moved out of its store); aborting all clones"
+        );
+    }
+    view::abort_all();
+    std::time::Duration::ZERO
+}
+
 pub struct KvStore {
     dbs: [Db; 16],
+    /// The owner stamped on every clone this store attaches (MED-1). One store
+    /// per executor thread in production; all sixteen Dbs share it.
+    owner: view::Owner,
 }
 impl KvStore {
     pub fn new() -> Self {
+        let owner = view::new_owner();
         Self {
-            dbs: std::array::from_fn(|index| Db::new_for_index(index as u32)),
+            dbs: std::array::from_fn(|index| Db::new_for_index_owned(index as u32, owner)),
+            owner,
         }
     }
     pub fn db(&mut self, index: u32) -> Option<&mut Db> {
         self.dbs.get_mut(index as usize)
+    }
+    /// Test-hooks: the owner stamped on this store's clones. Tests pass it to
+    /// the crate-internal pumping waits (`HardWaitHandle::wait_not_hard_blocked`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn owner(&self) -> view::Owner {
+        self.owner
     }
     /// Key bytes held by every Db's start-of-save large index (INFO, `&self`).
     pub fn large_index_bytes(&self) -> usize {
@@ -3258,28 +3343,29 @@ impl KvStore {
     /// The only safe entry to `view::pump` (ADR §2.5 I14, 2a-ii): runs the
     /// clone copy/reclaim walks until `deadline` and returns the elapsed time.
     ///
-    /// # Safety premise (documented, not machine-checked)
+    /// # Safety premise
     ///
     /// `&mut self` proves no write handle minted from **this** store is live.
-    /// It is sound only under the additional premise that **every table
-    /// attached on this executor thread belongs to this store**: a second
-    /// `KvStore` on the same thread could hold a live `HashWrite` on another
-    /// table the pump would touch. The server satisfies the premise trivially
-    /// (one store per executor thread). Tests that attach through
-    /// `Db::start_snapshot_run` do too.
+    /// Every clone carries this store's `Owner`, and the pump filters on it in
+    /// all four passes, so **I14 half 2 is closed for distinct stores**
+    /// (MED-1): a second `KvStore` on the same thread is no longer copied by
+    /// this `&mut`'s pump, even while that store holds a live `HashWrite` on
+    /// its own attached table.
     ///
-    /// **Half 2 is a convention, not machine-checked** (L7). It rests on two
-    /// facts: (a) the server owns exactly one `KvStore` per executor thread and
-    /// never constructs a second one, and (b) the clippy ban on `view::pump` /
-    /// `pump_in_wait` stops a new safe wrapper from dropping the `&mut` witness.
-    /// Server code must not create a second `KvStore` on the executor thread:
-    /// if it pumped while the first store held a live write handle on an
-    /// attached table, the borrow discipline the pump relies on would be gone.
+    /// The residual is a `std::mem::swap` of a `Db` out of its store (A11).
+    /// This wrapper detects the only safe form of that move: if any of its
+    /// sixteen Dbs carries a foreign owner, its own attached tables now live
+    /// outside this store with no witness here, so it **refuses** (Q1(a)):
+    /// aborts every clone thread-wide, logs once and returns `ZERO`. A
+    /// Db-level wait of a moved `Db` remains a documented convention.
     #[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned safe pump wrapper (2a-ii).
     pub fn snapshot_pump(&mut self, deadline: std::time::Instant) -> std::time::Duration {
+        if self.dbs.iter().any(|db| db.owner != self.owner) {
+            return refuse_foreign_db_pump();
+        }
         // SAFETY: per the premise above, no keyspace write handle is live on
-        // this thread and all attached tables belong to `self`.
-        let elapsed = unsafe { view::pump(deadline) };
+        // this thread and every attached clone belongs to `self.owner`.
+        let elapsed = unsafe { view::pump(self.owner, deadline) };
         // B.7 writer-side head hook: refresh every clone writer's expected head
         // after the pump sealed the previous one (the registry is thread-local,
         // so the writer thread cannot read it itself).

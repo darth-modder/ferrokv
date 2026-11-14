@@ -1412,9 +1412,15 @@ fn miri_two_thread_small_object_record_entry_holds_no_sink_mutex_while_waiting()
     // reader has not claimed yet (the reader records the rest); neither can complete
     // while the mutex is held.
     let helper_control = control.clone();
+    let helper_owner = db.owner();
     let helper = std::thread::spawn(move || {
         for SendEntry(entry) in entries {
-            let recorded = helper_control.record_entry(entry, view_db, view_epoch, Role::Executor);
+            let recorded = helper_control.record_entry(
+                entry,
+                view_db,
+                view_epoch,
+                Role::Executor(helper_owner),
+            );
             assert!(
                 recorded != Recorded::Failed,
                 "the helper must record, not fail"

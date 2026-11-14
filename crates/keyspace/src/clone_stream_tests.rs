@@ -399,6 +399,7 @@ fn attach_skips_stale_index_keys() {
         .value_ptr()
         .as_ptr() as *mut Hashtable;
     let marked_run = view::new_run();
+    let marked_owner = view::new_owner();
     let (attached_tx, attached_rx) = std::sync::mpsc::channel();
     let (abort_tx, abort_rx) = std::sync::mpsc::channel();
     let p = SendPtr(marked_ptr);
@@ -412,6 +413,7 @@ fn attach_skips_stale_index_keys() {
             view::attach_in(
                 ht,
                 &marked_run,
+                marked_owner,
                 view::CloneHead {
                     type_byte: hash::RDB_TYPE_HASH,
                     len: 5,
@@ -654,7 +656,7 @@ fn g14_parked_executor_pumps_the_head_clone() {
     };
     snapshot_stream::set_test_wait_deadline(Some(Instant::now() + wait_bound));
     let started = Instant::now();
-    let released = wait.wait_not_hard_blocked();
+    let released = wait.wait_not_hard_blocked(Some(store.owner()));
     snapshot_stream::set_test_wait_deadline(None);
     let elapsed = started.elapsed();
     assert!(

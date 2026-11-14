@@ -340,6 +340,11 @@ tests=(
   snapshot_clone_attach_config_rolls_back
   idle_tick_drains_the_wait_pump_counter_with_no_run
   ui_1a_keyspace_reds
+  # ADR-0010 (c) 3-i: MED-1 store scoping
+  two_store_pump_scoped
+  pump_scoped_to_owner
+  reader_never_pumps
+  swapped_in_foreign_db_refuses_pump
 )
 rc=0
 : > "$out"

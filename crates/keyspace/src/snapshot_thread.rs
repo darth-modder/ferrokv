@@ -39,11 +39,14 @@ impl Drop for SyncTimer<'_> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Role {
     /// The reader walking the tables: serialises a view of the list outside the claim.
+    /// Never pumps (A6).
     Reader,
     /// The executor, before a write: attaches the view and hands it to the reader.
-    Executor,
+    /// Carries its store's owner so the over-cap gate waits pump only that store's
+    /// clones (MED-1).
+    Executor(encodings::hashtable::view::Owner),
     /// The reader, for an entry the executor retired: nobody else can touch it, so it is
-    /// serialised directly.
+    /// serialised directly. Never pumps (A6).
     Retired,
 }
 
@@ -490,7 +493,8 @@ impl ThreadControl {
                             break;
                         }
                         Acquire::Busy => {
-                            if !h.wait_not_hard_blocked() {
+                            // Reader role: never pumps (A6, MED-1).
+                            if !h.wait_not_hard_blocked(None) {
                                 drop(view);
                                 self.request_abort();
                                 return Recorded::Failed;
@@ -506,7 +510,7 @@ impl ThreadControl {
                 }
             } else if let Some(h) = &hard_wait
                 && h.hard_blocked()
-                && !h.wait_not_hard_blocked()
+                && !h.wait_not_hard_blocked(None)
             {
                 drop(view);
                 self.request_abort();
@@ -618,7 +622,7 @@ impl ThreadControl {
         epoch: u32,
         role: Role,
     ) -> Recorded {
-        if role == Role::Reader {
+        if matches!(role, Role::Reader) {
             let failed = self.sink.lock().unwrap_or_else(|e| e.into_inner()).failed();
             if failed {
                 self.request_abort();
@@ -638,7 +642,7 @@ impl ThreadControl {
         };
         self.views_attached.fetch_add(1, Ordering::Relaxed);
         guard.finish_unlocked(epoch);
-        if role == Role::Reader {
+        if matches!(role, Role::Reader) {
             return self.emit_view(view);
         }
         // SAFETY: the executor owns the (now visited) list.
@@ -733,12 +737,18 @@ impl ThreadControl {
     /// Scheme C's synchronous hook on a write that sees retire back-pressure.
     /// Reader and executor share one rule for each unvisited value, see
     /// [`ThreadControl::record_entry`], so exactly one of them serialises it.
-    pub(crate) fn record_synchronously(&self, entry: EntryPtr, db: u32, epoch: u32) {
+    pub(crate) fn record_synchronously(
+        &self,
+        entry: EntryPtr,
+        db: u32,
+        epoch: u32,
+        owner: encodings::hashtable::view::Owner,
+    ) {
         #[cfg(test)]
         let started = std::time::Instant::now();
         #[cfg(test)]
         let _timer = SyncTimer(&self.max_sync_ns, started);
-        if self.record_entry(entry, db, epoch, Role::Executor) == Recorded::ByCaller {
+        if self.record_entry(entry, db, epoch, Role::Executor(owner)) == Recorded::ByCaller {
             self.sync_records.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -747,8 +757,14 @@ impl ThreadControl {
     /// the pre-image of the value is in the stream (or the value was already visited), so
     /// the caller may mutate it. `false` means the snapshot failed and is being aborted.
     /// Waits only for this one value if the reader is serialising it.
-    pub(crate) fn record_for_write(&self, entry: EntryPtr, db: u32, epoch: u32) -> bool {
-        self.record_entry(entry, db, epoch, Role::Executor) != Recorded::Failed
+    pub(crate) fn record_for_write(
+        &self,
+        entry: EntryPtr,
+        db: u32,
+        epoch: u32,
+        owner: encodings::hashtable::view::Owner,
+    ) -> bool {
+        self.record_entry(entry, db, epoch, Role::Executor(owner)) != Recorded::Failed
     }
 
     /// Serialises an unvisited value into the sink exactly once (ADR-0007 section 3).
@@ -767,7 +783,12 @@ impl ThreadControl {
     /// release CAS. A loser that is the reader skips the value, which its claimant will
     /// finish; a loser that is the executor (`wait_busy`) waits for that one value.
     fn record_entry(&self, entry: EntryPtr, db: u32, epoch: u32, role: Role) -> Recorded {
-        let wait_busy = role == Role::Executor;
+        let wait_busy = matches!(role, Role::Executor(_));
+        // MED-1 / A6: only the executor pumps, and only its own store's clones.
+        let pump = match role {
+            Role::Executor(owner) => Some(owner),
+            Role::Reader | Role::Retired => None,
+        };
         loop {
             match entry.try_claim(epoch) {
                 Claim::Won => break,
@@ -791,7 +812,7 @@ impl ThreadControl {
         // reader frees retired entries.
         let bytes = entry.allocation_bytes();
         if bytes > self.clone_max
-            && role != Role::Retired
+            && !matches!(role, Role::Retired)
             && list::is_quicklist(entry.obj_type(), entry.encoding())
         {
             return self.record_view(guard, entry, db, epoch, role);
@@ -827,7 +848,7 @@ impl ThreadControl {
                     SinkRecord::Busy => {
                         drop(sink);
                         match &self.hard_wait {
-                            Some(hard_wait) if hard_wait.wait_not_hard_blocked() => continue,
+                            Some(hard_wait) if hard_wait.wait_not_hard_blocked(pump) => continue,
                             _ => {
                                 // No slot to wait on, or the snapshot failed/aborted:
                                 // a `Busy` here is a gate violation, never a retry.
@@ -869,7 +890,7 @@ impl ThreadControl {
                         break;
                     }
                     Acquire::Busy => {
-                        if !hard_wait.wait_not_hard_blocked() {
+                        if !hard_wait.wait_not_hard_blocked(pump) {
                             self.request_abort();
                             return Recorded::Failed;
                         }
@@ -883,7 +904,7 @@ impl ThreadControl {
             }
         } else if let Some(hard_wait) = &self.hard_wait
             && hard_wait.hard_blocked()
-            && !hard_wait.wait_not_hard_blocked()
+            && !hard_wait.wait_not_hard_blocked(pump)
         {
             self.request_abort();
             return Recorded::Failed;

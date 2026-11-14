@@ -6,7 +6,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 fail=0
-for check in free-sites ptr-casts blocking-calls seams kill-snapshot forge-red; do
+for check in free-sites ptr-casts blocking-calls seams kill-snapshot forge-red legacy-owner; do
     if ! "$here/ci-1a-$check.sh"; then
         echo "ci-1a: $check FAILED"
         fail=1
