@@ -35,13 +35,18 @@ fn deadline() -> Instant {
 
 /// Sets this thread's over-cap test wait deadline for the test's lifetime
 /// (3-ii builds no over-cap record, but a forgotten pump must still fail).
-struct WaitBound;
+/// Also joins the bio worker at test end (Miri's remaining-threads check).
+struct WaitBound {
+    _bio: crate::lazyfree::BioGuard,
+}
 
 impl WaitBound {
     fn new() -> Self {
         let secs = if cfg!(miri) { crate::MIRI_WAIT_SECS } else { 5 };
         snapshot_stream::set_test_wait_deadline(Some(Instant::now() + Duration::from_secs(secs)));
-        Self
+        Self {
+            _bio: crate::lazyfree::BioGuard::new(),
+        }
     }
 }
 
@@ -453,6 +458,10 @@ fn reader_adopt_shape(shape: AdoptShape) {
     cleanup(&path);
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "native 3-ii shape; the Miri targets are the scaled miri_two_thread_rclone_* tests"
+)]
 #[test]
 fn reader_adopt() {
     for shape in [
@@ -508,6 +517,10 @@ fn make_listpack_hash_70k(db: &mut Db, key: &[u8]) {
     );
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "native 3-ii shape; the Miri targets are the scaled miri_two_thread_rclone_* tests"
+)]
 #[test]
 fn retire_unvisited_large() {
     let _bound = WaitBound::new();
@@ -589,6 +602,10 @@ fn retire_unvisited_large() {
 // T3: DEL of an attached HASH_2 leaves no dead key in volatile_keys.
 // ---------------------------------------------------------------------------------------
 
+#[cfg_attr(
+    miri,
+    ignore = "native 3-ii shape; the Miri targets are the scaled miri_two_thread_rclone_* tests"
+)]
 #[test]
 fn volatile_order_on_attached_del() {
     let _bound = WaitBound::new();
@@ -648,6 +665,10 @@ fn volatile_order_on_attached_del() {
 // T1: attach precedes spawn.
 // ---------------------------------------------------------------------------------------
 
+#[cfg_attr(
+    miri,
+    ignore = "native 3-ii shape; the Miri targets are the scaled miri_two_thread_rclone_* tests"
+)]
 #[test]
 fn attach_after_spawn_refused() {
     let _bound = WaitBound::new();
@@ -680,6 +701,10 @@ fn attach_after_spawn_refused() {
     cleanup(&path);
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "native 3-ii shape; the Miri targets are the scaled miri_two_thread_rclone_* tests"
+)]
 #[test]
 fn reader_claims_attached() {
     let _bound = WaitBound::new();
@@ -717,6 +742,10 @@ fn reader_claims_attached() {
     cleanup(&path);
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "native 3-ii shape; the Miri targets are the scaled miri_two_thread_rclone_* tests"
+)]
 #[test]
 fn attach_refusal_aborts_run() {
     let _bound = WaitBound::new();
@@ -751,6 +780,10 @@ fn attach_refusal_aborts_run() {
 // T7: retire charges the shell only.
 // ---------------------------------------------------------------------------------------
 
+#[cfg_attr(
+    miri,
+    ignore = "native 3-ii shape; the Miri targets are the scaled miri_two_thread_rclone_* tests"
+)]
 #[test]
 fn shell_only_retire_charge() {
     let _bound = WaitBound::new();
@@ -800,6 +833,10 @@ fn shell_only_retire_charge() {
 // Acceptance: charges balance (T7).
 // ---------------------------------------------------------------------------------------
 
+#[cfg_attr(
+    miri,
+    ignore = "native 3-ii shape; the Miri targets are the scaled miri_two_thread_rclone_* tests"
+)]
 #[test]
 fn thread_clone_charges_balance() {
     let _bound = WaitBound::new();
@@ -843,6 +880,10 @@ fn thread_clone_charges_balance() {
 // Acceptance: KSS never attaches.
 // ---------------------------------------------------------------------------------------
 
+#[cfg_attr(
+    miri,
+    ignore = "native 3-ii shape; the Miri targets are the scaled miri_two_thread_rclone_* tests"
+)]
 #[test]
 fn thread_kss_sink_never_attaches() {
     let _bound = WaitBound::new();
@@ -877,6 +918,10 @@ fn thread_kss_sink_never_attaches() {
 // Acceptance: multi-Db layout and attach-before-spawn.
 // ---------------------------------------------------------------------------------------
 
+#[cfg_attr(
+    miri,
+    ignore = "native 3-ii shape; the Miri targets are the scaled miri_two_thread_rclone_* tests"
+)]
 #[test]
 fn thread_multi_db_layout() {
     let _bound = WaitBound::new();
@@ -911,6 +956,10 @@ fn thread_multi_db_layout() {
     cleanup(&path);
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "native 3-ii shape; the Miri targets are the scaled miri_two_thread_rclone_* tests"
+)]
 #[test]
 fn thread_attach_marks_visited_before_spawn() {
     let _bound = WaitBound::new();

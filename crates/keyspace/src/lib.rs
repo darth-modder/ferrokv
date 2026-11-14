@@ -3568,6 +3568,7 @@ impl KvStore {
                 // A10a: the thread-build writer cannot read this thread's
                 // registry, so publish the head through the Db's last control
                 // too (sink lock on the executor). Owner-scoped above.
+                #[cfg(feature = "snapshot-thread")]
                 if let Some(control) = db.last_control.as_ref().and_then(|w| w.upgrade()) {
                     control.set_clone_head(head);
                 }
