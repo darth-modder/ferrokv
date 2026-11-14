@@ -736,10 +736,9 @@ fn attach_after_spawn_refused_at_entry() {
     let _bound = WaitBound::new();
     let (control, handle, path) = control_and_writer("attach-after-spawn-entry");
     let run = view::new_run();
-    let mut first = KvStore::new();
-    first.db(0).expect("db0").set(b"k", b"v", None);
-    make_hash(first.db(0).expect("db0"), b"a", 900, 96);
-    let v0 = first
+    let mut store = KvStore::new();
+    make_hash(store.db(0).expect("db0"), b"a", 900, 96);
+    let v0 = store
         .db(0)
         .expect("db0")
         .start_thread_snapshot_run(Arc::clone(&control), &run);
@@ -750,30 +749,26 @@ fn attach_after_spawn_refused_at_entry() {
         "precondition: the reader was spawned"
     );
 
-    // A second Db (its own store, so its own attach tables and owner) shares the
-    // control and calls the FULL entry point after spawn. A4 says attach precedes
-    // spawn: it must attach nothing.
-    let mut second = KvStore::new();
-    make_hash(second.db(0).expect("db0"), b"h", 900, 96);
-    let owner = second.owner();
+    // A second Db of the same store (its own attach tables, same owner) shares
+    // the control and calls the FULL entry point after spawn. A4 says attach
+    // precedes spawn: it must attach nothing.
+    make_hash(store.db(1).expect("db1"), b"h", 900, 96);
+    let owner = store.owner();
     let open_before = view::open_count_for(owner);
-    assert_eq!(
-        open_before, 0,
-        "precondition: no clone for the second store"
-    );
+    assert_eq!(open_before, 1, "precondition: one clone for the owner");
     let open_run_before = view::run_open(run.id());
-    let _v1 = second
-        .db(0)
-        .expect("db0")
+    let _v1 = store
+        .db(1)
+        .expect("db1")
         .start_thread_snapshot_run(Arc::clone(&control), &run);
 
     assert!(
-        control.is_aborted(),
-        "a post-spawn attach via the entry point must abort the control"
+        !Db::entry_is_marked(store.db(1).expect("db1").keys.get(b"h").expect("h")),
+        "a post-spawn attach must mark no table"
     );
     assert!(
-        !Db::entry_is_marked(second.db(0).expect("db0").keys.get(b"h").expect("h")),
-        "a post-spawn attach must mark no table"
+        control.is_aborted(),
+        "a post-spawn attach via the entry point must abort the control"
     );
     assert_eq!(
         view::open_count_for(owner),
@@ -791,10 +786,9 @@ fn attach_after_spawn_refused_at_entry() {
     reader
         .join()
         .expect_err("the save aborts after a post-spawn attach refusal");
-    first.db(0).expect("db0").end_thread_snapshot();
-    second.db(0).expect("db0").end_thread_snapshot();
-    drop(second);
-    drop(first);
+    store.db(0).expect("db0").end_thread_snapshot();
+    store.db(1).expect("db1").end_thread_snapshot();
+    drop(store);
     drop(handle);
     cleanup(&path);
 }
