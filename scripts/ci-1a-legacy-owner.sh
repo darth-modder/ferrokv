@@ -12,20 +12,32 @@
 #   * the `#[cfg(test)] mod tests` below them in `hashtable_view.rs`.
 #
 # The production region is the part of `hashtable_view.rs` before `mod tests`.
-# Any other file that mentions it, or any third production occurrence, fails.
-# The RED (`ci-1a-legacy-owner.sh` after planting a production use) is in the
-# step-3-i report.
+# Any other tracked file under `crates/` that *uses* it, or any third production
+# occurrence, fails. `//` comments are stripped before matching (a doc/text
+# mention is not a use), and occurrences are counted, not lines: a third
+# `LEGACY_OWNER` appended to an otherwise allowed line still fails.
 set -u
 export LC_ALL=C
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
-file=$root/crates/encodings/src/hashtable_view.rs
+cd "$root" || exit 2
+file=crates/encodings/src/hashtable_view.rs
 fail=0
 
+# Every tracked file under `crates/`, via `git grep`. `awk` strips `//`
+# comments, then keeps only lines that still mention `LEGACY_OWNER` outside the
+# one allowed file.
 outside=$(
-    grep -rn "LEGACY_OWNER" \
-        "$root"/crates/*/src "$root"/crates/*/tests 2>/dev/null \
-        | grep -v "^$file:" || true
+    git grep -n "LEGACY_OWNER" -- crates 2>/dev/null \
+        | awk -v allowed="$file" '
+            {
+                orig = $0
+                line = $0
+                sub(/\/\/.*/, "", line)
+                if (index(line, "LEGACY_OWNER") == 0) next
+                if (index(orig, allowed ":") == 1) next
+                print orig
+            }'
 )
 if [ -n "$outside" ]; then
     echo "ci-1a-legacy-owner: LEGACY_OWNER used outside hashtable_view.rs (production must use a store owner):"
@@ -37,10 +49,22 @@ if [ ! -f "$file" ]; then
     echo "ci-1a-legacy-owner: missing $file"
     exit 2
 fi
+# The production region, `//`-stripped, with a COUNT of occurrences (not
+# matching lines).
 prod=$(
-    awk '/^mod tests \{/ { exit } /LEGACY_OWNER/ { print FNR ": " $0 }' "$file"
+    awk '
+        /^mod tests \{/ { exit }
+        {
+            line = $0
+            sub(/\/\/.*/, "", line)
+            n = gsub(/LEGACY_OWNER/, "&", line)
+            if (n > 0) { printf "%d: %s\n", FNR, line }
+            total += n
+        }
+        END { printf "COUNT=%d\n", total }
+    ' "$file"
 )
-n=$(printf '%s\n' "$prod" | grep -c "LEGACY_OWNER" || true)
+n=$(printf '%s\n' "$prod" | sed -n 's/^COUNT=//p')
 if [ "$n" -ne 2 ]; then
     echo "ci-1a-legacy-owner: expected exactly 2 production uses (definition + legacy attach), found $n:"
     printf '%s\n' "$prod"
