@@ -2007,6 +2007,27 @@ impl Db {
         value: std::ptr::NonNull<u8>,
         expire: Option<i64>,
     ) {
+        // MED-1 install-side guard (I14 half 2). A marked (attached) table may
+        // be installed only into a Db of the store that owns its clone. A
+        // same-thread MOVE/RENAME across stores otherwise defeats the `&mut`
+        // witness store A's pump relies on: A's pump would copy the table while
+        // store B holds a live write handle on it (P1). Kill the in-flight save
+        // instead (the same response as `flush`/`swap_dbs`). Same-store moves
+        // are unchanged: the clone travels with the table.
+        if Self::is_large_collection(ty, enc) {
+            let ht = value.as_ptr() as *const encodings::hashtable::Hashtable;
+            // SAFETY: a Hash/Set hashtable value is its live table.
+            if unsafe { view::hashtable_is_marked(ht) } {
+                match view::clone_owner(ht) {
+                    Some(owner) if owner == self.owner => {}
+                    Some(_) => abort_cross_store_move(),
+                    None => panic!(
+                        "a marked table has no clone in this thread's registry: a marked \
+                         table cannot leave its owning thread (`OwnedObject` is !Send)"
+                    ),
+                }
+            }
+        }
         let expire = normalize_expire(expire);
         #[cfg(feature = "snapshot-thread")]
         self.abort_for_hard_expand(key, expire.is_some());
@@ -2502,14 +2523,16 @@ impl Db {
                 report_view_bio_hook_conflict(&conflict);
             }
         }
-        // A1.3 / Fable §2: there is no `Db.clone_run`, so every clone open on
-        // this thread must belong to THIS run. A single `Run` spans every Db
-        // of one save (the server attaches one Db at a time in `dbs` order),
-        // but a *stale clone of another run* means the previous save has not
-        // finished; attaching then would mix two runs' inventory.
+        // A1.3 / Fable §2: there is no `Db.clone_run`, so every clone open for
+        // THIS run on this thread must belong to this run. A single `Run` spans
+        // every Db of one save (the server attaches one Db at a time in `dbs`
+        // order), but a *stale clone of another run* means the previous save
+        // has not finished; attaching then would mix two runs' inventory.
+        // L3: scope the count to this store's owner, so a second store's live
+        // run on the same thread does not trip the assertion.
         debug_assert_eq!(
             view::run_open(run.id()),
-            view::open_count(),
+            view::open_count_for(self.owner),
             "start_snapshot_run with another run's clones open"
         );
         let epoch = self.snapshot.as_ref().expect("active snapshot").epoch;
@@ -3300,6 +3323,40 @@ impl Drop for ObjWrite<'_> {
     }
 }
 
+/// MED-1 install-side guard: the cross-store MOVE/RENAME abort logs once per
+/// process (the per-event detail would flood a save under a hot RENAME loop).
+static CROSS_STORE_MOVE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Test-hooks: how many times `Db::set_object` aborted a marked table moved in
+/// from another store (the log is once-only, so a plain counter lets tests
+/// prove every abort happened).
+#[cfg(any(test, feature = "test-hooks"))]
+static CROSS_STORE_MOVE_ABORTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Test-hooks: the number of cross-store install aborts so far.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn debug_cross_store_move_aborts() -> usize {
+    CROSS_STORE_MOVE_ABORTS.load(Ordering::Relaxed)
+}
+
+/// Refuse a same-thread cross-store MOVE/RENAME of a marked table (MED-1, I14
+/// half 2). The destination store is not the one whose clone is attached, so
+/// the origin store's pump would copy a table the destination may be writing.
+/// Abort every clone (thread-wide, like every other abort) and then let the
+/// caller install the now-unmarked table (refusing would strand it in the
+/// caller's hand: `set_object` returns nothing).
+fn abort_cross_store_move() {
+    #[cfg(any(test, feature = "test-hooks"))]
+    CROSS_STORE_MOVE_ABORTS.fetch_add(1, Ordering::Relaxed);
+    if !CROSS_STORE_MOVE_LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "db set_object: a marked table was MOVEd/RENAMEd into another store; \
+             aborting the in-flight save (MED-1: a marked table belongs to its store)"
+        );
+    }
+    view::abort_all();
+}
+
 /// Q1(a): the store-scoping refusal logs once per process (MED-1).
 static PUMP_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -3332,6 +3389,10 @@ fn refuse_foreign_db_pump() -> std::time::Duration {
     std::time::Duration::ZERO
 }
 
+/// One executor's keyspace: sixteen `Db`s that share an owner, used to scope
+/// snapshot pumps (MED-1). Dropping a store mid-save on a thread that still has
+/// other stores leaks its pinned clones: only its owner can reclaim them, and
+/// this wrapper does not abort them (deferred to 3-iii).
 pub struct KvStore {
     dbs: [Db; 16],
     /// The owner stamped on every clone this store attaches (MED-1). One store
@@ -3362,21 +3423,29 @@ impl KvStore {
     /// The only safe entry to `view::pump` (ADR §2.5 I14, 2a-ii): runs the
     /// clone copy/reclaim walks until `deadline` and returns the elapsed time.
     ///
-    /// # Safety premise
+    /// # Safety premise (I14, store scoping)
     ///
-    /// `&mut self` proves no write handle minted from **this** store is live.
-    /// Every clone carries this store's `Owner`, and the pump filters on it in
-    /// all four passes, so **I14 half 2 is closed for distinct stores**
-    /// (MED-1): a second `KvStore` on the same thread is no longer copied by
-    /// this `&mut`'s pump, even while that store holds a live `HashWrite` on
-    /// its own attached table.
-    ///
-    /// The residual is a `std::mem::swap` of a `Db` out of its store (A11).
-    /// This wrapper detects the only safe form of that move: if any of its
-    /// sixteen Dbs carries a foreign owner, its own attached tables now live
-    /// outside this store with no witness here, so it **refuses** (Q1(a)):
-    /// aborts every clone thread-wide, logs once and returns `ZERO`. A
-    /// Db-level wait of a moved `Db` remains a documented convention.
+    /// - Registry entries carry an `Owner` stamped per `KvStore`. `pump(owner)`
+    ///   touches only that owner's clones, in all four passes (head, pinned
+    ///   reclaim, pending flush, seal).
+    /// - A marked table is pinned to the thread that holds its clone and to the
+    ///   store whose owner the clone carries. The keyspace enforces both at the
+    ///   safe boundary: `OwnedObject` is `!Send`, so a taken value cannot leave
+    ///   the thread; and `Db::set_object` refuses to install a marked table
+    ///   whose clone belongs to another store on this thread (`abort_all`, log
+    ///   once, count), so a cross-store MOVE/RENAME of an attached table kills
+    ///   the in-flight save instead of letting the origin store's pump copy a
+    ///   table the destination store may be writing. Same-store MOVE/RENAME is
+    ///   unchanged: the clone travels with the table.
+    /// - Under that invariant `KvStore::snapshot_pump` is sound for any number
+    ///   of stores per thread: I14 half 2 is closed for distinct stores on
+    ///   every safe path; the one residual is the A11 Db swap on the Db-wait
+    ///   path. It refuses (`abort_all`, log once) when a Db's owner differs
+    ///   from the store's.
+    /// - Residual (A11): Db-level waits (`pump_in_wait`, `wait_sink_pumping`) of
+    ///   a `Db` moved out of its store by `mem::swap`. The `&mut Db` witness
+    ///   cannot prove which store holds it; only the `KvStore::snapshot_pump`
+    ///   path detects the foreign Db. Documented, not closed.
     #[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned safe pump wrapper (2a-ii).
     pub fn snapshot_pump(&mut self, deadline: std::time::Instant) -> std::time::Duration {
         if self.dbs.iter().any(|db| db.owner != self.owner) {

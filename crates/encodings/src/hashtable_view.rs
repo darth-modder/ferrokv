@@ -1291,6 +1291,22 @@ pub fn open_count_for(owner: Owner) -> usize {
         .unwrap_or(0)
 }
 
+/// The store that owns `ht`'s open clone on this thread, or `None` when this
+/// thread's registry has no clone for `ht`. Read-only and teardown-safe.
+///
+/// The install-side MED-1 guard (`Db::set_object`) uses it to refuse a
+/// same-thread MOVE/RENAME of a marked table into another store: the clone's
+/// owner names the store whose `&mut` pump this table must not be copied
+/// under. A marked table owned by another thread returns `None` (that path is
+/// impossible now that `OwnedObject` is `!Send`; the keyspace keeps it as a
+/// release-mode belt).
+#[doc(hidden)]
+pub fn clone_owner(ht: *const Hashtable) -> Option<Owner> {
+    VIEWS
+        .try_with(|r| r.borrow().by_table.get(&(ht as usize)).map(|st| st.owner))
+        .unwrap_or(None)
+}
+
 /// Open clones of `run` on this thread. Safe and teardown-safe.
 pub fn run_open(run: RunId) -> usize {
     VIEWS
@@ -7647,36 +7663,65 @@ mod tests {
                 hashtable_release(ht_b);
             }
 
-            // (2) Pinned reclaim: both tables are adopted (pinned). A future
-            // deadline would let an unscoped pump step both; pump(A) steps
-            // only A.
+            // (2) Pinned reclaim: both tables are adopted (pinned). Pump(A) with
+            // an already-expired deadline takes exactly one root step for its
+            // FIRST owned pinned clone (M-a liveness) and touches nothing else.
+            // B is attached first, so it is the thread-wide first pinned clone:
+            // the owner filter must skip it WITHOUT consuming the liveness step,
+            // so A (the second pinned clone) still gets its one step. With the
+            // filter removed, B takes the step and A is skipped at the deadline.
             {
-                let mut ty = h_type();
-                let ht_a = small_h_table(&raw mut ty, 6);
-                let ht_b = small_h_table(&raw mut ty, 6);
-                let _ia = attach_ht_owner(ht_a, false, owner_a);
-                hashtable_release(ht_a);
+                // L2: leaked type (this scope adopts tables; a stack type that
+                // died before the TLS Registry::drop released them through it
+                // was the old debug-SIGSEGV cause, not a production bug).
+                let ty: &'static mut HashtableType = Box::leak(Box::new(h_type()));
+                let ht_a = small_h_table(ty, 6);
+                let ht_b = small_h_table(ty, 6);
                 let _ib = attach_ht_owner(ht_b, false, owner_b);
                 hashtable_release(ht_b);
+                let _ia = attach_ht_owner(ht_a, false, owner_a);
+                hashtable_release(ht_a);
                 assert_eq!(
                     test_reclaim_state(ht_b).and_then(|s| s.1),
                     Some((0, 0)),
-                    "B pinned and not reclaimed yet"
+                    "B (thread-first) is pinned and not reclaimed yet"
                 );
-                view_pump(owner_a, Instant::now() + Duration::from_millis(200));
+                // Capture root 0 of both clones through the production copy
+                // step (the writer already walked it) so the one reclaim step
+                // below is a DRAIN, which advances the cursor past (0, 0). A
+                // fresh clone's first reclaim step is a copy and leaves the
+                // cursor at (0, 0), making "advanced" indistinguishable from
+                // "untouched". This runs no pump.
+                for ht in [ht_a, ht_b] {
+                    super::with_registry(|reg| {
+                        let st = reg.by_table.get_mut(&(ht as usize)).expect("clone open");
+                        super::copy_step(st, Instant::now());
+                    });
+                }
+                test_reclaim_steps_reset();
+                view_pump(owner_a, Instant::now());
+                let steps = test_reclaim_steps();
                 // L5: compute the observed state first, then abort, then assert.
                 // A failing RED must leave through abort_all (the normal
-                // teardown), not a panic while a pinned clone is still in the
-                // registry: unwinding that state used to free the adopted
-                // table outside the abort path and SIGSEGV in debug.
-                let reclaim_a = test_reclaim_state(ht_a).and_then(|s| s.1);
-                let reclaim_b = test_reclaim_state(ht_b).and_then(|s| s.1);
+                // teardown), not panic while a pinned clone is still in the
+                // registry (see the L2 note on the old stack-allocated type).
+                let state_a = test_reclaim_state(ht_a);
+                let state_b = test_reclaim_state(ht_b);
                 abort_all();
-                assert_ne!(
-                    reclaim_a,
-                    Some((0, 0)),
-                    "pinned reclaim: pump(A) advances A's clone"
+                assert_eq!(
+                    steps, 1,
+                    "an expired-deadline pump takes one step for the first owned pinned clone"
                 );
+                let (pinned_a, reclaim_a) = state_a.expect("A's clone is still open");
+                assert!(pinned_a, "A's clone is pinned");
+                let r = reclaim_a.expect("A's reclaim cursor is set");
+                assert_ne!(r, (0, 0), "pinned reclaim: pump(A) advances A's clone");
+                assert!(
+                    r.0 < 2,
+                    "pinned reclaim: A's reclaim is partial, not complete (cursor {r:?})"
+                );
+                let (pinned_b, reclaim_b) = state_b.expect("B's clone is still open");
+                assert!(pinned_b, "B's clone is pinned");
                 assert_eq!(
                     reclaim_b,
                     Some((0, 0)),
@@ -7750,18 +7795,26 @@ mod tests {
         }
     }
 
-    /// L5: reclaiming a pinned clone of the **correct** owner and then
-    /// `abort_all` frees the reclaimed table exactly once (no double-free).
-    /// A reclaim that already drained a table must not be freed again by the
-    /// abort; an abort that did would fault here.
+    /// L1/L5: a **partly** reclaimed pinned clone of the correct owner, then
+    /// `abort_all`, frees the already-drained roots exactly once (no
+    /// double-free). The old version pumped a 200 ms budget, which drained and
+    /// sealed A inside the pump, so the abort never saw a partially reclaimed
+    /// clone and `assert_ne!(.., Some((0, 0)))` passed on `None` (vacuous).
+    /// Now the pump takes exactly one root step with an expired deadline and
+    /// the clone is asserted still open and partial before the abort.
+    ///
+    /// L2: the `HashtableType` is leaked. A stack-allocated type that dies
+    /// before the TLS `Registry::drop` releases these adopted tables through it
+    /// was the debug SIGSEGV seen in the first 3-i RED; there is no production
+    /// bug, and leaking the type in tests that adopt removes it.
     #[test]
     fn reclaim_owner_then_abort_frees_once() {
         unsafe {
             let owner_a = new_owner();
             let owner_b = new_owner();
-            let mut ty = h_type();
-            let ht_a = small_h_table(&raw mut ty, 6);
-            let ht_b = small_h_table(&raw mut ty, 6);
+            let ty: &'static mut HashtableType = Box::leak(Box::new(h_type()));
+            let ht_a = small_h_table(ty, 6);
+            let ht_b = small_h_table(ty, 6);
             let _ia = attach_ht_owner(ht_a, false, owner_a);
             hashtable_release(ht_a);
             let _ib = attach_ht_owner(ht_b, false, owner_b);
@@ -7776,15 +7829,36 @@ mod tests {
                 Some((0, 0)),
                 "precondition: B is pinned and not reclaimed"
             );
-            view_pump(owner_a, Instant::now() + Duration::from_millis(200));
-            let reclaim_a = test_reclaim_state(ht_a).and_then(|s| s.1);
-            let reclaim_b = test_reclaim_state(ht_b).and_then(|s| s.1);
+            // Capture A's root 0 through the production copy step (as the
+            // writer would have) so the one reclaim step below DRAINS it and
+            // advances the cursor past (0, 0); a fresh clone's first step is a
+            // copy and leaves the cursor at (0, 0).
+            super::with_registry(|reg| {
+                let st = reg.by_table.get_mut(&(ht_a as usize)).expect("A open");
+                super::copy_step(st, Instant::now());
+            });
+            test_reclaim_steps_reset();
+            view_pump(owner_a, Instant::now());
+            let steps = test_reclaim_steps();
+            // Observe everything before the abort, then assert (a guard-removed
+            // run must still tear down through the normal abort path).
+            let state_a = test_reclaim_state(ht_a);
+            let state_b = test_reclaim_state(ht_b);
             abort_all();
-            assert_ne!(
-                reclaim_a,
-                Some((0, 0)),
-                "A's own pump reclaimed A's pinned table"
+            assert_eq!(
+                steps, 1,
+                "the expired-deadline pump takes exactly one reclaim step"
             );
+            let (pinned_a, reclaim_a) = state_a.expect("A's clone is still open");
+            assert!(pinned_a, "A's clone is pinned");
+            let r = reclaim_a.expect("A's reclaim cursor is set after one step");
+            assert_ne!(r, (0, 0), "A's own pump advanced its reclaim cursor");
+            assert!(
+                r.0 < 2,
+                "A's reclaim is partial, not complete (cursor {r:?})"
+            );
+            let (pinned_b, reclaim_b) = state_b.expect("B's clone is still open");
+            assert!(pinned_b, "B's clone is pinned");
             assert_eq!(reclaim_b, Some((0, 0)), "B was not touched");
             assert_eq!(open_count(), 0, "abort_all closes every remaining clone");
             // No manual release: both tables were adopted, so abort owns them.

@@ -348,6 +348,9 @@ tests=(
   clone_head_hook_is_owner_scoped
   only_the_executor_maps_to_a_pump_owner
   reclaim_owner_then_abort_frees_once
+  # ADR-0010 (c) 3-i fix2: H1 (!Send) and M1 (install-side owner check)
+  cross_store_move_refuses
+  same_store_move_does_not_abort
 )
 rc=0
 : > "$out"
