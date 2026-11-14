@@ -299,8 +299,10 @@ step_27_nextest_alloc_acct_guard() {
 
 step_28_nextest_snapshot_thread_debug() {
   # The release runs compile out debug_assert!, so run the thread snapshot tests once in the
-  # debug profile to execute the debug-only invariants natively.
-  timeout 2400 cargo nextest run -p keyspace --features snapshot-thread thread_snapshot
+  # debug profile to execute the debug-only invariants natively. `thread_` covers the 3-ii
+  # thread-build attach/detach tests; the server's thread_clone tests get their own run.
+  timeout 2400 cargo nextest run -p keyspace --features snapshot-thread thread_
+  timeout 2400 cargo nextest run -p server --features snapshot-thread thread_clone
 }
 
 step_29_miri_keyspace() {
@@ -333,7 +335,7 @@ step_31_miri_keyspace_two_thread_64() {
   # The scheme-C clone writer tests have their own dedicated step below, so skip
   # them here (they are unmarshalled plan tests, not snapshot-thread reader races).
   MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" \
-    timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread --skip miri_two_thread_clone
+    timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread --skip miri_two_thread_clone --skip miri_two_thread_rclone
 }
 
 step_32_miri_keyspace_clone_writer() {
@@ -380,6 +382,40 @@ step_35_nextest_g14_100mb() {
   timeout 2400 cargo nextest run --release -j 1 --run-ignored only -E 'test(/_100mb$/)'
 }
 
+step_36_nextest_snapshot_thread_allocators() {
+  # 3-ii: no check.sh step covered the thread build with an allocator. Both
+  # allocators, release, keyspace + server together (feature unification must
+  # not install two global allocators).
+  timeout 2400 cargo nextest run -p keyspace -p server --release -j 2 --features snapshot-thread,jemalloc
+  timeout 2400 cargo nextest run -p server --release -j 2 --features snapshot-thread,mimalloc
+}
+
+step_37_miri_keyspace_rclone() {
+  # 3-ii: the three-thread (reader, executor, file writer) clone tests, SB and
+  # TB. Resumable substeps (one marker per model), like step 30/34.
+  local sub flags seeds
+  for sub in sb tb; do
+    if resume_enabled && substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "seeds-$sub"; then
+      echo "seeds $sub: skip (done)"
+      continue
+    fi
+    case "$sub" in
+      sb)
+        flags="-Zmiri-disable-isolation -Zmiri-strict-provenance"
+        seeds="-Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5"
+        ;;
+      tb)
+        flags="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance"
+        seeds="-Zmiri-many-seeds=0..16 -Zmiri-preemption-rate=0.5"
+        ;;
+      *) echo "unknown rclone model: $sub" >&2; return 1 ;;
+    esac
+    MIRIFLAGS="$flags $seeds" \
+      timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread --lib -- miri_two_thread_rclone
+    mark_substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "seeds-$sub"
+  done
+}
+
 run_step quicklist-sites "quicklist unshare/release sites (ADR-0008 CI grep)" step_01_quicklist
 run_step adr-0010-1a-guards "ADR-0010 (c) step 1a guards (funnel seams, forge REDs, free/ptr/blocking)" step_02_adr0010_1a
 run_step workflows-yaml "workflows are valid YAML" step_03_workflows_yaml
@@ -415,6 +451,8 @@ run_step miri-keyspace-clone-writer "miri (keyspace, clone writer two-thread tes
 run_step loom "loom (green run and every RED must fail)" step_33_loom
 run_step miri-encodings-shards "miri (encodings unit tests, sharded; encodings-oracle is a C-linked test crate, not run under Miri)" step_34_miri_encodings_shards
 run_step nextest-g14-100mb "nextest (release, ignored 100 MiB G14 Q8 acceptance, serial, at the very end)" step_35_nextest_g14_100mb
+run_step nextest-snapshot-thread-allocators "nextest (release, snapshot-thread + jemalloc/mimalloc; ADR-0010 (c) 3-ii)" step_36_nextest_snapshot_thread_allocators
+run_step miri-keyspace-rclone "miri (keyspace, snapshot-thread three-thread rclone tests, SB 64 seeds and TB 16 seeds; ADR-0010 (c) 3-ii)" step_37_miri_keyspace_rclone
 # M8: a CHECK_ONLY run tested only the selected steps; never claim the full gate.
 # M6: a CHECK_ONLY filter that matches nothing (including an invalid regex) is
 # a failed run, not a vacuous success.

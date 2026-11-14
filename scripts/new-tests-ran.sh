@@ -351,6 +351,21 @@ tests=(
   # ADR-0010 (c) 3-i fix2: H1 (!Send) and M1 (install-side owner check)
   cross_store_move_refuses
   same_store_move_does_not_abort
+  # ADR-0010 (c) 3-ii: thread-build attach and detach
+  reader_adopt
+  retire_unvisited_large
+  volatile_order_on_attached_del
+  attach_after_spawn_refused
+  reader_claims_attached
+  attach_refusal_aborts_run
+  shell_only_retire_charge
+  thread_clone_proptest_exactly_once
+  thread_clone_charges_balance
+  thread_kss_sink_never_attaches
+  thread_multi_db_layout
+  thread_attach_marks_visited_before_spawn
+  miri_two_thread_rclone_reader_vs_del_attached_hash
+  miri_two_thread_rclone_set_retire_paths
 )
 rc=0
 : > "$out"
