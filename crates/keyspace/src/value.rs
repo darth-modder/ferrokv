@@ -21,7 +21,10 @@ use std::sync::OnceLock;
 ///   every mutation), because the keyspace charges and discharges memory by it;
 /// * `clone_value` returns an independent object that shares nothing mutable with the
 ///   original, and `free` releases everything `clone_value` or the constructor allocated;
-/// * the object is `Send`: it is created on the executor and may be freed on the reader.
+/// * the ops are called from the executor, the snapshot reader (`rdb_save`, read-only) and
+///   the background free thread (through raw pointers, never an `OwnedObject`), so they must
+///   not depend on thread-local state; the `OwnedObject` wrapper itself is `!Send` (it may
+///   carry a marked table pinned to its registry's thread).
 ///
 /// All methods are `unsafe` because `value` must be a live pointer of exactly the layout the
 /// ops were registered for; the keyspace guarantees that by routing on the header's
@@ -136,14 +139,16 @@ impl ObjRef<'_> {
 
 /// A value object that belongs to no key: built by a loader, cloned for COPY, or taken out of
 /// a key by RENAME and MOVE. Dropping it frees the object through its ops.
+///
+/// `OwnedObject` is `!Send` by design (I14): a taken value may carry a marked (attached)
+/// table whose clone lives in the calling thread's registry, so the object must stay on that
+/// thread. Objects that outlive their owner are freed through the background table/entry
+/// path using raw pointers, never through an `OwnedObject`, so nothing needs to send one.
 pub struct OwnedObject {
     ty: ObjType,
     enc: Encoding,
     ptr: NonNull<u8>,
 }
-// SAFETY: `ValueOps` requires the object to be `Send` (it may be freed on another thread), and
-// an `OwnedObject` is its only owner.
-unsafe impl Send for OwnedObject {}
 impl OwnedObject {
     /// # Safety
     /// `ptr` is a live object of exactly the layout registered for (`ty`, `enc`), owned by

@@ -8,6 +8,9 @@
 //! to forge a `TableMut` from production keyspace code and must fail with
 //! E0451/E0521. (The same-scope `mint(ht, &mut ())` forge compiles under
 //! rustc by design; it is a clippy RED pinned by scripts/ci-1a-forge-red.sh.)
+//! `owned_object_send` (fix2 H1) sends a `take_object` result to another
+//! thread and must fail with E0277: `OwnedObject` is `!Send`, so a marked
+//! table cannot leave the thread that holds its clone.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -41,6 +44,10 @@ const CASES: &[Case] = &[
     Case {
         file: "wait_with_live_handle.rs",
         expect: &["private", "E0624"],
+    },
+    Case {
+        file: "owned_object_send.rs",
+        expect: &["cannot be sent", "E0277"],
     },
 ];
 
