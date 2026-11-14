@@ -113,14 +113,14 @@ run_step() { # slug title function
   fi
   matched_steps=$((matched_steps + 1))
   step_slug=$slug
-  if resume_enabled && marker_matches "$CHECK_STATE_DIR" "$step_num" "$slug"; then
+  if resume_enabled && marker_matches "${CHECK_STATE_DIR:-}" "$step_num" "$slug"; then
     step "$title"
     echo "skip (done)"
     return 0
   fi
   step "$title"
   "$fn"
-  write_marker "$CHECK_STATE_DIR" "$step_num" "$slug"
+  write_marker "${CHECK_STATE_DIR:-}" "$step_num" "$slug"
 }
 
 step_01_quicklist() {
@@ -316,13 +316,13 @@ step_30_miri_keyspace_snapshot_thread() {
   local target sub
   for target in --lib "--test properties" "--test snapshot_stream" --doc; do
     sub=$(printf '%s' "$target" | tr -c 'A-Za-z0-9._-' '_')
-    if resume_enabled && substep_done "$CHECK_STATE_DIR" "$step_num" "$step_slug" "target-$sub"; then
+    if resume_enabled && substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "target-$sub"; then
       echo "target $target: skip (done)"
       continue
     fi
     # shellcheck disable=SC2086
     MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread $target
-    mark_substep_done "$CHECK_STATE_DIR" "$step_num" "$step_slug" "target-$sub"
+    mark_substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "target-$sub"
   done
 }
 
@@ -362,12 +362,12 @@ step_34_miri_encodings_shards() {
   bash scripts/miri-encodings-shard.sh guard
   local shard
   for shard in 1 2 3 4 5 6 7 8; do
-    if resume_enabled && substep_done "$CHECK_STATE_DIR" "$step_num" "$step_slug" "shard-$shard"; then
+    if resume_enabled && substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "shard-$shard"; then
       echo "shard $shard: skip (done)"
       continue
     fi
     MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" bash scripts/miri-encodings-shard.sh "$shard"
-    mark_substep_done "$CHECK_STATE_DIR" "$step_num" "$step_slug" "shard-$shard"
+    mark_substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "shard-$shard"
   done
 }
 
