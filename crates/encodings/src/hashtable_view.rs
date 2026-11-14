@@ -1339,9 +1339,9 @@ pub fn debug_open_inboxes_for(owner: Owner) -> Vec<usize> {
             reg.open
                 .iter()
                 .filter_map(|k| {
-                    reg.by_table
-                        .get(k)
-                        .and_then(|st| (st.owner == owner).then_some(Arc::as_ptr(&st.inbox) as usize))
+                    reg.by_table.get(k).and_then(|st| {
+                        (st.owner == owner).then_some(Arc::as_ptr(&st.inbox) as usize)
+                    })
                 })
                 .collect()
         })
