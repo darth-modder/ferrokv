@@ -4,7 +4,7 @@ use crate::entry::{Claim, EntryPtr};
 use crate::list::{self, ListView};
 use crate::snapshot_stream::{self, HardWaitHandle};
 use crate::table::SnapshotView;
-use crate::{BlobFormat, SnapshotSink};
+use crate::{BlobFormat, CloneRecord, SnapshotSink};
 use alloc_acct::{Category, charge, discharge};
 use std::collections::VecDeque;
 use std::io;
@@ -134,6 +134,13 @@ impl PendingDrain<'_> {
     /// exactly whether this free crossed the limit.
     fn release_front(&mut self) -> Option<(usize, usize)> {
         self.batch.pop_front().map(|item| {
+            // Count before the destroy: a broken (non-detaching) retire still
+            // reaches this free on the reader, then panics in `destroy`; the
+            // RED must observe the same site, not a vacuous "never freed".
+            #[cfg(any(test, feature = "test-hooks"))]
+            if item.done {
+                self.control.freed_done.fetch_add(1, Ordering::Relaxed);
+            }
             // SAFETY: the entry is no longer in either table, this reader has finished
             // any serialization, and no other thread is allowed to free retired entries.
             unsafe { item.entry.destroy() };
@@ -185,6 +192,8 @@ struct Retired {
     /// Bytes counted against the retire limit: all of `bytes` for a replacement or an entry
     /// that is already recorded, 0 for the pre-image of a deletion (ADR-0007 section 3).
     limit_bytes: usize,
+    /// This entry was already recorded when it was retired (it went to `done`).
+    done: bool,
     db: u32,
     epoch: u32,
 }
@@ -220,6 +229,9 @@ pub struct ThreadControl {
     abort: AtomicBool,
     scan_done: AtomicBool,
     reader_exited: AtomicBool,
+    /// Set at the top of [`spawn`], before `thread::Builder::spawn`: an attach
+    /// (`record_clones`) after this point could race a reader claim (A4).
+    spawned: AtomicBool,
     /// Production counters (reset by creating a fresh control at each BGSAVE start).
     /// Test hook: makes the next `drain` panic (reader death outside `catch_unwind`).
     #[cfg(test)]
@@ -248,6 +260,15 @@ pub struct ThreadControl {
     limit_waits: AtomicU64,
     limit_wait_max_us: AtomicU64,
     retired_peak_bytes: AtomicUsize,
+    /// Test hook (T2 rule 5): a `done` entry was freed by the reader, in
+    /// [`PendingDrain::release_front`]; counts before the destroy so a broken
+    /// detach still shows the reader reached the free.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) freed_done: AtomicUsize,
+    /// Test hook (T11/I13): an unvisited large collection was retired pending,
+    /// counted in `Db::remove_entry`/`Db::swap_entry`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) pending_large_retires: AtomicUsize,
     /// Test hook: set while the KSS `emit_view` branch encodes outside the sink lock, so
     /// a test can observe the encode window (and that it holds no sink mutex).
     #[cfg(test)]
@@ -319,6 +340,7 @@ impl ThreadControl {
             abort: AtomicBool::new(false),
             scan_done: AtomicBool::new(false),
             reader_exited: AtomicBool::new(false),
+            spawned: AtomicBool::new(false),
             #[cfg(test)]
             inject_drain_panic: AtomicBool::new(false),
             #[cfg(test)]
@@ -341,6 +363,10 @@ impl ThreadControl {
             limit_waits: AtomicU64::new(0),
             limit_wait_max_us: AtomicU64::new(0),
             retired_peak_bytes: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            freed_done: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            pending_large_retires: AtomicUsize::new(0),
             #[cfg(test)]
             max_sync_ns: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -383,6 +409,77 @@ impl ThreadControl {
 
     pub fn is_scan_done(&self) -> bool {
         self.scan_done.load(Ordering::Acquire)
+    }
+
+    /// Whether this control's sink can stream clone placeholders. Under the
+    /// sink lock, like [`ThreadControl::record_clones`].
+    pub(crate) fn supports_clones(&self) -> bool {
+        let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        sink.supports_clones()
+    }
+
+    /// Hands the start-of-save clone batch to the sink, under the sink lock.
+    /// Refuses once the reader has been spawned (A4: an attach after spawn can
+    /// race a reader claim), when the snapshot was aborted, or when the sink
+    /// failed. On `Err` the caller aborts the run so the attach guard unmarks
+    /// every table it attached.
+    pub(crate) fn record_clones(&self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
+        let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        if self.spawned.load(Ordering::Acquire) || self.is_aborted() || sink.failed() {
+            return Err(batch);
+        }
+        sink.record_clones(batch)
+    }
+
+    /// Test-hooks (A10a): publish the clone head the writer should expect,
+    /// under the sink lock. The thread-build writer cannot read this thread's
+    /// registry, so `KvStore::snapshot_pump` refreshes it through the Db's
+    /// last control.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn set_clone_head(&self, head: usize) {
+        let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        sink.set_clone_head(head);
+    }
+
+    /// Test hook: `done` entries the reader has freed.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn freed_done(&self) -> usize {
+        self.freed_done.load(Ordering::Acquire)
+    }
+
+    /// Test hook (I13/T11): unvisited large collections retired pending.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn pending_large_retires(&self) -> usize {
+        self.pending_large_retires.load(Ordering::Acquire)
+    }
+
+    /// Test hook: count one unvisited large collection retired pending.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn note_pending_large_retire(&self) {
+        self.pending_large_retires.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Test hook: retired bytes currently charged against the retire limit.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn debug_retired_bytes(&self) -> usize {
+        self.retired_bytes.load(Ordering::Acquire)
+    }
+
+    /// Test hook: retired bytes not charged against the retire limit.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn debug_uncharged_bytes(&self) -> usize {
+        self.uncharged_bytes.load(Ordering::Acquire)
+    }
+
+    /// Test hook: whether `spawn` has been entered (A4 gate state).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn debug_spawned(&self) -> bool {
+        self.spawned.load(Ordering::Acquire)
     }
 
     pub fn request_abort(&self) {
@@ -722,6 +819,7 @@ impl ThreadControl {
             entry,
             bytes,
             limit_bytes,
+            done: recorded,
             db,
             epoch,
         };
@@ -800,7 +898,16 @@ impl ThreadControl {
         let pump = pump_owner_for(role);
         loop {
             match entry.try_claim(epoch) {
-                Claim::Won => break,
+                Claim::Won => {
+                    // G11 native guard (T1): attach marks `version := epoch`
+                    // before spawn, so no reader or executor may win a claim on
+                    // a marked table. The marker read is atomic (acquire).
+                    debug_assert!(
+                        !crate::Db::entry_is_marked(entry),
+                        "{role:?} won the claim on an attached table"
+                    );
+                    break;
+                }
                 Claim::Visited => return Recorded::Visited,
                 Claim::Busy if !wait_busy => return Recorded::Visited,
                 Claim::Busy => {
@@ -1357,6 +1464,8 @@ pub fn spawn(
     control: Arc<ThreadControl>,
     cpu: Option<usize>,
 ) -> io::Result<ThreadHandle> {
+    // A4: refuse any attach after this point, before the OS thread exists.
+    control.spawned.store(true, Ordering::Release);
     let reader_control = Arc::clone(&control);
     let thread = thread::Builder::new()
         .name("snapshot-traversal".into())

@@ -6,6 +6,8 @@ pub mod lazyfree;
 pub mod list;
 #[cfg(all(test, feature = "snapshot-thread"))]
 mod list_snapshot_tests;
+#[cfg(all(test, feature = "snapshot-thread"))]
+mod thread_clone_tests;
 
 /// Test-only wall-clock wait bound under Miri, in seconds. Miri runs ~1000x
 /// slower and the 64-seed step runs every seed in parallel, so per-test bounds
@@ -1193,6 +1195,49 @@ impl Db {
             table,
         }
     }
+    /// Thread-build start of save: [`Db::start_thread_snapshot`] plus the
+    /// start-of-save attach of every large hash/set to `run`, **before** the
+    /// reader is spawned (A4). Attach is reachable only here (the clippy ban
+    /// `keyspace::Db::start_thread_snapshot_run` has no production caller until
+    /// 3-iv), so tests drive it directly.
+    ///
+    /// If the sink is not clone-capable (KSS), this is exactly
+    /// [`Db::start_thread_snapshot`] and nothing attaches (invariant #10). The
+    /// attach guard aborts the run when `record_clones` refuses (post-spawn,
+    /// aborted, or failed sink), so `open_count() == 0` afterwards.
+    #[cfg(feature = "snapshot-thread")]
+    pub fn start_thread_snapshot_run(
+        &mut self,
+        control: Arc<snapshot_thread::ThreadControl>,
+        run: &view::Run,
+    ) -> snapshot_thread::ThreadDbView {
+        let view = self.start_thread_snapshot(Arc::clone(&control));
+        if !control.supports_clones() {
+            return view;
+        }
+        self.install_attach_bio_hooks();
+        // L3 (MED-1): scope to this store's owner, so a second store's live run
+        // on the same thread does not trip the assertion.
+        debug_assert_eq!(
+            view::run_open(run.id()),
+            view::open_count_for(self.owner),
+            "start_thread_snapshot_run with another run's clones open"
+        );
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.keys.len() <= 4096 {
+            self.debug_check_large_index();
+        }
+        let (batch, mut guard) = self.attach_large(run, view.epoch);
+        match control.record_clones(batch) {
+            Ok(()) => guard.armed = false,
+            Err(_batch) => {
+                // Mark the control terminal and let the guard abort the run
+                // (unmarking every table attached above).
+                control.request_abort();
+            }
+        }
+        view
+    }
     #[cfg(feature = "snapshot-thread")]
     pub fn end_thread_snapshot(&mut self) {
         // Ending access frees the sequence side arrays and unpauses compaction, which a
@@ -1576,18 +1621,41 @@ impl Db {
             // freeze (the reader serialises it read-only from the queue; unfreezing
             // could resume a shrink under its iteration).
             self.forget_retired_hash_table(old);
-            // A visited list whose view is still open: drop the value here (O(nodes), the
-            // shared leaves become orphans) and retire only the shell, so the retire limit
-            // is not charged with a value the reader would free behind the view encode.
-            let retire_bytes = if recorded && list::drop_viewed_quicklist(old) {
+            // Untrack while the table is still live (the dense index needs its
+            // metadata position); the retired entry keeps readable state for the
+            // snapshot reader, which never touches the index. This must run before
+            // the detach below: `update_volatile_tracking` finds the table through
+            // the key, and a detached shell returns early, leaking the key in the
+            // volatile index (A1/T3).
+            self.update_volatile_tracking(key, false);
+            #[cfg(any(test, feature = "test-hooks"))]
+            if !recorded
+                && Self::is_large_collection(old.obj_type(), old.encoding())
+                && bytes > 96 * 1024
+            {
+                control.note_pending_large_retire();
+            }
+            // A1: a marked (attached) table is detached and freed here, on the
+            // executor, so `hashtable_release` adopts and pins it for the clone
+            // (AdoptLocal). The reader then frees only the shell; handing it the
+            // marked table would panic "hashtable_release on a table marked by
+            // another thread" (T2). Retire charges the shell only (T7).
+            let retire_bytes = if Self::entry_is_marked(old) {
+                let (ty, enc) = (old.obj_type(), old.encoding());
+                let value = old.detach_value();
+                // SAFETY: the executor owns the detach; the marked table's clone
+                // adopts it inside `hashtable_release`.
+                unsafe { value::ops_for(ty, enc).free(value) };
+                old.allocation_bytes()
+            } else if recorded && list::drop_viewed_quicklist(old) {
+                // A visited list whose view is still open: drop the value here
+                // (O(nodes), the shared leaves become orphans) and retire only the
+                // shell, so the retire limit is not charged with a value the reader
+                // would free behind the view encode.
                 old.allocation_bytes()
             } else {
                 bytes
             };
-            // Untrack while the table is still live (the dense index needs
-            // its metadata position); the retired entry keeps readable state
-            // for the snapshot reader, which never touches the index.
-            self.update_volatile_tracking(key, false);
             self.keys
                 .remove_with(key, |entry| {
                     control.retire(entry, retire_bytes, false, db, epoch)
@@ -1808,6 +1876,8 @@ impl Db {
             let control = Arc::clone(&snapshot.control);
             let db = self.db_index;
             let epoch = snapshot.epoch;
+            // Strings only: a marked collection table never reaches this retire.
+            debug_assert!(!Self::entry_is_marked(old));
             reference.replace_with(new, || control.retire(old, old_bytes, true, db, epoch));
             self.entry_bytes = self.entry_bytes - old_bytes + new_bytes;
             if expire.is_some() {
@@ -2302,6 +2372,12 @@ impl Db {
                 self.maybe_freeze_set(entry);
                 return entry;
             }
+            // Invariant #4 for the thread build: an attached (marked) table is
+            // visited at attach, so the unvisited branch below never sees one.
+            debug_assert!(
+                !Self::entry_is_marked(entry),
+                "attached ⇒ visited: make_value_writable on a marked table"
+            );
             if entry.allocation_bytes() <= control.clone_max() {
                 return self.clone_into_new_entry(key, entry, &control, epoch);
             }
@@ -2394,6 +2470,16 @@ impl Db {
         // As in `remove_entry`: the old table retires with the entry, so forget the
         // read freeze without resuming (the reader serialises it read-only).
         self.forget_retired_hash_table(old);
+        // I13/T11: an unvisited large collection is never retired pending.
+        #[cfg(any(test, feature = "test-hooks"))]
+        if old.version() < epoch
+            && Self::is_large_collection(old.obj_type(), old.encoding())
+            && old_bytes > 96 * 1024
+        {
+            control.note_pending_large_retire();
+        }
+        // Small swap values only: an attached (marked) table takes the other path.
+        debug_assert!(!Self::entry_is_marked(old));
         let reference = self.keys.find_ref(key).expect("entry still present");
         let db = self.db_index;
         reference.replace_with(new, || control.retire(old, old_bytes, true, db, epoch));
@@ -2443,6 +2529,8 @@ impl Db {
         if let Some(snapshot) = &self.thread_snapshot {
             let control = Arc::clone(&snapshot.control);
             let (db, epoch) = (self.db_index, snapshot.epoch);
+            // The value is already null on this shell (`detach_value` above).
+            debug_assert!(!Self::entry_is_marked(entry));
             reference.replace_with(new, || control.retire(entry, shell, true, db, epoch));
             self.entry_bytes = self.entry_bytes - total + new.allocation_bytes();
             if expire.is_some() {
@@ -2478,40 +2566,11 @@ impl Db {
         self.begin_snapshot(sink, clone_max);
     }
     /// Start a scheme-C snapshot that also attaches every large hashtable
-    /// hash/set in `self.large` to `run` (ADR §2.2, 2a-ii).
-    ///
-    /// Every key is **re-validated** before attach: it still exists, its value
-    /// is still a hashtable hash/set, it is still over 64 KiB, and it is not
-    /// already marked. A key that fails any check is skipped and takes the
-    /// small path — never asserted: `Db.large` is a superset (an unobserved
-    /// shrink can leave a stale key, and a marked table MOVEd into this Db is
-    /// indexed at the destination).
-    ///
-    /// A scope guard aborts the whole run if the sink refuses the batch (or a
-    /// panic unwinds), so every table attached so far is unmarked and
-    /// `view::open_count() == 0`. On success it is disarmed.
-    ///
-    /// SAFETY-adjacent: attach requires no keyspace write handle live on this
-    /// thread and runs only at snapshot start, before the first traversal step.
-    #[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned start-of-save attach_in site (2a-ii).
-    pub fn start_snapshot_run(
-        &mut self,
-        sink: Box<dyn SnapshotSink>,
-        clone_max: usize,
-        run: &view::Run,
-    ) {
-        self.begin_snapshot(sink, clone_max);
-        let supports = self
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| s.sink.supports_clones());
-        if !supports {
-            return;
-        }
-        // Cheap and spawns no thread; `attach_in` debug-asserts the hooks are
-        // installed. `Ok` (including "already installed by us") is fine; any
-        // other `Err` is a wiring bug that the hook contract says must be
-        // reported, never ignored.
+    /// Install the bio view hooks attach needs. Cheap and spawns no thread;
+    /// `attach_in` debug-asserts the hooks are installed. `Ok` (including
+    /// "already installed by us") is fine; any other `Err` is a wiring bug that
+    /// the hook contract says must be reported, never ignored.
+    fn install_attach_bio_hooks(&self) {
         if let Err(conflict) = lazyfree::install_view_bio_hooks() {
             #[cfg(any(test, feature = "test-hooks"))]
             let forced = lazyfree::view_bio_hook_conflict_forced();
@@ -2523,22 +2582,23 @@ impl Db {
                 report_view_bio_hook_conflict(&conflict);
             }
         }
-        // A1.3 / Fable §2: there is no `Db.clone_run`, so every clone open for
-        // THIS run on this thread must belong to this run. A single `Run` spans
-        // every Db of one save (the server attaches one Db at a time in `dbs`
-        // order), but a *stale clone of another run* means the previous save
-        // has not finished; attaching then would mix two runs' inventory.
-        // L3: scope the count to this store's owner, so a second store's live
-        // run on the same thread does not trip the assertion.
-        debug_assert_eq!(
-            view::run_open(run.id()),
-            view::open_count_for(self.owner),
-            "start_snapshot_run with another run's clones open"
-        );
-        let epoch = self.snapshot.as_ref().expect("active snapshot").epoch;
+    }
+
+    /// Attach every eligible large hash/set in `self.large` to `run` at
+    /// `epoch`, returning the clone batch and an armed [`AttachGuard`] (the
+    /// caller disarms it after the sink accepts the batch).
+    ///
+    /// Every key is **re-validated** before attach: it still exists, its value
+    /// is still a hashtable hash/set, it is still over 64 KiB, and it is not
+    /// already marked. A key that fails any check is skipped and takes the
+    /// small path — never asserted: `Db.large` is a superset (an unobserved
+    /// shrink can leave a stale key, and a marked table MOVEd into this Db is
+    /// indexed at the destination).
+    #[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned start-of-save attach_in site (2a-ii).
+    fn attach_large(&mut self, run: &view::Run, epoch: u32) -> (Vec<CloneRecord>, AttachGuard) {
         let keys: Vec<Box<[u8]>> = self.large.iter().cloned().collect();
         let mut batch: Vec<CloneRecord> = Vec::new();
-        let mut guard = AttachGuard {
+        let guard = AttachGuard {
             run: run.id(),
             armed: true,
         };
@@ -2585,6 +2645,47 @@ impl Db {
                 inbox,
             });
         }
+        (batch, guard)
+    }
+
+    /// Start a scheme-C snapshot that also attaches every large hashtable
+    /// hash/set in `self.large` to `run` (ADR §2.2, 2a-ii).
+    ///
+    /// A scope guard aborts the whole run if the sink refuses the batch (or a
+    /// panic unwinds), so every table attached so far is unmarked and
+    /// `view::open_count() == 0`. On success it is disarmed.
+    ///
+    /// SAFETY-adjacent: attach requires no keyspace write handle live on this
+    /// thread and runs only at snapshot start, before the first traversal step.
+    pub fn start_snapshot_run(
+        &mut self,
+        sink: Box<dyn SnapshotSink>,
+        clone_max: usize,
+        run: &view::Run,
+    ) {
+        self.begin_snapshot(sink, clone_max);
+        let supports = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.sink.supports_clones());
+        if !supports {
+            return;
+        }
+        self.install_attach_bio_hooks();
+        // A1.3 / Fable §2: there is no `Db.clone_run`, so every clone open for
+        // THIS run on this thread must belong to this run. A single `Run` spans
+        // every Db of one save (the server attaches one Db at a time in `dbs`
+        // order), but a *stale clone of another run* means the previous save
+        // has not finished; attaching then would mix two runs' inventory.
+        // L3: scope the count to this store's owner, so a second store's live
+        // run on the same thread does not trip the assertion.
+        debug_assert_eq!(
+            view::run_open(run.id()),
+            view::open_count_for(self.owner),
+            "start_snapshot_run with another run's clones open"
+        );
+        let epoch = self.snapshot.as_ref().expect("active snapshot").epoch;
+        let (batch, mut guard) = self.attach_large(run, epoch);
         let recorded = self
             .snapshot
             .as_mut()
@@ -3463,6 +3564,12 @@ impl KvStore {
             for db in &self.dbs {
                 if let Some(snapshot) = &db.snapshot {
                     snapshot.sink.set_clone_head(head);
+                }
+                // A10a: the thread-build writer cannot read this thread's
+                // registry, so publish the head through the Db's last control
+                // too (sink lock on the executor). Owner-scoped above.
+                if let Some(control) = db.last_control.as_ref().and_then(|w| w.upgrade()) {
+                    control.set_clone_head(head);
                 }
             }
         }
