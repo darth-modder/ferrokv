@@ -110,4 +110,5 @@ fn two_store_pump_scoped() {
     keyspace::abort_all();
     let _ = handle_a.wait();
     assert_eq!(keyspace::open_count(), 0, "every clone is closed");
+    std::fs::remove_dir_all(&dir).expect("remove the test dir");
 }

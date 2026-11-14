@@ -110,4 +110,5 @@ fn swapped_in_foreign_db_refuses_pump() {
     store_b.db(0).expect("moved db0").abort_snapshot();
     keyspace::abort_all();
     let _ = handle_a.wait();
+    std::fs::remove_dir_all(&dir).expect("remove the test dir");
 }
