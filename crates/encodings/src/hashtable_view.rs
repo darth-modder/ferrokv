@@ -1303,7 +1303,11 @@ pub fn open_count_for(owner: Owner) -> usize {
 #[doc(hidden)]
 pub fn clone_owner(ht: *const Hashtable) -> Option<Owner> {
     VIEWS
-        .try_with(|r| r.borrow().by_table.get(&(ht as usize)).map(|st| st.owner))
+        .try_with(|r| {
+            r.try_borrow()
+                .ok()
+                .and_then(|reg| reg.by_table.get(&(ht as usize)).map(|st| st.owner))
+        })
         .unwrap_or(None)
 }
 
