@@ -149,6 +149,7 @@
 1	crates/keyspace/src/set.rs	unsafe { ht::TableMut::mint(self.ht(), &mut self.w) }
 1	crates/keyspace/src/snapshot_stream.rs	#![allow(clippy::disallowed_methods)] // FUNNEL TEST: start-of-save attach driver (2a-ii M1).
 2	crates/keyspace/src/snapshot_stream.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
+1	crates/keyspace/tests/cross_store_move_refuses.rs	#![allow(clippy::disallowed_methods)]
 1	crates/keyspace/tests/swapped_in_foreign_db_refuses_pump.rs	#![allow(clippy::disallowed_methods)]
 1	crates/keyspace/tests/trait_wait_does_not_pump.rs	#![allow(clippy::disallowed_methods)]
 1	crates/keyspace/tests/trait_wait_does_not_pump.rs	#[allow(clippy::disallowed_methods)] // FUNNEL TEST: direct start-of-save attach (2b H2).

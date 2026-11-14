@@ -1504,6 +1504,8 @@ mod tests {
         server.store.db(0).expect("db0").set(b"s", b"new", None);
         let elapsed = t0.elapsed();
         keyspace::snapshot_stream::set_test_wait_deadline(None);
+        // q8 gates the release-only `< 1 s` assert; keep it used in debug/Miri.
+        let _ = q8;
         let parks = wait.test_gate_parks() - parks0;
         let wakes = wait.test_gate_wakes() - wakes0;
         let aborted = shared.borrow().aborted()
