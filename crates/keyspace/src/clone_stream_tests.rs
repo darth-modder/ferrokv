@@ -345,6 +345,123 @@ impl SnapshotSink for CaptureSink {
     }
 }
 
+/// Records the attached inbox addresses and the B.7 `set_clone_head`
+/// publications, writing nothing.
+struct HeadSink {
+    inboxes: Arc<std::sync::Mutex<Vec<usize>>>,
+    heads: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+impl SnapshotSink for HeadSink {
+    fn record(&mut self, _record: Record) {}
+    fn supports_clones(&self) -> bool {
+        true
+    }
+    fn record_clones(&mut self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
+        self.inboxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(batch.iter().map(|r| Arc::as_ptr(&r.inbox) as usize));
+        Ok(())
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn set_clone_head(&self, head: usize) {
+        self.heads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(head);
+    }
+}
+
+/// B.7 / MED-1 (L1): the pump's head hook publishes **this** store's head, not
+/// the thread-oldest store's. Store B attaches first, so a thread-wide
+/// `debug_open_inboxes().first()` would publish B's head when store A pumps.
+/// Guard: the owner filter in `KvStore::snapshot_pump`'s head hook
+/// (`debug_open_inboxes_for(self.owner)`). With `.first()`, `heads_a` gets B's
+/// inbox and the assertion fails.
+///
+/// The two stores share one `Run`: `Db::start_snapshot_run` debug-asserts that
+/// a run owns every open clone on the thread, so two distinct runs cannot be
+/// live at once in a debug test. Sharing the run does not affect the head or
+/// owner question under test (each store keeps its own `Db` snapshot sink).
+#[test]
+fn clone_head_hook_is_owner_scoped() {
+    let mut store_a = KvStore::new();
+    let mut store_b = KvStore::new();
+    let inboxes_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let heads_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inboxes_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let heads_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let run = view::new_run();
+    // One field larger than a copy step, so the pump below opens a partial
+    // instead of draining (and sealing) the clone: the head must still be open
+    // when the hook runs.
+    let value_len = if cfg!(miri) { 128 * 1024 } else { 512 * 1024 };
+    let make_head = |store: &mut KvStore, key: &[u8]| {
+        let mut h = store.db(0).expect("db").hash_create(key);
+        h.set(b"f0", &vec![b'v'; value_len], -1, false);
+    };
+    // B first: its clone is the thread-wide (unscoped) head.
+    make_head(&mut store_b, b"hb");
+    store_b.db(0).expect("db").start_snapshot_run(
+        Box::new(HeadSink {
+            inboxes: Arc::clone(&inboxes_b),
+            heads: Arc::clone(&heads_b),
+        }),
+        DEFAULT_CLONE_MAX_BYTES,
+        &run,
+    );
+    make_head(&mut store_a, b"ha");
+    store_a.db(0).expect("db").start_snapshot_run(
+        Box::new(HeadSink {
+            inboxes: Arc::clone(&inboxes_a),
+            heads: Arc::clone(&heads_a),
+        }),
+        DEFAULT_CLONE_MAX_BYTES,
+        &run,
+    );
+    let inbox_a = inboxes_a.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let inbox_b = inboxes_b.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(inbox_a.len(), 1, "store A attached exactly one clone");
+    assert_eq!(inbox_b.len(), 1, "store B attached exactly one clone");
+    assert_ne!(inbox_a[0], inbox_b[0], "the two stores have distinct heads");
+    // Precondition: the thread-wide head is B's clone, and the owner-scoped
+    // query already sees only A's.
+    assert_eq!(
+        view::debug_open_inboxes().first().copied(),
+        Some(inbox_b[0]),
+        "B's clone is the thread-wide (unscoped) head"
+    );
+    assert_eq!(
+        view::debug_open_inboxes_for(store_a.owner()),
+        inbox_a,
+        "the owner-scoped query returns only A's head"
+    );
+    // Trigger: store A's own pump must publish A's head on A's sink.
+    let refusals = crate::debug_pump_refusals();
+    store_a.snapshot_pump(Instant::now());
+    assert_eq!(
+        crate::debug_pump_refusals(),
+        refusals,
+        "store A's pump was not refused (no foreign Db)"
+    );
+    let published = heads_a.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(
+        published.contains(&inbox_a[0]),
+        "store A's pump publishes A's head, got {published:?} expected {:?}",
+        inbox_a[0]
+    );
+    assert!(
+        !published.contains(&inbox_b[0]),
+        "store A's pump must not publish store B's head"
+    );
+    assert!(
+        heads_b.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+        "store B's sink was never touched by store A's pump"
+    );
+    abort_all();
+    assert_eq!(view::open_count(), 0, "every clone is closed");
+}
+
 /// The attach guard: a sink refusal aborts the run and unmarks every table
 /// attached so far. Guard: `AttachGuard`'s `Drop`/refusal abort; without it
 /// `open_count()` stays 1 and the table stays marked.
@@ -569,8 +686,11 @@ fn pin_does_not_backpressure() {
 /// writer reaches the slot, and the wait returns. Guard: the `pump_in_wait()`
 /// call in `Shared::wait_not_hard_blocked`; without it the wait never returns
 /// (the test's own 5 s bound fails) because nothing else pumps.
-#[test]
-fn g14_parked_executor_pumps_the_head_clone() {
+///
+/// `q8` separates the always-run liveness gate from the `#[ignore]` 100 MiB
+/// release acceptance: only the latter asserts the ADR's "< 1 s" Q8 bound, so
+/// a loaded parallel release run cannot flake the always-run test.
+fn g14_parked_executor_pumps_the_head_clone_impl(q8: bool) {
     let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _bio = lazyfree::BioGuard::new();
     lazyfree::ensure_started();
@@ -676,15 +796,18 @@ fn g14_parked_executor_pumps_the_head_clone() {
         0,
         "the head clone sealed while the executor was parked"
     );
-    // Q8: the 100 MiB release gate asserts the ADR's "< 1 s" acceptance. Debug
-    // keeps the 5 s liveness/regression bound (the unoptimised copy is slower);
-    // Miri is not wall-clock timeable and keeps its budget.
-    eprintln!("G14 elapsed: {elapsed:?}");
+    // Q8: only the ignored 100 MiB release gate asserts the ADR's "< 1 s"
+    // acceptance. Debug keeps the 5 s liveness/regression bound (the
+    // unoptimised copy is slower); Miri is not wall-clock timeable and keeps
+    // its budget.
+    eprintln!("G14 elapsed: {elapsed:?} q8={q8}");
     #[cfg(all(not(miri), not(debug_assertions)))]
-    assert!(
-        elapsed < Duration::from_secs(1),
-        "Q8 G14 acceptance: a 100 MB head clone completes in < 1 s in release, took {elapsed:?}"
-    );
+    if q8 {
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "Q8 G14 acceptance: a 100 MB head clone completes in < 1 s in release, took {elapsed:?}"
+        );
+    }
     #[cfg(not(miri))]
     assert!(
         elapsed < Duration::from_secs(5),
@@ -715,6 +838,22 @@ fn g14_parked_executor_pumps_the_head_clone() {
     wait_charges_zero(&run);
     // The run was aborted, so no dump was committed.
     let _ = std::fs::remove_file(&path);
+}
+
+/// The always-run G14 liveness gate: the 5 s bound only. A loaded parallel
+/// release run cannot flake it on the Q8 `< 1 s` acceptance.
+#[test]
+fn g14_parked_executor_pumps_the_head_clone() {
+    g14_parked_executor_pumps_the_head_clone_impl(false);
+}
+
+/// The true G14 scale (100 MiB) with the ADR Q8 `< 1 s` release acceptance
+/// (mirrors the server's `_100mb` pair). Ignored by default; run explicitly in
+/// release with no other heavy job running.
+#[test]
+#[ignore = "100 MiB G14 measurement; run explicitly in release"]
+fn g14_parked_executor_pumps_the_head_clone_100mb() {
+    g14_parked_executor_pumps_the_head_clone_impl(true);
 }
 
 /// Aborting with items still queued discharges every charge: after the bio
