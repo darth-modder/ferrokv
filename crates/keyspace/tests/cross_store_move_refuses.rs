@@ -108,10 +108,15 @@ fn cross_store_move_refuses() {
     // with the owner check removed this must fail on the counter, not hang).
     let aborts = keyspace::debug_cross_store_move_aborts() - aborts0;
     let installed_marked = marked(store_b.db(0).expect("B db0"), b"h");
-    let open_after = keyspace::open_count();
-    let (started, _) = encodings::hashtable::view::debug_run_copy_started(run_a.id());
-    // Step 5: a HashWrite through store B succeeds on the installed table.
-    let write_created = {
+    // The install-side guard closes A's clone here, before any pump. Without it
+    // this is 1: A's clone of `h` is still open while store B owns the table.
+    let run_open_after = keyspace::run_open(run_a.id());
+
+    // Discriminating pump: take B's LIVE write handle and table witness on the
+    // moved table, then run A's SAFE pump. With the install-side guard A's run
+    // is already closed and this pump has nothing to copy; without it A would
+    // copy the table while B holds the live `TableMut` (the P1 violation).
+    let (started, write_created) = {
         let mut hw = match store_b
             .db(0)
             .expect("B db0")
@@ -120,17 +125,39 @@ fn cross_store_move_refuses() {
             HashWriteLookup::Hash(hw) => hw,
             _ => panic!("moved hash missing"),
         };
+        let (started, _open) = {
+            let _tm = hw.table();
+            let _spent = store_a.snapshot_pump(Instant::now() + Duration::from_millis(20));
+            encodings::hashtable::view::debug_run_copy_started(run_a.id())
+        };
+        // Step 5: a HashWrite through store B succeeds on the installed table.
         let created = hw.set(b"after", b"v", -1, false).created;
         drop(hw);
-        created
+        (started, created)
     };
 
-    // Teardown (the decision's order): abort the traversal, then the writer,
-    // still under the 5 s wait deadline set above.
-    let _ = store_a.db(0).expect("A db0").abort_snapshot();
-    keyspace::abort_all();
+    // Drive A's save to its natural end -- NO `abort_snapshot`: the install-side
+    // guard already aborted it, so `finish_snapshot` takes the failed sink and
+    // the writer must report "clone aborted" without committing a dump.
+    let t0 = Instant::now();
+    let mut finished = false;
+    while t0.elapsed() < Duration::from_secs(8) {
+        store_a.snapshot_pump(Instant::now() + Duration::from_millis(1));
+        let db = store_a.db(0).expect("A db0");
+        db.snapshot_step();
+        if db.finish_snapshot().is_some() {
+            finished = true;
+            break;
+        }
+        if !db.snapshot_present() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let present = store_a.db(0).expect("A db0").snapshot_present();
     let writer = handle_a.wait();
     keyspace::snapshot_stream::set_test_wait_deadline(None);
+    let rdb_exists = dir.join("a.rdb").exists();
     drop(store_b);
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -143,13 +170,23 @@ fn cross_store_move_refuses() {
         !installed_marked,
         "the installed table is no longer attached"
     );
-    assert_eq!(open_after, 0, "the abort closed A's open clone");
-    assert_eq!(started, 0, "the cross-store move never pumped A's clone");
+    assert_eq!(
+        run_open_after, 0,
+        "the install-side abort closed A's clone before any pump"
+    );
+    assert_eq!(started, 0, "A's pump never copied the moved table");
     assert!(
         write_created,
         "a HashWrite::set through store B succeeds on the installed table"
     );
-    assert!(writer.is_err(), "A's writer ended aborted");
+    assert!(finished, "A's save drove to its natural end");
+    assert!(!present, "A's snapshot was taken down by the writer abort");
+    let err = writer.expect_err("A's writer ended aborted, not Ok");
+    assert!(
+        err.to_string().contains("clone aborted"),
+        "the writer reports the install-side abort: {err}"
+    );
+    assert!(!rdb_exists, "no RDB file is committed at A's target path");
 }
 
 #[test]
