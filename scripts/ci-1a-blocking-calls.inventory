@@ -373,6 +373,7 @@ not-executor	1	crates/keyspace/src/snapshot_thread.rs	finish_sink	let mut sink =
 not-executor	1	crates/keyspace/src/snapshot_thread.rs	free_recorded	let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 after-open()==0	1	crates/keyspace/src/snapshot_thread.rs	join	.join()	post-run traversal join
 not-executor	1	crates/keyspace/src/snapshot_thread.rs	join	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
+not-executor	1	crates/keyspace/src/snapshot_thread.rs	lock_attach_gate	self.attach_gate.lock().unwrap_or_else(|e| e.into_inner())	3-ii fix1: A4 gate shared by spawn and attach (short critical section, not a pump site)
 not-executor	1	crates/keyspace/src/snapshot_thread.rs	lock_sink	self.sink.lock().unwrap_or_else(|e| e.into_inner())	3-ii fix1: short sink-lock critical section shared by spawn and attach (not a pump site)
 not-executor	1	crates/keyspace/src/snapshot_thread.rs	push_view	let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/keyspace/src/snapshot_thread.rs	record_clones	let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
