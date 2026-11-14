@@ -103,7 +103,6 @@ fn cross_store_move_refuses() {
         .db(0)
         .expect("B db0")
         .set_owned_object(b"h", obj, None);
-    keyspace::snapshot_stream::set_test_wait_deadline(None);
 
     // Observe every state BEFORE any assertion can skip teardown (a bounded RED:
     // with the owner check removed this must fail on the counter, not hang).
@@ -126,10 +125,12 @@ fn cross_store_move_refuses() {
         created
     };
 
-    // Teardown (the decision's order): abort the traversal, then the writer.
+    // Teardown (the decision's order): abort the traversal, then the writer,
+    // still under the 5 s wait deadline set above.
     let _ = store_a.db(0).expect("A db0").abort_snapshot();
     keyspace::abort_all();
     let writer = handle_a.wait();
+    keyspace::snapshot_stream::set_test_wait_deadline(None);
     drop(store_b);
     let _ = std::fs::remove_dir_all(&dir);
 
