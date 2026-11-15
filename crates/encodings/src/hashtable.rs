@@ -1144,10 +1144,12 @@ impl Hashtable {
     /// the snapshot reader thread. Forming `&Hashtable` here would make the
     /// reader's retag cover those fields and race the executor. The function
     /// forms a reference to the `view` field only.
-    #[allow(clippy::deref_addrof)] // `&raw const` then a raw deref touches only `view`.
     unsafe fn view_is_marked(ht: *const Hashtable) -> bool {
-        // SAFETY: by the contract; the reference covers only `view`.
-        unsafe { (*(&raw const (*ht).view)).load(Ordering::Acquire) != 0 }
+        // SAFETY: by the contract; the reference covers only `view`. Both this
+        // form and the `&raw const` one are clean under Stacked and Tree
+        // Borrows (Opus proved both), and this form needs no `deref_addrof`
+        // allow.
+        unsafe { (*ht).view.load(Ordering::Acquire) != 0 }
     }
 
     /// Attach the marker (only `view::attach` mints this). Release (see

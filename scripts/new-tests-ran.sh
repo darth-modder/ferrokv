@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Usage: scripts/new-tests-ran.sh <check.log> [out.txt]
 # Counts, per named test, how many times a check.sh log shows it passing: nextest
-# lines ("PASS ... name") and Miri / libtest lines ("test ...name ... ok"). Every count
-# must be at least 1, otherwise exit status 1.
+# lines ("PASS ... name") and Miri / libtest lines ("test ...name ... ok"). The
+# libtest branch accepts both a module-qualified line ("test module::name ... ok")
+# and a top-level one ("test name ... ok"), because the Miri filters select by
+# bare test name. Every count must be at least 1, otherwise exit status 1.
 set -euo pipefail
 log="${1:?check.log}"; out="${2:-/dev/stdout}"
 tests=(
@@ -373,7 +375,7 @@ tests=(
 rc=0
 : > "$out"
 for t in "${tests[@]}"; do
-  n=$(grep -cE "(PASS .*(::| )$t( |$))|(test .*::$t( - should panic)? \.\.\. ok)" "$log" || true)
+  n=$(grep -cE "(PASS .*(::| )$t( |$))|(test (.*::)?$t( - should panic)? \.\.\. ok)" "$log" || true)
   echo "$t: $n" >> "$out"
   [ "$n" -ge 1 ] || rc=1
 done

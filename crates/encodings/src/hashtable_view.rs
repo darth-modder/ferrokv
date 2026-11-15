@@ -1275,9 +1275,15 @@ pub fn open_count() -> usize {
     VIEWS.try_with(|r| r.borrow().open.len()).unwrap_or(0)
 }
 
-/// Open clones of `owner` on this thread. Safe and teardown-safe. Test
-/// observability only (MED-1): always compiled and `#[doc(hidden)]`, like
-/// [`debug_open_inboxes`], so no production call can grow a dependency on it.
+/// Open clones of `owner` on this thread. Safe and teardown-safe.
+///
+/// This is on the **release bump-guard path**, not only test observability:
+/// `Db::start_thread_snapshot` refuses an epoch bump when this is non-zero
+/// (a leftover clone would leave a marked-but-unvisited table), and
+/// `Db::start_thread_snapshot_run` compares it with `open_count_for_run` for
+/// the same predicate. It stays always compiled and
+/// `#[doc(hidden)]`, like [`debug_open_inboxes`], so a downstream caller
+/// cannot grow a dependency on it.
 #[doc(hidden)]
 pub fn open_count_for(owner: Owner) -> usize {
     VIEWS

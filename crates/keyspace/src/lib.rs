@@ -1717,6 +1717,10 @@ impl Db {
             // normal free). The invariant guard at the epoch bump keeps this
             // state from arising in the first place; other sites (`swap_entry`,
             // `make_value_writable`, `clone_into_new_entry`) are why it exists.
+            //
+            // L5: note the order below — `note_pending_large_retire` above has
+            // already run for this `!recorded` entry, so an I13/T11 test on this
+            // shape observes `pending_large_retires == 1` before the backstop.
             if Self::entry_is_marked(old) && !recorded {
                 #[cfg(any(test, feature = "test-hooks"))]
                 control.note_marked_unvisited_backstop();

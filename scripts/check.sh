@@ -395,40 +395,64 @@ step_36_nextest_snapshot_thread_allocators() {
 }
 
 step_37_miri_keyspace_rclone() {
-  # 3-ii: the three-thread (reader, executor, file writer) clone tests, SB and
-  # TB. Full ranges (Fable fix2): SB seeds 0..64 and TB seeds 0..16, run as
-  # sequential windows (SB 0..32 then 32..64; TB 0..8 then 8..16) so each window
-  # has its own MIRI_TIMEOUT and resume marker. The earlier halving was not
-  # ratified: the 1 h laptop timeout was box thrashing (concurrent interpreters),
-  # not Miri CPU. The expected laptop wall time is about 23 min in total; the PC
-  # CI measures it (the halving clause only applies if that run exceeds 2 h).
-  local window flags seeds
-  for window in sb-0-32 sb-32-64 tb-0-8 tb-8-16; do
+  # 3-ii/3-iii: the three-thread (reader, executor, file writer) clone tests, SB
+  # and TB. Full debug ranges (Fable fix2): SB seeds 0..64 and TB seeds 0..16,
+  # run as sequential windows (SB 0..32 then 32..64; TB 0..8 then 8..16) so each
+  # window has its own MIRI_TIMEOUT and resume marker. The earlier halving was
+  # not ratified: the 1 h laptop timeout was box thrashing (concurrent
+  # interpreters), not Miri CPU. Measured laptop total for the four debug
+  # windows: 107 min.
+  #
+  # The two `--release` windows (M2) are the only ones that exercise the
+  # marked-unvisited backstop under a live reader claim: the debug profile's G11
+  # guard panics the reader before the DEL, so the release-only backstop path is
+  # not reached there. They run `_under_claim`, which selects
+  # `miri_two_thread_rclone_orphan_del_under_claim` and the M1-5 P2d test
+  # `miri_two_thread_rclone_reused_run_hset_under_claim`.
+  local window flags seeds filter release
+  for window in sb-0-32 sb-32-64 tb-0-8 tb-8-16 sb-release-0-8 tb-release-0-4; do
     if resume_enabled && substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "seeds-$window"; then
       echo "seeds $window: skip (done)"
       continue
     fi
+    release=""
     case "$window" in
       sb-0-32)
         flags="-Zmiri-disable-isolation -Zmiri-strict-provenance"
         seeds="-Zmiri-many-seeds=0..32 -Zmiri-preemption-rate=0.5"
+        filter="miri_two_thread_rclone"
         ;;
       sb-32-64)
         flags="-Zmiri-disable-isolation -Zmiri-strict-provenance"
         seeds="-Zmiri-many-seeds=32..64 -Zmiri-preemption-rate=0.5"
+        filter="miri_two_thread_rclone"
         ;;
       tb-0-8)
         flags="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance"
         seeds="-Zmiri-many-seeds=0..8 -Zmiri-preemption-rate=0.5"
+        filter="miri_two_thread_rclone"
         ;;
       tb-8-16)
         flags="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance"
         seeds="-Zmiri-many-seeds=8..16 -Zmiri-preemption-rate=0.5"
+        filter="miri_two_thread_rclone"
+        ;;
+      sb-release-0-8)
+        flags="-Zmiri-disable-isolation -Zmiri-strict-provenance"
+        seeds="-Zmiri-many-seeds=0..8 -Zmiri-preemption-rate=0.5"
+        filter="_under_claim"
+        release="--release"
+        ;;
+      tb-release-0-4)
+        flags="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance"
+        seeds="-Zmiri-many-seeds=0..4 -Zmiri-preemption-rate=0.5"
+        filter="_under_claim"
+        release="--release"
         ;;
       *) echo "unknown rclone window: $window" >&2; return 1 ;;
     esac
     MIRIFLAGS="$flags $seeds" \
-      timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread --lib -- miri_two_thread_rclone
+      timeout "$MIRI_TIMEOUT" cargo +nightly miri test $release -p keyspace --features snapshot-thread --lib -- $filter
     mark_substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "seeds-$window"
   done
 }
