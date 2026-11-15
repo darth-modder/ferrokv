@@ -355,7 +355,6 @@ tests=(
   reader_adopt
   retire_unvisited_large
   volatile_order_on_attached_del
-  attach_after_spawn_refused
   attach_after_spawn_refused_at_entry
   reader_claims_attached
   attach_refusal_aborts_run
@@ -367,11 +366,14 @@ tests=(
   thread_attach_marks_visited_before_spawn
   miri_two_thread_rclone_reader_vs_del_attached_hash
   miri_two_thread_rclone_set_retire_paths
+  miri_two_thread_rclone_orphan_del_under_claim
+  orphan_refused_at_run_start
+  orphan_refused_at_plain_start
 )
 rc=0
 : > "$out"
 for t in "${tests[@]}"; do
-  n=$(grep -cE "(PASS .*$t)|(test .*$t( - should panic)? \.\.\. ok)" "$log" || true)
+  n=$(grep -cE "(PASS .*::$t( |$))|(test .*::$t( - should panic)? \.\.\. ok)" "$log" || true)
   echo "$t: $n" >> "$out"
   [ "$n" -ge 1 ] || rc=1
 done

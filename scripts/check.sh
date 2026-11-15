@@ -315,15 +315,19 @@ step_30_miri_keyspace_snapshot_thread() {
   # One invocation (and one MIRI_TIMEOUT) per test binary: the library tests (with the ADR-0008 view
   # storms), the scan property test and the snapshot-stream tests together outgrew a single budget.
   # `--doc` keeps a future keyspace doctest from being skipped silently (review 2b L4).
-  local target sub
+  local target sub skip
   for target in --lib "--test properties" "--test snapshot_stream" --doc; do
     sub=$(printf '%s' "$target" | tr -c 'A-Za-z0-9._-' '_')
     if resume_enabled && substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "target-$sub"; then
       echo "target $target: skip (done)"
       continue
     fi
+    # The rclone tests have a 3 h `MIRI_WAIT_SECS` bound each and their own
+    # many-seeds step (37); skip them here so the `--lib` target stays in budget.
+    skip=""
+    [ "$target" = "--lib" ] && skip="-- --skip miri_two_thread_rclone"
     # shellcheck disable=SC2086
-    MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread $target
+    MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread $target $skip
     mark_substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "target-$sub"
   done
 }
@@ -392,32 +396,40 @@ step_36_nextest_snapshot_thread_allocators() {
 
 step_37_miri_keyspace_rclone() {
   # 3-ii: the three-thread (reader, executor, file writer) clone tests, SB and
-  # TB. Resumable substeps (one marker per model), like step 30/34.
-  #
-  # Budget (Fable 3-ii): the full SB 0..64 + TB 0..16 run did not finish the SB
-  # half within MIRI_TIMEOUT and is over the 2 h step budget with 64 concurrent
-  # interpreters on this box, so both ranges are halved: SB seeds 0..32 and TB
-  # seeds 0..8. The halved run completes in about 22 min.
-  local sub flags seeds
-  for sub in sb tb; do
-    if resume_enabled && substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "seeds-$sub"; then
-      echo "seeds $sub: skip (done)"
+  # TB. Full ranges (Fable fix2): SB seeds 0..64 and TB seeds 0..16, run as
+  # sequential windows (SB 0..32 then 32..64; TB 0..8 then 8..16) so each window
+  # has its own MIRI_TIMEOUT and resume marker. The earlier halving was not
+  # ratified: the 1 h laptop timeout was box thrashing (concurrent interpreters),
+  # not Miri CPU. The expected laptop wall time is about 23 min in total; the PC
+  # CI measures it (the halving clause only applies if that run exceeds 2 h).
+  local window flags seeds
+  for window in sb-0-32 sb-32-64 tb-0-8 tb-8-16; do
+    if resume_enabled && substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "seeds-$window"; then
+      echo "seeds $window: skip (done)"
       continue
     fi
-    case "$sub" in
-      sb)
+    case "$window" in
+      sb-0-32)
         flags="-Zmiri-disable-isolation -Zmiri-strict-provenance"
         seeds="-Zmiri-many-seeds=0..32 -Zmiri-preemption-rate=0.5"
         ;;
-      tb)
+      sb-32-64)
+        flags="-Zmiri-disable-isolation -Zmiri-strict-provenance"
+        seeds="-Zmiri-many-seeds=32..64 -Zmiri-preemption-rate=0.5"
+        ;;
+      tb-0-8)
         flags="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance"
         seeds="-Zmiri-many-seeds=0..8 -Zmiri-preemption-rate=0.5"
         ;;
-      *) echo "unknown rclone model: $sub" >&2; return 1 ;;
+      tb-8-16)
+        flags="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance"
+        seeds="-Zmiri-many-seeds=8..16 -Zmiri-preemption-rate=0.5"
+        ;;
+      *) echo "unknown rclone window: $window" >&2; return 1 ;;
     esac
     MIRIFLAGS="$flags $seeds" \
       timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread --lib -- miri_two_thread_rclone
-    mark_substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "seeds-$sub"
+    mark_substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "seeds-$window"
   done
 }
 
@@ -457,7 +469,7 @@ run_step loom "loom (green run and every RED must fail)" step_33_loom
 run_step miri-encodings-shards "miri (encodings unit tests, sharded; encodings-oracle is a C-linked test crate, not run under Miri)" step_34_miri_encodings_shards
 run_step nextest-g14-100mb "nextest (release, ignored 100 MiB G14 Q8 acceptance, serial, at the very end)" step_35_nextest_g14_100mb
 run_step nextest-snapshot-thread-allocators "nextest (release, snapshot-thread + jemalloc/mimalloc; ADR-0010 (c) 3-ii)" step_36_nextest_snapshot_thread_allocators
-run_step miri-keyspace-rclone "miri (keyspace, snapshot-thread three-thread rclone tests, SB 32 seeds and TB 8 seeds; ADR-0010 (c) 3-ii)" step_37_miri_keyspace_rclone
+run_step miri-keyspace-rclone "miri (keyspace, snapshot-thread three-thread rclone tests, SB 64 seeds and TB 16 seeds in two windows each; ADR-0010 (c) 3-ii)" step_37_miri_keyspace_rclone
 # M8: a CHECK_ONLY run tested only the selected steps; never claim the full gate.
 # M6: a CHECK_ONLY filter that matches nothing (including an invalid regex) is
 # a failed run, not a vacuous success.
