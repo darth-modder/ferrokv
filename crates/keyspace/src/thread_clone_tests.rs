@@ -1723,6 +1723,11 @@ fn orphan_refused_at_run_start() {
         .db(0)
         .expect("db0")
         .start_thread_snapshot_run(Arc::clone(&control), &run);
+    // Spawn before the assertions: on a RED (refusal removed) the store keeps the
+    // orphan clone and the reader is live, so a failed assertion's `Db::drop`
+    // `abort_and_wait` sees `scan_done` instead of waiting for a reader that was
+    // never spawned (the same prompt-exit rule as the T10 RED).
+    let reader = snapshot_thread::spawn(vec![v], Arc::clone(&control), None).expect("spawn");
     assert_eq!(
         view::open_count_for(owner),
         0,
@@ -1746,8 +1751,7 @@ fn orphan_refused_at_run_start() {
         !Db::entry_is_marked(store.db(0).expect("db0").keys.get(b"h").expect("h")),
         "nothing stays marked after the refusal"
     );
-    // The refusal still returns a view; a reader spawned for it exits at once.
-    let reader = snapshot_thread::spawn(vec![v], Arc::clone(&control), None).expect("spawn");
+    // The refusal still returns a view; the reader spawned for it exits at once.
     reader.stop();
     let _ = reader.join();
     store.db(0).expect("db0").end_thread_snapshot();
@@ -1793,6 +1797,10 @@ fn orphan_refused_at_plain_start() {
         .db(0)
         .expect("db0")
         .start_thread_snapshot(Arc::clone(&control));
+    // Spawn before the assertions: on a RED the orphan clone stays and the
+    // reader (which may panic at G11 in debug) finishes the scan, so `Db::drop`
+    // does not wait on a `scan_done` no reader will ever set.
+    let reader = snapshot_thread::spawn(vec![v], Arc::clone(&control), None).expect("spawn");
     assert_eq!(
         view::open_count_for(owner),
         0,
@@ -1812,7 +1820,6 @@ fn orphan_refused_at_plain_start() {
         "nothing stays marked after the refusal"
     );
     // The new non-attaching snapshot reads the keyspace normally.
-    let reader = snapshot_thread::spawn(vec![v], Arc::clone(&control), None).expect("spawn");
     let end = deadline();
     while !reader.is_scan_done() {
         assert!(Instant::now() < end, "plain run scan never finished");
