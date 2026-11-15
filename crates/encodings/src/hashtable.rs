@@ -1136,8 +1136,18 @@ impl Hashtable {
     /// `MARKED` mutex also orders the lookup; L3). On the same-thread build
     /// path the reader is spawned after attach, so thread spawn supplies the
     /// happens-before edge. Cost: a plain `mov` on x86-64, `ldar` on aarch64.
-    fn view_is_marked(&self) -> bool {
-        self.view.load(Ordering::Acquire) != 0
+    ///
+    /// # Safety
+    /// `ht` must point to a live `Hashtable`. This is a raw-pointer function,
+    /// not `&self`, on purpose: only `view` is atomic, and the executor writes
+    /// non-atomic fields (`pause_rehash`, the table pointers) concurrently on
+    /// the snapshot reader thread. Forming `&Hashtable` here would make the
+    /// reader's retag cover those fields and race the executor. The function
+    /// forms a reference to the `view` field only.
+    #[allow(clippy::deref_addrof)] // `&raw const` then a raw deref touches only `view`.
+    unsafe fn view_is_marked(ht: *const Hashtable) -> bool {
+        // SAFETY: by the contract; the reference covers only `view`.
+        unsafe { (*(&raw const (*ht).view)).load(Ordering::Acquire) != 0 }
     }
 
     /// Attach the marker (only `view::attach` mints this). Release (see
@@ -2329,7 +2339,7 @@ pub unsafe fn hashtable_release(ht: *mut Hashtable) {
         // free normally.
         // (N12: the marker read is an acquire atomic, so even the foreign
         // thread's read here is data-race-free.)
-        if (*ht).view_is_marked() {
+        if Hashtable::view_is_marked(ht) {
             match view::classify_marked_release(ht) {
                 view::MarkedRelease::AdoptLocal => {
                     if view::adopt(ht) {

@@ -1817,7 +1817,7 @@ unsafe fn attach_impl(
             "attach before the bio hooks were installed"
         );
         assert!(
-            !(*ht).view_is_marked(),
+            !Hashtable::view_is_marked(ht),
             "attach on an attached table (double attach)"
         );
         let (item_len, copy_range) = (*ht).view_snapshot_fns();
@@ -2000,7 +2000,7 @@ impl<'t> ChainMut<'t> {
 #[inline]
 pub(crate) unsafe fn touch(ht: *mut Hashtable, table: usize, root: usize) {
     unsafe {
-        if !(*ht).view_is_marked() {
+        if !Hashtable::view_is_marked(ht) {
             return;
         }
         touch_cold(ht, table, root);
@@ -3004,7 +3004,7 @@ fn seal_locked(reg: &mut Registry, key: usize) -> Option<BioJob> {
 #[allow(dead_code)] // 1b driver: production callers land in step 2a.
 pub(crate) unsafe fn seal(ht: *mut Hashtable) {
     unsafe {
-        if !(*ht).view_is_marked() {
+        if !Hashtable::view_is_marked(ht) {
             return;
         }
         // L5: `try_with`, never `with` (see `touch_cold`).
@@ -3123,7 +3123,7 @@ fn abort_impl(filter: Option<RunId>, reason: Option<&'static str>) {
 /// proceed (the snapshot is failed in 2a).
 pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
     unsafe {
-        if !(*ht).view_is_marked() {
+        if !Hashtable::view_is_marked(ht) {
             return;
         }
         let base = (*ht).view_table_base(t);
@@ -3218,7 +3218,7 @@ pub(crate) enum MarkedRelease {
 
 pub(crate) unsafe fn classify_marked_release(ht: *mut Hashtable) -> MarkedRelease {
     unsafe {
-        if !(*ht).view_is_marked() {
+        if !Hashtable::view_is_marked(ht) {
             return MarkedRelease::Orphan;
         }
         // After TLS teardown `VIEWS` is gone (L2): fall back to the orphan
@@ -3243,7 +3243,7 @@ pub(crate) unsafe fn classify_marked_release(ht: *mut Hashtable) -> MarkedReleas
 
 /// Whether defrag may rewrite this table's blocks: never while marked (1b).
 pub(crate) unsafe fn defrag_allowed(ht: *mut Hashtable) -> bool {
-    unsafe { !(*ht).view_is_marked() }
+    unsafe { !Hashtable::view_is_marked(ht) }
 }
 
 /// Whether `ht` carries the clone marker (read-only, acquire atomic).
@@ -3256,14 +3256,14 @@ pub(crate) unsafe fn defrag_allowed(ht: *mut Hashtable) -> bool {
 /// `ht` is a live table (or null, which is not marked). Only reads the marker.
 pub unsafe fn hashtable_is_marked(ht: *const Hashtable) -> bool {
     // SAFETY: by the contract; only the marker byte is read.
-    unsafe { !ht.is_null() && (*ht).view_is_marked() }
+    unsafe { !ht.is_null() && Hashtable::view_is_marked(ht) }
 }
 
 /// `hashtable_empty` on a marked table fails immediately (§3.1(4)).
 pub(crate) unsafe fn check_empty_allowed(ht: *mut Hashtable) {
     unsafe {
         assert!(
-            !(*ht).view_is_marked(),
+            !Hashtable::view_is_marked(ht),
             "hashtable_empty on a marked table (ADR-0010 (c) §3.1(4))"
         );
     }
@@ -5418,7 +5418,7 @@ mod tests {
     /// Whether the table's marker byte is set (R2/M8 release-path hook).
     #[cfg(test)]
     pub(crate) unsafe fn test_view_marked(ht: *mut Hashtable) -> bool {
-        unsafe { (*ht).view_is_marked() }
+        unsafe { Hashtable::view_is_marked(ht) }
     }
 
     /// Run the thread-local `Registry::drop` body in place (L4/L7 test hook):
