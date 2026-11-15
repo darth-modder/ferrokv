@@ -4,7 +4,7 @@ use crate::entry::{Claim, EntryPtr};
 use crate::list::{self, ListView};
 use crate::snapshot_stream::{self, HardWaitHandle};
 use crate::table::SnapshotView;
-use crate::{BlobFormat, CloneRecord, SnapshotSink};
+use crate::{BlobFormat, SnapshotSink};
 use alloc_acct::{Category, charge, discharge};
 use std::collections::VecDeque;
 use std::io;
@@ -284,6 +284,14 @@ pub struct ThreadControl {
     /// counted in `Db::remove_entry`/`Db::swap_entry`.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) pending_large_retires: AtomicUsize,
+    /// Test hook (H1): a marked-but-unvisited table reached `remove_entry`'s
+    /// backstop (the belt) instead of being detached under a reader claim.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) marked_unvisited_backstop: AtomicUsize,
+    /// Test hook (H1/M1): an epoch bump refused because a clone of this owner
+    /// (or another run) was still open (the invariant guard).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) orphan_refusals: AtomicUsize,
     /// Test hook: set while the KSS `emit_view` branch encodes outside the sink lock, so
     /// a test can observe the encode window (and that it holds no sink mutex).
     #[cfg(test)]
@@ -385,6 +393,10 @@ impl ThreadControl {
             freed_done_ok: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             pending_large_retires: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            marked_unvisited_backstop: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            orphan_refusals: AtomicUsize::new(0),
             #[cfg(test)]
             max_sync_ns: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -430,15 +442,18 @@ impl ThreadControl {
     }
 
     /// The A4 gate. [`spawn`] sets `spawned` under it and an attach holds it
-    /// across its spawned/aborted/failed check, `attach_large`, and
+    /// across its spawned/aborted/failed check, `attach_large`, and the sink's
     /// `record_clones`, so spawn and attach share one critical section. It is
     /// separate from the sink mutex so a caller that already holds the sink
-    /// mutex can still call [`spawn`].
+    /// mutex can still call [`spawn`]: the lock order is **gate → sink only**,
+    /// never sink → gate (the no-sink-mutex-while-waiting test calls `spawn`
+    /// with the sink held).
     pub(crate) fn lock_attach_gate(&self) -> std::sync::MutexGuard<'_, ()> {
         self.attach_gate.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The sink lock, for the `record_clones` call under the A4 gate.
+    /// The sink lock, for the `record_clones` call under the A4 gate. Not taken
+    /// by `spawn` (it takes [`ThreadControl::lock_attach_gate`] only).
     pub(crate) fn lock_sink(&self) -> std::sync::MutexGuard<'_, Box<dyn SnapshotSink + Send>> {
         self.sink.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -456,21 +471,34 @@ impl ThreadControl {
         sink.supports_clones()
     }
 
-    /// Hands the start-of-save clone batch to the sink, under the sink lock.
-    /// Refuses once the reader has been spawned (A4: an attach after spawn can
-    /// race a reader claim), when the snapshot was aborted, or when the sink
-    /// failed. On `Err` the caller aborts the run so the attach guard unmarks
-    /// every table it attached.
-    // The full entry point holds the sink lock across attach + record itself
-    // (`Db::start_thread_snapshot_run`), so only the refusal unit test calls
-    // this wrapper today; 3-iv may call it once the server wires attach.
-    #[allow(dead_code)]
-    pub(crate) fn record_clones(&self, batch: Vec<CloneRecord>) -> Result<(), Vec<CloneRecord>> {
-        let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
-        if self.spawned() || self.is_aborted() || sink.failed() {
-            return Err(batch);
-        }
-        sink.record_clones(batch)
+    /// Test hook (H1): marked-but-unvisited tables that reached the
+    /// `remove_entry` backstop.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn marked_unvisited_backstop(&self) -> usize {
+        self.marked_unvisited_backstop.load(Ordering::Acquire)
+    }
+
+    /// Count one marked-but-unvisited backstop abort (the `Db::remove_entry`
+    /// belt). Comment at the call site explains why it is not the invariant.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn note_marked_unvisited_backstop(&self) {
+        self.marked_unvisited_backstop
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Test hook (H1/M1): epoch bumps refused because a clone of this owner
+    /// (or another run) was still open.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn orphan_refusals(&self) -> usize {
+        self.orphan_refusals.load(Ordering::Acquire)
+    }
+
+    /// Count one orphan-clone refusal at an epoch bump (the invariant guard).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn note_orphan_refusal(&self) {
+        self.orphan_refusals.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Test-hooks (A10a): publish the clone head the writer should expect,

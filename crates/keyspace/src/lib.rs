@@ -1160,8 +1160,13 @@ impl Db {
         }
         self.snapshot.is_some()
     }
+    /// The body of both thread-build start entries: end any previous view slot,
+    /// bump the epoch and install the thread snapshot. Private so the public
+    /// entries can add their orphan (H1) refusal *before* the bump, and so the
+    /// attach entry does not run the plain entry's `open_count_for != 0` check
+    /// (a same-run second Db legitimately has an open clone).
     #[cfg(feature = "snapshot-thread")]
-    pub fn start_thread_snapshot(
+    fn start_thread_snapshot_inner(
         &mut self,
         control: Arc<snapshot_thread::ThreadControl>,
     ) -> snapshot_thread::ThreadDbView {
@@ -1195,6 +1200,25 @@ impl Db {
             table,
         }
     }
+    /// Thread-build start of a **non-attaching** snapshot.
+    ///
+    /// H1/M1 invariant guard: every epoch bump first aborts this owner's
+    /// leftover clones. A clone still open from an earlier run means its table
+    /// is marked while the new epoch makes it unvisited, and ordered eviction
+    /// could then free it under that live reader. A non-attaching start has no
+    /// legitimate open clone of this owner, so any count is an orphan: abort
+    /// every clone (`view::abort_all`, which clears the marker synchronously),
+    /// log once and count. Then the bump runs as usual.
+    #[cfg(feature = "snapshot-thread")]
+    pub fn start_thread_snapshot(
+        &mut self,
+        control: Arc<snapshot_thread::ThreadControl>,
+    ) -> snapshot_thread::ThreadDbView {
+        if view::open_count_for(self.owner) != 0 {
+            refuse_orphan_at_start(&control);
+        }
+        self.start_thread_snapshot_inner(control)
+    }
     /// Thread-build start of save: [`Db::start_thread_snapshot`] plus the
     /// start-of-save attach of every large hash/set to `run`, **before** the
     /// reader is spawned (A4). Attach is reachable only here (the clippy ban
@@ -1204,29 +1228,45 @@ impl Db {
     /// If the sink is not clone-capable (KSS), this is exactly
     /// [`Db::start_thread_snapshot`] and nothing attaches (invariant #10).
     ///
+    /// H1/M1 invariant guard: before the bump, the only clones of this owner
+    /// may be this run's own (`open_count_for(owner) == run_open(run)`). A
+    /// leftover clone from another run is an orphan and would leave a marked
+    /// but unvisited table; the entry aborts every clone, logs once, counts
+    /// `orphan_refusals`, aborts the control and returns a view with **no
+    /// attach** (the A4 refusal shape). This is checked before the bump, so a
+    /// same-run second Db (which legitimately sees the first Db's clone in
+    /// `run_open`) is not refused.
+    ///
     /// A4: the `spawned` / aborted / failed-sink check, `attach_large` and the
-    /// sink's `record_clones` all run under the control's sink lock, the same
-    /// critical section [`snapshot_thread::spawn`] uses to set `spawned`. If the
-    /// reader already spawned (or the run is aborted/failed), **nothing** is
-    /// attached or marked: the control is aborted and the view is returned as is.
-    /// Otherwise the attach guard aborts the run when the sink refuses, so
-    /// `open_count() == 0` afterwards.
+    /// sink's `record_clones` all run under the control's attach gate, with the
+    /// sink lock held for the sink call: the same critical section
+    /// [`snapshot_thread::spawn`] uses to set `spawned` (gate → sink, never sink
+    /// → gate). If the reader already spawned (or the run is aborted/failed),
+    /// **nothing** is attached or marked: the control is aborted and the view is
+    /// returned as is. Otherwise the attach guard aborts the run when the sink
+    /// refuses, so `open_count() == 0` afterwards.
     #[cfg(feature = "snapshot-thread")]
     pub fn start_thread_snapshot_run(
         &mut self,
         control: Arc<snapshot_thread::ThreadControl>,
         run: &view::Run,
     ) -> snapshot_thread::ThreadDbView {
-        let view = self.start_thread_snapshot(Arc::clone(&control));
+        // H1/M1 invariant guard, before the epoch bump (the only
+        // visited→unvisited transition). A same-run second Db is legitimate:
+        // its owner's clones are exactly this run's.
+        if view::open_count_for(self.owner) != view::run_open(run.id()) {
+            refuse_orphan_at_start(&control);
+            control.request_abort();
+            return self.start_thread_snapshot_inner(control);
+        }
+        let view = self.start_thread_snapshot_inner(Arc::clone(&control));
         if !control.supports_clones() {
             return view;
         }
         self.install_attach_bio_hooks();
         // A4: spawn and attach share the attach gate (and the sink lock is held
         // for the sink call), so a reader cannot appear between this check and
-        // `record_clones`. Refuse before marking anything. This must precede the
-        // run/owner assertion below: a second Db sharing the run after spawn sees
-        // the first owner's clone in `run_open`.
+        // `record_clones`. Refuse before marking anything.
         let _gate = control.lock_attach_gate();
         let mut sink = control.lock_sink();
         if control.spawned() || control.is_aborted() || sink.failed() {
@@ -1234,13 +1274,6 @@ impl Db {
             control.request_abort();
             return view;
         }
-        // L3 (MED-1): scope to this store's owner, so a second store's live run
-        // on the same thread does not trip the assertion.
-        debug_assert_eq!(
-            view::run_open(run.id()),
-            view::open_count_for(self.owner),
-            "start_thread_snapshot_run with another run's clones open"
-        );
         #[cfg(any(test, feature = "test-hooks"))]
         if self.keys.len() <= 4096 {
             self.debug_check_large_index();
@@ -1256,6 +1289,17 @@ impl Db {
             }
         }
         view
+    }
+    /// Test scaffolding (H1): start a thread snapshot **without** the orphan
+    /// refusal, so a test can reach `remove_entry`'s marked-but-unvisited
+    /// backstop (the state the bump guard now refuses at both public entries).
+    /// Never a production entry.
+    #[cfg(all(test, feature = "snapshot-thread"))]
+    fn start_thread_snapshot_unchecked(
+        &mut self,
+        control: Arc<snapshot_thread::ThreadControl>,
+    ) -> snapshot_thread::ThreadDbView {
+        self.start_thread_snapshot_inner(control)
     }
     #[cfg(feature = "snapshot-thread")]
     pub fn end_thread_snapshot(&mut self) {
@@ -1659,6 +1703,31 @@ impl Db {
             // (AdoptLocal). The reader then frees only the shell; handing it the
             // marked table would panic "hashtable_release on a table marked by
             // another thread" (T2). Retire charges the shell only (T7).
+            //
+            // H1 backstop (the BELT, not the invariant): a marked table this run
+            // has NOT visited must not be detached under a reader claim. That is
+            // the P1d shape: the reader won the claim and is reading the live
+            // table; `detach_value` would race it (Miri-confirmed data race at
+            // entry.rs:523/540) and leave it a null shell the reader then
+            // dereferences (P1a). Abort every clone first: `view::abort_all`
+            // clears the marker synchronously and never waits, so the detach
+            // branch below is skipped and the entry takes the unvisited pending
+            // path. The reader finishes its claimed value, then frees the now
+            // unmarked table at drain (`classify_marked_release` → `Orphan`, a
+            // normal free). The invariant guard at the epoch bump keeps this
+            // state from arising in the first place; other sites (`swap_entry`,
+            // `make_value_writable`, `clone_into_new_entry`) are why it exists.
+            if Self::entry_is_marked(old) && !recorded {
+                #[cfg(any(test, feature = "test-hooks"))]
+                control.note_marked_unvisited_backstop();
+                if !MARKED_UNVISITED_BACKSTOP_LOGGED.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "thread snapshot: detaching a marked but unvisited table under a \
+                         reader claim was refused; aborting the in-flight save (H1)"
+                    );
+                }
+                view::abort_all();
+            }
             let retire_bytes = if Self::entry_is_marked(old) {
                 let (ty, enc) = (old.obj_type(), old.encoding());
                 let value = old.detach_value();
@@ -2769,7 +2838,9 @@ impl Db {
         });
     }
     /// Whether `entry`'s value is a marked (attached) hashtable hash/set. Used
-    /// only by `debug_assert!`s that pin "attached ⇒ visited" (invariant #4).
+    /// by `debug_assert!`s that pin "attached ⇒ visited" (invariant #4) **and on
+    /// the release path**: `remove_entry`'s H1 backstop decides between detach
+    /// and the unvisited pending path from it.
     fn entry_is_marked(entry: EntryPtr) -> bool {
         if entry.is_string() {
             return false;
@@ -3445,6 +3516,36 @@ impl Drop for ObjWrite<'_> {
         let (ty, enc) = (self.entry.obj_type(), self.entry.encoding());
         self.db.note_large(key, self.before, after, ty, enc);
     }
+}
+
+/// H1/M1 invariant guard: the epoch bump is the only visited→unvisited
+/// transition. If a clone from an earlier run is still open, its table stays
+/// marked while the new epoch makes it unvisited; ordered eviction (`remove_entry`
+/// on a delete/overwrite that never visited it) could then free the table under
+/// that live reader. Both thread-build start entries abort the leftovers before
+/// the bump. Logs once per process; tests read the per-control counter.
+#[cfg(feature = "snapshot-thread")]
+static ORPHAN_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// H1 backstop: a marked table the current run never visited reached
+/// `remove_entry`. Logs once per process; tests read the per-control counter.
+#[cfg(feature = "snapshot-thread")]
+static MARKED_UNVISITED_BACKSTOP_LOGGED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "snapshot-thread")]
+fn refuse_orphan_at_start(control: &snapshot_thread::ThreadControl) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    control.note_orphan_refusal();
+    if !ORPHAN_REFUSAL_LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "thread snapshot: an epoch bump found an open clone of this owner \
+             from an earlier run; aborting the in-flight save (H1: marked implies visited)"
+        );
+    }
+    // Aborts every clone on this thread and clears its marker synchronously;
+    // never waits. The same trade as every other abort (a second store's clones
+    // on this thread die too), accepted since 3-i.
+    view::abort_all();
 }
 
 /// MED-1 install-side guard: the cross-store MOVE/RENAME abort logs once per
