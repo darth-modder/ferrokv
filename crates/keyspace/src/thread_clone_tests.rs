@@ -1712,11 +1712,22 @@ fn miri_two_thread_rclone_orphan_del_under_claim() {
         // `abort_thread_snapshot` -> `abort_all`, which clears the mark before
         // the belt is reached. The other interleaving (DEL first) takes the
         // belt. Both are safe; only the release path exercises the belt under
-        // a live claim deterministically (no G11 there).
+        // a live claim deterministically (no G11 there). The `== 1` belt case
+        // is pinned by `thread_orphan_del_reaches_backstop_in_debug`; here we
+        // pin which path cleared the marker when the belt did not fire.
+        let backstops = control.marked_unvisited_backstop();
         assert!(
-            control.marked_unvisited_backstop() <= 1,
-            "the debug DEL may take the belt at most once"
+            backstops <= 1,
+            "the debug DEL may take the belt at most once (saw {backstops})"
         );
+        if backstops == 0 {
+            assert!(
+                control.is_aborted(),
+                "debug: the only way the belt is skipped is A2's aborted path \
+                 (the reader's G11 panic must have aborted the control before \
+                 the DEL entered remove_entry); saw backstop=0 without abort"
+            );
+        }
     } else {
         assert_eq!(
             control.marked_unvisited_backstop(),
@@ -1728,6 +1739,68 @@ fn miri_two_thread_rclone_orphan_del_under_claim() {
         assert_one_record(&dump, 0, b"h", &want);
     }
     drop(store);
+    cleanup(&path);
+}
+
+/// M2 fix: deterministic debug belt evidence. The concurrent P1d shape above
+/// cannot promise the DEL reaches the belt in debug: the reader's G11 panic
+/// aborts the control, and A2's aborted path then `abort_all`s (clearing the
+/// marker) before `remove_entry`. This test removes that race: it starts a new
+/// snapshot over the orphan `h` with **no reader spawned**, so nothing can
+/// abort the control or clear the marker before the DEL. The DEL therefore
+/// always reaches the marked-but-unvisited belt, in debug and release.
+///
+/// Guard: the `refuse_marked_unvisited` call in `remove_entry` (the belt).
+/// RED: remove that call and `marked_unvisited_backstop() == 1` fails.
+#[cfg_attr(
+    miri,
+    ignore = "native debug-belt shape; Miri covers the concurrent release belt in miri_two_thread_rclone_orphan_del_under_claim"
+)]
+#[test]
+fn thread_orphan_del_reaches_backstop_in_debug() {
+    let _bound = WaitBound::new();
+    let (mut store, _run1) = build_orphan("orphan-del-backstop", miri_hash_fields(), 20_000);
+    let owner = store.owner();
+    // A fresh run over the still-marked orphan. No reader is spawned, so the
+    // control cannot be aborted by a G11 panic and A2's aborted path cannot
+    // clear the marker before the DEL.
+    let (control, handle, path) = control_and_writer("orphan-del-backstop-run2");
+    let _run2 = control.attach_run(view::new_run());
+    let _v = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_unchecked(Arc::clone(&control));
+    let epoch = store.db(0).expect("db0").active_epoch();
+    let entry = store.db(0).expect("db0").keys.get(b"h").expect("h");
+    assert!(
+        Db::entry_is_marked(entry),
+        "precondition: the orphan h is still marked"
+    );
+    assert!(
+        entry.version() < epoch,
+        "precondition: the orphan h is unvisited under run 2"
+    );
+    assert_eq!(
+        control.marked_unvisited_backstop(),
+        0,
+        "precondition: nothing has reached the belt yet"
+    );
+
+    assert!(store.db(0).expect("db0").delete(b"h"), "the DEL completes");
+    assert_eq!(
+        control.marked_unvisited_backstop(),
+        1,
+        "the DEL must take the marked-but-unvisited backstop exactly once in BOTH builds \
+         (the belt is the guard this test pins)"
+    );
+    assert_eq!(
+        view::open_count_for(owner),
+        0,
+        "the backstop aborts the orphan clone"
+    );
+
+    drop(store);
+    let _ = handle.wait();
     cleanup(&path);
 }
 
@@ -2084,12 +2157,13 @@ fn thread_prespawn_refusal_drop_does_not_hang() {
     assert_eq!(view::open_count(), 0, "every clone is closed");
 }
 
-/// M1-5 / P2d: the reused-`Run` HSET shape under Miri (three threads: reader,
-/// executor, file writer). The M1-3 belt refuses the start, so the executor
-/// write never detaches a marked table under a live reader claim. Release and
-/// debug both assert liveness and the refusal; Miri proves no UB.
+/// M1-5 belt-refusal shape: a reused `Run` start is refused by the M1-3 belt
+/// before anything attaches or the reader spawns. The executor HSET then sees
+/// an aborted control and takes `make_value_writable`'s abort path. This test
+/// proves the **belt refusal**, not a live-claim HSET; the live-claim residual
+/// is `miri_two_thread_rclone_bypassed_belt_hset_under_claim` (M3(b)).
 #[test]
-fn miri_two_thread_rclone_reused_run_hset_under_claim() {
+fn miri_two_thread_rclone_reused_run_belt_refuses() {
     let _bound = WaitBound::new();
     let (mut store, run1_id) = build_orphan("rclone-reused-run", miri_hash_fields(), 20_000);
     let (control, handle, path) = control_and_writer("rclone-reused-run2");
@@ -2141,6 +2215,146 @@ fn miri_two_thread_rclone_reused_run_hset_under_claim() {
         "the belt aborts every clone of the owner"
     );
     drop(store);
+    cleanup(&path);
+}
+
+/// M3(b), the real Opus P2d residual: the M1 guard **and** the `attach_large`
+/// belt are bypassed by the test scaffold, leaving `h` marked-but-unvisited
+/// under run 2. The reader claims `h` and is held in the over-cap gate (the
+/// test owns the slot) **while still holding the claim**, then the executor
+/// HSETs `h`. The write-site backstop unmarks/unfreezes the table, and the
+/// HSET then takes `record_for_write` -> `wait_claim` under the live claim.
+///
+/// Asserts: the claim was seen, `claim_waits` rose, both threads finish OK, the
+/// dump has `h` once and equals the pre-image. Runs in debug and release, natively
+/// and under Miri SB/TB; no UB is acceptable.
+#[test]
+fn miri_two_thread_rclone_bypassed_belt_hset_under_claim() {
+    let _bound = WaitBound::new();
+    let (mut store, _run1) = build_orphan("bypassed-belt", miri_hash_fields(), 20_000);
+    let owner = store.owner();
+    let want = hash_preimage(store.db(0).expect("db0"), b"h");
+
+    // A clone-capable writer whose over-cap slot this test can hold, plus a
+    // tiny `clone_max` so the large hash takes the gate-checked large path
+    // (the default `clone_max` would take the small path, which never parks).
+    let path = scratch_path("bypassed-belt-run2");
+    let (sink, handle) = rdb_writer(&path);
+    let hard_wait = sink
+        .hard_wait_handle()
+        .expect("the rdb writer has an over-cap handle");
+    let control = snapshot_thread::ThreadControl::with_clone_max(sink, 4 * 1024);
+    let run2 = control.attach_run(view::new_run());
+    let v = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run_bypassing_belt(Arc::clone(&control));
+    let epoch = store.db(0).expect("db0").active_epoch();
+    {
+        let entry = store.db(0).expect("db0").keys.get(b"h").expect("h");
+        assert!(
+            Db::entry_is_marked(entry),
+            "precondition: the bypassed attach left h marked"
+        );
+        assert!(
+            entry.version() < epoch,
+            "precondition: h is unvisited under run 2"
+        );
+    }
+    assert_eq!(
+        view::open_count_for(owner),
+        1,
+        "precondition: run 1's orphan clone is the only open one"
+    );
+    assert_eq!(
+        view::run_open(run2.id()),
+        0,
+        "precondition: the bypassed attach attached nothing to run 2"
+    );
+
+    // Hold the one over-cap slot. The reader claims h, then needs the slot for
+    // the large record and parks holding the claim.
+    let held = match hard_wait.try_acquire_slot() {
+        Acquire::Got(slot) => slot,
+        Acquire::Busy => panic!("precondition: the over-cap slot is free (Busy)"),
+        Acquire::Failed => panic!("precondition: the over-cap slot is free (Failed)"),
+    };
+    let reader = snapshot_thread::spawn(vec![v], Arc::clone(&control), None).expect("spawn");
+    let end = deadline();
+    loop {
+        if store
+            .db(0)
+            .expect("db0")
+            .keys
+            .get(b"h")
+            .expect("h")
+            .is_claimed()
+        {
+            break;
+        }
+        assert!(Instant::now() < end, "the reader never claimed h");
+        std::thread::yield_now();
+    }
+    assert!(
+        store
+            .db(0)
+            .expect("db0")
+            .keys
+            .get(b"h")
+            .expect("h")
+            .is_claimed(),
+        "precondition: the reader holds h's claim while the executor HSETs it"
+    );
+    let claim_waits0 = control.claim_waits();
+
+    // Release the slot only once the HSET is provably inside `wait_claim`.
+    let release_control = Arc::clone(&control);
+    let releaser = std::thread::spawn(move || {
+        let end = Instant::now() + std::time::Duration::from_secs(bound_secs());
+        while release_control.claim_waits() == claim_waits0 {
+            assert!(
+                Instant::now() < end,
+                "the HSET never entered wait_claim under the live reader claim"
+            );
+            std::thread::yield_now();
+        }
+        drop(held);
+    });
+    {
+        let mut w = store
+            .db(0)
+            .expect("db0")
+            .hash_write(b"h")
+            .expect("hash")
+            .expect("present");
+        w.set(b"f0", b"new", -1, false);
+    }
+    releaser.join().expect("releaser thread");
+    assert!(
+        control.claim_waits() > claim_waits0,
+        "the HSET must take the claim-wait path under the reader's live claim"
+    );
+
+    let end = deadline();
+    while !reader.is_scan_done() {
+        assert!(Instant::now() < end, "the reader never finished");
+        store.snapshot_pump(Instant::now() + Duration::from_millis(5));
+        std::thread::yield_now();
+    }
+    for _ in 0..50 {
+        store.snapshot_pump(Instant::now() + Duration::from_millis(5));
+    }
+    store.db(0).expect("db0").end_thread_snapshot();
+    reader.stop();
+    reader
+        .join()
+        .expect("the reader finishes OK under the claim (no UB)");
+    handle.wait().expect("the writer commits");
+    assert_eq!(view::open_count_for(owner), 0, "every clone is closed");
+    let dump = std::fs::read(&path).expect("dump");
+    assert_one_record(&dump, 0, b"h", &want);
+    drop(store);
+    wait_charges_zero(&run2);
     cleanup(&path);
 }
 
@@ -2422,6 +2636,12 @@ fn thread_c5_executor_over_cap_shape() {
 #[ignore = "100 MiB G14/C5 timing cell; run explicitly in release with no other heavy job"]
 #[test]
 fn thread_c5_claim_shape_100mb() {
+    // L8: the `< 1 s` cells are a release-only timing gate; a deliberate
+    // debug `--run-ignored` run must skip, not fail on debug speed.
+    if cfg!(debug_assertions) {
+        eprintln!("C5 claim 100 MB: skipped (release-only timing gate)");
+        return;
+    }
     let elapsed = c5_run(C5Shape::Claim, true);
     eprintln!("C5 claim 100 MB: {elapsed:?}");
     assert!(
@@ -2433,6 +2653,10 @@ fn thread_c5_claim_shape_100mb() {
 #[ignore = "100 MiB G14/C5 timing cell; run explicitly in release with no other heavy job"]
 #[test]
 fn thread_c5_limit_shape_100mb() {
+    if cfg!(debug_assertions) {
+        eprintln!("C5 limit 100 MB: skipped (release-only timing gate)");
+        return;
+    }
     let elapsed = c5_run(C5Shape::Limit, true);
     eprintln!("C5 limit 100 MB: {elapsed:?}");
     assert!(
@@ -2444,6 +2668,10 @@ fn thread_c5_limit_shape_100mb() {
 #[ignore = "100 MiB G14/C5 timing cell; run explicitly in release with no other heavy job"]
 #[test]
 fn thread_c5_executor_over_cap_shape_100mb() {
+    if cfg!(debug_assertions) {
+        eprintln!("C5 executor over-cap 100 MB: skipped (release-only timing gate)");
+        return;
+    }
     let elapsed = c5_run(C5Shape::ExecutorOverCap, true);
     eprintln!("C5 executor over-cap 100 MB: {elapsed:?}");
     assert!(
@@ -2660,4 +2888,179 @@ fn thread_drop_scratch_snapshot_keeps_other_store_clone() {
     cleanup(&path_a);
     cleanup(&path_b);
     assert_eq!(view::open_count(), 0, "every clone is closed");
+}
+
+/// M6: `thread::Builder::spawn` fails after `spawned = true`. The control must
+/// be closed (like a pre-spawn refusal) so `Db::drop` cannot wait for a reader
+/// that never started. The drop runs on a helper thread under a bounded
+/// channel deadline so the RED is a reported timeout, not a CI stall.
+///
+/// Guard: the `abort_without_reader` call on the failed-spawn path in `spawn`.
+/// RED: remove it and this test panics after 60 s ("Db::drop hung").
+#[cfg_attr(
+    miri,
+    ignore = "native spawn-failure drop shape; no Miri-specific state"
+)]
+#[test]
+fn thread_spawn_failure_drop_does_not_hang() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _bound = WaitBound::new();
+        let (control, handle, path) = control_and_writer("spawn-failure");
+        let _run = control.attach_run(view::new_run());
+        let mut store = KvStore::new();
+        make_hash(store.db(0).expect("db0"), b"h", miri_hash_fields(), 20_000);
+        let owner = store.owner();
+        let v = store
+            .db(0)
+            .expect("db0")
+            .start_thread_snapshot_run(Arc::clone(&control));
+        assert_eq!(
+            view::open_count_for(owner),
+            1,
+            "precondition: the attach bound one clone"
+        );
+        snapshot_thread::fail_next_spawn();
+        let _err = match snapshot_thread::spawn(vec![v], Arc::clone(&control), None) {
+            Ok(_) => panic!("the injected spawn must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            control.is_scan_done(),
+            "a failed spawn must close the control before returning (M6)"
+        );
+        // The RED hangs here (abort_and_wait waits for a reader that never ran).
+        drop(store);
+        let _ = handle.wait();
+        cleanup(&path);
+        let open_after = view::open_count_for(owner);
+        let marked = control.marked_unvisited_backstop();
+        tx.send((open_after, marked))
+            .expect("report the drop result");
+    });
+    match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok((open_after, marked)) => {
+            assert_eq!(
+                open_after, 0,
+                "Db::drop after a failed spawn must abort its own run's clone (M7)"
+            );
+            assert_eq!(marked, 0, "nothing may be marked after the drop");
+        }
+        Err(_) => panic!(
+            "Db::drop hung after a failed thread spawn; the failed-spawn \
+             abort_without_reader is the guard"
+        ),
+    }
+}
+
+/// M7: dropping a Db mid-save must abort **only its own** run's clones. Store A
+/// is mid-save with an attached table; store B has its own live clone. Dropping
+/// A's Db closes A's run (`run_open == 0`) and nothing of A was marked/refused,
+/// while B's clone stays open (Q6).
+///
+/// Guard: the `view::abort_run(run.id())` in `abort_thread_snapshot_only`.
+/// RED: remove it and `run_open(run_a) == 0` fails (A's clone is still open).
+#[cfg_attr(miri, ignore = "native two-store drop shape; no Miri-specific state")]
+#[test]
+fn thread_drop_mid_save_aborts_own_run_only() {
+    let _bound = WaitBound::new();
+    let (control_a, handle_a, path_a) = control_and_writer("drop-mid-save-a");
+    let run_a = control_a.attach_run(view::new_run());
+    let mut store_a = KvStore::new();
+    make_hash(store_a.db(0).expect("a0"), b"h", miri_hash_fields(), 20_000);
+    let v_a = store_a
+        .db(0)
+        .expect("a0")
+        .start_thread_snapshot_run(Arc::clone(&control_a));
+    let reader_a =
+        snapshot_thread::spawn(vec![v_a], Arc::clone(&control_a), None).expect("spawn A");
+    assert!(
+        view::run_open(run_a.id()) >= 1,
+        "precondition: A's clone is open mid-save"
+    );
+
+    let (control_b, handle_b, path_b) = control_and_writer("drop-mid-save-b");
+    let run_b = control_b.attach_run(view::new_run());
+    let mut store_b = KvStore::new();
+    make_hash(store_b.db(0).expect("b0"), b"h", miri_hash_fields(), 20_000);
+    let v_b = store_b
+        .db(0)
+        .expect("b0")
+        .start_thread_snapshot_run(Arc::clone(&control_b));
+    let reader_b =
+        snapshot_thread::spawn(vec![v_b], Arc::clone(&control_b), None).expect("spawn B");
+    assert!(
+        view::run_open(run_b.id()) >= 1,
+        "precondition: B's clone is open"
+    );
+
+    drop(store_a);
+    reader_a.stop();
+    let _ = reader_a.join();
+    assert_eq!(
+        view::run_open(run_a.id()),
+        0,
+        "dropping A's Db mid-save must abort A's run's clones (M7)"
+    );
+    assert_eq!(
+        control_a.marked_unvisited_backstop(),
+        0,
+        "nothing of A may be marked/refused by the drop"
+    );
+    assert!(
+        view::run_open(run_b.id()) >= 1,
+        "dropping A's Db must not abort B's live clone (Q6)"
+    );
+
+    control_b.request_abort();
+    reader_b.stop();
+    let _ = reader_b.join();
+    drop(store_b);
+    let _ = handle_b.wait();
+    let _ = handle_a.wait();
+    cleanup(&path_a);
+    cleanup(&path_b);
+    assert_eq!(view::open_count(), 0, "every clone is closed");
+}
+
+/// L10: a non-clone-capable sink (KSS) with **no bound `Run`** must behave
+/// exactly like `start_thread_snapshot` and never panic. Before the fix,
+/// `start_thread_snapshot_run` read `guard_run_id().expect(...)` first.
+#[cfg_attr(
+    miri,
+    ignore = "native KSS shape; the Miri targets are the scaled rclone tests"
+)]
+#[test]
+fn thread_kss_sink_without_run_does_not_panic() {
+    let _bound = WaitBound::new();
+    let path = scratch_path("kss-no-run");
+    let (sink, handle) =
+        writer_kss_thread_capped(&path, 8 << 20, 512 << 20, None).expect("kss writer");
+    let control = snapshot_thread::ThreadControl::new(sink);
+    assert!(
+        control.run().is_none(),
+        "precondition: no Run was bound with attach_run"
+    );
+    let mut store = KvStore::new();
+    make_hash(store.db(0).expect("db0"), b"h", 900, 96);
+    // L10: must not panic on the missing run.
+    let view = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    assert!(!control.supports_clones(), "KSS cannot stream clones");
+    assert_eq!(view::open_count(), 0, "KSS must never attach");
+    let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
+    let end = deadline();
+    while !reader.is_scan_done() {
+        assert!(Instant::now() < end, "the KSS scan never finished");
+        store.snapshot_pump(Instant::now() + Duration::from_millis(5));
+        std::thread::yield_now();
+    }
+    store.db(0).expect("db0").end_thread_snapshot();
+    reader.stop();
+    reader.join().expect("reader join");
+    handle.wait().expect("writer commits");
+    drop(store);
+    cleanup(&path);
 }

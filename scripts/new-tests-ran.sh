@@ -375,7 +375,12 @@ tests=(
   reused_run_refused_at_run_start
   thread_cross_owner_run_clone_does_not_refuse
   thread_prespawn_refusal_drop_does_not_hang
-  miri_two_thread_rclone_reused_run_hset_under_claim
+  miri_two_thread_rclone_reused_run_belt_refuses
+  miri_two_thread_rclone_bypassed_belt_hset_under_claim
+  thread_orphan_del_reaches_backstop_in_debug
+  thread_spawn_failure_drop_does_not_hang
+  thread_drop_mid_save_aborts_own_run_only
+  thread_kss_sink_without_run_does_not_panic
   # ADR-0010 (c) 3-iii: T4 C5 shapes, T5 flush, Miri liveness
   thread_c5_claim_shape
   thread_c5_limit_shape
