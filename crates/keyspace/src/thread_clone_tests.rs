@@ -3194,6 +3194,7 @@ fn reused_control_refused_before_bump() {
     assert_eq!(view::open_count(), 0, "every clone is closed");
 }
 
+#[cfg(not(miri))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MoveShrink {
     /// P1b: no shrink; the belt's normal path (no scaffold).
@@ -3207,6 +3208,7 @@ enum MoveShrink {
 
 /// One same-run cross-Db MOVE of an attached `h`, then db1's bump. The belt must
 /// refuse (marked AND `version < epoch`) at any size and leave nothing marked.
+#[cfg(not(miri))]
 fn same_run_move_refused(tag: &str, shrink: MoveShrink) {
     let _bound = WaitBound::new();
     let (control, handle, path) = control_and_writer(tag);
@@ -3305,10 +3307,7 @@ fn same_run_move_refused(tag: &str, shrink: MoveShrink) {
 
 /// P1b: a same-run cross-Db MOVE with no shrink; the belt must fire on the
 /// normal (non-scaffold) path. This is the belt's primary test.
-#[cfg_attr(
-    miri,
-    ignore = "native P1 shape; the scaled Miri targets are the rclone tests"
-)]
+#[cfg(not(miri))]
 #[test]
 fn same_run_cross_db_move_refused_at_bump() {
     same_run_move_refused("same-run-move-large", MoveShrink::None);
