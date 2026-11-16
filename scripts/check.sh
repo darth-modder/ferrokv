@@ -384,6 +384,12 @@ step_35_nextest_g14_100mb() {
   # serial (`-j 1`) and in release, at the very end so they do not overlap
   # another heavy step.
   timeout 2400 cargo nextest run --release -j 1 --run-ignored only -E 'test(/_100mb$/)'
+  # 3-iii: the three keyspace C5 `_100mb` tests live in the `snapshot-thread`
+  # build, so the default run above cannot see them. A second, keyspace-only
+  # run with the feature exercises their `< 1 s` cells; the server is left out
+  # so this stays the keyspace C5 gate (the server's C5 100 MB cell is 3-iv).
+  timeout 2400 cargo nextest run --release -j 1 -p keyspace --features snapshot-thread \
+    --run-ignored only -E 'test(/_100mb$/)'
 }
 
 step_36_nextest_snapshot_thread_allocators() {
