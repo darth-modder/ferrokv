@@ -386,6 +386,7 @@ tests=(
   thread_flush_with_reader_parked_behind_head_clone
   miri_two_thread_rclone_wait_claim_pumps
   miri_two_thread_rclone_flush_with_reader_parked
+  thread_drop_scratch_snapshot_keeps_other_store_clone
 )
 rc=0
 : > "$out"

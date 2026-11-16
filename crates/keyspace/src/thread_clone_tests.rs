@@ -2604,3 +2604,60 @@ fn miri_two_thread_rclone_flush_with_reader_parked() {
     drop(store);
     cleanup(&path);
 }
+
+/// Q6/M1(a): dropping a scratch `Db` that holds its **own** thread snapshot
+/// must not abort another store's live clone. `Db::drop` calls
+/// `abort_thread_snapshot_only`; with the public `abort_thread_snapshot`
+/// (which abort_alls thread-wide) the other store's clone closes.
+///
+/// Guard: the `abort_thread_snapshot_only` call in `Db::drop`.
+#[cfg_attr(miri, ignore = "native two-store drop shape; no Miri-specific state")]
+#[test]
+fn thread_drop_scratch_snapshot_keeps_other_store_clone() {
+    let _bound = WaitBound::new();
+    let (control_a, handle_a, path_a) = control_and_writer("drop-scratch-a");
+    let run_a = control_a.attach_run(view::new_run());
+    let mut store_a = KvStore::new();
+    make_hash(store_a.db(0).expect("a0"), b"h", miri_hash_fields(), 20_000);
+    let va = store_a
+        .db(0)
+        .expect("a0")
+        .start_thread_snapshot_run(Arc::clone(&control_a));
+    let reader_a = snapshot_thread::spawn(vec![va], Arc::clone(&control_a), None).expect("spawn A");
+    assert!(
+        view::run_open(run_a.id()) >= 1,
+        "precondition: A's clone is open"
+    );
+
+    // Store B is the scratch store: its Db0 has its own thread snapshot and no
+    // clones. Stop its reader first so `Db::drop` only has to end the snapshot.
+    let (control_b, handle_b, path_b) = control_and_writer("drop-scratch-b");
+    control_b.attach_run(view::new_run());
+    let mut store_b = KvStore::new();
+    let vb = store_b
+        .db(0)
+        .expect("b0")
+        .start_thread_snapshot(Arc::clone(&control_b));
+    let reader_b = snapshot_thread::spawn(vec![vb], Arc::clone(&control_b), None).expect("spawn B");
+    reader_b.stop();
+    reader_b.join().expect("B reader join");
+
+    drop(store_b);
+    assert!(
+        view::run_open(run_a.id()) >= 1,
+        "dropping a scratch Db with its own thread snapshot must not abort \
+         another store's clone (Db::drop uses abort_thread_snapshot_only)"
+    );
+
+    control_a.request_abort();
+    view::abort_all();
+    reader_a.stop();
+    let _ = reader_a.join();
+    store_a.db(0).expect("a0").end_thread_snapshot();
+    let _ = handle_a.wait();
+    drop(store_a);
+    drop(handle_b);
+    cleanup(&path_a);
+    cleanup(&path_b);
+    assert_eq!(view::open_count(), 0, "every clone is closed");
+}
