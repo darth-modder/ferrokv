@@ -302,6 +302,28 @@ pub struct ThreadControl {
     /// (or another run) was still open (the invariant guard).
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) orphan_refusals: AtomicUsize,
+    /// Test hook (T4): `wait_claim` calls entered.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) claim_waits: AtomicUsize,
+    /// Test hook (T4): real 1 ms parks in `wait_claim`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) claim_wait_parks: AtomicUsize,
+    /// Test hook (T4): real 1 ms parks in `wait_below_limit`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) limit_wait_parks: AtomicUsize,
+    /// Test hook (T4): executor-role over-cap gate wait calls in
+    /// `record_entry` (the C5 executor over-cap site).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) exec_gate_parks: AtomicUsize,
+    /// Test hook (T4/RED): the site whose wait hit the test deadline, set only
+    /// when a pumped wait was replaced by the deadline. `None` on a passing
+    /// pump.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) deadline_hit: Mutex<Option<&'static str>>,
+    /// Test hook (T5): the highest `view::open_count()` seen at the entry of
+    /// either `abort_and_wait` wait loop. Must be 0 after `abort_all` first.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) abort_wait_saw_open: AtomicUsize,
     /// Test hook: set while the KSS `emit_view` branch encodes outside the sink lock, so
     /// a test can observe the encode window (and that it holds no sink mutex).
     #[cfg(test)]
@@ -410,6 +432,18 @@ impl ThreadControl {
             marked_unvisited_backstop: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             orphan_refusals: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            claim_waits: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            claim_wait_parks: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            limit_wait_parks: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            exec_gate_parks: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            deadline_hit: Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            abort_wait_saw_open: AtomicUsize::new(0),
             #[cfg(test)]
             max_sync_ns: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -564,6 +598,78 @@ impl ThreadControl {
         self.orphan_refusals.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Test hook (T4): `wait_claim` calls entered.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn claim_waits(&self) -> usize {
+        self.claim_waits.load(Ordering::Acquire)
+    }
+
+    /// Test hook (T4): real parks in `wait_claim`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn claim_wait_parks(&self) -> usize {
+        self.claim_wait_parks.load(Ordering::Acquire)
+    }
+
+    /// Test hook (T4): real parks in `wait_below_limit`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn limit_wait_parks(&self) -> usize {
+        self.limit_wait_parks.load(Ordering::Acquire)
+    }
+
+    /// Test hook (T4): executor over-cap gate wait calls.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn exec_gate_parks(&self) -> usize {
+        self.exec_gate_parks.load(Ordering::Acquire)
+    }
+
+    /// Test hook (T4/RED): the site whose wait hit the test deadline, if any.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn deadline_hit(&self) -> Option<&'static str> {
+        *self.deadline_hit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Test hook (T5): highest `open_count()` seen at an `abort_and_wait` loop
+    /// entry.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn abort_wait_saw_open(&self) -> usize {
+        self.abort_wait_saw_open.load(Ordering::Acquire)
+    }
+
+    /// Record the first wait site whose test deadline fired.
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn note_deadline(&self, site: &'static str) {
+        let mut slot = self.deadline_hit.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(site);
+        }
+    }
+
+    /// Count an executor-role over-cap gate wait call (T4).
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn note_exec_gate_wait(&self, pump: Option<encodings::hashtable::view::Owner>) {
+        if pump.is_some() {
+            self.exec_gate_parks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    fn note_exec_gate_wait(&self, _pump: Option<encodings::hashtable::view::Owner>) {}
+
+    /// Record an executor gate wait that ended because the test deadline fired.
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn note_exec_gate_deadline(&self, pump: Option<encodings::hashtable::view::Owner>) {
+        if pump.is_some() && snapshot_stream::test_wait_deadline_passed() {
+            self.note_deadline("exec_gate");
+        }
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    fn note_exec_gate_deadline(&self, _pump: Option<encodings::hashtable::view::Owner>) {}
+
     /// Test-hooks (A10a): publish the clone head the writer should expect,
     /// under the sink lock. The thread-build writer cannot read this thread's
     /// registry, so `KvStore::snapshot_pump` refreshes it through the Db's
@@ -640,6 +746,11 @@ impl ThreadControl {
     /// `scan_done`; behave like [`ThreadControl::abort_without_reader`] instead
     /// of waiting forever. A pre-spawn refusal or panic therefore cannot hang
     /// `Db::drop`.
+    ///
+    /// A2/T5: this function **never pumps**. The caller (`Db::abort_thread_snapshot`)
+    /// aborts every clone first, so both wait loops below are entered with
+    /// `open_count() == 0` (the test hook pins it). A pump here would be the C5
+    /// triangle with the reader already aborting.
     pub fn abort_and_wait(&self) {
         if !self.spawned() {
             self.abort_without_reader();
@@ -648,6 +759,9 @@ impl ThreadControl {
         self.request_abort();
         let _waiting = Waiting::new(self);
         let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.abort_wait_saw_open
+            .fetch_max(crate::view::open_count(), Ordering::AcqRel);
         while !self.is_scan_done() {
             queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
@@ -663,6 +777,9 @@ impl ThreadControl {
         // ones here but keep waiting for any view the sink's writer still holds (step 5b).
         // The writer sees the abort between two nodes and drops it, which closes the slot;
         // the drop itself does not wake us, so this polls with a 1 ms timeout.
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.abort_wait_saw_open
+            .fetch_max(crate::view::open_count(), Ordering::AcqRel);
         while self.open_views.load(Ordering::Acquire) != 0 {
             if self.reader_exited.load(Ordering::Acquire) {
                 let views = std::mem::take(&mut queue.views);
@@ -1060,7 +1177,13 @@ impl ThreadControl {
                 Claim::Visited => return Recorded::Visited,
                 Claim::Busy if !wait_busy => return Recorded::Visited,
                 Claim::Busy => {
-                    if !self.wait_claim(entry, epoch) {
+                    // The executor's wait pumps its own store's clones; the
+                    // reader and retired roles returned `Visited` above.
+                    let owner = match pump_owner_for(role) {
+                        Some(owner) => owner,
+                        None => return Recorded::Visited,
+                    };
+                    if !self.wait_claim(entry, epoch, owner) {
                         return Recorded::Failed;
                     }
                 }
@@ -1112,9 +1235,11 @@ impl ThreadControl {
                     }
                     SinkRecord::Busy => {
                         drop(sink);
+                        self.note_exec_gate_wait(pump);
                         match &self.hard_wait {
                             Some(hard_wait) if hard_wait.wait_not_hard_blocked(pump) => continue,
                             _ => {
+                                self.note_exec_gate_deadline(pump);
                                 // No slot to wait on, or the snapshot failed/aborted:
                                 // a `Busy` here is a gate violation, never a retry.
                                 self.request_abort();
@@ -1155,7 +1280,9 @@ impl ThreadControl {
                         break;
                     }
                     Acquire::Busy => {
+                        self.note_exec_gate_wait(pump);
                         if !hard_wait.wait_not_hard_blocked(pump) {
+                            self.note_exec_gate_deadline(pump);
                             self.request_abort();
                             return Recorded::Failed;
                         }
@@ -1169,10 +1296,13 @@ impl ThreadControl {
             }
         } else if let Some(hard_wait) = &self.hard_wait
             && hard_wait.hard_blocked()
-            && !hard_wait.wait_not_hard_blocked(pump)
         {
-            self.request_abort();
-            return Recorded::Failed;
+            self.note_exec_gate_wait(pump);
+            if !hard_wait.wait_not_hard_blocked(pump) {
+                self.note_exec_gate_deadline(pump);
+                self.request_abort();
+                return Recorded::Failed;
+            }
         }
         if self.is_aborted() {
             drop(slot);
@@ -1221,16 +1351,51 @@ impl ThreadControl {
 
     /// Waits until the value another thread claimed is marked or its claim is dropped.
     /// Returns `false` if the snapshot was aborted or the reader is gone meanwhile.
-    fn wait_claim(&self, entry: EntryPtr, epoch: u32) -> bool {
+    ///
+    /// §B.3: every iteration pumps `owner`'s clones (200 µs) **without** holding
+    /// the retire queue lock, then parks 1 ms. A reader can be parked behind the
+    /// head clone while holding this value's claim; only an executor pump can
+    /// seal it, so without the pump the two wait on each other (C5).
+    #[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
+    fn wait_claim(
+        &self,
+        entry: EntryPtr,
+        epoch: u32,
+        owner: encodings::hashtable::view::Owner,
+    ) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.claim_waits.fetch_add(1, Ordering::Relaxed);
         let _waiting = Waiting::new(self);
         let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-        while entry.is_claimed() && entry.version() < epoch {
+        loop {
+            if !(entry.is_claimed() && entry.version() < epoch) {
+                return true;
+            }
             if self.is_aborted() || self.reader_exited.load(Ordering::Acquire) {
                 return false;
             }
-            queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+            #[cfg(any(test, feature = "test-hooks"))]
+            if snapshot_stream::test_wait_deadline_passed() {
+                self.note_deadline("wait_claim");
+                return false;
+            }
+            // Never pump under the `retired` lock.
+            drop(queue);
+            // SAFETY: the Executor role is the only caller and it holds `&mut
+            // Db` for `owner`.
+            unsafe { crate::pump_in_wait(owner) };
+            queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            if !(entry.is_claimed() && entry.version() < epoch) {
+                return true;
+            }
+            queue = self
+                .wake
+                .wait_timeout(queue, std::time::Duration::from_millis(1))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.claim_wait_parks.fetch_add(1, Ordering::Relaxed);
         }
-        true
     }
 
     /// Records the executor wrote itself (scheme C fallback) since the snapshot began.
@@ -1257,7 +1422,13 @@ impl ThreadControl {
 
     /// The executor waits only after the bucket sequence has become even, so the
     /// reader can finish the bucket and reclaim enough retired memory to proceed.
-    pub(crate) fn wait_below_limit(&self) {
+    ///
+    /// §B.3: every iteration pumps `owner`'s clones (200 µs) with no retire
+    /// queue lock held, then parks 1 ms. A reader parked behind the head clone
+    /// frees nothing until an executor pump seals it, so the wait needs the
+    /// pump (C5 limit shape).
+    #[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
+    pub(crate) fn wait_below_limit(&self, owner: encodings::hashtable::view::Owner) {
         if !self.over_limit() || self.is_aborted() || self.reader_exited.load(Ordering::Acquire) {
             return;
         }
@@ -1265,9 +1436,37 @@ impl ThreadControl {
         self.limit_waits.fetch_add(1, Ordering::Relaxed);
         let _waiting = Waiting::new(self);
         let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-        while self.over_limit() && !self.is_aborted() && !self.reader_exited.load(Ordering::Acquire)
-        {
-            queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+        loop {
+            if !(self.over_limit()
+                && !self.is_aborted()
+                && !self.reader_exited.load(Ordering::Acquire))
+            {
+                break;
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            if snapshot_stream::test_wait_deadline_passed() {
+                self.note_deadline("wait_below_limit");
+                break;
+            }
+            // Never pump under the `retired` lock.
+            drop(queue);
+            // SAFETY: the caller is an executor wait site with `&mut Db` for
+            // `owner`.
+            unsafe { crate::pump_in_wait(owner) };
+            queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            if !(self.over_limit()
+                && !self.is_aborted()
+                && !self.reader_exited.load(Ordering::Acquire))
+            {
+                break;
+            }
+            queue = self
+                .wake
+                .wait_timeout(queue, std::time::Duration::from_millis(1))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.limit_wait_parks.fetch_add(1, Ordering::Relaxed);
         }
         drop(queue);
         self.limit_wait_max_us

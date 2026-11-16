@@ -376,6 +376,16 @@ tests=(
   thread_cross_owner_run_clone_does_not_refuse
   thread_prespawn_refusal_drop_does_not_hang
   miri_two_thread_rclone_reused_run_hset_under_claim
+  # ADR-0010 (c) 3-iii: T4 C5 shapes, T5 flush, Miri liveness
+  thread_c5_claim_shape
+  thread_c5_limit_shape
+  thread_c5_executor_over_cap_shape
+  thread_c5_claim_shape_100mb
+  thread_c5_limit_shape_100mb
+  thread_c5_executor_over_cap_shape_100mb
+  thread_flush_with_reader_parked_behind_head_clone
+  miri_two_thread_rclone_wait_claim_pumps
+  miri_two_thread_rclone_flush_with_reader_parked
 )
 rc=0
 : > "$out"

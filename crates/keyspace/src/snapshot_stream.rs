@@ -895,6 +895,20 @@ pub fn set_test_wait_deadline(deadline: Option<std::time::Instant>) {
     let _ = TEST_WAIT_DEADLINE.try_with(|cell| cell.set(deadline));
 }
 
+/// Whether this thread's test-only wait deadline has passed (3-iii T4): the
+/// pumped `wait_claim`/`wait_below_limit`/executor gate loops use it so a
+/// removed pump fails in bounded time instead of hanging.
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(not(feature = "snapshot-thread"), allow(dead_code))] // used by the thread-build pumped waits
+pub(crate) fn test_wait_deadline_passed() -> bool {
+    TEST_WAIT_DEADLINE
+        .try_with(|cell| {
+            cell.get()
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        })
+        .unwrap_or(false)
+}
+
 /// Cloneable wait/abort handle for the over-cap slot. Lets the traversal thread park on
 /// `Shared::wake` and lets `request_abort` wake it without taking the sink mutex: the
 /// handle owns its own `Arc<Shared>`, so neither side holds the sink lock while waiting

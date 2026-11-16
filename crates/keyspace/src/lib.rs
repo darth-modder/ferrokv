@@ -1340,12 +1340,65 @@ impl Db {
             self.unfreeze_all_hash_tables();
         }
     }
+    /// Abort this Db's thread snapshot: **abort every clone first** (A2), then
+    /// wait for the reader and end the snapshot.
+    ///
+    /// `view::abort_all()` runs before `abort_and_wait` inside the `if let`, so
+    /// the reader is never waited for with a clone still open: the clones are
+    /// the only thing an executor pump could seal, so waiting first is the C5
+    /// triangle. `abort_and_wait` itself never pumps (T5).
     #[cfg(feature = "snapshot-thread")]
     pub fn abort_thread_snapshot(&mut self) {
+        if let Some(snapshot) = &self.thread_snapshot {
+            // A2: abort the clones FIRST. `abort_and_wait` has no pump, so it
+            // must not be entered with a clone open.
+            view::abort_all();
+            snapshot.control.abort_and_wait();
+            self.end_thread_snapshot();
+        }
+    }
+    /// M1-1/Q6: abort only **this Db's** thread snapshot, leaving every clone on
+    /// the thread alone. [`Db::drop`] uses this: dropping a scratch Db must not
+    /// kill another store's live clone run (Fable 2a §2.4). The public
+    /// [`Db::abort_thread_snapshot`] adds the thread-wide `abort_all` first.
+    #[cfg(feature = "snapshot-thread")]
+    fn abort_thread_snapshot_only(&mut self) {
         if let Some(snapshot) = &self.thread_snapshot {
             snapshot.control.abort_and_wait();
             self.end_thread_snapshot();
         }
+    }
+    /// H1 release backstop shared by `remove_entry`, `swap_entry` and
+    /// `make_value_writable`: a **marked** table this run has not visited
+    /// (`version < epoch`) must never be detached, swapped or cloned under a
+    /// reader claim. Abort every clone first (`view::abort_all` clears the
+    /// marker synchronously and never waits), log once and count. Returns
+    /// whether it fired; callers then take the unvisited/claim path.
+    ///
+    /// This is the belt, not the invariant: the epoch-bump guard (and the M1-1
+    /// run binding) keeps the state unreachable from production; the debug
+    /// asserts at the sites document why. Here so the release build is safe if
+    /// a new reachable route appears.
+    #[cfg(feature = "snapshot-thread")]
+    fn refuse_marked_unvisited(
+        &self,
+        control: &snapshot_thread::ThreadControl,
+        entry: EntryPtr,
+        epoch: u32,
+    ) -> bool {
+        if !(Self::entry_is_marked(entry) && entry.version() < epoch) {
+            return false;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        control.note_marked_unvisited_backstop();
+        if !MARKED_UNVISITED_BACKSTOP_LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "thread snapshot: detaching a marked but unvisited table under a \
+                 reader claim was refused; aborting the in-flight save (H1)"
+            );
+        }
+        view::abort_all();
+        true
     }
     #[cfg(feature = "snapshot-thread")]
     fn abort_for_hard_expand(&mut self, key: &[u8], adds_expire: bool) {
@@ -1739,17 +1792,7 @@ impl Db {
             // L5: note the order below — `note_pending_large_retire` above has
             // already run for this `!recorded` entry, so an I13/T11 test on this
             // shape observes `pending_large_retires == 1` before the backstop.
-            if Self::entry_is_marked(old) && !recorded {
-                #[cfg(any(test, feature = "test-hooks"))]
-                control.note_marked_unvisited_backstop();
-                if !MARKED_UNVISITED_BACKSTOP_LOGGED.swap(true, Ordering::Relaxed) {
-                    eprintln!(
-                        "thread snapshot: detaching a marked but unvisited table under a \
-                         reader claim was refused; aborting the in-flight save (H1)"
-                    );
-                }
-                view::abort_all();
-            }
+            self.refuse_marked_unvisited(&control, old, epoch);
             let retire_bytes = if Self::entry_is_marked(old) {
                 let (ty, enc) = (old.obj_type(), old.encoding());
                 let value = old.detach_value();
@@ -1773,7 +1816,7 @@ impl Db {
                 .expect("entry still present");
             self.entry_bytes -= bytes;
             if recorded {
-                control.wait_below_limit();
+                control.wait_below_limit(self.owner);
             }
             return true;
         }
@@ -1993,7 +2036,7 @@ impl Db {
             if expire.is_some() {
                 self.expires.insert(new);
             }
-            control.wait_below_limit();
+            control.wait_below_limit(self.owner);
             self.debug_check_expires();
             return true;
         }
@@ -2484,6 +2527,8 @@ impl Db {
             }
             // Invariant #4 for the thread build: an attached (marked) table is
             // visited at attach, so the unvisited branch below never sees one.
+            // The release backstop keeps a new route safe.
+            self.refuse_marked_unvisited(&control, entry, epoch);
             debug_assert!(
                 !Self::entry_is_marked(entry),
                 "attached ⇒ visited: make_value_writable on a marked table"
@@ -2589,6 +2634,8 @@ impl Db {
             control.note_pending_large_retire();
         }
         // Small swap values only: an attached (marked) table takes the other path.
+        // The release backstop keeps this safe if a new route reaches it.
+        self.refuse_marked_unvisited(control, old, epoch);
         debug_assert!(!Self::entry_is_marked(old));
         let reference = self.keys.find_ref(key).expect("entry still present");
         let db = self.db_index;
@@ -2597,7 +2644,7 @@ impl Db {
         if new.expire().is_some() {
             self.expires.insert(new);
         }
-        control.wait_below_limit();
+        control.wait_below_limit(self.owner);
         self.debug_check_expires();
     }
 
@@ -2650,7 +2697,7 @@ impl Db {
             if expire.is_some() {
                 self.expires.insert(new);
             }
-            control.wait_below_limit();
+            control.wait_below_limit(self.owner);
             self.debug_check_expires();
             return true;
         }
@@ -3484,7 +3531,7 @@ impl Drop for Db {
     /// `abort_snapshot_for_shutdown`.
     fn drop(&mut self) {
         #[cfg(feature = "snapshot-thread")]
-        self.abort_thread_snapshot();
+        self.abort_thread_snapshot_only();
         // C1 (Fable §2.4): Drop aborts only its own snapshot. A thread-wide
         // `view::abort_all()` here would kill a live clone run whenever a
         // scratch/temporary Db is dropped; the inline destroy below instead

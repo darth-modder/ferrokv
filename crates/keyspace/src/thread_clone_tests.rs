@@ -12,7 +12,7 @@ use super::*;
 use crate::rdb_probe::{DumpValue, records_by_key};
 use crate::snapshot_stream::{
     self, Acquire, OverCapSlot, SinkRecord, StreamHandle, StreamedStatus, writer_kss_thread_capped,
-    writer_rdb_thread,
+    writer_rdb_thread, writer_rdb_thread_capped,
 };
 use alloc_acct::{Category, category_bytes};
 use std::collections::BTreeMap;
@@ -1345,13 +1345,23 @@ fn model_insert(model: &mut Model, db: u32, key: &[u8], val: MVal) {
 ///
 /// M2 (round 2, partial): `run_open == 3` is asserted, so the exactly-once
 /// claim is made only after all three large tables (`h` in db0, `h` in db1,
-/// `s` in db0) really attached. Known limits, deferred to 3-iii: the scan often
-/// finishes before most ops (little overlap unless the reader is gated), and
-/// field TTL is not modelled (the HEXPIRE op only re-sets an existing field).
+/// `s` in db0) really attached.
+///
+/// 3-iii T12: the reader is gated by [`GatedSink`] and parked for the first
+/// `GATED_OPS` operations, so the scan provably overlaps them (the 3-ii note
+/// "the scan often finishes before most ops" is gone). Field TTL is explicitly
+/// **unchecked**: the model holds no per-field TTL, `to_dump_value` compares
+/// with `None`, and the HEXPIRE op only exercises the claim/copy path.
+#[cfg(not(miri))]
+const GATED_OPS: usize = 64;
+
 #[cfg(not(miri))]
 fn thread_clone_one_seed(seed: u64) {
     let _bound = WaitBound::new();
-    let (control, handle, path) = control_and_writer(&format!("proptest-{seed:02}"));
+    let path = scratch_path(&format!("proptest-{seed:02}"));
+    let (sink, handle) = rdb_writer(&path);
+    let (gated, gate, probes) = GatedSink::new(sink);
+    let control = snapshot_thread::ThreadControl::new(Box::new(gated));
     let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     for db in [0u32, 1u32] {
@@ -1382,9 +1392,15 @@ fn thread_clone_one_seed(seed: u64) {
         "seed {seed}: three large tables attached (h in db0, h in db1, s in db0)"
     );
     let reader = snapshot_thread::spawn(vec![v0, v1], Arc::clone(&control), None).expect("spawn");
+    // T12: hold the reader until it is provably parked mid-scan, then run the
+    // first ops against a live scan.
+    wait_reader_parked(&probes);
 
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     for i in 0..500usize {
+        if i == GATED_OPS {
+            gate.store(false, Ordering::Release);
+        }
         let db = if rng.below(2) == 0 { 0 } else { 1 };
         // Only db0 carries the big set.
         let set_db = 0u32;
@@ -1680,14 +1696,9 @@ fn miri_two_thread_rclone_orphan_del_under_claim() {
     let join = reader.join();
     let _ = handle.wait();
     assert_eq!(
-        control.marked_unvisited_backstop(),
-        1,
-        "the DEL must take the marked-but-unvisited backstop exactly once"
-    );
-    assert_eq!(
         view::open_count_for(store.owner()),
         0,
-        "the backstop aborts every clone"
+        "no clone may survive the DEL (the backstop or A2 abort_all clears it)"
     );
     if cfg!(debug_assertions) {
         // G11 fires before the executor's DEL: the reader join is Err.
@@ -1696,7 +1707,22 @@ fn miri_two_thread_rclone_orphan_del_under_claim() {
             err.to_string().contains("panicked"),
             "debug: reader join must carry the traversal panic: {err}"
         );
+        // A2: if the reader's panic set the control aborted before the DEL
+        // entered `remove_entry`, `record_before_write`'s abort path runs
+        // `abort_thread_snapshot` -> `abort_all`, which clears the mark before
+        // the belt is reached. The other interleaving (DEL first) takes the
+        // belt. Both are safe; only the release path exercises the belt under
+        // a live claim deterministically (no G11 there).
+        assert!(
+            control.marked_unvisited_backstop() <= 1,
+            "the debug DEL may take the belt at most once"
+        );
     } else {
+        assert_eq!(
+            control.marked_unvisited_backstop(),
+            1,
+            "release: the DEL must take the marked-but-unvisited backstop exactly once"
+        );
         join.expect("release: the reader finishes the claimed pre-image value");
         let dump = std::fs::read(&path).expect("dump");
         assert_one_record(&dump, 0, b"h", &want);
@@ -2114,6 +2140,467 @@ fn miri_two_thread_rclone_reused_run_hset_under_claim() {
         0,
         "the belt aborts every clone of the owner"
     );
+    drop(store);
+    cleanup(&path);
+}
+
+// ---------------------------------------------------------------------------------------
+// T4: the C5 deadlock shapes (map §E). The reader is parked behind H's clone
+// while holding an over-cap slot / db1's `e` claim; only an executor pump can
+// seal H, so each shape must park the named executor site and then complete.
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum C5Shape {
+    /// The reader holds `e`'s claim; `EXPIRE e` waits in `wait_claim`.
+    Claim,
+    /// The reader holds the over-cap slot; `SET t` + `DEL t` retires a `done`
+    /// entry and the executor waits in `wait_below_limit`.
+    Limit,
+    /// The reader holds the slot; `EXPIRE x` in db2 takes the executor's
+    /// over-cap gate loop.
+    ExecutorOverCap,
+}
+
+struct C5Params {
+    fields: usize,
+    h_value: usize,
+    s_over: usize,
+    e_len: usize,
+    x_len: usize,
+    hard_cap: usize,
+    writer_limit: usize,
+    retire_limit: usize,
+}
+
+fn c5_params(big: bool) -> C5Params {
+    if cfg!(miri) {
+        // Scaled down but the shape is identical: clone_max is clamped to the
+        // 4 KiB hard cap, so `s_over`/`e`/`x` take the same paths.
+        C5Params {
+            fields: 4,
+            h_value: 20_000,
+            s_over: 8 * 1024,
+            e_len: 8 * 1024,
+            x_len: 8 * 1024,
+            hard_cap: 4 * 1024,
+            writer_limit: 64 * 1024,
+            retire_limit: 4 * 1024,
+        }
+    } else {
+        C5Params {
+            fields: 3000,
+            // ~4 MiB native; ~100 MiB for the ignored variants.
+            h_value: if big { 34_952 } else { 1_400 },
+            s_over: 300 * 1024,
+            e_len: 100 * 1024,
+            x_len: 300 * 1024,
+            hard_cap: 256 * 1024,
+            writer_limit: 8 << 20,
+            retire_limit: 64 * 1024,
+        }
+    }
+}
+
+fn c5_site(shape: C5Shape) -> &'static str {
+    match shape {
+        C5Shape::Claim => "wait_claim",
+        C5Shape::Limit => "wait_below_limit",
+        C5Shape::ExecutorOverCap => "exec_gate",
+    }
+}
+
+/// Runs one C5 shape. Rules 1-4 of map §E: assert the parked state before the
+/// triggering op, assert the exact site parked after it, complete the save, and
+/// check H's decoded fields against the pre-image.
+fn c5_run(shape: C5Shape, big: bool) -> Duration {
+    let _bound = WaitBound::new();
+    let p = c5_params(big);
+    let path = scratch_path(&format!(
+        "c5-{shape:?}-{}",
+        if big { "100mb" } else { "4m" }
+    ));
+    let (sink, handle) =
+        writer_rdb_thread_capped(&path, p.writer_limit, p.hard_cap, empty_counts(), None)
+            .expect("rdb thread writer");
+    let control = snapshot_thread::ThreadControl::with_limit(sink, p.retire_limit);
+    control.attach_run(view::new_run());
+    let run_id = control.run().expect("run bound").id();
+    let mut store = KvStore::new();
+    make_hash(store.db(0).expect("db0"), b"h", p.fields, p.h_value);
+    store
+        .db(0)
+        .expect("db0")
+        .set(b"s_over", &vec![b'o'; p.s_over], None);
+    store
+        .db(1)
+        .expect("db1")
+        .set(b"e", &vec![b'e'; p.e_len], None);
+    let with_db2 = matches!(shape, C5Shape::ExecutorOverCap);
+    if with_db2 {
+        store
+            .db(2)
+            .expect("db2")
+            .set(b"x", &vec![b'x'; p.x_len], None);
+    }
+    let want_h = hash_preimage(store.db(0).expect("db0"), b"h");
+
+    let v0 = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    let v1 = store
+        .db(1)
+        .expect("db1")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    if with_db2 {
+        // Started so `EXPIRE x` sees an unvisited value under a snapshot, but
+        // never scanned: the reader's views are db0 and db1 only.
+        let _v2 = store
+            .db(2)
+            .expect("db2")
+            .start_thread_snapshot_run(Arc::clone(&control));
+    }
+    // Rule 1(a): H is the only clone and nothing has pumped it.
+    assert_eq!(view::run_open(run_id), 1, "{shape:?}: only H is attached");
+    let h_ptr = store
+        .db(0)
+        .expect("db0")
+        .keys
+        .get(b"h")
+        .expect("h")
+        .value_ptr()
+        .as_ptr() as *const encodings::hashtable::Hashtable;
+    assert!(
+        !view::debug_table_copy_started(h_ptr),
+        "{shape:?}: nothing may have pumped H before the op"
+    );
+
+    let reader = snapshot_thread::spawn(vec![v0, v1], Arc::clone(&control), None).expect("spawn");
+
+    // Rule 1(b)(c): the writer is parked on H and the reader has claimed `e`
+    // and parked on the over-cap gate at least three times.
+    let park0 = handle.test_gate_parks();
+    let end = deadline();
+    loop {
+        let claimed = store
+            .db(1)
+            .expect("db1")
+            .keys
+            .get(b"e")
+            .expect("e")
+            .is_claimed();
+        let parks = handle.test_gate_parks().saturating_sub(park0);
+        if claimed && parks >= 3 && handle.test_clone_writes() == 1 && handle.test_clone_parks() > 0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "{shape:?}: the reader never parked behind H (claimed={claimed}, gate park delta={parks}, \
+             clone_writes={}, clone_parks={})",
+            handle.test_clone_writes(),
+            handle.test_clone_parks()
+        );
+        std::thread::yield_now();
+    }
+    // Rule 1(a)(d): still nothing pumped H, and no save/pump call ran.
+    assert!(
+        !view::debug_table_copy_started(h_ptr),
+        "{shape:?}: a pump ran between setup and the op"
+    );
+    assert_eq!(view::run_open(run_id), 1);
+
+    let claim_waits0 = control.claim_waits();
+    let claim_parks0 = control.claim_wait_parks();
+    let limit_parks0 = control.limit_wait_parks();
+    let exec_parks0 = control.exec_gate_parks();
+
+    let started = Instant::now();
+    match shape {
+        C5Shape::Claim => {
+            assert!(
+                store
+                    .db(1)
+                    .expect("db1")
+                    .set_expire(b"e", Some(4_000_000_000_000)),
+                "the claim-shape EXPIRE returns"
+            );
+        }
+        C5Shape::Limit => {
+            store
+                .db(1)
+                .expect("db1")
+                .set(b"t", &vec![b't'; 70 * 1024], None);
+            assert!(
+                store.db(1).expect("db1").delete(b"t"),
+                "the limit-shape DEL returns"
+            );
+        }
+        C5Shape::ExecutorOverCap => {
+            assert!(
+                store
+                    .db(2)
+                    .expect("db2")
+                    .set_expire(b"x", Some(4_000_000_000_000)),
+                "the executor over-cap EXPIRE returns"
+            );
+        }
+    }
+
+    // Rule 2: the exact site was parked and no deadline fired.
+    assert_eq!(
+        control.deadline_hit(),
+        None,
+        "{shape:?}: the executor wait hit its test deadline; the {} pump is the guard",
+        c5_site(shape)
+    );
+    match shape {
+        C5Shape::Claim => {
+            assert!(
+                control.claim_waits() > claim_waits0,
+                "the claim shape must enter wait_claim"
+            );
+            assert!(
+                control.claim_wait_parks() > claim_parks0,
+                "the claim shape must park in wait_claim"
+            );
+        }
+        C5Shape::Limit => assert!(
+            control.limit_wait_parks() > limit_parks0,
+            "the limit shape must park in wait_below_limit"
+        ),
+        C5Shape::ExecutorOverCap => assert!(
+            control.exec_gate_parks() > exec_parks0,
+            "the over-cap shape must park in the executor gate loop"
+        ),
+    }
+
+    let run = control.run().expect("run bound");
+    drive_to_completion(&mut store, run, &reader);
+    end_all(&mut store, if with_db2 { &[0, 1, 2] } else { &[0, 1] });
+    reader.stop();
+    reader.join().expect("reader join");
+    handle.wait().expect("writer commits");
+    let elapsed = started.elapsed();
+
+    let dump = std::fs::read(&path).expect("dump");
+    assert_one_record(&dump, 0, b"h", &want_h);
+    drop(store);
+    wait_charges_zero(control.run().expect("run bound"));
+    cleanup(&path);
+    elapsed
+}
+
+#[cfg_attr(
+    miri,
+    ignore = "native C5 shape; Miri uses miri_two_thread_rclone_wait_claim_pumps"
+)]
+#[test]
+fn thread_c5_claim_shape() {
+    c5_run(C5Shape::Claim, false);
+}
+
+#[cfg_attr(
+    miri,
+    ignore = "native C5 shape; the scaled Miri target is miri_two_thread_rclone_wait_claim_pumps"
+)]
+#[test]
+fn thread_c5_limit_shape() {
+    c5_run(C5Shape::Limit, false);
+}
+
+#[cfg_attr(
+    miri,
+    ignore = "native C5 shape; the Miri coverage is miri_two_thread_rclone_wait_claim_pumps"
+)]
+#[test]
+fn thread_c5_executor_over_cap_shape() {
+    c5_run(C5Shape::ExecutorOverCap, false);
+}
+
+#[ignore = "100 MiB G14/C5 timing cell; run explicitly in release with no other heavy job"]
+#[test]
+fn thread_c5_claim_shape_100mb() {
+    let elapsed = c5_run(C5Shape::Claim, true);
+    eprintln!("C5 claim 100 MB: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "C5 claim 100 MB must finish in < 1 s, took {elapsed:?}"
+    );
+}
+
+#[ignore = "100 MiB G14/C5 timing cell; run explicitly in release with no other heavy job"]
+#[test]
+fn thread_c5_limit_shape_100mb() {
+    let elapsed = c5_run(C5Shape::Limit, true);
+    eprintln!("C5 limit 100 MB: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "C5 limit 100 MB must finish in < 1 s, took {elapsed:?}"
+    );
+}
+
+#[ignore = "100 MiB G14/C5 timing cell; run explicitly in release with no other heavy job"]
+#[test]
+fn thread_c5_executor_over_cap_shape_100mb() {
+    let elapsed = c5_run(C5Shape::ExecutorOverCap, true);
+    eprintln!("C5 executor over-cap 100 MB: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "C5 executor over-cap 100 MB must finish in < 1 s, took {elapsed:?}"
+    );
+}
+
+/// T5: `abort_thread_snapshot` aborts every clone before `abort_and_wait`, so
+/// FLUSHALL returns promptly, `abort_wait_saw_open == 0`, and the next BGSAVE
+/// works.
+#[cfg_attr(
+    miri,
+    ignore = "native T5 shape; the Miri target is miri_two_thread_rclone_flush_with_reader_parked"
+)]
+#[test]
+fn thread_flush_with_reader_parked_behind_head_clone() {
+    let _bound = WaitBound::new();
+    let p = c5_params(false);
+    let path = scratch_path("flush-reader-parked");
+    let (sink, handle) =
+        writer_rdb_thread_capped(&path, p.writer_limit, p.hard_cap, empty_counts(), None)
+            .expect("rdb thread writer");
+    let control = snapshot_thread::ThreadControl::with_limit(sink, p.retire_limit);
+    control.attach_run(view::new_run());
+    let mut store = KvStore::new();
+    make_hash(store.db(0).expect("db0"), b"h", p.fields, p.h_value);
+    store
+        .db(0)
+        .expect("db0")
+        .set(b"s_over", &vec![b'o'; p.s_over], None);
+    store
+        .db(1)
+        .expect("db1")
+        .set(b"e", &vec![b'e'; p.e_len], None);
+    let v0 = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    let v1 = store
+        .db(1)
+        .expect("db1")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    let reader = snapshot_thread::spawn(vec![v0, v1], Arc::clone(&control), None).expect("spawn");
+    let end = deadline();
+    while !store
+        .db(1)
+        .expect("db1")
+        .keys
+        .get(b"e")
+        .expect("e")
+        .is_claimed()
+    {
+        assert!(Instant::now() < end, "the reader never claimed e");
+        std::thread::yield_now();
+    }
+
+    let started = Instant::now();
+    store.db(0).expect("db0").flush();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "FLUSHALL with the reader parked behind H took {elapsed:?}"
+    );
+    assert_eq!(
+        control.abort_wait_saw_open(),
+        0,
+        "abort_all must run before abort_and_wait (T5)"
+    );
+    reader.stop();
+    let _ = reader.join();
+    store.db(1).expect("db1").end_thread_snapshot();
+    let _ = handle.wait();
+    cleanup(&path);
+
+    // The next BGSAVE works.
+    let (control2, handle2, path2) = control_and_writer("flush-reader-parked-next");
+    let run2 = control2.attach_run(view::new_run());
+    make_hash(store.db(0).expect("db0"), b"h", p.fields, p.h_value);
+    let want = hash_preimage(store.db(0).expect("db0"), b"h");
+    let v = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control2));
+    let reader2 = snapshot_thread::spawn(vec![v], Arc::clone(&control2), None).expect("spawn");
+    drive_to_completion(&mut store, &run2, &reader2);
+    end_all(&mut store, &[0]);
+    reader2.stop();
+    reader2.join().expect("next reader join");
+    handle2.wait().expect("next writer commits");
+    let dump = std::fs::read(&path2).expect("dump");
+    assert_one_record(&dump, 0, b"h", &want);
+    drop(store);
+    wait_charges_zero(&run2);
+    cleanup(&path2);
+}
+
+/// Miri T4: the claim shape, scaled. Asserts liveness and the site counters; no
+/// wall-clock assertion.
+#[test]
+fn miri_two_thread_rclone_wait_claim_pumps() {
+    c5_run(C5Shape::Claim, false);
+}
+
+/// Miri T5: flush with the reader parked behind H, scaled. Asserts
+/// `abort_wait_saw_open == 0` and liveness; no timing.
+#[test]
+fn miri_two_thread_rclone_flush_with_reader_parked() {
+    let _bound = WaitBound::new();
+    let p = c5_params(false);
+    let path = scratch_path("miri-flush-reader-parked");
+    let (sink, handle) =
+        writer_rdb_thread_capped(&path, p.writer_limit, p.hard_cap, empty_counts(), None)
+            .expect("rdb thread writer");
+    let control = snapshot_thread::ThreadControl::with_limit(sink, p.retire_limit);
+    control.attach_run(view::new_run());
+    let mut store = KvStore::new();
+    make_hash(store.db(0).expect("db0"), b"h", p.fields, p.h_value);
+    store
+        .db(0)
+        .expect("db0")
+        .set(b"s_over", &vec![b'o'; p.s_over], None);
+    store
+        .db(1)
+        .expect("db1")
+        .set(b"e", &vec![b'e'; p.e_len], None);
+    let v0 = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    let v1 = store
+        .db(1)
+        .expect("db1")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    let reader = snapshot_thread::spawn(vec![v0, v1], Arc::clone(&control), None).expect("spawn");
+    let end = deadline();
+    while !store
+        .db(1)
+        .expect("db1")
+        .keys
+        .get(b"e")
+        .expect("e")
+        .is_claimed()
+    {
+        assert!(Instant::now() < end, "the reader never claimed e");
+        std::thread::yield_now();
+    }
+    store.db(0).expect("db0").flush();
+    assert_eq!(
+        control.abort_wait_saw_open(),
+        0,
+        "abort_all must run before abort_and_wait (T5)"
+    );
+    reader.stop();
+    let _ = reader.join();
+    store.db(1).expect("db1").end_thread_snapshot();
+    let _ = handle.wait();
     drop(store);
     cleanup(&path);
 }
