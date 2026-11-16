@@ -1220,22 +1220,31 @@ impl Db {
         self.start_thread_snapshot_inner(control)
     }
     /// Thread-build start of save: [`Db::start_thread_snapshot`] plus the
-    /// start-of-save attach of every large hash/set to `run`, **before** the
-    /// reader is spawned (A4). Attach is reachable only here (the clippy ban
+    /// start-of-save attach of every large hash/set to the control's bound
+    /// `Run`, **before** the reader is spawned (A4). The `Run` is bound by
+    /// value to `control` with [`snapshot_thread::ThreadControl::attach_run`]
+    /// (M1-1): a caller cannot re-pass a `Run` whose clones are still open.
+    /// Attach is reachable only here (the clippy ban
     /// `keyspace::Db::start_thread_snapshot_run` has no production caller until
     /// 3-iv), so tests drive it directly.
     ///
     /// If the sink is not clone-capable (KSS), this is exactly
     /// [`Db::start_thread_snapshot`] and nothing attaches (invariant #10).
     ///
-    /// H1/M1 invariant guard: before the bump, the only clones of this owner
-    /// may be this run's own (`open_count_for(owner) == run_open(run)`). A
+    /// H1/M1 invariant guard: before the bump, the only open clones of this
+    /// owner may be this run's own
+    /// (`open_count_for(owner) == open_count_for_run(owner, run_id)`). A
     /// leftover clone from another run is an orphan and would leave a marked
     /// but unvisited table; the entry aborts every clone, logs once, counts
     /// `orphan_refusals`, aborts the control and returns a view with **no
     /// attach** (the A4 refusal shape). This is checked before the bump, so a
     /// same-run second Db (which legitimately sees the first Db's clone in
-    /// `run_open`) is not refused.
+    /// `open_count_for_run`) is not refused.
+    ///
+    /// M1-3 belt: if a marked table still has `version < epoch` at
+    /// `attach_large`, the binding was bypassed (the only reachable case is the
+    /// test scaffold): `attach_large` aborts every clone, counts
+    /// `orphan_refusals`, aborts the control and returns the refusal shape.
     ///
     /// A4: the `spawned` / aborted / failed-sink check, `attach_large` and the
     /// sink's `record_clones` all run under the control's attach gate, with the
@@ -1249,12 +1258,16 @@ impl Db {
     pub fn start_thread_snapshot_run(
         &mut self,
         control: Arc<snapshot_thread::ThreadControl>,
-        run: &view::Run,
     ) -> snapshot_thread::ThreadDbView {
         // H1/M1 invariant guard, before the epoch bump (the only
         // visited→unvisited transition). A same-run second Db is legitimate:
-        // its owner's clones are exactly this run's.
-        if view::open_count_for(self.owner) != view::run_open(run.id()) {
+        // its owner's clones are exactly this run's. M1-2 scopes the count per
+        // (owner, run), so another owner's clone of the same run id does not
+        // misfire.
+        let run_id = control
+            .guard_run_id()
+            .expect("start_thread_snapshot_run: bind the Run with control.attach_run first");
+        if view::open_count_for(self.owner) != view::open_count_for_run(self.owner, run_id) {
             refuse_orphan_at_start(&control);
             control.request_abort();
             return self.start_thread_snapshot_inner(control);
@@ -1277,6 +1290,11 @@ impl Db {
         #[cfg(any(test, feature = "test-hooks"))]
         if self.keys.len() <= 4096 {
             self.debug_check_large_index();
+        }
+        let run = control.run().expect("run bound by attach_run");
+        // M1-3 belt: refuse a marked, unvisited table before attaching anything.
+        if self.attach_large_belt(view.epoch, &control) {
+            return view;
         }
         let (batch, mut guard) = self.attach_large(run, view.epoch);
         match sink.record_clones(batch) {
@@ -2680,16 +2698,56 @@ impl Db {
         }
     }
 
+    /// M1-3 belt (thread build): before `attach_large`'s already-marked skip,
+    /// refuse a marked entry whose `version < epoch`. Such a table is an orphan
+    /// from an earlier run (the M1-1 binding makes the reused-`Run` state
+    /// unreachable from production; only the test scaffold can produce it).
+    /// Aborts every clone, logs once, counts `orphan_refusals`, aborts the
+    /// control and returns `true` (the caller returns the A4 refusal shape).
+    #[cfg(feature = "snapshot-thread")]
+    fn attach_large_belt(
+        &mut self,
+        epoch: u32,
+        control: &Arc<snapshot_thread::ThreadControl>,
+    ) -> bool {
+        let keys: Vec<Box<[u8]>> = self.large.iter().cloned().collect();
+        for key in keys {
+            let Some(entry) = self.keys.get(&key) else {
+                continue;
+            };
+            if entry.is_string() {
+                continue;
+            }
+            let (ty, enc) = (entry.obj_type(), entry.encoding());
+            if !Self::is_large_collection(ty, enc) || entry.allocation_bytes() <= 64 * 1024 {
+                continue;
+            }
+            // SAFETY: a non-string entry's value is its live table.
+            let ht = entry.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable;
+            // SAFETY: `ht` is a live table.
+            if !unsafe { view::hashtable_is_marked(ht) } || entry.version() >= epoch {
+                continue;
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            control.note_orphan_refusal();
+            if !ORPHAN_REFUSAL_LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "thread snapshot: attach found a marked table below the new \
+                     epoch (a clone from an earlier run); aborting the in-flight \
+                     save (M1 belt)"
+                );
+            }
+            view::abort_all();
+            control.request_abort();
+            return true;
+        }
+        false
+    }
+
     /// Attach every eligible large hash/set in `self.large` to `run` at
-    /// `epoch`, returning the clone batch and an armed [`AttachGuard`] (the
-    /// caller disarms it after the sink accepts the batch).
-    ///
-    /// Every key is **re-validated** before attach: it still exists, its value
-    /// is still a hashtable hash/set, it is still over 64 KiB, and it is not
-    /// already marked. A key that fails any check is skipped and takes the
-    /// small path — never asserted: `Db.large` is a superset (an unobserved
-    /// shrink can leave a stale key, and a marked table MOVEd into this Db is
-    /// indexed at the destination).
+    /// `epoch`, returning the clone batch and an armed [`AttachGuard`]. Every
+    /// key is re-validated (exists, hashtable hash/set, over 64 KiB, not
+    /// marked); a stale index entry or a marked table MOVEd in is skipped.
     #[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned start-of-save attach_in site (2a-ii).
     fn attach_large(&mut self, run: &view::Run, epoch: u32) -> (Vec<CloneRecord>, AttachGuard) {
         let keys: Vec<Box<[u8]>> = self.large.iter().cloned().collect();

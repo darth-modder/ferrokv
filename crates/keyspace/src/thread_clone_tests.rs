@@ -375,7 +375,7 @@ enum AdoptShape {
 fn reader_adopt_shape(shape: AdoptShape) {
     let _bound = WaitBound::new();
     let (control, handle, path) = control_and_writer(&format!("reader-adopt-{shape:?}"));
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     {
         let db = store.db(0).expect("db0");
@@ -391,7 +391,7 @@ fn reader_adopt_shape(shape: AdoptShape) {
     let view = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     {
         let db = store.db(0).expect("db0");
         let entry = db.keys.get(b"h").expect("h");
@@ -544,7 +544,7 @@ fn retire_unvisited_large() {
     let (sink, handle) = rdb_writer(&path);
     let (gated, gate, probes) = GatedSink::new(sink);
     let control = snapshot_thread::ThreadControl::new(Box::new(gated));
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     {
         let db = store.db(0).expect("db0");
@@ -572,7 +572,7 @@ fn retire_unvisited_large() {
     let view = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     wait_reader_parked(&probes);
     assert!(!reader.is_scan_done(), "the reader is parked mid-scan");
@@ -639,7 +639,7 @@ fn volatile_order_on_attached_del() {
     let (sink, handle) = rdb_writer(&path);
     let (gated, gate, probes) = GatedSink::new(sink);
     let control = snapshot_thread::ThreadControl::new(Box::new(gated));
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     {
         let db = store.db(0).expect("db0");
@@ -652,7 +652,7 @@ fn volatile_order_on_attached_del() {
     let view = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     wait_reader_parked(&probes);
     {
@@ -699,13 +699,13 @@ fn volatile_order_on_attached_del() {
 fn attach_after_spawn_refused_at_entry() {
     let _bound = WaitBound::new();
     let (control, handle, path) = control_and_writer("attach-after-spawn-entry");
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     make_hash(store.db(0).expect("db0"), b"a", 900, 96);
     let v0 = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     assert_eq!(view::run_open(run.id()), 1, "precondition: one clone open");
     let reader = snapshot_thread::spawn(vec![v0], Arc::clone(&control), None).expect("spawn");
     assert!(
@@ -724,7 +724,7 @@ fn attach_after_spawn_refused_at_entry() {
     let _v1 = store
         .db(1)
         .expect("db1")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
 
     assert!(
         !Db::entry_is_marked(store.db(1).expect("db1").keys.get(b"h").expect("h")),
@@ -765,14 +765,14 @@ fn attach_after_spawn_refused_at_entry() {
 fn reader_claims_attached() {
     let _bound = WaitBound::new();
     let (control, handle, path) = control_and_writer("reader-claims-attached");
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     make_hash(store.db(0).expect("db0"), b"h", 900, 96);
     let want = hash_preimage(store.db(0).unwrap(), b"h");
     let view = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     {
         let db = store.db(0).expect("db0");
         assert!(Db::entry_is_marked(db.keys.get(b"h").expect("h")));
@@ -806,13 +806,13 @@ fn reader_claims_attached() {
 fn attach_refusal_aborts_run() {
     let _bound = WaitBound::new();
     let control = snapshot_thread::ThreadControl::new(Box::new(RefuseSink));
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     make_hash(store.db(0).expect("db0"), b"h", 900, 96);
     let view = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     assert!(control.is_aborted(), "a refusal aborts the control");
     // L2: the run bytes/pin and `SnapshotBuffer` asserts were vacuous here
     // (nothing was ever pumped after the refusal), so only the open clone count
@@ -852,14 +852,14 @@ fn shell_only_retire_charge() {
     let path = scratch_path("shell-only-retire");
     let (sink, handle) = rdb_writer(&path);
     let control = snapshot_thread::ThreadControl::with_limit(sink, 64 * 1024);
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     make_hash(store.db(0).expect("db0"), b"h", 1400, 800);
     let want = hash_preimage(store.db(0).unwrap(), b"h");
     let view = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     {
         let db = store.db(0).expect("db0");
         let entry = db.keys.get(b"h").expect("h");
@@ -907,7 +907,7 @@ fn thread_clone_charges_balance() {
     let _counters = process_counter_lock();
     let baseline = category_bytes(Category::SnapshotBuffer);
     let (control, handle, path) = control_and_writer("charges-balance");
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     {
         let db = store.db(0).expect("db0");
@@ -918,7 +918,7 @@ fn thread_clone_charges_balance() {
     let view = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     assert!(store.db(0).expect("db0").delete(b"h"));
     store.db(0).expect("db0").set(b"str", b"new", None);
@@ -956,13 +956,13 @@ fn thread_kss_sink_never_attaches() {
     let (sink, handle) =
         writer_kss_thread_capped(&path, 8 << 20, 512 << 20, None).expect("kss writer");
     let control = snapshot_thread::ThreadControl::new(sink);
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     make_hash(store.db(0).expect("db0"), b"h", 900, 96);
     let view = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     assert!(!control.supports_clones(), "KSS cannot stream clones");
     assert_eq!(view::open_count(), 0, "KSS must never attach");
     assert_eq!(view::run_open(run.id()), 0);
@@ -991,7 +991,7 @@ fn thread_kss_sink_never_attaches() {
 fn thread_multi_db_layout() {
     let _bound = WaitBound::new();
     let (control, handle, path) = control_and_writer("multi-db-layout");
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     make_hash(store.db(0).expect("db0"), b"h0", 900, 96);
     make_set(store.db(1).expect("db1"), b"s1", 900, 96);
@@ -1000,11 +1000,11 @@ fn thread_multi_db_layout() {
     let v0 = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     let v1 = store
         .db(1)
         .expect("db1")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     assert_eq!(view::run_open(run.id()), 2, "one clone per Db in the run");
     assert_eq!(view::open_count_for(store.owner()), 2);
     let reader = snapshot_thread::spawn(vec![v0, v1], Arc::clone(&control), None).expect("spawn");
@@ -1029,7 +1029,7 @@ fn thread_multi_db_layout() {
 fn thread_attach_marks_visited_before_spawn() {
     let _bound = WaitBound::new();
     let (control, handle, path) = control_and_writer("attach-before-spawn");
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     make_hash(store.db(0).expect("db0"), b"h", 900, 96);
     make_set(store.db(0).expect("db0"), b"s", 900, 96);
@@ -1038,7 +1038,7 @@ fn thread_attach_marks_visited_before_spawn() {
     let v = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     assert!(
         !control.debug_spawned(),
         "precondition: attach precedes spawn"
@@ -1098,14 +1098,14 @@ fn miri_set_members() -> usize {
 fn miri_two_thread_rclone_reader_vs_del_attached_hash() {
     let _bound = WaitBound::new();
     let (control, handle, path) = control_and_writer("rclone-reader-vs-del");
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     make_hash(store.db(0).expect("db0"), b"h", miri_hash_fields(), 20_000);
     let want = hash_preimage(store.db(0).unwrap(), b"h");
     let view = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     {
         let db = store.db(0).expect("db0");
@@ -1139,14 +1139,14 @@ fn miri_two_thread_rclone_reader_vs_del_attached_hash() {
 fn miri_two_thread_rclone_set_retire_paths() {
     let _bound = WaitBound::new();
     let (control, handle, path) = control_and_writer("rclone-set-retire");
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     make_set(store.db(0).expect("db0"), b"s", miri_set_members(), 20_000);
     let want = set_preimage(store.db(0).unwrap(), b"s");
     let view = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     let reader = snapshot_thread::spawn(vec![view], Arc::clone(&control), None).expect("spawn");
     {
         let db = store.db(0).expect("db0");
@@ -1352,7 +1352,7 @@ fn model_insert(model: &mut Model, db: u32, key: &[u8], val: MVal) {
 fn thread_clone_one_seed(seed: u64) {
     let _bound = WaitBound::new();
     let (control, handle, path) = control_and_writer(&format!("proptest-{seed:02}"));
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let mut store = KvStore::new();
     for db in [0u32, 1u32] {
         let d = store.db(db).expect("db");
@@ -1371,11 +1371,11 @@ fn thread_clone_one_seed(seed: u64) {
     let v0 = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     let v1 = store
         .db(1)
         .expect("db1")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     assert_eq!(
         view::run_open(run.id()),
         3,
@@ -1586,15 +1586,16 @@ fn thread_clone_proptest_exactly_once() {
 /// This is exactly what the hard-expand abort (`abort_for_hard_expand`, the
 /// 34-SET storm in the Opus probes) left behind. 3-iii's A2 closes that source;
 /// this constructor only reaches the two guards.
-fn build_orphan(tag: &str, fields: usize, value_len: usize) -> KvStore {
+fn build_orphan(tag: &str, fields: usize, value_len: usize) -> (KvStore, view::RunId) {
     let (control, handle, path) = control_and_writer(tag);
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
+    let run_id = run.id();
     let mut store = KvStore::new();
     make_hash(store.db(0).expect("db0"), b"h", fields, value_len);
     let v = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     let reader = snapshot_thread::spawn(vec![v], Arc::clone(&control), None).expect("spawn");
     // Explicit orphan (1e): do not use the hard-expand storm (A2 in 3-iii closes
     // that route), and do not abort the clones (`abort_all`) either.
@@ -1618,7 +1619,7 @@ fn build_orphan(tag: &str, fields: usize, value_len: usize) -> KvStore {
         Db::entry_is_marked(store.db(0).expect("db0").keys.get(b"h").expect("h")),
         "precondition: the orphan table is still marked"
     );
-    store
+    (store, run_id)
 }
 
 /// P1d shape: the run-2 reader claims the still-marked orphan `h`, then the
@@ -1632,7 +1633,7 @@ fn build_orphan(tag: &str, fields: usize, value_len: usize) -> KvStore {
 #[test]
 fn miri_two_thread_rclone_orphan_del_under_claim() {
     let _bound = WaitBound::new();
-    let mut store = build_orphan("orphan-del-under-claim", miri_hash_fields(), 20_000);
+    let (mut store, _run1) = build_orphan("orphan-del-under-claim", miri_hash_fields(), 20_000);
     let want = hash_preimage(store.db(0).unwrap(), b"h");
     let (control, handle, path) = control_and_writer("orphan-del-under-claim-run2");
     // Test scaffolding: bypass the bump guard so the backstop is reachable.
@@ -1714,15 +1715,15 @@ fn miri_two_thread_rclone_orphan_del_under_claim() {
 #[test]
 fn orphan_refused_at_run_start() {
     let _bound = WaitBound::new();
-    let mut store = build_orphan("orphan-refused-run", miri_hash_fields(), 20_000);
+    let (mut store, _run1) = build_orphan("orphan-refused-run", miri_hash_fields(), 20_000);
     let owner = store.owner();
     let want = hash_preimage(store.db(0).unwrap(), b"h");
     let (control, handle, path) = control_and_writer("orphan-refused-run2");
-    let run = view::new_run();
+    let run = control.attach_run(view::new_run());
     let v = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control), &run);
+        .start_thread_snapshot_run(Arc::clone(&control));
     // Spawn before the assertions: on a RED (refusal removed) the store keeps the
     // orphan clone and the reader is live, so a failed assertion's `Db::drop`
     // `abort_and_wait` sees `scan_done` instead of waiting for a reader that was
@@ -1760,11 +1761,11 @@ fn orphan_refused_at_run_start() {
 
     // A second honest run on the same store completes.
     let (control2, handle2, path2) = control_and_writer("orphan-refused-run3");
-    let run2 = view::new_run();
+    let run2 = control2.attach_run(view::new_run());
     let v2 = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control2), &run2);
+        .start_thread_snapshot_run(Arc::clone(&control2));
     assert_eq!(view::run_open(run2.id()), 1, "the honest run re-attaches h");
     let reader2 = snapshot_thread::spawn(vec![v2], Arc::clone(&control2), None).expect("spawn");
     drive_to_completion(&mut store, &run2, &reader2);
@@ -1789,7 +1790,7 @@ fn orphan_refused_at_run_start() {
 #[test]
 fn orphan_refused_at_plain_start() {
     let _bound = WaitBound::new();
-    let mut store = build_orphan("orphan-refused-plain", miri_hash_fields(), 20_000);
+    let (mut store, _run1) = build_orphan("orphan-refused-plain", miri_hash_fields(), 20_000);
     let owner = store.owner();
     let want = hash_preimage(store.db(0).unwrap(), b"h");
     let (control, handle, path) = control_and_writer("orphan-refused-plain2");
@@ -1836,11 +1837,11 @@ fn orphan_refused_at_plain_start() {
 
     // A second honest run on the same store completes.
     let (control2, handle2, path2) = control_and_writer("orphan-refused-plain3");
-    let run = view::new_run();
+    let run = control2.attach_run(view::new_run());
     let v2 = store
         .db(0)
         .expect("db0")
-        .start_thread_snapshot_run(Arc::clone(&control2), &run);
+        .start_thread_snapshot_run(Arc::clone(&control2));
     assert_eq!(view::run_open(run.id()), 1, "the honest run re-attaches h");
     let reader2 = snapshot_thread::spawn(vec![v2], Arc::clone(&control2), None).expect("spawn");
     drive_to_completion(&mut store, &run, &reader2);
@@ -1853,4 +1854,266 @@ fn orphan_refused_at_plain_start() {
     drop(store);
     wait_charges_zero(&run);
     cleanup(&path2);
+}
+
+// ---------------------------------------------------------------------------------------
+// M1: the reused-`Run` blocker (bind, per-(owner, run), belt).
+// ---------------------------------------------------------------------------------------
+
+/// M1-4: the Opus P2 shape under the M1-1 binding. A reused `Run` cannot be
+/// passed to a second control (the run is bound by value), so this test uses
+/// the `force_guard_run_id` scaffold to simulate it: the bump predicate sees
+/// the orphan as this run's and passes, then `attach_large`'s M1-3 belt refuses
+/// the marked, unvisited table.
+///
+/// Asserts: `orphan_refusals == 1`, nothing marked, the control aborted, no
+/// clone open, and a later honest run completes.
+#[cfg_attr(
+    miri,
+    ignore = "native M1 shape; the Miri target is miri_two_thread_rclone_reused_run_hset_under_claim"
+)]
+#[test]
+fn reused_run_refused_at_run_start() {
+    let _bound = WaitBound::new();
+    let (mut store, run1_id) = build_orphan("reused-run-refused", miri_hash_fields(), 20_000);
+    let owner = store.owner();
+    let want = hash_preimage(store.db(0).unwrap(), b"h");
+    let (control, handle, path) = control_and_writer("reused-run-refused-run2");
+    let run = control.attach_run(view::new_run());
+    // Test scaffold (M1-4/RED-D): count run 1's id in the bump predicate, the
+    // pre-M1-1 reused-`Run` shape, so the predicate passes and the belt fires.
+    control.force_guard_run_id(run1_id);
+    let v = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    // Spawn before the assertions: on a RED (belt removed) the store keeps the
+    // orphan clone and the reader is live, so `Db::drop` does not wait for a
+    // `scan_done` that no reader will ever set.
+    let reader = snapshot_thread::spawn(vec![v], Arc::clone(&control), None).expect("spawn");
+
+    assert_eq!(
+        control.orphan_refusals(),
+        1,
+        "M1-3 belt: a marked table below the new epoch must refuse the attach"
+    );
+    assert!(
+        control.is_aborted(),
+        "the belt aborts the control (the refusal shape)"
+    );
+    assert_eq!(
+        view::open_count_for(owner),
+        0,
+        "the belt aborts every clone of the owner"
+    );
+    assert_eq!(view::run_open(run.id()), 0, "the belt attaches nothing");
+    assert!(
+        !Db::entry_is_marked(store.db(0).expect("db0").keys.get(b"h").expect("h")),
+        "nothing stays marked after the belt"
+    );
+
+    reader.stop();
+    let _ = reader.join();
+    store.db(0).expect("db0").end_thread_snapshot();
+    let _ = handle.wait();
+    cleanup(&path);
+
+    // A second honest run on the same store completes.
+    let (control2, handle2, path2) = control_and_writer("reused-run-refused-run3");
+    let run2 = control2.attach_run(view::new_run());
+    let v2 = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control2));
+    assert_eq!(view::run_open(run2.id()), 1, "the honest run re-attaches h");
+    let reader2 = snapshot_thread::spawn(vec![v2], Arc::clone(&control2), None).expect("spawn");
+    drive_to_completion(&mut store, &run2, &reader2);
+    end_all(&mut store, &[0]);
+    reader2.stop();
+    reader2.join().expect("honest reader join");
+    handle2.wait().expect("honest writer commits");
+    let dump = std::fs::read(&path2).expect("dump");
+    assert_one_record(&dump, 0, b"h", &want);
+    drop(store);
+    wait_charges_zero(&run2);
+    cleanup(&path2);
+}
+
+/// M1-2: the predicate is per (owner, run), not per run. Another owner's open
+/// clone of the *same* run id must not refuse this owner's start.
+///
+/// Guard: reverting `open_count_for_run(owner, run_id)` to `run_open(run_id)`
+/// makes this start refuse (`run_open == 1` while this owner has 0), so
+/// `orphan_refusals` is 1 instead of 0.
+#[cfg_attr(
+    miri,
+    ignore = "direct attach scaffold; the M1 Miri coverage is the rclone reused-run test"
+)]
+#[test]
+fn thread_cross_owner_run_clone_does_not_refuse() {
+    let _bound = WaitBound::new();
+    let (control, handle, path) = control_and_writer("cross-owner-run-clone");
+    let run = control.attach_run(view::new_run());
+    let mut store_a = KvStore::new();
+    let mut store_b = KvStore::new();
+    let (fields, value_len) = (8, 16 * 1024);
+    make_hash(store_a.db(0).expect("a0"), b"h", fields, value_len);
+    make_hash(store_b.db(0).expect("b0"), b"h", fields, value_len);
+    let owner_a = store_a.owner();
+
+    // A foreign owner attaches a clone of this control's run directly (test
+    // scaffold). This is the cross-owner shape: one run id, two owners.
+    {
+        store_a.db(0).expect("a0").install_attach_bio_hooks();
+        let entry = store_a.db(0).expect("a0").keys.get(b"h").expect("h");
+        let ht = entry.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable;
+        // SAFETY: the table is live and owned by store A; no write handle is
+        // live across the attach, and the clone is aborted at the end.
+        let _inbox = unsafe {
+            view::attach_in(
+                ht,
+                &run,
+                owner_a,
+                view::CloneHead {
+                    type_byte: crate::hash::RDB_TYPE_HASH,
+                    len: fields,
+                    with_expiry: false,
+                },
+            )
+        };
+    }
+
+    let v = store_b
+        .db(0)
+        .expect("b0")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    // Spawn before the assertions so a RED (false refusal) cannot hang Db::drop.
+    let reader = snapshot_thread::spawn(vec![v], Arc::clone(&control), None).expect("spawn");
+    assert_eq!(
+        control.orphan_refusals(),
+        0,
+        "another owner's clone of the same run must not refuse this owner (M1-2)"
+    );
+    assert_eq!(
+        view::open_count_for_run(store_b.owner(), run.id()),
+        1,
+        "B attached its own clone to the same run"
+    );
+    assert_eq!(
+        view::run_open(run.id()),
+        2,
+        "A's foreign clone and B's clone are both open"
+    );
+
+    control.request_abort();
+    view::abort_all();
+    reader.stop();
+    let _ = reader.join();
+    store_b.db(0).expect("b0").end_thread_snapshot();
+    let _ = handle.wait();
+    drop(store_a);
+    drop(store_b);
+    assert_eq!(view::open_count(), 0, "every clone is closed");
+    cleanup(&path);
+}
+
+/// M1(b): a pre-spawn refusal leaves a `thread_snapshot` whose reader does not
+/// exist. `Db::drop` -> `abort_and_wait` must behave like
+/// `abort_without_reader` when `!spawned`, or the drop waits on a `scan_done`
+/// no reader will ever set.
+///
+/// RED: remove the `!spawned` branch and this test hangs; nextest's 8-minute
+/// terminate is the deadline.
+#[cfg_attr(miri, ignore = "native drop-liveness shape; no Miri-specific state")]
+#[test]
+fn thread_prespawn_refusal_drop_does_not_hang() {
+    let _bound = WaitBound::new();
+    let (mut store, _run1) = build_orphan("prespawn-refusal", miri_hash_fields(), 20_000);
+    let owner = store.owner();
+    let (control, handle, path) = control_and_writer("prespawn-refusal2");
+    let _run = control.attach_run(view::new_run());
+    let v = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    // The orphan guard refuses before the bump: nothing to attach, the control
+    // is aborted, and the reader is deliberately never spawned.
+    assert_eq!(
+        control.orphan_refusals(),
+        1,
+        "precondition: the pre-spawn refusal fired"
+    );
+    assert!(control.is_aborted(), "precondition: the control is aborted");
+    assert_eq!(
+        view::open_count_for(owner),
+        0,
+        "precondition: the refusal aborted the orphan clone"
+    );
+    let _ = v;
+    // The drop must return: `abort_and_wait` sees `!spawned` and sets
+    // `scan_done` instead of waiting for a reader.
+    drop(store);
+    let _ = handle.wait();
+    cleanup(&path);
+    assert_eq!(view::open_count(), 0, "every clone is closed");
+}
+
+/// M1-5 / P2d: the reused-`Run` HSET shape under Miri (three threads: reader,
+/// executor, file writer). The M1-3 belt refuses the start, so the executor
+/// write never detaches a marked table under a live reader claim. Release and
+/// debug both assert liveness and the refusal; Miri proves no UB.
+#[test]
+fn miri_two_thread_rclone_reused_run_hset_under_claim() {
+    let _bound = WaitBound::new();
+    let (mut store, run1_id) = build_orphan("rclone-reused-run", miri_hash_fields(), 20_000);
+    let (control, handle, path) = control_and_writer("rclone-reused-run2");
+    let _run = control.attach_run(view::new_run());
+    control.force_guard_run_id(run1_id);
+    let v = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    let reader = snapshot_thread::spawn(vec![v], Arc::clone(&control), None).expect("spawn");
+    assert_eq!(
+        control.orphan_refusals(),
+        1,
+        "the M1-3 belt fires on the reused-run start"
+    );
+    assert!(
+        control.is_aborted(),
+        "the belt aborts the control before the HSET"
+    );
+    assert!(
+        !Db::entry_is_marked(store.db(0).expect("db0").keys.get(b"h").expect("h")),
+        "the belt unmarks the orphan before the HSET"
+    );
+
+    // The HSET sees the aborted control, so `make_value_writable` aborts and
+    // waits for the reader instead of detaching under its claim (P2d).
+    {
+        let mut w = store
+            .db(0)
+            .expect("db0")
+            .hash_write(b"h")
+            .expect("hash")
+            .expect("present");
+        w.set(b"f0", b"new", -1, false);
+    }
+
+    let end = deadline();
+    while !reader.is_scan_done() {
+        assert!(Instant::now() < end, "the aborted reader never finished");
+        std::thread::yield_now();
+    }
+    reader.stop();
+    let _ = reader.join();
+    store.db(0).expect("db0").end_thread_snapshot();
+    let _ = handle.wait();
+    assert_eq!(
+        view::open_count_for(store.owner()),
+        0,
+        "the belt aborts every clone of the owner"
+    );
+    drop(store);
+    cleanup(&path);
 }

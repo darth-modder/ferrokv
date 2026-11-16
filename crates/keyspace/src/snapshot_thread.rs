@@ -225,6 +225,16 @@ pub struct ThreadControl {
     limit: usize,
     clone_max: usize,
     format: BlobFormat,
+    /// M1-1: the one `Run` this control owns, bound by value. `attach_run` sets
+    /// it once; a second call is a bug (debug assert plus refusal). The thread
+    /// build reads it here, so a caller cannot re-pass a `Run` whose clones are
+    /// still open (the M1 reuse hole).
+    run: std::sync::OnceLock<std::sync::Arc<crate::view::Run>>,
+    /// Test scaffold (M1-4/RED-D): overrides the run id the epoch-bump
+    /// predicate counts, so a test can simulate the pre-M1-1 reused-`Run`
+    /// shape and reach the `attach_large` belt. Never set in production.
+    #[cfg(all(test, feature = "snapshot-thread"))]
+    guard_run_override: Mutex<Option<crate::view::RunId>>,
     sink: Mutex<Box<dyn SnapshotSink + Send>>,
     /// Over-cap wait/abort handle cloned from the sink at construction, so the reader can
     /// park on `Shared::wake` and `request_abort` can wake it without taking the sink mutex.
@@ -350,6 +360,9 @@ impl ThreadControl {
             limit,
             clone_max,
             format,
+            run: std::sync::OnceLock::new(),
+            #[cfg(all(test, feature = "snapshot-thread"))]
+            guard_run_override: Mutex::new(None),
             retired: Mutex::new(RetireQueue::default()),
             wake: Condvar::new(),
             waiters: AtomicUsize::new(0),
@@ -410,6 +423,56 @@ impl ThreadControl {
             stop: AtomicBool::new(false),
             error: Mutex::new(None),
         })
+    }
+
+    /// M1-1: bind the one `Run` this control owns, **by value**, once.
+    ///
+    /// Returns the bound run (the first one on a refused second call). A second
+    /// call is a bug: `debug_assert!` plus refusal, so the caller cannot pass a
+    /// `Run` whose clones are still open to a second control (the M1 reuse
+    /// hole). Production mints one `view::new_run()` per save and attaches it
+    /// before the reader spawns.
+    pub fn attach_run(&self, run: crate::view::Run) -> std::sync::Arc<crate::view::Run> {
+        let run = std::sync::Arc::new(run);
+        match self.run.set(std::sync::Arc::clone(&run)) {
+            Ok(()) => run,
+            Err(_) => {
+                debug_assert!(
+                    false,
+                    "ThreadControl::attach_run called twice; the run is bound by value"
+                );
+                self.run.get().cloned().expect("a run is bound")
+            }
+        }
+    }
+
+    /// The run bound by [`ThreadControl::attach_run`], if any.
+    pub fn run(&self) -> Option<&crate::view::Run> {
+        self.run.get().map(|run| run.as_ref())
+    }
+
+    /// The run id the epoch-bump predicate scopes per (owner, run). Normally
+    /// the bound run's id; tests may override it (the M1-4 RED-D scaffold).
+    pub(crate) fn guard_run_id(&self) -> Option<crate::view::RunId> {
+        #[cfg(all(test, feature = "snapshot-thread"))]
+        if let Some(id) = *self
+            .guard_run_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return Some(id);
+        }
+        self.run().map(crate::view::Run::id)
+    }
+
+    /// Test scaffold (M1-4/RED-D): make the bump predicate count `id` instead
+    /// of the bound run's id, simulating the pre-M1-1 reused-`Run` shape.
+    #[cfg(all(test, feature = "snapshot-thread"))]
+    pub(crate) fn force_guard_run_id(&self, id: crate::view::RunId) {
+        *self
+            .guard_run_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(id);
     }
 
     /// Wakes every waiter without losing the wakeup. Waiters test their condition while
@@ -572,7 +635,16 @@ impl ThreadControl {
 
     /// Used before a destructive table operation. The reader acknowledges only after
     /// leaving its current bucket, so the executor can then free the table safely.
+    ///
+    /// M1(b): if the reader was never spawned, no thread will ever set
+    /// `scan_done`; behave like [`ThreadControl::abort_without_reader`] instead
+    /// of waiting forever. A pre-spawn refusal or panic therefore cannot hang
+    /// `Db::drop`.
     pub fn abort_and_wait(&self) {
+        if !self.spawned() {
+            self.abort_without_reader();
+            return;
+        }
         self.request_abort();
         let _waiting = Waiting::new(self);
         let mut queue = self.retired.lock().unwrap_or_else(|e| e.into_inner());

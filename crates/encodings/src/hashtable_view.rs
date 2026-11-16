@@ -1317,6 +1317,27 @@ pub fn clone_owner(ht: *const Hashtable) -> Option<Owner> {
         .unwrap_or(None)
 }
 
+/// Open clones of `owner` belonging to `run` on this thread. Safe and
+/// teardown-safe.
+///
+/// M1-2: this is the per-(owner, run) arm of the release bump guard. The guard
+/// asks whether this owner has an open clone that is **not** this control's
+/// run; `open_count_for(owner) != open_count_for_run(owner, run_id)` is exactly
+/// that. Always compiled and `#[doc(hidden)]`, like [`open_count_for`], so a
+/// downstream caller cannot grow a dependency on it.
+#[doc(hidden)]
+pub fn open_count_for_run(owner: Owner, run: RunId) -> usize {
+    VIEWS
+        .try_with(|r| {
+            r.borrow()
+                .by_table
+                .values()
+                .filter(|st| st.owner == owner && st.run == run)
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 /// Open clones of `run` on this thread. Safe and teardown-safe.
 pub fn run_open(run: RunId) -> usize {
     VIEWS

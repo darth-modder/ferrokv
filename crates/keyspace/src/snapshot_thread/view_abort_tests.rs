@@ -170,6 +170,10 @@ fn miri_abort_and_wait_frees_the_views_of_an_exited_reader() {
     let open = f.open_counter();
     f.touch_a();
     assert_eq!(f.control.retired.lock().unwrap().views.len(), 1);
+    // M1(b): `abort_and_wait` short-circuits the never-spawned case. This test
+    // models a reader that *was* spawned and then left without draining, so
+    // mark the control spawned to exercise the open_views loop.
+    f.control.spawned.store(true, Ordering::Release);
     // The reader left without draining or closing the queue.
     f.control.scan_done.store(true, Ordering::Release);
     f.control.reader_exited.store(true, Ordering::Release);

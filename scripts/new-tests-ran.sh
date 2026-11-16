@@ -371,6 +371,11 @@ tests=(
   miri_two_thread_rclone_orphan_del_under_claim
   orphan_refused_at_run_start
   orphan_refused_at_plain_start
+  # ADR-0010 (c) 3-iii: M1 reused-Run blocker
+  reused_run_refused_at_run_start
+  thread_cross_owner_run_clone_does_not_refuse
+  thread_prespawn_refusal_drop_does_not_hang
+  miri_two_thread_rclone_reused_run_hset_under_claim
 )
 rc=0
 : > "$out"
