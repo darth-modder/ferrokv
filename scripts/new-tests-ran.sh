@@ -392,6 +392,10 @@ tests=(
   miri_two_thread_rclone_wait_claim_pumps
   miri_two_thread_rclone_flush_with_reader_parked
   thread_drop_scratch_snapshot_keeps_other_store_clone
+  # ADR-0010 (c) 3-iii fix2: H1 closure (P2 A4 refusal, P1a/P1b belt, L5)
+  reused_control_refused_before_bump
+  same_run_cross_db_move_refused_at_bump
+  thread_no_bound_run_refused_without_panic
 )
 rc=0
 : > "$out"

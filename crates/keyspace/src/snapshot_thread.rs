@@ -229,7 +229,10 @@ pub struct ThreadControl {
     /// it once; a second call is a bug (debug assert plus refusal). The thread
     /// build reads it here, so a caller cannot re-pass a `Run` whose clones are
     /// still open (the M1 reuse hole).
-    run: std::sync::OnceLock<std::sync::Arc<crate::view::Run>>,
+    ///
+    /// P4: the run is stored by value (not `Arc<Run>`) and no accessor returns
+    /// an owned `Run`/`Arc<Run>`, so `Arc::try_unwrap` cannot recover it.
+    run: std::sync::OnceLock<crate::view::Run>,
     /// Test scaffold (M1-4/RED-D): overrides the run id the epoch-bump
     /// predicate counts, so a test can simulate the pre-M1-1 reused-`Run`
     /// shape and reach the `attach_large` belt. Never set in production.
@@ -320,8 +323,9 @@ pub struct ThreadControl {
     /// Test hook (T4): real 1 ms parks in `wait_below_limit`.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) limit_wait_parks: AtomicUsize,
-    /// Test hook (T4): executor-role over-cap gate wait calls in
-    /// `record_entry` (the C5 executor over-cap site).
+    /// Test hook (T4): executor-role gate wait calls in `record_entry` (the C5
+    /// executor over-cap site). Counts **calls** into the gate wait, not actual
+    /// parks (L6: the name is historical; do not read it as a park count).
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) exec_gate_parks: AtomicUsize,
     /// Test hook (T4/RED): the site whose wait hit the test deadline, set only
@@ -333,6 +337,11 @@ pub struct ThreadControl {
     /// either `abort_and_wait` wait loop. Must be 0 after `abort_all` first.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) abort_wait_saw_open: AtomicUsize,
+    /// Test hook (L2/T5): the highest `view::run_open(run.id())` seen at the
+    /// entry of either `abort_and_wait` wait loop when a run is bound. Must be
+    /// 0 for `abort_thread_snapshot_only` (abort the run before the wait).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) abort_wait_saw_own_open: AtomicUsize,
     /// Test hook: set while the KSS `emit_view` branch encodes outside the sink lock, so
     /// a test can observe the encode window (and that it holds no sink mutex).
     #[cfg(test)]
@@ -455,6 +464,8 @@ impl ThreadControl {
             deadline_hit: Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             abort_wait_saw_open: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            abort_wait_saw_own_open: AtomicUsize::new(0),
             #[cfg(test)]
             max_sync_ns: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -472,28 +483,43 @@ impl ThreadControl {
 
     /// M1-1: bind the one `Run` this control owns, **by value**, once.
     ///
-    /// Returns the bound run (the first one on a refused second call). A second
-    /// call is a bug: `debug_assert!` plus refusal, so the caller cannot pass a
-    /// `Run` whose clones are still open to a second control (the M1 reuse
-    /// hole). Production mints one `view::new_run()` per save and attaches it
-    /// before the reader spawns.
-    pub fn attach_run(&self, run: crate::view::Run) -> std::sync::Arc<crate::view::Run> {
-        let run = std::sync::Arc::new(run);
-        match self.run.set(std::sync::Arc::clone(&run)) {
-            Ok(()) => run,
+    /// Returns a borrow of the bound run (the first one on a refused second
+    /// call). A second call is a bug: `debug_assert!` plus refusal, so the
+    /// caller cannot pass a `Run` whose clones are still open to a second
+    /// control (the M1 reuse hole). Production mints one `view::new_run()` per
+    /// save and attaches it before the reader spawns.
+    ///
+    /// P4: the run is held by value and only borrowed back. No accessor yields
+    /// an owned `Run` or `Arc<Run>`, so the M1 binding cannot be bypassed with
+    /// `Arc::try_unwrap` and re-bound to a fresh control:
+    ///
+    /// ```compile_fail
+    /// use std::sync::Arc;
+    /// use keyspace::snapshot_thread::ThreadControl;
+    /// use keyspace::Run;
+    ///
+    /// // P4 RED: `attach_run` returns `&Run`, never an owned `Run`/`Arc<Run>`,
+    /// // so a bound run cannot be recovered by value and re-bound.
+    /// fn p4(control: &ThreadControl, run: Run) {
+    ///     let _ = Arc::try_unwrap(control.attach_run(run));
+    /// }
+    /// ```
+    pub fn attach_run(&self, run: crate::view::Run) -> &crate::view::Run {
+        match self.run.set(run) {
+            Ok(()) => self.run.get().expect("a run is bound"),
             Err(_) => {
                 debug_assert!(
                     false,
                     "ThreadControl::attach_run called twice; the run is bound by value"
                 );
-                self.run.get().cloned().expect("a run is bound")
+                self.run.get().expect("a run is bound")
             }
         }
     }
 
     /// The run bound by [`ThreadControl::attach_run`], if any.
     pub fn run(&self) -> Option<&crate::view::Run> {
-        self.run.get().map(|run| run.as_ref())
+        self.run.get()
     }
 
     /// The run id the epoch-bump predicate scopes per (owner, run). Normally
@@ -651,7 +677,7 @@ impl ThreadControl {
         self.limit_wait_parks.load(Ordering::Acquire)
     }
 
-    /// Test hook (T4): executor over-cap gate wait calls.
+    /// Test hook (T4/L6): executor-role gate wait **calls** (not parks).
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn exec_gate_parks(&self) -> usize {
@@ -671,6 +697,15 @@ impl ThreadControl {
     #[doc(hidden)]
     pub fn abort_wait_saw_open(&self) -> usize {
         self.abort_wait_saw_open.load(Ordering::Acquire)
+    }
+
+    /// Test hook (L2/T5): highest `run_open(run.id())` seen at an
+    /// `abort_and_wait` loop entry when a run is bound. `abort_thread_snapshot_only`
+    /// aborts the run before the wait, so this is 0.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn abort_wait_saw_own_open(&self) -> usize {
+        self.abort_wait_saw_own_open.load(Ordering::Acquire)
     }
 
     /// Record the first wait site whose test deadline fired.
@@ -780,10 +815,17 @@ impl ThreadControl {
     /// `Db::drop`, and [`spawn`] closes the control the same way when
     /// `thread::Builder::spawn` fails after `spawned` was set.
     ///
-    /// A2/T5: this function **never pumps**. The caller (`Db::abort_thread_snapshot`)
-    /// aborts every clone first, so both wait loops below are entered with
-    /// `open_count() == 0` (the test hook pins it). A pump here would be the C5
-    /// triangle with the reader already aborting.
+    /// A2/T5: this function **never pumps**. Both wait loops below are entered
+    /// with no clone of the caller's run open:
+    /// - `Db::abort_thread_snapshot` calls `view::abort_all()` first, so
+    ///   `open_count() == 0` for everybody;
+    /// - `Db::abort_thread_snapshot_only` (`Db::drop`) calls
+    ///   `view::abort_run(this control's run)` first, so
+    ///   `run_open(run) == 0` for this run (another store's clones on this
+    ///   thread are not this wait's concern, Q6/M7).
+    ///
+    /// Both are pinned by `abort_wait_saw_open` / `abort_wait_saw_own_open`. A
+    /// pump here would be the C5 triangle with the reader already aborting.
     pub fn abort_and_wait(&self) {
         if !self.spawned() {
             self.abort_without_reader();
@@ -795,6 +837,11 @@ impl ThreadControl {
         #[cfg(any(test, feature = "test-hooks"))]
         self.abort_wait_saw_open
             .fetch_max(crate::view::open_count(), Ordering::AcqRel);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(run) = self.run() {
+            self.abort_wait_saw_own_open
+                .fetch_max(crate::view::run_open(run.id()), Ordering::AcqRel);
+        }
         while !self.is_scan_done() {
             queue = self.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
@@ -813,6 +860,11 @@ impl ThreadControl {
         #[cfg(any(test, feature = "test-hooks"))]
         self.abort_wait_saw_open
             .fetch_max(crate::view::open_count(), Ordering::AcqRel);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(run) = self.run() {
+            self.abort_wait_saw_own_open
+                .fetch_max(crate::view::run_open(run.id()), Ordering::AcqRel);
+        }
         while self.open_views.load(Ordering::Acquire) != 0 {
             if self.reader_exited.load(Ordering::Acquire) {
                 let views = std::mem::take(&mut queue.views);
@@ -1880,9 +1932,14 @@ pub fn spawn(
         control.spawned.store(true, Ordering::Release);
     }
     // M6: `spawned` is already true, so a failure here must not leave
-    // `abort_and_wait` waiting for a reader that never started. Close the
-    // control exactly as a pre-spawn refusal would.
+    // `abort_and_wait` waiting for a reader that never started. L1: close the
+    // attached clones of this control's run first, so a failed spawn leaves
+    // `open_count_for(owner) == 0` and nothing marked. Then close the control
+    // exactly as a pre-spawn refusal would.
     if take_fail_next_spawn() {
+        if let Some(run) = control.run() {
+            crate::view::abort_run(run.id());
+        }
         control.abort_without_reader();
         return Err(io::Error::other("injected snapshot thread spawn failure"));
     }
@@ -1973,11 +2030,15 @@ pub fn spawn(
             }
             reader_control.finish_sink();
         });
-    // M6: `Builder::spawn` failed after `spawned = true`. Close the control so
-    // `abort_and_wait` never waits for a reader that never started.
+    // M6: `Builder::spawn` failed after `spawned = true`. L1: abort this
+    // control's run's clones first, then close the control so `abort_and_wait`
+    // never waits for a reader that never started.
     let thread = match spawned {
         Ok(thread) => thread,
         Err(error) => {
+            if let Some(run) = control.run() {
+                crate::view::abort_run(run.id());
+            }
             control.abort_without_reader();
             return Err(error);
         }

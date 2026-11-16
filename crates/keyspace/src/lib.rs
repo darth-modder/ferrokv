@@ -847,10 +847,12 @@ impl Db {
         matches!(ty, ObjType::Hash | ObjType::Set) && enc == Encoding::Hashtable
     }
 
-    /// ADR-0010 (c) §2.2 crossing-only index note. Insert only when a
-    /// collection table crosses 64 KiB upward; remove only when it crosses
-    /// 32 KiB downward or leaves the hashtable encoding. A write to a small
-    /// collection therefore never hashes its key (G13 insurance).
+    /// ADR-0010 (c) §2.2 crossing-only index note. Insert when a collection
+    /// table crosses 64 KiB upward; remove when it crosses 32 KiB downward or
+    /// leaves the hashtable encoding — **except** a marked (attached) collection
+    /// table, which always stays indexed so the M1 belt sees it at any size. A
+    /// write to a small, unmarked collection therefore never hashes its key
+    /// (G13 insurance), and the marker read happens only on the remove branch.
     fn note_large(&mut self, key: &[u8], before: usize, after: usize, ty: ObjType, enc: Encoding) {
         const HIGH: usize = 64 * 1024;
         const LOW: usize = 32 * 1024;
@@ -863,11 +865,32 @@ impl Db {
             if self.large.insert(key.into()) {
                 self.large_index_charged += Self::large_key_charge(key);
             }
-        } else if !self.large.is_empty() && remove && self.large.remove(key) {
-            self.large_index_charged = self
-                .large_index_charged
-                .saturating_sub(Self::large_key_charge(key));
+        } else if !self.large.is_empty() && remove {
+            // L3/H1: a marked table must never leave the index (the belt walks
+            // the index, not every key). This is the only new marker read and
+            // it sits on the remove branch; the non-crossing path is untouched.
+            let keep_marked = collection && self.marked_collection_at(key);
+            if !keep_marked && self.large.remove(key) {
+                self.large_index_charged = self
+                    .large_index_charged
+                    .saturating_sub(Self::large_key_charge(key));
+            }
         }
+    }
+
+    /// Whether the collection table currently at `key` is marked (attached to a
+    /// clone). Only called from `note_large`'s remove branch, which established
+    /// that `key` is a hashtable hash/set.
+    fn marked_collection_at(&mut self, key: &[u8]) -> bool {
+        let Some(entry) = self.keys.get(key) else {
+            return false;
+        };
+        if entry.is_string() {
+            return false;
+        }
+        let ht = entry.value_ptr().as_ptr() as *const encodings::hashtable::Hashtable;
+        // SAFETY: the caller established this is a hashtable hash/set.
+        unsafe { view::hashtable_is_marked(ht) }
     }
 
     /// Charged bytes for one `large` index entry (2b Opus L7).
@@ -1265,36 +1288,69 @@ impl Db {
         if !control.supports_clones() {
             return self.start_thread_snapshot_inner(control);
         }
+        // L5: no bound run is a release refusal, not a panic. `debug_assert!`
+        // catches it in debug; release logs once, aborts the control and starts
+        // an unattached snapshot (nothing attaches, `open_count() == 0`).
+        let Some(run_id) = control.guard_run_id() else {
+            debug_assert!(
+                false,
+                "start_thread_snapshot_run: bind the Run with control.attach_run first"
+            );
+            if !NO_RUN_REFUSAL_LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "thread snapshot: start_thread_snapshot_run called with no bound Run; \
+                     refusing the in-flight save (L5)"
+                );
+            }
+            control.request_abort();
+            return self.start_thread_snapshot_inner(control);
+        };
         // H1/M1 invariant guard, before the epoch bump (the only
         // visited→unvisited transition). A same-run second Db is legitimate:
         // its owner's clones are exactly this run's. M1-2 scopes the count per
         // (owner, run), so another owner's clone of the same run id does not
         // misfire.
-        let run_id = control
-            .guard_run_id()
-            .expect("start_thread_snapshot_run: bind the Run with control.attach_run first");
         if view::open_count_for(self.owner) != view::open_count_for_run(self.owner, run_id) {
             refuse_orphan_at_start(&control);
             control.request_abort();
             return self.start_thread_snapshot_inner(control);
         }
-        let view = self.start_thread_snapshot_inner(Arc::clone(&control));
-        self.install_attach_bio_hooks();
-        // A4: spawn and attach share the attach gate (and the sink lock is held
-        // for the sink call), so a reader cannot appear between this check and
-        // `record_clones`. Refuse before marking anything.
+        // A4 critical section, opened BEFORE the bump: gate → sink, the same
+        // order `spawn` uses. It is held from this pre-bump check through
+        // `record_clones`, so a reader cannot appear between the check and the
+        // attach. `start_thread_snapshot_inner` takes no control lock.
         let _gate = control.lock_attach_gate();
         let mut sink = control.lock_sink();
+        let run = control
+            .run()
+            .expect("guard_run_id saw a bound run; it cannot vanish");
         if control.spawned() || control.is_aborted() || sink.failed() {
             drop(sink);
+            // P2: the refusal is owner/run-scoped, not `abort_all`. Abort this
+            // control's run before the bump so the table is not left marked
+            // below the new epoch. The following `inner` (no attach) returns
+            // the refusal shape.
+            view::abort_run(run.id());
+            if !A4_PREBUMP_REFUSAL_LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "thread snapshot: start_thread_snapshot_run refused before the epoch bump \
+                     (the reader already spawned, the run is aborted, or the sink failed); \
+                     aborting the in-flight save (A4/P2)"
+                );
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            control.note_orphan_refusal();
             control.request_abort();
-            return view;
+            return self.start_thread_snapshot_inner(Arc::clone(&control));
         }
+        // Not refused: bump, install hooks, run the belt, attach and record the
+        // clones, all under the one A4 gate.
+        let view = self.start_thread_snapshot_inner(Arc::clone(&control));
+        self.install_attach_bio_hooks();
         #[cfg(any(test, feature = "test-hooks"))]
         if self.keys.len() <= 4096 {
             self.debug_check_large_index();
         }
-        let run = control.run().expect("run bound by attach_run");
         // M1-3 belt: refuse a marked, unvisited table before attaching anything.
         if self.attach_large_belt(view.epoch, &control) {
             return view;
@@ -1401,15 +1457,14 @@ impl Db {
     #[cfg(feature = "snapshot-thread")]
     fn abort_thread_snapshot_only(&mut self) {
         if let Some(snapshot) = &self.thread_snapshot {
-            snapshot.control.abort_and_wait();
-            // M7: the wait ends when the reader and its list views are gone, but
-            // this control's hashtable clones can still be open (a Db dropped
-            // mid-save). Abort ONLY this control's run: a Db drop must not touch
-            // another store's clones (Q6), and it must not leave its own run's
-            // clones in the TLS registry until teardown.
+            // L2/M7: abort ONLY this control's run **before** the wait (A2), so
+            // `abort_and_wait` is never entered with a clone of its own run
+            // open. A Db drop must not touch another store's clones (Q6), so
+            // this is owner/run-scoped, not `abort_all`.
             if let Some(run) = snapshot.control.run() {
                 view::abort_run(run.id());
             }
+            snapshot.control.abort_and_wait();
             self.end_thread_snapshot();
         }
     }
@@ -2289,10 +2344,12 @@ impl Db {
         // store B holds a live write handle on it (P1). Kill the in-flight save
         // instead (the same response as `flush`/`swap_dbs`). Same-store moves
         // are unchanged: the clone travels with the table.
+        let mut marked_collection = false;
         if Self::is_large_collection(ty, enc) {
             let ht = value.as_ptr() as *const encodings::hashtable::Hashtable;
             // SAFETY: a Hash/Set hashtable value is its live table.
             if unsafe { view::hashtable_is_marked(ht) } {
+                marked_collection = true;
                 match view::clone_owner(ht) {
                     Some(owner) if owner == self.owner => {}
                     Some(_) => abort_cross_store_move(),
@@ -2331,6 +2388,13 @@ impl Db {
         // ADR-0010 (c) §2.2: a freshly installed collection table above
         // 64 KiB enters the large index (a MOVEd-in table included).
         self.note_large(key, 0, installed_bytes, ty, enc);
+        // L3/H1: a **marked** collection install is indexed at any size, so the
+        // index holds every marked collection table of the Db (the M1 belt walks
+        // it). This reuses the marker read already done for the cross-store
+        // check: no extra marker load. The default build keeps the entry inert.
+        if marked_collection && self.large.insert(key.into()) {
+            self.large_index_charged += Self::large_key_charge(key);
+        }
         // port of valkey-9.1.2 db.c:dbSetValue (db.c:376-383) and
         // dbAddRDBLoad (db.c:290): the installed object decides the tracking.
         self.update_volatile_tracking(key, hash::object_has_volatile(ty, enc, value));
@@ -2798,11 +2862,14 @@ impl Db {
     }
 
     /// M1-3 belt (thread build): before `attach_large`'s already-marked skip,
-    /// refuse a marked entry whose `version < epoch`. Such a table is an orphan
-    /// from an earlier run (the M1-1 binding makes the reused-`Run` state
-    /// unreachable from production; only the test scaffold can produce it).
-    /// Aborts every clone, logs once, counts `orphan_refusals`, aborts the
-    /// control and returns `true` (the caller returns the A4 refusal shape).
+    /// refuse a marked entry whose `version < epoch`. Such a table was marked at
+    /// the bump but never visited by this run: a clone of this run MOVEd into
+    /// this Db before its bump, or a clone of an earlier run. The index holds
+    /// every marked collection table of the Db at any size (`set_object` indexes
+    /// a marked install, `note_large` never drops a marked table), so there is
+    /// no size filter here. Aborts every clone, logs once, counts
+    /// `orphan_refusals`, aborts the control and returns `true` (the caller
+    /// returns the A4 refusal shape).
     #[cfg(feature = "snapshot-thread")]
     fn attach_large_belt(
         &mut self,
@@ -2818,12 +2885,14 @@ impl Db {
                 continue;
             }
             let (ty, enc) = (entry.obj_type(), entry.encoding());
-            if !Self::is_large_collection(ty, enc) || entry.allocation_bytes() <= 64 * 1024 {
+            if !Self::is_large_collection(ty, enc) {
                 continue;
             }
             // SAFETY: a non-string entry's value is its live table.
             let ht = entry.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable;
-            // SAFETY: `ht` is a live table.
+            // SAFETY: `ht` is a live table. The predicate is exactly "marked at
+            // the bump time": marked AND version < epoch. There is no "other
+            // run" clause (every marked table in this Db belongs to this run).
             if !unsafe { view::hashtable_is_marked(ht) } || entry.version() >= epoch {
                 continue;
             }
@@ -2832,8 +2901,9 @@ impl Db {
             if !ORPHAN_REFUSAL_LOGGED.swap(true, Ordering::Relaxed) {
                 eprintln!(
                     "thread snapshot: attach found a marked table below the new \
-                     epoch (a clone from an earlier run); aborting the in-flight \
-                     save (M1 belt)"
+                     epoch (a clone of this run MOVEd into this Db before its bump, \
+                     or a clone of an earlier run); aborting the in-flight save \
+                     (M1 belt)"
                 );
             }
             view::abort_all();
@@ -3687,6 +3757,17 @@ impl Drop for ObjWrite<'_> {
 /// the bump. Logs once per process; tests read the per-control counter.
 #[cfg(feature = "snapshot-thread")]
 static ORPHAN_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// L5: `start_thread_snapshot_run` reached with no bound `Run` (release refusal,
+/// debug assert). Logs once per process; tests read `is_aborted`.
+#[cfg(feature = "snapshot-thread")]
+static NO_RUN_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// P2/A4: `start_thread_snapshot_run` refused inside the A4 critical section
+/// because the reader already spawned, the run was aborted, or the sink failed.
+/// Logs once per process; tests read `orphan_refusals` and `is_aborted`.
+#[cfg(feature = "snapshot-thread")]
+static A4_PREBUMP_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// H1 backstop: a marked table the current run never visited reached
 /// `remove_entry`. Logs once per process; tests read the per-control counter.

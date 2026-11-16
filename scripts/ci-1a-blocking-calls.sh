@@ -17,7 +17,8 @@
 # stale entry, or a bad tag fails CI. The 2b-era `step3-pump` tag was retired
 # in 3-iii: the thread-build waits now either pump (`executor-pumps`,
 # `wait_claim` / `wait_below_limit` / the executor over-cap loops) or are
-# reader-only (`not-executor`), and `abort_and_wait` runs after `open_count()==0`.
+# reader-only (`not-executor`), and `abort_and_wait` runs after the caller
+# aborts its own clones first.
 #
 # Tags: `executor-pumps` is a §2.5(b) executor wait site that pumps open
 # clones; `executor-fsync` is a finite synchronous executor fsync that never
@@ -25,10 +26,11 @@
 # writer/bio/main/test threads, bounded spins and scoped locks/channels/iterator
 # drains; `after-open()==0` covers post-run/shutdown joins, the AOF shutdown
 # sync (now after the snapshot abort, M2), and the public `abort_and_wait`
-# caller; `abort-no-pump` covers an abort wait that must never pump and whose
-# liveness does not require zero open clones (the `Db::drop` ->
-# `abort_thread_snapshot_only` caller may have clones open; the writer
-# re-checks `aborted` every 10 ms).
+# caller; `abort-no-pump` covers an abort wait that must never pump and is never
+# entered with a clone of its own run open: the public `abort_thread_snapshot`
+# runs `abort_all` first, and `Db::drop` -> `abort_thread_snapshot_only` runs
+# `abort_run(this control's run)` first (`run_open(run)==0`; the writer
+# re-checks `aborted` every 10 ms and the reader exits on abort).
 #
 # With REGEN=1, rebuilds the inventory, preserving tags+reasons for surviving
 # keys and marking new keys UNTAGGED (triage them; UNTAGGED fails the check).
