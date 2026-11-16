@@ -406,15 +406,16 @@ step_37_miri_keyspace_rclone() {
   # run as sequential windows (SB 0..32 then 32..64; TB 0..8 then 8..16) so each
   # window has its own MIRI_TIMEOUT and resume marker. The earlier halving was
   # not ratified: the 1 h laptop timeout was box thrashing (concurrent
-  # interpreters), not Miri CPU. Measured laptop total for the four debug
-  # windows: 107 min.
+  # interpreters), not Miri CPU. Measured laptop total: 152 min for the four
+  # debug windows, 158 min for all six. (The PC CI wraps check.sh in
+  # `timeout 43200`; raised from 30000 in the PC tooling, not in-repo.)
   #
   # The two `--release` windows (M2) are the only ones that exercise the
   # marked-unvisited backstop under a live reader claim: the debug profile's G11
   # guard panics the reader before the DEL, so the release-only backstop path is
   # not reached there. They run `_under_claim`, which selects
-  # `miri_two_thread_rclone_orphan_del_under_claim` and the M1-5 P2d test
-  # `miri_two_thread_rclone_reused_run_hset_under_claim`.
+  # `miri_two_thread_rclone_orphan_del_under_claim` and the M3(b) live-claim
+  # residual `miri_two_thread_rclone_bypassed_belt_hset_under_claim`.
   local window flags seeds filter release
   for window in sb-0-32 sb-32-64 tb-0-8 tb-8-16 sb-release-0-8 tb-release-0-4; do
     if resume_enabled && substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "seeds-$window"; then

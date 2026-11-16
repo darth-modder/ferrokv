@@ -13,18 +13,22 @@
 # `uniq -c`, like the free-sites/ptr-casts greps, so a second identical line in
 # the same function is its own key instead of inheriting the first line's tag)
 # and must carry exactly one tag: `executor-pumps`, `executor-fsync`,
-# `not-executor` or `after-open()==0`. An untagged hit, a stale entry, or a
-# bad tag fails CI. The 2b-era `step3-pump` tag was retired in 3-iii: the
-# thread-build waits now either pump (`executor-pumps`, `wait_claim` /
-# `wait_below_limit` / the executor over-cap loops) or are reader-only
-# (`not-executor`), and `abort_and_wait` runs after `open_count()==0`.
+# `not-executor`, `after-open()==0` or `abort-no-pump`. An untagged hit, a
+# stale entry, or a bad tag fails CI. The 2b-era `step3-pump` tag was retired
+# in 3-iii: the thread-build waits now either pump (`executor-pumps`,
+# `wait_claim` / `wait_below_limit` / the executor over-cap loops) or are
+# reader-only (`not-executor`), and `abort_and_wait` runs after `open_count()==0`.
 #
 # Tags: `executor-pumps` is a §2.5(b) executor wait site that pumps open
 # clones; `executor-fsync` is a finite synchronous executor fsync that never
 # waits on a clone (so it needs no pump); `not-executor` covers the reader/
 # writer/bio/main/test threads, bounded spins and scoped locks/channels/iterator
 # drains; `after-open()==0` covers post-run/shutdown joins, the AOF shutdown
-# sync (now after the snapshot abort, M2), and `abort_and_wait`.
+# sync (now after the snapshot abort, M2), and the public `abort_and_wait`
+# caller; `abort-no-pump` covers an abort wait that must never pump and whose
+# liveness does not require zero open clones (the `Db::drop` ->
+# `abort_thread_snapshot_only` caller may have clones open; the writer
+# re-checks `aborted` every 10 ms).
 #
 # With REGEN=1, rebuilds the inventory, preserving tags+reasons for surviving
 # keys and marking new keys UNTAGGED (triage them; UNTAGGED fails the check).
@@ -96,7 +100,7 @@ if stale=$(comm -13 <(printf '%s\n' "$curkeys") <(printf '%s\n' "$invkeys")); [ 
     printf '%s\n' "$stale"
     fail=1
 fi
-if bad=$(tail -n +2 "$inv" | awk -F'\t' '$1 !~ /^(executor-pumps|executor-fsync|not-executor|after-open\(\)==0)$/'); [ -n "$bad" ]; then
+if bad=$(tail -n +2 "$inv" | awk -F'\t' '$1 !~ /^(executor-pumps|executor-fsync|not-executor|after-open\(\)==0|abort-no-pump)$/'); [ -n "$bad" ]; then
     echo "ci-1a-blocking-calls: bad or UNTAGGED tags:"
     printf '%s\n' "$bad"
     fail=1
