@@ -410,7 +410,12 @@ step_37_miri_keyspace_rclone() {
   # debug windows, 158 min for all six. On the fix1 head (with the new M3(b)
   # live-claim test) the same windows measure 189 min and 199 min. (The PC CI
   # wraps check.sh in `timeout 43200`; raised from 30000 in the PC tooling, not
-  # in-repo, and sets MIRI_TIMEOUT=14400.)
+  # in-repo.)
+  #
+  # L4: step 37's windows use their own MIRI_TIMEOUT_RCLONE (default 14400), not
+  # the repo-wide MIRI_TIMEOUT (default 3600). The SB debug windows alone take
+  # ~70 min each, so a stock local `check.sh` would otherwise fail step 37. The
+  # PC CI may still set MIRI_TIMEOUT/MIRI_TIMEOUT_RCLONE explicitly.
   #
   # The two `--release` windows (M2) are the only ones that exercise the
   # marked-unvisited backstop under a live reader claim: the debug profile's G11
@@ -419,6 +424,7 @@ step_37_miri_keyspace_rclone() {
   # `miri_two_thread_rclone_orphan_del_under_claim` and the M3(b) live-claim
   # residual `miri_two_thread_rclone_bypassed_belt_hset_under_claim`.
   local window flags seeds filter release
+  local rclone_timeout="${MIRI_TIMEOUT_RCLONE:-14400}"
   for window in sb-0-32 sb-32-64 tb-0-8 tb-8-16 sb-release-0-8 tb-release-0-4; do
     if resume_enabled && substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "seeds-$window"; then
       echo "seeds $window: skip (done)"
@@ -461,7 +467,7 @@ step_37_miri_keyspace_rclone() {
       *) echo "unknown rclone window: $window" >&2; return 1 ;;
     esac
     MIRIFLAGS="$flags $seeds" \
-      timeout "$MIRI_TIMEOUT" cargo +nightly miri test $release -p keyspace --features snapshot-thread --lib -- $filter
+      timeout "$rclone_timeout" cargo +nightly miri test $release -p keyspace --features snapshot-thread --lib -- $filter
     mark_substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "seeds-$window"
   done
 }
