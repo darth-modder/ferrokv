@@ -407,8 +407,10 @@ step_37_miri_keyspace_rclone() {
   # window has its own MIRI_TIMEOUT and resume marker. The earlier halving was
   # not ratified: the 1 h laptop timeout was box thrashing (concurrent
   # interpreters), not Miri CPU. Measured laptop total: 152 min for the four
-  # debug windows, 158 min for all six. (The PC CI wraps check.sh in
-  # `timeout 43200`; raised from 30000 in the PC tooling, not in-repo.)
+  # debug windows, 158 min for all six. On the fix1 head (with the new M3(b)
+  # live-claim test) the same windows measure 189 min and 199 min. (The PC CI
+  # wraps check.sh in `timeout 43200`; raised from 30000 in the PC tooling, not
+  # in-repo, and sets MIRI_TIMEOUT=14400.)
   #
   # The two `--release` windows (M2) are the only ones that exercise the
   # marked-unvisited backstop under a live reader claim: the debug profile's G11
