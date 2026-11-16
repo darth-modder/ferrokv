@@ -235,6 +235,15 @@ pub struct ThreadControl {
     /// shape and reach the `attach_large` belt. Never set in production.
     #[cfg(all(test, feature = "snapshot-thread"))]
     guard_run_override: Mutex<Option<crate::view::RunId>>,
+    /// Test scaffold (M3(b)/P2d): suppress the debug-only G11
+    /// "attached ⇒ visited" claim assert for this control. The
+    /// `start_thread_snapshot_run_bypassing_belt` scaffold deliberately leaves a
+    /// marked-but-unvisited table for the reader to claim (G11's exact
+    /// forbidden state), which production refuses; suppressing it here lets the
+    /// residual live-claim path run under debug (release has no assert). Never
+    /// set in production.
+    #[cfg(all(test, feature = "snapshot-thread"))]
+    g11_bypass: AtomicBool,
     sink: Mutex<Box<dyn SnapshotSink + Send>>,
     /// Over-cap wait/abort handle cloned from the sink at construction, so the reader can
     /// park on `Shared::wake` and `request_abort` can wake it without taking the sink mutex.
@@ -385,6 +394,8 @@ impl ThreadControl {
             run: std::sync::OnceLock::new(),
             #[cfg(all(test, feature = "snapshot-thread"))]
             guard_run_override: Mutex::new(None),
+            #[cfg(all(test, feature = "snapshot-thread"))]
+            g11_bypass: AtomicBool::new(false),
             retired: Mutex::new(RetireQueue::default()),
             wake: Condvar::new(),
             waiters: AtomicUsize::new(0),
@@ -507,6 +518,27 @@ impl ThreadControl {
             .guard_run_override
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(id);
+    }
+
+    /// Test scaffold (M3(b)/P2d): suppress the G11 claim assert for this control.
+    /// See `Db::start_thread_snapshot_run_bypassing_belt`; never production.
+    #[cfg(all(test, feature = "snapshot-thread"))]
+    pub(crate) fn set_g11_bypass_for_test(&self) {
+        self.g11_bypass.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the G11 claim assert is suppressed for this control. Always
+    /// false outside the P2d test scaffold.
+    #[inline]
+    fn g11_bypassed(&self) -> bool {
+        #[cfg(all(test, feature = "snapshot-thread"))]
+        {
+            self.g11_bypass.load(Ordering::Relaxed)
+        }
+        #[cfg(not(all(test, feature = "snapshot-thread")))]
+        {
+            false
+        }
     }
 
     /// Wakes every waiter without losing the wakeup. Waiters test their condition while
@@ -742,10 +774,11 @@ impl ThreadControl {
     /// Used before a destructive table operation. The reader acknowledges only after
     /// leaving its current bucket, so the executor can then free the table safely.
     ///
-    /// M1(b): if the reader was never spawned, no thread will ever set
+    /// M1(b)/M6: if the reader was never spawned, no thread will ever set
     /// `scan_done`; behave like [`ThreadControl::abort_without_reader`] instead
     /// of waiting forever. A pre-spawn refusal or panic therefore cannot hang
-    /// `Db::drop`.
+    /// `Db::drop`, and [`spawn`] closes the control the same way when
+    /// `thread::Builder::spawn` fails after `spawned` was set.
     ///
     /// A2/T5: this function **never pumps**. The caller (`Db::abort_thread_snapshot`)
     /// aborts every clone first, so both wait loops below are entered with
@@ -1167,9 +1200,11 @@ impl ThreadControl {
                 Claim::Won => {
                     // G11 native guard (T1): attach marks `version := epoch`
                     // before spawn, so no reader or executor may win a claim on
-                    // a marked table. The marker read is atomic (acquire).
+                    // a marked table. The marker read is atomic (acquire). The
+                    // P2d test scaffold deliberately reaches the residual and
+                    // suppresses this assert for its control only.
                     debug_assert!(
-                        !crate::Db::entry_is_marked(entry),
+                        self.g11_bypassed() || !crate::Db::entry_is_marked(entry),
                         "{role:?} won the claim on an attached table"
                     );
                     break;
@@ -1807,6 +1842,31 @@ impl Drop for ThreadHandle {
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    /// M6: make the next `spawn` on this thread fail before the OS thread runs,
+    /// so a test can exercise the failed-spawn `Db::drop` path.
+    static FAIL_NEXT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook (M6): the next [`spawn`] on this thread fails like
+/// `thread::Builder::spawn` returning `Err`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn fail_next_spawn() {
+    FAIL_NEXT_SPAWN.with(|f| f.set(true));
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn take_fail_next_spawn() -> bool {
+    FAIL_NEXT_SPAWN.with(|f| f.replace(false))
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+fn take_fail_next_spawn() -> bool {
+    false
+}
+
 pub fn spawn(
     views: Vec<ThreadDbView>,
     control: Arc<ThreadControl>,
@@ -1819,8 +1879,15 @@ pub fn spawn(
         let _gate = control.lock_attach_gate();
         control.spawned.store(true, Ordering::Release);
     }
+    // M6: `spawned` is already true, so a failure here must not leave
+    // `abort_and_wait` waiting for a reader that never started. Close the
+    // control exactly as a pre-spawn refusal would.
+    if take_fail_next_spawn() {
+        control.abort_without_reader();
+        return Err(io::Error::other("injected snapshot thread spawn failure"));
+    }
     let reader_control = Arc::clone(&control);
-    let thread = thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("snapshot-traversal".into())
         .spawn(move || {
             alloc_acct::set_thread_slot(READER_SLOT);
@@ -1905,7 +1972,16 @@ pub fn spawn(
                 }
             }
             reader_control.finish_sink();
-        })?;
+        });
+    // M6: `Builder::spawn` failed after `spawned = true`. Close the control so
+    // `abort_and_wait` never waits for a reader that never started.
+    let thread = match spawned {
+        Ok(thread) => thread,
+        Err(error) => {
+            control.abort_without_reader();
+            return Err(error);
+        }
+    };
     Ok(ThreadHandle {
         control,
         thread: Some(thread),

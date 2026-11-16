@@ -1259,6 +1259,12 @@ impl Db {
         &mut self,
         control: Arc<snapshot_thread::ThreadControl>,
     ) -> snapshot_thread::ThreadDbView {
+        // L10: check clone capability BEFORE reading the bound run. A
+        // non-clone-capable sink (KSS) needs no `Run` and must behave exactly
+        // like `start_thread_snapshot`, with no panic.
+        if !control.supports_clones() {
+            return self.start_thread_snapshot_inner(control);
+        }
         // H1/M1 invariant guard, before the epoch bump (the only
         // visited→unvisited transition). A same-run second Db is legitimate:
         // its owner's clones are exactly this run's. M1-2 scopes the count per
@@ -1273,9 +1279,6 @@ impl Db {
             return self.start_thread_snapshot_inner(control);
         }
         let view = self.start_thread_snapshot_inner(Arc::clone(&control));
-        if !control.supports_clones() {
-            return view;
-        }
         self.install_attach_bio_hooks();
         // A4: spawn and attach share the attach gate (and the sink lock is held
         // for the sink call), so a reader cannot appear between this check and
@@ -1318,6 +1321,40 @@ impl Db {
         control: Arc<snapshot_thread::ThreadControl>,
     ) -> snapshot_thread::ThreadDbView {
         self.start_thread_snapshot_inner(control)
+    }
+    /// Test scaffolding (M3(b)): the real Opus P2d residual. Start a thread
+    /// snapshot and attach the large tables while bypassing **both** the M1
+    /// epoch-bump guard and the M1-3 `attach_large` belt. This is the only way
+    /// to reach a marked-but-unvisited (`version < epoch`) table under a live
+    /// reader claim; production refuses it at both entries. The control is also
+    /// marked so the debug-only G11 "attached ⇒ visited" assert does not panic
+    /// the reader that claims the residual table: G11 documents the production
+    /// invariant this scaffold deliberately violates. Never a production entry.
+    #[cfg(all(test, feature = "snapshot-thread"))]
+    fn start_thread_snapshot_run_bypassing_belt(
+        &mut self,
+        control: Arc<snapshot_thread::ThreadControl>,
+    ) -> snapshot_thread::ThreadDbView {
+        assert!(
+            control.supports_clones(),
+            "the P2d scaffold needs a clone-capable sink"
+        );
+        control.set_g11_bypass_for_test();
+        let view = self.start_thread_snapshot_inner(Arc::clone(&control));
+        self.install_attach_bio_hooks();
+        let _gate = control.lock_attach_gate();
+        let mut sink = control.lock_sink();
+        let run = control.run().expect("run bound by attach_run");
+        // Deliberately no `attach_large_belt` here.
+        let (batch, mut guard) = self.attach_large(run, view.epoch);
+        match sink.record_clones(batch) {
+            Ok(()) => guard.armed = false,
+            Err(_batch) => {
+                drop(sink);
+                control.request_abort();
+            }
+        }
+        view
     }
     #[cfg(feature = "snapshot-thread")]
     pub fn end_thread_snapshot(&mut self) {
@@ -1365,6 +1402,14 @@ impl Db {
     fn abort_thread_snapshot_only(&mut self) {
         if let Some(snapshot) = &self.thread_snapshot {
             snapshot.control.abort_and_wait();
+            // M7: the wait ends when the reader and its list views are gone, but
+            // this control's hashtable clones can still be open (a Db dropped
+            // mid-save). Abort ONLY this control's run: a Db drop must not touch
+            // another store's clones (Q6), and it must not leave its own run's
+            // clones in the TLS registry until teardown.
+            if let Some(run) = snapshot.control.run() {
+                view::abort_run(run.id());
+            }
             self.end_thread_snapshot();
         }
     }
@@ -1792,6 +1837,13 @@ impl Db {
             // L5: note the order below — `note_pending_large_retire` above has
             // already run for this `!recorded` entry, so an I13/T11 test on this
             // shape observes `pending_large_retires == 1` before the backstop.
+            //
+            // L11/A1: `forget_retired_hash_table` and `update_volatile_tracking`
+            // above run before this belt on purpose (A1 fixes that order). They
+            // touch only executor-side metadata (`HashMeta.vidx`, the volatile
+            // index), which the reader's encode never reads, so they are
+            // outside the claim protocol. The first dereference the claim
+            // actually protects (`detach_value`) is after the belt.
             self.refuse_marked_unvisited(&control, old, epoch);
             let retire_bytes = if Self::entry_is_marked(old) {
                 let (ty, enc) = (old.obj_type(), old.encoding());
