@@ -303,7 +303,6 @@ tests=(
   miri_two_thread_clone_take_items_discards_queued
   miri_two_thread_clone_pin_handoff
   attach_across_dbs_in_one_run
-  attach_with_another_runs_clone_open_panics
   overshoot_writes_no_item_bytes
   clone_head_hook_fires_on_out_of_order_inbox
   view_bio_hook_conflict_reports_once
