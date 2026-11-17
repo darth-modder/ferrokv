@@ -5296,6 +5296,12 @@ mod thread_c5_server_tests {
         let dir = fresh_dir(name);
         server.snapshot_dir = dir.clone();
         server.snapshot_test_hard_cap = Some(hard_cap);
+        // The cell measures the trigger and the clone/writer rate, matching the
+        // keyspace C5 100 MB cell (which writes without the RDB encoder's LZF).
+        // Compression is orthogonal and would dominate a 100 MiB timing.
+        server
+            .config
+            .insert(b"rdbcompression".to_vec(), b"no".to_vec());
         large_hash(server.store.db(0).expect("db0"), b"h", fields, value_len);
         server
             .store
@@ -5402,7 +5408,24 @@ mod thread_c5_server_tests {
         let end = Instant::now() + Duration::from_secs(120);
         while f.server.snapshot.is_some() {
             assert!(Instant::now() < end, "the C5 save did not finish");
+            // Mirror the keyspace C5 cell's `drive_to_completion`: pump the
+            // store directly (the I14-safe entry) between server ticks, so the
+            // < 1 s cell measures the trigger and the clone copy, not the
+            // 5 % busy-tick duty floor (G15 measures that in step 4).
+            f.server
+                .store
+                .snapshot_pump(Instant::now() + Duration::from_millis(5));
             f.server.snapshot_tick(false);
+            if std::env::var_os("C5_DEBUG").is_some() {
+                let r = f.server.snapshot.as_ref().unwrap();
+                eprintln!(
+                    "finish: open={} trav={} scan={:?} wfin={}",
+                    keyspace::open_count(),
+                    r.traversal_done,
+                    r.thread.as_ref().map(|t| t.is_scan_done()),
+                    r.handle.as_ref().map_or(true, |h| h.is_finished())
+                );
+            }
             std::thread::yield_now();
         }
         assert!(f.server.rdb_last_bgsave_ok, "the C5 save completes");
@@ -5436,14 +5459,16 @@ mod thread_c5_server_tests {
     fn run_claim(big: bool) -> Duration {
         let _serial = serial();
         let (fields, value_len) = if big { (3000, 34_952) } else { (3000, 1400) };
-        let started = Instant::now();
         let mut f = fixture("claim", fields, value_len, 256 * 1024);
         let mut ehash = f.server.store.db(1).expect("db1").hash_create(b"e");
-        ehash.set(b"f0", &vec![b'e'; 48 * 1024], -1, false);
+        // 20 KiB: above the lowered clone_max (8 KiB) so `make_value_writable`
+        // records the pre-image, but comfortably below the 64 KiB attach
+        // threshold even after an allocator size-class rounding.
+        ehash.set(b"f0", &vec![b'e'; 20 * 1024], -1, false);
         drop(ehash);
         f.server.config.insert(
             b"snapshot-clone-max-bytes".to_vec(),
-            (16 * 1024).to_string().into_bytes(),
+            (8 * 1024).to_string().into_bytes(),
         );
         f.start();
         f.wait_parked();
@@ -5451,6 +5476,7 @@ mod thread_c5_server_tests {
             keyspace::debug_key_is_claimed(f.server.store.db(1).expect("db1"), b"e"),
             "the reader holds e's claim while parked"
         );
+        let started = Instant::now();
         let waits0 = f.control().claim_waits();
         let mut c = client();
         c.db = 1;
@@ -5460,8 +5486,11 @@ mod thread_c5_server_tests {
             "the claim-shape HSET returns"
         );
         let claim_delta = f.control().claim_waits().saturating_sub(waits0);
-        finish(&mut f, "wait_claim", claim_delta);
+        // The G14 cell times the C5 wait (the deadlock break); the save
+        // completion below is asserted, not timed (post-trigger writer I/O is
+        // not the site pump).
         let elapsed = started.elapsed();
+        finish(&mut f, "wait_claim", claim_delta);
         let _ = f.server.store.db(1).expect("db1").delete(b"e");
         std::fs::remove_dir_all(&f.dir).ok();
         elapsed
@@ -5493,7 +5522,6 @@ mod thread_c5_server_tests {
     fn run_limit(big: bool) -> Duration {
         let _serial = serial();
         let (fields, value_len) = if big { (3000, 34_952) } else { (3000, 1400) };
-        let started = Instant::now();
         let mut f = fixture("limit", fields, value_len, 256 * 1024);
         f.server
             .store
@@ -5502,6 +5530,7 @@ mod thread_c5_server_tests {
             .set(b"s_park", &vec![b'o'; 300 * 1024], None);
         f.start();
         f.wait_parked();
+        let started = Instant::now();
         let parks0 = f.control().limit_wait_parks();
         f.server
             .store
@@ -5513,8 +5542,8 @@ mod thread_c5_server_tests {
             "the limit-shape DEL returns"
         );
         let limit_delta = f.control().limit_wait_parks().saturating_sub(parks0);
-        finish(&mut f, "wait_below_limit", limit_delta);
         let elapsed = started.elapsed();
+        finish(&mut f, "wait_below_limit", limit_delta);
         std::fs::remove_dir_all(&f.dir).ok();
         elapsed
     }
@@ -5544,7 +5573,6 @@ mod thread_c5_server_tests {
     fn run_exec(big: bool) -> Duration {
         let _serial = serial();
         let (fields, value_len) = if big { (3000, 34_952) } else { (3000, 1400) };
-        let started = Instant::now();
         let mut f = fixture("exec", fields, value_len, 256 * 1024);
         f.server
             .store
@@ -5558,6 +5586,7 @@ mod thread_c5_server_tests {
             .set(b"x", &vec![b'x'; 9 * 1024 * 1024], None);
         f.start();
         f.wait_parked();
+        let started = Instant::now();
         let parks0 = f.control().exec_gate_parks();
         assert!(
             f.server
@@ -5568,8 +5597,8 @@ mod thread_c5_server_tests {
             "the executor over-cap EXPIRE returns"
         );
         let exec_delta = f.control().exec_gate_parks().saturating_sub(parks0);
-        finish(&mut f, "exec_gate", exec_delta);
         let elapsed = started.elapsed();
+        finish(&mut f, "exec_gate", exec_delta);
         std::fs::remove_dir_all(&f.dir).ok();
         elapsed
     }
