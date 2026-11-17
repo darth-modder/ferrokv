@@ -4811,6 +4811,50 @@ mod thread_clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A FLUSHDB of a Db outside the run, in the clone tail, still kills the
+    /// save (clones open, so `kill_snapshot_for` runs) and aborts the reader's
+    /// clones at once. The Db operation does not touch the run's Dbs, so only
+    /// `kill_snapshot_for`'s `abort_clones` closes them.
+    ///
+    /// Guard: `run.abort_clones()` in `kill_snapshot_for`.
+    /// RED: drop it; `open_count() > 0` right after the command.
+    #[test]
+    fn thread_kill_unaffected_flushdb_tail_aborts_clones() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("tail-unaffected-kill");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        tick_until_tail(&mut server);
+        assert!(
+            keyspace::open_count() > 0,
+            "precondition: the clone tail has an open clone"
+        );
+        assert!(
+            server
+                .snapshot
+                .as_ref()
+                .expect("run")
+                .thread
+                .as_ref()
+                .is_some(),
+            "precondition: the tail keeps the traversal control"
+        );
+        let reply = server.flush(9, "flushdb", &args(&[b"FLUSHDB", b"SYNC"]));
+        assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert!(
+            server.snapshot.as_ref().expect("run").killed,
+            "an unaffected FLUSHDB in the clone tail is a kill"
+        );
+        assert_eq!(
+            keyspace::open_count(),
+            0,
+            "the kill aborted the clones at once (abort_clones in kill_snapshot_for)"
+        );
+        tick_to_end(&mut server);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// G8: a kill in any phase is a kill for all four commands: status, dirty
     /// and lastsave unchanged, `open_count()==0` before any join, and the next
     /// BGSAVE succeeds.

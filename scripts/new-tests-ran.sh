@@ -419,6 +419,7 @@ tests=(
   thread_server_run_start_refusal_precedes_db_starts
   thread_kill_requests_thread_abort
   thread_g8_kill_matrix
+  thread_kill_unaffected_flushdb_tail_aborts_clones
   thread_top_check_sees_thread_abort
   thread_multi_db_g12_layout_and_load
   thread_clone_sink_refusal_fails_the_save
