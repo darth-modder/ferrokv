@@ -260,6 +260,11 @@ pub struct ThreadControl {
     /// Set at the top of [`spawn`], before `thread::Builder::spawn`: an attach
     /// (`record_clones`) after this point could race a reader claim (A4).
     spawned: AtomicBool,
+    /// Set only once `thread::Builder::spawn` returned `Ok`: a live reader
+    /// thread exists. [`abort_without_reader`](Self::abort_without_reader)
+    /// refuses afterwards, because setting `scan_done` unconditionally would let
+    /// `end_thread_snapshot` free the side arrays under that reader (3-iv).
+    reader_started: AtomicBool,
     /// A4 gate: `spawn` sets `spawned` and an attach runs its check + attach +
     /// `record_clones` under this one lock, so the two are serialised. It is a
     /// dedicated lock, not the sink mutex, because tests may call `spawn` while
@@ -419,6 +424,7 @@ impl ThreadControl {
             scan_done: AtomicBool::new(false),
             reader_exited: AtomicBool::new(false),
             spawned: AtomicBool::new(false),
+            reader_started: AtomicBool::new(false),
             attach_gate: Mutex::new(()),
             #[cfg(test)]
             inject_drain_panic: AtomicBool::new(false),
@@ -1127,7 +1133,18 @@ impl ThreadControl {
     /// a control closed without a reader leaves `open_count_for(owner) == 0` and
     /// nothing marked. A public caller can reach this directly (A7); `spawn`'s
     /// failure paths and `abort_and_wait`'s `!spawned` branch rely on it.
+    ///
+    /// 3-iv: refuse once a reader thread exists. `spawned` is set before the OS
+    /// thread starts (A4), so it cannot distinguish a failed spawn from a live
+    /// reader; `reader_started` is set only on `Builder::spawn` returning `Ok`.
+    /// Calling this after a successful spawn would set `scan_done` and let
+    /// `end_thread_snapshot` free the side arrays under a live reader, so the
+    /// call is a no-op there.
     pub fn abort_without_reader(&self) {
+        if self.reader_started.load(Ordering::Acquire) {
+            // A live reader owns the side arrays until it exits; refuse.
+            return;
+        }
         if let Some(run) = self.run() {
             crate::view::abort_run(run.id());
         }
@@ -2049,6 +2066,8 @@ pub fn spawn(
             return Err(error);
         }
     };
+    // A live reader exists: `abort_without_reader` now refuses (3-iv).
+    control.reader_started.store(true, Ordering::Release);
     Ok(ThreadHandle {
         control,
         thread: Some(thread),

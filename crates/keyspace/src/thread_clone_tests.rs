@@ -3650,3 +3650,71 @@ fn legacy_start_in_thread_tail_refuses_orphans() {
     cleanup(&path);
     assert_eq!(view::open_count(), 0, "every clone is closed (A8)");
 }
+
+/// 3-iv: `abort_without_reader` refuses once a live reader thread exists. After
+/// a successful spawn the reader owns the side arrays; setting `scan_done`
+/// unconditionally would let `end_thread_snapshot` free them under it. The call
+/// must be a no-op there (not abort the run, not set `scan_done`, not close the
+/// writer).
+///
+/// Guard: the `reader_started` refusal at the top of `abort_without_reader`.
+/// RED: remove it; the call aborts the run and the test fails on
+/// `!control.is_aborted()`.
+#[cfg_attr(
+    miri,
+    ignore = "native reader-tail shape; the refusal is pinned in debug and release"
+)]
+#[test]
+fn abort_without_reader_after_spawn_refuses() {
+    let _bound = WaitBound::new();
+    let (control, handle, path) = control_and_writer("abort-without-reader-after-spawn");
+    let run = control.attach_run(view::new_run());
+    let run_id = run.id();
+    let mut store = KvStore::new();
+    make_hash(store.db(0).expect("db0"), b"h", 900, 96);
+    let v0 = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    assert_eq!(
+        view::run_open(run_id),
+        1,
+        "precondition: the attach bound one clone"
+    );
+    let reader = snapshot_thread::spawn(vec![v0], Arc::clone(&control), None).expect("spawn");
+    let end = deadline();
+    while !reader.is_scan_done() {
+        assert!(Instant::now() < end, "the scan never finished");
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        view::run_open(run_id),
+        1,
+        "precondition: the scan tail keeps the clone open"
+    );
+
+    control.abort_without_reader();
+
+    assert!(
+        !control.is_aborted(),
+        "abort_without_reader must refuse once a reader thread exists (3-iv)"
+    );
+    assert_eq!(
+        view::run_open(run_id),
+        1,
+        "the refused call leaves the bound run alone"
+    );
+    assert!(
+        reader.is_scan_done(),
+        "the reader still owns a finished scan; scan_done was already set by it"
+    );
+
+    store.db(0).expect("db0").end_thread_snapshot();
+    reader.stop();
+    reader.join().expect("reader join");
+    view::abort_all();
+    let _ = handle.wait();
+    drop(store);
+    cleanup(&path);
+    assert_eq!(view::open_count(), 0, "every clone is closed");
+}
