@@ -92,7 +92,8 @@ use encodings::hashtable::view;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use encodings::hashtable::view::debug_policy_holds;
 pub use encodings::hashtable::view::{
-    PolicyHold, Run, RunCounters, abort_all, abort_run, new_run, open_count, run_open,
+    PolicyHold, Run, RunCounters, abort_all, abort_run, new_run, open_count, open_count_for,
+    run_open,
 };
 
 thread_local! {
@@ -2931,8 +2932,13 @@ impl Db {
             // SAFETY: a non-string entry's value is its live table.
             let ht = entry.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable;
             // SAFETY: `ht` is a live table; the predicate is "marked at the
-            // bump, not visited by this run".
+            // bump by THIS store, not visited by this run". A table marked by
+            // another owner/thread (the stale-index skip shape) is not this
+            // save's orphan; `attach_large` skips it as before.
             if !unsafe { view::hashtable_is_marked(ht) } || entry.version() >= epoch {
+                continue;
+            }
+            if view::clone_owner(ht) != Some(self.owner) {
                 continue;
             }
             #[cfg(any(test, feature = "test-hooks"))]
@@ -3129,8 +3135,6 @@ impl Db {
             }
         }
     }
-    /// The shared snapshot setup (ADR-0008 / §2.2): arm the policy, bump the
-    /// epoch and install an empty `Snapshot`.
     /// The shared snapshot setup (ADR-0008 / §2.2): arm the policy, bump the
     /// epoch and install an empty `Snapshot`.
     ///
@@ -3913,6 +3917,35 @@ pub fn debug_legacy_orphan_refusals() -> usize {
     LEGACY_ORPHAN_REFUSALS.load(Ordering::Relaxed)
 }
 
+/// Test-hooks (3-iv server C5): whether `key` in `db` currently carries a
+/// reader/executor SNAP_CLAIM. Read-only; never compiled into production.
+#[cfg(all(any(test, feature = "test-hooks"), feature = "snapshot-thread"))]
+#[doc(hidden)]
+pub fn debug_key_is_claimed(db: &mut Db, key: &[u8]) -> bool {
+    db.keys.get(key).is_some_and(|entry| entry.is_claimed())
+}
+
+/// Test-hooks (3-iv server C5): whether `key` in `db` is a marked collection
+/// table that a pump has begun copying. Read-only; never compiled into
+/// production.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn debug_key_clone_started(db: &mut Db, key: &[u8]) -> bool {
+    let Some(entry) = db.keys.get(key) else {
+        return false;
+    };
+    if entry.is_string() {
+        return false;
+    }
+    let Some(value) = entry.value_ptr_opt() else {
+        return false;
+    };
+    let ht = value.as_ptr() as *const encodings::hashtable::Hashtable;
+    // SAFETY: a non-string entry's value is its live table; the marker and
+    // copy state are atomic reads.
+    unsafe { view::hashtable_is_marked(ht) && view::debug_table_copy_started(ht) }
+}
+
 /// H1 backstop: a marked table the current run never visited reached
 /// `remove_entry`. Logs once per process; tests read the per-control counter.
 #[cfg(feature = "snapshot-thread")]
@@ -4021,9 +4054,8 @@ impl KvStore {
     pub fn db(&mut self, index: u32) -> Option<&mut Db> {
         self.dbs.get_mut(index as usize)
     }
-    /// Test-hooks: the owner stamped on this store's clones. Tests pass it to
-    /// the crate-internal pumping waits (`HardWaitHandle::wait_not_hard_blocked`).
-    #[cfg(any(test, feature = "test-hooks"))]
+    /// The owner stamped on this store's clones. The server's run-start
+    /// refusal passes it to [`open_count_for`] (owner-scoped, not thread-wide).
     pub fn owner(&self) -> view::Owner {
         self.owner
     }

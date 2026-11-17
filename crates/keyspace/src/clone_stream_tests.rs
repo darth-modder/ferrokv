@@ -1343,7 +1343,6 @@ static LEGACY_ORPHAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// unmarked and the second save attaches its own table.
 ///
 /// Guard: the `BumpGuard::SameRun` check in `begin_snapshot`.
-#[cfg(debug_assertions)]
 #[test]
 fn attach_with_another_runs_clone_open_refuses() {
     let mut store = KvStore::new();

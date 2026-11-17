@@ -5,8 +5,10 @@ use keyspace::SnapshotSink;
 use keyspace::snapshot_stream::StreamHandle;
 #[cfg(not(feature = "snapshot-thread"))]
 use keyspace::snapshot_stream::writer_rdb;
-#[cfg(feature = "snapshot-thread")]
+#[cfg(all(feature = "snapshot-thread", not(test)))]
 use keyspace::snapshot_stream::writer_rdb_thread;
+#[cfg(all(test, feature = "snapshot-thread"))]
+use keyspace::snapshot_stream::writer_rdb_thread_capped;
 #[cfg(feature = "snapshot-thread")]
 use keyspace::snapshot_thread::{self, ThreadControl, ThreadHandle};
 #[cfg(not(feature = "snapshot-thread"))]
@@ -14,10 +16,12 @@ use keyspace::{Record, ValueRef};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// ADR-0010 (c) 2b: production clone attach is ON. The wait-loop pumps
-/// (`wait_not_hard_blocked`, `DEBUG SLEEP`, the tick) and the synchronous SAVE
-/// now keep an attached clone live, so no deadlocking path is reachable. Only
-/// tests set `Server.clone_attach` explicitly (to drive both modes).
+/// ADR-0010 (c) 2b / 3-iv: production clone attach is ON, in both builds. The
+/// wait-loop pumps (`wait_not_hard_blocked`, `DEBUG SLEEP`, the tick) and the
+/// synchronous SAVE keep an attached clone live, so no deadlocking path is
+/// reachable. The thread build attaches its large hash/set tables too (3-iv).
+/// The operator rollback is `snapshot-clone-attach no`; only tests set
+/// `Server.clone_attach` explicitly (to drive both modes).
 pub(super) const CLONE_ATTACH_DEFAULT: bool = true;
 
 pub(super) struct SnapshotRun {
@@ -25,8 +29,9 @@ pub(super) struct SnapshotRun {
     cancelled: Rc<Cell<bool>>,
     handle: Option<StreamHandle>,
     /// The run owning every clone attached by this save (one `Run` spans all
-    /// Dbs). `None` when this save did not attach (attach off, or the thread
-    /// build).
+    /// Dbs). `None` when this save did not attach, and always `None` in the
+    /// thread build: there the control holds the run by value (read it through
+    /// [`SnapshotRun::run_ref`]).
     run: Option<keyspace::Run>,
     /// RAII resize-policy hold for the whole run, released with it on every
     /// end path.
@@ -48,13 +53,31 @@ pub(super) struct SnapshotRun {
 }
 
 impl SnapshotRun {
+    /// The run this save owns: read through the thread control in the thread
+    /// build (the control holds it by value), else from the default-build slot.
+    fn run_ref(&self) -> Option<&keyspace::Run> {
+        #[cfg(feature = "snapshot-thread")]
+        if let Some(run) = self
+            .thread
+            .as_ref()
+            .and_then(|thread| thread.control().run())
+        {
+            return Some(run);
+        }
+        self.run.as_ref()
+    }
     /// Abort every clone of this run (no-op when it never attached). Called on
     /// every end path **before** `sink.finish(false)` and before any pump on
     /// the failing tick (Opus item 1).
     fn abort_clones(&self) {
-        if let Some(run) = &self.run {
+        if let Some(run) = self.run_ref() {
             keyspace::abort_run(run.id());
         }
+    }
+    /// A snapshot of the run's charge counters that outlives it (tests).
+    #[cfg(test)]
+    fn run_counters(&self) -> Option<keyspace::RunCounters> {
+        self.run_ref().map(keyspace::Run::counters)
     }
 }
 
@@ -175,6 +198,18 @@ fn attach_snapshot_run(
     run: &keyspace::Run,
 ) {
     db.start_snapshot_run(sink, clone_max, run);
+}
+
+/// The single sanctioned server thread-build attach call (3-iv). The `Run` is
+/// read from the control (bound once by `ThreadControl::attach_run`); the
+/// clippy allow is scoped to this three-line helper.
+#[cfg(feature = "snapshot-thread")]
+#[allow(clippy::disallowed_methods)] // FUNNEL: the single sanctioned server thread attach site (3-iv).
+fn attach_thread_snapshot_run(
+    db: &mut keyspace::Db,
+    control: std::sync::Arc<ThreadControl>,
+) -> snapshot_thread::ThreadDbView {
+    db.start_thread_snapshot_run(control)
 }
 
 #[cfg(not(feature = "snapshot-thread"))]
@@ -346,10 +381,35 @@ impl Server {
             }
         }
         self.snapshot_counters = [0; 5];
+        // 3-iv: the server run-start refusal, hoisted above the build split and
+        // above EVERY per-Db start. A clone left open by a previous run (writer
+        // failure, a kill, a leaked foreign run) would mix two runs' inventory
+        // and the thread pump only copies one head. Owner-scoped, not the
+        // thread-wide `open_count()`: another store's clones on this thread are
+        // not this store's problem. Abort them and continue without attaching
+        // this save's leftovers (the per-Db guards would otherwise refuse, and
+        // in the thread build that refusal fails the save).
+        let open = keyspace::open_count_for(self.store.owner());
+        if open != 0 {
+            self.log_notice(&format!(
+                "clone attach refused: {open} clone(s) of this store from a previous run \
+                 are still open; aborting them"
+            ));
+            keyspace::abort_all();
+        }
         #[cfg(feature = "snapshot-thread")]
         {
+            #[cfg(not(test))]
             let (sink, handle) =
                 writer_rdb_thread(path, 8 * 1024 * 1024, counts, self.snapshot_writer_cpu)?;
+            #[cfg(test)]
+            let (sink, handle) = writer_rdb_thread_capped(
+                path,
+                8 * 1024 * 1024,
+                self.snapshot_test_hard_cap.unwrap_or(512 * 1024 * 1024),
+                counts,
+                self.snapshot_writer_cpu,
+            )?;
             let clone_max = self
                 .config
                 .get(b"snapshot-clone-max-bytes".as_slice())
@@ -362,20 +422,35 @@ impl Server {
                 // clamps again against the sink's actual cap.
                 .min(512 * 1024 * 1024);
             let control = ThreadControl::with_clone_max(sink, clone_max);
-            let views = dbs
+            // One run per save, bound by value to the control, after the refusal.
+            let mut policy_hold = None;
+            if self.clone_attach {
+                control.attach_run(keyspace::new_run());
+                policy_hold = Some(keyspace::PolicyHold::acquire());
+            }
+            let clone_attach = self.clone_attach;
+            // The production precondition: every Db of the store is started in
+            // one executor turn, then the reader is spawned, with nothing in
+            // between.
+            let views: Vec<_> = dbs
                 .iter()
                 .map(|&db| {
-                    self.store
-                        .db(db)
-                        .expect("database index")
-                        .start_thread_snapshot(control.clone())
+                    let db = self.store.db(db).expect("database index");
+                    if clone_attach {
+                        attach_thread_snapshot_run(db, control.clone())
+                    } else {
+                        db.start_thread_snapshot(control.clone())
+                    }
                 })
                 .collect();
             let thread =
                 match snapshot_thread::spawn(views, control.clone(), self.snapshot_reader_cpu()) {
                     Ok(thread) => thread,
                     Err(error) => {
-                        control.abort_without_reader();
+                        // `spawn`'s failure path closes the control
+                        // (`abort_without_reader`, which aborts the bound run),
+                        // so the server does not abort the run itself; only end
+                        // each Db's snapshot view.
                         for &db in &dbs {
                             self.store
                                 .db(db)
@@ -390,8 +465,9 @@ impl Server {
                 sink: Rc::new(RefCell::new(Box::new(keyspace::VecSink(Vec::new())))),
                 cancelled: Rc::new(Cell::new(false)),
                 handle: Some(handle),
+                // The control owns the bound run in the thread build.
                 run: None,
-                policy_hold: None,
+                policy_hold,
                 dbs,
                 next_db: 0,
                 started: Instant::now(),
@@ -433,24 +509,13 @@ impl Server {
                 .and_then(|v| i64v(v))
                 .map_or(keyspace::DEFAULT_CLONE_MAX_BYTES, |v| v.max(0) as usize)
                 .min(512 * 1024 * 1024);
-            // Opus item 3 / L2: a release-mode run-start check. A clone left
-            // open by a previous run (writer failure, a leaked foreign run)
-            // would mix two runs' inventory (the attach debug assert) and the
-            // pump only copies `open[0]`, so the new save would hang. Abort it,
-            // log, and refuse the attach for this save; never hang.
+            // The refusal above already aborted any leftover clone, so the run
+            // starts clean. One run per save.
             let mut run = None;
             let mut policy_hold = None;
             if self.clone_attach {
-                let open = keyspace::open_count();
-                if open != 0 {
-                    self.log_notice(&format!(
-                        "clone attach refused: {open} clone(s) from a previous run are still open; aborting them"
-                    ));
-                    keyspace::abort_all();
-                } else {
-                    run = Some(keyspace::new_run());
-                    policy_hold = Some(keyspace::PolicyHold::acquire());
-                }
+                run = Some(keyspace::new_run());
+                policy_hold = Some(keyspace::PolicyHold::acquire());
             }
             for &db in &dbs {
                 let sink = Box::new(DbSink {
@@ -501,8 +566,25 @@ impl Server {
         run.traversal_ns = run.traversal_ns.saturating_add(wait_pump_ns);
         // Opus item 1 / L1: a failed or aborted run ends **before any pump on
         // the failing tick**. The traversal thread may learn of a cancellation
-        // only in the block below; the thread build re-checks there.
-        if run.cancelled.get() || run.sink.borrow().failed() || run.sink.borrow().aborted() {
+        // only in the block below; the thread build re-checks there. A5/3-iv:
+        // in the thread build the dummy sink is not a failure channel, so the
+        // control's abort is OR-ed in; without it one more pump runs on a run
+        // that is already aborted (and its clones stay open).
+        let thread_aborted = {
+            #[cfg(feature = "snapshot-thread")]
+            {
+                run.thread.as_ref().is_some_and(|t| t.is_aborted())
+            }
+            #[cfg(not(feature = "snapshot-thread"))]
+            {
+                false
+            }
+        };
+        if thread_aborted
+            || run.cancelled.get()
+            || run.sink.borrow().failed()
+            || run.sink.borrow().aborted()
+        {
             run.abort_clones();
             for &db in &run.dbs {
                 self.store.db(db).expect("database index").abort_snapshot();
@@ -570,13 +652,12 @@ impl Server {
                 thread.stop();
                 run.traversal_done = true;
             }
-            if thread.is_finished() {
-                let thread = run.thread.take().expect("finished traversal thread");
-                self.snapshot_counters = counters_of(thread.control());
-                if thread.join().is_err() {
-                    run.cancelled.set(true);
-                }
-            } else {
+            // Do not join here: the reader exits as soon as its scan and sink
+            // are done, but the writer may still be draining the clone tail.
+            // The control must stay alive through that tail so a kill can still
+            // abort the run and the INFO counters can read it. The end block
+            // joins once the writer is finished.
+            if !run.traversal_done {
                 return;
             }
         }
@@ -657,8 +738,8 @@ impl Server {
         if run.traversal_done && run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
             let mut run = self.snapshot.take().expect("active snapshot");
             #[cfg(test)]
-            if let Some(active) = &run.run {
-                self.snapshot_last_run_counters = Some(active.counters());
+            if let Some(counters) = run.run_counters() {
+                self.snapshot_last_run_counters = Some(counters);
             }
             // M3: a writer can fail between the post-pump check above and this
             // end block (e.g. it exits right after that check). Abort this run's
@@ -668,7 +749,7 @@ impl Server {
             // them above (also a no-op). `Drop for SnapshotRun` covers unwinds.
             // A clean writer must have sealed every clone on its own: count the
             // open ones before the abort hides them.
-            let open_at_end = run.run.as_ref().map_or(0, |r| keyspace::run_open(r.id()));
+            let open_at_end = run.run_ref().map_or(0, |r| keyspace::run_open(r.id()));
             run.abort_clones();
             for &db in &run.dbs {
                 self.store.db(db).expect("database index").abort_snapshot();
@@ -676,7 +757,23 @@ impl Server {
             let handle = run.handle.take().expect("writer handle");
             let (result, written) = handle.wait_counted();
             self.snapshot_writer_bytes_done += written as u64;
-            let ok = result.is_ok() && !run.cancelled.get();
+            // 3-iv: with the writer finished, stop and join the reader. The
+            // traversal thread is kept through the clone tail above (so a kill
+            // can request_abort and INFO can read the run); this is the one
+            // join. A panic in the reader fails the run.
+            #[cfg(feature = "snapshot-thread")]
+            let mut reader_failed = false;
+            #[cfg(feature = "snapshot-thread")]
+            if let Some(thread) = run.thread.take() {
+                self.snapshot_counters = counters_of(thread.control());
+                thread.stop();
+                if thread.join().is_err() {
+                    reader_failed = true;
+                }
+            }
+            #[cfg(not(feature = "snapshot-thread"))]
+            let reader_failed = false;
+            let ok = result.is_ok() && !run.cancelled.get() && !reader_failed;
             // Only a clean writer is expected to have sealed every clone on its
             // own; a failure/abort is handled by the unconditional abort above.
             if ok {
@@ -731,8 +828,8 @@ impl Server {
             return;
         };
         #[cfg(test)]
-        if let Some(active) = &run.run {
-            self.snapshot_last_run_counters = Some(active.counters());
+        if let Some(counters) = run.run_counters() {
+            self.snapshot_last_run_counters = Some(counters);
         }
         // Opus item 2: abort_run, then the shared `finish(false)`, then the
         // writer wait, and only then `lazyfree::shutdown()` (the caller).
@@ -869,6 +966,13 @@ impl Server {
             run.killed = true;
             run.cancelled.set(true);
             run.abort_clones();
+            // A5/Q7: the thread build's `run.sink` is a dummy `VecSink`, so
+            // `finish(false)` reaches nothing. Abort the reader through its
+            // control; no wait here (the Db op or the tick joins).
+            #[cfg(feature = "snapshot-thread")]
+            if let Some(thread) = &run.thread {
+                thread.control().request_abort();
+            }
             run.sink.borrow_mut().finish(false);
         }
         self.log_notice(&format!("snapshot killed by {cause} (db {label})"));
@@ -878,14 +982,14 @@ impl Server {
     pub(super) fn snapshot_clone_bytes(&self) -> usize {
         self.snapshot
             .as_ref()
-            .and_then(|run| run.run.as_ref())
+            .and_then(SnapshotRun::run_ref)
             .map_or(0, keyspace::Run::bytes)
     }
     /// Run-wide pinned clone bytes (INFO `snapshot_clone_pin_bytes`).
     pub(super) fn snapshot_clone_pin_bytes(&self) -> usize {
         self.snapshot
             .as_ref()
-            .and_then(|run| run.run.as_ref())
+            .and_then(SnapshotRun::run_ref)
             .map_or(0, keyspace::Run::pin)
     }
     /// Open clones on the executor thread (INFO `snapshot_clones_open`).
@@ -2130,11 +2234,12 @@ mod clone_server_tests {
     // Release-mode run-start check (Opus item 3 / L2)
     // ---------------------------------------------------------------------
 
-    /// A leaked foreign clone at run start is logged and aborted; the attach is
-    /// refused and the save completes without hanging. Guard: the
-    /// `open_count() != 0` run-start check in `start_bgsave`; without it the
-    /// next `start_snapshot_run` hits the "another run's clones open" assert
-    /// (debug) or hangs the pump (release).
+    /// A leaked foreign clone at run start is logged and aborted; the new save
+    /// then attaches its own run and completes without hanging. Guard: the
+    /// owner-scoped run-start check in `start_bgsave`; without it the next
+    /// `start_snapshot_run` hits the "another run's clones open" assert
+    /// (debug) or hangs the pump (release). (3-iv: the refusal aborts the
+    /// leftovers and proceeds, rather than skipping the attach.)
     #[test]
     fn leaked_foreign_clone_is_logged_and_aborted() {
         let _serial = serial();
@@ -2165,10 +2270,14 @@ mod clone_server_tests {
             log.iter().any(|line| line.contains("clone attach refused")),
             "the run-start check logged the leak: {log:?}"
         );
-        assert_eq!(keyspace::open_count(), 0, "the leaked clone was aborted");
+        assert_eq!(
+            keyspace::open_count(),
+            1,
+            "the leaked clone was aborted and the new save attached its own"
+        );
         assert!(
-            server.snapshot.as_ref().expect("run").run.is_none(),
-            "the refused attach skipped the clones"
+            server.snapshot.as_ref().expect("run").run.is_some(),
+            "the new save attaches after the refusal"
         );
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the save still commits");
@@ -4242,5 +4351,1185 @@ mod clone_server_tests {
         );
         valkey_oracle(&dir);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 3-iv: the scheme-C run also lives through the clone tail, so a BGSAVE
+    /// during it is refused exactly like the thread build (the production
+    /// precondition keeps the save "in progress").
+    #[test]
+    fn bgsave_during_clone_tail_reports_in_progress() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("tail-in-progress");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        tick_until_tail(&mut server);
+        assert!(
+            keyspace::open_count() > 0,
+            "precondition: the clone tail has an open clone"
+        );
+        assert!(
+            server.snapshot.is_some(),
+            "the run lives through the clone tail"
+        );
+        let reply = server.bgsave_command(&args(&[b"BGSAVE"]));
+        assert_eq!(
+            reply,
+            b"-ERR Background save already in progress\r\n".to_vec(),
+            "BGSAVE during the clone tail is refused"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the tail save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// ADR-0010 (c) 3-iv: thread-build server wiring tests. The thread build now
+/// attaches large hash/set tables to one `Run` per save, so the server tests
+/// mirror the scheme-C G8/G14/G12 cells with a real traversal thread.
+#[cfg(all(test, feature = "snapshot-thread"))]
+mod thread_clone_server_tests {
+    use super::*;
+    use crate::notify::tests::{client, run};
+    use crate::rdb_load::LoadOptions;
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    /// Process-global clone state (the writer counters, the bio counters, the
+    /// owner registry) is shared across libtest threads; serialise the group.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "ferrokv-thread-srv-{name}-{}-{n}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("fresh temp dir");
+        dir
+    }
+
+    fn args(parts: &[&[u8]]) -> Vec<Vec<u8>> {
+        parts.iter().map(|part| part.to_vec()).collect()
+    }
+
+    fn info_field(server: &mut Server, section: &[u8], field: &str) -> String {
+        let reply = server.info(false, &args(&[b"INFO", section]));
+        let text = String::from_utf8_lossy(&reply).into_owned();
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{field}:")))
+            .unwrap_or_else(|| panic!("{field} missing in INFO"))
+            .to_string()
+    }
+
+    fn clone_counters(server: &mut Server) -> (usize, usize, usize) {
+        (
+            info_field(server, b"persistence", "snapshot_clone_bytes")
+                .parse()
+                .expect("clone bytes"),
+            info_field(server, b"persistence", "snapshot_clone_pin_bytes")
+                .parse()
+                .expect("clone pin bytes"),
+            info_field(server, b"persistence", "snapshot_clones_open")
+                .parse()
+                .expect("clones open"),
+        )
+    }
+
+    fn assert_run_charges_drained(server: &Server, context: &str) {
+        let counters = server
+            .snapshot_last_run_counters
+            .as_ref()
+            .unwrap_or_else(|| {
+                panic!("{context}: a finished attached run must record its counters")
+            });
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (bytes, pin) = (counters.bytes(), counters.pin());
+            if bytes == 0 && pin == 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "{context}: the run's clone charges did not drain: bytes={bytes} pin={pin}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn member(i: usize, len: usize) -> Vec<u8> {
+        let mut value = format!("m{i:06}").into_bytes();
+        value.resize(len, b'x');
+        value
+    }
+
+    fn large_hash(
+        db: &mut keyspace::Db,
+        key: &[u8],
+        fields: usize,
+        value_len: usize,
+        volatile_field: Option<i64>,
+    ) {
+        let mut hash = db.hash_create(key);
+        for i in 0..fields {
+            let field = format!("f{i:04}");
+            let expiry = if i == 0 {
+                volatile_field.unwrap_or(-1)
+            } else {
+                -1
+            };
+            hash.set(field.as_bytes(), &vec![b'x'; value_len], expiry, false);
+        }
+        drop(hash);
+        assert_eq!(
+            db.encoding(key),
+            Some(keyspace::Encoding::Hashtable),
+            "the test hash must be hashtable-encoded"
+        );
+    }
+
+    fn large_set(db: &mut keyspace::Db, key: &[u8], members: usize, member_len: usize) {
+        let first = member(0, member_len);
+        let mut set = db.set_create_for_add(key, &first, members);
+        assert!(set.add(&first));
+        for i in 1..members {
+            assert!(set.add(&member(i, member_len)));
+        }
+        drop(set);
+        assert_eq!(
+            db.encoding(key),
+            Some(keyspace::Encoding::Hashtable),
+            "the test set must be hashtable-encoded"
+        );
+    }
+
+    fn big_hash(server: &mut Server, db: u32, key: &[u8]) {
+        large_hash(server.store.db(db).expect("db"), key, 1200, 512, None);
+    }
+
+    fn set_clone_attach(server: &mut Server, on: bool) {
+        server.clone_attach = on;
+        server.config.insert(
+            b"snapshot-clone-attach".to_vec(),
+            if on { b"yes".to_vec() } else { b"no".to_vec() },
+        );
+    }
+
+    fn start_attached(server: &mut Server, dir: &Path) {
+        server.snapshot_dir = dir.to_path_buf();
+        set_clone_attach(server, true);
+        server.start_bgsave().expect("BGSAVE start");
+    }
+
+    fn control_of(server: &Server) -> &std::sync::Arc<ThreadControl> {
+        server
+            .snapshot
+            .as_ref()
+            .expect("active run")
+            .thread
+            .as_ref()
+            .expect("traversal thread")
+            .control()
+    }
+
+    /// Drives ticks until the traversal is done, leaving the clone tail (the
+    /// writer still draining an unpumped clone).
+    fn tick_until_tail(server: &mut Server) {
+        let end = Instant::now() + Duration::from_secs(120);
+        loop {
+            assert!(Instant::now() < end, "BGSAVE never reached the clone tail");
+            if server
+                .snapshot
+                .as_ref()
+                .is_none_or(|run| run.traversal_done)
+            {
+                break;
+            }
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert!(server.snapshot.is_some(), "the run ended before the kill");
+    }
+
+    fn tick_to_end(server: &mut Server) {
+        let end = Instant::now() + Duration::from_secs(120);
+        while server.snapshot.is_some() {
+            assert!(Instant::now() < end, "BGSAVE did not finish");
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+    }
+
+    fn wait_scan_done(server: &mut Server) {
+        let end = Instant::now() + Duration::from_secs(120);
+        while !control_of(server).is_scan_done() {
+            assert!(Instant::now() < end, "the reader never finished the scan");
+            std::thread::yield_now();
+        }
+    }
+
+    /// One attached save attaches a big hash and completes; exactly one
+    /// `attach_run` per save; INFO reads the run through the control and the
+    /// clone charges drain at the end.
+    #[test]
+    fn thread_clone_bgsave_attaches_and_completes() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("attach-complete");
+        big_hash(&mut server, 0, b"h");
+        let attach_calls = keyspace::snapshot_thread::debug_attach_run_calls();
+        start_attached(&mut server, &dir);
+        assert_eq!(
+            keyspace::snapshot_thread::debug_attach_run_calls(),
+            attach_calls + 1,
+            "one attach_run per save"
+        );
+        assert!(
+            control_of(&server).run().is_some(),
+            "the thread build binds one run"
+        );
+        assert!(
+            keyspace::open_count_for(server.store.owner()) > 0,
+            "the save attached the big hash"
+        );
+        // One pump copies part of the head clone; the INFO bytes then read
+        // through the control (the run is not in `SnapshotRun.run`).
+        server.snapshot_tick(false);
+        let run_bytes = control_of(&server).run().expect("bound run").bytes();
+        assert!(run_bytes > 0, "the pump copied part of the attached hash");
+        let (bytes, pin, open) = clone_counters(&mut server);
+        assert_eq!(
+            bytes, run_bytes,
+            "INFO reads the run's clone bytes through the control"
+        );
+        assert_eq!(pin, 0, "no adopted pin before the traversal claims");
+        assert_eq!(open, keyspace::open_count(), "INFO clones-open matches");
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the thread save commits");
+        assert_eq!(clone_counters(&mut server), (0, 0, 0));
+        assert_run_charges_drained(&server, "thread attach save");
+        let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
+        let (_, records) = keyspace::record_layout(&bytes).expect("parse the dump");
+        assert_eq!(records.len(), 1, "one hash record");
+        assert_eq!(records[0].1, b"h".to_vec());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The rollback flag: `snapshot-clone-attach no` in the thread build starts
+    /// a non-attaching save (no bound run, no clone), and the save still
+    /// succeeds.
+    #[test]
+    fn clone_attach_off_thread_build_never_attaches() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("attach-off");
+        big_hash(&mut server, 0, b"h");
+        set_clone_attach(&mut server, false);
+        server.snapshot_dir = dir.clone();
+        server.start_bgsave().expect("BGSAVE start");
+        assert!(
+            control_of(&server).run().is_none(),
+            "attach off binds no run"
+        );
+        assert_eq!(keyspace::open_count(), 0, "attach off opens no clone");
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the non-attaching save succeeds");
+        let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
+        let (_, records) = keyspace::record_layout(&bytes).expect("parse the dump");
+        assert_eq!(records.len(), 1, "one hash record");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The thread build keeps `self.snapshot` alive through the clone tail, so a
+    /// second BGSAVE is refused exactly as in the default build.
+    #[test]
+    fn thread_bgsave_during_clone_tail_reports_in_progress() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("tail-in-progress");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        tick_until_tail(&mut server);
+        assert!(
+            keyspace::open_count() > 0,
+            "precondition: the clone tail still has an open clone"
+        );
+        assert!(
+            server.snapshot.is_some(),
+            "the thread run lives through the tail"
+        );
+        let reply = server.bgsave_command(&args(&[b"BGSAVE"]));
+        assert_eq!(
+            reply,
+            b"-ERR Background save already in progress\r\n".to_vec(),
+            "BGSAVE during the clone tail is refused"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the tail save commits");
+        server.start_bgsave().expect("the next BGSAVE starts");
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the next BGSAVE succeeds");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A failed reader spawn leaves no clone open and no Db snapshot behind.
+    /// `spawn`'s failure path aborts the bound run itself (3-iv removed the
+    /// server's separate abort) and the server ends each Db's snapshot.
+    #[test]
+    fn thread_spawn_failure_leaves_no_clone() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("spawn-failure");
+        big_hash(&mut server, 0, b"h");
+        server.snapshot_dir = dir.clone();
+        set_clone_attach(&mut server, true);
+        keyspace::snapshot_thread::fail_next_spawn();
+        let error = server.start_bgsave().expect_err("the injected spawn fails");
+        assert_eq!(error.to_string(), "injected snapshot thread spawn failure");
+        assert_eq!(
+            keyspace::open_count(),
+            0,
+            "a failed spawn leaves no clone open"
+        );
+        assert!(server.snapshot.is_none(), "a failed spawn installs no run");
+        assert!(
+            !server.store.db(0).expect("db0").snapshot_present(),
+            "the server ended the Db's thread snapshot"
+        );
+        // The next save starts clean.
+        server.start_bgsave().expect("the next BGSAVE starts");
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the next BGSAVE succeeds");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The server run-start refusal runs before every per-Db start: a leftover
+    /// clone of this store is aborted before the new save's Db starts, so the
+    /// keyspace `Plain` guard (attach off here) sees no orphan and refuses
+    /// nothing. RED: move the refusal below one per-Db start; the new control's
+    /// `orphan_refusals` rises.
+    #[test]
+    fn thread_server_run_start_refusal_precedes_db_starts() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("run-start-refusal");
+        big_hash(&mut server, 0, b"h");
+        // Leave a clone open in the tail, outside the server's `snapshot` slot.
+        let (leak_handle, leak_control) = {
+            let path = dir.join("leak.rdb");
+            let mut counts = [(0usize, 0usize); 16];
+            counts[0] = (1, 0);
+            let (sink, handle) =
+                keyspace::snapshot_stream::writer_rdb_thread(&path, 8 << 20, counts, None)
+                    .expect("leak writer");
+            let control = ThreadControl::with_clone_max(sink, keyspace::DEFAULT_CLONE_MAX_BYTES);
+            control.attach_run(keyspace::new_run());
+            let v0 = attach_thread_snapshot_run(server.store.db(0).expect("db0"), control.clone());
+            let reader =
+                snapshot_thread::spawn(vec![v0], control.clone(), None).expect("leak reader");
+            let end = Instant::now() + Duration::from_secs(60);
+            while !reader.is_scan_done() {
+                assert!(Instant::now() < end, "the leak scan never finished");
+                std::thread::yield_now();
+            }
+            server.store.db(0).expect("db0").end_thread_snapshot();
+            reader.stop();
+            reader.join().expect("leak reader join");
+            assert_eq!(
+                keyspace::open_count_for(server.store.owner()),
+                1,
+                "precondition: one leftover clone of this store"
+            );
+            (handle, control)
+        };
+        // Attach off: the per-Db start is the `Plain` path, which would refuse
+        // the orphan if the server refusal had not already run.
+        set_clone_attach(&mut server, false);
+        server.snapshot_dir = dir.clone();
+        server.start_bgsave().expect("BGSAVE start");
+        let control = control_of(&server);
+        assert_eq!(
+            control.orphan_refusals(),
+            0,
+            "the server refusal ran before every per-Db start"
+        );
+        assert!(
+            !control.is_aborted(),
+            "the new save is not aborted by a keyspace refusal"
+        );
+        assert_eq!(
+            keyspace::open_count_for(server.store.owner()),
+            0,
+            "the leftover clone was aborted before the starts"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the new save succeeds");
+        let _ = leak_handle.wait();
+        drop(leak_control);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A5/Q7: a FLUSHDB that does not touch the run's Dbs is still a kill when
+    /// clones are open, and the thread control is aborted at once (the dummy
+    /// sink is not a kill channel).
+    ///
+    /// Guard: the `request_abort` in `kill_snapshot_for`.
+    /// RED: drop it; `thread.is_aborted()` is false right after the command.
+    #[test]
+    fn thread_kill_requests_thread_abort() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("kill-request-abort");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        let thread_control = std::sync::Arc::clone(control_of(&server));
+        assert!(
+            keyspace::open_count() > 0,
+            "precondition: the save has an open clone"
+        );
+        let reply = server.flush(9, "flushdb", &args(&[b"FLUSHDB", b"SYNC"]));
+        assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert!(
+            thread_control.is_aborted(),
+            "the kill aborted the traversal thread at once (A5/Q7)"
+        );
+        assert!(
+            server.snapshot.as_ref().expect("run").killed,
+            "the command is classified as a kill"
+        );
+        assert_eq!(keyspace::open_count(), 0, "the kill aborted the clones");
+        tick_to_end(&mut server);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// G8: a kill in any phase is a kill for all four commands: status, dirty
+    /// and lastsave unchanged, `open_count()==0` before any join, and the next
+    /// BGSAVE succeeds.
+    #[test]
+    fn thread_g8_kill_matrix() {
+        let _serial = serial();
+        for phase in ["traversal", "scan-done", "tail"] {
+            for command in ["FLUSHALL", "FLUSHDB-SYNC", "FLUSHDB-ASYNC", "SWAPDB"] {
+                let mut server = Server::new();
+                let dir = fresh_dir(&format!("thread-kill-{phase}-{command}"));
+                // Small keys keep the scan from finishing before the command in
+                // the traversal phase; the big hash supplies the clone.
+                // A ~10 MiB attached hash: one tick's pump cannot seal it, so
+                // the tail really keeps a clone open.
+                large_hash(server.store.db(0).expect("db0"), b"h", 20000, 512, None);
+                for i in 0..20_000 {
+                    server
+                        .store
+                        .db(0)
+                        .expect("db0")
+                        .set(format!("k{i}").as_bytes(), b"v", None);
+                }
+                server.rdb_last_bgsave_ok = true;
+                server.rdb_last_save_time = 12345;
+                server.rdb_changes_since_last_save = 7;
+                start_attached(&mut server, &dir);
+                match phase {
+                    "traversal" => assert!(
+                        !control_of(&server).is_scan_done(),
+                        "precondition: the reader is still scanning"
+                    ),
+                    "scan-done" => {
+                        wait_scan_done(&mut server);
+                        assert!(
+                            server.snapshot.as_ref().expect("run").thread.is_some(),
+                            "precondition: the reader is not joined yet"
+                        );
+                    }
+                    "tail" => {
+                        // Reach the tail without pumping the clone: the reader
+                        // scans on its own, then one tick ends the Db snapshots
+                        // and stops the reader. The ~10 MiB clone cannot seal in
+                        // one tick's pump.
+                        wait_scan_done(&mut server);
+                        server.snapshot_tick(false);
+                        assert!(
+                            server.snapshot.as_ref().expect("run").traversal_done,
+                            "precondition: the traversal is done"
+                        );
+                        assert!(
+                            keyspace::open_count() > 0,
+                            "precondition: the clone tail has an open clone"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                let reply = match command {
+                    "FLUSHALL" => server.flush(0, "flushall", &args(&[b"FLUSHALL", b"ASYNC"])),
+                    "FLUSHDB-SYNC" => server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"SYNC"])),
+                    "FLUSHDB-ASYNC" => server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"ASYNC"])),
+                    "SWAPDB" => {
+                        let mut c = client();
+                        run(&mut server, &mut c, &[b"SWAPDB", b"0", b"1"])
+                    }
+                    _ => unreachable!(),
+                };
+                assert_eq!(reply, b"+OK\r\n".to_vec(), "{phase}/{command} reply");
+                assert_eq!(
+                    keyspace::open_count(),
+                    0,
+                    "{phase}/{command}: the kill aborted every clone before any join"
+                );
+                assert!(
+                    server.snapshot.as_ref().expect("run").killed,
+                    "{phase}/{command}: classified as a kill"
+                );
+                let dirty_after_command = server.rdb_changes_since_last_save;
+                tick_to_end(&mut server);
+                assert!(
+                    server.rdb_last_bgsave_ok,
+                    "{phase}/{command}: status unchanged"
+                );
+                assert_eq!(
+                    server.rdb_last_save_time, 12345,
+                    "{phase}/{command}: lastsave unchanged"
+                );
+                assert_eq!(
+                    server.rdb_changes_since_last_save, dirty_after_command,
+                    "{phase}/{command}: the kill does not touch the dirty count"
+                );
+                assert!(
+                    server.rdb_last_bgsave_error.is_none(),
+                    "{phase}/{command}: no error stored"
+                );
+                assert_eq!(clone_counters(&mut server), (0, 0, 0));
+                assert_run_charges_drained(&server, command);
+                // The next save succeeds.
+                server.start_bgsave().expect("the next BGSAVE starts");
+                tick_to_end(&mut server);
+                assert!(
+                    server.rdb_last_bgsave_ok,
+                    "{phase}/{command}: the next BGSAVE succeeds"
+                );
+                std::fs::remove_dir_all(&dir).ok();
+            }
+        }
+    }
+
+    /// The top-of-tick failure check sees a thread abort even when the dummy
+    /// sink and `run.cancelled` do not: without it one more pump runs on an
+    /// already-aborted run. Pinned by the pump-budget counter.
+    ///
+    /// Guard: the `thread.is_aborted()` OR-in at the top of `snapshot_tick`.
+    /// RED: drop it; a pump runs on the aborted run and the budget is set.
+    #[test]
+    fn thread_top_check_sees_thread_abort() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("top-check-abort");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        let thread_control = std::sync::Arc::clone(control_of(&server));
+        // Abort the reader directly: `cancelled` stays false and the dummy sink
+        // is not a failure channel, so only the thread flag reports it.
+        thread_control.request_abort();
+        assert!(!server.snapshot.as_ref().expect("run").cancelled.get());
+        server.snapshot_last_pump_budget_us = 0;
+        server.snapshot_tick(false);
+        assert_eq!(
+            server.snapshot_last_pump_budget_us, 0,
+            "the tick must not pump an aborted run (top-check thread abort)"
+        );
+        assert_eq!(
+            keyspace::open_count(),
+            0,
+            "the top check aborted the run's clones before the pump"
+        );
+        tick_to_end(&mut server);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---------------------------------------------------------------------
+    // G12: multi-DB dump through the Valkey oracle (thread build, attach on)
+    // ---------------------------------------------------------------------
+
+    fn valkey_reference_dir() -> Option<PathBuf> {
+        std::env::var_os("FERROKV_VALKEY_REF_DIR").map(PathBuf::from)
+    }
+
+    struct ValkeyChild(Option<std::process::Child>);
+    impl Drop for ValkeyChild {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// `valkey-check-rdb`, a real Valkey 9.1.2 load, and a few key probes for
+    /// the thread-build multi-DB dump. Skips (and says so) without
+    /// `FERROKV_VALKEY_REF_DIR`; a set but incomplete tree is an error.
+    fn thread_valkey_oracle(dir: &Path) {
+        let Some(reference) = valkey_reference_dir() else {
+            eprintln!("SKIP valkey oracle: FERROKV_VALKEY_REF_DIR is not set");
+            return;
+        };
+        let check = reference.join("valkey-check-rdb");
+        let server = reference.join("valkey-server");
+        let cli = reference.join("valkey-cli");
+        let missing: Vec<&Path> = [&check, &server, &cli]
+            .into_iter()
+            .filter(|path| !path.exists())
+            .map(PathBuf::as_path)
+            .collect();
+        if !missing.is_empty() {
+            panic!(
+                "FERROKV_VALKEY_REF_DIR is set but its binaries are missing at {reference:?}: {missing:?}"
+            );
+        }
+        let status = std::process::Command::new(&check)
+            .arg(dir.join("dump.rdb"))
+            .status()
+            .expect("run valkey-check-rdb");
+        assert!(status.success(), "valkey-check-rdb rejected the dump");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let port = port.to_string();
+        let child = std::process::Command::new(&server)
+            .args([
+                "--port",
+                &port,
+                "--dir",
+                dir.to_str().expect("utf8 dir"),
+                "--dbfilename",
+                "dump.rdb",
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+                "--protected-mode",
+                "no",
+                "--daemonize",
+                "no",
+                "--logfile",
+                "",
+            ])
+            .spawn()
+            .expect("spawn valkey-server");
+        let mut child = ValkeyChild(Some(child));
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let ping = std::process::Command::new(&cli)
+                .args(["-p", &port, "PING"])
+                .output();
+            if ping.is_ok_and(|out| out.status.success()) {
+                break;
+            }
+            if Instant::now() > end {
+                panic!("valkey-server did not start");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let cli_out = |db: &str, command: &[&str]| {
+            let mut args = vec![
+                "-p".to_string(),
+                port.clone(),
+                "-n".to_string(),
+                db.to_string(),
+            ];
+            args.extend(command.iter().map(ToString::to_string));
+            let out = std::process::Command::new(&cli)
+                .args(&args)
+                .output()
+                .expect("run valkey-cli");
+            assert!(
+                out.status.success(),
+                "valkey-cli {command:?} in db {db} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\n', '\r'])
+                .to_string()
+        };
+        assert_eq!(cli_out("0", &["DBSIZE"]), "3", "valkey db0 keys");
+        assert_eq!(cli_out("3", &["DBSIZE"]), "3", "valkey db3 keys");
+        assert_eq!(cli_out("7", &["DBSIZE"]), "3", "valkey db7 keys");
+        assert_eq!(
+            cli_out("3", &["HGET", "h3", "f0000"]),
+            "x".repeat(512),
+            "valkey reads the cloned hash field value"
+        );
+        let mut first_member = format!("m{:06}", 0).into_bytes();
+        first_member.resize(512, b'x');
+        assert_eq!(
+            cli_out(
+                "3",
+                &[
+                    "SISMEMBER",
+                    "s3",
+                    std::str::from_utf8(&first_member).expect("ascii set member"),
+                ]
+            ),
+            "1",
+            "valkey reads a cloned set member"
+        );
+        assert_eq!(
+            cli_out("3", &["GET", "small3"]),
+            "v3",
+            "valkey reads a traversal string"
+        );
+        let _ = std::process::Command::new(&cli)
+            .args(["-p", &port, "SHUTDOWN", "NOSAVE"])
+            .status();
+        if let Some(mut child) = child.0.take() {
+            let _ = child.wait();
+        }
+    }
+
+    /// G12 multi-DB: large hashes and sets in Dbs 0, 3 and 7 plus small keys, a
+    /// thread-build dump with attach on. Asserts the SELECTDB layout, a
+    /// `Server::load_rdb` round trip equal to the pre-image, DEBUG DIGEST
+    /// equality, and the Valkey oracle when the reference tree is present.
+    #[test]
+    fn thread_multi_db_g12_layout_and_load() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("thread-g12-multidb");
+        let future = unix_ms() + 3_600_000;
+        {
+            let db0 = server.store.db(0).expect("db0");
+            large_hash(db0, b"h0", 1200, 512, None);
+            large_set(db0, b"s0", 1200, 512);
+            db0.set(b"small0", b"v0", None);
+        }
+        {
+            let db3 = server.store.db(3).expect("db3");
+            large_hash(db3, b"h3", 1200, 512, None);
+            large_set(db3, b"s3", 1200, 512);
+            db3.set(b"small3", b"v3", None);
+        }
+        {
+            let db7 = server.store.db(7).expect("db7");
+            large_hash(db7, b"h7", 1200, 512, Some(future));
+            large_set(db7, b"s7", 1200, 512);
+            db7.set(b"small7", b"v7", None);
+        }
+        let pre = server.dataset_digest().expect("pre-image digest");
+        start_attached(&mut server, &dir);
+        tick_to_end(&mut server);
+        assert!(
+            server.rdb_last_bgsave_ok,
+            "the multi-DB thread save commits"
+        );
+        assert_run_charges_drained(&server, "thread multi-DB G12");
+        let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
+        let (dbs, records) = keyspace::record_layout(&bytes).expect("parse the dump");
+        assert_eq!(records.len(), 9, "6 clones + 3 small traversal keys");
+        assert!(
+            dbs.contains(&0) && dbs.contains(&3) && dbs.contains(&7),
+            "the dump has SELECTDB for every Db"
+        );
+        let clone_keys: HashSet<(u32, Vec<u8>)> = [
+            (0u32, b"h0".to_vec()),
+            (0, b"s0".to_vec()),
+            (3, b"h3".to_vec()),
+            (3, b"s3".to_vec()),
+            (7, b"h7".to_vec()),
+            (7, b"s7".to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        let found: HashSet<(u32, Vec<u8>)> = records
+            .iter()
+            .map(|(db, key, _, _)| (*db, key.clone()))
+            .filter(|entry| clone_keys.contains(entry))
+            .collect();
+        assert_eq!(found, clone_keys, "every attached table is recorded once");
+        let mut loaded = Server::new();
+        loaded.now_ms = server.now_ms;
+        loaded
+            .load_rdb(
+                &bytes[..],
+                LoadOptions {
+                    flush: true,
+                    allow_dup: false,
+                    kill_cause: "G12 LOAD",
+                },
+            )
+            .expect("load the thread dump with Server::load_rdb");
+        assert_eq!(
+            loaded.dataset_digest().expect("loaded digest"),
+            pre,
+            "the thread dump loads back to the pre-image"
+        );
+        thread_valkey_oracle(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// ADR-0010 (c) 3-iv: server-level C5 (G14) shapes. The reader is parked
+/// behind the head clone (H) while the executor waits at a pulled site; only
+/// the executor's pump can seal H and break the triangle. A small test-only
+/// hard cap makes the reader take the over-cap gate with a 300 KiB record, the
+/// same shape as the keyspace C5 fixture at the 512 MiB production cap.
+#[cfg(all(test, feature = "snapshot-thread"))]
+mod thread_c5_server_tests {
+    use super::*;
+    use crate::notify::tests::{client, run};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "ferrokv-thread-c5-{name}-{}-{n}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("fresh temp dir");
+        dir
+    }
+
+    fn large_hash(db: &mut keyspace::Db, key: &[u8], fields: usize, value_len: usize) {
+        let mut hash = db.hash_create(key);
+        for i in 0..fields {
+            hash.set(
+                format!("f{i:04}").as_bytes(),
+                &vec![b'x'; value_len],
+                -1,
+                false,
+            );
+        }
+        drop(hash);
+        assert_eq!(
+            db.encoding(key),
+            Some(keyspace::Encoding::Hashtable),
+            "the test hash must be hashtable-encoded"
+        );
+    }
+
+    struct Fixture {
+        server: Server,
+        dir: PathBuf,
+    }
+
+    /// H (fields x value bytes, attached) and the 300 KiB `s_over` that parks
+    /// the reader on the over-cap gate behind H's unpumped clone. `hard_cap`
+    /// makes `s_over` over-cap.
+    fn fixture(name: &str, fields: usize, value_len: usize, hard_cap: usize) -> Fixture {
+        let mut server = Server::new();
+        let dir = fresh_dir(name);
+        server.snapshot_dir = dir.clone();
+        server.snapshot_test_hard_cap = Some(hard_cap);
+        large_hash(server.store.db(0).expect("db0"), b"h", fields, value_len);
+        server
+            .store
+            .db(0)
+            .expect("db0")
+            .set(b"s_over", &vec![b'o'; 300 * 1024], None);
+        Fixture { server, dir }
+    }
+
+    impl Fixture {
+        fn start(&mut self) {
+            self.server.clone_attach = true;
+            self.server
+                .config
+                .insert(b"snapshot-clone-attach".to_vec(), b"yes".to_vec());
+            self.server.start_bgsave().expect("BGSAVE start");
+            // A bounded native deadline. 30 s (not 5 s) because the server
+            // fixture writes a 9 MiB record over the production 8 MiB retire
+            // limit and CI runs two processes at once; the RED still fails in
+            // bounded time and the site counter proves the loop was entered.
+            keyspace::snapshot_stream::set_test_wait_deadline(Some(
+                Instant::now() + Duration::from_secs(30),
+            ));
+        }
+
+        fn handle(&self) -> &StreamHandle {
+            self.server
+                .snapshot
+                .as_ref()
+                .expect("run")
+                .handle
+                .as_ref()
+                .expect("writer handle")
+        }
+
+        fn control(&self) -> &std::sync::Arc<ThreadControl> {
+            self.server
+                .snapshot
+                .as_ref()
+                .expect("run")
+                .thread
+                .as_ref()
+                .expect("thread")
+                .control()
+        }
+
+        /// Rule 1: nothing pumped H, the writer is parked on it, and the reader
+        /// has parked on the over-cap gate at least three times.
+        fn wait_parked(&mut self) {
+            let run_id = self.control().run().expect("bound run").id();
+            assert_eq!(
+                keyspace::run_open(run_id),
+                1,
+                "precondition: only H is attached"
+            );
+            assert!(
+                !keyspace::debug_key_clone_started(self.server.store.db(0).expect("db0"), b"h"),
+                "precondition: nothing has pumped H"
+            );
+            let parks0 = self.handle().test_gate_parks();
+            let end = Instant::now() + Duration::from_secs(30);
+            loop {
+                let parks = self.handle().test_gate_parks().saturating_sub(parks0);
+                if parks >= 3
+                    && self.handle().test_clone_writes() == 1
+                    && self.handle().test_clone_parks() > 0
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "the reader never parked behind H (delta={parks}, writes={}, clone_parks={})",
+                    self.handle().test_clone_writes(),
+                    self.handle().test_clone_parks()
+                );
+                std::thread::yield_now();
+            }
+            assert!(
+                !keyspace::debug_key_clone_started(self.server.store.db(0).expect("db0"), b"h"),
+                "no pump may run between setup and the op"
+            );
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            keyspace::snapshot_stream::set_test_wait_deadline(None);
+        }
+    }
+
+    /// Rule 2: the exact site parked, no deadline, the save completes and the
+    /// dump decodes; H's decoded fields equal the pre-image.
+    fn finish(f: &mut Fixture, site: &'static str, delta: usize) {
+        assert_eq!(
+            f.control().deadline_hit(),
+            None,
+            "the executor wait hit its test deadline; the {site} pump is the guard"
+        );
+        assert!(
+            delta > 0,
+            "the {site} site must be entered (site counter delta)"
+        );
+        let h_pre = f.server.digest_value(0, b"h").expect("H digest");
+        let end = Instant::now() + Duration::from_secs(120);
+        while f.server.snapshot.is_some() {
+            assert!(Instant::now() < end, "the C5 save did not finish");
+            f.server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert!(f.server.rdb_last_bgsave_ok, "the C5 save completes");
+        assert_eq!(keyspace::open_count(), 0, "every clone is closed");
+        let bytes = std::fs::read(f.dir.join("dump.rdb")).expect("dump");
+        let mut loaded = Server::new();
+        loaded.now_ms = f.server.now_ms;
+        loaded
+            .load_rdb(
+                &bytes[..],
+                crate::rdb_load::LoadOptions {
+                    flush: true,
+                    allow_dup: false,
+                    kill_cause: "C5 LOAD",
+                },
+            )
+            .expect("load the C5 dump");
+        assert_eq!(
+            loaded.digest_value(0, b"h").expect("H digest after load"),
+            h_pre,
+            "H's decoded fields equal the pre-image"
+        );
+    }
+
+    /// Claim shape: the reader claims an unattached hash (> `clone_max`,
+    /// below the 64 KiB attach threshold) and parks holding it; `HSET` then
+    /// enters `wait_claim`. The map names a ZADD on a skiplist zset, but zsets
+    /// are not routed in FerroKV (`zadd` is a known-unrouted command), so the
+    /// same `make_value_writable -> record_for_write -> wait_claim` path is
+    /// driven with a hash and a lowered `snapshot-clone-max-bytes`.
+    fn run_claim(big: bool) -> Duration {
+        let _serial = serial();
+        let (fields, value_len) = if big { (3000, 34_952) } else { (3000, 1400) };
+        let started = Instant::now();
+        let mut f = fixture("claim", fields, value_len, 256 * 1024);
+        let mut ehash = f.server.store.db(1).expect("db1").hash_create(b"e");
+        ehash.set(b"f0", &vec![b'e'; 48 * 1024], -1, false);
+        drop(ehash);
+        f.server.config.insert(
+            b"snapshot-clone-max-bytes".to_vec(),
+            (16 * 1024).to_string().into_bytes(),
+        );
+        f.start();
+        f.wait_parked();
+        assert!(
+            keyspace::debug_key_is_claimed(f.server.store.db(1).expect("db1"), b"e"),
+            "the reader holds e's claim while parked"
+        );
+        let waits0 = f.control().claim_waits();
+        let mut c = client();
+        c.db = 1;
+        assert_eq!(
+            run(&mut f.server, &mut c, &[b"HSET", b"e", b"f1", b"v"]),
+            b":1\r\n".to_vec(),
+            "the claim-shape HSET returns"
+        );
+        let claim_delta = f.control().claim_waits().saturating_sub(waits0);
+        finish(&mut f, "wait_claim", claim_delta);
+        let elapsed = started.elapsed();
+        let _ = f.server.store.db(1).expect("db1").delete(b"e");
+        std::fs::remove_dir_all(&f.dir).ok();
+        elapsed
+    }
+
+    #[test]
+    fn thread_server_c5_claim_shape() {
+        run_claim(false);
+    }
+
+    #[ignore = "100 MiB G14/C5 server timing cell; run explicitly in release with no other heavy job"]
+    #[test]
+    fn thread_server_c5_claim_shape_100mb() {
+        if cfg!(debug_assertions) {
+            eprintln!("server C5 claim 100 MB: skipped (release-only timing gate)");
+            return;
+        }
+        let elapsed = run_claim(true);
+        eprintln!("server C5 claim 100 MB: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "server C5 claim 100 MB must finish in < 1 s, took {elapsed:?}"
+        );
+    }
+
+    /// Limit shape: one ~9 MiB record crosses the production 8 MiB retire
+    /// limit on its own, so its DEL enters `wait_below_limit` while the reader
+    /// is parked behind H.
+    fn run_limit(big: bool) -> Duration {
+        let _serial = serial();
+        let (fields, value_len) = if big { (3000, 34_952) } else { (3000, 1400) };
+        let started = Instant::now();
+        let mut f = fixture("limit", fields, value_len, 256 * 1024);
+        f.server
+            .store
+            .db(1)
+            .expect("db1")
+            .set(b"s_park", &vec![b'o'; 300 * 1024], None);
+        f.start();
+        f.wait_parked();
+        let parks0 = f.control().limit_wait_parks();
+        f.server
+            .store
+            .db(0)
+            .expect("db0")
+            .set(b"t", &vec![b't'; 9 * 1024 * 1024], None);
+        assert!(
+            f.server.store.db(0).expect("db0").delete(b"t"),
+            "the limit-shape DEL returns"
+        );
+        let limit_delta = f.control().limit_wait_parks().saturating_sub(parks0);
+        finish(&mut f, "wait_below_limit", limit_delta);
+        let elapsed = started.elapsed();
+        std::fs::remove_dir_all(&f.dir).ok();
+        elapsed
+    }
+
+    #[test]
+    fn thread_server_c5_limit_shape() {
+        run_limit(false);
+    }
+
+    #[ignore = "100 MiB G14/C5 server timing cell; run explicitly in release with no other heavy job"]
+    #[test]
+    fn thread_server_c5_limit_shape_100mb() {
+        if cfg!(debug_assertions) {
+            eprintln!("server C5 limit 100 MB: skipped (release-only timing gate)");
+            return;
+        }
+        let elapsed = run_limit(true);
+        eprintln!("server C5 limit 100 MB: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "server C5 limit 100 MB must finish in < 1 s, took {elapsed:?}"
+        );
+    }
+
+    /// Executor over-cap shape: the reader holds the over-cap slot; `EXPIRE x`
+    /// on a ~9 MiB unvisited string in a later Db takes the executor gate loop.
+    fn run_exec(big: bool) -> Duration {
+        let _serial = serial();
+        let (fields, value_len) = if big { (3000, 34_952) } else { (3000, 1400) };
+        let started = Instant::now();
+        let mut f = fixture("exec", fields, value_len, 256 * 1024);
+        f.server
+            .store
+            .db(1)
+            .expect("db1")
+            .set(b"s_park", &vec![b'o'; 300 * 1024], None);
+        f.server
+            .store
+            .db(2)
+            .expect("db2")
+            .set(b"x", &vec![b'x'; 9 * 1024 * 1024], None);
+        f.start();
+        f.wait_parked();
+        let parks0 = f.control().exec_gate_parks();
+        assert!(
+            f.server
+                .store
+                .db(2)
+                .expect("db2")
+                .set_expire(b"x", Some(4_000_000_000_000)),
+            "the executor over-cap EXPIRE returns"
+        );
+        let exec_delta = f.control().exec_gate_parks().saturating_sub(parks0);
+        finish(&mut f, "exec_gate", exec_delta);
+        let elapsed = started.elapsed();
+        std::fs::remove_dir_all(&f.dir).ok();
+        elapsed
+    }
+
+    #[test]
+    fn thread_server_c5_executor_over_cap_shape() {
+        run_exec(false);
+    }
+
+    #[ignore = "100 MiB G14/C5 server timing cell; run explicitly in release with no other heavy job"]
+    #[test]
+    fn thread_server_c5_executor_over_cap_shape_100mb() {
+        if cfg!(debug_assertions) {
+            eprintln!("server C5 exec 100 MB: skipped (release-only timing gate)");
+            return;
+        }
+        let elapsed = run_exec(true);
+        eprintln!("server C5 exec 100 MB: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "server C5 exec 100 MB must finish in < 1 s, took {elapsed:?}"
+        );
     }
 }

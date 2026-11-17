@@ -511,6 +511,8 @@ impl ThreadControl {
     /// }
     /// ```
     pub fn attach_run(&self, run: crate::view::Run) -> &crate::view::Run {
+        #[cfg(any(test, feature = "test-hooks"))]
+        ATTACH_RUN_CALLS.fetch_add(1, Ordering::Relaxed);
         match self.run.set(run) {
             Ok(()) => self.run.get().expect("a run is bound"),
             Err(_) => {
@@ -1920,6 +1922,17 @@ impl Drop for ThreadHandle {
             let _ = thread.join();
         }
     }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+static ATTACH_RUN_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Test hook (3-iv): how many times [`ThreadControl::attach_run`] was called in
+/// this process. The server asserts one per save.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn debug_attach_run_calls() -> usize {
+    ATTACH_RUN_CALLS.load(Ordering::Relaxed)
 }
 
 #[cfg(any(test, feature = "test-hooks"))]

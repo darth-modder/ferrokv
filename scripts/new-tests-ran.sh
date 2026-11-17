@@ -411,6 +411,22 @@ tests=(
   # ADR-0010 (c) 3-iv: the default-build belt, abort_without_reader, server wiring
   scheme_c_same_run_cross_db_move_refused_at_start
   abort_without_reader_after_spawn_refuses
+  thread_clone_bgsave_attaches_and_completes
+  clone_attach_off_thread_build_never_attaches
+  thread_bgsave_during_clone_tail_reports_in_progress
+  bgsave_during_clone_tail_reports_in_progress
+  thread_spawn_failure_leaves_no_clone
+  thread_server_run_start_refusal_precedes_db_starts
+  thread_kill_requests_thread_abort
+  thread_g8_kill_matrix
+  thread_top_check_sees_thread_abort
+  thread_multi_db_g12_layout_and_load
+  thread_server_c5_claim_shape
+  thread_server_c5_limit_shape
+  thread_server_c5_executor_over_cap_shape
+  thread_server_c5_claim_shape_100mb
+  thread_server_c5_limit_shape_100mb
+  thread_server_c5_executor_over_cap_shape_100mb
 )
 rc=0
 : > "$out"

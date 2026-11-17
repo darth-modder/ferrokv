@@ -3614,18 +3614,16 @@ fn legacy_start_in_thread_tail_refuses_orphans() {
     let mut store = KvStore::new();
     let (control, handle, path, reader, _run_id) = tail_clone_open(&mut store, "legacy-tail");
     let owner = store.owner();
-    let before = {
-        let _serial = process_counter_lock();
-        crate::debug_legacy_orphan_refusals()
-    };
+    // The lock covers the start and both counter reads: the counter is
+    // process-wide and libtest runs tests in-process (DR1 nit).
+    let _serial = process_counter_lock();
+    let before = crate::debug_legacy_orphan_refusals();
     store
         .db(0)
         .expect("db0")
         .start_snapshot(Box::new(VecSink(Vec::new())));
-    let after = {
-        let _serial = process_counter_lock();
-        crate::debug_legacy_orphan_refusals()
-    };
+    let after = crate::debug_legacy_orphan_refusals();
+    drop(_serial);
     assert_eq!(
         after,
         before + 1,

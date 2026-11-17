@@ -300,9 +300,12 @@ step_27_nextest_alloc_acct_guard() {
 step_28_nextest_snapshot_thread_debug() {
   # The release runs compile out debug_assert!, so run the thread snapshot tests once in the
   # debug profile to execute the debug-only invariants natively. `thread_` covers the 3-ii
-  # thread-build attach/detach tests. 3-iv adds the server's real thread-build attach tests
-  # (and their own step); a zero-match server filter is not a gate today.
+  # thread-build attach/detach tests.
   timeout 2400 cargo nextest run -p keyspace --features snapshot-thread thread_
+  # 3-iv: the server's real thread-build attach/kill tests. The filter selects
+  # real tests (the module has several `thread_clone_*` cases); no
+  # `--no-tests=pass`, so an empty selection is a failure.
+  timeout 2400 cargo nextest run -p server --features snapshot-thread thread_clone
 }
 
 step_29_miri_keyspace() {
@@ -389,6 +392,10 @@ step_35_nextest_g14_100mb() {
   # run with the feature exercises their `< 1 s` cells; the server is left out
   # so this stays the keyspace C5 gate (the server's C5 100 MB cell is 3-iv).
   timeout 2400 cargo nextest run --release -j 1 -p keyspace --features snapshot-thread \
+    --run-ignored only -E 'test(/_100mb$/)'
+  # 3-iv: the server-level C5 100 MB cells (claim, limit, executor over-cap)
+  # run on the thread build; keyspace-only above does not see them.
+  timeout 2400 cargo nextest run --release -j 1 -p server --features snapshot-thread \
     --run-ignored only -E 'test(/_100mb$/)'
 }
 
