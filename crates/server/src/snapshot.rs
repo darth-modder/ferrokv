@@ -4919,6 +4919,67 @@ mod thread_clone_server_tests {
         }
     }
 
+    /// A sink that refuses the start-of-save clone batch fails the save: the
+    /// control is aborted (`request_abort`), so the reader fails; without that
+    /// abort the writer only sees the traversal records and commits a dump
+    /// missing every attached key. Guard: the `control.request_abort()` in
+    /// `start_thread_snapshot_run`'s `record_clones` `Err` arm.
+    #[test]
+    fn thread_clone_sink_refusal_fails_the_save() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("sink-refusal");
+        big_hash(&mut server, 0, b"h");
+        server.snapshot_dir = dir.clone();
+        set_clone_attach(&mut server, true);
+        keyspace::snapshot_stream::set_clone_record_refusal(true);
+        server.start_bgsave().expect("BGSAVE start");
+        keyspace::snapshot_stream::set_clone_record_refusal(false);
+        tick_to_end(&mut server);
+        assert!(
+            !server.rdb_last_bgsave_ok,
+            "a refused clone batch fails the save"
+        );
+        assert_eq!(
+            keyspace::open_count(),
+            0,
+            "the refused batch leaves no clone"
+        );
+        let bytes = std::fs::read(dir.join("dump.rdb")).unwrap_or_default();
+        assert!(
+            !bytes.windows(1).any(|w| w == b"h"),
+            "a failed save does not commit the dump"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Shutdown aborts the run's clones before it joins the writer: with the
+    /// clone never sealed, a writer wait before the abort would hang. Guard:
+    /// the `run.abort_clones()` first in `abort_snapshot_for_shutdown` (the
+    /// documented order abort_clones -> abort_thread_snapshot -> stop -> join
+    /// -> handle.wait -> lazyfree::shutdown).
+    #[test]
+    fn thread_shutdown_aborts_clones_before_bio_shutdown() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("shutdown-order");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        assert!(
+            keyspace::open_count() > 0,
+            "precondition: the run has an open clone"
+        );
+        server.abort_snapshot_for_shutdown();
+        assert_eq!(
+            keyspace::open_count(),
+            0,
+            "shutdown aborted the clones before the writer join"
+        );
+        assert!(server.snapshot.is_none(), "shutdown took the run");
+        assert_run_charges_drained(&server, "thread shutdown");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The top-of-tick failure check sees a thread abort even when the dummy
     /// sink and `run.cancelled` do not: without it one more pump runs on an
     /// already-aborted run. Pinned by the pump-budget counter.

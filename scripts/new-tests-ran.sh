@@ -421,6 +421,8 @@ tests=(
   thread_g8_kill_matrix
   thread_top_check_sees_thread_abort
   thread_multi_db_g12_layout_and_load
+  thread_clone_sink_refusal_fails_the_save
+  thread_shutdown_aborts_clones_before_bio_shutdown
   thread_server_c5_claim_shape
   thread_server_c5_limit_shape
   thread_server_c5_executor_over_cap_shape
