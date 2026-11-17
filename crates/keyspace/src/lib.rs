@@ -2907,6 +2907,49 @@ impl Db {
         }
     }
 
+    /// 3-iv default-build belt: before `attach_large`'s already-marked skip,
+    /// refuse a marked entry whose `version < epoch`. Such a table was marked by
+    /// this run in an earlier Db and MOVEd here before this Db's bump. The index
+    /// holds every marked collection table at any size (`set_object` indexes a
+    /// marked install). Aborts every clone (`abort_all` clears the marker), logs
+    /// once, counts `debug_legacy_orphan_refusals`, and returns `true`; the
+    /// caller aborts the sink so the save reports err, and attaches nothing.
+    #[cfg(not(feature = "snapshot-thread"))]
+    fn begin_snapshot_belt(&mut self, epoch: u32) -> bool {
+        let keys: Vec<Box<[u8]>> = self.large.iter().cloned().collect();
+        for key in keys {
+            let Some(entry) = self.keys.get(&key) else {
+                continue;
+            };
+            if entry.is_string() {
+                continue;
+            }
+            let (ty, enc) = (entry.obj_type(), entry.encoding());
+            if !Self::is_large_collection(ty, enc) {
+                continue;
+            }
+            // SAFETY: a non-string entry's value is its live table.
+            let ht = entry.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable;
+            // SAFETY: `ht` is a live table; the predicate is "marked at the
+            // bump, not visited by this run".
+            if !unsafe { view::hashtable_is_marked(ht) } || entry.version() >= epoch {
+                continue;
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            LEGACY_ORPHAN_REFUSALS.fetch_add(1, Ordering::Relaxed);
+            if !LEGACY_ORPHAN_REFUSAL_LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "snapshot: start found a marked table below the new epoch (a clone of \
+                     this run MOVEd into this Db before its bump); aborting the in-flight \
+                     save (3-iv belt)"
+                );
+            }
+            view::abort_all();
+            return true;
+        }
+        false
+    }
+
     /// M1-3 belt (thread build): before `attach_large`'s already-marked skip,
     /// refuse a marked entry whose `version < epoch`. Such a table was marked at
     /// the bump but never visited by this run: a clone of this run MOVEd into
@@ -3039,6 +3082,24 @@ impl Db {
             .is_some_and(|s| s.sink.supports_clones());
         if !supports {
             return;
+        }
+        // 3-iv default-build belt (the residual in ADR §14 "Marked ⇒ visited"):
+        // a same-run cross-Db MOVE of an attached table before this Db's start
+        // leaves a marked table whose version is below the new epoch. `attach_large`
+        // skips already-marked tables, so the release traversal would record it
+        // as well as its clone (a duplicate key; not UB). Refuse it: abort every
+        // clone, count, log once, abort the sink so the save reports err, and
+        // attach nothing. The check is after the bump (the epoch is what makes
+        // the stale table identifiable) and before `attach_large`.
+        #[cfg(not(feature = "snapshot-thread"))]
+        {
+            let epoch = self.snapshot.as_ref().expect("active snapshot").epoch;
+            if self.begin_snapshot_belt(epoch) {
+                if let Some(s) = self.snapshot.as_ref() {
+                    s.sink.abort_sink();
+                }
+                return;
+            }
         }
         self.install_attach_bio_hooks();
         let epoch = self.snapshot.as_ref().expect("active snapshot").epoch;
