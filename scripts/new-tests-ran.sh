@@ -396,6 +396,12 @@ tests=(
   reused_control_refused_before_bump
   same_run_cross_db_move_refused_at_bump
   thread_no_bound_run_refused_without_panic
+  # ADR-0010 (c) 3-iii DR1: the one guard inside the bump functions
+  kss_start_in_clone_tail_refuses_orphans
+  no_bound_run_start_in_clone_tail_refuses_orphans
+  abort_without_reader_aborts_bound_run
+  legacy_start_in_thread_tail_refuses_orphans
+  scheme_c_start_with_foreign_run_clone_open_refuses
 )
 rc=0
 : > "$out"

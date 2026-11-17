@@ -2066,3 +2066,78 @@ mod exactly_once {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// DR1 (H1 closure, default build): the legacy `begin_snapshot` guard
+// ---------------------------------------------------------------------------
+
+/// A foreign run's clone left open in the C1 tail must be refused before the
+/// next run's bump. Run 1 attaches `h`, its traversal commits, and its clone
+/// stays open (`finish_snapshot` leaves the unsealed clone). Run 2 then starts
+/// with a fresh `Run`: `SameRun(run2)` sees run 1's clone as an orphan,
+/// `abort_all` clears it (counted), and the new save's attach proceeds.
+///
+/// Guard: the `BumpGuard` check before the bump in `begin_snapshot`.
+/// RED: remove it; the counted refusal does not rise, `run_open(run1)` stays 1
+/// and run 2 attaches nothing (the still-marked table is skipped).
+#[test]
+fn scheme_c_start_with_foreign_run_clone_open_refuses() {
+    static LEGACY_ORPHAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let mut db = Db::new();
+    make_hash(&mut db, b"h", 4, true);
+    let path1 = artifact("foreign-run-tail-1");
+    let (sink1, handle1) =
+        writer_rdb_with_cap(&path1, 8 << 20, 512 << 20, counts_for(1), None).expect("rdb writer 1");
+    let run1 = view::new_run();
+    db.start_snapshot_run(sink1, DEFAULT_CLONE_MAX_BYTES, &run1);
+    assert_eq!(view::run_open(run1.id()), 1, "run 1 attaches h");
+    // Commit the traversal; h's clone is still open (the C1 tail).
+    finish_with_writer(&mut db);
+    assert!(db.snapshot.is_none(), "run 1's snapshot is gone");
+    assert_eq!(
+        view::run_open(run1.id()),
+        1,
+        "precondition: run 1's clone is still open in the tail"
+    );
+
+    let path2 = artifact("foreign-run-tail-2");
+    let (sink2, handle2) =
+        writer_rdb_with_cap(&path2, 8 << 20, 512 << 20, counts_for(1), None).expect("rdb writer 2");
+    let run2 = view::new_run();
+    let _serial = LEGACY_ORPHAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = crate::debug_legacy_orphan_refusals();
+    db.start_snapshot_run(sink2, DEFAULT_CLONE_MAX_BYTES, &run2);
+    let after = crate::debug_legacy_orphan_refusals();
+    drop(_serial);
+    assert_eq!(
+        after,
+        before + 1,
+        "begin_snapshot must refuse run 1's still-open clone before run 2's bump"
+    );
+    assert_eq!(
+        view::run_open(run1.id()),
+        0,
+        "the legacy guard aborts the foreign run's clone"
+    );
+    assert_eq!(
+        view::run_open(run2.id()),
+        1,
+        "the fresh attach proceeds after the refusal"
+    );
+    let (marked, version, epoch) = {
+        let e = db.keys.get(b"h").expect("h");
+        (Db::entry_is_marked(e), e.version(), db.active_epoch())
+    };
+    assert!(
+        !(marked && version < epoch),
+        "nothing is left marked below the new epoch (marked={marked}, {version} < {epoch})"
+    );
+    // Finish run 2 and clean up.
+    finish_with_writer(&mut db);
+    let _ = db.abort_snapshot();
+    let _ = handle1.wait();
+    let _ = handle2.wait();
+    let _ = std::fs::remove_file(&path1);
+    let _ = std::fs::remove_file(&path2);
+    assert_eq!(view::open_count(), 0, "every clone is closed");
+}

@@ -2974,7 +2974,11 @@ fn thread_spawn_failure_drop_does_not_hang() {
                 open_after, 0,
                 "Db::drop after a failed spawn must abort its own run's clone (M7)"
             );
-            assert_eq!(backstop, 0, "nothing may be marked after the drop");
+            assert_eq!(
+                backstop, 0,
+                "the drop must not take a marked-unvisited backstop (the L1 \
+                 abort_without_reader left nothing marked)"
+            );
         }
         Err(_) => panic!(
             "Db::drop hung after a failed thread spawn; the failed-spawn \
@@ -3358,4 +3362,292 @@ fn thread_no_bound_run_refused_without_panic() {
     let _ = handle.wait();
     drop(store);
     cleanup(&path);
+}
+
+// ---------------------------------------------------------------------------------------
+// DR1 (H1 closure): the KSS (A1), L5 (A2), abort-without-reader (A7) and legacy
+// begin_snapshot (A8) routes through the one guard inside the bump functions.
+// Each is cut from the final head as a RED in the dr1 report.
+// ---------------------------------------------------------------------------------------
+
+/// Leave db0 in the P2 "tail": the reader finished the scan, `h`'s clone is
+/// still open, and db0's snapshot has ended. The next start on this owner must
+/// see an orphan.
+#[cfg(not(miri))]
+fn tail_clone_open(
+    store: &mut KvStore,
+    tag: &str,
+) -> (
+    Arc<snapshot_thread::ThreadControl>,
+    StreamHandle,
+    PathBuf,
+    snapshot_thread::ThreadHandle,
+    view::RunId,
+) {
+    let (control, handle, path) = control_and_writer(tag);
+    let run_id = control.attach_run(view::new_run()).id();
+    make_hash(store.db(0).expect("db0"), b"h", 900, 96);
+    let v0 = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    let reader = snapshot_thread::spawn(vec![v0], Arc::clone(&control), None).expect("spawn");
+    let end = deadline();
+    while !reader.is_scan_done() {
+        assert!(Instant::now() < end, "the tail scan never finished");
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        view::run_open(run_id),
+        1,
+        "precondition: the tail keeps h's clone open"
+    );
+    store.db(0).expect("db0").end_thread_snapshot();
+    (control, handle, path, reader, run_id)
+}
+
+/// A1: a KSS (non-clone-capable) start in the tail of an attaching run. The KSS
+/// branch is the plain path, so the `Plain` guard inside
+/// `start_thread_snapshot_inner` must refuse the orphan: one refusal on the KSS
+/// control, every clone aborted, nothing marked, and the control is **not**
+/// itself aborted. The following DEL takes no backstop.
+///
+/// Guard: `BumpGuard::Plain` computes `own = 0` inside the bump.
+/// RED: make the `Plain` arm compute `own = open`; the bump then leaves `h`
+/// marked with `version < epoch` and the refusal count is 0.
+#[cfg_attr(
+    miri,
+    ignore = "native KSS tail shape; A1 is pinned in debug and release"
+)]
+#[test]
+fn kss_start_in_clone_tail_refuses_orphans() {
+    let _bound = WaitBound::new();
+    let mut store = KvStore::new();
+    let (control, handle, path, reader, _run_id) = tail_clone_open(&mut store, "kss-tail");
+    let owner = store.owner();
+    let kpath = scratch_path("kss-tail-kss");
+    let (ksink, khandle) =
+        writer_kss_thread_capped(&kpath, 8 << 20, 512 << 20, None).expect("kss writer");
+    let kss = snapshot_thread::ThreadControl::new(ksink);
+    let _kv = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&kss));
+    assert_eq!(
+        kss.orphan_refusals(),
+        1,
+        "a KSS start in the clone tail must take the Plain orphan guard (A1)"
+    );
+    assert_eq!(
+        view::open_count_for(owner),
+        0,
+        "the Plain guard aborts the tail clone (A1)"
+    );
+    assert!(
+        !Db::entry_is_marked(store.db(0).expect("db0").keys.get(b"h").expect("h")),
+        "nothing stays marked after the KSS tail refusal (A1)"
+    );
+    assert!(
+        !kss.is_aborted(),
+        "a non-attaching start is not itself aborted (A1)"
+    );
+    let backstop_before = kss.marked_unvisited_backstop();
+    assert!(store.db(0).expect("db0").delete(b"h"));
+    assert_eq!(
+        kss.marked_unvisited_backstop(),
+        backstop_before,
+        "the DEL after the KSS tail refusal takes no backstop (A1)"
+    );
+    view::abort_all();
+    kss.abort_without_reader();
+    store.db(0).expect("db0").end_thread_snapshot();
+    control.request_abort();
+    reader.stop();
+    let _ = reader.join();
+    let _ = handle.wait();
+    let _ = khandle.wait();
+    drop(store);
+    cleanup(&path);
+    cleanup(&kpath);
+    assert_eq!(view::open_count(), 0, "every clone is closed (A1)");
+}
+
+/// A2: the L5 branch (a clone-capable control with no bound `Run`) in the tail
+/// of an attaching run. It takes the plain path, whose `Plain` guard refuses the
+/// orphan; the control is aborted by the L5 refusal.
+///
+/// Guard: the `Plain` guard at the `start_thread_snapshot` fallback.
+/// RED: the same `Plain` arm change; the table stays marked below the new epoch
+/// and the refusal count is 0.
+#[cfg_attr(
+    debug_assertions,
+    ignore = "L5 is a release refusal; debug asserts on a missing Run"
+)]
+#[cfg_attr(miri, ignore = "native L5 tail shape; A2 is pinned in release")]
+#[test]
+fn no_bound_run_start_in_clone_tail_refuses_orphans() {
+    let _bound = WaitBound::new();
+    let mut store = KvStore::new();
+    let (control, handle, path, reader, _run_id) = tail_clone_open(&mut store, "l5-tail");
+    let owner = store.owner();
+    let (c2, handle2, path2) = control_and_writer("l5-tail-norun");
+    assert!(c2.run().is_none(), "precondition: no Run was bound");
+    let _v = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&c2));
+    assert_eq!(
+        c2.orphan_refusals(),
+        1,
+        "the L5 branch must take the Plain orphan guard in the tail (A2)"
+    );
+    assert!(c2.is_aborted(), "the L5 refusal aborts the control (A2)");
+    assert_eq!(
+        view::open_count_for(owner),
+        0,
+        "the Plain guard aborts the tail clone (A2)"
+    );
+    assert!(
+        !Db::entry_is_marked(store.db(0).expect("db0").keys.get(b"h").expect("h")),
+        "nothing stays marked after the L5 tail refusal (A2)"
+    );
+    view::abort_all();
+    c2.abort_without_reader();
+    store.db(0).expect("db0").end_thread_snapshot();
+    control.request_abort();
+    reader.stop();
+    let _ = reader.join();
+    let _ = handle.wait();
+    let _ = handle2.wait();
+    drop(store);
+    cleanup(&path);
+    cleanup(&path2);
+    assert_eq!(view::open_count(), 0, "every clone is closed (A2)");
+}
+
+/// A7: the public `abort_without_reader` must abort the bound run first; a
+/// control closed without a reader then leaves `run_open == 0`,
+/// `open_count_for(owner) == 0` and nothing marked. A later KSS start sees no
+/// orphan and is not refused.
+///
+/// Guard: the `view::abort_run(run.id())` at the top of `abort_without_reader`.
+/// RED: remove it; `run_open` stays 1 and the test fails on the first assert.
+#[cfg_attr(
+    miri,
+    ignore = "native abort-without-reader shape; A7 is pinned in debug and release"
+)]
+#[test]
+fn abort_without_reader_aborts_bound_run() {
+    let _bound = WaitBound::new();
+    let (control, handle, path) = control_and_writer("abort-without-reader");
+    let run = control.attach_run(view::new_run());
+    let mut store = KvStore::new();
+    make_hash(store.db(0).expect("db0"), b"h", miri_hash_fields(), 20_000);
+    let owner = store.owner();
+    let _v0 = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&control));
+    assert_eq!(
+        view::run_open(run.id()),
+        1,
+        "precondition: the attach bound one clone"
+    );
+    control.abort_without_reader();
+    assert_eq!(
+        view::run_open(run.id()),
+        0,
+        "abort_without_reader must abort the bound run first (A7)"
+    );
+    assert_eq!(
+        view::open_count_for(owner),
+        0,
+        "abort_without_reader leaves no open clone of the owner (A7)"
+    );
+    assert!(
+        !Db::entry_is_marked(store.db(0).expect("db0").keys.get(b"h").expect("h")),
+        "abort_without_reader leaves nothing marked (A7)"
+    );
+    store.db(0).expect("db0").end_thread_snapshot();
+
+    let kpath = scratch_path("abort-without-reader-kss");
+    let (ksink, khandle) =
+        writer_kss_thread_capped(&kpath, 8 << 20, 512 << 20, None).expect("kss writer");
+    let kss = snapshot_thread::ThreadControl::new(ksink);
+    let _kv = store
+        .db(0)
+        .expect("db0")
+        .start_thread_snapshot_run(Arc::clone(&kss));
+    assert_eq!(
+        kss.orphan_refusals(),
+        0,
+        "a cleared tail must not be refused by the next Plain start (A7)"
+    );
+    assert!(
+        !Db::entry_is_marked(store.db(0).expect("db0").keys.get(b"h").expect("h")),
+        "nothing is marked after the follow-up start (A7)"
+    );
+    view::abort_all();
+    kss.abort_without_reader();
+    store.db(0).expect("db0").end_thread_snapshot();
+    let _ = handle.wait();
+    let _ = khandle.wait();
+    drop(store);
+    cleanup(&path);
+    cleanup(&kpath);
+    assert_eq!(view::open_count(), 0, "every clone is closed (A7)");
+}
+
+/// A8: the legacy `start_snapshot` (thread build) in the tail of an attaching
+/// run. `begin_snapshot`'s `Plain` guard must refuse the orphan: the counted
+/// legacy refusal rises by one, every clone is aborted and nothing is marked.
+///
+/// Guard: the `BumpGuard` check before the bump in `begin_snapshot`.
+/// RED: remove it; the counter does not rise and `h` stays marked (its marker is
+/// live in both builds).
+#[cfg_attr(
+    miri,
+    ignore = "native legacy tail shape; A8 is pinned in debug and release"
+)]
+#[test]
+fn legacy_start_in_thread_tail_refuses_orphans() {
+    let _bound = WaitBound::new();
+    let mut store = KvStore::new();
+    let (control, handle, path, reader, _run_id) = tail_clone_open(&mut store, "legacy-tail");
+    let owner = store.owner();
+    let before = {
+        let _serial = process_counter_lock();
+        crate::debug_legacy_orphan_refusals()
+    };
+    store
+        .db(0)
+        .expect("db0")
+        .start_snapshot(Box::new(VecSink(Vec::new())));
+    let after = {
+        let _serial = process_counter_lock();
+        crate::debug_legacy_orphan_refusals()
+    };
+    assert_eq!(
+        after,
+        before + 1,
+        "the legacy begin_snapshot must refuse the tail orphan (A8)"
+    );
+    assert_eq!(
+        view::open_count_for(owner),
+        0,
+        "the legacy guard aborts the tail clone (A8)"
+    );
+    assert!(
+        !Db::entry_is_marked(store.db(0).expect("db0").keys.get(b"h").expect("h")),
+        "nothing stays marked after the legacy tail refusal (A8)"
+    );
+    view::abort_all();
+    store.db(0).expect("db0").abort_snapshot();
+    control.request_abort();
+    reader.stop();
+    let _ = reader.join();
+    let _ = handle.wait();
+    drop(store);
+    cleanup(&path);
+    assert_eq!(view::open_count(), 0, "every clone is closed (A8)");
 }

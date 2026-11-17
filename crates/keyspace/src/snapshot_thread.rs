@@ -493,7 +493,7 @@ impl ThreadControl {
     /// an owned `Run` or `Arc<Run>`, so the M1 binding cannot be bypassed with
     /// `Arc::try_unwrap` and re-bound to a fresh control:
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0308
     /// use std::sync::Arc;
     /// use keyspace::snapshot_thread::ThreadControl;
     /// use keyspace::Run;
@@ -811,8 +811,9 @@ impl ThreadControl {
     ///
     /// M1(b)/M6: if the reader was never spawned, no thread will ever set
     /// `scan_done`; behave like [`ThreadControl::abort_without_reader`] instead
-    /// of waiting forever. A pre-spawn refusal or panic therefore cannot hang
-    /// `Db::drop`, and [`spawn`] closes the control the same way when
+    /// of waiting forever (that function also aborts the bound run's clones). A
+    /// pre-spawn refusal or panic therefore cannot hang `Db::drop`, and
+    /// [`spawn`] closes the control the same way when
     /// `thread::Builder::spawn` fails after `spawned` was set.
     ///
     /// A2/T5: this function **never pumps**. Both wait loops below are entered
@@ -822,7 +823,9 @@ impl ThreadControl {
     /// - `Db::abort_thread_snapshot_only` (`Db::drop`) calls
     ///   `view::abort_run(this control's run)` first, so
     ///   `run_open(run) == 0` for this run (another store's clones on this
-    ///   thread are not this wait's concern, Q6/M7).
+    ///   thread are not this wait's concern, Q6/M7);
+    /// - the `!spawned` branch calls `abort_without_reader`, which aborts this
+    ///   control's run before closing the control.
     ///
     /// Both are pinned by `abort_wait_saw_open` / `abort_wait_saw_own_open`. A
     /// pump here would be the C5 triangle with the reader already aborting.
@@ -1119,7 +1122,15 @@ impl ThreadControl {
     }
 
     /// Close the writer if spawning the reader failed before any view was used.
+    ///
+    /// H1: first abort the bound run's clones (`abort_run`, owner/run-scoped), so
+    /// a control closed without a reader leaves `open_count_for(owner) == 0` and
+    /// nothing marked. A public caller can reach this directly (A7); `spawn`'s
+    /// failure paths and `abort_and_wait`'s `!spawned` branch rely on it.
     pub fn abort_without_reader(&self) {
+        if let Some(run) = self.run() {
+            crate::view::abort_run(run.id());
+        }
         self.request_abort();
         self.scan_done.store(true, Ordering::Release);
         self.stop();
@@ -1932,14 +1943,11 @@ pub fn spawn(
         control.spawned.store(true, Ordering::Release);
     }
     // M6: `spawned` is already true, so a failure here must not leave
-    // `abort_and_wait` waiting for a reader that never started. L1: close the
-    // attached clones of this control's run first, so a failed spawn leaves
-    // `open_count_for(owner) == 0` and nothing marked. Then close the control
-    // exactly as a pre-spawn refusal would.
+    // `abort_and_wait` waiting for a reader that never started. L1:
+    // `abort_without_reader` aborts this control's run's clones first, so a
+    // failed spawn leaves `open_count_for(owner) == 0` and nothing marked, then
+    // closes the control exactly as a pre-spawn refusal would.
     if take_fail_next_spawn() {
-        if let Some(run) = control.run() {
-            crate::view::abort_run(run.id());
-        }
         control.abort_without_reader();
         return Err(io::Error::other("injected snapshot thread spawn failure"));
     }
@@ -2030,15 +2038,13 @@ pub fn spawn(
             }
             reader_control.finish_sink();
         });
-    // M6: `Builder::spawn` failed after `spawned = true`. L1: abort this
-    // control's run's clones first, then close the control so `abort_and_wait`
-    // never waits for a reader that never started.
+    // M6: `Builder::spawn` failed after `spawned = true`. L1:
+    // `abort_without_reader` aborts this control's run's clones first, then
+    // closes the control so `abort_and_wait` never waits for a reader that never
+    // started.
     let thread = match spawned {
         Ok(thread) => thread,
         Err(error) => {
-            if let Some(run) = control.run() {
-                crate::view::abort_run(run.id());
-            }
             control.abort_without_reader();
             return Err(error);
         }
