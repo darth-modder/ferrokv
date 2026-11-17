@@ -402,6 +402,7 @@ tests=(
   abort_without_reader_aborts_bound_run
   legacy_start_in_thread_tail_refuses_orphans
   scheme_c_start_with_foreign_run_clone_open_refuses
+  attach_with_another_runs_clone_open_refuses
 )
 rc=0
 : > "$out"

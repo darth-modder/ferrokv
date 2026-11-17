@@ -1332,15 +1332,20 @@ fn attach_across_dbs_in_one_run() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Serialises the reads of the process-global legacy-refusal counter, so a
+/// libtest process (which runs both default-build tests together) cannot
+/// interleave the two deltas.
+static LEGACY_ORPHAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// H1 companion: a clone left open by ANOTHER run means the previous save has
-/// not finished; attaching here would mix two runs' inventories, so the
-/// start-of-run assertion fires. Guard: the `run_open(run.id()) == open_count()`
-/// check; with the old unconditional `open_count() == 0` this test could not
-/// even reach a second Db.
+/// not finished; `begin_snapshot`'s `SameRun` guard aborts it before the second
+/// run's bump (the old `debug_assert_eq!` is gone, DR1). The stale table is
+/// unmarked and the second save attaches its own table.
+///
+/// Guard: the `BumpGuard::SameRun` check in `begin_snapshot`.
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "another run's clones open")]
-fn attach_with_another_runs_clone_open_panics() {
+fn attach_with_another_runs_clone_open_refuses() {
     let mut store = KvStore::new();
     make_hash(store.db(0).expect("db"), b"h0", 4, true);
     make_hash(store.db(1).expect("db"), b"h1", 4, true);
@@ -1355,6 +1360,8 @@ fn attach_with_another_runs_clone_open_panics() {
     );
     assert_eq!(view::run_open(stale.id()), 1, "the stale clone is open");
     let run = view::new_run();
+    let _serial = LEGACY_ORPHAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = crate::debug_legacy_orphan_refusals();
     store.db(1).expect("db").start_snapshot_run(
         Box::new(CaptureSink {
             batches: Arc::clone(&batches),
@@ -1362,6 +1369,30 @@ fn attach_with_another_runs_clone_open_panics() {
         DEFAULT_CLONE_MAX_BYTES,
         &run,
     );
+    let after = crate::debug_legacy_orphan_refusals();
+    drop(_serial);
+    assert_eq!(
+        after,
+        before + 1,
+        "the legacy guard aborts another run's open clone before the bump"
+    );
+    assert_eq!(
+        view::run_open(stale.id()),
+        0,
+        "the stale run's clone is aborted"
+    );
+    assert_eq!(
+        view::run_open(run.id()),
+        1,
+        "the second run attaches its own table"
+    );
+    assert!(
+        !Db::entry_is_marked(store.db(0).expect("db").keys.get(b"h0").expect("h0")),
+        "the stale table is not left marked"
+    );
+    let _ = store.db(0).expect("db").abort_snapshot();
+    let _ = store.db(1).expect("db").abort_snapshot();
+    assert_eq!(view::open_count(), 0, "every clone is closed");
 }
 
 /// L3: a foreign bio-hook set is a wiring bug. The report prints at most once
@@ -2082,7 +2113,6 @@ mod exactly_once {
 /// and run 2 attaches nothing (the still-marked table is skipped).
 #[test]
 fn scheme_c_start_with_foreign_run_clone_open_refuses() {
-    static LEGACY_ORPHAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let mut db = Db::new();
     make_hash(&mut db, b"h", 4, true);
     let path1 = artifact("foreign-run-tail-1");
