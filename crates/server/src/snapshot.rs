@@ -5493,16 +5493,6 @@ mod thread_c5_server_tests {
                 .store
                 .snapshot_pump(Instant::now() + Duration::from_millis(5));
             f.server.snapshot_tick(false);
-            if std::env::var_os("C5_DEBUG").is_some() {
-                let r = f.server.snapshot.as_ref().unwrap();
-                eprintln!(
-                    "finish: open={} trav={} scan={:?} wfin={}",
-                    keyspace::open_count(),
-                    r.traversal_done,
-                    r.thread.as_ref().map(|t| t.is_scan_done()),
-                    r.handle.as_ref().map_or(true, |h| h.is_finished())
-                );
-            }
             std::thread::yield_now();
         }
         assert!(f.server.rdb_last_bgsave_ok, "the C5 save completes");
