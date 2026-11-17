@@ -2653,12 +2653,12 @@ mod clone_server_tests {
         .expect("writer");
         let shared = Rc::new(RefCell::new(sink));
         let cancelled = Rc::new(Cell::new(false));
-        server.store.db(0).expect("db0").start_snapshot_run(
+        start_clone_run(
+            server.store.db(0).expect("db0"),
             Box::new(DbSink {
                 shared: shared.clone(),
                 cancelled: cancelled.clone(),
             }),
-            keyspace::DEFAULT_CLONE_MAX_BYTES,
             &run,
         );
         let run_id = run.id();
