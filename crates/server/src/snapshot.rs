@@ -1300,13 +1300,13 @@ mod tests {
         server
             .store
             .db(0)
-            .expect("database index")
+            .expect("db0")
             .start_snapshot_with_clone_max(
                 Box::new(DbSink {
                     shared: shared.clone(),
                     cancelled: cancelled.clone(),
                 }),
-                512,
+                keyspace::DEFAULT_CLONE_MAX_BYTES,
             );
         server.snapshot = Some(SnapshotRun {
             sink: shared.clone(),
@@ -2653,21 +2653,18 @@ mod clone_server_tests {
         .expect("writer");
         let shared = Rc::new(RefCell::new(sink));
         let cancelled = Rc::new(Cell::new(false));
-        server
-            .store
-            .db(0)
-            .expect("db0")
-            .start_snapshot_with_clone_max(
-                Box::new(DbSink {
-                    shared: shared.clone(),
-                    cancelled: cancelled.clone(),
-                }),
-                keyspace::DEFAULT_CLONE_MAX_BYTES,
-            );
+        server.store.db(0).expect("db0").start_snapshot_run(
+            Box::new(DbSink {
+                shared: shared.clone(),
+                cancelled: cancelled.clone(),
+            }),
+            keyspace::DEFAULT_CLONE_MAX_BYTES,
+            &run,
+        );
         let run_id = run.id();
         server.snapshot = Some(SnapshotRun {
-            sink: shared,
-            cancelled,
+            sink: shared.clone(),
+            cancelled: cancelled.clone(),
             handle: Some(handle),
             run: Some(run),
             policy_hold: None,
