@@ -4855,6 +4855,39 @@ mod thread_clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The kill classifier itself aborts the run's clones in the tail, before
+    /// any Db operation runs. (The command-level G8 matrix cannot isolate this:
+    /// every destructive Db op also calls `view::abort_all`, so the two are
+    /// redundant there. This calls `kill_snapshot_for` directly.)
+    ///
+    /// Guard: `run.abort_clones()` in `kill_snapshot_for`.
+    /// RED: drop it; `open_count() > 0` after the classifier returns.
+    #[test]
+    fn thread_kill_snapshot_for_aborts_clones() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("kill-classifier-clones");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        tick_until_tail(&mut server);
+        assert!(
+            keyspace::open_count() > 0,
+            "precondition: the clone tail has an open clone"
+        );
+        server.kill_snapshot_for("test", Some(9));
+        assert!(
+            server.snapshot.as_ref().expect("run").killed,
+            "the classifier marks the run killed"
+        );
+        assert_eq!(
+            keyspace::open_count(),
+            0,
+            "kill_snapshot_for aborted the clone tail"
+        );
+        tick_to_end(&mut server);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// G8: a kill in any phase is a kill for all four commands: status, dirty
     /// and lastsave unchanged, `open_count()==0` before any join, and the next
     /// BGSAVE succeeds.
