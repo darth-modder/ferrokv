@@ -3373,7 +3373,6 @@ fn thread_no_bound_run_refused_without_panic() {
 /// Leave db0 in the P2 "tail": the reader finished the scan, `h`'s clone is
 /// still open, and db0's snapshot has ended. The next start on this owner must
 /// see an orphan.
-#[cfg(not(miri))]
 fn tail_clone_open(
     store: &mut KvStore,
     tag: &str,
