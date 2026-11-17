@@ -66,17 +66,59 @@ fi
 rc=0
 summary="$out/summary.txt"
 : >"$summary"
-for suite in unit/rdb unit/keyspace unit/multi unit/other; do
-  dest="$out/${suite//\//-}"
-  echo "== $suite"
+
+# The suite exclusions used by the recorded gate (unimplemented features), so
+# the run reports thread-build regressions, not the known missing commands.
+skipfile() {
+  python3 "$root/scripts/gen_skipfile.py" "$out/skip-$1.txt" \
+    "$root/testkit/valkey-suite/valkey-9.1.2/exclusions/$1.txt"
+}
+
+run_suite() {
+  local name=$1; shift
+  echo "== $name"
   set +e
-  VALKEY_TREE="$tree" "$root/testkit/valkey-suite/run-external.sh" \
-    127.0.0.1 "$port" "$dest" --single "$suite"
-  status=$?
+  "$@"
+  local status=$?
   set -e
-  printf '%s exit=%s\n' "$suite" "$status" | tee -a "$summary"
+  printf '%s exit=%s\n' "$name" "$status" | tee -a "$summary"
   [ "$status" -eq 0 ] || rc=1
+}
+
+for suite in unit/keyspace unit/multi unit/other; do
+  name=${suite//\//-}
+  args=(--single "$suite")
+  case "$suite" in
+    unit/keyspace) skipfile keyspace; args+=(--skipfile "$out/skip-keyspace.txt") ;;
+    unit/multi) skipfile multi; args+=(--skipfile "$out/skip-multi.txt") ;;
+  esac
+  run_suite "$suite" env VALKEY_TREE="$tree" \
+    "$root/testkit/valkey-suite/run-external.sh" 127.0.0.1 "$port" \
+    "$out/$name" "${args[@]}"
 done
+
+# integration/rdb starts its own servers, so it needs a `valkey-server` in a
+# bin dir that forwards to FerroKV (the same wrapper tcl_gate.py uses).
+bindir="$out/bin"
+mkdir -p "$bindir"
+cat >"$bindir/valkey-server" <<WRAP
+#!/bin/sh
+exec python3 -I "$root/testkit/valkey-suite/ferro-server-wrapper.py" "\$@"
+WRAP
+chmod +x "$bindir/valkey-server"
+rdb_dest="$out/integration-rdb"
+mkdir -p "$rdb_dest"
+run_rdb() {
+  (
+    cd "$tree" || exit 2
+    VALKEY_TREE="$tree" FERRO_BIN="$bin" VALKEY_BIN_DIR="$bindir" \
+      timeout --signal=TERM --kill-after=30s 3300s ./runtest \
+      --single integration/rdb --clients 1 --baseport "$((port + 100))" \
+      --portcount 40 --dump-logs --failures-output "$rdb_dest/failures.json" \
+      --verbose --verbose
+  ) >"$rdb_dest/raw.log" 2>&1
+}
+run_suite integration/rdb run_rdb
 
 echo "== per-suite results"
 cat "$summary"
