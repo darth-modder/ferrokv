@@ -576,7 +576,7 @@ not-executor	1	crates/keyspace/src/thread_clone_tests.rs	thread_kss_sink_without
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	thread_multi_db_layout	handle.wait().expect("writer commits");	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	thread_multi_db_layout	reader.join().expect("reader join");	3-ii: short sink-lock critical section or test-harness wait (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	thread_no_bound_run_refused_without_panic	let _ = handle.wait();	3-iii fix2 test harness join/wait/bounded spin (not a pump site)
-not-executor	1	crates/keyspace/src/thread_clone_tests.rs	thread_no_bound_run_refused_without_panic	reader.join().expect("reader join");	3-iii fix2 test harness join/wait/bounded spin (not a pump site)
+not-executor	1	crates/keyspace/src/thread_clone_tests.rs	thread_no_bound_run_refused_without_panic	let _ = reader.join();	3-iii fix2 test harness join/wait/bounded spin (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	thread_no_bound_run_refused_without_panic	std::thread::yield_now();	3-iii fix2 test harness join/wait/bounded spin (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	thread_orphan_del_reaches_backstop_in_debug	let _ = handle.wait();	3-iii fix1 test harness join/wait/bounded spin (not a pump site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	thread_prespawn_refusal_drop_does_not_hang	let _ = handle.wait();	3-iii test harness join/wait/bounded spin (not a pump site)
