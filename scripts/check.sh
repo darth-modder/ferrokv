@@ -21,6 +21,11 @@ export CARGO_HOME="${CARGO_HOME:-$PWD/../artifacts/p0-4/cargo-home}"
 if [ -z "${FERROKV_VALKEY_REF_DIR:-}" ] && [ -d "$PWD/../reference/valkey-9.1.2/src" ]; then
     export FERROKV_VALKEY_REF_DIR="$(cd "$PWD/../reference/valkey-9.1.2/src" && pwd)"
 fi
+# M3: when a reference tree is configured, the G12 oracle must RUN, not skip.
+# Every nextest step below that reaches the oracle is then mandatory.
+if [ -n "${FERROKV_VALKEY_REF_DIR:-}" ]; then
+    export FERROKV_REQUIRE_ORACLE="${FERROKV_REQUIRE_ORACLE:-1}"
+fi
 # L4: the server oracle/parity tests (hexpire_parity, the G12 oracle) take the
 # binary from VALKEY_SERVER with no repo-relative fallback.
 if [ -z "${VALKEY_SERVER:-}" ] && [ -x "$PWD/../reference/valkey-9.1.2/src/valkey-server" ]; then
