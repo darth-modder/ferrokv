@@ -415,6 +415,7 @@ def _run_parity_external(ferro, tree, out, port, pr, unit, stem, excl_name):
     log = (out / f"server-{stem}.log").open("wb")
     outcome, aborts = {}, set()
     runno = 0
+    truncated = None
     proc = start_ferro(ferro, port, out / f"run-{stem}-{runno}", log)
     try:
         for iteration in range(PARITY_MAX_ABORTS + 1):
@@ -438,21 +439,26 @@ def _run_parity_external(ferro, tree, out, port, pr, unit, stem, excl_name):
             for test, detail in found:
                 print(f"TCL PARITY ABORT: {unit} {test!r} ({detail[:140]})")
             if not new:
-                print(f"TCL PARITY FAIL: {unit} abort makes no progress ({found!r})")
+                truncated = f"no progress on abort ({found!r})"
+                print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
                 break
             stop_ferro(proc, tree, port)
             runno += 1
             proc = start_ferro(ferro, port, out / f"run-{stem}-{runno}", log)
+        else:
+            truncated = f"PARITY_MAX_ABORTS ({PARITY_MAX_ABORTS}) exhausted"
+            print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
     finally:
         stop_ferro(proc, tree, port)
         log.close()
-    return outcome
+    return outcome, truncated
 
 
 def _run_parity_integration(ferro, tree, out, baseport, pr, unit, stem, excl_name):
     dest = out / f"tcl-{stem}"
     dest.mkdir(exist_ok=True)
     outcome, aborts = {}, set()
+    truncated = None
     for iteration in range(PARITY_MAX_ABORTS + 1):
         bindir = _ferro_bindir(tree, out, "ferro-bin-" + stem)
         env = dict(os.environ, FERRO_BIN=str(ferro), VALKEY_BIN_DIR=str(bindir))
@@ -479,9 +485,13 @@ def _run_parity_integration(ferro, tree, out, baseport, pr, unit, stem, excl_nam
         for test, detail in found:
             print(f"TCL PARITY ABORT: {unit} {test!r} ({detail[:140]})")
         if not new:
-            print(f"TCL PARITY FAIL: {unit} abort makes no progress ({found!r})")
+            truncated = f"no progress on abort ({found!r})"
+            print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
             break
-    return outcome
+    else:
+        truncated = f"PARITY_MAX_ABORTS ({PARITY_MAX_ABORTS}) exhausted"
+        print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
+    return outcome, truncated
 
 
 def _write_parity_records(out, outcome):
@@ -500,21 +510,32 @@ def parity_run(ferro, tree, out, port):
     out = out.resolve()
     pr = load_parser()
     combined = {}
+    status = {}
     for unit, stem, excl_name, own_servers in PARITY_SUITES:
         print(f"TCL PARITY RUN: {unit} ({ferro})")
         if own_servers:
-            combined.update(_run_parity_integration(
-                ferro, tree, out, port + 400, pr, unit, stem, excl_name))
+            outcome, truncated = _run_parity_integration(
+                ferro, tree, out, port + 400, pr, unit, stem, excl_name)
         else:
-            combined.update(_run_parity_external(
-                ferro, tree, out, port, pr, unit, stem, excl_name))
+            outcome, truncated = _run_parity_external(
+                ferro, tree, out, port, pr, unit, stem, excl_name)
+        combined.update(outcome)
+        status[unit] = {"truncated": truncated is not None, "reason": truncated}
     _write_parity_records(out, combined)
+    (out / "parity-status.json").write_text(json.dumps(status, indent=1) + "\n")
     return 0
 
 
 def _load_parity(path):
     rows = json.loads((path / "parity-records.json").read_text())
     return {(r["unit"], int(r["occurrence"]), r["test"]): r["result"] for r in rows}
+
+
+def _load_parity_status(path):
+    status = path / "parity-status.json"
+    if not status.exists():
+        return {}
+    return json.loads(status.read_text())
 
 
 def _counts(outcome, unit):
@@ -538,6 +559,8 @@ def parity_compare(default_dir, thread_dir, out, require_must_pass):
     pr = load_parser()
     default = _load_parity(default_dir)
     thread = _load_parity(thread_dir)
+    default_status = _load_parity_status(default_dir)
+    thread_status = _load_parity_status(thread_dir)
     units = [s[0] for s in PARITY_SUITES]
     keys = sorted(set(default) | set(thread))
     rows, violations = [], []
@@ -548,6 +571,15 @@ def parity_compare(default_dir, thread_dir, out, require_must_pass):
         if not ok:
             violations.append((key, dv, tv))
         rows.append((key[0], key[2], dv, tv, "ok" if ok else "VIOLATION"))
+    # L3: a suite that stopped without attempting its tail (no progress on the
+    # abort restart, or PARITY_MAX_ABORTS exhausted) cannot be compared as if
+    # it had passed. Any truncation on either build fails the gate.
+    truncations = []
+    for unit in units:
+        for label, status in (("default", default_status), ("thread", thread_status)):
+            info = status.get(unit) or {}
+            if info.get("truncated"):
+                truncations.append((label, unit, info.get("reason") or "truncated"))
     out.mkdir(parents=True, exist_ok=True)
     out = out.resolve()
     with (out / "parity-outcomes.tsv").open("w") as f:
@@ -568,11 +600,16 @@ def parity_compare(default_dir, thread_dir, out, require_must_pass):
     lines += ["", f"parity violations (default ok, thread not ok): {len(violations)}"]
     for (unit, occ, test), dv, tv in violations:
         lines.append(f"- {unit}\t{occ}\t{test}: default={dv} thread={tv}")
+    lines += ["", f"truncated suites (no progress or PARITY_MAX_ABORTS exhausted): "
+                  f"{len(truncations)}"]
+    for label, unit, reason in truncations:
+        lines.append(f"- {label} {unit}: {reason}")
     lines += ["", f"must-pass entries in these suites: {len(must)}; "
                   f"not ok on thread: {len(must_bad)}"]
     for (unit, occ, test), r in must_bad:
         lines.append(f"- {unit}\t{occ}\t{test}: {r}")
-    passed = not violations and (not require_must_pass or not must_bad)
+    passed = (not violations and not truncations
+              and (not require_must_pass or not must_bad))
     lines += ["", f"RESULT: {'PASS' if passed else 'FAIL'}"]
     (out / "parity-summary.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
