@@ -4654,17 +4654,35 @@ mod thread_clone_server_tests {
             "the save attached the big hash"
         );
         // One pump copies part of the head clone; the INFO bytes then read
-        // through the control (the run is not in `SnapshotRun.run`).
+        // through the control (the run is not in `SnapshotRun.run`). The reader
+        // can keep charging between the two reads, so compare with a bounded
+        // match loop instead of a single racy equality.
         server.snapshot_tick(false);
-        let run_bytes = control_of(&server).run().expect("bound run").bytes();
-        assert!(run_bytes > 0, "the pump copied part of the attached hash");
-        let (bytes, pin, open) = clone_counters(&mut server);
-        assert_eq!(
-            bytes, run_bytes,
-            "INFO reads the run's clone bytes through the control"
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut saw_nonzero = false;
+        loop {
+            let run_bytes = server
+                .snapshot
+                .as_ref()
+                .and_then(SnapshotRun::run_ref)
+                .map_or(0, keyspace::Run::bytes);
+            let (bytes, pin, open) = clone_counters(&mut server);
+            assert_eq!(pin, 0, "no adopted pin before the traversal claims");
+            assert_eq!(open, keyspace::open_count(), "INFO clones-open matches");
+            if bytes == run_bytes {
+                saw_nonzero = bytes > 0;
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "INFO clone bytes never matched the control: info={bytes} control={run_bytes}"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            saw_nonzero,
+            "the pump copied part of the attached hash and INFO reads it through the control"
         );
-        assert_eq!(pin, 0, "no adopted pin before the traversal claims");
-        assert_eq!(open, keyspace::open_count(), "INFO clones-open matches");
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the thread save commits");
         assert_eq!(clone_counters(&mut server), (0, 0, 0));
