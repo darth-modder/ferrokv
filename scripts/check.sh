@@ -308,9 +308,9 @@ step_28_nextest_snapshot_thread_debug() {
   # thread-build attach/detach tests.
   timeout 2400 cargo nextest run -p keyspace --features snapshot-thread thread_
   # 3-iv: the server's real thread-build attach/kill tests. The filter selects
-  # real tests (the module has several `thread_clone_*` cases); no
+  # every `thread_*` test, including the native `thread_c5_server_tests`; no
   # `--no-tests=pass`, so an empty selection is a failure.
-  timeout 2400 cargo nextest run -p server --features snapshot-thread thread_clone
+  timeout 2400 cargo nextest run -p server --features snapshot-thread thread_
 }
 
 step_29_miri_keyspace() {
