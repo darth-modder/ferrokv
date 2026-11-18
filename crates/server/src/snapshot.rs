@@ -4659,7 +4659,7 @@ mod thread_clone_server_tests {
         // match loop instead of a single racy equality.
         server.snapshot_tick(false);
         let end = Instant::now() + Duration::from_secs(5);
-        let mut saw_nonzero = false;
+        let saw_nonzero;
         loop {
             let run_bytes = server
                 .snapshot
