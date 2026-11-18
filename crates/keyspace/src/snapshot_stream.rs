@@ -368,6 +368,11 @@ struct Shared {
     /// of a streamed record, so a test can hold a view mid-write.
     #[cfg(feature = "test-hooks")]
     hold_in_view: std::sync::atomic::AtomicBool,
+    /// Test-only: the writer stops popping clone inbox items while set, so an
+    /// open clone cannot seal. Used by the tail tests to make "the clone tail
+    /// still has an open clone" hold by construction rather than by timing.
+    #[cfg(feature = "test-hooks")]
+    clone_hold: std::sync::atomic::AtomicBool,
     /// Test-only: counts entries into the over-cap gate park (`park_not_hard_blocked`
     /// and the pumping `wait_not_hard_blocked`), so a test can wait until the reader is
     /// parked there instead of sleeping a fixed time and assuming it has arrived.
@@ -1765,6 +1770,15 @@ impl StreamHandle {
     pub fn test_hold_in_view(&self, hold: bool) {
         self.shared.hold_in_view.store(hold, Ordering::Release);
     }
+    /// Test-only: stop the writer popping clone items (including the final
+    /// sealed item) while set. The clone stays open, so a tail test's
+    /// "an open clone exists" precondition is deterministic. `abort`, a sink
+    /// failure and release all let it proceed.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_hold_clone_writer(&self, hold: bool) {
+        self.shared.clone_hold.store(hold, Ordering::Release);
+    }
     /// Test-only: how often any thread has parked on the over-cap gate.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
@@ -2113,6 +2127,8 @@ fn writer_format(
         aborted: std::sync::atomic::AtomicBool::new(false),
         #[cfg(feature = "test-hooks")]
         hold_in_view: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(feature = "test-hooks")]
+        clone_hold: std::sync::atomic::AtomicBool::new(false),
         #[cfg(feature = "test-hooks")]
         gate_parks: AtomicUsize::new(0),
         #[cfg(feature = "test-hooks")]
@@ -2743,6 +2759,17 @@ fn write_clone(
 
     let mut decoded = 0usize;
     loop {
+        // Test-only tail hold: keep the clone open by not popping its next
+        // item (the sealed item included). Release, abort and failure all
+        // break out; nothing is consumed while held, so no charge is stranded.
+        #[cfg(feature = "test-hooks")]
+        while shared.clone_hold.load(Ordering::Acquire)
+            && !shared.is_failed()
+            && !shared.is_aborted()
+            && !inbox.is_aborted()
+        {
+            std::thread::yield_now();
+        }
         let pop = inbox.pop_wait(CLONE_POP_TIMEOUT);
         // Invariant #6 / the writer protocol: on EVERY return from `pop_wait`,
         // re-check the sink and the inbox. The sink abort is what discards a
@@ -3103,6 +3130,8 @@ mod streamed_head_tests {
             aborted: std::sync::atomic::AtomicBool::new(aborted),
             #[cfg(feature = "test-hooks")]
             hold_in_view: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-hooks")]
+            clone_hold: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-hooks")]
             gate_parks: AtomicUsize::new(0),
             #[cfg(feature = "test-hooks")]
