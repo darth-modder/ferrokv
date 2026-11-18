@@ -173,6 +173,13 @@ struct Server {
     #[cfg(test)]
     #[cfg_attr(not(feature = "snapshot-thread"), allow(dead_code))]
     snapshot_test_retire_limit: Option<usize>,
+    /// Test-only (B1): skip the per-tick clone pump so an attached clone cannot
+    /// seal, making a tail test's "an open clone exists" precondition
+    /// deterministic. The traversal still runs; releasing the hold lets the
+    /// next tick pump and seal. Never set in production builds.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "snapshot-thread"), allow(dead_code))]
+    snapshot_test_hold_clone_pump: bool,
     snapshot_dir: std::path::PathBuf,
     /// `--snapshot-writer-cpu`: CPU for the RDB writer thread (`snapshot-writer`).
     snapshot_writer_cpu: Option<usize>,
