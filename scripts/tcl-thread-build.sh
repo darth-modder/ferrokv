@@ -46,6 +46,16 @@ say "== building thread release server (-p server --features snapshot-thread,jem
 cargo build --release -p server --features snapshot-thread,jemalloc --manifest-path "$root/Cargo.toml" 2>&1 | tee -a "$log"
 cp "$target/release/server" "$out/thread/server"
 
+# M1: the Tcl suites do not build a >64 KiB table before a save, so they do not
+# exercise clone attach. This end-to-end check drives the thread binary over the
+# wire with attach on: large hashes and sets in two Dbs, five saves each
+# pipelined with DEBUG DIGEST + BGSAVE + mutations, snapshot_clones_open > 0
+# during the save, valkey-check-rdb, and a Valkey 9.x load whose DEBUG DIGEST
+# must equal FerroKV's pre-image digest. Any failed check fails the gate.
+ref="${FERROKV_VALKEY_REF_DIR:-$tree/src}"
+say "== end-to-end thread-build BGSAVE with clone attach (ref: $ref)"
+python3 "$root/scripts/e2e-thread-bgsave.py" "$out/thread/server" "$out/e2e-thread" "$ref" 2>&1 | tee -a "$log"
+
 say "== running the four suites against the default build"
 python3 "$root/scripts/tcl_gate.py" --parity "$out/default/server" "$tree" "$out/default" 17200 2>&1 | tee -a "$log"
 
