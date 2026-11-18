@@ -692,7 +692,8 @@ not-executor	1	crates/server/src/snapshot.rs	save_completes_while_writer_held	re
 not-executor	1	crates/server/src/snapshot.rs	save_completes_while_writer_held	std::thread::sleep(std::time::Duration::from_millis(300));	test-harness thread
 not-executor	1	crates/server/src/snapshot.rs	save_completes_while_writer_held	std::thread::sleep(std::time::Duration::from_millis(5));	test-harness thread
 executor-pumps	1	crates/server/src/snapshot.rs	save_rdb	std::thread::sleep(std::time::Duration::from_millis(1));	§2.5 save_rdb ticks; 2b covers (1a: no runs exist)
-not-executor	3	crates/server/src/snapshot.rs	serial	SERIAL.lock().unwrap_or_else(|e| e.into_inner())	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
+not-executor	1	crates/server/src/snapshot.rs	serial	SERIAL.lock().unwrap_or_else(|e| e.into_inner())	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
+not-executor	2	crates/server/src/snapshot.rs	serial	SERVER_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())	3-iv L6: one module-wide test serialisation lock (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	shutdown_aborts_clones_before_bio_shutdown	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/server/src/snapshot.rs	shutdown_aborts_clones_before_bio_shutdown	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
 not-executor	1	crates/server/src/snapshot.rs	shutdown_with_real_writer_aborts_clone	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
