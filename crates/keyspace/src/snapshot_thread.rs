@@ -390,6 +390,19 @@ impl ThreadControl {
         Self::with_options(sink, limit, DEFAULT_CLONE_MAX_BYTES)
     }
 
+    /// Test hook (3-iv M4): let the server's C5 fixtures lower the retire
+    /// limit too, so the over-limit record is KiB instead of MiB while the
+    /// same `wait_below_limit`/gate paths park. Never production.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn with_limit_and_clone_max(
+        sink: Box<dyn SnapshotSink + Send>,
+        limit: usize,
+        clone_max: usize,
+    ) -> Arc<Self> {
+        Self::with_options(sink, limit, clone_max)
+    }
+
     pub(crate) fn with_options(
         sink: Box<dyn SnapshotSink + Send>,
         limit: usize,

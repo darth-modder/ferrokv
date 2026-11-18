@@ -172,6 +172,8 @@ impl Server {
             clone_attach: snapshot::CLONE_ATTACH_DEFAULT,
             #[cfg(test)]
             snapshot_test_hard_cap: None,
+            #[cfg(test)]
+            snapshot_test_retire_limit: None,
             snapshot_dir: std::env::current_dir().unwrap_or_else(|_| ".".into()),
             snapshot_writer_cpu: None,
             snapshot_reader_cpu: None,

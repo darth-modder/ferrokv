@@ -168,6 +168,11 @@ struct Server {
     #[cfg(test)]
     #[cfg_attr(not(feature = "snapshot-thread"), allow(dead_code))]
     snapshot_test_hard_cap: Option<usize>,
+    /// Test-only (3-iv M4): lower the thread build's retire limit so the C5
+    /// fixtures park on the same `wait_below_limit` path with a KiB record.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "snapshot-thread"), allow(dead_code))]
+    snapshot_test_retire_limit: Option<usize>,
     snapshot_dir: std::path::PathBuf,
     /// `--snapshot-writer-cpu`: CPU for the RDB writer thread (`snapshot-writer`).
     snapshot_writer_cpu: Option<usize>,

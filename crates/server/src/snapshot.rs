@@ -16,6 +16,35 @@ use keyspace::{Record, ValueRef};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+/// ADR-0010 (c) 3-iv M1: the production precondition (`start_bgsave` starts
+/// every Db, then spawns the reader, with nothing in between) is pinned by an
+/// event log. Test-only: `start_bgsave` runs on the test thread, so a
+/// thread-local keeps parallel libtest cases from seeing each other's events.
+#[cfg(all(test, feature = "snapshot-thread"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SpawnOrderEvent {
+    DbStart(u32),
+    Spawn,
+}
+
+#[cfg(all(test, feature = "snapshot-thread"))]
+thread_local! {
+    pub(super) static SPAWN_ORDER: RefCell<Vec<SpawnOrderEvent>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, feature = "snapshot-thread"))]
+fn record_spawn_order(event: SpawnOrderEvent) {
+    SPAWN_ORDER.with(|events| events.borrow_mut().push(event));
+}
+
+/// ADR-0010 (c) 3-iv L6: one lock for every thread-build server test module.
+/// `ATTACH_RUN_CALLS` (keyspace) and the clone/bio counters are process-global,
+/// so `thread_clone_server_tests` and `thread_c5_server_tests` must not run
+/// concurrently under `cargo test` (nextest's process-per-test hides this).
+#[cfg(all(test, feature = "snapshot-thread"))]
+pub(super) static SERVER_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// ADR-0010 (c) 2b / 3-iv: production clone attach is ON, in both builds. The
 /// wait-loop pumps (`wait_not_hard_blocked`, `DEBUG SLEEP`, the tick) and the
 /// synchronous SAVE keep an attached clone live, so no deadlocking path is
@@ -384,11 +413,14 @@ impl Server {
         // 3-iv: the server run-start refusal, hoisted above the build split and
         // above EVERY per-Db start. A clone left open by a previous run (writer
         // failure, a kill, a leaked foreign run) would mix two runs' inventory
-        // and the thread pump only copies one head. Owner-scoped, not the
-        // thread-wide `open_count()`: another store's clones on this thread are
-        // not this store's problem. Abort them and continue without attaching
-        // this save's leftovers (the per-Db guards would otherwise refuse, and
-        // in the thread build that refusal fails the save).
+        // and the thread pump only copies one head. The PREDICATE is
+        // owner-scoped (`open_count_for(owner)`): only this store's leftover
+        // clones refuse the save. The REMEDY is the thread-wide
+        // `keyspace::abort_all()` (Q2: abort is thread-wide; production runs
+        // one store per thread), so a clone belonging to another store on the
+        // same thread is aborted too. Continue without attaching this save's
+        // leftovers (the per-Db guards would otherwise refuse, and in the
+        // thread build that refusal fails the save).
         let open = keyspace::open_count_for(self.store.owner());
         if open != 0 {
             self.log_notice(&format!(
@@ -421,6 +453,12 @@ impl Server {
                 // over-cap slot, so a small record must always fit. `ThreadControl`
                 // clamps again against the sink's actual cap.
                 .min(512 * 1024 * 1024);
+            #[cfg(test)]
+            let control = match self.snapshot_test_retire_limit {
+                Some(limit) => ThreadControl::with_limit_and_clone_max(sink, limit, clone_max),
+                None => ThreadControl::with_clone_max(sink, clone_max),
+            };
+            #[cfg(not(test))]
             let control = ThreadControl::with_clone_max(sink, clone_max);
             // One run per save, bound by value to the control, after the refusal.
             let mut policy_hold = None;
@@ -435,6 +473,8 @@ impl Server {
             let views: Vec<_> = dbs
                 .iter()
                 .map(|&db| {
+                    #[cfg(test)]
+                    record_spawn_order(SpawnOrderEvent::DbStart(db));
                     let db = self.store.db(db).expect("database index");
                     if clone_attach {
                         attach_thread_snapshot_run(db, control.clone())
@@ -443,6 +483,8 @@ impl Server {
                     }
                 })
                 .collect();
+            #[cfg(test)]
+            record_spawn_order(SpawnOrderEvent::Spawn);
             let thread =
                 match snapshot_thread::spawn(views, control.clone(), self.snapshot_reader_cpu()) {
                     Ok(thread) => thread,
@@ -4038,6 +4080,12 @@ mod clone_server_tests {
         std::env::var_os("FERROKV_VALKEY_REF_DIR").map(PathBuf::from)
     }
 
+    /// M3: the gate sets this so a missing reference tree fails instead of
+    /// silently skipping the oracle half.
+    fn oracle_required() -> bool {
+        std::env::var("FERROKV_REQUIRE_ORACLE").is_ok_and(|v| v == "1")
+    }
+
     /// An oracle child that is always reaped: `Drop` kills and waits, so a
     /// panic (an assertion, a CLI failure) never leaves a `valkey-server`
     /// running on the test host.
@@ -4068,10 +4116,15 @@ mod clone_server_tests {
     /// `valkey-check-rdb` plus a real Valkey 9.1.2 load of the dump: every Db's
     /// size, `t3`'s key TTL, and a value for each attached type (hash field,
     /// set member, small string). Skips (and says so) when
-    /// `FERROKV_VALKEY_REF_DIR` is unset; a set but incomplete reference tree
-    /// is a configuration error and fails.
+    /// `FERROKV_VALKEY_REF_DIR` is unset unless `FERROKV_REQUIRE_ORACLE=1`, which
+    /// makes the missing tree a failure; a set but incomplete reference tree is
+    /// a configuration error and always fails.
     fn valkey_oracle(dir: &Path) {
         let Some(reference) = valkey_reference_dir() else {
+            assert!(
+                !oracle_required(),
+                "FERROKV_REQUIRE_ORACLE=1 but FERROKV_VALKEY_REF_DIR is not set"
+            );
             eprintln!("SKIP valkey oracle: FERROKV_VALKEY_REF_DIR is not set");
             return;
         };
@@ -4397,11 +4450,10 @@ mod thread_clone_server_tests {
     use std::time::{Duration, Instant};
 
     /// Process-global clone state (the writer counters, the bio counters, the
-    /// owner registry) is shared across libtest threads; serialise the group.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// owner registry) is shared across libtest threads; serialise the group
+    /// with the one module-wide lock (L6), shared with the C5 module.
     fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+        SERVER_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn fresh_dir(name: &str) -> PathBuf {
@@ -4624,6 +4676,48 @@ mod thread_clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// M1 (production precondition): with a multi-Db store (three non-empty
+    /// Dbs) every per-Db start is recorded before the reader spawn, with
+    /// nothing in between, and the save binds exactly one run
+    /// (`attach_run` once).
+    ///
+    /// Guard: the order in `start_bgsave` (all starts, then `spawn`).
+    /// RED: move the spawn inside the per-Db loop after the first start; the
+    /// event log shows `Spawn` before the later `DbStart` events.
+    #[test]
+    fn thread_bgsave_starts_every_db_before_spawn() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("starts-before-spawn");
+        for db in [0u32, 3, 7] {
+            big_hash(&mut server, db, b"h");
+        }
+        set_clone_attach(&mut server, true);
+        server.snapshot_dir = dir.clone();
+        SPAWN_ORDER.with(|events| events.borrow_mut().clear());
+        let attach_calls = keyspace::snapshot_thread::debug_attach_run_calls();
+        server.start_bgsave().expect("BGSAVE start");
+        assert_eq!(
+            keyspace::snapshot_thread::debug_attach_run_calls(),
+            attach_calls + 1,
+            "exactly one attach_run per save"
+        );
+        let events = SPAWN_ORDER.with(|events| events.borrow().clone());
+        assert_eq!(
+            events,
+            vec![
+                SpawnOrderEvent::DbStart(0),
+                SpawnOrderEvent::DbStart(3),
+                SpawnOrderEvent::DbStart(7),
+                SpawnOrderEvent::Spawn,
+            ],
+            "every Db starts before the reader spawn, with nothing in between"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the ordered save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The rollback flag: `snapshot-clone-attach no` in the thread build starts
     /// a non-attaching save (no bound run, no clone), and the save still
     /// succeeds.
@@ -4712,36 +4806,41 @@ mod thread_clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The server run-start refusal runs before every per-Db start: a leftover
-    /// clone of this store is aborted before the new save's Db starts, so the
-    /// keyspace `Plain` guard (attach off here) sees no orphan and refuses
-    /// nothing. RED: move the refusal below one per-Db start; the new control's
-    /// `orphan_refusals` rises.
+    /// The server run-start refusal runs before EVERY per-Db start: a leftover
+    /// clone of this store on a LATER Db (Db 3, with Db 0 also non-empty) is
+    /// aborted before any per-Db start, so the keyspace `Plain` guard (attach
+    /// off here) sees no orphan when it reaches Db 3 and refuses nothing.
+    ///
+    /// Guard: the hoisted refusal in `start_bgsave`.
+    /// RED: move the refusal block below the first per-Db start (Db 0); Db 3's
+    /// start then sees the orphan and the new control's `orphan_refusals` rises.
     #[test]
     fn thread_server_run_start_refusal_precedes_db_starts() {
         let _serial = serial();
         let mut server = Server::new();
         let dir = fresh_dir("run-start-refusal");
-        big_hash(&mut server, 0, b"h");
-        // Leave a clone open in the tail, outside the server's `snapshot` slot.
+        big_hash(&mut server, 0, b"a");
+        big_hash(&mut server, 3, b"h");
+        // Leave a clone open in the tail on a LATER Db, outside the server's
+        // `snapshot` slot.
         let (leak_handle, leak_control) = {
             let path = dir.join("leak.rdb");
             let mut counts = [(0usize, 0usize); 16];
-            counts[0] = (1, 0);
+            counts[3] = (1, 0);
             let (sink, handle) =
                 keyspace::snapshot_stream::writer_rdb_thread(&path, 8 << 20, counts, None)
                     .expect("leak writer");
             let control = ThreadControl::with_clone_max(sink, keyspace::DEFAULT_CLONE_MAX_BYTES);
             control.attach_run(keyspace::new_run());
-            let v0 = attach_thread_snapshot_run(server.store.db(0).expect("db0"), control.clone());
+            let v3 = attach_thread_snapshot_run(server.store.db(3).expect("db3"), control.clone());
             let reader =
-                snapshot_thread::spawn(vec![v0], control.clone(), None).expect("leak reader");
+                snapshot_thread::spawn(vec![v3], control.clone(), None).expect("leak reader");
             let end = Instant::now() + Duration::from_secs(60);
             while !reader.is_scan_done() {
                 assert!(Instant::now() < end, "the leak scan never finished");
                 std::thread::yield_now();
             }
-            server.store.db(0).expect("db0").end_thread_snapshot();
+            server.store.db(3).expect("db3").end_thread_snapshot();
             reader.stop();
             reader.join().expect("leak reader join");
             assert_eq!(
@@ -4813,11 +4912,17 @@ mod thread_clone_server_tests {
 
     /// A FLUSHDB of a Db outside the run, in the clone tail, still kills the
     /// save (clones open, so `kill_snapshot_for` runs) and aborts the reader's
-    /// clones at once. The Db operation does not touch the run's Dbs, so only
-    /// `kill_snapshot_for`'s `abort_clones` closes them.
+    /// clones at once.
     ///
-    /// Guard: `run.abort_clones()` in `kill_snapshot_for`.
-    /// RED: drop it; `open_count() > 0` right after the command.
+    /// Honest scope: the Db operation (`Db::flush`'s `view::abort_all()`) also
+    /// closes them, so this command-level test pins the user-visible behaviour,
+    /// not `kill_snapshot_for`'s `abort_clones` alone. The redundant
+    /// `abort_clones` is defence in depth (map §B.6); the isolating pin of the
+    /// classifier is `thread_kill_snapshot_for_aborts_clones` below.
+    ///
+    /// Guard: the command classification (`kill_snapshot_for`).
+    /// RED: drop `kill_snapshot_for`'s abort; the Db op still closes them, so
+    /// this test alone cannot fail on that guard (the direct test does).
     #[test]
     fn thread_kill_unaffected_flushdb_tail_aborts_clones() {
         let _serial = serial();
@@ -4855,10 +4960,15 @@ mod thread_clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The kill classifier itself aborts the run's clones in the tail, before
-    /// any Db operation runs. (The command-level G8 matrix cannot isolate this:
-    /// every destructive Db op also calls `view::abort_all`, so the two are
-    /// redundant there. This calls `kill_snapshot_for` directly.)
+    /// Pins the kill classifier itself: it aborts the run's clones in the tail,
+    /// before any Db operation runs.
+    ///
+    /// Honest scope: this is a pin of `kill_snapshot_for`, NOT an isolating
+    /// production pin. Production always follows the classifier with a
+    /// destructive Db op whose `view::abort_all()` also closes the clones, so
+    /// the `abort_clones` call is redundant defence in depth (map §B.6). The
+    /// command-level G8 matrix therefore cannot fail on it either; only this
+    /// direct call can.
     ///
     /// Guard: `run.abort_clones()` in `kill_snapshot_for`.
     /// RED: drop it; `open_count() > 0` after the classifier returns.
@@ -4960,6 +5070,18 @@ mod thread_clone_server_tests {
                     0,
                     "{phase}/{command}: the kill aborted every clone before any join"
                 );
+                // L3: the Db op's abort wait never saw a clone open, and the
+                // reader has stopped right after the command.
+                let control = control_of(&server);
+                assert_eq!(
+                    control.abort_wait_saw_open(),
+                    0,
+                    "{phase}/{command}: abort_and_wait entered with no clone open"
+                );
+                assert!(
+                    control.is_scan_done(),
+                    "{phase}/{command}: the reader stopped right after the command"
+                );
                 assert!(
                     server.snapshot.as_ref().expect("run").killed,
                     "{phase}/{command}: classified as a kill"
@@ -5031,10 +5153,15 @@ mod thread_clone_server_tests {
     }
 
     /// Shutdown aborts the run's clones before it joins the writer: with the
-    /// clone never sealed, a writer wait before the abort would hang. Guard:
-    /// the `run.abort_clones()` first in `abort_snapshot_for_shutdown` (the
-    /// documented order abort_clones -> abort_thread_snapshot -> stop -> join
-    /// -> handle.wait -> lazyfree::shutdown).
+    /// clone never sealed, a writer wait before the abort would hang.
+    ///
+    /// Honest scope: this pins the liveness and `open_count() == 0` result of
+    /// the documented order (abort_clones -> abort_thread_snapshot -> stop ->
+    /// join -> handle.wait -> lazyfree::shutdown), not `abort_clones` alone:
+    /// in the thread build `abort_thread_snapshot`'s `view::abort_all()` also
+    /// closes the clones, so the first call is redundant defence in depth.
+    /// The RED moves the whole abort section after `handle.wait()`; the test
+    /// then hangs (a liveness pin, not a `abort_clones`-only pin).
     #[test]
     fn thread_shutdown_aborts_clones_before_bio_shutdown() {
         let _serial = serial();
@@ -5098,6 +5225,12 @@ mod thread_clone_server_tests {
         std::env::var_os("FERROKV_VALKEY_REF_DIR").map(PathBuf::from)
     }
 
+    /// M3: the gate sets this so a missing reference tree fails instead of
+    /// silently skipping the oracle half.
+    fn oracle_required() -> bool {
+        std::env::var("FERROKV_REQUIRE_ORACLE").is_ok_and(|v| v == "1")
+    }
+
     struct ValkeyChild(Option<std::process::Child>);
     impl Drop for ValkeyChild {
         fn drop(&mut self) {
@@ -5108,13 +5241,24 @@ mod thread_clone_server_tests {
         }
     }
 
-    /// `valkey-check-rdb`, a real Valkey 9.1.2 load, and a few key probes for
-    /// the thread-build multi-DB dump. Skips (and says so) without
-    /// `FERROKV_VALKEY_REF_DIR`; a set but incomplete tree is an error.
-    fn thread_valkey_oracle(dir: &Path) {
+    /// `valkey-check-rdb`, a real Valkey 9.1.2 load, `DEBUG DIGEST` and a few
+    /// key probes for the thread-build multi-DB dump. Returns whether the
+    /// oracle ran. With `FERROKV_REQUIRE_ORACLE=1` a missing reference tree is
+    /// a failure; a set but incomplete tree is always an error.
+    ///
+    /// FerroKV's `DEBUG DIGEST` is a direct port of valkey-9.1.2 debug.c
+    /// (`computeDatasetDigest`): `mixDigest` of the big-endian Db id, then
+    /// `mixDigest` of each key, `xorObjectDigest` per type, `xorDigest` into
+    /// the final digest. So the oracle compares Valkey's digest of the loaded
+    /// dump with FerroKV's pre-image digest.
+    fn thread_valkey_oracle(dir: &Path, pre_digest: &str) -> bool {
         let Some(reference) = valkey_reference_dir() else {
+            assert!(
+                !oracle_required(),
+                "FERROKV_REQUIRE_ORACLE=1 but FERROKV_VALKEY_REF_DIR is not set"
+            );
             eprintln!("SKIP valkey oracle: FERROKV_VALKEY_REF_DIR is not set");
-            return;
+            return false;
         };
         let check = reference.join("valkey-check-rdb");
         let server = reference.join("valkey-server");
@@ -5154,6 +5298,8 @@ mod thread_clone_server_tests {
                 "no",
                 "--daemonize",
                 "no",
+                "--enable-debug-command",
+                "yes",
                 "--logfile",
                 "",
             ])
@@ -5194,6 +5340,13 @@ mod thread_clone_server_tests {
                 .trim_end_matches(['\n', '\r'])
                 .to_string()
         };
+        // M3: FerroKV's dataset digest is wire-compatible with Valkey's, so
+        // compare the whole dataset, not a few key probes alone.
+        assert_eq!(
+            cli_out("0", &["DEBUG", "DIGEST"]),
+            pre_digest,
+            "Valkey's DEBUG DIGEST of the loaded dump equals FerroKV's pre-image digest"
+        );
         assert_eq!(cli_out("0", &["DBSIZE"]), "3", "valkey db0 keys");
         assert_eq!(cli_out("3", &["DBSIZE"]), "3", "valkey db3 keys");
         assert_eq!(cli_out("7", &["DBSIZE"]), "3", "valkey db7 keys");
@@ -5227,12 +5380,14 @@ mod thread_clone_server_tests {
         if let Some(mut child) = child.0.take() {
             let _ = child.wait();
         }
+        true
     }
 
     /// G12 multi-DB: large hashes and sets in Dbs 0, 3 and 7 plus small keys, a
     /// thread-build dump with attach on. Asserts the SELECTDB layout, a
     /// `Server::load_rdb` round trip equal to the pre-image, DEBUG DIGEST
-    /// equality, and the Valkey oracle when the reference tree is present.
+    /// equality, and the Valkey oracle when the reference tree is present
+    /// (mandatory under `FERROKV_REQUIRE_ORACLE=1`).
     #[test]
     fn thread_multi_db_g12_layout_and_load() {
         let _serial = serial();
@@ -5258,6 +5413,7 @@ mod thread_clone_server_tests {
             db7.set(b"small7", b"v7", None);
         }
         let pre = server.dataset_digest().expect("pre-image digest");
+        let pre_hex: String = pre.iter().map(|b| format!("{b:02x}")).collect();
         start_attached(&mut server, &dir);
         tick_to_end(&mut server);
         assert!(
@@ -5305,7 +5461,11 @@ mod thread_clone_server_tests {
             pre,
             "the thread dump loads back to the pre-image"
         );
-        thread_valkey_oracle(&dir);
+        let oracle_ran = thread_valkey_oracle(&dir, &pre_hex);
+        assert!(
+            oracle_ran || !(oracle_required() || valkey_reference_dir().is_some()),
+            "the G12 Valkey oracle must run when a reference tree is configured or required"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
@@ -5322,10 +5482,8 @@ mod thread_c5_server_tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+        SERVER_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn fresh_dir(name: &str) -> PathBuf {
@@ -5360,6 +5518,11 @@ mod thread_c5_server_tests {
         );
     }
 
+    /// M4: the same `wait_below_limit`/gate paths park, but the record that
+    /// crosses the retire limit is KiB instead of 9 MiB, so the binding 5 s
+    /// deadline is deterministic on CI.
+    const C5_RETIRE_LIMIT: usize = 64 * 1024;
+
     struct Fixture {
         server: Server,
         dir: PathBuf,
@@ -5373,6 +5536,7 @@ mod thread_c5_server_tests {
         let dir = fresh_dir(name);
         server.snapshot_dir = dir.clone();
         server.snapshot_test_hard_cap = Some(hard_cap);
+        server.snapshot_test_retire_limit = Some(C5_RETIRE_LIMIT);
         // The cell measures the trigger and the clone/writer rate, matching the
         // keyspace C5 100 MB cell (which writes without the RDB encoder's LZF).
         // Compression is orthogonal and would dominate a 100 MiB timing.
@@ -5395,12 +5559,11 @@ mod thread_c5_server_tests {
                 .config
                 .insert(b"snapshot-clone-attach".to_vec(), b"yes".to_vec());
             self.server.start_bgsave().expect("BGSAVE start");
-            // A bounded native deadline. 30 s (not 5 s) because the server
-            // fixture writes a 9 MiB record over the production 8 MiB retire
-            // limit and CI runs two processes at once; the RED still fails in
-            // bounded time and the site counter proves the loop was entered.
+            // The binding anti-vacuity bound: a native 5 s deadline. The
+            // fixture keeps the same wait sites but lowers the hard cap and the
+            // retire limit to KiB, so this is deterministic on CI.
             keyspace::snapshot_stream::set_test_wait_deadline(Some(
-                Instant::now() + Duration::from_secs(30),
+                Instant::now() + Duration::from_secs(5),
             ));
         }
 
@@ -5525,7 +5688,7 @@ mod thread_c5_server_tests {
     /// driven with a hash and a lowered `snapshot-clone-max-bytes`.
     fn run_claim(big: bool) -> Duration {
         let _serial = serial();
-        let (fields, value_len) = if big { (3000, 34_952) } else { (3000, 1400) };
+        let (fields, value_len) = if big { (3000, 34_952) } else { (600, 1400) };
         let mut f = fixture("claim", fields, value_len, 256 * 1024);
         let mut ehash = f.server.store.db(1).expect("db1").hash_create(b"e");
         // 20 KiB: above the lowered clone_max (8 KiB) so `make_value_writable`
@@ -5583,12 +5746,12 @@ mod thread_c5_server_tests {
         );
     }
 
-    /// Limit shape: one ~9 MiB record crosses the production 8 MiB retire
+    /// Limit shape: one 128 KiB record crosses the fixture's 64 KiB retire
     /// limit on its own, so its DEL enters `wait_below_limit` while the reader
-    /// is parked behind H.
+    /// is parked behind H (M4: same path, KiB record).
     fn run_limit(big: bool) -> Duration {
         let _serial = serial();
-        let (fields, value_len) = if big { (3000, 34_952) } else { (3000, 1400) };
+        let (fields, value_len) = if big { (3000, 34_952) } else { (600, 1400) };
         let mut f = fixture("limit", fields, value_len, 256 * 1024);
         f.server
             .store
@@ -5603,7 +5766,7 @@ mod thread_c5_server_tests {
             .store
             .db(0)
             .expect("db0")
-            .set(b"t", &vec![b't'; 9 * 1024 * 1024], None);
+            .set(b"t", &vec![b't'; 2 * C5_RETIRE_LIMIT], None);
         assert!(
             f.server.store.db(0).expect("db0").delete(b"t"),
             "the limit-shape DEL returns"
@@ -5636,10 +5799,11 @@ mod thread_c5_server_tests {
     }
 
     /// Executor over-cap shape: the reader holds the over-cap slot; `EXPIRE x`
-    /// on a ~9 MiB unvisited string in a later Db takes the executor gate loop.
+    /// on a 320 KiB unvisited string (over the fixture's 256 KiB hard cap) in a
+    /// later Db takes the executor gate loop (M4: KiB record).
     fn run_exec(big: bool) -> Duration {
         let _serial = serial();
-        let (fields, value_len) = if big { (3000, 34_952) } else { (3000, 1400) };
+        let (fields, value_len) = if big { (3000, 34_952) } else { (600, 1400) };
         let mut f = fixture("exec", fields, value_len, 256 * 1024);
         f.server
             .store
@@ -5650,7 +5814,7 @@ mod thread_c5_server_tests {
             .store
             .db(2)
             .expect("db2")
-            .set(b"x", &vec![b'x'; 9 * 1024 * 1024], None);
+            .set(b"x", &vec![b'x'; 320 * 1024], None);
         f.start();
         f.wait_parked();
         let started = Instant::now();
