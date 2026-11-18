@@ -103,6 +103,13 @@ impl SnapshotRun {
             keyspace::abort_run(run.id());
         }
     }
+    /// L1: the writer stopped on an error. In the thread build the dummy
+    /// `sink` is not a failure channel, so every failure check must also read
+    /// the writer handle's shared failure flag (the control's real sink sets
+    /// it, and a finished writer that returned `Err` leaves it set).
+    fn writer_failed(&self) -> bool {
+        self.handle.as_ref().is_some_and(StreamHandle::failed)
+    }
     /// A snapshot of the run's charge counters that outlives it (tests).
     #[cfg(test)]
     fn run_counters(&self) -> Option<keyspace::RunCounters> {
@@ -626,6 +633,7 @@ impl Server {
             || run.cancelled.get()
             || run.sink.borrow().failed()
             || run.sink.borrow().aborted()
+            || run.writer_failed()
         {
             run.abort_clones();
             for &db in &run.dbs {
@@ -707,7 +715,11 @@ impl Server {
         // the bad record while draining this tick) or a cancellation the
         // traversal thread reported on join must also end the run before the
         // success finish below.
-        if run.cancelled.get() || run.sink.borrow().failed() || run.sink.borrow().aborted() {
+        if run.cancelled.get()
+            || run.sink.borrow().failed()
+            || run.sink.borrow().aborted()
+            || run.writer_failed()
+        {
             run.abort_clones();
             for &db in &run.dbs {
                 self.store.db(db).expect("database index").abort_snapshot();
@@ -750,6 +762,7 @@ impl Server {
                     if run.cancelled.get()
                         || run.sink.borrow().failed()
                         || run.sink.borrow().aborted()
+                        || run.writer_failed()
                     {
                         // Opus item 1: abort the run's clones before finishing
                         // the sink, on the same failing tick.
@@ -960,7 +973,11 @@ impl Server {
         self.snapshot.as_ref().is_some_and(|run| {
             #[cfg(feature = "snapshot-thread")]
             if let Some(thread) = &run.thread {
-                return thread.is_aborted();
+                // L1: a writer that already failed in the clone tail is an
+                // error, not a kill. The control's real sink sets the writer
+                // handle's failure flag; `snapshot_aborted` must see it so a
+                // destructive command does not mask the failure as `killed`.
+                return thread.is_aborted() || run.writer_failed();
             }
             run.cancelled.get() || run.sink.borrow().failed() || run.sink.borrow().aborted()
         })
@@ -2075,6 +2092,21 @@ mod clone_server_tests {
         assert!(server.snapshot.is_some(), "the run ended before the kill");
     }
 
+    /// B1: hold the writer before it pops the next clone item, so the clone
+    /// tail's "an open clone exists" precondition is deterministic. The writer
+    /// still starts, but cannot seal while held; abort and release both let it
+    /// proceed.
+    fn hold_tail_writer(server: &Server, hold: bool) {
+        server
+            .snapshot
+            .as_ref()
+            .expect("active run")
+            .handle
+            .as_ref()
+            .expect("writer handle")
+            .test_hold_clone_writer(hold);
+    }
+
     fn tick_to_end(server: &mut Server) {
         let end = Instant::now() + Duration::from_secs(60);
         while server.snapshot.is_some() {
@@ -2672,6 +2704,7 @@ mod clone_server_tests {
         server.rdb_last_save_time = 12345;
         server.rdb_changes_since_last_save = 7;
         start_attached(&mut server, &dir);
+        hold_tail_writer(&server, true);
         tick_until_tail(&mut server);
         assert!(keyspace::open_count() > 0, "a clone is open in the tail");
         assert!(
@@ -2680,6 +2713,7 @@ mod clone_server_tests {
         );
         let reply = server.flush(0, "flushall", &args(&[b"FLUSHALL", b"ASYNC"]));
         assert_eq!(reply, b"+OK\r\n".to_vec());
+        hold_tail_writer(&server, false);
         assert_eq!(
             keyspace::open_count(),
             0,
@@ -2910,9 +2944,11 @@ mod clone_server_tests {
             let dir = fresh_dir("after-fail-tail");
             big_hash(&mut server, 0, b"h");
             start_attached(&mut server, &dir);
+            hold_tail_writer(&server, true);
             tick_until_tail(&mut server);
             assert!(keyspace::open_count() > 0, "clone open in the tail");
             keyspace::snapshot_stream::set_clone_item_count_lie(1);
+            hold_tail_writer(&server, false);
             let end = Instant::now() + Duration::from_secs(60);
             while keyspace::open_count() > 0 {
                 assert!(
@@ -3168,6 +3204,7 @@ mod clone_server_tests {
                 server.rdb_changes_since_last_save = 7;
                 start_attached(&mut server, &dir);
                 if phase == "tail" {
+                    hold_tail_writer(&server, true);
                     tick_until_tail(&mut server);
                     assert!(
                         keyspace::open_count() > 0,
@@ -3190,6 +3227,7 @@ mod clone_server_tests {
                     _ => unreachable!(),
                 };
                 assert_eq!(reply, b"+OK\r\n".to_vec(), "{command} reply");
+                hold_tail_writer(&server, false);
                 assert_eq!(keyspace::open_count(), 0, "{command} aborted every clone");
                 assert!(
                     server.snapshot.as_ref().expect("run").killed,
@@ -3879,6 +3917,7 @@ mod clone_server_tests {
             }
         }
         start_attached(&mut server, &dir);
+        hold_tail_writer(&server, true);
         // Steady state: with no deficit the tick grants exactly the slice.
         // Reset the run clock so startup jitter cannot create a deficit.
         server.snapshot.as_mut().expect("run").started = Instant::now();
@@ -3889,6 +3928,7 @@ mod clone_server_tests {
         );
         tick_until_tail(&mut server);
         assert!(keyspace::open_count() > 0, "a clone is open in the tail");
+        hold_tail_writer(&server, false);
         // Build a positive deficit: the tail advances elapsed while
         // `traversal_ns` stays fixed, so `pct·elapsed − traversal_ns > 0`.
         std::thread::sleep(Duration::from_secs(2));
@@ -3998,9 +4038,11 @@ mod clone_server_tests {
             let dir = fresh_dir("hold-kill");
             big_hash(&mut server, 0, b"h");
             start_attached(&mut server, &dir);
+            hold_tail_writer(&server, true);
             tick_until_tail(&mut server);
             assert_eq!(keyspace::open_count(), 1, "a clone is open in the tail");
             server.flush(0, "flushall", &args(&[b"FLUSHALL"]));
+            hold_tail_writer(&server, false);
             tick_to_end(&mut server);
             assert_eq!(
                 keyspace::debug_policy_holds(),
@@ -4015,8 +4057,10 @@ mod clone_server_tests {
             let dir = fresh_dir("hold-fail");
             big_hash(&mut server, 0, b"h");
             start_attached(&mut server, &dir);
+            hold_tail_writer(&server, true);
             tick_until_tail(&mut server);
             keyspace::snapshot_stream::set_clone_item_count_lie(1);
+            hold_tail_writer(&server, false);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 tick_to_end(&mut server);
             }));
@@ -4416,6 +4460,7 @@ mod clone_server_tests {
         let dir = fresh_dir("tail-in-progress");
         big_hash(&mut server, 0, b"h");
         start_attached(&mut server, &dir);
+        hold_tail_writer(&server, true);
         tick_until_tail(&mut server);
         assert!(
             keyspace::open_count() > 0,
@@ -4431,6 +4476,7 @@ mod clone_server_tests {
             b"-ERR Background save already in progress\r\n".to_vec(),
             "BGSAVE during the clone tail is refused"
         );
+        hold_tail_writer(&server, false);
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the tail save commits");
         std::fs::remove_dir_all(&dir).ok();
@@ -4612,6 +4658,21 @@ mod thread_clone_server_tests {
         assert!(server.snapshot.is_some(), "the run ended before the kill");
     }
 
+    /// B1: hold the writer before it pops the next clone item, so the clone
+    /// tail's "an open clone exists" precondition is deterministic. The writer
+    /// still scans/starts, but cannot seal while held; abort and release both
+    /// let it proceed.
+    fn hold_tail_writer(server: &Server, hold: bool) {
+        server
+            .snapshot
+            .as_ref()
+            .expect("active run")
+            .handle
+            .as_ref()
+            .expect("writer handle")
+            .test_hold_clone_writer(hold);
+    }
+
     fn tick_to_end(server: &mut Server) {
         let end = Instant::now() + Duration::from_secs(120);
         while server.snapshot.is_some() {
@@ -4767,9 +4828,10 @@ mod thread_clone_server_tests {
     fn thread_bgsave_during_clone_tail_reports_in_progress() {
         let _serial = serial();
         let mut server = Server::new();
-        let dir = fresh_dir("tail-in-progress");
+        let dir = fresh_dir("tail-progress-thread");
         big_hash(&mut server, 0, b"h");
         start_attached(&mut server, &dir);
+        hold_tail_writer(&server, true);
         tick_until_tail(&mut server);
         assert!(
             keyspace::open_count() > 0,
@@ -4785,11 +4847,81 @@ mod thread_clone_server_tests {
             b"-ERR Background save already in progress\r\n".to_vec(),
             "BGSAVE during the clone tail is refused"
         );
+        hold_tail_writer(&server, false);
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the tail save commits");
         server.start_bgsave().expect("the next BGSAVE starts");
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the next BGSAVE succeeds");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// L1: a writer that already FAILED in the clone tail is an error, not a
+    /// kill. The thread build's dummy sink is not a failure channel, so both
+    /// `snapshot_aborted` and the tick's top check must read the writer
+    /// handle's failure flag. A destructive command in that state must keep
+    /// `rdb_last_bgsave_ok=false` (status err), matching the default build and
+    /// Valkey; without the OR-in the FLUSHALL is classified as a kill and the
+    /// failure is silently masked with `ok`.
+    ///
+    /// Guard: the writer-failure OR-in in `snapshot_aborted` and the tick top
+    /// check.
+    /// RED: remove the OR-in; the save is reported `ok` and this test fails.
+    #[test]
+    fn thread_tail_writer_failure_is_an_error_not_a_kill() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("tail-writer-error");
+        large_hash(server.store.db(0).expect("db0"), b"h", 20000, 512, None);
+        server.rdb_last_bgsave_ok = true;
+        start_attached(&mut server, &dir);
+        // Reach the tail deterministically: the reader scans on its own, then
+        // one tick ends the Db snapshots and stops it.
+        wait_scan_done(&mut server);
+        server.snapshot_tick(false);
+        assert!(
+            server.snapshot.as_ref().expect("run").traversal_done,
+            "precondition: the clone tail is reached"
+        );
+        // Fail the writer on a queued clone item (the count lie fails it in
+        // both profiles), then drive the pump until the writer exits.
+        keyspace::snapshot_stream::set_clone_item_count_lie(1);
+        let end = Instant::now() + Duration::from_secs(60);
+        while !server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle")
+            .is_finished()
+        {
+            assert!(Instant::now() < end, "the writer never failed in the tail");
+            let _ = server
+                .store
+                .snapshot_pump(Instant::now() + Duration::from_millis(1));
+            std::thread::yield_now();
+        }
+        keyspace::snapshot_stream::set_clone_item_count_lie(0);
+        assert!(
+            server.snapshot_aborted(),
+            "a finished writer that returned Err is aborted, not a live kill"
+        );
+        let reply = server.flush(0, "flushall", &args(&[b"FLUSHALL"]));
+        assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert!(
+            !server.snapshot.as_ref().expect("run").killed,
+            "a failed save must not be reclassified as a kill by FLUSHALL"
+        );
+        tick_to_end(&mut server);
+        assert!(
+            !server.rdb_last_bgsave_ok,
+            "a save whose writer already failed must report err"
+        );
+        assert!(
+            server.rdb_last_bgsave_error.is_some(),
+            "an error is stored for the failed save"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4948,6 +5080,7 @@ mod thread_clone_server_tests {
         let dir = fresh_dir("tail-unaffected-kill");
         big_hash(&mut server, 0, b"h");
         start_attached(&mut server, &dir);
+        hold_tail_writer(&server, true);
         tick_until_tail(&mut server);
         assert!(
             keyspace::open_count() > 0,
@@ -4965,6 +5098,7 @@ mod thread_clone_server_tests {
         );
         let reply = server.flush(9, "flushdb", &args(&[b"FLUSHDB", b"SYNC"]));
         assert_eq!(reply, b"+OK\r\n".to_vec());
+        hold_tail_writer(&server, false);
         assert!(
             server.snapshot.as_ref().expect("run").killed,
             "an unaffected FLUSHDB in the clone tail is a kill"
@@ -4997,12 +5131,14 @@ mod thread_clone_server_tests {
         let dir = fresh_dir("kill-classifier-clones");
         big_hash(&mut server, 0, b"h");
         start_attached(&mut server, &dir);
+        hold_tail_writer(&server, true);
         tick_until_tail(&mut server);
         assert!(
             keyspace::open_count() > 0,
             "precondition: the clone tail has an open clone"
         );
         server.kill_snapshot_for("test", Some(9));
+        hold_tail_writer(&server, false);
         assert!(
             server.snapshot.as_ref().expect("run").killed,
             "the classifier marks the run killed"
@@ -5026,10 +5162,11 @@ mod thread_clone_server_tests {
             for command in ["FLUSHALL", "FLUSHDB-SYNC", "FLUSHDB-ASYNC", "SWAPDB"] {
                 let mut server = Server::new();
                 let dir = fresh_dir(&format!("thread-kill-{phase}-{command}"));
-                // Small keys keep the scan from finishing before the command in
-                // the traversal phase; the big hash supplies the clone.
-                // A ~10 MiB attached hash: one tick's pump cannot seal it, so
-                // the tail really keeps a clone open.
+                // A ~10 MiB attached hash supplies a clone that survives a
+                // single tick's pump; the small keys let the reader scan on its
+                // own. Each phase's precondition is forced by construction: a
+                // reader gate (traversal), no tick (scan-done), or a held
+                // writer (tail).
                 large_hash(server.store.db(0).expect("db0"), b"h", 20000, 512, None);
                 for i in 0..20_000 {
                     server
@@ -5041,25 +5178,47 @@ mod thread_clone_server_tests {
                 server.rdb_last_bgsave_ok = true;
                 server.rdb_last_save_time = 12345;
                 server.rdb_changes_since_last_save = 7;
+                if phase == "traversal" {
+                    keyspace::snapshot_thread::gate_next_reader();
+                }
                 start_attached(&mut server, &dir);
                 match phase {
-                    "traversal" => assert!(
-                        !control_of(&server).is_scan_done(),
-                        "precondition: the reader is still scanning"
-                    ),
+                    "traversal" => {
+                        let end = Instant::now() + Duration::from_secs(120);
+                        while control_of(&server).reader_gate_parks() == 0 {
+                            assert!(
+                                Instant::now() < end,
+                                "the reader never reached the traversal gate"
+                            );
+                            std::thread::yield_now();
+                        }
+                        assert!(
+                            !control_of(&server).is_scan_done(),
+                            "precondition: the reader is parked before scanning"
+                        );
+                        assert!(
+                            server.store.db(0).expect("db0").snapshot_present(),
+                            "precondition: the Db traversal is unfinished"
+                        );
+                    }
                     "scan-done" => {
                         wait_scan_done(&mut server);
                         assert!(
                             server.snapshot.as_ref().expect("run").thread.is_some(),
                             "precondition: the reader is not joined yet"
                         );
+                        assert!(
+                            !server.snapshot.as_ref().expect("run").traversal_done,
+                            "precondition: no tick has ended the traversal"
+                        );
                     }
                     "tail" => {
-                        // Reach the tail without pumping the clone: the reader
-                        // scans on its own, then one tick ends the Db snapshots
-                        // and stops the reader. The ~10 MiB clone cannot seal in
-                        // one tick's pump.
+                        // Reach the tail without letting the writer seal the
+                        // clone: the reader scans on its own, then one tick ends
+                        // the Db snapshots and stops the reader. The clone hold
+                        // keeps the ~10 MiB clone open through that tick.
                         wait_scan_done(&mut server);
+                        hold_tail_writer(&server, true);
                         server.snapshot_tick(false);
                         assert!(
                             server.snapshot.as_ref().expect("run").traversal_done,
@@ -5083,6 +5242,12 @@ mod thread_clone_server_tests {
                     _ => unreachable!(),
                 };
                 assert_eq!(reply, b"+OK\r\n".to_vec(), "{phase}/{command} reply");
+                if phase == "traversal" {
+                    control_of(&server).set_reader_gate(false);
+                }
+                if phase == "tail" {
+                    hold_tail_writer(&server, false);
+                }
                 assert_eq!(
                     keyspace::open_count(),
                     0,
