@@ -333,6 +333,7 @@ not-executor	1	crates/keyspace/src/snapshot_stream.rs	drop	.lock()	2b inventory 
 after-open()==0	1	crates/keyspace/src/snapshot_stream.rs	drop	let _ = thread.join();	post-run writer join/teardown
 not-executor	1	crates/keyspace/src/snapshot_stream.rs	drop	std::thread::sleep(std::time::Duration::from_millis(1));	writer hold_in_view test-hook sleep in write_streamed (fn key reads drop from adjacent EstGuard impl; stable key)
 not-executor	1	crates/keyspace/src/snapshot_stream.rs	fail	let mut slot = self.error.lock().unwrap_or_else(|e| e.into_inner());	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
+not-executor	1	crates/keyspace/src/snapshot_stream.rs	hold_after_failure_for_test	.wait_timeout(queue, std::time::Duration::from_millis(10))	3-iv fix3 L1 test hook: the writer parks after an error until the test releases it (bounded 10 ms waits; test-only, not an executor wait)
 not-executor	1	crates/keyspace/src/snapshot_stream.rs	huge_string_lzf	let (result, sink) = writer.join().expect("writer");	test-harness thread (2a-ii clone writer/pump driver; cfg(test))
 not-executor	1	crates/keyspace/src/snapshot_stream.rs	huge_string_lzf	std::thread::yield_now();	test-harness thread (2a-ii clone writer/pump driver; cfg(test))
 not-executor	1	crates/keyspace/src/snapshot_stream.rs	join_bound	handle.join().expect("writer thread")	test-harness thread (2a-ii clone writer/pump driver; cfg(test))
@@ -707,6 +708,7 @@ not-executor	1	crates/server/src/snapshot.rs	thread_server_run_start_refusal_pre
 not-executor	1	crates/server/src/snapshot.rs	thread_server_run_start_refusal_precedes_db_starts	reader.join().expect("leak reader join");	3-iv test harness join/wait/bounded spin (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	thread_server_run_start_refusal_precedes_db_starts	std::thread::yield_now();	3-iv test harness join/wait/bounded spin (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	thread_tail_writer_failure_is_an_error_not_a_kill	std::thread::yield_now();	3-iv test harness join/wait/bounded spin (not a pump site)
+not-executor	1	crates/server/src/snapshot.rs	thread_tick_aborts_clones_when_the_writer_failed	std::thread::yield_now();	3-iv fix3 L1 test: bounded wait for the held failed writer to record its hold arrival (test harness, not an executor wait)
 not-executor	1	crates/server/src/snapshot.rs	thread_valkey_oracle	let _ = child.wait();	3-iv test harness join/wait/bounded spin (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	thread_valkey_oracle	std::thread::sleep(Duration::from_millis(50));	3-iv test harness join/wait/bounded spin (not a pump site)
 not-executor	2	crates/server/src/snapshot.rs	tick_to_end	std::thread::yield_now();	test-harness thread: bounded yield driving ticks
