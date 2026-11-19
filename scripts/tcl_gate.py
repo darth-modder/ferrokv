@@ -427,20 +427,27 @@ def _run_parity_external(ferro, tree, out, port, pr, unit, stem, excl_name):
                 cmd += ["--skipfile", str(skip)]
             env = dict(os.environ, VALKEY_TREE=str(tree), RUN_TIMEOUT="55m")
             with (out / f"driver-{stem}-{iteration}.log").open("wb") as o:
-                subprocess.run(cmd, env=env, stdout=o, stderr=subprocess.STDOUT)
+                completed = subprocess.run(cmd, env=env, stdout=o, stderr=subprocess.STDOUT)
             raw = dest / "raw.log"
             if not raw.exists():
                 sys.exit(f"TCL PARITY FAIL: no raw.log for {unit}")
             _merge_outcome(pr.parse(raw), outcome, aborts)
             found = find_aborts(raw)
-            if not found:
-                break
-            new = _mark_aborts(outcome, unit, found, aborts)
-            for test, detail in found:
-                print(f"TCL PARITY ABORT: {unit} {test!r} ({detail[:140]})")
-            if not new:
-                truncated = f"no progress on abort ({found!r})"
+            if found:
+                new = _mark_aborts(outcome, unit, found, aborts)
+                for test, detail in found:
+                    print(f"TCL PARITY ABORT: {unit} {test!r} ({detail[:140]})")
+                if not new:
+                    truncated = f"no progress on abort ({found!r})"
+                    print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
+                    break
+            # L5: a non-zero runner exit (including timeout's 124) means the
+            # suite did not finish; never treat the parsed prefix as complete.
+            if completed.returncode != 0:
+                truncated = f"runner rc {completed.returncode}"
                 print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
+                break
+            if not found:
                 break
             stop_ferro(proc, tree, port)
             runno += 1
@@ -470,7 +477,7 @@ def _run_parity_integration(ferro, tree, out, baseport, pr, unit, stem, excl_nam
         if skip is not None:
             cmd += ["--skipfile", str(skip)]
         with (dest / "raw.log").open("wb") as o:
-            subprocess.run(cmd, cwd=tree, env=env, stdout=o, stderr=subprocess.STDOUT)
+            completed = subprocess.run(cmd, cwd=tree, env=env, stdout=o, stderr=subprocess.STDOUT)
         _merge_outcome(pr.parse(dest / "raw.log", default_unit=unit), outcome, aborts)
         failures = dest / "failures.json"
         if failures.exists():
@@ -479,14 +486,21 @@ def _run_parity_integration(ferro, tree, out, baseport, pr, unit, stem, excl_nam
                 if name and not any(k[2] == name for k in outcome):
                     outcome[(unit, 1, name)] = "fail"
         found = find_aborts(dest / "raw.log")
-        if not found:
-            break
-        new = _mark_aborts(outcome, unit, found, aborts)
-        for test, detail in found:
-            print(f"TCL PARITY ABORT: {unit} {test!r} ({detail[:140]})")
-        if not new:
-            truncated = f"no progress on abort ({found!r})"
+        if found:
+            new = _mark_aborts(outcome, unit, found, aborts)
+            for test, detail in found:
+                print(f"TCL PARITY ABORT: {unit} {test!r} ({detail[:140]})")
+            if not new:
+                truncated = f"no progress on abort ({found!r})"
+                print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
+                break
+        # L5: a non-zero runner exit (including timeout's 124) means the suite
+        # did not finish; never treat the parsed prefix as complete.
+        if completed.returncode != 0:
+            truncated = f"runner rc {completed.returncode}"
             print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
+            break
+        if not found:
             break
     else:
         truncated = f"PARITY_MAX_ABORTS ({PARITY_MAX_ABORTS}) exhausted"
@@ -532,9 +546,14 @@ def _load_parity(path):
 
 
 def _load_parity_status(path):
+    """Return the per-suite status, or None when the file is missing.
+
+    L5: a missing status file means the runner never produced a complete
+    record; the caller treats that as a truncation, never as "nothing
+    truncated" (which would make the gate vacuous)."""
     status = path / "parity-status.json"
     if not status.exists():
-        return {}
+        return None
     return json.loads(status.read_text())
 
 
@@ -577,6 +596,9 @@ def parity_compare(default_dir, thread_dir, out, require_must_pass):
     truncations = []
     for unit in units:
         for label, status in (("default", default_status), ("thread", thread_status)):
+            if status is None:
+                truncations.append((label, unit, "missing parity-status.json"))
+                continue
             info = status.get(unit) or {}
             if info.get("truncated"):
                 truncations.append((label, unit, info.get("reason") or "truncated"))
