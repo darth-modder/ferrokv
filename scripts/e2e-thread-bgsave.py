@@ -131,6 +131,14 @@ def info(conn, field):
     return kv_of(conn.cmd("INFO", "everything")).get(field)
 
 
+def config_get(conn, name):
+    reply = conn.cmd("CONFIG", "GET", name)
+    if not isinstance(reply, list) or len(reply) != 2:
+        return None
+    value = reply[1]
+    return value.decode() if isinstance(value, bytes) else value
+
+
 def check(cond, message):
     print(("ok   " if cond else "FAIL ") + message, flush=True)
     if not cond:
@@ -263,12 +271,18 @@ def run():
     proc, conn, directory = start_ferro("main")
     try:
         populate(conn)
-        check(info(conn, "snapshot_clone_attach") in (None, "yes"),
-              "clone attach is on in the server config")
+        check(config_get(conn, "snapshot-clone-attach") == "yes",
+              "clone attach config is present and yes")
         for round_no in range(SAVES):
             burst = [("DEBUG", "DIGEST"), ("BGSAVE",), ("INFO", "everything")]
             burst += mutations(round_no)
+            # L6: sample INFO and the digest AFTER the burst, so the check
+            # proves the clones stayed open through it and the mutations really
+            # changed the dataset (the post-image differs from the pre-image).
+            burst += [("INFO", "everything"), ("DEBUG", "DIGEST")]
             replies = conn.pipe(burst)
+            info_end = kv_of(replies[-2])
+            post = replies[-1]
             pre = replies[0]
             save_reply = replies[1]
             info_at_burst = kv_of(replies[2])
@@ -279,8 +293,14 @@ def run():
             clones = info_at_burst.get("snapshot_clones_open", "0")
             check(clones not in ("0", "", None),
                   f"save {round_no}: snapshot_clones_open > 0 during the save ({clones})")
-            if clones not in ("0", "", None):
+            clones_end = info_end.get("snapshot_clones_open", "0")
+            check(clones_end not in ("0", "", None),
+                  f"save {round_no}: snapshot_clones_open > 0 after the burst ({clones_end})")
+            if clones not in ("0", "", None) and clones_end not in ("0", "", None):
                 counts["clone_open"] += 1
+            check(post != pre,
+                  f"save {round_no}: the burst changed the dataset "
+                  f"({pre!r} -> {post!r})")
             check(not errs, f"save {round_no}: no error replies in the burst ({errs})")
             check(wait_save(conn), f"save {round_no}: the save ended")
             status = info(conn, "rdb_last_bgsave_status")
