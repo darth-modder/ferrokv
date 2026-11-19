@@ -2683,7 +2683,6 @@ impl HashBuilder {
     pub fn finish(mut self) -> LoadResult {
         if !self.table.is_null() {
             let table = std::mem::replace(&mut self.table, ptr::null_mut());
-            std::mem::forget(self);
             // SAFETY: `table` is a live table owned by us.
             unsafe {
                 if ht::hashtable_size(table) == 0 {
@@ -2701,7 +2700,6 @@ impl HashBuilder {
             }));
         }
         let lp = std::mem::replace(&mut self.lp, ptr::null_mut());
-        std::mem::forget(self);
         if lp.is_null() {
             return Err("Out of memory loading a hash");
         }
@@ -2722,7 +2720,10 @@ impl HashBuilder {
 
 impl Drop for HashBuilder {
     fn drop(&mut self) {
-        // SAFETY: partial state owned by us (a forgotten builder skips this).
+        // `finish` moves the live encoding out and nulls its pointer, so only
+        // the duplicate-search set (and any partial state left by an error)
+        // remains to be released here.
+        // SAFETY: partial state owned by us.
         unsafe {
             if !self.table.is_null() {
                 free_hash_table(self.table);
@@ -2902,5 +2903,84 @@ mod snapshot_vtable_tests {
                 "pin seed must equal table usage + Σ entry usage after mixed ops"
             );
         }
+    }
+}
+
+/// FU-RDB-LOAD-LEAK: `HashBuilder::finish` used to `mem::forget(self)` after
+/// moving the encoding out. That skipped `Drop` for the builder's
+/// `dups: HashSet<Vec<u8>>`, so every RDB-loaded hash leaked the set's
+/// allocation (the whole field copies for a listpack result, the retained
+/// bucket capacity after a mid-load conversion for a table result). These
+/// tests drive both result encodings; Miri's default leak check is the guard.
+#[cfg(test)]
+mod builder_leak_tests {
+    use super::{HashBuilder, max_listpack_value};
+    use crate::entry::Encoding;
+
+    /// A listpack-result hash: `dups` holds every field copy at `finish`.
+    #[test]
+    fn rdb_hash_builder_listpack_result_releases_its_duplicate_set() {
+        let mut b = HashBuilder::new(2);
+        b.push(b"field-one".to_vec(), b"value-one".to_vec())
+            .expect("first field");
+        b.push(b"field-two".to_vec(), b"value-two".to_vec())
+            .expect("second field");
+        let obj = b.finish().expect("hash loads").expect("non-empty hash");
+        assert_eq!(obj.enc(), Encoding::Listpack);
+        drop(obj);
+    }
+
+    /// A table-result hash reached by the mid-load conversion: `dups.clear()`
+    /// drops the keys but keeps the bucket allocation until the builder drops.
+    #[test]
+    fn rdb_hash_builder_table_result_releases_its_duplicate_set() {
+        let mut b = HashBuilder::new(3);
+        b.push(b"field-one".to_vec(), b"value-one".to_vec())
+            .expect("first field");
+        // Past `hash-max-listpack-value`, so the second pair converts the
+        // listpack (and clears the duplicate set, retaining its capacity).
+        let big = vec![b'v'; max_listpack_value() + 1];
+        b.push(b"field-two".to_vec(), big)
+            .expect("converting field");
+        let obj = b.finish().expect("hash loads").expect("non-empty hash");
+        assert_eq!(obj.enc(), Encoding::Hashtable);
+        drop(obj);
+    }
+
+    /// Native allocator accounting (jemalloc): load many hashes of both result
+    /// encodings and require the per-thread accounted bytes to return exactly
+    /// to the starting value once every object is dropped.
+    #[cfg(all(feature = "jemalloc", not(miri)))]
+    #[test]
+    fn rdb_hash_builder_allocations_return_to_baseline() {
+        const SLOT: usize = 10;
+        alloc_acct::set_thread_slot(SLOT);
+        let before = alloc_acct::slot_bytes(SLOT);
+        for _ in 0..32 {
+            let mut b = HashBuilder::new(2);
+            b.push(b"field-one".to_vec(), b"value-one".to_vec())
+                .expect("first field");
+            b.push(b"field-two".to_vec(), b"value-two".to_vec())
+                .expect("second field");
+            let obj = b.finish().expect("hash loads").expect("non-empty hash");
+            assert_eq!(obj.enc(), Encoding::Listpack);
+            drop(obj);
+        }
+        for _ in 0..32 {
+            let mut b = HashBuilder::new(3);
+            b.push(b"field-one".to_vec(), b"value-one".to_vec())
+                .expect("first field");
+            let big = vec![b'v'; max_listpack_value() + 1];
+            b.push(b"field-two".to_vec(), big)
+                .expect("converting field");
+            let obj = b.finish().expect("hash loads").expect("non-empty hash");
+            assert_eq!(obj.enc(), Encoding::Hashtable);
+            drop(obj);
+        }
+        assert_eq!(
+            alloc_acct::slot_bytes(SLOT),
+            before,
+            "every builder allocation must be released after the object drops"
+        );
     }
 }

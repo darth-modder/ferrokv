@@ -2147,7 +2147,6 @@ impl SetBuilder {
     pub fn finish(mut self) -> LoadResult {
         if !self.table.is_null() {
             let table = std::mem::replace(&mut self.table, ptr::null_mut());
-            std::mem::forget(self);
             // SAFETY: `table` is a live table owned by us.
             unsafe {
                 if ht::hashtable_size(table) == 0 {
@@ -2165,7 +2164,6 @@ impl SetBuilder {
         }
         if !self.intset.is_null() {
             let is = std::mem::replace(&mut self.intset, ptr::null_mut());
-            std::mem::forget(self);
             // SAFETY: `is` is a live intset owned by us.
             unsafe {
                 if ist::is_len(is) == 0 {
@@ -2182,7 +2180,6 @@ impl SetBuilder {
             }));
         }
         let lp = std::mem::replace(&mut self.lp, ptr::null_mut());
-        std::mem::forget(self);
         if lp.is_null() {
             return Err("Out of memory loading a set");
         }
@@ -2203,7 +2200,10 @@ impl SetBuilder {
 
 impl Drop for SetBuilder {
     fn drop(&mut self) {
-        // SAFETY: partial state owned by us (a forgotten builder skips this).
+        // `finish` moves the live encoding out and nulls its pointer, so only
+        // the duplicate-search set (and any partial state left by an error)
+        // remains to be released here.
+        // SAFETY: partial state owned by us.
         unsafe {
             if !self.table.is_null() {
                 free_set_table(self.table);
@@ -2501,5 +2501,55 @@ mod snapshot_vtable_tests {
                 );
             }
         }
+    }
+}
+
+/// FU-RDB-LOAD-LEAK: `SetBuilder::finish` used to `mem::forget(self)` after
+/// moving the encoding out, which skipped `Drop` for the builder's
+/// `dups: HashSet<Vec<u8>>`. Production set loads dedup with the intset /
+/// listpack scans, so the field is empty today; the tests populate it to pin
+/// that every finish arm still releases owned heap state (and Miri's default
+/// leak check would report it if a future change starts storing members).
+#[cfg(test)]
+mod builder_leak_tests {
+    use super::{SetBuilder, max_listpack_value};
+    use crate::entry::Encoding;
+
+    /// An intset-result set with an owned duplicate set.
+    #[test]
+    fn rdb_set_builder_intset_result_releases_its_duplicate_set() {
+        let mut b = SetBuilder::new(3);
+        b.push(b"1".to_vec()).expect("first member");
+        b.push(b"2".to_vec()).expect("second member");
+        b.dups.insert(b"1".to_vec());
+        let obj = b.finish().expect("set loads").expect("non-empty set");
+        assert_eq!(obj.enc(), Encoding::Intset);
+        drop(obj);
+    }
+
+    /// A listpack-result set with an owned duplicate set.
+    #[test]
+    fn rdb_set_builder_listpack_result_releases_its_duplicate_set() {
+        let mut b = SetBuilder::new(2);
+        b.push(b"1".to_vec()).expect("integer member");
+        b.push(b"member".to_vec()).expect("non-integer member");
+        b.dups.insert(b"member".to_vec());
+        let obj = b.finish().expect("set loads").expect("non-empty set");
+        assert_eq!(obj.enc(), Encoding::Listpack);
+        drop(obj);
+    }
+
+    /// A table-result set reached by the mid-load conversion, with an owned
+    /// duplicate set (the conversion clears it, so populate it afterwards).
+    #[test]
+    fn rdb_set_builder_table_result_releases_its_duplicate_set() {
+        let mut b = SetBuilder::new(3);
+        b.push(b"1".to_vec()).expect("integer member");
+        let big = vec![b'x'; max_listpack_value() + 1];
+        b.push(big).expect("converting member");
+        b.dups.insert(b"1".to_vec());
+        let obj = b.finish().expect("set loads").expect("non-empty set");
+        assert_eq!(obj.enc(), Encoding::Hashtable);
+        drop(obj);
     }
 }

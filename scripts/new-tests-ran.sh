@@ -402,6 +402,13 @@ tests=(
   legacy_start_in_thread_tail_refuses_orphans
   scheme_c_start_with_foreign_run_clone_open_refuses
   attach_with_another_runs_clone_open_refuses
+  # FU-RDB-LOAD-LEAK: the RDB hash/set builder finish guards.
+  rdb_hash_builder_listpack_result_releases_its_duplicate_set
+  rdb_hash_builder_table_result_releases_its_duplicate_set
+  rdb_hash_builder_allocations_return_to_baseline
+  rdb_set_builder_intset_result_releases_its_duplicate_set
+  rdb_set_builder_listpack_result_releases_its_duplicate_set
+  rdb_set_builder_table_result_releases_its_duplicate_set
 )
 rc=0
 : > "$out"

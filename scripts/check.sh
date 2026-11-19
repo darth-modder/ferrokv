@@ -309,6 +309,16 @@ step_29_miri_keyspace() {
   # Miri is ~1000x slower and can exceed the default budget on a shared/contended host;
   # allow an override without weakening the checks.
   MIRIFLAGS="$MIRIFLAGS" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace
+  # FU-RDB-LOAD-LEAK: the RDB hash/set builder finish tests also pin both
+  # aliasing models with strict provenance. Miri's leak check is on by default
+  # (no -Zmiri-ignore-leaks), so a builder that skips Drop is reported here.
+  local filter
+  for filter in rdb_hash_builder rdb_set_builder; do
+    MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance" \
+      timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace -- "$filter"
+    MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance" \
+      timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace -- "$filter"
+  done
 }
 
 step_30_miri_keyspace_snapshot_thread() {
