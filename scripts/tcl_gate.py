@@ -409,6 +409,24 @@ def _mark_aborts(outcome, unit, found, aborts):
     return new
 
 
+def _runner_truncation(completed, raw):
+    """Return a truncation reason for a runner exit, or None.
+
+    L5: a timeout or an incomplete run must fail the gate. A plain non-zero
+    exit is NOT by itself a truncation: `run-external.sh`/`runtest` exit 1 when
+    a test fails, which the parity table is meant to compare (and the known
+    baseline does fail some tests). Only a non-zero exit whose log has no
+    completion marker (``The End`` / ``Test Summary:``) means the suite did not
+    finish."""
+    if completed.returncode == 0:
+        return None
+    text = raw.read_text(errors="replace") if raw.exists() else ""
+    if "The End" in text or "Test Summary:" in text:
+        return None
+    where = "timeout" if completed.returncode in (124, 137) else "incomplete"
+    return f"runner rc {completed.returncode} ({where})"
+
+
 def _run_parity_external(ferro, tree, out, port, pr, unit, stem, excl_name):
     dest = out / f"tcl-{stem}"
     dest.mkdir(exist_ok=True)
@@ -441,17 +459,19 @@ def _run_parity_external(ferro, tree, out, port, pr, unit, stem, excl_name):
                     truncated = f"no progress on abort ({found!r})"
                     print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
                     break
-            # L5: a non-zero runner exit (including timeout's 124) means the
-            # suite did not finish; never treat the parsed prefix as complete.
-            if completed.returncode != 0:
-                truncated = f"runner rc {completed.returncode}"
+                # Restart for the abort first: an abort can itself make the
+                # runner exit non-zero, which is not a truncation.
+                stop_ferro(proc, tree, port)
+                runno += 1
+                proc = start_ferro(ferro, port, out / f"run-{stem}-{runno}", log)
+                continue
+            # L5: fail closed on a timeout or an incomplete run, but a suite
+            # that reached its end with ordinary test failures is comparable.
+            trunc = _runner_truncation(completed, raw)
+            if trunc is not None:
+                truncated = trunc
                 print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
-                break
-            if not found:
-                break
-            stop_ferro(proc, tree, port)
-            runno += 1
-            proc = start_ferro(ferro, port, out / f"run-{stem}-{runno}", log)
+            break
         else:
             truncated = f"PARITY_MAX_ABORTS ({PARITY_MAX_ABORTS}) exhausted"
             print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
@@ -494,14 +514,16 @@ def _run_parity_integration(ferro, tree, out, baseport, pr, unit, stem, excl_nam
                 truncated = f"no progress on abort ({found!r})"
                 print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
                 break
-        # L5: a non-zero runner exit (including timeout's 124) means the suite
-        # did not finish; never treat the parsed prefix as complete.
-        if completed.returncode != 0:
-            truncated = f"runner rc {completed.returncode}"
+            # Restart for the abort first; an abort may make the runner exit
+            # non-zero, which is not a truncation.
+            continue
+        # L5: fail closed on a timeout or an incomplete run, but a suite that
+        # reached its end with ordinary test failures is comparable.
+        trunc = _runner_truncation(completed, dest / "raw.log")
+        if trunc is not None:
+            truncated = trunc
             print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
-            break
-        if not found:
-            break
+        break
     else:
         truncated = f"PARITY_MAX_ABORTS ({PARITY_MAX_ABORTS}) exhausted"
         print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
