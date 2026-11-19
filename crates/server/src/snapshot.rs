@@ -2105,6 +2105,30 @@ mod clone_server_tests {
         server.snapshot_test_hold_clone_pump = hold;
     }
 
+    /// M1: a held tail never pumped, so it has no queued clone bytes and the
+    /// kill's discard/bio-discharge path would be vacuous. Take one single-step
+    /// pump, exactly as `end_block_window` does, and require the run's charged
+    /// bytes to rise above its pin while the clone stays open.
+    fn queue_tail_clone_bytes(server: &mut Server) {
+        let counters = server
+            .snapshot
+            .as_ref()
+            .expect("active run")
+            .run_counters()
+            .expect("run counters");
+        let pin = counters.pin();
+        server.store.snapshot_pump(Instant::now());
+        assert!(
+            counters.bytes() > pin,
+            "the tail clone has queued bytes above the pin ({} <= {pin})",
+            counters.bytes()
+        );
+        assert!(
+            keyspace::open_count() > 0,
+            "the clone is still open after the charge pump"
+        );
+    }
+
     fn tick_to_end(server: &mut Server) {
         let end = Instant::now() + Duration::from_secs(60);
         while server.snapshot.is_some() {
@@ -2705,6 +2729,7 @@ mod clone_server_tests {
         hold_tail_pump(&mut server, true);
         tick_until_tail(&mut server);
         assert!(keyspace::open_count() > 0, "a clone is open in the tail");
+        queue_tail_clone_bytes(&mut server);
         assert!(
             !server.snapshot.as_ref().expect("run").killed,
             "the run is not yet killed"
@@ -2766,6 +2791,11 @@ mod clone_server_tests {
             // ~600 KB clone sealed inside the window in release builds).
             large_hash(server.store.db(0).expect("db"), b"h", 20_000, 512, None);
             start_attached(&mut server, &dir);
+            // L2: hold the tick's clone pump through the tail too, for the same
+            // deterministic tail as every other tail test. The end-block window
+            // pumps directly (`store.snapshot_pump`), not through the tick, so
+            // the hold cannot deadlock it.
+            hold_tail_pump(&mut server, true);
             tick_until_tail(&mut server);
             assert!(
                 keyspace::open_count() > 0,
@@ -2775,6 +2805,7 @@ mod clone_server_tests {
             // check, exactly the window where the run's clones would leak.
             END_BLOCK_WINDOW.store(true, std::sync::atomic::Ordering::Release);
             server.snapshot_tick(false);
+            hold_tail_pump(&mut server, false);
             assert_eq!(
                 keyspace::open_count(),
                 0,
@@ -3208,6 +3239,7 @@ mod clone_server_tests {
                         keyspace::open_count() > 0,
                         "{command}: a clone is open in the tail"
                     );
+                    queue_tail_clone_bytes(&mut server);
                 } else {
                     assert!(
                         server.store.db(0).expect("db").snapshot_present(),
@@ -4039,6 +4071,7 @@ mod clone_server_tests {
             hold_tail_pump(&mut server, true);
             tick_until_tail(&mut server);
             assert_eq!(keyspace::open_count(), 1, "a clone is open in the tail");
+            queue_tail_clone_bytes(&mut server);
             server.flush(0, "flushall", &args(&[b"FLUSHALL"]));
             hold_tail_pump(&mut server, false);
             tick_to_end(&mut server);
@@ -4663,6 +4696,30 @@ mod thread_clone_server_tests {
         server.snapshot_test_hold_clone_pump = hold;
     }
 
+    /// M1: a held tail never pumped, so it has no queued clone bytes and the
+    /// kill's discard/bio-discharge path would be vacuous. Take one single-step
+    /// pump, exactly as `end_block_window` does, and require the run's charged
+    /// bytes to rise above its pin while the clone stays open.
+    fn queue_tail_clone_bytes(server: &mut Server) {
+        let counters = server
+            .snapshot
+            .as_ref()
+            .expect("active run")
+            .run_counters()
+            .expect("run counters");
+        let pin = counters.pin();
+        server.store.snapshot_pump(Instant::now());
+        assert!(
+            counters.bytes() > pin,
+            "the tail clone has queued bytes above the pin ({} <= {pin})",
+            counters.bytes()
+        );
+        assert!(
+            keyspace::open_count() > 0,
+            "the clone is still open after the charge pump"
+        );
+    }
+
     fn tick_to_end(server: &mut Server) {
         let end = Instant::now() + Duration::from_secs(120);
         while server.snapshot.is_some() {
@@ -4915,6 +4972,91 @@ mod thread_clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// L1 (fix3): the tick's writer-failure OR-ins are load-bearing on their
+    /// own. The writer has already set `failed`, but a test hook holds it alive
+    /// after the error, so `StreamHandle::is_finished()` is false and the end
+    /// block cannot run. One tick must still abort the run's clones.
+    ///
+    /// Guard: the three `run.writer_failed()` OR-ins inside `snapshot_tick`
+    /// (top check, post-pump check, post-slice check).
+    /// RED: remove only those OR-ins; `open_count()` stays 1 after the tick
+    /// (the pump is still held, so it cannot seal the clone either).
+    #[test]
+    fn thread_tick_aborts_clones_when_the_writer_failed() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("tick-writer-failed");
+        large_hash(server.store.db(0).expect("db0"), b"h", 20000, 512, None);
+        start_attached(&mut server, &dir);
+        hold_tail_pump(&mut server, true);
+        tick_until_tail(&mut server);
+        assert!(
+            keyspace::open_count() > 0,
+            "precondition: the held tail has an open clone"
+        );
+        {
+            let handle = server
+                .snapshot
+                .as_ref()
+                .expect("run")
+                .handle
+                .as_ref()
+                .expect("writer handle");
+            handle.test_hold_after_failure(true);
+            handle.test_fail_writer();
+        }
+        let end = Instant::now() + Duration::from_secs(60);
+        while server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle")
+            .test_failure_holds()
+            == 0
+        {
+            assert!(
+                Instant::now() < end,
+                "the failed writer never entered the hold"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            keyspace::open_count() > 0,
+            "precondition: the failed, held writer leaves its clone open"
+        );
+        server.snapshot_tick(false);
+        let (held, still_open) = {
+            let handle = server
+                .snapshot
+                .as_ref()
+                .expect("run")
+                .handle
+                .as_ref()
+                .expect("writer handle");
+            let held = !handle.is_finished();
+            handle.test_hold_after_failure(false);
+            (held, keyspace::open_count())
+        };
+        assert!(
+            held,
+            "the failed writer stayed alive through the tick (the end block could not run)"
+        );
+        assert_eq!(
+            still_open, 0,
+            "the tick aborted the run's clones on writer_failed alone"
+        );
+        tick_to_end(&mut server);
+        assert!(
+            !server.rdb_last_bgsave_ok,
+            "the failed save reports err once the writer is released"
+        );
+        assert_eq!(clone_counters(&mut server), (0, 0, 0));
+        assert_run_charges_drained(&server, "writer failed and held through a tick");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A failed reader spawn leaves no clone open and no Db snapshot behind.
     /// `spawn`'s failure path aborts the bound run itself (3-iv removed the
     /// server's separate abort) and the server ends each Db's snapshot.
@@ -5086,6 +5228,7 @@ mod thread_clone_server_tests {
                 .is_some(),
             "precondition: the tail keeps the traversal control"
         );
+        queue_tail_clone_bytes(&mut server);
         let reply = server.flush(9, "flushdb", &args(&[b"FLUSHDB", b"SYNC"]));
         assert_eq!(reply, b"+OK\r\n".to_vec());
         hold_tail_pump(&mut server, false);
@@ -5127,6 +5270,7 @@ mod thread_clone_server_tests {
             keyspace::open_count() > 0,
             "precondition: the clone tail has an open clone"
         );
+        queue_tail_clone_bytes(&mut server);
         server.kill_snapshot_for("test", Some(9));
         hold_tail_pump(&mut server, false);
         assert!(
@@ -5145,6 +5289,12 @@ mod thread_clone_server_tests {
     /// G8: a kill in any phase is a kill for all four commands: status, dirty
     /// and lastsave unchanged, `open_count()==0` before any join, and the next
     /// BGSAVE succeeds.
+    ///
+    /// M1 honesty: only the `tail` rows charge the clone before the command
+    /// (`queue_tail_clone_bytes`), so only those exercise the discard/bio
+    /// discharge path. The `traversal` and `scan-done` rows never pump, so no
+    /// item is ever queued; for those rows `assert_run_charges_drained` is a
+    /// no-leak pin (the counters must stay zero), not a discharge exercise.
     #[test]
     fn thread_g8_kill_matrix() {
         let _serial = serial();
@@ -5155,8 +5305,8 @@ mod thread_clone_server_tests {
                 // A ~10 MiB attached hash supplies a clone that survives a
                 // single tick's pump; the small keys let the reader scan on its
                 // own. Each phase's precondition is forced by construction: a
-                // reader gate (traversal), no tick (scan-done), or a held
-                // writer (tail).
+                // reader gate (traversal), no tick (scan-done), or a held pump
+                // (tail).
                 large_hash(server.store.db(0).expect("db0"), b"h", 20000, 512, None);
                 for i in 0..20_000 {
                     server
@@ -5205,7 +5355,7 @@ mod thread_clone_server_tests {
                     "tail" => {
                         // Reach the tail without letting the writer seal the
                         // clone: the reader scans on its own, then one tick ends
-                        // the Db snapshots and stops the reader. The clone hold
+                        // the Db snapshots and stops the reader. The pump hold
                         // keeps the ~10 MiB clone open through that tick.
                         wait_scan_done(&mut server);
                         hold_tail_pump(&mut server, true);
@@ -5218,6 +5368,7 @@ mod thread_clone_server_tests {
                             keyspace::open_count() > 0,
                             "precondition: the clone tail has an open clone"
                         );
+                        queue_tail_clone_bytes(&mut server);
                     }
                     _ => unreachable!(),
                 }
@@ -5278,6 +5429,8 @@ mod thread_clone_server_tests {
                     "{phase}/{command}: no error stored"
                 );
                 assert_eq!(clone_counters(&mut server), (0, 0, 0));
+                // M1: charged only in the `tail` rows; a no-leak zero pin for
+                // the traversal and scan-done rows (see the test doc).
                 assert_run_charges_drained(&server, command);
                 // The next save succeeds.
                 server.start_bgsave().expect("the next BGSAVE starts");

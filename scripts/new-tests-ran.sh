@@ -416,6 +416,7 @@ tests=(
   thread_bgsave_during_clone_tail_reports_in_progress
   bgsave_during_clone_tail_reports_in_progress
   thread_tail_writer_failure_is_an_error_not_a_kill
+  thread_tick_aborts_clones_when_the_writer_failed
   thread_bgsave_starts_every_db_before_spawn
   thread_spawn_failure_leaves_no_clone
   thread_server_run_start_refusal_precedes_db_starts
