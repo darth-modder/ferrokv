@@ -4977,10 +4977,14 @@ mod thread_clone_server_tests {
     /// after the error, so `StreamHandle::is_finished()` is false and the end
     /// block cannot run. One tick must still abort the run's clones.
     ///
-    /// Guard: the three `run.writer_failed()` OR-ins inside `snapshot_tick`
-    /// (top check, post-pump check, post-slice check).
-    /// RED: remove only those OR-ins; `open_count()` stays 1 after the tick
-    /// (the pump is still held, so it cannot seal the clone either).
+    /// Guard: the `run.writer_failed()` OR-ins in `snapshot_tick`'s top check
+    /// and post-pump check, jointly (either one alone suffices, so removing a
+    /// single one keeps this test green). The post-slice OR-in is unreachable
+    /// in the thread build (the slice loop needs `!traversal_done`) and is not
+    /// pinned here (Opus diff-check fix3 3-iv, L-1).
+    /// RED: remove both the top-check and post-pump OR-ins; `open_count()`
+    /// stays 1 after the tick (the pump is still held, so it cannot seal the
+    /// clone either).
     #[test]
     fn thread_tick_aborts_clones_when_the_writer_failed() {
         let _serial = serial();

@@ -652,8 +652,9 @@ impl ThreadControl {
         }
         self.reader_gate_parks.fetch_add(1, Ordering::Relaxed);
         // L3: bound the park so a test whose release never runs fails instead
-        // of hanging. Leave on the shared test wait deadline or the elapsed
-        // bound; abort also releases it.
+        // of hanging. The 30 s elapsed bound is what makes it bounded: the
+        // test wait deadline is thread-local and never set on the reader
+        // thread, so that clause does not fire here. Abort also releases it.
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while self.reader_gate.load(Ordering::Acquire)
             && !self.is_aborted()
