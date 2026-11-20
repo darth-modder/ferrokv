@@ -875,6 +875,20 @@ impl ThreadControl {
         self.wake_all();
     }
 
+    /// Abort the controlled sink directly. `request_abort` reaches the sink only
+    /// through the reader's `finish_sink`, which never runs again once the reader
+    /// has exited; in the writer-only phase (scan done, no clone open) that is
+    /// exactly the state, and the writer would otherwise commit the pre-flush
+    /// dump. `abort_sink` sets the sink's abort flag even after `finish(true)`,
+    /// so the writer's `done` handling refuses the rename. Used by the server's
+    /// FLUSHALL kill path; idempotent and lock-free with respect to the reader.
+    pub fn abort_sink(&self) {
+        self.sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .abort_sink();
+    }
+
     /// Used before a destructive table operation. The reader acknowledges only after
     /// leaving its current bucket, so the executor can then free the table safely.
     ///
