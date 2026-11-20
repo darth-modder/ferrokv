@@ -1343,7 +1343,6 @@ static LEGACY_ORPHAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// unmarked and the second save attaches its own table.
 ///
 /// Guard: the `BumpGuard::SameRun` check in `begin_snapshot`.
-#[cfg(debug_assertions)]
 #[test]
 fn attach_with_another_runs_clone_open_refuses() {
     let mut store = KvStore::new();
@@ -2165,6 +2164,131 @@ fn scheme_c_start_with_foreign_run_clone_open_refuses() {
     // Finish run 2 and clean up.
     finish_with_writer(&mut db);
     let _ = db.abort_snapshot();
+    let _ = handle1.wait();
+    let _ = handle2.wait();
+    let _ = std::fs::remove_file(&path1);
+    let _ = std::fs::remove_file(&path2);
+    assert_eq!(view::open_count(), 0, "every clone is closed");
+}
+
+// ---------------------------------------------------------------------------
+// 3-iv: the default-build start-of-save belt
+// ---------------------------------------------------------------------------
+
+/// Move a non-string key between Dbs of one store (the MOVE path the server
+/// uses: `take_object` detaches, `set_owned_object` re-installs).
+fn move_key_default(store: &mut KvStore, src_db: u32, key: &[u8], dst_db: u32) {
+    if src_db == dst_db || !store.db(src_db).expect("src").contains(key) {
+        return;
+    }
+    let ttl = store.db(src_db).expect("src").expire(key);
+    let is_string = store.db(src_db).expect("src").key_type(key) == Some(ObjType::String);
+    if is_string {
+        let value = store.db(src_db).expect("src").get(key).expect("string");
+        assert!(store.db(src_db).expect("src").delete(key));
+        if store.db(dst_db).expect("dst").contains(key) {
+            assert!(store.db(dst_db).expect("dst").delete(key));
+        }
+        store.db(dst_db).expect("dst").set(key, &value, ttl);
+    } else {
+        let object = store
+            .db(src_db)
+            .expect("src")
+            .take_object(key)
+            .expect("object");
+        if store.db(dst_db).expect("dst").contains(key) {
+            assert!(store.db(dst_db).expect("dst").delete(key));
+        }
+        store
+            .db(dst_db)
+            .expect("dst")
+            .set_owned_object(key, object, ttl);
+    }
+}
+
+/// 3-iv: a same-run cross-Db MOVE of an attached table before the destination's
+/// `start_snapshot_run` is refused by the default-build belt: every clone is
+/// aborted, the refusal is counted, the sink is aborted (the save will report
+/// err), and nothing stays marked. Without the belt the destination's traversal
+/// would record the moved table as well as its clone (a duplicate key).
+///
+/// Guard: `begin_snapshot_belt` (marked AND `version < epoch` after the bump).
+/// RED: remove the belt call from `start_snapshot_run`; the refusal count does
+/// not rise, `run_open(run)` stays 1 and the moved table stays marked.
+#[test]
+fn scheme_c_same_run_cross_db_move_refused_at_start() {
+    let mut store = KvStore::new();
+    make_hash(store.db(0).expect("db0"), b"h", 4, true);
+    let path1 = artifact("same-run-move-default-1");
+    let (sink1, handle1) =
+        writer_rdb_with_cap(&path1, 8 << 20, 512 << 20, counts_for(1), None).expect("writer 1");
+    let run = view::new_run();
+    store
+        .db(0)
+        .expect("db0")
+        .start_snapshot_run(sink1, DEFAULT_CLONE_MAX_BYTES, &run);
+    assert_eq!(
+        view::run_open(run.id()),
+        1,
+        "precondition: db0 attached h in this run"
+    );
+
+    move_key_default(&mut store, 0, b"h", 1);
+    {
+        let d = store.db(1).expect("db1");
+        let e = d.keys.get(b"h").expect("h");
+        assert!(
+            Db::entry_is_marked(e),
+            "precondition: the moved table is marked"
+        );
+        assert!(
+            d.large.contains(&b"h"[..]),
+            "precondition: a marked install is indexed at any size"
+        );
+    }
+
+    let path2 = artifact("same-run-move-default-2");
+    let (sink2, handle2) =
+        writer_rdb_with_cap(&path2, 8 << 20, 512 << 20, counts_for(1), None).expect("writer 2");
+    let _serial = LEGACY_ORPHAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = crate::debug_legacy_orphan_refusals();
+    store
+        .db(1)
+        .expect("db1")
+        .start_snapshot_run(sink2, DEFAULT_CLONE_MAX_BYTES, &run);
+    let after = crate::debug_legacy_orphan_refusals();
+    drop(_serial);
+    assert_eq!(
+        after,
+        before + 1,
+        "the default-build belt must refuse a marked table below the new epoch"
+    );
+    assert_eq!(
+        view::run_open(run.id()),
+        0,
+        "the belt aborts the run's clone"
+    );
+    assert!(
+        !Db::entry_is_marked(store.db(1).expect("db1").keys.get(b"h").expect("h")),
+        "nothing stays marked after the belt"
+    );
+    assert!(
+        store
+            .db(1)
+            .expect("db1")
+            .snapshot
+            .as_ref()
+            .expect("db1 snapshot")
+            .sink
+            .aborted(),
+        "the belt aborts the sink so the save reports err"
+    );
+
+    // Cleanup: db0's traversal still needs finishing; db1's snapshot is aborted.
+    finish_with_writer(store.db(0).expect("db0"));
+    finish_with_writer(store.db(1).expect("db1"));
+    let _ = store.db(0).expect("db0").abort_snapshot();
+    let _ = store.db(1).expect("db1").abort_snapshot();
     let _ = handle1.wait();
     let _ = handle2.wait();
     let _ = std::fs::remove_file(&path1);

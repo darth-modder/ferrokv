@@ -26,7 +26,7 @@ TCL_ONLY="dest..." (space-separated tcl-* destination names) runs a subset
 of the external-server suites (e.g. TCL_ONLY="tcl-expire tcl-multi"); empty
 runs everything. Integration suites always run (they are unaffected).
 """
-import importlib.util, os, pathlib, re, socket, subprocess, sys, time
+import importlib.util, json, os, pathlib, re, socket, subprocess, sys, time
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SUITE = REPO / "testkit/valkey-suite"
@@ -341,9 +341,338 @@ def self_test():
     print("self-test ok")
 
 
+# ---------------------------------------------------------------------------
+# Q5 parity mode (ADR-0010 (c) 3-iv H1): run the four Tcl suites that gate the
+# thread-build attach flip against TWO binaries built from the same tree
+# (default and `--features snapshot-thread`), with this gate's per-unit
+# abort-restart and per-suite skipfiles, then compare per-test outcomes.
+#
+# An aborting test is a client exception: runtest cannot resume mid-file, so
+# the gate restarts the server and re-runs the suite with the aborting test
+# added to a generated skipfile (never an exclusion-file entry). That attempts
+# every test in the suite; the aborted test itself stays recorded as `abort`.
+# ---------------------------------------------------------------------------
+
+PARITY_SUITES = [
+    # (unit, dest stem, exclusion basename or None, starts its own servers?)
+    ("unit/keyspace", "keyspace", "keyspace", False),
+    ("unit/multi", "multi", "multi", False),
+    ("unit/other", "other", None, False),
+    ("integration/rdb", "rdb", "rdb", True),
+]
+PARITY_MAX_ABORTS = 64
+
+
+def _parity_skipfile(out, stem, excl_names, aborts):
+    """Base exclusions plus the dynamically skipped aborting tests, in OUT_DIR."""
+    if not excl_names and not aborts:
+        return None
+    spec = importlib.util.spec_from_file_location(
+        "gen_skipfile", REPO / "scripts" / "gen_skipfile.py")
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    p = out / f"parity-skip-{stem}.txt"
+    files = [VER / "exclusions" / (n + ".txt") for n in excl_names if n]
+    lines = gen.write_skipfile(p, files)
+    extra = [gen.skip_line(t) for t in sorted(aborts)]
+    if extra:
+        with p.open("a") as f:
+            f.write("\n".join(extra) + "\n")
+        lines += extra
+    return p if lines else None
+
+
+def _merge_outcome(records, outcome, aborts):
+    for r in records:
+        key = (r["unit"], int(r["occurrence"]), r["test"])
+        if r["result"] == "skip" and r["test"] in aborts:
+            outcome.setdefault(key, "abort")
+            continue
+        outcome[key] = r["result"]
+
+
+def _mark_aborts(outcome, unit, found, aborts):
+    """Record each new aborting test as `abort` under its real occurrence."""
+    new = []
+    for test, detail in found:
+        if test == "(unknown test)":
+            continue
+        if test in aborts:
+            continue
+        aborts.add(test)
+        matched = [k for k in outcome if k[2] == test]
+        for key in matched:
+            outcome[key] = "abort"
+        if not matched:
+            outcome[(unit, 1, test)] = "abort"
+        new.append((test, detail))
+    return new
+
+
+def _runner_truncation(completed, raw):
+    """Return a truncation reason for a runner exit, or None.
+
+    L5: a timeout or an incomplete run must fail the gate. A plain non-zero
+    exit is NOT by itself a truncation: `run-external.sh`/`runtest` exit 1 when
+    a test fails, which the parity table is meant to compare (and the known
+    baseline does fail some tests). Only a non-zero exit whose log has no
+    completion marker (``The End`` / ``Test Summary:``) means the suite did not
+    finish."""
+    if completed.returncode == 0:
+        return None
+    text = raw.read_text(errors="replace") if raw.exists() else ""
+    if "The End" in text or "Test Summary:" in text:
+        return None
+    where = "timeout" if completed.returncode in (124, 137) else "incomplete"
+    return f"runner rc {completed.returncode} ({where})"
+
+
+def _run_parity_external(ferro, tree, out, port, pr, unit, stem, excl_name):
+    dest = out / f"tcl-{stem}"
+    dest.mkdir(exist_ok=True)
+    log = (out / f"server-{stem}.log").open("wb")
+    outcome, aborts = {}, set()
+    runno = 0
+    truncated = None
+    proc = start_ferro(ferro, port, out / f"run-{stem}-{runno}", log)
+    try:
+        for iteration in range(PARITY_MAX_ABORTS + 1):
+            skip = _parity_skipfile(out, stem, [excl_name] if excl_name else [], aborts)
+            cmd = ["timeout", "3600s", str(SUITE / "run-external.sh"),
+                   "127.0.0.1", str(port), str(dest),
+                   "--single", unit, "--clients", "1"]
+            if skip is not None:
+                cmd += ["--skipfile", str(skip)]
+            env = dict(os.environ, VALKEY_TREE=str(tree), RUN_TIMEOUT="55m")
+            with (out / f"driver-{stem}-{iteration}.log").open("wb") as o:
+                completed = subprocess.run(cmd, env=env, stdout=o, stderr=subprocess.STDOUT)
+            raw = dest / "raw.log"
+            if not raw.exists():
+                sys.exit(f"TCL PARITY FAIL: no raw.log for {unit}")
+            _merge_outcome(pr.parse(raw), outcome, aborts)
+            found = find_aborts(raw)
+            if found:
+                new = _mark_aborts(outcome, unit, found, aborts)
+                for test, detail in found:
+                    print(f"TCL PARITY ABORT: {unit} {test!r} ({detail[:140]})")
+                if not new:
+                    truncated = f"no progress on abort ({found!r})"
+                    print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
+                    break
+                # Restart for the abort first: an abort can itself make the
+                # runner exit non-zero, which is not a truncation.
+                stop_ferro(proc, tree, port)
+                runno += 1
+                proc = start_ferro(ferro, port, out / f"run-{stem}-{runno}", log)
+                continue
+            # L5: fail closed on a timeout or an incomplete run, but a suite
+            # that reached its end with ordinary test failures is comparable.
+            trunc = _runner_truncation(completed, raw)
+            if trunc is not None:
+                truncated = trunc
+                print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
+            break
+        else:
+            truncated = f"PARITY_MAX_ABORTS ({PARITY_MAX_ABORTS}) exhausted"
+            print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
+    finally:
+        stop_ferro(proc, tree, port)
+        log.close()
+    return outcome, truncated
+
+
+def _run_parity_integration(ferro, tree, out, baseport, pr, unit, stem, excl_name):
+    dest = out / f"tcl-{stem}"
+    dest.mkdir(exist_ok=True)
+    outcome, aborts = {}, set()
+    truncated = None
+    for iteration in range(PARITY_MAX_ABORTS + 1):
+        bindir = _ferro_bindir(tree, out, "ferro-bin-" + stem)
+        env = dict(os.environ, FERRO_BIN=str(ferro), VALKEY_BIN_DIR=str(bindir))
+        cmd = ["timeout", "3300s", "./runtest", "--single", unit,
+               "--clients", "1", "--baseport", str(baseport), "--portcount", "40",
+               "--verbose", "--dump-logs",
+               "--failures-output", str(dest / "failures.json")]
+        skip = _parity_skipfile(out, stem, [excl_name] if excl_name else [], aborts)
+        if skip is not None:
+            cmd += ["--skipfile", str(skip)]
+        with (dest / "raw.log").open("wb") as o:
+            completed = subprocess.run(cmd, cwd=tree, env=env, stdout=o, stderr=subprocess.STDOUT)
+        _merge_outcome(pr.parse(dest / "raw.log", default_unit=unit), outcome, aborts)
+        failures = dest / "failures.json"
+        if failures.exists():
+            for item in json.loads(failures.read_text() or "[]"):
+                name = item.get("test_name")
+                if name and not any(k[2] == name for k in outcome):
+                    outcome[(unit, 1, name)] = "fail"
+        found = find_aborts(dest / "raw.log")
+        if found:
+            new = _mark_aborts(outcome, unit, found, aborts)
+            for test, detail in found:
+                print(f"TCL PARITY ABORT: {unit} {test!r} ({detail[:140]})")
+            if not new:
+                truncated = f"no progress on abort ({found!r})"
+                print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
+                break
+            # Restart for the abort first; an abort may make the runner exit
+            # non-zero, which is not a truncation.
+            continue
+        # L5: fail closed on a timeout or an incomplete run, but a suite that
+        # reached its end with ordinary test failures is comparable.
+        trunc = _runner_truncation(completed, dest / "raw.log")
+        if trunc is not None:
+            truncated = trunc
+            print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
+        break
+    else:
+        truncated = f"PARITY_MAX_ABORTS ({PARITY_MAX_ABORTS}) exhausted"
+        print(f"TCL PARITY FAIL: {unit} truncation: {truncated}")
+    return outcome, truncated
+
+
+def _write_parity_records(out, outcome):
+    rows = [{"unit": u, "occurrence": o, "test": t, "result": r}
+            for (u, o, t), r in sorted(outcome.items())]
+    (out / "parity-records.json").write_text(json.dumps(rows, indent=1))
+    lines = ["unit\toccurrence\ttest\tresult"]
+    for r in rows:
+        lines.append(f'{r["unit"]}\t{r["occurrence"]}\t{r["test"]}\t{r["result"]}')
+    (out / "parity-outcomes.tsv").write_text("\n".join(lines) + "\n")
+
+
+def parity_run(ferro, tree, out, port):
+    """Runs the four parity suites against ONE binary; writes its outcomes."""
+    out.mkdir(parents=True, exist_ok=True)
+    out = out.resolve()
+    pr = load_parser()
+    combined = {}
+    status = {}
+    for unit, stem, excl_name, own_servers in PARITY_SUITES:
+        print(f"TCL PARITY RUN: {unit} ({ferro})")
+        if own_servers:
+            outcome, truncated = _run_parity_integration(
+                ferro, tree, out, port + 400, pr, unit, stem, excl_name)
+        else:
+            outcome, truncated = _run_parity_external(
+                ferro, tree, out, port, pr, unit, stem, excl_name)
+        combined.update(outcome)
+        status[unit] = {"truncated": truncated is not None, "reason": truncated}
+    _write_parity_records(out, combined)
+    (out / "parity-status.json").write_text(json.dumps(status, indent=1) + "\n")
+    return 0
+
+
+def _load_parity(path):
+    rows = json.loads((path / "parity-records.json").read_text())
+    return {(r["unit"], int(r["occurrence"]), r["test"]): r["result"] for r in rows}
+
+
+def _load_parity_status(path):
+    """Return the per-suite status, or None when the file is missing.
+
+    L5: a missing status file means the runner never produced a complete
+    record; the caller treats that as a truncation, never as "nothing
+    truncated" (which would make the gate vacuous)."""
+    status = path / "parity-status.json"
+    if not status.exists():
+        return None
+    return json.loads(status.read_text())
+
+
+def _counts(outcome, unit):
+    counts = {"ok": 0, "fail": 0, "abort": 0, "skip": 0}
+    for (u, _o, _t), r in outcome.items():
+        if u != unit:
+            continue
+        if r == "ok":
+            counts["ok"] += 1
+        elif r in ("err", "exception", "fail", "timeout"):
+            counts["fail"] += 1
+        elif r == "abort":
+            counts["abort"] += 1
+        elif r == "skip":
+            counts["skip"] += 1
+    counts["attempted"] = counts["ok"] + counts["fail"] + counts["abort"]
+    return counts
+
+
+def parity_compare(default_dir, thread_dir, out, require_must_pass):
+    pr = load_parser()
+    default = _load_parity(default_dir)
+    thread = _load_parity(thread_dir)
+    default_status = _load_parity_status(default_dir)
+    thread_status = _load_parity_status(thread_dir)
+    units = [s[0] for s in PARITY_SUITES]
+    keys = sorted(set(default) | set(thread))
+    rows, violations = [], []
+    for key in keys:
+        dv = default.get(key, "missing")
+        tv = thread.get(key, "missing")
+        ok = dv != "ok" or tv == "ok"
+        if not ok:
+            violations.append((key, dv, tv))
+        rows.append((key[0], key[2], dv, tv, "ok" if ok else "VIOLATION"))
+    # L3: a suite that stopped without attempting its tail (no progress on the
+    # abort restart, or PARITY_MAX_ABORTS exhausted) cannot be compared as if
+    # it had passed. Any truncation on either build fails the gate.
+    truncations = []
+    for unit in units:
+        for label, status in (("default", default_status), ("thread", thread_status)):
+            if status is None:
+                truncations.append((label, unit, "missing parity-status.json"))
+                continue
+            info = status.get(unit) or {}
+            if info.get("truncated"):
+                truncations.append((label, unit, info.get("reason") or "truncated"))
+    out.mkdir(parents=True, exist_ok=True)
+    out = out.resolve()
+    with (out / "parity-outcomes.tsv").open("w") as f:
+        f.write("suite\ttest\tdefault\tthread\tparity\n")
+        for suite, test, dv, tv, verdict in rows:
+            f.write(f"{suite}\t{test}\t{dv}\t{tv}\t{verdict}\n")
+    must = pr.read_applicable(VER / "must-pass.txt")
+    must = [e for e in must if e[0] in units]
+    must_bad = [(e, thread.get(e, "missing")) for e in must if thread.get(e) != "ok"]
+    lines = ["# Q5 Tcl parity (default build vs thread build)", ""]
+    lines += ["| suite | build | attempted | passed | failed | aborted | skipped |",
+              "|---|---|---|---|---|---|---|"]
+    for unit in units:
+        for label, outcome in (("default", default), ("thread", thread)):
+            c = _counts(outcome, unit)
+            lines.append(f'| {unit} | {label} | {c["attempted"]} | {c["ok"]} | '
+                         f'{c["fail"]} | {c["abort"]} | {c["skip"]} |')
+    lines += ["", f"parity violations (default ok, thread not ok): {len(violations)}"]
+    for (unit, occ, test), dv, tv in violations:
+        lines.append(f"- {unit}\t{occ}\t{test}: default={dv} thread={tv}")
+    lines += ["", f"truncated suites (no progress or PARITY_MAX_ABORTS exhausted): "
+                  f"{len(truncations)}"]
+    for label, unit, reason in truncations:
+        lines.append(f"- {label} {unit}: {reason}")
+    lines += ["", f"must-pass entries in these suites: {len(must)}; "
+                  f"not ok on thread: {len(must_bad)}"]
+    for (unit, occ, test), r in must_bad:
+        lines.append(f"- {unit}\t{occ}\t{test}: {r}")
+    passed = (not violations and not truncations
+              and (not require_must_pass or not must_bad))
+    lines += ["", f"RESULT: {'PASS' if passed else 'FAIL'}"]
+    (out / "parity-summary.md").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    return 0 if passed else 1
+
+
 def main():
     if sys.argv[1:] == ["--self-test"]:
         return self_test()
+    if sys.argv[1:2] == ["--parity"]:
+        return parity_run(pathlib.Path(sys.argv[2]).resolve(),
+                          pathlib.Path(sys.argv[3]).resolve(),
+                          pathlib.Path(sys.argv[4]),
+                          int(sys.argv[5]) if len(sys.argv) > 5 else 17200)
+    if sys.argv[1:2] == ["--parity-compare"]:
+        return parity_compare(pathlib.Path(sys.argv[2]).resolve(),
+                              pathlib.Path(sys.argv[3]).resolve(),
+                              pathlib.Path(sys.argv[4]),
+                              "--require-must-pass" in sys.argv[5:])
     ferro, tree, out = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2]).resolve(), pathlib.Path(sys.argv[3])
     port = int(sys.argv[4]) if len(sys.argv) > 4 else 17200
     out.mkdir(parents=True, exist_ok=True)

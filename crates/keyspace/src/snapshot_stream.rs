@@ -385,6 +385,13 @@ struct Shared {
     clone_writes: AtomicUsize,
     #[cfg(feature = "test-hooks")]
     clone_parks: AtomicUsize,
+    /// Test-only (3-iv fix3 L1): keep a failed writer's thread alive until the
+    /// test releases it, so a tick can be shown to abort on `failed` alone
+    /// instead of leaning on the end block's join.
+    #[cfg(any(test, feature = "test-hooks"))]
+    hold_after_failure: AtomicBool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    failure_holds: AtomicUsize,
     /// Test-only (2a-ii M1): items the abort/discard path took out of an inbox
     /// that still held queued items. Lets the race test prove the discard
     /// actually ran with items queued, instead of inferring it from charges.
@@ -659,6 +666,35 @@ impl Shared {
     }
     fn take_error(&self) -> Option<String> {
         self.error.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+    /// Test-only (3-iv fix3 L1): once the writer has failed, park it (releasing
+    /// the queue lock while waiting) until the test releases the hold. The
+    /// writer thread stays alive, so `StreamHandle::is_finished()` is false and
+    /// the end block cannot mask a missing tick failure check.
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn hold_after_failure_for_test(&self) {
+        if !self.hold_after_failure.load(Ordering::Acquire) {
+            return;
+        }
+        self.failure_holds.fetch_add(1, Ordering::Release);
+        let mut queue = self.lock_queue();
+        while self.hold_after_failure.load(Ordering::Acquire) {
+            let timed = self
+                .wake
+                .wait_timeout(queue, std::time::Duration::from_millis(10))
+                .unwrap_or_else(|e| e.into_inner());
+            queue = timed.0;
+        }
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn failure_holds(&self) -> usize {
+        self.failure_holds.load(Ordering::Acquire)
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn set_hold_after_failure(&self, hold: bool) {
+        self.hold_after_failure.store(hold, Ordering::Release);
+        let _queue = self.lock_queue();
+        self.wake.notify_all();
     }
     pub fn is_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
@@ -1806,6 +1842,19 @@ impl StreamHandle {
     pub fn hard_blocked(&self) -> bool {
         self.shared.hard_blocked()
     }
+    /// Test-only: arm/release the failed-writer hold (3-iv fix3 L1). While
+    /// armed, the writer stays alive after an error until released.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn test_hold_after_failure(&self, hold: bool) {
+        self.shared.set_hold_after_failure(hold);
+    }
+    /// Test-only: how many failed writer threads have entered the hold.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn test_failure_holds(&self) -> usize {
+        self.shared.failure_holds()
+    }
     /// Test-only: inject a writer failure while chunks are queued (a failing-I/O hook).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
@@ -2122,6 +2171,10 @@ fn writer_format(
         #[cfg(feature = "test-hooks")]
         clone_parks: AtomicUsize::new(0),
         #[cfg(any(test, feature = "test-hooks"))]
+        hold_after_failure: AtomicBool::new(false),
+        #[cfg(any(test, feature = "test-hooks"))]
+        failure_holds: AtomicUsize::new(0),
+        #[cfg(any(test, feature = "test-hooks"))]
         discarded_items: AtomicUsize::new(0),
         #[cfg(any(test, feature = "test-hooks"))]
         head_inbox: AtomicUsize::new(0),
@@ -2295,6 +2348,10 @@ fn write_loop(
         // SnapshotBuffer account returns to baseline (exactly once; the drain empties the
         // queue under the lock).
         shared.drain_remaining();
+        // 3-iv fix3 L1: a test can keep this failed writer alive so a tick
+        // must abort on `failed` alone. Production never sets the hold.
+        #[cfg(any(test, feature = "test-hooks"))]
+        shared.hold_after_failure_for_test();
     }
     result
 }
@@ -3111,6 +3168,10 @@ mod streamed_head_tests {
             clone_writes: AtomicUsize::new(0),
             #[cfg(feature = "test-hooks")]
             clone_parks: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            hold_after_failure: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-hooks"))]
+            failure_holds: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             discarded_items: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-hooks"))]

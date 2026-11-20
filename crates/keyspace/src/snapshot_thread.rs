@@ -260,6 +260,18 @@ pub struct ThreadControl {
     /// Set at the top of [`spawn`], before `thread::Builder::spawn`: an attach
     /// (`record_clones`) after this point could race a reader claim (A4).
     spawned: AtomicBool,
+    /// Set only once `thread::Builder::spawn` returned `Ok`: a live reader
+    /// thread exists. [`abort_without_reader`](Self::abort_without_reader)
+    /// refuses afterwards, because setting `scan_done` unconditionally would let
+    /// `end_thread_snapshot` free the side arrays under that reader (3-iv).
+    reader_started: AtomicBool,
+    /// Test hook: when set, the reader parks before scanning its first entry,
+    /// so a test can observe a guaranteed traversal phase. Abort and release
+    /// both let it proceed.
+    #[cfg(any(test, feature = "test-hooks"))]
+    reader_gate: AtomicBool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    reader_gate_parks: AtomicUsize,
     /// A4 gate: `spawn` sets `spawned` and an attach runs its check + attach +
     /// `record_clones` under this one lock, so the two are serialised. It is a
     /// dedicated lock, not the sink mutex, because tests may call `spawn` while
@@ -385,6 +397,19 @@ impl ThreadControl {
         Self::with_options(sink, limit, DEFAULT_CLONE_MAX_BYTES)
     }
 
+    /// Test hook (3-iv M4): let the server's C5 fixtures lower the retire
+    /// limit too, so the over-limit record is KiB instead of MiB while the
+    /// same `wait_below_limit`/gate paths park. Never production.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn with_limit_and_clone_max(
+        sink: Box<dyn SnapshotSink + Send>,
+        limit: usize,
+        clone_max: usize,
+    ) -> Arc<Self> {
+        Self::with_options(sink, limit, clone_max)
+    }
+
     pub(crate) fn with_options(
         sink: Box<dyn SnapshotSink + Send>,
         limit: usize,
@@ -419,6 +444,11 @@ impl ThreadControl {
             scan_done: AtomicBool::new(false),
             reader_exited: AtomicBool::new(false),
             spawned: AtomicBool::new(false),
+            reader_started: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-hooks"))]
+            reader_gate: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-hooks"))]
+            reader_gate_parks: AtomicUsize::new(0),
             attach_gate: Mutex::new(()),
             #[cfg(test)]
             inject_drain_panic: AtomicBool::new(false),
@@ -505,6 +535,8 @@ impl ThreadControl {
     /// }
     /// ```
     pub fn attach_run(&self, run: crate::view::Run) -> &crate::view::Run {
+        #[cfg(any(test, feature = "test-hooks"))]
+        ATTACH_RUN_CALLS.fetch_add(1, Ordering::Relaxed);
         match self.run.set(run) {
             Ok(()) => self.run.get().expect("a run is bound"),
             Err(_) => {
@@ -594,6 +626,43 @@ impl ThreadControl {
 
     pub fn is_scan_done(&self) -> bool {
         self.scan_done.load(Ordering::Acquire)
+    }
+
+    /// Test hook: arm or release the reader's pre-scan gate. While armed the
+    /// reader cannot finish its scan (it parks before the first entry), so a
+    /// kill test's traversal-phase precondition is deterministic. `abort`
+    /// also releases it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_reader_gate(&self, on: bool) {
+        self.reader_gate.store(on, Ordering::Release);
+    }
+
+    /// Test hook: how many times the reader parked on the pre-scan gate.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn reader_gate_parks(&self) -> usize {
+        self.reader_gate_parks.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn wait_reader_gate(&self) {
+        if !self.reader_gate.load(Ordering::Acquire) {
+            return;
+        }
+        self.reader_gate_parks.fetch_add(1, Ordering::Relaxed);
+        // L3: bound the park so a test whose release never runs fails instead
+        // of hanging. The 30 s elapsed bound is what makes it bounded: the
+        // test wait deadline is thread-local and never set on the reader
+        // thread, so that clause does not fire here. Abort also releases it.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while self.reader_gate.load(Ordering::Acquire)
+            && !self.is_aborted()
+            && !snapshot_stream::test_wait_deadline_passed()
+            && std::time::Instant::now() < end
+        {
+            std::thread::yield_now();
+        }
     }
 
     /// The A4 gate. [`spawn`] sets `spawned` under it and an attach holds it
@@ -1125,9 +1194,22 @@ impl ThreadControl {
     ///
     /// H1: first abort the bound run's clones (`abort_run`, owner/run-scoped), so
     /// a control closed without a reader leaves `open_count_for(owner) == 0` and
-    /// nothing marked. A public caller can reach this directly (A7); `spawn`'s
-    /// failure paths and `abort_and_wait`'s `!spawned` branch rely on it.
-    pub fn abort_without_reader(&self) {
+    /// nothing marked. The crate-internal callers are `spawn`'s failure paths,
+    /// `abort_and_wait`'s `!spawned` branch and the in-crate tests (A7); it is
+    /// `pub(crate)` (L6) so no external caller has the window between `spawn`
+    /// returning `Ok` and the `reader_started` store.
+    ///
+    /// 3-iv: refuse once a reader thread exists. `spawned` is set before the OS
+    /// thread starts (A4), so it cannot distinguish a failed spawn from a live
+    /// reader; `reader_started` is set only on `Builder::spawn` returning `Ok`.
+    /// Calling this after a successful spawn would set `scan_done` and let
+    /// `end_thread_snapshot` free the side arrays under a live reader, so the
+    /// call is a no-op there.
+    pub(crate) fn abort_without_reader(&self) {
+        if self.reader_started.load(Ordering::Acquire) {
+            // A live reader owns the side arrays until it exits; refuse.
+            return;
+        }
         if let Some(run) = self.run() {
             crate::view::abort_run(run.id());
         }
@@ -1906,10 +1988,37 @@ impl Drop for ThreadHandle {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
+static ATTACH_RUN_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Test hook (3-iv): how many times [`ThreadControl::attach_run`] was called in
+/// this process. The server asserts one per save.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn debug_attach_run_calls() -> usize {
+    ATTACH_RUN_CALLS.load(Ordering::Relaxed)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// M6: make the next `spawn` on this thread fail before the OS thread runs,
     /// so a test can exercise the failed-spawn `Db::drop` path.
     static FAIL_NEXT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Test hook (B1): arm the reader gate on the next [`spawn`] on this thread, so
+// a test can start a save and observe a traversal phase that cannot complete
+// until the test releases it. Consumed by `spawn`, so it cannot leak to a
+// later save.
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static GATE_NEXT_READER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook (B1): park the next reader before its first scan entry.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn gate_next_reader() {
+    GATE_NEXT_READER.with(|cell| cell.set(true));
 }
 
 /// Test hook (M6): the next [`spawn`] on this thread fails like
@@ -1942,6 +2051,10 @@ pub fn spawn(
         let _gate = control.lock_attach_gate();
         control.spawned.store(true, Ordering::Release);
     }
+    #[cfg(any(test, feature = "test-hooks"))]
+    if GATE_NEXT_READER.with(std::cell::Cell::take) {
+        control.set_reader_gate(true);
+    }
     // M6: `spawned` is already true, so a failure here must not leave
     // `abort_and_wait` waiting for a reader that never started. L1:
     // `abort_without_reader` aborts this control's run's clones first, so a
@@ -1961,6 +2074,8 @@ pub fn spawn(
                 if let Some(cpu) = cpu {
                     snapshot_stream::pin_writer(cpu)?;
                 }
+                #[cfg(any(test, feature = "test-hooks"))]
+                reader_control.wait_reader_gate();
                 for view in &views {
                     for table in 0..2 {
                         let len = view.table.len(table);
@@ -2049,6 +2164,8 @@ pub fn spawn(
             return Err(error);
         }
     };
+    // A live reader exists: `abort_without_reader` now refuses (3-iv).
+    control.reader_started.store(true, Ordering::Release);
     Ok(ThreadHandle {
         control,
         thread: Some(thread),

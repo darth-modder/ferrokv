@@ -21,6 +21,11 @@ export CARGO_HOME="${CARGO_HOME:-$PWD/../artifacts/p0-4/cargo-home}"
 if [ -z "${FERROKV_VALKEY_REF_DIR:-}" ] && [ -d "$PWD/../reference/valkey-9.1.2/src" ]; then
     export FERROKV_VALKEY_REF_DIR="$(cd "$PWD/../reference/valkey-9.1.2/src" && pwd)"
 fi
+# M3: when a reference tree is configured, the G12 oracle must RUN, not skip.
+# Every nextest step below that reaches the oracle is then mandatory.
+if [ -n "${FERROKV_VALKEY_REF_DIR:-}" ]; then
+    export FERROKV_REQUIRE_ORACLE="${FERROKV_REQUIRE_ORACLE:-1}"
+fi
 # L4: the server oracle/parity tests (hexpire_parity, the G12 oracle) take the
 # binary from VALKEY_SERVER with no repo-relative fallback.
 if [ -z "${VALKEY_SERVER:-}" ] && [ -x "$PWD/../reference/valkey-9.1.2/src/valkey-server" ]; then
@@ -300,9 +305,12 @@ step_27_nextest_alloc_acct_guard() {
 step_28_nextest_snapshot_thread_debug() {
   # The release runs compile out debug_assert!, so run the thread snapshot tests once in the
   # debug profile to execute the debug-only invariants natively. `thread_` covers the 3-ii
-  # thread-build attach/detach tests. 3-iv adds the server's real thread-build attach tests
-  # (and their own step); a zero-match server filter is not a gate today.
+  # thread-build attach/detach tests.
   timeout 2400 cargo nextest run -p keyspace --features snapshot-thread thread_
+  # 3-iv: the server's real thread-build attach/kill tests. The filter selects
+  # every `thread_*` test, including the native `thread_c5_server_tests`; no
+  # `--no-tests=pass`, so an empty selection is a failure.
+  timeout 2400 cargo nextest run -p server --features snapshot-thread thread_
 }
 
 step_29_miri_keyspace() {
@@ -315,9 +323,9 @@ step_29_miri_keyspace() {
   local filter
   for filter in rdb_hash_builder rdb_set_builder; do
     MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance" \
-      timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace -- "$filter"
+      timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --lib -- "$filter"
     MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance" \
-      timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace -- "$filter"
+      timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --lib -- "$filter"
   done
 }
 
@@ -399,6 +407,10 @@ step_35_nextest_g14_100mb() {
   # run with the feature exercises their `< 1 s` cells; the server is left out
   # so this stays the keyspace C5 gate (the server's C5 100 MB cell is 3-iv).
   timeout 2400 cargo nextest run --release -j 1 -p keyspace --features snapshot-thread \
+    --run-ignored only -E 'test(/_100mb$/)'
+  # 3-iv: the server-level C5 100 MB cells (claim, limit, executor over-cap)
+  # run on the thread build; keyspace-only above does not see them.
+  timeout 2400 cargo nextest run --release -j 1 -p server --features snapshot-thread \
     --run-ignored only -E 'test(/_100mb$/)'
 }
 

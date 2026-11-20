@@ -73,6 +73,8 @@ jobs:
         run: |
           echo "FERROKV_VALKEY_REF_DIR=$PWD/valkey-${VALKEY_VERSION}/src" >> "$GITHUB_ENV"
           echo "VALKEY_SERVER=$PWD/valkey-${VALKEY_VERSION}/src/valkey-server" >> "$GITHUB_ENV"
+          # M3: the G12 oracle must run here, not skip.
+          echo "FERROKV_REQUIRE_ORACLE=1" >> "$GITHUB_ENV"
       - name: Build release
         run: cargo build --release
       - name: Oracle seams absent from production graph (ADR-0010 (c) step 1a H1b / 1d R1)

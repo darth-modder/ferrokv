@@ -53,6 +53,13 @@ def main():
             break
         except OSError:
             time.sleep(0.05)
+    else:
+        # The child exited before accepting (for example a refused RDB load).
+        # Print the PID line the harness waits for so it fails the test in
+        # seconds instead of waiting out its two-minute startup budget. No
+        # "Ready to accept" line: the harness must fail the connection.
+        if child.poll() is not None:
+            print(f"* PID: {os.getpid()} Server initialized (child exited)", flush=True)
     sys.exit(child.wait())
 
 

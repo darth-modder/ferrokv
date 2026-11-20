@@ -157,11 +157,29 @@ struct Server {
     /// balance directly on the `Run`, not through a vacuous `None` read.
     #[cfg(test)]
     snapshot_last_run_counters: Option<keyspace::RunCounters>,
-    /// ADR-0010 (c) 2b: production clone attach is ON. The wait-loop pumps keep
-    /// an attached clone live from every executor state, so no deadlocking path
-    /// is reachable. The thread build has no clone attach (scheme C only).
-    #[cfg_attr(feature = "snapshot-thread", allow(dead_code))]
+    /// ADR-0010 (c) 2b/3-iv: production clone attach is ON in both builds. The
+    /// wait-loop pumps keep an attached clone live from every executor state, so
+    /// no deadlocking path is reachable. `snapshot-clone-attach no` is the
+    /// operator rollback.
     clone_attach: bool,
+    /// Test-only: override the thread-build writer's hard buffer cap so a test
+    /// can reach the C5 over-cap shapes without a 512 MiB record. Never set in
+    /// production builds.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "snapshot-thread"), allow(dead_code))]
+    snapshot_test_hard_cap: Option<usize>,
+    /// Test-only (3-iv M4): lower the thread build's retire limit so the C5
+    /// fixtures park on the same `wait_below_limit` path with a KiB record.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "snapshot-thread"), allow(dead_code))]
+    snapshot_test_retire_limit: Option<usize>,
+    /// Test-only (B1): skip the per-tick clone pump so an attached clone cannot
+    /// seal, making a tail test's "an open clone exists" precondition
+    /// deterministic. The traversal still runs; releasing the hold lets the
+    /// next tick pump and seal. Never set in production builds.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "snapshot-thread"), allow(dead_code))]
+    snapshot_test_hold_clone_pump: bool,
     snapshot_dir: std::path::PathBuf,
     /// `--snapshot-writer-cpu`: CPU for the RDB writer thread (`snapshot-writer`).
     snapshot_writer_cpu: Option<usize>,
