@@ -331,8 +331,10 @@ tests=(
   unaffected_flushdb_is_not_a_kill
   flushall_writer_only_is_a_kill
   flushall_writer_only_after_writer_failure_is_an_error
+  writer_only_flushdb_and_swapdb_are_not_kills
   thread_flushall_writer_only_is_a_kill
   thread_flushall_writer_only_after_writer_failure_is_an_error
+  thread_writer_only_flushdb_and_swapdb_are_not_kills
   clone_bgsave_completes_under_writer_backpressure
   policy_hold_returns_to_base_on_every_end_path
   shutdown_with_real_writer_aborts_clone
