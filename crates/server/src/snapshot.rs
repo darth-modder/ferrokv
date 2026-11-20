@@ -5614,6 +5614,24 @@ mod thread_clone_server_tests {
         // The reader scans on its own; one tick ends the Db snapshots and stops
         // it. The writer is parked, so traversal_done is writer-only (no clone).
         tick_until_tail(&mut server);
+        // The tick that set `traversal_done` also stopped the reader. Wait for
+        // it to exit and call `finish_sink(true)`: from then on `request_abort`
+        // cannot reach the writer through the reader, so only the explicit sink
+        // abort can stop it — the guard this test pins, reached with state, not
+        // timing.
+        let end = Instant::now() + Duration::from_secs(60);
+        while !server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .thread
+            .as_ref()
+            .expect("thread handle")
+            .is_finished()
+        {
+            assert!(Instant::now() < end, "the reader never exited");
+            std::thread::yield_now();
+        }
         let run = server.snapshot.as_ref().expect("run");
         assert!(
             !run.handle.as_ref().expect("writer handle").is_finished(),

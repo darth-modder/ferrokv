@@ -705,6 +705,7 @@ not-executor	1	crates/server/src/snapshot.rs	shutdown_with_real_writer_aborts_cl
 after-open()==0	1	crates/server/src/snapshot.rs	snapshot_tick	if thread.join().is_err() {	post-run traversal join (brief)
 not-executor	1	crates/server/src/snapshot.rs	success_with_an_open_clone_trips_the_end_assert	std::thread::yield_now();	test-harness: bounded wait for the Db 0 writer to finish (cfg(test))
 not-executor	1	crates/server/src/snapshot.rs	thread_clone_bgsave_attaches_and_completes	std::thread::yield_now();	3-iv fix1: bounded test-harness yield while INFO/control bytes converge (not a pump site)
+not-executor	1	crates/server/src/snapshot.rs	thread_flushall_writer_only_is_a_kill	std::thread::yield_now();	test-harness thread: bounded yield waiting for the reader to exit before the writer-only kill
 not-executor	1	crates/server/src/snapshot.rs	thread_g8_kill_matrix	std::thread::yield_now();	3-iv test harness join/wait/bounded spin (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	thread_server_run_start_refusal_precedes_db_starts	let _ = leak_handle.wait();	3-iv test harness join/wait/bounded spin (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	thread_server_run_start_refusal_precedes_db_starts	reader.join().expect("leak reader join");	3-iv test harness join/wait/bounded spin (not a pump site)
