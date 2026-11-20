@@ -2483,7 +2483,7 @@ impl Server {
         } else {
             ("FLUSHDB", Some(db))
         };
-        self.kill_snapshot_for(cause, affected);
+        self.kill_snapshot_for(cause, affected, n == "flushall");
         for i in start..end {
             self.touch_all_watched_keys_in_db(i as u32, None);
             if asynchronous {
@@ -2769,7 +2769,7 @@ impl Server {
         }
         // A2/Fable §3: `swap_dbs` aborts every Db's snapshot, so a swap while
         // a run is active is a kill regardless of which Dbs it names.
-        self.kill_snapshot_for("SWAPDB", None);
+        self.kill_snapshot_for("SWAPDB", None, false);
         self.touch_all_watched_keys_in_db(x as u32, Some(y as u32));
         self.touch_all_watched_keys_in_db(y as u32, Some(x as u32));
         self.store.swap_dbs(x as u32, y as u32);

@@ -720,3 +720,4 @@ not-executor	1	crates/server/src/snapshot.rs	valkey_oracle	std::thread::sleep(Du
 not-executor	1	crates/server/src/snapshot.rs	wait	let _ = child.wait();	external reference process: reap valkey-server (test-only oracle, not the executor)
 not-executor	1	crates/server/src/snapshot.rs	wait_parked	std::thread::yield_now();	3-iv test harness join/wait/bounded spin (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	wait_scan_done	std::thread::yield_now();	3-iv test harness join/wait/bounded spin (not a pump site)
+not-executor	1	crates/server/src/snapshot.rs	writer_only_flushdb_and_swapdb_are_not_kills	std::thread::yield_now();	test-harness thread: bounded yield while the traversal finishes with the writer held

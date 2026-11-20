@@ -1027,6 +1027,8 @@ impl Server {
     /// those. The one phase that is not a kill is a writer that has already
     /// exited (it published the dump before the command, like a Valkey child
     /// reaped as successful): the end block then records the save normally.
+    /// `kill_writer_only` is set only by FLUSHALL, so SWAPDB and a flushing
+    /// load (which also pass `db = None`) keep the predicate below.
     ///
     /// FLUSHDB and SWAPDB keep the documented FerroKV deviation: they kill only
     /// while the traversal they cannot survive is still live on an affected Db,
@@ -1046,7 +1048,12 @@ impl Server {
     // FLUSHDB/SWAPDB of *any* Db kill in either phase (FU-ADR10-FLUSHDB). Also not ported:
     // FLUSHALL's synchronous rdbSave when save params are set (db.c:814-818); FerroKV has
     // no `save` config yet, so that is P1 work (see PORT-MAP.md).
-    pub(super) fn kill_snapshot_for(&mut self, cause: &str, db: Option<u32>) {
+    pub(super) fn kill_snapshot_for(
+        &mut self,
+        cause: &str,
+        db: Option<u32>,
+        kill_writer_only: bool,
+    ) {
         if self.snapshot.is_none() || self.snapshot_aborted() {
             return;
         }
@@ -1065,12 +1072,15 @@ impl Server {
                     .is_some_and(|database| database.snapshot_present())
             }),
         };
-        let should_kill = match db {
-            // FLUSHALL (and a flushing load): kill while the writer is live,
-            // including writer-only. A finished writer has already published.
-            None => !writer_finished,
-            // FLUSHDB/SWAPDB: the documented deviation above.
-            Some(_) => affected || keyspace::open_count() != 0,
+        let should_kill = if kill_writer_only && db.is_none() {
+            // FLUSHALL: kill while the writer is live, including writer-only.
+            // A finished writer has already published, so its success
+            // bookkeeping is left alone. Only FLUSHALL opts in: SWAPDB and a
+            // flushing load pass `false` and keep the documented predicate.
+            !writer_finished
+        } else {
+            // FLUSHDB/SWAPDB/load: the documented deviation above.
+            affected || keyspace::open_count() != 0
         };
         if !should_kill {
             return;
@@ -3279,6 +3289,107 @@ mod clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The writer-only kill is FLUSHALL-only. FLUSHDB (sync and async) and
+    /// SWAPDB in the writer-only phase are **not** kills: the traversal they
+    /// cannot survive has already ended, so the documented FerroKV deviation
+    /// does not apply, and Valkey does not kill for either command. The
+    /// buffered save therefore commits the pre-command dump with status ok and
+    /// the usual lastsave/dirty update. Guard: the `kill_writer_only` argument
+    /// (`true` only from FLUSHALL); passing `true` for every `db = None` caller
+    /// would kill here and leave lastsave/dirty untouched.
+    #[test]
+    fn writer_only_flushdb_and_swapdb_are_not_kills() {
+        let _serial = serial();
+        for command in ["FLUSHDB-SYNC", "FLUSHDB-ASYNC", "SWAPDB"] {
+            let mut server = Server::new();
+            let dir = fresh_dir(&format!("writer-only-{command}"));
+            server.snapshot_dir = dir.clone();
+            for i in 0..64 {
+                server.store.db(0).expect("db0").set(
+                    format!("k{i}").as_bytes(),
+                    &[b'v'; 200],
+                    None,
+                );
+            }
+            server.rdb_last_bgsave_ok = true;
+            server.rdb_last_save_time = 12345;
+            server.rdb_changes_since_last_save = 7;
+            let path = dir.join("dump.rdb");
+            let previous = b"previous-dump".to_vec();
+            std::fs::write(&path, &previous).expect("previous dump");
+            HOLD_NEXT_BGSAVE_CHUNKS.store(true, std::sync::atomic::Ordering::Release);
+            server.start_bgsave().expect("BGSAVE start");
+            let end = Instant::now() + Duration::from_secs(60);
+            while !server.snapshot.as_ref().expect("run").traversal_done {
+                assert!(Instant::now() < end, "the traversal never finished");
+                server.snapshot_tick(false);
+                std::thread::yield_now();
+            }
+            assert!(
+                !server
+                    .snapshot
+                    .as_ref()
+                    .expect("run")
+                    .handle
+                    .as_ref()
+                    .expect("writer handle")
+                    .is_finished(),
+                "{command}: precondition: the writer is still live"
+            );
+            assert!(
+                !server.store.db(0).expect("db0").snapshot_present(),
+                "{command}: precondition: the traversal is done"
+            );
+            assert_eq!(
+                keyspace::open_count(),
+                0,
+                "{command}: precondition: no clone is open"
+            );
+            let reply = match command {
+                "FLUSHDB-SYNC" => server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"SYNC"])),
+                "FLUSHDB-ASYNC" => server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"ASYNC"])),
+                "SWAPDB" => {
+                    let mut c = client();
+                    run(&mut server, &mut c, &[b"SWAPDB", b"0", b"1"])
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(reply, b"+OK\r\n".to_vec(), "{command}: reply");
+            assert!(
+                !server.snapshot.as_ref().expect("run").killed,
+                "{command}: a writer-only FLUSHDB/SWAPDB is not a kill"
+            );
+            let dirty_after_command = server.rdb_changes_since_last_save;
+            server
+                .snapshot
+                .as_ref()
+                .expect("run")
+                .handle
+                .as_ref()
+                .expect("writer handle")
+                .test_hold_writer(false);
+            tick_to_end(&mut server);
+            assert!(
+                server.rdb_last_bgsave_ok,
+                "{command}: the buffered save commits"
+            );
+            assert!(
+                server.rdb_last_save_time > 12345,
+                "{command}: lastsave advances"
+            );
+            assert_eq!(
+                server.rdb_changes_since_last_save,
+                dirty_after_command.saturating_sub(7),
+                "{command}: dirty is updated as on main"
+            );
+            assert!(
+                std::fs::read(&path).expect("dump") != previous,
+                "{command}: the buffered save publishes its dump"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     /// L1 in the writer-only phase: a writer that already FAILED before the
     /// FLUSHALL is an error, not a kill. The failed writer is kept alive with
     /// the post-failure hold, so the classification sees the failure before any
@@ -5407,7 +5518,7 @@ mod thread_clone_server_tests {
             "precondition: the clone tail has an open clone"
         );
         queue_tail_clone_bytes(&mut server);
-        server.kill_snapshot_for("test", Some(9));
+        server.kill_snapshot_for("test", Some(9), false);
         hold_tail_pump(&mut server, false);
         assert!(
             server.snapshot.as_ref().expect("run").killed,
@@ -5697,6 +5808,98 @@ mod thread_clone_server_tests {
             "the next BGSAVE publishes a new dump"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The writer-only kill is FLUSHALL-only (thread build). FLUSHDB sync/async
+    /// and SWAPDB are not kills once the traversal has ended; the buffered save
+    /// commits with the usual status/lastsave/dirty update. Guard: the
+    /// `kill_writer_only` argument, `true` only from FLUSHALL.
+    #[test]
+    fn thread_writer_only_flushdb_and_swapdb_are_not_kills() {
+        let _serial = serial();
+        for command in ["FLUSHDB-SYNC", "FLUSHDB-ASYNC", "SWAPDB"] {
+            let mut server = Server::new();
+            let dir = fresh_dir(&format!("thread-writer-only-{command}"));
+            for i in 0..64 {
+                server.store.db(0).expect("db0").set(
+                    format!("k{i}").as_bytes(),
+                    &[b'v'; 200],
+                    None,
+                );
+            }
+            server.rdb_last_bgsave_ok = true;
+            server.rdb_last_save_time = 12345;
+            server.rdb_changes_since_last_save = 7;
+            let path = dir.join("dump.rdb");
+            let previous = b"previous-dump".to_vec();
+            std::fs::write(&path, &previous).expect("previous dump");
+            HOLD_NEXT_BGSAVE_CHUNKS.store(true, std::sync::atomic::Ordering::Release);
+            start_attached(&mut server, &dir);
+            tick_until_tail(&mut server);
+            assert!(
+                !server
+                    .snapshot
+                    .as_ref()
+                    .expect("run")
+                    .handle
+                    .as_ref()
+                    .expect("writer handle")
+                    .is_finished(),
+                "{command}: precondition: the writer is still live"
+            );
+            assert!(
+                !server.store.db(0).expect("db0").snapshot_present(),
+                "{command}: precondition: the traversal is done"
+            );
+            assert_eq!(
+                keyspace::open_count(),
+                0,
+                "{command}: precondition: no clone is open"
+            );
+            let reply = match command {
+                "FLUSHDB-SYNC" => server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"SYNC"])),
+                "FLUSHDB-ASYNC" => server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"ASYNC"])),
+                "SWAPDB" => {
+                    let mut c = client();
+                    run(&mut server, &mut c, &[b"SWAPDB", b"0", b"1"])
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(reply, b"+OK\r\n".to_vec(), "{command}: reply");
+            assert!(
+                !server.snapshot.as_ref().expect("run").killed,
+                "{command}: a writer-only FLUSHDB/SWAPDB is not a kill"
+            );
+            let dirty_after_command = server.rdb_changes_since_last_save;
+            server
+                .snapshot
+                .as_ref()
+                .expect("run")
+                .handle
+                .as_ref()
+                .expect("writer handle")
+                .test_hold_writer(false);
+            tick_to_end(&mut server);
+            assert!(
+                server.rdb_last_bgsave_ok,
+                "{command}: the buffered save commits"
+            );
+            assert!(
+                server.rdb_last_save_time > 12345,
+                "{command}: lastsave advances"
+            );
+            assert_eq!(
+                server.rdb_changes_since_last_save,
+                dirty_after_command.saturating_sub(7),
+                "{command}: dirty is updated as on main"
+            );
+            assert!(
+                std::fs::read(&path).expect("dump") != previous,
+                "{command}: the buffered save publishes its dump"
+            );
+            assert_eq!(keyspace::open_count(), 0, "{command}: no clone survives");
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// L1 in the writer-only phase (thread build): a writer that failed before

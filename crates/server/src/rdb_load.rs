@@ -486,7 +486,7 @@ impl Server {
         if options.flush {
             // A2/Fable §3: classify the kill before the flush loop. A load
             // that flushes data kills a running save (all Dbs affected).
-            self.kill_snapshot_for(options.kill_cause, None);
+            self.kill_snapshot_for(options.kill_cause, None, false);
             for index in 0..DB_COUNT {
                 self.store.db(index as u32).expect("database index").flush();
             }
