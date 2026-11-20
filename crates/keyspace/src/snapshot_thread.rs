@@ -868,25 +868,14 @@ impl ThreadControl {
         self.abort.store(true, Ordering::Release);
         // L2: wake any over-cap waiter promptly without needing the sink mutex. The waiter
         // parks on `Shared::wake` outside the sink lock; setting `Shared::aborted` plus a
-        // notify lets it stop even while a big record is still in flight.
+        // notify lets it stop even while a big record is still in flight. `hard_wait.abort`
+        // aborts the controlled sink itself (not only the reader), so a writer that is
+        // still draining queued chunks refuses the rename even in the writer-only phase,
+        // after the reader has already called `finish_sink(true)` and exited.
         if let Some(hard_wait) = &self.hard_wait {
             hard_wait.abort();
         }
         self.wake_all();
-    }
-
-    /// Abort the controlled sink directly. `request_abort` reaches the sink only
-    /// through the reader's `finish_sink`, which never runs again once the reader
-    /// has exited; in the writer-only phase (scan done, no clone open) that is
-    /// exactly the state, and the writer would otherwise commit the pre-flush
-    /// dump. `abort_sink` sets the sink's abort flag even after `finish(true)`,
-    /// so the writer's `done` handling refuses the rename. Used by the server's
-    /// FLUSHALL kill path; idempotent and lock-free with respect to the reader.
-    pub fn abort_sink(&self) {
-        self.sink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .abort_sink();
     }
 
     /// Used before a destructive table operation. The reader acknowledges only after

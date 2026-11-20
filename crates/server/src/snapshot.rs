@@ -1083,20 +1083,19 @@ impl Server {
             run.abort_clones();
             // A5/Q7: the thread build's `run.sink` is a dummy `VecSink`, so
             // neither `abort_sink` nor `finish(false)` reaches the real writer.
-            // Abort the reader through its control, and abort the controlled
-            // sink so the writer refuses the rename even in the writer-only
-            // phase (the reader's `finish_sink`, the usual path to the sink,
-            // has already run when the reader exited; no clone is left to
-            // abort). No wait here (the Db op or the tick joins).
+            // `request_abort` does: its control's hard-wait abort calls
+            // `Shared::abort_sink` on the real sink, so the writer refuses the
+            // rename even in the writer-only phase, after the reader has already
+            // called `finish_sink(true)` and exited (no clone is left to abort).
+            // No wait here (the Db op or the tick joins).
             #[cfg(feature = "snapshot-thread")]
             if let Some(thread) = &run.thread {
                 thread.control().request_abort();
-                thread.control().abort_sink();
             }
-            // `finish(false)` sets `done`; `abort_sink` sets the abort flag even
-            // when the traversal already called `finish(true)` (writer-only), in
-            // which case `finish(false)` is a no-op but the writer still refuses
-            // to rename the partial dump.
+            // Default build: `finish(false)` sets `done`; `abort_sink` sets the
+            // abort flag even when the traversal already called `finish(true)`
+            // (writer-only), in which case `finish(false)` is a no-op but the
+            // writer still refuses to rename the partial dump.
             let mut sink = run.sink.borrow_mut();
             sink.abort_sink();
             sink.finish(false);
