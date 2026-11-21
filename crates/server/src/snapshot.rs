@@ -3424,7 +3424,8 @@ mod clone_server_tests {
     /// that is mid-drain of a multi-chunk queue, as valkey-9.1.2
     /// `prepareForShutdown` does (`killRDBChild` + `rdbRemoveTempFile`). Without
     /// the explicit sink abort, `finish(false)` is a no-op after the traversal's
-    /// `finish(true)` and the writer drains the whole queue before exiting.
+    /// `finish(true)` and the writer drains the whole queue before exiting and
+    /// publishes the dump.
     /// Guard: `run.sink.abort_sink()` in `abort_snapshot_for_shutdown` (and the
     /// writer's `shared.is_aborted()` pop-loop bail).
     #[test]
@@ -3469,7 +3470,12 @@ mod clone_server_tests {
         keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US.store(30_000, SeqCst);
         let written_before = handle.written_bytes();
         handle.test_hold_writer(false);
-        std::thread::sleep(Duration::from_millis(200));
+        let wait_started = Instant::now();
+        while handle.written_bytes() <= written_before
+            && wait_started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::yield_now();
+        }
         let handle = server
             .snapshot
             .as_ref()
@@ -3565,7 +3571,12 @@ mod clone_server_tests {
         keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US.store(30_000, SeqCst);
         let written_before = handle.written_bytes();
         handle.test_hold_writer(false);
-        std::thread::sleep(Duration::from_millis(200));
+        let wait_started = Instant::now();
+        while handle.written_bytes() <= written_before
+            && wait_started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::yield_now();
+        }
         let handle = server
             .snapshot
             .as_ref()
@@ -3581,13 +3592,13 @@ mod clone_server_tests {
             handle.written_bytes() > written_before,
             "precondition: the writer wrote at least one chunk"
         );
+        let started = Instant::now();
         let reply = server.flush(0, "flushall", &args(&[b"FLUSHALL", b"SYNC"]));
         assert_eq!(reply, b"+OK\r\n".to_vec());
         assert!(
             server.snapshot.as_ref().expect("run").killed,
             "a mid-drain FLUSHALL is a kill"
         );
-        let started = Instant::now();
         while !server
             .snapshot
             .as_ref()
@@ -6361,7 +6372,7 @@ mod thread_clone_server_tests {
     /// is mid-drain of a multi-chunk queue. The dummy `run.sink` cannot carry
     /// the abort, so `request_abort` must reach the real sink through
     /// `HardWaitHandle::abort`. Without it the writer drains the whole queue
-    /// before exiting. Guard: `thread.control().request_abort()` in
+    /// before exiting and publishes the dump. Guard: `thread.control().request_abort()` in
     /// `abort_snapshot_for_shutdown` (and the writer's `shared.is_aborted()`
     /// pop-loop bail).
     #[test]
@@ -6411,7 +6422,12 @@ mod thread_clone_server_tests {
         keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US.store(30_000, SeqCst);
         let written_before = handle.written_bytes();
         handle.test_hold_writer(false);
-        std::thread::sleep(Duration::from_millis(200));
+        let wait_started = Instant::now();
+        while handle.written_bytes() <= written_before
+            && wait_started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::yield_now();
+        }
         let handle = server
             .snapshot
             .as_ref()
