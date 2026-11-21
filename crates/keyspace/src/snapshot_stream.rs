@@ -397,6 +397,12 @@ struct Shared {
     /// actually ran with items queued, instead of inferring it from charges.
     #[cfg(any(test, feature = "test-hooks"))]
     discarded_items: AtomicUsize,
+    /// Test-only (L4): chunks the writer popped and started writing after the
+    /// sink was already aborted. A killed writer that bails out of its pop loop
+    /// writes at most the one chunk that was in flight, instead of draining the
+    /// whole queue.
+    #[cfg(any(test, feature = "test-hooks"))]
+    chunks_after_abort: AtomicUsize,
     /// Test-only (2a-ii B.7): the address of the run's first open clone inbox,
     /// set on the executor by `record_clones`/`KvStore::snapshot_pump` and read
     /// by `write_clone` to pin "the writer is parked on the head clone". The
@@ -706,6 +712,14 @@ impl Shared {
     #[allow(dead_code)] // Read only by the in-crate M1 race test.
     fn discarded_items(&self) -> usize {
         self.discarded_items.load(Ordering::Relaxed)
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn note_chunk_after_abort(&self) {
+        self.chunks_after_abort.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn chunks_after_abort(&self) -> usize {
+        self.chunks_after_abort.load(Ordering::Relaxed)
     }
     fn enqueue(&self, chunk: Chunk) -> Result<(), Chunk> {
         self.enqueue_checked(chunk, false, None)
@@ -1855,6 +1869,13 @@ impl StreamHandle {
     pub fn test_failure_holds(&self) -> usize {
         self.shared.failure_holds()
     }
+    /// Test-only (L4): chunks the writer popped after the sink was aborted.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(dead_code)] // Read only by the server L4 test.
+    #[doc(hidden)]
+    pub fn test_chunks_after_abort(&self) -> usize {
+        self.shared.chunks_after_abort()
+    }
     /// Test-only: inject a writer failure while chunks are queued (a failing-I/O hook).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
@@ -2177,6 +2198,8 @@ fn writer_format(
         #[cfg(any(test, feature = "test-hooks"))]
         discarded_items: AtomicUsize::new(0),
         #[cfg(any(test, feature = "test-hooks"))]
+        chunks_after_abort: AtomicUsize::new(0),
+        #[cfg(any(test, feature = "test-hooks"))]
         head_inbox: AtomicUsize::new(0),
         #[cfg(any(test, feature = "test-hooks"))]
         clone_inboxes: Mutex::new(std::collections::HashMap::new()),
@@ -2334,6 +2357,38 @@ pub(crate) fn pin_writer(_cpu: usize) -> io::Result<()> {
 pub static WRITER_CHUNK_DELAY_US: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Test-only park between the writer's final abort check and the rename (the
+/// W′ window): set before a save starts, the writer records that it reached
+/// the park and waits until the flag clears. A test can then deliver a kill
+/// inside the window and prove the pre-rename re-check refuses the rename.
+#[cfg(feature = "test-hooks")]
+static HOLD_BEFORE_RENAME: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "test-hooks")]
+static PARKED_BEFORE_RENAME: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Arm or release the test-only pre-rename park (see [`HOLD_BEFORE_RENAME`]).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_hold_before_rename(hold: bool) {
+    HOLD_BEFORE_RENAME.store(hold, Ordering::SeqCst);
+}
+
+/// Whether a writer has reached the test-only pre-rename park.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_parked_before_rename() -> bool {
+    PARKED_BEFORE_RENAME.load(Ordering::SeqCst)
+}
+
+/// Clear the test-only pre-rename park marker before a new save.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_reset_parked_before_rename() {
+    PARKED_BEFORE_RENAME.store(false, Ordering::SeqCst);
+}
+
 fn write_loop(
     file: File,
     temp: &Path,
@@ -2402,6 +2457,12 @@ fn write_loop_inner(
                 if shared.is_failed() {
                     return Err(io::Error::other("snapshot writer failed"));
                 }
+                // L4: a killed/aborted writer must not keep draining the queue (with
+                // `rdb-key-save-delay` and fdatasync per chunk). `write_loop`'s error
+                // path drains the rest, so nothing leaks; the dump is never published.
+                if shared.is_aborted() {
+                    return Err(io::Error::other("snapshot aborted"));
+                }
                 if !queue.hold && (!queue.chunks.is_empty() || queue.done.is_some()) {
                     break;
                 }
@@ -2414,6 +2475,12 @@ fn write_loop_inner(
             (queue.chunks.pop_front(), queue.done)
         };
         if let Some(chunk) = chunk {
+            #[cfg(any(test, feature = "test-hooks"))]
+            if shared.is_aborted() {
+                // L4 test counter: this chunk was popped after the abort landed, so a
+                // writer without the pop-loop bail keeps counting (many chunks).
+                shared.note_chunk_after_abort();
+            }
             let len = chunk.bytes();
             let (result, token) = match chunk {
                 Chunk::Bytes { data, slot } => (out.put(shared, &data), slot),
@@ -2478,6 +2545,15 @@ fn write_loop_inner(
                 remove_file(temp)?;
                 return Err(io::Error::other("snapshot aborted"));
             }
+            // Test-only W′ park: a kill delivered here lands after the final abort
+            // check but before the trailer/fsync/rename.
+            #[cfg(feature = "test-hooks")]
+            if HOLD_BEFORE_RENAME.load(Ordering::SeqCst) {
+                PARKED_BEFORE_RENAME.store(true, Ordering::SeqCst);
+                while HOLD_BEFORE_RENAME.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
             let eof: &[u8] = if out.rdb {
                 &[0xff]
             } else {
@@ -2492,6 +2568,14 @@ fn write_loop_inner(
             // fsync the temporary file before the atomic rename; a failure here keeps the
             // previous dump intact.
             out.output.get_ref().sync_all()?;
+            // L1: a kill can land after the final check above (the W′ window). Re-check
+            // immediately before the rename; on abort remove only this writer's own temp
+            // file (never the published dump) and report the abort.
+            if shared.is_aborted() {
+                drop(out);
+                let _ = remove_file(temp);
+                return Err(io::Error::other("snapshot aborted"));
+            }
             drop(out);
             platform::durable_replace(temp, final_path)?;
             return Ok(());
@@ -3174,6 +3258,8 @@ mod streamed_head_tests {
             failure_holds: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             discarded_items: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            chunks_after_abort: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             head_inbox: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
