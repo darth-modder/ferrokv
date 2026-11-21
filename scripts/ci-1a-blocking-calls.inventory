@@ -686,8 +686,7 @@ not-executor	2	crates/server/src/snapshot.rs	flushall_after_writer_finished_is_n
 not-executor	1	crates/server/src/snapshot.rs	flushall_writer_only_after_writer_failure_is_an_error	std::thread::yield_now();	test-harness thread: bounded yield while the traversal/writer state changes
 not-executor	1	crates/server/src/snapshot.rs	flushall_writer_only_is_a_kill	std::thread::yield_now();	test-harness thread: bounded yield while the traversal/writer state changes
 not-executor	1	crates/server/src/snapshot.rs	held_writer_handle	HELD_WRITER_HANDLE.lock().unwrap_or_else(|e| e.into_inner())	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
-not-executor	1	crates/server/src/snapshot.rs	killed_writer_stops_before_draining_the_queue	std::thread::sleep(Duration::from_millis(200));	test-harness: let the released writer write a few chunks before the mid-drain kill (not a pump site)
-not-executor	2	crates/server/src/snapshot.rs	killed_writer_stops_before_draining_the_queue	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
+not-executor	3	crates/server/src/snapshot.rs	killed_writer_stops_before_draining_the_queue	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	multi_db_g12_layout_and_load	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
 executor-pumps	1	crates/server/src/snapshot.rs	park_not_hard_blocked	Some(h) => h.park_not_hard_blocked(),	production DbSink one-park; the executor caller wait_sink_pumping pumps between parks (H1)
 not-executor	1	crates/server/src/snapshot.rs	production_g14_head_clone	std::thread::yield_now();	test-harness bounded yield driving the save ticks
@@ -704,8 +703,7 @@ not-executor	1	crates/server/src/snapshot.rs	serial	SERIAL.lock().unwrap_or_else
 not-executor	2	crates/server/src/snapshot.rs	serial	SERVER_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())	3-iv L6: one module-wide test serialisation lock (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	shutdown_aborts_clones_before_bio_shutdown	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/server/src/snapshot.rs	shutdown_aborts_clones_before_bio_shutdown	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
-not-executor	1	crates/server/src/snapshot.rs	shutdown_in_writer_only_phase_does_not_publish	std::thread::sleep(Duration::from_millis(200));	test-harness: let the released writer write a few chunks before the mid-drain shutdown (not a pump site)
-not-executor	1	crates/server/src/snapshot.rs	shutdown_in_writer_only_phase_does_not_publish	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
+not-executor	2	crates/server/src/snapshot.rs	shutdown_in_writer_only_phase_does_not_publish	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	shutdown_with_real_writer_aborts_clone	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/server/src/snapshot.rs	shutdown_with_real_writer_aborts_clone	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
 after-open()==0	1	crates/server/src/snapshot.rs	snapshot_tick	if thread.join().is_err() {	post-run traversal join (brief)
@@ -719,8 +717,7 @@ not-executor	2	crates/server/src/snapshot.rs	thread_killed_writer_stops_before_d
 not-executor	1	crates/server/src/snapshot.rs	thread_server_run_start_refusal_precedes_db_starts	let _ = leak_handle.wait();	3-iv test harness join/wait/bounded spin (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	thread_server_run_start_refusal_precedes_db_starts	reader.join().expect("leak reader join");	3-iv test harness join/wait/bounded spin (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	thread_server_run_start_refusal_precedes_db_starts	std::thread::yield_now();	3-iv test harness join/wait/bounded spin (not a pump site)
-not-executor	1	crates/server/src/snapshot.rs	thread_shutdown_in_writer_only_phase_does_not_publish	std::thread::sleep(Duration::from_millis(200));	test-harness: let the released writer write a few chunks before the mid-drain shutdown (not a pump site)
-not-executor	1	crates/server/src/snapshot.rs	thread_shutdown_in_writer_only_phase_does_not_publish	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
+not-executor	2	crates/server/src/snapshot.rs	thread_shutdown_in_writer_only_phase_does_not_publish	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	thread_tail_writer_failure_is_an_error_not_a_kill	std::thread::yield_now();	3-iv test harness join/wait/bounded spin (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	thread_tick_aborts_clones_when_the_writer_failed	std::thread::yield_now();	3-iv fix3 L1 test: bounded wait for the held failed writer to record its hold arrival (test harness, not an executor wait)
 not-executor	1	crates/server/src/snapshot.rs	thread_valkey_oracle	let _ = child.wait();	3-iv test harness join/wait/bounded spin (not a pump site)
