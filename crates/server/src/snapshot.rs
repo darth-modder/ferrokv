@@ -2046,6 +2046,40 @@ mod clone_server_tests {
         dir
     }
 
+    /// Any writer temp file (`dump.rdb.tmp-*`) still left in `dir`.
+    fn tmp_files_left(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .map(|it| {
+                it.filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Test-only W′ park guard: it releases the writer park on `Drop`, so a
+    /// panicking test cannot leave the writer parked forever (`cargo test`
+    /// would hang on the join). Call [`Self::disarm`] when the test wants the
+    /// writer to proceed before the end of its scope.
+    struct RenameParkGuard;
+
+    impl RenameParkGuard {
+        fn arm() -> Self {
+            keyspace::snapshot_stream::test_reset_parked_before_rename();
+            keyspace::snapshot_stream::test_hold_before_rename(true);
+            Self
+        }
+        fn disarm(self) {
+            keyspace::snapshot_stream::test_hold_before_rename(false);
+        }
+    }
+
+    impl Drop for RenameParkGuard {
+        fn drop(&mut self) {
+            keyspace::snapshot_stream::test_hold_before_rename(false);
+        }
+    }
+
     fn info_field(server: &mut Server, section: &[u8], field: &str) -> String {
         let reply = server.info(false, &args(&[b"INFO", section]));
         let text = String::from_utf8_lossy(&reply).into_owned();
@@ -3201,11 +3235,11 @@ mod clone_server_tests {
     /// calls `killRDBChild` for a live child, so the dump must not be published
     /// and status/lastsave/dirty must stay as they were. The writer is parked
     /// before its first chunk, so the phase is reached deterministically.
-    /// Guard: the `None => !writer_finished` predicate arm of
-    /// `kill_snapshot_for` plus the default-build `run.sink.abort_sink()`;
-    /// `finish(false)` alone is a no-op after the traversal's `finish(true)`.
-    /// The old predicate returned early here and the save committed with the
-    /// pre-flush data.
+    /// Guard: the `kill_writer_only && db.is_none()` branch of
+    /// `kill_snapshot_for` selecting `!writer_finished`, plus the default-build
+    /// `run.sink.abort_sink()`; `finish(false)` alone is a no-op after the
+    /// traversal's `finish(true)`. The old predicate returned early here and
+    /// the save committed with the pre-flush data.
     #[test]
     fn flushall_writer_only_is_a_kill() {
         let _serial = serial();
@@ -3309,10 +3343,12 @@ mod clone_server_tests {
     /// not run yet. FLUSHALL must not reclassify it as a kill: the dump was
     /// already published, exactly as a reaped successful Valkey child. The writer
     /// is held before its first chunk, released, and waited on with
-    /// `is_finished()` **without ticking**, so only the `writer_finished`
-    /// predicate can keep the command from killing it. Guard: the
-    /// `writer_finished` arm of `kill_snapshot_for`; a kill here (RED R4) leaves
-    /// lastsave/dirty untouched and never publishes.
+    /// `is_finished()` **without ticking**, so only the `!writer_finished`
+    /// test can keep the command from killing it. Guard: `!writer_finished`
+    /// inside the `kill_writer_only && db.is_none()` branch of
+    /// `kill_snapshot_for`; with RED R4 the command marks the run killed and
+    /// leaves lastsave/dirty untouched, but the dump was already published
+    /// before the command.
     #[test]
     fn flushall_after_writer_finished_is_not_a_kill() {
         let _serial = serial();
@@ -3384,11 +3420,13 @@ mod clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// M2 (default build): SHUTDOWN in the writer-only phase aborts the writer,
-    /// as valkey-9.1.2 `prepareForShutdown` does (`killRDBChild` +
-    /// `rdbRemoveTempFile`). Without the explicit sink abort, `finish(false)` is a
-    /// no-op after the traversal's `finish(true)` and the in-flight dump is
-    /// published. Guard: `run.sink.abort_sink()` in `abort_snapshot_for_shutdown`.
+    /// M2 (default build): SHUTDOWN in the writer-only phase aborts a writer
+    /// that is mid-drain of a multi-chunk queue, as valkey-9.1.2
+    /// `prepareForShutdown` does (`killRDBChild` + `rdbRemoveTempFile`). Without
+    /// the explicit sink abort, `finish(false)` is a no-op after the traversal's
+    /// `finish(true)` and the writer drains the whole queue before exiting.
+    /// Guard: `run.sink.abort_sink()` in `abort_snapshot_for_shutdown` (and the
+    /// writer's `shared.is_aborted()` pop-loop bail).
     #[test]
     fn shutdown_in_writer_only_phase_does_not_publish() {
         let _serial = serial();
@@ -3396,12 +3434,12 @@ mod clone_server_tests {
         let mut server = Server::new();
         let dir = fresh_dir("shutdown-writer-only");
         server.snapshot_dir = dir.clone();
-        for i in 0..64 {
+        for i in 0..16000 {
             server
                 .store
                 .db(0)
                 .expect("db0")
-                .set(format!("k{i}").as_bytes(), &[b'v'; 200], None);
+                .set(format!("k{i}").as_bytes(), &[b'v'; 400], None);
         }
         server.rdb_last_bgsave_ok = true;
         server.rdb_last_save_time = 12345;
@@ -3409,26 +3447,45 @@ mod clone_server_tests {
         let path = dir.join("dump.rdb");
         let previous = b"previous-dump".to_vec();
         std::fs::write(&path, &previous).expect("previous dump");
+        let buf0 = alloc_acct::category_bytes(alloc_acct::Category::SnapshotBuffer);
         HOLD_NEXT_BGSAVE_CHUNKS.store(true, std::sync::atomic::Ordering::Release);
         server.start_bgsave().expect("BGSAVE start");
-        let end = Instant::now() + Duration::from_secs(60);
+        let end = Instant::now() + Duration::from_secs(120);
         while !server.snapshot.as_ref().expect("run").traversal_done {
             assert!(Instant::now() < end, "the traversal never finished");
             server.snapshot_tick(false);
             std::thread::yield_now();
         }
-        // The writer sleeps after its chunk, so the shutdown abort lands long
-        // before the done check (exactly as the Valkey signal races the child).
-        keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US.store(300_000, SeqCst);
-        let started = Instant::now();
-        server
+        let handle = server
             .snapshot
             .as_ref()
             .expect("run")
             .handle
             .as_ref()
-            .expect("writer handle")
-            .test_hold_writer(false);
+            .expect("writer handle");
+        assert!(!handle.is_finished(), "precondition: the writer is held");
+        // ~6.4 MiB is ~100 writer chunks; at 30 ms each a full drain is ~3 s,
+        // well above the shutdown bound below.
+        keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US.store(30_000, SeqCst);
+        let written_before = handle.written_bytes();
+        handle.test_hold_writer(false);
+        std::thread::sleep(Duration::from_millis(200));
+        let handle = server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle");
+        assert!(
+            !handle.is_finished(),
+            "precondition: the writer is mid-drain"
+        );
+        assert!(
+            handle.written_bytes() > written_before,
+            "precondition: the writer wrote at least one chunk"
+        );
+        let started = Instant::now();
         server.abort_snapshot_for_shutdown();
         let took = started.elapsed();
         keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US.store(0, SeqCst);
@@ -3442,8 +3499,144 @@ mod clone_server_tests {
             "shutdown does not publish the in-flight dump"
         );
         assert!(
-            took < Duration::from_secs(5),
+            took < Duration::from_millis(500),
             "shutdown returns promptly ({took:?})"
+        );
+        assert_eq!(
+            tmp_files_left(&dir),
+            0,
+            "the aborted writer left a temp file"
+        );
+        assert_eq!(
+            alloc_acct::category_bytes(alloc_acct::Category::SnapshotBuffer),
+            buf0,
+            "SnapshotBuffer leaked"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// L4 (default build): a killed writer must stop its pop loop instead of
+    /// draining the queue. In writer-only the default build's `finish(false)`
+    /// is a no-op after the traversal's `finish(true)`, so only the writer's
+    /// `shared.is_aborted()` bail stops the drain. A large queue with a per-chunk
+    /// delay makes a full drain take seconds; FLUSHALL lands mid-drain, and the
+    /// writer must exit promptly after writing at most the one chunk that was in
+    /// flight. Guard: the `shared.is_aborted()` bail in the writer's pop loop;
+    /// without it the writer pops (and delays on) every queued chunk.
+    #[test]
+    fn killed_writer_stops_before_draining_the_queue() {
+        let _serial = serial();
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut server = Server::new();
+        let dir = fresh_dir("kill-mid-drain");
+        server.snapshot_dir = dir.clone();
+        for i in 0..16000 {
+            server
+                .store
+                .db(0)
+                .expect("db0")
+                .set(format!("k{i}").as_bytes(), &[b'v'; 400], None);
+        }
+        server.rdb_last_bgsave_ok = true;
+        server.rdb_last_save_time = 12345;
+        server.rdb_changes_since_last_save = 7;
+        let path = dir.join("dump.rdb");
+        let previous = b"previous-dump".to_vec();
+        std::fs::write(&path, &previous).expect("previous dump");
+        let buf0 = alloc_acct::category_bytes(alloc_acct::Category::SnapshotBuffer);
+        HOLD_NEXT_BGSAVE_CHUNKS.store(true, SeqCst);
+        server.start_bgsave().expect("BGSAVE start");
+        let end = Instant::now() + Duration::from_secs(120);
+        while !server.snapshot.as_ref().expect("run").traversal_done {
+            assert!(Instant::now() < end, "the traversal never finished");
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        let handle = server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle");
+        assert!(!handle.is_finished(), "precondition: the writer is held");
+        // ~6.4 MiB of small keys is ~100 writer chunks; at 30 ms each a full
+        // drain is ~3 s, well above the bound below.
+        keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US.store(30_000, SeqCst);
+        let written_before = handle.written_bytes();
+        handle.test_hold_writer(false);
+        std::thread::sleep(Duration::from_millis(200));
+        let handle = server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle");
+        assert!(
+            !handle.is_finished(),
+            "precondition: the writer is mid-drain"
+        );
+        assert!(
+            handle.written_bytes() > written_before,
+            "precondition: the writer wrote at least one chunk"
+        );
+        let reply = server.flush(0, "flushall", &args(&[b"FLUSHALL", b"SYNC"]));
+        assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert!(
+            server.snapshot.as_ref().expect("run").killed,
+            "a mid-drain FLUSHALL is a kill"
+        );
+        let started = Instant::now();
+        while !server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle")
+            .is_finished()
+        {
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "the killed writer keeps draining the queue ({:?})",
+                started.elapsed()
+            );
+            std::thread::yield_now();
+        }
+        let took = started.elapsed();
+        let after = server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle")
+            .test_chunks_after_abort();
+        keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US.store(0, SeqCst);
+        assert!(
+            after <= 1,
+            "a killed writer writes at most one more chunk (wrote {after})"
+        );
+        assert!(
+            took < Duration::from_millis(500),
+            "the kill is prompt ({took:?})"
+        );
+        tick_to_end(&mut server);
+        assert_eq!(
+            std::fs::read(&path).expect("dump"),
+            previous,
+            "the kill does not publish the in-flight dump"
+        );
+        assert_eq!(
+            tmp_files_left(&dir),
+            0,
+            "the aborted writer left a temp file"
+        );
+        assert_eq!(
+            alloc_acct::category_bytes(alloc_acct::Category::SnapshotBuffer),
+            buf0,
+            "SnapshotBuffer leaked"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -3473,8 +3666,7 @@ mod clone_server_tests {
         let path = dir.join("dump.rdb");
         let previous = b"previous-dump".to_vec();
         std::fs::write(&path, &previous).expect("previous dump");
-        keyspace::snapshot_stream::test_reset_parked_before_rename();
-        keyspace::snapshot_stream::test_hold_before_rename(true);
+        let park = RenameParkGuard::arm();
         HOLD_NEXT_BGSAVE_CHUNKS.store(true, SeqCst);
         server.start_bgsave().expect("BGSAVE start");
         let end = Instant::now() + Duration::from_secs(60);
@@ -3505,7 +3697,7 @@ mod clone_server_tests {
             "a kill in the rename window is classified as a kill"
         );
         let dirty_after_command = server.rdb_changes_since_last_save;
-        keyspace::snapshot_stream::test_hold_before_rename(false);
+        park.disarm();
         tick_to_end(&mut server);
         assert_eq!(
             std::fs::read(&path).expect("dump"),
@@ -5022,6 +5214,40 @@ mod thread_clone_server_tests {
         dir
     }
 
+    /// Any writer temp file (`dump.rdb.tmp-*`) still left in `dir`.
+    fn tmp_files_left(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .map(|it| {
+                it.filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Test-only W′ park guard: it releases the writer park on `Drop`, so a
+    /// panicking test cannot leave the writer parked forever (`cargo test`
+    /// would hang on the join). Call [`Self::disarm`] when the test wants the
+    /// writer to proceed before the end of its scope.
+    struct RenameParkGuard;
+
+    impl RenameParkGuard {
+        fn arm() -> Self {
+            keyspace::snapshot_stream::test_reset_parked_before_rename();
+            keyspace::snapshot_stream::test_hold_before_rename(true);
+            Self
+        }
+        fn disarm(self) {
+            keyspace::snapshot_stream::test_hold_before_rename(false);
+        }
+    }
+
+    impl Drop for RenameParkGuard {
+        fn drop(&mut self) {
+            keyspace::snapshot_stream::test_hold_before_rename(false);
+        }
+    }
+
     fn args(parts: &[&[u8]]) -> Vec<Vec<u8>> {
         parts.iter().map(|part| part.to_vec()).collect()
     }
@@ -5925,15 +6151,17 @@ mod thread_clone_server_tests {
 
     /// FLUSHALL in the **writer-only** phase (thread build): the scan is done,
     /// every Db snapshot is ended and no clone is open, but the writer is still
-    /// draining queued chunks. `request_abort` alone reaches the writer only
-    /// through the reader's `finish_sink`, which has already run (it exited in
-    /// this phase), so the kill must also abort the controlled sink. The writer
-    /// is parked before its first chunk for determinism.
+    /// draining queued chunks. The reader has already called `finish_sink(true)`
+    /// and exited, so the abort cannot arrive through a clone; `request_abort`
+    /// reaches the real sink's `Shared::abort_sink` through the control's
+    /// hard-wait handle. The writer is parked before its first chunk for
+    /// determinism.
     ///
-    /// Guard: `None => !writer_finished` in `kill_snapshot_for` plus
-    /// `request_abort` → `HardWaitHandle::abort` → `Shared::abort_sink` on the
-    /// real sink; without either the writer commits the pre-flush dump (or the
-    /// kill is not classified).
+    /// Guard: the `kill_writer_only && db.is_none()` branch of
+    /// `kill_snapshot_for` selecting `!writer_finished`, plus `request_abort` →
+    /// `HardWaitHandle::abort` → `Shared::abort_sink` on the real sink; without
+    /// either the writer commits the pre-flush dump (or the kill is not
+    /// classified).
     #[test]
     fn thread_flushall_writer_only_is_a_kill() {
         let _serial = serial();
@@ -6046,10 +6274,11 @@ mod thread_clone_server_tests {
     /// M1 (F phase, thread build): the writer finished OK and the end block has
     /// not run yet. FLUSHALL must not reclassify it as a kill. The writer is held
     /// before its first chunk, released, and waited on with `is_finished()`
-    /// **without ticking**, so only the `writer_finished` predicate can keep the
-    /// command from killing it. Guard: the `writer_finished` arm of
-    /// `kill_snapshot_for`; a kill here (RED R4) leaves lastsave/dirty untouched
-    /// and never publishes.
+    /// **without ticking**, so only the `!writer_finished` test can keep the
+    /// command from killing it. Guard: `!writer_finished` inside the
+    /// `kill_writer_only && db.is_none()` branch of `kill_snapshot_for`; with
+    /// RED R4 the command marks the run killed and leaves lastsave/dirty
+    /// untouched, but the dump was already published before the command.
     #[test]
     fn thread_flushall_after_writer_finished_is_not_a_kill() {
         let _serial = serial();
@@ -6128,23 +6357,25 @@ mod thread_clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// M2 (thread build): SHUTDOWN in the writer-only phase aborts the writer.
-    /// The dummy `run.sink` cannot carry the abort, so `request_abort` must reach
-    /// the real sink through `HardWaitHandle::abort`. Without it the in-flight
-    /// dump is published. Guard: `thread.control().request_abort()` in
-    /// `abort_snapshot_for_shutdown`.
+    /// M2 (thread build): SHUTDOWN in the writer-only phase aborts a writer that
+    /// is mid-drain of a multi-chunk queue. The dummy `run.sink` cannot carry
+    /// the abort, so `request_abort` must reach the real sink through
+    /// `HardWaitHandle::abort`. Without it the writer drains the whole queue
+    /// before exiting. Guard: `thread.control().request_abort()` in
+    /// `abort_snapshot_for_shutdown` (and the writer's `shared.is_aborted()`
+    /// pop-loop bail).
     #[test]
     fn thread_shutdown_in_writer_only_phase_does_not_publish() {
         let _serial = serial();
         use std::sync::atomic::Ordering::SeqCst;
         let mut server = Server::new();
         let dir = fresh_dir("thread-shutdown-writer-only");
-        for i in 0..256 {
+        for i in 0..16000 {
             server
                 .store
                 .db(0)
                 .expect("db0")
-                .set(format!("k{i}").as_bytes(), &[b'v'; 200], None);
+                .set(format!("k{i}").as_bytes(), &[b'v'; 400], None);
         }
         server.rdb_last_bgsave_ok = true;
         server.rdb_last_save_time = 12345;
@@ -6152,10 +6383,11 @@ mod thread_clone_server_tests {
         let path = dir.join("dump.rdb");
         let previous = b"previous-dump".to_vec();
         std::fs::write(&path, &previous).expect("previous dump");
+        let buf0 = alloc_acct::category_bytes(alloc_acct::Category::SnapshotBuffer);
         HOLD_NEXT_BGSAVE_CHUNKS.store(true, SeqCst);
         start_attached(&mut server, &dir);
         tick_until_tail(&mut server);
-        let end = Instant::now() + Duration::from_secs(60);
+        let end = Instant::now() + Duration::from_secs(120);
         while !server
             .snapshot
             .as_ref()
@@ -6168,16 +6400,34 @@ mod thread_clone_server_tests {
             assert!(Instant::now() < end, "the reader never exited");
             std::thread::yield_now();
         }
-        keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US.store(300_000, SeqCst);
-        let started = Instant::now();
-        server
+        let handle = server
             .snapshot
             .as_ref()
             .expect("run")
             .handle
             .as_ref()
-            .expect("writer handle")
-            .test_hold_writer(false);
+            .expect("writer handle");
+        assert!(!handle.is_finished(), "precondition: the writer is held");
+        keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US.store(30_000, SeqCst);
+        let written_before = handle.written_bytes();
+        handle.test_hold_writer(false);
+        std::thread::sleep(Duration::from_millis(200));
+        let handle = server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle");
+        assert!(
+            !handle.is_finished(),
+            "precondition: the writer is mid-drain"
+        );
+        assert!(
+            handle.written_bytes() > written_before,
+            "precondition: the writer wrote at least one chunk"
+        );
+        let started = Instant::now();
         server.abort_snapshot_for_shutdown();
         let took = started.elapsed();
         keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US.store(0, SeqCst);
@@ -6191,8 +6441,18 @@ mod thread_clone_server_tests {
             "shutdown does not publish the in-flight dump"
         );
         assert!(
-            took < Duration::from_secs(5),
+            took < Duration::from_millis(500),
             "shutdown returns promptly ({took:?})"
+        );
+        assert_eq!(
+            tmp_files_left(&dir),
+            0,
+            "the aborted writer left a temp file"
+        );
+        assert_eq!(
+            alloc_acct::category_bytes(alloc_acct::Category::SnapshotBuffer),
+            buf0,
+            "SnapshotBuffer leaked"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -6219,8 +6479,7 @@ mod thread_clone_server_tests {
         let path = dir.join("dump.rdb");
         let previous = b"previous-dump".to_vec();
         std::fs::write(&path, &previous).expect("previous dump");
-        keyspace::snapshot_stream::test_reset_parked_before_rename();
-        keyspace::snapshot_stream::test_hold_before_rename(true);
+        let park = RenameParkGuard::arm();
         HOLD_NEXT_BGSAVE_CHUNKS.store(true, SeqCst);
         start_attached(&mut server, &dir);
         tick_until_tail(&mut server);
@@ -6259,7 +6518,7 @@ mod thread_clone_server_tests {
             "a kill in the rename window is classified as a kill"
         );
         let dirty_after_command = server.rdb_changes_since_last_save;
-        keyspace::snapshot_stream::test_hold_before_rename(false);
+        park.disarm();
         tick_to_end(&mut server);
         assert_eq!(
             std::fs::read(&path).expect("dump"),

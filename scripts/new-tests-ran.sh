@@ -342,6 +342,7 @@ tests=(
   flushall_after_final_abort_check_is_not_published
   thread_flushall_after_final_abort_check_is_not_published
   thread_killed_writer_stops_before_draining_the_queue
+  killed_writer_stops_before_draining_the_queue
   clone_bgsave_completes_under_writer_backpressure
   policy_hold_returns_to_base_on_every_end_path
   shutdown_with_real_writer_aborts_clone
