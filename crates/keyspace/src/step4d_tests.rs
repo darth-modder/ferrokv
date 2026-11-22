@@ -10,6 +10,7 @@
 //!
 //! The harness mirrors `clone_stream_tests::run_g7` and uses the public
 //! `Db::start_snapshot_run`; that path is shared by both cargo feature builds.
+#![allow(clippy::disallowed_methods)] // FUNNEL TEST: direct start-of-save attach in G7/G5/prune.
 
 use super::*;
 use crate::hash::ExpireFlag;
@@ -308,14 +309,10 @@ fn g7_intset_conversion_after_attach() {
                 .expect("set")
                 .expect("live");
             assert!(w.add(b"7"));
-            assert!(
-                w.remove(&vec![b's'; 70 * 1024]),
-                "drop the first huge member"
-            );
-            assert!(
-                w.remove(&vec![b't'; 70 * 1024]),
-                "drop the second huge member"
-            );
+            let first_huge = vec![b's'; 70 * 1024];
+            let second_huge = vec![b't'; 70 * 1024];
+            assert!(w.remove(&first_huge), "drop the first huge member");
+            assert!(w.remove(&second_huge), "drop the second huge member");
             assert!(w.remove(b"m2"));
             assert!(w.remove(b"m3"));
             assert!(w.add(b"9"));
@@ -479,15 +476,11 @@ fn prune_removes_inert_unmarked_entry_at_save_start() {
     let _bio = lazyfree::BioGuard::new();
     lazyfree::ensure_started();
     let mut store = KvStore::new();
+    let payload = vec![b'v'; 4 * 1024];
     {
         let mut h = store.db(0).expect("db").hash_create(b"h");
         for i in 0..40 {
-            h.set(
-                format!("f{i:02}").as_bytes(),
-                &vec![b'v'; 4 * 1024],
-                -1,
-                false,
-            );
+            h.set(format!("f{i:02}").as_bytes(), &payload, -1, false);
         }
     }
     let db = store.db(0).expect("db");
@@ -600,15 +593,11 @@ fn prune_keeps_marked_entry() {
     let _bio = lazyfree::BioGuard::new();
     lazyfree::ensure_started();
     let mut store = KvStore::new();
+    let payload = vec![b'v'; 4 * 1024];
     {
         let mut h = store.db(0).expect("db").hash_create(b"h");
         for i in 0..40 {
-            h.set(
-                format!("f{i:02}").as_bytes(),
-                &vec![b'v'; 4 * 1024],
-                -1,
-                false,
-            );
+            h.set(format!("f{i:02}").as_bytes(), &payload, -1, false);
         }
     }
     let path = artifact("prune-marked");
