@@ -5626,7 +5626,10 @@ mod clone_server_tests {
         let after = keyspace::snapshot_metrics().pump_total_ns;
         let pump_us = after.saturating_sub(before) / 1_000;
         assert!(pump_us > 0, "the pump took measurable time");
-        const ITER_US: u64 = 5_000;
+        // Large enough that a descheduled pump (a shared host can overshoot
+        // the 2 ms deadline) cannot exceed the iteration and wrap the
+        // subtraction; the exact accounting is still asserted below.
+        const ITER_US: u64 = 1_000_000;
         server.update_eventloop_metrics(ITER_US);
         server.record_snapshot_iter_activity(true);
         assert_eq!(
@@ -5635,7 +5638,7 @@ mod clone_server_tests {
         );
         assert_eq!(
             server.snapshot_t_last_work_us,
-            ITER_US - pump_us,
+            ITER_US.saturating_sub(pump_us),
             "the work T_last subtracts this iteration's pump"
         );
         assert!(
@@ -6102,7 +6105,9 @@ mod thread_clone_server_tests {
         let after = keyspace::snapshot_metrics().pump_total_ns;
         let pump_us = after.saturating_sub(before) / 1_000;
         assert!(pump_us > 0, "the pump took measurable time");
-        const ITER_US: u64 = 5_000;
+        // Large enough that a descheduled pump cannot exceed the iteration and
+        // wrap the subtraction (see the default-build test).
+        const ITER_US: u64 = 1_000_000;
         server.update_eventloop_metrics(ITER_US);
         server.record_snapshot_iter_activity(true);
         assert_eq!(
@@ -6111,7 +6116,7 @@ mod thread_clone_server_tests {
         );
         assert_eq!(
             server.snapshot_t_last_work_us,
-            ITER_US - pump_us,
+            ITER_US.saturating_sub(pump_us),
             "the thread-build work T_last subtracts this iteration's pump"
         );
         tick_to_end(&mut server);
