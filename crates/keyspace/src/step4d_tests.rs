@@ -466,10 +466,10 @@ fn g5_value_table_expansion_storm_under_clone() {
 /// its clone seals (the M1 belt walks the index), so it is inert. The next
 /// start-of-save walk prunes it: `large_index_charged` drops to 0.
 ///
-/// Guard: `Db::prune_inert_large` in `attach_large`. RED: drop the call; the
-/// inert entry survives the second save and the assertion fails. A marked
-/// entry must never be pruned, so the test also checks the index is retained
-/// while the clone is still open.
+/// Guard: the inert collection/removal folded into `Db::attach_large`. RED:
+/// drop it; the inert entry survives the second save and the assertion fails. A
+/// marked entry must never be pruned, so the test also checks the index is
+/// retained while the clone is still open.
 #[test]
 fn prune_removes_inert_unmarked_entry_at_save_start() {
     let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -582,11 +582,13 @@ fn prune_removes_inert_unmarked_entry_at_save_start() {
 }
 
 /// A marked entry at or below 32 KiB must NOT be pruned (the M1 belt walks the
-/// index). The table shrinks below 32 KiB while attached, then the prune pass
-/// runs directly: the marked entry is kept and the charge is unchanged.
+/// index). The table shrinks below 32 KiB while attached, then the folded
+/// start-of-save walk (`Db::attach_large`) is driven directly with a fresh run:
+/// the marked entry is kept and the charge is unchanged.
 ///
-/// Guard: the `hashtable_is_marked` skip in `Db::prune_inert_large`. RED: drop
-/// the skip; the marked entry is removed and the assertion fails.
+/// Guard: the `hashtable_is_marked` skip in the folded loop of
+/// `Db::attach_large`. RED: drop the skip; the marked entry is collected as
+/// inert and removed, and the assertion fails.
 #[test]
 fn prune_keeps_marked_entry() {
     let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -628,8 +630,12 @@ fn prune_keeps_marked_entry() {
             db.keys.get(b"h").expect("entry").allocation_bytes() <= 32 * 1024,
             "the table is at or below 32 KiB"
         );
-        // Run the start-of-save memory pass directly while the table is marked.
-        db.prune_inert_large();
+        // Drive the folded start-of-save walk directly while the table is marked.
+        // The fresh run owns nothing, so its guard's abort is a no-op for the
+        // open clone.
+        let probe_run = view::new_run();
+        let (_batch, guard) = db.attach_large(&probe_run, 1);
+        drop(guard);
         assert!(
             db.large.contains(b"h".as_slice()),
             "the prune must not drop a marked entry"

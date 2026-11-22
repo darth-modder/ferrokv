@@ -920,50 +920,6 @@ impl Db {
         key.len() + std::mem::size_of::<Box<[u8]>>()
     }
 
-    /// ADR-0010 (c) §2.2 memory pass, run by the start-of-save walk: drop
-    /// inert `large` index entries. An entry is inert when its live table is at
-    /// or below 32 KiB and **unmarked**; a marked (attached) table must stay
-    /// indexed because the M1 belt walks the index, so it is left untouched.
-    /// Missing keys are not pruned here (the index invariant says every indexed
-    /// key exists); only live collection tables are considered.
-    fn prune_inert_large(&mut self) {
-        if self.large.is_empty() {
-            return;
-        }
-        let keys: Vec<Box<[u8]>> = self.large.iter().cloned().collect();
-        let mut inert: Vec<Box<[u8]>> = Vec::new();
-        for key in keys {
-            let Some(entry) = self.keys.get(&key) else {
-                continue;
-            };
-            if entry.is_string() {
-                continue;
-            }
-            let (ty, enc) = (entry.obj_type(), entry.encoding());
-            if !Self::is_large_collection(ty, enc) {
-                continue;
-            }
-            if entry.allocation_bytes() > 32 * 1024 {
-                continue;
-            }
-            // SAFETY: a non-string entry's value is its live table.
-            let ht = entry.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable;
-            // SAFETY: `ht` is a live table; the M1 belt must still see every
-            // marked collection table, so a marked entry is kept.
-            if unsafe { view::hashtable_is_marked(ht) } {
-                continue;
-            }
-            inert.push(key);
-        }
-        for key in inert {
-            if self.large.remove(&key) {
-                self.large_index_charged = self
-                    .large_index_charged
-                    .saturating_sub(Self::large_key_charge(&key));
-            }
-        }
-    }
-
     /// Test-hooks helper: index `key` as a stale/artificial large entry while
     /// keeping the maintained byte counter consistent (the production insert
     /// path is `note_large`).
@@ -3060,13 +3016,15 @@ impl Db {
     /// marked); a stale index entry or a marked table MOVEd in is skipped.
     #[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned start-of-save attach_in site (2a-ii).
     fn attach_large(&mut self, run: &view::Run, epoch: u32) -> (Vec<CloneRecord>, AttachGuard) {
-        // ADR-0010 (c) §2.2: the start-of-save memory pass. It runs before the
-        // index is read, so an inert (unmarked, ≤ 32 KiB) entry never reaches
-        // the attach loop. The M1 belt already ran and every marked entry is
-        // kept by `prune_inert_large`.
-        self.prune_inert_large();
+        // ADR-0010 (c) §2.2: the start-of-save memory pass is folded into this
+        // one walk (M4: no third full walk of `large`). An inert entry (live
+        // collection table at or below 32 KiB, **unmarked**) is collected for
+        // removal after the loop; a marked table must stay indexed because the
+        // M1 belt walks the index. The prune set (≤ 32 KiB) is disjoint from
+        // this loop's attach set (> 64 KiB), so an inert entry never attaches.
         let keys: Vec<Box<[u8]>> = self.large.iter().cloned().collect();
         let mut batch: Vec<CloneRecord> = Vec::new();
+        let mut inert: Vec<Box<[u8]>> = Vec::new();
         let guard = AttachGuard {
             run: run.id(),
             armed: true,
@@ -3082,11 +3040,21 @@ impl Db {
             if !Self::is_large_collection(ty, enc) {
                 continue;
             }
-            if entry.allocation_bytes() <= 64 * 1024 {
-                continue;
-            }
             // SAFETY: a non-string entry's value is its live table.
             let ht = entry.value_ptr().as_ptr() as *mut encodings::hashtable::Hashtable;
+            if entry.allocation_bytes() <= 64 * 1024 {
+                // §2.2 prune: an inert table (≤ 32 KiB) is collected for
+                // removal after the loop. A marked table is kept (the M1 belt
+                // walks the index); a table in (32, 64] KiB is neither inert
+                // nor attachable.
+                if entry.allocation_bytes() <= 32 * 1024
+                    // SAFETY: `ht` is a live table.
+                    && !unsafe { view::hashtable_is_marked(ht) }
+                {
+                    inert.push(key);
+                }
+                continue;
+            }
             // Already attached (e.g. a marked table MOVEd in and indexed here):
             // skip it; the destination is not this attach.
             // SAFETY: `ht` is a live table.
@@ -3113,6 +3081,13 @@ impl Db {
                 expire: entry.expire(),
                 inbox,
             });
+        }
+        for key in inert {
+            if self.large.remove(&key) {
+                self.large_index_charged = self
+                    .large_index_charged
+                    .saturating_sub(Self::large_key_charge(&key));
+            }
         }
         (batch, guard)
     }
