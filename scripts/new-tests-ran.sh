@@ -454,6 +454,15 @@ tests=(
   rdb_set_builder_intset_result_releases_its_duplicate_set
   rdb_set_builder_listpack_result_releases_its_duplicate_set
   rdb_set_builder_table_result_releases_its_duplicate_set
+  # ADR-0010 (c) step 4d: G7, G8, G5 and the §2.2 prune.
+  g7_field_expiry_active_after_attach
+  g7_field_expiry_lazy_after_attach
+  g7_intset_conversion_after_attach
+  g8_default_build_kill_matrix
+  g5_value_table_expansion_storm_under_clone
+  g5_forced_expansion_and_max_chain_match_c_under_avoid
+  prune_removes_inert_unmarked_entry_at_save_start
+  prune_keeps_marked_entry
 )
 rc=0
 : > "$out"
