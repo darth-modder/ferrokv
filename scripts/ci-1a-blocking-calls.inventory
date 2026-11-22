@@ -166,6 +166,7 @@ not-executor	1	crates/keyspace/src/lib.rs	record_raw	self.release.recv().unwrap(
 not-executor	1	crates/keyspace/src/lib.rs	run_exactly_once	let mut got = records.lock().unwrap().clone();	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/keyspace/src/lib.rs	run_exactly_once	reader.join().unwrap();	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/keyspace/src/lib.rs	run_exactly_once	std::thread::yield_now();	test-harness thread (1a: no pumps anywhere)
+not-executor	1	crates/keyspace/src/lib.rs	snapshot_hard_expand_kills_count_once_per_event	let _ = reader.join();	fixture join of the thread-build reader after stop (test thread, not an executor wait)
 not-executor	1	crates/keyspace/src/lib.rs	snapshot_hard_expand_kills_counts_the_abort	let _ = reader.join();	test-harness thread: bounded join of the snapshot reader after the kill
 not-executor	1	crates/keyspace/src/lib.rs	stop_never_loses_the_reader_wakeup	let _ = tx.send(reader.join());	test-harness thread (1a: no pumps anywhere)
 not-executor	2	crates/keyspace/src/lib.rs	stop_never_loses_the_reader_wakeup	std::thread::yield_now();	test-harness thread (1a: no pumps anywhere)
@@ -708,8 +709,12 @@ not-executor	1	crates/server/src/snapshot.rs	shutdown_aborts_clones_before_bio_s
 not-executor	2	crates/server/src/snapshot.rs	shutdown_in_writer_only_phase_does_not_publish	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	shutdown_with_real_writer_aborts_clone	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/server/src/snapshot.rs	shutdown_with_real_writer_aborts_clone	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
+not-executor	1	crates/server/src/snapshot.rs	snapshot_clone_done_us_precedes_the_whole_run	std::thread::sleep(Duration::from_millis(5));	H1 test waits for the held run to outlive clone-done (test thread, no clone to pump)
+not-executor	1	crates/server/src/snapshot.rs	snapshot_clone_done_us_precedes_the_whole_run	std::thread::yield_now();	H1 test bounded spin waiting for the writer park (test thread; ticks still pump)
 after-open()==0	1	crates/server/src/snapshot.rs	snapshot_tick_inner	if thread.join().is_err() {	post-run traversal join (brief)
 not-executor	1	crates/server/src/snapshot.rs	success_with_an_open_clone_trips_the_end_assert	std::thread::yield_now();	test-harness: bounded wait for the Db 0 writer to finish (cfg(test))
+not-executor	1	crates/server/src/snapshot.rs	thread_bgsave_start_attach_and_clone_done_observability	std::thread::sleep(Duration::from_millis(5));	thread-build H1 test waits for the held run to outlive clone-done (test thread)
+not-executor	1	crates/server/src/snapshot.rs	thread_bgsave_start_attach_and_clone_done_observability	std::thread::yield_now();	thread-build H1 test bounded spin waiting for the writer park (test thread)
 not-executor	1	crates/server/src/snapshot.rs	thread_clone_bgsave_attaches_and_completes	std::thread::yield_now();	3-iv fix1: bounded test-harness yield while INFO/control bytes converge (not a pump site)
 not-executor	2	crates/server/src/snapshot.rs	thread_flushall_after_final_abort_check_is_not_published	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
 not-executor	2	crates/server/src/snapshot.rs	thread_flushall_after_writer_finished_is_not_a_kill	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)

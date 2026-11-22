@@ -892,7 +892,7 @@ impl Server {
             // ADR-0010 (c) 4b: freeze the run's wall time and traversal time
             // for INFO after the run has left the active slot.
             self.snapshot_last_run_elapsed_us = run.started.elapsed().as_micros() as u64;
-            self.snapshot_last_traversal_us = (run.traversal_ns / 1_000) as u64;
+            self.snapshot_last_traversal_us = run.traversal_ns / 1_000;
             #[cfg(test)]
             if let Some(counters) = run.run_counters() {
                 self.snapshot_last_run_counters = Some(counters);
@@ -1304,9 +1304,7 @@ impl Server {
     pub(super) fn snapshot_traversal_us(&self) -> u64 {
         self.snapshot
             .as_ref()
-            .map_or(self.snapshot_last_traversal_us, |r| {
-                (r.traversal_ns / 1_000) as u64
-            })
+            .map_or(self.snapshot_last_traversal_us, |r| r.traversal_ns / 1_000)
     }
 }
 

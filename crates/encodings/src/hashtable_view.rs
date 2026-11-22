@@ -1461,10 +1461,11 @@ impl Registry {
         for count in [
             self.open_by_owner.get_mut(&owner),
             self.open_by_run.get_mut(&run),
-        ] {
-            if let Some(count) = count {
-                *count = count.saturating_sub(1);
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *count = count.saturating_sub(1);
         }
         if let Some(count) = self.open_by_owner_run.get_mut(&(owner, run)) {
             *count = count.saturating_sub(1);
