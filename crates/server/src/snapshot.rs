@@ -3973,6 +3973,139 @@ mod clone_server_tests {
         }
     }
 
+    /// MED-1: a real **SINTERSTORE** command through the server harness, with an
+    /// integer-only result stored over an ATTACHED big set `dst` during a save.
+    /// This is the command-dispatch counterpart of the keyspace
+    /// `g7_sinterstore_over_attached_destination` row: it runs the production
+    /// default `lazyfree-lazy-server-del` (`yes`, so the destination delete is
+    /// async) and the real `sinter_generic` STORE tail. The clone pump is held
+    /// so the marked destination is still open when the command replaces it;
+    /// releasing the pump makes the clone copy the adopted pre-image. The dump
+    /// loads back to the pre-image, the pin drains and the run counters drain.
+    #[test]
+    fn g7_sinterstore_command_over_attached_destination() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("g7-sinterstore-cmd-dest");
+        {
+            let db = server.store.db(0).expect("db0");
+            let mut a = db.set_create_intset(b"a");
+            assert!(a.add_int(2));
+            assert!(a.add_int(3));
+            drop(a);
+            let mut b = db.set_create_intset(b"b");
+            assert!(b.add_int(3));
+            assert!(b.add_int(5));
+            drop(b);
+            large_set(db, b"dst", 1200, 512);
+        }
+        let pre = server.dataset_digest().expect("pre-image digest");
+        start_attached(&mut server, &dir);
+        hold_tail_pump(&mut server, true);
+        assert!(
+            keyspace::open_count() > 0,
+            "the big destination is attached and the clone is open"
+        );
+        let mut c = client();
+        assert_eq!(
+            run(&mut server, &mut c, &[b"SINTERSTORE", b"dst", b"a", b"b"]),
+            b":1\r\n".to_vec(),
+            "the integer intersection stores one member"
+        );
+        {
+            let db = server.store.db(0).expect("db0");
+            assert_eq!(
+                db.encoding(b"dst"),
+                Some(keyspace::Encoding::Intset),
+                "the fresh integer-only result stays an intset"
+            );
+        }
+        hold_tail_pump(&mut server, false);
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        assert_eq!(clone_counters(&mut server), (0, 0, 0));
+        assert_run_charges_drained(&server, "SINTERSTORE over an attached destination");
+        let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
+        let mut loaded = Server::new();
+        loaded.now_ms = server.now_ms;
+        loaded
+            .load_rdb(
+                &bytes[..],
+                LoadOptions {
+                    flush: true,
+                    allow_dup: false,
+                    kill_cause: "SINTERSTORE pre-image LOAD",
+                },
+            )
+            .expect("load the dump");
+        assert_eq!(
+            loaded.dataset_digest().expect("loaded digest"),
+            pre,
+            "the reloaded dump is the pre-image (the attached destination's old set)"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// MED-1: a real **SPOP `s` 1100** (CASE 3) through the server harness on an
+    /// ATTACHED big set during a save. With 1200 members, `remaining=100` and
+    /// `100 * 5 <= 1100`, so `set_pop_rebuild` installs a fresh set of the
+    /// survivors while the old marked table is handed to the clone. The command
+    /// runs with the production default `lazyfree-lazy-server-del`. The dump
+    /// loads back to the pre-image, the pin drains and the run counters drain.
+    #[test]
+    fn g7_spop_count_command_case3_over_attached_set() {
+        const MEMBERS: usize = 1200;
+        const COUNT: usize = 1100;
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("g7-spop-count-cmd");
+        large_set(server.store.db(0).expect("db0"), b"s", MEMBERS, 512);
+        let pre = server.dataset_digest().expect("pre-image digest");
+        start_attached(&mut server, &dir);
+        hold_tail_pump(&mut server, true);
+        assert!(
+            keyspace::open_count() > 0,
+            "the big set is attached and the clone is open"
+        );
+        let mut c = client();
+        let reply = run(&mut server, &mut c, &[b"SPOP", b"s", b"1100"]);
+        let header = format!("*{COUNT}\r\n");
+        assert!(
+            reply.starts_with(header.as_bytes()),
+            "SPOP count replies {COUNT} members, got {}",
+            String::from_utf8_lossy(&reply[..reply.len().min(16)])
+        );
+        {
+            let db = server.store.db(0).expect("db0");
+            let left = db.set_write(b"s").expect("set").expect("live").len();
+            assert_eq!(left, MEMBERS - COUNT, "CASE 3 keeps the survivors");
+        }
+        hold_tail_pump(&mut server, false);
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        assert_eq!(clone_counters(&mut server), (0, 0, 0));
+        assert_run_charges_drained(&server, "SPOP count CASE 3 over an attached set");
+        let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
+        let mut loaded = Server::new();
+        loaded.now_ms = server.now_ms;
+        loaded
+            .load_rdb(
+                &bytes[..],
+                LoadOptions {
+                    flush: true,
+                    allow_dup: false,
+                    kill_cause: "SPOP CASE 3 pre-image LOAD",
+                },
+            )
+            .expect("load the dump");
+        assert_eq!(
+            loaded.dataset_digest().expect("loaded digest"),
+            pre,
+            "the reloaded dump is the pre-image (all 1200 members)"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// G8: the default-build kill matrix. The same phases and commands as the
     /// thread-build `thread_g8_kill_matrix`, plus the writer-only and
     /// writer-finished phases that FU-FLUSHALL-WRITER-PHASE pinned separately.
@@ -3992,8 +4125,13 @@ mod clone_server_tests {
     ///
     /// Guards: `!writer_finished` (FLUSHALL writer-only), the FLUSHALL-only
     /// `kill_writer_only` flag, and `affected || open_count() != 0` for
-    /// FLUSHDB/SWAPDB. RED: invert one cell's expected branch (e.g. make the
-    /// writer-only branch gate on `affected` again); that cell fails.
+    /// FLUSHDB/SWAPDB. Every cell runs from BOTH starting statuses
+    /// (`rdb_last_bgsave_ok` true and false): a kill must leave the status
+    /// exactly as it found it, so a guard that sets it to err only shows up in
+    /// the true run. RED: a kill that sets `rdb_last_bgsave_ok = false` fails
+    /// every kill cell that started ok (Opus P4); inverting one cell's expected
+    /// branch (e.g. making the writer-only branch gate on `affected` again)
+    /// fails that cell.
     #[test]
     fn g8_default_build_kill_matrix() {
         let _serial = serial();
@@ -4013,329 +4151,341 @@ mod clone_server_tests {
                     "writer-finished" => false,
                     _ => unreachable!(),
                 };
-                let mut server = Server::new();
-                let dir = fresh_dir(&format!("g8-{phase}-{command}"));
-                server.snapshot_dir = dir.clone();
-                // A ~10 MiB attached hash keeps a clone (and so the writer)
-                // alive through the pre-command phases. The writer-only and
-                // writer-finished phases use small keys only, so the writer can
-                // drain and exit.
-                if matches!(phase, "traversal" | "scan-done" | "tail") {
-                    large_hash(server.store.db(0).expect("db0"), b"h", 20000, 512, None);
-                }
-                for i in 0..64 {
-                    server.store.db(0).expect("db0").set(
-                        format!("k{i}").as_bytes(),
-                        &[b'v'; 200],
-                        None,
-                    );
-                }
-                // L4: the kill rows start from `lastbgsave_status=err`, so the
-                // "unchanged" assertion is non-trivial (a kill must not flip it
-                // to ok); the non-kill rows start ok and commit a new save.
-                server.rdb_last_bgsave_ok = !expects_kill;
-                server.rdb_last_save_time = 12345;
-                server.rdb_changes_since_last_save = 7;
-                let path = dir.join("dump.rdb");
-                let previous = b"previous-dump".to_vec();
-                std::fs::write(&path, &previous).expect("previous dump");
-                if matches!(phase, "writer-only" | "writer-finished") {
-                    HOLD_NEXT_BGSAVE_CHUNKS.store(true, std::sync::atomic::Ordering::Release);
-                }
-                start_attached(&mut server, &dir);
-                let end = Instant::now() + Duration::from_secs(120);
-                match phase {
-                    "traversal" => {
-                        assert!(
-                            server.store.db(0).expect("db0").snapshot_present(),
-                            "{phase}/{command}: the traversal is unfinished"
-                        );
-                        assert!(
-                            keyspace::open_count() > 0,
-                            "{phase}/{command}: the attached clone is open"
+                for start_ok in [true, false] {
+                    let mut server = Server::new();
+                    let dir = fresh_dir(&format!("g8-{phase}-{command}-{start_ok}"));
+                    server.snapshot_dir = dir.clone();
+                    // A ~10 MiB attached hash keeps a clone (and so the writer)
+                    // alive through the pre-command phases. The writer-only and
+                    // writer-finished phases use small keys only, so the writer can
+                    // drain and exit.
+                    if matches!(phase, "traversal" | "scan-done" | "tail") {
+                        large_hash(server.store.db(0).expect("db0"), b"h", 20000, 512, None);
+                    }
+                    for i in 0..64 {
+                        server.store.db(0).expect("db0").set(
+                            format!("k{i}").as_bytes(),
+                            &[b'v'; 200],
+                            None,
                         );
                     }
-                    "scan-done" => {
-                        // Drive only the Db's own scan: the server's tick would
-                        // also call `finish(true)` and set `traversal_done`.
-                        while !server.store.db(0).expect("db0").snapshot_scan_finished() {
+                    // L4/LOW-1: both start statuses run for every cell. A kill must
+                    // leave `lastbgsave_status` exactly as it found it (true or
+                    // false), so "unchanged" is non-trivial in both directions; the
+                    // non-kill rows commit a new save and therefore end ok.
+                    server.rdb_last_bgsave_ok = start_ok;
+                    server.rdb_last_save_time = 12345;
+                    server.rdb_changes_since_last_save = 7;
+                    let path = dir.join("dump.rdb");
+                    let previous = b"previous-dump".to_vec();
+                    std::fs::write(&path, &previous).expect("previous dump");
+                    if matches!(phase, "writer-only" | "writer-finished") {
+                        HOLD_NEXT_BGSAVE_CHUNKS.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    start_attached(&mut server, &dir);
+                    let end = Instant::now() + Duration::from_secs(120);
+                    match phase {
+                        "traversal" => {
                             assert!(
-                                Instant::now() < end,
-                                "{phase}/{command}: the scan never finished"
+                                server.store.db(0).expect("db0").snapshot_present(),
+                                "{phase}/{command}: the traversal is unfinished"
                             );
-                            let _ = server.store.db(0).expect("db0").snapshot_step();
-                            std::thread::yield_now();
-                        }
-                        assert!(
-                            server.store.db(0).expect("db0").snapshot_present(),
-                            "{phase}/{command}: the Db snapshot is not ended"
-                        );
-                        assert!(
-                            !server.snapshot.as_ref().expect("run").traversal_done,
-                            "{phase}/{command}: no tick ended the traversal"
-                        );
-                        assert!(
-                            keyspace::open_count() > 0,
-                            "{phase}/{command}: the attached clone is open"
-                        );
-                    }
-                    "tail" => {
-                        hold_tail_pump(&mut server, true);
-                        tick_until_tail(&mut server);
-                        assert!(
-                            keyspace::open_count() > 0,
-                            "{phase}/{command}: the clone tail has an open clone"
-                        );
-                        queue_tail_clone_bytes(&mut server);
-                    }
-                    "writer-only" | "writer-finished" => {
-                        while !server.snapshot.as_ref().expect("run").traversal_done {
                             assert!(
-                                Instant::now() < end,
-                                "{phase}/{command}: the traversal never finished"
+                                keyspace::open_count() > 0,
+                                "{phase}/{command}: the attached clone is open"
                             );
-                            server.snapshot_tick(false);
-                            std::thread::yield_now();
                         }
-                        assert!(
-                            !server.store.db(0).expect("db0").snapshot_present(),
-                            "{phase}/{command}: every Db snapshot is ended"
-                        );
-                        assert_eq!(
-                            keyspace::open_count(),
-                            0,
-                            "{phase}/{command}: no clone is open"
-                        );
-                        if phase == "writer-finished" {
-                            let handle = server
-                                .snapshot
-                                .as_ref()
-                                .expect("run")
-                                .handle
-                                .as_ref()
-                                .expect("writer handle");
-                            handle.test_hold_writer(false);
-                            while !handle.is_finished() {
+                        "scan-done" => {
+                            // Drive only the Db's own scan: the server's tick would
+                            // also call `finish(true)` and set `traversal_done`.
+                            while !server.store.db(0).expect("db0").snapshot_scan_finished() {
                                 assert!(
                                     Instant::now() < end,
-                                    "{phase}/{command}: the writer never finished"
+                                    "{phase}/{command}: the scan never finished"
                                 );
+                                let _ = server.store.db(0).expect("db0").snapshot_step();
                                 std::thread::yield_now();
                             }
-                        } else {
                             assert!(
-                                !server
+                                server.store.db(0).expect("db0").snapshot_present(),
+                                "{phase}/{command}: the Db snapshot is not ended"
+                            );
+                            assert!(
+                                !server.snapshot.as_ref().expect("run").traversal_done,
+                                "{phase}/{command}: no tick ended the traversal"
+                            );
+                            assert!(
+                                keyspace::open_count() > 0,
+                                "{phase}/{command}: the attached clone is open"
+                            );
+                        }
+                        "tail" => {
+                            hold_tail_pump(&mut server, true);
+                            tick_until_tail(&mut server);
+                            assert!(
+                                keyspace::open_count() > 0,
+                                "{phase}/{command}: the clone tail has an open clone"
+                            );
+                            queue_tail_clone_bytes(&mut server);
+                        }
+                        "writer-only" | "writer-finished" => {
+                            while !server.snapshot.as_ref().expect("run").traversal_done {
+                                assert!(
+                                    Instant::now() < end,
+                                    "{phase}/{command}: the traversal never finished"
+                                );
+                                server.snapshot_tick(false);
+                                std::thread::yield_now();
+                            }
+                            assert!(
+                                !server.store.db(0).expect("db0").snapshot_present(),
+                                "{phase}/{command}: every Db snapshot is ended"
+                            );
+                            assert_eq!(
+                                keyspace::open_count(),
+                                0,
+                                "{phase}/{command}: no clone is open"
+                            );
+                            if phase == "writer-finished" {
+                                let handle = server
                                     .snapshot
                                     .as_ref()
                                     .expect("run")
                                     .handle
                                     .as_ref()
-                                    .expect("writer handle")
-                                    .is_finished(),
-                                "{phase}/{command}: the writer is still live"
-                            );
+                                    .expect("writer handle");
+                                handle.test_hold_writer(false);
+                                while !handle.is_finished() {
+                                    assert!(
+                                        Instant::now() < end,
+                                        "{phase}/{command}: the writer never finished"
+                                    );
+                                    std::thread::yield_now();
+                                }
+                            } else {
+                                assert!(
+                                    !server
+                                        .snapshot
+                                        .as_ref()
+                                        .expect("run")
+                                        .handle
+                                        .as_ref()
+                                        .expect("writer handle")
+                                        .is_finished(),
+                                    "{phase}/{command}: the writer is still live"
+                                );
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    let reply = match command {
+                        "FLUSHALL" => server.flush(0, "flushall", &args(&[b"FLUSHALL", b"ASYNC"])),
+                        "FLUSHDB-SYNC" => server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"SYNC"])),
+                        "FLUSHDB-ASYNC" => {
+                            server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"ASYNC"]))
+                        }
+                        "SWAPDB" => {
+                            let mut c = client();
+                            run(&mut server, &mut c, &[b"SWAPDB", b"0", b"1"])
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(reply, b"+OK\r\n".to_vec(), "{phase}/{command}: reply");
+                    if phase == "tail" {
+                        hold_tail_pump(&mut server, false);
+                    }
+                    let killed = server.snapshot.as_ref().expect("run").killed;
+                    assert_eq!(
+                        killed, expects_kill,
+                        "{phase}/{command}: kill classification"
+                    );
+                    if expects_kill {
+                        assert_eq!(
+                            keyspace::open_count(),
+                            0,
+                            "{phase}/{command}: the kill aborted every clone before any join"
+                        );
+                        let dirty_after_command = server.rdb_changes_since_last_save;
+                        // Release a parked writer so the killed run can end.
+                        if let Some(handle) = &server.snapshot.as_ref().expect("run").handle {
+                            handle.test_hold_writer(false);
+                        }
+                        tick_to_end(&mut server);
+                        assert_eq!(
+                            server.rdb_last_bgsave_ok, start_ok,
+                            "{phase}/{command}: the kill keeps lastbgsave_status unchanged (started {start_ok})"
+                        );
+                        assert_eq!(
+                            server.rdb_last_save_time, 12345,
+                            "{phase}/{command}: lastsave unchanged"
+                        );
+                        assert_eq!(
+                            server.rdb_changes_since_last_save, dirty_after_command,
+                            "{phase}/{command}: the kill does not touch the dirty count"
+                        );
+                        assert!(
+                            server.rdb_last_bgsave_error.is_none(),
+                            "{phase}/{command}: no error stored"
+                        );
+                        assert_eq!(
+                            std::fs::read(&path).expect("dump"),
+                            previous,
+                            "{phase}/{command}: the killed writer never publishes its dump"
+                        );
+                        assert_eq!(clone_counters(&mut server), (0, 0, 0));
+                        assert_run_charges_drained(&server, &format!("{phase}/{command}"));
+                        server.start_bgsave().expect("the next BGSAVE starts");
+                        tick_to_end(&mut server);
+                        assert!(
+                            server.rdb_last_bgsave_ok,
+                            "{phase}/{command}: the next BGSAVE succeeds"
+                        );
+                    } else {
+                        let dirty_after_command = server.rdb_changes_since_last_save;
+                        if let Some(handle) = &server.snapshot.as_ref().expect("run").handle {
+                            handle.test_hold_writer(false);
+                        }
+                        tick_to_end(&mut server);
+                        assert!(
+                            server.rdb_last_bgsave_ok,
+                            "{phase}/{command}: the buffered save commits"
+                        );
+                        assert!(
+                            server.rdb_last_save_time > 12345,
+                            "{phase}/{command}: lastsave advances"
+                        );
+                        assert_eq!(
+                            server.rdb_changes_since_last_save,
+                            dirty_after_command.saturating_sub(7),
+                            "{phase}/{command}: dirty is updated as on main"
+                        );
+                        assert!(
+                            std::fs::read(&path).expect("dump") != previous,
+                            "{phase}/{command}: the save publishes a dump"
+                        );
+                        if matches!(phase, "traversal" | "scan-done" | "tail") {
+                            assert_run_charges_drained(&server, &format!("{phase}/{command}"));
                         }
                     }
-                    _ => unreachable!(),
+                    std::fs::remove_dir_all(&dir).ok();
                 }
-                let reply = match command {
-                    "FLUSHALL" => server.flush(0, "flushall", &args(&[b"FLUSHALL", b"ASYNC"])),
-                    "FLUSHDB-SYNC" => server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"SYNC"])),
-                    "FLUSHDB-ASYNC" => server.flush(0, "flushdb", &args(&[b"FLUSHDB", b"ASYNC"])),
-                    "SWAPDB" => {
-                        let mut c = client();
-                        run(&mut server, &mut c, &[b"SWAPDB", b"0", b"1"])
-                    }
-                    _ => unreachable!(),
-                };
-                assert_eq!(reply, b"+OK\r\n".to_vec(), "{phase}/{command}: reply");
-                if phase == "tail" {
-                    hold_tail_pump(&mut server, false);
-                }
-                let killed = server.snapshot.as_ref().expect("run").killed;
-                assert_eq!(
-                    killed, expects_kill,
-                    "{phase}/{command}: kill classification"
-                );
-                if expects_kill {
-                    assert_eq!(
-                        keyspace::open_count(),
-                        0,
-                        "{phase}/{command}: the kill aborted every clone before any join"
-                    );
-                    let dirty_after_command = server.rdb_changes_since_last_save;
-                    // Release a parked writer so the killed run can end.
-                    if let Some(handle) = &server.snapshot.as_ref().expect("run").handle {
-                        handle.test_hold_writer(false);
-                    }
-                    tick_to_end(&mut server);
-                    assert!(
-                        !server.rdb_last_bgsave_ok,
-                        "{phase}/{command}: the kill leaves lastbgsave_status=err"
-                    );
-                    assert_eq!(
-                        server.rdb_last_save_time, 12345,
-                        "{phase}/{command}: lastsave unchanged"
-                    );
-                    assert_eq!(
-                        server.rdb_changes_since_last_save, dirty_after_command,
-                        "{phase}/{command}: the kill does not touch the dirty count"
-                    );
-                    assert!(
-                        server.rdb_last_bgsave_error.is_none(),
-                        "{phase}/{command}: no error stored"
-                    );
-                    assert_eq!(
-                        std::fs::read(&path).expect("dump"),
-                        previous,
-                        "{phase}/{command}: the killed writer never publishes its dump"
-                    );
-                    assert_eq!(clone_counters(&mut server), (0, 0, 0));
-                    assert_run_charges_drained(&server, &format!("{phase}/{command}"));
-                    server.start_bgsave().expect("the next BGSAVE starts");
-                    tick_to_end(&mut server);
-                    assert!(
-                        server.rdb_last_bgsave_ok,
-                        "{phase}/{command}: the next BGSAVE succeeds"
-                    );
-                } else {
-                    let dirty_after_command = server.rdb_changes_since_last_save;
-                    if let Some(handle) = &server.snapshot.as_ref().expect("run").handle {
-                        handle.test_hold_writer(false);
-                    }
-                    tick_to_end(&mut server);
-                    assert!(
-                        server.rdb_last_bgsave_ok,
-                        "{phase}/{command}: the buffered save commits"
-                    );
-                    assert!(
-                        server.rdb_last_save_time > 12345,
-                        "{phase}/{command}: lastsave advances"
-                    );
-                    assert_eq!(
-                        server.rdb_changes_since_last_save,
-                        dirty_after_command.saturating_sub(7),
-                        "{phase}/{command}: dirty is updated as on main"
-                    );
-                    assert!(
-                        std::fs::read(&path).expect("dump") != previous,
-                        "{phase}/{command}: the save publishes a dump"
-                    );
-                    if matches!(phase, "traversal" | "scan-done" | "tail") {
-                        assert_run_charges_drained(&server, &format!("{phase}/{command}"));
-                    }
-                }
-                std::fs::remove_dir_all(&dir).ok();
             }
         }
     }
 
-    /// L4: the writer-only phase **after a clone has already sealed**. A clone
-    /// is attached and completes its copy (`open_count()==0`) while the writer
-    /// is held; only the writer remains live. FLUSHALL must still kill it
-    /// (Valkey always `killRDBChild`s a live child), and the status starts at
-    /// `err` so "unchanged" proves the kill does not flip it to ok.
+    /// L4/LOW-1/LOW-2: the writer-only phase **after a clone has already
+    /// sealed**. A clone is attached and completes its copy (`open_count()==0`)
+    /// while the writer is held; only the writer remains live. FLUSHALL must
+    /// still kill it (Valkey always `killRDBChild`s a live child), and the row
+    /// runs from BOTH starting statuses so "unchanged" proves the kill neither
+    /// flips ok to err nor err to ok.
     #[test]
     fn g8_writer_only_after_sealed_clone_is_a_kill() {
         let _serial = serial();
-        let mut server = Server::new();
-        let dir = fresh_dir("g8-writer-only-sealed");
-        server.snapshot_dir = dir.clone();
-        // A ~600 KiB attached hash: the clone seals before the traversal ends
-        // (the writer is held before its first chunk).
-        big_hash(&mut server, 0, b"h");
-        server.rdb_last_bgsave_ok = false;
-        server.rdb_last_save_time = 12345;
-        server.rdb_changes_since_last_save = 7;
-        let path = dir.join("dump.rdb");
-        let previous = b"previous-dump".to_vec();
-        std::fs::write(&path, &previous).expect("previous dump");
-        HOLD_NEXT_BGSAVE_CHUNKS.store(true, std::sync::atomic::Ordering::Release);
-        start_attached(&mut server, &dir);
-        let end = Instant::now() + Duration::from_secs(120);
-        loop {
+        for start_ok in [true, false] {
+            let mut server = Server::new();
+            let dir = fresh_dir(&format!("g8-writer-only-sealed-{start_ok}"));
+            server.snapshot_dir = dir.clone();
+            // A ~600 KiB attached hash: the clone seals before the traversal ends
+            // (the writer is held before its first chunk).
+            big_hash(&mut server, 0, b"h");
+            server.rdb_last_bgsave_ok = start_ok;
+            server.rdb_last_save_time = 12345;
+            server.rdb_changes_since_last_save = 7;
+            let path = dir.join("dump.rdb");
+            let previous = b"previous-dump".to_vec();
+            std::fs::write(&path, &previous).expect("previous dump");
+            HOLD_NEXT_BGSAVE_CHUNKS.store(true, std::sync::atomic::Ordering::Release);
+            start_attached(&mut server, &dir);
             assert!(
-                Instant::now() < end,
-                "the traversal never finished / the clone never sealed"
+                keyspace::open_count() > 0,
+                "LOW-2: the save attached a clone at start"
             );
-            let done = server.snapshot.as_ref().expect("run").traversal_done;
-            let sealed = keyspace::open_count() == 0;
-            if done && sealed {
-                break;
+            let end = Instant::now() + Duration::from_secs(120);
+            loop {
+                assert!(
+                    Instant::now() < end,
+                    "the traversal never finished / the clone never sealed"
+                );
+                let done = server.snapshot.as_ref().expect("run").traversal_done;
+                let sealed = keyspace::open_count() == 0;
+                if done && sealed {
+                    break;
+                }
+                server.snapshot_tick(false);
+                std::thread::yield_now();
             }
-            server.snapshot_tick(false);
-            std::thread::yield_now();
+            let handle = server
+                .snapshot
+                .as_ref()
+                .expect("run")
+                .handle
+                .as_ref()
+                .expect("writer handle");
+            assert!(
+                !handle.is_finished(),
+                "precondition: the writer is still living after the clone sealed"
+            );
+            assert!(
+                !server.store.db(0).expect("db0").snapshot_present(),
+                "precondition: the traversal is over"
+            );
+            let reply = server.flush(0, "flushall", &args(&[b"FLUSHALL", b"SYNC"]));
+            assert_eq!(reply, b"+OK\r\n".to_vec());
+            assert!(
+                server.snapshot.as_ref().expect("run").killed,
+                "a writer-only FLUSHALL after a sealed clone is still a kill"
+            );
+            assert_eq!(
+                keyspace::open_count(),
+                0,
+                "the kill leaves no clone open (already sealed)"
+            );
+            let dirty_after_command = server.rdb_changes_since_last_save;
+            server
+                .snapshot
+                .as_ref()
+                .expect("run")
+                .handle
+                .as_ref()
+                .expect("writer handle")
+                .test_hold_writer(false);
+            tick_to_end(&mut server);
+            assert_eq!(
+                server.rdb_last_bgsave_ok, start_ok,
+                "the kill keeps lastbgsave_status unchanged (started {start_ok})"
+            );
+            assert_eq!(
+                server.rdb_last_save_time, 12345,
+                "the kill does not advance lastsave"
+            );
+            assert_eq!(
+                server.rdb_changes_since_last_save, dirty_after_command,
+                "the kill does not touch the dirty count"
+            );
+            assert!(
+                server.rdb_last_bgsave_error.is_none(),
+                "a kill is not an error"
+            );
+            assert_eq!(
+                std::fs::read(&path).expect("dump"),
+                previous,
+                "the killed writer never publishes its dump"
+            );
+            assert_eq!(clone_counters(&mut server), (0, 0, 0));
+            assert_run_charges_drained(&server, "writer-only after a sealed clone");
+            // The next BGSAVE succeeds and publishes a fresh dump.
+            server.store.db(0).expect("db0").set(b"after", b"v", None);
+            server.start_bgsave().expect("the next BGSAVE starts");
+            tick_to_end(&mut server);
+            assert!(server.rdb_last_bgsave_ok, "the next BGSAVE succeeds");
+            assert_ne!(
+                std::fs::read(&path).expect("dump"),
+                previous,
+                "the next BGSAVE publishes a new dump"
+            );
+            std::fs::remove_dir_all(&dir).ok();
         }
-        let handle = server
-            .snapshot
-            .as_ref()
-            .expect("run")
-            .handle
-            .as_ref()
-            .expect("writer handle");
-        assert!(
-            !handle.is_finished(),
-            "precondition: the writer is still living after the clone sealed"
-        );
-        assert!(
-            !server.store.db(0).expect("db0").snapshot_present(),
-            "precondition: the traversal is over"
-        );
-        let reply = server.flush(0, "flushall", &args(&[b"FLUSHALL", b"SYNC"]));
-        assert_eq!(reply, b"+OK\r\n".to_vec());
-        assert!(
-            server.snapshot.as_ref().expect("run").killed,
-            "a writer-only FLUSHALL after a sealed clone is still a kill"
-        );
-        assert_eq!(
-            keyspace::open_count(),
-            0,
-            "the kill leaves no clone open (already sealed)"
-        );
-        let dirty_after_command = server.rdb_changes_since_last_save;
-        server
-            .snapshot
-            .as_ref()
-            .expect("run")
-            .handle
-            .as_ref()
-            .expect("writer handle")
-            .test_hold_writer(false);
-        tick_to_end(&mut server);
-        assert!(
-            !server.rdb_last_bgsave_ok,
-            "the kill leaves lastbgsave_status=err"
-        );
-        assert_eq!(
-            server.rdb_last_save_time, 12345,
-            "the kill does not advance lastsave"
-        );
-        assert_eq!(
-            server.rdb_changes_since_last_save, dirty_after_command,
-            "the kill does not touch the dirty count"
-        );
-        assert!(
-            server.rdb_last_bgsave_error.is_none(),
-            "a kill is not an error"
-        );
-        assert_eq!(
-            std::fs::read(&path).expect("dump"),
-            previous,
-            "the killed writer never publishes its dump"
-        );
-        assert_eq!(clone_counters(&mut server), (0, 0, 0));
-        assert_run_charges_drained(&server, "writer-only after a sealed clone");
-        // The next BGSAVE succeeds and publishes a fresh dump.
-        server.store.db(0).expect("db0").set(b"after", b"v", None);
-        server.start_bgsave().expect("the next BGSAVE starts");
-        tick_to_end(&mut server);
-        assert!(server.rdb_last_bgsave_ok, "the next BGSAVE succeeds");
-        assert_ne!(
-            std::fs::read(&path).expect("dump"),
-            previous,
-            "the next BGSAVE publishes a new dump"
-        );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The kill is logged at notice level with its cause and Db. Guard: the

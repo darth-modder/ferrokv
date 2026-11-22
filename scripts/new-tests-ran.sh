@@ -461,6 +461,8 @@ tests=(
   g7_sinterstore_over_attached_destination
   g7_sunionstore_over_attached_destination
   g7_spop_count_case3_over_attached_set
+  g7_sinterstore_command_over_attached_destination
+  g7_spop_count_command_case3_over_attached_set
   g8_default_build_kill_matrix
   g8_writer_only_after_sealed_clone_is_a_kill
   g5_value_table_expansion_storm_under_clone
