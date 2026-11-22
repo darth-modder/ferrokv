@@ -301,10 +301,13 @@ fn g7_field_expiry_lazy_after_attach() {
 /// `ObjWrite::convert` → `hashtable_release` → `adopt` release directly.
 ///
 /// Guard: `ObjWrite::convert` frees the old marked table through `release` →
-/// `adopt`, and the reclaim walk decrements the pin per entry. RED: make
-/// `hashtable_release` skip the marked-adopt block; the conversion hard-frees
-/// the live marked table and the dump/pin check fails (the SREMs before it
-/// still pass, so the failure is at the conversion).
+/// `adopt`, and the reclaim walk decrements the pin per entry. RED (fix1): at
+/// `ObjWrite::convert`, a marked old table calls `view::abort_all()` instead of
+/// being handed to its clone. This is a **reachability RED**, not a hard-free
+/// RED: a hard free of a live marked table in a test would be UB. The aborted
+/// clone makes `handle.wait()` fail with `clone aborted: aborted` after the
+/// SREMs and the conversion itself, never earlier; the three production-shaped
+/// rows below pass because they never convert an attached table in place.
 #[test]
 fn g7_intset_conversion_after_attach() {
     run_g7(
