@@ -316,14 +316,17 @@ step_28_nextest_snapshot_thread_debug() {
 step_29_miri_keyspace() {
   # Miri is ~1000x slower and can exceed the default budget on a shared/contended host;
   # allow an override without weakening the checks.
+  echo "MIRIFLAGS=$MIRIFLAGS"
   MIRIFLAGS="$MIRIFLAGS" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace
   # FU-RDB-LOAD-LEAK: the RDB hash/set builder finish tests also pin both
   # aliasing models with strict provenance. Miri's leak check is on by default
   # (no -Zmiri-ignore-leaks), so a builder that skips Drop is reported here.
   local filter
   for filter in rdb_hash_builder rdb_set_builder; do
+    echo "MIRIFLAGS=-Zmiri-disable-isolation -Zmiri-strict-provenance"
     MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance" \
       timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --lib -- "$filter"
+    echo "MIRIFLAGS=-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance"
     MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance" \
       timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --lib -- "$filter"
   done
@@ -345,6 +348,7 @@ step_30_miri_keyspace_snapshot_thread() {
     skip=""
     [ "$target" = "--lib" ] && skip="-- --skip miri_two_thread_rclone"
     # shellcheck disable=SC2086
+    echo "MIRIFLAGS=$MIRIFLAGS -Zmiri-strict-provenance"
     MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread $target $skip
     mark_substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "target-$sub"
   done
@@ -356,6 +360,7 @@ step_31_miri_keyspace_two_thread_64() {
   # Many seeds with a high preemption rate explore far more schedules than the default one.
   # The scheme-C clone writer tests have their own dedicated step below, so skip
   # them here (they are unmarshalled plan tests, not snapshot-thread reader races).
+  echo "MIRIFLAGS=-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5"
   MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" \
     timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread --skip miri_two_thread_clone --skip miri_two_thread_rclone
 }
@@ -364,8 +369,10 @@ step_32_miri_keyspace_clone_writer() {
   # Map §E: the scheme-C clone writer/pump/abort/pin races get their own
   # many-seeds runs in both models. The filter is an exact prefix group
   # (`miri_two_thread_clone_*`), separate from the snapshot-thread step above.
+  echo "MIRIFLAGS=-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5"
   MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" \
     timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --lib -- miri_two_thread_clone
+  echo "MIRIFLAGS=-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..16 -Zmiri-preemption-rate=0.5"
   MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..16 -Zmiri-preemption-rate=0.5" \
     timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --lib -- miri_two_thread_clone
 }
@@ -390,6 +397,7 @@ step_34_miri_encodings_shards() {
       echo "shard $shard: skip (done)"
       continue
     fi
+    echo "MIRIFLAGS=$MIRIFLAGS -Zmiri-strict-provenance"
     MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" bash scripts/miri-encodings-shard.sh "$shard"
     mark_substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "shard-$shard"
   done
@@ -488,6 +496,7 @@ step_37_miri_keyspace_rclone() {
         ;;
       *) echo "unknown rclone window: $window" >&2; return 1 ;;
     esac
+    echo "MIRIFLAGS=$flags $seeds"
     MIRIFLAGS="$flags $seeds" \
       timeout "$rclone_timeout" cargo +nightly miri test $release -p keyspace --features snapshot-thread --lib -- $filter
     mark_substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "seeds-$window"
