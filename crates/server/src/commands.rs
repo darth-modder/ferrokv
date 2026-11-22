@@ -6932,6 +6932,37 @@ mod lua_1a_tests {
         );
     }
 
+    /// ADR-0010 (c) 4b: a blocked command still samples
+    /// `eventloop_duration_cmd_sum` once at its first call, exactly as Valkey
+    /// samples `EL_DURATION_TYPE_CMD` before returning for a blocked client.
+    /// Guard-removed (the blocked branch's `record_command_duration`), the sum
+    /// stays at its pre-command value.
+    #[test]
+    fn blocked_command_contributes_to_eventloop_duration() {
+        let mut server = Server::new();
+        let mut client = test_client(1, true);
+        let before = server.eventloop_duration_cmd_sum_us;
+        let mut command = vec![b"BLPOP".to_vec()];
+        for i in 0..64 {
+            command.push(format!("k{i:03}").into_bytes());
+        }
+        command.push(b"0".to_vec());
+        let reply = server.process_command(&mut client, Command(command));
+        assert!(
+            reply.is_empty(),
+            "a blocked BLPOP sends no reply: {reply:?}"
+        );
+        assert!(
+            client.blocking.state.is_some(),
+            "BLPOP on empty keys blocks the client"
+        );
+        assert!(
+            server.eventloop_duration_cmd_sum_us > before,
+            "a blocked command adds its first-call duration: before={before} after={}",
+            server.eventloop_duration_cmd_sum_us
+        );
+    }
+
     // caller_local is read at the top of process_command: the DEBUG protection
     // follows the client of the current command, not the previous one.
     #[test]

@@ -468,6 +468,7 @@ tests=(
   info_reports_new_snapshot_observability_fields
   eventloop_metrics_are_real_not_hardcoded
   command_execution_records_eventloop_duration
+  blocked_command_contributes_to_eventloop_duration
   bgsave_start_attach_and_iteration_observability
   snapshot_clone_done_us_precedes_the_whole_run
   thread_bgsave_start_attach_and_clone_done_observability
