@@ -502,6 +502,17 @@ not-executor	1	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	wait_rea
 not-executor	1	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	writer_streamed_lzf_plain_multidb_digest_matches_valkey	handle.wait().expect("the dump commits");	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	writer_streamed_lzf_plain_multidb_digest_matches_valkey	reader.join().unwrap();	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/keyspace/src/snapshot_thread/writer_view_tests.rs	writer_streamed_lzf_plain_multidb_digest_matches_valkey	std::thread::yield_now();	test-harness thread (1a: no pumps anywhere)
+not-executor	1	crates/keyspace/src/step4d_tests.rs	drive_to_finish	std::thread::yield_now();	test-harness thread (4d G7/G5/prune driver; cfg(test))
+not-executor	1	crates/keyspace/src/step4d_tests.rs	g5_value_table_expansion_storm_under_clone	handle.wait().expect("dump commits");	test-harness thread (4d G7/G5/prune driver; cfg(test))
+not-executor	1	crates/keyspace/src/step4d_tests.rs	g5_value_table_expansion_storm_under_clone	let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());	test-harness thread (4d G7/G5/prune driver; cfg(test))
+not-executor	1	crates/keyspace/src/step4d_tests.rs	prune_keeps_marked_entry	handle.wait().expect("dump commits");	test-harness thread (4d G7/G5/prune driver; cfg(test))
+not-executor	1	crates/keyspace/src/step4d_tests.rs	prune_keeps_marked_entry	let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());	test-harness thread (4d G7/G5/prune driver; cfg(test))
+not-executor	1	crates/keyspace/src/step4d_tests.rs	prune_removes_inert_unmarked_entry_at_save_start	handle.wait().expect("dump commits");	test-harness thread (4d G7/G5/prune driver; cfg(test))
+not-executor	1	crates/keyspace/src/step4d_tests.rs	prune_removes_inert_unmarked_entry_at_save_start	handle2.wait().expect("second dump commits");	test-harness thread (4d G7/G5/prune driver; cfg(test))
+not-executor	1	crates/keyspace/src/step4d_tests.rs	prune_removes_inert_unmarked_entry_at_save_start	let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());	test-harness thread (4d G7/G5/prune driver; cfg(test))
+not-executor	1	crates/keyspace/src/step4d_tests.rs	run_g7	handle.wait().expect("dump commits");	test-harness thread (4d G7/G5/prune driver; cfg(test))
+not-executor	1	crates/keyspace/src/step4d_tests.rs	run_g7	let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());	test-harness thread (4d G7/G5/prune driver; cfg(test))
+not-executor	2	crates/keyspace/src/step4d_tests.rs	wait_charges_zero	std::thread::yield_now();	test-harness thread (4d G7/G5/prune driver; cfg(test))
 not-executor	1	crates/keyspace/src/table.rs	collect	std::thread::yield_now();	bounded seqlock read spin, no run dependency
 not-executor	2	crates/keyspace/src/table.rs	scan	for e in entries.drain(..) {	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/keyspace/src/thread_clone_tests.rs	abort_without_reader_aborts_bound_run	let _ = handle.wait();	3-iii DR1 test harness join/wait/bounded spin (not a pump site)
@@ -685,6 +696,7 @@ not-executor	2	crates/server/src/snapshot.rs	flushall_after_final_abort_check_is
 not-executor	2	crates/server/src/snapshot.rs	flushall_after_writer_finished_is_not_a_kill	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	flushall_writer_only_after_writer_failure_is_an_error	std::thread::yield_now();	test-harness thread: bounded yield while the traversal/writer state changes
 not-executor	1	crates/server/src/snapshot.rs	flushall_writer_only_is_a_kill	std::thread::yield_now();	test-harness thread: bounded yield while the traversal/writer state changes
+not-executor	3	crates/server/src/snapshot.rs	g8_default_build_kill_matrix	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	held_writer_handle	HELD_WRITER_HANDLE.lock().unwrap_or_else(|e| e.into_inner())	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	3	crates/server/src/snapshot.rs	killed_writer_stops_before_draining_the_queue	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	multi_db_g12_layout_and_load	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes

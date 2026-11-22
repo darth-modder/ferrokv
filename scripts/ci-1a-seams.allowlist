@@ -25,7 +25,7 @@
 2	crates/encodings-oracle/tests/hashtable_oracle.rs	let mut tm = unsafe { rh::TableMut::__mint(t.r) };
 1	crates/encodings-oracle/tests/hashtable_oracle.rs	let mut tm = unsafe { rh::TableMut::__mint(t2.r) };
 1	crates/encodings-oracle/tests/hashtable_oracle.rs	let r = unsafe { rh::hashtable_add(self.r, new) };
-4	crates/encodings-oracle/tests/hashtable_oracle.rs	let r = unsafe { rh::hashtable_add(t.r, r_mk(&k)) };
+6	crates/encodings-oracle/tests/hashtable_oracle.rs	let r = unsafe { rh::hashtable_add(t.r, r_mk(&k)) };
 1	crates/encodings-oracle/tests/hashtable_oracle.rs	let r = unsafe { rh::hashtable_add(t.r, r_mk(k)) };
 2	crates/encodings-oracle/tests/hashtable_oracle.rs	let r = unsafe { rh::hashtable_add(t2.r, r_mk(&k)) };
 1	crates/encodings-oracle/tests/hashtable_oracle.rs	let r = unsafe { rh::hashtable_add_or_find(self.r, new, Some(&mut re)) };
@@ -151,6 +151,7 @@
 1	crates/keyspace/src/snapshot_stream.rs	#![allow(clippy::disallowed_methods)] // FUNNEL TEST: start-of-save attach driver (2a-ii M1).
 2	crates/keyspace/src/snapshot_stream.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
 2	crates/keyspace/src/snapshot_thread.rs	#[allow(clippy::disallowed_methods)] // FUNNEL: I14 executor wait pump (&mut Db witness).
+1	crates/keyspace/src/step4d_tests.rs	#![allow(clippy::disallowed_methods)] // FUNNEL TEST: direct start-of-save attach in G7/G5/prune.
 1	crates/keyspace/src/thread_clone_tests.rs	#![allow(clippy::disallowed_methods)] // FUNNEL TEST: the clippy-banned thread-build attach entry.
 1	crates/keyspace/tests/cross_store_move_refuses.rs	#![allow(clippy::disallowed_methods)]
 1	crates/keyspace/tests/swapped_in_foreign_db_refuses_pump.rs	#![allow(clippy::disallowed_methods)]
