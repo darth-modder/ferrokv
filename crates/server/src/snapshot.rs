@@ -4030,7 +4030,10 @@ mod clone_server_tests {
                         None,
                     );
                 }
-                server.rdb_last_bgsave_ok = true;
+                // L4: the kill rows start from `lastbgsave_status=err`, so the
+                // "unchanged" assertion is non-trivial (a kill must not flip it
+                // to ok); the non-kill rows start ok and commit a new save.
+                server.rdb_last_bgsave_ok = !expects_kill;
                 server.rdb_last_save_time = 12345;
                 server.rdb_changes_since_last_save = 7;
                 let path = dir.join("dump.rdb");
@@ -4167,8 +4170,8 @@ mod clone_server_tests {
                     }
                     tick_to_end(&mut server);
                     assert!(
-                        server.rdb_last_bgsave_ok,
-                        "{phase}/{command}: status unchanged"
+                        !server.rdb_last_bgsave_ok,
+                        "{phase}/{command}: the kill leaves lastbgsave_status=err"
                     );
                     assert_eq!(
                         server.rdb_last_save_time, 12345,
@@ -4225,6 +4228,114 @@ mod clone_server_tests {
                 std::fs::remove_dir_all(&dir).ok();
             }
         }
+    }
+
+    /// L4: the writer-only phase **after a clone has already sealed**. A clone
+    /// is attached and completes its copy (`open_count()==0`) while the writer
+    /// is held; only the writer remains live. FLUSHALL must still kill it
+    /// (Valkey always `killRDBChild`s a live child), and the status starts at
+    /// `err` so "unchanged" proves the kill does not flip it to ok.
+    #[test]
+    fn g8_writer_only_after_sealed_clone_is_a_kill() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("g8-writer-only-sealed");
+        server.snapshot_dir = dir.clone();
+        // A ~600 KiB attached hash: the clone seals before the traversal ends
+        // (the writer is held before its first chunk).
+        big_hash(&mut server, 0, b"h");
+        server.rdb_last_bgsave_ok = false;
+        server.rdb_last_save_time = 12345;
+        server.rdb_changes_since_last_save = 7;
+        let path = dir.join("dump.rdb");
+        let previous = b"previous-dump".to_vec();
+        std::fs::write(&path, &previous).expect("previous dump");
+        HOLD_NEXT_BGSAVE_CHUNKS.store(true, std::sync::atomic::Ordering::Release);
+        start_attached(&mut server, &dir);
+        let end = Instant::now() + Duration::from_secs(120);
+        loop {
+            assert!(
+                Instant::now() < end,
+                "the traversal never finished / the clone never sealed"
+            );
+            let done = server.snapshot.as_ref().expect("run").traversal_done;
+            let sealed = keyspace::open_count() == 0;
+            if done && sealed {
+                break;
+            }
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        let handle = server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle");
+        assert!(
+            !handle.is_finished(),
+            "precondition: the writer is still living after the clone sealed"
+        );
+        assert!(
+            !server.store.db(0).expect("db0").snapshot_present(),
+            "precondition: the traversal is over"
+        );
+        let reply = server.flush(0, "flushall", &args(&[b"FLUSHALL", b"SYNC"]));
+        assert_eq!(reply, b"+OK\r\n".to_vec());
+        assert!(
+            server.snapshot.as_ref().expect("run").killed,
+            "a writer-only FLUSHALL after a sealed clone is still a kill"
+        );
+        assert_eq!(
+            keyspace::open_count(),
+            0,
+            "the kill leaves no clone open (already sealed)"
+        );
+        let dirty_after_command = server.rdb_changes_since_last_save;
+        server
+            .snapshot
+            .as_ref()
+            .expect("run")
+            .handle
+            .as_ref()
+            .expect("writer handle")
+            .test_hold_writer(false);
+        tick_to_end(&mut server);
+        assert!(
+            !server.rdb_last_bgsave_ok,
+            "the kill leaves lastbgsave_status=err"
+        );
+        assert_eq!(
+            server.rdb_last_save_time, 12345,
+            "the kill does not advance lastsave"
+        );
+        assert_eq!(
+            server.rdb_changes_since_last_save, dirty_after_command,
+            "the kill does not touch the dirty count"
+        );
+        assert!(
+            server.rdb_last_bgsave_error.is_none(),
+            "a kill is not an error"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("dump"),
+            previous,
+            "the killed writer never publishes its dump"
+        );
+        assert_eq!(clone_counters(&mut server), (0, 0, 0));
+        assert_run_charges_drained(&server, "writer-only after a sealed clone");
+        // The next BGSAVE succeeds and publishes a fresh dump.
+        server.store.db(0).expect("db0").set(b"after", b"v", None);
+        server.start_bgsave().expect("the next BGSAVE starts");
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the next BGSAVE succeeds");
+        assert_ne!(
+            std::fs::read(&path).expect("dump"),
+            previous,
+            "the next BGSAVE publishes a new dump"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The kill is logged at notice level with its cause and Db. Guard: the
