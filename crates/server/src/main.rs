@@ -48,6 +48,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DB_COUNT: usize = 16;
 const PROTO_MAX_BULK_LEN: usize = 512 * 1024 * 1024;
 
+/// Buckets of `snapshot_iter_hist`: 0 µs plus powers of two up to 2^32 µs.
+const SNAPSHOT_ITER_HIST_BUCKETS: usize = 33;
+
+/// Histogram bucket for one iteration duration: 0 for exactly 0 µs, and
+/// `ilog2(us) + 1` otherwise (so bucket `b > 0` spans `[2^(b-1), 2^b)`).
+fn snapshot_iter_bucket(us: u64) -> usize {
+    if us == 0 {
+        0
+    } else {
+        ((us.ilog2() as usize) + 1).min(SNAPSHOT_ITER_HIST_BUCKETS - 1)
+    }
+}
+
+/// Representative lower bound of a histogram bucket, used for the median.
+fn snapshot_iter_bucket_lower_us(bucket: usize) -> u64 {
+    if bucket == 0 { 0 } else { 1u64 << (bucket - 1) }
+}
+
 /// Valkey's 100 ms instantaneous-metric window (`STATS_METRIC_SAMPLES`, server.c).
 const INST_METRIC_SAMPLES: usize = 16;
 
@@ -257,17 +275,32 @@ struct Server {
     /// Not reset at start; it is overwritten when the next start completes.
     snapshot_last_start_us: u64,
     /// Time spent attaching clones at the last start, in microseconds.
-    /// Reset to 0 at start and filled once attach completes.
+    /// A "last" field: it is overwritten on a successful start only, so a
+    /// failed start leaves the previous run's coherent last set.
     snapshot_last_attach_us: u64,
     /// Clones attached by the last start (0 with `snapshot-clone-attach no`).
-    /// Reset to 0 at start and filled once attach completes.
+    /// A "last" field: overwritten on a successful start only.
     snapshot_last_clones_attached: u64,
+    /// Elapsed microseconds from `run.started` to the first tick that saw the
+    /// run's open-clone count reach 0, after at least one clone attached (0
+    /// when none attached). Per-run; latched once.
+    snapshot_clone_done_us: u64,
+    /// Whether `snapshot_clone_done_us` has been latched for this run.
+    snapshot_clone_done_set: bool,
     /// Wall time of the current run, or of the last run once it ended.
-    /// Reset to 0 at start; updated live while a run is active.
+    /// Live while a run is active; frozen at its end.
     snapshot_last_run_elapsed_us: u64,
+    /// Traversal time of the current run, or of the last run once it ended,
+    /// in microseconds (default build; the thread build also adds its tick
+    /// pump time here). Live while active; frozen at the end.
+    snapshot_last_traversal_us: u64,
     /// Largest per-iteration sum of (pump + L1 capture) in the current or
     /// last run. Per-run: reset at BGSAVE start.
     snapshot_iter_pump_capture_max_us: u64,
+    /// Per-run event-loop iteration duration histogram over the save window:
+    /// bucket 0 is exactly 0 µs and bucket `b > 0` is `[2^(b-1), 2^b)` µs.
+    /// Reset at BGSAVE start.
+    snapshot_iter_hist: [u64; SNAPSHOT_ITER_HIST_BUCKETS],
     /// Largest event-loop iteration during the current/last run. Per-run.
     snapshot_eventloop_iter_max_us: u64,
     /// Event-loop iterations over 10 ms during the current/last run. Per-run.
@@ -514,6 +547,14 @@ fn unix_us() -> i64 {
         .unwrap_or_default()
         .as_micros()
         .min(i64::MAX as u128) as i64
+}
+
+/// Monotonic microseconds since process start. The instantaneous event-loop
+/// metrics use this, as Valkey's `trackInstantaneousMetric` uses its monotonic
+/// clock (a wall-clock jump must not corrupt a window).
+fn monotonic_us() -> u64 {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    START.elapsed().as_micros().min(u64::MAX as u128) as u64
 }
 
 fn trim_float_zeros(mut value: String) -> String {
@@ -1080,15 +1121,21 @@ mod tests {
             "snapshot_l1_stall_max_us",
             "snapshot_l1_capture_max_bytes",
             "snapshot_pump_us",
+            "snapshot_pump_calls",
             "snapshot_run_elapsed_us",
+            "snapshot_clone_done_us",
+            "snapshot_traversal_us",
             "snapshot_copy_step_max_us",
             "snapshot_pump_call_max_us",
             "snapshot_pump_ahead_gated",
             "snapshot_iter_pump_capture_max_us",
+            "snapshot_iter_hist",
+            "snapshot_iter_median_us",
             "snapshot_last_start_us",
             "snapshot_last_attach_us",
             "snapshot_last_clones_attached",
             "snapshot_hard_expand_kills",
+            "snapshot_hard_expand_kill_fill_pct",
             "snapshot_eventloop_iter_max_us",
             "snapshot_eventloop_iters_over_10ms",
         ] {
@@ -1108,6 +1155,10 @@ mod tests {
         let stats = Server::new().info(false, &args(&[b"INFO", b"stats"]));
         let stats = String::from_utf8_lossy(&stats);
         assert!(stats.contains("latest_fork_usec:0\r\n"), "{stats}");
+        assert!(
+            stats.contains("eventloop_last_iter_us:0\r\n"),
+            "T_last is exposed in INFO stats: {stats}"
+        );
     }
 
     /// Port of Valkey's event-loop duration metrics (`server.c`): the four

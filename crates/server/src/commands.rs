@@ -209,8 +209,12 @@ impl Server {
             snapshot_last_start_us: 0,
             snapshot_last_attach_us: 0,
             snapshot_last_clones_attached: 0,
+            snapshot_clone_done_us: 0,
+            snapshot_clone_done_set: false,
             snapshot_last_run_elapsed_us: 0,
+            snapshot_last_traversal_us: 0,
             snapshot_iter_pump_capture_max_us: 0,
+            snapshot_iter_hist: [0; SNAPSHOT_ITER_HIST_BUCKETS],
             snapshot_eventloop_iter_max_us: 0,
             snapshot_eventloop_iters_over_10ms: 0,
             eventloop_last_iter_us: 0,
@@ -261,9 +265,44 @@ impl Server {
                 self.snapshot_eventloop_iters_over_10ms =
                     self.snapshot_eventloop_iters_over_10ms.saturating_add(1);
             }
+            let bucket = snapshot_iter_bucket(iter_us);
+            self.snapshot_iter_hist[bucket] = self.snapshot_iter_hist[bucket].saturating_add(1);
         }
         // Exposed as the plain `T_last` for the next snapshot tick (4c).
         self.eventloop_last_iter_us = iter_us;
+    }
+
+    /// Fold this iteration's real (pump + L1 capture) nanoseconds into
+    /// `snapshot_iter_pump_capture_max_us` and drain the per-iteration
+    /// accumulators. Called at the event-loop tail (after expiry and rehash),
+    /// so those captures land in their own iteration. `had_run` is whether a
+    /// run was active when the tick ran.
+    pub(super) fn record_snapshot_iter_activity(&mut self, had_run: bool) {
+        let activity_ns = keyspace::take_iter_snapshot_activity_ns();
+        if had_run || self.snapshot.is_some() {
+            self.snapshot_iter_pump_capture_max_us = self
+                .snapshot_iter_pump_capture_max_us
+                .max(activity_ns / 1_000);
+        }
+    }
+
+    /// Median iteration duration over the save window, from the power-of-two
+    /// histogram (lower-bound of the median bucket; within 2× of the true
+    /// median by construction).
+    pub(super) fn snapshot_iter_median_us(&self) -> u64 {
+        let total: u64 = self.snapshot_iter_hist.iter().sum();
+        if total == 0 {
+            return 0;
+        }
+        let target = total.div_ceil(2);
+        let mut cumulative = 0u64;
+        for (bucket, &count) in self.snapshot_iter_hist.iter().enumerate() {
+            cumulative = cumulative.saturating_add(count);
+            if cumulative >= target {
+                return snapshot_iter_bucket_lower_us(bucket);
+            }
+        }
+        0
     }
 
     /// Add one top-level command's execution time (`eventloop_duration_cmd_sum`).
@@ -285,19 +324,23 @@ impl Server {
     }
 
     pub(super) fn sample_instantaneous_metrics(&mut self) {
-        let now = u64::try_from(unix_us()).unwrap_or(0);
+        let now = monotonic_us();
         self.sample_instantaneous_metrics_at(now);
     }
 
     /// Start-of-BGSAVE reset for every per-run snapshot counter (ADR-0010 (c)
-    /// 4b). "Last" fields (`snapshot_last_start_us`, the `rdb_*` fields and
-    /// the event-loop totals) are intentionally untouched.
+    /// 4b). The "last" fields (`snapshot_last_start_us`, `snapshot_last_attach_us`,
+    /// `snapshot_last_clones_attached`, `snapshot_last_run_elapsed_us`,
+    /// `snapshot_last_traversal_us`, the `rdb_*` fields and the event-loop
+    /// totals) are intentionally untouched here: a failed start leaves the
+    /// previous run's coherent last set, and a successful start overwrites
+    /// them together as it completes.
     pub(super) fn reset_snapshot_run_metrics(&mut self) {
         keyspace::reset_snapshot_metrics();
-        self.snapshot_last_attach_us = 0;
-        self.snapshot_last_clones_attached = 0;
-        self.snapshot_last_run_elapsed_us = 0;
+        self.snapshot_clone_done_us = 0;
+        self.snapshot_clone_done_set = false;
         self.snapshot_iter_pump_capture_max_us = 0;
+        self.snapshot_iter_hist = [0; SNAPSHOT_ITER_HIST_BUCKETS];
         self.snapshot_eventloop_iter_max_us = 0;
         self.snapshot_eventloop_iters_over_10ms = 0;
     }
@@ -1250,7 +1293,14 @@ impl Server {
         keyspace::set_no_touch(saved_no_touch);
         // port of valkey-9.1.2 server.c:call: a command that blocked its client is not counted
         // (calls, commands_processed, total commands); it is when it is served or times out.
+        // `eventloop_duration_cmd_sum`, however, IS sampled at this first call,
+        // exactly as Valkey samples `EL_DURATION_TYPE_CMD` before it returns for
+        // a blocked client (server.c:3986; the unblock path never re-samples).
         if client.blocking.state.is_some() {
+            let elapsed_us = began.elapsed().as_micros() as u64;
+            if self.execution_depth == 1 {
+                self.record_command_duration(elapsed_us);
+            }
             client.commands_processed -= 1;
             self.finish_execution_unit();
             return out;

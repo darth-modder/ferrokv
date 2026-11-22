@@ -588,6 +588,10 @@ pub(super) fn run() -> io::Result<()> {
         // Phase 3 ordering: consume every ready client, cross one durability
         // barrier, then release queued replies to all clients.
         server.durability();
+        // ADR-0010 (c) 4b: whether a run was active when this iteration ran
+        // its tick. The per-iteration (pump + capture) drain happens at the
+        // loop tail, so expiry and rehash captures below land here too.
+        let had_run = server.snapshot_active();
         server.snapshot_tick(idle);
         let client_tokens: Vec<_> = server.clients.keys().copied().collect();
         for id in client_tokens {
@@ -688,6 +692,9 @@ pub(super) fn run() -> io::Result<()> {
         // ADR-0010 (c) 4b: one completed event-loop iteration. Recorded last so
         // the next `snapshot_tick` sees it as `T_last`.
         server.update_eventloop_metrics(iter_start.elapsed().as_micros() as u64);
+        // Drain the per-iteration snapshot activity after every timed region
+        // (tick pump, expiry, rehash, this iteration's commands).
+        server.record_snapshot_iter_activity(had_run);
     }
 }
 

@@ -127,6 +127,22 @@ impl Drop for SnapshotRun {
     }
 }
 
+/// Latch `snapshot_clone_done_us` the first time a tick sees this run's
+/// open-clone count at 0 after at least one clone attached (H1). `run_open` is
+/// O(1) (the view maintains per-run counts), so the per-tick check is cheap.
+fn latch_clone_done(run: &SnapshotRun, attached: u64, done_us: &mut u64, done_set: &mut bool) {
+    if *done_set || attached == 0 {
+        return;
+    }
+    let Some(open) = run.run_ref().map(|r| keyspace::run_open(r.id())) else {
+        return;
+    };
+    if open == 0 {
+        *done_us = run.started.elapsed().as_micros() as u64;
+        *done_set = true;
+    }
+}
+
 /// Test-only window: armed by a tail test to fail the writer **after** the
 /// tick's post-pump failure check (so the failure lands between that check and
 /// the end block). The hook waits on the real writer state, never a sleep, so
@@ -524,8 +540,7 @@ impl Server {
                 })
                 .collect();
             self.snapshot_last_attach_us = attach_t0.elapsed().as_micros() as u64;
-            self.snapshot_last_clones_attached =
-                keyspace::open_count_for(self.store.owner()) as u64;
+            self.snapshot_last_clones_attached = keyspace::attached_clone_count();
             #[cfg(test)]
             record_spawn_order(SpawnOrderEvent::Spawn);
             let thread =
@@ -623,8 +638,7 @@ impl Server {
                 }
             }
             self.snapshot_last_attach_us = attach_t0.elapsed().as_micros() as u64;
-            self.snapshot_last_clones_attached =
-                keyspace::open_count_for(self.store.owner()) as u64;
+            self.snapshot_last_clones_attached = keyspace::attached_clone_count();
             // A sink refusal aborted the shared sink (and the Db side aborted
             // the run's clones); the stored run lets `snapshot_tick` end it
             // with `lastbgsave_status=err`, so a refusal fails the save.
@@ -649,19 +663,10 @@ impl Server {
     }
 
     pub(super) fn snapshot_tick(&mut self, idle: bool) {
-        // ADR-0010 (c) 4b: `snapshot_iter_pump_capture_max_us` is the largest
-        // per-iteration sum of (pump + synchronous L1 capture). The view
-        // accumulates both on this thread; drain it after the body so this
-        // iteration's tick pump and command captures are both included, and
-        // drain even when no run is active so nothing leaks into the next run.
-        let had_run = self.snapshot.is_some();
+        // The per-iteration (pump + capture) drain runs at the event-loop
+        // tail, not here, so expiry and rehash captures after this tick land
+        // in their own iteration (LOW, Opus review).
         self.snapshot_tick_inner(idle);
-        let activity_ns = keyspace::take_iter_snapshot_activity_ns();
-        if had_run {
-            self.snapshot_iter_pump_capture_max_us = self
-                .snapshot_iter_pump_capture_max_us
-                .max(activity_ns / 1_000);
-        }
     }
 
     fn snapshot_tick_inner(&mut self, idle: bool) {
@@ -673,6 +678,12 @@ impl Server {
         let Some(run) = self.snapshot.as_mut() else {
             return;
         };
+        latch_clone_done(
+            run,
+            self.snapshot_last_clones_attached,
+            &mut self.snapshot_clone_done_us,
+            &mut self.snapshot_clone_done_set,
+        );
         // Credit pump time spent in executor wait loops (over-cap gates,
         // DEBUG SLEEP, a synchronous SAVE) since the previous tick, so the duty
         // floor sees it. Taken even when no clone is open: a wait pump may have
@@ -761,6 +772,15 @@ impl Server {
             let elapsed = self.store.snapshot_pump(Instant::now() + slice);
             run.traversal_ns = run.traversal_ns.saturating_add(elapsed.as_nanos() as u64);
         }
+        // H1: the tick's pump may have completed the last clone. Latch before
+        // the thread-build early return and before the end block can take the
+        // run, so the value is the first tick that observed completion.
+        latch_clone_done(
+            run,
+            self.snapshot_last_clones_attached,
+            &mut self.snapshot_clone_done_us,
+            &mut self.snapshot_clone_done_set,
+        );
         #[cfg(feature = "snapshot-thread")]
         if let Some(thread) = run.thread.as_ref() {
             if thread.is_scan_done() && !run.traversal_done {
@@ -862,10 +882,17 @@ impl Server {
             run.traversal_done = true;
         }
         if run.traversal_done && run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
+            latch_clone_done(
+                run,
+                self.snapshot_last_clones_attached,
+                &mut self.snapshot_clone_done_us,
+                &mut self.snapshot_clone_done_set,
+            );
             let mut run = self.snapshot.take().expect("active snapshot");
-            // ADR-0010 (c) 4b: freeze the run's wall time for INFO after the
-            // run has left the active slot.
+            // ADR-0010 (c) 4b: freeze the run's wall time and traversal time
+            // for INFO after the run has left the active slot.
             self.snapshot_last_run_elapsed_us = run.started.elapsed().as_micros() as u64;
+            self.snapshot_last_traversal_us = (run.traversal_ns / 1_000) as u64;
             #[cfg(test)]
             if let Some(counters) = run.run_counters() {
                 self.snapshot_last_run_counters = Some(counters);
@@ -1259,12 +1286,26 @@ impl Server {
             .map_or(-1, |r| r.started.elapsed().as_secs() as i64)
     }
     /// `snapshot_run_elapsed_us`: live for the running run, kept after it ends
-    /// (ADR-0010 (c) step 4b).
+    /// (ADR-0010 (c) step 4b). This is the whole run, writer drain included.
     pub(super) fn snapshot_run_elapsed_us(&self) -> u64 {
         self.snapshot
             .as_ref()
             .map_or(self.snapshot_last_run_elapsed_us, |r| {
                 r.started.elapsed().as_micros() as u64
+            })
+    }
+    /// `snapshot_clone_done_us`: elapsed from the run's start to the first tick
+    /// that saw every clone closed (0 when no clone attached). Per run.
+    pub(super) fn snapshot_clone_done_us(&self) -> u64 {
+        self.snapshot_clone_done_us
+    }
+    /// `snapshot_traversal_us`: traversal time of the running (live) or last
+    /// run, in microseconds.
+    pub(super) fn snapshot_traversal_us(&self) -> u64 {
+        self.snapshot
+            .as_ref()
+            .map_or(self.snapshot_last_traversal_us, |r| {
+                (r.traversal_ns / 1_000) as u64
             })
     }
 }
@@ -5294,12 +5335,25 @@ mod clone_server_tests {
             ),
             "1"
         );
-        // Force a per-iteration activity sample through the test hook; the
-        // tick folds it into the per-run maximum (µs).
-        keyspace::test_add_l1_capture_ns(5_000);
-        server.snapshot_tick(true);
+        assert_eq!(
+            server.snapshot_iter_hist.iter().sum::<u64>(),
+            1,
+            "one active-run iteration is in the histogram"
+        );
+        assert_eq!(
+            server.snapshot_iter_median_us(),
+            8_192,
+            "the 11 ms iteration lands in the 2^13 us bucket"
+        );
+        // Drive the REAL pump accumulator: a pump on the open clones, then the
+        // event-loop-tail drain folds its nanoseconds into the per-run maximum.
+        let before_iter_max = server.snapshot_iter_pump_capture_max_us;
+        server
+            .store
+            .snapshot_pump(Instant::now() + Duration::from_micros(50));
+        server.record_snapshot_iter_activity(true);
         assert!(
-            server.snapshot_iter_pump_capture_max_us >= 5,
+            server.snapshot_iter_pump_capture_max_us > before_iter_max,
             "the per-iteration (pump + L1) maximum is recorded"
         );
         assert!(
@@ -5310,7 +5364,7 @@ mod clone_server_tests {
             )
             .parse::<u64>()
             .expect("iter max")
-                >= 5
+                > 0
         );
         let deadline = Instant::now() + Duration::from_secs(60);
         while server.snapshot.is_some() {
@@ -5329,6 +5383,68 @@ mod clone_server_tests {
                 .expect("run elapsed")
                 > 0
         );
+        assert!(
+            server.snapshot_traversal_us() > 0,
+            "the last run's traversal time is kept after it ends"
+        );
+        assert!(
+            info_field(&mut server, b"persistence", "snapshot_traversal_us")
+                .parse::<u64>()
+                .expect("traversal us")
+                > 0
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-0010 (c) 4b H1: `snapshot_clone_done_us` is the time from the run's
+    /// start to the first tick that saw every clone closed, NOT the whole run
+    /// (which includes the writer's drain and fsync). A writer parked before
+    /// the rename holds the run open after the clones are complete, so the two
+    /// values must differ.
+    #[test]
+    fn snapshot_clone_done_us_precedes_the_whole_run() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("clone-done");
+        big_hash(&mut server, 0, b"h");
+        let park = RenameParkGuard::arm();
+        start_attached(&mut server, &dir);
+        let end = Instant::now() + Duration::from_secs(120);
+        while !keyspace::snapshot_stream::test_parked_before_rename() {
+            assert!(
+                Instant::now() < end,
+                "the writer never reached the pre-rename park"
+            );
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            keyspace::open_count(),
+            0,
+            "every clone is complete when the writer parks"
+        );
+        // Let the held run accumulate time past the clone-done instant.
+        std::thread::sleep(Duration::from_millis(5));
+        server.snapshot_tick(false);
+        assert!(
+            server.snapshot_clone_done_us > 0,
+            "the first tick that saw zero clones latched the value"
+        );
+        assert!(
+            server.snapshot_clone_done_us < server.snapshot_run_elapsed_us(),
+            "clone-done excludes the held writer drain: done={} run={}",
+            server.snapshot_clone_done_us,
+            server.snapshot_run_elapsed_us()
+        );
+        assert!(
+            info_field(&mut server, b"persistence", "snapshot_clone_done_us")
+                .parse::<u64>()
+                .expect("clone done")
+                > 0
+        );
+        park.disarm();
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the held save commits");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
@@ -5605,12 +5721,15 @@ mod thread_clone_server_tests {
             .expect("db0")
             .set(b"large", &vec![b'o'; 9 * 1024 * 1024], None);
         start_attached(&mut server, &dir);
-        // Retire the old 9 MiB value while the reader may still need it.
+        // EXPIRE is a replacement: its retired pre-image is CHARGED against
+        // the retire limit even when the reader has not visited the key, so
+        // the high-water mark is non-zero. (A plain SET overwrite of an
+        // unvisited value is deliberately uncharged.)
         server
             .store
             .db(0)
             .expect("db0")
-            .set(b"large", &vec![b'n'; 9 * 1024 * 1024], None);
+            .set_expire(b"large", Some(1000));
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the thread save commits");
         let peak: u64 = info_field(&mut server, b"persistence", "snapshot_retired_bytes_peak")
@@ -5619,7 +5738,66 @@ mod thread_clone_server_tests {
         let existing: u64 = info_field(&mut server, b"persistence", "snapshot_retired_peak_bytes")
             .parse()
             .expect("retired peak bytes");
+        assert!(
+            existing > 0,
+            "precondition: the save retired charged bytes (non-vacuous peak)"
+        );
         assert_eq!(peak, existing, "the new alias reads the same control value");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-0010 (c) 4b (thread build): start cost, attach burst, attached
+    /// clone count, whole-run elapsed and H1 clone-done are measured with the
+    /// real traversal thread. A pre-rename writer park keeps the run open
+    /// after the clones complete, so clone-done is strictly before the run.
+    #[test]
+    fn thread_bgsave_start_attach_and_clone_done_observability() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("thread-observability");
+        big_hash(&mut server, 0, b"h");
+        let park = RenameParkGuard::arm();
+        start_attached(&mut server, &dir);
+        assert!(
+            server.snapshot_last_start_us > 0,
+            "the thread writer spawn + attach is measurable"
+        );
+        assert!(
+            server.snapshot_last_attach_us > 0,
+            "the attach burst is measurable"
+        );
+        assert_eq!(
+            server.snapshot_last_clones_attached, 1,
+            "the big hash attached"
+        );
+        let end = Instant::now() + Duration::from_secs(120);
+        while !keyspace::snapshot_stream::test_parked_before_rename() {
+            assert!(
+                Instant::now() < end,
+                "the thread writer never reached the pre-rename park"
+            );
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        server.snapshot_tick(false);
+        assert!(
+            server.snapshot_clone_done_us > 0,
+            "the thread build latches clone-done"
+        );
+        assert!(
+            server.snapshot_clone_done_us < server.snapshot_run_elapsed_us(),
+            "thread clone-done excludes the held writer drain: done={} run={}",
+            server.snapshot_clone_done_us,
+            server.snapshot_run_elapsed_us()
+        );
+        park.disarm();
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the thread save commits");
+        assert!(
+            server.snapshot_last_run_elapsed_us > 0,
+            "the last run's whole wall time is kept"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

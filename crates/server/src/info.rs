@@ -359,8 +359,15 @@ impl Server {
                     // relaxed per-run counters. `snapshot_retired_bytes_peak`
                     // is 0 outside the thread build (no control to read).
                     let m = keyspace::snapshot_metrics();
+                    let iter_hist = self
+                        .snapshot_iter_hist
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let iter_median = self.snapshot_iter_median_us();
                     format!(
-                        "snapshot_writer_bytes:{}\r\nsnapshot_clone_bytes:{}\r\nsnapshot_clone_pin_bytes:{}\r\nsnapshot_clones_open:{}\r\nsnapshot_clone_bytes_peak:{}\r\nsnapshot_clone_pin_bytes_peak:{}\r\nsnapshot_sync_records:{sync}\r\nsnapshot_limit_waits:{waits}\r\nsnapshot_limit_wait_max_us:{wait_max_us}\r\nsnapshot_retired_peak_bytes:{peak}\r\nsnapshot_retired_bytes_peak:{peak}\r\nsnapshot_uncharged_retired_peak_bytes:{uncharged_peak}\r\nsnapshot_orphan_bytes:{orphans}\r\nsnapshot_orphan_bytes_peak:{orphan_peak}\r\nsnapshot_l1_stalls:{}\r\nsnapshot_l1_stall_max_us:{}\r\nsnapshot_l1_capture_max_bytes:{}\r\nsnapshot_pump_us:{}\r\nsnapshot_run_elapsed_us:{}\r\nsnapshot_copy_step_max_us:{}\r\nsnapshot_pump_call_max_us:{}\r\nsnapshot_pump_ahead_gated:{}\r\nsnapshot_iter_pump_capture_max_us:{}\r\nsnapshot_last_start_us:{}\r\nsnapshot_last_attach_us:{}\r\nsnapshot_last_clones_attached:{}\r\nsnapshot_hard_expand_kills:{}\r\nsnapshot_eventloop_iter_max_us:{}\r\nsnapshot_eventloop_iters_over_10ms:{}\r\n",
+                        "snapshot_writer_bytes:{}\r\nsnapshot_clone_bytes:{}\r\nsnapshot_clone_pin_bytes:{}\r\nsnapshot_clones_open:{}\r\nsnapshot_clone_bytes_peak:{}\r\nsnapshot_clone_pin_bytes_peak:{}\r\nsnapshot_sync_records:{sync}\r\nsnapshot_limit_waits:{waits}\r\nsnapshot_limit_wait_max_us:{wait_max_us}\r\nsnapshot_retired_peak_bytes:{peak}\r\nsnapshot_retired_bytes_peak:{peak}\r\nsnapshot_uncharged_retired_peak_bytes:{uncharged_peak}\r\nsnapshot_orphan_bytes:{orphans}\r\nsnapshot_orphan_bytes_peak:{orphan_peak}\r\nsnapshot_l1_stalls:{}\r\nsnapshot_l1_stall_max_us:{}\r\nsnapshot_l1_capture_max_bytes:{}\r\nsnapshot_pump_us:{}\r\nsnapshot_pump_calls:{}\r\nsnapshot_run_elapsed_us:{}\r\nsnapshot_clone_done_us:{}\r\nsnapshot_traversal_us:{}\r\nsnapshot_copy_step_max_us:{}\r\nsnapshot_pump_call_max_us:{}\r\nsnapshot_pump_ahead_gated:{}\r\nsnapshot_iter_pump_capture_max_us:{}\r\nsnapshot_iter_hist:{}\r\nsnapshot_iter_median_us:{}\r\nsnapshot_last_start_us:{}\r\nsnapshot_last_attach_us:{}\r\nsnapshot_last_clones_attached:{}\r\nsnapshot_hard_expand_kills:{}\r\nsnapshot_hard_expand_kill_fill_pct:{}\r\nsnapshot_eventloop_iter_max_us:{}\r\nsnapshot_eventloop_iters_over_10ms:{}\r\n",
                         self.snapshot_writer_bytes(),
                         self.snapshot_clone_bytes(),
                         self.snapshot_clone_pin_bytes(),
@@ -371,15 +378,21 @@ impl Server {
                         m.l1_stall_max_us,
                         m.l1_capture_max_bytes,
                         m.pump_total_ns / 1_000,
+                        m.pump_calls,
                         self.snapshot_run_elapsed_us(),
+                        self.snapshot_clone_done_us(),
+                        self.snapshot_traversal_us(),
                         m.copy_step_max_us,
                         m.pump_call_max_us,
                         m.pump_ahead_gated,
                         self.snapshot_iter_pump_capture_max_us,
+                        iter_hist,
+                        iter_median,
                         self.snapshot_last_start_us,
                         self.snapshot_last_attach_us,
                         self.snapshot_last_clones_attached,
                         m.hard_expand_kills,
+                        m.hard_expand_kill_fill_pct,
                         self.snapshot_eventloop_iter_max_us,
                         self.snapshot_eventloop_iters_over_10ms,
                     )
@@ -419,39 +432,46 @@ impl Server {
         // - eventloop_duration_cmd_sum = cumulative top-level command usec;
         // - instantaneous_eventloop_cycles_per_sec / _duration_usec = the
         //   mean of the last 16 100 ms windows (`trackInstantaneousMetric`).
-        text.replacen(
-            "eventloop_cycles:1",
-            &format!("eventloop_cycles:{}", self.eventloop_cycles),
-            1,
-        )
-        .replacen(
-            "eventloop_duration_sum:1",
-            &format!("eventloop_duration_sum:{}", self.eventloop_duration_sum_us),
-            1,
-        )
-        .replacen(
-            "eventloop_duration_cmd_sum:1",
-            &format!(
-                "eventloop_duration_cmd_sum:{}",
-                self.eventloop_duration_cmd_sum_us
-            ),
-            1,
-        )
-        .replacen(
-            "instantaneous_eventloop_cycles_per_sec:1",
-            &format!(
-                "instantaneous_eventloop_cycles_per_sec:{}",
-                self.inst_eventloop_cycles.average()
-            ),
-            1,
-        )
-        .replacen(
-            "instantaneous_eventloop_duration_usec:1",
-            &format!(
-                "instantaneous_eventloop_duration_usec:{}",
-                self.inst_eventloop_duration.average()
-            ),
-            1,
+        let text = text
+            .replacen(
+                "eventloop_cycles:1",
+                &format!("eventloop_cycles:{}", self.eventloop_cycles),
+                1,
+            )
+            .replacen(
+                "eventloop_duration_sum:1",
+                &format!("eventloop_duration_sum:{}", self.eventloop_duration_sum_us),
+                1,
+            )
+            .replacen(
+                "eventloop_duration_cmd_sum:1",
+                &format!(
+                    "eventloop_duration_cmd_sum:{}",
+                    self.eventloop_duration_cmd_sum_us
+                ),
+                1,
+            )
+            .replacen(
+                "instantaneous_eventloop_cycles_per_sec:1",
+                &format!(
+                    "instantaneous_eventloop_cycles_per_sec:{}",
+                    self.inst_eventloop_cycles.average()
+                ),
+                1,
+            )
+            .replacen(
+                "instantaneous_eventloop_duration_usec:1",
+                &format!(
+                    "instantaneous_eventloop_duration_usec:{}",
+                    self.inst_eventloop_duration.average()
+                ),
+                1,
+            );
+        // The previous iteration's active time (pump included), the plain
+        // `T_last` 4c consumes.
+        format!(
+            "{text}eventloop_last_iter_us:{}\r\n",
+            self.eventloop_last_iter_us
         )
     }
 
