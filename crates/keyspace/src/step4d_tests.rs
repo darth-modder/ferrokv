@@ -519,10 +519,7 @@ fn build_fill_hash(db: &mut Db, key: &[u8], fields: usize, value_len: usize) {
 fn insert_field(db: &mut Db, key: &[u8], i: usize, value_len: usize) {
     let mut value = format!("v{i:04}").into_bytes();
     value.resize(value_len, b'x');
-    let mut w = db
-        .hash_write(key)
-        .expect("hash")
-        .expect("live");
+    let mut w = db.hash_write(key).expect("hash").expect("live");
     w.set(format!("g{i:04}").as_bytes(), &value, -1, false);
 }
 
