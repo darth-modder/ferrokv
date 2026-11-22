@@ -404,6 +404,9 @@ impl Server {
         if self.snapshot.is_some() {
             return Err(io::Error::other("Background save already in progress"));
         }
+        // ADR-0010 (c) 4b: `snapshot_last_start_us` measures the whole
+        // server-side start (writer spawn + attach), recorded at each `Ok`.
+        let start_t0 = Instant::now();
         // port of valkey-9.1.2 rdb.c:rdbSaveBackground (stat_rdb_saves is incremented when
         // the save starts, after the active-child check and before the fork, so a save that
         // is later killed or fails still counts)
@@ -436,6 +439,9 @@ impl Server {
             }
         }
         self.snapshot_counters = [0; 5];
+        // ADR-0010 (c) 4b: every per-run snapshot counter starts clean here;
+        // the "last" fields (start cost, rdb_* and the event-loop totals) stay.
+        self.reset_snapshot_run_metrics();
         // 3-iv: the server run-start refusal, hoisted above the build split and
         // above EVERY per-Db start. A clone left open by a previous run (writer
         // failure, a kill, a leaked foreign run) would mix two runs' inventory
@@ -501,7 +507,9 @@ impl Server {
             let clone_attach = self.clone_attach;
             // The production precondition: every Db of the store is started in
             // one executor turn, then the reader is spawned, with nothing in
-            // between.
+            // between. ADR-0010 (c) 4b times that attach burst and counts the
+            // clones it opened.
+            let attach_t0 = Instant::now();
             let views: Vec<_> = dbs
                 .iter()
                 .map(|&db| {
@@ -515,6 +523,9 @@ impl Server {
                     }
                 })
                 .collect();
+            self.snapshot_last_attach_us = attach_t0.elapsed().as_micros() as u64;
+            self.snapshot_last_clones_attached =
+                keyspace::open_count_for(self.store.owner()) as u64;
             #[cfg(test)]
             record_spawn_order(SpawnOrderEvent::Spawn);
             let thread =
@@ -552,6 +563,7 @@ impl Server {
                 traversal_ns: 0,
                 thread: Some(thread),
             });
+            self.snapshot_last_start_us = start_t0.elapsed().as_micros() as u64;
             Ok(())
         }
         #[cfg(not(feature = "snapshot-thread"))]
@@ -597,6 +609,8 @@ impl Server {
                 run = Some(keyspace::new_run());
                 policy_hold = Some(keyspace::PolicyHold::acquire());
             }
+            // ADR-0010 (c) 4b: time the attach burst and count its clones.
+            let attach_t0 = Instant::now();
             for &db in &dbs {
                 let sink = Box::new(DbSink {
                     shared: shared.clone(),
@@ -608,6 +622,9 @@ impl Server {
                     None => db.start_snapshot_with_clone_max(sink, clone_max),
                 }
             }
+            self.snapshot_last_attach_us = attach_t0.elapsed().as_micros() as u64;
+            self.snapshot_last_clones_attached =
+                keyspace::open_count_for(self.store.owner()) as u64;
             // A sink refusal aborted the shared sink (and the Db side aborted
             // the run's clones); the stored run lets `snapshot_tick` end it
             // with `lastbgsave_status=err`, so a refusal fails the save.
@@ -626,11 +643,28 @@ impl Server {
                 total: counts.iter().map(|(keys, _)| keys).sum(),
                 traversal_ns: 0,
             });
+            self.snapshot_last_start_us = start_t0.elapsed().as_micros() as u64;
             Ok(())
         }
     }
 
     pub(super) fn snapshot_tick(&mut self, idle: bool) {
+        // ADR-0010 (c) 4b: `snapshot_iter_pump_capture_max_us` is the largest
+        // per-iteration sum of (pump + synchronous L1 capture). The view
+        // accumulates both on this thread; drain it after the body so this
+        // iteration's tick pump and command captures are both included, and
+        // drain even when no run is active so nothing leaks into the next run.
+        let had_run = self.snapshot.is_some();
+        self.snapshot_tick_inner(idle);
+        let activity_ns = keyspace::take_iter_snapshot_activity_ns();
+        if had_run {
+            self.snapshot_iter_pump_capture_max_us = self
+                .snapshot_iter_pump_capture_max_us
+                .max(activity_ns / 1_000);
+        }
+    }
+
+    fn snapshot_tick_inner(&mut self, idle: bool) {
         // N12/M9: drain the wait-pump counter even when no run is active. A
         // `DEBUG SLEEP` pump that finishes after the run ends would otherwise
         // leave `WAIT_PUMP_NS` set, and the next BGSAVE would credit it to its
@@ -829,6 +863,9 @@ impl Server {
         }
         if run.traversal_done && run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
             let mut run = self.snapshot.take().expect("active snapshot");
+            // ADR-0010 (c) 4b: freeze the run's wall time for INFO after the
+            // run has left the active slot.
+            self.snapshot_last_run_elapsed_us = run.started.elapsed().as_micros() as u64;
             #[cfg(test)]
             if let Some(counters) = run.run_counters() {
                 self.snapshot_last_run_counters = Some(counters);
@@ -1220,6 +1257,15 @@ impl Server {
         self.snapshot
             .as_ref()
             .map_or(-1, |r| r.started.elapsed().as_secs() as i64)
+    }
+    /// `snapshot_run_elapsed_us`: live for the running run, kept after it ends
+    /// (ADR-0010 (c) step 4b).
+    pub(super) fn snapshot_run_elapsed_us(&self) -> u64 {
+        self.snapshot
+            .as_ref()
+            .map_or(self.snapshot_last_run_elapsed_us, |r| {
+                r.started.elapsed().as_micros() as u64
+            })
     }
 }
 
@@ -5190,6 +5236,101 @@ mod clone_server_tests {
         assert!(server.rdb_last_bgsave_ok, "the tail save commits");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// ADR-0010 (c) 4b: the server-side BGSAVE start cost, the attach burst,
+    /// the attached clone count, the per-iteration (pump + L1) maximum and the
+    /// last run's elapsed time are all measured and surfaced through INFO.
+    /// Guard-removed, each stays 0 (or the count stays 0).
+    #[test]
+    fn bgsave_start_attach_and_iteration_observability() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("observability-4b");
+        server.snapshot_dir = dir.clone();
+        for i in 0..30u32 {
+            large_hash(
+                server.store.db(0).expect("db0"),
+                format!("h{i}").as_bytes(),
+                1200,
+                512,
+                None,
+            );
+        }
+        server.start_bgsave().expect("BGSAVE start");
+        assert!(
+            server.snapshot_last_start_us > 0,
+            "the writer spawn + attach is measurable"
+        );
+        assert!(
+            server.snapshot_last_attach_us > 0,
+            "30 attaches take measurable time"
+        );
+        assert_eq!(
+            server.snapshot_last_clones_attached, 30,
+            "every large hash attached"
+        );
+        assert_eq!(
+            info_field(&mut server, b"persistence", "snapshot_last_clones_attached"),
+            "30"
+        );
+        // ADR-0010 (c) 4b: the snapshot-scoped event-loop maxima are recorded
+        // only while a run is active (11 ms > the 10 ms threshold).
+        server.update_eventloop_metrics(11_000);
+        assert_eq!(server.snapshot_eventloop_iter_max_us, 11_000);
+        assert_eq!(server.snapshot_eventloop_iters_over_10ms, 1);
+        assert_eq!(
+            info_field(
+                &mut server,
+                b"persistence",
+                "snapshot_eventloop_iter_max_us"
+            ),
+            "11000"
+        );
+        assert_eq!(
+            info_field(
+                &mut server,
+                b"persistence",
+                "snapshot_eventloop_iters_over_10ms"
+            ),
+            "1"
+        );
+        // Force a per-iteration activity sample through the test hook; the
+        // tick folds it into the per-run maximum (µs).
+        keyspace::test_add_l1_capture_ns(5_000);
+        server.snapshot_tick(true);
+        assert!(
+            server.snapshot_iter_pump_capture_max_us >= 5,
+            "the per-iteration (pump + L1) maximum is recorded"
+        );
+        assert!(
+            info_field(
+                &mut server,
+                b"persistence",
+                "snapshot_iter_pump_capture_max_us"
+            )
+            .parse::<u64>()
+            .expect("iter max")
+                >= 5
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while server.snapshot.is_some() {
+            assert!(Instant::now() < deadline, "the observability save stuck");
+            server.snapshot_tick(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        assert!(
+            server.snapshot_last_run_elapsed_us > 0,
+            "the last run's wall time is kept after it ends"
+        );
+        assert!(
+            info_field(&mut server, b"persistence", "snapshot_run_elapsed_us")
+                .parse::<u64>()
+                .expect("run elapsed")
+                > 0
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// ADR-0010 (c) 3-iv: thread-build server wiring tests. The thread build now
@@ -5447,6 +5588,39 @@ mod thread_clone_server_tests {
             assert!(Instant::now() < end, "the reader never finished the scan");
             std::thread::yield_now();
         }
+    }
+
+    /// ADR-0010 (c) 4b: `snapshot_retired_bytes_peak` (thread build) is the
+    /// control's retired high-water mark; it is 0 elsewhere. Guard-removed,
+    /// the alias stays 0 while the existing control field is positive.
+    #[test]
+    fn thread_info_reports_snapshot_retired_bytes_peak() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("retired-bytes-peak");
+        server.snapshot_dir = dir.clone();
+        server
+            .store
+            .db(0)
+            .expect("db0")
+            .set(b"large", &vec![b'o'; 9 * 1024 * 1024], None);
+        start_attached(&mut server, &dir);
+        // Retire the old 9 MiB value while the reader may still need it.
+        server
+            .store
+            .db(0)
+            .expect("db0")
+            .set(b"large", &vec![b'n'; 9 * 1024 * 1024], None);
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the thread save commits");
+        let peak: u64 = info_field(&mut server, b"persistence", "snapshot_retired_bytes_peak")
+            .parse()
+            .expect("retired bytes peak");
+        let existing: u64 = info_field(&mut server, b"persistence", "snapshot_retired_peak_bytes")
+            .parse()
+            .expect("retired peak bytes");
+        assert_eq!(peak, existing, "the new alias reads the same control value");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// One attached save attaches a big hash and completes; exactly one

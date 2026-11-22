@@ -454,6 +454,16 @@ tests=(
   rdb_set_builder_intset_result_releases_its_duplicate_set
   rdb_set_builder_listpack_result_releases_its_duplicate_set
   rdb_set_builder_table_result_releases_its_duplicate_set
+  # ADR-0010 (c) 4b: observability counters.
+  snapshot_metrics_record_clone_and_pin_peaks
+  snapshot_metrics_record_l1_capture_bytes_and_stalls
+  snapshot_metrics_record_pump_copy_and_ahead_gate
+  snapshot_hard_expand_kills_counts_the_abort
+  info_reports_new_snapshot_observability_fields
+  eventloop_metrics_are_real_not_hardcoded
+  command_execution_records_eventloop_duration
+  bgsave_start_attach_and_iteration_observability
+  thread_info_reports_snapshot_retired_bytes_peak
 )
 rc=0
 : > "$out"

@@ -353,12 +353,35 @@ impl Server {
                     // FerroKV-specific, not Valkey fields (the second-thread traversal).
                     let [sync, waits, wait_max_us, peak, uncharged_peak] = self.snapshot_counters();
                     let (orphans, orphan_peak) = keyspace::list::snapshot_orphan_bytes();
+                    // ADR-0010 (c) step 4b observability. Per-run counters are
+                    // reset at BGSAVE start; the "last" fields keep the last
+                    // run; the peaks and pump/L1 maxima are read from the view's
+                    // relaxed per-run counters. `snapshot_retired_bytes_peak`
+                    // is 0 outside the thread build (no control to read).
+                    let m = keyspace::snapshot_metrics();
                     format!(
-                        "snapshot_writer_bytes:{}\r\nsnapshot_clone_bytes:{}\r\nsnapshot_clone_pin_bytes:{}\r\nsnapshot_clones_open:{}\r\nsnapshot_sync_records:{sync}\r\nsnapshot_limit_waits:{waits}\r\nsnapshot_limit_wait_max_us:{wait_max_us}\r\nsnapshot_retired_peak_bytes:{peak}\r\nsnapshot_uncharged_retired_peak_bytes:{uncharged_peak}\r\nsnapshot_orphan_bytes:{orphans}\r\nsnapshot_orphan_bytes_peak:{orphan_peak}\r\n",
+                        "snapshot_writer_bytes:{}\r\nsnapshot_clone_bytes:{}\r\nsnapshot_clone_pin_bytes:{}\r\nsnapshot_clones_open:{}\r\nsnapshot_clone_bytes_peak:{}\r\nsnapshot_clone_pin_bytes_peak:{}\r\nsnapshot_sync_records:{sync}\r\nsnapshot_limit_waits:{waits}\r\nsnapshot_limit_wait_max_us:{wait_max_us}\r\nsnapshot_retired_peak_bytes:{peak}\r\nsnapshot_retired_bytes_peak:{peak}\r\nsnapshot_uncharged_retired_peak_bytes:{uncharged_peak}\r\nsnapshot_orphan_bytes:{orphans}\r\nsnapshot_orphan_bytes_peak:{orphan_peak}\r\nsnapshot_l1_stalls:{}\r\nsnapshot_l1_stall_max_us:{}\r\nsnapshot_l1_capture_max_bytes:{}\r\nsnapshot_pump_us:{}\r\nsnapshot_run_elapsed_us:{}\r\nsnapshot_copy_step_max_us:{}\r\nsnapshot_pump_call_max_us:{}\r\nsnapshot_pump_ahead_gated:{}\r\nsnapshot_iter_pump_capture_max_us:{}\r\nsnapshot_last_start_us:{}\r\nsnapshot_last_attach_us:{}\r\nsnapshot_last_clones_attached:{}\r\nsnapshot_hard_expand_kills:{}\r\nsnapshot_eventloop_iter_max_us:{}\r\nsnapshot_eventloop_iters_over_10ms:{}\r\n",
                         self.snapshot_writer_bytes(),
                         self.snapshot_clone_bytes(),
                         self.snapshot_clone_pin_bytes(),
                         self.snapshot_clones_open(),
+                        m.clone_bytes_peak,
+                        m.clone_pin_bytes_peak,
+                        m.l1_stalls,
+                        m.l1_stall_max_us,
+                        m.l1_capture_max_bytes,
+                        m.pump_total_ns / 1_000,
+                        self.snapshot_run_elapsed_us(),
+                        m.copy_step_max_us,
+                        m.pump_call_max_us,
+                        m.pump_ahead_gated,
+                        self.snapshot_iter_pump_capture_max_us,
+                        self.snapshot_last_start_us,
+                        self.snapshot_last_attach_us,
+                        self.snapshot_last_clones_attached,
+                        m.hard_expand_kills,
+                        self.snapshot_eventloop_iter_max_us,
+                        self.snapshot_eventloop_iters_over_10ms,
                     )
                 },
             );
@@ -377,7 +400,7 @@ impl Server {
     }
 
     fn info_stats(&self) -> String {
-        format!(
+        let text = format!(
             "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\ninstantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:0\r\ntotal_net_output_bytes:0\r\ntotal_net_repl_input_bytes:0\r\ntotal_net_repl_output_bytes:0\r\ntotal_net_cluster_slot_import_bytes:0\r\ntotal_net_cluster_slot_export_bytes:0\r\ninstantaneous_input_kbps:0.00\r\ninstantaneous_output_kbps:0.00\r\ninstantaneous_input_repl_kbps:0.00\r\ninstantaneous_output_repl_kbps:0.00\r\nrejected_connections:0\r\nsync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\nexpired_keys:{}\r\nexpired_fields:{}\r\nexpired_stale_perc:0.00\r\nexpired_keys_with_volatile_items_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\nexpire_cycle_cpu_milliseconds:{}\r\nevicted_keys:0\r\nevicted_clients:0\r\nevicted_scripts:0\r\ntotal_eviction_exceeded_time:0\r\ncurrent_eviction_exceeded_time:0\r\nkeyspace_hits:{}\r\nkeyspace_misses:{}\r\npubsub_channels:0\r\npubsub_patterns:0\r\npubsubshard_channels:0\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\nmigrate_cached_sockets:0\r\nslave_expires_tracked_keys:0\r\nactive_defrag_hits:0\r\nactive_defrag_misses:0\r\nactive_defrag_key_hits:0\r\nactive_defrag_key_misses:0\r\ntotal_active_defrag_time:0\r\ncurrent_active_defrag_time:0\r\ntracking_total_keys:0\r\ntracking_total_items:0\r\ntracking_total_prefixes:0\r\nunexpected_error_replies:0\r\ntotal_error_replies:{}\r\ndump_payload_sanitizations:0\r\ntotal_reads_processed:0\r\ntotal_writes_processed:0\r\nio_threaded_reads_processed:0\r\nio_threaded_writes_processed:0\r\nio_threaded_freed_objects:0\r\nio_threaded_accept_processed:0\r\nio_threaded_poll_processed:0\r\nio_threaded_total_prefetch_batches:0\r\nio_threaded_total_prefetch_entries:0\r\nclient_query_buffer_limit_disconnections:0\r\nclient_output_buffer_limit_disconnections:0\r\nreply_buffer_shrinks:0\r\nreply_buffer_expands:0\r\neventloop_cycles:1\r\neventloop_duration_sum:1\r\neventloop_duration_cmd_sum:1\r\ninstantaneous_eventloop_cycles_per_sec:1\r\ninstantaneous_eventloop_duration_usec:1\r\nacl_access_denied_auth:0\r\nacl_access_denied_cmd:0\r\nacl_access_denied_key:0\r\nacl_access_denied_channel:0\r\nacl_access_denied_tls_cert:0\r\nacl_access_denied_db:0\r\n",
             self.total_connections_received,
             self.total_commands,
@@ -387,6 +410,48 @@ impl Server {
             self.hits,
             self.misses,
             self.total_error_replies,
+        );
+        // port of valkey-9.1.2 server.c:genValkeyInfoString (Stats). These are
+        // REAL cumulative/moving values (ADR-0010 (c) step 4b), not the old
+        // hardcoded 1s:
+        // - eventloop_cycles = completed iterations;
+        // - eventloop_duration_sum = cumulative iteration usec (`latency.c`);
+        // - eventloop_duration_cmd_sum = cumulative top-level command usec;
+        // - instantaneous_eventloop_cycles_per_sec / _duration_usec = the
+        //   mean of the last 16 100 ms windows (`trackInstantaneousMetric`).
+        text.replacen(
+            "eventloop_cycles:1",
+            &format!("eventloop_cycles:{}", self.eventloop_cycles),
+            1,
+        )
+        .replacen(
+            "eventloop_duration_sum:1",
+            &format!("eventloop_duration_sum:{}", self.eventloop_duration_sum_us),
+            1,
+        )
+        .replacen(
+            "eventloop_duration_cmd_sum:1",
+            &format!(
+                "eventloop_duration_cmd_sum:{}",
+                self.eventloop_duration_cmd_sum_us
+            ),
+            1,
+        )
+        .replacen(
+            "instantaneous_eventloop_cycles_per_sec:1",
+            &format!(
+                "instantaneous_eventloop_cycles_per_sec:{}",
+                self.inst_eventloop_cycles.average()
+            ),
+            1,
+        )
+        .replacen(
+            "instantaneous_eventloop_duration_usec:1",
+            &format!(
+                "instantaneous_eventloop_duration_usec:{}",
+                self.inst_eventloop_duration.average()
+            ),
+            1,
         )
     }
 

@@ -502,6 +502,11 @@ pub(super) fn run() -> io::Result<()> {
             poll_timeout = poll_timeout.min(Duration::from_millis(wait));
         }
         poll.poll(&mut events, Some(poll_timeout))?;
+        // ADR-0010 (c) 4b: the iteration's active time starts when poll
+        // returns (Valkey's `afterSleep` sets `server.el_start` there), so the
+        // poll wait is excluded. `snapshot_tick` reads the previous iteration's
+        // duration as `eventloop_last_iter_us` (the plain `T_last` for 4c).
+        let iter_start = Instant::now();
         server.update_cached_time();
         let ready: Vec<_> = events
             .iter()
@@ -676,7 +681,13 @@ pub(super) fn run() -> io::Result<()> {
                     .expect("database index")
                     .rehash_microseconds(remaining);
             }
+            // Valkey 9.1.2 server.c:serverCron samples the instantaneous
+            // event-loop metrics every 100 ms; this is FerroKV's 100 ms cron.
+            server.sample_instantaneous_metrics();
         }
+        // ADR-0010 (c) 4b: one completed event-loop iteration. Recorded last so
+        // the next `snapshot_tick` sees it as `T_last`.
+        server.update_eventloop_metrics(iter_start.elapsed().as_micros() as u64);
     }
 }
 

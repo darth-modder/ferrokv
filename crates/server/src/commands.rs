@@ -34,6 +34,24 @@ pub(super) fn take_notice_log() -> Vec<String> {
     NOTICE_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }
 
+/// ADR-0010 (c) step 4b: brackets one command's synchronous L1 capture
+/// accounting. A guard covers every early return of `call`; nested EXEC calls
+/// keep the outer command's sum (only the outermost publishes).
+struct L1CommandGuard;
+
+impl L1CommandGuard {
+    fn new() -> Self {
+        keyspace::l1_command_begin();
+        Self
+    }
+}
+
+impl Drop for L1CommandGuard {
+    fn drop(&mut self) {
+        keyspace::l1_command_end();
+    }
+}
+
 // port of valkey-9.1.2 object.c:objectComputeSize (strings)
 fn object_compute_size(layout: &keyspace::ObjectLayout) -> usize {
     let mut size = jemalloc_size_class(layout.object_size);
@@ -188,6 +206,21 @@ impl Server {
             snapshot_last_pump_budget_us: 0,
             snapshot_writer_bytes_done: 0,
             snapshot_counters: [0; 5],
+            snapshot_last_start_us: 0,
+            snapshot_last_attach_us: 0,
+            snapshot_last_clones_attached: 0,
+            snapshot_last_run_elapsed_us: 0,
+            snapshot_iter_pump_capture_max_us: 0,
+            snapshot_eventloop_iter_max_us: 0,
+            snapshot_eventloop_iters_over_10ms: 0,
+            eventloop_last_iter_us: 0,
+            eventloop_cycles: 0,
+            eventloop_duration_sum_us: 0,
+            eventloop_duration_cmd_sum_us: 0,
+            eventloop_iter_max_us: 0,
+            eventloop_iters_over_10ms: 0,
+            inst_eventloop_cycles: InstMetric::new(),
+            inst_eventloop_duration: InstMetric::new(),
             rdb_last_save_time: unix_ms() / 1000,
             rdb_last_bgsave_ok: true,
             rdb_last_bgsave_time_sec: -1,
@@ -208,6 +241,65 @@ impl Server {
         self.now_us = unix_us();
         self.now_ms = self.now_us / 1_000;
         keyspace::set_lru_clock((self.now_ms / 1_000) as u32);
+    }
+
+    // ADR-0010 (c) step 4b: one completed event-loop iteration. `iter_us` is
+    // the active time (from the poll return to the loop tail), excluding the
+    // poll wait, matching Valkey's `el_start`..`beforeSleep` window.
+    pub(super) fn update_eventloop_metrics(&mut self, iter_us: u64) {
+        self.eventloop_cycles = self.eventloop_cycles.saturating_add(1);
+        self.eventloop_duration_sum_us = self.eventloop_duration_sum_us.saturating_add(iter_us);
+        self.eventloop_iter_max_us = self.eventloop_iter_max_us.max(iter_us);
+        if iter_us > 10_000 {
+            self.eventloop_iters_over_10ms = self.eventloop_iters_over_10ms.saturating_add(1);
+        }
+        // The snapshot-scoped maxima are per run: reset at BGSAVE start, and
+        // updated only while a run is active.
+        if self.snapshot.is_some() {
+            self.snapshot_eventloop_iter_max_us = self.snapshot_eventloop_iter_max_us.max(iter_us);
+            if iter_us > 10_000 {
+                self.snapshot_eventloop_iters_over_10ms =
+                    self.snapshot_eventloop_iters_over_10ms.saturating_add(1);
+            }
+        }
+        // Exposed as the plain `T_last` for the next snapshot tick (4c).
+        self.eventloop_last_iter_us = iter_us;
+    }
+
+    /// Add one top-level command's execution time (`eventloop_duration_cmd_sum`).
+    pub(super) fn record_command_duration(&mut self, usec: u64) {
+        self.eventloop_duration_cmd_sum_us =
+            self.eventloop_duration_cmd_sum_us.saturating_add(usec);
+    }
+
+    /// Valkey `serverCron`'s 100 ms instantaneous-metric sampling
+    /// (`trackInstantaneousMetric` for EL_CYCLE and EL_DURATION).
+    pub(crate) fn sample_instantaneous_metrics_at(&mut self, now_us: u64) {
+        self.inst_eventloop_cycles
+            .track(self.eventloop_cycles, now_us, 1_000_000);
+        self.inst_eventloop_duration.track(
+            self.eventloop_duration_sum_us,
+            self.eventloop_cycles,
+            1,
+        );
+    }
+
+    pub(super) fn sample_instantaneous_metrics(&mut self) {
+        let now = u64::try_from(unix_us()).unwrap_or(0);
+        self.sample_instantaneous_metrics_at(now);
+    }
+
+    /// Start-of-BGSAVE reset for every per-run snapshot counter (ADR-0010 (c)
+    /// 4b). "Last" fields (`snapshot_last_start_us`, the `rdb_*` fields and
+    /// the event-loop totals) are intentionally untouched.
+    pub(super) fn reset_snapshot_run_metrics(&mut self) {
+        keyspace::reset_snapshot_metrics();
+        self.snapshot_last_attach_us = 0;
+        self.snapshot_last_clones_attached = 0;
+        self.snapshot_last_run_elapsed_us = 0;
+        self.snapshot_iter_pump_capture_max_us = 0;
+        self.snapshot_eventloop_iter_max_us = 0;
+        self.snapshot_eventloop_iters_over_10ms = 0;
     }
 
     // The typed-key side tables are empty unless a non-string fixture or native collection
@@ -948,6 +1040,9 @@ impl Server {
         info: &'static CommandInfo,
         args: &[Vec<u8>],
     ) -> Vec<u8> {
+        // ADR-0010 (c) 4b: bracket this command's synchronous L1 captures.
+        // The guard runs on every return path; nested EXEC calls nest.
+        let _l1 = L1CommandGuard::new();
         let saved_propagation_db = self.propagation_db;
         let saved_caller_local = self.caller_local;
         let saved_no_touch = keyspace::no_touch();
@@ -1170,9 +1265,16 @@ impl Server {
             self.total_commands += 1;
         }
         self.total_commands += 1;
+        let elapsed_us = began.elapsed().as_micros() as u64;
+        // port of valkey-9.1.2 server.c:call: only a top-level execution unit
+        // contributes to `eventloop_duration_cmd_sum` (execution_depth == 1
+        // here; EXEC's inner calls are nested).
+        if self.execution_depth == 1 {
+            self.record_command_duration(elapsed_us);
+        }
         let stat = self.stats.entry(info.full).or_default();
         stat.calls += 1;
-        stat.usec += began.elapsed().as_micros() as u64;
+        stat.usec += elapsed_us;
         if failed {
             stat.failed += 1;
         }
@@ -6750,6 +6852,34 @@ mod lua_1a_tests {
             assert_eq!((*flags & CMD_WRITE) != 0, info.is_write, "WRITE for {full}");
             assert_eq!(*arity, info.arity, "arity for {full}");
         }
+    }
+
+    /// ADR-0010 (c) 4b: `eventloop_duration_cmd_sum` counts top-level command
+    /// execution time (Valkey `durationAddSample(EL_DURATION_TYPE_CMD)`).
+    /// Guard-removed (the `record_command_duration` call in `call`), the sum
+    /// stays at its pre-command value.
+    #[test]
+    fn command_execution_records_eventloop_duration() {
+        let mut server = Server::new();
+        server
+            .config
+            .insert(b"enable-debug-command".to_vec(), b"local".to_vec());
+        let mut client = test_client(1, true);
+        let before = server.eventloop_duration_cmd_sum_us;
+        let sleep = &[
+            b"DEBUG".as_slice(),
+            b"SLEEP".as_slice(),
+            b"0.005".as_slice(),
+        ];
+        assert_eq!(
+            server.process_command(&mut client, Command(args(sleep))),
+            simple(b"OK")
+        );
+        assert!(
+            server.eventloop_duration_cmd_sum_us >= before + 4_000,
+            "a 5 ms command adds about 5000 us: before={before} after={}",
+            server.eventloop_duration_cmd_sum_us
+        );
     }
 
     // caller_local is read at the top of process_command: the DEBUG protection

@@ -47,6 +47,55 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DB_COUNT: usize = 16;
 const PROTO_MAX_BULK_LEN: usize = 512 * 1024 * 1024;
+
+/// Valkey's 100 ms instantaneous-metric window (`STATS_METRIC_SAMPLES`, server.c).
+const INST_METRIC_SAMPLES: usize = 16;
+
+/// A port of Valkey's `inst_metric` entry (server.c:trackInstantaneousMetric):
+/// a ring of 16 window averages plus the previous (value, base) pair.
+#[derive(Clone, Copy)]
+struct InstMetric {
+    samples: [u64; INST_METRIC_SAMPLES],
+    idx: usize,
+    last_base: u64,
+    last_value: u64,
+}
+
+impl InstMetric {
+    const fn new() -> Self {
+        Self {
+            samples: [0; INST_METRIC_SAMPLES],
+            idx: 0,
+            last_base: 0,
+            last_value: 0,
+        }
+    }
+
+    /// Add one window sample, then advance the ring (`trackInstantaneousMetric`).
+    fn track(&mut self, value: u64, base: u64, factor: u64) {
+        if self.last_base > 0 {
+            let delta_base = base.saturating_sub(self.last_base);
+            let delta_value = value.saturating_sub(self.last_value);
+            let avg = if delta_base > 0 {
+                delta_value
+                    .saturating_mul(factor)
+                    .checked_div(delta_base)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            self.samples[self.idx] = avg;
+            self.idx = (self.idx + 1) % INST_METRIC_SAMPLES;
+        }
+        self.last_base = base;
+        self.last_value = value;
+    }
+
+    /// The mean of all samples (`getInstantaneousMetric`).
+    fn average(&self) -> u64 {
+        self.samples.iter().sum::<u64>() / INST_METRIC_SAMPLES as u64
+    }
+}
 struct Client {
     socket: Option<TcpStream>,
     decoder: Decoder,
@@ -203,6 +252,44 @@ struct Server {
     /// FerroKV-specific counters of the last (or running) BGSAVE traversal, reset when a
     /// BGSAVE starts: synchronous records, limit waits, longest wait in us, retired peak bytes.
     snapshot_counters: [u64; 5],
+    // --- ADR-0010 (c) step 4b: snapshot observability ---
+    /// Server-side `start_bgsave` cost of the last start, in microseconds.
+    /// Not reset at start; it is overwritten when the next start completes.
+    snapshot_last_start_us: u64,
+    /// Time spent attaching clones at the last start, in microseconds.
+    /// Reset to 0 at start and filled once attach completes.
+    snapshot_last_attach_us: u64,
+    /// Clones attached by the last start (0 with `snapshot-clone-attach no`).
+    /// Reset to 0 at start and filled once attach completes.
+    snapshot_last_clones_attached: u64,
+    /// Wall time of the current run, or of the last run once it ended.
+    /// Reset to 0 at start; updated live while a run is active.
+    snapshot_last_run_elapsed_us: u64,
+    /// Largest per-iteration sum of (pump + L1 capture) in the current or
+    /// last run. Per-run: reset at BGSAVE start.
+    snapshot_iter_pump_capture_max_us: u64,
+    /// Largest event-loop iteration during the current/last run. Per-run.
+    snapshot_eventloop_iter_max_us: u64,
+    /// Event-loop iterations over 10 ms during the current/last run. Per-run.
+    snapshot_eventloop_iters_over_10ms: u64,
+    /// The previous event-loop iteration's duration, in microseconds. This is
+    /// the plain `T_last` value 4c consumes; 4b only measures and exposes it.
+    eventloop_last_iter_us: u64,
+    // --- Valkey event-loop duration metrics (server.c, latency.c) ---
+    /// `eventloop_cycles`: completed event-loop iterations.
+    eventloop_cycles: u64,
+    /// `eventloop_duration_sum`: cumulative iteration duration, microseconds.
+    eventloop_duration_sum_us: u64,
+    /// `eventloop_duration_cmd_sum`: cumulative top-level command time, microseconds.
+    eventloop_duration_cmd_sum_us: u64,
+    /// `eventloop_iter_max_us`: longest iteration since start (not reset).
+    eventloop_iter_max_us: u64,
+    /// `eventloop_iters_over_10ms`: iterations over 10 ms since start.
+    eventloop_iters_over_10ms: u64,
+    /// Valkey `STATS_METRIC_EL_CYCLE` (cycles per second over 100 ms windows).
+    inst_eventloop_cycles: InstMetric,
+    /// Valkey `STATS_METRIC_EL_DURATION` (average iteration usec per window).
+    inst_eventloop_duration: InstMetric,
     rdb_last_save_time: i64,
     rdb_last_bgsave_ok: bool,
     rdb_last_bgsave_time_sec: i64,
@@ -976,6 +1063,92 @@ mod tests {
         assert!(
             info.contains("snapshot_uncharged_retired_peak_bytes:0\r\n"),
             "{info}"
+        );
+    }
+
+    /// ADR-0010 (c) step 4b: every new INFO field is present exactly once on a
+    /// fresh server (the persistence section). Guard-removed, the field is
+    /// missing.
+    #[test]
+    fn info_reports_new_snapshot_observability_fields() {
+        let info = Server::new().info_persistence();
+        for field in [
+            "snapshot_clone_bytes_peak",
+            "snapshot_clone_pin_bytes_peak",
+            "snapshot_retired_bytes_peak",
+            "snapshot_l1_stalls",
+            "snapshot_l1_stall_max_us",
+            "snapshot_l1_capture_max_bytes",
+            "snapshot_pump_us",
+            "snapshot_run_elapsed_us",
+            "snapshot_copy_step_max_us",
+            "snapshot_pump_call_max_us",
+            "snapshot_pump_ahead_gated",
+            "snapshot_iter_pump_capture_max_us",
+            "snapshot_last_start_us",
+            "snapshot_last_attach_us",
+            "snapshot_last_clones_attached",
+            "snapshot_hard_expand_kills",
+            "snapshot_eventloop_iter_max_us",
+            "snapshot_eventloop_iters_over_10ms",
+        ] {
+            let needle = format!("{field}:");
+            assert_eq!(
+                info.matches(&needle).count(),
+                1,
+                "{field} must appear exactly once in INFO persistence"
+            );
+        }
+        let memory = Server::new().info(false, &args(&[b"INFO", b"memory"]));
+        assert!(
+            String::from_utf8_lossy(&memory).contains("db_large_index_bytes:"),
+            "db_large_index_bytes is in the memory section"
+        );
+        // `latest_fork_usec` stays 0: FerroKV does not fork.
+        let stats = Server::new().info(false, &args(&[b"INFO", b"stats"]));
+        let stats = String::from_utf8_lossy(&stats);
+        assert!(stats.contains("latest_fork_usec:0\r\n"), "{stats}");
+    }
+
+    /// Port of Valkey's event-loop duration metrics (`server.c`): the four
+    /// formerly hardcoded-1 fields are real, including the 16-window
+    /// instantaneous means.
+    #[test]
+    fn eventloop_metrics_are_real_not_hardcoded() {
+        let mut server = Server::new();
+        server.update_eventloop_metrics(500);
+        server.update_eventloop_metrics(500);
+        server.record_command_duration(7);
+        let mut now = 1_000_000u64;
+        for _ in 0..17 {
+            server.update_eventloop_metrics(500);
+            server.update_eventloop_metrics(500);
+            now += 100_000;
+            server.sample_instantaneous_metrics_at(now);
+        }
+        let reply = server.info(false, &args(&[b"INFO", b"stats"]));
+        let text = String::from_utf8_lossy(&reply);
+        // 2 updates + 17 * 2 = 36 iterations of 500 us each.
+        assert!(
+            text.contains("eventloop_cycles:36\r\n"),
+            "eventloop_cycles is real: {text}"
+        );
+        assert!(
+            text.contains("eventloop_duration_sum:18000\r\n"),
+            "eventloop_duration_sum is in microseconds: {text}"
+        );
+        assert!(
+            text.contains("eventloop_duration_cmd_sum:7\r\n"),
+            "eventloop_duration_cmd_sum is real: {text}"
+        );
+        // Each window: +2 cycles and +1000 us over 100 ms.
+        assert!(
+            text.contains("instantaneous_eventloop_cycles_per_sec:20\r\n"),
+            "cycles/sec mean: {text}"
+        );
+        assert!(
+            text.contains("instantaneous_eventloop_duration_usec:500\r\n"),
+            "duration mean: {text}"
         );
     }
 

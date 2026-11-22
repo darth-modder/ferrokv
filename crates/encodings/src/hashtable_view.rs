@@ -74,6 +74,183 @@ pub fn new_owner() -> Owner {
 /// (`scripts/ci-1a-legacy-owner.sh`) pins every use.
 pub const LEGACY_OWNER: Owner = Owner(NonZeroU64::new(1).unwrap());
 
+// ---------------------------------------------------------------------------------------
+// ADR-0010 (c) step 4b: per-save observability counters
+// ---------------------------------------------------------------------------------------
+
+/// Observability snapshot of one clone run (ADR-0010 (c) step 4b). Every value
+/// is process-global and `Relaxed`; [`reset_snapshot_metrics`] clears them at
+/// BGSAVE start, so production (one save at a time) reads a per-run view. A
+/// second concurrent run on the same process would mix them, which the server
+/// already refuses.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SnapshotMetrics {
+    /// Synchronous (command-path) L1 captures that took more than 2 ms.
+    pub l1_stalls: u64,
+    /// Longest such capture, in microseconds.
+    pub l1_stall_max_us: u64,
+    /// Largest non-target payload sum one command captured synchronously.
+    pub l1_capture_max_bytes: u64,
+    /// Total time spent inside every `pump` call in the run, in nanoseconds.
+    pub pump_total_ns: u64,
+    /// Longest single head-clone copy step, in microseconds.
+    pub copy_step_max_us: u64,
+    /// Longest single `pump` call, in microseconds.
+    pub pump_call_max_us: u64,
+    /// Head passes that ended because the CLONE_AHEAD gate was closed.
+    pub pump_ahead_gated: u64,
+    /// Peak run-wide charged clone bytes.
+    pub clone_bytes_peak: usize,
+    /// Peak run-wide pinned (adopted) clone bytes.
+    pub clone_pin_bytes_peak: usize,
+    /// Thread-build hard-expand kills observed since the run started.
+    pub hard_expand_kills: u64,
+}
+
+/// L1 captures longer than this are stall samples (ADR-0010 (c) §8 G2).
+const L1_STALL_US: u64 = 2_000;
+
+static SN_L1_STALLS: AtomicU64 = AtomicU64::new(0);
+static SN_L1_STALL_MAX_US: AtomicU64 = AtomicU64::new(0);
+static SN_L1_CAPTURE_MAX_BYTES: AtomicU64 = AtomicU64::new(0);
+static SN_PUMP_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+static SN_COPY_STEP_MAX_US: AtomicU64 = AtomicU64::new(0);
+static SN_PUMP_CALL_MAX_US: AtomicU64 = AtomicU64::new(0);
+static SN_PUMP_AHEAD_GATED: AtomicU64 = AtomicU64::new(0);
+static SN_CLONE_BYTES_PEAK: AtomicUsize = AtomicUsize::new(0);
+static SN_CLONE_PIN_BYTES_PEAK: AtomicUsize = AtomicUsize::new(0);
+static SN_HARD_EXPAND_KILLS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Nesting depth of the current top-level command (EXEC nests).
+    static L1_CMD_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// Payload bytes captured synchronously by the current command.
+    static L1_CMD_BYTES: Cell<u64> = const { Cell::new(0) };
+    /// L1 capture nanoseconds in the current event-loop iteration.
+    static ITER_L1_NS: Cell<u64> = const { Cell::new(0) };
+    /// Pump nanoseconds in the current event-loop iteration.
+    static ITER_PUMP_NS: Cell<u64> = const { Cell::new(0) };
+    /// Test-only artificial delay added to a synchronous capture (µs).
+    #[cfg(test)]
+    static TEST_L1_STALL_US: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Clear every per-run observability counter (BGSAVE start).
+///
+/// Also clears this thread's per-iteration accumulators, so a capture from a
+/// previous run cannot leak into the new run's first iteration. Called on the
+/// executor thread, which is the only thread that captures or pumps.
+pub fn reset_snapshot_metrics() {
+    for counter in [
+        &SN_L1_STALLS,
+        &SN_L1_STALL_MAX_US,
+        &SN_L1_CAPTURE_MAX_BYTES,
+        &SN_PUMP_TOTAL_NS,
+        &SN_COPY_STEP_MAX_US,
+        &SN_PUMP_CALL_MAX_US,
+        &SN_PUMP_AHEAD_GATED,
+        &SN_HARD_EXPAND_KILLS,
+    ] {
+        counter.store(0, Ordering::Relaxed);
+    }
+    SN_CLONE_BYTES_PEAK.store(0, Ordering::Relaxed);
+    SN_CLONE_PIN_BYTES_PEAK.store(0, Ordering::Relaxed);
+    let _ = L1_CMD_DEPTH.try_with(|d| d.set(0));
+    let _ = L1_CMD_BYTES.try_with(|b| b.set(0));
+    let _ = ITER_L1_NS.try_with(|n| n.set(0));
+    let _ = ITER_PUMP_NS.try_with(|n| n.set(0));
+}
+
+/// Read the per-run observability counters (INFO).
+pub fn snapshot_metrics() -> SnapshotMetrics {
+    SnapshotMetrics {
+        l1_stalls: SN_L1_STALLS.load(Ordering::Relaxed),
+        l1_stall_max_us: SN_L1_STALL_MAX_US.load(Ordering::Relaxed),
+        l1_capture_max_bytes: SN_L1_CAPTURE_MAX_BYTES.load(Ordering::Relaxed),
+        pump_total_ns: SN_PUMP_TOTAL_NS.load(Ordering::Relaxed),
+        copy_step_max_us: SN_COPY_STEP_MAX_US.load(Ordering::Relaxed),
+        pump_call_max_us: SN_PUMP_CALL_MAX_US.load(Ordering::Relaxed),
+        pump_ahead_gated: SN_PUMP_AHEAD_GATED.load(Ordering::Relaxed),
+        clone_bytes_peak: SN_CLONE_BYTES_PEAK.load(Ordering::Relaxed),
+        clone_pin_bytes_peak: SN_CLONE_PIN_BYTES_PEAK.load(Ordering::Relaxed),
+        hard_expand_kills: SN_HARD_EXPAND_KILLS.load(Ordering::Relaxed),
+    }
+}
+
+/// Begin one command's synchronous-capture accounting. Nested calls (EXEC
+/// inner commands) keep the outer command's sum; only the outermost publishes.
+pub fn l1_command_begin() {
+    let _ = L1_CMD_DEPTH.try_with(|depth| {
+        if depth.get() == 0 {
+            let _ = L1_CMD_BYTES.try_with(|bytes| bytes.set(0));
+        }
+        depth.set(depth.get().saturating_add(1));
+    });
+}
+
+/// End one command's synchronous-capture accounting; the outermost call
+/// publishes the command's captured-payload high-water mark.
+pub fn l1_command_end() {
+    let _ = L1_CMD_DEPTH.try_with(|depth| {
+        let next = depth.get().saturating_sub(1);
+        depth.set(next);
+        if next == 0
+            && let Ok(bytes) = L1_CMD_BYTES.try_with(Cell::take)
+        {
+            SN_L1_CAPTURE_MAX_BYTES.fetch_max(bytes, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Drain this thread's (pump + L1 capture) nanoseconds for the current
+/// event-loop iteration. `snapshot_tick` folds it into
+/// `snapshot_iter_pump_capture_max_us` (ADR-0010 (c) step 4b; the 4c stacking
+/// caveat).
+pub fn take_iter_snapshot_activity_ns() -> u64 {
+    let l1 = ITER_L1_NS.try_with(Cell::take).unwrap_or(0);
+    let pump = ITER_PUMP_NS.try_with(Cell::take).unwrap_or(0);
+    l1.saturating_add(pump)
+}
+
+/// Test hook (always compiled, `#[doc(hidden)]`): add L1 capture time to the
+/// current iteration so a server test can pin the per-iteration maximum.
+#[doc(hidden)]
+pub fn test_add_l1_capture_ns(ns: u64) {
+    let _ = ITER_L1_NS.try_with(|cell| cell.set(cell.get().saturating_add(ns)));
+}
+
+/// Record one thread-build hard-expand kill (`abort_for_hard_expand`).
+pub fn note_hard_expand_kill() {
+    SN_HARD_EXPAND_KILLS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Fold one synchronous capture into the L1 counters. Runs only inside
+/// `touch_cold`, i.e. only while a table is marked (a save is active).
+fn record_l1_capture(elapsed_ns: u64, bytes: u64) {
+    let _ = ITER_L1_NS.try_with(|cell| cell.set(cell.get().saturating_add(elapsed_ns)));
+    let _ = L1_CMD_BYTES.try_with(|cell| cell.set(cell.get().saturating_add(bytes)));
+    let us = elapsed_ns / 1_000;
+    if us > L1_STALL_US {
+        SN_L1_STALLS.fetch_add(1, Ordering::Relaxed);
+        SN_L1_STALL_MAX_US.fetch_max(us, Ordering::Relaxed);
+    }
+}
+
+/// Fold one `pump` call into the pump counters; called only while a clone is
+/// open, so there is no no-save cost.
+fn record_pump_call(elapsed: Duration) {
+    let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+    SN_PUMP_TOTAL_NS.fetch_add(ns, Ordering::Relaxed);
+    SN_PUMP_CALL_MAX_US.fetch_max(ns / 1_000, Ordering::Relaxed);
+    let _ = ITER_PUMP_NS.try_with(|cell| cell.set(cell.get().saturating_add(ns)));
+}
+
+/// Record one copy step's duration; called only from the pump path.
+fn record_copy_step(elapsed: Duration) {
+    let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    SN_COPY_STEP_MAX_US.fetch_max(us, Ordering::Relaxed);
+}
+
 /// A run owns its charged-bytes and pin counters (FU-1C-RUNBYTES, A6).
 ///
 /// Production attaches through [`attach_in`] with one `Run` per save, so the
@@ -221,6 +398,8 @@ impl Charge {
     fn new(bytes: usize, run: &Arc<AtomicUsize>) -> Charge {
         alloc_acct::charge(Category::SnapshotBuffer, bytes);
         run.fetch_add(bytes, Ordering::Relaxed);
+        // ADR-0010 (c) 4b: the run-wide charged-bytes peak. Save-only path.
+        SN_CLONE_BYTES_PEAK.fetch_max(run.load(Ordering::Relaxed), Ordering::Relaxed);
         Charge {
             bytes,
             run: Arc::clone(run),
@@ -232,8 +411,11 @@ impl Charge {
     fn new_pin(bytes: usize, run: &Arc<AtomicUsize>, pin: Option<&Arc<AtomicUsize>>) -> Charge {
         alloc_acct::charge(Category::SnapshotBuffer, bytes);
         run.fetch_add(bytes, Ordering::Relaxed);
+        SN_CLONE_BYTES_PEAK.fetch_max(run.load(Ordering::Relaxed), Ordering::Relaxed);
         let pin = pin.map(|p| {
             p.fetch_add(bytes, Ordering::Relaxed);
+            // ADR-0010 (c) 4b: the run-wide pinned-bytes peak.
+            SN_CLONE_PIN_BYTES_PEAK.fetch_max(p.load(Ordering::Relaxed), Ordering::Relaxed);
             Arc::clone(p)
         });
         Charge {
@@ -2196,6 +2378,13 @@ fn capture_done(st: &mut CloneState, blk_pos: usize, root: usize) {
 /// captures the slot.
 unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, root: usize) {
     unsafe {
+        // ADR-0010 (c) step 4b L1 accounting: one synchronous capture. The two
+        // clock reads and the thread-local adds run only on a marked table
+        // (a save is active), so the no-save write path pays nothing.
+        let capture_start = Instant::now();
+        let mut captured_bytes = 0u64;
+        #[cfg(test)]
+        tests::test_l1_stall_delay();
         {
             let blk = st.blocks[blk_pos].as_ref().unwrap();
             debug_assert!(!blk.retired && root >= blk.start && root < blk.n);
@@ -2247,6 +2436,7 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
                 let total = item_len(e, wx);
                 let before = part.buf.len();
                 copy_range(e, wx, off, usize::MAX, &mut part.buf);
+                captured_bytes = captured_bytes.saturating_add((part.buf.len() - before) as u64);
                 part.off += part.buf.len() - before;
                 #[cfg(test)]
                 tests::test_touch_copy(part.buf.len() - before);
@@ -2266,6 +2456,7 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
             st.reserve_pending(want);
             let before = st.pending.len();
             copy_range(e, wx, 0, usize::MAX, &mut st.pending);
+            captured_bytes = captured_bytes.saturating_add((st.pending.len() - before) as u64);
             #[cfg(test)]
             tests::test_touch_copy(st.pending.len() - before);
             debug_assert_eq!(st.pending.len() - before, want);
@@ -2281,6 +2472,10 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
                 .is_none_or(|p| p.slot != (blk_pos, root))
         );
         capture_done(st, blk_pos, root);
+        record_l1_capture(
+            u64::try_from(capture_start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            captured_bytes,
+        );
     }
 }
 
@@ -2332,6 +2527,9 @@ pub unsafe fn pump(owner: Owner, deadline: Instant) -> Duration {
                         // `copy_step` batches below (M6), so queued alone
                         // would understate the head clone.
                         if st.inbox.queued_bytes() + st.pending.len() >= CLONE_AHEAD {
+                            // ADR-0010 (c) 4b: a head pass ended by the gate
+                            // (the duty-fail triage field).
+                            SN_PUMP_AHEAD_GATED.fetch_add(1, Ordering::Relaxed);
                             break;
                         }
                         // SAFETY: head clone's table is live (owned by the
@@ -2427,7 +2625,11 @@ pub unsafe fn pump(owner: Owner, deadline: Instant) -> Duration {
     for job in jobs {
         submit_job(job);
     }
-    t0.elapsed()
+    let elapsed = t0.elapsed();
+    // ADR-0010 (c) 4b: total pump time and the per-call maximum. Only reached
+    // with an open clone, so the no-save cost is zero.
+    record_pump_call(elapsed);
+    elapsed
 }
 
 /// MEDIUM-2: slots scanned between two deadline reads in `find_next_slot`.
@@ -2513,6 +2715,15 @@ fn find_next_slot(st: &mut CloneState, deadline: Instant) -> Option<(usize, usiz
         }
         st.cursor = (blk_pos, idx);
         return Some((blk_pos, idx));
+    }
+}
+
+/// ADR-0010 (c) 4b: records one copy step's duration on every return path.
+/// Only the pump (an open clone) constructs it, so it has no no-save cost.
+struct CopyStepTimer(Instant);
+impl Drop for CopyStepTimer {
+    fn drop(&mut self) {
+        record_copy_step(self.0.elapsed());
     }
 }
 
@@ -2641,6 +2852,9 @@ unsafe fn continue_after(
 /// pump.
 unsafe fn copy_step(st: &mut CloneState, deadline: Instant) -> CopyOut {
     unsafe {
+        // ADR-0010 (c) 4b: the per-step bound observed by G10. The guard covers
+        // every return path; it is constructed only by the pump.
+        let _step_timer = CopyStepTimer(Instant::now());
         if st.partial.is_some() {
             return advance_partial(st);
         }
@@ -3370,7 +3584,8 @@ mod tests {
     };
     use super::{
         CloneHead, LEGACY_OWNER, SetItem, U64Item, abort_all, abort_run, attach, attach_in,
-        new_owner, new_run, next_run_id, open_count, open_count_for, pump as view_pump, seal,
+        l1_command_begin, l1_command_end, new_owner, new_run, next_run_id, open_count,
+        open_count_for, pump as view_pump, reset_snapshot_metrics, seal, snapshot_metrics,
     };
 
     /// Test wrapper: the production `pump` is `unsafe` (I14); the encodings
@@ -5190,6 +5405,22 @@ mod tests {
     #[cfg(test)]
     pub(crate) fn test_touch_copy_bytes() -> usize {
         TOUCH_COPY_BYTES.with(|c| c.get())
+    }
+
+    /// ADR-0010 (c) 4b: make the next synchronous captures artificially slow,
+    /// so a test can force `snapshot_l1_stalls` without a huge fixture.
+    #[cfg(test)]
+    pub(super) fn test_set_l1_stall_us(us: u64) {
+        super::TEST_L1_STALL_US.with(|c| c.set(us));
+    }
+
+    /// Delay hook called by `touch_slot` inside its measured region.
+    #[cfg(test)]
+    pub(super) fn test_l1_stall_delay() {
+        let us = super::TEST_L1_STALL_US.with(|c| c.get());
+        if us > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(us));
+        }
     }
 
     // R1 probe: `pending.len()` at the moment a same-slot touch completes a
@@ -8057,6 +8288,122 @@ mod tests {
     /// walks, the queued items and the table handoffs discharge, and both
     /// counters reach 0.
     ///
+    /// ADR-0010 (c) 4b: `snapshot_clone_bytes_peak` and
+    /// `snapshot_clone_pin_bytes_peak` are updated by `Charge::new` and
+    /// `Charge::new_pin`. Guard-removed, both stay 0.
+    #[test]
+    fn snapshot_metrics_record_clone_and_pin_peaks() {
+        unsafe {
+            let _cap = BioCapture::install();
+            reset_snapshot_metrics();
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..12u32 {
+                h_set(
+                    &mut tm,
+                    format!("f{i:02}").as_bytes(),
+                    b"value",
+                    EXPIRY_NONE,
+                );
+            }
+            // A Run-attached clone has the pin counter that `new_pin` records.
+            let run = new_run();
+            let _inbox = attach_in(ht, &run, LEGACY_OWNER, head(12, false));
+            // Marked release adopts: the pin charge is minted here.
+            hashtable_release(ht);
+            let m = snapshot_metrics();
+            assert!(
+                m.clone_pin_bytes_peak > 0,
+                "adopt seeds the pin charge, so the pin peak must be set"
+            );
+            assert!(
+                m.clone_bytes_peak >= m.clone_pin_bytes_peak,
+                "the pin is part of the charged clone bytes"
+            );
+            // The adopted clone owns the table; its reclaim/seal frees it.
+            pump_until_drained();
+        }
+    }
+
+    /// ADR-0010 (c) 4b: a synchronous (L1) capture records its payload bytes,
+    /// its duration, and a > 2 ms stall. Guard-removed, `l1_stalls`,
+    /// `l1_stall_max_us` and `l1_capture_max_bytes` stay 0.
+    #[test]
+    fn snapshot_metrics_record_l1_capture_bytes_and_stalls() {
+        unsafe {
+            reset_snapshot_metrics();
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..4u32 {
+                h_set(
+                    &mut tm,
+                    format!("f{i}").as_bytes(),
+                    &[b'x'; 128],
+                    EXPIRY_NONE,
+                );
+            }
+            let _inbox = attach_ht(ht, false);
+            // Force a 3 ms capture: the delay is inside `touch_slot`'s measured
+            // region, so this is the same update site as a real slow capture.
+            test_set_l1_stall_us(3_000);
+            l1_command_begin();
+            h_set(&mut tm, b"f0", b"new", EXPIRY_NONE);
+            l1_command_end();
+            test_set_l1_stall_us(0);
+            let m = snapshot_metrics();
+            assert!(m.l1_stalls >= 1, "a 3 ms capture is a stall");
+            assert!(m.l1_stall_max_us >= 3_000, "the stall length is recorded");
+            assert!(
+                m.l1_capture_max_bytes > 0,
+                "the command's captured payload is recorded"
+            );
+            pump_until_drained();
+            hashtable_release(ht);
+        }
+    }
+
+    /// ADR-0010 (c) 4b: `snapshot_pump_us`, `_pump_call_max_us`,
+    /// `_copy_step_max_us` and `_pump_ahead_gated` are updated by the pump and
+    /// the CLONE_AHEAD gate. Guard-removed, each stays 0.
+    #[test]
+    fn snapshot_metrics_record_pump_copy_and_ahead_gate() {
+        unsafe {
+            reset_snapshot_metrics();
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..64u32 {
+                h_set(
+                    &mut tm,
+                    format!("f{i:03}").as_bytes(),
+                    &[b'x'; 32 * 1024],
+                    EXPIRY_NONE,
+                );
+            }
+            let inbox = attach_ht(ht, false);
+            // No writer drains the inbox: once queued+pending crosses
+            // CLONE_AHEAD the next head pass must be gate-ended.
+            for _ in 0..200 {
+                pump(Instant::now() + Duration::from_millis(2));
+                if snapshot_metrics().pump_ahead_gated > 0 || open_count() == 0 {
+                    break;
+                }
+            }
+            let m = snapshot_metrics();
+            assert!(m.pump_total_ns > 0, "pump time is accumulated");
+            assert!(m.pump_call_max_us > 0, "the pump call maximum is recorded");
+            assert!(m.copy_step_max_us > 0, "the copy step maximum is recorded");
+            assert!(
+                m.pump_ahead_gated > 0,
+                "a head pass ended at the CLONE_AHEAD gate"
+            );
+            pump_until_drained_collect(&[&inbox]);
+            hashtable_release(ht);
+        }
+    }
+
     /// Guards: `Charge::new_pin`'s `pin.fetch_add` (with it removed the pin
     /// stays 0), and the pin decrements in `Charge::shrink`/`Drop` (with them
     /// removed the pin stays above 0 after the drain).

@@ -92,8 +92,9 @@ use encodings::hashtable::view;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use encodings::hashtable::view::debug_policy_holds;
 pub use encodings::hashtable::view::{
-    PolicyHold, Run, RunCounters, abort_all, abort_run, new_run, open_count, open_count_for,
-    run_open,
+    PolicyHold, Run, RunCounters, SnapshotMetrics, abort_all, abort_run, l1_command_begin,
+    l1_command_end, new_run, note_hard_expand_kill, open_count, open_count_for,
+    reset_snapshot_metrics, run_open, snapshot_metrics, take_iter_snapshot_activity_ns,
 };
 
 thread_local! {
@@ -114,6 +115,14 @@ fn record_wait_pump(elapsed: std::time::Duration) {
 /// parked executor's pumps count towards `snapshot-min-duty-pct`.
 pub fn take_pump_ns() -> u64 {
     WAIT_PUMP_NS.try_with(|cell| cell.replace(0)).unwrap_or(0)
+}
+
+/// Test hook (server tests run with the `test-hooks` dev feature): add L1
+/// capture time to the current event-loop iteration so a test can pin
+/// `snapshot_iter_pump_capture_max_us` without a timing-dependent fixture.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn test_add_l1_capture_ns(ns: u64) {
+    encodings::hashtable::view::test_add_l1_capture_ns(ns);
 }
 
 /// Reference Valkey paths for the keyspace oracle tests (2b L-e): honour
@@ -1555,6 +1564,9 @@ impl Db {
                     && self.expires.get(key).is_none()
                     && self.expires.hard_expand_needed()))
         {
+            // ADR-0010 (c) 4b: count the kill. It is per-run (reset at BGSAVE
+            // start) and survives the aborted run until the next start.
+            note_hard_expand_kill();
             self.abort_thread_snapshot();
         }
     }
@@ -5174,6 +5186,32 @@ mod thread_snapshot_tests {
         assert_eq!(db.len(), 41);
         reader.stop();
         assert!(reader.join().is_err());
+    }
+
+    /// ADR-0010 (c) 4b: `snapshot_hard_expand_kills` counts the hard-expand
+    /// kill (`abort_for_hard_expand`). Guard-removed, the counter stays 0.
+    #[test]
+    fn snapshot_hard_expand_kills_counts_the_abort() {
+        reset_snapshot_metrics();
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let control = snapshot_thread::ThreadControl::new(Box::new(Records(records)));
+        let mut db = Db::new();
+        db.set(b"seed", b"v", None);
+        let view = db.start_thread_snapshot(control.clone());
+        let reader = snapshot_thread::spawn(vec![view], control.clone(), None).unwrap();
+        for i in 0..40 {
+            db.set(format!("key{i}").as_bytes(), b"v", None);
+        }
+        assert!(
+            control.is_aborted(),
+            "precondition: the expand killed the save"
+        );
+        assert!(
+            snapshot_metrics().hard_expand_kills >= 1,
+            "the hard-expand kill is counted"
+        );
+        reader.stop();
+        let _ = reader.join();
     }
 
     #[test]
