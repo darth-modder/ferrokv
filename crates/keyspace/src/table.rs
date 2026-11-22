@@ -814,6 +814,17 @@ impl HashTable {
             && cap > 0
             && (self.len() + 1) > cap * 5
     }
+    /// Fill percentage at a hard-expand kill: `len / (buckets * 7) * 100`,
+    /// the same nominal capacity `hard_expand_needed` uses (500% trips it).
+    #[cfg(feature = "snapshot-thread")]
+    pub(crate) fn hard_expand_fill_pct(&self) -> u64 {
+        let cap = self.tables[0].len() * 7;
+        if cap == 0 {
+            0
+        } else {
+            ((self.len() as u128) * 100 / (cap as u128)) as u64
+        }
+    }
     pub fn rehash_step(&mut self) -> bool {
         let Some(idx) = self.rehash_idx else {
             return false;
