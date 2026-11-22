@@ -210,6 +210,8 @@ impl Server {
             snapshot_last_attach_us: 0,
             snapshot_last_clones_attached: 0,
             snapshot_clone_done_us: 0,
+            snapshot_pump_us_at_clone_done: 0,
+            snapshot_traversal_done_us: 0,
             snapshot_clone_done_set: false,
             snapshot_last_run_elapsed_us: 0,
             snapshot_last_traversal_us: 0,
@@ -218,6 +220,7 @@ impl Server {
             snapshot_eventloop_iter_max_us: 0,
             snapshot_eventloop_iters_over_10ms: 0,
             eventloop_last_iter_us: 0,
+            snapshot_t_last_work_us: 0,
             eventloop_cycles: 0,
             eventloop_duration_sum_us: 0,
             eventloop_duration_cmd_sum_us: 0,
@@ -278,12 +281,18 @@ impl Server {
     /// so those captures land in their own iteration. `had_run` is whether a
     /// run was active when the tick ran.
     pub(super) fn record_snapshot_iter_activity(&mut self, had_run: bool) {
-        let activity_ns = keyspace::take_iter_snapshot_activity_ns();
+        let (l1_ns, pump_ns) = keyspace::take_iter_snapshot_activity();
+        let activity_ns = l1_ns.saturating_add(pump_ns);
         if had_run || self.snapshot.is_some() {
             self.snapshot_iter_pump_capture_max_us = self
                 .snapshot_iter_pump_capture_max_us
                 .max(activity_ns / 1_000);
         }
+        // ADR-0010 (c) 4b fix1b: the pump-exclusive T_last for 4c. The
+        // iteration just recorded is `eventloop_last_iter_us`; subtract its
+        // pump time so the O3 budget `k*T_last_work` cannot feed on the pump
+        // itself. Command and L1 capture time stay in.
+        self.snapshot_t_last_work_us = self.eventloop_last_iter_us.saturating_sub(pump_ns / 1_000);
     }
 
     /// Median iteration duration over the save window, from the power-of-two
@@ -338,6 +347,8 @@ impl Server {
     pub(super) fn reset_snapshot_run_metrics(&mut self) {
         keyspace::reset_snapshot_metrics();
         self.snapshot_clone_done_us = 0;
+        self.snapshot_pump_us_at_clone_done = 0;
+        self.snapshot_traversal_done_us = 0;
         self.snapshot_clone_done_set = false;
         self.snapshot_iter_pump_capture_max_us = 0;
         self.snapshot_iter_hist = [0; SNAPSHOT_ITER_HIST_BUCKETS];

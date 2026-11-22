@@ -96,15 +96,21 @@ pub struct SnapshotMetrics {
     /// ADR's "non-target" payload, not that narrower quantity.
     pub l1_capture_max_bytes: u64,
     /// Total time spent inside every `pump` call in the run, in nanoseconds.
+    /// Includes executor wait-loop pumps (they advance the same clones).
     pub pump_total_ns: u64,
-    /// Number of `pump` calls in the run (the denominator for the
-    /// ahead-gated share).
+    /// Event-loop-tick `pump` calls made while the owner had at least one open
+    /// clone (the denominator for the ahead-gated share; fixed in 4b fix1b so
+    /// the numerator and denominator count the same set).
     pub pump_calls: u64,
+    /// Executor wait-loop `pump` calls (reported beside, excluded from
+    /// `pump_calls`).
+    pub pump_wait_calls: u64,
     /// Longest single head-clone copy step, in microseconds.
     pub copy_step_max_us: u64,
-    /// Longest single `pump` call, in microseconds.
+    /// Longest single `pump` call, in microseconds (tick and wait).
     pub pump_call_max_us: u64,
-    /// Head passes that ended because the CLONE_AHEAD gate was closed.
+    /// Event-loop-tick head passes that ended because the CLONE_AHEAD gate was
+    /// closed (same call set as `pump_calls`).
     pub pump_ahead_gated: u64,
     /// Peak run-wide charged clone bytes.
     pub clone_bytes_peak: usize,
@@ -125,6 +131,7 @@ static SN_L1_STALL_MAX_US: AtomicU64 = AtomicU64::new(0);
 static SN_L1_CAPTURE_MAX_BYTES: AtomicU64 = AtomicU64::new(0);
 static SN_PUMP_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
 static SN_PUMP_CALLS: AtomicU64 = AtomicU64::new(0);
+static SN_PUMP_WAIT_CALLS: AtomicU64 = AtomicU64::new(0);
 static SN_COPY_STEP_MAX_US: AtomicU64 = AtomicU64::new(0);
 static SN_PUMP_CALL_MAX_US: AtomicU64 = AtomicU64::new(0);
 static SN_PUMP_AHEAD_GATED: AtomicU64 = AtomicU64::new(0);
@@ -169,6 +176,7 @@ pub fn reset_snapshot_metrics() {
         &SN_L1_CAPTURE_MAX_BYTES,
         &SN_PUMP_TOTAL_NS,
         &SN_PUMP_CALLS,
+        &SN_PUMP_WAIT_CALLS,
         &SN_COPY_STEP_MAX_US,
         &SN_PUMP_CALL_MAX_US,
         &SN_PUMP_AHEAD_GATED,
@@ -192,6 +200,7 @@ pub fn snapshot_metrics() -> SnapshotMetrics {
         l1_capture_max_bytes: SN_L1_CAPTURE_MAX_BYTES.load(Ordering::Relaxed),
         pump_total_ns: SN_PUMP_TOTAL_NS.load(Ordering::Relaxed),
         pump_calls: SN_PUMP_CALLS.load(Ordering::Relaxed),
+        pump_wait_calls: SN_PUMP_WAIT_CALLS.load(Ordering::Relaxed),
         copy_step_max_us: SN_COPY_STEP_MAX_US.load(Ordering::Relaxed),
         pump_call_max_us: SN_PUMP_CALL_MAX_US.load(Ordering::Relaxed),
         pump_ahead_gated: SN_PUMP_AHEAD_GATED.load(Ordering::Relaxed),
@@ -245,9 +254,19 @@ pub fn l1_command_end() {
 /// `snapshot_iter_pump_capture_max_us` (ADR-0010 (c) step 4b; the 4c stacking
 /// caveat).
 pub fn take_iter_snapshot_activity_ns() -> u64 {
+    let (l1, pump) = take_iter_snapshot_activity();
+    l1.saturating_add(pump)
+}
+
+/// Drain this thread's per-iteration L1-capture and pump nanoseconds separately.
+///
+/// The server needs the pump portion on its own for the pump-exclusive
+/// `T_last` (ADR-0010 (c) 4b fix1b), while the iteration maximum still uses the
+/// sum.
+pub fn take_iter_snapshot_activity() -> (u64, u64) {
     let l1 = ITER_L1_NS.try_with(Cell::take).unwrap_or(0);
     let pump = ITER_PUMP_NS.try_with(Cell::take).unwrap_or(0);
-    l1.saturating_add(pump)
+    (l1, pump)
 }
 
 /// Record one thread-build hard-expand kill (`abort_for_hard_expand`) and the
@@ -291,10 +310,25 @@ fn record_l1_capture(elapsed_ns: u64, bytes: u64) {
 
 /// Fold one `pump` call into the pump counters; called only while a clone is
 /// open, so there is no no-save cost.
-fn record_pump_call(elapsed: Duration) {
+///
+/// `source` says whether the call came from the event-loop tick or an executor
+/// wait loop. Only tick calls made with a clone already open feed
+/// `snapshot_pump_calls` and (via the caller's gate) `snapshot_pump_ahead_gated`;
+/// wait-loop calls feed `snapshot_pump_wait_calls`. `snapshot_pump_us`,
+/// `snapshot_pump_call_max_us` and the per-iteration accumulator cover both
+/// kinds, because a wait pump advances the same clones (ADR-0010 (c) 4b fix1b).
+fn record_pump_call(elapsed: Duration, source: PumpSource, count_tick: bool) {
     let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
     SN_PUMP_TOTAL_NS.fetch_add(ns, Ordering::Relaxed);
-    SN_PUMP_CALLS.fetch_add(1, Ordering::Relaxed);
+    match source {
+        PumpSource::Tick if count_tick => {
+            SN_PUMP_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        PumpSource::Tick => {}
+        PumpSource::Wait => {
+            SN_PUMP_WAIT_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     SN_PUMP_CALL_MAX_US.fetch_max(ns / 1_000, Ordering::Relaxed);
     let _ = ITER_PUMP_NS.try_with(|cell| cell.set(cell.get().saturating_add(ns)));
 }
@@ -2563,6 +2597,20 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
 // Pump (§2.4) and seal
 // ---------------------------------------------------------------------------------------
 
+/// Where a pump call originates (ADR-0010 (c) 4b fix1b).
+///
+/// `Tick` is the event loop's per-iteration pump (`KvStore::snapshot_pump`);
+/// `Wait` is an executor wait-loop pump (`pump_in_wait`,
+/// `KvStore::snapshot_pump_wait`). The ahead-gated share counts only tick calls
+/// made while a clone is open, so the two kinds are reported separately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PumpSource {
+    /// The event loop's per-iteration pump.
+    Tick,
+    /// An executor wait-loop pump.
+    Wait,
+}
+
 /// Run copy steps until `deadline`: move every open clone's `pending` into
 /// its own inbox once at pump end, give the head clone the first half of the
 /// budget, and seal clones whose O(1) predicate holds. Returns the elapsed
@@ -2581,8 +2629,13 @@ unsafe fn touch_slot(st: &mut CloneState, ht: *mut Hashtable, blk_pos: usize, ro
 /// (`keyspace::pump_in_wait`) is `unsafe` and clippy-banned outside the
 /// executor wait sites that hold `&mut Db`. Clippy bans the raw call here.
 #[allow(dead_code)] // 2a-ii: production callers land there.
-pub unsafe fn pump(owner: Owner, deadline: Instant) -> Duration {
+pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Duration {
     let t0 = Instant::now();
+    // Count tick calls only when a clone was already open at entry: a tick
+    // that seals its last clone still counts, but a tick with nothing to pump
+    // does not. The tick path also guards on `open_count() > 0`; this keeps
+    // the field honest for direct callers (tests).
+    let count_tick = source == PumpSource::Tick && open_count_for(owner) > 0;
     let mut jobs: Vec<BioJob> = Vec::new();
     with_registry(|reg| {
         let budget = deadline.saturating_duration_since(t0);
@@ -2608,8 +2661,12 @@ pub unsafe fn pump(owner: Owner, deadline: Instant) -> Duration {
                         // would understate the head clone.
                         if st.inbox.queued_bytes() + st.pending.len() >= CLONE_AHEAD {
                             // ADR-0010 (c) 4b: a head pass ended by the gate
-                            // (the duty-fail triage field).
-                            SN_PUMP_AHEAD_GATED.fetch_add(1, Ordering::Relaxed);
+                            // (the duty-fail triage field). Only tick calls
+                            // with a clone open at entry count, so numerator
+                            // and denominator are the same set.
+                            if count_tick {
+                                SN_PUMP_AHEAD_GATED.fetch_add(1, Ordering::Relaxed);
+                            }
                             break;
                         }
                         // SAFETY: head clone's table is live (owned by the
@@ -2708,7 +2765,7 @@ pub unsafe fn pump(owner: Owner, deadline: Instant) -> Duration {
     let elapsed = t0.elapsed();
     // ADR-0010 (c) 4b: total pump time and the per-call maximum. Only reached
     // with an open clone, so the no-save cost is zero.
-    record_pump_call(elapsed);
+    record_pump_call(elapsed, source, count_tick);
     elapsed
 }
 
@@ -3671,8 +3728,8 @@ mod tests {
         test_pause_rehash, test_resume_rehash,
     };
     use super::{
-        CloneHead, LEGACY_OWNER, SetItem, U64Item, abort_all, abort_run, attach, attach_in,
-        l1_command_begin, l1_command_end, new_owner, new_run, next_run_id, open_count,
+        CloneHead, LEGACY_OWNER, PumpSource, SetItem, U64Item, abort_all, abort_run, attach,
+        attach_in, l1_command_begin, l1_command_end, new_owner, new_run, next_run_id, open_count,
         open_count_for, pump as view_pump, reset_snapshot_metrics, seal, snapshot_metrics,
         take_iter_snapshot_activity_ns,
     };
@@ -3681,7 +3738,12 @@ mod tests {
     /// tests own their tables and hold no keyspace handle. Legacy `attach`
     /// clones carry `LEGACY_OWNER`, so the wrapper pumps that owner.
     fn pump(deadline: Instant) -> Duration {
-        unsafe { view_pump(LEGACY_OWNER, deadline) }
+        unsafe { view_pump(LEGACY_OWNER, deadline, PumpSource::Tick) }
+    }
+
+    /// Test wrapper for an executor wait-loop pump (ADR-0010 (c) 4b fix1b).
+    fn pump_wait(deadline: Instant) -> Duration {
+        unsafe { view_pump(LEGACY_OWNER, deadline, PumpSource::Wait) }
     }
     use crate::entry::{self, EXPIRY_NONE, Entry, Mstime, OwnedEntry, entry_create, entry_free};
     use std::ffi::c_void;
@@ -8011,7 +8073,7 @@ mod tests {
                 assert_eq!(open_count_for(owner_b), 1, "B's clone is open");
                 assert!(!super::debug_table_copy_started(ht_a), "A not started yet");
                 assert!(!super::debug_table_copy_started(ht_b), "B not started yet");
-                view_pump(owner_a, Instant::now());
+                view_pump(owner_a, Instant::now(), PumpSource::Tick);
                 assert!(
                     super::debug_table_copy_started(ht_a),
                     "head pass: pump(A) copies A's clone"
@@ -8061,7 +8123,7 @@ mod tests {
                     });
                 }
                 test_reclaim_steps_reset();
-                view_pump(owner_a, Instant::now());
+                view_pump(owner_a, Instant::now(), PumpSource::Tick);
                 let steps = test_reclaim_steps();
                 // L5: compute the observed state first, then abort, then assert.
                 // A failing RED must leave through abort_all (the normal
@@ -8106,7 +8168,7 @@ mod tests {
                     super::copy_step(st, Instant::now());
                 });
                 assert_eq!(ib.queued(), 0, "copy_step leaves items pending");
-                view_pump(owner_a, Instant::now());
+                view_pump(owner_a, Instant::now(), PumpSource::Tick);
                 assert!(
                     ia.queued() > 0,
                     "pending flush: pump(A) flushes A's pending buffer"
@@ -8139,7 +8201,11 @@ mod tests {
                     st.remaining = 0;
                     assert!(st.is_complete(), "precondition: B is complete");
                 });
-                view_pump(owner_a, Instant::now() + Duration::from_millis(50));
+                view_pump(
+                    owner_a,
+                    Instant::now() + Duration::from_millis(50),
+                    PumpSource::Tick,
+                );
                 assert_eq!(
                     open_count_for(owner_a),
                     0,
@@ -8201,7 +8267,7 @@ mod tests {
                 super::copy_step(st, Instant::now());
             });
             test_reclaim_steps_reset();
-            view_pump(owner_a, Instant::now());
+            view_pump(owner_a, Instant::now(), PumpSource::Tick);
             let steps = test_reclaim_steps();
             // Observe everything before the abort, then assert (a guard-removed
             // run must still tear down through the normal abort path).
@@ -8488,6 +8554,106 @@ mod tests {
             assert!(
                 m.pump_ahead_gated > 0,
                 "a head pass ended at the CLONE_AHEAD gate"
+            );
+            pump_until_drained_collect(&[&inbox]);
+            hashtable_release(ht);
+        }
+    }
+
+    /// ADR-0010 (c) 4b fix1b: `snapshot_pump_calls`/`_pump_ahead_gated` count
+    /// only event-loop-tick pumps made with an open clone; executor wait-loop
+    /// pumps go to `snapshot_pump_wait_calls`. Guard-removed, the split is lost
+    /// or a no-clone tick is miscounted.
+    #[test]
+    fn snapshot_pump_calls_are_tick_only_and_wait_calls_separate() {
+        unsafe {
+            reset_snapshot_metrics();
+            // A tick with nothing to pump is not a counted pump call.
+            pump(Instant::now() + Duration::from_millis(2));
+            assert_eq!(
+                snapshot_metrics().pump_calls,
+                0,
+                "a tick pump with no open clone is not a counted pump call"
+            );
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..16u32 {
+                h_set(
+                    &mut tm,
+                    format!("f{i}").as_bytes(),
+                    &[b'x'; 64],
+                    EXPIRY_NONE,
+                );
+            }
+            let inbox = attach_ht(ht, false);
+            pump(Instant::now() + Duration::from_millis(2));
+            let after_tick = snapshot_metrics();
+            assert!(
+                after_tick.pump_calls > 0,
+                "a tick pump with an open clone counts"
+            );
+            assert_eq!(after_tick.pump_wait_calls, 0, "no wait pump yet");
+            pump_wait(Instant::now() + Duration::from_millis(2));
+            let after_wait = snapshot_metrics();
+            assert_eq!(
+                after_wait.pump_calls, after_tick.pump_calls,
+                "a wait-loop pump is not a tick pump call"
+            );
+            assert!(
+                after_wait.pump_wait_calls > 0,
+                "the wait-loop pump is counted separately"
+            );
+            pump_until_drained_collect(&[&inbox]);
+            hashtable_release(ht);
+        }
+    }
+
+    /// ADR-0010 (c) 4b fix1b: `snapshot_pump_ahead_gated` counts only tick
+    /// calls. A wait-loop pump that stops at the CLONE_AHEAD gate must not feed
+    /// the tick numerator (numerator and denominator count the same set).
+    #[test]
+    fn snapshot_pump_ahead_gated_is_tick_only() {
+        unsafe {
+            reset_snapshot_metrics();
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..64u32 {
+                h_set(
+                    &mut tm,
+                    format!("f{i:03}").as_bytes(),
+                    &[b'x'; 32 * 1024],
+                    EXPIRY_NONE,
+                );
+            }
+            let inbox = attach_ht(ht, false);
+            // No writer drains the inbox: the queued+pending bytes reach
+            // CLONE_AHEAD and every later pump stops at the gate. Wait pumps
+            // reach the same gate but must not count it.
+            for _ in 0..200 {
+                pump_wait(Instant::now() + Duration::from_millis(2));
+                if open_count() == 0 {
+                    break;
+                }
+            }
+            assert!(
+                snapshot_metrics().pump_wait_calls > 0,
+                "wait pumps ran against the open clone"
+            );
+            assert_eq!(
+                snapshot_metrics().pump_ahead_gated,
+                0,
+                "a wait-loop pump never feeds the tick ahead-gated counter"
+            );
+            assert!(
+                open_count() > 0,
+                "precondition: the clone is still open at the gate"
+            );
+            pump(Instant::now() + Duration::from_millis(2));
+            assert!(
+                snapshot_metrics().pump_ahead_gated > 0,
+                "a tick pump at the gate counts"
             );
             pump_until_drained_collect(&[&inbox]);
             hashtable_release(ht);

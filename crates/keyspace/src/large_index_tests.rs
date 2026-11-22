@@ -337,6 +337,7 @@ fn pump_adopted_hash_to_seal(
             view::pump(
                 owner,
                 std::time::Instant::now() + std::time::Duration::from_millis(50),
+                view::PumpSource::Tick,
             );
         }
     }
@@ -453,6 +454,7 @@ fn drop_scratch_db_keeps_other_run_open() {
             view::pump(
                 owner,
                 std::time::Instant::now() + std::time::Duration::from_millis(50),
+                view::PumpSource::Tick,
             );
         }
         while inbox.pop().is_some() {}

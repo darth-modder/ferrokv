@@ -130,7 +130,18 @@ impl Drop for SnapshotRun {
 /// Latch `snapshot_clone_done_us` the first time a tick sees this run's
 /// open-clone count at 0 after at least one clone attached (H1). `run_open` is
 /// O(1) (the view maintains per-run counts), so the per-tick check is cheap.
-fn latch_clone_done(run: &SnapshotRun, attached: u64, done_us: &mut u64, done_set: &mut bool) {
+///
+/// ADR-0010 (c) 4b fix1b: the same latch records `snapshot_pump_us`, so the G15
+/// duty numerator and denominator are read at one instant (`pump_us_at_done`
+/// next to `done_us`). The pump total is relaxed per-run state; no other store
+/// orders it against `done_us`.
+fn latch_clone_done(
+    run: &SnapshotRun,
+    attached: u64,
+    done_us: &mut u64,
+    pump_us_at_done: &mut u64,
+    done_set: &mut bool,
+) {
     if *done_set || attached == 0 {
         return;
     }
@@ -139,7 +150,18 @@ fn latch_clone_done(run: &SnapshotRun, attached: u64, done_us: &mut u64, done_se
     };
     if open == 0 {
         *done_us = run.started.elapsed().as_micros() as u64;
+        *pump_us_at_done = keyspace::snapshot_metrics().pump_total_ns / 1_000;
         *done_set = true;
+    }
+}
+
+/// Latch `snapshot_traversal_done_us` when the default-build traversal
+/// finishes (ADR-0010 (c) 4b fix1b). The thread build never calls it: its
+/// traversal runs on the reader thread, so the field stays 0.
+#[cfg(not(feature = "snapshot-thread"))]
+fn latch_traversal_done(run: &SnapshotRun, done_us: &mut u64) {
+    if *done_us == 0 {
+        *done_us = run.started.elapsed().as_micros() as u64;
     }
 }
 
@@ -682,6 +704,7 @@ impl Server {
             run,
             self.snapshot_last_clones_attached,
             &mut self.snapshot_clone_done_us,
+            &mut self.snapshot_pump_us_at_clone_done,
             &mut self.snapshot_clone_done_set,
         );
         // Credit pump time spent in executor wait loops (over-cap gates,
@@ -779,6 +802,7 @@ impl Server {
             run,
             self.snapshot_last_clones_attached,
             &mut self.snapshot_clone_done_us,
+            &mut self.snapshot_pump_us_at_clone_done,
             &mut self.snapshot_clone_done_set,
         );
         #[cfg(feature = "snapshot-thread")]
@@ -880,12 +904,15 @@ impl Server {
         if !run.traversal_done && run.next_db == run.dbs.len() {
             run.sink.borrow_mut().finish(true);
             run.traversal_done = true;
+            #[cfg(not(feature = "snapshot-thread"))]
+            latch_traversal_done(run, &mut self.snapshot_traversal_done_us);
         }
         if run.traversal_done && run.handle.as_ref().is_some_and(StreamHandle::is_finished) {
             latch_clone_done(
                 run,
                 self.snapshot_last_clones_attached,
                 &mut self.snapshot_clone_done_us,
+                &mut self.snapshot_pump_us_at_clone_done,
                 &mut self.snapshot_clone_done_set,
             );
             let mut run = self.snapshot.take().expect("active snapshot");
@@ -5445,6 +5472,180 @@ mod clone_server_tests {
         assert!(server.rdb_last_bgsave_ok, "the held save commits");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// ADR-0010 (c) 4b fix1b: `snapshot_pump_us_at_clone_done` is latched from
+    /// the same latch as `snapshot_clone_done_us`, so the G15 duty numerator
+    /// and denominator share an instant. Guard-removed, it stays 0.
+    #[test]
+    fn snapshot_pump_us_at_clone_done_is_latched_with_clone_done() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("pump-at-clone-done");
+        big_hash(&mut server, 0, b"h");
+        let park = RenameParkGuard::arm();
+        start_attached(&mut server, &dir);
+        let end = Instant::now() + Duration::from_secs(120);
+        while !keyspace::snapshot_stream::test_parked_before_rename() {
+            assert!(
+                Instant::now() < end,
+                "the writer never reached the pre-rename park"
+            );
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            keyspace::open_count(),
+            0,
+            "every clone is complete when the writer parks"
+        );
+        server.snapshot_tick(false);
+        assert!(
+            server.snapshot_clone_done_us > 0,
+            "the clone-done latch fired"
+        );
+        assert!(
+            server.snapshot_pump_us_at_clone_done > 0,
+            "the pump total is latched with clone-done"
+        );
+        let total_us = keyspace::snapshot_metrics().pump_total_ns / 1_000;
+        assert!(
+            server.snapshot_pump_us_at_clone_done <= total_us,
+            "the latched pump total is not ahead of the run total: {} > {total_us}",
+            server.snapshot_pump_us_at_clone_done
+        );
+        assert!(
+            info_field(
+                &mut server,
+                b"persistence",
+                "snapshot_pump_us_at_clone_done"
+            )
+            .parse::<u64>()
+            .expect("pump at clone done")
+                > 0
+        );
+        park.disarm();
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the held save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-0010 (c) 4b fix1b: `snapshot_traversal_done_us` is the elapsed time
+    /// to traversal completion (default build). Guard-removed, it stays 0.
+    #[test]
+    fn snapshot_traversal_done_us_is_elapsed_to_traversal_completion() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("traversal-done");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        assert!(
+            server.snapshot_traversal_done_us > 0,
+            "traversal completion is latched"
+        );
+        assert!(
+            server.snapshot_traversal_done_us <= server.snapshot_last_run_elapsed_us,
+            "traversal-done is not after the whole run: {} > {}",
+            server.snapshot_traversal_done_us,
+            server.snapshot_last_run_elapsed_us
+        );
+        assert!(
+            info_field(&mut server, b"persistence", "snapshot_traversal_done_us")
+                .parse::<u64>()
+                .expect("traversal done")
+                > 0
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-0010 (c) 4b fix1b: the ahead-gated denominator counts only
+    /// event-loop-tick pumps with an open clone; an executor wait-loop pump is
+    /// reported in `snapshot_pump_wait_calls` and does not move it.
+    #[test]
+    fn snapshot_pump_calls_are_tick_only_and_wait_calls_separate() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("tick-wait-pumps");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        // Bounded: the first tick with a clone open must count, so a removed
+        // tick counter fails fast rather than spinning to the deadline.
+        for _ in 0..1_000 {
+            if keyspace::snapshot_metrics().pump_calls > 0 {
+                break;
+            }
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert!(
+            keyspace::snapshot_metrics().pump_calls > 0,
+            "no tick pump counted an open-clone call"
+        );
+        let tick_calls = keyspace::snapshot_metrics().pump_calls;
+        let wait_before = keyspace::snapshot_metrics().pump_wait_calls;
+        assert!(
+            keyspace::open_count() > 0,
+            "a wait pump needs an open clone to be non-vacuous"
+        );
+        server.store.snapshot_pump_wait();
+        let m = keyspace::snapshot_metrics();
+        assert_eq!(
+            m.pump_calls, tick_calls,
+            "a wait-loop pump is not a tick pump call"
+        );
+        assert!(
+            m.pump_wait_calls > wait_before,
+            "the wait-loop pump is counted separately"
+        );
+        assert!(
+            info_field(&mut server, b"persistence", "snapshot_pump_wait_calls")
+                .parse::<u64>()
+                .expect("wait calls")
+                > 0
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-0010 (c) 4b fix1b: the O3 budget input is pump-exclusive. The work
+    /// `T_last` subtracts this iteration's pump from the Valkey-faithful
+    /// `eventloop_last_iter_us`. Guard-removed, both stay equal.
+    #[test]
+    fn snapshot_t_last_work_us_excludes_the_iteration_pump() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("tlast-work");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        let before = keyspace::snapshot_metrics().pump_total_ns;
+        server
+            .store
+            .snapshot_pump(Instant::now() + Duration::from_millis(2));
+        let after = keyspace::snapshot_metrics().pump_total_ns;
+        let pump_us = after.saturating_sub(before) / 1_000;
+        assert!(pump_us > 0, "the pump took measurable time");
+        const ITER_US: u64 = 5_000;
+        server.update_eventloop_metrics(ITER_US);
+        server.record_snapshot_iter_activity(true);
+        assert_eq!(
+            server.eventloop_last_iter_us, ITER_US,
+            "INFO T_last stays pump-inclusive (Valkey-faithful)"
+        );
+        assert_eq!(
+            server.snapshot_t_last_work_us,
+            ITER_US - pump_us,
+            "the work T_last subtracts this iteration's pump"
+        );
+        assert!(
+            server.snapshot_t_last_work_us < server.eventloop_last_iter_us,
+            "the budget input is strictly pump-exclusive here"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// ADR-0010 (c) 3-iv: thread-build server wiring tests. The thread build now
@@ -5796,6 +5997,125 @@ mod thread_clone_server_tests {
             server.snapshot_last_run_elapsed_us > 0,
             "the last run's whole wall time is kept"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-0010 (c) 4b fix1b (thread build): the pump total is latched with
+    /// clone-done, and `snapshot_traversal_done_us` stays 0 because traversal
+    /// runs on the reader thread. Guard-removed, the pump latch stays 0 and
+    /// the traversal field would be nonzero.
+    #[test]
+    fn thread_pump_us_at_clone_done_and_traversal_done_observability() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("thread-pump-clone-done");
+        big_hash(&mut server, 0, b"h");
+        let park = RenameParkGuard::arm();
+        start_attached(&mut server, &dir);
+        let end = Instant::now() + Duration::from_secs(120);
+        while !keyspace::snapshot_stream::test_parked_before_rename() {
+            assert!(
+                Instant::now() < end,
+                "the thread writer never reached the pre-rename park"
+            );
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        server.snapshot_tick(false);
+        assert!(
+            server.snapshot_clone_done_us > 0,
+            "the thread build latches clone-done"
+        );
+        assert!(
+            server.snapshot_pump_us_at_clone_done > 0,
+            "the thread build latches the pump total with clone-done"
+        );
+        assert_eq!(
+            server.snapshot_traversal_done_us, 0,
+            "the thread build leaves the default-build traversal field 0"
+        );
+        park.disarm();
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the thread save commits");
+        assert_eq!(
+            server.snapshot_traversal_done_us, 0,
+            "traversal-done stays 0 after a thread-build save too"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-0010 (c) 4b fix1b (thread build): tick pumps feed `pump_calls`;
+    /// executor wait-loop pumps feed `pump_wait_calls` only.
+    #[test]
+    fn thread_pump_calls_are_tick_only_and_wait_calls_separate() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("thread-tick-wait-pumps");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        for _ in 0..1_000 {
+            if keyspace::snapshot_metrics().pump_calls > 0 {
+                break;
+            }
+            server.snapshot_tick(false);
+            std::thread::yield_now();
+        }
+        assert!(
+            keyspace::snapshot_metrics().pump_calls > 0,
+            "no thread-build tick pump counted an open-clone call"
+        );
+        let tick_calls = keyspace::snapshot_metrics().pump_calls;
+        let wait_before = keyspace::snapshot_metrics().pump_wait_calls;
+        assert!(
+            keyspace::open_count() > 0,
+            "a wait pump needs an open clone to be non-vacuous"
+        );
+        server.store.snapshot_pump_wait();
+        let m = keyspace::snapshot_metrics();
+        assert_eq!(
+            m.pump_calls, tick_calls,
+            "a thread-build wait-loop pump is not a tick pump call"
+        );
+        assert!(
+            m.pump_wait_calls > wait_before,
+            "the thread-build wait pump is counted separately"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the thread save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-0010 (c) 4b fix1b (thread build): the pump-exclusive `T_last` for 4c
+    /// subtracts the iteration's pump while `eventloop_last_iter_us` stays
+    /// pump-inclusive.
+    #[test]
+    fn thread_snapshot_t_last_work_us_excludes_the_iteration_pump() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("thread-tlast-work");
+        big_hash(&mut server, 0, b"h");
+        start_attached(&mut server, &dir);
+        let before = keyspace::snapshot_metrics().pump_total_ns;
+        server
+            .store
+            .snapshot_pump(Instant::now() + Duration::from_millis(2));
+        let after = keyspace::snapshot_metrics().pump_total_ns;
+        let pump_us = after.saturating_sub(before) / 1_000;
+        assert!(pump_us > 0, "the pump took measurable time");
+        const ITER_US: u64 = 5_000;
+        server.update_eventloop_metrics(ITER_US);
+        server.record_snapshot_iter_activity(true);
+        assert_eq!(
+            server.eventloop_last_iter_us, ITER_US,
+            "thread-build INFO T_last stays pump-inclusive"
+        );
+        assert_eq!(
+            server.snapshot_t_last_work_us,
+            ITER_US - pump_us,
+            "the thread-build work T_last subtracts this iteration's pump"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the thread save commits");
         std::fs::remove_dir_all(&dir).ok();
     }
 

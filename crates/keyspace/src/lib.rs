@@ -94,7 +94,8 @@ pub use encodings::hashtable::view::debug_policy_holds;
 pub use encodings::hashtable::view::{
     PolicyHold, Run, RunCounters, SnapshotMetrics, abort_all, abort_run, attached_clone_count,
     l1_command_begin, l1_command_end, new_run, note_hard_expand_kill, open_count, open_count_for,
-    reset_snapshot_metrics, run_open, snapshot_metrics, take_iter_snapshot_activity_ns,
+    reset_snapshot_metrics, run_open, snapshot_metrics, take_iter_snapshot_activity,
+    take_iter_snapshot_activity_ns,
 };
 
 thread_local! {
@@ -217,7 +218,7 @@ pub(crate) unsafe fn pump_in_wait(owner: view::Owner) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_micros(200);
     // SAFETY: the caller's I14 contract above is the premise `view::pump`
     // needs; this function adds no further unsafe operation.
-    let elapsed = unsafe { view::pump(owner, deadline) };
+    let elapsed = unsafe { view::pump(owner, deadline, view::PumpSource::Wait) };
     record_wait_pump(elapsed);
 }
 
@@ -4103,14 +4104,24 @@ impl KvStore {
     ///   a `Db` moved out of its store by `mem::swap`. The `&mut Db` witness
     ///   cannot prove which store holds it; only the `KvStore::snapshot_pump`
     ///   path detects the foreign Db. Documented, not closed.
-    #[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned safe pump wrapper (2a-ii).
     pub fn snapshot_pump(&mut self, deadline: std::time::Instant) -> std::time::Duration {
+        self.snapshot_pump_source(deadline, view::PumpSource::Tick)
+    }
+    /// Pump from an executor wait loop (ADR-0010 (c) 4b fix1b): the same pump,
+    /// tagged `Wait` so it lands in `snapshot_pump_wait_calls` rather than the
+    /// tick-only ahead-gated denominator.
+    #[allow(clippy::disallowed_methods)] // FUNNEL: the sanctioned safe pump wrapper (2a-ii).
+    fn snapshot_pump_source(
+        &mut self,
+        deadline: std::time::Instant,
+        source: view::PumpSource,
+    ) -> std::time::Duration {
         if self.dbs.iter().any(|db| db.owner != self.owner) {
             return refuse_foreign_db_pump();
         }
         // SAFETY: per the premise above, no keyspace write handle is live on
         // this thread and every attached clone belongs to `self.owner`.
-        let elapsed = unsafe { view::pump(self.owner, deadline) };
+        let elapsed = unsafe { view::pump(self.owner, deadline, source) };
         // B.7 writer-side head hook: refresh every clone writer's expected head
         // after the pump sealed the previous one (the registry is thread-local,
         // so the writer thread cannot read it itself). Owner-scoped (MED-1): a
@@ -4137,7 +4148,7 @@ impl KvStore {
     /// as [`KvStore::snapshot_pump`].
     pub fn snapshot_pump_wait(&mut self) -> std::time::Duration {
         let deadline = std::time::Instant::now() + std::time::Duration::from_micros(200);
-        let elapsed = self.snapshot_pump(deadline);
+        let elapsed = self.snapshot_pump_source(deadline, view::PumpSource::Wait);
         record_wait_pump(elapsed);
         elapsed
     }

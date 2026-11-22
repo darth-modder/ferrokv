@@ -474,6 +474,15 @@ tests=(
   thread_bgsave_start_attach_and_clone_done_observability
   real_network_loop_advances_eventloop_metrics
   thread_info_reports_snapshot_retired_bytes_peak
+  # ADR-0010 (c) 4b fix1b: Fable amendment counters.
+  snapshot_pump_calls_are_tick_only_and_wait_calls_separate
+  snapshot_pump_ahead_gated_is_tick_only
+  snapshot_pump_us_at_clone_done_is_latched_with_clone_done
+  snapshot_traversal_done_us_is_elapsed_to_traversal_completion
+  snapshot_t_last_work_us_excludes_the_iteration_pump
+  thread_pump_us_at_clone_done_and_traversal_done_observability
+  thread_pump_calls_are_tick_only_and_wait_calls_separate
+  thread_snapshot_t_last_work_us_excludes_the_iteration_pump
 )
 rc=0
 : > "$out"

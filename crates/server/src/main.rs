@@ -285,6 +285,15 @@ struct Server {
     /// run's open-clone count reach 0, after at least one clone attached (0
     /// when none attached). Per-run; latched once.
     snapshot_clone_done_us: u64,
+    /// `snapshot_pump_us` at the instant `snapshot_clone_done_us` was latched
+    /// (both from the same latch), in microseconds. Per-run reset. The G15
+    /// duty numerator (ADR-0010 (c) 4b fix1b).
+    snapshot_pump_us_at_clone_done: u64,
+    /// Elapsed microseconds from `run.started` to traversal completion
+    /// (default build; 0 in the thread build, whose traversal runs on the
+    /// reader thread). Per-run reset. The G15(d) mixed-share denominator
+    /// (ADR-0010 (c) 4b fix1b).
+    snapshot_traversal_done_us: u64,
     /// Whether `snapshot_clone_done_us` has been latched for this run.
     snapshot_clone_done_set: bool,
     /// Wall time of the current run, or of the last run once it ended.
@@ -307,7 +316,13 @@ struct Server {
     snapshot_eventloop_iters_over_10ms: u64,
     /// The previous event-loop iteration's duration, in microseconds. This is
     /// the plain `T_last` value 4c consumes; 4b only measures and exposes it.
+    /// It stays pump-inclusive (Valkey-faithful).
     eventloop_last_iter_us: u64,
+    /// Pump-exclusive `T_last` (ADR-0010 (c) 4b fix1b): the previous iteration's
+    /// duration minus that iteration's pump time. This is the O3 budget input
+    /// (`reds.long_iteration_tick_reaches_floor.T_last_definition`), not an
+    /// INFO-Valkey field.
+    snapshot_t_last_work_us: u64,
     // --- Valkey event-loop duration metrics (server.c, latency.c) ---
     /// `eventloop_cycles`: completed event-loop iterations.
     eventloop_cycles: u64,
@@ -1122,9 +1137,12 @@ mod tests {
             "snapshot_l1_capture_max_bytes",
             "snapshot_pump_us",
             "snapshot_pump_calls",
+            "snapshot_pump_wait_calls",
             "snapshot_run_elapsed_us",
             "snapshot_clone_done_us",
+            "snapshot_pump_us_at_clone_done",
             "snapshot_traversal_us",
+            "snapshot_traversal_done_us",
             "snapshot_copy_step_max_us",
             "snapshot_pump_call_max_us",
             "snapshot_pump_ahead_gated",
@@ -1158,6 +1176,10 @@ mod tests {
         assert!(
             stats.contains("eventloop_last_iter_us:0\r\n"),
             "T_last is exposed in INFO stats: {stats}"
+        );
+        assert!(
+            stats.contains("snapshot_t_last_work_us:0\r\n"),
+            "the pump-exclusive T_last is exposed in INFO stats: {stats}"
         );
     }
 
