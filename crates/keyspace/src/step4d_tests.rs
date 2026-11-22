@@ -293,9 +293,18 @@ fn g7_field_expiry_lazy_after_attach() {
 /// hashtable is released through `adopt` (pin) while the clone still owes the
 /// pre-image. The dump is the pre-image and the pin returns to 0.
 ///
+/// **Defence in depth (M1):** production never converts an attached set in
+/// place. `setTypeMaybeConvert`/`maybeConvertToIntset` run on fresh store
+/// results or rebuilt sets (`set_cmds.rs`), and an attached destination is
+/// first `dbDelete`d. This row therefore covers an unreachable state; the two
+/// rows below are the production-shaped ones. It stays because it exercises the
+/// `ObjWrite::convert` → `hashtable_release` → `adopt` release directly.
+///
 /// Guard: `ObjWrite::convert` frees the old marked table through `release` →
-/// `adopt`, and the reclaim walk decrements the pin per entry. RED: drop the
-/// `pin.shrink(bytes)` in `queue_entries`; the seal-time pin assertion fails.
+/// `adopt`, and the reclaim walk decrements the pin per entry. RED: make
+/// `hashtable_release` skip the marked-adopt block; the conversion hard-frees
+/// the live marked table and the dump/pin check fails (the SREMs before it
+/// still pass, so the failure is at the conversion).
 #[test]
 fn g7_intset_conversion_after_attach() {
     run_g7(
@@ -326,11 +335,168 @@ fn g7_intset_conversion_after_attach() {
     );
 }
 
+/// The STORE tail as production runs it (`set_cmds.rs:union_diff_generic` /
+/// `sinter_generic`): the result set is built from integer members, the
+/// destination is `dbDelete`d (an attached table is released through `adopt`),
+/// then a **fresh intset** destination is installed. Nothing converts in
+/// place. `sources` are the small input sets the command reads.
+fn store_integer_result_over_destination(
+    db: &mut Db,
+    sources: &[(&[u8], &[&[u8]])],
+    result: &[i64],
+) {
+    for &(key, members) in sources {
+        let first = members.first().expect("a source has a member");
+        let mut w = db.set_create_for_add(key, first, members.len());
+        assert!(w.add(first));
+        for m in &members[1..] {
+            assert!(w.add(m));
+        }
+    }
+    // Match `union_diff_generic`'s STORE tail: delete the old destination
+    // (adopting it if marked), then start a fresh intset result.
+    assert!(db.delete(b"s"), "the attached destination is replaced");
+    {
+        let mut w = db.set_create_intset(b"s");
+        for &n in result {
+            assert!(w.add_int(n), "integer-only result stays an intset");
+        }
+    }
+    // The sources are not the subject of this row; removing them keeps the
+    // dump to the destination pre-image (production leaves them in place).
+    for (key, _) in sources {
+        assert!(db.delete(key));
+    }
+}
+
+/// M1 production shape: **SINTERSTORE** whose integer-only result is stored
+/// over an ATTACHED destination key during a save. The command deletes the
+/// attached destination (the old marked table is released through `adopt`) and
+/// installs a fresh intset; the clone still owes the pre-image. The dump is the
+/// pre-image and the pin returns to 0.
+#[test]
+fn g7_sinterstore_over_attached_destination() {
+    run_g7(
+        "g7-sinterstore-dest",
+        |_| {},
+        |store| {
+            store_integer_result_over_destination(
+                store.db(0).expect("db"),
+                &[
+                    (b"a".as_slice(), &[b"2".as_slice(), b"3".as_slice()]),
+                    (b"b".as_slice(), &[b"3".as_slice(), b"5".as_slice()]),
+                ],
+                &[3],
+            );
+            let db = store.db(0).expect("db");
+            let w = db.set_write(b"s").expect("set").expect("live");
+            assert_eq!(w.encoding(), Encoding::Intset, "fresh integer result");
+            assert_eq!(w.len(), 1);
+        },
+    );
+}
+
+/// M1 production shape: **SUNIONSTORE** whose integer-only result is stored
+/// over an ATTACHED destination key during a save (the same fresh-intset STORE
+/// tail as SINTERSTORE). Dump = pre-image, pin 0.
+#[test]
+fn g7_sunionstore_over_attached_destination() {
+    run_g7(
+        "g7-sunionstore-dest",
+        |_| {},
+        |store| {
+            store_integer_result_over_destination(
+                store.db(0).expect("db"),
+                &[
+                    (b"a".as_slice(), &[b"2".as_slice(), b"3".as_slice()]),
+                    (b"b".as_slice(), &[b"3".as_slice(), b"5".as_slice()]),
+                ],
+                &[2, 3, 5],
+            );
+            let db = store.db(0).expect("db");
+            let w = db.set_write(b"s").expect("set").expect("live");
+            assert_eq!(w.encoding(), Encoding::Intset, "fresh integer result");
+            assert_eq!(w.len(), 3);
+        },
+    );
+}
+
+/// M1 production shape: **SPOP with count, CASE 3** on an ATTACHED set during a
+/// save (`set_cmds.rs:set_pop_rebuild`). Most of the set goes: the survivors are
+/// popped, the old (marked) set is `dbDelete`d — released through `adopt` — and
+/// a fresh listpack is installed with the survivors, keeping the TTL. The clone
+/// still owes the pre-image. Dump = pre-image, pin 0.
+#[test]
+fn g7_spop_count_case3_over_attached_set() {
+    const MEMBERS: usize = 100;
+    const COUNT: usize = 90; // remaining 10: 10 * 5 <= 90 selects CASE 3
+    run_g7(
+        "g7-spop-count-case3",
+        |db| {
+            // Replace the default four-member set with a 100-member hashtable
+            // set over 64 KiB so CASE 3 is reachable (`remaining * 5 <= count`).
+            assert!(db.delete(b"s"));
+            let first = spop_member(0);
+            let mut w = db.set_create_for_add(b"s", &first, MEMBERS + 1);
+            assert!(w.add(&first));
+            for i in 1..MEMBERS {
+                assert!(w.add(&spop_member(i)));
+            }
+            drop(w);
+            assert_eq!(
+                db.encoding(b"s"),
+                Some(Encoding::Hashtable),
+                "the destination set is a hashtable over 64 KiB"
+            );
+        },
+        |store| {
+            let db = store.db(0).expect("db");
+            let expire = db.expire(b"s");
+            let size = db.set_write(b"s").expect("set").expect("live").len();
+            assert_eq!(size, MEMBERS);
+            // The survivors are popped out of the live set, exactly as
+            // `set_pop_rebuild` does before the rebuild.
+            let remaining = size - COUNT;
+            assert_eq!(remaining, MEMBERS - COUNT);
+            let mut survivors: Vec<Vec<u8>> = Vec::with_capacity(remaining);
+            for _ in 0..remaining {
+                let mut w = db.set_write(b"s").expect("set").expect("live");
+                survivors.push(w.pop_random().expect("non-empty set"));
+            }
+            // `set_pop_rebuild`: dbDelete + a fresh listpack (the source is a
+            // hashtable), keeping the TTL, then re-add the survivors.
+            assert!(db.delete(b"s"), "the attached source set is replaced");
+            let fresh = crate::set::new_listpack_set();
+            db.set_owned_object(b"s", fresh, expire);
+            {
+                let mut w = db.set_write(b"s").expect("set").expect("live");
+                for m in &survivors {
+                    assert!(w.add(m));
+                }
+                // The fresh listpack converts up as the ~780-byte survivors are
+                // re-added, exactly as production's rebuild does.
+                assert_eq!(w.encoding(), Encoding::Hashtable, "fresh rebuilt set");
+                assert_eq!(w.len(), remaining);
+            }
+            assert_eq!(db.expire(b"s"), expire, "the TTL survives the rebuild");
+        },
+    );
+}
+
+/// A ~780-byte SPOP member: 100 of them put the set over 64 KiB while keeping
+/// the member order deterministic.
+fn spop_member(i: usize) -> Vec<u8> {
+    let mut m = format!("m{i:03}-").into_bytes();
+    m.resize(780, b'x');
+    m
+}
+
 // ---------------------------------------------------------------------------
 // G5: a value-table forced expansion above the 500% HARD fill under an open
-// clone. The hashtable starts at one bucket (capacity 7) with four fields (one
-// of them 70 KiB, so the table is attached). Under AVOID a resize is forced
-// once the fill would exceed 500%, i.e. at the 36th entry (36 * 100 > 7 * 500).
+// clone. This is a CI smoke row (M2/M3); the 100 MB G5 gate cell is the gate of
+// record for the gate-spec `digest_pass`. The table is attached at high fill
+// (279 entries in 56 slots, ~498%) so chains are long and the clone cursor is
+// genuinely mid-walk when the rehash moves pre-image slots.
 // ---------------------------------------------------------------------------
 
 fn hash_table_ptr(db: &mut Db, key: &[u8]) -> *const ht::Hashtable {
@@ -339,94 +505,153 @@ fn hash_table_ptr(db: &mut Db, key: &[u8]) -> *const ht::Hashtable {
     entry.value_ptr().as_ptr() as *const ht::Hashtable
 }
 
-/// G5: the value-table expansion storm under an open clone. The clone is
-/// attached at four entries (capacity 7); inserting fresh fields forces the
-/// 500% expansion while the clone is open. The dump must be the pre-image.
+/// Build a hashtable hash with `fields` fields of `value_len` bytes. Run under
+/// a policy hold by the caller so the growth is the AVOID (500% HARD) one.
+fn build_fill_hash(db: &mut Db, key: &[u8], fields: usize, value_len: usize) {
+    let mut h = db.hash_create(key);
+    for i in 0..fields {
+        let mut value = format!("v{i:04}").into_bytes();
+        value.resize(value_len, b'x');
+        h.set(format!("f{i:04}").as_bytes(), &value, -1, false);
+    }
+}
+
+fn insert_field(db: &mut Db, key: &[u8], i: usize, value_len: usize) {
+    let mut value = format!("v{i:04}").into_bytes();
+    value.resize(value_len, b'x');
+    let mut w = db
+        .hash_write(key)
+        .expect("hash")
+        .expect("live");
+    w.set(format!("g{i:04}").as_bytes(), &value, -1, false);
+}
+
+fn hash_stats(db: &mut Db, key: &[u8]) -> (usize, usize, usize) {
+    let table = hash_table_ptr(db, key);
+    // SAFETY: the hash is live between writes.
+    unsafe {
+        (
+            ht::hashtable_size(table),
+            ht::hashtable_buckets(table),
+            ht::hashtable_longest_bucket_chain(table),
+        )
+    }
+}
+
+/// G5 (CI smoke): the value-table expansion storm under an open clone. The
+/// attached hash sits at high fill (279 entries in 56 slots, ~498% of the 500%
+/// HARD limit) so it has long chains; the next two fresh fields force the
+/// expansion while the clone is open. The clone cursor is pumped only
+/// partially, so the rehash moves pre-image slots the cursor has not captured.
+/// At the forced expansion this asserts `open_count() > 0` and
+/// `debug_policy_holds() > 0`. The dump must be the pre-image. A same-process
+/// unattached table gets the identical inserts under AVOID and its max bucket
+/// chain is compared after every insert (M3).
 ///
-/// The forced expansion is asserted at the same element count and fill as the
-/// C oracle (`g5_forced_expansion_and_max_chain_match_c_under_avoid` in
-/// `crates/encodings-oracle/tests/hashtable_oracle.rs`): 36 entries at a
-/// capacity of 7 (514%), which is seed-independent. Q10's max-chain equality is
-/// proven by that oracle test with byte-identical seeds on both sides; this
-/// keyspace test cannot align a seed because the server seeds the hashtable
-/// process-wide (and reseeding would race parallel tests).
+/// This row is a **CI smoke**: the 100 MB G5 gate cell (DEBUG DIGEST through
+/// Valkey 9.1.2) is the gate of record for `digest_pass`. The field-by-field
+/// dump comparison here is a CI stand-in.
+///
+/// Guard: the rehash-source `touch` capture in `rehash_step_expand`. RED:
+/// `touch_cold` returns early while `is_rehashing` (Opus probe 1); pre-image
+/// slots moved by the rehash are never captured and the dump loses fields.
 #[test]
 fn g5_value_table_expansion_storm_under_clone() {
+    const PRE: usize = 279;
+    const VALUE: usize = 240;
     let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let _bio = lazyfree::BioGuard::new();
     lazyfree::ensure_started();
     let path = artifact("g5-storm");
     let mut store = KvStore::new();
-    make_hash(store.db(0).expect("db"), b"h", 4, true);
-    let expected = crate::rdb_probe::expected_hash(store.db(0).expect("db"), b"h");
+
+    // Build the attached table (db0) and the replay table (db1) with identical
+    // inserts under AVOID, so they are structurally identical at attach.
+    {
+        let _hold = view::PolicyHold::acquire();
+        build_fill_hash(store.db(0).expect("db0"), b"h", PRE, VALUE);
+        build_fill_hash(store.db(1).expect("db1"), b"r", PRE, VALUE);
+    }
+    let expected = crate::rdb_probe::expected_hash(store.db(0).expect("db0"), b"h");
     let baseline = category_bytes(Category::SnapshotBuffer);
 
-    let db = store.db(0).expect("db");
-    let ht0 = hash_table_ptr(db, b"h");
+    let (used0, capacity0, chain0) = hash_stats(store.db(0).expect("db0"), b"h");
     // SAFETY: the hash is live and unreachable to a writer here.
-    let initial = unsafe { ht::hashtable_get_stats_ht(ht0, 0, false).size };
-    // SAFETY: the hash is live.
     assert!(
-        !unsafe { ht::is_rehashing(ht0) },
+        !unsafe { ht::is_rehashing(hash_table_ptr(store.db(0).expect("db0"), b"h")) },
         "the attach table is settled"
     );
-    assert_eq!(initial, 7, "one bucket, seven slots");
+    assert_eq!(used0, PRE);
+    assert_eq!(capacity0, 8, "eight buckets (56 slots) at high fill");
+    assert!(
+        used0 * 100 > capacity0 * 7 * 400,
+        "the attach fill is high and chains are long"
+    );
+    assert!(chain0 >= 3, "long chain at attach");
+    assert!(
+        store
+            .db(0)
+            .expect("db0")
+            .keys
+            .get(b"h")
+            .expect("entry")
+            .allocation_bytes()
+            > 64 * 1024,
+        "the attached hash is over the 64 KiB attach threshold"
+    );
+    let (_used_r, capacity_r, chain_r) = hash_stats(store.db(1).expect("db1"), b"r");
+    assert_eq!((capacity_r, chain_r), (capacity0, chain0));
+    assert!(
+        !unsafe { ht::is_rehashing(hash_table_ptr(store.db(1).expect("db1"), b"r")) },
+        "the replay table is settled"
+    );
 
     let (sink, handle) =
         writer_rdb_with_cap(&path, 8 << 20, 512 << 20, counts_for(1), None).expect("rdb writer");
     let run = view::new_run();
     store
         .db(0)
-        .expect("db")
+        .expect("db0")
         .start_snapshot_run(sink, DEFAULT_CLONE_MAX_BYTES, &run);
-    assert!(view::open_count() > 0, "the 70 KiB table is attached");
+    assert!(view::open_count() > 0, "the 64 KiB+ table is attached");
+    assert!(
+        view::debug_policy_holds() > 0,
+        "the save holds the AVOID policy"
+    );
 
-    let mut forced: Option<(usize, usize, usize)> = None;
-    for i in 4..80 {
-        let capacity_before = {
-            let db = store.db(0).expect("db");
-            let table = hash_table_ptr(db, b"h");
-            // SAFETY: the hash is live between writes.
-            unsafe { ht::hashtable_get_stats_ht(table, 0, false).size }
-        };
-        {
-            let mut w = store
-                .db(0)
-                .expect("db")
-                .hash_write(b"h")
-                .expect("hash")
-                .expect("live");
-            w.set(
-                format!("f{i}").as_bytes(),
-                format!("value-{i}").as_bytes(),
-                -1,
-                false,
+    let mut forced: Option<(usize, usize)> = None;
+    for i in PRE..PRE + 40 {
+        let cap_before = hash_stats(store.db(0).expect("db0"), b"h").1;
+        insert_field(store.db(0).expect("db0"), b"h", i, VALUE);
+        insert_field(store.db(1).expect("db1"), b"r", i, VALUE);
+        let (used, capacity, chain) = hash_stats(store.db(0).expect("db0"), b"h");
+        let (used_r, capacity_r, chain_r) = hash_stats(store.db(1).expect("db1"), b"r");
+        assert_eq!(
+            (used, capacity, chain),
+            (used_r, capacity_r, chain_r),
+            "the attached and unattached tables keep the same shape after insert {i}"
+        );
+        if capacity > cap_before && forced.is_none() {
+            forced = Some((used, capacity));
+            assert_eq!(used, PRE + 2, "the forced expansion is two inserts in");
+            assert!(
+                view::open_count() > 0,
+                "the clone is open at the forced expansion"
+            );
+            assert!(
+                view::debug_policy_holds() > 0,
+                "the AVOID policy hold is live at the forced expansion"
             );
         }
-        let db = store.db(0).expect("db");
-        let table = hash_table_ptr(db, b"h");
-        // SAFETY: the hash is live between writes.
-        let (used, capacity_after) = unsafe {
-            (
-                ht::hashtable_size(table),
-                ht::hashtable_get_stats_ht(table, 0, false).size,
-            )
-        };
-        if capacity_after > capacity_before && forced.is_none() {
-            forced = Some((used, capacity_before, capacity_after));
-        }
-        if forced.is_some() {
-            break;
+        // Pump partially: the cursor captures a few slots, then stays behind
+        // while the rehash moves the rest.
+        if i == PRE {
+            store.snapshot_pump(Instant::now() + Duration::from_micros(20));
         }
     }
-    let (used, capacity, grown) = forced.expect("a forced expansion above the HARD fill limit");
-    assert_eq!(used, 36, "the forced expansion is at 36 entries");
-    assert_eq!(capacity, 7, "the pre-expansion capacity is one bucket");
-    assert!(grown > capacity, "the table grew");
-    assert!(
-        used * 100 > capacity * 500,
-        "the fill is above the 500% HARD"
-    );
+    let (used, capacity) = forced.expect("a forced expansion above the HARD fill limit");
+    assert_eq!((used, capacity), (PRE + 2, 72)); // B0 8 + B1 64 during the rehash
+    assert!(used * 100 > 56 * 500, "the fill forced the expansion");
 
     drive_to_finish(&mut store, &run);
     handle.wait().expect("dump commits");
