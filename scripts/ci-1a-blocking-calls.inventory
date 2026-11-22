@@ -697,6 +697,7 @@ not-executor	2	crates/server/src/snapshot.rs	flushall_after_writer_finished_is_n
 not-executor	1	crates/server/src/snapshot.rs	flushall_writer_only_after_writer_failure_is_an_error	std::thread::yield_now();	test-harness thread: bounded yield while the traversal/writer state changes
 not-executor	1	crates/server/src/snapshot.rs	flushall_writer_only_is_a_kill	std::thread::yield_now();	test-harness thread: bounded yield while the traversal/writer state changes
 not-executor	3	crates/server/src/snapshot.rs	g8_default_build_kill_matrix	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
+not-executor	1	crates/server/src/snapshot.rs	g8_writer_only_after_sealed_clone_is_a_kill	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	held_writer_handle	HELD_WRITER_HANDLE.lock().unwrap_or_else(|e| e.into_inner())	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	3	crates/server/src/snapshot.rs	killed_writer_stops_before_draining_the_queue	std::thread::yield_now();	test-harness thread: bounded yield while the writer/reader state changes (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	multi_db_g12_layout_and_load	std::thread::yield_now();	test-harness thread: bounded yield while the writer/bio state changes
