@@ -487,6 +487,21 @@ tests=(
   # ADR-0010 (c) 4b fix2.
   snapshot_traversal_us_is_slice_only_and_combined_share_is_at_most_full
   real_network_loop_bgsave_observability_during_debug_sleep
+  # ADR-0010 (c) step 4d: G7, G8, G5 and the §2.2 prune.
+  g7_field_expiry_active_after_attach
+  g7_field_expiry_lazy_after_attach
+  g7_intset_conversion_after_attach
+  g7_sinterstore_over_attached_destination
+  g7_sunionstore_over_attached_destination
+  g7_spop_count_case3_over_attached_set
+  g7_sinterstore_command_over_attached_destination
+  g7_spop_count_command_case3_over_attached_set
+  g8_default_build_kill_matrix
+  g8_writer_only_after_sealed_clone_is_a_kill
+  g5_value_table_expansion_storm_under_clone
+  g5_forced_expansion_and_max_chain_match_c_under_avoid
+  prune_removes_inert_unmarked_entry_at_save_start
+  prune_keeps_marked_entry
 )
 rc=0
 : > "$out"

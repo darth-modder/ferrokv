@@ -229,6 +229,12 @@ mod race_hooks {
     pub(super) static SUBMIT_PAUSE: AtomicBool = AtomicBool::new(false);
     /// Set while a submitter is parked, so the test can order the shutdown around it.
     pub(super) static SUBMIT_PAUSED: AtomicBool = AtomicBool::new(false);
+    /// When set, the worker parks after popping a job, before it frees it. A
+    /// test uses this to observe a queued-but-not-yet-freed job (`pending()`
+    /// stays incremented) and fail on that observation without racing the
+    /// worker's free (which can abort the process for a wrongly handed-over
+    /// marked table).
+    pub(super) static WORKER_PAUSE: AtomicBool = AtomicBool::new(false);
     /// Worker exits observed while the shutdown flag was set.
     pub(super) static WORKER_EXITS: AtomicUsize = AtomicUsize::new(0);
 
@@ -256,12 +262,14 @@ mod race_hooks {
         SHUTDOWN_PAUSED.store(false, Ordering::Release);
         SUBMIT_PAUSE.store(false, Ordering::Release);
         SUBMIT_PAUSED.store(false, Ordering::Release);
+        WORKER_PAUSE.store(false, Ordering::Release);
     }
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
 use race_hooks::{
-    SHUTDOWN_PAUSE, SHUTDOWN_PAUSED, SUBMIT_PAUSE, SUBMIT_PAUSED, WORKER_EXITS, park_while,
+    SHUTDOWN_PAUSE, SHUTDOWN_PAUSED, SUBMIT_PAUSE, SUBMIT_PAUSED, WORKER_EXITS, WORKER_PAUSE,
+    park_while,
 };
 
 /// Test hook: arm (`true`) or release (`false`) the `shutdown` park between the worker
@@ -292,6 +300,14 @@ pub fn test_pause_submit(pause: bool) {
 #[doc(hidden)]
 pub fn test_submit_paused() -> bool {
     SUBMIT_PAUSED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Test hook: arm (`true`) or release (`false`) the worker park after a job is
+/// popped and before it is freed. See `race_hooks`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn test_pause_worker(pause: bool) {
+    WORKER_PAUSE.store(pause, std::sync::atomic::Ordering::Release);
 }
 
 /// Test hook: worker exits observed while the shutdown flag was set.
@@ -674,6 +690,14 @@ fn worker_loop() {
                 None => continue,
             }
         };
+        // Test hook: park after the pop, before the free, so a test can observe a
+        // job that is queued (`pending()` incremented) without racing the free.
+        // The pop already released the queue lock, so the park never stalls a
+        // submitter.
+        #[cfg(any(test, feature = "test-hooks"))]
+        if WORKER_PAUSE.load(Ordering::Acquire) {
+            park_while(&WORKER_PAUSE);
+        }
         match job {
             Job::Entry(entry) => {
                 // SAFETY: the entry was unlinked from both indexes and handed over with

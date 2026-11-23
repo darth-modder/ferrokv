@@ -1781,3 +1781,97 @@ fn hashtable_fuzz_1m_ops() {
     t.check("fuzz final");
     t.check_full_sets("fuzz sets");
 }
+
+/// G5 / Q10: under AVOID, the hashtable forces an expansion only above the
+/// 500% HARD fill. Starting from one bucket (capacity 7), four entries, the
+/// 36th entry is the first that makes `(used + 1) * 100 > capacity * 500`, so
+/// both the Rust port and the C oracle must start the expansion at exactly 36
+/// entries and a fill of 514%. The max bucket chain must be EQUAL after every
+/// insert on the same seed (Q10: the seeds are byte-identical here, so the
+/// weaker "+1 over 3 seeds" fallback is not used). Repeated over three seeds.
+#[test]
+fn g5_forced_expansion_and_max_chain_match_c_under_avoid() {
+    let _g = guard();
+    for seed_byte in [0x47u8, 0x83, 0xC5] {
+        let seed = [seed_byte; 16];
+        let mut t = Tables::new(&seed);
+        rh::hashtable_set_resize_policy(rh::ResizePolicy::Avoid);
+        // SAFETY: C table is live under the oracle lock; 1 = AVOID (see
+        // `hashtable_resize_policy_and_abort_match_c`).
+        unsafe { ht_test_set_resize_policy(1) };
+
+        for i in 0..4u32 {
+            let k = format!("g5-{i:04}").into_bytes();
+            // SAFETY: tables/entries are live under the oracle lock.
+            let r = unsafe { rh::hashtable_add(t.r, r_mk(&k)) };
+            // SAFETY: same.
+            let c = unsafe { ht_test_add(t.c, k.as_ptr(), k.len()) };
+            assert!(r && !c.is_null());
+            t.inc(&k);
+        }
+        // SAFETY: tables are live under the oracle lock.
+        let settled = unsafe { rh::hashtable_buckets(t.r) };
+        // SAFETY: same.
+        assert_eq!(
+            settled,
+            unsafe { ht_test_buckets(t.c) },
+            "seed {seed_byte:#x}"
+        );
+        assert_eq!(settled, 1, "one bucket before the storm");
+        assert_eq!(
+            unsafe { rh::hashtable_get_stats_ht(t.r, 0, false).size },
+            7,
+            "seven slots, one bucket"
+        );
+
+        let mut forced: Option<(usize, usize, usize)> = None;
+        for i in 4..80u32 {
+            let cap_before = unsafe { rh::hashtable_buckets(t.r) };
+            assert_eq!(
+                cap_before,
+                unsafe { ht_test_buckets(t.c) },
+                "buckets agree before insert {i} (seed {seed_byte:#x})"
+            );
+            let k = format!("g5-{i:04}").into_bytes();
+            // SAFETY: tables/entries are live under the oracle lock.
+            let r = unsafe { rh::hashtable_add(t.r, r_mk(&k)) };
+            // SAFETY: same.
+            let c = unsafe { ht_test_add(t.c, k.as_ptr(), k.len()) };
+            assert!(r && !c.is_null());
+            t.inc(&k);
+            // SAFETY: same.
+            let (r_used, r_after) =
+                unsafe { (rh::hashtable_size(t.r), rh::hashtable_buckets(t.r)) };
+            // SAFETY: same.
+            let (c_used, c_after) = unsafe { (ht_test_size(t.c), ht_test_buckets(t.c)) };
+            assert_eq!(
+                (r_used, r_after),
+                (c_used, c_after),
+                "used/buckets after insert {i} (seed {seed_byte:#x})"
+            );
+            if r_after > cap_before && forced.is_none() {
+                forced = Some((r_used, cap_before, r_after));
+            }
+            // Q10: the max chain must be equal after every insert.
+            assert_eq!(
+                unsafe { rh::hashtable_longest_bucket_chain(t.r) },
+                unsafe { ht_test_longest_chain(t.c) } as usize,
+                "max chain after insert {i} (seed {seed_byte:#x})"
+            );
+        }
+        let (used, cap_before, cap_after) =
+            forced.expect("a forced expansion above the HARD fill limit");
+        assert_eq!(
+            (used, cap_before),
+            (36, 1),
+            "the forced expansion is at 36 entries on a one-bucket capacity \
+             (seed {seed_byte:#x})"
+        );
+        assert!(cap_after > cap_before, "the table grew");
+        assert!(
+            used * 100 > cap_before * 7 * 500,
+            "the fill is above the 500% HARD (seed {seed_byte:#x})"
+        );
+        check_stats(&t, &format!("g5 forced expansion seed {seed_byte:#x}"));
+    }
+}
