@@ -236,10 +236,12 @@ pub fn l1_command_end() {
         let bytes = L1_CMD_BYTES.try_with(Cell::take).unwrap_or(0);
         let ns = L1_CMD_NS.try_with(Cell::take).unwrap_or(0);
         let us = ns / 1_000;
-        // Always update the maximum: a command shorter than the previous
-        // maximum still contributes its own (smaller) length, which
-        // `fetch_max` keeps as a no-op.
-        SN_L1_STALL_MAX_US.fetch_max(us, Ordering::Relaxed);
+        // fix2 M-B: only a command that actually captured pays the relaxed
+        // atomic. A no-capture command leaves `ns == 0`, so its `us == 0`
+        // fetch_max would be a pure no-op on every top-level command.
+        if ns != 0 {
+            SN_L1_STALL_MAX_US.fetch_max(us, Ordering::Relaxed);
+        }
         if us > L1_STALL_US {
             SN_L1_STALLS.fetch_add(1, Ordering::Relaxed);
         }
@@ -1492,17 +1494,25 @@ impl Registry {
     }
 
     fn remove_open_counts(&mut self, owner: Owner, run: RunId) {
-        for count in [
-            self.open_by_owner.get_mut(&owner),
-            self.open_by_run.get_mut(&run),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        // fix2 LOW: drop an entry once its count reaches 0, so the maps do not
+        // accumulate dead owner/run keys across a long-lived executor.
+        if let Some(count) = self.open_by_owner.get_mut(&owner) {
             *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.open_by_owner.remove(&owner);
+            }
+        }
+        if let Some(count) = self.open_by_run.get_mut(&run) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.open_by_run.remove(&run);
+            }
         }
         if let Some(count) = self.open_by_owner_run.get_mut(&(owner, run)) {
             *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.open_by_owner_run.remove(&(owner, run));
+            }
         }
     }
 
@@ -3731,7 +3741,7 @@ mod tests {
         CloneHead, LEGACY_OWNER, PumpSource, SetItem, U64Item, abort_all, abort_run, attach,
         attach_in, l1_command_begin, l1_command_end, new_owner, new_run, next_run_id, open_count,
         open_count_for, pump as view_pump, reset_snapshot_metrics, seal, snapshot_metrics,
-        take_iter_snapshot_activity_ns,
+        take_iter_snapshot_activity, take_iter_snapshot_activity_ns,
     };
 
     /// Test wrapper: the production `pump` is `unsafe` (I14); the encodings
@@ -8564,8 +8574,11 @@ mod tests {
     /// only event-loop-tick pumps made with an open clone; executor wait-loop
     /// pumps go to `snapshot_pump_wait_calls`. Guard-removed, the split is lost
     /// or a no-clone tick is miscounted.
+    ///
+    /// This is the view-level test (fix2 LOW renamed it so it no longer shares
+    /// its name with the server-level test of the same counters).
     #[test]
-    fn snapshot_pump_calls_are_tick_only_and_wait_calls_separate() {
+    fn view_pump_calls_are_tick_only_and_wait_calls_separate() {
         unsafe {
             reset_snapshot_metrics();
             // A tick with nothing to pump is not a counted pump call.
@@ -8828,20 +8841,32 @@ mod tests {
                 );
             }
             let inbox = attach_ht(ht, false);
-            // A real capture inside a command.
+            // A real capture inside a command. Drain any leftover first, then
+            // take the L1 half BEFORE the pump: the capture feeds `ITER_L1_NS`
+            // and the pump must still be 0 (fix2 M-C). Removing the
+            // `ITER_L1_NS` add alone leaves `l1 == 0` here and fails.
+            let _ = take_iter_snapshot_activity();
             l1_command_begin();
             h_set(&mut tm, b"f00", b"new", EXPIRY_NONE);
             l1_command_end();
-            // A real pump.
-            pump(Instant::now() + Duration::from_millis(2));
-            let activity = take_iter_snapshot_activity_ns();
+            let (l1_before, pump_before) = take_iter_snapshot_activity();
             assert!(
-                activity > 0,
-                "the real capture and pump time reach the iteration accumulators"
+                l1_before > 0,
+                "the real capture time reaches the iteration L1 accumulator"
             );
             assert_eq!(
-                take_iter_snapshot_activity_ns(),
-                0,
+                pump_before, 0,
+                "no pump has run yet, so the pump half is still 0"
+            );
+            // A real pump.
+            pump(Instant::now() + Duration::from_millis(2));
+            let (_l1_after, pump_after) = take_iter_snapshot_activity();
+            assert!(
+                pump_after > 0,
+                "the real pump time reaches the iteration pump accumulator"
+            );
+            assert!(
+                take_iter_snapshot_activity_ns() == 0,
                 "the drain empties the accumulators"
             );
             pump_until_drained_collect(&[&inbox]);
