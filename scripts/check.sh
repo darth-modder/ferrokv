@@ -321,13 +321,15 @@ step_29_miri_keyspace() {
   # FU-RDB-LOAD-LEAK: the RDB hash/set builder finish tests also pin both
   # aliasing models with strict provenance. Miri's leak check is on by default
   # (no -Zmiri-ignore-leaks), so a builder that skips Drop is reported here.
-  local filter
+  local filter flags
   for filter in rdb_hash_builder rdb_set_builder; do
-    echo "MIRIFLAGS=-Zmiri-disable-isolation -Zmiri-strict-provenance"
-    MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance" \
+    flags="-Zmiri-disable-isolation -Zmiri-strict-provenance"
+    echo "MIRIFLAGS=$flags"
+    MIRIFLAGS="$flags" \
       timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --lib -- "$filter"
-    echo "MIRIFLAGS=-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance"
-    MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance" \
+    flags="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance"
+    echo "MIRIFLAGS=$flags"
+    MIRIFLAGS="$flags" \
       timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --lib -- "$filter"
   done
 }
@@ -336,7 +338,7 @@ step_30_miri_keyspace_snapshot_thread() {
   # One invocation (and one MIRI_TIMEOUT) per test binary: the library tests (with the ADR-0008 view
   # storms), the scan property test and the snapshot-stream tests together outgrew a single budget.
   # `--doc` keeps a future keyspace doctest from being skipped silently (review 2b L4).
-  local target sub skip
+  local target sub skip flags
   for target in --lib "--test properties" "--test snapshot_stream" --doc; do
     sub=$(printf '%s' "$target" | tr -c 'A-Za-z0-9._-' '_')
     if resume_enabled && substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "target-$sub"; then
@@ -347,9 +349,10 @@ step_30_miri_keyspace_snapshot_thread() {
     # many-seeds step (37); skip them here so the `--lib` target stays in budget.
     skip=""
     [ "$target" = "--lib" ] && skip="-- --skip miri_two_thread_rclone"
+    flags="$MIRIFLAGS -Zmiri-strict-provenance"
+    echo "MIRIFLAGS=$flags"
     # shellcheck disable=SC2086
-    echo "MIRIFLAGS=$MIRIFLAGS -Zmiri-strict-provenance"
-    MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread $target $skip
+    MIRIFLAGS="$flags" timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread $target $skip
     mark_substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "target-$sub"
   done
 }
@@ -360,8 +363,9 @@ step_31_miri_keyspace_two_thread_64() {
   # Many seeds with a high preemption rate explore far more schedules than the default one.
   # The scheme-C clone writer tests have their own dedicated step below, so skip
   # them here (they are unmarshalled plan tests, not snapshot-thread reader races).
-  echo "MIRIFLAGS=-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5"
-  MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" \
+  local flags="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5"
+  echo "MIRIFLAGS=$flags"
+  MIRIFLAGS="$flags" \
     timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --features snapshot-thread -- miri_two_thread --skip miri_two_thread_clone --skip miri_two_thread_rclone
 }
 
@@ -369,11 +373,14 @@ step_32_miri_keyspace_clone_writer() {
   # Map §E: the scheme-C clone writer/pump/abort/pin races get their own
   # many-seeds runs in both models. The filter is an exact prefix group
   # (`miri_two_thread_clone_*`), separate from the snapshot-thread step above.
-  echo "MIRIFLAGS=-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5"
-  MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5" \
+  local flags_sb flags_tb
+  flags_sb="-Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..64 -Zmiri-preemption-rate=0.5"
+  echo "MIRIFLAGS=$flags_sb"
+  MIRIFLAGS="$flags_sb" \
     timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --lib -- miri_two_thread_clone
-  echo "MIRIFLAGS=-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..16 -Zmiri-preemption-rate=0.5"
-  MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..16 -Zmiri-preemption-rate=0.5" \
+  flags_tb="-Zmiri-tree-borrows -Zmiri-disable-isolation -Zmiri-strict-provenance -Zmiri-many-seeds=0..16 -Zmiri-preemption-rate=0.5"
+  echo "MIRIFLAGS=$flags_tb"
+  MIRIFLAGS="$flags_tb" \
     timeout "$MIRI_TIMEOUT" cargo +nightly miri test -p keyspace --lib -- miri_two_thread_clone
 }
 
@@ -391,14 +398,15 @@ step_34_miri_encodings_shards() {
   # (pc-miri-gate.sh, -Zmiri-disable-isolation so the VIEW_PROPTEST_* knobs
   # apply); the guard accepts exactly that one test in no shard.
   bash scripts/miri-encodings-shard.sh guard
-  local shard
+  local shard flags
+  flags="$MIRIFLAGS -Zmiri-strict-provenance"
   for shard in 1 2 3 4 5 6 7 8; do
     if resume_enabled && substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "shard-$shard"; then
       echo "shard $shard: skip (done)"
       continue
     fi
-    echo "MIRIFLAGS=$MIRIFLAGS -Zmiri-strict-provenance"
-    MIRIFLAGS="$MIRIFLAGS -Zmiri-strict-provenance" bash scripts/miri-encodings-shard.sh "$shard"
+    echo "MIRIFLAGS=$flags"
+    MIRIFLAGS="$flags" bash scripts/miri-encodings-shard.sh "$shard"
     mark_substep_done "${CHECK_STATE_DIR:-}" "$step_num" "$step_slug" "shard-$shard"
   done
 }
