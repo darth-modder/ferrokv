@@ -1306,10 +1306,13 @@ impl Server {
         // (calls, commands_processed, total commands); it is when it is served or times out.
         // `eventloop_duration_cmd_sum` IS sampled at this first call, exactly as
         // Valkey samples `EL_DURATION_TYPE_CMD` before returning for a blocked
-        // client (server.c:3986). Valkey re-samples it too: the unblock path
-        // re-executes the command via `processCommandAndResetClient`
-        // (blocked.c:749-758), and that `call` samples `EL_DURATION_TYPE_CMD`
-        // again; this branch covers only the first sample.
+        // client (server.c:3986). Valkey does NOT re-sample on the key-unblock
+        // re-execution: blocked.c:757 calls `enterExecutionUnit(1, 0)` before
+        // `processCommandAndResetClient`, so inside that `call` the nesting is
+        // 2 and the `execution_nesting == 0` guard (server.c:3986) skips the
+        // sample. FerroKV currently does re-sample there (`unblock_client_on_key`
+        // runs `process_command` at depth 0, blocked.rs); that divergence is
+        // tracked as FU-EL-CMD-UNBLOCK-SAMPLE.
         if client.blocking.state.is_some() {
             let elapsed_us = began.elapsed().as_micros() as u64;
             if self.execution_depth == 1 {

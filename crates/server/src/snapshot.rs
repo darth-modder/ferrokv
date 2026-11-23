@@ -80,7 +80,11 @@ pub(super) struct SnapshotRun {
     /// the value exposed as `snapshot_traversal_us` (see `traversal_slice_ns`).
     traversal_ns: u64,
     /// Wall time spent ONLY in the default-build traversal slice loop (the
-    /// `snapshot_step_slice_forced` calls), with no pump time mixed in. This is
+    /// `snapshot_step_slice_forced` calls). It holds no tick pump time; one
+    /// exception: a large quicklist view attach that gets `Busy` inside a slice
+    /// waits via `wait_sink_pumping` -> `view::pump(Wait)`, so that wait pump is
+    /// counted here and in the pump total (hash traversal never pumps inside a
+    /// slice, so the hash-only G15(d) cell is unaffected). This is
     /// the value frozen into `snapshot_last_traversal_us` and exposed as
     /// `snapshot_traversal_us` (fix2 H-A); it stays 0 in the thread build,
     /// whose reader thread does the traversal.
