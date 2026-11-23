@@ -2219,6 +2219,8 @@ mod clone_server_tests {
     /// B1: hold the per-tick clone pump so an attached clone cannot seal. The
     /// traversal still runs, so a tail test reaches `traversal_done` with the
     /// clone still open; release lets the next tick pump and seal.
+    /// `process_command` never ticks, so a command run while the pump is held
+    /// does not pump inside the command window; the hold there is harmless belt.
     fn hold_tail_pump(server: &mut Server, hold: bool) {
         server.snapshot_test_hold_clone_pump = hold;
     }
@@ -3978,15 +3980,22 @@ mod clone_server_tests {
     /// This is the command-dispatch counterpart of the keyspace
     /// `g7_sinterstore_over_attached_destination` row: it runs the production
     /// default `lazyfree-lazy-server-del` (`yes`, so the destination delete is
-    /// async) and the real `sinter_generic` STORE tail. The clone pump is held
-    /// so the marked destination is still open when the command replaces it;
-    /// releasing the pump makes the clone copy the adopted pre-image. The dump
-    /// loads back to the pre-image, the pin drains and the run counters drain.
+    /// async) and the real `sinter_generic` STORE tail. The marked destination
+    /// must be adopted by the clone on the executor and **not** queued to bio:
+    /// `lazyfree::pending()` is unchanged across the command (MED-A), and the
+    /// clone stays open afterwards. (`process_command` never ticks, so no pump
+    /// runs inside the command window; the held pump is harmless belt.) Releasing
+    /// the pump makes the clone copy the adopted pre-image. The dump loads back
+    /// to the pre-image, the pin drains and the run counters drain.
     #[test]
     fn g7_sinterstore_command_over_attached_destination() {
         let _serial = serial();
         let mut server = Server::new();
         let dir = fresh_dir("g7-sinterstore-cmd-dest");
+        assert!(
+            server.lazyfree_enabled(b"lazyfree-lazy-server-del"),
+            "the async server-del switch must be on for the destination delete to be async"
+        );
         {
             let db = server.store.db(0).expect("db0");
             let mut a = db.set_create_intset(b"a");
@@ -4006,11 +4015,21 @@ mod clone_server_tests {
             keyspace::open_count() > 0,
             "the big destination is attached and the clone is open"
         );
+        let p0 = keyspace::lazyfree::pending();
         let mut c = client();
         assert_eq!(
             run(&mut server, &mut c, &[b"SINTERSTORE", b"dst", b"a", b"b"]),
             b":1\r\n".to_vec(),
             "the integer intersection stores one member"
+        );
+        assert_eq!(
+            keyspace::lazyfree::pending(),
+            p0,
+            "the marked destination table must not be queued to bio"
+        );
+        assert!(
+            keyspace::open_count() > 0,
+            "the marked destination was adopted by the still-open clone"
         );
         {
             let db = server.store.db(0).expect("db0");
@@ -4046,20 +4065,42 @@ mod clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// MED-1: a real **SPOP `s` 1100** (CASE 3) through the server harness on an
-    /// ATTACHED big set during a save. With 1200 members, `remaining=100` and
-    /// `100 * 5 <= 1100`, so `set_pop_rebuild` installs a fresh set of the
-    /// survivors while the old marked table is handed to the clone. The command
-    /// runs with the production default `lazyfree-lazy-server-del`. The dump
-    /// loads back to the pre-image, the pin drains and the run counters drain.
+    /// MED-1 + LOW-B: a real **SPOP `s` 1900** (CASE 3) through the server
+    /// harness on an ATTACHED big set during a save. With 2000 members of 60 B
+    /// (120 KiB, above the 64 KiB attach threshold), `remaining=100` and
+    /// `100 * 5 <= 1900`, so `set_pop_rebuild` installs a fresh set of the
+    /// survivors and hands the old marked table to the clone. The 100 x 60 B
+    /// survivors fit both listpack limits (`set-max-listpack-entries` 128 and
+    /// `set-max-listpack-value` 64), so the fresh set is a **listpack**; CASE 2
+    /// (pop in place) would leave the source hashtable, so the encoding pins
+    /// CASE 3. The key TTL survives the rebuild (C's `dbReplaceValue`). The old
+    /// marked table must not be queued to bio: `lazyfree::pending()` is unchanged
+    /// across the command (MED-A), and the clone stays open afterwards.
+    /// (`process_command` never ticks, so no pump runs inside the command
+    /// window; the held pump is harmless belt.) The command runs with the
+    /// production default `lazyfree-lazy-server-del`. The dump loads back to the
+    /// pre-image, the pin drains and the run counters drain.
     #[test]
     fn g7_spop_count_command_case3_over_attached_set() {
-        const MEMBERS: usize = 1200;
-        const COUNT: usize = 1100;
+        const MEMBERS: usize = 2000;
+        const COUNT: usize = 1900;
+        const SURVIVORS: usize = MEMBERS - COUNT;
+        const EXPIRE: i64 = 4_000_000_000_000;
         let _serial = serial();
         let mut server = Server::new();
         let dir = fresh_dir("g7-spop-count-cmd");
-        large_set(server.store.db(0).expect("db0"), b"s", MEMBERS, 512);
+        assert!(
+            server.lazyfree_enabled(b"lazyfree-lazy-server-del"),
+            "the async server-del switch must be on for the rebuild's delete to be async"
+        );
+        {
+            let db = server.store.db(0).expect("db0");
+            large_set(db, b"s", MEMBERS, 60);
+            assert!(
+                db.set_expire(b"s", Some(EXPIRE)),
+                "the attached set carries a TTL"
+            );
+        }
         let pre = server.dataset_digest().expect("pre-image digest");
         start_attached(&mut server, &dir);
         hold_tail_pump(&mut server, true);
@@ -4067,8 +4108,18 @@ mod clone_server_tests {
             keyspace::open_count() > 0,
             "the big set is attached and the clone is open"
         );
+        let p0 = keyspace::lazyfree::pending();
         let mut c = client();
-        let reply = run(&mut server, &mut c, &[b"SPOP", b"s", b"1100"]);
+        let reply = run(&mut server, &mut c, &[b"SPOP", b"s", b"1900"]);
+        assert_eq!(
+            keyspace::lazyfree::pending(),
+            p0,
+            "the marked set table must not be queued to bio"
+        );
+        assert!(
+            keyspace::open_count() > 0,
+            "the marked set was adopted by the still-open clone"
+        );
         let header = format!("*{COUNT}\r\n");
         assert!(
             reply.starts_with(header.as_bytes()),
@@ -4078,7 +4129,17 @@ mod clone_server_tests {
         {
             let db = server.store.db(0).expect("db0");
             let left = db.set_write(b"s").expect("set").expect("live").len();
-            assert_eq!(left, MEMBERS - COUNT, "CASE 3 keeps the survivors");
+            assert_eq!(left, SURVIVORS, "CASE 3 keeps the survivors");
+            assert_eq!(
+                db.encoding(b"s"),
+                Some(keyspace::Encoding::Listpack),
+                "CASE 3 rebuilds the survivors into a listpack (CASE 2 cannot)"
+            );
+            assert_eq!(
+                db.expire(b"s"),
+                Some(EXPIRE),
+                "the CASE 3 rebuild keeps the key TTL"
+            );
         }
         hold_tail_pump(&mut server, false);
         tick_to_end(&mut server);
@@ -4101,7 +4162,7 @@ mod clone_server_tests {
         assert_eq!(
             loaded.dataset_digest().expect("loaded digest"),
             pre,
-            "the reloaded dump is the pre-image (all 1200 members)"
+            "the reloaded dump is the pre-image (all 2000 members)"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -5919,6 +5980,8 @@ mod thread_clone_server_tests {
     /// B1: hold the per-tick clone pump so an attached clone cannot seal. The
     /// reader still scans, so a tail test reaches `traversal_done` with the
     /// clone still open; release lets the next tick pump and seal.
+    /// `process_command` never ticks, so a command run while the pump is held
+    /// does not pump inside the command window; the hold there is harmless belt.
     fn hold_tail_pump(server: &mut Server, hold: bool) {
         server.snapshot_test_hold_clone_pump = hold;
     }
