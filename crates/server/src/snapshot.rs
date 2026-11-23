@@ -75,8 +75,16 @@ pub(super) struct SnapshotRun {
     killed: bool,
     changes_at_start: u64,
     total: usize,
-    /// Wall time spent inside traversal slices, for the progress floor.
+    /// Wall time spent inside traversal slices, for the progress floor. This
+    /// also receives tick and wait pump time (the duty accumulator); it is NOT
+    /// the value exposed as `snapshot_traversal_us` (see `traversal_slice_ns`).
     traversal_ns: u64,
+    /// Wall time spent ONLY in the default-build traversal slice loop (the
+    /// `snapshot_step_slice_forced` calls), with no pump time mixed in. This is
+    /// the value frozen into `snapshot_last_traversal_us` and exposed as
+    /// `snapshot_traversal_us` (fix2 H-A); it stays 0 in the thread build,
+    /// whose reader thread does the traversal.
+    traversal_slice_ns: u64,
     #[cfg(feature = "snapshot-thread")]
     thread: Option<ThreadHandle>,
 }
@@ -131,6 +139,11 @@ impl Drop for SnapshotRun {
 /// open-clone count at 0 after at least one clone attached (H1). `run_open` is
 /// O(1) (the view maintains per-run counts), so the per-tick check is cheap.
 ///
+/// The window starts at `run.started`, which is set AFTER the attach burst
+/// (and, in the thread build, after the reader spawned). It therefore measures
+/// the clone window after the attach burst, not the attach cost itself; that
+/// cost is `snapshot_last_attach_us`.
+///
 /// ADR-0010 (c) 4b fix1b: the same latch records `snapshot_pump_us`, so the G15
 /// duty numerator and denominator are read at one instant (`pump_us_at_done`
 /// next to `done_us`). The pump total is relaxed per-run state; no other store
@@ -149,7 +162,9 @@ fn latch_clone_done(
         return;
     };
     if open == 0 {
-        *done_us = run.started.elapsed().as_micros() as u64;
+        // fix2 LOW: latch at least 1 us so a clone window that completes
+        // within the same microsecond is still a valid (non-zero) denominator.
+        *done_us = (run.started.elapsed().as_micros() as u64).max(1);
         *pump_us_at_done = keyspace::snapshot_metrics().pump_total_ns / 1_000;
         *done_set = true;
     }
@@ -561,8 +576,11 @@ impl Server {
                     }
                 })
                 .collect();
-            self.snapshot_last_attach_us = attach_t0.elapsed().as_micros() as u64;
-            self.snapshot_last_clones_attached = keyspace::attached_clone_count();
+            // fix2 LOW: measure the attach burst, but publish the "last" fields
+            // only after the reader actually spawned, so a failed spawn leaves
+            // no new values mixed with the previous run's.
+            let attach_us = attach_t0.elapsed().as_micros() as u64;
+            let clones_attached = keyspace::attached_clone_count();
             #[cfg(test)]
             record_spawn_order(SpawnOrderEvent::Spawn);
             let thread =
@@ -583,6 +601,8 @@ impl Server {
                         return Err(error);
                     }
                 };
+            self.snapshot_last_attach_us = attach_us;
+            self.snapshot_last_clones_attached = clones_attached;
             self.snapshot = Some(SnapshotRun {
                 sink: Rc::new(RefCell::new(Box::new(keyspace::VecSink(Vec::new())))),
                 cancelled: Rc::new(Cell::new(false)),
@@ -598,6 +618,7 @@ impl Server {
                 changes_at_start: self.rdb_changes_since_last_save,
                 total: counts.iter().map(|(keys, _)| keys).sum(),
                 traversal_ns: 0,
+                traversal_slice_ns: 0,
                 thread: Some(thread),
             });
             self.snapshot_last_start_us = start_t0.elapsed().as_micros() as u64;
@@ -678,6 +699,7 @@ impl Server {
                 changes_at_start: self.rdb_changes_since_last_save,
                 total: counts.iter().map(|(keys, _)| keys).sum(),
                 traversal_ns: 0,
+                traversal_slice_ns: 0,
             });
             self.snapshot_last_start_us = start_t0.elapsed().as_micros() as u64;
             Ok(())
@@ -872,7 +894,12 @@ impl Server {
                     break;
                 }
                 let active = db.snapshot_step_slice_forced(started + slice, SLICE_BUCKETS, due);
-                run.traversal_ns += started.elapsed().as_nanos() as u64;
+                // fix2 H-A: the slice-only accumulator feeds
+                // `snapshot_traversal_us`; `traversal_ns` keeps its pump-inclusive
+                // meaning for the duty floor.
+                let slice_ns = started.elapsed().as_nanos() as u64;
+                run.traversal_ns += slice_ns;
+                run.traversal_slice_ns = run.traversal_slice_ns.saturating_add(slice_ns);
                 if !active {
                     if run.cancelled.get()
                         || run.sink.borrow().failed()
@@ -919,7 +946,9 @@ impl Server {
             // ADR-0010 (c) 4b: freeze the run's wall time and traversal time
             // for INFO after the run has left the active slot.
             self.snapshot_last_run_elapsed_us = run.started.elapsed().as_micros() as u64;
-            self.snapshot_last_traversal_us = run.traversal_ns / 1_000;
+            // fix2 H-A: freeze the slice-only traversal time, not the
+            // pump-inclusive duty accumulator.
+            self.snapshot_last_traversal_us = run.traversal_slice_ns / 1_000;
             #[cfg(test)]
             if let Some(counters) = run.run_counters() {
                 self.snapshot_last_run_counters = Some(counters);
@@ -1065,6 +1094,10 @@ impl Server {
         // with a ≤ 1 ms sleep when the run is stalled; `snapshot_tick` also
         // credits any wait-loop pump time via `take_pump_ns`. Without the tick's
         // pump this loop hangs on an unsealed clone.
+        //
+        // fix2 LOW: these SAVE-loop pumps go through the same tick path
+        // (`PumpSource::Tick`), so they count in `snapshot_pump_calls` and
+        // `snapshot_pump_ahead_gated` like any event-loop tick pump.
         while self.snapshot.is_some() {
             self.snapshot_tick(true);
             // The synchronous SAVE waits on background work (the writer draining views or
@@ -1326,12 +1359,15 @@ impl Server {
     pub(super) fn snapshot_clone_done_us(&self) -> u64 {
         self.snapshot_clone_done_us
     }
-    /// `snapshot_traversal_us`: traversal time of the running (live) or last
-    /// run, in microseconds.
+    /// `snapshot_traversal_us`: traversal-slice time of the running (live) or
+    /// last run, in microseconds. Pump time is excluded (fix2 H-A); the
+    /// thread build reports 0 because its reader thread does the traversal.
     pub(super) fn snapshot_traversal_us(&self) -> u64 {
         self.snapshot
             .as_ref()
-            .map_or(self.snapshot_last_traversal_us, |r| r.traversal_ns / 1_000)
+            .map_or(self.snapshot_last_traversal_us, |r| {
+                r.traversal_slice_ns / 1_000
+            })
     }
 }
 
@@ -1687,6 +1723,7 @@ mod tests {
             changes_at_start: server.rdb_changes_since_last_save,
             total: 1,
             traversal_ns: 0,
+            traversal_slice_ns: 0,
         });
         // A write hook attaches the view without advancing the scan.
         {
@@ -1925,6 +1962,7 @@ mod tests {
             changes_at_start: server.rdb_changes_since_last_save,
             total: 3,
             traversal_ns: 0,
+            traversal_slice_ns: 0,
         });
         let end = Instant::now() + Duration::from_secs(60);
         while server.snapshot.is_some() {
@@ -2673,6 +2711,7 @@ mod clone_server_tests {
             changes_at_start: 0,
             total: 1,
             traversal_ns: 0,
+            traversal_slice_ns: 0,
         });
         let jobs0 = keyspace::lazyfree::clone_item_jobs_done();
         let inline0 = keyspace::lazyfree::clone_item_inline_drops();
@@ -2799,6 +2838,7 @@ mod clone_server_tests {
             changes_at_start: 0,
             total: 1,
             traversal_ns: 0,
+            traversal_slice_ns: 0,
         });
         let jobs0 = keyspace::lazyfree::clone_item_jobs_done();
         let inline0 = keyspace::lazyfree::clone_item_inline_drops();
@@ -2917,6 +2957,7 @@ mod clone_server_tests {
             changes_at_start: 0,
             total: 1,
             traversal_ns: 0,
+            traversal_slice_ns: 0,
         });
         let reply = server.flush(0, "flushall", &args(&[b"FLUSHALL", b"ASYNC"]));
         assert_eq!(reply, b"+OK\r\n".to_vec());
@@ -3120,6 +3161,7 @@ mod clone_server_tests {
             changes_at_start: 0,
             total: 8,
             traversal_ns: 0,
+            traversal_slice_ns: 0,
         });
         let end = Instant::now() + Duration::from_secs(60);
         while !server.snapshot.as_ref().expect("run").traversal_done {
@@ -4271,6 +4313,7 @@ mod clone_server_tests {
             changes_at_start: server.rdb_changes_since_last_save,
             total: 1,
             traversal_ns: 0,
+            traversal_slice_ns: 0,
         });
         let end = Instant::now() + Duration::from_secs(60);
         let mut observed = false;
@@ -4364,6 +4407,7 @@ mod clone_server_tests {
             changes_at_start: server.rdb_changes_since_last_save,
             total: 1,
             traversal_ns: 0,
+            traversal_slice_ns: 0,
         });
         let end = Instant::now() + Duration::from_secs(60);
         let mut observed = false;
@@ -4454,6 +4498,7 @@ mod clone_server_tests {
             changes_at_start: server.rdb_changes_since_last_save,
             total: 1,
             traversal_ns: 0,
+            traversal_slice_ns: 0,
         });
         // Hold the one over-cap slot for the whole copy: the current Db is now
         // hard-blocked, so the traversal would refuse to step. The pump must
@@ -5559,6 +5604,67 @@ mod clone_server_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// ADR-0010 (c) 4b fix2 H-A: `snapshot_traversal_us` is the SLICE-ONLY
+    /// traversal time, not the duty accumulator (`traversal_ns`), which mixes
+    /// in every tick and wait pump. Pointed back at `traversal_ns`, the
+    /// one-big-hash run's "traversal" would include the pump and the G15(d)
+    /// combined pump + traversal share could exceed 100% (a false PASS).
+    ///
+    /// One big hash (the pump does the copying, so slice-only traversal is
+    /// tiny) and the same plus many small keys (pure traversal dominates).
+    #[test]
+    fn snapshot_traversal_us_is_slice_only_and_combined_share_is_at_most_full() {
+        let _serial = serial();
+        for small_keys in [false, true] {
+            let mut server = Server::new();
+            let dir = fresh_dir("traversal-slice");
+            big_hash(&mut server, 0, b"h");
+            if small_keys {
+                for i in 0..20_000u32 {
+                    server
+                        .store
+                        .db(0)
+                        .expect("db")
+                        .set(format!("k{i}").as_bytes(), b"v", None);
+                }
+            }
+            start_attached(&mut server, &dir);
+            tick_to_end(&mut server);
+            assert!(server.rdb_last_bgsave_ok, "the save commits");
+
+            let pump_us = keyspace::snapshot_metrics().pump_total_ns / 1_000;
+            let traversal_us = server.snapshot_traversal_us();
+            // The G15(d) combined share: pump at clone-done plus the slice-only
+            // traversal, over the larger of the clone and traversal windows.
+            let window = server
+                .snapshot_clone_done_us
+                .max(server.snapshot_traversal_done_us)
+                .max(1);
+            let combined = 100.0 * (server.snapshot_pump_us_at_clone_done + traversal_us) as f64
+                / window as f64;
+            if !small_keys {
+                assert!(
+                    traversal_us < pump_us,
+                    "one big hash: slice-only traversal ({traversal_us} us) must be \
+                     below the pump ({pump_us} us); a pump-inclusive accessor fails here"
+                );
+            }
+            assert!(
+                combined <= 100.0,
+                "combined pump + traversal share is at most 100% \
+                 (small_keys={small_keys}): {combined:.2}%"
+            );
+            // INFO exposes the same slice-only value.
+            assert_eq!(
+                info_field(&mut server, b"persistence", "snapshot_traversal_us")
+                    .parse::<u64>()
+                    .expect("traversal us"),
+                traversal_us
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     /// ADR-0010 (c) 4b fix1b: the ahead-gated denominator counts only
     /// event-loop-tick pumps with an open clone; an executor wait-loop pump is
     /// reported in `snapshot_pump_wait_calls` and does not move it.
@@ -5999,6 +6105,18 @@ mod thread_clone_server_tests {
         assert!(
             server.snapshot_last_run_elapsed_us > 0,
             "the last run's whole wall time is kept"
+        );
+        // fix2 H-A: the thread build has no executor traversal slice, so the
+        // slice-only counter (and its frozen last value) stays 0.
+        assert_eq!(
+            server.snapshot_traversal_us(),
+            0,
+            "the thread build reports no executor traversal-slice time"
+        );
+        assert_eq!(
+            info_field(&mut server, b"persistence", "snapshot_traversal_us"),
+            "0",
+            "INFO exposes 0 traversal-slice time in the thread build"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

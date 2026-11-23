@@ -1304,9 +1304,12 @@ impl Server {
         keyspace::set_no_touch(saved_no_touch);
         // port of valkey-9.1.2 server.c:call: a command that blocked its client is not counted
         // (calls, commands_processed, total commands); it is when it is served or times out.
-        // `eventloop_duration_cmd_sum`, however, IS sampled at this first call,
-        // exactly as Valkey samples `EL_DURATION_TYPE_CMD` before it returns for
-        // a blocked client (server.c:3986; the unblock path never re-samples).
+        // `eventloop_duration_cmd_sum` IS sampled at this first call, exactly as
+        // Valkey samples `EL_DURATION_TYPE_CMD` before returning for a blocked
+        // client (server.c:3986). Valkey re-samples it too: the unblock path
+        // re-executes the command via `processCommandAndResetClient`
+        // (blocked.c:749-758), and that `call` samples `EL_DURATION_TYPE_CMD`
+        // again; this branch covers only the first sample.
         if client.blocking.state.is_some() {
             let elapsed_us = began.elapsed().as_micros() as u64;
             if self.execution_depth == 1 {
