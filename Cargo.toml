@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/alloc-acct", "crates/encodings", "crates/encodings-oracle", "crates/keyspace", "crates/platform", "crates/resp", "crates/server"]
+members = ["crates/alloc-acct", "crates/encodings", "crates/encodings-oracle", "crates/keyspace", "crates/platform", "crates/resp", "crates/server", "testkit/loadgen"]
 # ADR-0010 (c) step 1a H1b: the differential oracle is NOT a default member.
 # `encodings-oracle` enables `encodings/oracle-seams` (raw-pointer mints), and
 # Cargo feature unification would otherwise build the `encodings` rlib linked
