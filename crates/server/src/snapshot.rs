@@ -4015,16 +4015,30 @@ mod clone_server_tests {
             keyspace::open_count() > 0,
             "the big destination is attached and the clone is open"
         );
+        // MED-A: drain, then park the bio worker after it pops a job but before it
+        // frees it. A regression that queues the marked table is then observable at
+        // `pending()` without racing the worker's foreign-thread release (which
+        // aborts the process). The positive path queues nothing, so it releases the
+        // worker and continues; the RED path leaves it parked so the assertion, not
+        // an abort, is the recorded failure.
+        assert!(
+            keyspace::lazyfree::drain(Duration::from_secs(60)),
+            "the bio queue drains before the command"
+        );
         let p0 = keyspace::lazyfree::pending();
+        keyspace::lazyfree::test_pause_worker(true);
         let mut c = client();
         assert_eq!(
             run(&mut server, &mut c, &[b"SINTERSTORE", b"dst", b"a", b"b"]),
             b":1\r\n".to_vec(),
             "the integer intersection stores one member"
         );
+        let p_after = keyspace::lazyfree::pending();
+        if p_after == p0 {
+            keyspace::lazyfree::test_pause_worker(false);
+        }
         assert_eq!(
-            keyspace::lazyfree::pending(),
-            p0,
+            p_after, p0,
             "the marked destination table must not be queued to bio"
         );
         assert!(
@@ -4108,12 +4122,26 @@ mod clone_server_tests {
             keyspace::open_count() > 0,
             "the big set is attached and the clone is open"
         );
+        // MED-A: drain, then park the bio worker after it pops a job but before it
+        // frees it. A regression that queues the marked table is then observable at
+        // `pending()` without racing the worker's foreign-thread release (which
+        // aborts the process). The positive path queues nothing, so it releases the
+        // worker and continues; the RED path leaves it parked so the assertion, not
+        // an abort, is the recorded failure.
+        assert!(
+            keyspace::lazyfree::drain(Duration::from_secs(60)),
+            "the bio queue drains before the command"
+        );
         let p0 = keyspace::lazyfree::pending();
+        keyspace::lazyfree::test_pause_worker(true);
         let mut c = client();
         let reply = run(&mut server, &mut c, &[b"SPOP", b"s", b"1900"]);
+        let p_after = keyspace::lazyfree::pending();
+        if p_after == p0 {
+            keyspace::lazyfree::test_pause_worker(false);
+        }
         assert_eq!(
-            keyspace::lazyfree::pending(),
-            p0,
+            p_after, p0,
             "the marked set table must not be queued to bio"
         );
         assert!(
