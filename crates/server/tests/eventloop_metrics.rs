@@ -181,3 +181,86 @@ fn real_network_loop_advances_eventloop_metrics() {
         "the median is computed from the histogram"
     );
 }
+
+/// ADR-0010 (c) 4b fix2 M-A: the loop-tail `record_snapshot_iter_activity`
+/// drain (`network.rs`) is exercised by the real network loop. A BGSAVE of a
+/// hashtable-encoded hash runs while a client sends `DEBUG SLEEP` traffic,
+/// which drives the executor wait-loop pump. Guard-removed (the loop-tail
+/// drain), `snapshot_iter_pump_capture_max_us` and `snapshot_t_last_work_us`
+/// stay 0 and this test fails.
+#[test]
+fn real_network_loop_bgsave_observability_during_debug_sleep() {
+    let server = Server::start();
+    let mut c = server.client();
+    // Large enough that the save is still in progress while we poll, and
+    // guaranteed hashtable-encoded.
+    let value = "x".repeat(8 * 1024);
+    let fields: Vec<String> = (0..4_000).map(|i| format!("f{i:05}")).collect();
+    for chunk in fields.chunks(100) {
+        let mut args: Vec<&str> = Vec::with_capacity(2 + chunk.len() * 2);
+        args.push("HSET");
+        args.push("big");
+        for field in chunk {
+            args.push(field);
+            args.push(&value);
+        }
+        let reply = c.call(&args);
+        assert!(
+            reply.starts_with(':'),
+            "HSET of a hashtable hash failed: {reply:?}"
+        );
+    }
+    assert_eq!(c.call(&["OBJECT", "ENCODING", "big"]), "hashtable");
+
+    assert_eq!(
+        c.call(&["BGSAVE"]),
+        "+Background saving started",
+        "BGSAVE starts an async save"
+    );
+
+    let start = Instant::now();
+    let mut saw_active = false;
+    let mut saw_work_t_last = false;
+    let persistence = loop {
+        // DEBUG SLEEP blocks the executor in the wait loop, which pumps the
+        // open clones: this is the traffic that drives the counters.
+        assert_eq!(c.call(&["DEBUG", "SLEEP", "0.001"]), "+OK");
+        // A PING iteration has command work but (almost) no pump, so the next
+        // INFO observes a positive pump-exclusive `T_last` for it.
+        assert_eq!(c.call(&["PING"]), "+PONG");
+        let stats = c.call(&["INFO", "stats"]);
+        let persistence = c.call(&["INFO", "persistence"]);
+        if field(&persistence, "rdb_bgsave_in_progress") == 1 {
+            saw_active = true;
+            let t_last_work = field(&stats, "snapshot_t_last_work_us");
+            let last_iter = field(&stats, "eventloop_last_iter_us");
+            if t_last_work > 0 && t_last_work <= last_iter {
+                saw_work_t_last = true;
+            }
+        }
+        if field(&persistence, "snapshot_clone_done_us") > 0 {
+            break persistence;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "the BGSAVE never completed: persistence=\n{persistence}"
+        );
+    };
+
+    assert!(saw_active, "the save was observed in progress");
+    assert!(
+        saw_work_t_last,
+        "a pump-exclusive T_last (0 < t_last_work <= T_last) was seen during the save"
+    );
+    assert!(
+        field(&persistence, "snapshot_iter_pump_capture_max_us") > 0,
+        "the loop-tail drain folded this iteration's pump/capture into the max"
+    );
+    let clone_done = field(&persistence, "snapshot_clone_done_us");
+    assert!(clone_done > 0, "the clone window completed");
+    let pump_at_done = field(&persistence, "snapshot_pump_us_at_clone_done");
+    assert!(
+        pump_at_done <= clone_done,
+        "pump time at clone-done ({pump_at_done} us) is within the clone window ({clone_done} us)"
+    );
+}
