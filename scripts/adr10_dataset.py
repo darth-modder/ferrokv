@@ -242,11 +242,21 @@ def used_delta(client):
 
 
 def measure_delta(client):
-    """Dataset memory with a fresh connection, so no input buffer pollutes it."""
+    """Dataset memory with a fresh connection, so no input buffer pollutes it.
+
+    The server frees the previous connection's input buffer on its next event
+    loop turn, so poll until the value settles instead of trusting one read.
+    """
     client.reconnect()
+    last = None
     used, startup, delta = used_delta(client)
-    used2, startup2, delta2 = used_delta(client)
-    return used2, startup2, delta2
+    for _ in range(20):
+        if last is not None and delta == last:
+            break
+        last = delta
+        time.sleep(0.01)
+        used, startup, delta = used_delta(client)
+    return used, startup, delta
 
 
 def parse_shape(args):
@@ -460,7 +470,7 @@ def build_dataset(args, client, keys, field_bytes, value_bytes, member_bytes,
     if args.type == "set":
         # Set members cannot be shrunk (SADD only adds), so start safely
         # under the target and tune upwards on one key.
-        value = max(1, int(per_key_target * 0.95) - PER_KEY_OVERHEAD)
+        value = max(1, int(per_key_target * 0.80) - PER_KEY_OVERHEAD)
         parts, chunk = primary_layout(value)
         write_set_members(client, keys, parts, chunk)
         used, startup, delta = tune_one_key(client, args, keys[0], parts,
@@ -673,12 +683,17 @@ def main(argv=None):
                             args.timeout)
             server.wait_ready()
             client = Client(port)
-            used, startup, delta = used_delta(client)
+            used, startup, delta = measure_delta(client)
             verify_memory(delta, target_bytes)
             dbsize = client.cmd("DBSIZE")
             if dbsize != len(keys):
                 raise RuntimeError(
                     f"reloaded RDB has {dbsize} keys, expected {len(keys)}")
+            manifest["dataset"].update({
+                "used_memory": used,
+                "used_memory_startup": startup,
+                "used_memory_delta": delta,
+            })
 
         manifest["reload_verified"] = not args.no_verify_reload
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
