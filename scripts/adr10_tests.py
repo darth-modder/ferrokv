@@ -75,13 +75,14 @@ common:
     test_vectors_in_manifest: 3
   dataset_layouts:
     mixed: {large: "one tiny hash, 768 MiB +/- 2% (K=1 rule), key adr10:hash:mixed", small: "adr10:hash:small:<i>, 16 fields, listpack", total_mib: 1024, rows: ["G15 mixed_dataset_S"]}
-    one_huge: {base: "the R1 100 MiB tiny one", huge_keys: "adr10:<type>:huge:<0..3>; each holds 1024 tiny entries (16 MiB + 1 B)", huge_payload: "concat(Hb('huge' + str(k), j) for j in 0..524287); 524288 x 32 B = 16,777,216 B exactly, no truncation", huge_vectors_in_manifest: "digest and first 32 B", incompressibility_check: "Valkey RDB file size >= base RDB file size + 0.99 x 4 x 16 MiB", band: "post-load delta", rows: [R4], types: [hash, set]}
+    one_huge: {base: "the R1 100 MiB tiny one", n_rule: "N is read from the frozen R1 one manifest and asserted", huge_keys: "adr10:<type>:huge:<0..3>; k = 0..3; each holds 1024 tiny entries (name_rule, i < 1024) + one 16 MiB binary entry (16 MiB + 1 B)", huge_payload: "concat(Hb('huge' + str(k), j) for j in 0..524287); 524288 x 32 B = 16,777,216 B exactly, no truncation", huge_vectors_in_manifest: "digest and first 32 B", incompressibility_check: "Valkey RDB file size >= base RDB file size + 0.99 x 4 x 16 MiB", huge_key_asserts: "HLEN or SCARD == 1025; hash: HSTRLEN <key> huge == 16777216; set: SISMEMBER <key> b'M'+huge_payload(k) == 1; MEMORY USAGE <key> SAMPLES 0 recorded per key", acceptance: "accept iff 67108864 <= huge_delta_bytes <= 100663296", no_band: "one_huge has no size band", manifest_extra: [base_manifest_sha256, base_post_load_used_memory_delta, huge_delta_bytes, huge_delta_mib, huge_memory_usage_bytes_per_key], rows: [R4], types: [hash, set]}
   reference:
     valkey_version: "9.1.2"
   memory_sampler:
     interval_ms: 100
-    skew_max_ms: 10
+    skew_max_ms: 50
     skew_fail_pct: 5
+    skew_error_bound: "skew_error_bound_bytes = max over window ticks of [span_ms(t) / interval_ms * max(0, sumPD(t) - sumPD(t_prev))]; a Valkey rep with skew_error_bound_bytes > max(16 MiB, 1% of S) is invalid"
   void:
     idle_calibration:
       runs: 3
@@ -92,6 +93,7 @@ common:
     criteria:
       host_load_sample:
         bracket: "[rep_start, rep_end]; a bracket shorter than 2 s is extended at the end to 2 s"
+        series_interval_ms: 250
         other_process_cpu_max_pct_of_core: 5
 """
 
@@ -381,18 +383,129 @@ def test_huge_vector_length_check_can_fail():
         raise AssertionError("a wrong huge-vector length was accepted")
 
 
-def test_one_huge_deviations_are_reported_both_ways():
-    size = 100 * MIB
-    huge = 64 * MIB
-    report = ds.one_huge_deviations(size + 80 * MIB, size, huge)
-    assert abs(report["deviation_pct_of_S"] - 16.0) < 1e-9, report
-    assert abs(report["deviation_pct_of_S_plus_huge"]
-               - 100.0 * (16 * MIB) / (164 * MIB)) < 1e-9, report
+def test_one_huge_delta_bracket_edges():
+    directory = scratch("one-huge-edges")
+    ds.configure_dataset(ds.read_gate_config(write_gate_spec(directory)))
+    low = ds.HUGE_CFG["acceptance_low"]
+    high = ds.HUGE_CFG["acceptance_high"]
+    base_delta = 100 * MIB
+    # 3 x 16 MiB = 48 MiB is below the lower edge (4 x 16 MiB).
+    three = ds.huge_delta_acceptance(base_delta + 3 * 16 * MIB, base_delta,
+                                     low, high)
+    assert three["ok"] is False, three
+    assert three["huge_delta_bytes"] < low, three
+    # 4 x 20 MiB = 80 MiB (the 16 MiB sds lands in the 20 MiB class) passes.
+    four = ds.huge_delta_acceptance(base_delta + 4 * 20 * MIB, base_delta,
+                                    low, high)
+    assert four["ok"] is True, four
+    # 5 x 20 MiB = 100 MiB is above the upper edge (4 x 24 MiB).
+    five = ds.huge_delta_acceptance(base_delta + 5 * 20 * MIB, base_delta,
+                                    low, high)
+    assert five["ok"] is False, five
+    assert five["huge_delta_bytes"] > high, five
+
+
+def test_one_huge_generation_writes_the_v5_manifest_extras():
+    directory = scratch("one-huge-gen")
+    spec = write_gate_spec(directory)
+    ds.configure_dataset(ds.read_gate_config(spec))
+    base_name = "valkey-9.1.2_hash_S1MiB_tiny_one_seed1"
+    base_delta = 100 * MIB
+    base = {
+        "type": "hash", "layout": "one", "shape": "tiny", "size_mib": 1,
+        "seed": 1, "valkey_version": "9.1.2", "target_bytes": MIB,
+        "entries_per_key_n": 4242, "post_load_used_memory_delta": base_delta,
+        "deviation_pct": -0.5, "size_flag": "ok", "rdb_bytes": 1000,
+    }
+    (directory / (base_name + ".json")).write_text(json.dumps(base))
+    seen = {}
+
+    def fake_round(args, cache_dir, port, rdb_name, plan):
+        (Path(cache_dir) / rdb_name).write_bytes(b"dummy-rdb")
+        seen["plan"] = plan
+        return {
+            "used_memory": base_delta + 80 * MIB, "used_memory_startup": 0,
+            "delta": base_delta + 80 * MIB, "dbsize": plan["expected_keys"],
+            "large_memory": None,
+            "encoding": {"ok": True, "mismatches": []},
+            "huge": {"ok": True, "failures": [],
+                     "memory_usage_bytes_per_key": {"hk0": 20971712}},
+        }
+
+    def fake_incompressible(*_args, **_kwargs):
+        return {"ok": True, "rdb_bytes": 1, "required_bytes": 1}
+
+    original_round = ds.execute_round
+    original_incompress = ds.incompressibility_check
+    ds.execute_round = fake_round
+    ds.incompressibility_check = fake_incompressible
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = ds.main([
+                "--type", "hash", "--size-mb", "1", "--layout", "one_huge",
+                "--shape", "tiny", "--seed", "1",
+                "--cache-dir", str(directory), "--gate-spec", str(spec),
+                "--valkey-bin", "/bin/false",
+            ])
+    finally:
+        ds.execute_round = original_round
+        ds.incompressibility_check = original_incompress
+    assert rc == 0, rc
+    assert seen["plan"]["n"] == 4242, seen
+    manifest = json.loads(
+        (directory / "valkey-9.1.2_hash_S1MiB_tiny_one_huge_seed1.json").read_text())
+    assert manifest["layout"] == "one_huge"
+    assert manifest["entries_per_key_n"] == 4242
+    assert manifest["base_post_load_used_memory_delta"] == base_delta
+    assert manifest["huge_delta_bytes"] == 80 * MIB, manifest
+    assert manifest["huge_delta_mib"] == 80, manifest
+    assert manifest["base_manifest_sha256"] == ds.sha256_file(
+        directory / (base_name + ".json"))
+    assert manifest["huge_memory_usage_bytes_per_key"] == {"hk0": 20971712}
+    # no_band: the base's fields are inherited, not re-derived.
+    assert manifest["deviation_pct"] == -0.5, manifest
+    assert manifest["size_flag"] == "ok", manifest
+    assert "keys_by_layout" in manifest and len(manifest["keys_by_layout"]) == 5
+
+
+
+class HugeClient:
+    def __init__(self, count=1025, hstlen=16777216, member=1, usage=20971712):
+        self.count = count
+        self.hstlen = hstlen
+        self.member = member
+        self.usage = usage
+
+    def cmd(self, *args):
+        name = args[0]
+        if name in (b"HLEN", b"SCARD"):
+            return self.count
+        if name == b"HSTRLEN":
+            return self.hstlen
+        if name == b"SISMEMBER":
+            return self.member
+        if name == b"MEMORY":
+            return self.usage
+        return b""
+
+
+def test_one_huge_key_asserts():
+    good_hash = ds.huge_key_asserts(
+        HugeClient(), "hash", ["hk"], 1025, 16777216, 1, 64)
+    assert good_hash["ok"] is True, good_hash
+    assert good_hash["memory_usage_bytes_per_key"] == {"hk": 20971712}, good_hash
+    for client, kind in ((HugeClient(count=1024), "hash"),
+                         (HugeClient(hstlen=16777215), "hash"),
+                         (HugeClient(member=0), "set"),
+                         (HugeClient(count=1026), "set")):
+        result = ds.huge_key_asserts(client, kind, ["hk"], 1025, 16777216, 1, 64)
+        assert result["ok"] is False, (kind, result)
 
 
 def test_one_huge_reads_n_from_the_frozen_one_manifest():
-    directory = scratch("one-huge-ruling")
+    directory = scratch("one-huge-n")
     spec = write_gate_spec(directory)
+    ds.configure_dataset(ds.read_gate_config(spec))
     name = "valkey-9.1.2_hash_S1MiB_tiny_one_seed1"
     manifest = {
         "type": "hash", "layout": "one", "shape": "tiny", "size_mib": 1,
@@ -400,36 +513,11 @@ def test_one_huge_reads_n_from_the_frozen_one_manifest():
         "entries_per_key_n": 4242,
     }
     (directory / (name + ".json")).write_text(json.dumps(manifest))
-
-    def fake_round(args, cache_dir, port, rdb_name, plan):
-        delta = MIB + 64 * MIB + 16 * MIB
-        return {"used_memory": delta, "used_memory_startup": 0,
-                "delta": delta, "dbsize": plan["expected_keys"],
-                "large_memory": None,
-                "encoding": {"ok": True, "mismatches": []}}
-
-    original = ds.execute_round
-    ds.execute_round = fake_round
-    out = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(out):
-            try:
-                ds.main([
-                    "--type", "hash", "--size-mb", "1", "--layout", "one_huge",
-                    "--shape", "tiny", "--seed", "1",
-                    "--cache-dir", str(directory), "--gate-spec", str(spec),
-                    "--valkey-bin", "/bin/false",
-                ])
-            except SystemExit as exc:
-                assert "awaiting Fable ruling" in str(exc), exc
-            else:
-                raise AssertionError("one_huge was accepted before the ruling")
-    finally:
-        ds.execute_round = original
-    report = json.loads(out.getvalue())
-    assert report["N"] == 4242, report
-    assert "deviation_pct_of_S" in report, report
-    assert "deviation_pct_of_S_plus_huge" in report, report
+    args = types.SimpleNamespace(type="hash", shape="tiny", size_mb=1, seed=1)
+    one_manifest, n, path = ds.one_manifest_for(args, directory)
+    assert n == 4242, n
+    assert path == directory / (name + ".json"), path
+    assert one_manifest["layout"] == "one"
 
 
 # --------------------------------------------------------------------------
@@ -479,9 +567,11 @@ def test_pair_memory_probe_private_dirty_not_double_counted():
 # --------------------------------------------------------------------------
 # v4 item 4: cumulative void CPU arithmetic.
 # --------------------------------------------------------------------------
-def cpu_stat(utime=0, stime=0, cutime=0, cstime=0, ppid=1, flags=0):
+def cpu_stat(utime=0, stime=0, cutime=0, cstime=0, ppid=1, flags=0,
+             starttime=1):
     return {"state": "R", "ppid": ppid, "flags": flags, "utime": utime,
-            "stime": stime, "cutime": cutime, "cstime": cstime}
+            "stime": stime, "cutime": cutime, "cstime": cstime,
+            "starttime": starttime}
 
 
 def system_stats(**kwargs):
@@ -565,17 +655,138 @@ def test_void_bracket_refuses_a_zombie_root_at_end():
                for e in result["errors"]), result
 
 
-def test_negative_foreign_delta_is_reported():
-    start = snap(0, {200: cpu_stat(utime=100)})
-    end = snap(1_000_000_000, {200: cpu_stat(utime=40)})
+def test_pid_reuse_does_not_forge_a_foreign_delta():
+    # Same pid, new starttime: the old identity exits (no CPU delta) and the
+    # new identity's pre-bracket CPU must not be counted.
+    start = snap(0, {
+        500: cpu_stat(utime=0, ppid=900, starttime=100),
+        900: cpu_stat(utime=0, ppid=1, starttime=1),
+    })
+    end = snap(1_000_000_000, {
+        500: cpu_stat(utime=50, ppid=900, starttime=999),
+        900: cpu_stat(utime=0, ppid=1, starttime=1),
+    })
     result = sampler.void_share(start, end, roots=[], rig_pid=None,
                                 threshold_pct=5)
-    assert result["negative_foreign_delta_present"] is True, result
-    assert result["negative_foreign_delta"] == 60, result
-    assert result["negative_foreign_deltas"] == [
-        {"pid": 200, "delta_jiffies": -60}], result
-    # The formula is unchanged: the negative delta is still in the share.
-    assert result["other_cpu_jiffies"] == -60, result
+    assert result["other_cpu_jiffies"] == 0, result
+    assert result["inconclusive"] is False, result
+    assert result["outcome"] == "pass", result
+
+
+def test_foreign_short_lived_child_is_counted_by_parent_reap():
+    # Born and reaped between the two samples: the parent's cutime delta is
+    # the whole child CPU. ~25% of a 1 s bracket at CLK_TCK.
+    hz = os.sysconf("SC_CLK_TCK")
+    child_jiffies = int(0.25 * hz)
+    start = snap(0, {200: cpu_stat(ppid=1)})
+    end = snap(1_000_000_000, {200: cpu_stat(cutime=child_jiffies, ppid=1)})
+    result = sampler.void_share(start, end, roots=[], rig_pid=None,
+                                threshold_pct=5)
+    assert abs(result["other_pct_of_core"] - 25.0) < 1.0, result
+    assert result["inconclusive"] is False, result
+    assert result["outcome"] == "void", result
+
+
+def test_foreign_autoreap_is_void_and_inconclusive():
+    # The child burns 1 s inside the bracket and exits; its parent ignores
+    # SIGCHLD, so the parent's cutime never covers it: reap(parent) < 0.
+    hz = os.sysconf("SC_CLK_TCK")
+    start = snap(0, {
+        200: cpu_stat(ppid=1, cutime=0, starttime=1),
+        201: cpu_stat(utime=3 * hz, ppid=200, starttime=2),
+    })
+    middle = snap(2_000_000_000, {
+        200: cpu_stat(ppid=1, cutime=0, starttime=1),
+        201: cpu_stat(utime=4 * hz, ppid=200, starttime=2),
+    })
+    end = snap(4_000_000_000, {200: cpu_stat(ppid=1, cutime=0, starttime=1)})
+    result = sampler.void_share(start, end, roots=[], rig_pid=None,
+                                threshold_pct=5, series=[middle])
+    assert result["inconclusive"] is True, result
+    assert result["void"] is True, result
+    assert result["outcome"] == "void", result
+    assert abs(result["other_pct_of_core"] - 25.0) < 1.0, result
+    assert result["negative_reap_identities"], result
+
+
+def test_inconclusive_below_threshold_is_invalid_rerun_and_third_is_host_unfit():
+    start = snap(0, {
+        200: cpu_stat(ppid=1, cutime=0, starttime=1),
+        201: cpu_stat(utime=0, ppid=200, starttime=2),
+    })
+    middle = snap(40_000_000_000, {
+        200: cpu_stat(ppid=1, cutime=0, starttime=1),
+        201: cpu_stat(utime=100, ppid=200, starttime=2),
+    })
+    end = snap(80_000_000_000, {200: cpu_stat(ppid=1, cutime=0,
+                                              starttime=1)})
+    result = sampler.void_share(start, end, roots=[], rig_pid=None,
+                                threshold_pct=5, series=[middle])
+    assert result["inconclusive"] is True, result
+    assert result["other_pct_of_core"] <= 5, result
+    assert result["outcome"] == "invalid_rerun", result
+    assert result["void"] is False, result
+    third = sampler.void_share(start, end, roots=[], rig_pid=None,
+                               threshold_pct=5, series=[middle],
+                               prior_inconclusive=2)
+    assert third["inconclusive_count"] == 3, third
+    assert third["host_unfit"] is True, third
+    assert third["outcome"] == "host_unfit", third
+
+
+def test_rig_own_cpu_is_excluded_but_its_reaped_child_is_counted():
+    hz = os.sysconf("SC_CLK_TCK")
+    rig = 1000
+    child_jiffies = int(0.25 * hz)
+    # The rig burns 20% of a core itself (excluded) and reaps one foreign
+    # child that burned 25% (revealed by the rig's cutime).
+    start = snap(0, {rig: cpu_stat(ppid=1, utime=0, cutime=0)})
+    end = snap(1_000_000_000, {
+        rig: cpu_stat(ppid=1, utime=int(0.2 * hz), cutime=child_jiffies)})
+    result = sampler.void_share(start, end, roots=[], rig_pid=rig,
+                                threshold_pct=5)
+    assert abs(result["other_pct_of_core"] - 25.0) < 1.0, result
+    rig_row = [row for row in result["per_identity"] if row["rig"]]
+    assert rig_row and rig_row[0]["own_jiffies"] == int(0.2 * hz), result
+
+
+def test_root_reaped_by_rig_is_a_refused_bracket():
+    # An allowlisted root that is gone at the end snapshot is a rig error.
+    start = snap(0, {300: cpu_stat(ppid=os.getpid(), utime=0)})
+    end = snap(4_000_000_000, {})
+    result = sampler.void_share(start, end, roots=[300], rig_pid=os.getpid(),
+                                threshold_pct=5)
+    assert result["refused"] is True, result
+    assert result["void"] is False, result
+    assert result["outcome"] == "refused", result
+    assert any("missing at the bracket end" in e
+               for e in result["errors"]), result
+
+
+def test_valkey_fork_child_is_allowlisted_and_idle():
+    # The engine is a root; its fork child is in the tree, and the reaped
+    # child's CPU arrives through the engine's cutime.
+    hz = os.sysconf("SC_CLK_TCK")
+    start = snap(0, {
+        400: cpu_stat(ppid=os.getpid(), utime=0, cutime=0),
+        900: cpu_stat(ppid=1, utime=0),
+    })
+    middle = snap(2_000_000_000, {
+        400: cpu_stat(ppid=os.getpid(), utime=1, cutime=0),
+        401: cpu_stat(ppid=400, utime=3 * hz, starttime=7),
+        900: cpu_stat(ppid=1, utime=0),
+    })
+    end = snap(4_000_000_000, {
+        400: cpu_stat(ppid=os.getpid(), utime=2, cutime=3 * hz),
+        900: cpu_stat(ppid=1, utime=0),
+    })
+    result = sampler.void_share(start, end, roots=[400],
+                                rig_pid=os.getpid(), threshold_pct=5,
+                                series=[middle])
+    assert result["errors"] == [], result
+    assert result["other_pct_of_core"] < 5, result
+    assert result["excluded_cpu_jiffies"] > 0, result
+    assert result["outcome"] == "pass", result
 
 
 def test_kernel_thread_is_excluded():
@@ -744,7 +955,64 @@ def test_pair_sample_reads_smaps_rollup_once_per_child():
         child.wait()
 
 
-def test_void_preflight_requires_the_rig_to_parent_every_root():
+def test_pair_sampler_reads_children_before_parent():
+    order = []
+    state = {"dirty": 5 * MIB}
+
+    def children(pid):
+        return [4242]
+
+    def smaps(pid):
+        order.append(("smaps", pid))
+        # The synthetic child dirties another MiB while the tick is in span.
+        state["dirty"] += MIB
+        return state["dirty"] - MIB, 0
+
+    def rss(pid):
+        order.append(("rss", pid))
+        return 100 * MIB
+
+    original = (sampler.proc_children, sampler.proc_smaps, sampler.proc_rss)
+    sampler.proc_children, sampler.proc_smaps, sampler.proc_rss = (
+        children, smaps, rss)
+    try:
+        sample = sampler.pair_sample(777)
+    finally:
+        sampler.proc_children, sampler.proc_smaps, sampler.proc_rss = original
+    # The child is read first; the parent's VmRSS is the last read.
+    assert order[-1] == ("rss", 777), order
+    assert order.count(("smaps", 4242)) == 1, order
+    assert order.index(("smaps", 4242)) < order.index(("rss", 777)), order
+    # pair_bytes used the Private_Dirty before the extra MiB landed, so it is
+    # <= the true pair value at t_tick (skew can only lower the reference).
+    assert sample["pair_bytes"] <= 100 * MIB + state["dirty"], sample
+    assert sample["tick_ns"] > 0
+
+
+def test_skew_error_bound_matches_the_formula():
+    ticks = [(10.0, 100 * MIB), (20.0, 106 * MIB), (50.0, 100 * MIB),
+             (5.0, 110 * MIB)]
+    want = 20.0 / 100.0 * (6 * MIB)
+    got = sampler.skew_error_bound_bytes(ticks, 100)
+    assert abs(got - want) < 1, (got, want)
+
+
+def test_tick_is_missed_when_previous_reads_overrun_the_grid():
+    assert sampler.tick_missed(None, 100) is False
+    assert sampler.tick_missed(99, 100) is False
+    assert sampler.tick_missed(101, 100) is True
+
+
+def test_skew_bound_limit_uses_floor_and_percent_of_s():
+    config = {"skew_bound_min_bytes": 16 * MIB,
+              "skew_bound_pct_of_S": 1.0}
+    assert sampler.skew_bound_limit(config, 100 * MIB) == 16 * MIB
+    assert sampler.skew_bound_limit(
+        config, 10 * 1024 * MIB) == int(0.01 * 10 * 1024 * MIB)
+    assert sampler.skew_bound_limit(config, None) is None
+
+
+
     start = snap(0, {10: cpu_stat(ppid=20), 20: cpu_stat(ppid=1)})
     assert sampler.preflight_roots(start, [10], 20) == []
     errors = sampler.preflight_roots(start, [10], 99)
