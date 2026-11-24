@@ -167,11 +167,11 @@ fn real_network_loop_advances_eventloop_metrics() {
         duration > 0,
         "the cumulative iteration time advances: {duration}"
     );
-    assert!(
-        stats.contains("eventloop_last_iter_us:"),
-        "T_last is exposed by the real loop"
-    );
     let persistence = c.call(&["INFO", "persistence"]);
+    assert!(
+        persistence.contains("eventloop_last_iter_us:"),
+        "T_last is exposed by the real loop (persistence section)"
+    );
     assert!(
         persistence.contains("snapshot_iter_hist:"),
         "the per-run iteration histogram is exposed"
@@ -228,12 +228,11 @@ fn real_network_loop_bgsave_observability_during_debug_sleep() {
         // A PING iteration has command work but (almost) no pump, so the next
         // INFO observes a positive pump-exclusive `T_last` for it.
         assert_eq!(c.call(&["PING"]), "+PONG");
-        let stats = c.call(&["INFO", "stats"]);
         let persistence = c.call(&["INFO", "persistence"]);
         if field(&persistence, "rdb_bgsave_in_progress") == 1 {
             saw_active = true;
-            let t_last_work = field(&stats, "snapshot_t_last_work_us");
-            let last_iter = field(&stats, "eventloop_last_iter_us");
+            let t_last_work = field(&persistence, "snapshot_t_last_work_us");
+            let last_iter = field(&persistence, "eventloop_last_iter_us");
             if t_last_work > 0 && t_last_work <= last_iter {
                 saw_work_t_last = true;
             }

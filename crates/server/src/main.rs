@@ -1156,6 +1156,8 @@ mod tests {
             "snapshot_hard_expand_kill_fill_pct",
             "snapshot_eventloop_iter_max_us",
             "snapshot_eventloop_iters_over_10ms",
+            "eventloop_last_iter_us",
+            "snapshot_t_last_work_us",
         ] {
             let needle = format!("{field}:");
             assert_eq!(
@@ -1173,13 +1175,18 @@ mod tests {
         let stats = Server::new().info(false, &args(&[b"INFO", b"stats"]));
         let stats = String::from_utf8_lossy(&stats);
         assert!(stats.contains("latest_fork_usec:0\r\n"), "{stats}");
+        // The two FerroKV-only T_last values are reported beside the other
+        // snapshot fields, not in Valkey's Stats section (whose key set stays
+        // identical to Valkey's).
+        assert!(!stats.contains("eventloop_last_iter_us:"), "{stats}");
+        assert!(!stats.contains("snapshot_t_last_work_us:"), "{stats}");
         assert!(
-            stats.contains("eventloop_last_iter_us:0\r\n"),
-            "T_last is exposed in INFO stats: {stats}"
+            info.contains("eventloop_last_iter_us:0\r\n"),
+            "T_last is exposed in INFO persistence: {info}"
         );
         assert!(
-            stats.contains("snapshot_t_last_work_us:0\r\n"),
-            "the pump-exclusive T_last is exposed in INFO stats: {stats}"
+            info.contains("snapshot_t_last_work_us:0\r\n"),
+            "the pump-exclusive T_last is exposed in INFO persistence: {info}"
         );
     }
 
