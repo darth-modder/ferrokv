@@ -141,6 +141,17 @@ pub struct TestVector {
     pub member_hex: Option<String>,
 }
 
+/// One `one_huge` vector: the manifest's digest of the full payload and the
+/// hex of its first 32 B. Loadgen regenerates the payload and verifies both
+/// before its first op.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HugeVector {
+    pub key_index: usize,
+    pub bytes: usize,
+    pub digest_hex: String,
+    pub first32_hex: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Spec {
     pub kind: Kind,
@@ -150,6 +161,7 @@ pub struct Spec {
     pub shape: Shape,
     pub ops: Vec<Op>,
     pub test_vectors: Vec<TestVector>,
+    pub huge_vectors: Vec<HugeVector>,
 }
 
 impl Spec {
@@ -328,6 +340,7 @@ impl Spec {
         }
 
         let test_vectors = parse_test_vectors(&doc)?;
+        let huge_vectors = parse_huge_vectors(&doc)?;
 
         Ok(Spec {
             kind,
@@ -337,6 +350,7 @@ impl Spec {
             shape,
             ops,
             test_vectors,
+            huge_vectors,
         })
     }
 
@@ -348,7 +362,9 @@ impl Spec {
         self.ops.iter().map(|o| o.weight).sum()
     }
 
-    /// Recompute every manifest test vector and fail on any mismatch.
+    /// Recompute every manifest test vector and fail on any mismatch. The
+    /// regenerated names/payloads are length-asserted against the shape, and
+    /// each huge payload is regenerated and digest-checked before any op.
     pub fn verify_test_vectors(&self) -> Result<(), String> {
         for (position, vector) in self.test_vectors.iter().enumerate() {
             if vector.key_index >= self.keys.len() {
@@ -368,9 +384,16 @@ impl Spec {
                         .value_hex
                         .as_deref()
                         .ok_or_else(|| format!("test_vector[{position}]: hash needs value_hex"))?;
-                    let got_field = sha256::hex_encode(&hash_field(vector.entry_index));
-                    let got_value =
-                        sha256::hex_encode(&hash_value(self.seed, self.shape, vector.entry_index));
+                    let field_bytes = hash_field(vector.entry_index);
+                    let value_bytes = hash_value(self.seed, self.shape, vector.entry_index);
+                    assert_vector_len(position, "field", field_bytes.len(), FIELD_NAME_BYTES)?;
+                    let want_value = match self.shape {
+                        Shape::Tiny => TINY_BYTES,
+                        Shape::HundredB => HUNDRED_BYTES,
+                    };
+                    assert_vector_len(position, "value", value_bytes.len(), want_value)?;
+                    let got_field = sha256::hex_encode(&field_bytes);
+                    let got_value = sha256::hex_encode(&value_bytes);
                     if got_field != field {
                         return Err(format!(
                             "test_vector[{position}]: field mismatch at entry {} (key {}): manifest {field}, generated {got_field}",
@@ -389,8 +412,13 @@ impl Spec {
                         .member_hex
                         .as_deref()
                         .ok_or_else(|| format!("test_vector[{position}]: set needs member_hex"))?;
-                    let got =
-                        sha256::hex_encode(&set_member(self.seed, self.shape, vector.entry_index));
+                    let member_bytes = set_member(self.seed, self.shape, vector.entry_index);
+                    let want_member = match self.shape {
+                        Shape::Tiny => TINY_BYTES,
+                        Shape::HundredB => HUNDRED_BYTES,
+                    };
+                    assert_vector_len(position, "member", member_bytes.len(), want_member)?;
+                    let got = sha256::hex_encode(&member_bytes);
                     if got != member {
                         return Err(format!(
                             "test_vector[{position}]: member mismatch at entry {} (key {}): manifest {member}, generated {got}",
@@ -400,8 +428,41 @@ impl Spec {
                 }
             }
         }
+        for (position, vector) in self.huge_vectors.iter().enumerate() {
+            let payload = huge_payload(self.seed, vector.key_index, vector.bytes);
+            if payload.len() != vector.bytes {
+                return Err(format!(
+                    "huge_vector[{position}]: regenerated {} B, manifest says {} B",
+                    payload.len(),
+                    vector.bytes
+                ));
+            }
+            let digest = sha256::hex_encode(&sha256::digest(&payload));
+            if digest != vector.digest_hex {
+                return Err(format!(
+                    "huge_vector[{position}] (key {}): digest mismatch: manifest {}, generated {digest}",
+                    vector.key_index, vector.digest_hex
+                ));
+            }
+            let first32 = sha256::hex_encode(&payload[..payload.len().min(32)]);
+            if first32 != vector.first32_hex {
+                return Err(format!(
+                    "huge_vector[{position}] (key {}): first-32 B mismatch: manifest {}, generated {first32}",
+                    vector.key_index, vector.first32_hex
+                ));
+            }
+        }
         Ok(())
     }
+}
+
+fn assert_vector_len(position: usize, what: &str, got: usize, want: usize) -> Result<(), String> {
+    if got != want {
+        return Err(format!(
+            "test_vector[{position}]: regenerated {what} is {got} B, expected {want} B (shape length_assert)"
+        ));
+    }
+    Ok(())
 }
 
 fn parse_test_vectors(doc: &Json) -> Result<Vec<TestVector>, String> {
@@ -440,6 +501,47 @@ fn parse_test_vectors(doc: &Json) -> Result<Vec<TestVector>, String> {
             field_hex: hex_field("field_hex")?,
             value_hex: hex_field("value_hex")?,
             member_hex: hex_field("member_hex")?,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_huge_vectors(doc: &Json) -> Result<Vec<HugeVector>, String> {
+    let Some(Json::Arr(items)) = doc.get("huge_vectors") else {
+        if doc.get("huge_vectors").is_some() {
+            return Err("huge_vectors must be an array".to_string());
+        }
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (position, item) in items.iter().enumerate() {
+        if !matches!(item, Json::Obj(_)) {
+            return Err(format!("huge_vectors[{position}] must be an object"));
+        }
+        let key_index = item
+            .get("key_index")
+            .and_then(Json::as_u64)
+            .ok_or_else(|| format!("huge_vectors[{position}].key_index must be an integer"))?
+            as usize;
+        let bytes = item
+            .get("bytes")
+            .and_then(Json::as_u64)
+            .ok_or_else(|| format!("huge_vectors[{position}].bytes must be an integer"))?
+            as usize;
+        if bytes == 0 {
+            return Err(format!("huge_vectors[{position}].bytes must be > 0"));
+        }
+        let text = |name: &str| -> Result<String, String> {
+            item.get(name)
+                .and_then(Json::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("huge_vectors[{position}].{name} must be a string"))
+        };
+        out.push(HugeVector {
+            key_index,
+            bytes,
+            digest_hex: text("digest_hex")?,
+            first32_hex: text("first32_hex")?,
         });
     }
     Ok(out)
@@ -672,6 +774,46 @@ mod tests {
         let out_of_range = good.replace("\"key_index\":0", "\"key_index\":5");
         let spec = Spec::parse(&out_of_range).unwrap();
         assert!(spec.verify_test_vectors().is_err());
+    }
+
+    #[test]
+    fn huge_vectors_are_regenerated_and_digest_checked() {
+        let bytes = 96usize;
+        let payload = huge_payload(1, 3, bytes);
+        let digest = sha256::hex_encode(&sha256::digest(&payload));
+        let first32 = sha256::hex_encode(&payload[..32]);
+        let good = format!(
+            r#"{{"type":"hash","keys":["k"],"entries_per_key":10,"seed":1,"shape":"tiny","read_pct":90,
+                "huge_vectors":[{{"key_index":3,"bytes":{bytes},
+                    "digest_hex":"{digest}","first32_hex":"{first32}"}}]}}"#
+        );
+        let spec = Spec::parse(&good).unwrap();
+        assert!(spec.verify_test_vectors().is_ok());
+
+        let bad_digest = good.replace(&digest, &"0".repeat(64));
+        assert!(
+            Spec::parse(&bad_digest)
+                .unwrap()
+                .verify_test_vectors()
+                .is_err()
+        );
+
+        let bad_prefix = good.replace(&first32, &"0".repeat(64));
+        assert!(
+            Spec::parse(&bad_prefix)
+                .unwrap()
+                .verify_test_vectors()
+                .is_err()
+        );
+
+        // A truncated/manifest-length mismatch is a generator failure.
+        let bad_bytes = good.replace("\"bytes\":96", "\"bytes\":64");
+        assert!(
+            Spec::parse(&bad_bytes)
+                .unwrap()
+                .verify_test_vectors()
+                .is_err()
+        );
     }
 
     #[test]

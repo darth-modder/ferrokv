@@ -23,7 +23,10 @@ Layouts (gate-spec `common.dataset_layouts`):
   16k65k     K = 16000 hash keys, one-field stagger; 1 GiB
   mixed      one 768 MiB tiny hash plus 16-field listpack small hashes; 1 GiB
   one_huge   the 100 MiB tiny `one` plus 4 keys of 1024 tiny entries and one
-             16 MiB pseudo-random entry; hash and set
+             16 MiB binary entry, huge_payload(k) = 524,288 raw sha256 digests
+             (exactly 16,777,216 B); hash and set. The manifest carries each
+             digest plus its first 32 B, and the RDB size passes the
+             incompressibility check.
 
 Sizing (gate-spec §2.1):
   K > 1: keys 0..K_hi-1 hold N+1 entries, the rest N. N is the largest count
@@ -37,7 +40,7 @@ Sizing (gate-spec §2.1):
 Usage:
   adr10_dataset.py --type hash|set --size-mb N --shape tiny|100b \
       --layout one|10k100k|16k65k|mixed|one_huge --cache-dir DIR \
-      [--seed N] [--valkey-bin PATH] [--huge-mb 16] [--gate-spec FILE] ...
+      [--seed N] [--valkey-bin PATH] [--gate-spec FILE] ...
   adr10_dataset.py --emit-test-vectors FILE
   adr10_dataset.py --check-encoding-manifest MANIFEST --server-bin BIN \
       --engine valkey|ferrovk
@@ -56,10 +59,26 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "adr10-dataset/2"
+VERSION = "adr10-dataset/3"
 YAML_BLOCK = re.compile(r"```yaml[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 VALKEY_VERSION = "9.1.2"
 MIB = 1024 * 1024
+
+# Shape and huge-entry definitions. Gate runs load these from the pre-registered
+# YAML `common.dataset_shapes` / `common.dataset_layouts.one_huge`; the values
+# below are the same v4 definitions so the generator functions stay usable by
+# the shared-vector emitter and by unit tests with no spec file.
+SHAPE_CFG = {
+    "tiny": {"hash_field_bytes": 8, "hash_value_bytes": 8, "set_member_bytes": 8},
+    "100b": {"hash_field_bytes": 8, "hash_value_bytes": 100, "set_member_bytes": 100},
+}
+HUGE_CFG = {
+    "payload_bytes": 524288 * 32,
+    "keys": 4,
+    "entries_per_key": 1024,
+    "member_prefix_bytes": 1,
+}
+INCOMPRESS_FACTOR = 0.99
 
 # Layout key counts (YAML common.dataset_layouts).
 LAYOUT_KEYS = {"one": 1, "10k100k": 10000, "16k65k": 16000}
@@ -113,8 +132,17 @@ def entry_name(prefix, index, size):
     return prefix + digits
 
 
+def assert_length(value, expected, label):
+    """`common.dataset_shapes.length_assert`: a mismatch is a generator failure."""
+    if len(value) != expected:
+        raise RuntimeError(
+            f"{label}: length {len(value)} != expected {expected} bytes")
+    return value
+
+
 def hash_field(index):
-    return entry_name(b"f", index, 8)
+    size = SHAPE_CFG["tiny"]["hash_field_bytes"]
+    return assert_length(entry_name(b"f", index, size), size, "hash_field")
 
 
 def H(seed, tag, index):
@@ -123,33 +151,46 @@ def H(seed, tag, index):
 
 def hash_value(seed, shape, index):
     if shape == "tiny":
-        return H(seed, "v", index)[:8].encode()
-    return (H(seed, "v", index) + H(seed, "w", index))[:100].encode()
+        value = H(seed, "v", index)[:8].encode()
+    else:
+        value = (H(seed, "v", index) + H(seed, "w", index))[:100].encode()
+    expected = SHAPE_CFG[shape]["hash_value_bytes"]
+    return assert_length(value, expected, f"hash_value/{shape}")
 
 
 def set_member(seed, shape, index):
     if shape == "tiny":
-        return entry_name(b"m", index, 8)
+        size = SHAPE_CFG["tiny"]["set_member_bytes"]
+        return assert_length(entry_name(b"m", index, size), size,
+                             "set_member/tiny")
     # 'm' + base36(i).zfill(7) + (H('m',i)+H('n',i))[:92] == 100 B. One
     # SHA-256 hex digest is 64 chars, so the 92 B payload spans two digests
     # (the same pattern as the 100 B hash value).
     name = b"m" + base36(index).zfill(7).encode()
     payload = H(seed, "m", index) + H(seed, "n", index)
-    return name + payload[:92].encode()
+    member = name + payload[:92].encode()
+    expected = SHAPE_CFG["100b"]["set_member_bytes"]
+    return assert_length(member, expected, "set_member/100b")
 
 
-def huge_payload(seed, key_index, nbytes):
-    """Binary concatenated sha256(f"{seed}:huge{k}:{j}").digest(), truncated.
+def huge_payload(seed, key_index, nbytes=None):
+    """`huge_payload(k)` = concat(Hb('huge'+k, j) for j = 0..524287).
 
-    Binary digests are LZF-incompressible; the old hex text compressed to
-    0.757 under LZF, which made the 16 MiB huge entry a fake 4 MiB.
+    Exactly `common.dataset_layouts.one_huge.huge_payload` (524,288 x 32 B =
+    16,777,216 B), raw bytes, never hex. `nbytes` exists only for the shared
+    prefix vectors; production callers use the configured size unchanged.
     """
+    if nbytes is None:
+        nbytes = HUGE_CFG["payload_bytes"]
     out = bytearray()
     j = 0
     while len(out) < nbytes:
         out.extend(hashlib.sha256(
             f"{seed}:huge{key_index}:{j}".encode()).digest())
         j += 1
+    if nbytes == HUGE_CFG["payload_bytes"]:
+        assert_length(out, nbytes, f"huge_payload/{key_index}")
+        return bytes(out)
     return bytes(out[:nbytes])
 
 
@@ -159,6 +200,45 @@ def max_item_bytes(kind, shape, huge_bytes=None):
     if kind == "hash":
         return 8 if shape == "tiny" else 100
     return 8 if shape == "tiny" else 100
+
+
+def incompressibility_check(base_rdb_bytes, rdb_bytes, huge_keys, huge_bytes,
+                            factor=None):
+    """`one_huge.incompressibility_check`: LZF must have failed on every entry.
+
+    Valkey RDB file size >= base RDB file size + 0.99 x 4 x 16 MiB. A hex
+    payload compresses to 0.757 under LZF and therefore fails.
+    """
+    if factor is None:
+        factor = INCOMPRESS_FACTOR
+    required = base_rdb_bytes + factor * huge_keys * huge_bytes
+    ok = rdb_bytes >= required
+    return {
+        "ok": ok,
+        "factor": factor,
+        "huge_keys": huge_keys,
+        "huge_bytes": huge_bytes,
+        "base_rdb_bytes": base_rdb_bytes,
+        "rdb_bytes": rdb_bytes,
+        "required_bytes": required,
+        "rule": "RDB file size >= base RDB file size + factor x huge_keys x "
+                "huge_bytes (LZF failed on every huge entry)",
+    }
+
+
+def huge_payload_vectors(seed, huge_keys):
+    """`huge_vectors_in_manifest`: digest plus first 32 B, per huge key."""
+    vectors = []
+    for key_index, key in enumerate(huge_keys):
+        payload = huge_payload(seed, key_index)
+        vectors.append({
+            "key_index": key_index,
+            "key": key.decode() if isinstance(key, bytes) else key,
+            "bytes": len(payload),
+            "digest_hex": hashlib.sha256(payload).hexdigest(),
+            "first32_hex": payload[:32].hex(),
+        })
+    return vectors
 
 
 def enc(*args):
@@ -481,35 +561,37 @@ def plan_staggered(args, layout, n, k_hi):
 
 def plan_one_huge(args, n):
     kind = args.type
-    huge_bytes = int(args.huge_mb * MIB)
+    huge_bytes = HUGE_CFG["payload_bytes"]
     base_key = f"adr10:{kind}:one"
-    huge_keys = [f"adr10:{kind}:huge:{i}" for i in range(4)]
+    huge_keys = [f"adr10:{kind}:huge:{i}" for i in range(HUGE_CFG["keys"])]
     huge_max_item = max_item_bytes(kind, "tiny", huge_bytes)
+    huge_entries = HUGE_CFG["entries_per_key"]
 
     def build(writer):
         write_entries(writer, kind, base_key, 0, n, args.seed, "tiny")
         for key_index, key in enumerate(huge_keys):
-            write_entries(writer, kind, key, 0, 1024, args.seed, "tiny")
-            payload = huge_payload(args.seed, key_index, huge_bytes)
+            write_entries(writer, kind, key, 0, huge_entries, args.seed, "tiny")
+            payload = huge_payload(args.seed, key_index)
             if kind == "hash":
                 writer.add(enc(b"HSET", key, b"huge", payload))
             else:
                 writer.add(enc(b"SADD", key, b"M" + payload))
 
     large = [(base_key, n, max_item_bytes(kind, "tiny"))]
-    large += [(key, 1025, huge_max_item) for key in huge_keys]
+    large += [(key, huge_entries + 1, huge_max_item) for key in huge_keys]
     return {
         "layout": "one_huge",
         "build": build,
         "keys": [base_key] + huge_keys,
         "large": large,
         "small": None,
-        "expected_keys": 5,
+        "expected_keys": 1 + HUGE_CFG["keys"],
         "n": n,
         "k_hi": 0,
         "loadgen_keys": [base_key],
         "memory_usage_key": None,
         "huge_bytes": huge_bytes,
+        "huge_keys": huge_keys,
     }
 
 
@@ -1118,30 +1200,103 @@ def emit_test_vectors(path):
     print(json.dumps({"cases": len(cases), "path": str(path)}))
 
 
-def read_gate_spec(path):
-    """Thresholds come only from the pre-registered gate-spec YAML block."""
+def _yaml_number(yaml, key):
+    match = re.search(
+        rf"^\s*{re.escape(key)}:\s*(-?[0-9]+(?:\.[0-9]+)?)\b",
+        yaml, re.MULTILINE)
+    return float(match.group(1)) if match else None
+
+
+def _shape_sizes(yaml, shape):
+    """Read the numeric sizes from a `tiny: {...}` / `100b: {...}` line."""
+    match = re.search(rf"^\s*{re.escape(shape)}:\s*\{{(.*)\}}\s*$",
+                      yaml, re.MULTILINE)
+    if not match:
+        return None
+    body = match.group(1)
+    sizes = {}
+    for key in ("hash_field_bytes", "hash_value_bytes", "set_member_bytes"):
+        found = re.search(rf"{key}:\s*([0-9]+)", body)
+        if not found:
+            return None
+        sizes[key] = int(found.group(1))
+    return sizes
+
+
+def read_gate_config(path):
+    """Every dataset definition the generator uses comes from the YAML block.
+
+    Gate-spec v4 `common.dataset_shapes`, `common.dataset_layouts.one_huge`
+    and `common.dataset_size_*` are authoritative; nothing here is a fallback
+    threshold.
+    """
     text = Path(path).read_text()
     blocks = YAML_BLOCK.findall(text)
     if not blocks:
         sys.exit(f"{path}: no ```yaml block found")
     yaml = "\n".join(blocks)
-    tolerance = None
-    cap = None
-    read_pct = None
-    for line in yaml.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("dataset_size_tolerance_pct:"):
-            tolerance = float(stripped.split(":", 1)[1].split("#", 1)[0].strip())
-        elif stripped.startswith("dataset_off_band_cap_pct:"):
-            cap = float(stripped.split(":", 1)[1].split("#", 1)[0].strip())
-    match = re.search(r"\bread_pct:\s*([0-9]+(?:\.[0-9]+)?)", yaml)
-    if match:
-        read_pct = float(match.group(1))
-    if tolerance is None or cap is None or read_pct is None:
+    tolerance = _yaml_number(yaml, "dataset_size_tolerance_pct")
+    cap = _yaml_number(yaml, "dataset_off_band_cap_pct")
+    read_pct = _yaml_number(yaml, "read_pct")
+    if read_pct is None:
+        match = re.search(r"\bread_pct:\s*([0-9]+(?:\.[0-9]+)?)", yaml)
+        if match:
+            read_pct = float(match.group(1))
+    shapes = {name: _shape_sizes(yaml, name) for name in SHAPES}
+    missing = [name for name, value in (("tolerance", tolerance), ("cap", cap),
+                                        ("read_pct", read_pct))
+               if value is None]
+    missing += [name for name in SHAPES if shapes[name] is None]
+    if missing:
         sys.exit(f"{path}: dataset_size_tolerance_pct, "
-                 "dataset_off_band_cap_pct and read_pct are required in the "
-                 "YAML block")
-    return tolerance, cap, read_pct
+                 "dataset_off_band_cap_pct, read_pct and dataset_shapes "
+                 "tiny/100b sizes are required in the YAML block; missing "
+                 + ", ".join(missing))
+    one_huge = re.search(r"^\s*one_huge:\s*\{(.*)\}\s*$", yaml, re.MULTILINE)
+    if not one_huge:
+        sys.exit(f"{path}: common.dataset_layouts.one_huge is required")
+    block = one_huge.group(1)
+    payload = re.search(r"huge_payload:\s*\"[^\"]*?([0-9]+)\s*x\s*([0-9]+)\s*B",
+                        block)
+    keys = re.search(r"huge:<0\.\.([0-9]+)>", block)
+    entries = re.search(r"each holds\s+([0-9]+)\s+tiny entries", block)
+    member = re.search(r"16 MiB\s*\+\s*([0-9]+)\s*B", block)
+    factor = re.search(r"incompressibility_check:\s*\"[^\"]*?([0-9]+\.[0-9]+)\s*x",
+                       block)
+    if not (payload and keys and factor):
+        sys.exit(f"{path}: one_huge huge_payload/huge_keys and "
+                 "incompressibility_check are required in the YAML block")
+    huge = {
+        "payload_bytes": int(payload.group(1)) * int(payload.group(2)),
+        "keys": int(keys.group(1)) + 1,
+        "entries_per_key": int(entries.group(1)) if entries else 1024,
+        "member_prefix_bytes": int(member.group(1)) if member else 1,
+    }
+    if huge["payload_bytes"] != 524288 * 32:
+        sys.exit(f"{path}: huge_payload must be 524,288 x 32 B exactly, got "
+                 f"{huge['payload_bytes']}")
+    return {
+        "tolerance": tolerance,
+        "off_band_cap": cap,
+        "read_pct": read_pct,
+        "shapes": shapes,
+        "huge": huge,
+        "incompressibility_factor": float(factor.group(1)),
+    }
+
+
+def configure_dataset(config):
+    for name in SHAPES:
+        SHAPE_CFG[name] = dict(config["shapes"][name])
+    HUGE_CFG.update(config["huge"])
+    global INCOMPRESS_FACTOR
+    INCOMPRESS_FACTOR = config["incompressibility_factor"]
+
+
+def read_gate_spec(path):
+    """Backwards-compatible tuple (tolerance, off-band cap, read_pct)."""
+    config = read_gate_config(path)
+    return config["tolerance"], config["off_band_cap"], config["read_pct"]
 
 
 def dataset_name(args):
@@ -1168,6 +1323,28 @@ def encoding_plan_for(args, plan):
     }
 
 
+def huge_vectors_for(args, plan):
+    if args.layout != "one_huge" or not plan.get("huge_keys"):
+        return []
+    return huge_payload_vectors(args.seed, plan["huge_keys"])
+
+
+def verify_huge_vectors(vectors, seed):
+    """Recompute each manifest huge vector and its digest, byte for byte."""
+    for vector in vectors or []:
+        key_index = vector["key_index"]
+        payload = huge_payload(seed, key_index)
+        assert_length(payload, vector["bytes"], f"huge_vector/{key_index}")
+        digest = hashlib.sha256(payload).hexdigest()
+        if digest != vector["digest_hex"]:
+            raise RuntimeError(
+                f"huge_vector[{key_index}] digest {digest} != manifest "
+                f"{vector['digest_hex']}")
+        if payload[:32].hex() != vector["first32_hex"]:
+            raise RuntimeError(
+                f"huge_vector[{key_index}] first 32 B mismatch")
+
+
 def loadgen_spec(args, plan, vectors):
     keys = plan["loadgen_keys"]
     spec = {
@@ -1178,6 +1355,9 @@ def loadgen_spec(args, plan, vectors):
         "read_pct": args.read_pct,
         "test_vectors": vectors,
     }
+    huge_vectors = huge_vectors_for(args, plan)
+    if huge_vectors:
+        spec["huge_vectors"] = huge_vectors
     # Store large key lists as a rule, not an enumeration.
     if plan["layout"] in ("10k100k", "16k65k"):
         prefix = keys[0][:keys[0].rfind(":") + 1] if keys else ""
@@ -1310,8 +1490,6 @@ def validate_layout(args, parser):
             parser.error("--layout mixed uses shape tiny")
     if args.layout == "one_huge" and args.shape != "tiny":
         parser.error("--layout one_huge uses shape tiny")
-    if args.layout == "one_huge" and args.huge_mb <= 0:
-        parser.error("--huge-mb must be > 0")
     if args.size_mb <= 0:
         parser.error("--size-mb must be > 0")
     if args.keys_override is not None:
@@ -1337,8 +1515,9 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--timeout", type=float, default=7200.0,
                         help="server kill timeout in seconds")
-    parser.add_argument("--huge-mb", type=float, default=16.0,
-                        help="one_huge per-key huge entry size (gate 16)")
+    parser.add_argument("--huge-mb", type=float, default=None,
+                        help="deprecated: one_huge size comes from the YAML "
+                             "huge_payload (16 MiB)")
     parser.add_argument("--max-rounds", type=int, default=4,
                         help="build/load sizing rounds (gate cap 4)")
     parser.add_argument("--keys", dest="keys_override", type=int,
@@ -1375,6 +1554,11 @@ def main(argv=None):
     validate_layout(args, parser)
 
     tolerance, off_band_cap, read_pct = read_gate_spec(args.gate_spec)
+    config = read_gate_config(args.gate_spec)
+    configure_dataset(config)
+    if args.huge_mb is not None and int(args.huge_mb * MIB) != HUGE_CFG["payload_bytes"]:
+        parser.error(f"--huge-mb {args.huge_mb} does not match the YAML "
+                     f"huge_payload ({HUGE_CFG['payload_bytes']} B)")
     args.read_pct = read_pct
     cache_dir = Path(args.cache_dir).resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1418,6 +1602,7 @@ def main(argv=None):
                 client, manifest["type"], keys,
                 manifest["entries_per_key_n"], manifest["seed"],
                 manifest["shape"], manifest["test_vectors"])
+            verify_huge_vectors(manifest.get("huge_vectors"), manifest["seed"])
         except RuntimeError as exc:
             failures.append(str(exc))
             used = startup = delta = dbsize = None
@@ -1473,6 +1658,7 @@ def main(argv=None):
     kind = args.type
     shape = args.shape
     c_est = PER_ENTRY_SEED[(kind, shape)]
+    base_rdb_bytes = None
 
     if args.layout == "one":
         initial_n = seed_entries(kind, shape, target_bytes, c_est)
@@ -1508,8 +1694,8 @@ def main(argv=None):
                   f"from {target_bytes} (listpack size classes at this scale)",
                   file=sys.stderr)
     elif args.layout == "one_huge":
-        huge_bytes = int(args.huge_mb * MIB)
-        total_target = target_bytes + 4 * huge_bytes
+        huge_bytes = HUGE_CFG["payload_bytes"]
+        total_target = target_bytes + HUGE_CFG["keys"] * huge_bytes
         band = target_bytes * tolerance / 100.0
         # M5: reuse the R1 `one` N, do not re-search it on the huge dataset.
         initial_n = seed_entries(kind, "tiny", target_bytes, c_est)
@@ -1518,6 +1704,8 @@ def main(argv=None):
             band_bytes, "one_for_one_huge")
         if not one_ok and not one_final.get("bracketed"):
             sys.exit("one_huge: base `one` N did not converge; no bracket")
+        # The base `one` RDB is still on disk; the huge build overwrites it.
+        base_rdb_bytes = rdb_path.stat().st_size
         plan = plan_one_huge(args, one_final["n"])
         result = execute_round(args, args.cache_dir, args.port, args.rdb_name,
                                plan)
@@ -1568,7 +1756,19 @@ def main(argv=None):
     if not result["encoding"]["ok"]:
         sys.exit(f"encoding assert failed: {result['encoding']['mismatches']}")
 
+    incompressibility = None
+    if args.layout == "one_huge":
+        incompressibility = incompressibility_check(
+            base_rdb_bytes, rdb_path.stat().st_size, HUGE_CFG["keys"],
+            HUGE_CFG["payload_bytes"], INCOMPRESS_FACTOR)
+        if not incompressibility["ok"]:
+            sys.exit("one_huge incompressibility check failed: "
+                     f"RDB {incompressibility['rdb_bytes']} B < required "
+                     f"{incompressibility['required_bytes']:.0f} B (a hex "
+                     "payload compresses under LZF)")
+
     vectors = make_test_vectors(args)
+    huge_vectors = huge_vectors_for(args, plan)
     encoding_plan = encoding_plan_for(args, plan)
     manifest = {
         "generator": VERSION,
@@ -1592,7 +1792,10 @@ def main(argv=None):
         "used_memory_startup": result["used_memory_startup"],
         "target_bytes": target_bytes,
         "size_mb_arg": args.size_mb,
-        "huge_mb": args.huge_mb if args.layout == "one_huge" else None,
+        "huge_mb": (HUGE_CFG["payload_bytes"] / MIB
+                    if args.layout == "one_huge" else None),
+        "huge_bytes": (HUGE_CFG["payload_bytes"]
+                       if args.layout == "one_huge" else None),
         "tolerance_pct": tolerance,
         "deviation_pct": dev,
         "large_deviation_pct": large_dev,
@@ -1601,6 +1804,8 @@ def main(argv=None):
         "encoding_plan": encoding_plan,
         "encoding_checked": {"valkey": result["encoding"]},
         "test_vectors": vectors,
+        "huge_vectors": huge_vectors,
+        "incompressibility": incompressibility,
         "loadgen_spec": loadgen_spec(args, plan, vectors),
         "rounds": len(history),
     }
