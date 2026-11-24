@@ -571,9 +571,16 @@ def validate_pid(fields, pid):
 
 
 def pair_sample(pid):
-    """One pair-memory read: parent VmRSS plus live children Private_Dirty."""
-    rss = proc_rss(pid)
+    """One pair-memory read in the pre-registered order.
+
+    Live children first (one `smaps_rollup` read each), then the parent's
+    `VmRSS` last. `tick_ns` is taken immediately before the parent read and
+    `span_ms` runs from before the first child read (or the parent read when
+    there are no children) to after the parent read. A live fork child's
+    Private_Dirty never decreases, so skew can only under-estimate the pair.
+    """
     child_pids = proc_children(pid)
+    child_start_ns = time.monotonic_ns()
     dirty_total = 0
     clean_total = 0
     child_rss_total = 0
@@ -582,8 +589,13 @@ def pair_sample(pid):
         dirty, clean = proc_smaps(child)
         dirty_total += dirty or 0
         clean_total += clean or 0
+    tick_ns = time.monotonic_ns()
+    rss = proc_rss(pid)
+    span_ms = (time.monotonic_ns() - child_start_ns) / 1_000_000
     pair = None if rss is None else rss + dirty_total
     return {
+        "tick_ns": tick_ns,
+        "span_ms": span_ms,
         "rss": rss,
         "children": child_pids,
         "child_rss": child_rss_total,
@@ -962,7 +974,14 @@ def run_sampler(args):
     spans = []
     window_rows = 0
     window_skewed = 0
+    window_missed = 0
+    window_invalid = 0
     window_peak = 0
+    missed_ticks = 0
+    invalid_ticks = 0
+    previous_private_dirty = None
+    skew_error_bound = 0.0
+    window_skew_error_bound = 0.0
 
     def in_window(elapsed_ms):
         if window_start_ms is not None and elapsed_ms < window_start_ms:
@@ -1002,7 +1021,6 @@ def run_sampler(args):
             if args.stop_file and os.path.exists(args.stop_file):
                 break
 
-            tick_ns = time.monotonic_ns()
             error = ""
             values = {}
             try:
@@ -1017,11 +1035,24 @@ def run_sampler(args):
 
             memory = pair_sample(args.pid)
             available = mem_available_bytes()
-            span_ms = (time.monotonic_ns() - tick_ns) / 1_000_000
+            tick_ns = memory["tick_ns"]
+            span_ms = memory["span_ms"]
             spans.append(span_ms)
             skewed = span_ms > skew_max_ms
+            missed = span_ms >= interval_ms
             if skewed:
                 skewed_ticks += 1
+            if missed:
+                missed_ticks += 1
+            if skewed or missed:
+                invalid_ticks += 1
+            dirty = memory["private_dirty"]
+            growth = None
+            if previous_private_dirty is not None:
+                growth = max(0, dirty - previous_private_dirty)
+                skew_error_bound = max(
+                    skew_error_bound, span_ms / interval_ms * growth)
+            previous_private_dirty = dirty
             if memory["pair_bytes"] is not None:
                 peak = max(peak, memory["pair_bytes"])
             elapsed_ms = elapsed / 1_000_000
@@ -1029,6 +1060,14 @@ def run_sampler(args):
                 window_rows += 1
                 if skewed:
                     window_skewed += 1
+                if missed:
+                    window_missed += 1
+                if skewed or missed:
+                    window_invalid += 1
+                if growth is not None:
+                    window_skew_error_bound = max(
+                        window_skew_error_bound,
+                        span_ms / interval_ms * growth)
                 if memory["pair_bytes"] is not None:
                     window_peak = max(window_peak, memory["pair_bytes"])
 
@@ -1060,14 +1099,19 @@ def run_sampler(args):
                 samples_with_error += 1
 
     client.close()
-    counted_rows = window_rows if (window_start_ms is not None
-                                   or window_end_ms is not None) else rows
-    counted_skewed = (window_skewed if (window_start_ms is not None
-                                        or window_end_ms is not None)
-                      else skewed_ticks)
-    counted_peak = (window_peak if (window_start_ms is not None
-                                    or window_end_ms is not None) else peak)
-    skewed_pct = 100.0 * counted_skewed / counted_rows if counted_rows else 0.0
+    windowed = window_start_ms is not None or window_end_ms is not None
+    counted_rows = window_rows if windowed else rows
+    counted_skewed = window_skewed if windowed else skewed_ticks
+    counted_missed = window_missed if windowed else missed_ticks
+    counted_invalid = window_invalid if windowed else invalid_ticks
+    counted_peak = window_peak if windowed else peak
+    counted_bound = window_skew_error_bound if windowed else skew_error_bound
+    skewed_pct = (100.0 * counted_skewed / counted_rows
+                  if counted_rows else 0.0)
+    # Missed ticks (reads not finished at the next grid) count as invalid
+    # together with the skewed ticks; each tick is counted once.
+    invalid_pct = (100.0 * counted_invalid / counted_rows
+                   if counted_rows else 0.0)
     span_stats = tick_span_stats(spans)
     print(json.dumps({
         "mode": "sample",
@@ -1081,8 +1125,12 @@ def run_sampler(args):
         "window_start_ms": window_start_ms,
         "window_end_ms": window_end_ms,
         "skewed_ticks": counted_skewed,
+        "missed_ticks": counted_missed,
+        "invalid_ticks": counted_invalid,
         "skewed_pct": skewed_pct,
-        "rep_invalid": skewed_pct > skew_fail_pct,
+        "invalid_pct": invalid_pct,
+        "rep_invalid": invalid_pct > skew_fail_pct,
+        "skew_error_bound_bytes": counted_bound,
         "pair_peak_bytes": counted_peak,
         "pair_peak_all_bytes": peak,
         "tick_span_ms_p50": span_stats["p50"],
