@@ -15,13 +15,14 @@ usage: loadgen --spec FILE [options]
                        the manifest test vectors before the first request
   --addr HOST:PORT     server address (default 127.0.0.1:6379)
   --mode closed|open   closed loop (default) or fixed-rate open loop
-  --clients N          connections (default 50)
+  --clients N          connections (required; the gate's C is in the spec)
   --pipeline N         commands per batch, closed loop only (default 1)
   --rate R             aggregate requests/second, open loop only
   --duration SEC       measurement seconds (default 10)
   --warmup SEC         warmup seconds (default 1)
   --seed N             RNG seed (default 1)
-  --window-ms MS       histogram window (default 100)
+  --window-ms MS       histogram window (required; the gate's window is in
+                       the spec)
   --stop-file FILE     stop when FILE appears
   --out FILE           write the JSON summary here instead of stdout
   --check-attach       run one dry BGSAVE and report
@@ -79,6 +80,8 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
         window: Duration::from_millis(100),
         stop_file: None,
     };
+    let mut clients: Option<usize> = None;
+    let mut window: Option<Duration> = None;
     let mut spec_path: Option<PathBuf> = None;
     let mut manifest_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
@@ -111,7 +114,7 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
                     other => return Err(format!("--mode must be closed or open, got {other:?}")),
                 }
             }
-            "--clients" => config.clients = parse_u64(&value(&mut i)?, "--clients")? as usize,
+            "--clients" => clients = Some(parse_u64(&value(&mut i)?, "--clients")? as usize),
             "--pipeline" => config.pipeline = parse_u64(&value(&mut i)?, "--pipeline")? as usize,
             "--rate" => config.rate = parse_f64(&value(&mut i)?, "--rate")?,
             "--duration" => {
@@ -126,7 +129,7 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
                 if !ms.is_finite() || ms <= 0.0 {
                     return Err("--window-ms must be > 0".to_string());
                 }
-                config.window = Duration::from_secs_f64(ms / 1000.0);
+                window = Some(Duration::from_secs_f64(ms / 1000.0));
             }
             "--stop-file" => config.stop_file = Some(PathBuf::from(value(&mut i)?)),
             "--out" => out_path = Some(PathBuf::from(value(&mut i)?)),
@@ -160,10 +163,22 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
             }
             None => println!("{json}"),
         }
-        if report.matched() == Some(false) {
-            return Ok(Some(1));
+        // Unknown (counter absent) is not a pass: the attach acceptance must
+        // be confirmed, so rc is non-zero until the engine reports it.
+        match report.matched() {
+            Some(true) => return Ok(Some(0)),
+            _ => return Ok(Some(1)),
         }
-        return Ok(Some(0));
+    }
+
+    match (clients, window) {
+        (Some(c), Some(w)) => {
+            config.clients = c;
+            config.window = w;
+        }
+        _ => {
+            return Err("--clients and --window-ms are required for a run".to_string());
+        }
     }
 
     let summary = run(&config, &spec)?;

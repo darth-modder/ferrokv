@@ -23,7 +23,13 @@ cargo build -p loadgen --release
 
 Both modes record a logarithmic latency histogram (1.01 bucket ratio, max
 error 1%) per `--window-ms` window and overall, and print a JSON summary on
-stdout.
+stdout. Windows are contiguous (zero-count windows included), closed-loop
+samples are binned by send time and open-loop samples by due time, and every
+request due inside the measurement window is recorded even if it completes
+after the window ends. Open-loop summaries also carry a send-lag distribution.
+A reply is checked against the workload: HGET must return a bulk of the shape's
+value size, SISMEMBER `:1`, and HSET/SADD `:0` (an overwrite). A nil HGET or a
+wrong integer is an error.
 
 ## Usage
 
@@ -32,6 +38,10 @@ loadgen --spec workload.json --addr 127.0.0.1:6379 \
         --mode closed --clients 50 --pipeline 1 \
         --duration 10 --warmup 1 --seed 1 --window-ms 100
 ```
+
+`--clients` and `--window-ms` are required: the gate's C and window live in
+the pre-registered spec, not as tool defaults. When `ops` is absent the
+workload spec must carry `read_pct`; `entries_per_key` is always required.
 
 ```
 loadgen --spec workload.json --addr 127.0.0.1:6379 \

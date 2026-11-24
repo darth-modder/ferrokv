@@ -21,4 +21,4 @@ pub mod spec;
 pub use attach::{AttachReport, check_attach};
 pub use hist::Histogram;
 pub use run::{Mode, RunConfig, Summary, WindowStats, run};
-pub use spec::{Spec, hash_field, hash_value, set_member};
+pub use spec::{Spec, hash_field, hash_value, huge_payload, set_member};

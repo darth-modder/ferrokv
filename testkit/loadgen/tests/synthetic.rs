@@ -37,10 +37,12 @@ fn serve(mut stream: TcpStream, connection: usize, delay: Delay) {
         }
         request += 1;
         let name = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
-        let reply: &[u8] = if name == "HGET" || name == "SISMEMBER" {
-            b":0\r\n"
-        } else {
+        let reply: &[u8] = if name == "HGET" {
+            b"$8\r\nabcdefgh\r\n"
+        } else if name == "SISMEMBER" {
             b":1\r\n"
+        } else {
+            b":0\r\n"
         };
         if stream.write_all(reply).is_err() {
             break;
@@ -188,7 +190,10 @@ fn open_loop_due_latency_grows_when_the_server_cannot_keep_up() {
 #[test]
 fn stop_file_ends_the_run_early() {
     let (addr, server) = spawn_server(1, Arc::new(|_, _| Duration::from_millis(1)));
-    let dir = std::env::temp_dir().join(format!(
+    let base = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!(
         "loadgen-stop-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()

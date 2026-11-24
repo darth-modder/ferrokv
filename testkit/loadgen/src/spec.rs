@@ -170,7 +170,13 @@ impl Spec {
             }
         };
 
-        let entries_per_key = integer("entries_per_key", 1_000_000)?;
+        // Required: a workload that silently defaults the key size addresses
+        // entries the dataset never built.
+        let entries_per_key =
+            integer("entries_per_key", 0).map_err(|_| "entries_per_key is required".to_string())?;
+        if doc.get("entries_per_key").is_none() {
+            return Err("entries_per_key is required".to_string());
+        }
         if entries_per_key == 0 {
             return Err("entries_per_key must be > 0".to_string());
         }
@@ -213,11 +219,17 @@ impl Spec {
         }
 
         let read_pct = match doc.get("read_pct") {
-            Some(Json::Num(_)) => doc.get("read_pct").and_then(Json::as_f64).unwrap_or(90.0),
+            Some(Json::Num(_)) => Some(
+                doc.get("read_pct")
+                    .and_then(Json::as_f64)
+                    .ok_or_else(|| "read_pct must be a number".to_string())?,
+            ),
             Some(_) => return Err("read_pct must be a number".to_string()),
-            None => 90.0,
+            None => None,
         };
-        if !(0.0..=100.0).contains(&read_pct) {
+        if let Some(read_pct) = read_pct
+            && !(0.0..=100.0).contains(&read_pct)
+        {
             return Err("read_pct must be in [0, 100]".to_string());
         }
 
@@ -262,6 +274,8 @@ impl Spec {
             Some(_) => return Err("ops must be an array".to_string()),
             None => {
                 let kind = declared_kind.ok_or_else(|| "type or ops is required".to_string())?;
+                let read_pct = read_pct
+                    .ok_or_else(|| "read_pct is required when ops is absent".to_string())?;
                 let read = read_pct.round() as u64;
                 let write = 100u64.saturating_sub(read);
                 let mut ops = Vec::new();
@@ -509,9 +523,43 @@ pub fn set_member(seed: u64, shape: Shape, index: u64) -> Vec<u8> {
     }
 }
 
+/// The `one_huge` payload: binary SHA-256 digests of
+/// `f"{seed}:huge{key_index}:{j}"` for j = 0, 1, ..., truncated to `nbytes`.
+/// Binary digests are LZF-incompressible, unlike the old hex text (0.757
+/// ratio under LZF).
+pub fn huge_payload(seed: u64, key_index: usize, nbytes: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nbytes);
+    let mut j = 0usize;
+    while out.len() < nbytes {
+        let text = format!("{seed}:huge{key_index}:{j}");
+        out.extend_from_slice(&sha256::digest(text.as_bytes()));
+        j += 1;
+    }
+    out.truncate(nbytes);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_payload_is_binary_digests() {
+        let first = sha256::digest(b"1:huge0:0");
+        let second = sha256::digest(b"1:huge0:1");
+        let mut want = Vec::new();
+        want.extend_from_slice(&first);
+        want.extend_from_slice(&second);
+        assert_eq!(huge_payload(1, 0, 32), first);
+        assert_eq!(huge_payload(1, 0, 40), want[..40]);
+        assert_eq!(huge_payload(1, 0, 0), Vec::<u8>::new());
+        // No text hex in the payload: a hex encoding would be all ASCII.
+        assert!(
+            huge_payload(1, 0, 64)
+                .iter()
+                .any(|b| *b > 0x7f || *b < 0x20)
+        );
+    }
 
     #[test]
     fn entry_names_have_the_requested_size_and_are_not_integers() {
@@ -545,7 +593,8 @@ mod tests {
 
     #[test]
     fn derives_mix_from_type_and_read_pct() {
-        let spec = Spec::parse(r#"{"type":"set","keys":["k"],"read_pct":90}"#).unwrap();
+        let spec = Spec::parse(r#"{"type":"set","keys":["k"],"entries_per_key":10,"read_pct":90}"#)
+            .unwrap();
         assert_eq!(spec.kind, Kind::Set);
         assert_eq!(spec.shape, Shape::Tiny);
         assert_eq!(spec.total_weight(), 100);
@@ -574,21 +623,30 @@ mod tests {
         // No type and no ops cannot produce a workload.
         assert!(Spec::parse(r#"{"keys":["k"]}"#).is_err());
         assert!(Spec::parse(r#"{"type":"hash","keys":[],"key_count":0}"#).is_err());
-        assert!(Spec::parse(r#"{"type":"hash","keys":["k"],"read_pct":200}"#).is_err());
-        assert!(Spec::parse(r#"{"type":"hash","keys":["k"],"shape":"huge"}"#).is_err());
         assert!(
-            Spec::parse(r#"{"type":"set","keys":["k"],"ops":[{"cmd":"HGET","weight":1}]}"#)
+            Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"read_pct":200}"#)
                 .is_err()
         );
         assert!(
-            Spec::parse(r#"{"type":"hash","keys":["k"],"ops":[{"cmd":"DEL","weight":1}]}"#)
+            Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"shape":"huge"}"#)
+                .is_err()
+        );
+        assert!(
+            Spec::parse(r#"{"type":"set","keys":["k"],"entries_per_key":10,"ops":[{"cmd":"HGET","weight":1}]}"#)
+                .is_err()
+        );
+        assert!(
+            Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"ops":[{"cmd":"DEL","weight":1}]}"#)
                 .is_err()
         );
     }
 
     #[test]
     fn generates_keys_from_prefix() {
-        let spec = Spec::parse(r#"{"type":"hash","key_prefix":"p:","key_count":3}"#).unwrap();
+        let spec = Spec::parse(
+            r#"{"type":"hash","key_prefix":"p:","key_count":3,"entries_per_key":10,"read_pct":90}"#,
+        )
+        .unwrap();
         assert_eq!(
             spec.keys,
             vec![b"p:0".to_vec(), b"p:1".to_vec(), b"p:2".to_vec()]
@@ -600,7 +658,7 @@ mod tests {
         let field = sha256::hex_encode(&hash_field(0));
         let value = sha256::hex_encode(&hash_value(1, Shape::Tiny, 0));
         let good = format!(
-            r#"{{"type":"hash","keys":["k"],"entries_per_key":10,"seed":1,"shape":"tiny",
+            r#"{{"type":"hash","keys":["k"],"entries_per_key":10,"seed":1,"shape":"tiny","read_pct":90,
                 "test_vectors":[{{"key_index":0,"entry_index":0,
                     "field_hex":"{field}","value_hex":"{value}"}}]}}"#
         );
@@ -639,12 +697,13 @@ mod tests {
         assert!(!cases.is_empty());
         for case in cases {
             let seed = case.get("seed").and_then(|v| v.as_u64()).expect("seed");
-            let shape =
-                Shape::from_name(case.get("shape").and_then(|v| v.as_str()).expect("shape"))
-                    .expect("known shape");
-            let index = case.get("index").and_then(|v| v.as_u64()).expect("index");
             match case.get("type").and_then(|v| v.as_str()).expect("type") {
                 "hash" => {
+                    let shape = Shape::from_name(
+                        case.get("shape").and_then(|v| v.as_str()).expect("shape"),
+                    )
+                    .expect("known shape");
+                    let index = case.get("index").and_then(|v| v.as_u64()).expect("index");
                     let field = case
                         .get("field_hex")
                         .and_then(|v| v.as_str())
@@ -666,6 +725,11 @@ mod tests {
                     );
                 }
                 "set" => {
+                    let shape = Shape::from_name(
+                        case.get("shape").and_then(|v| v.as_str()).expect("shape"),
+                    )
+                    .expect("known shape");
+                    let index = case.get("index").and_then(|v| v.as_u64()).expect("index");
                     let member = case
                         .get("member_hex")
                         .and_then(|v| v.as_str())
@@ -675,6 +739,23 @@ mod tests {
                         member,
                         "member seed={seed} shape={} index={index}",
                         shape.as_str()
+                    );
+                }
+                "huge" => {
+                    let key_index = case
+                        .get("key_index")
+                        .and_then(|v| v.as_u64())
+                        .expect("key_index") as usize;
+                    let nbytes =
+                        case.get("bytes").and_then(|v| v.as_u64()).expect("bytes") as usize;
+                    let payload = case
+                        .get("payload_hex")
+                        .and_then(|v| v.as_str())
+                        .expect("payload_hex");
+                    assert_eq!(
+                        sha256::hex_encode(&huge_payload(seed, key_index, nbytes)),
+                        payload,
+                        "huge seed={seed} key={key_index} bytes={nbytes}"
                     );
                 }
                 other => panic!("unknown vector type {other}"),

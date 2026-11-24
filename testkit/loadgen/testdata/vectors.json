@@ -213,6 +213,27 @@
       "member_hex": "6d3030306c666c733332373434393064383037363138653836336236623531373161326266653662356135303236653233353765653630646461373166396666663339353432393535616639313166373930306565366134343037646232393732626231"
     },
     {
+      "seed": 1,
+      "type": "huge",
+      "key_index": 0,
+      "bytes": 32,
+      "payload_hex": "44f16899fabffce706992224b3af35bd678b8410c156777e8d13edc0df33aec8"
+    },
+    {
+      "seed": 1,
+      "type": "huge",
+      "key_index": 0,
+      "bytes": 40,
+      "payload_hex": "44f16899fabffce706992224b3af35bd678b8410c156777e8d13edc0df33aec8e6213250fe7bb9e9"
+    },
+    {
+      "seed": 1,
+      "type": "huge",
+      "key_index": 3,
+      "bytes": 100,
+      "payload_hex": "76a83a55c6c3de8436fecea28856dbe8521a3b11444b96a5efa6e10d2d738119edae71cfd52dfdcf8294efddb3142eb452e50fde4b6c457d7abb527b2dde7f0b09621e023fcdd3127dba9f11d19486cf38bfb2cf2eeb089886a9d72f2a148871b5c24e0c"
+    },
+    {
       "seed": 7,
       "shape": "tiny",
       "type": "hash",
@@ -421,6 +442,27 @@
       "type": "set",
       "index": 1000000,
       "member_hex": "6d3030306c666c733062306137623033353739333662363365363830613437636430313665343561663436383230643964303131613636356163383936396533323061333464336561396261613464663333633536383464346136393135363434366433"
+    },
+    {
+      "seed": 7,
+      "type": "huge",
+      "key_index": 0,
+      "bytes": 32,
+      "payload_hex": "aec86c38482e888bebf22e2ff5a3881d197f4d33777a1ed1597e6444a658e648"
+    },
+    {
+      "seed": 7,
+      "type": "huge",
+      "key_index": 0,
+      "bytes": 40,
+      "payload_hex": "aec86c38482e888bebf22e2ff5a3881d197f4d33777a1ed1597e6444a658e6480cf629994c0c0707"
+    },
+    {
+      "seed": 7,
+      "type": "huge",
+      "key_index": 3,
+      "bytes": 100,
+      "payload_hex": "c6174db2577036d410384d9810f29a3cc3efd476bcc8025c034297c8f47be810802082aea7f21a3303b0acefe53918c41f7e8252a545c38bf7690cb1dbcc154110f65557a757faf2ccff08a7780f744c5b790ad75de3afb2a69388bd661144241ff04033"
     }
   ]
 }

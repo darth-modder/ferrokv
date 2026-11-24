@@ -139,7 +139,11 @@ impl Histogram {
             }
             cumulative += c;
             if cumulative >= rank {
-                return bucket_upper_ns(idx);
+                // The bucket upper bound never understates a sample, but it
+                // can exceed the exact maximum when the max is the first
+                // sample in its bucket. Cap at the exact max so a reported
+                // percentile is never above the reported maximum.
+                return bucket_upper_ns(idx).min(self.max_ns);
             }
         }
         self.max_ns
@@ -191,6 +195,22 @@ mod tests {
             assert!(within_one_percent(h.percentile_ns(50.0), ns), "{ns}");
             assert!(within_one_percent(h.percentile_ns(99.9), ns), "{ns}");
             assert_eq!(h.max_ns(), ns);
+        }
+    }
+
+    #[test]
+    fn percentile_never_exceeds_the_exact_max() {
+        for &ns in &[1_010u64, 12_345, 999_999, 123_456_789, 9_876_543_210] {
+            let mut h = Histogram::new();
+            h.record(ns);
+            for &p in &[50.0, 90.0, 99.0, 99.9, 100.0] {
+                assert!(
+                    h.percentile_ns(p) <= h.max_ns(),
+                    "p{p}: percentile {} above max {} for {ns}",
+                    h.percentile_ns(p),
+                    h.max_ns()
+                );
+            }
         }
     }
 

@@ -2,23 +2,27 @@
 //!
 //! - Closed loop: `clients` connections, each with a pipeline depth, chasing
 //!   each other as fast as the server allows. Latency is measured from the
-//!   batch write to each reply.
+//!   batch write to each reply and binned by the *send* time.
 //! - Open loop: a fixed aggregate rate. Each request has a scheduled due time;
 //!   latency is `completion - due`, so a stalled server cannot hide queueing
-//!   behind a completion-relative timer (no coordinated omission).
+//!   behind a completion-relative timer (no coordinated omission). Requests
+//!   are binned by due time and every request due inside the measurement
+//!   window is recorded, including those completed after the window ends.
 //!
 //! Both modes aggregate per-window histograms through a shared map, so the
 //! memory cost is one histogram per window plus one per thread, not one per
-//! thread per window.
+//! thread per window. Zero-count windows are emitted so the rig sees a
+//! contiguous window series.
 
 use crate::hist::Histogram;
-use crate::resp::Conn;
-use crate::spec::{Cmd, Spec, hash_field, hash_value, set_member};
+use crate::resp::{Conn, Reply};
+use crate::spec::{Cmd, Shape, Spec, hash_field, hash_value, set_member};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -69,6 +73,16 @@ impl WindowStats {
             max_ms: h.max_ms(),
         }
     }
+
+    fn empty() -> Self {
+        Self {
+            count: 0,
+            p50_ms: 0.0,
+            p99_ms: 0.0,
+            p999_ms: 0.0,
+            max_ms: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -82,10 +96,16 @@ pub struct Summary {
     pub elapsed_s: f64,
     pub requests: u64,
     pub errors: u64,
+    pub late_requests: u64,
     pub throughput_ops_s: f64,
     pub window_ms: f64,
+    /// Wall-clock anchor of `start`, Unix milliseconds.
+    pub start_unix_ms: u128,
     pub overall: WindowStats,
-    /// `(window start in ms, stats)`, only windows that saw a request.
+    /// Send lag: `send - due` (open loop only; empty in closed loop).
+    pub send_lag: WindowStats,
+    /// `(window start in ms, stats)` for every window in the measurement
+    /// span, including zero-count windows.
     pub windows: Vec<(f64, WindowStats)>,
     pub error_samples: Vec<String>,
 }
@@ -106,13 +126,17 @@ impl Summary {
         out.push_str(&format!("\"elapsed_s\":{:.6},", self.elapsed_s));
         out.push_str(&format!("\"requests\":{},", self.requests));
         out.push_str(&format!("\"errors\":{},", self.errors));
+        out.push_str(&format!("\"late_requests\":{},", self.late_requests));
         out.push_str(&format!(
             "\"throughput_ops_s\":{:.3},",
             self.throughput_ops_s
         ));
         out.push_str(&format!("\"window_ms\":{:.3},", self.window_ms));
+        out.push_str(&format!("\"start_unix_ms\":{},", self.start_unix_ms));
         out.push_str("\"overall\":");
         write_stats(&mut out, &self.overall);
+        out.push_str(",\"send_lag\":");
+        write_stats(&mut out, &self.send_lag);
         out.push_str(",\"windows\":[");
         for (i, (start_ms, stats)) in self.windows.iter().enumerate() {
             if i > 0 {
@@ -147,6 +171,45 @@ fn write_stats(out: &mut String, stats: &WindowStats) {
     out.push_str(&format!("\"max_ms\":{:.6}}}", stats.max_ms));
 }
 
+/// Stop-file polling: at most one `stat` per 10 ms across all threads.
+struct StopState {
+    path: Option<PathBuf>,
+    last_ns: AtomicU64,
+    cached: AtomicBool,
+}
+
+impl StopState {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            last_ns: AtomicU64::new(0),
+            cached: AtomicBool::new(false),
+        }
+    }
+
+    fn requested(&self, start: Instant) -> bool {
+        if self.path.is_none() {
+            return false;
+        }
+        let now = start.elapsed().as_nanos() as u64;
+        let last = self.last_ns.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 10_000_000 {
+            return self.cached.load(Ordering::Relaxed);
+        }
+        if self
+            .last_ns
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let exists = self.path.as_ref().is_some_and(|path| path.exists());
+            self.cached.store(exists, Ordering::Relaxed);
+            exists
+        } else {
+            self.cached.load(Ordering::Relaxed)
+        }
+    }
+}
+
 struct Ctx {
     addr: String,
     spec: Spec,
@@ -157,24 +220,35 @@ struct Ctx {
     measure_start_ns: u128,
     end_ns: u128,
     window_ns: u128,
-    stop_file: Option<PathBuf>,
+    stop: StopState,
 }
 
 struct ThreadOut {
     requests: u64,
     errors: u64,
+    late_requests: u64,
     last_ns: u128,
+    send_lag: Histogram,
     error_samples: Vec<String>,
 }
 
 impl ThreadOut {
-    fn failed(message: String) -> Self {
+    fn new() -> Self {
         Self {
             requests: 0,
-            errors: 1,
+            errors: 0,
+            late_requests: 0,
             last_ns: 0,
-            error_samples: vec![message],
+            send_lag: Histogram::new(),
+            error_samples: Vec::new(),
         }
+    }
+
+    fn failed(message: String) -> Self {
+        let mut out = Self::new();
+        out.errors = 1;
+        out.error_samples.push(message);
+        out
     }
 }
 
@@ -211,13 +285,13 @@ impl Rng {
     }
 }
 
-fn build_command(spec: &Spec, rng: &mut Rng) -> Vec<Vec<u8>> {
+fn build_request(spec: &Spec, rng: &mut Rng) -> (Cmd, Vec<Vec<u8>>) {
     let cmd = rng.pick_op(spec);
     let key = &spec.keys[rng.below(spec.keys.len() as u64) as usize];
     // The load generator addresses indices < N only. For a staggered layout
     // keys 0..k_hi-1 also hold entry N, which no command here ever touches.
     let index = rng.below(spec.entries_per_key);
-    match cmd {
+    let args = match cmd {
         Cmd::Hget => vec![b"HGET".to_vec(), key.clone(), hash_field(index)],
         Cmd::Hset => vec![
             b"HSET".to_vec(),
@@ -235,6 +309,49 @@ fn build_command(spec: &Spec, rng: &mut Rng) -> Vec<Vec<u8>> {
             key.clone(),
             set_member(spec.seed, spec.shape, index),
         ],
+    };
+    (cmd, args)
+}
+
+#[cfg(test)]
+fn build_command(spec: &Spec, rng: &mut Rng) -> Vec<Vec<u8>> {
+    build_request(spec, rng).1
+}
+
+/// Validate the reply against the pre-registered workload semantics. A nil
+/// HGET (missing field) or the wrong integer is an error, not a success.
+fn reply_error(spec: &Spec, cmd: Cmd, reply: &Reply) -> Option<String> {
+    match cmd {
+        Cmd::Hget => {
+            let want = match spec.shape {
+                Shape::Tiny => 8,
+                Shape::HundredB => 100,
+            };
+            match reply {
+                Reply::Bulk(Some(bytes)) if bytes.len() == want => None,
+                Reply::Bulk(Some(bytes)) => Some(format!(
+                    "HGET wrong value length: got {}, want {want}",
+                    bytes.len()
+                )),
+                Reply::Bulk(None) => Some("HGET nil (missing field)".to_string()),
+                other => Some(format!("HGET unexpected reply {other:?}")),
+            }
+        }
+        Cmd::Hset => match reply {
+            Reply::Integer(0) => None,
+            Reply::Integer(n) => Some(format!("HSET added {n} fields (expected an overwrite)")),
+            other => Some(format!("HSET unexpected reply {other:?}")),
+        },
+        Cmd::Sismember => match reply {
+            Reply::Integer(1) => None,
+            Reply::Integer(n) => Some(format!("SISMEMBER returned {n} (member missing)")),
+            other => Some(format!("SISMEMBER unexpected reply {other:?}")),
+        },
+        Cmd::Sadd => match reply {
+            Reply::Integer(0) => None,
+            Reply::Integer(n) => Some(format!("SADD added {n} members (set grew)")),
+            other => Some(format!("SADD unexpected reply {other:?}")),
+        },
     }
 }
 
@@ -281,6 +398,10 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
     spec.verify_test_vectors()?;
 
     let start = Instant::now();
+    let start_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
     let measure_start_ns = config.warmup.as_nanos();
     let end_ns = measure_start_ns + config.duration.as_nanos();
     let ctx = Arc::new(Ctx {
@@ -293,7 +414,7 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
         measure_start_ns,
         end_ns,
         window_ns: config.window.as_nanos().max(1),
-        stop_file: config.stop_file.clone(),
+        stop: StopState::new(config.stop_file.clone()),
     });
     let shared = Arc::new(Mutex::new(BTreeMap::new()));
 
@@ -322,8 +443,11 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
 
     let requests: u64 = outs.iter().map(|o| o.requests).sum();
     let errors: u64 = outs.iter().map(|o| o.errors).sum();
+    let late_requests: u64 = outs.iter().map(|o| o.late_requests).sum();
+    let mut send_lag = Histogram::new();
     let mut error_samples = Vec::new();
     for out in &outs {
+        send_lag.merge(&out.send_lag);
         for e in &out.error_samples {
             if error_samples.len() < 8 {
                 error_samples.push(e.clone());
@@ -344,13 +468,19 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
         .map_err(|_| "histogram map poisoned".to_string())?;
 
     let mut overall = Histogram::new();
-    let mut windows = Vec::with_capacity(map.len());
-    for (window, hist) in &map {
+    for hist in map.values() {
         overall.merge(hist);
-        windows.push((
-            *window as f64 * config.window.as_secs_f64() * 1000.0,
-            WindowStats::from_hist(hist),
-        ));
+    }
+    // Emit a contiguous window series, including zero-count windows.
+    let window_ns = config.window.as_nanos().max(1);
+    let total_windows = config.duration.as_nanos().div_ceil(window_ns).max(1) as u64;
+    let mut windows = Vec::with_capacity(total_windows as usize);
+    for w in 0..total_windows {
+        let stats = map
+            .get(&w)
+            .map(WindowStats::from_hist)
+            .unwrap_or_else(WindowStats::empty);
+        windows.push((w as f64 * config.window.as_secs_f64() * 1000.0, stats));
     }
 
     Ok(Summary {
@@ -371,20 +501,19 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
         elapsed_s,
         requests,
         errors,
+        late_requests,
         throughput_ops_s: if elapsed_s > 0.0 {
             requests as f64 / elapsed_s
         } else {
             0.0
         },
         window_ms: config.window.as_secs_f64() * 1000.0,
+        start_unix_ms,
         overall: WindowStats::from_hist(&overall),
+        send_lag: WindowStats::from_hist(&send_lag),
         windows,
         error_samples,
     })
-}
-
-fn stop_requested(ctx: &Ctx) -> bool {
-    ctx.stop_file.as_ref().is_some_and(|path| path.exists())
 }
 
 fn closed_thread(
@@ -393,12 +522,7 @@ fn closed_thread(
     index: usize,
     pipeline: usize,
 ) -> ThreadOut {
-    let mut out = ThreadOut {
-        requests: 0,
-        errors: 0,
-        last_ns: 0,
-        error_samples: Vec::new(),
-    };
+    let mut out = ThreadOut::new();
     let mut conn = match Conn::connect(&ctx.addr) {
         Ok(c) => c,
         Err(e) => return ThreadOut::failed(format!("connect {}: {e}", ctx.addr)),
@@ -411,23 +535,34 @@ fn closed_thread(
     let mut window: Option<u64> = None;
 
     loop {
-        if ctx.start.elapsed().as_nanos() >= ctx.end_ns || stop_requested(ctx) {
+        if ctx.start.elapsed().as_nanos() >= ctx.end_ns || ctx.stop.requested(ctx.start) {
             break;
         }
-        let mut batch = Vec::new();
+        let mut batch = Vec::with_capacity(pipeline);
         for _ in 0..pipeline {
-            let cmd = build_command(&ctx.spec, &mut rng);
-            batch.extend_from_slice(&crate::resp::encode_command(
-                cmd.iter().map(|a| a.as_slice()),
+            batch.push(build_request(&ctx.spec, &mut rng));
+        }
+        let mut bytes = Vec::new();
+        for (_, args) in &batch {
+            bytes.extend_from_slice(&crate::resp::encode_command(
+                args.iter().map(|a| a.as_slice()),
             ));
         }
         let sent_ns = ctx.start.elapsed().as_nanos();
-        if let Err(e) = conn.send_raw(&batch) {
+        if let Err(e) = conn.send_raw(&bytes) {
             record_error(&mut out, format!("write: {e}"));
             break;
         }
+        let measured = sent_ns >= ctx.measure_start_ns;
+        if measured {
+            let w = ((sent_ns - ctx.measure_start_ns) / ctx.window_ns) as u64;
+            if window != Some(w) {
+                flush_window(shared, window, &mut current);
+                window = Some(w);
+            }
+        }
         let mut batch_failed = false;
-        for _ in 0..pipeline {
+        for (cmd, _) in &batch {
             let reply = match conn.read() {
                 Ok(r) => r,
                 Err(e) => {
@@ -439,13 +574,10 @@ fn closed_thread(
             let done_ns = ctx.start.elapsed().as_nanos();
             if let Some(text) = reply.error_text() {
                 record_error(&mut out, text);
+            } else if let Some(text) = reply_error(&ctx.spec, *cmd, &reply) {
+                record_error(&mut out, text);
             }
-            if done_ns >= ctx.measure_start_ns {
-                let w = ((done_ns - ctx.measure_start_ns) / ctx.window_ns) as u64;
-                if window != Some(w) {
-                    flush_window(shared, window, &mut current);
-                    window = Some(w);
-                }
+            if measured {
                 current.record(done_ns.saturating_sub(sent_ns) as u64);
                 out.requests += 1;
                 out.last_ns = out.last_ns.max(done_ns);
@@ -460,12 +592,7 @@ fn closed_thread(
 }
 
 fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize) -> ThreadOut {
-    let mut out = ThreadOut {
-        requests: 0,
-        errors: 0,
-        last_ns: 0,
-        error_samples: Vec::new(),
-    };
+    let mut out = ThreadOut::new();
     let mut conn = match Conn::connect(&ctx.addr) {
         Ok(c) => c,
         Err(e) => return ThreadOut::failed(format!("connect {}: {e}", ctx.addr)),
@@ -479,19 +606,21 @@ fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize
     let mut sequence = index as u64;
     let mut current = Histogram::new();
     let mut window: Option<u64> = None;
-    const SPIN_WINDOW_NS: u128 = 200_000;
+    // Keep the tail tight without burning a second core: spin only for the
+    // last 20 us before a due time, sleep for the rest.
+    const SPIN_WINDOW_NS: u128 = 20_000;
 
     loop {
-        if stop_requested(ctx) {
+        let due_ns = (sequence as f64 * period_ns) as u128;
+        if due_ns >= ctx.end_ns {
             break;
         }
-        let due_ns = (sequence as f64 * period_ns) as u128;
         loop {
-            let now = ctx.start.elapsed().as_nanos();
-            if now >= ctx.end_ns {
+            if ctx.stop.requested(ctx.start) {
                 flush_window(shared, window, &mut current);
                 return out;
             }
+            let now = ctx.start.elapsed().as_nanos();
             if now >= due_ns {
                 break;
             }
@@ -504,8 +633,17 @@ fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize
                 std::hint::spin_loop();
             }
         }
-        let cmd = build_command(&ctx.spec, &mut rng);
-        let bytes = crate::resp::encode_command(cmd.iter().map(|a| a.as_slice()));
+        let (cmd, args) = build_request(&ctx.spec, &mut rng);
+        let bytes = crate::resp::encode_command(args.iter().map(|a| a.as_slice()));
+        let sent_ns = ctx.start.elapsed().as_nanos();
+        let measured = due_ns >= ctx.measure_start_ns;
+        if measured {
+            let lag = sent_ns.saturating_sub(due_ns);
+            out.send_lag.record(lag as u64);
+            if lag > 1_000_000 {
+                out.late_requests += 1;
+            }
+        }
         if let Err(e) = conn.send_raw(&bytes) {
             record_error(&mut out, format!("write: {e}"));
             break;
@@ -520,9 +658,13 @@ fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize
         let done_ns = ctx.start.elapsed().as_nanos();
         if let Some(text) = reply.error_text() {
             record_error(&mut out, text);
+        } else if let Some(text) = reply_error(&ctx.spec, cmd, &reply) {
+            record_error(&mut out, text);
         }
-        if due_ns >= ctx.measure_start_ns {
-            let w = ((done_ns.saturating_sub(ctx.measure_start_ns)) / ctx.window_ns) as u64;
+        if measured {
+            // Bin by the scheduled due time, not completion: a stall belongs
+            // to the window whose requests it delayed.
+            let w = ((due_ns - ctx.measure_start_ns) / ctx.window_ns) as u64;
             if window != Some(w) {
                 flush_window(shared, window, &mut current);
                 window = Some(w);
@@ -581,7 +723,9 @@ mod tests {
 
     #[test]
     fn rejects_invalid_configs() {
-        let spec = Spec::parse(r#"{"type":"hash","keys":["k"]}"#).unwrap();
+        let spec =
+            Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"read_pct":90}"#)
+                .unwrap();
         let base = RunConfig {
             addr: "127.0.0.1:1".into(),
             mode: Mode::Closed,
