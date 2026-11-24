@@ -61,24 +61,25 @@ from pathlib import Path
 
 VERSION = "adr10-dataset/3"
 YAML_BLOCK = re.compile(r"```yaml[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
-VALKEY_VERSION = "9.1.2"
+# Reference version, shape sizes and huge-layout values are gate-spec
+# definitions: they are read from the YAML block at run time.
+VALKEY_VERSION = None
 MIB = 1024 * 1024
 
-# Shape and huge-entry definitions. Gate runs load these from the pre-registered
-# YAML `common.dataset_shapes` / `common.dataset_layouts.one_huge`; the values
-# below are the same v4 definitions so the generator functions stay usable by
-# the shared-vector emitter and by unit tests with no spec file.
 SHAPE_CFG = {
-    "tiny": {"hash_field_bytes": 8, "hash_value_bytes": 8, "set_member_bytes": 8},
-    "100b": {"hash_field_bytes": 8, "hash_value_bytes": 100, "set_member_bytes": 100},
+    "tiny": {"hash_field_bytes": None, "hash_value_bytes": None,
+             "set_member_bytes": None},
+    "100b": {"hash_field_bytes": None, "hash_value_bytes": None,
+             "set_member_bytes": None},
 }
 HUGE_CFG = {
-    "payload_bytes": 524288 * 32,
-    "keys": 4,
-    "entries_per_key": 1024,
-    "member_prefix_bytes": 1,
+    "payload_bytes": None,
+    "keys": None,
+    "entries_per_key": None,
+    "member_prefix_bytes": None,
 }
-INCOMPRESS_FACTOR = 0.99
+INCOMPRESS_FACTOR = None
+MIXED_LARGE_FRACTION = None
 
 # Layout key counts (YAML common.dataset_layouts).
 LAYOUT_KEYS = {"one": 1, "10k100k": 10000, "16k65k": 16000}
@@ -173,15 +174,15 @@ def set_member(seed, shape, index):
     return assert_length(member, expected, "set_member/100b")
 
 
-def huge_payload(seed, key_index, nbytes=None):
-    """`huge_payload(k)` = concat(Hb('huge'+k, j) for j = 0..524287).
+def huge_payload(seed, key_index, nbytes):
+    """`huge_payload(k)` = concat(Hb('huge'+k, j) for j = 0..n-1).
 
-    Exactly `common.dataset_layouts.one_huge.huge_payload` (524,288 x 32 B =
-    16,777,216 B), raw bytes, never hex. `nbytes` exists only for the shared
-    prefix vectors; production callers use the configured size unchanged.
+    `nbytes` is the configured `common.dataset_layouts.one_huge.huge_payload`
+    size; the shared prefix vectors pass a short length explicitly. Raw bytes,
+    never hex.
     """
-    if nbytes is None:
-        nbytes = HUGE_CFG["payload_bytes"]
+    if nbytes is None or nbytes <= 0:
+        raise RuntimeError("huge_payload needs a positive configured size")
     out = bytearray()
     j = 0
     while len(out) < nbytes:
@@ -190,7 +191,6 @@ def huge_payload(seed, key_index, nbytes=None):
         j += 1
     if nbytes == HUGE_CFG["payload_bytes"]:
         assert_length(out, nbytes, f"huge_payload/{key_index}")
-        return bytes(out)
     return bytes(out[:nbytes])
 
 
@@ -230,7 +230,7 @@ def huge_payload_vectors(seed, huge_keys):
     """`huge_vectors_in_manifest`: digest plus first 32 B, per huge key."""
     vectors = []
     for key_index, key in enumerate(huge_keys):
-        payload = huge_payload(seed, key_index)
+        payload = huge_payload(seed, key_index, HUGE_CFG["payload_bytes"])
         vectors.append({
             "key_index": key_index,
             "key": key.decode() if isinstance(key, bytes) else key,
@@ -571,7 +571,7 @@ def plan_one_huge(args, n):
         write_entries(writer, kind, base_key, 0, n, args.seed, "tiny")
         for key_index, key in enumerate(huge_keys):
             write_entries(writer, kind, key, 0, huge_entries, args.seed, "tiny")
-            payload = huge_payload(args.seed, key_index)
+            payload = huge_payload(args.seed, key_index, huge_bytes)
             if kind == "hash":
                 writer.add(enc(b"HSET", key, b"huge", payload))
             else:
@@ -989,8 +989,18 @@ def search_one(args, make_plan, initial_n, target, band_bytes, label):
             history[-1]["bracketed"] = True
             return history[-1], history, True
     below, above = bracketed(history, target)
-    bracketed_ok = bool(below and above)
-    history[-1]["bracketed"] = bracketed_ok
+    nearest = nearest_adjacent(below, above, target)
+    if nearest is None:
+        # No measured adjacent N/N+1 pair straddling the band: not converged.
+        history[-1]["bracketed"] = False
+        return history[-1], history, False
+    # Accept an off-band result only as the nearest of the measured adjacent
+    # pair (tie -> lower); return that measured record, not the last probe.
+    for entry in history:
+        if entry["n"] == nearest:
+            entry["bracketed"] = True
+            return entry, history, False
+    history[-1]["bracketed"] = False
     return history[-1], history, False
 
 
@@ -1200,27 +1210,254 @@ def emit_test_vectors(path):
     print(json.dumps({"cases": len(cases), "path": str(path)}))
 
 
-def _yaml_number(yaml, key):
-    match = re.search(
-        rf"^\s*{re.escape(key)}:\s*(-?[0-9]+(?:\.[0-9]+)?)\b",
-        yaml, re.MULTILINE)
-    return float(match.group(1)) if match else None
+def _split_flow(text, sep=","):
+    parts = []
+    buf = []
+    depth = 0
+    quote = None
+    for char in text:
+        if quote is not None:
+            buf.append(char)
+            if char == quote:
+                quote = None
+            continue
+        if char in "'\"":
+            quote = char
+            buf.append(char)
+        elif char in "[{":
+            depth += 1
+            buf.append(char)
+        elif char in "]}":
+            depth -= 1
+            buf.append(char)
+        elif char == sep and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(char)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
 
-def _shape_sizes(yaml, shape):
-    """Read the numeric sizes from a `tiny: {...}` / `100b: {...}` line."""
-    match = re.search(rf"^\s*{re.escape(shape)}:\s*\{{(.*)\}}\s*$",
-                      yaml, re.MULTILINE)
-    if not match:
+def _partition_colon(text):
+    depth = 0
+    quote = None
+    for index, char in enumerate(text):
+        if quote is not None:
+            if char == quote:
+                quote = None
+            continue
+        if char in "'\"":
+            quote = char
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+        elif char == ":" and depth == 0:
+            return text[:index].strip(), text[index + 1:]
+    return None, text
+
+
+def _yaml_scalar(text):
+    text = text.strip()
+    if not text or text in ("null", "~"):
         return None
-    body = match.group(1)
-    sizes = {}
+    if text.lower() in ("true", "false"):
+        return text.lower() == "true"
+    if len(text) >= 2 and text[0] in "'\"" and text[-1] == text[0]:
+        return text[1:-1]
+    if text.startswith("[") and text.endswith("]"):
+        return [_yaml_scalar(item) for item in _split_flow(text[1:-1])]
+    if text.startswith("{") and text.endswith("}"):
+        out = {}
+        for item in _split_flow(text[1:-1]):
+            key, value = _partition_colon(item)
+            if key is None:
+                raise ValueError(f"inline mapping item {item!r} has no ':'")
+            out[_yaml_scalar(key)] = _yaml_scalar(value)
+        return out
+    if re.fullmatch(r"[-+]?[0-9]+", text):
+        return int(text)
+    if re.fullmatch(r"[-+]?(?:[0-9]+\.[0-9]*|[0-9]*\.[0-9]+)"
+                    r"(?:[eE][-+]?[0-9]+)?", text):
+        return float(text)
+    return text
+
+
+def _strict_yaml(text):
+    """Minimal strict parser for the fenced block when PyYAML is absent."""
+    lines = []
+    for raw in text.splitlines():
+        content = []
+        quote = None
+        for char in raw:
+            if quote is not None:
+                content.append(char)
+                if char == quote:
+                    quote = None
+            elif char in "'\"":
+                quote = char
+                content.append(char)
+            elif char == "#":
+                break
+            else:
+                content.append(char)
+        stripped = "".join(content).rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        lines.append((indent, stripped.lstrip()))
+
+    def parse_block(index, indent):
+        if index >= len(lines):
+            return None, index
+        if lines[index][1].startswith("- "):
+            seq = []
+            while index < len(lines) and lines[index][0] == indent \
+                    and lines[index][1].startswith("- "):
+                item = lines[index][1][2:].strip()
+                index += 1
+                if item:
+                    seq.append(_yaml_scalar(item))
+                elif index < len(lines) and lines[index][0] > indent:
+                    child, index = parse_block(index, lines[index][0])
+                    seq.append(child)
+                else:
+                    seq.append(None)
+            return seq, index
+        mapping = {}
+        while index < len(lines) and lines[index][0] == indent:
+            key, value = _partition_colon(lines[index][1])
+            if key is None:
+                raise ValueError(f"line {lines[index][1]!r} has no ':'")
+            index += 1
+            if value.strip():
+                mapping[_yaml_scalar(key)] = _yaml_scalar(value)
+            elif index < len(lines) and lines[index][0] > indent:
+                child, index = parse_block(index, lines[index][0])
+                mapping[_yaml_scalar(key)] = child
+            else:
+                mapping[_yaml_scalar(key)] = None
+        return mapping, index
+
+    doc, index = parse_block(0, lines[0][0] if lines else 0)
+    if index != len(lines):
+        raise ValueError(f"unsupported YAML near {lines[index][1]!r}")
+    return doc
+
+
+def gate_document(path):
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    blocks = YAML_BLOCK.findall(text)
+    if not blocks:
+        sys.exit(f"{path}: no ```yaml block found")
+    block = "\n".join(blocks)
+    try:
+        import yaml
+    except ImportError:
+        try:
+            doc = _strict_yaml(block)
+        except ValueError as exc:
+            sys.exit(f"{path}: cannot parse YAML block: {exc}")
+    else:
+        try:
+            doc = yaml.safe_load(block)
+        except yaml.YAMLError as exc:
+            sys.exit(f"{path}: cannot parse YAML block: {exc}")
+    if not isinstance(doc, dict):
+        sys.exit(f"{path}: the YAML block must be a mapping")
+    return doc
+
+
+def _mapping(node, keys, path):
+    current = node
+    for key in keys:
+        if not isinstance(current, dict) or key not in current:
+            sys.exit(f"{path}: required YAML key {'.'.join(keys)} is missing")
+        current = current[key]
+    if not isinstance(current, dict):
+        sys.exit(f"{path}: YAML key {'.'.join(keys)} must be a mapping")
+    return current
+
+
+def _number(node, key, path):
+    value = node.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        sys.exit(f"{path}: required numeric YAML key {key} is missing")
+    return value
+
+
+def _find_unique(node, key):
+    found = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            for name, item in value.items():
+                if name == key:
+                    found.append(item)
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(node)
+    return found[0] if len(found) == 1 else None
+
+
+def _shape_sizes(node, shape, path):
+    sizes = _mapping(node, (shape,), path)
+    out = {}
     for key in ("hash_field_bytes", "hash_value_bytes", "set_member_bytes"):
-        found = re.search(rf"{key}:\s*([0-9]+)", body)
-        if not found:
-            return None
-        sizes[key] = int(found.group(1))
-    return sizes
+        out[key] = int(_number(sizes, key, path))
+    return out
+
+
+def _huge_layout(one_huge, path):
+    payload = one_huge.get("huge_payload")
+    keys = one_huge.get("huge_keys")
+    if not isinstance(payload, str) or not isinstance(keys, str):
+        sys.exit(f"{path}: one_huge huge_payload/huge_keys are required in "
+                 "the YAML block")
+    text = " ".join(value for value in one_huge.values()
+                    if isinstance(value, str))
+    payload_match = re.search(
+        r"([0-9][0-9,]*)\s*x\s*([0-9][0-9,]*)\s*B", payload)
+    keys_match = re.search(r"huge:<0\.\.([0-9]+)>", keys)
+    entries_match = re.search(r"each holds\s+([0-9]+)\s+tiny entries", text)
+    member_match = re.search(r"16 MiB\s*\+\s*([0-9]+)\s*B", text)
+    if member_match is None:
+        member_match = re.search(r"\+\s*([0-9]+)\s*B", text)
+    factor = one_huge.get("incompressibility_check")
+    factor_match = (re.search(r"([0-9]+\.[0-9]+)\s*x", factor)
+                    if isinstance(factor, str) else None)
+    if not (payload_match and keys_match and entries_match and member_match
+            and factor_match):
+        sys.exit(f"{path}: one_huge huge_payload, huge_keys, entries, member "
+                 "prefix and incompressibility_check are required in the YAML "
+                 "block")
+    per_entry = int(payload_match.group(1).replace(",", "")) \
+        * int(payload_match.group(2).replace(",", ""))
+    return {
+        "payload_bytes": per_entry,
+        "keys": int(keys_match.group(1)) + 1,
+        "entries_per_key": int(entries_match.group(1)),
+        "member_prefix_bytes": int(member_match.group(1)),
+        "incompressibility_factor": float(factor_match.group(1)),
+    }
+
+
+def _mixed_layout(mixed, path):
+    large = mixed.get("large")
+    total = mixed.get("total_mib")
+    if not isinstance(large, str) or not isinstance(total, (int, float)):
+        sys.exit(f"{path}: common.dataset_layouts.mixed large/total_mib are "
+                 "required in the YAML block")
+    match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*MiB", large)
+    if not match or float(total) <= 0:
+        sys.exit(f"{path}: common.dataset_layouts.mixed large size is required")
+    return {"large_mib": float(match.group(1)), "total_mib": float(total)}
 
 
 def read_gate_config(path):
@@ -1230,67 +1467,45 @@ def read_gate_config(path):
     and `common.dataset_size_*` are authoritative; nothing here is a fallback
     threshold.
     """
-    text = Path(path).read_text()
-    blocks = YAML_BLOCK.findall(text)
-    if not blocks:
-        sys.exit(f"{path}: no ```yaml block found")
-    yaml = "\n".join(blocks)
-    tolerance = _yaml_number(yaml, "dataset_size_tolerance_pct")
-    cap = _yaml_number(yaml, "dataset_off_band_cap_pct")
-    read_pct = _yaml_number(yaml, "read_pct")
+    doc = gate_document(path)
+    common = _mapping(doc, ("common",), path)
+    tolerance = _number(common, "dataset_size_tolerance_pct", path)
+    cap = _number(common, "dataset_off_band_cap_pct", path)
+    read_pct = _find_unique(doc, "read_pct")
+    if read_pct is not None and not isinstance(read_pct, (int, float)):
+        sys.exit(f"{path}: read_pct must be numeric")
     if read_pct is None:
-        match = re.search(r"\bread_pct:\s*([0-9]+(?:\.[0-9]+)?)", yaml)
-        if match:
-            read_pct = float(match.group(1))
-    shapes = {name: _shape_sizes(yaml, name) for name in SHAPES}
-    missing = [name for name, value in (("tolerance", tolerance), ("cap", cap),
-                                        ("read_pct", read_pct))
-               if value is None]
-    missing += [name for name in SHAPES if shapes[name] is None]
-    if missing:
-        sys.exit(f"{path}: dataset_size_tolerance_pct, "
-                 "dataset_off_band_cap_pct, read_pct and dataset_shapes "
-                 "tiny/100b sizes are required in the YAML block; missing "
-                 + ", ".join(missing))
-    one_huge = re.search(r"^\s*one_huge:\s*\{(.*)\}\s*$", yaml, re.MULTILINE)
-    if not one_huge:
-        sys.exit(f"{path}: common.dataset_layouts.one_huge is required")
-    block = one_huge.group(1)
-    payload = re.search(r"huge_payload:\s*\"[^\"]*?([0-9]+)\s*x\s*([0-9]+)\s*B",
-                        block)
-    keys = re.search(r"huge:<0\.\.([0-9]+)>", block)
-    entries = re.search(r"each holds\s+([0-9]+)\s+tiny entries", block)
-    member = re.search(r"16 MiB\s*\+\s*([0-9]+)\s*B", block)
-    factor = re.search(r"incompressibility_check:\s*\"[^\"]*?([0-9]+\.[0-9]+)\s*x",
-                       block)
-    if not (payload and keys and factor):
-        sys.exit(f"{path}: one_huge huge_payload/huge_keys and "
-                 "incompressibility_check are required in the YAML block")
-    huge = {
-        "payload_bytes": int(payload.group(1)) * int(payload.group(2)),
-        "keys": int(keys.group(1)) + 1,
-        "entries_per_key": int(entries.group(1)) if entries else 1024,
-        "member_prefix_bytes": int(member.group(1)) if member else 1,
-    }
-    if huge["payload_bytes"] != 524288 * 32:
-        sys.exit(f"{path}: huge_payload must be 524,288 x 32 B exactly, got "
-                 f"{huge['payload_bytes']}")
+        sys.exit(f"{path}: required YAML key read_pct is missing or ambiguous")
+    shapes_node = _mapping(common, ("dataset_shapes",), path)
+    shapes = {name: _shape_sizes(shapes_node, name, path) for name in SHAPES}
+    layouts = _mapping(common, ("dataset_layouts",), path)
+    huge = _huge_layout(_mapping(layouts, ("one_huge",), path), path)
+    mixed = _mixed_layout(_mapping(layouts, ("mixed",), path), path)
+    reference = _mapping(common, ("reference",), path)
+    valkey_version = reference.get("valkey_version")
+    if not isinstance(valkey_version, str) or not valkey_version:
+        sys.exit(f"{path}: common.reference.valkey_version is required")
     return {
-        "tolerance": tolerance,
-        "off_band_cap": cap,
-        "read_pct": read_pct,
+        "tolerance": float(tolerance),
+        "off_band_cap": float(cap),
+        "read_pct": float(read_pct),
         "shapes": shapes,
         "huge": huge,
-        "incompressibility_factor": float(factor.group(1)),
+        "mixed": mixed,
+        "incompressibility_factor": huge.pop("incompressibility_factor"),
+        "valkey_version": valkey_version,
     }
 
 
 def configure_dataset(config):
+    global VALKEY_VERSION, INCOMPRESS_FACTOR, MIXED_LARGE_FRACTION
     for name in SHAPES:
         SHAPE_CFG[name] = dict(config["shapes"][name])
     HUGE_CFG.update(config["huge"])
-    global INCOMPRESS_FACTOR
     INCOMPRESS_FACTOR = config["incompressibility_factor"]
+    VALKEY_VERSION = config["valkey_version"]
+    mixed = config["mixed"]
+    MIXED_LARGE_FRACTION = mixed["large_mib"] / mixed["total_mib"]
 
 
 def read_gate_spec(path):
@@ -1302,6 +1517,43 @@ def read_gate_spec(path):
 def dataset_name(args):
     return (f"valkey-{VALKEY_VERSION}_{args.type}_S{args.size_mb}MiB_"
             f"{args.shape}_{args.layout}_seed{args.seed}")
+
+
+def one_manifest_for(args, cache_dir):
+    """The frozen R1 `one` manifest whose N the `one_huge` layout reuses."""
+    name = (f"valkey-{VALKEY_VERSION}_{args.type}_S{args.size_mb}MiB_"
+            f"{args.shape}_one_seed{args.seed}.json")
+    path = Path(cache_dir) / name
+    if not path.exists():
+        sys.exit(f"one_huge needs the frozen R1 `one` manifest {path}")
+    manifest = json.loads(path.read_text())
+    expected = {"type": args.type, "layout": "one", "shape": args.shape,
+                "size_mib": args.size_mb, "seed": args.seed,
+                "valkey_version": VALKEY_VERSION}
+    for key, value in expected.items():
+        if manifest.get(key) != value:
+            sys.exit(f"{path}: {key} is {manifest.get(key)!r}, expected "
+                     f"{value!r}")
+    if manifest.get("target_bytes") != args.size_mb * MIB:
+        sys.exit(f"{path}: target_bytes does not match S={args.size_mb} MiB")
+    n = manifest.get("entries_per_key_n")
+    if not isinstance(n, int) or n <= 0:
+        sys.exit(f"{path}: entries_per_key_n is missing")
+    return manifest, n
+
+
+def one_huge_deviations(delta, size_bytes, huge_bytes):
+    """Report the one_huge deviation both ways (Fable is ruling the band)."""
+    target = size_bytes + huge_bytes
+    return {
+        "target_bytes_S": size_bytes,
+        "target_bytes_S_plus_huge": target,
+        "delta_bytes": delta,
+        "deviation_pct_of_S": (100.0 * (delta - target) / size_bytes
+                               if size_bytes else 0.0),
+        "deviation_pct_of_S_plus_huge": (100.0 * (delta - target) / target
+                                         if target else 0.0),
+    }
 
 
 def sha256_file(path):
@@ -1331,9 +1583,11 @@ def huge_vectors_for(args, plan):
 
 def verify_huge_vectors(vectors, seed):
     """Recompute each manifest huge vector and its digest, byte for byte."""
+    expected = HUGE_CFG["payload_bytes"]
     for vector in vectors or []:
         key_index = vector["key_index"]
-        payload = huge_payload(seed, key_index)
+        payload = huge_payload(seed, key_index, expected)
+        assert_length(payload, expected, f"huge_vector/{key_index}/configured")
         assert_length(payload, vector["bytes"], f"huge_vector/{key_index}")
         digest = hashlib.sha256(payload).hexdigest()
         if digest != vector["digest_hex"]:
@@ -1353,11 +1607,13 @@ def loadgen_spec(args, plan, vectors):
         "seed": args.seed,
         "shape": args.shape,
         "read_pct": args.read_pct,
+        "hget_value_bytes": SHAPE_CFG[args.shape]["hash_value_bytes"],
         "test_vectors": vectors,
     }
     huge_vectors = huge_vectors_for(args, plan)
     if huge_vectors:
         spec["huge_vectors"] = huge_vectors
+        spec["huge_payload_bytes"] = HUGE_CFG["payload_bytes"]
     # Store large key lists as a rule, not an enumeration.
     if plan["layout"] in ("10k100k", "16k65k"):
         prefix = keys[0][:keys[0].rfind(":") + 1] if keys else ""
@@ -1399,8 +1655,17 @@ def manifest_loadgen_keys(manifest):
 
 
 def run_check_mode(args):
+    global VALKEY_VERSION
     manifest_path = Path(args.check_encoding_manifest).resolve()
     manifest = json.loads(manifest_path.read_text())
+    version = manifest.get("valkey_version")
+    if not isinstance(version, str) or not version:
+        sys.exit(f"{manifest_path}: valkey_version is required")
+    VALKEY_VERSION = version
+    shape_sizes = manifest.get("shape_sizes")
+    if not isinstance(shape_sizes, dict) or manifest.get("shape") not in SHAPES:
+        sys.exit(f"{manifest_path}: shape_sizes and shape are required")
+    SHAPE_CFG[manifest["shape"]] = dict(shape_sizes)
     rdb_file = manifest["rdb_file"]
     directory = manifest_path.parent
     rdb_path = directory / rdb_file
@@ -1538,6 +1803,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.emit_test_vectors:
+        if not args.gate_spec:
+            parser.error("--gate-spec is required with --emit-test-vectors "
+                         "(shape sizes live in the YAML block)")
+        configure_dataset(read_gate_config(args.gate_spec))
         emit_test_vectors(args.emit_test_vectors)
         return 0
     if args.check_encoding_manifest:
@@ -1553,8 +1822,10 @@ def main(argv=None):
         parser.error("--gate-spec is required (dataset thresholds are not in code)")
     validate_layout(args, parser)
 
-    tolerance, off_band_cap, read_pct = read_gate_spec(args.gate_spec)
     config = read_gate_config(args.gate_spec)
+    tolerance = config["tolerance"]
+    off_band_cap = config["off_band_cap"]
+    read_pct = config["read_pct"]
     configure_dataset(config)
     if args.huge_mb is not None and int(args.huge_mb * MIB) != HUGE_CFG["payload_bytes"]:
         parser.error(f"--huge-mb {args.huge_mb} does not match the YAML "
@@ -1582,6 +1853,17 @@ def main(argv=None):
             sys.exit(f"{rdb_path} exists without its manifest; choose a new "
                      "--cache-dir (no deletes)")
         manifest = json.loads(manifest_path.read_text())
+        if args.layout == "one_huge":
+            delta = manifest.get("post_load_used_memory_delta")
+            if isinstance(delta, int):
+                report = one_huge_deviations(
+                    delta, target_bytes,
+                    HUGE_CFG["keys"] * HUGE_CFG["payload_bytes"])
+                report.update({"mode": "one_huge_awaiting_ruling",
+                               "cached_manifest": str(manifest_path)})
+                print(json.dumps(report, indent=2))
+            sys.exit("one_huge: awaiting Fable ruling on the band; the "
+                     "generator does not accept a one_huge result yet")
         recorded = manifest.get("rdb_sha256")
         actual = sha256_file(rdb_path)
         failures = []
@@ -1658,7 +1940,6 @@ def main(argv=None):
     kind = args.type
     shape = args.shape
     c_est = PER_ENTRY_SEED[(kind, shape)]
-    base_rdb_bytes = None
 
     if args.layout == "one":
         initial_n = seed_entries(kind, shape, target_bytes, c_est)
@@ -1695,26 +1976,40 @@ def main(argv=None):
                   file=sys.stderr)
     elif args.layout == "one_huge":
         huge_bytes = HUGE_CFG["payload_bytes"]
-        total_target = target_bytes + HUGE_CFG["keys"] * huge_bytes
-        band = target_bytes * tolerance / 100.0
-        # M5: reuse the R1 `one` N, do not re-search it on the huge dataset.
-        initial_n = seed_entries(kind, "tiny", target_bytes, c_est)
-        one_final, one_history, one_ok = search_one(
-            args, lambda n: plan_one(args, n), initial_n, target_bytes,
-            band_bytes, "one_for_one_huge")
-        if not one_ok and not one_final.get("bracketed"):
-            sys.exit("one_huge: base `one` N did not converge; no bracket")
-        # The base `one` RDB is still on disk; the huge build overwrites it.
-        base_rdb_bytes = rdb_path.stat().st_size
-        plan = plan_one_huge(args, one_final["n"])
+        huge_total = HUGE_CFG["keys"] * huge_bytes
+        # LOW: reuse the frozen R1 `one` N from its manifest, never re-search.
+        _one_manifest, one_n = one_manifest_for(args, args.cache_dir)
+        plan = plan_one_huge(args, one_n)
         result = execute_round(args, args.cache_dir, args.port, args.rdb_name,
                                plan)
-        history = one_history + [record(plan, result)]
-        ok = in_band(result["delta"], total_target, band)
-        target_bytes = total_target
-        band_bytes = band
+        history = [record(plan, result)]
+        if result["dbsize"] != plan["expected_keys"]:
+            sys.exit(f"one_huge dataset has {result['dbsize']} keys, expected "
+                     f"{plan['expected_keys']}")
+        if not result["encoding"]["ok"]:
+            sys.exit(f"one_huge encoding assert failed: "
+                     f"{result['encoding']['mismatches']}")
+        # M5: report both deviations; Fable is ruling the band, so the
+        # generator does not accept a one_huge result yet.
+        report = one_huge_deviations(result["delta"], target_bytes, huge_total)
+        report.update({
+            "mode": "one_huge_awaiting_ruling",
+            "N": one_n,
+            "one_manifest": str(Path(args.cache_dir)
+                                / f"valkey-{VALKEY_VERSION}_{args.type}_"
+                                  f"S{args.size_mb}MiB_{args.shape}_one_"
+                                  f"seed{args.seed}.json"),
+            "huge_bytes": huge_bytes,
+            "huge_keys": HUGE_CFG["keys"],
+            "band_pct_of_S": tolerance,
+            "in_band_if_band_is_S_plus_huge_pm_pct_of_S":
+                abs(report["deviation_pct_of_S"]) <= tolerance,
+        })
+        print(json.dumps(report, indent=2))
+        sys.exit("one_huge: awaiting Fable ruling on the band; the generator "
+                 "does not accept a one_huge result yet (report above)")
     else:  # mixed
-        large_target = int(target_bytes * 0.75)
+        large_target = int(target_bytes * (MIXED_LARGE_FRACTION or 0.0))
         large_band = large_target * tolerance / 100.0
         initial_n = seed_entries("hash", "tiny", large_target,
                                  PER_ENTRY_SEED[("hash", "tiny")])
@@ -1734,7 +2029,7 @@ def main(argv=None):
     size_flag = "ok" if in_band(delta, target_bytes, band_bytes) else "off_band"
     large_dev = None
     if args.layout == "mixed":
-        large_target = int((args.size_mb * MIB) * 0.75)
+        large_target = int((args.size_mb * MIB) * (MIXED_LARGE_FRACTION or 0.0))
         large_got = result.get("large_memory")
         if large_got is not None:
             large_dev = deviation(large_got, large_target)
@@ -1756,16 +2051,8 @@ def main(argv=None):
     if not result["encoding"]["ok"]:
         sys.exit(f"encoding assert failed: {result['encoding']['mismatches']}")
 
+    # one_huge never reaches here: it exits awaiting Fable's band ruling.
     incompressibility = None
-    if args.layout == "one_huge":
-        incompressibility = incompressibility_check(
-            base_rdb_bytes, rdb_path.stat().st_size, HUGE_CFG["keys"],
-            HUGE_CFG["payload_bytes"], INCOMPRESS_FACTOR)
-        if not incompressibility["ok"]:
-            sys.exit("one_huge incompressibility check failed: "
-                     f"RDB {incompressibility['rdb_bytes']} B < required "
-                     f"{incompressibility['required_bytes']:.0f} B (a hex "
-                     "payload compresses under LZF)")
 
     vectors = make_test_vectors(args)
     huge_vectors = huge_vectors_for(args, plan)
@@ -1776,6 +2063,7 @@ def main(argv=None):
         "type": kind,
         "layout": args.layout,
         "shape": shape,
+        "shape_sizes": dict(SHAPE_CFG[shape]),
         "size_mib": args.size_mb,
         "seed": args.seed,
         "valkey_version": VALKEY_VERSION,

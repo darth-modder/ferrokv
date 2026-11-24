@@ -9,17 +9,21 @@ Three modes share the same process/proc readers:
     for every live child found through `/proc/<pid>/task/*/children`. Each row
     carries one CLOCK_MONOTONIC timestamp taken before the first read, the
     read span, a `skewed` flag, `pair_bytes` and the running peak of the sum
-    (gate-spec §2.2a, `common.memory_sampler`).
+    (gate-spec §2.2a, `common.memory_sampler`). The summary reports the
+    measured tick-span p50/p99/max.
   * **--void-bracket**: two cumulative snapshots
     (`/proc/stat` plus `/proc/<pid>/stat`) over a bracket of at least the YAML
     minimum, the allowlisted process trees, and the exact
-    `common.void.criteria.host_load_sample.other_pct_of_core` share.
+    `common.void.criteria.host_load_sample.other_pct_of_core` share. A bracket
+    whose root is missing or a zombie at the end snapshot is refused (a
+    distinct error, never a void): the rig must snapshot before it reaps a
+    root. The rig may end the bracket early with `--stop-file` or `SIGUSR1`.
   * **--idle-calibration**: the `void.idle_calibration` mode (runs, duration,
     median, records and host-fit check).
 
 All thresholds and cadences are read from the pre-registered gate-spec YAML
 block; a missing required key is an error. Standard library only; run with
-`python3 -I`.
+`python3 -I` (PyYAML is used when present, with a strict fallback parser).
 """
 import argparse
 import csv
@@ -40,6 +44,7 @@ INFO_NAME = re.compile(
 )
 PREFIXES = ("snapshot_", "eventloop_", "db_")
 KTHREAD_FLAG = 0x00200000
+ZOMBIE_STATES = ("Z", "X", "x")
 
 COMMON_REQUIRED = [
     "latest_fork_usec",
@@ -47,6 +52,8 @@ COMMON_REQUIRED = [
     "rdb_last_bgsave_status",
     "used_memory",
     "current_cow_size",
+]
+L_CELL_REQUIRED = [
     "cmdstat_keys",
 ]
 FERROVK_REQUIRED = [
@@ -88,50 +95,222 @@ def yaml_text(path):
     return "\n".join(blocks)
 
 
-def spec_info_fields(path):
-    text = yaml_text(path)
-    names = set(INFO_NAME.findall(text))
-    if not names:
-        sys.exit(f"no snapshot_*/eventloop_*/db_* names found in the YAML block of {path}")
-    return sorted(names)
+def _split_flow(text, sep=","):
+    parts = []
+    buf = []
+    depth = 0
+    quote = None
+    for char in text:
+        if quote is not None:
+            buf.append(char)
+            if char == quote:
+                quote = None
+            continue
+        if char in "'\"":
+            quote = char
+            buf.append(char)
+        elif char in "[{":
+            depth += 1
+            buf.append(char)
+        elif char in "]}":
+            depth -= 1
+            buf.append(char)
+        elif char == sep and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(char)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
 
-def spec_number(text, key, path, required=True):
-    match = re.search(
-        rf"^\s*{re.escape(key)}:\s*(-?[0-9]+(?:\.[0-9]+)?)\b",
-        text, re.MULTILINE)
-    if not match:
-        if required:
-            sys.exit(f"{path}: required YAML key {key} is missing")
+def _partition_colon(text):
+    depth = 0
+    quote = None
+    for index, char in enumerate(text):
+        if quote is not None:
+            if char == quote:
+                quote = None
+            continue
+        if char in "'\"":
+            quote = char
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+        elif char == ":" and depth == 0:
+            return text[:index].strip(), text[index + 1:]
+    return None, text
+
+
+def _yaml_scalar(text):
+    text = text.strip()
+    if not text or text in ("null", "~"):
         return None
-    value = float(match.group(1))
-    return int(value) if value.is_integer() else value
+    if text.lower() in ("true", "false"):
+        return text.lower() == "true"
+    if len(text) >= 2 and text[0] in "'\"" and text[-1] == text[0]:
+        return text[1:-1]
+    if text.startswith("[") and text.endswith("]"):
+        return [_yaml_scalar(item) for item in _split_flow(text[1:-1])]
+    if text.startswith("{") and text.endswith("}"):
+        out = {}
+        for item in _split_flow(text[1:-1]):
+            key, value = _partition_colon(item)
+            if key is None:
+                raise ValueError(f"inline mapping item {item!r} has no ':'")
+            out[_yaml_scalar(key)] = _yaml_scalar(value)
+        return out
+    if re.fullmatch(r"[-+]?[0-9]+", text):
+        return int(text)
+    if re.fullmatch(r"[-+]?(?:[0-9]+\.[0-9]*|[0-9]*\.[0-9]+)"
+                    r"(?:[eE][-+]?[0-9]+)?", text):
+        return float(text)
+    return text
 
 
-def spec_choice(text, key, choices, path):
-    match = re.search(
-        rf"^\s*{re.escape(key)}:\s*([A-Za-z0-9_-]+)\b", text, re.MULTILINE)
-    if not match:
-        sys.exit(f"{path}: required YAML key {key}: "
-                 f"{'|'.join(choices)} is missing")
-    value = match.group(1).lower()
+def _strict_yaml(text):
+    """Minimal strict parser for the fenced block when PyYAML is absent."""
+    lines = []
+    for raw in text.splitlines():
+        content = []
+        quote = None
+        for char in raw:
+            if quote is not None:
+                content.append(char)
+                if char == quote:
+                    quote = None
+            elif char in "'\"":
+                quote = char
+                content.append(char)
+            elif char == "#":
+                break
+            else:
+                content.append(char)
+        stripped = "".join(content).rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        lines.append((indent, stripped.lstrip()))
+
+    def parse_block(index, indent):
+        if index >= len(lines):
+            return None, index
+        if lines[index][1].startswith("- "):
+            seq = []
+            while index < len(lines) and lines[index][0] == indent \
+                    and lines[index][1].startswith("- "):
+                item = lines[index][1][2:].strip()
+                index += 1
+                if item:
+                    seq.append(_yaml_scalar(item))
+                elif index < len(lines) and lines[index][0] > indent:
+                    child, index = parse_block(index, lines[index][0])
+                    seq.append(child)
+                else:
+                    seq.append(None)
+            return seq, index
+        mapping = {}
+        while index < len(lines) and lines[index][0] == indent:
+            key, value = _partition_colon(lines[index][1])
+            if key is None:
+                raise ValueError(f"line {lines[index][1]!r} has no ':'")
+            index += 1
+            if value.strip():
+                mapping[_yaml_scalar(key)] = _yaml_scalar(value)
+            elif index < len(lines) and lines[index][0] > indent:
+                child, index = parse_block(index, lines[index][0])
+                mapping[_yaml_scalar(key)] = child
+            else:
+                mapping[_yaml_scalar(key)] = None
+        return mapping, index
+
+    doc, index = parse_block(0, lines[0][0] if lines else 0)
+    if index != len(lines):
+        raise ValueError(f"unsupported YAML near {lines[index][1]!r}")
+    return doc
+
+
+def gate_document(path):
+    text = yaml_text(path)
+    try:
+        import yaml
+    except ImportError:
+        try:
+            doc = _strict_yaml(text)
+        except ValueError as exc:
+            sys.exit(f"{path}: cannot parse YAML block: {exc}")
+    else:
+        try:
+            doc = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            sys.exit(f"{path}: cannot parse YAML block: {exc}")
+    if not isinstance(doc, dict):
+        sys.exit(f"{path}: the YAML block must be a mapping")
+    return doc
+
+
+def _mapping(node, keys, path):
+    current = node
+    for key in keys:
+        if not isinstance(current, dict) or key not in current:
+            sys.exit(f"{path}: required YAML key {'.'.join(keys)} is missing")
+        current = current[key]
+    if not isinstance(current, dict):
+        sys.exit(f"{path}: YAML key {'.'.join(keys)} must be a mapping")
+    return current
+
+
+def _number(node, key, path):
+    value = node.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        sys.exit(f"{path}: required numeric YAML key {key} is missing")
+    return value
+
+
+def _choice(node, key, choices, path):
+    value = node.get(key)
+    if not isinstance(value, str):
+        sys.exit(f"{path}: required YAML key {key}: {'|'.join(choices)} "
+                 "is missing")
+    value = value.lower()
     if value not in choices:
         sys.exit(f"{path}: {key} must be one of {choices}, got {value!r}")
     return value
 
 
-def spec_list(text, key, path):
-    match = re.search(rf"^\s*{re.escape(key)}:\s*\[([^\]]*)\]",
-                      text, re.MULTILINE)
-    if not match:
+def _list(node, key, path):
+    value = node.get(key)
+    if not isinstance(value, list):
         sys.exit(f"{path}: required YAML key {key} list is missing")
-    return [item.strip().strip("'\"") for item in match.group(1).split(",")
-            if item.strip()]
+    return value
 
 
-def spec_bracket_min_s(text, path):
-    match = re.search(r"bracket:\s*\"[^\"]*?shorter than\s+([0-9]+)\s*s",
-                      text, re.MULTILINE)
+def _walk_strings(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, list):
+        for item in node:
+            yield from _walk_strings(item)
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from _walk_strings(value)
+
+
+def spec_info_fields(path):
+    doc = gate_document(path)
+    names = set()
+    for text in _walk_strings(doc):
+        names.update(INFO_NAME.findall(text))
+    if not names:
+        sys.exit(f"no snapshot_*/eventloop_*/db_* names found in the YAML block of {path}")
+    return sorted(names)
+
+
+def _bracket_min_s(bracket, path):
+    match = re.search(r"shorter than\s+([0-9]+(?:\.[0-9]+)?)\s*s", bracket)
     if not match:
         sys.exit(f"{path}: void.criteria.host_load_sample.bracket is missing "
                  "its minimum bracket")
@@ -139,32 +318,37 @@ def spec_bracket_min_s(text, path):
 
 
 def memory_config(path):
-    yaml = yaml_text(path)
+    node = _mapping(gate_document(path), ("common", "memory_sampler"), path)
     return {
-        "interval_ms": spec_number(yaml, "interval_ms", path),
-        "skew_max_ms": spec_number(yaml, "skew_max_ms", path),
-        "skew_fail_pct": spec_number(yaml, "skew_fail_pct", path),
+        "interval_ms": _number(node, "interval_ms", path),
+        "skew_max_ms": _number(node, "skew_max_ms", path),
+        "skew_fail_pct": _number(node, "skew_fail_pct", path),
     }
 
 
 def void_config(path):
-    yaml = yaml_text(path)
+    node = _mapping(gate_document(path),
+                    ("common", "void", "criteria", "host_load_sample"), path)
+    bracket = node.get("bracket")
+    if not isinstance(bracket, str):
+        sys.exit(f"{path}: void.criteria.host_load_sample.bracket is missing")
     return {
-        "threshold_pct": spec_number(
-            yaml, "other_process_cpu_max_pct_of_core", path),
-        "min_bracket_s": spec_bracket_min_s(yaml, path),
+        "threshold_pct": _number(
+            node, "other_process_cpu_max_pct_of_core", path),
+        "min_bracket_s": _bracket_min_s(bracket, path),
     }
 
 
 def idle_config(path):
-    yaml = yaml_text(path)
+    node = _mapping(gate_document(path),
+                    ("common", "void", "idle_calibration"), path)
     return {
-        "runs": spec_number(yaml, "runs", path),
-        "duration_s": spec_number(yaml, "duration_s", path),
-        "statistic": spec_choice(yaml, "statistic", ("median",), path),
-        "records": spec_list(yaml, "records", path),
-        "host_fit_max": spec_number(
-            yaml, "host_fit_max_other_pct_of_core", path),
+        "runs": _number(node, "runs", path),
+        "duration_s": _number(node, "duration_s", path),
+        "statistic": _choice(node, "statistic", ("median",), path),
+        "records": _list(node, "records", path),
+        "host_fit_max": _number(
+            node, "host_fit_max_other_pct_of_core", path),
     }
 
 
@@ -258,9 +442,21 @@ def proc_rss(pid):
 
 
 def proc_smaps(pid):
-    """(Private_Dirty, Private_Clean) in bytes; smaps_rollup is children only."""
-    dirty = read_int(f"/proc/{pid}/smaps_rollup", "Private_Dirty", 1024)
-    clean = read_int(f"/proc/{pid}/smaps_rollup", "Private_Clean", 1024)
+    """(Private_Dirty, Private_Clean) in bytes from one smaps_rollup read."""
+    dirty = None
+    clean = None
+    try:
+        with open(f"/proc/{pid}/smaps_rollup", encoding="ascii",
+                  errors="replace") as fh:
+            for line in fh:
+                if line.startswith("Private_Dirty:"):
+                    dirty = int(line.split()[1]) * 1024
+                elif line.startswith("Private_Clean:"):
+                    clean = int(line.split()[1]) * 1024
+                if dirty is not None and clean is not None:
+                    break
+    except (OSError, ValueError):
+        pass
     return dirty, clean
 
 
@@ -481,6 +677,28 @@ def preflight_roots(start, roots, rig_pid):
     return errors
 
 
+def postflight_roots(end, roots):
+    """Snapshot-before-reap: a root gone or a zombie at the end is refused.
+
+    The rig must take the end snapshot before it reaps a root. If a root has
+    already been reaped its CPU has moved into the rig's `cutime`, where this
+    share would count it as foreign; a distinct error is returned instead of a
+    bogus void (never a void).
+    """
+    errors = []
+    for root in roots:
+        stat = end.get("procs", {}).get(root)
+        if stat is None:
+            errors.append(
+                f"root {root} is missing at the bracket end (snapshot before "
+                "reaping the root)")
+        elif stat.get("state") in ZOMBIE_STATES:
+            errors.append(
+                f"root {root} is a zombie at the bracket end (snapshot before "
+                "reaping the root)")
+    return errors
+
+
 def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
                min_bracket_s=None):
     """`other_pct_of_core` from two cumulative snapshots, exactly as v4."""
@@ -490,11 +708,14 @@ def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
     except (ValueError, OSError):
         hz = 100
     errors = preflight_roots(start, roots, rig_pid)
+    errors += postflight_roots(end, roots)
     allowed = allowlisted_pids([start, end], roots)
     pids = set(start["procs"]) | set(end["procs"]) | allowed
     total = 0
     excluded = 0
     kthread = 0
+    negative = []
+    negative_sum = 0
     for pid in pids:
         s = start["procs"].get(pid)
         e = end["procs"].get(pid)
@@ -505,6 +726,9 @@ def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
         total += delta
         if pid in allowed:
             excluded += delta
+        elif delta < 0:
+            negative.append({"pid": pid, "delta_jiffies": delta})
+            negative_sum += -delta
     system_delta = {}
     for key in ("irq", "softirq", "iowait", "steal"):
         system_delta[key] = _delta(start.get("system"), end.get("system"), key)
@@ -533,8 +757,14 @@ def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
         "irq_jiffies": system_delta["irq"],
         "softirq_jiffies": system_delta["softirq"],
         "iowait_jiffies": system_delta["iowait"],
+        "negative_foreign_deltas": sorted(negative,
+                                          key=lambda item: item["pid"]),
+        "negative_foreign_delta_present": bool(negative),
+        "negative_foreign_delta": negative_sum,
+        "negative_foreign_delta_pct_of_core": pct(negative_sum),
         "threshold_pct": threshold_pct,
         "errors": errors,
+        "refused": bool(errors),
         "void": (threshold_pct is not None and not errors
                  and pct(other) > threshold_pct),
     }
@@ -606,7 +836,8 @@ def run_idle_calibration(args):
     if args.duration_s is not None:
         config["duration_s"] = args.duration_s
     config["threshold_pct"] = void_config(args.spec)["threshold_pct"]
-    roots = args.root or [os.getpid()]
+    # The sampler itself is part of the allowlist (gate-spec void allowlist).
+    roots = list(dict.fromkeys((args.root or []) + [os.getpid()]))
     rig_pid = args.rig_pid if args.rig_pid is not None else os.getppid()
     report = idle_calibration(config, roots, rig_pid)
     print(json.dumps(report, indent=2))
@@ -617,10 +848,15 @@ def run_void_bracket(args):
     config = void_config(args.spec)
     if not args.root:
         sys.exit("--void-bracket needs at least one --root PID")
-    roots = args.root
+    # The sampler itself is allowlisted, so its own CPU never reaches the
+    # foreign share (the rig may also pass its PID).
+    roots = list(dict.fromkeys(list(args.root) + [os.getpid()]))
     rig_pid = args.rig_pid if args.rig_pid is not None else os.getppid()
     bracket_s = args.bracket_seconds if args.bracket_seconds is not None \
         else config["min_bracket_s"]
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGUSR1, _stop)
     record_start = snapshot_cpu(collect_children=True)
     errors = preflight_roots(record_start, roots, rig_pid)
     if errors:
@@ -630,6 +866,8 @@ def run_void_bracket(args):
     series = []
     deadline = time.monotonic() + bracket_s
     while time.monotonic() < deadline:
+        if _STOP or (args.stop_file and os.path.exists(args.stop_file)):
+            break
         time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
         if args.series_out:
             snap = snapshot_cpu()
@@ -640,6 +878,8 @@ def run_void_bracket(args):
                     "utime": stat["utime"], "stime": stat["stime"],
                     "cutime": stat["cutime"], "cstime": stat["cstime"],
                 })
+    # Snapshot before the rig reaps: the rig creates the stop file or sends
+    # SIGUSR1, waits for this process to exit, and only then reaps the roots.
     end = snapshot_after_min(
         record_start, config["min_bracket_s"],
         snapshot_fn=lambda: snapshot_cpu(collect_children=True))
@@ -658,6 +898,27 @@ def run_void_bracket(args):
     return 0 if result["ok"] else 1
 
 
+def required_fields(engine, l_cell):
+    """INFO counters required for this run; `cmdstat_keys` is L-cell only."""
+    required = list(COMMON_REQUIRED)
+    if engine == "ferrovk":
+        required += FERROVK_REQUIRED
+    if l_cell:
+        required += L_CELL_REQUIRED
+    return required
+
+
+def tick_span_stats(spans):
+    ordered = sorted(spans)
+    if not ordered:
+        return {"p50": 0.0, "p99": 0.0, "max": 0.0}
+    def nearest_rank(pct):
+        rank = max(1, (int(pct * len(ordered)) + 99) // 100)
+        return ordered[min(rank, len(ordered)) - 1]
+    return {"p50": nearest_rank(50), "p99": nearest_rank(99),
+            "max": ordered[-1]}
+
+
 def run_sampler(args):
     if args.pid is None:
         sys.exit("--pid is required for a sampling run")
@@ -667,9 +928,12 @@ def run_sampler(args):
     if interval_ms <= 0:
         sys.exit("--interval-ms must be > 0")
     spec_fields = spec_info_fields(args.spec)
-    required = list(COMMON_REQUIRED)
-    if args.engine == "ferrovk":
-        required += FERROVK_REQUIRED
+    required = required_fields(args.engine, args.l_cell)
+    window_start_ms = args.window_start_ms
+    window_end_ms = args.window_end_ms
+    if window_start_ms is not None and window_end_ms is not None \
+            and window_end_ms < window_start_ms:
+        sys.exit("--window-end-ms must be >= --window-start-ms")
 
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
@@ -695,6 +959,17 @@ def run_sampler(args):
     skewed_ticks = 0
     peak = 0
     samples_with_error = 0
+    spans = []
+    window_rows = 0
+    window_skewed = 0
+    window_peak = 0
+
+    def in_window(elapsed_ms):
+        if window_start_ms is not None and elapsed_ms < window_start_ms:
+            return False
+        if window_end_ms is not None and elapsed_ms >= window_end_ms:
+            return False
+        return True
 
     with open(args.out, "w", newline="") as fh:
         writer = csv.writer(fh)
@@ -727,6 +1002,7 @@ def run_sampler(args):
             if args.stop_file and os.path.exists(args.stop_file):
                 break
 
+            tick_ns = time.monotonic_ns()
             error = ""
             values = {}
             try:
@@ -739,15 +1015,22 @@ def run_sampler(args):
                 except OSError:
                     pass
 
-            tick_ns = time.monotonic_ns()
             memory = pair_sample(args.pid)
+            available = mem_available_bytes()
             span_ms = (time.monotonic_ns() - tick_ns) / 1_000_000
+            spans.append(span_ms)
             skewed = span_ms > skew_max_ms
             if skewed:
                 skewed_ticks += 1
             if memory["pair_bytes"] is not None:
                 peak = max(peak, memory["pair_bytes"])
-            available = mem_available_bytes()
+            elapsed_ms = elapsed / 1_000_000
+            if in_window(elapsed_ms):
+                window_rows += 1
+                if skewed:
+                    window_skewed += 1
+                if memory["pair_bytes"] is not None:
+                    window_peak = max(window_peak, memory["pair_bytes"])
 
             row = [
                 datetime.now(timezone.utc).isoformat(timespec="microseconds"),
@@ -777,19 +1060,34 @@ def run_sampler(args):
                 samples_with_error += 1
 
     client.close()
-    skewed_pct = 100.0 * skewed_ticks / rows if rows else 0.0
+    counted_rows = window_rows if (window_start_ms is not None
+                                   or window_end_ms is not None) else rows
+    counted_skewed = (window_skewed if (window_start_ms is not None
+                                        or window_end_ms is not None)
+                      else skewed_ticks)
+    counted_peak = (window_peak if (window_start_ms is not None
+                                    or window_end_ms is not None) else peak)
+    skewed_pct = 100.0 * counted_skewed / counted_rows if counted_rows else 0.0
+    span_stats = tick_span_stats(spans)
     print(json.dumps({
         "mode": "sample",
         "samples": rows,
+        "samples_in_window": counted_rows,
         "samples_with_error": samples_with_error,
         "info_fields": len(fields),
         "interval_ms": interval_ms,
         "skew_max_ms": skew_max_ms,
         "skew_fail_pct": skew_fail_pct,
-        "skewed_ticks": skewed_ticks,
+        "window_start_ms": window_start_ms,
+        "window_end_ms": window_end_ms,
+        "skewed_ticks": counted_skewed,
         "skewed_pct": skewed_pct,
         "rep_invalid": skewed_pct > skew_fail_pct,
-        "pair_peak_bytes": peak,
+        "pair_peak_bytes": counted_peak,
+        "pair_peak_all_bytes": peak,
+        "tick_span_ms_p50": span_stats["p50"],
+        "tick_span_ms_p99": span_stats["p99"],
+        "tick_span_ms_max": span_stats["max"],
         "out": args.out,
     }))
     return 0
@@ -802,12 +1100,19 @@ def main(argv=None):
     parser.add_argument("--pid", type=int, help="engine PID (sample mode)")
     parser.add_argument("--engine", choices=["ferrovk", "valkey"],
                         default="ferrovk")
+    parser.add_argument("--l-cell", action="store_true",
+                        help="require cmdstat_keys (L cells only)")
     parser.add_argument("--spec", default=os.environ.get("ADR10_GATE_SPEC"))
     parser.add_argument("--out", help="CSV output (sample mode)")
     parser.add_argument("--interval-ms", type=float,
                         help="override common.memory_sampler.interval_ms")
     parser.add_argument("--duration", type=float, default=0.0)
-    parser.add_argument("--stop-file")
+    parser.add_argument("--stop-file",
+                        help="stop when this file appears (sampling or bracket)")
+    parser.add_argument("--window-start-ms", type=float,
+                        help="measurement window start, elapsed ms")
+    parser.add_argument("--window-end-ms", type=float,
+                        help="measurement window end, elapsed ms")
     parser.add_argument("--void-bracket", action="store_true",
                         help="compute host_load_sample over a bracket and exit")
     parser.add_argument("--bracket-seconds", type=float,

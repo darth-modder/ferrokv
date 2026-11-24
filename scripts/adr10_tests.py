@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """Pytest-free tests for the ADR-0010 4e-1 Python tools.
 
-Run: python3 -I scripts/adr10_tests.py
-These cover the 4e-1 Opus round-1/round-2 probes plus the gate-spec v4
-addendum: shape length asserts, the one_huge incompressibility check, pair
-memory (parent VmRSS + live-child Private_Dirty), the cumulative void CPU
-arithmetic, and the idle-calibration mode.
+Run with the host paths supplied by the environment:
+
+    ADR10_TEST_SCRATCH=/path/to/scratch \
+    VALKEY_SERVER=/path/to/valkey-server \
+    python3 -I scripts/adr10_tests.py
+
+These cover the Opus probes (K=1 nearest/adjacent search, reaped-root void,
+negative foreign delta) plus the gate-spec v4 addendum: shape length asserts,
+the one_huge incompressibility and both-way deviation, pair memory (parent
+VmRSS + live-child Private_Dirty, one smaps_rollup read per child), the
+cumulative void CPU arithmetic, the idle-calibration mode and the L-cell-only
+cmdstat_keys requirement.
 """
 import contextlib
 import importlib.util
@@ -21,16 +28,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
-SCRATCH = Path(os.environ.get(
-    "ADR10_TEST_SCRATCH",
-    "/home/gomputer-server/workspace/general/git/valkey-rust-project/"
-    "artifacts/adr-0010/c/step4/4e1/scratch-fix2b",
-))
-VALKEY = os.environ.get(
-    "VALKEY_SERVER",
-    "/home/gomputer-server/workspace/general/git/valkey-rust-project/"
-    "reference/valkey-9.1.2/src/valkey-server",
-)
+
+
+def required_env(name):
+    value = os.environ.get(name)
+    if not value:
+        sys.exit(f"adr10_tests: required environment variable {name} is not set")
+    return value
+
+
+SCRATCH = Path(required_env("ADR10_TEST_SCRATCH"))
+VALKEY = required_env("VALKEY_SERVER")
 MIB = 1024 * 1024
 
 
@@ -66,7 +74,10 @@ common:
     length_assert: "generator and loadgen assert every emitted length"
     test_vectors_in_manifest: 3
   dataset_layouts:
-    one_huge: {base: "the R1 100 MiB tiny one", huge_keys: "adr10:<type>:huge:<0..3>", huge_payload: "concat(Hb('huge' + str(k), j) for j in 0..524287); 524288 x 32 B = 16,777,216 B exactly, no truncation", huge_vectors_in_manifest: "digest and first 32 B", incompressibility_check: "Valkey RDB file size >= base RDB file size + 0.99 x 4 x 16 MiB", band: "post-load delta", rows: [R4], types: [hash, set]}
+    mixed: {large: "one tiny hash, 768 MiB +/- 2% (K=1 rule), key adr10:hash:mixed", small: "adr10:hash:small:<i>, 16 fields, listpack", total_mib: 1024, rows: ["G15 mixed_dataset_S"]}
+    one_huge: {base: "the R1 100 MiB tiny one", huge_keys: "adr10:<type>:huge:<0..3>; each holds 1024 tiny entries (16 MiB + 1 B)", huge_payload: "concat(Hb('huge' + str(k), j) for j in 0..524287); 524288 x 32 B = 16,777,216 B exactly, no truncation", huge_vectors_in_manifest: "digest and first 32 B", incompressibility_check: "Valkey RDB file size >= base RDB file size + 0.99 x 4 x 16 MiB", band: "post-load delta", rows: [R4], types: [hash, set]}
+  reference:
+    valkey_version: "9.1.2"
   memory_sampler:
     interval_ms: 100
     skew_max_ms: 10
@@ -89,6 +100,13 @@ def write_gate_spec(directory, text=None, name="gate.md"):
     path = directory / name
     path.write_text("```yaml\n" + (text or GATE_YAML) + "```\n")
     return path
+
+
+def configure_dataset(directory=None):
+    directory = directory or scratch("dataset-config-global")
+    spec = write_gate_spec(directory)
+    ds.configure_dataset(ds.read_gate_config(spec))
+    return spec
 
 
 def busy_child(seconds):
@@ -147,7 +165,7 @@ def prepare_cached_rdb(directory):
         "shape": "tiny",
         "size_mib": 1,
         "seed": 1,
-        "valkey_version": ds.VALKEY_VERSION,
+        "valkey_version": "9.1.2",
         "rdb_file": rdb,
         "rdb_sha256": ds.sha256_file(directory / rdb),
         "keys": {"rules": [], "literals": ["k"], "count": 1},
@@ -217,10 +235,91 @@ def test_k1_one_sided_history_does_not_crash():
     assert final.get("bracketed") is False
 
 
+def _k1_args(rounds):
+    return types.SimpleNamespace(
+        type="hash", shape="tiny", max_rounds=rounds, cache_dir=None,
+        port=0, rdb_name="x", seed=1)
+
+
+def _k1_fake_round(cost):
+    def fake_round(args, cache_dir, port, rdb_name, plan):
+        delta = int(cost * plan["n"] + ds.table_bytes(plan["n"]) + 100)
+        return {"used_memory": delta, "used_memory_startup": 0,
+                "delta": delta, "dbsize": 1, "large_memory": None,
+                "encoding": {"ok": True, "mismatches": []}}
+
+    return fake_round
+
+
+def test_k1_nearest_r4_probe_is_the_nearest_adjacent_n():
+    original = ds.execute_round
+    bad = 0
+    total = 0
+    try:
+        for cost in [x / 2 for x in range(16, 140)]:
+            for size in (20, 50, 100, 600, 1024):
+                ds.execute_round = _k1_fake_round(cost)
+                args = _k1_args(4)
+                target = size * MIB
+                final, history, ok = ds.search_one(
+                    args, lambda n: ds.plan_one(args, n),
+                    ds.seed_entries("hash", "tiny", target, 25.0),
+                    target, target * 0.02, "sim")
+                if ok or not final.get("bracketed"):
+                    continue
+                total += 1
+                below, above = ds.bracketed(history, target)
+                lo = max(below, key=lambda entry: entry["n"])
+                hi = min(above, key=lambda entry: entry["n"])
+                want = lo if (target - lo["delta"]) <= (hi["delta"] - target) \
+                    else hi
+                if final["n"] != want["n"] or hi["n"] != lo["n"] + 1:
+                    bad += 1
+    finally:
+        ds.execute_round = original
+    assert total > 0
+    assert bad == 0, f"{bad}/{total} off_band results were not the nearest"
+
+
+def test_k1_nonadjacent_probe_is_never_accepted():
+    original = ds.execute_round
+    violations = 0
+    accepted = 0
+    try:
+        for rounds in (2, 3, 4):
+            for cost in (12, 18, 33, 45, 70, 90):
+                for size in (20, 50, 100, 600):
+                    ds.execute_round = _k1_fake_round(cost)
+                    args = _k1_args(rounds)
+                    target = size * MIB
+                    final, history, ok = ds.search_one(
+                        args, lambda n: ds.plan_one(args, n),
+                        ds.seed_entries("hash", "tiny", target, 25.0),
+                        target, target * 0.02, "sim")
+                    if ok or not final.get("bracketed"):
+                        continue
+                    accepted += 1
+                    below, above = ds.bracketed(history, target)
+                    lo = max(entry["n"] for entry in below)
+                    hi = min(entry["n"] for entry in above)
+                    if hi != lo + 1:
+                        violations += 1
+                    else:
+                        for n in range(lo, hi + 1):
+                            delta = int(cost * n + ds.table_bytes(n) + 100)
+                            if abs(delta - target) <= target * 0.02:
+                                violations += 1
+                                break
+    finally:
+        ds.execute_round = original
+    assert violations == 0, f"{violations}/{accepted} non-adjacent accepted"
+
+
 # --------------------------------------------------------------------------
 # v4 item 1: every emitted name and payload is length-asserted.
 # --------------------------------------------------------------------------
 def test_length_assert_rejects_a_wrong_shape_formula():
+    configure_dataset()
     assert len(ds.hash_field(12345)) == 8
     assert len(ds.hash_value(1, "tiny", 0)) == 8
     assert len(ds.hash_value(1, "100b", 0)) == 100
@@ -248,7 +347,8 @@ def test_length_assert_rejects_a_wrong_shape_formula():
 
 
 def test_huge_payload_is_exactly_v4_binary_digests():
-    payload = ds.huge_payload(1, 0)
+    configure_dataset()
+    payload = ds.huge_payload(1, 0, 524288 * 32)
     assert len(payload) == 524288 * 32
     import hashlib
     want = hashlib.sha256(b"1:huge0:0").digest()
@@ -266,6 +366,70 @@ def test_incompressibility_check_rejects_hex_payload():
     bad = ds.incompressibility_check(base, hex_rdb, 4, huge, 0.99)
     assert not bad["ok"], bad
     assert bad["required_bytes"] > hex_rdb
+
+
+def test_huge_vector_length_check_can_fail():
+    configure_dataset()
+    vectors = ds.huge_payload_vectors(1, ["a"])
+    ds.verify_huge_vectors(vectors, 1)
+    vectors[0]["bytes"] = ds.HUGE_CFG["payload_bytes"] - 1
+    try:
+        ds.verify_huge_vectors(vectors, 1)
+    except RuntimeError as exc:
+        assert "huge_vector/0" in str(exc), exc
+    else:
+        raise AssertionError("a wrong huge-vector length was accepted")
+
+
+def test_one_huge_deviations_are_reported_both_ways():
+    size = 100 * MIB
+    huge = 64 * MIB
+    report = ds.one_huge_deviations(size + 80 * MIB, size, huge)
+    assert abs(report["deviation_pct_of_S"] - 16.0) < 1e-9, report
+    assert abs(report["deviation_pct_of_S_plus_huge"]
+               - 100.0 * (16 * MIB) / (164 * MIB)) < 1e-9, report
+
+
+def test_one_huge_reads_n_from_the_frozen_one_manifest():
+    directory = scratch("one-huge-ruling")
+    spec = write_gate_spec(directory)
+    name = "valkey-9.1.2_hash_S1MiB_tiny_one_seed1"
+    manifest = {
+        "type": "hash", "layout": "one", "shape": "tiny", "size_mib": 1,
+        "seed": 1, "valkey_version": "9.1.2", "target_bytes": MIB,
+        "entries_per_key_n": 4242,
+    }
+    (directory / (name + ".json")).write_text(json.dumps(manifest))
+
+    def fake_round(args, cache_dir, port, rdb_name, plan):
+        delta = MIB + 64 * MIB + 16 * MIB
+        return {"used_memory": delta, "used_memory_startup": 0,
+                "delta": delta, "dbsize": plan["expected_keys"],
+                "large_memory": None,
+                "encoding": {"ok": True, "mismatches": []}}
+
+    original = ds.execute_round
+    ds.execute_round = fake_round
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            try:
+                ds.main([
+                    "--type", "hash", "--size-mb", "1", "--layout", "one_huge",
+                    "--shape", "tiny", "--seed", "1",
+                    "--cache-dir", str(directory), "--gate-spec", str(spec),
+                    "--valkey-bin", "/bin/false",
+                ])
+            except SystemExit as exc:
+                assert "awaiting Fable ruling" in str(exc), exc
+            else:
+                raise AssertionError("one_huge was accepted before the ruling")
+    finally:
+        ds.execute_round = original
+    report = json.loads(out.getvalue())
+    assert report["N"] == 4242, report
+    assert "deviation_pct_of_S" in report, report
+    assert "deviation_pct_of_S_plus_huge" in report, report
 
 
 # --------------------------------------------------------------------------
@@ -377,6 +541,43 @@ def test_reaped_allowlisted_child_is_not_counted():
     assert result["other_cpu_jiffies"] < result["excluded_cpu_jiffies"], result
 
 
+def test_void_bracket_refuses_a_missing_root_at_end():
+    start = snap(0, {10: cpu_stat(ppid=os.getpid())})
+    end = snap(1_000_000_000, {})
+    result = sampler.void_share(start, end, roots=[10], rig_pid=os.getpid(),
+                                threshold_pct=5)
+    assert result["refused"] is True, result
+    assert result["void"] is False, result
+    assert any("missing at the bracket end" in e
+               for e in result["errors"]), result
+
+
+def test_void_bracket_refuses_a_zombie_root_at_end():
+    start = snap(0, {10: cpu_stat(ppid=os.getpid())})
+    zombie = cpu_stat(ppid=os.getpid())
+    zombie["state"] = "Z"
+    end = snap(1_000_000_000, {10: zombie})
+    result = sampler.void_share(start, end, roots=[10], rig_pid=os.getpid(),
+                                threshold_pct=5)
+    assert result["refused"] is True, result
+    assert result["void"] is False, result
+    assert any("zombie at the bracket end" in e
+               for e in result["errors"]), result
+
+
+def test_negative_foreign_delta_is_reported():
+    start = snap(0, {200: cpu_stat(utime=100)})
+    end = snap(1_000_000_000, {200: cpu_stat(utime=40)})
+    result = sampler.void_share(start, end, roots=[], rig_pid=None,
+                                threshold_pct=5)
+    assert result["negative_foreign_delta_present"] is True, result
+    assert result["negative_foreign_delta"] == 60, result
+    assert result["negative_foreign_deltas"] == [
+        {"pid": 200, "delta_jiffies": -60}], result
+    # The formula is unchanged: the negative delta is still in the share.
+    assert result["other_cpu_jiffies"] == -60, result
+
+
 def test_kernel_thread_is_excluded():
     start = snap(0, {
         2: cpu_stat(utime=10, ppid=0, flags=sampler.KTHREAD_FLAG),
@@ -476,6 +677,9 @@ common:
     100b:  {hash_field_bytes: 8, hash_value_bytes: 100, set_member_bytes: 100}
   dataset_layouts:
     one_huge: {huge_keys: "huge:<0..3>", huge_payload: "524288 x 32 B", huge_vectors_in_manifest: "x", incompressibility_check: "0.99 x 4 x 16 MiB", base: "x", band: "x", rows: [R4], types: [hash]}
+  memory_sampler:
+    skew_max_ms: 10
+    skew_fail_pct: 5
 """)
     with contextlib.redirect_stderr(io.StringIO()):
         try:
@@ -494,6 +698,50 @@ def test_sampler_validates_pid_against_info():
     error = sampler.validate_pid({"process_id": "123"}, 999)
     assert error and "999" in error and "123" in error
     assert sampler.validate_pid({}, 1)
+
+
+def test_sampler_cmdstat_keys_is_required_only_for_l_cells():
+    assert "cmdstat_keys" not in sampler.required_fields("valkey", False)
+    assert "cmdstat_keys" not in sampler.required_fields("ferrovk", False)
+    assert "cmdstat_keys" in sampler.required_fields("valkey", True)
+    assert "cmdstat_keys" in sampler.required_fields("ferrovk", True)
+
+
+def test_tick_span_stats_p50_p99_max():
+    stats = sampler.tick_span_stats([1.0, 2.0, 3.0, 4.0, 100.0])
+    assert stats["p50"] == 3.0, stats
+    assert stats["p99"] == 100.0, stats
+    assert stats["max"] == 100.0, stats
+    assert sampler.tick_span_stats([]) == {"p50": 0.0, "p99": 0.0,
+                                           "max": 0.0}
+
+
+def test_pair_sample_reads_smaps_rollup_once_per_child():
+    child = busy_child(1.0)
+    calls = []
+    original = sampler.proc_smaps
+
+    def counting(pid):
+        calls.append(pid)
+        return original(pid)
+
+    try:
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if child.pid in sampler.proc_children(os.getpid()):
+                break
+            time.sleep(0.01)
+        sampler.proc_smaps = counting
+        try:
+            sample = sampler.pair_sample(os.getpid())
+        finally:
+            sampler.proc_smaps = original
+        assert child.pid in sample["children"], sample
+        assert calls.count(child.pid) == 1, calls
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait()
 
 
 def test_void_preflight_requires_the_rig_to_parent_every_root():
@@ -561,6 +809,7 @@ class InfoClient:
 
 
 def test_reference_version_and_allocator_are_checked():
+    configure_dataset()
     ds.verify_reference(InfoClient("9.1.2", "jemalloc-5.3.0"))
     for client in (InfoClient("9.0.0", "jemalloc-5.3.0"),
                    InfoClient("9.1.2", "libc")):
@@ -584,6 +833,7 @@ def test_huge_payload_is_binary_digests():
 
 
 def test_huge_vectors_are_digest_and_prefix():
+    configure_dataset()
     vectors = ds.huge_payload_vectors(1, ["a", "b"])
     assert len(vectors) == 2
     for vector in vectors:
@@ -603,6 +853,7 @@ def test_huge_vectors_are_digest_and_prefix():
 
 def test_shared_vectors_regenerate_byte_identical():
     directory = scratch("vectors")
+    configure_dataset(directory)
     out = directory / "vectors.json"
     ds.emit_test_vectors(out)
     committed = ROOT / "testkit/loadgen/testdata/vectors.json"
