@@ -23,6 +23,7 @@
 //!   "seed": 1,
 //!   "shape": "tiny",
 //!   "read_pct": 90,
+//!   "hget_value_bytes": 8,
 //!   "test_vectors": [
 //!     {"key_index": 0, "entry_index": 0,
 //!      "field_hex": "6630303030303030", "value_hex": "..."}
@@ -159,9 +160,13 @@ pub struct Spec {
     pub entries_per_key: u64,
     pub seed: u64,
     pub shape: Shape,
+    /// Expected HGET value length, from `common.dataset_shapes` (YAML).
+    pub hget_value_bytes: usize,
     pub ops: Vec<Op>,
     pub test_vectors: Vec<TestVector>,
     pub huge_vectors: Vec<HugeVector>,
+    /// Configured `one_huge` payload size, from the YAML layout.
+    pub huge_payload_bytes: Option<usize>,
 }
 
 impl Spec {
@@ -193,6 +198,19 @@ impl Spec {
             return Err("entries_per_key must be > 0".to_string());
         }
         let seed = integer("seed", 1)?;
+
+        let hget_value_bytes = match doc.get("hget_value_bytes") {
+            None => return Err("hget_value_bytes is required".to_string()),
+            Some(Json::Num(_)) => doc
+                .get("hget_value_bytes")
+                .and_then(Json::as_u64)
+                .ok_or_else(|| "hget_value_bytes must be a non-negative integer".to_string())?
+                as usize,
+            Some(_) => return Err("hget_value_bytes must be a number".to_string()),
+        };
+        if hget_value_bytes == 0 {
+            return Err("hget_value_bytes must be > 0".to_string());
+        }
 
         let shape = match doc.get("shape").and_then(Json::as_str) {
             None => Shape::Tiny,
@@ -341,6 +359,30 @@ impl Spec {
 
         let test_vectors = parse_test_vectors(&doc)?;
         let huge_vectors = parse_huge_vectors(&doc)?;
+        let huge_payload_bytes = match doc.get("huge_payload_bytes") {
+            None => None,
+            Some(Json::Num(_)) => Some(
+                doc.get("huge_payload_bytes")
+                    .and_then(Json::as_u64)
+                    .ok_or_else(|| {
+                        "huge_payload_bytes must be a non-negative integer".to_string()
+                    })? as usize,
+            ),
+            Some(_) => return Err("huge_payload_bytes must be a number".to_string()),
+        };
+        if !huge_vectors.is_empty() {
+            let expected = huge_payload_bytes.ok_or_else(|| {
+                "huge_payload_bytes is required when huge_vectors are present".to_string()
+            })?;
+            for (position, vector) in huge_vectors.iter().enumerate() {
+                if vector.bytes != expected {
+                    return Err(format!(
+                        "huge_vector[{position}]: bytes {} != configured huge_payload_bytes {expected}",
+                        vector.bytes
+                    ));
+                }
+            }
+        }
 
         Ok(Spec {
             kind,
@@ -348,9 +390,11 @@ impl Spec {
             entries_per_key,
             seed,
             shape,
+            hget_value_bytes,
             ops,
             test_vectors,
             huge_vectors,
+            huge_payload_bytes,
         })
     }
 
@@ -429,6 +473,14 @@ impl Spec {
             }
         }
         for (position, vector) in self.huge_vectors.iter().enumerate() {
+            if let Some(expected) = self.huge_payload_bytes
+                && vector.bytes != expected
+            {
+                return Err(format!(
+                    "huge_vector[{position}]: bytes {} != configured huge_payload_bytes {expected}",
+                    vector.bytes
+                ));
+            }
             let payload = huge_payload(self.seed, vector.key_index, vector.bytes);
             if payload.len() != vector.bytes {
                 return Err(format!(
@@ -695,7 +747,7 @@ mod tests {
 
     #[test]
     fn derives_mix_from_type_and_read_pct() {
-        let spec = Spec::parse(r#"{"type":"set","keys":["k"],"entries_per_key":10,"read_pct":90}"#)
+        let spec = Spec::parse(r#"{"type":"set","keys":["k"],"entries_per_key":10,"hget_value_bytes":8,"read_pct":90}"#)
             .unwrap();
         assert_eq!(spec.kind, Kind::Set);
         assert_eq!(spec.shape, Shape::Tiny);
@@ -707,7 +759,7 @@ mod tests {
     #[test]
     fn parses_explicit_ops() {
         let spec = Spec::parse(
-            r#"{"type":"hash","keys":["a","b"],"entries_per_key":10,"seed":7,"shape":"100b",
+            r#"{"type":"hash","keys":["a","b"],"entries_per_key":10,"hget_value_bytes":100,"seed":7,"shape":"100b",
                 "ops":[{"cmd":"HGET","weight":9},{"cmd":"HSET","weight":1}]}"#,
         )
         .unwrap();
@@ -726,19 +778,19 @@ mod tests {
         assert!(Spec::parse(r#"{"keys":["k"]}"#).is_err());
         assert!(Spec::parse(r#"{"type":"hash","keys":[],"key_count":0}"#).is_err());
         assert!(
-            Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"read_pct":200}"#)
+            Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"hget_value_bytes":8,"read_pct":200}"#)
                 .is_err()
         );
         assert!(
-            Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"shape":"huge"}"#)
+            Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"hget_value_bytes":8,"shape":"huge"}"#)
                 .is_err()
         );
         assert!(
-            Spec::parse(r#"{"type":"set","keys":["k"],"entries_per_key":10,"ops":[{"cmd":"HGET","weight":1}]}"#)
+            Spec::parse(r#"{"type":"set","keys":["k"],"entries_per_key":10,"hget_value_bytes":8,"ops":[{"cmd":"HGET","weight":1}]}"#)
                 .is_err()
         );
         assert!(
-            Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"ops":[{"cmd":"DEL","weight":1}]}"#)
+            Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"hget_value_bytes":8,"ops":[{"cmd":"DEL","weight":1}]}"#)
                 .is_err()
         );
     }
@@ -746,7 +798,7 @@ mod tests {
     #[test]
     fn generates_keys_from_prefix() {
         let spec = Spec::parse(
-            r#"{"type":"hash","key_prefix":"p:","key_count":3,"entries_per_key":10,"read_pct":90}"#,
+            r#"{"type":"hash","key_prefix":"p:","key_count":3,"entries_per_key":10,"hget_value_bytes":8,"read_pct":90}"#,
         )
         .unwrap();
         assert_eq!(
@@ -760,7 +812,7 @@ mod tests {
         let field = sha256::hex_encode(&hash_field(0));
         let value = sha256::hex_encode(&hash_value(1, Shape::Tiny, 0));
         let good = format!(
-            r#"{{"type":"hash","keys":["k"],"entries_per_key":10,"seed":1,"shape":"tiny","read_pct":90,
+            r#"{{"type":"hash","keys":["k"],"entries_per_key":10,"hget_value_bytes":8,"seed":1,"shape":"tiny","read_pct":90,
                 "test_vectors":[{{"key_index":0,"entry_index":0,
                     "field_hex":"{field}","value_hex":"{value}"}}]}}"#
         );
@@ -783,7 +835,8 @@ mod tests {
         let digest = sha256::hex_encode(&sha256::digest(&payload));
         let first32 = sha256::hex_encode(&payload[..32]);
         let good = format!(
-            r#"{{"type":"hash","keys":["k"],"entries_per_key":10,"seed":1,"shape":"tiny","read_pct":90,
+            r#"{{"type":"hash","keys":["k"],"entries_per_key":10,"hget_value_bytes":8,"seed":1,"shape":"tiny","read_pct":90,
+                "huge_payload_bytes":{bytes},
                 "huge_vectors":[{{"key_index":3,"bytes":{bytes},
                     "digest_hex":"{digest}","first32_hex":"{first32}"}}]}}"#
         );
@@ -810,8 +863,15 @@ mod tests {
         let bad_bytes = good.replace("\"bytes\":96", "\"bytes\":64");
         assert!(
             Spec::parse(&bad_bytes)
-                .unwrap()
-                .verify_test_vectors()
+                .and_then(|spec| spec.verify_test_vectors())
+                .is_err()
+        );
+
+        // The configured huge payload size is checked; a wrong size fails.
+        let bad_size = good.replace("\"huge_payload_bytes\":96", "\"huge_payload_bytes\":64");
+        assert!(
+            Spec::parse(&bad_size)
+                .and_then(|spec| spec.verify_test_vectors())
                 .is_err()
         );
     }

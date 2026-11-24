@@ -82,7 +82,7 @@ fn read_command<R: BufRead>(r: &mut R) -> std::io::Result<Option<Vec<Vec<u8>>>> 
 
 fn spec() -> Spec {
     Spec::parse(
-        r#"{"type":"hash","keys":["k"],"entries_per_key":1000,"field_bytes":8,"value_bytes":8,
+        r#"{"type":"hash","keys":["k"],"entries_per_key":1000,"hget_value_bytes":8,"field_bytes":8,"value_bytes":8,
             "ops":[{"cmd":"HGET","weight":9},{"cmd":"HSET","weight":1}]}"#,
     )
     .expect("spec")
@@ -100,6 +100,7 @@ fn config(addr: String, mode: Mode, duration_ms: u64, warmup_ms: u64) -> RunConf
         seed: 7,
         window: Duration::from_millis(100),
         stop_file: None,
+        late_threshold: Duration::from_millis(1),
     }
 }
 

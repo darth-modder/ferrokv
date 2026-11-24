@@ -23,6 +23,8 @@ usage: loadgen --spec FILE [options]
   --seed N             RNG seed (default 1)
   --window-ms MS       histogram window (required; the gate's window is in
                        the spec)
+  --late-threshold-us US  due-lag above which a request is late (required)
+  --require-no-errors  exit 3 when any request errored
   --stop-file FILE     stop when FILE appears
   --out FILE           write the JSON summary here instead of stdout
   --check-attach       run one dry BGSAVE and report
@@ -30,7 +32,8 @@ usage: loadgen --spec FILE [options]
   --attach-timeout SEC attach poll timeout (default 60)
 
  Exit codes: 0 = ran, 2 = bad usage, 1 = no requests or request errors
- (or, with --check-attach, a confirmed attach count mismatch).
+ (or, with --check-attach, a confirmed attach count mismatch), 3 = request
+ errors with --require-no-errors.
 ";
 
 fn parse_f64(text: &str, name: &str) -> Result<f64, String> {
@@ -79,9 +82,12 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
         seed: 1,
         window: Duration::from_millis(100),
         stop_file: None,
+        late_threshold: Duration::ZERO,
     };
     let mut clients: Option<usize> = None;
     let mut window: Option<Duration> = None;
+    let mut late_threshold: Option<Duration> = None;
+    let mut require_no_errors = false;
     let mut spec_path: Option<PathBuf> = None;
     let mut manifest_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
@@ -131,6 +137,14 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
                 }
                 window = Some(Duration::from_secs_f64(ms / 1000.0));
             }
+            "--late-threshold-us" => {
+                let us = parse_f64(&value(&mut i)?, "--late-threshold-us")?;
+                if !us.is_finite() || us < 0.0 {
+                    return Err("--late-threshold-us must be >= 0".to_string());
+                }
+                late_threshold = Some(Duration::from_secs_f64(us / 1_000_000.0));
+            }
+            "--require-no-errors" => require_no_errors = true,
             "--stop-file" => config.stop_file = Some(PathBuf::from(value(&mut i)?)),
             "--out" => out_path = Some(PathBuf::from(value(&mut i)?)),
             "--check-attach" => check_attach_mode = true,
@@ -171,13 +185,16 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
         }
     }
 
-    match (clients, window) {
-        (Some(c), Some(w)) => {
+    match (clients, window, late_threshold) {
+        (Some(c), Some(w), Some(t)) => {
             config.clients = c;
             config.window = w;
+            config.late_threshold = t;
         }
         _ => {
-            return Err("--clients and --window-ms are required for a run".to_string());
+            return Err(
+                "--clients, --window-ms and --late-threshold-us are required for a run".to_string(),
+            );
         }
     }
 
@@ -194,6 +211,9 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
             "loadgen: requests={} errors={}",
             summary.requests, summary.errors
         );
+        if require_no_errors && summary.errors > 0 {
+            return Ok(Some(3));
+        }
         return Ok(Some(1));
     }
     Ok(None)

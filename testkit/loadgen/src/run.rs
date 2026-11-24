@@ -16,13 +16,31 @@
 
 use crate::hist::Histogram;
 use crate::resp::{Conn, Reply};
-use crate::spec::{Cmd, Shape, Spec, hash_field, hash_value, set_member};
+use crate::spec::{Cmd, Spec, hash_field, hash_value, set_member};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Lower the timer slack to 1 us (`PR_SET_TIMERSLACK`) so an open-loop sleep
+/// wakes at its due time instead of up to 50 us late. Linux only.
+#[cfg(target_os = "linux")]
+fn lower_timer_slack() {
+    const PR_SET_TIMERSLACK: i32 = 29;
+    unsafe extern "C" {
+        fn prctl(option: i32, arg2: u64, ...) -> i32;
+    }
+    // SAFETY: PR_SET_TIMERSLACK takes an unsigned long in arg2; all variadic
+    // arguments are omitted and the call has no memory effects.
+    unsafe {
+        prctl(PR_SET_TIMERSLACK, 1, 0u64, 0u64, 0u64);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lower_timer_slack() {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -52,6 +70,8 @@ pub struct RunConfig {
     pub seed: u64,
     pub window: Duration,
     pub stop_file: Option<PathBuf>,
+    /// Report a request as late when its due-time lag exceeds this value.
+    pub late_threshold: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -102,8 +122,11 @@ pub struct Summary {
     /// Wall-clock anchor of `start`, Unix milliseconds.
     pub start_unix_ms: u128,
     pub overall: WindowStats,
-    /// Send lag: `send - due` (open loop only; empty in closed loop).
+    /// Send lag: `send - max(due, previous completion on the connection)`
+    /// (open loop only; empty in closed loop).
     pub send_lag: WindowStats,
+    /// The old due-based lag: `send - due` (open loop only).
+    pub due_lag: WindowStats,
     /// `(window start in ms, stats)` for every window in the measurement
     /// span, including zero-count windows.
     pub windows: Vec<(f64, WindowStats)>,
@@ -137,6 +160,8 @@ impl Summary {
         write_stats(&mut out, &self.overall);
         out.push_str(",\"send_lag\":");
         write_stats(&mut out, &self.send_lag);
+        out.push_str(",\"due_lag\":");
+        write_stats(&mut out, &self.due_lag);
         out.push_str(",\"windows\":[");
         for (i, (start_ms, stats)) in self.windows.iter().enumerate() {
             if i > 0 {
@@ -220,6 +245,7 @@ struct Ctx {
     measure_start_ns: u128,
     end_ns: u128,
     window_ns: u128,
+    late_threshold_ns: u128,
     stop: StopState,
 }
 
@@ -229,6 +255,7 @@ struct ThreadOut {
     late_requests: u64,
     last_ns: u128,
     send_lag: Histogram,
+    due_lag: Histogram,
     error_samples: Vec<String>,
 }
 
@@ -240,6 +267,7 @@ impl ThreadOut {
             late_requests: 0,
             last_ns: 0,
             send_lag: Histogram::new(),
+            due_lag: Histogram::new(),
             error_samples: Vec::new(),
         }
     }
@@ -323,10 +351,7 @@ fn build_command(spec: &Spec, rng: &mut Rng) -> Vec<Vec<u8>> {
 fn reply_error(spec: &Spec, cmd: Cmd, reply: &Reply) -> Option<String> {
     match cmd {
         Cmd::Hget => {
-            let want = match spec.shape {
-                Shape::Tiny => 8,
-                Shape::HundredB => 100,
-            };
+            let want = spec.hget_value_bytes;
             match reply {
                 Reply::Bulk(Some(bytes)) if bytes.len() == want => None,
                 Reply::Bulk(Some(bytes)) => Some(format!(
@@ -414,6 +439,7 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
         measure_start_ns,
         end_ns,
         window_ns: config.window.as_nanos().max(1),
+        late_threshold_ns: config.late_threshold.as_nanos(),
         stop: StopState::new(config.stop_file.clone()),
     });
     let shared = Arc::new(Mutex::new(BTreeMap::new()));
@@ -445,9 +471,11 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
     let errors: u64 = outs.iter().map(|o| o.errors).sum();
     let late_requests: u64 = outs.iter().map(|o| o.late_requests).sum();
     let mut send_lag = Histogram::new();
+    let mut due_lag = Histogram::new();
     let mut error_samples = Vec::new();
     for out in &outs {
         send_lag.merge(&out.send_lag);
+        due_lag.merge(&out.due_lag);
         for e in &out.error_samples {
             if error_samples.len() < 8 {
                 error_samples.push(e.clone());
@@ -511,6 +539,7 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
         start_unix_ms,
         overall: WindowStats::from_hist(&overall),
         send_lag: WindowStats::from_hist(&send_lag),
+        due_lag: WindowStats::from_hist(&due_lag),
         windows,
         error_samples,
     })
@@ -553,7 +582,9 @@ fn closed_thread(
             record_error(&mut out, format!("write: {e}"));
             break;
         }
-        let measured = sent_ns >= ctx.measure_start_ns;
+        // A closed-loop request sent after the measurement end is excluded
+        // from both the window series and the request count (consistently).
+        let measured = sent_ns >= ctx.measure_start_ns && sent_ns < ctx.end_ns;
         if measured {
             let w = ((sent_ns - ctx.measure_start_ns) / ctx.window_ns) as u64;
             if window != Some(w) {
@@ -593,6 +624,7 @@ fn closed_thread(
 
 fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize) -> ThreadOut {
     let mut out = ThreadOut::new();
+    lower_timer_slack();
     let mut conn = match Conn::connect(&ctx.addr) {
         Ok(c) => c,
         Err(e) => return ThreadOut::failed(format!("connect {}: {e}", ctx.addr)),
@@ -606,6 +638,7 @@ fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize
     let mut sequence = index as u64;
     let mut current = Histogram::new();
     let mut window: Option<u64> = None;
+    let mut previous_done_ns = 0u128;
     // Keep the tail tight without burning a second core: spin only for the
     // last 20 us before a due time, sleep for the rest.
     const SPIN_WINDOW_NS: u128 = 20_000;
@@ -638,9 +671,13 @@ fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize
         let sent_ns = ctx.start.elapsed().as_nanos();
         let measured = due_ns >= ctx.measure_start_ns;
         if measured {
-            let lag = sent_ns.saturating_sub(due_ns);
-            out.send_lag.record(lag as u64);
-            if lag > 1_000_000 {
+            // New send lag: `send - max(due, previous completion)`; the old
+            // due-based lag is kept beside it as `due_lag`.
+            let send_lag = sent_ns.saturating_sub(due_ns.max(previous_done_ns));
+            let due_lag = sent_ns.saturating_sub(due_ns);
+            out.send_lag.record(send_lag as u64);
+            out.due_lag.record(due_lag as u64);
+            if due_lag > ctx.late_threshold_ns {
                 out.late_requests += 1;
             }
         }
@@ -656,6 +693,7 @@ fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize
             }
         };
         let done_ns = ctx.start.elapsed().as_nanos();
+        previous_done_ns = done_ns;
         if let Some(text) = reply.error_text() {
             record_error(&mut out, text);
         } else if let Some(text) = reply_error(&ctx.spec, cmd, &reply) {
@@ -698,7 +736,7 @@ mod tests {
     #[test]
     fn command_mix_matches_the_spec() {
         let spec = Spec::parse(
-            r#"{"type":"hash","keys":["k"],"entries_per_key":10,
+            r#"{"type":"hash","keys":["k"],"entries_per_key":10,"hget_value_bytes":8,
                 "ops":[{"cmd":"HGET","weight":9},{"cmd":"HSET","weight":1}]}"#,
         )
         .unwrap();
@@ -724,7 +762,7 @@ mod tests {
     #[test]
     fn rejects_invalid_configs() {
         let spec =
-            Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"read_pct":90}"#)
+            Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"hget_value_bytes":8,"read_pct":90}"#)
                 .unwrap();
         let base = RunConfig {
             addr: "127.0.0.1:1".into(),
@@ -737,6 +775,7 @@ mod tests {
             seed: 1,
             window: Duration::from_millis(100),
             stop_file: None,
+            late_threshold: Duration::from_millis(1),
         };
         let mut bad = base.clone();
         bad.clients = 0;
