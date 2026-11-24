@@ -24,9 +24,12 @@ Layouts (gate-spec `common.dataset_layouts`):
   mixed      one 768 MiB tiny hash plus 16-field listpack small hashes; 1 GiB
   one_huge   the 100 MiB tiny `one` plus 4 keys of 1024 tiny entries and one
              16 MiB binary entry, huge_payload(k) = 524,288 raw sha256 digests
-             (exactly 16,777,216 B); hash and set. The manifest carries each
-             digest plus its first 32 B, and the RDB size passes the
-             incompressibility check.
+             (exactly 16,777,216 B); hash and set. N is read from the frozen R1
+             `one` manifest and asserted. There is no size band: the base's
+             deviation/flag are inherited, the huge keys are checked exactly
+             (HLEN/SCARD, HSTRLEN/SISMEMBER, MEMORY USAGE SAMPLES 0), and
+             `huge_delta_bytes` must lie in [4 x 16 MiB, 4 x 24 MiB]. The
+             manifest carries each digest plus its first 32 B.
 
 Sizing (gate-spec §2.1):
   K > 1: keys 0..K_hi-1 hold N+1 entries, the rest N. N is the largest count
@@ -206,6 +209,58 @@ def max_item_bytes(kind, shape, huge_bytes=None):
     if kind == "hash":
         return 8 if shape == "tiny" else 100
     return 8 if shape == "tiny" else 100
+
+
+def huge_key_asserts(client, kind, huge_keys, count, hstlen_bytes, seed,
+                     payload_bytes):
+    """`one_huge.huge_key_asserts`: exact per-key checks after RDB load.
+
+    HLEN/SCARD == `count`; hash: HSTRLEN <key> huge == `hstlen_bytes`; set:
+    SISMEMBER <key> b'M'+huge_payload(k) == 1. `MEMORY USAGE <key> SAMPLES 0`
+    is recorded per key (report-only). Any assert miss is a generator failure.
+    """
+    failures = []
+    usage = {}
+    for key_index, key in enumerate(huge_keys):
+        key = key.encode() if isinstance(key, str) else key
+        command = b"HLEN" if kind == "hash" else b"SCARD"
+        got = client.cmd(command, key)
+        if isinstance(got, Err) or got != count:
+            failures.append(f"{command.decode()} {key!r} -> {got!r}, want {count}")
+        if kind == "hash":
+            length = client.cmd(b"HSTRLEN", key, b"huge")
+            if isinstance(length, Err) or length != hstlen_bytes:
+                failures.append(
+                    f"HSTRLEN {key!r} huge -> {length!r}, want {hstlen_bytes}")
+        else:
+            member = b"M" + huge_payload(seed, key_index, payload_bytes)
+            present = client.cmd(b"SISMEMBER", key, member)
+            if isinstance(present, Err) or present != 1:
+                failures.append(f"SISMEMBER {key!r} huge member -> {present!r}")
+        reply = client.cmd(b"MEMORY", b"USAGE", key, b"SAMPLES", 0)
+        usage[key.decode() if isinstance(key, bytes) else key] = (
+            reply if isinstance(reply, int) else None)
+    return {
+        "ok": not failures,
+        "failures": failures,
+        "memory_usage_bytes_per_key": usage,
+    }
+
+
+def huge_delta_acceptance(delta, base_delta, low, high):
+    """`one_huge.acceptance`: no band of its own; the huge delta is bracketed."""
+    huge_delta = delta - base_delta if isinstance(base_delta, int) else None
+    ok = (huge_delta is not None and low <= huge_delta <= high)
+    return {
+        "ok": ok,
+        "base_post_load_used_memory_delta": base_delta,
+        "huge_delta_bytes": huge_delta,
+        "huge_delta_mib": (huge_delta / MIB if huge_delta is not None else None),
+        "acceptance_low_bytes": low,
+        "acceptance_high_bytes": high,
+        "rule": "accept iff low <= post_load_delta(one_huge) - "
+                "post_load_delta(base) <= high",
+    }
 
 
 def incompressibility_check(base_rdb_bytes, rdb_bytes, huge_keys, huge_bytes,
@@ -849,6 +904,12 @@ def execute_round(args, cache_dir, port, rdb_name, plan):
         verify_server_vectors(
             client, args.type, plan["loadgen_keys"], plan["n"], args.seed,
             args.shape, make_test_vectors(args))
+        huge = None
+        if plan.get("huge_keys"):
+            huge = huge_key_asserts(
+                client, args.type, plan["huge_keys"],
+                HUGE_CFG["entry_count_assert"], HUGE_CFG["hstlen_bytes"],
+                args.seed, HUGE_CFG["payload_bytes"])
     finally:
         client.close()
         server.close()
@@ -859,6 +920,7 @@ def execute_round(args, cache_dir, port, rdb_name, plan):
         "dbsize": dbsize,
         "large_memory": large_memory,
         "encoding": encoding,
+        "huge": huge,
     }
 
 
@@ -1438,11 +1500,21 @@ def _huge_layout(one_huge, path):
     factor = one_huge.get("incompressibility_check")
     factor_match = (re.search(r"([0-9]+\.[0-9]+)\s*x", factor)
                     if isinstance(factor, str) else None)
+    accept = one_huge.get("acceptance")
+    accept_match = (re.search(
+        r"accept iff\s*([0-9][0-9,]*)\s*<=\s*huge_delta_bytes\s*<=\s*"
+        r"([0-9][0-9,]*)", accept) if isinstance(accept, str) else None)
+    asserts = one_huge.get("huge_key_asserts")
+    count_match = (re.search(r"HLEN or SCARD ==\s*([0-9][0-9,]*)", asserts)
+                   if isinstance(asserts, str) else None)
+    hstlen_match = (re.search(r"HSTRLEN\s+<key>\s+huge\s*==\s*([0-9][0-9,]*)",
+                              asserts) if isinstance(asserts, str) else None)
     if not (payload_match and keys_match and entries_match and member_match
-            and factor_match):
+            and factor_match and accept_match and count_match
+            and hstlen_match):
         sys.exit(f"{path}: one_huge huge_payload, huge_keys, entries, member "
-                 "prefix and incompressibility_check are required in the YAML "
-                 "block")
+                 "prefix, incompressibility_check, acceptance and "
+                 "huge_key_asserts are required in the YAML block")
     per_entry = int(payload_match.group(1).replace(",", "")) \
         * int(payload_match.group(2).replace(",", ""))
     return {
@@ -1451,6 +1523,10 @@ def _huge_layout(one_huge, path):
         "entries_per_key": int(entries_match.group(1)),
         "member_prefix_bytes": int(member_match.group(1)),
         "incompressibility_factor": float(factor_match.group(1)),
+        "entry_count_assert": int(count_match.group(1).replace(",", "")),
+        "hstlen_bytes": int(hstlen_match.group(1).replace(",", "")),
+        "acceptance_low": int(accept_match.group(1).replace(",", "")),
+        "acceptance_high": int(accept_match.group(2).replace(",", "")),
     }
 
 
@@ -1525,11 +1601,15 @@ def dataset_name(args):
             f"{args.shape}_{args.layout}_seed{args.seed}")
 
 
-def one_manifest_for(args, cache_dir):
-    """The frozen R1 `one` manifest whose N the `one_huge` layout reuses."""
+def one_manifest_path(args, cache_dir):
     name = (f"valkey-{VALKEY_VERSION}_{args.type}_S{args.size_mb}MiB_"
             f"{args.shape}_one_seed{args.seed}.json")
-    path = Path(cache_dir) / name
+    return Path(cache_dir) / name
+
+
+def one_manifest_for(args, cache_dir):
+    """The frozen R1 `one` manifest whose N the `one_huge` layout reuses."""
+    path = one_manifest_path(args, cache_dir)
     if not path.exists():
         sys.exit(f"one_huge needs the frozen R1 `one` manifest {path}")
     manifest = json.loads(path.read_text())
@@ -1545,21 +1625,7 @@ def one_manifest_for(args, cache_dir):
     n = manifest.get("entries_per_key_n")
     if not isinstance(n, int) or n <= 0:
         sys.exit(f"{path}: entries_per_key_n is missing")
-    return manifest, n
-
-
-def one_huge_deviations(delta, size_bytes, huge_bytes):
-    """Report the one_huge deviation both ways (Fable is ruling the band)."""
-    target = size_bytes + huge_bytes
-    return {
-        "target_bytes_S": size_bytes,
-        "target_bytes_S_plus_huge": target,
-        "delta_bytes": delta,
-        "deviation_pct_of_S": (100.0 * (delta - target) / size_bytes
-                               if size_bytes else 0.0),
-        "deviation_pct_of_S_plus_huge": (100.0 * (delta - target) / target
-                                         if target else 0.0),
-    }
+    return manifest, n, path
 
 
 def sha256_file(path):
@@ -1859,17 +1925,6 @@ def main(argv=None):
             sys.exit(f"{rdb_path} exists without its manifest; choose a new "
                      "--cache-dir (no deletes)")
         manifest = json.loads(manifest_path.read_text())
-        if args.layout == "one_huge":
-            delta = manifest.get("post_load_used_memory_delta")
-            if isinstance(delta, int):
-                report = one_huge_deviations(
-                    delta, target_bytes,
-                    HUGE_CFG["keys"] * HUGE_CFG["payload_bytes"])
-                report.update({"mode": "one_huge_awaiting_ruling",
-                               "cached_manifest": str(manifest_path)})
-                print(json.dumps(report, indent=2))
-            sys.exit("one_huge: awaiting Fable ruling on the band; the "
-                     "generator does not accept a one_huge result yet")
         recorded = manifest.get("rdb_sha256")
         actual = sha256_file(rdb_path)
         failures = []
@@ -1891,9 +1946,19 @@ def main(argv=None):
                 manifest["entries_per_key_n"], manifest["seed"],
                 manifest["shape"], manifest["test_vectors"])
             verify_huge_vectors(manifest.get("huge_vectors"), manifest["seed"])
+            huge = None
+            if args.layout == "one_huge":
+                huge_keys = [entry["key"]
+                             for entry in manifest["encoding_plan"]["large"]
+                             if ":huge:" in entry["key"]]
+                huge = huge_key_asserts(
+                    client, manifest["type"], huge_keys,
+                    HUGE_CFG["entry_count_assert"], HUGE_CFG["hstlen_bytes"],
+                    manifest["seed"], HUGE_CFG["payload_bytes"])
         except RuntimeError as exc:
             failures.append(str(exc))
             used = startup = delta = dbsize = None
+            huge = None
             encoding = {"ok": False, "mismatches": [str(exc)]}
         finally:
             client.close()
@@ -1907,10 +1972,28 @@ def main(argv=None):
         dev = deviation(delta, target) if delta is not None else None
         in_band_total = (delta is not None
                          and abs(delta - target) <= target * tol / 100.0)
-        large_dev = manifest.get("large_deviation_pct")
-        if large_dev is not None and abs(large_dev) > tol:
-            in_band_total = False
-        if dev is not None and abs(dev) > off_band_cap:
+        acceptance = None
+        if args.layout == "one_huge":
+            acceptance = huge_delta_acceptance(
+                delta if delta is not None else -1,
+                manifest.get("base_post_load_used_memory_delta"),
+                HUGE_CFG["acceptance_low"], HUGE_CFG["acceptance_high"])
+            if not acceptance["ok"]:
+                failures.append(
+                    f"huge_delta_bytes {acceptance['huge_delta_bytes']} is "
+                    f"outside [{HUGE_CFG['acceptance_low']}, "
+                    f"{HUGE_CFG['acceptance_high']}]")
+            if huge is not None and not huge["ok"]:
+                failures.append(f"huge key assert failed: {huge['failures']}")
+            # one_huge has no band of its own: inherit the base's fields.
+            dev = manifest.get("deviation_pct")
+            in_band_total = manifest.get("size_flag") == "ok"
+            large_dev = None
+        else:
+            large_dev = manifest.get("large_deviation_pct")
+            if large_dev is not None and abs(large_dev) > tol:
+                in_band_total = False
+        if args.layout != "one_huge" and dev is not None and abs(dev) > off_band_cap:
             failures.append(f"deviation {dev:+.2f}% exceeds the "
                             f"{off_band_cap}% cap")
         if large_dev is not None and abs(large_dev) > off_band_cap:
@@ -1932,6 +2015,8 @@ def main(argv=None):
             "dbsize": dbsize,
             "dbsize_expected": expected_keys,
             "encoding": encoding,
+            "huge": huge,
+            "huge_acceptance": acceptance,
             "failures": failures,
             "ok": not failures,
         }
@@ -1982,9 +2067,9 @@ def main(argv=None):
                   file=sys.stderr)
     elif args.layout == "one_huge":
         huge_bytes = HUGE_CFG["payload_bytes"]
-        huge_total = HUGE_CFG["keys"] * huge_bytes
-        # LOW: reuse the frozen R1 `one` N from its manifest, never re-search.
-        _one_manifest, one_n = one_manifest_for(args, args.cache_dir)
+        # n_rule: reuse the frozen R1 `one` N from its manifest, never search.
+        base_manifest, one_n, base_manifest_path = one_manifest_for(
+            args, args.cache_dir)
         plan = plan_one_huge(args, one_n)
         result = execute_round(args, args.cache_dir, args.port, args.rdb_name,
                                plan)
@@ -1995,25 +2080,29 @@ def main(argv=None):
         if not result["encoding"]["ok"]:
             sys.exit(f"one_huge encoding assert failed: "
                      f"{result['encoding']['mismatches']}")
-        # M5: report both deviations; Fable is ruling the band, so the
-        # generator does not accept a one_huge result yet.
-        report = one_huge_deviations(result["delta"], target_bytes, huge_total)
-        report.update({
-            "mode": "one_huge_awaiting_ruling",
-            "N": one_n,
-            "one_manifest": str(Path(args.cache_dir)
-                                / f"valkey-{VALKEY_VERSION}_{args.type}_"
-                                  f"S{args.size_mb}MiB_{args.shape}_one_"
-                                  f"seed{args.seed}.json"),
-            "huge_bytes": huge_bytes,
-            "huge_keys": HUGE_CFG["keys"],
-            "band_pct_of_S": tolerance,
-            "in_band_if_band_is_S_plus_huge_pm_pct_of_S":
-                abs(report["deviation_pct_of_S"]) <= tolerance,
-        })
-        print(json.dumps(report, indent=2))
-        sys.exit("one_huge: awaiting Fable ruling on the band; the generator "
-                 "does not accept a one_huge result yet (report above)")
+        if not result["huge"]["ok"]:
+            sys.exit(f"one_huge huge key assert failed: "
+                     f"{result['huge']['failures']}")
+        base_delta = base_manifest.get("post_load_used_memory_delta")
+        if not isinstance(base_delta, int):
+            sys.exit(f"{base_manifest_path}: post_load_used_memory_delta is "
+                     "missing")
+        acceptance = huge_delta_acceptance(
+            result["delta"], base_delta, HUGE_CFG["acceptance_low"],
+            HUGE_CFG["acceptance_high"])
+        if not acceptance["ok"]:
+            sys.exit(f"one_huge generator failure: huge_delta_bytes "
+                     f"{acceptance['huge_delta_bytes']} is outside "
+                     f"[{HUGE_CFG['acceptance_low']}, "
+                     f"{HUGE_CFG['acceptance_high']}]")
+        base_manifest_sha = sha256_file(base_manifest_path)
+        incompressibility = incompressibility_check(
+            base_manifest.get("rdb_bytes", 0), rdb_path.stat().st_size,
+            HUGE_CFG["keys"], huge_bytes, INCOMPRESS_FACTOR)
+        if not incompressibility["ok"]:
+            sys.exit("one_huge generator failure: the RDB is compressible "
+                     f"(huge entries present: {incompressibility['rdb_bytes']}"
+                     f" < {incompressibility['required_bytes']})")
     else:  # mixed
         large_target = int(target_bytes * (MIXED_LARGE_FRACTION or 0.0))
         large_band = large_target * tolerance / 100.0
@@ -2031,25 +2120,31 @@ def main(argv=None):
                   f"{target_bytes}", file=sys.stderr)
 
     delta = result["delta"]
-    dev = deviation(delta, target_bytes)
-    size_flag = "ok" if in_band(delta, target_bytes, band_bytes) else "off_band"
     large_dev = None
-    if args.layout == "mixed":
-        large_target = int((args.size_mb * MIB) * (MIXED_LARGE_FRACTION or 0.0))
-        large_got = result.get("large_memory")
-        if large_got is not None:
-            large_dev = deviation(large_got, large_target)
-            if abs(large_got - large_target) > large_target * tolerance / 100.0:
-                size_flag = "off_band"
-    if abs(dev) > off_band_cap:
-        sys.exit(f"closest reachable delta {delta} is {dev:+.2f}% from "
-                 f"{target_bytes}, beyond the {off_band_cap}% cap; back to Fable")
-    if large_dev is not None and abs(large_dev) > off_band_cap:
-        sys.exit(f"mixed large key is {large_dev:+.2f}% from its target, "
-                 f"beyond the {off_band_cap}% cap")
-    if not in_band(delta, target_bytes, band_bytes) and args.layout in (
-            "10k100k", "16k65k"):
-        sys.exit(f"{args.layout}: off band after {args.max_rounds} rounds")
+    if args.layout == "one_huge":
+        # no_band: one_huge has no size band of its own; the base's fields are
+        # inherited and copied, and the huge part was accepted exactly above.
+        dev = base_manifest.get("deviation_pct")
+        size_flag = base_manifest.get("size_flag", "ok")
+    else:
+        dev = deviation(delta, target_bytes)
+        size_flag = "ok" if in_band(delta, target_bytes, band_bytes) else "off_band"
+        if args.layout == "mixed":
+            large_target = int((args.size_mb * MIB) * (MIXED_LARGE_FRACTION or 0.0))
+            large_got = result.get("large_memory")
+            if large_got is not None:
+                large_dev = deviation(large_got, large_target)
+                if abs(large_got - large_target) > large_target * tolerance / 100.0:
+                    size_flag = "off_band"
+        if abs(dev) > off_band_cap:
+            sys.exit(f"closest reachable delta {delta} is {dev:+.2f}% from "
+                     f"{target_bytes}, beyond the {off_band_cap}% cap; back to Fable")
+        if large_dev is not None and abs(large_dev) > off_band_cap:
+            sys.exit(f"mixed large key is {large_dev:+.2f}% from its target, "
+                     f"beyond the {off_band_cap}% cap")
+        if not in_band(delta, target_bytes, band_bytes) and args.layout in (
+                "10k100k", "16k65k"):
+            sys.exit(f"{args.layout}: off band after {args.max_rounds} rounds")
 
     if result["dbsize"] != plan["expected_keys"]:
         sys.exit(f"dataset has {result['dbsize']} keys, expected "
@@ -2057,8 +2152,8 @@ def main(argv=None):
     if not result["encoding"]["ok"]:
         sys.exit(f"encoding assert failed: {result['encoding']['mismatches']}")
 
-    # one_huge never reaches here: it exits awaiting Fable's band ruling.
-    incompressibility = None
+    if args.layout != "one_huge":
+        incompressibility = None
 
     vectors = make_test_vectors(args)
     huge_vectors = huge_vectors_for(args, plan)
@@ -2103,6 +2198,19 @@ def main(argv=None):
         "loadgen_spec": loadgen_spec(args, plan, vectors),
         "rounds": len(history),
     }
+    if args.layout == "one_huge":
+        # manifest_extra (YAML common.dataset_layouts.one_huge)
+        manifest.update({
+            "keys_by_layout": plan["keys"],
+            "base_manifest_sha256": base_manifest_sha,
+            "base_post_load_used_memory_delta": base_delta,
+            "huge_delta_bytes": acceptance["huge_delta_bytes"],
+            "huge_delta_mib": acceptance["huge_delta_mib"],
+            "huge_memory_usage_bytes_per_key":
+                result["huge"]["memory_usage_bytes_per_key"],
+            "acceptance_low_bytes": HUGE_CFG["acceptance_low"],
+            "acceptance_high_bytes": HUGE_CFG["acceptance_high"],
+        })
     if args.layout in ("10k100k", "16k65k"):
         manifest["stagger_proof"] = stagger_proof(history, plan, target_bytes)
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
