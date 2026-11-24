@@ -174,13 +174,19 @@ def set_member(seed, shape, index):
     return assert_length(member, expected, "set_member/100b")
 
 
-def huge_payload(seed, key_index, nbytes):
+def huge_payload(seed, key_index, nbytes=None):
     """`huge_payload(k)` = concat(Hb('huge'+k, j) for j = 0..n-1).
 
     `nbytes` is the configured `common.dataset_layouts.one_huge.huge_payload`
     size; the shared prefix vectors pass a short length explicitly. Raw bytes,
     never hex.
     """
+    if nbytes is None:
+        if HUGE_CFG["payload_bytes"] is None:
+            spec = os.environ.get("ADR10_GATE_SPEC")
+            if spec:
+                configure_dataset(read_gate_config(spec))
+        nbytes = HUGE_CFG["payload_bytes"]
     if nbytes is None or nbytes <= 0:
         raise RuntimeError("huge_payload needs a positive configured size")
     out = bytearray()
