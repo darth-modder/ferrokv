@@ -440,42 +440,40 @@ impl Server {
         // - eventloop_duration_cmd_sum = cumulative top-level command usec;
         // - instantaneous_eventloop_cycles_per_sec / _duration_usec = the
         //   mean of the last 16 100 ms windows (`trackInstantaneousMetric`).
-        let text = text
-            .replacen(
-                "eventloop_cycles:1",
-                &format!("eventloop_cycles:{}", self.eventloop_cycles),
-                1,
-            )
-            .replacen(
-                "eventloop_duration_sum:1",
-                &format!("eventloop_duration_sum:{}", self.eventloop_duration_sum_us),
-                1,
-            )
-            .replacen(
-                "eventloop_duration_cmd_sum:1",
-                &format!(
-                    "eventloop_duration_cmd_sum:{}",
-                    self.eventloop_duration_cmd_sum_us
-                ),
-                1,
-            )
-            .replacen(
-                "instantaneous_eventloop_cycles_per_sec:1",
-                &format!(
-                    "instantaneous_eventloop_cycles_per_sec:{}",
-                    self.inst_eventloop_cycles.average()
-                ),
-                1,
-            )
-            .replacen(
-                "instantaneous_eventloop_duration_usec:1",
-                &format!(
-                    "instantaneous_eventloop_duration_usec:{}",
-                    self.inst_eventloop_duration.average()
-                ),
-                1,
-            );
-        text
+        text.replacen(
+            "eventloop_cycles:1",
+            &format!("eventloop_cycles:{}", self.eventloop_cycles),
+            1,
+        )
+        .replacen(
+            "eventloop_duration_sum:1",
+            &format!("eventloop_duration_sum:{}", self.eventloop_duration_sum_us),
+            1,
+        )
+        .replacen(
+            "eventloop_duration_cmd_sum:1",
+            &format!(
+                "eventloop_duration_cmd_sum:{}",
+                self.eventloop_duration_cmd_sum_us
+            ),
+            1,
+        )
+        .replacen(
+            "instantaneous_eventloop_cycles_per_sec:1",
+            &format!(
+                "instantaneous_eventloop_cycles_per_sec:{}",
+                self.inst_eventloop_cycles.average()
+            ),
+            1,
+        )
+        .replacen(
+            "instantaneous_eventloop_duration_usec:1",
+            &format!(
+                "instantaneous_eventloop_duration_usec:{}",
+                self.inst_eventloop_duration.average()
+            ),
+            1,
+        )
     }
 
     fn info_replication(&self) -> String {
