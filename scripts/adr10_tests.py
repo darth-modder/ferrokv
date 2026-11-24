@@ -2,15 +2,17 @@
 """Pytest-free tests for the ADR-0010 4e-1 Python tools.
 
 Run: python3 -I scripts/adr10_tests.py
-These are the Python RED/GREEN probes from the 4e-1 Opus review:
-bincheck false PASS, cache-hit manifest rewrite, K=1 one-sided crash,
-fork-child CPU void, plus the required spec parameters and YAML scoping.
+These cover the 4e-1 Opus round-1/round-2 probes plus the gate-spec v4
+addendum: shape length asserts, the one_huge incompressibility check, pair
+memory (parent VmRSS + live-child Private_Dirty), the cumulative void CPU
+arithmetic, and the idle-calibration mode.
 """
 import contextlib
 import importlib.util
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -22,13 +24,14 @@ SCRIPTS = ROOT / "scripts"
 SCRATCH = Path(os.environ.get(
     "ADR10_TEST_SCRATCH",
     "/home/gomputer-server/workspace/general/git/valkey-rust-project/"
-    "artifacts/adr-0010/c/step4/4e1/scratch-fix2",
+    "artifacts/adr-0010/c/step4/4e1/scratch-fix2b",
 ))
 VALKEY = os.environ.get(
     "VALKEY_SERVER",
     "/home/gomputer-server/workspace/general/git/valkey-rust-project/"
     "reference/valkey-9.1.2/src/valkey-server",
 )
+MIB = 1024 * 1024
 
 
 def load(name):
@@ -50,17 +53,35 @@ def scratch(name):
     return base
 
 
+# The gate-spec v4 keys the tools read. Nothing here is a code default: the
+# test fixture mirrors the YAML block the gate uses.
 GATE_YAML = """\
 common:
   dataset_size_tolerance_pct: 2
   dataset_off_band_cap_pct: 15
   read_pct: 90
+  dataset_shapes:
+    tiny:  {hash_field_bytes: 8, hash_value_bytes: 8, hash_value: "H('v',i)[:8]", set_member_bytes: 8}
+    100b:  {hash_field_bytes: 8, hash_value_bytes: 100, hash_value: "x", set_member_bytes: 100, set_member: "x"}
+    length_assert: "generator and loadgen assert every emitted length"
+    test_vectors_in_manifest: 3
+  dataset_layouts:
+    one_huge: {base: "the R1 100 MiB tiny one", huge_keys: "adr10:<type>:huge:<0..3>", huge_payload: "concat(Hb('huge' + str(k), j) for j in 0..524287); 524288 x 32 B = 16,777,216 B exactly, no truncation", huge_vectors_in_manifest: "digest and first 32 B", incompressibility_check: "Valkey RDB file size >= base RDB file size + 0.99 x 4 x 16 MiB", band: "post-load delta", rows: [R4], types: [hash, set]}
+  memory_sampler:
+    interval_ms: 100
+    skew_max_ms: 10
+    skew_fail_pct: 5
   void:
+    idle_calibration:
+      runs: 3
+      duration_s: 60
+      statistic: median
+      records: [idle_other_pct_of_core, idle_irq_pct_of_core, idle_softirq_pct_of_core, idle_kthread_pct_of_core, idle_steal_pct_of_core]
+      host_fit_max_other_pct_of_core: 2
     criteria:
       host_load_sample:
-        include_softirq: false
-  reference:
-    valkey_child_memory: private_dirty
+        bracket: "[rep_start, rep_end]; a bracket shorter than 2 s is extended at the end to 2 s"
+        other_process_cpu_max_pct_of_core: 5
 """
 
 
@@ -197,75 +218,274 @@ def test_k1_one_sided_history_does_not_crash():
 
 
 # --------------------------------------------------------------------------
-# H2: the CPU sampler includes live children and reaped cutime/cstime.
+# v4 item 1: every emitted name and payload is length-asserted.
 # --------------------------------------------------------------------------
-def test_fork_child_cpu_is_in_the_excluded_tree():
-    assert hasattr(sampler, "proc_tree_jiffies"), "no process-tree CPU sampler"
-    pid = os.getpid()
-    before = sampler.proc_tree_jiffies(pid)
-    child = busy_child(0.5)
+def test_length_assert_rejects_a_wrong_shape_formula():
+    assert len(ds.hash_field(12345)) == 8
+    assert len(ds.hash_value(1, "tiny", 0)) == 8
+    assert len(ds.hash_value(1, "100b", 0)) == 100
+    assert len(ds.set_member(1, "tiny", 0)) == 8
+    assert len(ds.set_member(1, "100b", 0)) == 100
+
+    original = dict(ds.SHAPE_CFG["tiny"])
     try:
-        time.sleep(0.15)
-        during = sampler.proc_tree_jiffies(pid)
+        ds.SHAPE_CFG["tiny"]["hash_value_bytes"] = 9
+        try:
+            ds.hash_value(1, "tiny", 0)
+        except RuntimeError as exc:
+            assert "hash_value/tiny" in str(exc), exc
+        else:
+            raise AssertionError("a wrong 8 B value passed the length assert")
+    finally:
+        ds.SHAPE_CFG["tiny"] = original
+
+    try:
+        ds.assert_length(b"short", 100, "probe")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("assert_length accepted a wrong length")
+
+
+def test_huge_payload_is_exactly_v4_binary_digests():
+    payload = ds.huge_payload(1, 0)
+    assert len(payload) == 524288 * 32
+    import hashlib
+    want = hashlib.sha256(b"1:huge0:0").digest()
+    assert payload[:32] == want
+    assert any(b > 0x7f for b in payload[:64]), "payload is hex text, not bytes"
+
+
+def test_incompressibility_check_rejects_hex_payload():
+    huge = 16 * MIB
+    base = 1_000_000
+    ok = ds.incompressibility_check(
+        base, base + int(0.99 * 4 * huge) + 1, 4, huge, 0.99)
+    assert ok["ok"], ok
+    hex_rdb = base + int(0.757 * 4 * huge)
+    bad = ds.incompressibility_check(base, hex_rdb, 4, huge, 0.99)
+    assert not bad["ok"], bad
+    assert bad["required_bytes"] > hex_rdb
+
+
+# --------------------------------------------------------------------------
+# v4 item 3: pair memory = parent VmRSS + live child Private_Dirty.
+# --------------------------------------------------------------------------
+def test_pair_memory_probe_private_dirty_not_double_counted():
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # child dirties N MiB after the fork
+        try:
+            os.close(read_fd)
+            n = 8 * MIB
+            buf = bytearray(n)
+            for offset in range(0, n, 4096):
+                buf[offset] = 1
+            os.write(write_fd, b"1")
+            time.sleep(5)
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    try:
+        assert os.read(read_fd, 1) == b"1"
+        deadline = time.time() + 5
+        dirty = 0
+        while time.time() < deadline:
+            dirty = sampler.proc_private_dirty(pid) or 0
+            if dirty >= 6 * MIB:
+                break
+            time.sleep(0.02)
+        sample = sampler.pair_sample(os.getpid())
+        assert dirty >= 6 * MIB, dirty
+        assert pid in sample["children"], sample["children"]
+        assert sample["private_dirty"] >= 6 * MIB, sample
+        assert sample["pair_bytes"] >= sample["rss"] + 6 * MIB, sample
+        # RSS + RSS double counts the copy-on-write pages the child inherits.
+        assert sample["child_rss"] > sample["private_dirty"] + MIB, sample
+        assert sample["rss"] + sample["child_rss"] > sample["pair_bytes"], sample
+    finally:
+        os.close(read_fd)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+
+
+# --------------------------------------------------------------------------
+# v4 item 4: cumulative void CPU arithmetic.
+# --------------------------------------------------------------------------
+def cpu_stat(utime=0, stime=0, cutime=0, cstime=0, ppid=1, flags=0):
+    return {"state": "R", "ppid": ppid, "flags": flags, "utime": utime,
+            "stime": stime, "cutime": cutime, "cstime": cstime}
+
+
+def system_stats(**kwargs):
+    out = {"user": 0, "nice": 0, "system": 0, "idle": 0, "iowait": 0,
+           "irq": 0, "softirq": 0, "steal": 0}
+    out.update(kwargs)
+    return out
+
+
+def snap(time_ns, procs, system=None, children=None):
+    out = {"time_ns": time_ns,
+           "system": system if system is not None else system_stats(),
+           "procs": procs}
+    if children is not None:
+        out["children"] = children
+    return out
+
+
+def test_foreign_process_cpu_is_counted():
+    start = sampler.snapshot_cpu()
+    child = busy_child(0.8)
+    try:
         child.wait(timeout=10)
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
-    after = sampler.proc_tree_jiffies(pid)
-    before_total = ds_total(before)
-    during_total = ds_total(during)
-    after_total = ds_total(after)
-    assert during_total > before_total, (before, during)
-    assert after_total >= during_total, (during, after)
+    end = sampler.snapshot_cpu()
+    result = sampler.void_share(start, end, roots=[], rig_pid=None,
+                                threshold_pct=5)
+    assert result["other_cpu_jiffies"] > 0, result
+    assert result["other_pct_of_core"] > 0, result
+    assert result["void"] is True, result
 
 
-def ds_total(tree):
-    return sum(tree.get(k, 0) for k in ("user", "system"))
+def test_reaped_allowlisted_child_is_not_counted():
+    code = (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "'import time\\nt=time.time()+0.8\\nwhile time.time()<t: pass'])\n"
+        "child.wait()\n"
+        "time.sleep(4)\n"
+    )
+    root = subprocess.Popen([sys.executable, "-c", code])
+    try:
+        time.sleep(0.2)
+        start = sampler.snapshot_cpu(collect_children=True)
+        time.sleep(1.0)
+        end = sampler.snapshot_cpu(collect_children=True)
+        result = sampler.void_share(start, end, roots=[root.pid],
+                                    rig_pid=os.getpid(), threshold_pct=5)
+    finally:
+        root.kill()
+        root.wait()
+    assert result["errors"] == [], result
+    assert result["excluded_cpu_jiffies"] > 0, result
+    assert result["other_cpu_jiffies"] < result["excluded_cpu_jiffies"], result
+
+
+def test_kernel_thread_is_excluded():
+    start = snap(0, {
+        2: cpu_stat(utime=10, ppid=0, flags=sampler.KTHREAD_FLAG),
+        100: cpu_stat(utime=0, ppid=1),
+    })
+    end = snap(1_000_000_000, {
+        2: cpu_stat(utime=510, ppid=0, flags=sampler.KTHREAD_FLAG),
+        100: cpu_stat(utime=0, ppid=1),
+    })
+    result = sampler.void_share(start, end, roots=[], rig_pid=None,
+                                threshold_pct=5)
+    assert result["kthread_cpu_jiffies"] == 500, result
+    assert result["other_cpu_jiffies"] == 0, result
+    assert result["errors"] == [], result
+
+
+def test_void_share_includes_steal_and_reports_irq():
+    start = snap(0, {100: cpu_stat()}, system_stats(irq=10, steal=5))
+    end = snap(1_000_000_000, {100: cpu_stat()},
+               system_stats(irq=20, steal=15))
+    result = sampler.void_share(start, end, roots=[], rig_pid=None,
+                                threshold_pct=5)
+    assert result["steal_jiffies"] == 10, result
+    assert result["other_cpu_jiffies"] == 10, result
+    assert result["irq_pct_of_core"] > 0, result
+    assert result["irq_jiffies"] == 10, result
 
 
 # --------------------------------------------------------------------------
-# M8/M9: the Fable parameters are required; a missing key is an error.
+# v4 item 5: idle calibration (3 x 60 s in the gate; synthetic here).
 # --------------------------------------------------------------------------
-def test_sampler_requires_include_softirq():
-    directory = scratch("softirq")
+def test_idle_calibration_median_and_host_fit():
+    # Each run: one user process consumes 1, 2, then 3 jiffies over 1 s.
+    pairs = []
+    for jiffies in (1, 2, 3):
+        pairs.append((
+            snap(0, {100: cpu_stat()}),
+            snap(1_000_000_000, {100: cpu_stat(utime=jiffies)}),
+        ))
+    sequence = [item for pair in pairs for item in pair]
+    config = {
+        "runs": 3,
+        "duration_s": 1,
+        "statistic": "median",
+        "records": [
+            "idle_other_pct_of_core", "idle_irq_pct_of_core",
+            "idle_softirq_pct_of_core", "idle_kthread_pct_of_core",
+            "idle_steal_pct_of_core",
+        ],
+        "host_fit_max": 2,
+        "threshold_pct": 5,
+    }
+    report = sampler.idle_calibration(
+        config, roots=[], rig_pid=None,
+        snapshot_fn=lambda: sequence.pop(0), sleep_fn=lambda _s: None)
+    assert report["runs"] == 3
+    assert len(report["records"]) == 3
+    # CLK_TCK is 100 or 250; in both cases the median share is 2 or 0.8 %.
+    assert report["idle_other_pct_of_core"] <= 2, report
+    assert report["host_fit"] is True, report
+    assert report["ok"] is True, report
+
+
+def test_idle_calibration_flags_an_unfit_host():
+    pairs = []
+    for _ in range(3):
+        pairs.append((
+            snap(0, {100: cpu_stat()}),
+            snap(1_000_000_000, {100: cpu_stat(utime=50)}),
+        ))
+    sequence = [item for pair in pairs for item in pair]
+    config = {
+        "runs": 3, "duration_s": 1, "statistic": "median",
+        "records": ["idle_other_pct_of_core"],
+        "host_fit_max": 2, "threshold_pct": 5,
+    }
+    report = sampler.idle_calibration(
+        config, roots=[], rig_pid=None,
+        snapshot_fn=lambda: sequence.pop(0), sleep_fn=lambda _s: None)
+    assert report["idle_other_pct_of_core"] > 2, report
+    assert report["host_fit"] is False
+    assert report["ok"] is False
+
+
+# --------------------------------------------------------------------------
+# v4 item 6: the sampler reads its cadence and skew limits from the YAML.
+# --------------------------------------------------------------------------
+def test_sampler_requires_memory_sampler_keys():
+    directory = scratch("memkeys")
     spec = write_gate_spec(directory, """\
 common:
   dataset_size_tolerance_pct: 2
   dataset_off_band_cap_pct: 15
   read_pct: 90
+  dataset_shapes:
+    tiny:  {hash_field_bytes: 8, hash_value_bytes: 8, set_member_bytes: 8}
+    100b:  {hash_field_bytes: 8, hash_value_bytes: 100, set_member_bytes: 100}
+  dataset_layouts:
+    one_huge: {huge_keys: "huge:<0..3>", huge_payload: "524288 x 32 B", huge_vectors_in_manifest: "x", incompressibility_check: "0.99 x 4 x 16 MiB", base: "x", band: "x", rows: [R4], types: [hash]}
 """)
-    with contextlib.redirect_stderr(io.StringIO()) as err:
+    with contextlib.redirect_stderr(io.StringIO()):
         try:
             sampler.main(["--pid", "1", "--out", str(directory / "s.csv"),
                           "--spec", str(spec), "--address", "127.0.0.1:1"])
         except SystemExit as exc:
             assert exc.code != 0
-            assert "include_softirq" in str(exc), exc
+            assert "interval_ms" in str(exc), exc
         else:
-            raise AssertionError("missing include_softirq was accepted")
-
-
-def test_sampler_requires_valkey_child_memory():
-    directory = scratch("childmem")
-    spec = write_gate_spec(directory, """\
-common:
-  dataset_size_tolerance_pct: 2
-  dataset_off_band_cap_pct: 15
-  void:
-    criteria:
-      host_load_sample:
-        include_softirq: true
-""")
-    with contextlib.redirect_stderr(io.StringIO()) as err:
-        try:
-            sampler.main(["--pid", "1", "--out", str(directory / "s.csv"),
-                          "--spec", str(spec), "--address", "127.0.0.1:1"])
-        except SystemExit as exc:
-            assert exc.code != 0
-            assert "valkey_child_memory" in str(exc), exc
-        else:
-            raise AssertionError("missing valkey_child_memory was accepted")
+            raise AssertionError("missing interval_ms was accepted")
 
 
 def test_sampler_validates_pid_against_info():
@@ -274,6 +494,13 @@ def test_sampler_validates_pid_against_info():
     error = sampler.validate_pid({"process_id": "123"}, 999)
     assert error and "999" in error and "123" in error
     assert sampler.validate_pid({}, 1)
+
+
+def test_void_preflight_requires_the_rig_to_parent_every_root():
+    start = snap(0, {10: cpu_stat(ppid=20), 20: cpu_stat(ppid=1)})
+    assert sampler.preflight_roots(start, [10], 20) == []
+    errors = sampler.preflight_roots(start, [10], 99)
+    assert errors and "outside the allowlist" in errors[0], errors
 
 
 # --------------------------------------------------------------------------
@@ -346,7 +573,7 @@ def test_reference_version_and_allocator_are_checked():
 
 
 # --------------------------------------------------------------------------
-# M6: the huge payload is binary digests; the shared vectors match.
+# M6: binary huge payload; the shared vectors match.
 # --------------------------------------------------------------------------
 def test_huge_payload_is_binary_digests():
     import hashlib
@@ -354,6 +581,24 @@ def test_huge_payload_is_binary_digests():
                     for j in range(3))[:80]
     assert ds.huge_payload(1, 0, 80) == want
     assert any(b > 0x7f for b in ds.huge_payload(1, 0, 64))
+
+
+def test_huge_vectors_are_digest_and_prefix():
+    vectors = ds.huge_payload_vectors(1, ["a", "b"])
+    assert len(vectors) == 2
+    for vector in vectors:
+        assert vector["bytes"] == 524288 * 32
+        assert len(vector["first32_hex"]) == 64
+        assert len(vector["digest_hex"]) == 64
+    ds.verify_huge_vectors(vectors, 1)
+    bad = [dict(vectors[0])]
+    bad[0]["digest_hex"] = "0" * 64
+    try:
+        ds.verify_huge_vectors(bad, 1)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("a bad huge digest was accepted")
 
 
 def test_shared_vectors_regenerate_byte_identical():
@@ -371,18 +616,24 @@ def test_read_gate_spec_parses_only_the_yaml_block():
     directory = scratch("yaml-scope")
     path = directory / "gate.md"
     path.write_text(
-        "```yaml\n"
-        "common:\n"
-        "  dataset_size_tolerance_pct: 2\n"
-        "  dataset_off_band_cap_pct: 15\n"
-        "  read_pct: 90\n"
-        "```\n"
+        "```yaml\n" + GATE_YAML + "```\n"
         "# prose after the block must not be read\n"
         "dataset_size_tolerance_pct: 99\n"
         "dataset_off_band_cap_pct: 99\n"
         "read_pct: 1\n")
     tolerance, cap, read_pct = ds.read_gate_spec(path)
     assert (tolerance, cap, read_pct) == (2.0, 15.0, 90.0), (tolerance, cap, read_pct)
+
+
+def test_dataset_config_is_read_from_the_yaml():
+    directory = scratch("dataset-config")
+    spec = write_gate_spec(directory)
+    config = ds.read_gate_config(spec)
+    assert config["shapes"]["tiny"]["hash_value_bytes"] == 8
+    assert config["shapes"]["100b"]["set_member_bytes"] == 100
+    assert config["huge"]["payload_bytes"] == 524288 * 32
+    assert config["huge"]["keys"] == 4
+    assert config["incompressibility_factor"] == 0.99
 
 
 def test_max_rounds_is_capped_at_four():
