@@ -1,128 +1,162 @@
 #!/usr/bin/env python3
-"""ADR-0010 (c) step 4e: jemalloc-symbol check for reference/engine binaries.
+"""ADR-0010 (c) step 4e: exact jemalloc proof for reference/engine binaries.
 
-Fails if a FerroKV or Valkey binary lacks jemalloc symbols. This is the guard
-for the 0.881 G13 false alarm, where the reference build was not jemalloc
-(Fable add 9; gate-spec §3.15 negative proof).
+The 0.881 G13 false alarm came from a libc reference build whose `zmalloc.c`
+still contains the string `set_jemalloc_bg_thread`. Substring checks and raw
+byte scans therefore cannot prove jemalloc. This check requires:
+
+  * Valkey: `--version` contains `malloc=jemalloc-`, and (with `--address`)
+    `INFO memory` reports `mem_allocator:jemalloc...`;
+  * exact *defined* symbols from `nm --defined-only`:
+      Valkey   `je_malloc` and `je_mallctl`
+      FerroKV  `_rjem_malloc` and `_rjem_mallocx`
+  * no raw-scan PASS.
 
 Usage:
-  adr10_bincheck.py BIN [BIN ...] [--marker NAME ...] [--json]
+  adr10_bincheck.py BIN [BIN ...] [--engine valkey|ferrovk|auto] [--json]
+                    [--address HOST:PORT]
 
-Symbol sources, in order: `nm -a`, `nm -D`, `readelf -sW`, `dumpbin /symbols`
-on Windows, then a raw byte scan of the file. Exit 0 only if every binary
-matches at least one marker. Standard library only; run with python3 -I.
+Standard library only; run with python3 -I.
 """
 import argparse
 import json
 import os
+import re
 import shutil
+import socket
 import subprocess
 import sys
 
-DEFAULT_MARKERS = [
-    "je_malloc",
-    "je_free",
-    "je_mallctl",
-    "je_malloc_stats_print",
-    "malloc_stats_print",
-    "mallctl",
-    "_rjem_malloc",
-    "rjem_malloc",
-    "jemalloc_version",
-    "jemalloc",
-]
+SYMBOL_SETS = {
+    "valkey": ["je_malloc", "je_mallctl"],
+    "ferrovk": ["_rjem_malloc", "_rjem_mallocx"],
+}
 
 
-def run(cmd):
+def run(cmd, timeout=120):
     try:
         proc = subprocess.run(cmd, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, timeout=120)
+                              stderr=subprocess.STDOUT, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode != 0:
-        return None
-    return proc.stdout
+        return None, None
+    return proc.returncode, proc.stdout
 
 
-def symbol_text(path):
-    """Return a text blob of the binary's symbol names, or None."""
-    attempts = []
-    if os.name == "nt":
-        dumpbin = shutil.which("dumpbin")
-        if dumpbin:
-            attempts.append([dumpbin, "/symbols", path])
+def defined_symbols(path):
+    """Names of defined symbols (no raw scan, no substring search)."""
     nm = shutil.which("nm")
-    if nm:
-        attempts.append([nm, "-a", path])
-        attempts.append([nm, "-D", path])
-    readelf = shutil.which("readelf")
-    if readelf:
-        attempts.append([readelf, "-sW", path])
-    for cmd in attempts:
-        out = run(cmd)
-        if out:
-            return out.decode("utf-8", errors="replace")
-    return None
+    if not nm:
+        return set()
+    names = set()
+    for extra in ([], ["-D"]):
+        code, out = run([nm, "--defined-only", *extra, path])
+        if code != 0 or not out:
+            continue
+        for line in out.decode("utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            # Default nm output: "<value> <type> <name>".
+            name = parts[-1]
+            # Strip a possible version suffix (name@@VER / name@VER).
+            name = name.split("@", 1)[0]
+            if re.fullmatch(r"[A-Za-z_.$][A-Za-z0-9_.$]*", name):
+                names.add(name)
+    return names
 
 
-def raw_scan(path, markers):
+def version_has_jemalloc(path):
+    code, out = run([path, "--version"], timeout=30)
+    if out is None:
+        return False, ""
+    text = out.decode("utf-8", errors="replace")
+    return ("malloc=jemalloc-" in text), text.strip()
+
+
+def info_mem_allocator(address):
+    """Query INFO memory for mem_allocator. Returns None on any failure."""
     try:
-        size = os.path.getsize(path)
+        host, port = address.rsplit(":", 1)
+        sock = socket.create_connection((host, int(port)), timeout=5)
     except OSError:
         return None
-    if size > 512 * 1024 * 1024:
+    try:
+        sock.sendall(b"*2\r\n$4\r\nINFO\r\n$6\r\nmemory\r\n")
+        data = sock.recv(65536)
+    except OSError:
         return None
-    with open(path, "rb") as fh:
-        data = fh.read()
-    found = []
-    for marker in markers:
-        if marker.encode() in data:
-            found.append(marker)
-    return found
+    finally:
+        sock.close()
+    text = data.decode("utf-8", errors="replace")
+    match = re.search(r"^mem_allocator:(.*)$", text, re.MULTILINE)
+    return match.group(1).strip() if match else None
 
 
-def check(path, markers):
-    if not os.path.isfile(path):
-        return {"binary": path, "ok": False, "reason": "not a file", "matched": []}
-    text = symbol_text(path)
-    matched = []
-    if text is not None:
-        matched = [m for m in markers if m in text]
-    source = "symbols"
-    if not matched:
-        found = raw_scan(path, markers)
-        if found is not None:
-            matched = found
-            source = "raw-scan"
-    ok = bool(matched)
+def check(path, engine="auto", address=None):
     result = {
         "binary": os.path.abspath(path),
-        "ok": ok,
-        "source": source if matched else (source if text is not None else "none"),
-        "matched": matched,
+        "engine": engine,
+        "ok": False,
+        "defined_symbols": [],
+        "matched_set": None,
+        "version": None,
+        "mem_allocator": None,
     }
-    if not ok:
-        result["reason"] = "no jemalloc symbol marker found"
+    if not os.path.isfile(path):
+        result["reason"] = "not a file"
+        return result
+    symbols = defined_symbols(path)
+    result["defined_symbols"] = sorted(symbols)
+    candidates = list(SYMBOL_SETS) if engine == "auto" else [engine]
+    for name in candidates:
+        required = SYMBOL_SETS[name]
+        if not all(sym in symbols for sym in required):
+            continue
+        version_ok = True
+        version_text = None
+        if name == "valkey":
+            version_ok, version_text = version_has_jemalloc(path)
+            result["version"] = version_text
+        if not version_ok:
+            result["reason"] = "--version lacks malloc=jemalloc-"
+            continue
+        if address is not None:
+            allocator = info_mem_allocator(address)
+            result["mem_allocator"] = allocator
+            if not (allocator or "").startswith("jemalloc"):
+                result["reason"] = f"INFO mem_allocator is {allocator!r}, not jemalloc"
+                continue
+        result["ok"] = True
+        result["matched_set"] = name
+        result["required_symbols"] = required
+        return result
+    if "reason" not in result:
+        result["reason"] = (
+            "no complete set of defined jemalloc symbols: "
+            + ", ".join(
+                f"{n} needs {SYMBOL_SETS[n]}" for n in candidates
+            )
+        )
     return result
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="ADR-0010 jemalloc symbol check")
+    parser = argparse.ArgumentParser(description="ADR-0010 exact jemalloc proof")
     parser.add_argument("binaries", nargs="+")
-    parser.add_argument("--marker", action="append", default=[],
-                        help="extra marker substring (repeatable)")
+    parser.add_argument("--engine", choices=["valkey", "ferrovk", "auto"],
+                        default="auto")
+    parser.add_argument("--address", help="also require INFO mem_allocator")
     parser.add_argument("--json", action="store_true",
                         help="print machine-readable results")
     args = parser.parse_args(argv)
-    markers = list(DEFAULT_MARKERS) + args.marker
-    results = [check(path, markers) for path in args.binaries]
+    results = [check(path, args.engine, args.address) for path in args.binaries]
     if args.json:
         print(json.dumps(results, indent=2))
     else:
         for result in results:
             status = "PASS" if result["ok"] else "FAIL"
-            detail = ", ".join(result["matched"][:4]) or result.get("reason", "")
-            print(f"{status} {result['binary']} [{result.get('source', '')}] {detail}")
+            detail = result.get("matched_set") or result.get("reason", "")
+            print(f"{status} {result['binary']} [{detail}]")
     return 0 if all(r["ok"] for r in results) else 1
 
 

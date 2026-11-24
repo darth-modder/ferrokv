@@ -31,7 +31,8 @@ Sizing (gate-spec §2.1):
   K = 1: in band when any N can; otherwise the nearest reachable post-load
          delta on either side (tie -> lower), `size_flag: off_band` and a signed
          deviation. A deviation over `dataset_off_band_cap_pct` stops.
-  At most --max-rounds (default 4) build -> SAVE -> fresh-process load rounds.
+  At most --max-rounds (hard cap 4) build -> SAVE -> fresh-process load rounds.
+  `--keys` is a documented smoke scale-down only (gate runs leave it unset).
 
 Usage:
   adr10_dataset.py --type hash|set --size-mb N --shape tiny|100b \
@@ -47,6 +48,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -55,6 +57,7 @@ import time
 from pathlib import Path
 
 VERSION = "adr10-dataset/2"
+YAML_BLOCK = re.compile(r"```yaml[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 VALKEY_VERSION = "9.1.2"
 MIB = 1024 * 1024
 
@@ -73,6 +76,14 @@ PER_ENTRY_SEED = {
 }
 KEY_OVERHEAD = 96.0
 SMALL_KEY_BYTES = 450.0
+# Encoding definition, not gate thresholds: the pre-registered dataset says
+# every large key is `hashtable` and every mixed small key is `listpack`.
+# These are the Valkey 9.1.2 defaults named by gate-spec §2.1; the assert must
+# not follow whatever CONFIG the engine under test happens to use.
+HASH_MAX_LISTPACK_ENTRIES = 512
+HASH_MAX_LISTPACK_VALUE = 64
+SET_MAX_LISTPACK_ENTRIES = 128
+SET_MAX_LISTPACK_VALUE = 64
 # Valkey 9.1.2 hashtable: NUM_BUCKETS = next_pow2(ceil(N * 5 / 32)),
 # sizeof(bucket) = 64 (presence + 7 hashes + 7 pointers). Seed-only model;
 # the measurement always decides.
@@ -119,24 +130,27 @@ def hash_value(seed, shape, index):
 def set_member(seed, shape, index):
     if shape == "tiny":
         return entry_name(b"m", index, 8)
-    name = entry_name(b"m", index, 8)
-    # The YAML writes H('m',i)[:92], but one SHA-256 hex digest is 64 chars.
-    # `set_member_bytes: 100` is the binding size, so take 92 bytes from two
-    # index-derived digests (the same pattern as the 100 B hash value).
+    # 'm' + base36(i).zfill(7) + (H('m',i)+H('n',i))[:92] == 100 B. One
+    # SHA-256 hex digest is 64 chars, so the 92 B payload spans two digests
+    # (the same pattern as the 100 B hash value).
+    name = b"m" + base36(index).zfill(7).encode()
     payload = H(seed, "m", index) + H(seed, "n", index)
     return name + payload[:92].encode()
 
 
 def huge_payload(seed, key_index, nbytes):
-    chunks = []
-    total = 0
-    i = 0
-    while total < nbytes:
-        chunk = H(seed, f"huge{key_index}", i)
-        chunks.append(chunk)
-        total += len(chunk)
-        i += 1
-    return "".join(chunks)[:nbytes].encode()
+    """Binary concatenated sha256(f"{seed}:huge{k}:{j}").digest(), truncated.
+
+    Binary digests are LZF-incompressible; the old hex text compressed to
+    0.757 under LZF, which made the 16 MiB huge entry a fake 4 MiB.
+    """
+    out = bytearray()
+    j = 0
+    while len(out) < nbytes:
+        out.extend(hashlib.sha256(
+            f"{seed}:huge{key_index}:{j}".encode()).digest())
+        j += 1
+    return bytes(out[:nbytes])
 
 
 def max_item_bytes(kind, shape, huge_bytes=None):
@@ -435,8 +449,13 @@ def plan_one(args, n):
     }
 
 
+def layout_key_count(args, layout):
+    """Gate K from the spec; `--keys` is a documented smoke scale-down only."""
+    return getattr(args, "keys_override", None) or LAYOUT_KEYS[layout]
+
+
 def plan_staggered(args, layout, n, k_hi):
-    count = LAYOUT_KEYS[layout]
+    count = layout_key_count(args, layout)
     tag = "10k100k" if layout == "10k100k" else "16k65k"
     keys = [f"adr10:hash:{tag}:{i}" for i in range(count)]
     counts = [n + 1 if i < k_hi else n for i in range(count)]
@@ -524,23 +543,14 @@ def plan_mixed(args, n_large, small_count):
     }
 
 
-def config_int(client, name, default):
-    reply = client.cmd("CONFIG", "GET", name)
-    if isinstance(reply, Err) or not isinstance(reply, list) or len(reply) != 2:
-        return default
-    try:
-        return int(reply[1])
-    except (TypeError, ValueError):
-        return default
-
-
-def expected_encoding(kind, entries, max_item, limits):
+def expected_encoding(kind, entries, max_item, limits=None):
+    """The literal pre-registered encoding (never read from CONFIG)."""
     if kind == "hash":
-        max_entries = limits["hash_max_listpack_entries"]
-        max_value = limits["hash_max_listpack_value"]
+        max_entries = HASH_MAX_LISTPACK_ENTRIES
+        max_value = HASH_MAX_LISTPACK_VALUE
     else:
-        max_entries = limits["set_max_listpack_entries"]
-        max_value = limits["set_max_listpack_value"]
+        max_entries = SET_MAX_LISTPACK_ENTRIES
+        max_value = SET_MAX_LISTPACK_VALUE
     if entries > max_entries or max_item > max_value:
         return "hashtable"
     return "listpack"
@@ -559,6 +569,46 @@ def object_encodings(client, keys):
     return out
 
 
+def verify_server_vectors(client, kind, keys, n, seed, shape, vectors):
+    """Preflight the shared test vectors and key sizes against the server.
+
+    This is the M2 fix: the manifest vectors are not just checked against the
+    Python/loadgen generators, but against the bytes actually loaded.
+    """
+    failures = []
+    batch = 512
+    for lo in range(0, len(keys), batch):
+        chunk = keys[lo:lo + batch]
+        commands = [enc(b"EXISTS", key) for key in chunk]
+        for key, reply in zip(chunk, client.pipeline(commands)):
+            if isinstance(reply, Err) or reply != 1:
+                failures.append(f"EXISTS {key} -> {reply!r}")
+    for key in keys:
+        command = b"HLEN" if kind == "hash" else b"SCARD"
+        reply = client.cmd(command, key)
+        if isinstance(reply, Err) or not isinstance(reply, int) or reply < n:
+            failures.append(f"{command.decode()} {key} -> {reply!r} (< N={n})")
+    if keys:
+        key = keys[0]
+        for vector in vectors:
+            index = vector["entry_index"]
+            if kind == "hash":
+                want = hash_value(seed, shape, index)
+                got = client.cmd(b"HGET", key, hash_field(index))
+                if isinstance(got, Err) or got != want:
+                    failures.append(
+                        f"HGET {key} at entry {index}: got {got!r}, want {want!r}")
+            else:
+                want_member = set_member(seed, shape, index)
+                got = client.cmd(b"SISMEMBER", key, want_member)
+                if isinstance(got, Err) or got != 1:
+                    failures.append(
+                        f"SISMEMBER {key} at entry {index} -> {got!r}")
+    if failures:
+        raise RuntimeError("server test-vector preflight failed: "
+                           + "; ".join(failures[:8]))
+
+
 def check_encodings(client, encoding_plan):
     """Assert the encoding the engine's own listpack limits imply.
 
@@ -570,10 +620,10 @@ def check_encodings(client, encoding_plan):
     """
     kind = encoding_plan["type"]
     limits = {
-        "hash_max_listpack_entries": config_int(client, "hash-max-listpack-entries", 512),
-        "hash_max_listpack_value": config_int(client, "hash-max-listpack-value", 64),
-        "set_max_listpack_entries": config_int(client, "set-max-listpack-entries", 128),
-        "set_max_listpack_value": config_int(client, "set-max-listpack-value", 64),
+        "hash_max_listpack_entries": HASH_MAX_LISTPACK_ENTRIES,
+        "hash_max_listpack_value": HASH_MAX_LISTPACK_VALUE,
+        "set_max_listpack_entries": SET_MAX_LISTPACK_ENTRIES,
+        "set_max_listpack_value": SET_MAX_LISTPACK_VALUE,
     }
     large = encoding_plan["large"]
     actual = object_encodings(client, [entry["key"] for entry in large])
@@ -607,6 +657,7 @@ def check_encodings(client, encoding_plan):
             seen[got] = seen.get(got, 0) + 1
     result = {
         "limits": limits,
+        "literal": True,
         "large_checked": len(large),
         "large_encodings": {k: v for k, v in sorted(seen.items()) if k in ("hashtable", "listpack", "intset")},
         "small_checked": small_checked,
@@ -623,13 +674,62 @@ def run_command(client, *args):
     return reply
 
 
+def info_section(client, section):
+    raw = client.cmd("INFO", section)
+    if isinstance(raw, Err):
+        raise RuntimeError(f"INFO {section} failed: {raw!r}")
+    out = {}
+    for line in raw.decode(errors="replace").splitlines():
+        if ":" in line and not line.startswith("#"):
+            key, value = line.split(":", 1)
+            out[key] = value
+    return out
+
+
+def verify_reference(client):
+    """M7: the reference must be the pre-registered Valkey and allocator."""
+    server = info_section(client, "server")
+    version = server.get("valkey_version") or server.get("redis_version")
+    if version != VALKEY_VERSION:
+        raise RuntimeError(
+            f"reference is Valkey {version!r}, gate-spec requires {VALKEY_VERSION}")
+    memory = info_section(client, "memory")
+    allocator = memory.get("mem_allocator", "")
+    if not allocator.startswith("jemalloc"):
+        raise RuntimeError(
+            f"reference mem_allocator is {allocator!r}, not jemalloc")
+
+
+def start_server_with_retry(args, cache_dir, rdb_name, engine, preferred=None):
+    """Start a server, retrying on a transient bind failure with a new port.
+
+    A killed server can leave a TIME_WAIT endpoint and the free-port probe can
+    race with an ephemeral outbound connection; a bounded retry keeps the
+    generator deterministic without touching the data.
+    """
+    last = None
+    candidates = [preferred] if preferred else []
+    for attempt in range(6):
+        port = candidates[attempt] if attempt < len(candidates) else free_port()
+        server = Server(args.valkey_bin, port, cache_dir, rdb_name, args.timeout,
+                        engine)
+        try:
+            server.wait_ready(min(args.timeout, 600))
+            return server, port
+        except RuntimeError as exc:
+            last = exc
+            server.close()
+            time.sleep(0.2 * (attempt + 1))
+    raise last
+
+
 def execute_round(args, cache_dir, port, rdb_name, plan):
     """build -> SAVE -> fresh process load -> measure (gate-spec §2.1)."""
-    server = Server(args.valkey_bin, port, cache_dir, rdb_name, args.timeout,
-                    "valkey")
-    server.wait_ready(min(args.timeout, 600))
+    server, port = start_server_with_retry(
+        args, cache_dir, rdb_name, "valkey", port)
     client = Client(port)
     try:
+        verify_reference(client)
         run_command(client, b"FLUSHALL")
         writer = Writer(client)
         plan["build"](writer)
@@ -639,9 +739,7 @@ def execute_round(args, cache_dir, port, rdb_name, plan):
         client.close()
         server.close()
 
-    server = Server(args.valkey_bin, port, cache_dir, rdb_name, args.timeout,
-                    "valkey")
-    server.wait_ready(min(args.timeout, 600))
+    server, port = start_server_with_retry(args, cache_dir, rdb_name, "valkey")
     client = Client(port)
     try:
         used, startup, delta = measure_delta(client)
@@ -660,6 +758,9 @@ def execute_round(args, cache_dir, port, rdb_name, plan):
             ],
             "small": plan["small"],
         })
+        verify_server_vectors(
+            client, args.type, plan["loadgen_keys"], plan["n"], args.seed,
+            args.shape, make_test_vectors(args))
     finally:
         client.close()
         server.close()
@@ -696,7 +797,13 @@ def bracketed(history, target):
 
 
 def nearest_adjacent(below, above, target):
-    """Nearest of an adjacent below/above pair (tie -> lower)."""
+    """Nearest of an adjacent below/above pair (tie -> lower).
+
+    Returns None when either side is empty: a one-sided history is not a
+    proven bracket and must never crash the search.
+    """
+    if not below or not above:
+        return None
     lo = max(below, key=lambda entry: entry["n"])
     hi = min(above, key=lambda entry: entry["n"])
     if hi["n"] == lo["n"] + 1:
@@ -704,6 +811,14 @@ def nearest_adjacent(below, above, target):
             return lo["n"]
         return hi["n"]
     return None
+
+
+def nearest_bracketed(history, target):
+    """Nearest measured delta, but only when both sides of the target exist."""
+    below, above = bracketed(history, target)
+    if not below or not above:
+        return None
+    return min(history, key=lambda entry: abs(entry["delta"] - target))["n"]
 
 
 def same_regime_slope(history, n, c_est):
@@ -775,6 +890,8 @@ def search_one(args, make_plan, initial_n, target, band_bytes, label):
             n = None
             if rnd == args.max_rounds:
                 n = nearest_adjacent(below, above, target)
+                if n is None:
+                    n = nearest_bracketed(history, target)
             if n is None:
                 n = model_propose(history, target, c_est)
         plan = make_plan(n)
@@ -787,7 +904,11 @@ def search_one(args, make_plan, initial_n, target, band_bytes, label):
               f"target={target} dev={deviation(result['delta'], target):+.2f}%",
               file=sys.stderr)
         if in_band(result["delta"], target, band_bytes):
+            history[-1]["bracketed"] = True
             return history[-1], history, True
+    below, above = bracketed(history, target)
+    bracketed_ok = bool(below and above)
+    history[-1]["bracketed"] = bracketed_ok
     return history[-1], history, False
 
 
@@ -856,7 +977,7 @@ def nearest_staggered(history, target, count):
 def search_staggered(args, layout, make_plan, initial_n, target, band_bytes):
     history = []
     c_est = PER_ENTRY_SEED[("hash", "tiny")]
-    count = LAYOUT_KEYS[layout]
+    count = layout_key_count(args, layout)
     bases = {}
     for rnd in range(1, args.max_rounds + 1):
         if rnd == 1:
@@ -979,6 +1100,14 @@ def emit_test_vectors(path):
                     "index": index,
                     "member_hex": set_member(seed, shape, index).hex(),
                 })
+        for key_index, nbytes in ((0, 32), (0, 40), (3, 100)):
+            cases.append({
+                "seed": seed,
+                "type": "huge",
+                "key_index": key_index,
+                "bytes": nbytes,
+                "payload_hex": huge_payload(seed, key_index, nbytes).hex(),
+            })
     doc = {
         "note": "Shared vectors for scripts/adr10_dataset.py and "
                 "testkit/loadgen; regenerate with --emit-test-vectors.",
@@ -991,19 +1120,28 @@ def emit_test_vectors(path):
 
 def read_gate_spec(path):
     """Thresholds come only from the pre-registered gate-spec YAML block."""
+    text = Path(path).read_text()
+    blocks = YAML_BLOCK.findall(text)
+    if not blocks:
+        sys.exit(f"{path}: no ```yaml block found")
+    yaml = "\n".join(blocks)
     tolerance = None
     cap = None
-    text = Path(path).read_text()
-    for line in text.splitlines():
+    read_pct = None
+    for line in yaml.splitlines():
         stripped = line.strip()
         if stripped.startswith("dataset_size_tolerance_pct:"):
-            tolerance = float(stripped.split(":", 1)[1].strip())
+            tolerance = float(stripped.split(":", 1)[1].split("#", 1)[0].strip())
         elif stripped.startswith("dataset_off_band_cap_pct:"):
             cap = float(stripped.split(":", 1)[1].split("#", 1)[0].strip())
-    if tolerance is None or cap is None:
-        sys.exit(f"{path}: dataset_size_tolerance_pct and "
-                 "dataset_off_band_cap_pct are required")
-    return tolerance, cap
+    match = re.search(r"\bread_pct:\s*([0-9]+(?:\.[0-9]+)?)", yaml)
+    if match:
+        read_pct = float(match.group(1))
+    if tolerance is None or cap is None or read_pct is None:
+        sys.exit(f"{path}: dataset_size_tolerance_pct, "
+                 "dataset_off_band_cap_pct and read_pct are required in the "
+                 "YAML block")
+    return tolerance, cap, read_pct
 
 
 def dataset_name(args):
@@ -1031,15 +1169,53 @@ def encoding_plan_for(args, plan):
 
 
 def loadgen_spec(args, plan, vectors):
-    return {
+    keys = plan["loadgen_keys"]
+    spec = {
         "type": args.type,
-        "keys": plan["loadgen_keys"],
         "entries_per_key": plan["n"],
         "seed": args.seed,
         "shape": args.shape,
-        "read_pct": 90,
+        "read_pct": args.read_pct,
         "test_vectors": vectors,
     }
+    # Store large key lists as a rule, not an enumeration.
+    if plan["layout"] in ("10k100k", "16k65k"):
+        prefix = keys[0][:keys[0].rfind(":") + 1] if keys else ""
+        spec["key_prefix"] = prefix
+        spec["key_count"] = len(keys)
+    else:
+        spec["keys"] = [key.decode() if isinstance(key, bytes) else key
+                        for key in keys]
+    return spec
+
+
+def key_rule(plan):
+    """Manifest key list as a prefix+count rule (plus any literal keys)."""
+    keys = plan["keys"]
+    layout = plan["layout"]
+    if layout in ("10k100k", "16k65k"):
+        prefix = keys[0][:keys[0].rfind(":") + 1]
+        return {"rules": [{"prefix": prefix, "count": len(keys),
+                           "pattern": "<prefix><i>"}],
+                "literals": [], "count": len(keys)}
+    if layout == "mixed" and plan.get("small"):
+        small = plan["small"]
+        literals = [key for key in keys if key not in small["keys"]]
+        return {"rules": [{"prefix": small["prefix"],
+                           "count": len(small["keys"]),
+                           "pattern": "<prefix><i>"}],
+                "literals": literals, "count": len(keys)}
+    return {"rules": [], "literals": list(keys), "count": len(keys)}
+
+
+def manifest_loadgen_keys(manifest):
+    spec = manifest.get("loadgen_spec", {})
+    if "keys" in spec:
+        return [key.encode() if isinstance(key, str) else key
+                for key in spec["keys"]]
+    prefix = spec.get("key_prefix", "")
+    count = spec.get("key_count", 0)
+    return [f"{prefix}{i}".encode() for i in range(count)]
 
 
 def run_check_mode(args):
@@ -1060,24 +1236,65 @@ def run_check_mode(args):
     server.wait_ready(min(args.timeout, 600))
     client = Client(port)
     try:
+        if args.engine == "valkey":
+            verify_reference(client)
         dbsize = run_command(client, b"DBSIZE")
         result = check_encodings(client, manifest["encoding_plan"])
     finally:
         client.close()
         server.close()
+    expected_keys = manifest.get("dbsize", manifest.get("key_count"))
+    dbsize_ok = expected_keys is None or dbsize == expected_keys
     report = {
         "engine": args.engine,
         "binary": binary,
         "rdb_file": rdb_file,
         "rdb_sha256": actual_sha,
         "dbsize": dbsize,
+        "dbsize_expected": expected_keys,
+        "dbsize_ok": dbsize_ok,
         "encoding": result,
+        "ok": result["ok"] and dbsize_ok,
     }
     text = json.dumps(report, indent=2)
     if args.out:
         Path(args.out).write_text(text + "\n")
     print(text)
-    return 0 if result["ok"] else 1
+    return 0 if report["ok"] else 1
+
+
+def stagger_proof(history, plan, target):
+    """Prove the smallest K_hi and the largest N, or document the bound."""
+    n = plan["n"]
+    k_hi = plan["k_hi"]
+    if k_hi == 0:
+        above = [e for e in history
+                 if e["n"] == n + 1 and e["k_hi"] == 0 and e["delta"] > target]
+        largest = {
+            "proven": bool(above),
+            "basis": ("measured N+1 above the target"
+                      if above else
+                      "not measured; N is the largest returned by the <=4-round "
+                      "search and K*delta(N) is in band (bound documented)"),
+        }
+        smallest = {"proven": True, "basis": "k_hi=0: no stagger field needed"}
+    else:
+        lower = [e for e in history
+                 if e["n"] == n and e["k_hi"] < k_hi and e["delta"] < target]
+        largest = {
+            "proven": True,
+            "basis": ("k_hi > 0: all K keys at N fit under S, so N is the "
+                      "largest count"),
+        }
+        smallest = {
+            "proven": bool(lower),
+            "basis": ("measured a lower k_hi at the same N below the target"
+                      if lower else
+                      "not separately measured; delta is monotone in k_hi "
+                      "(bound documented)"),
+        }
+    return {"smallest_k_hi": smallest, "largest_n": largest,
+            "target_bytes": target, "n": n, "k_hi": k_hi}
 
 
 def validate_layout(args, parser):
@@ -1097,6 +1314,11 @@ def validate_layout(args, parser):
         parser.error("--huge-mb must be > 0")
     if args.size_mb <= 0:
         parser.error("--size-mb must be > 0")
+    if args.keys_override is not None:
+        if args.keys_override <= 0:
+            parser.error("--keys must be > 0")
+        if args.layout not in ("10k100k", "16k65k"):
+            parser.error("--keys is only a smoke scale-down for the K>1 layouts")
 
 
 def main(argv=None):
@@ -1119,6 +1341,9 @@ def main(argv=None):
                         help="one_huge per-key huge entry size (gate 16)")
     parser.add_argument("--max-rounds", type=int, default=4,
                         help="build/load sizing rounds (gate cap 4)")
+    parser.add_argument("--keys", dest="keys_override", type=int,
+                        help="smoke scale-down only: override the layout key "
+                             "count (gate runs leave it unset, K from the spec)")
     parser.add_argument("--gate-spec",
                         help="read dataset size tolerance and off-band cap")
     parser.add_argument("--out", help="also write the manifest JSON here")
@@ -1141,13 +1366,16 @@ def main(argv=None):
             parser.error("--check-encoding-manifest needs --server-bin")
         return run_check_mode(args)
 
+    if not 1 <= args.max_rounds <= 4:
+        parser.error("--max-rounds must be in [1, 4] (gate cap 4)")
     if not args.type or not args.size_mb or not args.layout or not args.cache_dir:
         parser.error("--type, --size-mb, --layout and --cache-dir are required")
     if not args.gate_spec:
         parser.error("--gate-spec is required (dataset thresholds are not in code)")
     validate_layout(args, parser)
 
-    tolerance, off_band_cap = read_gate_spec(args.gate_spec)
+    tolerance, off_band_cap, read_pct = read_gate_spec(args.gate_spec)
+    args.read_pct = read_pct
     cache_dir = Path(args.cache_dir).resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
     name = dataset_name(args)
@@ -1162,7 +1390,9 @@ def main(argv=None):
     target_bytes = args.size_mb * MIB
     band_bytes = target_bytes * tolerance / 100.0
 
-    # Cache hit: verify the RDB by loading it, do not regenerate it.
+    # Cache hit: verify the RDB by loading it, never rewrite the frozen
+    # manifest. The verification goes to a separate file and any failed check
+    # returns a non-zero rc.
     if rdb_path.exists():
         if not manifest_path.exists():
             sys.exit(f"{rdb_path} exists without its manifest; choose a new "
@@ -1170,41 +1400,75 @@ def main(argv=None):
         manifest = json.loads(manifest_path.read_text())
         recorded = manifest.get("rdb_sha256")
         actual = sha256_file(rdb_path)
+        failures = []
         if recorded and recorded != actual:
-            sys.exit(f"cached RDB sha256 mismatch for {rdb_path}: manifest "
-                     f"{recorded}, file {actual}; choose a new --cache-dir")
+            failures.append(f"RDB sha256 mismatch: manifest {recorded}, "
+                            f"file {actual}")
         server = Server(args.valkey_bin, args.port, cache_dir, rdb_name,
                         args.timeout, "valkey")
         server.wait_ready(min(args.timeout, 600))
         client = Client(args.port)
         try:
+            verify_reference(client)
             used, startup, delta = measure_delta(client)
             dbsize = run_command(client, b"DBSIZE")
             encoding = check_encodings(client, manifest["encoding_plan"])
+            keys = manifest_loadgen_keys(manifest)
+            verify_server_vectors(
+                client, manifest["type"], keys,
+                manifest["entries_per_key_n"], manifest["seed"],
+                manifest["shape"], manifest["test_vectors"])
+        except RuntimeError as exc:
+            failures.append(str(exc))
+            used = startup = delta = dbsize = None
+            encoding = {"ok": False, "mismatches": [str(exc)]}
         finally:
             client.close()
             server.close()
-        if dbsize != len(manifest["keys"]) and dbsize != manifest.get("dbsize"):
-            sys.exit(f"cached RDB has {dbsize} keys, manifest says "
-                     f"{manifest.get('dbsize')}")
-        manifest["post_load_used_memory_delta"] = delta
-        manifest["used_memory"] = used
-        manifest["used_memory_startup"] = startup
+        expected_keys = manifest.get("dbsize")
+        if expected_keys is not None and dbsize is not None and dbsize != expected_keys:
+            failures.append(f"cached RDB has {dbsize} keys, manifest says "
+                            f"{expected_keys}")
         target = manifest["target_bytes"]
         tol = manifest["tolerance_pct"]
-        manifest["deviation_pct"] = deviation(delta, target)
-        in_band_total = abs(delta - target) <= target * tol / 100.0
+        dev = deviation(delta, target) if delta is not None else None
+        in_band_total = (delta is not None
+                         and abs(delta - target) <= target * tol / 100.0)
         large_dev = manifest.get("large_deviation_pct")
         if large_dev is not None and abs(large_dev) > tol:
             in_band_total = False
-        manifest["size_flag"] = "ok" if in_band_total else "off_band"
-        manifest["encoding_checked"]["valkey"] = encoding
-        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
-        text = json.dumps(manifest, indent=2)
+        if dev is not None and abs(dev) > off_band_cap:
+            failures.append(f"deviation {dev:+.2f}% exceeds the "
+                            f"{off_band_cap}% cap")
+        if large_dev is not None and abs(large_dev) > off_band_cap:
+            failures.append(f"large-key deviation {large_dev:+.2f}% exceeds "
+                            f"the {off_band_cap}% cap")
+        if not encoding["ok"]:
+            failures.append(f"encoding assert failed: {encoding['mismatches']}")
+        verify = {
+            "manifest": str(manifest_path),
+            "manifest_unchanged": True,
+            "rdb_file": rdb_name,
+            "rdb_sha256": actual,
+            "post_load_used_memory_delta": delta,
+            "used_memory": used,
+            "used_memory_startup": startup,
+            "target_bytes": target,
+            "deviation_pct": dev,
+            "size_flag": "ok" if in_band_total else "off_band",
+            "dbsize": dbsize,
+            "dbsize_expected": expected_keys,
+            "encoding": encoding,
+            "failures": failures,
+            "ok": not failures,
+        }
+        verify_path = manifest_path.with_name(manifest_path.stem + ".verify.json")
+        verify_path.write_text(json.dumps(verify, indent=2) + "\n")
+        text = json.dumps(verify, indent=2)
         if args.out:
             Path(args.out).write_text(text + "\n")
         print(text)
-        return 0
+        return 0 if not failures else 1
 
     kind = args.type
     shape = args.shape
@@ -1217,8 +1481,11 @@ def main(argv=None):
             band_bytes, "one")
         plan = final["plan"]
         result = final["result"]
+        if not ok and not final.get("bracketed"):
+            sys.exit(f"one: not converged after {args.max_rounds} rounds "
+                     f"(no below/above bracket around {target_bytes})")
     elif args.layout in ("10k100k", "16k65k"):
-        count = LAYOUT_KEYS[args.layout]
+        count = layout_key_count(args, args.layout)
         per_key = target_bytes / count
         initial_n = seed_entries("hash", "tiny", per_key, c_est)
         final, history, ok = search_staggered(
@@ -1244,12 +1511,18 @@ def main(argv=None):
         huge_bytes = int(args.huge_mb * MIB)
         total_target = target_bytes + 4 * huge_bytes
         band = target_bytes * tolerance / 100.0
+        # M5: reuse the R1 `one` N, do not re-search it on the huge dataset.
         initial_n = seed_entries(kind, "tiny", target_bytes, c_est)
-        final, history, ok = search_one(
-            args, lambda n: plan_one_huge(args, n), initial_n, total_target,
-            band, "one_huge")
-        plan = final["plan"]
-        result = final["result"]
+        one_final, one_history, one_ok = search_one(
+            args, lambda n: plan_one(args, n), initial_n, target_bytes,
+            band_bytes, "one_for_one_huge")
+        if not one_ok and not one_final.get("bracketed"):
+            sys.exit("one_huge: base `one` N did not converge; no bracket")
+        plan = plan_one_huge(args, one_final["n"])
+        result = execute_round(args, args.cache_dir, args.port, args.rdb_name,
+                               plan)
+        history = one_history + [record(plan, result)]
+        ok = in_band(result["delta"], total_target, band)
         target_bytes = total_target
         band_bytes = band
     else:  # mixed
@@ -1282,6 +1555,9 @@ def main(argv=None):
     if abs(dev) > off_band_cap:
         sys.exit(f"closest reachable delta {delta} is {dev:+.2f}% from "
                  f"{target_bytes}, beyond the {off_band_cap}% cap; back to Fable")
+    if large_dev is not None and abs(large_dev) > off_band_cap:
+        sys.exit(f"mixed large key is {large_dev:+.2f}% from its target, "
+                 f"beyond the {off_band_cap}% cap")
     if not in_band(delta, target_bytes, band_bytes) and args.layout in (
             "10k100k", "16k65k"):
         sys.exit(f"{args.layout}: off band after {args.max_rounds} rounds")
@@ -1306,7 +1582,9 @@ def main(argv=None):
         "rdb_file": rdb_name,
         "rdb_sha256": sha256_file(rdb_path),
         "rdb_bytes": rdb_path.stat().st_size,
-        "keys": plan["keys"],
+        "keys": key_rule(plan),
+        "key_count": plan["expected_keys"],
+        "keys_override": args.keys_override,
         "entries_per_key_n": plan["n"],
         "k_hi": plan["k_hi"],
         "post_load_used_memory_delta": delta,
@@ -1326,6 +1604,8 @@ def main(argv=None):
         "loadgen_spec": loadgen_spec(args, plan, vectors),
         "rounds": len(history),
     }
+    if args.layout in ("10k100k", "16k65k"):
+        manifest["stagger_proof"] = stagger_proof(history, plan, target_bytes)
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     text = json.dumps(manifest, indent=2)
     if args.out:
