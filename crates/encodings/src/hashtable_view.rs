@@ -8474,7 +8474,7 @@ mod tests {
             }
             // A Run-attached clone has the pin counter that `new_pin` records.
             let run = new_run();
-            let _inbox = attach_in(ht, &run, LEGACY_OWNER, head(12, false));
+            let inbox = attach_in(ht, &run, LEGACY_OWNER, head(12, false));
             // Marked release adopts: the pin charge is minted here.
             hashtable_release(ht);
             let m = snapshot_metrics();
@@ -8486,8 +8486,14 @@ mod tests {
                 m.clone_bytes_peak >= m.clone_pin_bytes_peak,
                 "the pin is part of the charged clone bytes"
             );
-            // The adopted clone owns the table; its reclaim/seal frees it.
+            // The adopted clone owns the table; its reclaim/seal hands the
+            // entries and the table remainder to bio. Drain the writer side and
+            // run the captured jobs so the test frees everything it created.
             pump_until_drained();
+            let jobs = take_bio_jobs();
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
+            assert_eq!(inbox.run_bytes(), 0, "the pin charge is discharged");
         }
     }
 
@@ -8811,7 +8817,7 @@ mod tests {
                     EXPIRY_NONE,
                 );
             }
-            let _inbox = attach_ht(ht, false);
+            let inbox = attach_ht(ht, false);
             // Marked release adopts (pins); every later step is a reclaim.
             hashtable_release(ht);
             pump_until_drained();
@@ -8820,6 +8826,11 @@ mod tests {
                 m.copy_step_max_us > 0,
                 "a pinned-reclaim iteration is timed into the copy-step maximum"
             );
+            // The adopted clone owns the table: drain the writer side and run
+            // the captured bio jobs (entries + table remainder) it produced.
+            let jobs = take_bio_jobs();
+            while inbox.pop().is_some() {}
+            run_jobs(jobs);
         }
     }
 
