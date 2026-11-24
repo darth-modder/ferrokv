@@ -13,7 +13,7 @@
 
 use crate::hist::Histogram;
 use crate::resp::Conn;
-use crate::spec::{Cmd, Spec, entry_name};
+use crate::spec::{Cmd, Spec, hash_field, hash_value, set_member};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -211,31 +211,29 @@ impl Rng {
     }
 }
 
-fn build_command(spec: &Spec, rng: &mut Rng, value: &[u8]) -> Vec<Vec<u8>> {
+fn build_command(spec: &Spec, rng: &mut Rng) -> Vec<Vec<u8>> {
     let cmd = rng.pick_op(spec);
     let key = &spec.keys[rng.below(spec.keys.len() as u64) as usize];
+    // The load generator addresses indices < N only. For a staggered layout
+    // keys 0..k_hi-1 also hold entry N, which no command here ever touches.
     let index = rng.below(spec.entries_per_key);
     match cmd {
-        Cmd::Hget => vec![
-            b"HGET".to_vec(),
-            key.clone(),
-            entry_name(b'f', index, spec.field_bytes),
-        ],
+        Cmd::Hget => vec![b"HGET".to_vec(), key.clone(), hash_field(index)],
         Cmd::Hset => vec![
             b"HSET".to_vec(),
             key.clone(),
-            entry_name(b'f', index, spec.field_bytes),
-            value.to_vec(),
+            hash_field(index),
+            hash_value(spec.seed, spec.shape, index),
         ],
         Cmd::Sismember => vec![
             b"SISMEMBER".to_vec(),
             key.clone(),
-            entry_name(b'm', index, spec.field_bytes),
+            set_member(spec.seed, spec.shape, index),
         ],
         Cmd::Sadd => vec![
             b"SADD".to_vec(),
             key.clone(),
-            entry_name(b'm', index, spec.field_bytes),
+            set_member(spec.seed, spec.shape, index),
         ],
     }
 }
@@ -280,6 +278,7 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
     if spec.keys.is_empty() {
         return Err("spec has no keys".to_string());
     }
+    spec.verify_test_vectors()?;
 
     let start = Instant::now();
     let measure_start_ns = config.warmup.as_nanos();
@@ -408,7 +407,6 @@ fn closed_thread(
         ctx.seed
             .wrapping_add((index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
     );
-    let value = vec![b'w'; ctx.spec.value_bytes];
     let mut current = Histogram::new();
     let mut window: Option<u64> = None;
 
@@ -418,7 +416,7 @@ fn closed_thread(
         }
         let mut batch = Vec::new();
         for _ in 0..pipeline {
-            let cmd = build_command(&ctx.spec, &mut rng, &value);
+            let cmd = build_command(&ctx.spec, &mut rng);
             batch.extend_from_slice(&crate::resp::encode_command(
                 cmd.iter().map(|a| a.as_slice()),
             ));
@@ -476,7 +474,6 @@ fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize
         ctx.seed
             .wrapping_add((index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
     );
-    let value = vec![b'w'; ctx.spec.value_bytes];
     let period_ns = 1e9 / ctx.rate;
     let stride = ctx.clients as u64;
     let mut sequence = index as u64;
@@ -507,7 +504,7 @@ fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize
                 std::hint::spin_loop();
             }
         }
-        let cmd = build_command(&ctx.spec, &mut rng, &value);
+        let cmd = build_command(&ctx.spec, &mut rng);
         let bytes = crate::resp::encode_command(cmd.iter().map(|a| a.as_slice()));
         if let Err(e) = conn.send_raw(&bytes) {
             record_error(&mut out, format!("write: {e}"));
@@ -559,7 +556,7 @@ mod tests {
     #[test]
     fn command_mix_matches_the_spec() {
         let spec = Spec::parse(
-            r#"{"type":"hash","keys":["k"],"entries_per_key":10,"field_bytes":8,"value_bytes":4,
+            r#"{"type":"hash","keys":["k"],"entries_per_key":10,
                 "ops":[{"cmd":"HGET","weight":9},{"cmd":"HSET","weight":1}]}"#,
         )
         .unwrap();
@@ -567,7 +564,7 @@ mod tests {
         let mut reads = 0;
         let mut writes = 0;
         for _ in 0..10_000 {
-            let cmd = build_command(&spec, &mut rng, b"wwww");
+            let cmd = build_command(&spec, &mut rng);
             if cmd[0] == b"HGET" {
                 reads += 1;
                 assert_eq!(cmd.len(), 3);

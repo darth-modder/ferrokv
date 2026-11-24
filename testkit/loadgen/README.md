@@ -38,8 +38,15 @@ loadgen --spec workload.json --addr 127.0.0.1:6379 \
         --mode open --rate 50000 --duration 10 --warmup 1
 ```
 
-Exit codes: `0` ran, `2` bad usage, `1` no requests or request errors. The JSON
-summary is still printed for exit 1.
+`--manifest FILE` reads the dataset manifest's `loadgen_spec` object and
+verifies its test vectors before the first request (refusing to run on a
+mismatch). `--check-attach` runs one dry BGSAVE and reports
+`snapshot_last_clones_attached` against the key count K; the engine may omit
+that counter, in which case the report says `field_present: false` and the
+peak `snapshot_clones_open` is shown beside it.
+
+Exit codes: `0` ran, `2` bad usage, `1` no requests or request errors (or a
+confirmed attach-count mismatch). The JSON summary is still printed for exit 1.
 
 ## Workload spec
 
@@ -48,26 +55,31 @@ summary is still printed for exit 1.
 ```json
 {
   "type": "hash",
-  "keys": ["adr10:hash:0"],
-  "entries_per_key": 1000000,
-  "field_bytes": 8,
-  "value_bytes": 8,
+  "keys": ["adr10:hash:one"],
+  "entries_per_key": 503312,
+  "seed": 1,
+  "shape": "tiny",
   "read_pct": 90,
-  "ops": [{"cmd": "HGET", "weight": 90}, {"cmd": "HSET", "weight": 10}]
+  "test_vectors": [
+    {"key_index": 0, "entry_index": 0,
+     "field_hex": "6630303030303030", "value_hex": "..."}
+  ]
 }
 ```
 
-- `keys` are the dataset keys; `entries_per_key` is the uniform number of
-  fields (hash) or members (set) in each.
-- `field_bytes` is the exact encoded name size. Names are `f` + zero-padded
-  base 36 for hash fields, `m` + zero-padded base 36 for set members, so they
-  are never integers (no intset).
-- `value_bytes` is the size of the value written by HSET.
+- `keys` are the loadgen-addressed dataset keys; `entries_per_key` is N, the
+  count of fields (hash) or members (set) per key. Commands address indices
+  `< N` only, so a staggered layout's extra entry `N` (keys `0..k_hi-1`) is
+  never touched and an SADD never grows a set.
+- `seed` and `shape` (`tiny` / `100b`) select the shared payload functions:
+  `H(tag,i) = sha256hex(f"{seed}:{tag}:{i}")`; field names are
+  `f` + zero-padded base 36, set members are `m` + base 36 (or 100 B of
+  index-derived hex). Set members are never integers.
+- `test_vectors` are the manifest's first three entries of key 0, as hex;
+  `--manifest` (and `run()`) recompute and verify them before any request.
 - `ops` is optional; without it the mix is derived from `type` and
   `read_pct`: HGET/HSET for `hash`, SISMEMBER/SADD for `set`. Supported
   commands are HGET, HSET, SISMEMBER and SADD.
-- Set writes are SADD of an existing member (no growth), mirroring the
-  hash write of an existing field.
 
 ## Summary JSON
 

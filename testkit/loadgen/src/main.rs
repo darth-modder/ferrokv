@@ -1,14 +1,18 @@
 //! `loadgen` command line front end.
 
-use loadgen::{Mode, RunConfig, Spec, run};
+use loadgen::{Mode, RunConfig, Spec, check_attach, run};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "\
 usage: loadgen --spec FILE [options]
+       loadgen --manifest FILE [options]
+       loadgen --spec FILE --addr HOST:PORT --check-attach
 
   --spec FILE          workload spec (JSON)
+  --manifest FILE      dataset manifest; runs its loadgen_spec and verifies
+                       the manifest test vectors before the first request
   --addr HOST:PORT     server address (default 127.0.0.1:6379)
   --mode closed|open   closed loop (default) or fixed-rate open loop
   --clients N          connections (default 50)
@@ -20,8 +24,12 @@ usage: loadgen --spec FILE [options]
   --window-ms MS       histogram window (default 100)
   --stop-file FILE     stop when FILE appears
   --out FILE           write the JSON summary here instead of stdout
+  --check-attach       run one dry BGSAVE and report
+                       snapshot_last_clones_attached vs the key count K
+  --attach-timeout SEC attach poll timeout (default 60)
 
- Exit codes: 0 = ran, 2 = bad usage, 1 = no requests or request errors.
+ Exit codes: 0 = ran, 2 = bad usage, 1 = no requests or request errors
+ (or, with --check-attach, a confirmed attach count mismatch).
 ";
 
 fn parse_f64(text: &str, name: &str) -> Result<f64, String> {
@@ -34,7 +42,31 @@ fn parse_u64(text: &str, name: &str) -> Result<u64, String> {
         .map_err(|_| format!("{name} must be an integer, got {text:?}"))
 }
 
-fn parse_args(args: &[String]) -> Result<(), String> {
+/// Read a spec from `--spec FILE` or the `loadgen_spec` object of `--manifest`.
+fn load_spec(spec_path: Option<&PathBuf>, manifest_path: Option<&PathBuf>) -> Result<Spec, String> {
+    match (spec_path, manifest_path) {
+        (Some(path), _) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            Spec::parse(&text)
+        }
+        (None, Some(path)) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            let doc = loadgen::json::parse(&text)?;
+            let inner = doc
+                .get("loadgen_spec")
+                .ok_or_else(|| format!("{} has no loadgen_spec object", path.display()))?;
+            // The generator writes the manifest's test_vectors into the
+            // loadgen_spec too, so `--manifest` verifies the same vectors the
+            // manifest carries.
+            Spec::from_json(inner)
+        }
+        (None, None) => Err(format!("--spec or --manifest is required\n{USAGE}")),
+    }
+}
+
+fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
     let mut config = RunConfig {
         addr: "127.0.0.1:6379".to_string(),
         mode: Mode::Closed,
@@ -48,7 +80,10 @@ fn parse_args(args: &[String]) -> Result<(), String> {
         stop_file: None,
     };
     let mut spec_path: Option<PathBuf> = None;
+    let mut manifest_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut check_attach_mode = false;
+    let mut attach_timeout = Duration::from_secs(60);
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -67,6 +102,7 @@ fn parse_args(args: &[String]) -> Result<(), String> {
         };
         match name {
             "--spec" => spec_path = Some(PathBuf::from(value(&mut i)?)),
+            "--manifest" => manifest_path = Some(PathBuf::from(value(&mut i)?)),
             "--addr" => config.addr = value(&mut i)?,
             "--mode" => {
                 config.mode = match value(&mut i)?.as_str() {
@@ -94,6 +130,14 @@ fn parse_args(args: &[String]) -> Result<(), String> {
             }
             "--stop-file" => config.stop_file = Some(PathBuf::from(value(&mut i)?)),
             "--out" => out_path = Some(PathBuf::from(value(&mut i)?)),
+            "--check-attach" => check_attach_mode = true,
+            "--attach-timeout" => {
+                let seconds = parse_f64(&value(&mut i)?, "--attach-timeout")?;
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err("--attach-timeout must be > 0".to_string());
+                }
+                attach_timeout = Duration::from_secs_f64(seconds);
+            }
             "--help" | "-h" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -102,10 +146,26 @@ fn parse_args(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let spec_path = spec_path.ok_or_else(|| format!("--spec is required\n{USAGE}"))?;
-    let text = std::fs::read_to_string(&spec_path)
-        .map_err(|e| format!("read {}: {e}", spec_path.display()))?;
-    let spec = Spec::parse(&text)?;
+    let spec = load_spec(spec_path.as_ref(), manifest_path.as_ref())?;
+    // Refuse to run on a test-vector mismatch before any request or BGSAVE.
+    spec.verify_test_vectors()?;
+
+    if check_attach_mode {
+        let report = check_attach(&config.addr, spec.keys.len(), attach_timeout)?;
+        let json = report.to_json();
+        match out_path {
+            Some(path) => {
+                std::fs::write(&path, &json)
+                    .map_err(|e| format!("write {}: {e}", path.display()))?;
+            }
+            None => println!("{json}"),
+        }
+        if report.matched() == Some(false) {
+            return Ok(Some(1));
+        }
+        return Ok(Some(0));
+    }
+
     let summary = run(&config, &spec)?;
     let json = summary.to_json();
     match out_path {
@@ -119,15 +179,15 @@ fn parse_args(args: &[String]) -> Result<(), String> {
             "loadgen: requests={} errors={}",
             summary.requests, summary.errors
         );
-        std::process::exit(1);
+        return Ok(Some(1));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code.unwrap_or(0)),
         Err(message) => {
             eprintln!("loadgen: {message}");
             ExitCode::from(2)
