@@ -1110,25 +1110,25 @@ def test_conditional_required_section_1_2_c_fields():
 
 def test_class_field_is_required_and_validated():
     rec = record_fixture()
-    rec.pop("class")
-    classified = records.classify_rep(
+    ok, missing, _invalid = records.validate_stored_rep(
         rec, record_spec(), mechanics, run_ctx())
-    assert classified["outcome"] == "ERROR"
-    assert any("class" in name for name in classified["missing_fields"])
+    assert not ok
+    assert "class" in missing
 
-    rec = record_fixture()
+    rec["class"] = records.classify_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert records.validate_stored_rep(
+        rec, record_spec(), mechanics, run_ctx())[0]
+
     rec["class"]["outcome"] = "WRITER_BOUND"
-    classified = records.classify_rep(
+    ok, _missing, invalid = records.validate_stored_rep(
         rec, record_spec(), mechanics, run_ctx())
-    assert classified["outcome"] == "ERROR"
-    assert any("class.outcome" in reason
-               for reason in classified["reasons"]), classified
+    assert not ok
+    assert any("class.outcome" in reason for reason in invalid), invalid
 
-    rec = record_fixture()
     rec["class"] = "VALID"
-    classified = records.classify_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert classified["outcome"] == "ERROR"
+    assert not records.validate_stored_rep(
+        rec, record_spec(), mechanics, run_ctx())[0]
 
 
 def test_optional_present_null_is_not_missing():
@@ -1150,6 +1150,7 @@ def test_l_load_calibration_absent_is_an_error():
     rec = record_fixture()
     rec["id"]["load"] = "L10"
     rec["phases"][0]["name"] = "L10"
+    rec["memory"]["phases"] = {"L10": sample_node(records.MEMWIN)}
     rec["phases"][0]["loadgen"] = valid_loadgen()
     rec["phases"][0]["cmdstats_pre"] = {"HSCAN": {"calls": 1, "usec": 1}}
     rec["phases"][0]["cmdstats_at_clone_done"] = {
@@ -1308,6 +1309,188 @@ def test_missing_counter_errors_only_dependent_gates():
     assert not g10[0] and any("snapshot_copy_step_max_us" in name
                               for name in g10[1]), g10
     assert records.validate_gate(rec, "G1", sp)[0]
+
+
+def set_leaf(node, path, value):
+    current = node
+    for key in path[:-1]:
+        current = current[key]
+    current[path[-1]] = value
+
+
+def leaf_paths(node, path=()):
+    if isinstance(node, dict) and node:
+        for key, child in node.items():
+            yield from leaf_paths(child, path + (key,))
+    elif isinstance(node, list) and node:
+        for index, child in enumerate(node):
+            yield from leaf_paths(child, path + (index,))
+    else:
+        yield path
+
+
+def write_free_fixture():
+    rec = record_fixture()
+    rec["id"]["purpose"] = "write_free"
+    rec["phases"][0]["digest_pre"] = "a" * 64
+    rec["phases"][0]["digest_dump"] = "a" * 64
+    rec["phases"][0]["dump"]["valkey_load"]["digest"] = "a" * 64
+    return rec
+
+
+def test_write_free_digests_are_required_non_null():
+    sp, ctx = record_spec(), run_ctx()
+    good = write_free_fixture()
+    ok, missing, invalid = records.validate_rep(good, sp, mechanics, ctx)
+    assert ok, (missing, invalid)
+    assert records.validate_gate(good, "G12", sp)[0]
+
+    for key in ("digest_pre", "digest_dump"):
+        rec = write_free_fixture()
+        rec["phases"][0][key] = None
+        ok, missing, _invalid = records.validate_rep(rec, sp, mechanics, ctx)
+        assert not ok, key
+        assert any(key in name for name in missing), (key, missing)
+        gate = records.validate_gate(rec, "G12", sp)
+        assert not gate[0] and any(key in name for name in gate[1]), \
+            (key, gate)
+
+        rec = write_free_fixture()
+        rec["phases"][0].pop(key)
+        ok, missing, _invalid = records.validate_rep(rec, sp, mechanics, ctx)
+        assert not ok, key
+        assert any(key in name for name in missing), (key, missing)
+
+    rec = write_free_fixture()
+    rec["phases"][0]["dump"]["valkey_load"]["digest"] = None
+    gate = records.validate_gate(rec, "G12", sp)
+    assert not gate[0]
+    assert any("valkey_load.digest" in name for name in gate[1]), gate
+
+
+def test_memory_phase_values_must_be_dicts():
+    sp, ctx = record_spec(), run_ctx()
+    for bad in (None, 5, "x", [], True):
+        rec = record_fixture()
+        rec["memory"]["phases"]["A"] = bad
+        ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
+        assert not ok, bad
+        assert any("memory.phases.A" in reason for reason in invalid), invalid
+        classified = records.classify_rep(rec, sp, mechanics, ctx)
+        assert classified["outcome"] == "ERROR", (bad, classified)
+        for gate in ("G1", "G3", "G12"):
+            result = records.validate_gate(rec, gate, sp)
+            assert isinstance(result, tuple) and len(result) == 3
+
+    rec = record_fixture()
+    rec["id"]["engine"] = "valkey"
+    rec["prov"]["engine_config"] = {"io-threads": 1, "save": ""}
+    rec["phases"][0]["fork_usec"] = 1000
+    rec["memory"]["phases"]["A"] = None
+    ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
+    assert not ok
+    assert any("memory.phases.A" in reason for reason in invalid), invalid
+    assert records.classify_rep(rec, sp, mechanics, ctx)["outcome"] == "ERROR"
+
+
+def test_gate_segments_none_is_missing_not_a_crash():
+    sp = record_spec()
+    rec = record_fixture()
+    rec["phases"][0]["segments"] = None
+    assert records.validate_rep(rec, sp, mechanics, run_ctx())[0]
+    for gate in ("G2", "G3"):
+        result = records.validate_gate(rec, gate, sp)
+        assert not result[0], gate
+        assert any("segments" in name for name in result[1]), (gate, result)
+
+
+def test_memory_phases_need_one_window_per_phase():
+    sp, ctx = record_spec(), run_ctx()
+    rec = record_fixture()
+    assert records.validate_rep(rec, sp, mechanics, ctx)[0]
+
+    rec = record_fixture()
+    rec["memory"]["phases"] = {}
+    ok, missing, _invalid = records.validate_rep(rec, sp, mechanics, ctx)
+    assert not ok
+    assert any("memory.phases.A" in name for name in missing), missing
+    assert records.classify_rep(rec, sp, mechanics, ctx)["outcome"] == "ERROR"
+
+    rec = record_fixture()
+    rec["memory"]["phases"]["B"] = sample_node(records.MEMWIN)
+    ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
+    assert not ok
+    assert any("no such phase" in reason for reason in invalid), invalid
+
+    valkey = record_fixture()
+    valkey["id"]["engine"] = "valkey"
+    valkey["prov"]["engine_config"] = {"io-threads": 1, "save": ""}
+    valkey["phases"][0]["fork_usec"] = 1000
+    valkey["memory"]["phases"] = {}
+    ok, missing, _invalid = records.validate_rep(valkey, sp, mechanics, ctx)
+    assert not ok
+    assert any("memory.phases.A" in name for name in missing), missing
+
+
+def test_assembled_and_stored_record_split():
+    sp, ctx = record_spec(), run_ctx()
+    assembled = record_fixture()
+    assert "class" not in assembled
+    classified = records.classify_rep(assembled, sp, mechanics, ctx)
+    assert classified["outcome"] == "VALID", classified
+    stored = copy.deepcopy(assembled)
+    stored["class"] = classified
+    ok, missing, invalid = records.validate_stored_rep(
+        stored, sp, mechanics, ctx)
+    assert ok, (missing, invalid)
+
+
+def test_clock_domain_error_precedes_engine_died():
+    sp, ctx = record_spec(), run_ctx()
+    rec = record_fixture()
+    rec["exit"]["expected"] = False
+    rec["t"]["engine_exit"] = 1_700_000_000_000_000_000
+    classified = records.classify_rep(rec, sp, mechanics, ctx)
+    assert classified["outcome"] == "ERROR", classified
+    assert any("t.engine_exit" in reason
+               for reason in classified["reasons"]), classified
+
+    rec = record_fixture()
+    rec["t"]["engine_stop"] = 1_700_000_000_000_000_010
+    rec["t"]["engine_exit"] = 1_700_000_000_000_000_000
+    classified = records.classify_rep(rec, sp, mechanics, ctx)
+    assert classified["outcome"] == "ERROR", classified
+    assert any("t.engine" in reason
+               for reason in classified["reasons"]), classified
+
+
+def test_crash_fuzz_every_leaf_never_raises():
+    sp, ctx = record_spec(), run_ctx()
+    fixture = record_fixture()
+    replacements = [None, 5, "x", [], {}, float("nan"), -1]
+    gates = ("G1", "G1b", "G2", "G3", "G4", "G10", "G12", "G15",
+             "G15mixed", "L8")
+    outcomes = {"VALID", "VOID", "INVALID", "ERROR", "ENGINE_DIED"}
+    for path in list(leaf_paths(fixture)):
+        for replacement in replacements:
+            rec = copy.deepcopy(fixture)
+            set_leaf(rec, path, replacement)
+            try:
+                classified = records.classify_rep(rec, sp, mechanics, ctx)
+            except Exception as exc:  # noqa: BLE001 - the failure is the test
+                raise AssertionError(
+                    f"classify_rep raised at {path} = {replacement!r}: "
+                    f"{type(exc).__name__}: {exc}") from exc
+            assert classified["outcome"] in outcomes, (path, replacement)
+            for gate in gates:
+                try:
+                    result = records.validate_gate(rec, gate, sp)
+                except Exception as exc:  # noqa: BLE001
+                    raise AssertionError(
+                        f"validate_gate {gate} raised at {path} = "
+                        f"{replacement!r}: {type(exc).__name__}: "
+                        f"{exc}") from exc
+                assert isinstance(result, tuple) and len(result) == 3
 
 
 def main():

@@ -12,6 +12,14 @@ is reported under its path.  The fable v7 rulings are applied: same-boot
 interruptions are a run-level cap (not a void), the invalid cap is per engine,
 WRITER_BOUND is an attempt label (never a verdict), and the per-boot instant
 bounds are `[driver_start_ns, driver_end_ns]`.
+
+The schema is split in two deliberately.  An *assembled* record is what the
+writer produces before classification: `REP_SCHEMA_DOC` and `validate_rep`
+describe it, and it has no `class`.  `classify_rep` takes an assembled record
+and produces the §1.2-I `class` object.  A *stored* record is an assembled
+record plus that produced `class`; `STORED_REP_SCHEMA_DOC` describes it, and
+`validate_stored_rep` and the layer-2 evaluator (`validate_gate`) take it.
+This keeps `class` from being a precondition of producing `class`.
 """
 import math
 
@@ -202,7 +210,9 @@ CLASS_SCHEMA = {
     "criterion": NULLABLE(STR), "reasons": LIST(STR),
     "missing_fields": LIST(STR),
 }
-REP_SCHEMA_DOC["class"] = CLASS_SCHEMA
+
+STORED_REP_SCHEMA_DOC = dict(REP_SCHEMA_DOC)
+STORED_REP_SCHEMA_DOC["class"] = CLASS_SCHEMA
 
 VREF_SCHEMA_DOC = {
     "schema": STR, "rep_ids": LIST(STR),
@@ -295,8 +305,11 @@ def _walk_ns(value, path):
 
 
 def _phase(rec, name):
-    for entry in rec["phases"]:
-        if entry["name"] == name:
+    phases = rec.get("phases") if isinstance(rec, dict) else None
+    if not isinstance(phases, list):
+        return None
+    for entry in phases:
+        if isinstance(entry, dict) and entry.get("name") == name:
             return entry
     return None
 
@@ -327,14 +340,43 @@ def _ctx(run_ctx, key):
 
 
 def _present(mapping, key, path, missing):
-    if key not in mapping or mapping[key] is None:
+    if (not isinstance(mapping, dict) or key not in mapping
+            or mapping[key] is None):
         missing.append(_join(path, key))
         return False
     return True
 
 
+def _clock_domain_invalid(rec, run_ctx):
+    """Layer-1 clock-domain checks (§1.4.5), usable before classification."""
+    start = _ctx(run_ctx, "driver_start_ns")
+    end = _ctx(run_ctx, "driver_end_ns")
+    if type(start) is not int or type(end) is not int or start > end:
+        raise RecordError("run_ctx driver bounds must be integers, start<=end")
+    invalid = []
+    for path, value in _walk_ns(rec, ""):
+        if value is None:
+            continue
+        if type(value) is not int:
+            invalid.append(f"{path}: instant must be an integer ns")
+        elif value < start or value > end:
+            invalid.append(f"{path}: instant {value} outside "
+                           f"[{start}, {end}] CLOCK_MONOTONIC")
+    t = rec.get("t") if isinstance(rec, dict) else None
+    if isinstance(t, dict):
+        for key, value in t.items():
+            path = f"t.{key}"
+            if type(value) is not int:
+                invalid.append(f"{path}: instant must be an integer ns")
+            elif value < start or value > end:
+                invalid.append(f"{path}: instant {value} outside "
+                               f"[{start}, {end}] CLOCK_MONOTONIC")
+    return invalid
+
+
 def validate_rep(rec, spec, mechanics, run_ctx):
-    """Validity layer 1 (§1.4).  Returns (ok, missing, invalid)."""
+    """Validity layer 1 (§1.4) for an assembled record.  Returns (ok, missing,
+    invalid)."""
     missing, invalid = [], []
     _check(rec, REP_SCHEMA_DOC, "", missing, invalid)
     if missing or invalid:
@@ -350,30 +392,18 @@ def validate_rep(rec, spec, mechanics, run_ctx):
     if not rec["phases"]:
         missing.append("phases")
 
-    start = _ctx(run_ctx, "driver_start_ns")
-    end = _ctx(run_ctx, "driver_end_ns")
-    if type(start) is not int or type(end) is not int or start > end:
-        raise RecordError("run_ctx driver bounds must be integers, start<=end")
+    invalid.extend(_clock_domain_invalid(rec, run_ctx))
 
-    for path, value in _walk_ns(rec, ""):
-        if value is None:
-            continue
-        if type(value) is not int:
-            invalid.append(f"{path}: instant must be an integer ns")
-        elif value < start or value > end:
-            invalid.append(f"{path}: instant {value} outside "
-                           f"[{start}, {end}] CLOCK_MONOTONIC")
-
-    for key, value in rec["t"].items():
-        path = f"t.{key}"
-        if type(value) is not int:
-            invalid.append(f"{path}: instant must be an integer ns")
-        elif value < start or value > end:
-            invalid.append(f"{path}: instant {value} outside "
-                           f"[{start}, {end}] CLOCK_MONOTONIC")
-
-    for name, window in rec["memory"]["phases"].items():
+    memory_phases = rec["memory"]["phases"]
+    for name, window in memory_phases.items():
         _check(window, MEMWIN, f"memory.phases.{name}", missing, invalid)
+    phase_names = [entry["name"] for entry in rec["phases"]]
+    for name in phase_names:
+        if name not in memory_phases:
+            missing.append(f"memory.phases.{name}")
+    for name in memory_phases:
+        if name not in phase_names:
+            invalid.append(f"memory.phases.{name}: no such phase")
 
     load = ident["load"]
     row = ident["row"]
@@ -398,10 +428,18 @@ def validate_rep(rec, spec, mechanics, run_ctx):
     if load in l_loads and _phase(rec, load) is None:
         missing.append(f"phases[{load}]")
 
+    if ident["purpose"] == "write_free":
+        for entry in rec["phases"]:
+            name = entry["name"]
+            path = f"phases[{name}]"
+            for key in ("digest_pre", "digest_dump"):
+                _present(entry, key, path, missing)
+
     if ident["engine"] == "valkey":
-        for name, window in rec["memory"]["phases"].items():
-            _present(window, "valkey_sampling_miss_bound_bytes",
-                     f"memory.phases.{name}", missing)
+        for name, window in memory_phases.items():
+            if isinstance(window, dict):
+                _present(window, "valkey_sampling_miss_bound_bytes",
+                         f"memory.phases.{name}", missing)
 
     if prov["spec_sha256"] != _ctx(run_ctx, "spec_sha256"):
         invalid.append("prov.spec_sha256: does not match the run spec")
@@ -585,31 +623,53 @@ def _phase_checks(entry, engine, manifest_sha, missing, invalid):
 
 
 def _require(mapping, key, path, missing):
-    if key not in mapping:
+    if (not isinstance(mapping, dict) or key not in mapping
+            or mapping[key] is None):
         missing.append(f"{path}.{key}")
         return False
     return True
 
 
 def _require_info(entry, keys, path, missing):
-    fields = entry["info_post"]["fields"]
+    info_post = entry.get("info_post") if isinstance(entry, dict) else None
+    fields = info_post.get("fields") if isinstance(info_post, dict) else None
     for key in keys:
         _require(fields, key, f"{path}.info_post.fields", missing)
 
 
 def _require_segment(entry, segment, keys, missing):
-    name = entry["name"]
-    seg = entry["segments"][segment] if "segments" in entry else None
-    if seg is None:
+    name = entry.get("name") if isinstance(entry, dict) else None
+    segments = entry.get("segments") if isinstance(entry, dict) else None
+    if not isinstance(segments, dict):
         missing.append(f"phases[{name}].segments")
+        return None
+    seg = segments.get(segment)
+    if not isinstance(seg, dict):
+        missing.append(f"phases[{name}].segments.{segment}")
         return None
     for key in keys:
         _require(seg, key, f"phases[{name}].segments.{segment}", missing)
     return seg
 
 
+def _child(entry, key):
+    return entry.get(key) if isinstance(entry, dict) else None
+
+
+def _positive_count(seg, key, path, invalid):
+    if isinstance(seg, dict):
+        value = seg.get(key)
+        if type(value) is int and value <= 0:
+            invalid.append(f"{path}.{key}: not positive")
+
+
+def _phase_name(load):
+    return load if isinstance(load, str) and load in PHASES.values else "A"
+
+
 def validate_gate(rec, gate, spec):
-    """Validity layer 2 (§1.3) for one gate.  Returns (ok, missing, invalid)."""
+    """Validity layer 2 (§1.3) for one gate on a stored record.  Returns
+    (ok, missing, invalid)."""
     missing, invalid = [], []
     engine = rec["id"]["engine"]
     load = rec["id"]["load"]
@@ -618,12 +678,15 @@ def validate_gate(rec, gate, spec):
         if entry is None:
             missing.append("phases[A]")
         elif engine == "valkey":
-            if "fork_usec" not in entry:
-                missing.append("phases[A].fork_usec")
+            if not _require(entry, "fork_usec", "phases[A]", missing):
+                pass
+            elif type(entry["fork_usec"]) is not int:
+                invalid.append("phases[A].fork_usec: expected an integer")
             elif entry["fork_usec"] <= 0:
                 invalid.append("phases[A].fork_usec: Valkey always forks")
         else:
-            _require(entry["bgsave"], "rtt_ms", "phases[A].bgsave", missing)
+            _require(_child(entry, "bgsave"), "rtt_ms", "phases[A].bgsave",
+                     missing)
     elif gate == "G1b":
         entry = _phase(rec, "A")
         if not _ferrokv(engine):
@@ -631,7 +694,8 @@ def validate_gate(rec, gate, spec):
         elif entry is None:
             missing.append("phases[A]")
         else:
-            _require(entry["bgsave"], "rtt_ms", "phases[A].bgsave", missing)
+            _require(_child(entry, "bgsave"), "rtt_ms", "phases[A].bgsave",
+                     missing)
             _require_info(entry, ("snapshot_last_clones_attached",
                                   "snapshot_last_attach_us"),
                           "phases[A]", missing)
@@ -641,12 +705,12 @@ def validate_gate(rec, gate, spec):
             missing.append("phases[A]")
         else:
             _require_segment(entry, "save", ("max_ms",), missing)
-            if "first_write" not in entry:
+            first_write = _child(entry, "first_write")
+            if not isinstance(first_write, dict):
                 missing.append("phases[A].first_write.first_write_ms")
-            elif _require(entry["first_write"], "first_write_ms",
-                          "phases[A].first_write", missing):
-                if entry["first_write"]["first_write_ms"] is None:
-                    missing.append("phases[A].first_write.first_write_ms")
+            else:
+                _require(first_write, "first_write_ms",
+                         "phases[A].first_write", missing)
     elif gate == "G3":
         a, b = _phase(rec, "A"), _phase(rec, "B")
         if a is None:
@@ -656,18 +720,16 @@ def validate_gate(rec, gate, spec):
                 seg = _require_segment(a, segment, ("count",
                                                     "throughput_ops_s"),
                                        missing)
-                if seg is not None and seg["count"] <= 0:
-                    invalid.append(f"phases[A].segments.{segment}.count: "
-                                   f"not positive")
+                _positive_count(seg, "count", f"phases[A].segments.{segment}",
+                                invalid)
         if b is None:
             missing.append("phases[B]")
         else:
             for segment in ("nosave", "save"):
                 seg = _require_segment(b, segment, ("count", "p99_ms"),
                                        missing)
-                if seg is not None and seg["count"] <= 0:
-                    invalid.append(f"phases[B].segments.{segment}.count: "
-                                   f"not positive")
+                _positive_count(seg, "count", f"phases[B].segments.{segment}",
+                                invalid)
     elif gate == "G4":
         if _ferrokv(engine):
             entry = _phase(rec, "A")
@@ -690,19 +752,22 @@ def validate_gate(rec, gate, spec):
                               "phases[A]", missing)
     elif gate == "G12":
         for entry in rec["phases"]:
-            _require(entry, "dump", f"phases[{entry['name']}]", missing)
+            name = _child(entry, "name")
+            _require(entry, "dump", f"phases[{name}]", missing)
         if rec["id"]["purpose"] == "write_free":
             for entry in rec["phases"]:
-                name = entry["name"]
+                name = _child(entry, "name")
                 for key in ("digest_pre", "digest_dump"):
-                    if key not in entry:
-                        missing.append(f"phases[{name}].{key}")
-                digest = entry["dump"]["valkey_load"]["digest"]
+                    _require(entry, key, f"phases[{name}]", missing)
+                dump = _child(entry, "dump")
+                vload = _child(dump, "valkey_load")
+                digest = (vload.get("digest")
+                          if isinstance(vload, dict) else None)
                 if not digest:
                     missing.append(
                         f"phases[{name}].dump.valkey_load.digest")
     elif gate in ("G15", "G15mixed"):
-        name = load if load in PHASES.values else "A"
+        name = _phase_name(load)
         entry = _phase(rec, name)
         if not _ferrokv(engine):
             pass
@@ -718,19 +783,22 @@ def validate_gate(rec, gate, spec):
                 keys += ["snapshot_traversal_us",
                          "snapshot_traversal_done_us"]
             _require_info(entry, keys, f"phases[{name}]", missing)
-            if "clone_done_seen_ns" not in entry:
+            if (not isinstance(entry, dict)
+                    or "clone_done_seen_ns" not in entry
+                    or entry["clone_done_seen_ns"] is None):
                 missing.append(f"phases[{name}].clone_done_seen_ns")
             if load in ("L10", "L25", "L50", "L100"):
                 command = spec.str(f"cells.G15.loads.{load}.long_cmd")
                 for key in ("cmdstats_pre", "cmdstats_at_clone_done"):
-                    if key not in entry:
-                        missing.append(f"phases[{name}].{key}[{command}]")
-                    elif command not in entry[key]:
+                    mapping = _child(entry, key)
+                    if (not isinstance(mapping, dict)
+                            or command not in mapping):
                         missing.append(f"phases[{name}].{key}[{command}]")
     elif gate == "L8":
-        entry = _phase(rec, load if load in PHASES.values else "A")
+        entry = _phase(rec, _phase_name(load))
         if entry is None:
-            entry = rec["phases"][0] if rec["phases"] else None
+            phases = rec.get("phases") if isinstance(rec, dict) else None
+            entry = phases[0] if phases else None
         if engine != "ferrokv-thread":
             pass
         elif entry is None:
@@ -812,14 +880,19 @@ def _class(outcome, criterion, reasons, missing):
 
 
 def classify_rep(rec, spec, mechanics, run_ctx):
-    """Classify one rep (§1.4).  Returns the §1.2 ``class`` object."""
-    if "exit" in rec and "expected" in rec["exit"] \
-            and rec["exit"]["expected"] is False:
+    """Classify one assembled record (§1.4).  Returns the §1.2 ``class``
+    object; the caller stores it alongside the record."""
+    clock_invalid = _clock_domain_invalid(rec, run_ctx)
+    if clock_invalid:
+        return _class("ERROR", None, clock_invalid, [])
+    exit_info = rec.get("exit") if isinstance(rec, dict) else None
+    if isinstance(exit_info, dict) and exit_info.get("expected") is False:
         return _class("ENGINE_DIED", None, ["engine_died"], [])
-    if "t" in rec and isinstance(rec["t"], dict) \
-            and "engine_stop" in rec["t"] and "engine_exit" in rec["t"]:
-        stop = rec["t"]["engine_stop"]
-        exit_ns = rec["t"]["engine_exit"]
+    t = rec.get("t") if isinstance(rec, dict) else None
+    if isinstance(t, dict) and t.get("engine_stop") is not None \
+            and t.get("engine_exit") is not None:
+        stop = t["engine_stop"]
+        exit_ns = t["engine_exit"]
         if type(stop) is int and type(exit_ns) is int and exit_ns < stop:
             return _class("ENGINE_DIED", None, ["engine_died"], [])
     ok, missing, invalid = validate_rep(rec, spec, mechanics, run_ctx)
@@ -854,7 +927,8 @@ def classify_rep(rec, spec, mechanics, run_ctx):
 
     skew_limit = spec.raw("common.memory_sampler.skew_fail_pct")
     for window in rec["memory"]["phases"].values():
-        if window["skewed_or_missed_pct"] > skew_limit:
+        if isinstance(window, dict) \
+                and window["skewed_or_missed_pct"] > skew_limit:
             return _class("INVALID", None, ["sampler_skew"], [])
     if rec["id"]["engine"] == "valkey":
         pct_of_s = spec.raw("common.memory_sampler.skew_error_bound_pct_of_s")
@@ -862,7 +936,8 @@ def classify_rep(rec, spec, mechanics, run_ctx):
             spec.num("common.memory_sampler.skew_error_bound_mib"),
             rec["prov"]["dataset"]["S_bytes"] * pct_of_s / spec.PERCENT)
         for window in rec["memory"]["phases"].values():
-            if window["skew_error_bound_bytes"] > bound_limit:
+            if isinstance(window, dict) \
+                    and window["skew_error_bound_bytes"] > bound_limit:
                 return _class("INVALID", None, ["skew_bound"], [])
     g15 = _invalid_g15(rec)
     if g15 is not None:
@@ -878,6 +953,21 @@ def classify_rep(rec, spec, mechanics, run_ctx):
 def validate_class(record_class):
     missing, invalid = [], []
     _check(record_class, CLASS_SCHEMA, "", missing, invalid)
+    return not (missing or invalid), missing, invalid
+
+
+def validate_stored_rep(rec, spec, mechanics, run_ctx):
+    """Validity layer 1 for a stored record: assembled fields plus the
+    produced ``class``.  Returns (ok, missing, invalid)."""
+    ok, missing, invalid = validate_rep(rec, spec, mechanics, run_ctx)
+    class_missing, class_invalid = [], []
+    if "class" not in rec:
+        class_missing.append("class")
+    else:
+        _check(rec["class"], CLASS_SCHEMA, "class",
+               class_missing, class_invalid)
+    missing = missing + class_missing
+    invalid = invalid + class_invalid
     return not (missing or invalid), missing, invalid
 
 
