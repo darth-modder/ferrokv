@@ -139,6 +139,12 @@ static SN_CLONE_BYTES_PEAK: AtomicUsize = AtomicUsize::new(0);
 static SN_CLONE_PIN_BYTES_PEAK: AtomicUsize = AtomicUsize::new(0);
 static SN_HARD_EXPAND_KILLS: AtomicU64 = AtomicU64::new(0);
 static SN_HARD_EXPAND_KILL_FILL_PCT: AtomicU64 = AtomicU64::new(0);
+/// ADR-0010 (c) step 4e-2h: test-only artificial delay for the G10 negative
+/// proof. Zero in every production build; the server's non-default
+/// `gate-negative-hooks` cargo feature can set it through the hidden
+/// [`set_copy_step_sleep_us`] setter. `pump` reads it once per call and at most
+/// one copy step (head or pinned reclaim) pays it.
+static SN_COPY_STEP_SLEEP_US: AtomicU64 = AtomicU64::new(0);
 /// Clones attached since the last [`reset_snapshot_metrics`]. This is the
 /// O(1) count the server records after its attach burst (M4); it is not a
 /// live open-clone count (an aborted attach still counts).
@@ -190,6 +196,16 @@ pub fn reset_snapshot_metrics() {
     SN_CLONE_PIN_BYTES_PEAK.store(0, Ordering::Relaxed);
     let _ = ITER_L1_NS.try_with(|n| n.set(0));
     let _ = ITER_PUMP_NS.try_with(|n| n.set(0));
+}
+
+/// ADR-0010 (c) step 4e-2h: install a test-only delay in one copy step per
+/// `pump` call. `0` disables it (the production default). Always compiled so
+/// the server can reach it from its non-default `gate-negative-hooks` feature
+/// without adding an encodings cargo-feature seam; read-only for every other
+/// caller.
+#[doc(hidden)]
+pub fn set_copy_step_sleep_us(us: u64) {
+    SN_COPY_STEP_SLEEP_US.store(us, Ordering::Relaxed);
 }
 
 /// Read the per-run observability counters (INFO).
@@ -2646,6 +2662,13 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
     // does not. The tick path also guards on `open_count() > 0`; this keeps
     // the field honest for direct callers (tests).
     let count_tick = source == PumpSource::Tick && open_count_for(owner) > 0;
+    // ADR-0010 (c) step 4e-2h: at most one copy step per pump pays the
+    // test-only delay. Zero (production) leaves `sleep_once` as `None`, so the
+    // step loop only takes a branch.
+    let mut sleep_once = {
+        let us = SN_COPY_STEP_SLEEP_US.load(Ordering::Relaxed);
+        (us != 0).then_some(us)
+    };
     let mut jobs: Vec<BioJob> = Vec::new();
     with_registry(|reg| {
         let budget = deadline.saturating_duration_since(t0);
@@ -2681,7 +2704,7 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
                         }
                         // SAFETY: head clone's table is live (owned by the
                         // keyspace entry while the clone is open).
-                        unsafe { copy_step(st, head_deadline) }
+                        unsafe { copy_step(st, head_deadline, &mut sleep_once) }
                     }
                 };
                 match out {
@@ -2718,7 +2741,7 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
                 }
                 // SAFETY: the pinned clone's table is exclusively owned by
                 // the clone (keyspace unlinked it at adopt).
-                unsafe { reclaim_step(st, deadline, &mut jobs) };
+                unsafe { reclaim_step(st, deadline, &mut jobs, &mut sleep_once) };
                 pinned_seen = true;
             }
         }
@@ -2991,17 +3014,32 @@ unsafe fn continue_after(
     }
 }
 
+/// ADR-0010 (c) step 4e-2h: pay the test-only copy-step delay at most once per
+/// pump call (the `Option` is consumed by the first step, head or reclaim).
+fn maybe_sleep_copy_step(sleep_once: &mut Option<u64>) {
+    if let Some(us) = sleep_once.take() {
+        std::thread::sleep(Duration::from_micros(us));
+    }
+}
+
 /// One head-clone copy step (§2.4): advance the partial first (N1), else copy
 /// the next 0-bit slot in walk order. An entry ≥ 64 KiB opens a partial and
 /// the step returns after its first ≤ 256 KiB; a completed partial is pushed
 /// as one item with the walk continued from its position. The pump keeps
 /// taking steps until its deadline (M4), so this bound is per step, not per
 /// pump.
-unsafe fn copy_step(st: &mut CloneState, deadline: Instant) -> CopyOut {
+unsafe fn copy_step(
+    st: &mut CloneState,
+    deadline: Instant,
+    sleep_once: &mut Option<u64>,
+) -> CopyOut {
     unsafe {
         // ADR-0010 (c) 4b: the per-step bound observed by G10. The guard covers
-        // every return path; it is constructed only by the pump.
+        // every return path; it is constructed only by the pump. The
+        // step-4e-2h test delay is paid inside the guarded window, so it feeds
+        // `snapshot_copy_step_max_us` and the enclosing pump call.
         let _step_timer = CopyStepTimer(Instant::now());
+        maybe_sleep_copy_step(sleep_once);
         if st.partial.is_some() {
             return advance_partial(st);
         }
@@ -3218,9 +3256,14 @@ unsafe fn reclaim_drain_root(
 ///
 /// Small entries are batched across every root visited by this call, then
 /// flushed once before returning, so no unlinked pointer outlives the pump.
-unsafe fn reclaim_step(st: &mut CloneState, deadline: Instant, jobs: &mut Vec<BioJob>) -> CopyOut {
+unsafe fn reclaim_step(
+    st: &mut CloneState,
+    deadline: Instant,
+    jobs: &mut Vec<BioJob>,
+    sleep_once: &mut Option<u64>,
+) -> CopyOut {
     let mut small = SmallBatch::new(&st.clone_bytes);
-    let out = unsafe { reclaim_step_inner(st, deadline, jobs, &mut small) };
+    let out = unsafe { reclaim_step_inner(st, deadline, jobs, &mut small, sleep_once) };
     // SAFETY: the walk owns every pointer in the batch.
     unsafe { flush_small(st, &mut small, jobs) };
     out
@@ -3231,6 +3274,7 @@ unsafe fn reclaim_step_inner(
     deadline: Instant,
     jobs: &mut Vec<BioJob>,
     small: &mut SmallBatch,
+    sleep_once: &mut Option<u64>,
 ) -> CopyOut {
     unsafe {
         let ht = st.table;
@@ -3239,8 +3283,10 @@ unsafe fn reclaim_step_inner(
             // `copy_slot_at`, an `advance_partial` or a `reclaim_drain_root`)
             // feeds `snapshot_copy_step_max_us`, so the max covers reclaim
             // work as well as the command-path copy steps. The timer drops on
-            // every `continue`/return below.
+            // every `continue`/return below. The step-4e-2h test delay is paid
+            // inside the timer when this is the pump's first step.
             let _step_timer = CopyStepTimer(Instant::now());
+            maybe_sleep_copy_step(sleep_once);
             // M-a: no top-of-loop deadline check. The pump calls the first
             // pinned clone unconditionally so it always makes one step; the
             // post-step checks below then bound this call to that one step
@@ -7636,6 +7682,7 @@ mod tests {
                         super::copy_step(
                             st,
                             std::time::Instant::now() + std::time::Duration::from_secs(60),
+                            &mut None,
                         ),
                         super::CopyOut::Drained
                     );
@@ -8129,7 +8176,7 @@ mod tests {
                 for ht in [ht_a, ht_b] {
                     super::with_registry(|reg| {
                         let st = reg.by_table.get_mut(&(ht as usize)).expect("clone open");
-                        super::copy_step(st, Instant::now());
+                        super::copy_step(st, Instant::now(), &mut None);
                     });
                 }
                 test_reclaim_steps_reset();
@@ -8175,7 +8222,7 @@ mod tests {
                 // without running a pump (which would flush it).
                 super::with_registry(|reg| {
                     let st = reg.by_table.get_mut(&(ht_b as usize)).expect("B open");
-                    super::copy_step(st, Instant::now());
+                    super::copy_step(st, Instant::now(), &mut None);
                 });
                 assert_eq!(ib.queued(), 0, "copy_step leaves items pending");
                 view_pump(owner_a, Instant::now(), PumpSource::Tick);
@@ -8274,7 +8321,7 @@ mod tests {
             // copy and leaves the cursor at (0, 0).
             super::with_registry(|reg| {
                 let st = reg.by_table.get_mut(&(ht_a as usize)).expect("A open");
-                super::copy_step(st, Instant::now());
+                super::copy_step(st, Instant::now(), &mut None);
             });
             test_reclaim_steps_reset();
             view_pump(owner_a, Instant::now(), PumpSource::Tick);

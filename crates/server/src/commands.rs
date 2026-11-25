@@ -188,6 +188,8 @@ impl Server {
             #[cfg(test)]
             snapshot_last_run_counters: None,
             clone_attach: snapshot::CLONE_ATTACH_DEFAULT,
+            #[cfg(feature = "gate-negative-hooks")]
+            gate_negative: gate_negative::Hooks::default(),
             #[cfg(test)]
             snapshot_test_hard_cap: None,
             #[cfg(test)]

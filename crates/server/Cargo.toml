@@ -19,6 +19,10 @@ mio = { version = "1", features = ["os-poll", "net"] }
 [features]
 snapshot-thread = ["keyspace/snapshot-thread"]
 negctl = []
+# ADR-0010 (c) step 4e-2h: test-only hooks for the gate-spec §2.9 negative
+# proofs. Non-default: never enabled by a release or production build. Adds the
+# `snapshot-test-*` CONFIG SET names and the sleep/omit effects the rig drives.
+gate-negative-hooks = []
 # The server's global allocator is alloc-acct's AccountedAllocator over jemalloc or mimalloc.
 jemalloc = ["keyspace/jemalloc", "alloc-acct/global"]
 mimalloc = ["keyspace/mimalloc", "alloc-acct/global"]
