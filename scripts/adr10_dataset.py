@@ -185,13 +185,11 @@ def huge_payload(seed, key_index, nbytes=None):
     never hex.
     """
     if nbytes is None:
-        if HUGE_CFG["payload_bytes"] is None:
-            spec = os.environ.get("ADR10_GATE_SPEC")
-            if spec:
-                configure_dataset(read_gate_config(spec))
         nbytes = HUGE_CFG["payload_bytes"]
     if nbytes is None or nbytes <= 0:
-        raise RuntimeError("huge_payload needs a positive configured size")
+        raise RuntimeError(
+            "huge_payload needs a positive configured size "
+            "(call configure_dataset first; there is no env fallback)")
     out = bytearray()
     j = 0
     while len(out) < nbytes:
@@ -1567,10 +1565,16 @@ def read_gate_config(path):
     valkey_version = reference.get("valkey_version")
     if not isinstance(valkey_version, str) or not valkey_version:
         sys.exit(f"{path}: common.reference.valkey_version is required")
+    # 4e-1 note: the search-round cap is a spec value, not a code constant.
+    max_rounds = common.get("dataset_max_rounds")
+    if max_rounds is not None and (isinstance(max_rounds, bool)
+                                   or not isinstance(max_rounds, (int, float))):
+        sys.exit(f"{path}: common.dataset_max_rounds must be numeric")
     return {
         "tolerance": float(tolerance),
         "off_band_cap": float(cap),
         "read_pct": float(read_pct),
+        "max_rounds": int(max_rounds) if max_rounds is not None else None,
         "shapes": shapes,
         "huge": huge,
         "mixed": mixed,
@@ -1886,8 +1890,6 @@ def main(argv=None):
             parser.error("--check-encoding-manifest needs --server-bin")
         return run_check_mode(args)
 
-    if not 1 <= args.max_rounds <= 4:
-        parser.error("--max-rounds must be in [1, 4] (gate cap 4)")
     if not args.type or not args.size_mb or not args.layout or not args.cache_dir:
         parser.error("--type, --size-mb, --layout and --cache-dir are required")
     if not args.gate_spec:
@@ -1895,6 +1897,14 @@ def main(argv=None):
     validate_layout(args, parser)
 
     config = read_gate_config(args.gate_spec)
+    # The cap, when the frozen YAML supplies `common.dataset_max_rounds`, is
+    # read from the spec (4e-1 note). No code constant caps the search.
+    spec_max_rounds = config.get("max_rounds")
+    if args.max_rounds < 1:
+        parser.error("--max-rounds must be >= 1")
+    if spec_max_rounds is not None and args.max_rounds > spec_max_rounds:
+        parser.error(f"--max-rounds must be <= {spec_max_rounds} "
+                     "(common.dataset_max_rounds)")
     tolerance = config["tolerance"]
     off_band_cap = config["off_band_cap"]
     read_pct = config["read_pct"]
@@ -1973,6 +1983,7 @@ def main(argv=None):
         in_band_total = (delta is not None
                          and abs(delta - target) <= target * tol / 100.0)
         acceptance = None
+        incompressibility_verify = None
         if args.layout == "one_huge":
             acceptance = huge_delta_acceptance(
                 delta if delta is not None else -1,
@@ -1985,6 +1996,30 @@ def main(argv=None):
                     f"{HUGE_CFG['acceptance_high']}]")
             if huge is not None and not huge["ok"]:
                 failures.append(f"huge key assert failed: {huge['failures']}")
+            # A complete cache-hit re-verification: the base manifest is the
+            # frozen R1 `one` whose bytes the acceptance depends on, so its
+            # sha256 and rdb_bytes are re-checked, and the incompressibility
+            # check is re-run (4e-1 note: the cached re-verify must be whole).
+            base_manifest, base_n, base_path = one_manifest_for(
+                args, args.cache_dir)
+            base_sha = sha256_file(base_path)
+            if manifest.get("base_manifest_sha256") != base_sha:
+                failures.append(
+                    "base_manifest_sha256 does not match the frozen R1 "
+                    f"manifest {base_sha}")
+            base_rdb_bytes = base_manifest.get("rdb_bytes")
+            if not isinstance(base_rdb_bytes, int) or base_rdb_bytes <= 0:
+                failures.append(f"{base_path}: rdb_bytes is required")
+            else:
+                incompressibility_verify = incompressibility_check(
+                    base_rdb_bytes, rdb_path.stat().st_size,
+                    HUGE_CFG["keys"], HUGE_CFG["payload_bytes"],
+                    INCOMPRESS_FACTOR)
+                if not incompressibility_verify["ok"]:
+                    failures.append(
+                        "incompressibility re-check failed: "
+                        f"{incompressibility_verify['rdb_bytes']} < "
+                        f"{incompressibility_verify['required_bytes']}")
             # one_huge has no band of its own: inherit the base's fields.
             dev = manifest.get("deviation_pct")
             in_band_total = manifest.get("size_flag") == "ok"
@@ -2017,6 +2052,7 @@ def main(argv=None):
             "encoding": encoding,
             "huge": huge,
             "huge_acceptance": acceptance,
+            "incompressibility": incompressibility_verify,
             "failures": failures,
             "ok": not failures,
         }
@@ -2096,8 +2132,12 @@ def main(argv=None):
                      f"[{HUGE_CFG['acceptance_low']}, "
                      f"{HUGE_CFG['acceptance_high']}]")
         base_manifest_sha = sha256_file(base_manifest_path)
+        base_rdb_bytes = base_manifest.get("rdb_bytes")
+        if not isinstance(base_rdb_bytes, int) or base_rdb_bytes <= 0:
+            sys.exit(f"{base_manifest_path}: rdb_bytes is required "
+                     "(4e-1 note: no zero fallback)")
         incompressibility = incompressibility_check(
-            base_manifest.get("rdb_bytes", 0), rdb_path.stat().st_size,
+            base_rdb_bytes, rdb_path.stat().st_size,
             HUGE_CFG["keys"], huge_bytes, INCOMPRESS_FACTOR)
         if not incompressibility["ok"]:
             sys.exit("one_huge generator failure: the RDB is compressible "

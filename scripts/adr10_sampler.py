@@ -45,6 +45,7 @@ import statistics
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 _STOP = False
 YAML_BLOCK = re.compile(r"```yaml[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -331,6 +332,7 @@ def memory_config(path):
     interval_ms = _number(node, "interval_ms", path)
     skew_max_ms = _number(node, "skew_max_ms", path)
     skew_fail_pct = _number(node, "skew_fail_pct", path)
+    warmup_spin_ms = _number(node, "tick_warmup_spin_ms", path)
     bound = node.get("skew_error_bound")
     if not isinstance(bound, str):
         sys.exit(f"{path}: common.memory_sampler.skew_error_bound is missing")
@@ -343,6 +345,7 @@ def memory_config(path):
         "interval_ms": interval_ms,
         "skew_max_ms": skew_max_ms,
         "skew_fail_pct": skew_fail_pct,
+        "tick_warmup_spin_ms": warmup_spin_ms,
         "skew_bound_min_bytes":
             int(minimum.group(1).replace(",", "")) * 1024 * 1024,
         "skew_bound_pct_of_S": float(percent.group(1)),
@@ -512,7 +515,11 @@ def proc_children(pid):
 
 
 def proc_stat_full(pid):
-    """Fields from /proc/<pid>/stat: ppid, flags, CPU, starttime (field 22)."""
+    """Fields from /proc/<pid>/stat: ppid, flags, CPU, starttime (field 22).
+
+    `num_threads` is field 20 (index 17 after the leading pid/comm); the v6
+    `unseen_bound` uses it per identity.
+    """
     try:
         with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as fh:
             text = fh.read()
@@ -533,9 +540,18 @@ def proc_stat_full(pid):
             "stime": int(fields[12]),
             "cutime": int(fields[13]),
             "cstime": int(fields[14]),
+            "num_threads": int(fields[17]),
             "starttime": int(fields[19]),
         }
     except ValueError:
+        return None
+
+
+def boottime_ns():
+    """CLOCK_BOOTTIME in ns (the v6 born-in-bracket base rule)."""
+    try:
+        return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
         return None
 
 
@@ -595,7 +611,7 @@ def validate_pid(fields, pid):
     return None
 
 
-def pair_sample(pid):
+def pair_sample(pid, spin_ms=0.0):
     """One pair-memory read in the pre-registered order.
 
     Live children first (one `smaps_rollup` read each), then the parent's
@@ -603,20 +619,32 @@ def pair_sample(pid):
     `span_ms` runs from before the first child read (or the parent read when
     there are no children) to after the parent read. A live fork child's
     Private_Dirty never decreases, so skew can only under-estimate the pair.
+
+    The per-child `VmRSS` is report-only and is read *after* the parent read,
+    outside `span_ms`; only the child `smaps_rollup` and the parent `VmRSS`
+    cost enters the span (gate-spec v6 `read_order`). `spin_ms` busy-spins
+    immediately before the first read so the core is at speed for the
+    page-table walk (`tick_warmup_spin_ms`, outside the span).
     """
+    if spin_ms and spin_ms > 0:
+        end = time.monotonic_ns() + int(spin_ms * 1_000_000)
+        while time.monotonic_ns() < end:
+            pass
     child_pids = proc_children(pid)
     child_start_ns = time.monotonic_ns()
     dirty_total = 0
     clean_total = 0
-    child_rss_total = 0
     for child in child_pids:
-        child_rss_total += proc_rss(child) or 0
         dirty, clean = proc_smaps(child)
         dirty_total += dirty or 0
         clean_total += clean or 0
     tick_ns = time.monotonic_ns()
     rss = proc_rss(pid)
     span_ms = (time.monotonic_ns() - child_start_ns) / 1_000_000
+    # Report-only children RSS, outside the span.
+    child_rss_total = 0
+    for child in child_pids:
+        child_rss_total += proc_rss(child) or 0
     pair = None if rss is None else rss + dirty_total
     return {
         "tick_ns": tick_ns,
@@ -642,6 +670,7 @@ def snapshot_cpu(children=None, collect_children=False):
     resolved against the tree as it stood at that snapshot, not later.
     """
     ts = time.monotonic_ns()
+    boot = boottime_ns()
     system = system_jiffies()
     procs = {}
     try:
@@ -655,7 +684,8 @@ def snapshot_cpu(children=None, collect_children=False):
         stat = proc_stat_full(pid)
         if stat is not None:
             procs[pid] = stat
-    snap = {"time_ns": ts, "system": system, "procs": procs}
+    snap = {"time_ns": ts, "boottime_ns": boot, "system": system,
+            "procs": procs}
     if children is not None:
         snap["children"] = children
     elif collect_children:
@@ -684,31 +714,46 @@ def identity_samples(samples):
     return out
 
 
-def allowlisted_identities(samples, roots):
-    """Allowlist: roots plus every identity whose ppid is in the tree.
+def sample_identity_maps(samples):
+    """Per-sample pid -> identity, resolved in that sample (no pid reuse)."""
+    maps = []
+    for sample in samples:
+        maps.append({
+            pid: identity_of(pid, stat)
+            for pid, stat in sample.get("procs", {}).items()
+        })
+    return maps
 
-    The transitive ppid closure runs over all samples (start, the 250 ms
-    series and the end snapshot), exactly as `host_load_sample.allowlist`.
+
+def allowlisted_identities(samples, roots):
+    """Allowlist keyed by identity `(pid, starttime)`, never by bare pid.
+
+    A tree is its root identity plus every identity whose ppid *at that
+    sample* resolves to an identity already in the tree, transitively over the
+    start snapshot, the 250 ms series and the end snapshot. Because the parent
+    is resolved in the same sample, a reused root pid cannot allowlist a
+    foreign identity (4e-1 review item 1; gate-spec v6 `allowlist`).
     """
     identities = identity_samples(samples)
-    tree_pids = set(roots)
+    per_sample = sample_identity_maps(samples)
     allowed = set()
+    for root in roots:
+        ident = per_sample[0].get(root) if per_sample else None
+        if ident is not None:
+            allowed.add(ident)
     changed = True
     while changed:
         changed = False
         for ident, sightings in identities.items():
             if ident in allowed:
                 continue
-            pid = ident[0]
-            if pid in tree_pids:
-                allowed.add(ident)
-                changed = True
-                continue
-            if any(stat.get("ppid") in tree_pids for _, stat in sightings):
-                allowed.add(ident)
-                tree_pids.add(pid)
-                changed = True
-    return identities, allowed, tree_pids
+            for index, stat in sightings:
+                parent = per_sample[index].get(stat.get("ppid"))
+                if parent in allowed:
+                    allowed.add(ident)
+                    changed = True
+                    break
+    return identities, allowed, per_sample
 
 
 def allowlisted_pids(snapshots, roots):
@@ -779,22 +824,35 @@ def postflight_roots(end, roots):
 
 def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
                min_bracket_s=None, series=None, prior_inconclusive=0):
-    """`other_pct_of_core` per `host_load_sample` (gate-spec v5).
+    """`other_pct_of_core` per `host_load_sample` (gate-spec v6).
 
     Identities are `(pid, starttime)`; the start snapshot, every 250 ms series
-    sample and the end snapshot are the samples. For each foreign identity:
+    sample and the end snapshot are the samples. Each foreign identity gets a
+    cumulative base:
 
-        own(x)  = (utime+stime at last(x)) - (utime+stime at first(x))
-        reap(x) = (cutime+cstime at last(x)) - (cutime+cstime at first(x))
-                  - sum over q in X(x) of (utime+stime+cutime+cstime at last(q))
-        X(x)    = foreign identities absent at the end whose ppid at last(q) is x
-        other   = sum over foreign x of own(x) + max(0, reap(x))
+      * present in the start snapshot -> its start counters (own/reap from the
+        bracket only);
+      * absent at start but `starttime >= T_start` from CLOCK_BOOTTIME -> base
+        0 (its whole life is in-bracket CPU, S1);
+      * absent at start with `starttime < T_start` (a scan anomaly) -> its
+        counters at first sighting, and it joins the head set H.
 
-    Nothing is clamped: a negative `reap` is an inconclusive bracket. A bracket
-    is also inconclusive when an exited foreign identity's parent is not a
-    foreign identity. Inconclusive with the share already above the threshold is
-    a void; otherwise the rep is invalid and re-run; the third inconclusive rep
-    of one cell marks the host unfit.
+    Then `own(x)` and `dcu(x)` are last-minus-base, and
+
+        X(x)   = vanished foreign children whose ppid at *that* sample resolves
+                 to x (identity-resolved, S2)
+        reap(x)= dcu(x) - sum_{q in X(x)} T(q) + sum_{q in X(x)} min(0, reap(q))
+
+    evaluated children before parents, so a vanished child's negative reap is
+    carried to its parent instead of clamped. `other` is
+    `sum own(x) + max(0, reap(x))` over foreign identities, plus steal.
+
+    The bracket is inconclusive when a parent present at the end has reap < 0,
+    a vanished identity's parent is unseen, or H is non-empty. The v6
+    `unseen_bound` (one series gap x num_threads per identity) decides: a void
+    if the measured share alone exceeds the threshold, valid when measured +
+    bound is within it, otherwise invalid/re-run (the third of one cell marks
+    the host unfit).
     """
     samples = [start] + list(series or []) + [end]
     bracket_s = (end["time_ns"] - start["time_ns"]) / 1e9
@@ -807,8 +865,13 @@ def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
     if min_bracket_s is not None and bracket_s < min_bracket_s:
         errors.append(
             f"bracket {bracket_s:.3f} s is shorter than {min_bracket_s} s")
-    identities, allowed, tree_pids = allowlisted_identities(samples, roots)
+    identities, allowed, per_sample = allowlisted_identities(samples, roots)
     end_index = len(samples) - 1
+    end_idents = set(per_sample[end_index].values()) if per_sample else set()
+    start_map = per_sample[0] if per_sample else {}
+    boot = start.get("boottime_ns")
+    t_start = int(boot / 1e9 * hz) if boot is not None else None
+
     # "the rig itself" is allowlisted for its own CPU; its reaped foreign
     # children still arrive through its cutime+cstime (exited_pid_rule).
     rig_identity = None
@@ -819,8 +882,12 @@ def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
                 candidates,
                 key=lambda ident: identities[ident][0][0])
 
+    def _zero():
+        return {"utime": 0, "stime": 0, "cutime": 0, "cstime": 0}
+
     kthread = 0
     foreign = {}
+    head_set = {}
     for ident, sightings in identities.items():
         first = sightings[0][1]
         last = sightings[-1][1]
@@ -829,55 +896,84 @@ def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
             continue
         if ident in allowed:
             continue
+        first_index = sightings[0][0]
+        present_at_start = start_map.get(ident[0]) == ident
+        if present_at_start:
+            base = first
+        elif t_start is not None and first.get("starttime", 0) >= t_start:
+            base = _zero()
+        else:
+            base = first
+            head_gap_s = (samples[first_index]["time_ns"]
+                          - start["time_ns"]) / 1e9
+            head_set[ident] = {
+                "pid": ident[0],
+                "starttime": ident[1],
+                "ppid": first.get("ppid"),
+                "num_threads": first.get("num_threads", 1),
+                "head_gap_s": head_gap_s,
+            }
         foreign[ident] = {
             "sightings": sightings,
-            "own": _own(first, last),
-            "reap": _reap_base(first, last),
-            "reap_children": 0,
-            "absent_end": sightings[-1][0] != end_index,
+            "base": base,
+            "own": ((last["utime"] + last["stime"])
+                    - (base["utime"] + base["stime"])),
+            "dcu": ((last["cutime"] + last["cstime"])
+                    - (base["cutime"] + base["cstime"])),
+            "absent_end": ident not in end_idents,
             "rig": ident == rig_identity,
         }
 
-    foreign_pids = {ident[0] for ident in foreign}
-    child_of = {}
+    # X(x): vanished foreign identities whose ppid at last(q), resolved in that
+    # sample, is x. A parent unseen in that sample leaves q uncovered.
+    children_of = {}
+    unseen = []
     for ident, term in foreign.items():
         if not term["absent_end"]:
             continue
         last_index, last_stat = term["sightings"][-1]
         ppid = last_stat.get("ppid")
-        parent = None
-        for candidate in foreign:
-            first_index = foreign[candidate]["sightings"][0][0]
-            last_of = foreign[candidate]["sightings"][-1][0]
-            if candidate[0] == ppid and first_index <= last_index <= last_of:
-                parent = candidate
-                break
+        parent = per_sample[last_index].get(ppid)
         if parent is None:
-            for candidate in foreign:
-                if candidate[0] == ppid:
-                    parent = candidate
-                    break
-        if parent is not None:
-            foreign[parent]["reap_children"] += _total(last_stat)
-            child_of[ident] = parent
+            unseen.append({
+                "pid": ident[0], "starttime": ident[1], "ppid": ppid,
+                "last_sample": last_index,
+                "num_threads": last_stat.get("num_threads", 1),
+            })
+            continue
+        if parent in foreign:
+            children_of.setdefault(parent, []).append(ident)
+
+    # reap(x) = dcu(x) - sum T(q) + sum min(0, reap(q)), children first.
+    total_of = {ident: _total(term["sightings"][-1][1])
+                for ident, term in foreign.items()}
+    reap_memo = {}
+
+    def reap_of(ident, stack=()):
+        if ident in reap_memo:
+            return reap_memo[ident]
+        if ident in stack:
+            # A cycle is impossible in a process tree; refuse to recurse.
+            return foreign[ident]["dcu"]
+        term = foreign[ident]
+        value = term["dcu"]
+        for child in children_of.get(ident, []):
+            if child not in foreign:
+                continue
+            value -= total_of[child]
+            value += min(0, reap_of(child, stack + (ident,)))
+        reap_memo[ident] = value
+        return value
 
     other = 0
     negative_reap = []
-    uncovered = []
     per_identity = []
     exited_foreign = []
     for ident, term in foreign.items():
-        reap = term["reap"] - term["reap_children"]
-        term["reap_net"] = reap
+        reap = reap_of(ident)
         own_term = 0 if term["rig"] else term["own"]
         other += own_term + max(0, reap)
-        if reap < 0:
-            negative_reap.append({
-                "pid": ident[0], "starttime": ident[1],
-                "reap_jiffies": reap,
-            })
         last_stat = term["sightings"][-1][1]
-        attributed = last_stat.get("ppid") in foreign_pids
         record = {
             "pid": ident[0],
             "starttime": ident[1],
@@ -885,18 +981,19 @@ def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
             "first_sample": term["sightings"][0][0],
             "last_sample": term["sightings"][-1][0],
             "own_jiffies": term["own"],
+            "dcu_jiffies": term["dcu"],
             "reap_jiffies": reap,
-            "reap_children_jiffies": term["reap_children"],
             "absent_end": term["absent_end"],
-            "attributed": attributed,
             "rig": term["rig"],
         }
         per_identity.append(record)
         if term["absent_end"]:
             exited_foreign.append(record)
-            if not attributed:
-                uncovered.append({"pid": ident[0], "starttime": ident[1],
-                                  "ppid": last_stat.get("ppid")})
+        if reap < 0 and not term["absent_end"]:
+            negative_reap.append({
+                "pid": ident[0], "starttime": ident[1],
+                "reap_jiffies": reap,
+            })
 
     excluded = 0
     for ident in allowed:
@@ -911,21 +1008,72 @@ def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
     denominator = bracket_s * hz
     pct = (lambda j: 100.0 * j / denominator) if denominator > 0 else (lambda j: 0.0)
 
-    inconclusive = bool(negative_reap) or bool(uncovered)
-    inconclusive_count = int(prior_inconclusive) + 1 if inconclusive else 0
-    host_unfit = inconclusive and inconclusive_count >= 3
+    # U: vanished identities whose carried deficit reaches a negative-reap
+    # parent, or whose parent is unseen.
+    parent_of = {}
+    for parent, kids in children_of.items():
+        for kid in kids:
+            parent_of[kid] = parent
+    negative_parents = {
+        ident for ident, term in foreign.items()
+        if not term["absent_end"] and reap_of(ident) < 0
+    }
+    uncovered = [dict(row) for row in unseen]
+    for ident, term in foreign.items():
+        if not term["absent_end"]:
+            continue
+        node = ident
+        seen = set()
+        while node in parent_of and node not in seen:
+            seen.add(node)
+            node = parent_of[node]
+            if node in negative_parents:
+                last_stat = term["sightings"][-1][1]
+                uncovered.append({
+                    "pid": ident[0], "starttime": ident[1],
+                    "ppid": last_stat.get("ppid"),
+                    "last_sample": term["sightings"][-1][0],
+                    "num_threads": last_stat.get("num_threads", 1),
+                })
+                break
+
+    def _ceil_gap_jiffies(gap_s):
+        ticks = gap_s * hz
+        return int(ticks) + (1 if ticks > int(ticks) else 0)
+
+    unseen_bound_jiffies = 0.0
+    for row in uncovered:
+        index = row.get("last_sample", end_index)
+        next_index = min(index + 1, end_index)
+        gap_s = (samples[next_index]["time_ns"]
+                 - samples[index]["time_ns"]) / 1e9
+        unseen_bound_jiffies += (_ceil_gap_jiffies(gap_s)
+                                 * max(1, row.get("num_threads", 1)))
+    for row in head_set.values():
+        unseen_bound_jiffies += (_ceil_gap_jiffies(row["head_gap_s"])
+                                 * max(1, row.get("num_threads", 1)))
+    unseen_bound_pct = pct(unseen_bound_jiffies)
+
+    inconclusive = bool(negative_reap) or bool(unseen) or bool(head_set)
     other_pct = pct(other_with_steal)
+
     if errors:
         outcome = "refused"
-    elif host_unfit:
-        outcome = "host_unfit"
-    elif inconclusive and not (threshold_pct is not None
-                               and other_pct > threshold_pct):
-        outcome = "invalid_rerun"
     elif threshold_pct is not None and other_pct > threshold_pct:
         outcome = "void"
+    elif inconclusive and threshold_pct is not None \
+            and other_pct + unseen_bound_pct <= threshold_pct:
+        outcome = "conclusive_by_bound"
+    elif inconclusive:
+        outcome = "invalid_rerun"
     else:
         outcome = "pass"
+
+    invalid_rerun = outcome == "invalid_rerun"
+    inconclusive_count = int(prior_inconclusive) + 1 if invalid_rerun else 0
+    host_unfit = invalid_rerun and inconclusive_count >= 3
+    if host_unfit:
+        outcome = "host_unfit"
     result = {
         "mode": "void_bracket",
         "roots": sorted(roots),
@@ -933,6 +1081,8 @@ def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
         "bracket_s": bracket_s,
         "bracket_min_s": min_bracket_s,
         "clk_tck": hz,
+        "boottime_ns": boot,
+        "t_start_jiffies": t_start,
         "start_time_ns": start["time_ns"],
         "end_time_ns": end["time_ns"],
         "samples": len(samples),
@@ -957,6 +1107,11 @@ def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
             exited_foreign, key=lambda item: (item["pid"], item["starttime"])),
         "negative_reap_identities": negative_reap,
         "uncovered_identities": uncovered,
+        "unseen_identities": uncovered,
+        "head_set": sorted(head_set.values(),
+                           key=lambda item: (item["pid"], item["starttime"])),
+        "unseen_bound_jiffies": unseen_bound_jiffies,
+        "unseen_bound_pct_of_core": unseen_bound_pct,
         "inconclusive": inconclusive,
         "inconclusive_identities": negative_reap + uncovered,
         "inconclusive_count": inconclusive_count,
@@ -968,7 +1123,6 @@ def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
         "void": outcome == "void",
     }
     return result
-
 
 IDLE_FIELDS = {
     "idle_other_pct_of_core": "other_pct_of_core",
@@ -1032,22 +1186,39 @@ def run_idle_calibration(args):
     if args.duration_s is not None:
         config["duration_s"] = args.duration_s
     config["threshold_pct"] = void_config(args.spec)["threshold_pct"]
+    if args.rig_pid is None:
+        sys.exit("--rig-pid is required (4e-1 item 4: no getppid() default)")
     # The sampler itself is part of the allowlist (gate-spec void allowlist).
     roots = list(dict.fromkeys((args.root or []) + [os.getpid()]))
-    rig_pid = args.rig_pid if args.rig_pid is not None else os.getppid()
-    report = idle_calibration(config, roots, rig_pid)
+    report = idle_calibration(config, roots, args.rig_pid)
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
+
+
+def _series_row(snap):
+    rows = []
+    for pid, stat in snap["procs"].items():
+        rows.append({
+            "t_ns": snap["time_ns"], "pid": pid,
+            "ppid": stat["ppid"], "flags": stat["flags"],
+            "utime": stat["utime"], "stime": stat["stime"],
+            "cutime": stat["cutime"], "cstime": stat["cstime"],
+            "num_threads": stat.get("num_threads", 1),
+            "starttime": stat["starttime"],
+        })
+    return rows
 
 
 def run_void_bracket(args):
     config = void_config(args.spec)
     if not args.root:
         sys.exit("--void-bracket needs at least one --root PID")
+    if args.rig_pid is None:
+        sys.exit("--rig-pid is required (4e-1 item 4: no getppid() default)")
     # The sampler itself is allowlisted, so its own CPU never reaches the
     # foreign share (the rig may also pass its PID).
     roots = list(dict.fromkeys(list(args.root) + [os.getpid()]))
-    rig_pid = args.rig_pid if args.rig_pid is not None else os.getppid()
+    rig_pid = args.rig_pid
     bracket_s = args.bracket_seconds if args.bracket_seconds is not None \
         else config["min_bracket_s"]
     signal.signal(signal.SIGINT, _stop)
@@ -1059,10 +1230,18 @@ def run_void_bracket(args):
         print(json.dumps({"mode": "void_bracket", "errors": errors,
                           "ok": False}, indent=2))
         return 1
+    # Readiness: the handlers are installed, the start snapshot is taken and
+    # the roots are validated. The rig may now start the rep and may later
+    # signal the end (4e-1 item 3).
+    if args.ready_file:
+        Path(args.ready_file).write_text("ready\n")
+    print("READY", flush=True)
     series = []
     series_rows = []
     series_interval_ns = int(float(config["series_interval_ms"]) * 1_000_000)
     deadline = time.monotonic_ns() + int(bracket_s * 1_000_000_000)
+    min_deadline = record_start["time_ns"] + int(
+        config["min_bracket_s"] * 1_000_000_000)
     next_series = record_start["time_ns"] + series_interval_ns
     while time.monotonic_ns() < deadline:
         if _STOP or (args.stop_file and os.path.exists(args.stop_file)):
@@ -1077,26 +1256,33 @@ def run_void_bracket(args):
         series.append(snap)
         next_series += series_interval_ns
         if args.series_out:
-            for pid, stat in snap["procs"].items():
-                series_rows.append({
-                    "t_ns": snap["time_ns"], "pid": pid,
-                    "ppid": stat["ppid"], "flags": stat["flags"],
-                    "utime": stat["utime"], "stime": stat["stime"],
-                    "cutime": stat["cutime"], "cstime": stat["cstime"],
-                    "starttime": stat["starttime"],
-                })
+            series_rows.extend(_series_row(snap))
+    # A short bracket is padded at the end; keep the 250 ms series running
+    # through the padding so the allowlist and the unseen bound see it
+    # (4e-1 note: series samples while a short bracket is padded).
+    while time.monotonic_ns() < min_deadline:
+        now = time.monotonic_ns()
+        wait_until = min(min_deadline, next_series)
+        if now < wait_until:
+            time.sleep((wait_until - now) / 1_000_000_000)
+        if time.monotonic_ns() >= min_deadline:
+            break
+        snap = snapshot_cpu()
+        series.append(snap)
+        next_series += series_interval_ns
+        if args.series_out:
+            series_rows.extend(_series_row(snap))
     # Snapshot before the rig reaps: the rig creates the stop file or sends
     # SIGUSR1, waits for this process to exit, and only then reaps the roots.
-    end = snapshot_after_min(
-        record_start, config["min_bracket_s"],
-        snapshot_fn=lambda: snapshot_cpu(collect_children=True))
+    end = snapshot_cpu(collect_children=True)
     result = void_share(record_start, end, roots, rig_pid,
                         threshold_pct=config["threshold_pct"],
                         min_bracket_s=config["min_bracket_s"],
                         series=series,
                         prior_inconclusive=args.inconclusive_prior or 0)
-    result["ok"] = not result["errors"] and result["outcome"] not in (
-        "invalid_rerun", "host_unfit")
+    result["ok"] = (not result["errors"]
+                    and result["outcome"] not in (
+                        "invalid_rerun", "host_unfit"))
     if args.series_out:
         with open(args.series_out, "w", newline="") as fh:
             writer = csv.DictWriter(fh, fieldnames=list(series_rows[0]) if series_rows
@@ -1164,6 +1350,9 @@ def run_sampler(args):
         else float(mcfg["interval_ms"])
     if interval_ms <= 0:
         sys.exit("--interval-ms must be > 0")
+    if args.engine == "valkey" and args.dataset_size_bytes is None:
+        sys.exit("--dataset-size-bytes is required for --engine valkey "
+                 "(4e-1 item 6: the skew bound needs S)")
     spec_fields = spec_info_fields(args.spec)
     required = required_fields(args.engine, args.l_cell)
     window_start_ms = args.window_start_ms
@@ -1188,8 +1377,12 @@ def run_sampler(args):
     fields = sorted(set(required) | set(spec_fields) | set(discovered))
 
     interval_ns = int(interval_ms * 1_000_000)
-    skew_max_ms = float(mcfg["skew_max_ms"])
+    # v6: skew_max_ms = half the engine's grid (50 at 100 ms, 125 at 250 ms,
+    # 250 at 500 ms). The YAML constant is the 100 ms point; derive the rest.
+    skew_max_ms = float(mcfg["skew_max_ms"]) if interval_ms == float(
+        mcfg["interval_ms"]) else interval_ms / 2.0
     skew_fail_pct = float(mcfg["skew_fail_pct"])
+    warmup_spin_ms = float(mcfg["tick_warmup_spin_ms"])
     bound_limit = skew_bound_limit(mcfg, args.dataset_size_bytes)
     start = time.monotonic_ns()  # CLOCK_MONOTONIC absolute grid origin
     grid = 0
@@ -1201,6 +1394,9 @@ def run_sampler(args):
     samples_with_error = 0
     spans = []
     ticks = []
+    window_spans = []
+    pair_series = []
+    window_pair_series = []
     window_ticks_list = []
     window_ticks = 0
     window_measured = 0
@@ -1251,13 +1447,24 @@ def run_sampler(args):
             elapsed_grid_ms = (grid_ns - start) / 1_000_000
             if tick_missed(previous_read_end, grid_ns):
                 # The previous reads were not finished at this grid: record it
-                # as missed and take no reads (gate-spec common.memory_sampler).
+                # as missed, take no reads, and write the row so the CSV has a
+                # row per grid point (4e-1 item 5; v6 `tick_schedule`).
                 missed_ticks += 1
                 invalid_ticks += 1
                 if in_window(elapsed_grid_ms):
                     window_ticks += 1
                     window_missed += 1
                     window_invalid += 1
+                missed_row = [
+                    datetime.now(timezone.utc).isoformat(
+                        timespec="microseconds"),
+                    f"{elapsed_grid_ms:.3f}", "", "", "0", "1",
+                ]
+                missed_row.extend("" for _ in fields)
+                missed_row.extend([str(args.pid), "", "", "", "", "", "",
+                                   "", "", "missed"])
+                writer.writerow(missed_row)
+                fh.flush()
                 continue
 
             error = ""
@@ -1272,7 +1479,7 @@ def run_sampler(args):
                 except OSError:
                     pass
 
-            memory = pair_sample(args.pid)
+            memory = pair_sample(args.pid, spin_ms=warmup_spin_ms)
             previous_read_end = time.monotonic_ns()
             available = mem_available_bytes()
             tick_ns = memory["tick_ns"]
@@ -1286,16 +1493,19 @@ def run_sampler(args):
             ticks.append((span_ms, dirty))
             if memory["pair_bytes"] is not None:
                 peak = max(peak, memory["pair_bytes"])
+                pair_series.append(memory["pair_bytes"])
             elapsed_ms = elapsed / 1_000_000
             if in_window(elapsed_ms):
                 window_ticks += 1
                 window_measured += 1
+                window_spans.append(span_ms)
                 if skewed:
                     window_skewed += 1
                     window_invalid += 1
                 window_ticks_list.append((span_ms, dirty))
                 if memory["pair_bytes"] is not None:
                     window_peak = max(window_peak, memory["pair_bytes"])
+                    window_pair_series.append(memory["pair_bytes"])
 
             row = [
                 datetime.now(timezone.utc).isoformat(timespec="microseconds"),
@@ -1348,7 +1558,14 @@ def run_sampler(args):
     # reported for FerroKV too but does not invalidate a FerroKV rep.
     rep_invalid = (invalid_pct > skew_fail_pct
                    or (args.engine == "valkey" and skew_bound_invalid))
-    span_stats = tick_span_stats(spans)
+    # v6 `sampling_miss_report`: the most the true peak can exceed the sampled
+    # peak through the Valkey grid alone (report-only, never gated).
+    miss_series = window_pair_series if windowed else pair_series
+    miss_bound = 0
+    for before, after in zip(miss_series, miss_series[1:]):
+        miss_bound = max(miss_bound, max(0, after - before))
+    # Span statistics cover the measurement window, not the whole run.
+    span_stats = tick_span_stats(window_spans if windowed else spans)
     print(json.dumps({
         "mode": "sample",
         "samples": rows,
@@ -1358,6 +1575,7 @@ def run_sampler(args):
         "interval_ms": interval_ms,
         "skew_max_ms": skew_max_ms,
         "skew_fail_pct": skew_fail_pct,
+        "tick_warmup_spin_ms": warmup_spin_ms,
         "window_start_ms": window_start_ms,
         "window_end_ms": window_end_ms,
         "grid_ticks": counted_ticks,
@@ -1370,6 +1588,7 @@ def run_sampler(args):
         "skew_error_bound_bytes": counted_bound,
         "skew_bound_limit_bytes": bound_limit,
         "skew_bound_invalid": skew_bound_invalid,
+        "valkey_sampling_miss_bound_bytes": miss_bound,
         "rep_invalid": rep_invalid,
         "pair_peak_bytes": counted_peak,
         "pair_peak_all_bytes": peak,
@@ -1419,6 +1638,9 @@ def main(argv=None):
                              "(max(16 MiB, 1%% of S))")
     parser.add_argument("--series-out",
                         help="per-PID CPU series CSV (series_interval_ms)")
+    parser.add_argument("--ready-file",
+                        help="void-bracket readiness: written after the start "
+                             "snapshot, preflight and signal handlers are up")
     parser.add_argument("--runs", type=int,
                         help="idle-calibration override (tests only)")
     parser.add_argument("--duration-s", type=float,

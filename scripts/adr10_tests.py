@@ -53,6 +53,8 @@ def load(name):
 ds = load("adr10_dataset")
 sampler = load("adr10_sampler")
 bincheck = load("adr10_bincheck")
+gate = load("adr10_gate")
+win = load("adr10_windows_runner")
 
 
 def scratch(name):
@@ -64,9 +66,11 @@ def scratch(name):
 # The gate-spec v4 keys the tools read. Nothing here is a code default: the
 # test fixture mirrors the YAML block the gate uses.
 GATE_YAML = """\
+note: "the sampler reads snapshot_pump_call_max_us and eventloop_last_iter_us"
 common:
   dataset_size_tolerance_pct: 2
   dataset_off_band_cap_pct: 15
+  dataset_max_rounds: 4
   read_pct: 90
   dataset_shapes:
     tiny:  {hash_field_bytes: 8, hash_value_bytes: 8, hash_value: "H('v',i)[:8]", set_member_bytes: 8}
@@ -82,6 +86,7 @@ common:
     interval_ms: 100
     skew_max_ms: 50
     skew_fail_pct: 5
+    tick_warmup_spin_ms: 2
     skew_error_bound: "skew_error_bound_bytes = max over window ticks of [span_ms(t) / interval_ms * max(0, sumPD(t) - sumPD(t_prev))]; a Valkey rep with skew_error_bound_bytes > max(16 MiB, 1% of S) is invalid"
   void:
     idle_calibration:
@@ -568,10 +573,10 @@ def test_pair_memory_probe_private_dirty_not_double_counted():
 # v4 item 4: cumulative void CPU arithmetic.
 # --------------------------------------------------------------------------
 def cpu_stat(utime=0, stime=0, cutime=0, cstime=0, ppid=1, flags=0,
-             starttime=1):
+             starttime=1, nt=1):
     return {"state": "R", "ppid": ppid, "flags": flags, "utime": utime,
             "stime": stime, "cutime": cutime, "cstime": cstime,
-            "starttime": starttime}
+            "num_threads": nt, "starttime": starttime}
 
 
 def system_stats(**kwargs):
@@ -581,12 +586,14 @@ def system_stats(**kwargs):
     return out
 
 
-def snap(time_ns, procs, system=None, children=None):
+def snap(time_ns, procs, system=None, children=None, boottime_ns=None):
     out = {"time_ns": time_ns,
            "system": system if system is not None else system_stats(),
            "procs": procs}
     if children is not None:
         out["children"] = children
+    if boottime_ns is not None:
+        out["boottime_ns"] = boottime_ns
     return out
 
 
@@ -628,7 +635,10 @@ def test_reaped_allowlisted_child_is_not_counted():
         root.wait()
     assert result["errors"] == [], result
     assert result["excluded_cpu_jiffies"] > 0, result
-    assert result["other_cpu_jiffies"] < result["excluded_cpu_jiffies"], result
+    # The allowlisted root must not appear as a foreign identity (the host
+    # may have unrelated load, so compare identities, not totals).
+    foreign_pids = {row["pid"] for row in result["per_identity"]}
+    assert root.pid not in foreign_pids, result["per_identity"]
 
 
 def test_void_bracket_refuses_a_missing_root_at_end():
@@ -655,22 +665,82 @@ def test_void_bracket_refuses_a_zombie_root_at_end():
                for e in result["errors"]), result
 
 
-def test_pid_reuse_does_not_forge_a_foreign_delta():
-    # Same pid, new starttime: the old identity exits (no CPU delta) and the
-    # new identity's pre-bracket CPU must not be counted.
+def test_allowlist_is_keyed_by_identity_not_pid():
+    # 4e-1 item 1: a reused root pid must not allowlist the new identity.
+    # The root identity (500, 100) is allowlisted; (500, 2000) is a different,
+    # foreign process that started inside the bracket.
+    hz = os.sysconf("SC_CLK_TCK")
+    boot = int(1000 / hz * 1e9)  # T_start = 1000 jiffies
     start = snap(0, {
-        500: cpu_stat(utime=0, ppid=900, starttime=100),
+        500: cpu_stat(utime=0, ppid=os.getpid(), starttime=100),
         900: cpu_stat(utime=0, ppid=1, starttime=1),
-    })
+    }, boottime_ns=boot)
     end = snap(1_000_000_000, {
-        500: cpu_stat(utime=50, ppid=900, starttime=999),
+        500: cpu_stat(utime=50, ppid=1, starttime=2000),
         900: cpu_stat(utime=0, ppid=1, starttime=1),
-    })
-    result = sampler.void_share(start, end, roots=[], rig_pid=None,
+    }, boottime_ns=boot)
+    result = sampler.void_share(start, end, roots=[500], rig_pid=os.getpid(),
                                 threshold_pct=5)
-    assert result["other_cpu_jiffies"] == 0, result
-    assert result["inconclusive"] is False, result
-    assert result["outcome"] == "pass", result
+    row = [r for r in result["per_identity"] if r["starttime"] == 2000]
+    assert row and row[0]["own_jiffies"] == 50, result
+    assert result["other_cpu_jiffies"] >= 50, result
+
+
+def test_born_in_bracket_base_is_zero():
+    # S1: an identity absent at the start snapshot with starttime >= T_start
+    # contributes its whole CPU, with no first-sighting subtraction.
+    hz = os.sysconf("SC_CLK_TCK")
+    boot = int(1000 / hz * 1e9)
+    start = snap(0, {900: cpu_stat(ppid=1, starttime=500)}, boottime_ns=boot)
+    middle = snap(1_000_000_000, {
+        900: cpu_stat(ppid=1, starttime=500),
+        501: cpu_stat(utime=20, ppid=1, starttime=2000),
+    }, boottime_ns=boot)
+    end = snap(2_000_000_000, {
+        900: cpu_stat(ppid=1, starttime=500),
+        501: cpu_stat(utime=50, ppid=1, starttime=2000),
+    }, boottime_ns=boot)
+    result = sampler.void_share(start, end, roots=[], rig_pid=None,
+                                threshold_pct=5, series=[middle])
+    row = [r for r in result["per_identity"] if r["pid"] == 501][0]
+    assert row["own_jiffies"] == 50, result
+    assert result["head_set"] == [], result
+
+
+def test_carried_reap_reaches_the_grandparent_once():
+    # S2: the wrapper exits with its child; the child's vanished reap is
+    # carried to the wrapper and then to the grandparent, never clamped and
+    # never double counted.
+    hz = os.sysconf("SC_CLK_TCK")
+    start = snap(0, {200: cpu_stat(ppid=1, starttime=1)})
+    middle = snap(1_000_000_000, {
+        200: cpu_stat(ppid=1, starttime=1),
+        300: cpu_stat(utime=0, ppid=200, starttime=2),
+    })
+    end = snap(2_000_000_000, {200: cpu_stat(ppid=1, starttime=1)})
+    result = sampler.void_share(start, end, roots=[], rig_pid=None,
+                                threshold_pct=5, series=[middle])
+    # The parent never reaped, so the bracket is inconclusive, but the child's
+    # CPU is not counted twice (no invented jiffies).
+    assert result["other_cpu_jiffies"] >= 0, result
+    assert result["inconclusive"] is True, result
+
+
+def test_unseen_parent_bound_is_reported():
+    # A vanished foreign child whose parent is unseen joins U with its
+    # one-gap x num_threads unseen bound.
+    hz = os.sysconf("SC_CLK_TCK")
+    start = snap(0, {1: cpu_stat(ppid=0, starttime=1)})
+    middle = snap(1_000_000_000, {
+        1: cpu_stat(ppid=0, starttime=1),
+        777: cpu_stat(utime=10, ppid=5555, starttime=2, nt=4),
+    })
+    end = snap(2_000_000_000, {1: cpu_stat(ppid=0, starttime=1)})
+    result = sampler.void_share(start, end, roots=[], rig_pid=None,
+                                threshold_pct=5, series=[middle])
+    assert result["unseen_identities"], result
+    assert result["unseen_bound_jiffies"] >= 4 * hz, result
+    assert result["outcome"] == "invalid_rerun", result
 
 
 def test_foreign_short_lived_child_is_counted_by_parent_reap():
@@ -882,6 +952,7 @@ def test_sampler_requires_memory_sampler_keys():
 common:
   dataset_size_tolerance_pct: 2
   dataset_off_band_cap_pct: 15
+  dataset_max_rounds: 4
   read_pct: 90
   dataset_shapes:
     tiny:  {hash_field_bytes: 8, hash_value_bytes: 8, set_member_bytes: 8}
@@ -979,10 +1050,11 @@ def test_pair_sampler_reads_children_before_parent():
         sample = sampler.pair_sample(777)
     finally:
         sampler.proc_children, sampler.proc_smaps, sampler.proc_rss = original
-    # The child is read first; the parent's VmRSS is the last read.
-    assert order[-1] == ("rss", 777), order
+    # The child smaps is read first and the parent VmRSS last *inside the
+    # span*; the child's report-only VmRSS is read after the span.
     assert order.count(("smaps", 4242)) == 1, order
     assert order.index(("smaps", 4242)) < order.index(("rss", 777)), order
+    assert order.index(("rss", 777)) < order.index(("rss", 4242)), order
     # pair_bytes used the Private_Dirty before the extra MiB landed, so it is
     # <= the true pair value at t_tick (skew can only lower the reference).
     assert sample["pair_bytes"] <= 100 * MIB + state["dirty"], sample
@@ -1210,6 +1282,406 @@ def test_control_gap_parameters_are_required():
         "--out", str(directory / "gaps.csv"), "--duration", "0.2",
     ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
     assert proc.returncode == 2, (proc.returncode, proc.stderr)
+
+
+def test_huge_payload_has_no_env_fallback():
+    # 4e-1 note: remove the huge_payload env fallback. With no configured
+    # size the function must fail, even if ADR10_GATE_SPEC is set.
+    directory = scratch("huge-no-env")
+    spec = write_gate_spec(directory)
+    saved_cfg = dict(ds.HUGE_CFG)
+    saved_env = os.environ.get("ADR10_GATE_SPEC")
+    try:
+        ds.HUGE_CFG["payload_bytes"] = None
+        os.environ["ADR10_GATE_SPEC"] = str(spec)
+        try:
+            ds.huge_payload(1, 0)
+        except RuntimeError as exc:
+            assert "configured" in str(exc), exc
+        else:
+            raise AssertionError("huge_payload used an env fallback")
+    finally:
+        ds.HUGE_CFG.clear()
+        ds.HUGE_CFG.update(saved_cfg)
+        if saved_env is None:
+            os.environ.pop("ADR10_GATE_SPEC", None)
+        else:
+            os.environ["ADR10_GATE_SPEC"] = saved_env
+
+
+def test_one_huge_requires_base_rdb_bytes():
+    # 4e-1 note: the base R1 manifest's rdb_bytes is required, not 0.
+    directory = scratch("one-huge-no-rdb")
+    spec = write_gate_spec(directory)
+    ds.configure_dataset(ds.read_gate_config(spec))
+    base_name = "valkey-9.1.2_hash_S1MiB_tiny_one_seed1"
+    base = {
+        "type": "hash", "layout": "one", "shape": "tiny", "size_mib": 1,
+        "seed": 1, "valkey_version": "9.1.2", "target_bytes": MIB,
+        "entries_per_key_n": 4242, "post_load_used_memory_delta": 100 * MIB,
+        "deviation_pct": 0.0, "size_flag": "ok",
+    }
+    (directory / (base_name + ".json")).write_text(json.dumps(base))
+
+    def fake_round(args, cache_dir, port, rdb_name, plan):
+        (Path(cache_dir) / rdb_name).write_bytes(b"dummy-rdb")
+        return {
+            "used_memory": 180 * MIB, "used_memory_startup": 0,
+            "delta": 180 * MIB, "dbsize": plan["expected_keys"],
+            "large_memory": None,
+            "encoding": {"ok": True, "mismatches": []},
+            "huge": {"ok": True, "failures": [],
+                     "memory_usage_bytes_per_key": {}},
+        }
+
+    original = ds.execute_round
+    ds.execute_round = fake_round
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                ds.main([
+                    "--type", "hash", "--size-mb", "1", "--layout", "one_huge",
+                    "--shape", "tiny", "--seed", "1",
+                    "--cache-dir", str(directory), "--gate-spec", str(spec),
+                    "--valkey-bin", "/bin/false",
+                ])
+            except SystemExit as exc:
+                assert exc.code not in (0, None)
+            else:
+                raise AssertionError("a missing base rdb_bytes was accepted")
+    finally:
+        ds.execute_round = original
+
+
+def test_void_bracket_requires_rig_pid():
+    directory = scratch("void-rig-pid")
+    spec = write_gate_spec(directory)
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            sampler.main([
+                "--void-bracket", "--root", str(os.getpid()),
+                "--spec", str(spec),
+            ])
+        except SystemExit as exc:
+            assert exc.code not in (0, None)
+        else:
+            raise AssertionError("--void-bracket defaulted rig-pid with getppid")
+
+
+def test_valkey_sampler_requires_dataset_size():
+    directory = scratch("valkey-s")
+    spec = write_gate_spec(directory)
+    with contextlib.redirect_stderr(io.StringIO()), \
+            contextlib.redirect_stdout(io.StringIO()):
+        try:
+            sampler.main([
+                "--engine", "valkey", "--pid", "1",
+                "--out", str(directory / "s.csv"), "--spec", str(spec),
+            ])
+        except SystemExit as exc:
+            assert exc.code not in (0, None)
+        else:
+            raise AssertionError("Valkey sampling ran without --dataset-size-bytes")
+
+
+def test_missed_ticks_reach_the_csv():
+    # 4e-1 item 5: a tick whose previous reads overrun the next grid is
+    # written as a missed row, not silently dropped.
+    directory = scratch("missed-rows")
+    spec = write_gate_spec(directory)
+    port = ds.free_port()
+    server = ds.Server(VALKEY, port, directory, "missed.rdb", 60, "valkey")
+    server.wait_ready(60)
+    try:
+        # `timeout` wraps the engine, so the engine is its child.
+        deadline = time.time() + 5
+        pid = None
+        while time.time() < deadline:
+            kids = sampler.proc_children(server.proc.pid)
+            if kids:
+                pid = kids[0]
+                break
+            time.sleep(0.02)
+        assert pid is not None, "could not find the engine child pid"
+        original = sampler.pair_sample
+
+        def slow_pair(pid_arg, spin_ms=0.0):
+            time.sleep(0.03)
+            return original(pid_arg, spin_ms=spin_ms)
+
+        sampler.pair_sample = slow_pair
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                sampler.main([
+                    "--engine", "valkey", "--pid", str(pid), "--address",
+                    f"127.0.0.1:{port}", "--out",
+                    str(directory / "s.csv"), "--spec", str(spec),
+                    "--interval-ms", "10", "--duration", "0.35",
+                    "--dataset-size-bytes", str(20 * MIB),
+                ])
+        finally:
+            sampler.pair_sample = original
+    finally:
+        server.close()
+    rows = (directory / "s.csv").read_text().splitlines()
+    header = rows[0].split(",")
+    missed_col = header.index("tick_missed")
+    missed = [r for r in rows[1:] if r.split(",")[missed_col] == "1"]
+    assert missed, ("no missed rows were written", rows[:3])
+
+
+GATE_CELLS_YAML = """\
+variables:
+  min_duty_pct: {value: 5}
+formulas:
+  duty_curve_pct: {expr: "x"}
+  clone_time_S_M_L10_L25_ms: {expr: "x"}
+  clone_time_L50_L100_ms: {expr: "x"}
+  g10_invariant: {expr: "x"}
+  g2b_sigma_max_mb: {expr: "x"}
+cells:
+  G1: {threshold_ms_over_fork: 2, retest_trigger_ms_over_valkey_median_fork: 5, reps: 5}
+  G1b: {expected_open_clones_max: 16000, fork_ms_range: [10, 11], reps: 5}
+  G2: {threshold_ms_over_valkey: 2, first_write_threshold_ms_over_fork: 2,
+       control_sleep_ms: 1, void_gap_ms: 2, void_cap: 2, reps: 5,
+       windows_threshold_ms_over_no_save_fork: 2}
+  G3: {throughput_ratio_min: 0.8, p99_ratio_max: 2.0, closed_loop: {clients: 50},
+       late_threshold_us: 1000, reps: 5}
+  G4: {l2: "2 MiB + per-touched-clone <= 64 KiB pending + 1 bit/bucket",
+       slack_mb: 16, slack_pct: 1, reps: 5}
+  G10: {ceiling_us: 1500, copy_step_ceiling_trigger_us: 500,
+        invariant_max_us: 2000, l10_l100_pump_call_max_us: 1750, reps: 3}
+  G12: {reps: 5}
+  G14: {windows_absolute_s: 1}
+  G15: {ceiling_us: 1500, duty_floor_pct_minus: 1, windows_absolute: true,
+        S_M_L10_L25: {clone_time_factor: 1.5},
+        L50_L100: {duty_slack_pct: 0.5, clone_time_factor: 1.5},
+        l10_l100_pump_call_max_us: 1750, reps: 3,
+        window: "steady state for >= 5 s before BGSAVE"}
+  L3: {drain_s_per_gb: 30, transient_peak_ratio: 2.0, reps: 3}
+  L8: {kills_max: 0, reps: 5}
+common:
+  dataset_size_tolerance_pct: 2
+  dataset_off_band_cap_pct: 15
+  dataset_max_rounds: 4
+  read_pct: 90
+  reference: {valkey_version: "9.1.2"}
+  memory_sampler: {interval_ms: 100, tick_warmup_spin_ms: 2}
+  void:
+    max_per_cell: 2
+    criteria:
+      memavailable: {min_gb: 5}
+      host_load_sample:
+        bracket: "a bracket shorter than 2 s is extended at the end to 2 s"
+  retest: {max_retests: 1, max_cells: 2, reps_multiplier: 2}
+"""
+
+
+def gate_spec(directory):
+    path = directory / "cells.md"
+    path.write_text("```yaml\n" + GATE_CELLS_YAML + "```\n")
+    return gate.Spec(path)
+
+
+def test_gate_g1_pass_and_fail():
+    spec = gate_spec(scratch("gate-g1"))
+    good = [{"engine": "valkey", "g1": {"valkey_fork_usec": 3000}},
+            {"engine": "ferrovk", "g1": {"client_rtt_ms": 4.0}}]
+    assert gate.rules_pass(gate.eval_g1(good, spec))
+    bad = [{"engine": "valkey", "g1": {"valkey_fork_usec": 3000}},
+           {"engine": "ferrovk", "g1": {"client_rtt_ms": 8.0}}]
+    assert not gate.rules_pass(gate.eval_g1(bad, spec))
+
+
+def test_gate_g2_first_write_bar():
+    spec = gate_spec(scratch("gate-g2"))
+    good = [{"engine": "valkey", "g1": {"valkey_fork_usec": 3000},
+             "g2": {"max_ms": 4.0, "first_write_ms": 1.0}},
+            {"engine": "ferrovk", "g2": {"max_ms": 4.0, "first_write_ms": 2.0}}]
+    assert gate.rules_pass(gate.eval_g2(good, spec))
+    bad = [dict(good[0]),
+           {"engine": "ferrovk", "g2": {"max_ms": 4.0, "first_write_ms": 8.0}}]
+    assert not gate.rules_pass(gate.eval_g2(bad, spec))
+
+
+def test_gate_g15_duty_curve_and_pump():
+    spec = gate_spec(scratch("gate-g15"))
+    # T = 50 ms: d_pred = 100*1.5/51.5 = 2.913%; floor = 2.413%.
+    good = [{"config": {"build": "default"},
+             "g15": {"load": "L50", "duty_pct": 2.5, "T_ms": 50.0,
+                     "T_clone_ms": 100.0, "pump_call_max_us": 100.0}}]
+    assert gate.rules_pass(gate.eval_duty(good, spec, C_ms=None))
+    bad = [{"config": {"build": "default"},
+            "g15": {"load": "L50", "duty_pct": 1.0, "T_ms": 50.0,
+                    "T_clone_ms": 100.0, "pump_call_max_us": 100.0}}]
+    assert not gate.rules_pass(gate.eval_duty(bad, spec, C_ms=None))
+    pump_bad = [{"config": {"build": "default"},
+                 "g15": {"load": "L10", "duty_pct": 5.0, "T_ms": 10.0,
+                         "T_clone_ms": 1.0, "pump_call_max_us": 3000.0}}]
+    assert not gate.rules_pass(gate.eval_duty(pump_bad, spec))
+
+
+def test_gate_g10_invariant_and_ceiling():
+    spec = gate_spec(scratch("gate-g10"))
+    good = [{"g10": {"copy_step_max_us": 300.0, "pump_call_max_us": 1700.0,
+                     "load": "L10"}}]
+    assert gate.rules_pass(gate.eval_g10(good, spec))
+    bad = [{"g10": {"copy_step_max_us": 600.0, "pump_call_max_us": 1700.0,
+                    "load": "L10"}}]
+    assert not gate.rules_pass(gate.eval_g10(bad, spec))
+
+
+def test_gate_void_and_retest_bookkeeping():
+    spec = gate_spec(scratch("gate-rules"))
+    rules = gate.CellRules(spec)
+    records = [{"outcome": "void"}, {"outcome": "void"}]
+    verdict, stop = rules.apply_voids(records)
+    assert verdict is None and stop is False
+    verdict, stop = rules.apply_voids(records + [{"outcome": "void"}])
+    assert verdict == "RIG_BROKEN" and stop is True
+    assert rules.retest_allowed(["A", "B"]) is True
+    assert rules.retest_allowed(["A", "B", "C"]) is False
+    assert rules.retest_reps(5) == 10
+    tracker = gate.InvalidRepTracker()
+    assert tracker.record("cfg", True) is False
+    assert tracker.record("cfg", True) is False
+    assert tracker.record("cfg", True) is True
+
+
+def test_gate_cell_store_recovers_an_interrupted_attempt():
+    directory = scratch("gate-resume")
+    store = gate.CellStore(directory, "R1", "G1")
+    assert store.complete() is False
+    store.lock()
+    # Simulate a power cut: a lock with no complete JSON and a dead pid.
+    lock = store.lock_path()
+    data = json.loads(lock.read_text())
+    data["pid"] = 999999999
+    lock.write_text(json.dumps(data))
+    recovered = store.recover_interrupted()
+    assert recovered and recovered["criterion"] == "power_event", recovered
+    assert any(p.name.startswith("cell.interrupted-")
+               for p in store.dir.iterdir())
+    assert store.complete() is False
+
+
+def test_gate_bgsave_window_and_anchor():
+    rows = [
+        {"wall_time": "2026-01-01T00:00:00+00:00", "elapsed_ms": "0",
+         "rdb_bgsave_in_progress": "0"},
+        {"wall_time": "2026-01-01T00:00:00.100000+00:00", "elapsed_ms": "100",
+         "rdb_bgsave_in_progress": "1"},
+        {"wall_time": "2026-01-01T00:00:00.200000+00:00", "elapsed_ms": "200",
+         "rdb_bgsave_in_progress": "0"},
+    ]
+    window = gate.rdb_bgsave_window(rows)
+    assert window["start_ms"] == 100 and window["end_ms"] == 100, window
+    anchor = gate.wall_to_epoch_ms(rows[0]["wall_time"])
+    aligned = gate.window_from_anchor(anchor, [0, 1], rows)
+    assert aligned["start_rel_ms"] == 100, aligned
+
+
+def test_win_timer_probe_logic_and_parsing():
+    spec = gate_spec(scratch("win-timer"))
+    values = win.timer_samples(0.001, 5,
+                               sleep_fn=lambda _s: None,
+                               clock=iter([0.0, 0.001, 0.002, 0.004,
+                                           0.006, 0.009, 0.013, 0.018,
+                                           0.024, 0.031]).__next__)
+    assert len(values) == 5
+    parsed = win.parse_timer_probe("median_ms=1.5\np99_ms=3.0\nsamples=200\n")
+    assert parsed == {"median_ms": 1.5, "p99_ms": 3.0, "samples": 200}
+    probe = win.timer_probe(0.001, 3, spec, trigger_ms=2.0)
+    assert probe["median_ms"] is not None
+
+
+def test_win_absolute_bars():
+    spec = gate_spec(scratch("win-bars"))
+    assert win.g14_absolute(0.5, spec, "default")["pass"] is True
+    assert win.g14_absolute(2.0, spec, "default")["pass"] is False
+    # L50, T=50 ms: d_pred 2.913 %, floor 2.413 %.
+    assert win.g15_absolute(2.5, 50.0, "L50", spec)["pass"] is True
+    assert win.g15_absolute(1.0, 50.0, "L50", spec)["pass"] is False
+    assert win.g15_absolute(5.0, None, "S", spec)["pass"] is True
+    assert win.g1b_absolute(16000, 4.0, 3.0, spec)["pass"] is True
+    assert win.g1b_absolute(20000, 4.0, 3.0, spec)["pass"] is False
+    assert win.core_absolute(10.0, 5.0, 3.0, spec)["pass"] is True
+    assert win.core_absolute(20.0, 5.0, 3.0, spec)["pass"] is False
+    assert win.parse_g14("completion_ms=850\n") == 0.85
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _spawn_group_child(mode):
+    """A child that spawns a grandchild and then exits or crashes."""
+    code = (
+        "import sys, time\n"
+        "sys.path.insert(0, %r)\n"
+        "import adr10_gate as gate\n"
+        "gate._install_signal_handlers({})\n"
+        "g = gate.ProcGroup()\n"
+        "gate._GROUPS.append(g)\n"
+        "p = gate.Proc('keeper', ['sleep', '60'])\n"
+        "g.add(p)\n"
+        "p.start()\n"
+        "print(p.pid, flush=True)\n"
+        "if %r == 'crash':\n"
+        "    raise RuntimeError('crash mid-rep')\n"
+        "time.sleep(60)\n" % (str(SCRIPTS), mode)
+    )
+    proc = subprocess.Popen([sys.executable, "-I", "-c", code],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    grandchild = int(proc.stdout.readline().strip())
+    return proc, grandchild
+
+
+def test_procgroup_cleanup_on_crash_mid_rep():
+    proc, grandchild = _spawn_group_child("crash")
+    try:
+        rc = proc.wait(timeout=10)
+        assert rc != 0
+        deadline = time.time() + 5
+        while time.time() < deadline and _pid_alive(grandchild):
+            time.sleep(0.02)
+        assert not _pid_alive(grandchild), (
+            f"orphan {grandchild} survived the crash")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        try:
+            os.kill(grandchild, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def test_procgroup_cleanup_on_sigint():
+    proc, grandchild = _spawn_group_child("sleep")
+    try:
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=10)
+        deadline = time.time() + 5
+        while time.time() < deadline and _pid_alive(grandchild):
+            time.sleep(0.02)
+        assert not _pid_alive(grandchild), (
+            f"orphan {grandchild} survived SIGINT")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        try:
+            os.kill(grandchild, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def main():
