@@ -662,6 +662,9 @@ not-executor	1	crates/server/src/commands.rs	async_flush_counts_lazyfreed_object
 executor-pumps	1	crates/server/src/commands.rs	debug	std::thread::sleep((deadline - now).min(Duration::from_millis(1)));	DEBUG SLEEP §2.5(b): sleeps in <=1 ms steps and pumps (2b)
 not-executor	1	crates/server/src/commands.rs	run_bgsave_to_end	std::thread::yield_now();	test helper
 not-executor	1	crates/server/src/commands.rs	serial	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
+not-executor	1	crates/server/src/gate_negative.rs	serial	SERIAL.lock().unwrap_or_else(|e| e.into_inner())	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
+not-executor	1	crates/server/src/gate_negative.rs	sleep_attach_start	std::thread::sleep(Duration::from_micros(self.attach_sleep_us));	ADR-0010 (c) 4e-2h: bounded test-only BGSAVE-start delay, compiled only under the non-default gate-negative-hooks feature (G1 negative proof; not a clone wait)
+not-executor	1	crates/server/src/gate_negative.rs	tick_to_end	std::thread::sleep(Duration::from_millis(1));	test-harness thread (1a: no pumps anywhere)
 not-executor	1	crates/server/src/list_cmds.rs	with_config	let _guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 not-executor	1	crates/server/src/main.rs	bgsave_slice_deadline_binds_not_a_bucket_cap	std::thread::sleep(std::time::Duration::from_millis(1));	cfg(test) driver helper
 not-executor	1	crates/server/src/main.rs	bgsave_storm_over_sets_keeps_prewrite_digest	std::thread::yield_now();	cfg(test) driver helper (H1 storm completion)

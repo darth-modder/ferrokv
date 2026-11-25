@@ -502,6 +502,11 @@ tests=(
   g5_forced_expansion_and_max_chain_match_c_under_avoid
   prune_removes_inert_unmarked_entry_at_save_start
   prune_keeps_marked_entry
+  # ADR-0010 (c) step 4e-2h: the gate negative-proof hooks.
+  disabled_counter_is_omitted_from_info
+  attach_sleep_raises_bgsave_start_cost
+  copy_step_sleep_raises_copy_and_pump_maxima
+  gate_negative_config_names_are_rejected_without_the_feature
 )
 rc=0
 : > "$out"
