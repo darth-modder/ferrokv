@@ -171,6 +171,11 @@ impl Server {
                 (b"snapshot-min-duty-pct".to_vec(), b"5".to_vec()),
                 (b"snapshot-pump-cap-us".to_vec(), b"500".to_vec()),
                 (b"rdb-key-save-delay".to_vec(), b"0".to_vec()),
+                #[cfg(feature = "gate-g9-throttle")]
+                (
+                    b"snapshot-test-writer-bytes-per-sec".to_vec(),
+                    b"0".to_vec(),
+                ),
                 (b"hash-max-listpack-entries".to_vec(), b"512".to_vec()),
                 (b"hash-max-listpack-value".to_vec(), b"64".to_vec()),
                 (b"set-max-intset-entries".to_vec(), b"512".to_vec()),
@@ -209,6 +214,8 @@ impl Server {
             snapshot_last_start_us: 0,
             snapshot_last_attach_us: 0,
             snapshot_last_clones_attached: 0,
+            snapshot_last_attached_bytes: 0,
+            snapshot_last_attached_buckets: 0,
             snapshot_clone_done_us: 0,
             snapshot_pump_us_at_clone_done: 0,
             snapshot_traversal_done_us: 0,
@@ -339,7 +346,8 @@ impl Server {
 
     /// Start-of-BGSAVE reset for every per-run snapshot counter (ADR-0010 (c)
     /// 4b). The "last" fields (`snapshot_last_start_us`, `snapshot_last_attach_us`,
-    /// `snapshot_last_clones_attached`, `snapshot_last_run_elapsed_us`,
+    /// `snapshot_last_clones_attached`, `snapshot_last_attached_bytes`,
+    /// `snapshot_last_attached_buckets`, `snapshot_last_run_elapsed_us`,
     /// `snapshot_last_traversal_us`, the `rdb_*` fields and the event-loop
     /// totals) are intentionally untouched here: a failed start leaves the
     /// previous run's coherent last set, and a successful start overwrites

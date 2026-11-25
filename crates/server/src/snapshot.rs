@@ -607,6 +607,11 @@ impl Server {
                 };
             self.snapshot_last_attach_us = attach_us;
             self.snapshot_last_clones_attached = clones_attached;
+            // G4 (4e-2i): the attach totals are latched at the burst, like the
+            // clone count. Read only after the reader spawned, so a failed
+            // spawn leaves the previous run's coherent "last" set.
+            self.snapshot_last_attached_bytes = keyspace::attached_bytes_total() as u64;
+            self.snapshot_last_attached_buckets = keyspace::attached_buckets_total() as u64;
             self.snapshot = Some(SnapshotRun {
                 sink: Rc::new(RefCell::new(Box::new(keyspace::VecSink(Vec::new())))),
                 cancelled: Rc::new(Cell::new(false)),
@@ -686,6 +691,9 @@ impl Server {
             }
             self.snapshot_last_attach_us = attach_t0.elapsed().as_micros() as u64;
             self.snapshot_last_clones_attached = keyspace::attached_clone_count();
+            // G4 (4e-2i): the attach totals are latched at the burst.
+            self.snapshot_last_attached_bytes = keyspace::attached_bytes_total() as u64;
+            self.snapshot_last_attached_buckets = keyspace::attached_buckets_total() as u64;
             // A sink refusal aborted the shared sink (and the Db side aborted
             // the run's clones); the stored run lets `snapshot_tick` end it
             // with `lastbgsave_status=err`, so a refusal fails the save.
@@ -5988,6 +5996,28 @@ mod clone_server_tests {
             server.snapshot_last_clones_attached, 30,
             "every large hash attached"
         );
+        // ADR-0010 (c) 4e-2i G4: the attach burst records the attached value
+        // bytes and the bucket total, and INFO reports them.
+        assert!(
+            server.snapshot_last_attached_bytes > 0,
+            "the attached tables' alloc bytes are latched at the burst"
+        );
+        assert!(
+            server.snapshot_last_attached_buckets > 0,
+            "the attached tables' bucket total is latched at the burst"
+        );
+        assert_eq!(
+            info_field(&mut server, b"persistence", "snapshot_last_attached_bytes"),
+            server.snapshot_last_attached_bytes.to_string()
+        );
+        assert_eq!(
+            info_field(
+                &mut server,
+                b"persistence",
+                "snapshot_last_attached_buckets"
+            ),
+            server.snapshot_last_attached_buckets.to_string()
+        );
         assert_eq!(
             info_field(&mut server, b"persistence", "snapshot_last_clones_attached"),
             "30"
@@ -6044,6 +6074,17 @@ mod clone_server_tests {
             .expect("iter max")
                 > 0
         );
+        // ADR-0010 (c) 4e-2i G4: the pump captured at least one clone.
+        assert!(
+            keyspace::snapshot_metrics().clones_touched > 0,
+            "the pump's captures touch at least one clone"
+        );
+        assert!(
+            info_field(&mut server, b"persistence", "snapshot_clones_touched")
+                .parse::<u64>()
+                .expect("clones touched")
+                > 0
+        );
         let deadline = Instant::now() + Duration::from_secs(60);
         while server.snapshot.is_some() {
             assert!(Instant::now() < deadline, "the observability save stuck");
@@ -6070,6 +6111,53 @@ mod clone_server_tests {
                 .parse::<u64>()
                 .expect("traversal us")
                 > 0
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-0010 (c) 4e-2i G9: with the feature on, `CONFIG SET
+    /// snapshot-test-writer-bytes-per-sec` throttles the writer thread. A save
+    /// of ~600 KiB cannot finish in under 0.3 s at 1 MiB/s, while the
+    /// executor's pump time stays a small fraction of the wall time: the sleep
+    /// is in the thread that writes RDB bytes, not the pump.
+    #[cfg(feature = "gate-g9-throttle")]
+    #[test]
+    fn g9_writer_throttle_slows_the_writer_thread_not_the_pump() {
+        struct RateReset;
+        impl Drop for RateReset {
+            fn drop(&mut self) {
+                keyspace::snapshot_stream::WRITER_TEST_BYTES_PER_SEC
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _serial = serial();
+        let _reset = RateReset;
+        let mut server = Server::new();
+        let dir = fresh_dir("g9-throttle");
+        server.snapshot_dir = dir.clone();
+        // Incompressible bytes matter: the throttle counts RDB bytes written.
+        server
+            .config
+            .insert(b"rdbcompression".to_vec(), b"no".to_vec());
+        big_hash(&mut server, 0, b"h");
+        let reply = server.config_set(&[
+            b"CONFIG".to_vec(),
+            b"SET".to_vec(),
+            b"snapshot-test-writer-bytes-per-sec".to_vec(),
+            b"1048576".to_vec(),
+        ]);
+        assert_eq!(reply, b"+OK\r\n", "the feature accepts the CONFIG name");
+        let t0 = Instant::now();
+        server.save_rdb().expect("throttled save");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "~600 KiB at 1 MiB/s must take at least 0.3 s, took {elapsed:?}"
+        );
+        let pump_ns = keyspace::snapshot_metrics().pump_total_ns;
+        assert!(
+            pump_ns < elapsed.as_nanos() as u64 / 2,
+            "the pump did not sleep: {pump_ns} ns in {elapsed:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

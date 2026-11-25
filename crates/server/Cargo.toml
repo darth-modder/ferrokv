@@ -19,6 +19,11 @@ mio = { version = "1", features = ["os-poll", "net"] }
 [features]
 snapshot-thread = ["keyspace/snapshot-thread"]
 negctl = []
+# G9 only (ADR-0010 (c) step 4e-2i): `CONFIG SET
+# snapshot-test-writer-bytes-per-sec <n>` and the writer-thread byte-rate
+# throttle. Off in every production build. Forwards to keyspace because the
+# thread that writes RDB bytes lives there.
+gate-g9-throttle = ["keyspace/gate-g9-throttle"]
 # The server's global allocator is alloc-acct's AccountedAllocator over jemalloc or mimalloc.
 jemalloc = ["keyspace/jemalloc", "alloc-acct/global"]
 mimalloc = ["keyspace/mimalloc", "alloc-acct/global"]

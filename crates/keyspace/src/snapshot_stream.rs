@@ -2357,6 +2357,59 @@ pub(crate) fn pin_writer(_cpu: usize) -> io::Result<()> {
 pub static WRITER_CHUNK_DELAY_US: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// G9 only (ADR-0010 (c) step 4e-2i): the writer-thread byte-rate throttle. On
+/// every save start the writer reads this and paces its file writes to at most
+/// this many RDB bytes per second; 0 (the default) is unthrottled. Set by
+/// `CONFIG SET snapshot-test-writer-bytes-per-sec` through the server's
+/// `gate-g9-throttle` feature, which forwards to this crate's feature, so the
+/// throttle code is not compiled in a production build at all.
+#[cfg(feature = "gate-g9-throttle")]
+pub static WRITER_TEST_BYTES_PER_SEC: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Paces RDB file writes on the writer thread to `rate` bytes per second.
+///
+/// It lives in `Out`, whose `put` is reached only from the writer thread (the
+/// prefix, every queued chunk, every streamed record piece, every clone item
+/// and the trailer), so the sleep can never land in the executor's pump. The
+/// rate is latched when the writer starts; a CONFIG SET applies to the next
+/// save, like `snapshot-clone-attach`. With `rate == 0` `pace` returns before
+/// touching the clock.
+#[cfg(feature = "gate-g9-throttle")]
+struct WriterThrottle {
+    rate: u64,
+    start: std::time::Instant,
+    bytes: u64,
+}
+
+#[cfg(feature = "gate-g9-throttle")]
+impl WriterThrottle {
+    fn new(rate: u64) -> WriterThrottle {
+        WriterThrottle {
+            rate,
+            start: std::time::Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    /// Account `n` written bytes and sleep until the average rate permits them.
+    fn pace(&mut self, n: usize) {
+        if self.rate == 0 {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(n as u64);
+        // target = bytes / rate seconds, computed in ns with u128 so a long
+        // save cannot overflow.
+        let target_ns = (u128::from(self.bytes) * 1_000_000_000u128) / u128::from(self.rate);
+        let target = std::time::Duration::from_nanos(target_ns.min(u128::from(u64::MAX)) as u64);
+        if let Some(behind) = target.checked_sub(self.start.elapsed())
+            && !behind.is_zero()
+        {
+            std::thread::sleep(behind);
+        }
+    }
+}
+
 /// Test-only park between the writer's final abort check and the rename (the
 /// W′ window): set before a save starts, the writer records that it reached
 /// the park and waits until the flag clears. A test can then deliver a kill
@@ -2447,6 +2500,9 @@ fn write_loop_inner(
         reclaimed: 0,
         rdb,
         output,
+        // G9 only: latch the rate for this save on the writer thread.
+        #[cfg(feature = "gate-g9-throttle")]
+        throttle: WriterThrottle::new(WRITER_TEST_BYTES_PER_SEC.load(Ordering::Relaxed)),
     };
     out.output.write_all(&prefix)?;
     shared.written.store(prefix.len(), Ordering::Relaxed);
@@ -2590,6 +2646,9 @@ struct Out {
     written: usize,
     reclaimed: usize,
     rdb: bool,
+    /// G9 only: paces the file writes to a byte rate, on this writer thread.
+    #[cfg(feature = "gate-g9-throttle")]
+    throttle: WriterThrottle,
 }
 impl Out {
     /// Writes `bytes`, then updates the CRC and the shared byte count.
@@ -2598,6 +2657,9 @@ impl Out {
         self.crc = crc64(self.crc, bytes);
         self.written += bytes.len();
         shared.written.store(self.written, Ordering::Relaxed);
+        // G9 only: this is the writer thread, never the executor's pump.
+        #[cfg(feature = "gate-g9-throttle")]
+        self.throttle.pace(bytes.len());
         Ok(())
     }
     /// RDB output only: every 4 MiB written, flush, fdatasync and drop the written pages from
@@ -3303,6 +3365,8 @@ mod streamed_head_tests {
             written: 0,
             reclaimed: 0,
             rdb: true,
+            #[cfg(feature = "gate-g9-throttle")]
+            throttle: WriterThrottle::new(0),
         };
         let result = write_streamed(&mut out, &shared, &Tiny, 100);
         assert!(result.is_err(), "an aborted view must fail");

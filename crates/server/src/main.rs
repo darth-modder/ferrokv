@@ -281,6 +281,17 @@ struct Server {
     /// Clones attached by the last start (0 with `snapshot-clone-attach no`).
     /// A "last" field: overwritten on a successful start only.
     snapshot_last_clones_attached: u64,
+    /// Accounted bytes of every table attached by the last start (G4
+    /// `snapshot_last_attached_bytes`, ADR-0010 (c) 4e-2i). The sum of each
+    /// attached table's `snapshot_alloc_bytes` at the attach burst; the same
+    /// `hashtable_mem_usage + entries_bytes` accounting the adopt pin charges
+    /// to `snapshot_clone_bytes`. A "last" field: overwritten on a successful
+    /// start only (0 when nothing attached).
+    snapshot_last_attached_bytes: u64,
+    /// Bucket total (both tables of a rehashing table) of every table attached
+    /// by the last start (G4 `snapshot_last_attached_buckets`). A "last" field:
+    /// overwritten on a successful start only.
+    snapshot_last_attached_buckets: u64,
     /// Elapsed microseconds from `run.started` to the first tick that saw the
     /// run's open-clone count reach 0, after at least one clone attached (0
     /// when none attached). Per-run; latched once.
@@ -1152,6 +1163,9 @@ mod tests {
             "snapshot_last_start_us",
             "snapshot_last_attach_us",
             "snapshot_last_clones_attached",
+            "snapshot_last_attached_bytes",
+            "snapshot_last_attached_buckets",
+            "snapshot_clones_touched",
             "snapshot_hard_expand_kills",
             "snapshot_hard_expand_kill_fill_pct",
             "snapshot_eventloop_iter_max_us",

@@ -134,6 +134,17 @@ const DEFS: &[Def] = &[
         kind: Kind::Int(0, i64::MAX),
         immutable: false,
     },
+    // G9 only (ADR-0010 (c) step 4e-2i): the writer-thread RDB byte-rate throttle.
+    // 0 = unthrottled. Present only with the `gate-g9-throttle` feature, so
+    // without it `lookup` rejects the name with Valkey's "Unknown option"
+    // error and no other code path is compiled in.
+    #[cfg(feature = "gate-g9-throttle")]
+    Def {
+        name: "snapshot-test-writer-bytes-per-sec",
+        alias: None,
+        kind: Kind::Int(0, i64::MAX),
+        immutable: false,
+    },
     Def {
         name: "snapshot-min-duty-pct",
         alias: None,
@@ -617,6 +628,18 @@ impl Server {
             keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US
                 .store(delay as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        // G9 only: latch the writer-thread RDB byte rate. The writer reads it
+        // when it starts, so the value applies to the next BGSAVE (like
+        // `snapshot-clone-attach`). 0 restores unthrottled.
+        #[cfg(feature = "gate-g9-throttle")]
+        if let Some(rate) = self
+            .config
+            .get(b"snapshot-test-writer-bytes-per-sec".as_slice())
+            .and_then(|v| i64v(v))
+        {
+            keyspace::snapshot_stream::WRITER_TEST_BYTES_PER_SEC
+                .store(rate as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(pct) = self
             .config
             .get(b"snapshot-min-duty-pct".as_slice())
@@ -873,6 +896,66 @@ mod protected_tests {
         assert!(
             String::from_utf8_lossy(&set(&mut server, b"enable-debug-command", b"yes"))
                 .contains("immutable")
+        );
+    }
+}
+
+/// ADR-0010 (c) step 4e-2i G9: the writer-throttle config surface is present
+/// only with the `gate-g9-throttle` feature.
+#[cfg(test)]
+mod g9_throttle_config_tests {
+    use super::*;
+
+    fn set(server: &mut Server, name: &[u8], value: &[u8]) -> Vec<u8> {
+        server.config_set(&[
+            b"CONFIG".to_vec(),
+            b"SET".to_vec(),
+            name.to_vec(),
+            value.to_vec(),
+        ])
+    }
+
+    /// Without the feature the name is unknown: CONFIG SET rejects it and the
+    /// keyspace writer has no throttle code compiled at all.
+    #[cfg(not(feature = "gate-g9-throttle"))]
+    #[test]
+    fn without_feature_the_throttle_name_is_rejected() {
+        let mut server = Server::new();
+        let reply = set(
+            &mut server,
+            b"snapshot-test-writer-bytes-per-sec",
+            b"1048576",
+        );
+        let text = String::from_utf8_lossy(&reply);
+        assert!(
+            text.contains("Unknown option or number of arguments for CONFIG SET"),
+            "{text}"
+        );
+    }
+
+    /// With the feature the name is accepted and applied to the writer's
+    /// process-global rate; 0 restores unthrottled.
+    #[cfg(feature = "gate-g9-throttle")]
+    #[test]
+    fn with_feature_the_throttle_name_is_accepted_and_applied() {
+        let mut server = Server::new();
+        let reply = set(
+            &mut server,
+            b"snapshot-test-writer-bytes-per-sec",
+            b"1048576",
+        );
+        assert_eq!(reply, b"+OK\r\n");
+        assert_eq!(
+            keyspace::snapshot_stream::WRITER_TEST_BYTES_PER_SEC
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1_048_576
+        );
+        let reply = set(&mut server, b"snapshot-test-writer-bytes-per-sec", b"0");
+        assert_eq!(reply, b"+OK\r\n");
+        assert_eq!(
+            keyspace::snapshot_stream::WRITER_TEST_BYTES_PER_SEC
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
         );
     }
 }
