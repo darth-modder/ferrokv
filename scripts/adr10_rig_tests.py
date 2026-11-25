@@ -32,6 +32,7 @@ def load(name):
 
 spec = load("adr10_spec")
 mechanics = load("adr10_mechanics")
+records = load("adr10_records")
 
 
 def gate_spec_path():
@@ -378,6 +379,263 @@ def test_real_run_plan_matrix():
     assert not any(c["build"] == "valkey" for c in cells)
     assert {e["gate"] for e in matrix["external"]} >= {"G2b_bench", "G13"}
     assert {c["os"] for c in cells} == {"linux", "windows"}
+
+
+RECORD_COUNTERS = {
+    "snapshot_last_start_us": 1, "snapshot_last_clones_attached": 1,
+    "snapshot_last_attach_us": 1, "snapshot_l1_capture_max_bytes": 1,
+    "snapshot_l1_stalls": 0, "snapshot_l1_stall_max_us": 0,
+    "snapshot_clone_bytes_peak": 1, "snapshot_clone_pin_bytes_peak": 1,
+    "snapshot_retired_peak_bytes": 1, "db_large_index_bytes": 1,
+    "snapshot_copy_step_max_us": 1, "snapshot_pump_call_max_us": 1,
+    "snapshot_clone_done_us": 1, "snapshot_pump_us_at_clone_done": 1,
+    "snapshot_pump_calls": 1, "snapshot_pump_ahead_gated": 0,
+    "snapshot_pump_wait_calls": 0, "snapshot_hard_expand_kills": 0,
+    "snapshot_traversal_us": 1, "snapshot_traversal_done_us": 1,
+    "snapshot_hard_expand_kill_fill_pct": 0,
+}
+
+
+def record_spec():
+    doc = {
+        "shipped_defaults": {
+            "snapshot-slice-us": 20, "snapshot-min-duty-pct": 5,
+            "snapshot-pump-cap-us": 500, "snapshot-pump-max-us": 1500,
+        },
+        "common": {
+            "reference": {"valkey_io_threads": 1, "valkey_save": ""},
+            "void": {
+                "max_per_cell": 2,
+                "criteria": {
+                    "control_gap": {"gap_ms": 2, "control_sleep_ms": 1},
+                    "host_load_sample": {
+                        "other_process_cpu_max_pct_of_core": 5},
+                    "memavailable": {"min_gb": 5},
+                    "power_event": {},
+                },
+            },
+            "memory_sampler": {
+                "skew_fail_pct": 5, "skew_error_bound_mib": 16,
+                "skew_error_bound_pct_of_s": 1,
+            },
+        },
+        "cells": {"G15": {
+            "loads": {
+                "L10": {"long_cmd": "HSCAN", "T_ms": 10},
+                "L25": {"long_cmd": "HSCAN", "T_ms": 25},
+                "L50": {"long_cmd": "HSCAN", "T_ms": 50},
+                "L100": {"long_cmd": "HSCAN", "T_ms": 100},
+            },
+            "T_band_lo": 0.9, "T_band_hi": 1.25, "busy_share_min": 0.8,
+        }},
+    }
+    return spec.Spec("records-fixture", "0" * 64, doc)
+
+
+def run_ctx():
+    return {
+        "spec_sha256": "a" * 64, "mechanics_sha256": mechanics.sha256(),
+        "gate_mode": True, "driver_start_ns": 0, "driver_end_ns": 10 ** 9,
+        "manifest_rdb_sha256": "c" * 64,
+    }
+
+
+def sample_node(schema):
+    if isinstance(schema, records.ENUM):
+        return sorted(schema.values)[0]
+    if isinstance(schema, tuple):
+        kind, inner = schema
+        if kind == "nullable":
+            return None
+        return [sample_node(inner)] if isinstance(inner, dict) else []
+    if isinstance(schema, dict):
+        return {name.lstrip("?"): sample_node(sub) for name, sub in
+                schema.items() if not name.startswith("?")}
+    if schema == records.STR:
+        return "x"
+    if schema == records.INT:
+        return 1
+    if schema == records.NUM:
+        return 1.0
+    if schema == records.BOOL:
+        return True
+    return {}
+
+
+def segment(start, end):
+    return {"start_ns": start, "end_ns": end, "count": 1,
+            "throughput_ops_s": 1.0, "p50_ms": 1.0, "p99_ms": 1.0,
+            "max_ms": 1.0, "over_threshold_count": 0}
+
+
+def record_fixture():
+    rec = sample_node(records.REP_SCHEMA_DOC)
+    ctx, sp = run_ctx(), record_spec()
+    rec["id"].update(schema=records.REP_SCHEMA, run_id="run-1", row="R1",
+                     config_key="hash/one/100/tiny", load="none",
+                     engine="ferrokv-default", os="linux",
+                     host_class="pc-wsl", purpose="gate")
+    rec["id"]["config"] = {"type": "hash", "layout": "one",
+                           "size_mib": 100, "shape": "tiny"}
+    rec["prov"].update(spec_sha256=ctx["spec_sha256"],
+                       mechanics_sha256=ctx["mechanics_sha256"],
+                       gate_mode=True, hooks_present=False,
+                       engine_config=dict(sp.resolve("shipped_defaults")))
+    rec["prov"]["engine_bin"]["bincheck"] = {"jemalloc": True, "symbols": []}
+    rec["prov"]["dataset"].update(
+        manifest_sha256="d" * 64, rdb_cache_sha256="c" * 64,
+        copy_sha256="c" * 64, input_sha256_after="c" * 64,
+        S_bytes=100 * 1024 * 1024, K=1, N=1, k_hi=1)
+    rec["host"].update(
+        boot_id_start="boot", boot_id_end="boot", r9_record_id="r9",
+        idle_other_pct_of_core=0.1, idle_irq_pct_of_core=0.0,
+        idle_softirq_pct_of_core=0.0, idle_kthread_pct_of_core=0.0,
+        idle_steal_pct_of_core=0.0)
+    phase = rec["phases"][0]
+    phase.update(name="A", clone_done_seen_ns=1)
+    phase["bgsave"] = {"send_ns": 1, "reply_ns": 1,
+                       "reply": "Background saving started", "rtt_ms": 0.1}
+    phase["rdb_saves_before"], phase["rdb_saves_after"] = 0, 1
+    phase["save"] = {"poll_ms": 10.0, "polls": 1, "first1_ns": None,
+                     "last1_ns": None, "first0_ns": 1,
+                     "end_uncertainty_ns": 0, "status_at_end": "ok"}
+    phase["drain_end_ns"], phase["drain_end_reason"] = 1, "drained"
+    phase["dump"] = {
+        "path": "dump.A.rdb", "absent_before": True, "bytes": 100,
+        "sha256": "c" * 64, "inode": 2, "input_inode": 1,
+        "check_rdb": {"rc": 0, "tail": ""},
+        "valkey_load": {"rc": 0, "dbsize": 1, "digest": None, "log_tail": ""},
+        "expected_dbsize": 1,
+    }
+    phase["info_pre"] = {"path": "info.pre", "sha256": "e" * 64,
+                         "fields": {}}
+    phase["info_post"] = {"path": "info.post", "sha256": "e" * 64,
+                          "fields": dict(RECORD_COUNTERS)}
+    phase["segments"] = {"nosave": segment(0, 1), "save": segment(1, 2),
+                         "drain": segment(2, 2)}
+    phase["first_write"] = {
+        "probe": {"cmd": "HSET", "key": "k", "send_ns": 1, "reply_ns": 1,
+                  "reply": ":0", "latency_ms": 0.1},
+        "per_key": [{"key_index": 0, "src": "probe", "send_ns": 1,
+                     "latency_ms": 0.1}],
+        "first_write_ms": 0.1,
+    }
+    rec["t"] = {"engine_spawn": 0, "engine_ready": 1, "load_verified": 1,
+                "input_renamed": 1, "sampler_ready": 1, "control_ready": 1,
+                "bracket_ready": 0, "bracket_end": 1, "engine_stop": 1,
+                "engine_exit": 1}
+    rec["memory"].update(grid_ms=100.0, csv_path="m.csv",
+                         csv_sha256="f" * 64, sampler_rc=0,
+                         phases={"A": sample_node(records.MEMWIN)})
+    rec["void"]["memavailable"] = {"bytes": 6 * 1024 ** 3,
+                                   "min_bytes": 5 * 1024 ** 3, "ok": True}
+    rec["void"]["bracket"] = {
+        "result_path": "bracket.json", "sha256": "f" * 64,
+        "start_ns": 1, "ready_ns": 1, "end_ns": 1, "bracket_s": 1.0,
+        "outcome": "pass", "other_pct_of_core": 1.0,
+        "unseen_bound_pct_of_core": 0.0, "inconclusive": False,
+        "U": {}, "H": {}, "kthread_pct_of_core": 0.0,
+        "irq_pct_of_core": 0.0, "softirq_pct_of_core": 0.0,
+        "steal_pct_of_core": 0.0,
+    }
+    rec["void"]["control"] = {"csv_path": "c.csv", "sha256": "f" * 64,
+                              "rc": 0, "gaps_in_rep_window": [],
+                              "max_gap_ms": 0.0}
+    rec["void"]["rep_window"] = {"start_ns": 0, "end_ns": 1}
+    rec["exit"] = {"expected": True, "returncode": 0, "stderr_tail": "",
+                   "oom_kill_delta": 0}
+    return rec
+
+
+def test_rep_fixture_passes_layer1():
+    rec = record_fixture()
+    ok, missing, invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert ok, (missing, invalid)
+    classified = records.classify_rep(rec, record_spec(), mechanics, run_ctx())
+    assert classified["outcome"] == "VALID", classified
+
+
+def test_vref_schema_and_formed_count():
+    rec = {
+        "schema": "adr10.vref/v1", "rep_ids": ["r1", "r2"],
+        "fork_ms_median": 1.0, "fork_ms_min": 1.0,
+        "max_ms_median": 1.0, "over_thr_count_median": 1.0,
+        "pair_peak_bytes": 1, "sampling_miss_bound_bytes": 1,
+        "g3_ratios": {}, "digest_write_free": None,
+        "voids": 0, "invalids": 0, "state": "FORMED",
+    }
+    assert records.validate_vref(rec, reps=2)[0]
+    assert not records.validate_vref(rec, reps=1)[0]
+    missing = copy.deepcopy(rec)
+    del missing["max_ms_median"]
+    ok, absent, _invalid = records.validate_vref(missing)
+    assert not ok and "max_ms_median" in absent
+
+
+def test_p2a_none_is_missing():
+    rec = record_fixture()
+    rec["phases"][0]["bgsave"]["rtt_ms"] = None
+    ok, missing, _invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert not ok
+    assert any("bgsave.rtt_ms" in name for name in missing), missing
+    classified = records.classify_rep(rec, record_spec(), mechanics, run_ctx())
+    assert classified["outcome"] == "ERROR"
+    assert any("bgsave.rtt_ms" in name
+               for name in classified["missing_fields"])
+
+
+def test_p11_epoch_instant_is_rejected():
+    rec = record_fixture()
+    rec["phases"][0]["bgsave"]["send_ns"] = 1_700_000_000_000_000_000
+    ok, _missing, invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert not ok
+    assert any("bgsave.send_ns" in reason for reason in invalid), invalid
+
+
+def test_p12_every_bracket_outcome_is_mapped():
+    sp = record_spec()
+    bracket = record_fixture()["void"]["bracket"]
+    cases = [
+        ("void", "VOID", "host_load_sample", False),
+        ("invalid_rerun", "INVALID", "inconclusive", False),
+        ("host_unfit", "INVALID", "host_unfit", False),
+        ("refused", "ERROR", "bracket_refused", False),
+        ("conclusive_by_bound", "VALID", None, True),
+        ("inconclusive", "VOID", "host_load_sample", False),
+        ("inconclusive", "VALID", None, True),
+        ("inconclusive", "INVALID", "inconclusive", False),
+    ]
+    settings = [(6.0, 1.0), (1.0, 1.0), (3.0, 3.0)]
+    index = 0
+    for outcome, kind, reason, by_bound in cases:
+        case = copy.deepcopy(bracket)
+        case["outcome"] = outcome
+        if outcome == "inconclusive":
+            measured, bound = settings[index]
+            index += 1
+            case["other_pct_of_core"] = measured
+            case["unseen_bound_pct_of_core"] = bound
+        got = records.classify_bracket(case, sp)
+        assert got == (kind, reason, by_bound), (outcome, got)
+
+
+def test_missing_counter_errors_only_dependent_gates():
+    sp = record_spec()
+    rec = record_fixture()
+    del rec["phases"][0]["info_post"]["fields"]["snapshot_clone_bytes_peak"]
+    g4 = records.validate_gate(rec, "G4", sp)
+    g1 = records.validate_gate(rec, "G1", sp)
+    assert not g4[0] and any("snapshot_clone_bytes_peak" in name
+                             for name in g4[1]), g4
+    assert g1[0], g1
+    del rec["phases"][0]["info_post"]["fields"]["snapshot_copy_step_max_us"]
+    g10 = records.validate_gate(rec, "G10", sp)
+    assert not g10[0] and any("snapshot_copy_step_max_us" in name
+                              for name in g10[1]), g10
+    assert records.validate_gate(rec, "G1", sp)[0]
 
 
 def main():
