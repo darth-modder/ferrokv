@@ -2322,11 +2322,11 @@ def run_summary(args):
     rows = []
     for (row, cell), document in sorted(seen.items()):
         values = [str(row), str(cell), document.get("verdict", "?"),
-                  str(document.get("attempt", "?"))]
+                  str(document.get("attempt", 1))]
         print("\t".join(values))
         rows.append({"row": row, "cell": cell,
                      "verdict": document.get("verdict"),
-                     "attempt": document.get("attempt"),
+                     "attempt": document.get("attempt", 1),
                      "rules": document.get("rules", [])})
     out = Path(args.out) / "summary.json"
     out.write_text(json.dumps({"cells": rows}, indent=2) + "\n")
