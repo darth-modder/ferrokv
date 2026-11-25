@@ -105,7 +105,7 @@
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(1000 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(v)));
 1	crates/encodings/src/hashtable_view.rs	let _c = ChainMut::raw(ht, table, head, root, 0);
-60	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
+67	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht1);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht2);
 1	crates/encodings/src/hashtable_view.rs	let mut tm2 = TableMut::__mint(ht2);
@@ -121,6 +121,7 @@
 1	crates/encodings/tests/ui/gated_seam.rs	let _tm = unsafe { encodings::hashtable::TableMut::__mint(ht) };
 1	crates/encodings/tests/ui/gated_seam.rs	unsafe { encodings::entry::OwnedEntry::__from_raw(e as *mut encodings::entry::Entry) };
 1	crates/encodings/tests/ui/lifetime_forge.rs	unsafe { encodings::hashtable::TableMut::mint(ht, tok) };
+1	crates/keyspace/src/adr10_g1b_bench.rs	#![allow(clippy::disallowed_methods)] // FUNNEL TEST: direct start-of-save attach for the G1b burst.
 1	crates/keyspace/src/clone_stream_tests.rs	#![allow(clippy::disallowed_methods)] // FUNNEL TEST: direct attach in the marked-skip case.
 10	crates/keyspace/src/hash.rs	#[allow(clippy::disallowed_methods)]
 1	crates/keyspace/src/hash.rs	/// `TableMut::mint(ht, &mut ())` witness around the funnel.

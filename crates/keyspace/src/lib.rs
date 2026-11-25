@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod adr10_g1b_bench;
 #[cfg(all(test, not(feature = "snapshot-thread")))]
 mod default_view_tests;
 mod entry;

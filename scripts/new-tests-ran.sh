@@ -502,6 +502,10 @@ tests=(
   g5_forced_expansion_and_max_chain_match_c_under_avoid
   prune_removes_inert_unmarked_entry_at_save_start
   prune_keeps_marked_entry
+  # ADR-0010 (c) step 4e-2b: in-process gate benches (ignored release tests).
+  g2b_capture_bench
+  g10_step_bench
+  g1b_attach_bench
 )
 rc=0
 : > "$out"
