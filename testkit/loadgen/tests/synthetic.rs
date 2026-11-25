@@ -99,8 +99,18 @@ fn config(addr: String, mode: Mode, duration_ms: u64, warmup_ms: u64) -> RunConf
         warmup: Duration::from_millis(warmup_ms),
         seed: 7,
         window: Duration::from_millis(100),
+        start_file: None,
         stop_file: None,
+        segments_file: None,
+        exit_file: None,
+        records_file: None,
         late_threshold: Duration::from_millis(1),
+        over_threshold: None,
+        hscan_count: None,
+        hscan_key: None,
+        new_keys_pct: None,
+        new_key_prefix: None,
+        rep: 0,
     }
 }
 
