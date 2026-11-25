@@ -162,6 +162,36 @@ fn open_loop_latency_is_measured_from_due_time_not_completion() {
 }
 
 #[test]
+fn late_requests_uses_send_lag_not_due_lag() {
+    // A server stall inflates due_lag (queueing) but not send_lag (the
+    // loadgen's own schedule slip, which waits for the previous completion).
+    // v6 G3 / 4e-1 item 7: late_requests must follow send_lag, never due_lag.
+    let stall = Arc::new(|_conn: usize, request: usize| {
+        if request == 0 {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(1)
+        }
+    });
+    let (addr, server) = spawn_server(1, stall);
+    let mut cfg = config(addr, Mode::Open, 400, 50);
+    cfg.rate = 20.0;
+    let summary = run(&cfg, &spec()).expect("run");
+    server.join().expect("server join");
+
+    assert!(summary.requests > 5);
+    assert!(
+        summary.due_lag.max_ms >= 150.0,
+        "due_lag did not see the stall: {}",
+        summary.due_lag.max_ms
+    );
+    assert_eq!(
+        summary.late_requests, 0,
+        "late_requests counted the server stall (due_lag, not send_lag)"
+    );
+}
+
+#[test]
 fn open_loop_due_latency_grows_when_the_server_cannot_keep_up() {
     // 5 ms of service per request at a 1 ms schedule: backlog grows, and the
     // due-time latency in later windows must exceed the earlier ones.

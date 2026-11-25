@@ -28,15 +28,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// wakes at its due time instead of up to 50 us late. Linux only.
 #[cfg(target_os = "linux")]
 fn lower_timer_slack() {
+    use std::os::raw::c_ulong;
     const PR_SET_TIMERSLACK: i32 = 29;
     unsafe extern "C" {
-        fn prctl(option: i32, arg2: u64, ...) -> i32;
+        // `arg2` is an unsigned long in the C prototype (PR_SET_TIMERSLACK
+        // reads it as a nanosecond value); `c_ulong` is the ABI-correct type.
+        fn prctl(option: i32, arg2: c_ulong, ...) -> i32;
     }
-    // SAFETY: PR_SET_TIMERSLACK takes an unsigned long in arg2; all variadic
-    // arguments are omitted and the call has no memory effects.
-    unsafe {
-        prctl(PR_SET_TIMERSLACK, 1, 0u64, 0u64, 0u64);
-    }
+    // SAFETY: PR_SET_TIMERSLACK takes the nanosecond slack as an unsigned
+    // long in arg2; the variadic arguments are omitted and the call has no
+    // pointer or memory effects. A negative return means the kernel ignored
+    // the hint, which is not fatal for the load generator.
+    let rc = unsafe { prctl(PR_SET_TIMERSLACK, 1 as c_ulong) };
+    let _ = rc;
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -70,7 +74,8 @@ pub struct RunConfig {
     pub seed: u64,
     pub window: Duration,
     pub stop_file: Option<PathBuf>,
-    /// Report a request as late when its due-time lag exceeds this value.
+    /// Report a request as late when its send lag (`send - max(due, previous
+    /// completion)`) exceeds this value (v6 G3 `late_threshold_us`).
     pub late_threshold: Duration,
 }
 
@@ -677,7 +682,10 @@ fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize
             let due_lag = sent_ns.saturating_sub(due_ns);
             out.send_lag.record(send_lag as u64);
             out.due_lag.record(due_lag as u64);
-            if due_lag > ctx.late_threshold_ns {
+            // v6 G3: `late_requests` is the loadgen's own schedule slip, so
+            // it is based on send_lag (send - max(due, previous completion)),
+            // never on the due-based lag that also reflects server stalls.
+            if send_lag > ctx.late_threshold_ns {
                 out.late_requests += 1;
             }
         }

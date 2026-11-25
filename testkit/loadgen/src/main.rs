@@ -23,7 +23,7 @@ usage: loadgen --spec FILE [options]
   --seed N             RNG seed (default 1)
   --window-ms MS       histogram window (required; the gate's window is in
                        the spec)
-  --late-threshold-us US  due-lag above which a request is late (required)
+  --late-threshold-us US  send-lag above which a request is late (required)
   --require-no-errors  exit 3 when any request errored
   --stop-file FILE     stop when FILE appears
   --out FILE           write the JSON summary here instead of stdout
