@@ -324,6 +324,27 @@ def test_unit_conversion_by_key_suffix():
     assert loaded.num("cells.G9.pump_probe_bytes_s") == 1048576
     assert loaded.num(
         "common.memory_sampler.skew_error_bound_pct_of_s") == 0.01
+    assert loaded.num(
+        "common.void.criteria.host_load_sample."
+        "other_process_cpu_max_pct_of_core") == 0.05
+    assert loaded.num(
+        "common.void.idle_calibration.host_fit_max_other_pct_of_core") == 0.02
+
+
+def test_shipped_default_accessor_converts_hyphen_keys():
+    loaded = real_spec()
+    if loaded is None:
+        return
+    assert abs(loaded.shipped_default("snapshot-slice-us") - 20e-6) < 1e-12
+    assert abs(loaded.shipped_default("snapshot-pump-cap-us") - 500e-6) < 1e-12
+    assert loaded.shipped_default("snapshot-pump-max-us") == 0.0015
+    assert loaded.shipped_default("snapshot-min-duty-pct") == 0.05
+    assert raises_spec_error(
+        lambda: loaded.shipped_default("snapshot-no-such-key"))
+    for name in ("snapshot-slice-us", "snapshot-pump-cap-us",
+                 "snapshot-pump-max-us", "snapshot-min-duty-pct"):
+        assert raises_spec_error(
+            lambda n=name: loaded.num(f"shipped_defaults.{n}")), name
 
 
 def suffix_value(name, raw):
@@ -348,6 +369,22 @@ def test_unit_suffix_pct():
 
 def test_unit_suffix_pct_minus():
     assert suffix_value("pct_minus", 1) == 0.01
+
+
+def test_unit_suffix_pct_of_s():
+    assert suffix_value("pct_of_s", 1) == 0.01
+
+
+def test_unit_suffix_pct_of_core_overrides():
+    doc = {
+        "other_process_cpu_max_pct_of_core": 5,
+        "host_fit_max_other_pct_of_core": 2,
+        "mystery_pct_of_core": 5,
+    }
+    tiny = spec.Spec("pct-core", "0" * 64, doc)
+    assert tiny.num("other_process_cpu_max_pct_of_core") == 0.05
+    assert tiny.num("host_fit_max_other_pct_of_core") == 0.02
+    assert raises_spec_error(lambda: tiny.num("mystery_pct_of_core"))
 
 
 def test_unit_suffix_kib():
@@ -458,6 +495,138 @@ def test_sha256_file_errors_are_spec_errors():
         lambda: spec.sha256_file(SCRIPTS / "does-not-exist-r1fix"))
 
 
+def numeric_leaf_paths(node, prefix=""):
+    """Every numeric mapping leaf; list items have no dot-addressable path."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            yield from numeric_leaf_paths(value, path)
+        return
+    if isinstance(node, list):
+        return
+    if isinstance(node, bool) or not isinstance(node, (int, float)):
+        return
+    yield prefix
+
+
+# The complete v7 raw-only list.  `test_every_numeric_leaf_is_canonical_or_raw`
+# derives it by calling `num()` on every numeric mapping leaf; the report copies
+# this list.  A `_pct_of_core` override or suffix addition shrinks it.
+RAW_ONLY_NUMERIC_LEAVES = {
+    "shipped_defaults.snapshot-slice-us",
+    "shipped_defaults.snapshot-min-duty-pct",
+    "shipped_defaults.snapshot-pump-cap-us",
+    "shipped_defaults.snapshot-pump-max-us",
+    "common.dataset_shapes.test_vectors_in_manifest",
+    "common.dataset_layouts.one.keys",
+    "common.dataset_layouts.10k100k.keys",
+    "common.dataset_layouts.16k65k.keys",
+    "common.dataset_layouts.mixed.small_fields",
+    "common.dataset_layouts.one_huge.huge_keys",
+    "common.dataset_layouts.one_huge.huge_tiny_entries",
+    "common.dataset_layouts.one_huge.huge_digests",
+    "common.reference.valkey_io_threads",
+    "common.reference.valkey_window_extra_ticks",
+    "common.memory_sampler.interval_selection_min_ticks",
+    "common.memory_sampler.interval_selection_p99_ms_max_for_100",
+    "common.memory_sampler.interval_selection_p99_ms_max_for_250",
+    "common.memory_sampler.interval_selection_p99_ms_max_for_500",
+    "common.memory_sampler.invalid_reps_max_per_cell",
+    "common.retest.max_retests",
+    "common.retest.max_cells",
+    "common.retest.reps_multiplier",
+    "common.void.max_per_cell",
+    "common.void.idle_calibration.runs",
+    "common.void.criteria.host_load_sample.inconclusive_max_per_cell",
+    "common.void.interruption_max_per_run",
+    "common.dataset_max_rounds",
+    "cells.G1.threshold_ms_over_fork",
+    "cells.G1.reps",
+    "cells.G1.retest_trigger_ms_over_valkey_median_fork",
+    "cells.G1.negproof_attach_sleep.factor_over_bar",
+    "cells.G1b.attach_ms_target",
+    "cells.G1b.reps",
+    "cells.G1b.expected_open_clones",
+    "cells.G1b.threshold_ms_over_fork",
+    "cells.G2.threshold_ms_over_valkey",
+    "cells.G2.first_write_threshold_ms_over_fork",
+    "cells.G2.reps",
+    "cells.G2.explanation_trigger_ratio_vs_valkey",
+    "cells.G2.void_cap",
+    "cells.G2.windows_threshold_ms_over_no_save_fork",
+    "cells.G2b.fill_pct_hard",
+    "cells.G2b.over_the_wire.fields",
+    "cells.G2b.over_the_wire.reps",
+    "cells.G2b.reps",
+    "cells.G3.closed_loop.clients",
+    "cells.G3.closed_loop.pipeline",
+    "cells.G3.reps",
+    "cells.G4.reps",
+    "cells.G4.l2_bits_per_bucket",
+    "cells.G5.seeds",
+    "cells.G6.reps",
+    "cells.G7.reps",
+    "cells.G8.reps",
+    "cells.G9.reps",
+    "cells.G10.ceiling_min_us_for_red",
+    "cells.G10.reps",
+    "cells.G10.wire_ops.threshold_ms_over_valkey",
+    "cells.G11.reps",
+    "cells.G12.reps",
+    "cells.G13.cells_default",
+    "cells.G13.cells_default_if_dirty",
+    "cells.G13.cells_thread",
+    "cells.G13.reps",
+    "cells.G14.reps",
+    "cells.G15.idle_calibration_median",
+    "cells.G15.loads.S.clients",
+    "cells.G15.loads.S.pipeline",
+    "cells.G15.loads.M.clients",
+    "cells.G15.loads.M.pipeline",
+    "cells.G15.loads.L10.extra.clients",
+    "cells.G15.loads.L10.extra.pipeline",
+    "cells.G15.loads.L25.extra.clients",
+    "cells.G15.loads.L25.extra.pipeline",
+    "cells.G15.loads.L50.extra.clients",
+    "cells.G15.loads.L50.extra.pipeline",
+    "cells.G15.loads.L100.extra.clients",
+    "cells.G15.loads.L100.extra.pipeline",
+    "cells.G15.g2_g3_under_S_M.probe.clients",
+    "cells.G15.g2_g3_under_S_M.probe.pipeline",
+    "cells.G15.reps",
+    "cells.G15.load_calibration_max_per_cell",
+    "cells.L3.reps",
+    "cells.L3.storm_pipeline",
+    "cells.L8.reps",
+    "run_plan.rows.R1.reps",
+    "run_plan.rows.R2.reps",
+    "run_plan.rows.R3.reps",
+    "run_plan.rows.R4.reps",
+    "run_plan.rows.R5.reps",
+    "run_plan.rows.R5mixed.reps",
+    "run_plan.rows.R5p.reps",
+    "run_plan.rows.R6.reps",
+    "run_plan.rows.R7.reps",
+    "run_plan.rows.R8w.reps",
+    "run_plan.rows.W1.reps",
+}
+
+
+def test_every_numeric_leaf_is_canonical_or_raw():
+    loaded = real_spec()
+    if loaded is None:
+        return
+    raw_only = set()
+    for path in numeric_leaf_paths(loaded.doc):
+        try:
+            loaded.num(path)
+        except spec.SpecError:
+            raw_only.add(path)
+    assert raw_only == RAW_ONLY_NUMERIC_LEAVES, (
+        sorted(raw_only - RAW_ONLY_NUMERIC_LEAVES),
+        sorted(RAW_ONLY_NUMERIC_LEAVES - raw_only))
+
+
 def test_threshold_ids_have_v7_numeric_keys():
     loaded = real_spec()
     if loaded is None:
@@ -502,6 +671,7 @@ def test_run_plan_matrix_is_derived_from_the_spec():
         "run_plan": {
             "engines": {"V": "valkey", "D": "ferrokv-default",
                         "T": "ferrokv-thread"},
+            "default_os": "linux",
             "rows": {
                 "R1": {"datasets": ["hash/one/100/tiny"],
                        "engines": ["V", "D", "T"], "phases": ["A", "B"],
@@ -559,13 +729,41 @@ def test_matrix_missing_fields_are_errors_not_defaults():
                         "external": ["G5"]}}
     assert raises_spec_error(
         lambda: spec.expected_matrix(spec.Spec("plan", "0" * 64, bad)))
+    linux_no_os = {"datasets": ["hash/one/100/tiny"], "load": "none",
+                   "engines": ["D"], "gates": ["G10"], "reps": 1}
+    bad = {"run_plan": {"rows": {"R9x": linux_no_os},
+                        "external": ["G5"]}}
+    assert raises_spec_error(
+        lambda: spec.expected_matrix(spec.Spec("plan", "0" * 64, bad)))
+    default_os = {"run_plan": {"default_os": "linux",
+                               "rows": {"R9x": linux_no_os},
+                               "external": ["G5"]}}
+    matrix = spec.expected_matrix(spec.Spec("plan", "0" * 64, default_os))
+    assert [cell["os"] for cell in matrix["cells"]] == ["linux"]
+
+
+def test_valkey_reference_loads_come_only_from_row_statement():
+    row = {"engines": ["V"], "gates": ["G10"],
+           "datasets": ["hash/one/100/tiny"]}
+    assert raises_spec_error(
+        lambda: spec._row_reference("Rx", row, ["V"]))
+    assert spec._row_reference("Rx", {"loads": ["S"]}, ["V"]) == \
+        ("valkey", ["S"])
+    assert spec._row_reference("Rx", {"load": "none"}, ["V"]) == \
+        ("valkey", ["none"])
+    assert spec._row_reference("Rx", {"phases": ["A"]}, ["V"]) == \
+        ("valkey", ["none"])
 
 
 def test_real_run_plan_matrix():
     loaded = real_spec()
     if loaded is None:
         return
-    matrix = spec.expected_matrix(loaded)
+    # v7 states neither a row `os` (outside W1) nor run_plan.default_os.
+    assert raises_spec_error(lambda: spec.expected_matrix(loaded))
+    doc = copy.deepcopy(loaded.doc)
+    doc["run_plan"]["default_os"] = "linux"
+    matrix = spec.expected_matrix(spec.Spec(loaded.path, loaded.sha256, doc))
     cells = matrix["cells"]
     keys = {matrix_key(c) for c in cells}
     assert len(keys) == len(cells)

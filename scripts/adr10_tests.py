@@ -136,7 +136,7 @@ def spec_sha256(path):
 def configure_dataset(directory=None):
     directory = directory or scratch("dataset-config-global")
     spec = write_gate_spec(directory)
-    ds.configure_dataset(ds.read_gate_config(spec))
+    ds.configure_dataset(ds.read_gate_config(spec, spec_sha256(spec)))
     return spec
 
 
@@ -231,6 +231,7 @@ def test_cache_hit_is_read_only_and_nonzero_on_failure():
             "--type", "hash", "--size-mb", "1", "--layout", "one",
             "--shape", "tiny", "--seed", "1",
             "--cache-dir", str(directory), "--gate-spec", str(spec),
+            "--gate-spec-sha256", spec_sha256(spec),
             "--valkey-bin", VALKEY,
         ])
     after = manifest_path.read_bytes()
@@ -414,7 +415,8 @@ def test_huge_vector_length_check_can_fail():
 
 def test_one_huge_delta_bracket_edges():
     directory = scratch("one-huge-edges")
-    ds.configure_dataset(ds.read_gate_config(write_gate_spec(directory)))
+    spec = write_gate_spec(directory)
+    ds.configure_dataset(ds.read_gate_config(spec, spec_sha256(spec)))
     low = ds.HUGE_CFG["acceptance_low"]
     high = ds.HUGE_CFG["acceptance_high"]
     base_delta = 100 * MIB
@@ -437,7 +439,7 @@ def test_one_huge_delta_bracket_edges():
 def test_one_huge_generation_writes_the_v5_manifest_extras():
     directory = scratch("one-huge-gen")
     spec = write_gate_spec(directory)
-    ds.configure_dataset(ds.read_gate_config(spec))
+    ds.configure_dataset(ds.read_gate_config(spec, spec_sha256(spec)))
     base_name = "valkey-9.1.2_hash_S1MiB_tiny_one_seed1"
     base_delta = 100 * MIB
     base = {
@@ -474,6 +476,7 @@ def test_one_huge_generation_writes_the_v5_manifest_extras():
                 "--type", "hash", "--size-mb", "1", "--layout", "one_huge",
                 "--shape", "tiny", "--seed", "1",
                 "--cache-dir", str(directory), "--gate-spec", str(spec),
+                "--gate-spec-sha256", spec_sha256(spec),
                 "--valkey-bin", "/bin/false",
             ])
     finally:
@@ -534,7 +537,7 @@ def test_one_huge_key_asserts():
 def test_one_huge_reads_n_from_the_frozen_one_manifest():
     directory = scratch("one-huge-n")
     spec = write_gate_spec(directory)
-    ds.configure_dataset(ds.read_gate_config(spec))
+    ds.configure_dataset(ds.read_gate_config(spec, spec_sha256(spec)))
     name = "valkey-9.1.2_hash_S1MiB_tiny_one_seed1"
     manifest = {
         "type": "hash", "layout": "one", "shape": "tiny", "size_mib": 1,
@@ -1243,19 +1246,41 @@ def test_read_gate_spec_parses_only_the_yaml_block():
         "dataset_size_tolerance_pct: 99\n"
         "dataset_off_band_cap_pct: 99\n"
         "read_pct: 1\n")
-    tolerance, cap, read_pct = ds.read_gate_spec(path)
+    tolerance, cap, read_pct = ds.read_gate_spec(path, spec_sha256(path))
     assert (tolerance, cap, read_pct) == (2.0, 15.0, 90.0), (tolerance, cap, read_pct)
 
 
 def test_dataset_config_is_read_from_the_yaml():
     directory = scratch("dataset-config")
     spec = write_gate_spec(directory)
-    config = ds.read_gate_config(spec)
+    config = ds.read_gate_config(spec, spec_sha256(spec))
     assert config["shapes"]["tiny"]["hash_value_bytes"] == 8
     assert config["shapes"]["100b"]["set_member_bytes"] == 100
     assert config["huge"]["payload_bytes"] == 524288 * 32
     assert config["huge"]["keys"] == 4
     assert config["incompressibility_factor"] == 0.99
+
+
+def test_dataset_gate_spec_requires_a_pin():
+    directory = scratch("dataset-pin")
+    spec = write_gate_spec(directory)
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            ds.main([
+                "--type", "hash", "--size-mb", "1", "--layout", "one",
+                "--cache-dir", str(directory), "--gate-spec", str(spec),
+            ])
+        except SystemExit as exc:
+            assert exc.code == 2, exc.code
+        else:
+            raise AssertionError("the dataset read an unpinned gate-spec")
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            ds.read_gate_config(spec, "0" * 64)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("the dataset accepted a wrong spec pin")
 
 
 def test_max_rounds_is_capped_at_four():
@@ -1266,6 +1291,7 @@ def test_max_rounds_is_capped_at_four():
             ds.main([
                 "--type", "hash", "--size-mb", "1", "--layout", "one",
                 "--cache-dir", str(directory), "--gate-spec", str(spec),
+                "--gate-spec-sha256", spec_sha256(spec),
                 "--max-rounds", "5", "--valkey-bin", "/bin/false",
             ])
         except SystemExit as exc:
@@ -1295,6 +1321,7 @@ def test_mixed_large_key_cap_is_enforced():
                 ds.main([
                     "--type", "hash", "--size-mb", "1", "--layout", "mixed",
                     "--cache-dir", str(directory), "--gate-spec", str(spec),
+                    "--gate-spec-sha256", spec_sha256(spec),
                     "--valkey-bin", "/bin/false",
                 ])
             except SystemExit as exc:
@@ -1344,7 +1371,7 @@ def test_one_huge_requires_base_rdb_bytes():
     # 4e-1 note: the base R1 manifest's rdb_bytes is required, not 0.
     directory = scratch("one-huge-no-rdb")
     spec = write_gate_spec(directory)
-    ds.configure_dataset(ds.read_gate_config(spec))
+    ds.configure_dataset(ds.read_gate_config(spec, spec_sha256(spec)))
     base_name = "valkey-9.1.2_hash_S1MiB_tiny_one_seed1"
     base = {
         "type": "hash", "layout": "one", "shape": "tiny", "size_mib": 1,
@@ -1375,6 +1402,7 @@ def test_one_huge_requires_base_rdb_bytes():
                     "--type", "hash", "--size-mb", "1", "--layout", "one_huge",
                     "--shape", "tiny", "--seed", "1",
                     "--cache-dir", str(directory), "--gate-spec", str(spec),
+                    "--gate-spec-sha256", spec_sha256(spec),
                     "--valkey-bin", "/bin/false",
                 ])
             except SystemExit as exc:

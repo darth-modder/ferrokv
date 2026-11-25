@@ -18,10 +18,16 @@ arithmetic: `num()` returns canonical SI units.
     rates                -> bytes/s, seconds/byte, ops/s as named
 
 Unit detection uses ONLY the explicit suffix table below, matched against the
-whole trailing suffix of the leaf key, longest match first.  A key outside the
-table is a `SpecError` naming the key; the caller must use `raw()` explicitly,
-which returns the YAML scalar unconverted.  A `value` leaf (e.g.
+whole trailing suffix of the leaf key, longest suffix first.  A handful of keys
+carry their unit token mid-key; those exact names are in `_KEY_OVERRIDE_TABLE`
+and nowhere else (there is no general token scanning).  Any other key outside
+the table is a `SpecError` naming the key; the caller must use `raw()`
+explicitly, which returns the YAML scalar unconverted.  A `value` leaf (e.g.
 `variables.X.value`) takes its unit from the sibling `units` field.
+
+The `shipped_defaults` block uses hyphenated CONFIG spellings (`-us`, `-pct`),
+which are not leaf suffixes.  `Spec.shipped_default(name)` converts those exact
+names to canonical units through its own explicit map.
 """
 import hashlib
 import re
@@ -119,8 +125,9 @@ _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
 PERCENT = 100
 
-# (trailing suffix, converter), longest suffix first.  `_mb` is MiB: the
-# architect ruling adopts the design §2.1 binary units unconditionally.
+# (trailing suffix, converter).  `_mb` is MiB: the architect ruling adopts the
+# design §2.1 binary units unconditionally.  `_convert` orders this by suffix
+# length, so a compound suffix always wins over its shorter component.
 _SUFFIX_TABLE = (
     ("_pct_minus", lambda value: value / PERCENT),
     ("_pct_of_s", lambda value: value / PERCENT),
@@ -145,6 +152,25 @@ _SUFFIX_TABLE = (
     ("_hi", lambda value: value),
     ("_share", lambda value: value),
 )
+_SUFFIXES_BY_LENGTH = tuple(
+    sorted(_SUFFIX_TABLE, key=lambda row: len(row[0]), reverse=True))
+
+# Exact leaf keys whose unit token is mid-key.  This is the whole list: no
+# general token scan exists, and every other unknown key raises.  `_pct_of_s`
+# is a trailing suffix (above), not an override.
+_KEY_OVERRIDE_TABLE = {
+    "other_process_cpu_max_pct_of_core": lambda value: value / PERCENT,
+    "host_fit_max_other_pct_of_core": lambda value: value / PERCENT,
+}
+
+# The shipped-default CONFIG spellings are hyphenated, so they are raw-only for
+# `num()`.  This explicit map is the only canonical-unit accessor for them.
+_SHIPPED_DEFAULT_TABLE = {
+    "snapshot-slice-us": lambda value: value * _TIME_FACTOR["us"],
+    "snapshot-pump-cap-us": lambda value: value * _TIME_FACTOR["us"],
+    "snapshot-pump-max-us": lambda value: value * _TIME_FACTOR["us"],
+    "snapshot-min-duty-pct": lambda value: value / PERCENT,
+}
 
 # The `units` sibling of a `value` leaf names its unit explicitly.
 _UNIT_FIELD_TABLE = {
@@ -416,7 +442,10 @@ def _convert(doc, path, value):
         if converter is None:
             raise SpecError(f"YAML key {path} has unknown units {units!r}")
         return converter(value)
-    for suffix, converter in _SUFFIX_TABLE:
+    override = _KEY_OVERRIDE_TABLE.get(leaf)
+    if override is not None:
+        return override(value)
+    for suffix, converter in _SUFFIXES_BY_LENGTH:
         if leaf.endswith(suffix):
             return converter(value)
     raise SpecError(f"YAML key {path} has no unit suffix in the suffix table; "
@@ -528,6 +557,13 @@ class Spec:
     def bool(self, path):
         return _bool(self.doc, path)
 
+    def shipped_default(self, name):
+        """Canonical units for a hyphenated `shipped_defaults` CONFIG key."""
+        converter = _SHIPPED_DEFAULT_TABLE.get(name)
+        if converter is None:
+            raise SpecError(f"unknown shipped_default {name!r}")
+        return converter(_number(self.doc, f"shipped_defaults.{name}"))
+
     def threshold(self, ident):
         try:
             path = THRESHOLDS[ident]
@@ -612,20 +648,22 @@ def _row_reps(row_name, row):
     return reps
 
 
-def _row_os(row_name, row, gates):
+def _row_os(row_name, row, plan):
+    # PENDING-FABLE: v7 states no run_plan-level default and R1-R8w omit `os`.
+    # Until Fable rules, a missing row `os` is an error unless the spec states
+    # the default once as run_plan.default_os; there is no os inference.
     if "os" in row:
         os_name = row["os"]
         if not isinstance(os_name, str) or not os_name:
             raise SpecError(f"run_plan.rows.{row_name}.os must be a string")
         return os_name
-    windows_gates = [gate for gate in gates
-                     if gate in WINDOWS_GATES or "windows" in gate]
-    if windows_gates:
-        raise SpecError(f"run_plan.rows.{row_name}.os is missing for Windows "
-                        f"gates {windows_gates}")
-    # The run_plan block names only its non-Linux platform explicitly (W1);
-    # every row with no Windows gate and no os field is a Linux row.
-    return "linux"
+    default = plan.get("default_os")
+    if default is not None:
+        if not isinstance(default, str) or not default:
+            raise SpecError("run_plan.default_os must be a string")
+        return default
+    raise SpecError(f"run_plan.rows.{row_name}.os is missing and "
+                    f"run_plan.default_os is not stated")
 
 
 def _row_loads(row_name, row, gates):
@@ -671,30 +709,55 @@ def _row_pairs(row_name, row):
     return [(config_key, load) for config_key in configs for load in loads]
 
 
-def _row_reference(row_name, row, engines, pair_loads):
-    """The Valkey reference engine and the loads it covers."""
+def _row_reference_loads(row_name, row):
+    """The loads the row itself states, with no implicit union of pairs."""
+    if "loads" in row:
+        return _string_list(row["loads"], f"run_plan.rows.{row_name}.loads")
+    if "load" in row:
+        load = row["load"]
+        if not isinstance(load, str) or not load:
+            raise SpecError(f"run_plan.rows.{row_name}.load must be a string")
+        return [load]
+    if "phases" in row:
+        phases = _string_list(row["phases"],
+                              f"run_plan.rows.{row_name}.phases")
+        if all(phase in NON_LOAD_PHASES for phase in phases):
+            return ["none"]
+    datasets = row.get("datasets")
+    if isinstance(datasets, dict):
+        ordered = []
+        for config_key, loads in datasets.items():
+            for load in _string_list(
+                    loads, f"run_plan.rows.{row_name}.datasets.{config_key}"):
+                if load not in ordered:
+                    ordered.append(load)
+        return ordered
+    gates = _row_gates(row_name, row)
+    if all(gate in {"G10"} or gate in LOADLESS_GATES for gate in gates) \
+            and any(gate in LOADLESS_GATES for gate in gates):
+        return ["none"]
+    raise SpecError(f"run_plan.rows.{row_name}.valkey_loads is missing and "
+                    f"the row states no loads")
+
+
+def _row_reference(row_name, row, engines):
+    """The Valkey reference engine and the loads the row states for it."""
     if "V" not in engines:
         return None, []
     if "valkey_loads" in row:
         return "valkey", _string_list(
             row["valkey_loads"], f"run_plan.rows.{row_name}.valkey_loads")
-    if "loads" in row:
-        raise SpecError(f"run_plan.rows.{row_name}.valkey_loads is missing")
-    if "load" in row:
-        return "valkey", [row["load"]]
-    ordered = []
-    for load in pair_loads:
-        if load not in ordered:
-            ordered.append(load)
-    return "valkey", ordered
+    return "valkey", _row_reference_loads(row_name, row)
 
 
 def expected_matrix(spec):
     """Derive the expected cell matrix from run_plan in the spec, only.
 
-    No field is defaulted: a missing dataset, load or (for a Windows row) os
-    is a SpecError.  W1 has no datasets in v7, so it is emitted as
-    NOT_IMPLEMENTED with that reason rather than inventing a config key.
+    No field is defaulted: a missing dataset or load is a SpecError, and an
+    `os` must come from the row or from the explicit run_plan.default_os the
+    spec states once (v7 states neither, so it raises until Fable rules).  W1
+    has no datasets in v7, so it is emitted as NOT_IMPLEMENTED with that reason
+    rather than inventing a config key.
     """
     plan = spec.resolve("run_plan")
     if "rows" not in plan or not isinstance(plan["rows"], dict) \
@@ -711,7 +774,7 @@ def expected_matrix(spec):
         engines = _row_engines(row_name, row)
         gates = _row_gates(row_name, row)
         reps = _row_reps(row_name, row)
-        os_name = _row_os(row_name, row, gates)
+        os_name = _row_os(row_name, row, plan)
         builds = [BUILDS[engine] for engine in engines if engine in BUILDS]
         pairs = _row_pairs(row_name, row)
         if pairs is None:
@@ -719,7 +782,7 @@ def expected_matrix(spec):
                 raise SpecError(
                     f"run_plan.rows.{row_name}.datasets is missing")
             reference_engine, reference_loads = _row_reference(
-                row_name, row, engines, [])
+                row_name, row, engines)
             for build in builds:
                 for gate in gates:
                     key = (row_name, gate, build, os_name, "", "")
@@ -741,7 +804,7 @@ def expected_matrix(spec):
                     })
             continue
         reference_engine, reference_loads = _row_reference(
-            row_name, row, engines, [load for _config, load in pairs])
+            row_name, row, engines)
         for config_key, load in pairs:
             for build in builds:
                 for gate in gates:

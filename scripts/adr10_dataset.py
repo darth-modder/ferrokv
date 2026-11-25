@@ -66,6 +66,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import adr10_spec  # noqa: E402
 
 VERSION = "adr10-dataset/3"
+_SPEC_SHA256 = None
+_SPEC_DOCS = {}
 YAML_BLOCK = re.compile(r"```yaml[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 # Reference version, shape sizes and huge-layout values are gate-spec
 # definitions: they are read from the YAML block at run time.
@@ -1417,12 +1419,20 @@ def _strict_yaml(text):
     return doc
 
 
-def gate_document(path):
-    """Every gate-spec read goes through the one loader in adr10_spec."""
+def gate_document(path, sha256=None):
+    """Every gate-spec read goes through the pinned loader in adr10_spec."""
+    pin = sha256 if sha256 is not None else _SPEC_SHA256
+    if not pin:
+        sys.exit("--gate-spec-sha256 is required")
+    key = (str(Path(path).resolve()), pin)
+    if key in _SPEC_DOCS:
+        return _SPEC_DOCS[key]
     try:
-        return adr10_spec.load_document(path)
+        loaded = adr10_spec.load(path, pin)
     except adr10_spec.SpecError as exc:
         sys.exit(str(exc))
+    _SPEC_DOCS[key] = loaded.doc
+    return loaded.doc
 
 
 def _mapping(node, keys, path):
@@ -1528,14 +1538,14 @@ def _mixed_layout(mixed, path):
     return {"large_mib": float(match.group(1)), "total_mib": float(total)}
 
 
-def read_gate_config(path):
+def read_gate_config(path, sha256=None):
     """Every dataset definition the generator uses comes from the YAML block.
 
     Gate-spec v4 `common.dataset_shapes`, `common.dataset_layouts.one_huge`
     and `common.dataset_size_*` are authoritative; nothing here is a fallback
-    threshold.
+    threshold.  The document is loaded through the pinned `adr10_spec.load`.
     """
-    doc = gate_document(path)
+    doc = gate_document(path, sha256)
     common = _mapping(doc, ("common",), path)
     tolerance = _number(common, "dataset_size_tolerance_pct", path)
     cap = _number(common, "dataset_off_band_cap_pct", path)
@@ -1582,9 +1592,9 @@ def configure_dataset(config):
     MIXED_LARGE_FRACTION = mixed["large_mib"] / mixed["total_mib"]
 
 
-def read_gate_spec(path):
+def read_gate_spec(path, sha256=None):
     """Backwards-compatible tuple (tolerance, off-band cap, read_pct)."""
-    config = read_gate_config(path)
+    config = read_gate_config(path, sha256)
     return config["tolerance"], config["off_band_cap"], config["read_pct"]
 
 
@@ -1854,6 +1864,8 @@ def main(argv=None):
                              "count (gate runs leave it unset, K from the spec)")
     parser.add_argument("--gate-spec",
                         help="read dataset size tolerance and off-band cap")
+    parser.add_argument("--gate-spec-sha256",
+                        help="required sha256 pin for --gate-spec")
     parser.add_argument("--out", help="also write the manifest JSON here")
     parser.add_argument("--emit-test-vectors",
                         help="write the shared loadgen/dataset vectors and exit")
@@ -1866,11 +1878,17 @@ def main(argv=None):
                         help="engine for --check-encoding-manifest")
     args = parser.parse_args(argv)
 
+    global _SPEC_SHA256
+    if args.gate_spec and not args.gate_spec_sha256:
+        parser.error("--gate-spec-sha256 is required with --gate-spec")
+    _SPEC_SHA256 = args.gate_spec_sha256
+
     if args.emit_test_vectors:
         if not args.gate_spec:
             parser.error("--gate-spec is required with --emit-test-vectors "
                          "(shape sizes live in the YAML block)")
-        configure_dataset(read_gate_config(args.gate_spec))
+        configure_dataset(read_gate_config(args.gate_spec,
+                                           args.gate_spec_sha256))
         emit_test_vectors(args.emit_test_vectors)
         return 0
     if args.check_encoding_manifest:
@@ -1884,7 +1902,7 @@ def main(argv=None):
         parser.error("--gate-spec is required (dataset thresholds are not in code)")
     validate_layout(args, parser)
 
-    config = read_gate_config(args.gate_spec)
+    config = read_gate_config(args.gate_spec, args.gate_spec_sha256)
     # The cap, when the frozen YAML supplies `common.dataset_max_rounds`, is
     # read from the spec (4e-1 note). No code constant caps the search.
     spec_max_rounds = config.get("max_rounds")

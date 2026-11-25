@@ -2574,5 +2574,6 @@ def main(argv=None):
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+if __name__ == "__main__":  # superseded by adr10_rig.py
+    # Kept on disk (no deletes); the entry point is adr10_rig.py.
+    sys.exit("superseded by adr10_rig.py")
