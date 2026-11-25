@@ -47,8 +47,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import adr10_spec  # noqa: E402
+
 _STOP = False
-YAML_BLOCK = re.compile(r"```yaml[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 INFO_NAME = re.compile(
     r"(?<![A-Za-z0-9_])((?:snapshot|eventloop|db)_[A-Za-z0-9_]+)"
 )
@@ -97,169 +99,11 @@ def _stop(_signum, _frame):
     _STOP = True
 
 
-def yaml_text(path):
-    text = open(path, encoding="utf-8", errors="replace").read()
-    blocks = YAML_BLOCK.findall(text)
-    if not blocks:
-        sys.exit(f"no ```yaml block found in {path}")
-    return "\n".join(blocks)
-
-
-def _split_flow(text, sep=","):
-    parts = []
-    buf = []
-    depth = 0
-    quote = None
-    for char in text:
-        if quote is not None:
-            buf.append(char)
-            if char == quote:
-                quote = None
-            continue
-        if char in "'\"":
-            quote = char
-            buf.append(char)
-        elif char in "[{":
-            depth += 1
-            buf.append(char)
-        elif char in "]}":
-            depth -= 1
-            buf.append(char)
-        elif char == sep and depth == 0:
-            parts.append("".join(buf).strip())
-            buf = []
-        else:
-            buf.append(char)
-    tail = "".join(buf).strip()
-    if tail:
-        parts.append(tail)
-    return parts
-
-
-def _partition_colon(text):
-    depth = 0
-    quote = None
-    for index, char in enumerate(text):
-        if quote is not None:
-            if char == quote:
-                quote = None
-            continue
-        if char in "'\"":
-            quote = char
-        elif char in "[{":
-            depth += 1
-        elif char in "]}":
-            depth -= 1
-        elif char == ":" and depth == 0:
-            return text[:index].strip(), text[index + 1:]
-    return None, text
-
-
-def _yaml_scalar(text):
-    text = text.strip()
-    if not text or text in ("null", "~"):
-        return None
-    if text.lower() in ("true", "false"):
-        return text.lower() == "true"
-    if len(text) >= 2 and text[0] in "'\"" and text[-1] == text[0]:
-        return text[1:-1]
-    if text.startswith("[") and text.endswith("]"):
-        return [_yaml_scalar(item) for item in _split_flow(text[1:-1])]
-    if text.startswith("{") and text.endswith("}"):
-        out = {}
-        for item in _split_flow(text[1:-1]):
-            key, value = _partition_colon(item)
-            if key is None:
-                raise ValueError(f"inline mapping item {item!r} has no ':'")
-            out[_yaml_scalar(key)] = _yaml_scalar(value)
-        return out
-    if re.fullmatch(r"[-+]?[0-9]+", text):
-        return int(text)
-    if re.fullmatch(r"[-+]?(?:[0-9]+\.[0-9]*|[0-9]*\.[0-9]+)"
-                    r"(?:[eE][-+]?[0-9]+)?", text):
-        return float(text)
-    return text
-
-
-def _strict_yaml(text):
-    """Minimal strict parser for the fenced block when PyYAML is absent."""
-    lines = []
-    for raw in text.splitlines():
-        content = []
-        quote = None
-        for char in raw:
-            if quote is not None:
-                content.append(char)
-                if char == quote:
-                    quote = None
-            elif char in "'\"":
-                quote = char
-                content.append(char)
-            elif char == "#":
-                break
-            else:
-                content.append(char)
-        stripped = "".join(content).rstrip()
-        if not stripped.strip():
-            continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        lines.append((indent, stripped.lstrip()))
-
-    def parse_block(index, indent):
-        if index >= len(lines):
-            return None, index
-        if lines[index][1].startswith("- "):
-            seq = []
-            while index < len(lines) and lines[index][0] == indent \
-                    and lines[index][1].startswith("- "):
-                item = lines[index][1][2:].strip()
-                index += 1
-                if item:
-                    seq.append(_yaml_scalar(item))
-                elif index < len(lines) and lines[index][0] > indent:
-                    child, index = parse_block(index, lines[index][0])
-                    seq.append(child)
-                else:
-                    seq.append(None)
-            return seq, index
-        mapping = {}
-        while index < len(lines) and lines[index][0] == indent:
-            key, value = _partition_colon(lines[index][1])
-            if key is None:
-                raise ValueError(f"line {lines[index][1]!r} has no ':'")
-            index += 1
-            if value.strip():
-                mapping[_yaml_scalar(key)] = _yaml_scalar(value)
-            elif index < len(lines) and lines[index][0] > indent:
-                child, index = parse_block(index, lines[index][0])
-                mapping[_yaml_scalar(key)] = child
-            else:
-                mapping[_yaml_scalar(key)] = None
-        return mapping, index
-
-    doc, index = parse_block(0, lines[0][0] if lines else 0)
-    if index != len(lines):
-        raise ValueError(f"unsupported YAML near {lines[index][1]!r}")
-    return doc
-
-
 def gate_document(path):
-    text = yaml_text(path)
     try:
-        import yaml
-    except ImportError:
-        try:
-            doc = _strict_yaml(text)
-        except ValueError as exc:
-            sys.exit(f"{path}: cannot parse YAML block: {exc}")
-    else:
-        try:
-            doc = yaml.safe_load(text)
-        except yaml.YAMLError as exc:
-            sys.exit(f"{path}: cannot parse YAML block: {exc}")
-    if not isinstance(doc, dict):
-        sys.exit(f"{path}: the YAML block must be a mapping")
-    return doc
+        return adr10_spec.load_document(path)
+    except adr10_spec.SpecError as exc:
+        sys.exit(str(exc))
 
 
 def _mapping(node, keys, path):
