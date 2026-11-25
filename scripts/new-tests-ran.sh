@@ -502,6 +502,13 @@ tests=(
   g5_forced_expansion_and_max_chain_match_c_under_avoid
   prune_removes_inert_unmarked_entry_at_save_start
   prune_keeps_marked_entry
+  # ADR-0010 (c) step 4e-2i: G4 attached counters and the G9 writer throttle.
+  snapshot_attach_totals_record_bytes_and_buckets
+  snapshot_clones_touched_counts_each_clone_once
+  snapshot_clone_bytes_peak_matches_attached_bytes_within_l2
+  without_feature_the_throttle_name_is_rejected
+  with_feature_the_throttle_name_is_accepted_and_applied
+  g9_writer_throttle_slows_the_writer_thread_not_the_pump
 )
 rc=0
 : > "$out"

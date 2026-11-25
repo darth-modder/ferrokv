@@ -105,10 +105,12 @@
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(1000 + v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(hashtable_add(ht2, mk(v)));
 1	crates/encodings/src/hashtable_view.rs	let _c = ChainMut::raw(ht, table, head, root, 0);
-60	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
+62	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht1);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht2);
 1	crates/encodings/src/hashtable_view.rs	let mut tm2 = TableMut::__mint(ht2);
+1	crates/encodings/src/hashtable_view.rs	let mut tm_a = TableMut::__mint(ht_a);
+1	crates/encodings/src/hashtable_view.rs	let mut tm_b = TableMut::__mint(ht_b);
 1	crates/encodings/src/hashtable_view.rs	let r = super::super::hashtable_defrag_tables(ht, mover);
 8	crates/encodings/src/hashtable_view.rs	let rebuilt = OwnedEntry::__from_raw(old as *mut Entry);
 1	crates/encodings/src/hashtable_view.rs	tm: TableMut::__mint(ht2),
