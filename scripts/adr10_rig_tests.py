@@ -683,10 +683,14 @@ def record_fixture():
                      host_class="pc-wsl", purpose="gate")
     rec["id"]["config"] = {"type": "hash", "layout": "one",
                            "size_mib": 100, "shape": "tiny"}
+    engine_config = dict(sp.resolve("shipped_defaults"))
+    engine_config.update({"save": "", "appendonly": "no", "io-threads": 1,
+                          "dir": ".", "dbfilename": "dump.rdb",
+                          "enable-debug-command": "local"})
     rec["prov"].update(spec_sha256=ctx["spec_sha256"],
                        mechanics_sha256=ctx["mechanics_sha256"],
                        gate_mode=True, hooks_present=False,
-                       engine_config=dict(sp.resolve("shipped_defaults")))
+                       engine_config=engine_config)
     rec["prov"]["engine_bin"]["bincheck"] = {"jemalloc": True, "symbols": []}
     rec["prov"]["dataset"].update(
         manifest_sha256="d" * 64, rdb_cache_sha256="c" * 64,
@@ -751,6 +755,270 @@ def record_fixture():
     rec["exit"] = {"expected": True, "returncode": 0, "stderr_tail": "",
                    "oom_kill_delta": 0}
     return rec
+
+
+def valid_loadgen():
+    loadgen = sample_node(records.LOADGEN)
+    loadgen.update({"rc": 0, "stop_reason": "stop_file",
+                    "transport_errors": 0, "requests": 1})
+    return loadgen
+
+
+def shift_instants(node, base):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(value, (dict, list)):
+                shift_instants(value, base)
+            elif (type(value) is int and str(key).endswith("_ns")
+                  and key != "end_uncertainty_ns"):
+                node[key] = value + base
+    elif isinstance(node, list):
+        for item in node:
+            shift_instants(item, base)
+
+
+def test_t_timeline_instants_are_in_the_clock_domain():
+    for key in ("engine_spawn", "load_verified", "bracket_end",
+                "engine_exit"):
+        rec = record_fixture()
+        rec["t"][key] = 1_700_000_000_000_000_000
+        ok, _missing, invalid = records.validate_rep(
+            rec, record_spec(), mechanics, run_ctx())
+        assert not ok, key
+        assert any(f"t.{key}" in reason for reason in invalid), (key, invalid)
+
+
+def test_end_uncertainty_is_a_duration_not_an_instant():
+    base = 10 ** 15
+    rec = record_fixture()
+    shift_instants(rec, base)
+    for key in rec["t"]:
+        rec["t"][key] += base
+    ctx = run_ctx()
+    ctx["driver_start_ns"] = base
+    ctx["driver_end_ns"] = base + 10 ** 9
+    ok, missing, invalid = records.validate_rep(
+        rec, record_spec(), mechanics, ctx)
+    assert ok, (missing, invalid)
+
+    rec = record_fixture()
+    rec["phases"][0]["save"]["end_uncertainty_ns"] = -5
+    ok, _missing, invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert not ok
+    assert any("end_uncertainty_ns" in reason and "negative" in reason
+               for reason in invalid), invalid
+
+
+def test_enum_and_affinity_wrong_types_are_errors_not_crashes():
+    rec = record_fixture()
+    rec["id"]["engine"] = ["valkey"]
+    classified = records.classify_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert classified["outcome"] == "ERROR"
+    assert any("id.engine" in reason for reason in classified["reasons"])
+
+    rec = record_fixture()
+    rec["host"]["affinity"]["engine"]["observed_per_tid"] = {"7": 5}
+    classified = records.classify_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert classified["outcome"] == "ERROR"
+    assert any("observed_per_tid" in reason
+               for reason in classified["reasons"]), classified
+
+
+def test_nan_and_inf_are_rejected_for_numeric_fields():
+    rec = record_fixture()
+    rec["phases"][0]["segments"]["save"]["max_ms"] = float("nan")
+    ok, _missing, invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert not ok
+    assert any("max_ms" in reason for reason in invalid), invalid
+
+    rec = record_fixture()
+    rec["phases"][0]["bgsave"]["rtt_ms"] = float("inf")
+    ok, _missing, invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert not ok
+    assert any("rtt_ms" in reason for reason in invalid), invalid
+
+
+def test_negative_durations_are_rejected():
+    for setter in (
+            lambda r: r["phases"][0]["bgsave"].__setitem__("rtt_ms", -1.0),
+            lambda r: r["phases"][0]["first_write"]["probe"].__setitem__(
+                "latency_ms", -1.0),
+            lambda r: r["phases"][0]["save"].__setitem__(
+                "end_uncertainty_ns", -5)):
+        rec = record_fixture()
+        setter(rec)
+        ok, _missing, invalid = records.validate_rep(
+            rec, record_spec(), mechanics, run_ctx())
+        assert not ok, invalid
+        assert any("non-negative" in reason or "negative" in reason
+                   for reason in invalid), invalid
+
+
+def test_signed_deviation_pct_is_allowed():
+    rec = record_fixture()
+    rec["prov"]["dataset"]["deviation_pct"] = -0.5
+    ok, missing, invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert ok, (missing, invalid)
+
+
+def test_conditional_required_section_1_2_c_fields():
+    rec = record_fixture()
+    rec["id"]["load"] = "S"
+    rec["phases"][0].pop("loadgen", None)
+    ok, missing, _invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert not ok
+    assert any(name.endswith("phases[A].loadgen") for name in missing), missing
+
+    rec = record_fixture()
+    rec["id"]["load"] = "S"
+    rec["phases"][0]["loadgen"] = valid_loadgen()
+    rec["phases"][0].pop("segments")
+    ok, missing, _invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert not ok
+    assert any("phases[A].segments" in name for name in missing), missing
+
+    rec = record_fixture()
+    rec["phases"][0].pop("first_write")
+    ok, missing, _invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert not ok
+    assert any("phases[A].first_write" in name for name in missing), missing
+
+    rec = record_fixture()
+    rec["phases"][0]["name"] = "B"
+    ok, missing, _invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert not ok
+    assert any("phases[B].late_requests" in name for name in missing), missing
+
+    valkey = record_fixture()
+    valkey["id"]["engine"] = "valkey"
+    valkey["prov"]["engine_config"] = {"io-threads": 1, "save": ""}
+    valkey["phases"][0]["fork_usec"] = 1000
+    ok, missing, _invalid = records.validate_rep(
+        valkey, record_spec(), mechanics, run_ctx())
+    assert not ok
+    assert any("valkey_sampling_miss_bound_bytes" in name
+               for name in missing), missing
+
+
+def test_class_field_is_required_and_validated():
+    rec = record_fixture()
+    rec.pop("class")
+    classified = records.classify_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert classified["outcome"] == "ERROR"
+    assert any("class" in name for name in classified["missing_fields"])
+
+    rec = record_fixture()
+    rec["class"]["outcome"] = "WRITER_BOUND"
+    classified = records.classify_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert classified["outcome"] == "ERROR"
+    assert any("class.outcome" in reason
+               for reason in classified["reasons"]), classified
+
+    rec = record_fixture()
+    rec["class"] = "VALID"
+    classified = records.classify_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert classified["outcome"] == "ERROR"
+
+
+def test_optional_present_null_is_not_missing():
+    cases = [
+        lambda r: r["phases"][0].__setitem__("fork_usec", None),
+        lambda r: r["id"].__setitem__("retest_id", None),
+        lambda r: r["phases"][0].__setitem__("late_requests", None),
+        lambda r: r["phases"][0].__setitem__("digest_pre", None),
+    ]
+    for setter in cases:
+        rec = record_fixture()
+        setter(rec)
+        ok, missing, invalid = records.validate_rep(
+            rec, record_spec(), mechanics, run_ctx())
+        assert ok, (missing, invalid)
+
+
+def test_l_load_calibration_absent_is_an_error():
+    rec = record_fixture()
+    rec["id"]["load"] = "L10"
+    rec["phases"][0]["name"] = "L10"
+    rec["phases"][0]["loadgen"] = valid_loadgen()
+    rec["phases"][0]["cmdstats_pre"] = {"HSCAN": {"calls": 1, "usec": 1}}
+    rec["phases"][0]["cmdstats_at_clone_done"] = {
+        "HSCAN": {"calls": 1, "usec": 1}}
+    ok, missing, _invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert not ok
+    assert any("phases[L10].t_ms" in name for name in missing), missing
+    assert any("phases[L10].busy_share" in name for name in missing), missing
+
+    rec["phases"][0]["t_ms"] = 10
+    rec["phases"][0]["busy_share"] = 0.9
+    ok, missing, invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert ok, (missing, invalid)
+
+
+def test_engine_died_before_engine_stop():
+    rec = record_fixture()
+    rec["t"]["engine_exit"] = 0
+    rec["t"]["engine_stop"] = 1
+    classified = records.classify_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert classified["outcome"] == "ENGINE_DIED", classified
+
+
+def test_gate_mode_overrides_must_be_empty():
+    rec = record_fixture()
+    rec["prov"]["overrides"] = {"reps": 99}
+    ok, _missing, invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert not ok
+    assert any("overrides" in reason for reason in invalid), invalid
+
+
+def test_ferrokv_config_requires_provenance_keys():
+    for key in ("save", "appendonly", "io-threads", "dir", "dbfilename",
+                "enable-debug-command"):
+        rec = record_fixture()
+        del rec["prov"]["engine_config"][key]
+        ok, missing, _invalid = records.validate_rep(
+            rec, record_spec(), mechanics, run_ctx())
+        assert not ok, key
+        assert any(f"prov.engine_config.{key}" in name
+                   for name in missing), (key, missing)
+
+
+def test_section_1_3_report_only_counters_and_drain():
+    sp = record_spec()
+    rec = record_fixture()
+    del rec["phases"][0]["info_post"]["fields"]["snapshot_last_start_us"]
+    assert records.validate_gate(rec, "G1", sp)[0]
+
+    rec = record_fixture()
+    for key in ("snapshot_l1_capture_max_bytes", "snapshot_l1_stalls",
+                "snapshot_l1_stall_max_us"):
+        del rec["phases"][0]["info_post"]["fields"][key]
+    assert records.validate_gate(rec, "G2", sp)[0]
+
+    rec = record_fixture()
+    rec["phases"][0]["loadgen"] = valid_loadgen()
+    rec["phases"][0]["loadgen"]["stop_ns"] = 0
+    rec["phases"][0].pop("segments")
+    _ok, _missing, invalid = records.validate_rep(
+        rec, record_spec(), mechanics, run_ctx())
+    assert any("drain_end > loadgen.stop_ns" in reason
+               for reason in invalid), invalid
 
 
 def test_rep_fixture_passes_layer1():

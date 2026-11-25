@@ -13,6 +13,7 @@ interruptions are a run-level cap (not a void), the invalid cap is per engine,
 WRITER_BOUND is an attempt label (never a verdict), and the per-boot instant
 bounds are `[driver_start_ns, driver_end_ns]`.
 """
+import math
 
 REP_SCHEMA = "adr10.rep/v1"
 VREF_SCHEMA = "adr10.vref/v1"
@@ -201,6 +202,7 @@ CLASS_SCHEMA = {
     "criterion": NULLABLE(STR), "reasons": LIST(STR),
     "missing_fields": LIST(STR),
 }
+REP_SCHEMA_DOC["class"] = CLASS_SCHEMA
 
 VREF_SCHEMA_DOC = {
     "schema": STR, "rep_ids": LIST(STR),
@@ -224,7 +226,7 @@ def _join(path, key):
 
 def _check(value, schema, path, missing, invalid):
     if isinstance(schema, ENUM):
-        if value not in schema.values:
+        if not isinstance(value, str) or value not in schema.values:
             invalid.append(f"{path}: {value!r} is not one of "
                            f"{sorted(schema.values)}")
         return
@@ -251,9 +253,10 @@ def _check(value, schema, path, missing, invalid):
             if key not in value:
                 if not optional:
                     missing.append(child)
-            elif value[key] is None and not (
-                    isinstance(sub, tuple) and sub[0] == "nullable"):
-                missing.append(child)
+            elif value[key] is None:
+                if not optional and not (isinstance(sub, tuple)
+                                         and sub[0] == "nullable"):
+                    missing.append(child)
             else:
                 _check(value[key], sub, child, missing, invalid)
         return
@@ -266,6 +269,10 @@ def _check(value, schema, path, missing, invalid):
     elif schema == NUM:
         if type(value) not in (int, float):
             invalid.append(f"{path}: expected a number")
+        elif isinstance(value, float) and not math.isfinite(value):
+            invalid.append(f"{path}: expected a finite number")
+        elif value < 0 and path.rsplit(".", 1)[-1] != "deviation_pct":
+            invalid.append(f"{path}: expected a non-negative number")
     elif schema == BOOL:
         if type(value) is not bool:
             invalid.append(f"{path}: expected a bool")
@@ -283,7 +290,7 @@ def _walk_ns(value, path):
             yield from _walk_ns(child, f"{path}[{index}]")
     else:
         leaf = path.rsplit(".", 1)[-1]
-        if leaf.endswith("_ns"):
+        if leaf.endswith("_ns") and leaf != "end_uncertainty_ns":
             yield path, value
 
 
@@ -319,6 +326,13 @@ def _ctx(run_ctx, key):
     return run_ctx[key]
 
 
+def _present(mapping, key, path, missing):
+    if key not in mapping or mapping[key] is None:
+        missing.append(_join(path, key))
+        return False
+    return True
+
+
 def validate_rep(rec, spec, mechanics, run_ctx):
     """Validity layer 1 (§1.4).  Returns (ok, missing, invalid)."""
     missing, invalid = [], []
@@ -330,7 +344,8 @@ def validate_rep(rec, spec, mechanics, run_ctx):
     prov = rec["prov"]
     if ident["schema"] != REP_SCHEMA:
         invalid.append("id.schema: not adr10.rep/v1")
-    if ident["purpose"] == "retest" and "retest_id" not in ident:
+    if ident["purpose"] == "retest" and (
+            "retest_id" not in ident or ident["retest_id"] is None):
         missing.append("id.retest_id")
     if not rec["phases"]:
         missing.append("phases")
@@ -349,8 +364,44 @@ def validate_rep(rec, spec, mechanics, run_ctx):
             invalid.append(f"{path}: instant {value} outside "
                            f"[{start}, {end}] CLOCK_MONOTONIC")
 
+    for key, value in rec["t"].items():
+        path = f"t.{key}"
+        if type(value) is not int:
+            invalid.append(f"{path}: instant must be an integer ns")
+        elif value < start or value > end:
+            invalid.append(f"{path}: instant {value} outside "
+                           f"[{start}, {end}] CLOCK_MONOTONIC")
+
     for name, window in rec["memory"]["phases"].items():
         _check(window, MEMWIN, f"memory.phases.{name}", missing, invalid)
+
+    load = ident["load"]
+    row = ident["row"]
+    l_loads = ("L10", "L25", "L50", "L100")
+    for entry in rec["phases"]:
+        name = entry["name"]
+        path = f"phases[{name}]"
+        if load != "none":
+            _present(entry, "loadgen", path, missing)
+            _present(entry, "segments", path, missing)
+        if row in ("R1", "R2") and name == "A":
+            _present(entry, "first_write", path, missing)
+        if name == "B":
+            for key in ("late_requests", "send_lag", "due_lag"):
+                _present(entry, key, path, missing)
+        if load in l_loads:
+            for key in ("cmdstats_pre", "cmdstats_at_clone_done"):
+                _present(entry, key, path, missing)
+            if name == load:
+                for key in ("t_ms", "busy_share"):
+                    _present(entry, key, path, missing)
+    if load in l_loads and _phase(rec, load) is None:
+        missing.append(f"phases[{load}]")
+
+    if ident["engine"] == "valkey":
+        for name, window in rec["memory"]["phases"].items():
+            _present(window, "valkey_sampling_miss_bound_bytes",
+                     f"memory.phases.{name}", missing)
 
     if prov["spec_sha256"] != _ctx(run_ctx, "spec_sha256"):
         invalid.append("prov.spec_sha256: does not match the run spec")
@@ -358,14 +409,15 @@ def validate_rep(rec, spec, mechanics, run_ctx):
         invalid.append("prov.mechanics_sha256: does not match mechanics")
     if prov["gate_mode"] != _ctx(run_ctx, "gate_mode"):
         invalid.append("prov.gate_mode: does not match the run mode")
+    if prov["gate_mode"] and prov["overrides"] != {}:
+        invalid.append("prov.overrides: must be empty in gate mode")
 
     if prov["gate_mode"]:
         host = rec["host"]
         for key in ("r9_record_id", "idle_other_pct_of_core",
                     "idle_irq_pct_of_core", "idle_softirq_pct_of_core",
                     "idle_kthread_pct_of_core", "idle_steal_pct_of_core"):
-            if key not in host:
-                missing.append(f"host.{key}")
+            _present(host, key, "host", missing)
 
     engine = ident["engine"]
     if engine == "valkey":
@@ -438,6 +490,9 @@ def _ferrokv_config(rec, spec, run_ctx, missing, invalid):
         elif not _same_config(config[key], value):
             invalid.append(f"prov.engine_config.{key}: differs from the "
                            f"expected default")
+    for key in ("save", "appendonly", "io-threads", "dir", "dbfilename",
+                "enable-debug-command"):
+        _present(config, key, "prov.engine_config", missing)
 
 
 def _affinity(affinity, missing, invalid):
@@ -445,9 +500,26 @@ def _affinity(affinity, missing, invalid):
     for role, entry in affinity.items():
         requested = entry["requested"]
         observed = entry["observed_per_tid"]
+        if not isinstance(requested, list) or not all(
+                type(tid) is int for tid in requested):
+            invalid.append(f"host.affinity.{role}.requested: expected ints")
+            continue
+        if not isinstance(observed, dict):
+            invalid.append(
+                f"host.affinity.{role}.observed_per_tid: expected an object")
+            continue
         seen = []
-        for tids in observed.values():
+        ok = True
+        for tid, tids in observed.items():
+            if not isinstance(tids, list) or not all(
+                    type(item) is int for item in tids):
+                invalid.append(f"host.affinity.{role}.observed_per_tid."
+                               f"{tid}: expected a list of ints")
+                ok = False
+                continue
             seen.extend(tids)
+        if not ok:
+            continue
         if sorted(set(seen)) != sorted(set(requested)):
             invalid.append(f"host.affinity.{role}: observed differs from "
                            f"requested")
@@ -479,6 +551,8 @@ def _phase_checks(entry, engine, manifest_sha, missing, invalid):
         invalid.append(f"phases[{name}].dump.sha256: does not match manifest")
     if save["first0_ns"] < bgsave["reply_ns"]:
         invalid.append(f"phases[{name}].save.first0_ns < bgsave.reply_ns")
+    if save["end_uncertainty_ns"] < 0:
+        invalid.append(f"phases[{name}].save.end_uncertainty_ns: negative")
     if entry["drain_end_ns"] < save["first0_ns"]:
         invalid.append(f"phases[{name}].drain_end_ns < save.first0_ns")
     segments = entry["segments"] if "segments" in entry else None
@@ -488,7 +562,7 @@ def _phase_checks(entry, engine, manifest_sha, missing, invalid):
             invalid.append(f"phases[{name}].segments.nosave: window != send")
         if save_seg["start_ns"] != bgsave["send_ns"]:
             invalid.append(f"phases[{name}].segments.save: start != send")
-    if "loadgen" in entry:
+    if "loadgen" in entry and entry["loadgen"] is not None:
         loadgen = entry["loadgen"]
         if loadgen["rc"] != 0:
             invalid.append(f"phases[{name}].loadgen.rc: nonzero")
@@ -500,11 +574,13 @@ def _phase_checks(entry, engine, manifest_sha, missing, invalid):
                            f"nonzero")
         if loadgen["requests"] <= 0:
             invalid.append(f"phases[{name}].loadgen.requests: not positive")
-        if segments is not None and entry["drain_end_ns"] > loadgen["stop_ns"]:
+        if entry["drain_end_ns"] > loadgen["stop_ns"]:
             invalid.append(f"phases[{name}]: drain_end > loadgen.stop_ns")
-    if _ferrokv(engine) and "clone_done_seen_ns" not in entry:
+    if _ferrokv(engine) and ("clone_done_seen_ns" not in entry
+                             or entry["clone_done_seen_ns"] is None):
         missing.append(f"phases[{name}].clone_done_seen_ns")
-    if engine == "valkey" and "fork_usec" not in entry:
+    if engine == "valkey" and ("fork_usec" not in entry
+                               or entry["fork_usec"] is None):
         missing.append(f"phases[{name}].fork_usec")
 
 
@@ -548,8 +624,6 @@ def validate_gate(rec, gate, spec):
                 invalid.append("phases[A].fork_usec: Valkey always forks")
         else:
             _require(entry["bgsave"], "rtt_ms", "phases[A].bgsave", missing)
-            _require_info(entry, ("snapshot_last_start_us",),
-                          "phases[A]", missing)
     elif gate == "G1b":
         entry = _phase(rec, "A")
         if not _ferrokv(engine):
@@ -573,11 +647,6 @@ def validate_gate(rec, gate, spec):
                           "phases[A].first_write", missing):
                 if entry["first_write"]["first_write_ms"] is None:
                     missing.append("phases[A].first_write.first_write_ms")
-            if _ferrokv(engine):
-                _require_info(entry, ("snapshot_l1_capture_max_bytes",
-                                      "snapshot_l1_stalls",
-                                      "snapshot_l1_stall_max_us"),
-                              "phases[A]", missing)
     elif gate == "G3":
         a, b = _phase(rec, "A"), _phase(rec, "B")
         if a is None:
@@ -747,6 +816,12 @@ def classify_rep(rec, spec, mechanics, run_ctx):
     if "exit" in rec and "expected" in rec["exit"] \
             and rec["exit"]["expected"] is False:
         return _class("ENGINE_DIED", None, ["engine_died"], [])
+    if "t" in rec and isinstance(rec["t"], dict) \
+            and "engine_stop" in rec["t"] and "engine_exit" in rec["t"]:
+        stop = rec["t"]["engine_stop"]
+        exit_ns = rec["t"]["engine_exit"]
+        if type(stop) is int and type(exit_ns) is int and exit_ns < stop:
+            return _class("ENGINE_DIED", None, ["engine_died"], [])
     ok, missing, invalid = validate_rep(rec, spec, mechanics, run_ctx)
     if not ok:
         return _class("ERROR", None, invalid or ["layer1"], missing)
