@@ -228,7 +228,9 @@ mod tests {
     }
 
     /// Hook 3: one copy step per pump call sleeps, so both the copy-step max
-    /// and the enclosing pump-call max rise (the G10 proof).
+    /// and the enclosing pump-call max rise (the G10 proof). The hook-off
+    /// control shows the same pump on the same data is far below the delay,
+    /// and two hook-on pumps each pay exactly one delay (not one per step).
     #[test]
     fn copy_step_sleep_raises_copy_and_pump_maxima() {
         let _serial = serial();
@@ -238,20 +240,61 @@ mod tests {
         for i in 0..2u32 {
             large_hash(server.store.db(0).expect("db0"), format!("h{i}").as_bytes());
         }
-        let n = 5_000u64;
+        // 1 s makes "one sleep per pump" unambiguous: a 600 KiB hash needs at
+        // least three 256 KiB copy steps, so a per-step delay would cost >= 3 s
+        // per pump, well above the 2 s upper bound asserted below.
+        let n = 1_000_000u64;
+
+        // Hook-off control: the same first pump on the same data. Both the
+        // elapsed time and the recorded maxima stay far below the threshold.
+        server.start_bgsave().expect("control BGSAVE start");
+        let baseline = server
+            .store
+            .snapshot_pump(Instant::now() + Duration::from_secs(30));
+        assert!(
+            baseline < Duration::from_micros(n / 2),
+            "the hook-off pump is far below {n} us, got {baseline:?}"
+        );
+        let base_copy_us = info_field(&mut server, "snapshot_copy_step_max_us")
+            .parse::<u64>()
+            .expect("control copy step max");
+        let base_pump_us = info_field(&mut server, "snapshot_pump_call_max_us")
+            .parse::<u64>()
+            .expect("control pump call max");
+        assert!(
+            base_copy_us < n / 2 && base_pump_us < n / 2,
+            "the control maxima are far below {n} us: copy {base_copy_us}, pump {base_pump_us}"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok);
+
+        // Hook on: two pumps on the same data. Each pump call installs a fresh
+        // `sleep_once`, so each pays exactly one delay; a per-step delay would
+        // pay one per 256 KiB copy step and blow both upper bounds.
         config_set(
             &mut server,
             b"snapshot-test-copy-step-sleep-us",
             n.to_string().as_bytes(),
         );
         server.start_bgsave().expect("BGSAVE start");
-        // One pump with the first head copy step paying the delay.
-        let elapsed = server
+        let first = server
             .store
-            .snapshot_pump(Instant::now() + Duration::from_millis(20));
+            .snapshot_pump(Instant::now() + Duration::from_secs(30));
+        let second = server
+            .store
+            .snapshot_pump(Instant::now() + Duration::from_secs(30));
         assert!(
-            elapsed >= Duration::from_micros(n),
-            "the pump call includes the copy-step sleep: {elapsed:?}"
+            first >= Duration::from_micros(n) && first < Duration::from_micros(2 * n),
+            "one pump pays one {n} us delay, not one per step: {first:?}"
+        );
+        assert!(
+            second >= Duration::from_micros(n) && second < Duration::from_micros(2 * n),
+            "the second pump pays one {n} us delay again: {second:?}"
+        );
+        assert!(
+            first + second < Duration::from_micros(3 * n),
+            "two pumps pay two delays total, not per step: {:?}",
+            first + second
         );
         let copy_us = info_field(&mut server, "snapshot_copy_step_max_us")
             .parse::<u64>()
@@ -267,8 +310,6 @@ mod tests {
             pump_us >= n,
             "snapshot_pump_call_max_us {pump_us} must include the {n} us step delay"
         );
-        // The hook is one step per pump: a second pump pays it again, so the
-        // max stays bounded by one delayed step, not a multiple.
         config_set(&mut server, b"snapshot-test-copy-step-sleep-us", b"0");
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok);
