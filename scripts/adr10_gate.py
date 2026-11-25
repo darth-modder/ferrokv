@@ -1984,6 +1984,13 @@ def cfg_reps(spec, cell):
 
 
 def run_r5(spec, args):
+    store = CellStore(args.out, "R5", "G15")
+    store.recover_interrupted()
+    if store.complete() and not args.force:
+        print("skip R5/G15: complete")
+        return None
+    attempt = store.next_attempt()
+    store.lock()
     loads = args.g15_loads or ["S", "M", "L10", "L25", "L50", "L100"]
     configs = []
     for build in ("default", "thread"):
@@ -1996,7 +2003,7 @@ def run_r5(spec, args):
     document = {
         "schema": "ferrokv.adr0010.step4.gate-cell/v1",
         "spec_sha256": spec.sha256, "row": "R5", "cell": "G15",
-        "attempt": 1, "reps_planned": args.reps, "records": [],
+        "attempt": attempt, "reps_planned": args.reps, "records": [],
         "void_records": [],
         "invalid_records": [], "inconclusive_records": [],
     }
@@ -2052,21 +2059,25 @@ def run_r5(spec, args):
         group.close()
         if group in _GROUPS:
             _GROUPS.remove(group)
-    out = Path(args.out) / "R5" / "G15" / "cell.01.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    document["complete"] = True
-    out.write_text(json.dumps(document, indent=2) + "\n")
+    store.write(attempt, document)
     return document
 
 
 def run_r7(spec, args):
+    store = CellStore(args.out, "R7", "L8")
+    store.recover_interrupted()
+    if store.complete() and not args.force:
+        print("skip R7/L8: complete")
+        return None
+    attempt = store.next_attempt()
+    store.lock()
     configs = [Config("hash", "thread", args.r7_size_mb, "one", "tiny")]
     if args.max_configs is not None:
         configs = configs[:args.max_configs]
     document = {
         "schema": "ferrokv.adr0010.step4.gate-cell/v1",
         "spec_sha256": spec.sha256, "row": "R7", "cell": "L8",
-        "attempt": 1, "reps_planned": args.reps, "records": [],
+        "attempt": attempt, "reps_planned": args.reps, "records": [],
         "void_records": [],
         "invalid_records": [], "inconclusive_records": [],
     }
@@ -2157,10 +2168,7 @@ def run_r7(spec, args):
         group.close()
         if group in _GROUPS:
             _GROUPS.remove(group)
-    out = Path(args.out) / "R7" / "L8" / "cell.01.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    document["complete"] = True
-    out.write_text(json.dumps(document, indent=2) + "\n")
+    store.write(attempt, document)
     return document
 
 
