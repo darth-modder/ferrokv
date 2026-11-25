@@ -18,7 +18,7 @@ engine_ready_timeout_s = 600
 loadgen_max_duration_s = 3600
 
 
-def save_poll_ms(spec):
+def save_poll_s(spec):
     return spec.num("common.save_poll_ms")
 
 
@@ -34,11 +34,20 @@ def sha256():
     return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
+def _constant(value):
+    def read(_spec):
+        return value
+    return read
+
+
+# Every entry is a callable taking the spec, so the dict has one uniform value
+# type.  Names carry the unit the returned value is in; `save_poll_s` is
+# seconds even though the YAML key is `common.save_poll_ms`.
 MECHANICS = {
-    "heartbeat_s": heartbeat_s,
-    "engine_ready_timeout_s": engine_ready_timeout_s,
-    "loadgen_max_duration_s": loadgen_max_duration_s,
-    "save_poll_ms": "common.save_poll_ms",
-    "r1_warmup_s": "common.loadgen_warmup_s",
-    "drain_timeout_s_per_gib": "cells.L3.drain_s_per_gb",
+    "heartbeat_s": _constant(heartbeat_s),
+    "engine_ready_timeout_s": _constant(engine_ready_timeout_s),
+    "loadgen_max_duration_s": _constant(loadgen_max_duration_s),
+    "save_poll_s": save_poll_s,
+    "r1_warmup_s": r1_warmup_s,
+    "drain_timeout_s_per_gib": drain_timeout_s_per_gib,
 }

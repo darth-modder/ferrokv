@@ -693,9 +693,9 @@ def classify_bracket(bracket, spec):
     if outcome == "inconclusive":
         measured = bracket["other_pct_of_core"]
         bound = bracket["unseen_bound_pct_of_core"]
-        limit = spec.num(
+        limit = spec.raw(
             "common.void.criteria.host_load_sample."
-            "other_process_cpu_max_pct_of_core") * 100.0
+            "other_process_cpu_max_pct_of_core")
         if measured > limit:
             return "VOID", "host_load_sample", False
         if measured + bound <= limit:
@@ -770,22 +770,22 @@ def classify_rep(rec, spec, mechanics, run_ctx):
         return as_void("memavailable")
     if kind == "VOID":
         return as_void(reason)
-    gap_limit = spec.num("common.void.criteria.control_gap.gap_ms") * 1000.0
+    gap_limit = spec.raw("common.void.criteria.control_gap.gap_ms")
     if void["control"]["max_gap_ms"] > gap_limit:
         return as_void("control_gap")
 
     if kind == "INVALID":
         return _class("INVALID", None, [reason], [])
 
-    skew_limit = spec.num("common.memory_sampler.skew_fail_pct") * 100.0
+    skew_limit = spec.raw("common.memory_sampler.skew_fail_pct")
     for window in rec["memory"]["phases"].values():
         if window["skewed_or_missed_pct"] > skew_limit:
             return _class("INVALID", None, ["sampler_skew"], [])
     if rec["id"]["engine"] == "valkey":
-        bound_limit = max(spec.num("common.memory_sampler.skew_error_bound_mib"),
-                          spec.num("common.memory_sampler."
-                                   "skew_error_bound_pct_of_s")
-                          * rec["prov"]["dataset"]["S_bytes"])
+        pct_of_s = spec.raw("common.memory_sampler.skew_error_bound_pct_of_s")
+        bound_limit = max(
+            spec.num("common.memory_sampler.skew_error_bound_mib"),
+            rec["prov"]["dataset"]["S_bytes"] * pct_of_s / spec.PERCENT)
         for window in rec["memory"]["phases"].values():
             if window["skew_error_bound_bytes"] > bound_limit:
                 return _class("INVALID", None, ["skew_bound"], [])

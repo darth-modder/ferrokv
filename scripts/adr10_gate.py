@@ -64,7 +64,8 @@ class Spec:
         self.path = Path(path)
         self.text = self.path.read_text(encoding="utf-8", errors="replace")
         self.sha256 = hashlib.sha256(self.text.encode()).hexdigest()
-        self.doc = sampler.gate_document(self.path)
+        # Superseded entry point: still parse through the one strict loader.
+        self.doc = sampler.adr10_spec.load_document(self.path)
 
     def get(self, *path, default=_MISSING):
         node = self.doc

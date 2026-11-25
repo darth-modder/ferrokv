@@ -99,11 +99,24 @@ def _stop(_signum, _frame):
     _STOP = True
 
 
-def gate_document(path):
+_SPEC_SHA256 = None
+_SPEC_DOCS = {}
+
+
+def gate_document(path, sha256=None):
+    """The pinned gate document.  `--spec-sha256` must have been set first."""
+    pin = sha256 if sha256 is not None else _SPEC_SHA256
+    if not pin:
+        sys.exit("--spec-sha256 is required")
+    key = (str(Path(path).resolve()), pin)
+    if key in _SPEC_DOCS:
+        return _SPEC_DOCS[key]
     try:
-        return adr10_spec.load_document(path)
+        loaded = adr10_spec.load(path, pin)
     except adr10_spec.SpecError as exc:
         sys.exit(str(exc))
+    _SPEC_DOCS[key] = loaded.doc
+    return loaded.doc
 
 
 def _mapping(node, keys, path):
@@ -1454,6 +1467,8 @@ def main(argv=None):
     parser.add_argument("--l-cell", action="store_true",
                         help="require cmdstat_keys (L cells only)")
     parser.add_argument("--spec", default=os.environ.get("ADR10_GATE_SPEC"))
+    parser.add_argument("--spec-sha256",
+                        help="required sha256 pin for --spec")
     parser.add_argument("--out", help="CSV output (sample mode)")
     parser.add_argument("--interval-ms", type=float,
                         help="override common.memory_sampler.interval_ms")
@@ -1492,6 +1507,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.spec:
         parser.error("--spec is required (or set ADR10_GATE_SPEC)")
+    if not args.spec_sha256:
+        parser.error("--spec-sha256 is required")
+    global _SPEC_SHA256
+    _SPEC_SHA256 = args.spec_sha256
+    try:
+        adr10_spec.load(args.spec, args.spec_sha256)
+    except adr10_spec.SpecError as exc:
+        parser.error(str(exc))
 
     if args.idle_calibration:
         return run_idle_calibration(args)

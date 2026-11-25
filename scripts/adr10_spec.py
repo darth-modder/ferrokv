@@ -7,16 +7,21 @@ sha256; there is no default pin.  It checks `required_keys`, runs the
 consistency asserts and (dev mode only) the prose-number cross-check.
 
 Every accessor raises `SpecError` on a missing key or a wrong type; there is no
-fallback and no default.  `num()` converts a value to the canonical unit named
-by its key suffix:
+fallback and no default.
 
-    _us, _ms, _s      -> seconds
-    _pct              -> fraction (percent / 100)
-    _kib, _mib, _mb   -> bytes (`_mb` follows common.dataset_size_units)
-    _gb, _bytes       -> bytes
+Architect ruling (r1 fix round 1), which supersedes the design's raw-unit
+arithmetic: `num()` returns canonical SI units.
 
-`raw()` returns the value as written, for the few YAML-owned mechanics that are
-rates rather than thresholds (`drain_s_per_gb`, `pump_probe_bytes_s`).
+    time                 -> seconds
+    sizes                -> bytes (_kib, _mib, _mb = MiB, _gb = GiB)
+    percentages          -> fractions (_pct and _pct_minus both / 100)
+    rates                -> bytes/s, seconds/byte, ops/s as named
+
+Unit detection uses ONLY the explicit suffix table below, matched against the
+whole trailing suffix of the leaf key, longest match first.  A key outside the
+table is a `SpecError` naming the key; the caller must use `raw()` explicitly,
+which returns the YAML scalar unconverted.  A `value` leaf (e.g.
+`variables.X.value`) takes its unit from the sibling `units` field.
 """
 import hashlib
 import re
@@ -98,11 +103,65 @@ THRESHOLDS = {
     "P.over_thr_ms": "cells.G2.over_threshold_report_ms",
 }
 
+# Counts whose key does not end in a suffix from the table.  They are read
+# with raw(), as the architect ruling requires, not guessed as a unit.
+DIMENSIONLESS_THRESHOLDS = {
+    "P.calib_max",
+    "P.third_invalid",
+    "P.third_inconclusive",
+    "P.valkey_extra_ticks",
+    "P.l2_bits",
+}
+
 _TIME_FACTOR = {"us": 1e-6, "ms": 1e-3, "s": 1.0}
 _KIB = 1024
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
-_MB_FACTORS = {"MiB": _MIB, "MB": 1000000}
+PERCENT = 100
+
+# (trailing suffix, converter), longest suffix first.  `_mb` is MiB: the
+# architect ruling adopts the design §2.1 binary units unconditionally.
+_SUFFIX_TABLE = (
+    ("_pct_minus", lambda value: value / PERCENT),
+    ("_pct_of_s", lambda value: value / PERCENT),
+    ("_bytes_s", lambda value: value),
+    ("_s_per_gb", lambda value: value / _GIB),
+    ("_ms_per_mb", lambda value: value * _TIME_FACTOR["ms"] / _MIB),
+    ("_ops_s", lambda value: value),
+    ("_pct", lambda value: value / PERCENT),
+    ("_kib", lambda value: value * _KIB),
+    ("_mib", lambda value: value * _MIB),
+    ("_mb", lambda value: value * _MIB),
+    ("_gb", lambda value: value * _GIB),
+    ("_bytes", lambda value: value),
+    ("_us", lambda value: value * _TIME_FACTOR["us"]),
+    ("_ms", lambda value: value * _TIME_FACTOR["ms"]),
+    ("_s", lambda value: value),
+    ("_factor", lambda value: value),
+    ("_ratio", lambda value: value),
+    ("_min", lambda value: value),
+    ("_max", lambda value: value),
+    ("_lo", lambda value: value),
+    ("_hi", lambda value: value),
+    ("_share", lambda value: value),
+)
+
+# The `units` sibling of a `value` leaf names its unit explicitly.
+_UNIT_FIELD_TABLE = {
+    "us": lambda value: value * _TIME_FACTOR["us"],
+    "ms": lambda value: value * _TIME_FACTOR["ms"],
+    "s": lambda value: value,
+    "pct": lambda value: value / PERCENT,
+    "kib": lambda value: value * _KIB,
+    "mib": lambda value: value * _MIB,
+    "mb": lambda value: value * _MIB,
+    "gb": lambda value: value * _GIB,
+    "bytes": lambda value: value,
+    "bytes/s": lambda value: value,
+    "ops/s": lambda value: value,
+    "s/gb": lambda value: value / _GIB,
+    "ms/mb": lambda value: value * _TIME_FACTOR["ms"] / _MIB,
+}
 
 
 class SpecError(Exception):
@@ -111,9 +170,12 @@ class SpecError(Exception):
 
 def sha256_file(path):
     digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
+    try:
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise SpecError(f"{path}: cannot read for sha256: {exc}") from exc
     return digest.hexdigest()
 
 
@@ -337,38 +399,28 @@ def _bool(doc, path):
     return value
 
 
-def _unit_of(path):
-    tokens = path.rsplit(".", 1)[-1].split("_")
-    if "pct" in tokens:
-        return "pct"
-    for token in reversed(tokens):
-        if token in _TIME_FACTOR or token in ("kib", "mib", "mb", "gb",
-                                              "bytes"):
-            return token
-    return None
-
-
 def _convert(doc, path, value):
-    unit = _unit_of(path)
-    if unit in _TIME_FACTOR:
-        return value * _TIME_FACTOR[unit]
-    if unit == "pct":
-        return value / 100.0
-    if unit == "kib":
-        return value * _KIB
-    if unit == "mib":
-        return value * _MIB
-    if unit == "mb":
-        units = _string(doc, "common.dataset_size_units")
-        if units not in _MB_FACTORS:
-            raise SpecError(f"common.dataset_size_units {units!r} has no "
-                            f"_mb factor")
-        return value * _MB_FACTORS[units]
-    if unit == "gb":
-        return value * _GIB
-    if unit == "bytes":
-        return value
-    return value
+    if "." in path:
+        parent_path, leaf = path.rsplit(".", 1)
+    else:
+        parent_path, leaf = "", path
+    if leaf == "value":
+        parent = _resolve(doc, parent_path)
+        if not isinstance(parent, dict) or "units" not in parent:
+            raise SpecError(f"YAML key {path} is a value leaf without a "
+                            f"sibling units field")
+        units = parent["units"]
+        if not isinstance(units, str):
+            raise SpecError(f"YAML key {parent_path}.units must be a string")
+        converter = _UNIT_FIELD_TABLE.get(units)
+        if converter is None:
+            raise SpecError(f"YAML key {path} has unknown units {units!r}")
+        return converter(value)
+    for suffix, converter in _SUFFIX_TABLE:
+        if leaf.endswith(suffix):
+            return converter(value)
+    raise SpecError(f"YAML key {path} has no unit suffix in the suffix table; "
+                    f"use raw() explicitly")
 
 
 def _required_path(group):
@@ -451,6 +503,8 @@ def check_consistency(doc):
 
 
 class Spec:
+    PERCENT = PERCENT
+
     def __init__(self, path, sha256, doc, prose=None):
         self.path = str(path)
         self.sha256 = sha256
@@ -465,7 +519,7 @@ class Spec:
         return _number(self.doc, path)
 
     def num(self, path):
-        """A number converted to seconds, bytes or a fraction by its suffix."""
+        """Canonical SI by the explicit suffix table (or the units sibling)."""
         return _convert(self.doc, path, _number(self.doc, path))
 
     def str(self, path):
@@ -479,6 +533,8 @@ class Spec:
             path = THRESHOLDS[ident]
         except KeyError:
             raise SpecError(f"unknown threshold id {ident}") from None
+        if ident in DIMENSIONLESS_THRESHOLDS:
+            return self.raw(path)
         return self.num(path)
 
     def threshold_path(self, ident):
@@ -513,46 +569,180 @@ ENGINES = {
     "T": "ferrokv-thread",
 }
 BUILDS = {"D": "default", "T": "thread"}
+NON_LOAD_PHASES = {"A", "B", "R4ops", "closed_loop", "writefree"}
+WINDOWS_GATES = {"G2_windows", "G14", "timer_probe"}
+LOADLESS_GATES = {"L8"}
 
 
-def _row_pairs(row):
-    datasets = row.get("datasets")
+def _require(row, row_name, field):
+    if field not in row:
+        raise SpecError(f"run_plan.rows.{row_name}.{field} is missing")
+    return row[field]
+
+
+def _string_list(value, field):
+    if not isinstance(value, list) or not value:
+        raise SpecError(f"{field} must be a non-empty list")
+    for item in value:
+        if not isinstance(item, str) or not item:
+            raise SpecError(f"{field} entries must be non-empty strings")
+    return value
+
+
+def _row_engines(row_name, row):
+    engines = _string_list(_require(row, row_name, "engines"),
+                           f"run_plan.rows.{row_name}.engines")
+    for engine in engines:
+        if engine not in ENGINES:
+            raise SpecError(f"run_plan.rows.{row_name}.engines has unknown "
+                            f"engine {engine!r}")
+    return engines
+
+
+def _row_gates(row_name, row):
+    return _string_list(_require(row, row_name, "gates"),
+                        f"run_plan.rows.{row_name}.gates")
+
+
+def _row_reps(row_name, row):
+    reps = _require(row, row_name, "reps")
+    if not isinstance(reps, int) or isinstance(reps, bool) or reps < 1:
+        raise SpecError(f"run_plan.rows.{row_name}.reps must be a positive "
+                        f"integer")
+    return reps
+
+
+def _row_os(row_name, row, gates):
+    if "os" in row:
+        os_name = row["os"]
+        if not isinstance(os_name, str) or not os_name:
+            raise SpecError(f"run_plan.rows.{row_name}.os must be a string")
+        return os_name
+    windows_gates = [gate for gate in gates
+                     if gate in WINDOWS_GATES or "windows" in gate]
+    if windows_gates:
+        raise SpecError(f"run_plan.rows.{row_name}.os is missing for Windows "
+                        f"gates {windows_gates}")
+    # The run_plan block names only its non-Linux platform explicitly (W1);
+    # every row with no Windows gate and no os field is a Linux row.
+    return "linux"
+
+
+def _row_loads(row_name, row, gates):
+    if "loads" in row:
+        return _string_list(row["loads"], f"run_plan.rows.{row_name}.loads")
+    if "load" in row:
+        load = row["load"]
+        if not isinstance(load, str) or not load:
+            raise SpecError(f"run_plan.rows.{row_name}.load must be a string")
+        return [load]
+    if "phases" in row:
+        phases = _string_list(row["phases"],
+                              f"run_plan.rows.{row_name}.phases")
+        if all(phase in NON_LOAD_PHASES for phase in phases):
+            return ["none"]
+    if gates and all(gate in {"G10"} or gate in LOADLESS_GATES
+                     for gate in gates) \
+            and any(gate in LOADLESS_GATES for gate in gates):
+        # L8 is a loadless row by design; v7 omits its load/phases fields.
+        return ["none"]
+    raise SpecError(f"run_plan.rows.{row_name}.load is missing")
+
+
+def _row_pairs(row_name, row):
+    """Return (config_key, load) pairs, or None when datasets is absent."""
+    if "datasets" not in row:
+        return None
+    datasets = row["datasets"]
     if isinstance(datasets, dict):
-        return [(config, load)
-                for config, loads in datasets.items() for load in loads]
-    loads = row.get("loads")
-    if loads is None:
-        loads = [row["load"]] if "load" in row else ["none"]
-    if isinstance(datasets, list):
-        return [(config, load) for config in datasets for load in loads]
-    return [(None, load) for load in loads]
+        if not datasets:
+            raise SpecError(f"run_plan.rows.{row_name}.datasets is empty")
+        pairs = []
+        for config_key, loads in datasets.items():
+            if not isinstance(config_key, str) or not config_key:
+                raise SpecError(f"run_plan.rows.{row_name}.datasets has a "
+                                f"non-string config key")
+            loads = _string_list(
+                loads, f"run_plan.rows.{row_name}.datasets.{config_key}")
+            pairs.extend((config_key, load) for load in loads)
+        return pairs
+    configs = _string_list(datasets, f"run_plan.rows.{row_name}.datasets")
+    loads = _row_loads(row_name, row, _row_gates(row_name, row))
+    return [(config_key, load) for config_key in configs for load in loads]
+
+
+def _row_reference(row_name, row, engines, pair_loads):
+    """The Valkey reference engine and the loads it covers."""
+    if "V" not in engines:
+        return None, []
+    if "valkey_loads" in row:
+        return "valkey", _string_list(
+            row["valkey_loads"], f"run_plan.rows.{row_name}.valkey_loads")
+    if "loads" in row:
+        raise SpecError(f"run_plan.rows.{row_name}.valkey_loads is missing")
+    if "load" in row:
+        return "valkey", [row["load"]]
+    ordered = []
+    for load in pair_loads:
+        if load not in ordered:
+            ordered.append(load)
+    return "valkey", ordered
 
 
 def expected_matrix(spec):
-    """Derive the expected cell matrix from run_plan in the spec, only."""
+    """Derive the expected cell matrix from run_plan in the spec, only.
+
+    No field is defaulted: a missing dataset, load or (for a Windows row) os
+    is a SpecError.  W1 has no datasets in v7, so it is emitted as
+    NOT_IMPLEMENTED with that reason rather than inventing a config key.
+    """
     plan = spec.resolve("run_plan")
-    rows = plan.get("rows")
-    if not isinstance(rows, dict) or not rows:
+    if "rows" not in plan or not isinstance(plan["rows"], dict) \
+            or not plan["rows"]:
         raise SpecError("run_plan.rows must be a non-empty mapping")
+    rows = plan["rows"]
     cells = []
     seen = set()
     for row_name, row in rows.items():
-        if row.get("calibration"):
-            continue
         if not isinstance(row, dict):
             raise SpecError(f"run_plan.rows.{row_name} must be a mapping")
-        if row_name not in ENGINES.values() and "engines" not in row:
-            raise SpecError(f"run_plan.rows.{row_name} needs engines")
-        builds = [BUILDS[engine] for engine in row.get("engines", [])
-                  if engine in BUILDS]
-        os_name = row.get("os", "linux")
-        gates = row.get("gates")
-        if not isinstance(gates, list) or not gates:
-            raise SpecError(f"run_plan.rows.{row_name} needs gates")
-        reps = row.get("reps")
-        if not isinstance(reps, int) or isinstance(reps, bool) or reps < 1:
-            raise SpecError(f"run_plan.rows.{row_name} needs a positive reps")
-        for config_key, load in _row_pairs(row):
+        if "calibration" in row and row["calibration"]:
+            continue
+        engines = _row_engines(row_name, row)
+        gates = _row_gates(row_name, row)
+        reps = _row_reps(row_name, row)
+        os_name = _row_os(row_name, row, gates)
+        builds = [BUILDS[engine] for engine in engines if engine in BUILDS]
+        pairs = _row_pairs(row_name, row)
+        if pairs is None:
+            if row_name != "W1":
+                raise SpecError(
+                    f"run_plan.rows.{row_name}.datasets is missing")
+            reference_engine, reference_loads = _row_reference(
+                row_name, row, engines, [])
+            for build in builds:
+                for gate in gates:
+                    key = (row_name, gate, build, os_name, "", "")
+                    if key in seen:
+                        raise SpecError(f"duplicate expected cell {key}")
+                    seen.add(key)
+                    cells.append({
+                        "row": row_name,
+                        "gate": gate,
+                        "build": build,
+                        "os": os_name,
+                        "reps": reps,
+                        "status": "NOT_IMPLEMENTED",
+                        "reason": f"run_plan.rows.{row_name}.datasets is "
+                                  f"missing",
+                        "valkey_engine": reference_engine,
+                        "valkey_loads": list(reference_loads),
+                        "has_valkey_reference": False,
+                    })
+            continue
+        reference_engine, reference_loads = _row_reference(
+            row_name, row, engines, [load for _config, load in pairs])
+        for config_key, load in pairs:
             for build in builds:
                 for gate in gates:
                     key = (row_name, gate, build, os_name, config_key, load)
@@ -568,6 +758,10 @@ def expected_matrix(spec):
                         "load": load,
                         "reps": reps,
                         "status": "RUN",
+                        "valkey_engine": reference_engine,
+                        "valkey_loads": list(reference_loads),
+                        "has_valkey_reference": bool(
+                            reference_engine and load in reference_loads),
                     })
     external = plan.get("external")
     if not isinstance(external, list) or not external:

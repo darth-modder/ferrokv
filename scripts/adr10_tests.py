@@ -15,6 +15,7 @@ cumulative void CPU arithmetic, the idle-calibration mode and the L-cell-only
 cmdstat_keys requirement.
 """
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -100,6 +101,25 @@ common:
         bracket: "[rep_start, rep_end]; a bracket shorter than 2 s is extended at the end to 2 s"
         series_interval_ms: 250
         other_process_cpu_max_pct_of_core: 5
+      control_gap:
+        gap_ms: 2
+        control_sleep_ms: 1
+    max_per_cell: 2
+cells:
+  G2: {void_gap_ms: 2, control_sleep_ms: 1, void_cap: 2}
+  G10: {ceiling_us: 1500}
+  G15: {ceiling_us: 1500, L50_L100: {duty_slack_pct: 0.5, clone_time_factor: 1.5}, S_M_L10_L25: {clone_time_factor: 1.5}}
+required_keys: {}
+shipped_defaults:
+  snapshot-pump-max-us: 1500
+  snapshot-min-duty-pct: 5
+variables:
+  ceiling_us: {value: 1500}
+  min_duty_pct: {value: 5}
+  duty_slack_pct: {value: 0.5}
+formulas:
+  clone_time_S_M_L10_L25_ms: {expr: "cells.G15.S_M_L10_L25.clone_time_factor * C_ms / (min_duty_pct / 100)"}
+  clone_time_L50_L100_ms: {expr: "cells.G15.L50_L100.clone_time_factor * C_ms / (d_pred_pct / 100)"}
 """
 
 
@@ -107,6 +127,10 @@ def write_gate_spec(directory, text=None, name="gate.md"):
     path = directory / name
     path.write_text("```yaml\n" + (text or GATE_YAML) + "```\n")
     return path
+
+
+def spec_sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def configure_dataset(directory=None):
@@ -948,30 +972,37 @@ def test_idle_calibration_flags_an_unfit_host():
 # --------------------------------------------------------------------------
 def test_sampler_requires_memory_sampler_keys():
     directory = scratch("memkeys")
-    spec = write_gate_spec(directory, """\
-common:
-  dataset_size_tolerance_pct: 2
-  dataset_off_band_cap_pct: 15
-  dataset_max_rounds: 4
-  read_pct: 90
-  dataset_shapes:
-    tiny:  {hash_field_bytes: 8, hash_value_bytes: 8, set_member_bytes: 8}
-    100b:  {hash_field_bytes: 8, hash_value_bytes: 100, set_member_bytes: 100}
-  dataset_layouts:
-    one_huge: {huge_keys: "huge:<0..3>", huge_payload: "524288 x 32 B", huge_vectors_in_manifest: "x", incompressibility_check: "0.99 x 4 x 16 MiB", base: "x", band: "x", rows: [R4], types: [hash]}
-  memory_sampler:
-    skew_max_ms: 10
-    skew_fail_pct: 5
-""")
+    text = GATE_YAML.replace("    interval_ms: 100\n", "")
+    spec = write_gate_spec(directory, text)
     with contextlib.redirect_stderr(io.StringIO()):
         try:
             sampler.main(["--pid", "1", "--out", str(directory / "s.csv"),
-                          "--spec", str(spec), "--address", "127.0.0.1:1"])
+                          "--spec", str(spec),
+                          "--spec-sha256", spec_sha256(spec),
+                          "--address", "127.0.0.1:1"])
         except SystemExit as exc:
             assert exc.code != 0
             assert "interval_ms" in str(exc), exc
         else:
             raise AssertionError("missing interval_ms was accepted")
+
+
+def test_sampler_requires_the_spec_sha256_pin():
+    directory = scratch("spec-pin")
+    spec = write_gate_spec(directory)
+    for argv in (
+        ["--pid", "1", "--out", str(directory / "s.csv"),
+         "--spec", str(spec)],
+        ["--pid", "1", "--out", str(directory / "s.csv"),
+         "--spec", str(spec), "--spec-sha256", "0" * 64],
+    ):
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                sampler.main(argv)
+            except SystemExit as exc:
+                assert exc.code not in (0, None)
+            else:
+                raise AssertionError(f"accepted unpinned spec: {argv}")
 
 
 def test_sampler_validates_pid_against_info():
@@ -1362,6 +1393,7 @@ def test_void_bracket_requires_rig_pid():
             sampler.main([
                 "--void-bracket", "--root", str(os.getpid()),
                 "--spec", str(spec),
+                "--spec-sha256", spec_sha256(spec),
             ])
         except SystemExit as exc:
             assert exc.code not in (0, None)
@@ -1378,6 +1410,7 @@ def test_valkey_sampler_requires_dataset_size():
             sampler.main([
                 "--engine", "valkey", "--pid", "1",
                 "--out", str(directory / "s.csv"), "--spec", str(spec),
+                "--spec-sha256", spec_sha256(spec),
             ])
         except SystemExit as exc:
             assert exc.code not in (0, None)
@@ -1417,6 +1450,7 @@ def test_missed_ticks_reach_the_csv():
                     "--engine", "valkey", "--pid", str(pid), "--address",
                     f"127.0.0.1:{port}", "--out",
                     str(directory / "s.csv"), "--spec", str(spec),
+                    "--spec-sha256", spec_sha256(spec),
                     "--interval-ms", "10", "--duration", "0.35",
                     "--dataset-size-bytes", str(20 * MIB),
                 ])

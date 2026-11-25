@@ -62,6 +62,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import adr10_spec  # noqa: E402
+
 VERSION = "adr10-dataset/3"
 YAML_BLOCK = re.compile(r"```yaml[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 # Reference version, shape sizes and huge-layout values are gate-spec
@@ -1415,26 +1418,11 @@ def _strict_yaml(text):
 
 
 def gate_document(path):
-    text = Path(path).read_text(encoding="utf-8", errors="replace")
-    blocks = YAML_BLOCK.findall(text)
-    if not blocks:
-        sys.exit(f"{path}: no ```yaml block found")
-    block = "\n".join(blocks)
+    """Every gate-spec read goes through the one loader in adr10_spec."""
     try:
-        import yaml
-    except ImportError:
-        try:
-            doc = _strict_yaml(block)
-        except ValueError as exc:
-            sys.exit(f"{path}: cannot parse YAML block: {exc}")
-    else:
-        try:
-            doc = yaml.safe_load(block)
-        except yaml.YAMLError as exc:
-            sys.exit(f"{path}: cannot parse YAML block: {exc}")
-    if not isinstance(doc, dict):
-        sys.exit(f"{path}: the YAML block must be a mapping")
-    return doc
+        return adr10_spec.load_document(path)
+    except adr10_spec.SpecError as exc:
+        sys.exit(str(exc))
 
 
 def _mapping(node, keys, path):

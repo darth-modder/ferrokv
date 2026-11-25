@@ -142,10 +142,10 @@ def raises_spec_error(fn):
 
 
 def test_missing_key_raises_spec_error():
-    tiny = spec.Spec("tiny", "0" * 64, {"number": 1, "text": "x",
+    tiny = spec.Spec("tiny", "0" * 64, {"number_s": 1, "text": "x",
                                          "flag": True})
-    assert tiny.num("number") == 1
-    assert tiny.raw("number") == 1
+    assert tiny.num("number_s") == 1
+    assert tiny.raw("number_s") == 1
     assert tiny.str("text") == "x"
     assert tiny.bool("flag") is True
     assert raises_spec_error(lambda: tiny.num("missing"))
@@ -250,21 +250,40 @@ def test_consistency_mismatch_fails():
 def test_evaluator_literal_grep():
     assert numeric_literals("x = 42\n") == [42.0]
     assert numeric_literals("x = 0 + 1\n") == [0.0, 1.0]
-    for path in sorted(SCRIPTS.glob("adr10_eval*.py")):
+    paths = sorted(SCRIPTS.glob("adr10_eval*.py"))
+    paths += sorted(SCRIPTS.glob("adr10_records.py"))
+    paths += sorted(SCRIPTS.glob("adr10_rig.py"))
+    evaluator_paths = [path for path in paths
+                       if path.name.startswith("adr10_eval")
+                       or path.name == "adr10_rig.py"]
+    if not evaluator_paths:
+        print("evaluator-literal grep: skipped (no adr10_eval*.py or "
+              "adr10_rig.py yet)")
+    for path in paths:
         stray = [number for number in numeric_literals(path.read_text())
                  if number not in ALLOWED_LITERALS]
         assert not stray, (path.name, stray)
+    if (SCRIPTS / "adr10_eval.py").exists():
+        assert evaluator_paths, "r4 exists but no evaluator file was scanned"
 
 
 def test_mechanics_values_and_sha():
     assert (mechanics.heartbeat_s, mechanics.engine_ready_timeout_s,
             mechanics.loadgen_max_duration_s) == (5, 600, 3600)
     assert len(mechanics.sha256()) == 64
+    assert all(callable(value) for value in mechanics.MECHANICS.values())
     loaded = real_spec()
     if loaded is not None:
         assert mechanics.drain_timeout_s_per_gib(loaded) == 30
-        assert mechanics.save_poll_ms(loaded) == 0.01
+        assert mechanics.save_poll_s(loaded) == 0.01
         assert mechanics.r1_warmup_s(loaded) == 5
+        for name, reader in mechanics.MECHANICS.items():
+            if name in ("heartbeat_s", "engine_ready_timeout_s",
+                        "loadgen_max_duration_s"):
+                assert reader(loaded) == getattr(mechanics, name)
+        assert mechanics.MECHANICS["save_poll_s"](loaded) == 0.01
+        assert mechanics.MECHANICS["r1_warmup_s"](loaded) == 5
+        assert mechanics.MECHANICS["drain_timeout_s_per_gib"](loaded) == 30
 
 
 def test_strict_fallback_parses_the_real_spec():
@@ -291,14 +310,152 @@ def test_unit_conversion_by_key_suffix():
     assert loaded.num("common.dataset_size_tolerance_pct") == 0.02
     assert loaded.num("common.memory_sampler.skew_error_bound_mib") == \
         16 * 1024 * 1024
-    assert loaded.num("common.memory_sampler.skew_error_bound_pct_of_s") == \
-        0.01
     assert loaded.num("cells.G15.R5p_pre_4c_pump_us") == 0.00025
     assert loaded.num("cells.G4.slack_mb") == 16 * 1024 * 1024
     assert loaded.num("common.void.criteria.memavailable.min_gb") == \
         5 * 1024 * 1024 * 1024
+    assert loaded.num("variables.ceiling_us.value") == 0.0015
+    assert loaded.num("variables.min_duty_pct.value") == 0.05
+    assert loaded.num("variables.duty_slack_pct.value") == 0.005
+    assert loaded.num("cells.G15.duty_floor_pct_minus") == 0.01
     assert loaded.raw("cells.L3.drain_s_per_gb") == 30
+    assert loaded.num("cells.L3.drain_s_per_gb") == 30 / 2 ** 30
     assert loaded.raw("cells.G9.pump_probe_bytes_s") == 1048576
+    assert loaded.num("cells.G9.pump_probe_bytes_s") == 1048576
+    assert loaded.num(
+        "common.memory_sampler.skew_error_bound_pct_of_s") == 0.01
+
+
+def suffix_value(name, raw):
+    return spec.Spec("units", "0" * 64, {f"k_{name}": raw}).num(f"k_{name}")
+
+
+def test_unit_suffix_us():
+    assert suffix_value("us", 1500) == 1500 * 1e-6
+
+
+def test_unit_suffix_ms():
+    assert suffix_value("ms", 2) == 2e-3
+
+
+def test_unit_suffix_s():
+    assert suffix_value("s", 3) == 3
+
+
+def test_unit_suffix_pct():
+    assert suffix_value("pct", 5) == 0.05
+
+
+def test_unit_suffix_pct_minus():
+    assert suffix_value("pct_minus", 1) == 0.01
+
+
+def test_unit_suffix_kib():
+    assert suffix_value("kib", 2) == 2 * 1024
+
+
+def test_unit_suffix_mib():
+    assert suffix_value("mib", 3) == 3 * 1024 ** 2
+
+
+def test_unit_suffix_mb_is_mib():
+    assert suffix_value("mb", 4) == 4 * 1024 ** 2
+
+
+def test_unit_suffix_gb_is_gib():
+    assert suffix_value("gb", 5) == 5 * 1024 ** 3
+
+
+def test_unit_suffix_bytes():
+    assert suffix_value("bytes", 6) == 6
+
+
+def test_unit_suffix_bytes_s():
+    assert suffix_value("bytes_s", 7) == 7
+
+
+def test_unit_suffix_s_per_gb():
+    assert suffix_value("s_per_gb", 8) == 8 / 1024 ** 3
+
+
+def test_unit_suffix_ms_per_mb():
+    assert suffix_value("ms_per_mb", 9) == 9 * 1e-3 / 1024 ** 2
+
+
+def test_unit_suffix_ops_s():
+    assert suffix_value("ops_s", 10) == 10
+
+
+def test_unit_suffix_factor():
+    assert suffix_value("factor", 11) == 11
+
+
+def test_unit_suffix_ratio():
+    assert suffix_value("ratio", 12) == 12
+
+
+def test_unit_suffix_min():
+    assert suffix_value("min", 13) == 13
+
+
+def test_unit_suffix_max():
+    assert suffix_value("max", 14) == 14
+
+
+def test_unit_suffix_lo():
+    assert suffix_value("lo", 15) == 15
+
+
+def test_unit_suffix_hi():
+    assert suffix_value("hi", 16) == 16
+
+
+def test_unit_suffix_share():
+    assert suffix_value("share", 17) == 17
+
+
+def test_compound_suffixes_beat_their_components():
+    doc = {
+        "pump_probe_bytes_s": 1048576,
+        "rate_ops_s": 1000,
+        "drain_s_per_gb": 30,
+        "rate_ms_per_mb": 4,
+        "duty_floor_pct_minus": 1,
+        "duty_slack_pct": 0.5,
+        "skew_error_bound_pct_of_s": 1,
+    }
+    tiny = spec.Spec("compound", "0" * 64, doc)
+    assert tiny.num("pump_probe_bytes_s") == 1048576
+    assert tiny.num("rate_ops_s") == 1000
+    assert tiny.num("drain_s_per_gb") == 30 / 1024 ** 3
+    assert tiny.num("rate_ms_per_mb") == 4 * 1e-3 / 1024 ** 2
+    assert tiny.num("duty_floor_pct_minus") == 0.01
+    assert tiny.num("duty_slack_pct") == 0.005
+    assert tiny.num("skew_error_bound_pct_of_s") == 0.01
+
+
+def test_unknown_suffix_is_a_specific_error_and_raw_works():
+    tiny = spec.Spec("unknown", "0" * 64, {"mystery": 42,
+                                           "value_leaf": {"units": "us",
+                                                          "value": 1500}})
+    try:
+        tiny.num("mystery")
+    except spec.SpecError as exc:
+        assert "mystery" in str(exc)
+    else:
+        raise AssertionError("an unknown suffix was accepted")
+    assert tiny.raw("mystery") == 42
+    bad = spec.Spec("bad-units", "0" * 64,
+                    {"x": {"units": "furlongs", "value": 1}})
+    assert raises_spec_error(lambda: bad.num("x.value"))
+    no_units = spec.Spec("no-units", "0" * 64,
+                         {"x": {"value": 1}})
+    assert raises_spec_error(lambda: no_units.num("x.value"))
+
+
+def test_sha256_file_errors_are_spec_errors():
+    assert raises_spec_error(
+        lambda: spec.sha256_file(SCRIPTS / "does-not-exist-r1fix"))
 
 
 def test_threshold_ids_have_v7_numeric_keys():
@@ -329,7 +486,15 @@ def test_threshold_ids_have_v7_numeric_keys():
     assert set(expected) == set(spec.THRESHOLDS)
     for ident, value in expected.items():
         assert loaded.threshold(ident) == value, ident
-        assert loaded.num(loaded.threshold_path(ident)) == value, ident
+        if ident in spec.DIMENSIONLESS_THRESHOLDS:
+            assert loaded.raw(loaded.threshold_path(ident)) == value, ident
+        else:
+            assert loaded.num(loaded.threshold_path(ident)) == value, ident
+
+
+def matrix_key(cell):
+    return (cell["row"], cell["gate"], cell["build"], cell["os"],
+            cell.get("config_key"), cell.get("load"))
 
 
 def test_run_plan_matrix_is_derived_from_the_spec():
@@ -358,10 +523,42 @@ def test_run_plan_matrix_is_derived_from_the_spec():
     assert len([c for c in cells if c["row"] == "R9"]) == 0
     windows = [c for c in cells if c["os"] == "windows"]
     assert len(windows) == 2 * 1
-    keys = {(c["row"], c["gate"], c["build"], c["os"], c["config_key"],
-             c["load"]) for c in cells}
+    assert all(c["status"] == "NOT_IMPLEMENTED" for c in windows)
+    assert all("config_key" not in c for c in windows)
+    assert all("datasets is missing" in c["reason"] for c in windows)
+    keys = {matrix_key(c) for c in cells}
     assert len(keys) == len(cells)
+    r1 = [c for c in cells if c["row"] == "R1"]
+    assert all(c["valkey_engine"] == "valkey" for c in r1)
+    assert all(c["valkey_loads"] == ["none"] for c in r1)
+    assert all(c["has_valkey_reference"] for c in r1)
+    r6 = [c for c in cells if c["row"] == "R6"]
+    assert all(c["valkey_loads"] == ["S", "M"] for c in r6)
+    assert {c["has_valkey_reference"] for c in r6} == {True}
     assert matrix["external"] == [{"gate": "G2b_bench", "status": "EXTERNAL"}]
+
+
+def test_matrix_missing_fields_are_errors_not_defaults():
+    base = {"datasets": ["hash/one/100/tiny"], "phases": ["A"],
+            "engines": ["D"], "gates": ["G10"], "reps": 1}
+    missing_load = dict(base)
+    missing_load.pop("phases")
+    bad = {"run_plan": {"rows": {"R9x": missing_load},
+                        "external": ["G5"]}}
+    assert raises_spec_error(
+        lambda: spec.expected_matrix(spec.Spec("plan", "0" * 64, bad)))
+    missing_datasets = {"phases": ["A"], "engines": ["D"],
+                        "gates": ["G10"], "reps": 1}
+    bad = {"run_plan": {"rows": {"R2": missing_datasets},
+                        "external": ["G5"]}}
+    assert raises_spec_error(
+        lambda: spec.expected_matrix(spec.Spec("plan", "0" * 64, bad)))
+    windows_no_os = {"datasets": ["hash/one/100/tiny"],
+                     "engines": ["D"], "gates": ["G2_windows"], "reps": 1}
+    bad = {"run_plan": {"rows": {"W1": windows_no_os},
+                        "external": ["G5"]}}
+    assert raises_spec_error(
+        lambda: spec.expected_matrix(spec.Spec("plan", "0" * 64, bad)))
 
 
 def test_real_run_plan_matrix():
@@ -370,8 +567,7 @@ def test_real_run_plan_matrix():
         return
     matrix = spec.expected_matrix(loaded)
     cells = matrix["cells"]
-    keys = {(c["row"], c["gate"], c["build"], c["os"], c["config_key"],
-             c["load"]) for c in cells}
+    keys = {matrix_key(c) for c in cells}
     assert len(keys) == len(cells)
     assert len([c for c in cells if c["row"] == "R1"]) == 8 * 2 * 6
     assert all(isinstance(c["reps"], int) and c["reps"] > 0 for c in cells)
@@ -379,6 +575,16 @@ def test_real_run_plan_matrix():
     assert not any(c["build"] == "valkey" for c in cells)
     assert {e["gate"] for e in matrix["external"]} >= {"G2b_bench", "G13"}
     assert {c["os"] for c in cells} == {"linux", "windows"}
+    r5 = [c for c in cells if c["row"] == "R5"]
+    assert all(c["valkey_engine"] == "valkey" for c in r5)
+    assert all(c["valkey_loads"] == ["S", "M"] for c in r5)
+    assert {c["load"] for c in r5} == {"S", "M", "L10", "L25", "L50", "L100"}
+    assert all(c["has_valkey_reference"] == (c["load"] in {"S", "M"})
+               for c in r5)
+    w1 = [c for c in cells if c["row"] == "W1"]
+    assert w1 and all(c["status"] == "NOT_IMPLEMENTED" for c in w1)
+    assert all("config_key" not in c for c in w1)
+    assert all("datasets is missing" in c["reason"] for c in w1)
 
 
 RECORD_COUNTERS = {
