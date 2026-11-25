@@ -12,6 +12,7 @@ artifacts tree).  No file is written.
 import copy
 import importlib.util
 import io
+import math
 import os
 import sys
 import tokenize
@@ -135,7 +136,7 @@ def numeric_literals(source):
     return found
 
 
-ALLOWED_LITERALS = {0.0, 1.0}
+ALLOWED_LITERALS = {0.0, 1.0, 100.0, 1000.0, 1e6, 1e9}
 
 
 def raises_spec_error(fn):
@@ -948,6 +949,12 @@ def sample_node(schema):
         kind, inner = schema
         if kind == "nullable":
             return None
+        if kind == "nonnull":
+            return sample_node(inner)
+        if kind == "signed_int":
+            return 1
+        if kind == "signed_num":
+            return 1.0
         return [sample_node(inner)] if isinstance(inner, dict) else []
     if isinstance(schema, dict):
         return {name.lstrip("?"): sample_node(sub) for name, sub in
@@ -963,10 +970,19 @@ def sample_node(schema):
     return {}
 
 
-def segment(start, end):
-    return {"start_ns": start, "end_ns": end, "count": 1,
-            "throughput_ops_s": 1.0, "p50_ms": 1.0, "p99_ms": 1.0,
+def segment(start, end, count=1):
+    duration_s = (end - start) / 1e9
+    throughput = count / duration_s if duration_s > 0 else 0.0
+    return {"start_ns": start, "end_ns": end, "count": count,
+            "throughput_ops_s": throughput, "p50_ms": 1.0, "p99_ms": 1.0,
             "max_ms": 1.0, "over_threshold_count": 0}
+
+
+SEND_NS = 100_000_000
+FIRST0_NS = 200_000_000
+DRAIN_END_NS = 300_000_000
+BRACKET_END_NS = 400_000_000
+ENGINE_STOP_NS = 450_000_000
 
 
 def record_fixture():
@@ -998,13 +1014,14 @@ def record_fixture():
         idle_steal_pct_of_core=0.0)
     phase = rec["phases"][0]
     phase.update(name="A", clone_done_seen_ns=1)
-    phase["bgsave"] = {"send_ns": 1, "reply_ns": 1,
-                       "reply": "Background saving started", "rtt_ms": 0.1}
+    phase["bgsave"] = {"send_ns": SEND_NS, "reply_ns": SEND_NS,
+                       "reply": "Background saving started", "rtt_ms": 0.0}
     phase["rdb_saves_before"], phase["rdb_saves_after"] = 0, 1
     phase["save"] = {"poll_ms": 10.0, "polls": 1, "first1_ns": None,
-                     "last1_ns": None, "first0_ns": 1,
-                     "end_uncertainty_ns": 0, "status_at_end": "ok"}
-    phase["drain_end_ns"], phase["drain_end_reason"] = 1, "drained"
+                     "last1_ns": None, "first0_ns": FIRST0_NS,
+                     "end_uncertainty_ns": FIRST0_NS - SEND_NS,
+                     "status_at_end": "ok"}
+    phase["drain_end_ns"], phase["drain_end_reason"] = DRAIN_END_NS, "drained"
     phase["dump"] = {
         "path": "dump.A.rdb", "absent_before": True, "bytes": 100,
         "sha256": "c" * 64, "inode": 2, "input_inode": 1,
@@ -1016,19 +1033,21 @@ def record_fixture():
                          "fields": {}}
     phase["info_post"] = {"path": "info.post", "sha256": "e" * 64,
                           "fields": dict(RECORD_COUNTERS)}
-    phase["segments"] = {"nosave": segment(0, 1), "save": segment(1, 2),
-                         "drain": segment(2, 2)}
+    phase["segments"] = {"nosave": segment(0, SEND_NS),
+                         "save": segment(SEND_NS, FIRST0_NS),
+                         "drain": segment(FIRST0_NS, DRAIN_END_NS, count=0)}
     phase["first_write"] = {
-        "probe": {"cmd": "HSET", "key": "k", "send_ns": 1, "reply_ns": 1,
-                  "reply": ":0", "latency_ms": 0.1},
-        "per_key": [{"key_index": 0, "src": "probe", "send_ns": 1,
+        "probe": {"cmd": "HSET", "key": "k", "send_ns": SEND_NS,
+                  "reply_ns": SEND_NS, "reply": ":0", "latency_ms": 0.1},
+        "per_key": [{"key_index": 0, "src": "probe", "send_ns": SEND_NS,
                      "latency_ms": 0.1}],
         "first_write_ms": 0.1,
     }
     rec["t"] = {"engine_spawn": 0, "engine_ready": 1, "load_verified": 1,
                 "input_renamed": 1, "sampler_ready": 1, "control_ready": 1,
-                "bracket_ready": 0, "bracket_end": 1, "engine_stop": 1,
-                "engine_exit": 1}
+                "bracket_ready": 0, "bracket_end": BRACKET_END_NS,
+                "engine_stop": ENGINE_STOP_NS,
+                "engine_exit": ENGINE_STOP_NS}
     rec["memory"].update(grid_ms=100.0, csv_path="m.csv",
                          csv_sha256="f" * 64, sampler_rc=0,
                          phases={"A": sample_node(records.MEMWIN)})
@@ -1046,7 +1065,7 @@ def record_fixture():
     rec["void"]["control"] = {"csv_path": "c.csv", "sha256": "f" * 64,
                               "rc": 0, "gaps_in_rep_window": [],
                               "max_gap_ms": 0.0}
-    rec["void"]["rep_window"] = {"start_ns": 0, "end_ns": 1}
+    rec["void"]["rep_window"] = {"start_ns": 0, "end_ns": DRAIN_END_NS}
     rec["exit"] = {"expected": True, "returncode": 0, "stderr_tail": "",
                    "oom_kill_delta": 0}
     return rec
@@ -1055,8 +1074,58 @@ def record_fixture():
 def valid_loadgen():
     loadgen = sample_node(records.LOADGEN)
     loadgen.update({"rc": 0, "stop_reason": "stop_file",
-                    "transport_errors": 0, "requests": 1})
+                    "transport_errors": 0, "requests": 1,
+                    "stop_ns": DRAIN_END_NS})
     return loadgen
+
+
+def stored(rec, sp=None, ctx=None):
+    sp = sp if sp is not None else record_spec()
+    ctx = ctx if ctx is not None else run_ctx()
+    out = copy.deepcopy(rec)
+    out["class"] = records.classify_rep(out, sp, mechanics, ctx)
+    return out
+
+
+def valkey_memwin():
+    window = sample_node(records.MEMWIN)
+    window["skewed_or_missed_pct"] = 0.0
+    window["skew_error_bound_bytes"] = 1
+    window["valkey_sampling_miss_bound_bytes"] = 1
+    return window
+
+
+def valkey_fixture():
+    rec = record_fixture()
+    rec["id"].update(engine="valkey", row="R1", load="none")
+    rec["prov"]["engine_config"] = {"io-threads": 1, "save": ""}
+    rec["phases"][0]["fork_usec"] = 1000
+    rec["phases"][0].pop("clone_done_seen_ns", None)
+    rec["memory"]["phases"] = {"A": valkey_memwin()}
+    return rec
+
+
+def load_fixture(row, phase, load, engine="ferrokv-thread"):
+    rec = record_fixture()
+    rec["id"].update(row=row, load=load, engine=engine,
+                     config_key="hash/one/1024/tiny")
+    rec["phases"][0].update(name=phase)
+    if load != "none":
+        rec["phases"][0]["loadgen"] = valid_loadgen()
+    if engine == "valkey":
+        rec["prov"]["engine_config"] = {"io-threads": 1, "save": ""}
+        rec["phases"][0]["fork_usec"] = 1000
+        rec["phases"][0].pop("clone_done_seen_ns", None)
+        rec["memory"]["phases"] = {phase: valkey_memwin()}
+    else:
+        rec["memory"]["phases"] = {phase: sample_node(records.MEMWIN)}
+    return rec
+
+
+def l8_fixture():
+    rec = load_fixture("R7", "L8", "none")
+    rec["phases"][0].pop("loadgen", None)
+    return rec
 
 
 def shift_instants(node, base):
@@ -1296,16 +1365,18 @@ def test_ferrokv_config_requires_provenance_keys():
 
 
 def test_section_1_3_report_only_counters_and_drain():
-    sp = record_spec()
+    sp, ctx = record_spec(), run_ctx()
     rec = record_fixture()
     del rec["phases"][0]["info_post"]["fields"]["snapshot_last_start_us"]
-    assert records.validate_gate(rec, "G1", sp)[0]
+    assert records.validate_gate(stored(rec, sp, ctx), "G1", sp,
+                                 mechanics, ctx)[0]
 
     rec = record_fixture()
     for key in ("snapshot_l1_capture_max_bytes", "snapshot_l1_stalls",
                 "snapshot_l1_stall_max_us"):
         del rec["phases"][0]["info_post"]["fields"][key]
-    assert records.validate_gate(rec, "G2", sp)[0]
+    assert records.validate_gate(stored(rec, sp, ctx), "G2", sp,
+                                 mechanics, ctx)[0]
 
     rec = record_fixture()
     rec["phases"][0]["loadgen"] = valid_loadgen()
@@ -1393,45 +1464,144 @@ def test_p12_every_bracket_outcome_is_mapped():
 
 
 def test_missing_counter_errors_only_dependent_gates():
-    sp = record_spec()
+    sp, ctx = record_spec(), run_ctx()
     rec = record_fixture()
     del rec["phases"][0]["info_post"]["fields"]["snapshot_clone_bytes_peak"]
-    g4 = records.validate_gate(rec, "G4", sp)
-    g1 = records.validate_gate(rec, "G1", sp)
+    g4 = records.validate_gate(stored(rec, sp, ctx), "G4", sp, mechanics, ctx)
+    g1 = records.validate_gate(stored(rec, sp, ctx), "G1", sp, mechanics, ctx)
     assert not g4[0] and any("snapshot_clone_bytes_peak" in name
                              for name in g4[1]), g4
     assert g1[0], g1
     del rec["phases"][0]["info_post"]["fields"]["snapshot_copy_step_max_us"]
-    g10 = records.validate_gate(rec, "G10", sp)
+    g10 = records.validate_gate(stored(rec, sp, ctx), "G10", sp, mechanics, ctx)
     assert not g10[0] and any("snapshot_copy_step_max_us" in name
                               for name in g10[1]), g10
-    assert records.validate_gate(rec, "G1", sp)[0]
+    assert records.validate_gate(stored(rec, sp, ctx), "G1", sp,
+                                 mechanics, ctx)[0]
 
 
-def set_leaf(node, path, value):
-    current = node
-    for key in path[:-1]:
-        current = current[key]
-    current[path[-1]] = value
+def get_node(node, path):
+    for key in path:
+        node = node[key]
+    return node
 
 
-def leaf_paths(node, path=()):
-    if isinstance(node, dict) and node:
+def set_node(node, path, value):
+    parent = get_node(node, path[:-1])
+    parent[path[-1]] = value
+
+
+def node_paths(node, path=()):
+    """Every node, interior and leaf; the root is the empty path."""
+    yield path
+    if isinstance(node, dict):
         for key, child in node.items():
-            yield from leaf_paths(child, path + (key,))
-    elif isinstance(node, list) and node:
+            yield from node_paths(child, path + (key,))
+    elif isinstance(node, list):
         for index, child in enumerate(node):
-            yield from leaf_paths(child, path + (index,))
-    else:
-        yield path
+            yield from node_paths(child, path + (index,))
+
+
+def same_value(left, right):
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, float) and math.isnan(left) and math.isnan(right):
+        return True
+    return left == right
+
+
+def iter_mutations(fixture, replacements):
+    for path in list(node_paths(fixture)):
+        for replacement in replacements:
+            if path and same_value(get_node(fixture, path), replacement):
+                continue
+            yield path, replacement, False
+    for path in list(node_paths(fixture)):
+        node = get_node(fixture, path)
+        if isinstance(node, dict):
+            for key in list(node):
+                yield path + (key,), None, True
+
+
+def apply_mutation(fixture, path, replacement, delete):
+    if delete:
+        mutated = copy.deepcopy(fixture)
+        parent = get_node(mutated, path[:-1])
+        del parent[path[-1]]
+        return mutated
+    value = copy.deepcopy(replacement)
+    if not path:
+        return value
+    mutated = copy.deepcopy(fixture)
+    set_node(mutated, path, value)
+    return mutated
+
+
+# The valid-mutation allow-list.  `classify_rep` is allowed to say VALID only
+# for these leaf names: free-form provenance/report/optional fields, and
+# measured values whose §1.2 identities (rtt, uncertainty, throughput,
+# first-write, windows, skew bounds) are re-derived or checked elsewhere.
+FREE_FORM_LEAVES = {
+    "rep_id", "run_id", "config_key", "machine_id_sha256", "rig_git_sha",
+    "run_plan_sha256", "loadgen_sha256", "manifest_path", "manifest_sha256",
+    "rdb_cache_sha256", "size_flag", "path", "sha256", "csv_path",
+    "csv_sha256", "records_path", "records_sha256", "summary_sha256",
+    "result_path", "tail", "log_tail", "stderr_tail", "argv",
+    "engine_argv", "error_samples", "symbols", "rep_dir", "rep_dir_fstype",
+    "rep_dir_dev", "save", "appendonly", "dir", "dbfilename", "io-threads",
+    "enable-debug-command", "overrides", "fields", "U", "H", "mode",
+    "status_at_end", "inconclusive", "rig_dirty", "retest_id",
+    "late_requests", "send_lag", "due_lag", "first1_ns", "last1_ns",
+    "digest", "valkey_sampling_miss_bound_bytes", "t_ms", "busy_share",
+    "fork_usec", "clone_done_seen_ns", "first_write", "segments",
+    "snapshot_last_start_us", "snapshot_l1_capture_max_bytes",
+    "snapshot_l1_stalls", "snapshot_l1_stall_max_us", "expected_dbsize",
+    "layout", "r9_record_id", "cmd", "key", "reply",
+}
+MEASUREMENT_LEAVES = {
+    "start_ns", "end_ns", "count", "throughput_ops_s", "p50_ms", "p99_ms",
+    "max_ms", "over_threshold_count", "poll_ms", "polls", "ticks", "skewed",
+    "missed", "skewed_or_missed_pct", "span_p50_ms", "span_p99_ms",
+    "span_max_ms", "skew_error_bound_bytes", "rss_baseline_bytes",
+    "rss_peak_bytes", "pair_peak_bytes", "nosave_first_rss_bytes",
+    "nosave_last_rss_bytes", "nosave_drift_bytes", "pd_decrease_ticks",
+    "children_seen", "clients", "pipeline", "rate", "read_pct", "seed",
+    "requests", "reply_errors", "bytes", "min_bytes", "bracket_s",
+    "other_pct_of_core", "unseen_bound_pct_of_core", "kthread_pct_of_core",
+    "irq_pct_of_core", "softirq_pct_of_core", "steal_pct_of_core", "gap_ms",
+    "max_gap_ms", "grid_ms", "key_index", "latency_ms", "clk_tck",
+    "server_pid_info", "group_index", "position", "attempt_no", "retry_no",
+    "size_mib", "K", "N", "k_hi", "rdb_bytes", "S_bytes", "deviation_pct",
+    "oom_kill_delta", "returncode", "memavailable_bytes_start",
+    "idle_other_pct_of_core", "idle_irq_pct_of_core",
+    "idle_softirq_pct_of_core", "idle_kthread_pct_of_core",
+    "idle_steal_pct_of_core", "start_file_ns", "measure_start_ns",
+    "engine_spawn", "control_ready", "sampler_ready", "engine_stop",
+    "send_ns", "reply_ns", "ready_ns", "inode", "input_inode", "rc",
+    "dbsize",
+    "snapshot_hard_expand_kill_fill_pct", "snapshot_clone_bytes_peak",
+    "snapshot_clone_pin_bytes_peak", "snapshot_retired_peak_bytes",
+    "db_large_index_bytes", "snapshot_copy_step_max_us",
+    "snapshot_pump_call_max_us", "snapshot_clone_done_us",
+    "snapshot_pump_us_at_clone_done", "snapshot_pump_calls",
+    "snapshot_pump_ahead_gated", "snapshot_pump_wait_calls",
+    "snapshot_hard_expand_kills", "snapshot_traversal_us",
+    "snapshot_traversal_done_us", "snapshot_last_clones_attached",
+    "snapshot_last_attach_us",
+}
+
+
+def mutation_is_free_form(path):
+    return bool(path) and (path[-1] in FREE_FORM_LEAVES
+                           or path[-1] in MEASUREMENT_LEAVES)
 
 
 def write_free_fixture():
     rec = record_fixture()
     rec["id"]["purpose"] = "write_free"
-    rec["phases"][0]["digest_pre"] = "a" * 64
-    rec["phases"][0]["digest_dump"] = "a" * 64
-    rec["phases"][0]["dump"]["valkey_load"]["digest"] = "a" * 64
+    rec["phases"][0]["digest_pre"] = "a" * 40
+    rec["phases"][0]["digest_dump"] = "a" * 40
+    rec["phases"][0]["dump"]["valkey_load"]["digest"] = "a" * 40
     return rec
 
 
@@ -1440,7 +1610,8 @@ def test_write_free_digests_are_required_non_null():
     good = write_free_fixture()
     ok, missing, invalid = records.validate_rep(good, sp, mechanics, ctx)
     assert ok, (missing, invalid)
-    assert records.validate_gate(good, "G12", sp)[0]
+    assert records.validate_gate(stored(good, sp, ctx), "G12", sp,
+                                 mechanics, ctx)[0]
 
     for key in ("digest_pre", "digest_dump"):
         rec = write_free_fixture()
@@ -1448,7 +1619,8 @@ def test_write_free_digests_are_required_non_null():
         ok, missing, _invalid = records.validate_rep(rec, sp, mechanics, ctx)
         assert not ok, key
         assert any(key in name for name in missing), (key, missing)
-        gate = records.validate_gate(rec, "G12", sp)
+        gate = records.validate_gate(stored(rec, sp, ctx), "G12", sp,
+                                     mechanics, ctx)
         assert not gate[0] and any(key in name for name in gate[1]), \
             (key, gate)
 
@@ -1460,9 +1632,170 @@ def test_write_free_digests_are_required_non_null():
 
     rec = write_free_fixture()
     rec["phases"][0]["dump"]["valkey_load"]["digest"] = None
-    gate = records.validate_gate(rec, "G12", sp)
+    gate = records.validate_gate(stored(rec, sp, ctx), "G12", sp,
+                                 mechanics, ctx)
     assert not gate[0]
     assert any("valkey_load.digest" in name for name in gate[1]), gate
+
+
+def test_entry_points_reject_non_dicts():
+    sp, ctx = record_spec(), run_ctx()
+    for bad in (None, 5, "x", [], float("nan"), True):
+        assert not records.validate_rep(bad, sp, mechanics, ctx)[0]
+        assert not records.validate_stored_rep(bad, sp, mechanics, ctx)[0]
+        assert not records.validate_gate(bad, "G1", sp, mechanics, ctx)[0]
+        assert records.classify_rep(bad, sp, mechanics, ctx)["outcome"] == \
+            "ERROR"
+
+
+def test_g15_malformed_counter_is_an_error_not_a_crash():
+    sp, ctx = record_spec(), run_ctx()
+    rec = load_fixture("R5", "S", "S")
+    for bad in ("x", [], {}, None, True, 5.5):
+        rec["phases"][0]["info_post"]["fields"][
+            "snapshot_hard_expand_kills"] = bad
+        ok, missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
+        assert not ok, bad
+        assert records.classify_rep(rec, sp, mechanics, ctx)["outcome"] == \
+            "ERROR", bad
+        assert not records.validate_gate(stored(rec, sp, ctx), "G15", sp,
+                                         mechanics, ctx)[0]
+
+
+def test_validate_gate_requires_a_well_formed_stored_class():
+    sp, ctx = record_spec(), run_ctx()
+    rec = record_fixture()
+    assert not records.validate_gate(rec, "G1", sp, mechanics, ctx)[0]
+
+    rec["class"] = records.classify_rep(rec, sp, mechanics, ctx)
+    assert records.validate_gate(rec, "G1", sp, mechanics, ctx)[0]
+
+    rec["class"] = "VALID"
+    assert not records.validate_gate(rec, "G1", sp, mechanics, ctx)[0]
+
+    good = record_fixture()
+    good["class"] = records.classify_rep(good, sp, mechanics, ctx)
+    good["class"]["outcome"] = "ERROR"
+    ok, _missing, invalid = records.validate_stored_rep(
+        good, sp, mechanics, ctx)
+    assert not ok
+    assert any("stored_verdict_mismatch" in reason for reason in invalid), \
+        invalid
+
+
+def test_validate_gate_id_and_phases_are_guarded_by_layering():
+    sp, ctx = record_spec(), run_ctx()
+    for mutate in (
+            lambda r: r["id"].pop("engine"),
+            lambda r: r["id"].__setitem__("engine", 5),
+            lambda r: r["id"].pop("load"),
+            lambda r: r.__setitem__("phases", None),
+            lambda r: r.__setitem__("phases", []),
+            lambda r: r["phases"][0].pop("name"),
+            lambda r: r["phases"][0].__setitem__("name", 5)):
+        rec = record_fixture()
+        mutate(rec)
+        for gate in ("G1", "G1b", "G2", "G3", "G4", "G10", "G12",
+                     "G15", "G15mixed", "L8"):
+            result = records.validate_gate(stored(rec, sp, ctx), gate, sp,
+                                           mechanics, ctx)
+            assert isinstance(result, tuple) and len(result) == 3
+
+
+def test_engine_config_extra_key_is_an_error():
+    sp, ctx = record_spec(), run_ctx()
+    rec = record_fixture()
+    rec["prov"]["engine_config"]["appendfsync"] = "always"
+    ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
+    assert not ok
+    assert any("appendfsync" in reason for reason in invalid), invalid
+
+    rec = record_fixture()
+    rec["prov"]["engine_config"]["snapshot-pump-max-us"] = 1500
+    ok, missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
+    assert ok, (missing, invalid)
+
+    negproof_ctx = run_ctx()
+    negproof_ctx["expected_config"] = {"snapshot-min-duty-pct": 5}
+    rec = record_fixture()
+    rec["id"]["purpose"] = "negproof_mutant"
+    ok, missing, invalid = records.validate_rep(
+        rec, sp, mechanics, negproof_ctx)
+    assert ok, (missing, invalid)
+    rec["prov"]["engine_config"]["appendfsync"] = "always"
+    ok, _missing, invalid = records.validate_rep(
+        rec, sp, mechanics, negproof_ctx)
+    assert not ok
+    assert any("appendfsync" in reason for reason in invalid), invalid
+
+
+def test_rep_window_and_memory_window_must_be_ordered():
+    sp, ctx = record_spec(), run_ctx()
+    rec = record_fixture()
+    rec["void"]["rep_window"] = {"start_ns": 10, "end_ns": 5}
+    ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
+    assert not ok
+    assert any("rep_window" in reason for reason in invalid), invalid
+
+    rec = record_fixture()
+    rec["memory"]["phases"]["A"]["window"] = {"start_ns": 10, "end_ns": 5}
+    ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
+    assert not ok
+    assert any("window" in reason for reason in invalid), invalid
+
+
+def test_section_1_2_quantities_are_rederived():
+    sp, ctx = record_spec(), run_ctx()
+    cases = [
+        ("rtt", lambda r: r["phases"][0]["bgsave"].__setitem__(
+            "rtt_ms", 5.0)),
+        ("end_uncertainty", lambda r: r["phases"][0]["save"].__setitem__(
+            "end_uncertainty_ns", 5)),
+        ("throughput", lambda r: r["phases"][0]["segments"]["save"].__setitem__(
+            "throughput_ops_s", 5.0)),
+        ("first_write", lambda r: r["phases"][0]["first_write"].__setitem__(
+            "first_write_ms", 5.0)),
+    ]
+    for name, mutate in cases:
+        rec = record_fixture()
+        mutate(rec)
+        ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
+        assert not ok, name
+        assert any(token in reason
+                   for reason in invalid
+                   for token in (name, "throughput_ops_s",
+                                 "first_write_ms", "rtt_ms",
+                                 "end_uncertainty")), (name, invalid)
+
+
+def test_negative_integers_are_rejected():
+    sp, ctx = record_spec(), run_ctx()
+    rec = record_fixture()
+    rec["memory"]["phases"]["A"]["ticks"] = -1
+    ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
+    assert not ok
+    assert any("ticks" in reason and "non-negative" in reason
+               for reason in invalid), invalid
+
+
+def test_digests_are_40_lower_hex_and_equal():
+    sp, ctx = record_spec(), run_ctx()
+    for bad in ("", "x", "z" * 40, "a" * 64, "A" * 40):
+        rec = write_free_fixture()
+        rec["phases"][0]["digest_pre"] = bad
+        ok, missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
+        assert not ok, bad
+        assert any("digest_pre" in reason for reason in invalid), (bad, invalid)
+
+    rec = write_free_fixture()
+    rec["phases"][0]["digest_dump"] = "b" * 40
+    rec["phases"][0]["dump"]["valkey_load"]["digest"] = "b" * 40
+    assert records.validate_rep(rec, sp, mechanics, ctx)[0]
+    gate = records.validate_gate(stored(rec, sp, ctx), "G12", sp,
+                                 mechanics, ctx)
+    assert not gate[0]
+    assert any("digest_pre != digest_dump" in reason
+               for reason in gate[2]), gate
 
 
 def test_memory_phase_values_must_be_dicts():
@@ -1476,7 +1809,8 @@ def test_memory_phase_values_must_be_dicts():
         classified = records.classify_rep(rec, sp, mechanics, ctx)
         assert classified["outcome"] == "ERROR", (bad, classified)
         for gate in ("G1", "G3", "G12"):
-            result = records.validate_gate(rec, gate, sp)
+            result = records.validate_gate(stored(rec, sp, ctx), gate, sp,
+                                           mechanics, ctx)
             assert isinstance(result, tuple) and len(result) == 3
 
     rec = record_fixture()
@@ -1491,12 +1825,13 @@ def test_memory_phase_values_must_be_dicts():
 
 
 def test_gate_segments_none_is_missing_not_a_crash():
-    sp = record_spec()
+    sp, ctx = record_spec(), run_ctx()
     rec = record_fixture()
     rec["phases"][0]["segments"] = None
-    assert records.validate_rep(rec, sp, mechanics, run_ctx())[0]
+    assert records.validate_rep(rec, sp, mechanics, ctx)[0]
     for gate in ("G2", "G3"):
-        result = records.validate_gate(rec, gate, sp)
+        result = records.validate_gate(stored(rec, sp, ctx), gate, sp,
+                                       mechanics, ctx)
         assert not result[0], gate
         assert any("segments" in name for name in result[1]), (gate, result)
 
@@ -1561,33 +1896,69 @@ def test_clock_domain_error_precedes_engine_died():
                for reason in classified["reasons"]), classified
 
 
-def test_crash_fuzz_every_leaf_never_raises():
+def test_crash_fuzz_every_node_never_raises():
     sp, ctx = record_spec(), run_ctx()
-    fixture = record_fixture()
-    replacements = [None, 5, "x", [], {}, float("nan"), -1]
+    fixtures = {
+        "R1-ferrokv": record_fixture(),
+        "R1-valkey": valkey_fixture(),
+        "R5": load_fixture("R5", "S", "S"),
+        "R5mixed": load_fixture("R5mixed", "S", "S"),
+        "R8w": load_fixture("R8w", "A", "none", engine="ferrokv-default"),
+        "L8": l8_fixture(),
+        "write_free": write_free_fixture(),
+    }
+    replacements = [None, 5, "x", [], {}, float("nan"), -1, True]
     gates = ("G1", "G1b", "G2", "G3", "G4", "G10", "G12", "G15",
              "G15mixed", "L8")
     outcomes = {"VALID", "VOID", "INVALID", "ERROR", "ENGINE_DIED"}
-    for path in list(leaf_paths(fixture)):
-        for replacement in replacements:
-            rec = copy.deepcopy(fixture)
-            set_leaf(rec, path, replacement)
+    valid_off_list = []
+    for name, fixture in fixtures.items():
+        for path, replacement, delete in iter_mutations(fixture, replacements):
+            mutated = apply_mutation(fixture, path, replacement, delete)
+            where = (f"{name} {'delete' if delete else 'replace'} "
+                     f"{path} = {replacement!r}")
             try:
-                classified = records.classify_rep(rec, sp, mechanics, ctx)
+                classified = records.classify_rep(
+                    mutated, sp, mechanics, ctx)
             except Exception as exc:  # noqa: BLE001 - the failure is the test
                 raise AssertionError(
-                    f"classify_rep raised at {path} = {replacement!r}: "
+                    f"classify_rep raised at {where}: "
                     f"{type(exc).__name__}: {exc}") from exc
-            assert classified["outcome"] in outcomes, (path, replacement)
+            assert classified["outcome"] in outcomes, where
+            if classified["outcome"] == "VALID" and not mutation_is_free_form(
+                    path):
+                valid_off_list.append((name, path, replacement, delete))
+            try:
+                stored_result = records.validate_stored_rep(
+                    mutated, sp, mechanics, ctx)
+            except Exception as exc:  # noqa: BLE001
+                raise AssertionError(
+                    f"validate_stored_rep raised at {where}: "
+                    f"{type(exc).__name__}: {exc}") from exc
+            assert isinstance(stored_result, tuple) and len(stored_result) == 3
+            if not isinstance(mutated, dict):
+                continue
+            stored_mutation = copy.deepcopy(mutated)
+            stored_mutation["class"] = classified
+            try:
+                records.validate_stored_rep(
+                    stored_mutation, sp, mechanics, ctx)
+            except Exception as exc:  # noqa: BLE001
+                raise AssertionError(
+                    f"validate_stored_rep(stored) raised at {where}: "
+                    f"{type(exc).__name__}: {exc}") from exc
             for gate in gates:
                 try:
-                    result = records.validate_gate(rec, gate, sp)
+                    result = records.validate_gate(
+                        stored_mutation, gate, sp, mechanics, ctx)
                 except Exception as exc:  # noqa: BLE001
                     raise AssertionError(
-                        f"validate_gate {gate} raised at {path} = "
-                        f"{replacement!r}: {type(exc).__name__}: "
-                        f"{exc}") from exc
+                        f"validate_gate {gate} raised at {where}: "
+                        f"{type(exc).__name__}: {exc}") from exc
                 assert isinstance(result, tuple) and len(result) == 3
+    assert not valid_off_list, (
+        "mutations classed VALID off the free-form allow-list: "
+        + repr(valid_off_list[:40]))
 
 
 def main():

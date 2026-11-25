@@ -22,6 +22,7 @@ record plus that produced `class`; `STORED_REP_SCHEMA_DOC` describes it, and
 This keeps `class` from being a precondition of producing `class`.
 """
 import math
+import re
 
 REP_SCHEMA = "adr10.rep/v1"
 VREF_SCHEMA = "adr10.vref/v1"
@@ -31,6 +32,13 @@ INT = "int"
 NUM = "num"
 BOOL = "bool"
 DICT = "dict"
+# INT/NUM are non-negative by default (§1.2, Low-4).  A field that is
+# genuinely allowed to be negative names that here, so the allowance is
+# explicit in the schema instead of an exception hidden in the checker.
+SIGNED_INT = ("signed_int", None)
+SIGNED_NUM = ("signed_num", None)
+
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
 
 
 def LIST(item):
@@ -39,6 +47,12 @@ def LIST(item):
 
 def NULLABLE(inner):
     return ("nullable", inner)
+
+
+def NONNULL(inner):
+    """An optional field that may be absent but, when present, may not be
+    None (INFO counters are numbers, never JSON null)."""
+    return ("nonnull", inner)
 
 
 class ENUM:
@@ -92,12 +106,40 @@ LOADGEN = {
     "error_samples": LIST(STR), "records_path": STR, "records_sha256": STR,
     "summary_sha256": STR,
 }
+# Every INFO counter any classifier or layer-2 validator reads has an explicit
+# type (§1.4, High-1).  They are optional (not every engine emits every
+# counter) but a present value is a non-negative number, never null.
+INFO_COUNTERS = {
+    "snapshot_last_start_us": INT,
+    "snapshot_last_clones_attached": INT,
+    "snapshot_last_attach_us": INT,
+    "snapshot_l1_capture_max_bytes": INT,
+    "snapshot_l1_stalls": INT,
+    "snapshot_l1_stall_max_us": INT,
+    "snapshot_clone_bytes_peak": INT,
+    "snapshot_clone_pin_bytes_peak": INT,
+    "snapshot_retired_peak_bytes": INT,
+    "db_large_index_bytes": INT,
+    "snapshot_copy_step_max_us": INT,
+    "snapshot_pump_call_max_us": INT,
+    "snapshot_clone_done_us": INT,
+    "snapshot_pump_us_at_clone_done": INT,
+    "snapshot_pump_calls": INT,
+    "snapshot_pump_ahead_gated": INT,
+    "snapshot_pump_wait_calls": INT,
+    "snapshot_hard_expand_kills": INT,
+    "snapshot_traversal_us": INT,
+    "snapshot_traversal_done_us": INT,
+    "snapshot_hard_expand_kill_fill_pct": NUM,
+}
+INFO_FIELDS = {f"?{name}": NONNULL(kind)
+               for name, kind in INFO_COUNTERS.items()}
 PHASE = {
     "name": PHASES,
     "?loadgen": LOADGEN,
     "?segments": {"nosave": SEGMENT, "save": SEGMENT, "drain": SEGMENT},
     "?late_requests": INT, "?send_lag": DICT, "?due_lag": DICT,
-    "info_pre": {"path": STR, "sha256": STR, "fields": DICT},
+    "info_pre": {"path": STR, "sha256": STR, "fields": INFO_FIELDS},
     "bgsave": {"send_ns": INT, "reply_ns": INT, "reply": STR, "rtt_ms": NUM},
     "?fork_usec": INT,
     "rdb_saves_before": INT, "rdb_saves_after": INT,
@@ -106,7 +148,7 @@ PHASE = {
     "drain_end_ns": INT,
     "drain_end_reason": ENUM("drained", "timeout"),
     "?first_write": FIRST_WRITE,
-    "info_post": {"path": STR, "sha256": STR, "fields": DICT},
+    "info_post": {"path": STR, "sha256": STR, "fields": INFO_FIELDS},
     "?cmdstats_pre": DICT, "?cmdstats_at_clone_done": DICT,
     "dump": DUMP,
     "?digest_pre": STR, "?digest_dump": STR,
@@ -166,7 +208,7 @@ REP_SCHEMA_DOC = {
             "rdb_cache_sha256": STR, "copy_sha256": STR,
             "input_sha256_after": STR, "rdb_bytes": INT, "S_bytes": INT,
             "K": INT, "N": INT, "k_hi": INT, "size_flag": STR,
-            "deviation_pct": NUM,
+            "deviation_pct": SIGNED_NUM,
         },
         "rep_dir": STR, "rep_dir_fstype": STR, "rep_dir_dev": STR,
     },
@@ -200,7 +242,7 @@ REP_SCHEMA_DOC = {
         "rep_window": {"start_ns": INT, "end_ns": INT},
     },
     "exit": {
-        "expected": BOOL, "?returncode": INT, "?signal": INT,
+        "expected": BOOL, "?returncode": SIGNED_INT, "?signal": SIGNED_INT,
         "stderr_tail": STR, "oom_kill_delta": INT,
     },
 }
@@ -246,6 +288,19 @@ def _check(value, schema, path, missing, invalid):
             if value is not None:
                 _check(value, inner, path, missing, invalid)
             return
+        if kind == "nonnull":
+            _check(value, inner, path, missing, invalid)
+            return
+        if kind == "signed_int":
+            if type(value) is not int:
+                invalid.append(f"{path}: expected an integer")
+            return
+        if kind == "signed_num":
+            if type(value) not in (int, float):
+                invalid.append(f"{path}: expected a number")
+            elif isinstance(value, float) and not math.isfinite(value):
+                invalid.append(f"{path}: expected a finite number")
+            return
         if not isinstance(value, list):
             invalid.append(f"{path}: expected a list")
             return
@@ -264,9 +319,12 @@ def _check(value, schema, path, missing, invalid):
                 if not optional:
                     missing.append(child)
             elif value[key] is None:
-                if not optional and not (isinstance(sub, tuple)
-                                         and sub[0] == "nullable"):
-                    missing.append(child)
+                if not optional:
+                    if not (isinstance(sub, tuple)
+                            and sub[0] == "nullable"):
+                        missing.append(child)
+                elif isinstance(sub, tuple) and sub[0] == "nonnull":
+                    _check(None, sub[1], child, missing, invalid)
             else:
                 _check(value[key], sub, child, missing, invalid)
         return
@@ -276,12 +334,14 @@ def _check(value, schema, path, missing, invalid):
     elif schema == INT:
         if type(value) is not int:
             invalid.append(f"{path}: expected an integer")
+        elif value < 0:
+            invalid.append(f"{path}: expected a non-negative integer")
     elif schema == NUM:
         if type(value) not in (int, float):
             invalid.append(f"{path}: expected a number")
         elif isinstance(value, float) and not math.isfinite(value):
             invalid.append(f"{path}: expected a finite number")
-        elif value < 0 and path.rsplit(".", 1)[-1] != "deviation_pct":
+        elif value < 0:
             invalid.append(f"{path}: expected a non-negative number")
     elif schema == BOOL:
         if type(value) is not bool:
@@ -377,6 +437,8 @@ def _clock_domain_invalid(rec, run_ctx):
 def validate_rep(rec, spec, mechanics, run_ctx):
     """Validity layer 1 (§1.4) for an assembled record.  Returns (ok, missing,
     invalid)."""
+    if not isinstance(rec, dict):
+        return False, [], ["<root>: expected an object"]
     missing, invalid = [], []
     _check(rec, REP_SCHEMA_DOC, "", missing, invalid)
     if missing or invalid:
@@ -397,6 +459,13 @@ def validate_rep(rec, spec, mechanics, run_ctx):
     memory_phases = rec["memory"]["phases"]
     for name, window in memory_phases.items():
         _check(window, MEMWIN, f"memory.phases.{name}", missing, invalid)
+        if isinstance(window, dict) and isinstance(window.get("window"), dict):
+            span = window["window"]
+            start = span.get("start_ns")
+            end = span.get("end_ns")
+            if type(start) is int and type(end) is int and start > end:
+                invalid.append(f"memory.phases.{name}.window: "
+                               f"start_ns > end_ns")
     phase_names = [entry["name"] for entry in rec["phases"]]
     for name in phase_names:
         if name not in memory_phases:
@@ -479,7 +548,10 @@ def validate_rep(rec, spec, mechanics, run_ctx):
 
     if rec["exit"]["expected"] is not True:
         invalid.append("exit.expected: false")
-    if "returncode" not in rec["exit"] and "signal" not in rec["exit"]:
+    has_returncode = ("returncode" in rec["exit"]
+                      and rec["exit"]["returncode"] is not None)
+    has_signal = "signal" in rec["exit"] and rec["exit"]["signal"] is not None
+    if not (has_returncode or has_signal):
         missing.append("exit.returncode|signal")
 
     order = ("engine_ready", "load_verified", "input_renamed", "sampler_ready")
@@ -487,6 +559,8 @@ def validate_rep(rec, spec, mechanics, run_ctx):
         if rec["t"][left] > rec["t"][right]:
             invalid.append(f"t.{left} > t.{right}")
     window = rec["void"]["rep_window"]
+    if window["start_ns"] > window["end_ns"]:
+        invalid.append("void.rep_window: start_ns > end_ns")
     if rec["t"]["bracket_ready"] > window["start_ns"]:
         invalid.append("t.bracket_ready > void.rep_window.start_ns")
     if window["end_ns"] > rec["t"]["bracket_end"]:
@@ -515,21 +589,35 @@ def _valkey_config(prov, spec, missing, invalid):
                            f"Valkey reference")
 
 
+_PROV_CONFIG_KEYS = ("save", "appendonly", "io-threads", "dir", "dbfilename",
+                     "enable-debug-command")
+
+
 def _ferrokv_config(rec, spec, run_ctx, missing, invalid):
     purpose = rec["id"]["purpose"]
+    shipped = spec.resolve("shipped_defaults")
     if purpose in ("negproof_mutant", "smoke"):
         expected = _ctx(run_ctx, "expected_config")
+        declared = expected
     else:
-        expected = spec.resolve("shipped_defaults")
+        expected = shipped
+        declared = None
     config = rec["prov"]["engine_config"]
+    for key, value in config.items():
+        if key in _PROV_CONFIG_KEYS or key in expected:
+            continue
+        if key in shipped and _same_config(value, shipped[key]):
+            continue
+        if declared is not None and key in declared:
+            continue
+        invalid.append(f"prov.engine_config.{key}: unexpected key")
     for key, value in expected.items():
         if key not in config:
             missing.append(f"prov.engine_config.{key}")
         elif not _same_config(config[key], value):
             invalid.append(f"prov.engine_config.{key}: differs from the "
                            f"expected default")
-    for key in ("save", "appendonly", "io-threads", "dir", "dbfilename",
-                "enable-debug-command"):
+    for key in _PROV_CONFIG_KEYS:
         _present(config, key, "prov.engine_config", missing)
 
 
@@ -568,6 +656,25 @@ def _affinity(affinity, missing, invalid):
                 invalid.append(f"host.affinity.{role_a}/{role_b}: overlap")
 
 
+def _close(actual, expected, rel_tol=1 / 1e9, abs_tol=1 / 1e9):
+    return abs(actual - expected) <= max(abs_tol, rel_tol * abs(expected))
+
+
+def _rederive_segment(seg, path, invalid):
+    duration_s = (seg["end_ns"] - seg["start_ns"]) / 1e9
+    count = seg["count"]
+    if duration_s > 0:
+        expected = count / duration_s
+    elif count == 0:
+        expected = 0.0
+    else:
+        invalid.append(f"{path}: {count} ops in a zero-length window")
+        return
+    if not _close(seg["throughput_ops_s"], expected, abs_tol=0.0):
+        invalid.append(f"{path}.throughput_ops_s: does not equal "
+                       f"count/duration")
+
+
 def _phase_checks(entry, engine, manifest_sha, missing, invalid):
     name = entry["name"]
     bgsave = entry["bgsave"]
@@ -577,6 +684,10 @@ def _phase_checks(entry, engine, manifest_sha, missing, invalid):
         invalid.append(f"phases[{name}].bgsave.reply: unexpected")
     if bgsave["send_ns"] > bgsave["reply_ns"]:
         invalid.append(f"phases[{name}].bgsave: reply before send")
+    expected_rtt = (bgsave["reply_ns"] - bgsave["send_ns"]) / 1e6
+    if not _close(bgsave["rtt_ms"], expected_rtt):
+        invalid.append(f"phases[{name}].bgsave.rtt_ms: does not equal "
+                       f"(reply_ns - send_ns)/1e6")
     if entry["rdb_saves_after"] != entry["rdb_saves_before"] + 1:
         invalid.append(f"phases[{name}].rdb_saves: after != before + 1")
     if dump["absent_before"] is not True:
@@ -589,17 +700,43 @@ def _phase_checks(entry, engine, manifest_sha, missing, invalid):
         invalid.append(f"phases[{name}].dump.sha256: does not match manifest")
     if save["first0_ns"] < bgsave["reply_ns"]:
         invalid.append(f"phases[{name}].save.first0_ns < bgsave.reply_ns")
-    if save["end_uncertainty_ns"] < 0:
-        invalid.append(f"phases[{name}].save.end_uncertainty_ns: negative")
+    anchor = save["last1_ns"]
+    if anchor is None:
+        anchor = bgsave["send_ns"]
+    expected_uncertainty = save["first0_ns"] - max(anchor, bgsave["send_ns"])
+    if save["end_uncertainty_ns"] != expected_uncertainty:
+        invalid.append(f"phases[{name}].save.end_uncertainty_ns: does not "
+                       f"equal first0_ns - max(last1_ns, send_ns)")
     if entry["drain_end_ns"] < save["first0_ns"]:
         invalid.append(f"phases[{name}].drain_end_ns < save.first0_ns")
     segments = entry["segments"] if "segments" in entry else None
-    if segments is not None:
+    if segments is not None and isinstance(segments, dict):
         nosave, save_seg = segments["nosave"], segments["save"]
         if not (nosave["start_ns"] < nosave["end_ns"] == bgsave["send_ns"]):
             invalid.append(f"phases[{name}].segments.nosave: window != send")
         if save_seg["start_ns"] != bgsave["send_ns"]:
             invalid.append(f"phases[{name}].segments.save: start != send")
+        for segment in ("nosave", "save", "drain"):
+            _rederive_segment(segments[segment],
+                              f"phases[{name}].segments.{segment}", invalid)
+    first_write = entry.get("first_write") if isinstance(entry, dict) else None
+    if isinstance(first_write, dict):
+        per_key = first_write["per_key"]
+        if not per_key:
+            invalid.append(f"phases[{name}].first_write.per_key: empty")
+        else:
+            expected_first = max(item["latency_ms"] for item in per_key)
+            if not _close(first_write["first_write_ms"], expected_first):
+                invalid.append(f"phases[{name}].first_write.first_write_ms: "
+                               f"does not equal the maximum per-key latency")
+    for key in ("digest_pre", "digest_dump"):
+        digest = entry[key] if key in entry else None
+        if digest is not None and not HEX40.match(digest):
+            invalid.append(f"phases[{name}].{key}: not 40 lowercase hex")
+    valkey_digest = dump["valkey_load"]["digest"]
+    if valkey_digest is not None and not HEX40.match(valkey_digest):
+        invalid.append(f"phases[{name}].dump.valkey_load.digest: "
+                       f"not 40 lowercase hex")
     if "loadgen" in entry and entry["loadgen"] is not None:
         loadgen = entry["loadgen"]
         if loadgen["rc"] != 0:
@@ -667,9 +804,22 @@ def _phase_name(load):
     return load if isinstance(load, str) and load in PHASES.values else "A"
 
 
-def validate_gate(rec, gate, spec):
+def validate_gate(rec, gate, spec, mechanics=None, run_ctx=None):
     """Validity layer 2 (§1.3) for one gate on a stored record.  Returns
-    (ok, missing, invalid)."""
+    (ok, missing, invalid).
+
+    By construction the gate body only runs on a layer-1-valid stored record:
+    the stored-record validation (which also re-derives ``class``) runs first
+    and any non-dict, layer-1 failure or missing/malformed/mismatched class
+    returns before any gate logic."""
+    if not isinstance(rec, dict):
+        return False, [], ["<root>: expected an object"]
+    if mechanics is None or run_ctx is None:
+        return False, [], ["validate_gate: mechanics and run_ctx are required"]
+    stored_ok, stored_missing, stored_invalid = validate_stored_rep(
+        rec, spec, mechanics, run_ctx)
+    if not stored_ok:
+        return False, stored_missing, stored_invalid
     missing, invalid = [], []
     engine = rec["id"]["engine"]
     load = rec["id"]["load"]
@@ -766,6 +916,14 @@ def validate_gate(rec, gate, spec):
                 if not digest:
                     missing.append(
                         f"phases[{name}].dump.valkey_load.digest")
+                pre = _child(entry, "digest_pre")
+                dumped = _child(entry, "digest_dump")
+                if pre is not None and dumped is not None and pre != dumped:
+                    invalid.append(f"phases[{name}]: digest_pre != "
+                                   f"digest_dump")
+                if digest is not None and pre is not None and pre != digest:
+                    invalid.append(f"phases[{name}]: digest_pre != the "
+                                   f"Valkey digest")
     elif gate in ("G15", "G15mixed"):
         name = _phase_name(load)
         entry = _phase(rec, name)
@@ -885,6 +1043,8 @@ def _class(outcome, criterion, reasons, missing):
 def classify_rep(rec, spec, mechanics, run_ctx):
     """Classify one assembled record (§1.4).  Returns the §1.2 ``class``
     object; the caller stores it alongside the record."""
+    if not isinstance(rec, dict):
+        return _class("ERROR", None, ["<root>: expected an object"], [])
     clock_invalid = _clock_domain_invalid(rec, run_ctx)
     if clock_invalid:
         return _class("ERROR", None, clock_invalid, [])
@@ -957,6 +1117,8 @@ def classify_rep(rec, spec, mechanics, run_ctx):
 
 
 def validate_class(record_class):
+    if not isinstance(record_class, dict):
+        return False, [], ["<root>: expected an object"]
     missing, invalid = [], []
     _check(record_class, CLASS_SCHEMA, "", missing, invalid)
     return not (missing or invalid), missing, invalid
@@ -964,14 +1126,23 @@ def validate_class(record_class):
 
 def validate_stored_rep(rec, spec, mechanics, run_ctx):
     """Validity layer 1 for a stored record: assembled fields plus the
-    produced ``class``.  Returns (ok, missing, invalid)."""
+    produced ``class``.  Returns (ok, missing, invalid).
+
+    The stored class is re-derived with ``classify_rep``; a stored class that
+    differs from it is ``ERROR stored_verdict_mismatch`` (§R0.5)."""
+    if not isinstance(rec, dict):
+        return False, [], ["<root>: expected an object"]
     ok, missing, invalid = validate_rep(rec, spec, mechanics, run_ctx)
     class_missing, class_invalid = [], []
-    if "class" not in rec:
+    if "class" not in rec or rec["class"] is None:
         class_missing.append("class")
     else:
         _check(rec["class"], CLASS_SCHEMA, "class",
                class_missing, class_invalid)
+        if not class_missing and not class_invalid:
+            derived = classify_rep(rec, spec, mechanics, run_ctx)
+            if rec["class"] != derived:
+                invalid.append("class: stored_verdict_mismatch")
     missing = missing + class_missing
     invalid = invalid + class_invalid
     return not (missing or invalid), missing, invalid
