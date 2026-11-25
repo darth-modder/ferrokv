@@ -828,9 +828,11 @@ def classify_bracket(bracket, spec):
     if outcome == "refused":
         return "ERROR", "bracket_refused", False
     if outcome == "inconclusive":
-        measured = bracket["other_pct_of_core"]
-        bound = bracket["unseen_bound_pct_of_core"]
-        limit = spec.raw(
+        # One canonical contract: the limit is a fraction from num(); the
+        # measured shares are percentages, converted here.
+        measured = bracket["other_pct_of_core"] / spec.PERCENT
+        bound = bracket["unseen_bound_pct_of_core"] / spec.PERCENT
+        limit = spec.num(
             "common.void.criteria.host_load_sample."
             "other_process_cpu_max_pct_of_core")
         if measured > limit:
@@ -865,11 +867,12 @@ def _invalid_calibration(rec, spec):
     entry = _phase(rec, load)
     if entry is None or "t_ms" not in entry or "busy_share" not in entry:
         return None
-    nominal = spec.raw(f"cells.G15.loads.{load}.T_ms")
+    nominal = spec.num(f"cells.G15.loads.{load}.T_ms")  # seconds
     lo = spec.num("cells.G15.T_band_lo") * nominal
     hi = spec.num("cells.G15.T_band_hi") * nominal
     busy = spec.num("cells.G15.busy_share_min")
-    if not (lo <= entry["t_ms"] <= hi) or entry["busy_share"] < busy:
+    if not (lo <= entry["t_ms"] * spec.SECONDS_PER_MILLI <= hi) \
+            or entry["busy_share"] < busy:
         return "load_calibration"
     return None
 
@@ -918,23 +921,26 @@ def classify_rep(rec, spec, mechanics, run_ctx):
         return as_void("memavailable")
     if kind == "VOID":
         return as_void(reason)
-    gap_limit = spec.raw("common.void.criteria.control_gap.gap_ms")
-    if void["control"]["max_gap_ms"] > gap_limit:
+    gap_limit = spec.num("common.void.criteria.control_gap.gap_ms")  # seconds
+    if void["control"]["max_gap_ms"] * spec.SECONDS_PER_MILLI \
+            > gap_limit:
         return as_void("control_gap")
 
     if kind == "INVALID":
         return _class("INVALID", None, [reason], [])
 
-    skew_limit = spec.raw("common.memory_sampler.skew_fail_pct")
+    skew_limit = spec.num("common.memory_sampler.skew_fail_pct")  # fraction
     for window in rec["memory"]["phases"].values():
         if isinstance(window, dict) \
-                and window["skewed_or_missed_pct"] > skew_limit:
+                and window["skewed_or_missed_pct"] / spec.PERCENT \
+                > skew_limit:
             return _class("INVALID", None, ["sampler_skew"], [])
     if rec["id"]["engine"] == "valkey":
-        pct_of_s = spec.raw("common.memory_sampler.skew_error_bound_pct_of_s")
+        pct_of_s = spec.num(
+            "common.memory_sampler.skew_error_bound_pct_of_s")
         bound_limit = max(
             spec.num("common.memory_sampler.skew_error_bound_mib"),
-            rec["prov"]["dataset"]["S_bytes"] * pct_of_s / spec.PERCENT)
+            rec["prov"]["dataset"]["S_bytes"] * pct_of_s)
         for window in rec["memory"]["phases"].values():
             if isinstance(window, dict) \
                     and window["skew_error_bound_bytes"] > bound_limit:

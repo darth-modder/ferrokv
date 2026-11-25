@@ -38,8 +38,11 @@ records = load("adr10_records")
 def gate_spec_path():
     value = os.environ.get("ADR10_GATE_SPEC")
     candidates = [Path(value)] if value else []
-    candidates.append(ROOT.parent / "artifacts" / "adr-0010" / "c" / "step4"
-                      / "gate-spec.md")
+    base = ROOT.parent / "artifacts" / "adr-0010" / "c" / "step4"
+    candidates.extend([
+        base / "gate-spec.md",
+        base / "history" / "gate-spec.pre-fable-v8-20261125.md",
+    ])
     for candidate in candidates:
         if candidate.is_file() and spec.sha256_file(candidate) == V7_SHA256:
             return candidate
@@ -49,7 +52,9 @@ def gate_spec_path():
 def real_spec():
     path = gate_spec_path()
     if path is None:
-        return None
+        raise AssertionError(
+            "the real v7 gate-spec is not reachable; pinned sha "
+            f"{V7_SHA256}; set ADR10_GATE_SPEC")
     return spec.load(str(path), V7_SHA256)
 
 
@@ -287,9 +292,7 @@ def test_mechanics_values_and_sha():
 
 
 def test_strict_fallback_parses_the_real_spec():
-    path = gate_spec_path()
-    if path is None:
-        return
+    path = real_spec().path
     try:
         import yaml
     except ImportError:
@@ -300,8 +303,6 @@ def test_strict_fallback_parses_the_real_spec():
 
 def test_unit_conversion_by_key_suffix():
     loaded = real_spec()
-    if loaded is None:
-        return
     assert loaded.num("cells.G10.ceiling_us") == 0.0015
     assert loaded.num("common.memory_sampler.interval_ms") == 0.1
     assert loaded.num("cells.G3.no_save_window_min_s") == 1
@@ -333,8 +334,6 @@ def test_unit_conversion_by_key_suffix():
 
 def test_shipped_default_accessor_converts_hyphen_keys():
     loaded = real_spec()
-    if loaded is None:
-        return
     assert abs(loaded.shipped_default("snapshot-slice-us") - 20e-6) < 1e-12
     assert abs(loaded.shipped_default("snapshot-pump-cap-us") - 500e-6) < 1e-12
     assert loaded.shipped_default("snapshot-pump-max-us") == 0.0015
@@ -495,81 +494,51 @@ def test_sha256_file_errors_are_spec_errors():
         lambda: spec.sha256_file(SCRIPTS / "does-not-exist-r1fix"))
 
 
+def test_superseded_modules_raise_on_import():
+    for name in ("adr10_gate", "adr10_windows_runner",
+                 "adr10_gate_selftest"):
+        try:
+            load(name)
+        except ImportError as exc:
+            assert "superseded by adr10_rig.py" in str(exc), (name, exc)
+        else:
+            raise AssertionError(f"{name} was importable; it is superseded")
+
+
 def numeric_leaf_paths(node, prefix=""):
-    """Every numeric mapping leaf; list items have no dot-addressable path."""
+    """Every numeric leaf, mapping or list (list items use their index)."""
     if isinstance(node, dict):
         for key, value in node.items():
             path = f"{prefix}.{key}" if prefix else str(key)
             yield from numeric_leaf_paths(value, path)
         return
     if isinstance(node, list):
+        for index, value in enumerate(node):
+            path = f"{prefix}.{index}" if prefix else str(index)
+            yield from numeric_leaf_paths(value, path)
         return
     if isinstance(node, bool) or not isinstance(node, (int, float)):
         return
     yield prefix
 
 
-# The complete v7 raw-only list.  `test_every_numeric_leaf_is_canonical_or_raw`
-# derives it by calling `num()` on every numeric mapping leaf; the report copies
-# this list.  A `_pct_of_core` override or suffix addition shrinks it.
+# The complete v7 raw-only list over EVERY numeric leaf (mapping keys and
+# list indices).  `test_every_numeric_leaf_is_canonical_or_raw` derives it by
+# calling `num()` on every leaf; the report copies this list.  A suffix or
+# override addition (e.g. the L2 `fill_pct_hard`, `ceiling_min_us_for_red`)
+# shrinks it; adding a list leaf that has no unit-bearing parent key grows it.
 RAW_ONLY_NUMERIC_LEAVES = {
-    "shipped_defaults.snapshot-slice-us",
-    "shipped_defaults.snapshot-min-duty-pct",
-    "shipped_defaults.snapshot-pump-cap-us",
-    "shipped_defaults.snapshot-pump-max-us",
-    "common.dataset_shapes.test_vectors_in_manifest",
-    "common.dataset_layouts.one.keys",
-    "common.dataset_layouts.10k100k.keys",
-    "common.dataset_layouts.16k65k.keys",
-    "common.dataset_layouts.mixed.small_fields",
-    "common.dataset_layouts.one_huge.huge_keys",
-    "common.dataset_layouts.one_huge.huge_tiny_entries",
-    "common.dataset_layouts.one_huge.huge_digests",
-    "common.reference.valkey_io_threads",
-    "common.reference.valkey_window_extra_ticks",
-    "common.memory_sampler.interval_selection_min_ticks",
-    "common.memory_sampler.interval_selection_p99_ms_max_for_100",
-    "common.memory_sampler.interval_selection_p99_ms_max_for_250",
-    "common.memory_sampler.interval_selection_p99_ms_max_for_500",
-    "common.memory_sampler.invalid_reps_max_per_cell",
-    "common.retest.max_retests",
-    "common.retest.max_cells",
-    "common.retest.reps_multiplier",
-    "common.void.max_per_cell",
-    "common.void.idle_calibration.runs",
-    "common.void.criteria.host_load_sample.inconclusive_max_per_cell",
-    "common.void.interruption_max_per_run",
-    "common.dataset_max_rounds",
-    "cells.G1.threshold_ms_over_fork",
+    "cells.G1.negproof_attach_sleep.factor_over_bar",
     "cells.G1.reps",
     "cells.G1.retest_trigger_ms_over_valkey_median_fork",
-    "cells.G1.negproof_attach_sleep.factor_over_bar",
-    "cells.G1b.attach_ms_target",
-    "cells.G1b.reps",
-    "cells.G1b.expected_open_clones",
-    "cells.G1b.threshold_ms_over_fork",
-    "cells.G2.threshold_ms_over_valkey",
-    "cells.G2.first_write_threshold_ms_over_fork",
-    "cells.G2.reps",
-    "cells.G2.explanation_trigger_ratio_vs_valkey",
-    "cells.G2.void_cap",
-    "cells.G2.windows_threshold_ms_over_no_save_fork",
-    "cells.G2b.fill_pct_hard",
-    "cells.G2b.over_the_wire.fields",
-    "cells.G2b.over_the_wire.reps",
-    "cells.G2b.reps",
-    "cells.G3.closed_loop.clients",
-    "cells.G3.closed_loop.pipeline",
-    "cells.G3.reps",
-    "cells.G4.reps",
-    "cells.G4.l2_bits_per_bucket",
-    "cells.G5.seeds",
-    "cells.G6.reps",
-    "cells.G7.reps",
-    "cells.G8.reps",
-    "cells.G9.reps",
-    "cells.G10.ceiling_min_us_for_red",
+    "cells.G1.threshold_ms_over_fork",
     "cells.G10.reps",
+    "cells.G10.wire_ops.hash.0.k",
+    "cells.G10.wire_ops.hash.1.k",
+    "cells.G10.wire_ops.hash.2.k",
+    "cells.G10.wire_ops.hash.3.k",
+    "cells.G10.wire_ops.set.0.k",
+    "cells.G10.wire_ops.set.1.k",
     "cells.G10.wire_ops.threshold_ms_over_valkey",
     "cells.G11.reps",
     "cells.G12.reps",
@@ -578,26 +547,74 @@ RAW_ONLY_NUMERIC_LEAVES = {
     "cells.G13.cells_thread",
     "cells.G13.reps",
     "cells.G14.reps",
+    "cells.G15.g2_g3_under_S_M.probe.clients",
+    "cells.G15.g2_g3_under_S_M.probe.pipeline",
     "cells.G15.idle_calibration_median",
-    "cells.G15.loads.S.clients",
-    "cells.G15.loads.S.pipeline",
-    "cells.G15.loads.M.clients",
-    "cells.G15.loads.M.pipeline",
+    "cells.G15.load_calibration_max_per_cell",
     "cells.G15.loads.L10.extra.clients",
     "cells.G15.loads.L10.extra.pipeline",
+    "cells.G15.loads.L100.extra.clients",
+    "cells.G15.loads.L100.extra.pipeline",
     "cells.G15.loads.L25.extra.clients",
     "cells.G15.loads.L25.extra.pipeline",
     "cells.G15.loads.L50.extra.clients",
     "cells.G15.loads.L50.extra.pipeline",
-    "cells.G15.loads.L100.extra.clients",
-    "cells.G15.loads.L100.extra.pipeline",
-    "cells.G15.g2_g3_under_S_M.probe.clients",
-    "cells.G15.g2_g3_under_S_M.probe.pipeline",
+    "cells.G15.loads.M.clients",
+    "cells.G15.loads.M.pipeline",
+    "cells.G15.loads.S.clients",
+    "cells.G15.loads.S.pipeline",
     "cells.G15.reps",
-    "cells.G15.load_calibration_max_per_cell",
+    "cells.G1b.attach_ms_target",
+    "cells.G1b.expected_open_clones",
+    "cells.G1b.fork_ms_range.0",
+    "cells.G1b.fork_ms_range.1",
+    "cells.G1b.reps",
+    "cells.G1b.threshold_ms_over_fork",
+    "cells.G2.explanation_trigger_ratio_vs_valkey",
+    "cells.G2.first_write_threshold_ms_over_fork",
+    "cells.G2.reps",
+    "cells.G2.threshold_ms_over_valkey",
+    "cells.G2.void_cap",
+    "cells.G2.windows_threshold_ms_over_no_save_fork",
+    "cells.G2b.over_the_wire.fields",
+    "cells.G2b.over_the_wire.reps",
+    "cells.G2b.reps",
+    "cells.G3.closed_loop.clients",
+    "cells.G3.closed_loop.pipeline",
+    "cells.G3.reps",
+    "cells.G4.l2_bits_per_bucket",
+    "cells.G4.reps",
+    "cells.G5.seeds",
+    "cells.G6.reps",
+    "cells.G7.reps",
+    "cells.G8.reps",
+    "cells.G9.reps",
     "cells.L3.reps",
     "cells.L3.storm_pipeline",
     "cells.L8.reps",
+    "common.dataset_layouts.10k100k.keys",
+    "common.dataset_layouts.16k65k.keys",
+    "common.dataset_layouts.mixed.small_fields",
+    "common.dataset_layouts.one.keys",
+    "common.dataset_layouts.one_huge.huge_digests",
+    "common.dataset_layouts.one_huge.huge_keys",
+    "common.dataset_layouts.one_huge.huge_tiny_entries",
+    "common.dataset_max_rounds",
+    "common.dataset_shapes.test_vectors_in_manifest",
+    "common.memory_sampler.interval_selection_min_ticks",
+    "common.memory_sampler.interval_selection_p99_ms_max_for_100",
+    "common.memory_sampler.interval_selection_p99_ms_max_for_250",
+    "common.memory_sampler.interval_selection_p99_ms_max_for_500",
+    "common.memory_sampler.invalid_reps_max_per_cell",
+    "common.reference.valkey_io_threads",
+    "common.reference.valkey_window_extra_ticks",
+    "common.retest.max_cells",
+    "common.retest.max_retests",
+    "common.retest.reps_multiplier",
+    "common.void.criteria.host_load_sample.inconclusive_max_per_cell",
+    "common.void.idle_calibration.runs",
+    "common.void.interruption_max_per_run",
+    "common.void.max_per_cell",
     "run_plan.rows.R1.reps",
     "run_plan.rows.R2.reps",
     "run_plan.rows.R3.reps",
@@ -609,13 +626,15 @@ RAW_ONLY_NUMERIC_LEAVES = {
     "run_plan.rows.R7.reps",
     "run_plan.rows.R8w.reps",
     "run_plan.rows.W1.reps",
+    "shipped_defaults.snapshot-min-duty-pct",
+    "shipped_defaults.snapshot-pump-cap-us",
+    "shipped_defaults.snapshot-pump-max-us",
+    "shipped_defaults.snapshot-slice-us",
 }
 
 
 def test_every_numeric_leaf_is_canonical_or_raw():
     loaded = real_spec()
-    if loaded is None:
-        return
     raw_only = set()
     for path in numeric_leaf_paths(loaded.doc):
         try:
@@ -627,10 +646,90 @@ def test_every_numeric_leaf_is_canonical_or_raw():
         sorted(RAW_ONLY_NUMERIC_LEAVES - raw_only))
 
 
+def test_list_leaves_take_the_parent_key_suffix():
+    loaded = real_spec()
+    # sizes_mib.0 -> MiB, sweep_mb.0 -> MiB (both list elements).
+    assert loaded.num("common.dataset_layouts.one.sizes_mib.0") == 100 * 2 ** 20
+    assert loaded.num("common.dataset_layouts.one.sizes_mib.2") == 1024 * 2 ** 20
+    assert loaded.num("cells.G2b.sweep_mb.0") == 1 * 2 ** 20
+    assert loaded.num("cells.G2b.sweep_mb.5") == 32 * 2 ** 20
+    assert loaded.raw("cells.G2b.sweep_mb.5") == 32
+    # A list element with no unit-bearing parent key stays raw.
+    assert loaded.raw("cells.G1b.fork_ms_range.0") == 10
+    assert raises_spec_error(
+        lambda: loaded.num("cells.G1b.fork_ms_range.0"))
+    # Index errors and non-index segments on a list are SpecErrors.
+    assert raises_spec_error(
+        lambda: loaded.num("cells.G2b.sweep_mb.99"))
+    assert raises_spec_error(
+        lambda: loaded.resolve("cells.G2b.sweep_mb.first"))
+
+
+def test_l2_override_keys_are_canonical():
+    loaded = real_spec()
+    assert loaded.num("cells.G2b.fill_pct_hard") == 5.0
+    assert abs(loaded.num("cells.G10.ceiling_min_us_for_red") - 0.00144) < 1e-12
+
+
+def test_percent_vs_fraction_contract():
+    loaded = real_spec()
+    low = {"outcome": "inconclusive", "other_pct_of_core": 3.0,
+           "unseen_bound_pct_of_core": 0.0}
+    kind, reason, by_bound = records.classify_bracket(low, loaded)
+    assert (kind, reason, by_bound) == ("VALID", None, True)
+    high = dict(low, other_pct_of_core=6.0)
+    kind, reason, by_bound = records.classify_bracket(high, loaded)
+    assert (kind, reason) == ("VOID", "host_load_sample")
+
+
+def test_reference_loads_derive_from_the_dataset_pairs():
+    row = {"engines": ["V"], "gates": ["G10"], "phases": ["A"],
+           "datasets": {"hash/one/100/tiny": ["S"]}}
+    assert spec._row_reference("Rx", row, ["V"]) == ("valkey", ["S"])
+    assert raises_spec_error(
+        lambda: spec._row_reference_loads("Rx", {"datasets": {}}))
+
+
+def test_default_os_must_be_linux_or_windows():
+    row = {"datasets": ["hash/one/100/tiny"], "load": "none",
+           "engines": ["D"], "gates": ["G10"], "reps": 1}
+    for bad in ("banana", "", "Linux"):
+        doc = {"run_plan": {"default_os": bad,
+                            "rows": {"R1": dict(row)}, "external": ["G5"]}}
+        assert raises_spec_error(
+            lambda d=doc: spec.expected_matrix(spec.Spec("plan", "0" * 64, d)))
+    # A Windows-only gate needs an explicit row os even with a default.
+    windows = {"datasets": ["hash/one/100/tiny"], "engines": ["D"],
+               "gates": ["G2_windows"], "reps": 1}
+    doc = {"run_plan": {"default_os": "linux",
+                        "rows": {"W1": windows}, "external": ["G5"]}}
+    assert raises_spec_error(
+        lambda: spec.expected_matrix(spec.Spec("plan", "0" * 64, doc)))
+
+
+def test_derived_cells_carry_write_free_and_binary():
+    loaded = real_spec()
+    doc = copy.deepcopy(loaded.doc)
+    doc["run_plan"]["default_os"] = "linux"
+    matrix = spec.expected_matrix(spec.Spec(loaded.path, loaded.sha256, doc))
+    r1 = [c for c in matrix["cells"] if c["row"] == "R1"]
+    assert r1 and all(c["write_free_rep_per_dataset_engine"] is True
+                      for c in r1)
+    assert all("binary" not in c for c in r1)
+    r5p = [c for c in matrix["cells"] if c["row"] == "R5p"]
+    expected = loaded.resolve("r5_prime_binary")
+    assert r5p and all(c["binary"] == expected for c in r5p)
+    # A stated binary that names no top-level key is a SpecError.
+    broken = copy.deepcopy(loaded.doc)
+    broken["run_plan"]["default_os"] = "linux"
+    broken["run_plan"]["rows"]["R5p"]["binary"] = "no_such_binary_key"
+    assert raises_spec_error(
+        lambda: spec.expected_matrix(
+            spec.Spec(loaded.path, loaded.sha256, broken)))
+
+
 def test_threshold_ids_have_v7_numeric_keys():
     loaded = real_spec()
-    if loaded is None:
-        return
     expected = {
         "P.g15_warm_s": 5,
         "P.t_band_lo": 0.9,
@@ -757,8 +856,6 @@ def test_valkey_reference_loads_come_only_from_row_statement():
 
 def test_real_run_plan_matrix():
     loaded = real_spec()
-    if loaded is None:
-        return
     # v7 states neither a row `os` (outside W1) nor run_plan.default_os.
     assert raises_spec_error(lambda: spec.expected_matrix(loaded))
     doc = copy.deepcopy(loaded.doc)

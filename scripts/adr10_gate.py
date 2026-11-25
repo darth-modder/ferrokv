@@ -25,6 +25,7 @@ JSONs carry the evaluated pass expressions and a verdict derived from them.
 
 Standard library only; run with `python3 -I`.
 """
+raise ImportError("superseded by adr10_rig.py (ADR-0010 4e-2a)")
 import argparse
 import atexit
 import csv

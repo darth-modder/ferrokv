@@ -54,8 +54,35 @@ def load(name):
 ds = load("adr10_dataset")
 sampler = load("adr10_sampler")
 bincheck = load("adr10_bincheck")
-gate = load("adr10_gate")
-win = load("adr10_windows_runner")
+
+# RETIRED (r1 fix round 3): `adr10_gate`, `adr10_windows_runner` and
+# `adr10_gate_selftest` are superseded and now raise ImportError at module
+# top, so the tests that exercised only them are kept on disk as history but
+# removed from the live list.  Each entry names the reason.
+RETIRED_TESTS = {
+    "test_gate_g1_pass_and_fail":
+        "exercises only superseded adr10_gate (Spec, eval_g1)",
+    "test_gate_g2_first_write_bar":
+        "exercises only superseded adr10_gate (eval_g2)",
+    "test_gate_g15_duty_curve_and_pump":
+        "exercises only superseded adr10_gate (eval_duty)",
+    "test_gate_g10_invariant_and_ceiling":
+        "exercises only superseded adr10_gate (eval_g10)",
+    "test_gate_void_and_retest_bookkeeping":
+        "exercises only superseded adr10_gate (CellRules, InvalidRepTracker)",
+    "test_gate_cell_store_recovers_an_interrupted_attempt":
+        "exercises only superseded adr10_gate (CellStore)",
+    "test_gate_bgsave_window_and_anchor":
+        "exercises only superseded adr10_gate (rdb_bgsave_window)",
+    "test_win_timer_probe_logic_and_parsing":
+        "exercises only superseded adr10_windows_runner",
+    "test_win_absolute_bars":
+        "exercises only superseded adr10_windows_runner",
+    "test_procgroup_cleanup_on_crash_mid_rep":
+        "exercises only superseded adr10_gate (ProcGroup, subprocess import)",
+    "test_procgroup_cleanup_on_sigint":
+        "exercises only superseded adr10_gate (ProcGroup, subprocess import)",
+}
 
 
 def scratch(name):
@@ -635,7 +662,7 @@ def test_foreign_process_cpu_is_counted():
             child.wait()
     end = sampler.snapshot_cpu()
     result = sampler.void_share(start, end, roots=[], rig_pid=None,
-                                threshold_pct=5)
+                                threshold_fraction=0.05)
     assert result["other_cpu_jiffies"] > 0, result
     assert result["other_pct_of_core"] > 0, result
     assert result["void"] is True, result
@@ -656,7 +683,7 @@ def test_reaped_allowlisted_child_is_not_counted():
         time.sleep(1.0)
         end = sampler.snapshot_cpu(collect_children=True)
         result = sampler.void_share(start, end, roots=[root.pid],
-                                    rig_pid=os.getpid(), threshold_pct=5)
+                                    rig_pid=os.getpid(), threshold_fraction=0.05)
     finally:
         root.kill()
         root.wait()
@@ -672,7 +699,7 @@ def test_void_bracket_refuses_a_missing_root_at_end():
     start = snap(0, {10: cpu_stat(ppid=os.getpid())})
     end = snap(1_000_000_000, {})
     result = sampler.void_share(start, end, roots=[10], rig_pid=os.getpid(),
-                                threshold_pct=5)
+                                threshold_fraction=0.05)
     assert result["refused"] is True, result
     assert result["void"] is False, result
     assert any("missing at the bracket end" in e
@@ -685,7 +712,7 @@ def test_void_bracket_refuses_a_zombie_root_at_end():
     zombie["state"] = "Z"
     end = snap(1_000_000_000, {10: zombie})
     result = sampler.void_share(start, end, roots=[10], rig_pid=os.getpid(),
-                                threshold_pct=5)
+                                threshold_fraction=0.05)
     assert result["refused"] is True, result
     assert result["void"] is False, result
     assert any("zombie at the bracket end" in e
@@ -707,7 +734,7 @@ def test_allowlist_is_keyed_by_identity_not_pid():
         900: cpu_stat(utime=0, ppid=1, starttime=1),
     }, boottime_ns=boot)
     result = sampler.void_share(start, end, roots=[500], rig_pid=os.getpid(),
-                                threshold_pct=5)
+                                threshold_fraction=0.05)
     row = [r for r in result["per_identity"] if r["starttime"] == 2000]
     assert row and row[0]["own_jiffies"] == 50, result
     assert result["other_cpu_jiffies"] >= 50, result
@@ -728,7 +755,7 @@ def test_born_in_bracket_base_is_zero():
         501: cpu_stat(utime=50, ppid=1, starttime=2000),
     }, boottime_ns=boot)
     result = sampler.void_share(start, end, roots=[], rig_pid=None,
-                                threshold_pct=5, series=[middle])
+                                threshold_fraction=0.05, series=[middle])
     row = [r for r in result["per_identity"] if r["pid"] == 501][0]
     assert row["own_jiffies"] == 50, result
     assert result["head_set"] == [], result
@@ -746,7 +773,7 @@ def test_carried_reap_reaches_the_grandparent_once():
     })
     end = snap(2_000_000_000, {200: cpu_stat(ppid=1, starttime=1)})
     result = sampler.void_share(start, end, roots=[], rig_pid=None,
-                                threshold_pct=5, series=[middle])
+                                threshold_fraction=0.05, series=[middle])
     # The parent never reaped, so the bracket is inconclusive, but the child's
     # CPU is not counted twice (no invented jiffies).
     assert result["other_cpu_jiffies"] >= 0, result
@@ -764,7 +791,7 @@ def test_unseen_parent_bound_is_reported():
     })
     end = snap(2_000_000_000, {1: cpu_stat(ppid=0, starttime=1)})
     result = sampler.void_share(start, end, roots=[], rig_pid=None,
-                                threshold_pct=5, series=[middle])
+                                threshold_fraction=0.05, series=[middle])
     assert result["unseen_identities"], result
     assert result["unseen_bound_jiffies"] >= 4 * hz, result
     assert result["outcome"] == "invalid_rerun", result
@@ -778,7 +805,7 @@ def test_foreign_short_lived_child_is_counted_by_parent_reap():
     start = snap(0, {200: cpu_stat(ppid=1)})
     end = snap(1_000_000_000, {200: cpu_stat(cutime=child_jiffies, ppid=1)})
     result = sampler.void_share(start, end, roots=[], rig_pid=None,
-                                threshold_pct=5)
+                                threshold_fraction=0.05)
     assert abs(result["other_pct_of_core"] - 25.0) < 1.0, result
     assert result["inconclusive"] is False, result
     assert result["outcome"] == "void", result
@@ -798,7 +825,7 @@ def test_foreign_autoreap_is_void_and_inconclusive():
     })
     end = snap(4_000_000_000, {200: cpu_stat(ppid=1, cutime=0, starttime=1)})
     result = sampler.void_share(start, end, roots=[], rig_pid=None,
-                                threshold_pct=5, series=[middle])
+                                threshold_fraction=0.05, series=[middle])
     assert result["inconclusive"] is True, result
     assert result["void"] is True, result
     assert result["outcome"] == "void", result
@@ -818,13 +845,13 @@ def test_inconclusive_below_threshold_is_invalid_rerun_and_third_is_host_unfit()
     end = snap(80_000_000_000, {200: cpu_stat(ppid=1, cutime=0,
                                               starttime=1)})
     result = sampler.void_share(start, end, roots=[], rig_pid=None,
-                                threshold_pct=5, series=[middle])
+                                threshold_fraction=0.05, series=[middle])
     assert result["inconclusive"] is True, result
     assert result["other_pct_of_core"] <= 5, result
     assert result["outcome"] == "invalid_rerun", result
     assert result["void"] is False, result
     third = sampler.void_share(start, end, roots=[], rig_pid=None,
-                               threshold_pct=5, series=[middle],
+                               threshold_fraction=0.05, series=[middle],
                                prior_inconclusive=2)
     assert third["inconclusive_count"] == 3, third
     assert third["host_unfit"] is True, third
@@ -841,7 +868,7 @@ def test_rig_own_cpu_is_excluded_but_its_reaped_child_is_counted():
     end = snap(1_000_000_000, {
         rig: cpu_stat(ppid=1, utime=int(0.2 * hz), cutime=child_jiffies)})
     result = sampler.void_share(start, end, roots=[], rig_pid=rig,
-                                threshold_pct=5)
+                                threshold_fraction=0.05)
     assert abs(result["other_pct_of_core"] - 25.0) < 1.0, result
     rig_row = [row for row in result["per_identity"] if row["rig"]]
     assert rig_row and rig_row[0]["own_jiffies"] == int(0.2 * hz), result
@@ -852,7 +879,7 @@ def test_root_reaped_by_rig_is_a_refused_bracket():
     start = snap(0, {300: cpu_stat(ppid=os.getpid(), utime=0)})
     end = snap(4_000_000_000, {})
     result = sampler.void_share(start, end, roots=[300], rig_pid=os.getpid(),
-                                threshold_pct=5)
+                                threshold_fraction=0.05)
     assert result["refused"] is True, result
     assert result["void"] is False, result
     assert result["outcome"] == "refused", result
@@ -878,7 +905,7 @@ def test_valkey_fork_child_is_allowlisted_and_idle():
         900: cpu_stat(ppid=1, utime=0),
     })
     result = sampler.void_share(start, end, roots=[400],
-                                rig_pid=os.getpid(), threshold_pct=5,
+                                rig_pid=os.getpid(), threshold_fraction=0.05,
                                 series=[middle])
     assert result["errors"] == [], result
     assert result["other_pct_of_core"] < 5, result
@@ -896,7 +923,7 @@ def test_kernel_thread_is_excluded():
         100: cpu_stat(utime=0, ppid=1),
     })
     result = sampler.void_share(start, end, roots=[], rig_pid=None,
-                                threshold_pct=5)
+                                threshold_fraction=0.05)
     assert result["kthread_cpu_jiffies"] == 500, result
     assert result["other_cpu_jiffies"] == 0, result
     assert result["errors"] == [], result
@@ -907,7 +934,7 @@ def test_void_share_includes_steal_and_reports_irq():
     end = snap(1_000_000_000, {100: cpu_stat()},
                system_stats(irq=20, steal=15))
     result = sampler.void_share(start, end, roots=[], rig_pid=None,
-                                threshold_pct=5)
+                                threshold_fraction=0.05)
     assert result["steal_jiffies"] == 10, result
     assert result["other_cpu_jiffies"] == 10, result
     assert result["irq_pct_of_core"] > 0, result
@@ -935,8 +962,8 @@ def test_idle_calibration_median_and_host_fit():
             "idle_softirq_pct_of_core", "idle_kthread_pct_of_core",
             "idle_steal_pct_of_core",
         ],
-        "host_fit_max": 2,
-        "threshold_pct": 5,
+        "host_fit_max_fraction": 0.02,
+        "threshold_fraction": 0.05,
     }
     report = sampler.idle_calibration(
         config, roots=[], rig_pid=None,
@@ -960,7 +987,7 @@ def test_idle_calibration_flags_an_unfit_host():
     config = {
         "runs": 3, "duration_s": 1, "statistic": "median",
         "records": ["idle_other_pct_of_core"],
-        "host_fit_max": 2, "threshold_pct": 5,
+        "host_fit_max_fraction": 0.02, "threshold_fraction": 0.05,
     }
     report = sampler.idle_calibration(
         config, roots=[], rig_pid=None,
@@ -1748,7 +1775,10 @@ def test_procgroup_cleanup_on_sigint():
 
 def main():
     tests = [(name, value) for name, value in sorted(globals().items())
-             if name.startswith("test_") and callable(value)]
+             if name.startswith("test_") and callable(value)
+             and name not in RETIRED_TESTS]
+    for name in sorted(RETIRED_TESTS):
+        print(f"RETIRED {name}: {RETIRED_TESTS[name]}")
     failures = 0
     for name, test in tests:
         start = time.time()

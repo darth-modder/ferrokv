@@ -17,6 +17,7 @@ refuses to pretend a laptop is the gate host).
 
 Standard library only.
 """
+raise ImportError("superseded by adr10_rig.py (ADR-0010 4e-2a)")
 import argparse
 import json
 import statistics

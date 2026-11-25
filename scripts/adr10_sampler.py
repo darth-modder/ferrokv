@@ -101,6 +101,23 @@ def _stop(_signum, _frame):
 
 _SPEC_SHA256 = None
 _SPEC_DOCS = {}
+_SPEC_MODELS = {}
+
+
+def gate_spec(path, sha256=None):
+    """The pinned `adr10_spec.Spec` (canonical `num()` accessors)."""
+    pin = sha256 if sha256 is not None else _SPEC_SHA256
+    if not pin:
+        sys.exit("--spec-sha256 is required")
+    key = (str(Path(path).resolve()), pin)
+    if key in _SPEC_MODELS:
+        return _SPEC_MODELS[key]
+    try:
+        loaded = adr10_spec.load(path, pin)
+    except adr10_spec.SpecError as exc:
+        sys.exit(str(exc))
+    _SPEC_MODELS[key] = loaded
+    return loaded
 
 
 def gate_document(path, sha256=None):
@@ -111,10 +128,7 @@ def gate_document(path, sha256=None):
     key = (str(Path(path).resolve()), pin)
     if key in _SPEC_DOCS:
         return _SPEC_DOCS[key]
-    try:
-        loaded = adr10_spec.load(path, pin)
-    except adr10_spec.SpecError as exc:
-        sys.exit(str(exc))
+    loaded = gate_spec(path, pin)
     _SPEC_DOCS[key] = loaded.doc
     return loaded.doc
 
@@ -216,8 +230,10 @@ def void_config(path):
     if not isinstance(bracket, str):
         sys.exit(f"{path}: void.criteria.host_load_sample.bracket is missing")
     return {
-        "threshold_pct": _number(
-            node, "other_process_cpu_max_pct_of_core", path),
+        # Canonical fraction (5 -> 0.05) from the one spec accessor.
+        "threshold_fraction": gate_spec(path).num(
+            "common.void.criteria.host_load_sample."
+            "other_process_cpu_max_pct_of_core"),
         "min_bracket_s": _bracket_min_s(bracket, path),
         "series_interval_ms": _number(node, "series_interval_ms", path),
     }
@@ -231,8 +247,9 @@ def idle_config(path):
         "duration_s": _number(node, "duration_s", path),
         "statistic": _choice(node, "statistic", ("median",), path),
         "records": _list(node, "records", path),
-        "host_fit_max": _number(
-            node, "host_fit_max_other_pct_of_core", path),
+        # Canonical fraction (2 -> 0.02) from the one spec accessor.
+        "host_fit_max_fraction": gate_spec(path).num(
+            "common.void.idle_calibration.host_fit_max_other_pct_of_core"),
     }
 
 
@@ -679,7 +696,7 @@ def postflight_roots(end, roots):
     return errors
 
 
-def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
+def void_share(start, end, roots, rig_pid=None, threshold_fraction=None,
                min_bracket_s=None, series=None, prior_inconclusive=0):
     """`other_pct_of_core` per `host_load_sample` (gate-spec v6).
 
@@ -913,13 +930,18 @@ def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
 
     inconclusive = bool(negative_reap) or bool(unseen) or bool(head_set)
     other_pct = pct(other_with_steal)
+    # One canonical contract: the measured shares are percentages and the
+    # limit is a fraction, so compare fractions.
+    other_fraction = other_pct / 100.0
+    unseen_bound_fraction = unseen_bound_pct / 100.0
 
     if errors:
         outcome = "refused"
-    elif threshold_pct is not None and other_pct > threshold_pct:
+    elif threshold_fraction is not None \
+            and other_fraction > threshold_fraction:
         outcome = "void"
-    elif inconclusive and threshold_pct is not None \
-            and other_pct + unseen_bound_pct <= threshold_pct:
+    elif inconclusive and threshold_fraction is not None \
+            and other_fraction + unseen_bound_fraction <= threshold_fraction:
         outcome = "conclusive_by_bound"
     elif inconclusive:
         outcome = "invalid_rerun"
@@ -974,7 +996,7 @@ def void_share(start, end, roots, rig_pid=None, threshold_pct=None,
         "inconclusive_count": inconclusive_count,
         "host_unfit": host_unfit,
         "outcome": outcome,
-        "threshold_pct": threshold_pct,
+        "threshold_fraction": threshold_fraction,
         "errors": errors,
         "refused": bool(errors),
         "void": outcome == "void",
@@ -1001,15 +1023,16 @@ def idle_calibration(config, roots, rig_pid, snapshot_fn=None,
         sleep_fn(config["duration_s"])
         end = snapshot_fn()
         runs.append(void_share(start, end, roots, rig_pid,
-                               threshold_pct=config.get("threshold_pct")))
+                               threshold_fraction=config.get(
+                                   "threshold_fraction")))
     medians = {}
     for record in config["records"]:
         key = IDLE_FIELDS.get(record)
         if key is None:
             raise SystemExit(f"unknown idle record {record!r}")
         medians[record] = statistics.median(run[key] for run in runs)
-    fit_max = config["host_fit_max"]
-    host_fit = medians["idle_other_pct_of_core"] <= fit_max
+    fit_max = config["host_fit_max_fraction"]
+    host_fit = medians["idle_other_pct_of_core"] / 100.0 <= fit_max
     return {
         "mode": "idle_calibration",
         "runs": int(config["runs"]),
@@ -1019,7 +1042,7 @@ def idle_calibration(config, roots, rig_pid, snapshot_fn=None,
         "rig_pid": rig_pid,
         "records": runs,
         **medians,
-        "host_fit_max_other_pct_of_core": fit_max,
+        "host_fit_max_fraction": fit_max,
         "host_fit": host_fit,
         "ok": host_fit and all(not run["errors"] for run in runs),
     }
@@ -1042,7 +1065,8 @@ def run_idle_calibration(args):
         config["runs"] = args.runs
     if args.duration_s is not None:
         config["duration_s"] = args.duration_s
-    config["threshold_pct"] = void_config(args.spec)["threshold_pct"]
+    config["threshold_fraction"] = void_config(
+        args.spec)["threshold_fraction"]
     if args.rig_pid is None:
         sys.exit("--rig-pid is required (4e-1 item 4: no getppid() default)")
     # The sampler itself is part of the allowlist (gate-spec void allowlist).
@@ -1133,7 +1157,7 @@ def run_void_bracket(args):
     # SIGUSR1, waits for this process to exit, and only then reaps the roots.
     end = snapshot_cpu(collect_children=True)
     result = void_share(record_start, end, roots, rig_pid,
-                        threshold_pct=config["threshold_pct"],
+                        threshold_fraction=config["threshold_fraction"],
                         min_bracket_s=config["min_bracket_s"],
                         series=series,
                         prior_inconclusive=args.inconclusive_prior or 0)

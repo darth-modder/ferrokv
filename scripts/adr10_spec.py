@@ -120,6 +120,9 @@ DIMENSIONLESS_THRESHOLDS = {
 }
 
 _TIME_FACTOR = {"us": 1e-6, "ms": 1e-3, "s": 1.0}
+# Public canonical factors for consumers that convert a measured quantity.
+SECONDS_PER_MILLI = _TIME_FACTOR["ms"]
+SECONDS_PER_MICRO = _TIME_FACTOR["us"]
 _KIB = 1024
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
@@ -161,6 +164,9 @@ _SUFFIXES_BY_LENGTH = tuple(
 _KEY_OVERRIDE_TABLE = {
     "other_process_cpu_max_pct_of_core": lambda value: value / PERCENT,
     "host_fit_max_other_pct_of_core": lambda value: value / PERCENT,
+    # 500 (percent) -> 5.0 (fraction); 1440 (us) -> 0.00144 s.
+    "fill_pct_hard": lambda value: value / PERCENT,
+    "ceiling_min_us_for_red": lambda value: value * _TIME_FACTOR["us"],
 }
 
 # The shipped-default CONFIG spellings are hyphenated, so they are raw-only for
@@ -395,6 +401,15 @@ def load_document(path):
 def _resolve(doc, path):
     current = doc
     for key in path.split("."):
+        if isinstance(current, list):
+            if re.fullmatch(r"[0-9]+", key) is None:
+                raise SpecError(f"required YAML key {path}: {key!r} is not "
+                                f"a list index")
+            index = int(key)
+            if index >= len(current):
+                raise SpecError(f"required YAML key {path} is missing")
+            current = current[index]
+            continue
         if not isinstance(current, dict) or key not in current:
             raise SpecError(f"required YAML key {path} is missing")
         current = current[key]
@@ -426,11 +441,10 @@ def _bool(doc, path):
 
 
 def _convert(doc, path, value):
-    if "." in path:
-        parent_path, leaf = path.rsplit(".", 1)
-    else:
-        parent_path, leaf = "", path
+    segments = path.split(".")
+    leaf = segments[-1]
     if leaf == "value":
+        parent_path = path.rsplit(".", 1)[0] if "." in path else ""
         parent = _resolve(doc, parent_path)
         if not isinstance(parent, dict) or "units" not in parent:
             raise SpecError(f"YAML key {path} is a value leaf without a "
@@ -442,11 +456,20 @@ def _convert(doc, path, value):
         if converter is None:
             raise SpecError(f"YAML key {path} has unknown units {units!r}")
         return converter(value)
-    override = _KEY_OVERRIDE_TABLE.get(leaf)
+    # A list element takes its unit from the parent key's suffix, e.g.
+    # cells.G10.wire_ops.sizes_mib.0 -> base key sizes_mib -> MiB.
+    if re.fullmatch(r"[0-9]+", leaf) is not None:
+        if len(segments) < 2:
+            raise SpecError(f"YAML key {path} is a list index without a "
+                            f"parent key")
+        unit_key = segments[-2]
+    else:
+        unit_key = leaf
+    override = _KEY_OVERRIDE_TABLE.get(unit_key)
     if override is not None:
         return override(value)
     for suffix, converter in _SUFFIXES_BY_LENGTH:
-        if leaf.endswith(suffix):
+        if unit_key.endswith(suffix):
             return converter(value)
     raise SpecError(f"YAML key {path} has no unit suffix in the suffix table; "
                     f"use raw() explicitly")
@@ -533,6 +556,8 @@ def check_consistency(doc):
 
 class Spec:
     PERCENT = PERCENT
+    SECONDS_PER_MILLI = SECONDS_PER_MILLI
+    SECONDS_PER_MICRO = SECONDS_PER_MICRO
 
     def __init__(self, path, sha256, doc, prose=None):
         self.path = str(path)
@@ -648,19 +673,27 @@ def _row_reps(row_name, row):
     return reps
 
 
-def _row_os(row_name, row, plan):
+def _row_os(row_name, row, plan, gates):
     # PENDING-FABLE: v7 states no run_plan-level default and R1-R8w omit `os`.
     # Until Fable rules, a missing row `os` is an error unless the spec states
-    # the default once as run_plan.default_os; there is no os inference.
+    # the default once as run_plan.default_os; there is no os inference.  The
+    # default is one of {linux, windows}, and a row with a Windows-only gate
+    # must state `os` explicitly (no default may relabel it).
     if "os" in row:
         os_name = row["os"]
-        if not isinstance(os_name, str) or not os_name:
-            raise SpecError(f"run_plan.rows.{row_name}.os must be a string")
+        if not isinstance(os_name, str) or os_name not in ("linux", "windows"):
+            raise SpecError(f"run_plan.rows.{row_name}.os must be linux or "
+                            f"windows")
         return os_name
+    windows_gates = [gate for gate in gates
+                     if gate in WINDOWS_GATES or "windows" in gate]
+    if windows_gates:
+        raise SpecError(f"run_plan.rows.{row_name}.os is missing for Windows "
+                        f"gates {windows_gates}")
     default = plan.get("default_os")
     if default is not None:
-        if not isinstance(default, str) or not default:
-            raise SpecError("run_plan.default_os must be a string")
+        if not isinstance(default, str) or default not in ("linux", "windows"):
+            raise SpecError("run_plan.default_os must be linux or windows")
         return default
     raise SpecError(f"run_plan.rows.{row_name}.os is missing and "
                     f"run_plan.default_os is not stated")
@@ -710,7 +743,20 @@ def _row_pairs(row_name, row):
 
 
 def _row_reference_loads(row_name, row):
-    """The loads the row itself states, with no implicit union of pairs."""
+    """The loads the row itself states, derived from the same pairs as the
+    matrix.  `_row_pairs` is the single source of truth, so a `datasets`
+    mapping is never shadowed by a load-free `phases` list.  An empty result
+    raises."""
+    pairs = _row_pairs(row_name, row)
+    if pairs is not None:
+        ordered = []
+        for _config_key, load in pairs:
+            if load not in ordered:
+                ordered.append(load)
+        if not ordered:
+            raise SpecError(f"run_plan.rows.{row_name}.datasets yields no "
+                            f"loads")
+        return ordered
     if "loads" in row:
         return _string_list(row["loads"], f"run_plan.rows.{row_name}.loads")
     if "load" in row:
@@ -723,15 +769,6 @@ def _row_reference_loads(row_name, row):
                               f"run_plan.rows.{row_name}.phases")
         if all(phase in NON_LOAD_PHASES for phase in phases):
             return ["none"]
-    datasets = row.get("datasets")
-    if isinstance(datasets, dict):
-        ordered = []
-        for config_key, loads in datasets.items():
-            for load in _string_list(
-                    loads, f"run_plan.rows.{row_name}.datasets.{config_key}"):
-                if load not in ordered:
-                    ordered.append(load)
-        return ordered
     gates = _row_gates(row_name, row)
     if all(gate in {"G10"} or gate in LOADLESS_GATES for gate in gates) \
             and any(gate in LOADLESS_GATES for gate in gates):
@@ -750,6 +787,42 @@ def _row_reference(row_name, row, engines):
     return "valkey", _row_reference_loads(row_name, row)
 
 
+def _row_binary(row_name, row, doc):
+    """A row `binary` carried into every cell of the row.
+
+    A bare name (e.g. `r5_prime_binary`) resolves to that top-level spec
+    string; a literal 40-hex sha is carried as written.  A stated `binary`
+    that names no top-level spec key, or a missing target, is a SpecError.
+    """
+    if "binary" not in row:
+        return None
+    name = row["binary"]
+    if not isinstance(name, str) or not name:
+        raise SpecError(f"run_plan.rows.{row_name}.binary must be a non-empty "
+                        f"string")
+    if name in doc:
+        resolved = doc[name]
+        if not isinstance(resolved, str) or not resolved:
+            raise SpecError(f"run_plan.rows.{row_name}.binary {name!r} names "
+                            f"a non-string spec key")
+        return resolved
+    if re.fullmatch(r"[0-9a-f]{40}", name):
+        return name
+    raise SpecError(f"run_plan.rows.{row_name}.binary {name!r} names no "
+                    f"top-level spec key")
+
+
+def _row_write_free(row_name, row):
+    """R1's write-free rep flag, carried into every cell of the row."""
+    if "write_free_rep_per_dataset_engine" not in row:
+        return None
+    value = row["write_free_rep_per_dataset_engine"]
+    if not isinstance(value, bool):
+        raise SpecError(f"run_plan.rows.{row_name}."
+                        f"write_free_rep_per_dataset_engine must be a bool")
+    return value
+
+
 def expected_matrix(spec):
     """Derive the expected cell matrix from run_plan in the spec, only.
 
@@ -760,6 +833,13 @@ def expected_matrix(spec):
     rather than inventing a config key.
     """
     plan = spec.resolve("run_plan")
+    if not isinstance(plan, dict):
+        raise SpecError("run_plan must be a mapping")
+    if "default_os" in plan:
+        default_os = plan["default_os"]
+        if not isinstance(default_os, str) or default_os not in ("linux",
+                                                                 "windows"):
+            raise SpecError("run_plan.default_os must be linux or windows")
     if "rows" not in plan or not isinstance(plan["rows"], dict) \
             or not plan["rows"]:
         raise SpecError("run_plan.rows must be a non-empty mapping")
@@ -774,7 +854,9 @@ def expected_matrix(spec):
         engines = _row_engines(row_name, row)
         gates = _row_gates(row_name, row)
         reps = _row_reps(row_name, row)
-        os_name = _row_os(row_name, row, plan)
+        os_name = _row_os(row_name, row, plan, gates)
+        binary = _row_binary(row_name, row, spec.doc)
+        write_free = _row_write_free(row_name, row)
         builds = [BUILDS[engine] for engine in engines if engine in BUILDS]
         pairs = _row_pairs(row_name, row)
         if pairs is None:
@@ -789,7 +871,7 @@ def expected_matrix(spec):
                     if key in seen:
                         raise SpecError(f"duplicate expected cell {key}")
                     seen.add(key)
-                    cells.append({
+                    cell = {
                         "row": row_name,
                         "gate": gate,
                         "build": build,
@@ -801,7 +883,12 @@ def expected_matrix(spec):
                         "valkey_engine": reference_engine,
                         "valkey_loads": list(reference_loads),
                         "has_valkey_reference": False,
-                    })
+                    }
+                    if binary is not None:
+                        cell["binary"] = binary
+                    if write_free is not None:
+                        cell["write_free_rep_per_dataset_engine"] = write_free
+                    cells.append(cell)
             continue
         reference_engine, reference_loads = _row_reference(
             row_name, row, engines)
@@ -812,7 +899,7 @@ def expected_matrix(spec):
                     if key in seen:
                         raise SpecError(f"duplicate expected cell {key}")
                     seen.add(key)
-                    cells.append({
+                    cell = {
                         "row": row_name,
                         "gate": gate,
                         "build": build,
@@ -825,7 +912,12 @@ def expected_matrix(spec):
                         "valkey_loads": list(reference_loads),
                         "has_valkey_reference": bool(
                             reference_engine and load in reference_loads),
-                    })
+                    }
+                    if binary is not None:
+                        cell["binary"] = binary
+                    if write_free is not None:
+                        cell["write_free_rep_per_dataset_engine"] = write_free
+                    cells.append(cell)
     external = plan.get("external")
     if not isinstance(external, list) or not external:
         raise SpecError("run_plan.external must be a non-empty list")
