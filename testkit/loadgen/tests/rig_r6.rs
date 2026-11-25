@@ -95,7 +95,11 @@ fn hash_responder(delay: Duration) -> Responder {
 }
 
 fn scratch_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    // Prefer Cargo's target tmp dir (inside the workspace, not /tmp).
+    let base = option_env!("CARGO_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!(
         "loadgen-r6-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()

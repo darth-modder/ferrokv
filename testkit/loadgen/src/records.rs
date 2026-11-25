@@ -609,7 +609,10 @@ mod tests {
 
     #[test]
     fn records_file_round_trips_and_hashes() {
-        let dir = std::env::temp_dir().join(format!(
+        let base = option_env!("CARGO_TARGET_TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!(
             "loadgen-records-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
