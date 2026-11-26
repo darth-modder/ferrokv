@@ -12,10 +12,15 @@ Disk safety:
   of the directory, and only then is its `rep_done` event appended;
 - an event line is written, fsynced, and only then is the chain head file
   (`events.head`) replaced atomically;
-- a torn final event line (no trailing newline, or invalid JSON on the last
-  line) is dropped deterministically by rewriting the whole file through a
-  temp and a rename, and the drop is recorded as a `repair` event.  Damage on
-  any other line is an integrity error;
+- the read path never rewrites or truncates the event log.  A final line with
+  no trailing newline is accepted when it parses as a complete event (the next
+  append writes the missing newline first).  A final line that is torn (invalid
+  JSON) raises `IntegrityError("torn_tail")` and writes nothing; damage on any
+  other line is likewise an integrity error.  Only an explicit
+  `repair_torn_tail(path)` (driver startup in dev mode, or an operator) writes
+  a **new** `events.repaired-<seq>` file with the valid prefix plus a `repair`
+  event; the original log is left byte-for-byte untouched.  In gate mode a
+  torn tail is surfaced by `CellStore.fold` as `RIG_BROKEN`;
 - a crash between the rep write and the event append leaves an orphan rep.
   Until r3b wires `records.verify_stored`, `recover_orphans` quarantines every
   orphan in gate mode; adoption is reachable only through the explicit
@@ -101,6 +106,140 @@ def verify_chain(events):
     return previous
 
 
+def verify_anchor(events, head):
+    """Raise IntegrityError unless `head` anchors `events`.
+
+    Only the anchored line's seq and digest are checked.  The former
+    tail-link check was redundant: `verify_chain` already requires
+    `events[seq].prev_sha256 == digest(events[seq - 1])`, which is exactly the
+    anchored digest, so a chain-consistent tail always links to the anchor.
+    """
+    if head is None:
+        return
+    seq, sha256 = head
+    if not _is_int(seq) or seq < 1 or seq > len(events):
+        raise IntegrityError(
+            f"events.head: seq {seq!r} is outside the log")
+    if event_digest(events[seq - 1]) != sha256:
+        raise IntegrityError(
+            f"event {seq}: sha256 does not match events.head")
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_positive_int(value):
+    return _is_int(value) and value > 0
+
+
+def _is_str(value):
+    return isinstance(value, str) and bool(value)
+
+
+def _is_str_list(value):
+    return isinstance(value, list) and all(isinstance(item, str)
+                                           for item in value)
+
+
+def _parse_events_bytes(data):
+    """Parse event-log bytes without ever writing.
+
+    Returns `(events, torn)`.  A final line without a trailing newline is
+    accepted when it parses as JSON; `torn` is `None` in that case.  A final
+    line that is not valid JSON is excluded from `events` and reported in
+    `torn` (the caller decides whether to raise or repair).  Invalid JSON,
+    blank lines, and non-object lines anywhere else raise IntegrityError.
+    """
+    if not data:
+        return [], None
+    terminated = data.endswith(b"\n")
+    raw_lines = data.split(b"\n")
+    if terminated:
+        raw_lines = raw_lines[:-1]
+    events = []
+    torn = None
+    for index, raw in enumerate(raw_lines):
+        last = index == len(raw_lines) - 1
+        if not raw.strip():
+            raise IntegrityError(f"event {index + 1}: blank line")
+        try:
+            event = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            if not last:
+                raise IntegrityError(
+                    f"event {index + 1}: invalid JSON: {exc}") from exc
+            torn = {"dropped_bytes": len(raw),
+                    "dropped_sha256": sha256_bytes(raw),
+                    "reason": "torn_tail"}
+            break
+        if not isinstance(event, dict):
+            raise IntegrityError(f"event {index + 1}: not an object")
+        events.append(event)
+    return events, torn
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
+def repair_torn_tail(events_path, *, boot_id=None, pid=None, clock=None):
+    """Write `events.repaired-<seq>` from the valid prefix plus a repair event.
+
+    This is the only path that turns a torn tail into something loadable.  It
+    never modifies the original file: the valid prefix and the new `repair`
+    event are written to a fresh sibling via temp + fsync + rename + dir
+    fsync, so there is no window in which the repair record is missing.  Call
+    it only from the driver's startup in dev mode, or as an operator.
+    """
+    path = Path(events_path)
+    if not path.exists():
+        return None
+    events, torn = _parse_events_bytes(path.read_bytes())
+    if torn is None:
+        return None
+    verify_chain(events)
+    head_path = path.with_name("events.head")
+    if head_path.exists():
+        try:
+            document = json.loads(head_path.read_bytes())
+        except (ValueError, RecursionError) as exc:
+            raise IntegrityError(
+                f"events.head: invalid JSON: {exc}") from exc
+        if not isinstance(document, dict) \
+                or "seq" not in document or "sha256" not in document:
+            raise IntegrityError("events.head: missing seq/sha256")
+        verify_anchor(events, (document["seq"], document["sha256"]))
+    seq = len(events) + 1
+    previous = event_digest(events[-1]) if events else GENESIS
+    repair_event = {
+        "seq": seq,
+        "ts_ns": int((time.monotonic_ns if clock is None else clock)()),
+        "boot_id": _boot_id() if boot_id is None else boot_id,
+        "pid": os.getpid() if pid is None else pid,
+        "type": REPAIR,
+        "payload": torn,
+        "prev_sha256": previous,
+    }
+    new_path = path.with_name(f"events.repaired-{seq}")
+    payload = b"".join(canonical_json(event) + b"\n"
+                       for event in events + [repair_event])
+    temp = new_path.with_name(
+        f".{new_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    with open(temp, "wb") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, new_path)
+    _fsync_dir(new_path.parent)
+    return new_path
+
+
 def _empty_counters():
     return {"valid": {}, "invalid": {}, "voids": 0, "inconclusive": 0,
             "host_unfit": False, "rig_blocked": False,
@@ -120,13 +259,25 @@ def _add(mapping, key, amount=1):
 
 
 def _attempt_required(attempt, cell, spec):
+    reps = attempt.get("reps")
+    base = reps if _is_positive_int(reps) else 0
+    retest = bool(attempt.get("retest_id"))
+    if retest:
+        base = base * spec.raw("common.retest.reps_multiplier")
     declared = attempt.get("required")
     if isinstance(declared, dict) and cell in declared:
-        return dict(declared[cell])
-    reps = attempt.get("reps") or 0
-    if attempt.get("retest_id"):
-        reps = reps * spec.raw("common.retest.reps_multiplier")
-    return {engine: reps for engine in attempt.get("engines", [])}
+        override = declared[cell]
+        if not isinstance(override, dict):
+            return {}
+        if not retest:
+            return dict(override)
+        # On a retest a declared `required` can raise the count but never
+        # lower `reps x reps_multiplier`; take the max per engine.
+        required = {engine: base for engine in attempt.get("engines", [])}
+        for engine, needed in override.items():
+            required[engine] = max(required.get(engine, 0), needed)
+        return required
+    return {engine: base for engine in attempt.get("engines", [])}
 
 
 def _attempt_satisfied(attempt, cell, spec):
@@ -170,20 +321,11 @@ def fold(events, spec, orphans=None, head=None):
         state["integrity"].append(str(exc))
     if head is not None:
         try:
-            seq, sha256 = head
+            verify_anchor(events, head)
         except (TypeError, ValueError):
             state["integrity"].append("events.head: malformed anchor")
-        else:
-            if not isinstance(seq, int) or seq < 1 or seq > len(events):
-                state["integrity"].append(
-                    f"events.head: seq {seq!r} is outside the log")
-            elif event_digest(events[seq - 1]) != sha256:
-                state["integrity"].append(
-                    f"event {seq}: sha256 does not match events.head")
-            elif len(events) > seq \
-                    and events[seq].get("prev_sha256") != sha256:
-                state["integrity"].append(
-                    f"event {seq + 1}: does not continue from events.head")
+        except IntegrityError as exc:
+            state["integrity"].append(str(exc))
 
     attempts = {}
     loose = []
@@ -197,26 +339,62 @@ def fold(events, spec, orphans=None, head=None):
             cell_record(key)
 
     for index, event in enumerate(events):
+        if not isinstance(event, dict):
+            state["integrity"].append(f"event {index + 1}: not an object")
+            continue
         kind = event.get("type")
-        payload = event.get("payload") or {}
+        payload = event.get("payload")
         if kind not in EVENT_TYPES:
             state["integrity"].append(f"event {index + 1}: unknown type {kind!r}")
             continue
+        if not isinstance(payload, dict):
+            state["integrity"].append(
+                f"event {index + 1}: payload is not an object")
+            continue
         if kind == ATTEMPT_START:
             number = payload.get("attempt_no")
+            if not _is_int(number) or number < 1:
+                state["integrity"].append(
+                    f"event {index + 1}: attempt_start without a valid "
+                    f"attempt_no")
+                continue
             if number in attempts:
                 state["integrity"].append(
                     f"event {index + 1}: duplicate attempt_start {number}")
                 continue
+            reps = payload.get("reps")
+            if not _is_positive_int(reps):
+                state["integrity"].append(
+                    f"event {index + 1}: attempt {number} reps must be a "
+                    f"positive integer")
+                continue
+            cells_value = payload.get("cells") or []
+            engines_value = payload.get("engines") or []
+            if not _is_str_list(cells_value):
+                state["integrity"].append(
+                    f"event {index + 1}: attempt {number} cells must be a "
+                    f"list of strings")
+                continue
+            if not _is_str_list(engines_value):
+                state["integrity"].append(
+                    f"event {index + 1}: attempt {number} engines must be a "
+                    f"list of strings")
+                continue
+            required = payload.get("required")
+            if required is not None and not isinstance(required, dict):
+                state["integrity"].append(
+                    f"event {index + 1}: attempt {number} required must be an "
+                    f"object")
+                continue
             attempt = {
                 "attempt_no": number,
                 "purpose": payload.get("purpose"),
-                "reps": payload.get("reps"),
-                "required": payload.get("required"),
+                "reps": reps,
+                "required": required,
                 "order_swapped": bool(payload.get("order_swapped")),
                 "retest_id": payload.get("retest_id"),
-                "engines": list(payload.get("engines") or []),
-                "cells": list(payload.get("cells") or []),
+                "engines": list(engines_value),
+                "cells": list(cells_value),
                 "boot_id": event.get("boot_id"),
                 "status": "open",
                 "contribs": [],
@@ -231,14 +409,29 @@ def fold(events, spec, orphans=None, head=None):
                     f"event {index + 1}: unknown outcome {outcome!r}")
                 continue
             number = payload.get("attempt_no")
+            if number is not None and not _is_int(number):
+                state["integrity"].append(
+                    f"event {index + 1}: rep_done attempt_no is not an integer")
+                continue
+            declared_cells = payload.get("cells")
+            if declared_cells is not None \
+                    and not _is_str_list(declared_cells):
+                state["integrity"].append(
+                    f"event {index + 1}: rep_done cells must be a list of "
+                    f"strings")
+                continue
+            engine = payload.get("engine")
+            if engine is not None and not isinstance(engine, str):
+                state["integrity"].append(
+                    f"event {index + 1}: rep_done engine is not a string")
+                continue
             attempt = attempts.get(number)
             if attempt is None:
                 open_attempts = [a for a in attempts.values()
                                  if a["status"] == "open"]
                 attempt = open_attempts[-1] if open_attempts else None
-            keys = list(payload.get("cells") or
+            keys = list(declared_cells or
                         (attempt["cells"] if attempt else []))
-            engine = payload.get("engine")
             contribution = {
                 "cell": None, "engine": engine,
                 "outcome": outcome,
@@ -257,11 +450,23 @@ def fold(events, spec, orphans=None, head=None):
                 else:
                     loose.append(item)
         elif kind == REP_QUARANTINED:
+            quarantined_cells = payload.get("cells")
+            if quarantined_cells is not None \
+                    and not _is_str_list(quarantined_cells):
+                state["integrity"].append(
+                    f"event {index + 1}: rep_quarantined cells must be a list "
+                    f"of strings")
+                continue
             state["quarantined"].append(dict(payload))
-            for key in payload.get("cells") or []:
+            for key in quarantined_cells or []:
                 cell_record(key)
         elif kind == ATTEMPT_COMPLETE:
             number = payload.get("attempt_no")
+            if not _is_int(number):
+                state["integrity"].append(
+                    f"event {index + 1}: attempt_complete without a valid "
+                    f"attempt_no")
+                continue
             attempt = attempts.get(number)
             if attempt is None:
                 state["integrity"].append(
@@ -274,23 +479,34 @@ def fold(events, spec, orphans=None, head=None):
             attempt["status"] = "complete"
         elif kind == ATTEMPT_INTERRUPTED:
             number = payload.get("attempt_no")
+            if not _is_int(number):
+                state["integrity"].append(
+                    f"event {index + 1}: attempt_interrupted without a valid "
+                    f"attempt_no")
+                continue
+            interrupt_kind = payload.get("kind")
+            if interrupt_kind not in (POWER_EVENT, SAME_BOOT_ABORT):
+                state["integrity"].append(
+                    f"event {index + 1}: unknown interruption kind "
+                    f"{interrupt_kind!r}")
+                continue
             attempt = attempts.get(number)
             if attempt is not None:
                 attempt["status"] = "interrupted"
-                attempt["interrupt_kind"] = payload.get("kind")
+                attempt["interrupt_kind"] = interrupt_kind
                 note_cells(attempt["cells"])
-                if payload.get("kind") == POWER_EVENT:
+                if interrupt_kind == POWER_EVENT:
                     for key in attempt["cells"]:
                         loose.append({
                             "cell": key, "engine": None, "outcome": "VOID",
                             "reason": POWER_EVENT, "attempt_no": None,
                             "index": index, "rep_id": None})
             state["interruption_count"] += 1
-            state["interruption_kinds"].append(payload.get("kind"))
+            state["interruption_kinds"].append(interrupt_kind)
             state["interruptions"].append(dict(payload))
         elif kind == CALIBRATION_FAIL:
             key = payload.get("cell")
-            if not key:
+            if not _is_str(key):
                 state["integrity"].append(
                     f"event {index + 1}: calibration_fail without a cell")
                 continue
@@ -299,22 +515,43 @@ def fold(events, spec, orphans=None, head=None):
             state["stop_run"] = True
             state["stop_reason"] = payload.get("reason", RIG_BROKEN)
         elif kind == HOST_UNFIT:
+            unfit_cells = payload.get("cells")
+            if unfit_cells is not None and not _is_str_list(unfit_cells):
+                state["integrity"].append(
+                    f"event {index + 1}: host_unfit cells must be a list of "
+                    f"strings")
+                continue
             state["stop_run"] = True
             state["stop_reason"] = HOST_UNFIT
-            for key in payload.get("cells") or []:
+            for key in unfit_cells or []:
                 cell_record(key)["host_unfit"] = True
         elif kind == RIG_BLOCKED:
-            keys = payload.get("cells") or []
-            if not keys:
+            if not _is_str(payload.get("who")):
+                state["integrity"].append(
+                    f"event {index + 1}: rig_blocked without who")
+                continue
+            keys = payload.get("cells")
+            if not _is_str_list(keys) or not keys:
                 state["integrity"].append(
                     f"event {index + 1}: rig_blocked without cells")
                 continue
             for key in keys:
                 cell_record(key)["rig_blocked"] = True
         elif kind == RETEST_DECLARED:
+            retest_id = payload.get("retest_id")
+            retest_cells = payload.get("cells")
+            if not _is_str(retest_id) \
+                    or not _is_str_list(retest_cells) or not retest_cells:
+                state["integrity"].append(
+                    f"event {index + 1}: malformed retest_declared")
+                continue
             state["retest_declarations"].append(dict(payload))
         elif kind == SUPERSEDED:
             key = payload.get("cell")
+            if not _is_str(key):
+                state["integrity"].append(
+                    f"event {index + 1}: superseded without a cell")
+                continue
             cell_record(key)["superseded_by"] = payload.get("by")
 
     if orphans:
@@ -530,59 +767,22 @@ class CellStore:
         self.pid = os.getpid() if pid is None else pid
         self.clock = time.monotonic_ns if clock is None else clock
 
-    def _rewrite_events(self, events):
-        target = self.events_path
-        temp = target.with_name(
-            f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
-        payload = b"".join(canonical_json(event) + b"\n" for event in events)
-        with open(temp, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, target)
-        _fsync_dir(self.dir)
-
     def _raw_events(self):
-        """Return `(events, repair)`; repair a torn final line deterministically.
+        """Return `(events, torn)` by parsing the log; never writes.
 
-        A torn final line is one with no trailing newline, or invalid JSON on
-        the last line.  It is dropped by rewriting the whole file through a
-        temp and a rename (never in place); the caller records the `repair`.
-        A torn or malformed line anywhere else is an IntegrityError.
+        A final line without a trailing newline is accepted when it parses as
+        a complete event; the next append writes the missing newline.  A final
+        line that is torn (invalid JSON) is excluded and reported in `torn`.
+        Invalid JSON or a blank line anywhere else raises IntegrityError.
         """
         if not self.events_path.exists():
             return [], None
-        data = self.events_path.read_bytes()
-        if not data:
-            return [], None
-        terminated = data.endswith(b"\n")
-        raw_lines = data.split(b"\n")
-        if terminated:
-            raw_lines = raw_lines[:-1]
-        events = []
-        repair = None
-        for index, raw in enumerate(raw_lines):
-            last = index == len(raw_lines) - 1
-            if last and not terminated:
-                repair = {"dropped_bytes": len(raw),
-                          "dropped_sha256": sha256_bytes(raw),
-                          "reason": "torn_final_line"}
-                break
-            if not raw.strip():
-                raise IntegrityError(f"event {index + 1}: blank line")
-            try:
-                events.append(json.loads(raw))
-            except (ValueError, RecursionError) as exc:
-                if not last:
-                    raise IntegrityError(
-                        f"event {index + 1}: invalid JSON: {exc}") from exc
-                repair = {"dropped_bytes": len(raw),
-                          "dropped_sha256": sha256_bytes(raw),
-                          "reason": "torn_final_line"}
-                break
-        if repair is not None:
-            self._rewrite_events(events)
-        return events, repair
+        return _parse_events_bytes(self.events_path.read_bytes())
+
+    def repair_torn_tail(self):
+        """Write `events.repaired-<seq>` and leave the original untouched."""
+        return repair_torn_tail(self.events_path, boot_id=self.boot_id,
+                                pid=self.pid, clock=self.clock)
 
     def _write_head(self, seq, sha256):
         target = self.head_path
@@ -601,7 +801,7 @@ class CellStore:
             return None
         try:
             document = json.loads(self.head_path.read_bytes())
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise IntegrityError(f"events.head: invalid JSON: {exc}") from exc
         if not isinstance(document, dict) \
                 or "seq" not in document or "sha256" not in document:
@@ -609,19 +809,7 @@ class CellStore:
         return document["seq"], document["sha256"]
 
     def _verify_anchor(self, events, head):
-        if head is None:
-            return
-        seq, sha256 = head
-        if not isinstance(seq, int) or seq < 1 or seq > len(events):
-            raise IntegrityError(
-                f"events.head: seq {seq!r} is outside the log")
-        if event_digest(events[seq - 1]) != sha256:
-            raise IntegrityError(
-                f"event {seq}: sha256 does not match events.head")
-        if len(events) > seq \
-                and events[seq].get("prev_sha256") != sha256:
-            raise IntegrityError(
-                f"event {seq + 1}: does not continue from events.head")
+        verify_anchor(events, head)
 
     def _new_event(self, kind, payload, events):
         previous = event_digest(events[-1]) if events else GENESIS
@@ -638,28 +826,27 @@ class CellStore:
     def _write_event(self, event):
         data = canonical_json(event) + b"\n"
         fd = os.open(str(self.events_path),
-                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+                     os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
         try:
-            view = memoryview(data)
-            while view:
-                written = os.write(fd, view)
-                if written <= 0:
-                    raise OSError("short write to the event log")
-                view = view[written:]
+            size = os.fstat(fd).st_size
+            if size and os.pread(fd, 1, size - 1) != b"\n":
+                # A complete final event was accepted without its newline.
+                _write_all(fd, b"\n")
+            _write_all(fd, data)
             os.fsync(fd)
         finally:
             os.close(fd)
         self._write_head(event["seq"], event_digest(event))
 
     def _load_checked(self, advance):
-        events, repair = self._raw_events()
+        events, torn = self._raw_events()
         head = self._read_head()
+        # Verify the chain and the anchor before deciding anything about the
+        # tail, so a torn tail can never hide an anchor mismatch.
         verify_chain(events)
         self._verify_anchor(events, head)
-        if repair is not None:
-            event = self._new_event(REPAIR, repair, events)
-            self._write_event(event)
-            events = events + [event]
+        if torn is not None:
+            raise IntegrityError("torn_tail")
         if advance and events:
             current = self._read_head()
             if current is None or current[0] < len(events):
@@ -667,11 +854,11 @@ class CellStore:
         return events
 
     def load_events(self):
-        """Verify the log, repair a torn tail, and advance the anchor."""
+        """Verify the log and advance the anchor; never repairs a torn tail."""
         return self._load_checked(advance=True)
 
     def read_events(self):
-        """Verify the log and its anchor without advancing the anchor."""
+        """Verify the log and anchor; never writes anything."""
         return self._load_checked(advance=False)
 
     def _lock(self):
@@ -855,8 +1042,15 @@ class CellStore:
 
         This is the only production recovery path.  In gate mode every orphan
         is quarantined; adoption waits for r3b's verify_stored wiring, so even
-        a supplied resolver cannot adopt here.
+        a supplied resolver cannot adopt here.  In dev mode (``gate_mode=False``)
+        a torn tail is first copied into a fresh ``events.repaired-<seq>`` file
+        by :func:`repair_torn_tail`; the original log is never touched.
         """
+        if not gate_mode:
+            _, torn = self._raw_events()
+            if torn is not None:
+                self.repair_torn_tail()
+                return None, []
         interrupted = self.interrupt_open_attempt(current_boot_id)
         recovered = self.recover_orphans(resolver, gate_mode=gate_mode)
         return interrupted, recovered
@@ -866,10 +1060,26 @@ class CellStore:
         # not bless a tampered tail.  A rep written just before a crash has no
         # event yet, so the pure fold reports it as quarantined;
         # `recover_orphans` records the quarantine or (behind the r3b seam)
-        # adopts it.
-        events = self.read_events()
-        head = self._read_head()
+        # adopts it.  A torn tail is a rig fault, so the cell becomes
+        # RIG_BROKEN in gate mode instead of a generic ERROR.
+        torn = False
+        try:
+            events = self.read_events()
+            head = self._read_head()
+        except IntegrityError as exc:
+            if str(exc) != "torn_tail":
+                raise
+            events, _ = self._raw_events()
+            head = self._read_head()
+            torn = True
         orphans = [{"rep_id": orphan["rep_id"],
                     "sha256": orphan["sha256"], "adopt": False, "cells": []}
                    for orphan in self._orphans(events)]
-        return fold(events, self.spec, orphans=orphans, head=head)
+        state = fold(events, self.spec, orphans=orphans, head=head)
+        if torn:
+            state["torn_tail"] = True
+            state["stop_run"] = True
+            state["stop_reason"] = "torn_tail"
+            for record in state["cells"].values():
+                record["state"] = "RIG_BROKEN"
+        return state
