@@ -7,14 +7,19 @@ Pytest-free, like adr10_tests.py:
 
 The prose/consistency/plan tests build their fixtures in memory; the real
 gate-spec is used when it is reachable (ADR10_GATE_SPEC, else the sibling
-artifacts tree).  No file is written.
+artifacts tree).  The r3 cell-state tests write only under
+`ADR10_TEST_SCRATCH` (or the r3 scratch tree), never /tmp.
 """
 import copy
 import importlib.util
 import io
+import json
 import math
 import os
+import subprocess
 import sys
+import tempfile
+import time
 import tokenize
 from pathlib import Path
 
@@ -34,6 +39,8 @@ def load(name):
 spec = load("adr10_spec")
 mechanics = load("adr10_mechanics")
 records = load("adr10_records")
+cellstate = load("adr10_cellstate")
+sampler = load("adr10_sampler")
 
 
 def gate_spec_path():
@@ -57,6 +64,17 @@ def real_spec():
             "the real v7 gate-spec is not reachable; pinned sha "
             f"{V7_SHA256}; set ADR10_GATE_SPEC")
     return spec.load(str(path), V7_SHA256)
+
+
+def scratch_dir(name):
+    base = os.environ.get("ADR10_TEST_SCRATCH")
+    if base:
+        root = Path(base) / "cellstate"
+    else:
+        root = (ROOT.parent / "artifacts" / "adr-0010" / "c" / "step4"
+                / "rig" / "r3" / "scratch" / "rig-tests")
+    root.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=f"{name}-", dir=str(root)))
 
 
 def set_path(doc, path, value):
@@ -188,9 +206,7 @@ def test_sha_is_required_and_wrong_sha_refuses():
     assert raises_spec_error(lambda: spec.load("does-not-exist.md"))
     assert raises_spec_error(lambda: spec.load("does-not-exist.md", ""))
     assert not hasattr(spec, "SPEC_SHA256")
-    path = gate_spec_path()
-    if path is None:
-        return
+    path = real_spec().path
     assert raises_spec_error(lambda: spec.load(str(path), "0" * 64))
     loaded = spec.load(str(path), V7_SHA256)
     assert loaded.sha256 == V7_SHA256
@@ -215,9 +231,7 @@ def test_each_prose_entry_is_found_and_a_mutation_fails():
 
 
 def test_gate_mode_refuses_prose_and_dev_accepts_it():
-    path = gate_spec_path()
-    if path is None:
-        return
+    path = real_spec().path
     assert raises_spec_error(
         lambda: spec.load(str(path), V7_SHA256, mode="gate", prose=True))
     dev = spec.load(str(path), V7_SHA256, mode="dev", prose=True)
@@ -279,17 +293,19 @@ def test_mechanics_values_and_sha():
     assert len(mechanics.sha256()) == 64
     assert all(callable(value) for value in mechanics.MECHANICS.values())
     loaded = real_spec()
-    if loaded is not None:
-        assert mechanics.drain_timeout_s_per_gib(loaded) == 30
-        assert mechanics.save_poll_s(loaded) == 0.01
-        assert mechanics.r1_warmup_s(loaded) == 5
-        for name, reader in mechanics.MECHANICS.items():
-            if name in ("heartbeat_s", "engine_ready_timeout_s",
-                        "loadgen_max_duration_s"):
-                assert reader(loaded) == getattr(mechanics, name)
-        assert mechanics.MECHANICS["save_poll_s"](loaded) == 0.01
-        assert mechanics.MECHANICS["r1_warmup_s"](loaded) == 5
-        assert mechanics.MECHANICS["drain_timeout_s_per_gib"](loaded) == 30
+    assert mechanics.drain_timeout_s_per_byte(loaded) == 30 / 2 ** 30
+    # Boundary: seconds per byte times one GiB is the YAML's 30 s.
+    assert abs(mechanics.drain_timeout_s_per_byte(loaded) * 2 ** 30 - 30) < 1e-9
+    assert mechanics.save_poll_s(loaded) == 0.01
+    assert mechanics.r1_warmup_s(loaded) == 5
+    for name, reader in mechanics.MECHANICS.items():
+        if name in ("heartbeat_s", "engine_ready_timeout_s",
+                    "loadgen_max_duration_s"):
+            assert reader(loaded) == getattr(mechanics, name)
+    assert mechanics.MECHANICS["save_poll_s"](loaded) == 0.01
+    assert mechanics.MECHANICS["r1_warmup_s"](loaded) == 5
+    assert mechanics.MECHANICS["drain_timeout_s_per_byte"](loaded) \
+        == 30 / 2 ** 30
 
 
 def test_strict_fallback_parses_the_real_spec():
@@ -700,12 +716,31 @@ def test_default_os_must_be_linux_or_windows():
         assert raises_spec_error(
             lambda d=doc: spec.expected_matrix(spec.Spec("plan", "0" * 64, d)))
     # A Windows-only gate needs an explicit row os even with a default.
-    windows = {"datasets": ["hash/one/100/tiny"], "engines": ["D"],
-               "gates": ["G2_windows"], "reps": 1}
+    windows = {"datasets": ["hash/one/100/tiny"], "load": "none",
+               "engines": ["D"], "gates": ["G2_windows"], "reps": 1}
     doc = {"run_plan": {"default_os": "linux",
                         "rows": {"W1": windows}, "external": ["G5"]}}
     assert raises_spec_error(
         lambda: spec.expected_matrix(spec.Spec("plan", "0" * 64, doc)))
+    # Gate detection is case-insensitive, and an explicit linux on a
+    # Windows-only gate is a SpecError (carry-over r3).
+    for gate in ("G2_WINDOWS", "g2_windows", "TIMER_PROBE"):
+        mixed = dict(windows, gates=[gate])
+        doc = {"run_plan": {"default_os": "linux",
+                            "rows": {"W1": mixed}, "external": ["G5"]}}
+        assert raises_spec_error(
+            lambda d=doc: spec.expected_matrix(
+                spec.Spec("plan", "0" * 64, d))), gate
+        linux = dict(windows, gates=[gate], os="linux")
+        doc = {"run_plan": {"default_os": "linux",
+                            "rows": {"W1": linux}, "external": ["G5"]}}
+        assert raises_spec_error(
+            lambda d=doc: spec.expected_matrix(
+                spec.Spec("plan", "0" * 64, d))), gate
+        okay = dict(windows, gates=[gate], os="windows")
+        doc = {"run_plan": {"default_os": "linux",
+                            "rows": {"W1": okay}, "external": ["G5"]}}
+        spec.expected_matrix(spec.Spec("plan", "0" * 64, doc))
 
 
 def test_derived_cells_carry_write_free_and_binary():
@@ -1959,6 +1994,325 @@ def test_crash_fuzz_every_node_never_raises():
     assert not valid_off_list, (
         "mutations classed VALID off the free-form allow-list: "
         + repr(valid_off_list[:40]))
+
+
+def chained_events(*items, boot_id="boot-a"):
+    events = []
+    previous = cellstate.GENESIS
+    for index, (kind, payload) in enumerate(items, 1):
+        event = {"seq": index, "ts_ns": index, "boot_id": boot_id,
+                 "pid": 1, "type": kind, "payload": payload,
+                 "prev_sha256": previous}
+        events.append(event)
+        previous = cellstate.event_digest(event)
+    return events
+
+
+def cell_event_attempt(number=1, cells=("c",), engine="ferrokv-default",
+                       reps=1, boot_id="boot-a"):
+    return ("attempt_start", {"attempt_no": number, "reps": reps,
+                              "engines": [engine], "cells": list(cells),
+                              "purpose": "gate"})
+
+
+def cell_event_rep(number, outcome, engine="ferrokv-default", cells=("c",),
+                   criterion=None, rep_id="r"):
+    return ("rep_done", {"attempt_no": number, "rep_id": rep_id,
+                         "engine": engine, "cells": list(cells),
+                         "outcome": outcome, "criterion": criterion})
+
+
+def test_cellstate_third_void_stops_the_run():
+    loaded = real_spec()
+    events = chained_events(
+        cell_event_attempt(),
+        cell_event_rep(1, "VOID", criterion="host_load_sample"),
+        cell_event_rep(1, "VOID", criterion="host_load_sample"),
+        cell_event_rep(1, "VOID", criterion="host_load_sample"),
+    )
+    state = cellstate.fold(events, loaded)
+    assert state["integrity"] == [], state["integrity"]
+    assert state["stop_run"] is True
+    assert state["cells"]["c"]["state"] == "RIG_BROKEN"
+    assert state["cells"]["c"]["voids"] == 3
+
+
+def test_cellstate_invalid_cap_is_rig_blocked_not_a_stop():
+    loaded = real_spec()
+    events = chained_events(
+        cell_event_attempt(),
+        cell_event_rep(1, "INVALID", criterion="sampler_skew"),
+        cell_event_rep(1, "INVALID", criterion="sampler_skew"),
+        cell_event_rep(1, "INVALID", criterion="sampler_skew"),
+    )
+    state = cellstate.fold(events, loaded)
+    assert state["integrity"] == [], state["integrity"]
+    assert state["stop_run"] is False
+    assert state["cells"]["c"]["state"] == "RIG_BLOCKED"
+    assert state["cells"]["c"]["invalid"]["ferrokv-default"] == 3
+
+
+def test_cellstate_inconclusive_third_is_host_unfit():
+    loaded = real_spec()
+    events = chained_events(
+        cell_event_attempt(),
+        cell_event_rep(1, "INVALID", criterion="inconclusive"),
+        cell_event_rep(1, "INVALID", criterion="inconclusive"),
+        cell_event_rep(1, "INVALID", criterion="inconclusive"),
+    )
+    state = cellstate.fold(events, loaded)
+    assert state["integrity"] == [], state["integrity"]
+    assert state["stop_run"] is True
+    assert state["stop_reason"] == cellstate.HOST_UNFIT
+    assert state["cells"]["c"]["state"] == "HOST_UNFIT"
+
+
+def test_cellstate_calibration_third_stops_the_run():
+    loaded = real_spec()
+    events = chained_events(
+        cell_event_attempt(),
+        ("calibration_fail", {"cell": "c", "reason": "load_calibration"}),
+        ("calibration_fail", {"cell": "c", "reason": "load_calibration"}),
+        ("calibration_fail", {"cell": "c", "reason": "load_calibration"}),
+    )
+    state = cellstate.fold(events, loaded)
+    assert state["stop_run"] is True
+    assert state["cells"]["c"]["state"] == "RIG_BROKEN"
+
+
+def test_cellstate_second_complete_attempt_is_an_integrity_error():
+    loaded = real_spec()
+    complete = (cell_event_attempt(), cell_event_rep(1, "VALID"),
+                ("attempt_complete", {"attempt_no": 1}))
+    second = (cell_event_attempt(number=2),
+              cell_event_rep(2, "VALID", rep_id="r2"),
+              ("attempt_complete", {"attempt_no": 2}))
+    state = cellstate.fold(chained_events(*(complete + second)), loaded)
+    assert any("second complete attempt" in reason
+               for reason in state["integrity"]), state["integrity"]
+    assert state["cells"]["c"]["state"] == "ERROR"
+
+
+def test_cellstate_same_boot_interruption_is_not_a_void():
+    loaded = real_spec()
+    events = chained_events(
+        cell_event_attempt(boot_id="boot-a"),
+        ("attempt_interrupted", {"attempt_no": 1,
+                                 "kind": "same_boot_abort"}),
+    )
+    state = cellstate.fold(events, loaded)
+    assert state["interruption_count"] == 1
+    assert state["cells"]["c"]["voids"] == 0
+    assert state["cells"]["c"]["state"] == "PENDING"
+
+
+def test_cellstate_power_event_is_a_void():
+    loaded = real_spec()
+    events = chained_events(
+        cell_event_attempt(boot_id="boot-a"),
+        ("attempt_interrupted", {"attempt_no": 1, "kind": "power_event"}),
+    )
+    state = cellstate.fold(events, loaded)
+    assert state["interruption_count"] == 1
+    assert state["cells"]["c"]["voids"] == 1
+    assert state["cells"]["c"]["state"] == "PENDING"
+
+
+def test_cellstate_three_interruptions_across_restarts_rig_broken():
+    loaded = real_spec()
+    root = scratch_dir("interruptions")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1,
+                               clock=iter(range(1, 1000)).__next__)
+    for number in (1, 2, 3):
+        store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1,
+                            attempt_no=number)
+        event = store.interrupt_open_attempt("boot-a")
+        assert event["payload"]["kind"] == cellstate.SAME_BOOT_ABORT
+    state = store.fold()
+    assert state["integrity"] == [], state["integrity"]
+    assert state["interruption_count"] == 3
+    assert state["stop_run"] is True
+    assert state["stop_reason"] == "interruptions"
+    assert state["cells"]["c"]["state"] == "RIG_BROKEN"
+
+
+def test_cellstate_startup_classifies_by_boot_id_and_recovers():
+    loaded = real_spec()
+    root = scratch_dir("startup")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1,
+                               clock=iter(range(1, 100)).__next__)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    interrupted, recovered = store.startup(current_boot_id="boot-b")
+    assert interrupted["payload"]["kind"] == cellstate.POWER_EVENT
+    assert recovered == []
+    state = store.fold()
+    assert state["cells"]["c"]["voids"] == 1
+    assert state["cells"]["c"]["state"] == "PENDING"
+
+
+def test_cellstate_retest_bookkeeping():
+    loaded = real_spec()
+    assert cellstate.retest_allowed(["A", "B"], loaded) is True
+    assert cellstate.retest_allowed(["A", "B", "C"], loaded) is False
+    assert cellstate.retest_reps(5, loaded) == 10
+    complete = (cell_event_attempt(), cell_event_rep(1, "VALID"),
+                ("attempt_complete", {"attempt_no": 1}))
+    declared = ("retest_declared", {"retest_id": "t1", "cells": ["c"]})
+    state = cellstate.fold(chained_events(*(complete + (declared,))), loaded)
+    assert state["cells"]["c"]["state"] == "RETEST_RUNNING"
+    retest = (cell_event_attempt(number=2, reps=1))
+    retest = (retest[0], dict(retest[1], retest_id="t1"))
+    retest_events = chained_events(
+        *(complete + (declared, retest,
+                      cell_event_rep(2, "VALID", rep_id="r1"),
+                      cell_event_rep(2, "VALID", rep_id="r2"),
+                      ("attempt_complete", {"attempt_no": 2}))))
+    state = cellstate.fold(retest_events, loaded)
+    assert state["integrity"] == [], state["integrity"]
+    assert state["cells"]["c"]["state"] == "RETEST_COMPLETE"
+
+
+def test_cellstate_tampered_event_is_an_integrity_error():
+    loaded = real_spec()
+    events = chained_events(
+        cell_event_attempt(), cell_event_rep(1, "VALID"))
+    broken = copy.deepcopy(events)
+    broken[0]["payload"]["reps"] = 99
+    state = cellstate.fold(broken, loaded)
+    assert state["integrity"], "a changed event must break the hash chain"
+    assert state["cells"]["c"]["state"] == "ERROR"
+
+    root = scratch_dir("tamper")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    lines = store.events_path.read_text().splitlines()
+    first = json.loads(lines[0])
+    first["payload"]["reps"] = 99
+    lines[0] = json.dumps(first, sort_keys=True, separators=(",", ":"))
+    store.events_path.write_text("\n".join(lines) + "\n")
+    try:
+        store.load_events()
+    except cellstate.IntegrityError:
+        pass
+    else:
+        raise AssertionError("the tampered log was accepted")
+
+
+CRASH_CHILD = r"""
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import adr10_cellstate
+store = adr10_cellstate.CellStore(sys.argv[2], None, run_id="run",
+                                  group_id="group", boot_id="boot-a",
+                                  pid=4242)
+store.write_rep(sys.argv[4], sys.argv[3].encode())
+sys.stdout.write("written\n")
+sys.stdout.flush()
+time.sleep(60)
+"""
+
+
+def crash_between_rep_and_event(root, rep_id, record):
+    child = subprocess.Popen(
+        [sys.executable, "-I", "-c", CRASH_CHILD, str(SCRIPTS), str(root),
+         json.dumps(record), rep_id],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    line = child.stdout.readline()
+    child.kill()
+    _out, err = child.communicate(timeout=10)
+    assert line.strip() == "written", (line, err)
+
+
+def test_cellstate_crash_between_rep_write_and_event_is_consistent():
+    loaded = real_spec()
+    root = scratch_dir("crash-quarantine")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    record = {"id": {"engine": "ferrokv-default"},
+              "class": {"outcome": "VALID", "criterion": None,
+                        "reasons": [], "missing_fields": []}}
+    crash_between_rep_and_event(root, "rep-orphan", record)
+    recovered = store.recover_orphans()
+    assert recovered and recovered[0]["reason"] == "orphan_without_rep_done"
+    state = store.fold()
+    assert state["integrity"] == [], state["integrity"]
+    assert state["quarantined"][0]["rep_id"] == "rep-orphan"
+    assert state["cells"]["c"]["state"] == "RUNNING"
+    assert state["cells"]["c"]["valid"] == {}
+
+
+def test_cellstate_resume_adopts_a_valid_orphan():
+    loaded = real_spec()
+    root = scratch_dir("crash-adopt")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    record = {"id": {"engine": "ferrokv-default"},
+              "class": {"outcome": "VALID", "criterion": None,
+                        "reasons": [], "missing_fields": []}}
+    crash_between_rep_and_event(root, "rep-adopt", record)
+    recovered = store.recover_orphans(
+        resolver=lambda rep_id: {"cells": ["c"],
+                                 "engine": "ferrokv-default",
+                                 "attempt_no": 1})
+    assert recovered and recovered[0]["adopt"] is True
+    state = store.fold()
+    assert state["integrity"] == [], state["integrity"]
+    assert state["quarantined"] == []
+    assert state["cells"]["c"]["valid"]["ferrokv-default"] == 1
+    store.complete_attempt(1)
+    state = store.fold()
+    assert state["cells"]["c"]["state"] == "COMPLETE"
+
+
+def test_control_gap_boundary_is_a_canonical_conversion():
+    sp, ctx = record_spec(), run_ctx()
+    limit_ms = sp.num("common.void.criteria.control_gap.gap_ms") \
+        / sp.SECONDS_PER_MILLI
+    rec = record_fixture()
+    rec["void"]["control"]["max_gap_ms"] = limit_ms
+    classified = records.classify_rep(rec, sp, mechanics, ctx)
+    assert classified["outcome"] == "VALID", classified
+    rec["void"]["control"]["max_gap_ms"] = limit_ms + 0.001
+    classified = records.classify_rep(rec, sp, mechanics, ctx)
+    assert classified["outcome"] == "VOID", classified
+    assert classified["criterion"] == "control_gap"
+
+
+def test_calibration_t_ms_boundary_is_a_canonical_conversion():
+    sp = record_spec()
+    rec = {"id": {"load": "L10"},
+           "phases": [{"name": "L10", "t_ms": 9.0, "busy_share": 0.9}]}
+    assert records._invalid_calibration(rec, sp) is None
+    rec["phases"][0]["t_ms"] = 12.5
+    assert records._invalid_calibration(rec, sp) is None
+    rec["phases"][0]["t_ms"] = 8.9
+    assert records._invalid_calibration(rec, sp) == "load_calibration"
+    rec["phases"][0].update(t_ms=12.6, busy_share=0.9)
+    assert records._invalid_calibration(rec, sp) == "load_calibration"
+
+
+def test_sampler_skew_is_a_canonical_fraction():
+    loaded = real_spec()
+    assert loaded.num("common.memory_sampler.skew_fail_pct") == 0.05
+    saved = (sampler._SPEC_SHA256, dict(sampler._SPEC_MODELS),
+             dict(sampler._SPEC_DOCS))
+    sampler._SPEC_SHA256 = V7_SHA256
+    sampler._SPEC_MODELS.clear()
+    sampler._SPEC_DOCS.clear()
+    try:
+        config = sampler.memory_config(loaded.path)
+    finally:
+        sampler._SPEC_SHA256 = saved[0]
+        sampler._SPEC_MODELS.clear()
+        sampler._SPEC_MODELS.update(saved[1])
+        sampler._SPEC_DOCS.clear()
+        sampler._SPEC_DOCS.update(saved[2])
+    assert config["skew_fail_fraction"] == 0.05
 
 
 def main():

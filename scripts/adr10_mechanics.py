@@ -8,7 +8,8 @@ every record and pinned by the summary.
 Two entries the design first listed here have moved into gate-spec v7
 (`common.save_poll_ms`, `common.loadgen_warmup_s`), and the drain cap was
 always the YAML's (`cells.L3.drain_s_per_gb`).  They are read through the spec
-so there is exactly one source of truth.
+with the canonical `num()` accessor, so there is exactly one source of truth;
+`drain_timeout_s_per_byte` returns seconds per byte, the canonical SI unit.
 """
 import hashlib
 from pathlib import Path
@@ -26,8 +27,9 @@ def r1_warmup_s(spec):
     return spec.num("common.loadgen_warmup_s")
 
 
-def drain_timeout_s_per_gib(spec):
-    return spec.raw("cells.L3.drain_s_per_gb")
+def drain_timeout_s_per_byte(spec):
+    """The drain cap in canonical seconds per byte (multiply by S_bytes)."""
+    return spec.num("cells.L3.drain_s_per_gb")
 
 
 def sha256():
@@ -49,5 +51,5 @@ MECHANICS = {
     "loadgen_max_duration_s": _constant(loadgen_max_duration_s),
     "save_poll_s": save_poll_s,
     "r1_warmup_s": r1_warmup_s,
-    "drain_timeout_s_per_gib": drain_timeout_s_per_gib,
+    "drain_timeout_s_per_byte": drain_timeout_s_per_byte,
 }

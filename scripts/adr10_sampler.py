@@ -202,7 +202,9 @@ def memory_config(path):
     node = _mapping(gate_document(path), ("common", "memory_sampler"), path)
     interval_ms = _number(node, "interval_ms", path)
     skew_max_ms = _number(node, "skew_max_ms", path)
-    skew_fail_pct = _number(node, "skew_fail_pct", path)
+    # Canonical fraction (5 -> 0.05) from the one spec accessor.
+    skew_fail_fraction = gate_spec(path).num(
+        "common.memory_sampler.skew_fail_pct")
     warmup_spin_ms = _number(node, "tick_warmup_spin_ms", path)
     bound = node.get("skew_error_bound")
     if not isinstance(bound, str):
@@ -215,7 +217,7 @@ def memory_config(path):
     return {
         "interval_ms": interval_ms,
         "skew_max_ms": skew_max_ms,
-        "skew_fail_pct": skew_fail_pct,
+        "skew_fail_fraction": skew_fail_fraction,
         "tick_warmup_spin_ms": warmup_spin_ms,
         "skew_bound_min_bytes":
             int(minimum.group(1).replace(",", "")) * 1024 * 1024,
@@ -1262,7 +1264,7 @@ def run_sampler(args):
     # 250 at 500 ms). The YAML constant is the 100 ms point; derive the rest.
     skew_max_ms = float(mcfg["skew_max_ms"]) if interval_ms == float(
         mcfg["interval_ms"]) else interval_ms / 2.0
-    skew_fail_pct = float(mcfg["skew_fail_pct"])
+    skew_fail_fraction = float(mcfg["skew_fail_fraction"])
     warmup_spin_ms = float(mcfg["tick_warmup_spin_ms"])
     bound_limit = skew_bound_limit(mcfg, args.dataset_size_bytes)
     start = time.monotonic_ns()  # CLOCK_MONOTONIC absolute grid origin
@@ -1437,7 +1439,7 @@ def run_sampler(args):
     skew_bound_invalid = (bound_limit is not None and counted_bound > bound_limit)
     # The bound's re-run rule is pre-registered for the Valkey reference; it is
     # reported for FerroKV too but does not invalidate a FerroKV rep.
-    rep_invalid = (invalid_pct > skew_fail_pct
+    rep_invalid = (invalid_pct / adr10_spec.PERCENT > skew_fail_fraction
                    or (args.engine == "valkey" and skew_bound_invalid))
     # v6 `sampling_miss_report`: the most the true peak can exceed the sampled
     # peak through the Valkey grid alone (report-only, never gated).
@@ -1455,7 +1457,7 @@ def run_sampler(args):
         "info_fields": len(fields),
         "interval_ms": interval_ms,
         "skew_max_ms": skew_max_ms,
-        "skew_fail_pct": skew_fail_pct,
+        "skew_fail_pct": skew_fail_fraction * adr10_spec.PERCENT,
         "tick_warmup_spin_ms": warmup_spin_ms,
         "window_start_ms": window_start_ms,
         "window_end_ms": window_end_ms,

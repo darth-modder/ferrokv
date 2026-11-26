@@ -673,20 +673,30 @@ def _row_reps(row_name, row):
     return reps
 
 
+def _is_windows_gate(gate):
+    """Windows-only gate detection is case-insensitive (carry-over r3)."""
+    lowered = gate.lower()
+    return (lowered in {name.lower() for name in WINDOWS_GATES}
+            or "windows" in lowered)
+
+
 def _row_os(row_name, row, plan, gates):
     # PENDING-FABLE: v7 states no run_plan-level default and R1-R8w omit `os`.
     # Until Fable rules, a missing row `os` is an error unless the spec states
     # the default once as run_plan.default_os; there is no os inference.  The
     # default is one of {linux, windows}, and a row with a Windows-only gate
-    # must state `os` explicitly (no default may relabel it).
+    # must state `os` explicitly (no default may relabel it); an explicit
+    # `os: linux` on a Windows-only gate is a SpecError.
+    windows_gates = [gate for gate in gates if _is_windows_gate(gate)]
     if "os" in row:
         os_name = row["os"]
         if not isinstance(os_name, str) or os_name not in ("linux", "windows"):
             raise SpecError(f"run_plan.rows.{row_name}.os must be linux or "
                             f"windows")
+        if windows_gates and os_name != "windows":
+            raise SpecError(f"run_plan.rows.{row_name}.os is {os_name} for "
+                            f"Windows gates {windows_gates}")
         return os_name
-    windows_gates = [gate for gate in gates
-                     if gate in WINDOWS_GATES or "windows" in gate]
     if windows_gates:
         raise SpecError(f"run_plan.rows.{row_name}.os is missing for Windows "
                         f"gates {windows_gates}")
