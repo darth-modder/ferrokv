@@ -10,6 +10,8 @@
 #       [--sweep 1,2] [--100b-mb 1]
 #   scripts/adr10-4e2b-reds.sh --red g10 --scratch DIR [--g10-mib 64]
 #   scripts/adr10-4e2b-reds.sh --red g1b --scratch DIR [--keys 200]
+#   scripts/adr10-4e2b-reds.sh --red g2b-two-chain|g2b-2d|g2b-warm|g2b-publication|g2b-ladders --scratch DIR --spec SPEC --valkey-fork-min-ms N
+#   scripts/adr10-4e2b-reds.sh --red wording --scratch DIR --report OLD_REPORT.md
 #
 # Run it under the memory scope like the benches themselves.
 set -euo pipefail
@@ -21,6 +23,7 @@ fork_min=""
 fork_min_source=""
 g10_mib=""
 keys=""
+report=""
 
 usage() {
   sed -n '2,19p' "$0" >&2
@@ -36,6 +39,7 @@ while [ $# -gt 0 ]; do
     --fork-min-source) fork_min_source="${2:?--fork-min-source needs a value}"; shift 2 ;;
     --g10-mib) g10_mib="${2:?--g10-mib needs a value}"; shift 2 ;;
     --keys) keys="${2:?--keys needs a value}"; shift 2 ;;
+    --report) report="${2:?--report needs a value}"; shift 2 ;;
     -h|--help) usage ;;
     *) echo "adr10-4e2b-reds.sh: unknown argument: $1" >&2; usage ;;
   esac
@@ -107,7 +111,85 @@ case "$red" in
     args=(--bench g2b --spec "$spec" --valkey-fork-min-ms "$fork_min" \
       --fork-min-source "${fork_min_source:-red}" --k-levels 1)
     run_bench "$log" "${args[@]}"
-    restore_and_check "the capture copied the crafted chain(s)" "$log"
+    restore_and_check "the capture copied" "$log"
+    ;;
+  g2b-two-chain)
+    [ -n "$spec" ] || { echo "g2b-two-chain RED requires --spec" >&2; exit 2; }
+    [ -n "$fork_min" ] || { echo "g2b-two-chain RED requires --valkey-fork-min-ms" >&2; exit 2; }
+    file="crates/encodings/src/hashtable_view.rs"
+    log="$scratch/g2b-two-chain.log"
+    mutate "$file" \
+      '            let big_value = (sigma_bytes / 2) as usize;' \
+      '            let big_value = 64 * 1024usize; // RED: not Sigma/2' \
+      g2b-two-chain
+    args=(--bench g2b --spec "$spec" --valkey-fork-min-ms "$fork_min" \
+      --fork-min-source "${fork_min_source:-red}" --llc-bytes 524288 --k-levels 1,4,16)
+    run_bench "$log" "${args[@]}"
+    restore_and_check "two_chain: each target value must be Sigma/2 bytes" "$log"
+    ;;
+  g2b-2d)
+    [ -n "$spec" ] || { echo "g2b-2d RED requires --spec" >&2; exit 2; }
+    [ -n "$fork_min" ] || { echo "g2b-2d RED requires --valkey-fork-min-ms" >&2; exit 2; }
+    file="crates/encodings/src/hashtable_view.rs"
+    log="$scratch/g2b-2d.log"
+    mutate "$file" \
+      '        const L_VALUES: [usize; 3] = [8, 17, 34];' \
+      '        const L_VALUES: [usize; 3] = [34, 34, 34]; // RED: N = 34*K is collinear with K' \
+      g2b-2d
+    args=(--bench g2b --spec "$spec" --valkey-fork-min-ms "$fork_min" \
+      --fork-min-source "${fork_min_source:-red}" --llc-bytes 524288 --k-levels 1,4,16 --strict)
+    run_bench "$log" "${args[@]}"
+    restore_and_check "G2b: the rate design is not identifiable" "$log"
+    ;;
+  g2b-warm)
+    [ -n "$spec" ] || { echo "g2b-warm RED requires --spec" >&2; exit 2; }
+    [ -n "$fork_min" ] || { echo "g2b-warm RED requires --valkey-fork-min-ms" >&2; exit 2; }
+    file="crates/encodings/src/hashtable_view.rs"
+    log="$scratch/g2b-warm.log"
+    mutate "$file" \
+      '                let (db, _dms, _df) = bn_capture_huge(&source);' \
+      '                let (db, _dms, _df) = (1u64, 0.0f64, None::<u64>); // RED: no discarded warm capture' \
+      g2b-warm
+    args=(--bench g2b --spec "$spec" --valkey-fork-min-ms "$fork_min" \
+      --fork-min-source "${fork_min_source:-red}" --llc-bytes 524288 --k-levels 1,4,16)
+    run_bench "$log" "${args[@]}"
+    restore_and_check "the warm capture must reuse the freed pages" "$log"
+    ;;
+  g2b-publication)
+    [ -n "$spec" ] || { echo "g2b-publication RED requires --spec" >&2; exit 2; }
+    [ -n "$fork_min" ] || { echo "g2b-publication RED requires --valkey-fork-min-ms" >&2; exit 2; }
+    file="crates/encodings/src/hashtable_view.rs"
+    log="$scratch/g2b-publication.log"
+    mutate "$file" \
+      '        if !v.is_finite() || v < lo || v > hi {' \
+      '        if false { // RED: publish a bound outside the measured range' \
+      g2b-publication
+    args=(--bench g2b --spec "$spec" --valkey-fork-min-ms "$fork_min" \
+      --fork-min-source "${fork_min_source:-red}" --llc-bytes 524288 --k-levels 1,4,16)
+    run_bench "$log" "${args[@]}"
+    restore_and_check "published outside the measured" "$log"
+    ;;
+  g2b-ladders)
+    [ -n "$spec" ] || { echo "g2b-ladders RED requires --spec" >&2; exit 2; }
+    [ -n "$fork_min" ] || { echo "g2b-ladders RED requires --valkey-fork-min-ms" >&2; exit 2; }
+    file="crates/encodings/src/hashtable_view.rs"
+    log="$scratch/g2b-ladders.log"
+    mutate "$file" \
+      '        let sizes = spec_sizes.to_vec();' \
+      '        let sizes = vec![4usize]; // RED: hard-coded ladder' \
+      g2b-ladders
+    args=(--bench g2b --spec "$spec" --valkey-fork-min-ms "$fork_min" \
+      --fork-min-source "${fork_min_source:-red}" --llc-bytes 524288 --k-levels 1,4,16)
+    run_bench "$log" "${args[@]}"
+    restore_and_check "g2b: huge sizes follow the gate spec" "$log"
+    ;;
+  wording)
+    [ -n "$report" ] || { echo "wording RED requires --report (the old report)" >&2; exit 2; }
+    if grep -qF "one non-cfg(test) structural change" "$report"; then
+      echo "RED NOT SHOWN: the report already states the CopyStepTimer structural change" >&2
+      exit 1
+    fi
+    echo "RED OK: the report does not state the CopyStepTimer structural change"
     ;;
   g10)
     [ -n "$spec" ] || { echo "g10 RED requires --spec" >&2; exit 2; }

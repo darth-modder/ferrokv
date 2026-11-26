@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ADR-0010 (c) step 4e-2b fix1: run one in-process gate bench and print its JSON.
 #
-#   scripts/adr10-4e2b.sh --bench g2b --spec GATE_SPEC.md \
-#       --valkey-fork-min-ms 10 --fork-min-source laptop-smoke [--smoke] [--json OUT]
+#   scripts/adr10-4e2b.sh --bench g2b --gate-spec GATE_SPEC.md \
+#       --valkey-fork-min-ms 10 --fork-min-source laptop-smoke [--smoke] [--strict] [--json OUT]
 #   scripts/adr10-4e2b.sh --bench g10 --spec GATE_SPEC.md [--g10-mib 16] [--json OUT]
 #   scripts/adr10-4e2b.sh --bench g1b [--keys 16000] [--json OUT]
 #   scripts/adr10-4e2b.sh --bench g1b-thread [--keys 16000] [--json OUT]
@@ -42,6 +42,7 @@ while [ $# -gt 0 ]; do
     --bench) bench="${2:?--bench needs a value}"; shift 2 ;;
     --json) json="${2:?--json needs a value}"; shift 2 ;;
     --spec) spec="${2:?--spec needs a value}"; shift 2 ;;
+    --gate-spec) spec="${2:?--gate-spec needs a value}"; shift 2 ;;
     --valkey-fork-min-ms) fork_min="${2:?--valkey-fork-min-ms needs a value}"; shift 2 ;;
     --fork-min-source) fork_min_source="${2:?--fork-min-source needs a value}"; shift 2 ;;
     --g10-mib) g10_mib="${2:?--g10-mib needs a value}"; shift 2 ;;
@@ -75,6 +76,7 @@ case "$bench" in
     [ -z "$k_levels" ] || export ADR10_G2B_K_LEVELS="$k_levels"
     [ -z "$llc_bytes" ] || export ADR10_G2B_LLC_BYTES="$llc_bytes"
     [ -z "$smoke" ] || export ADR10_G2B_SMOKE=1
+    [ -z "$strict" ] || export ADR10_G2B_STRICT=1
     run encodings g2b_capture_bench
     ;;
   g10)
