@@ -11769,17 +11769,67 @@ mod tests {
         bn_mallopt(-1, 256 * 1024 * 1024);
     }
 
-    /// This thread's cumulative minor-fault count on Linux
-    /// (`/proc/thread-self/stat` field 10; `/proc/self/stat` is the main thread and
-    /// would miss the bench thread's faults). `None` elsewhere (the warm/cold
-    /// assertion is Linux-only).
+    /// This thread's cumulative minor-fault count on Linux via
+    /// `getrusage(RUSAGE_THREAD)` (per-thread, unlike `/proc/self/stat` which is the
+    /// process leader). `None` elsewhere (the warm/cold assertion is Linux-only).
     #[cfg(all(not(miri), target_os = "linux"))]
     fn bn_minor_faults() -> Option<u64> {
-        let stat = std::fs::read_to_string("/proc/thread-self/stat").ok()?;
-        // The comm field may contain spaces; fields after the last ')' start at
-        // field 3 (state). minflt is field 10, index 7 of the post-comm tokens.
-        let close = stat.rfind(')')?;
-        stat[close + 1..].split_whitespace().nth(7)?.parse().ok()
+        #[repr(C)]
+        struct Timeval {
+            tv_sec: i64,
+            tv_usec: i64,
+        }
+        #[repr(C)]
+        struct Rusage {
+            ru_utime: Timeval,
+            ru_stime: Timeval,
+            ru_maxrss: i64,
+            ru_ixrss: i64,
+            ru_idrss: i64,
+            ru_isrss: i64,
+            ru_minflt: i64,
+            ru_majflt: i64,
+            ru_nswap: i64,
+            ru_inblock: i64,
+            ru_oublock: i64,
+            ru_msgsnd: i64,
+            ru_msgrcv: i64,
+            ru_nsignals: i64,
+            ru_nvcsw: i64,
+            ru_nivcsw: i64,
+        }
+        // Declared directly: encodings has no `libc` dependency.
+        unsafe extern "C" {
+            fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+        }
+        const RUSAGE_THREAD: i32 = 1;
+        let mut usage = Rusage {
+            ru_utime: Timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            ru_stime: Timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            ru_maxrss: 0,
+            ru_ixrss: 0,
+            ru_idrss: 0,
+            ru_isrss: 0,
+            ru_minflt: 0,
+            ru_majflt: 0,
+            ru_nswap: 0,
+            ru_inblock: 0,
+            ru_oublock: 0,
+            ru_msgsnd: 0,
+            ru_msgrcv: 0,
+            ru_nsignals: 0,
+            ru_nvcsw: 0,
+            ru_nivcsw: 0,
+        };
+        // SAFETY: `usage` is a valid, writable `struct rusage`.
+        let rc = unsafe { getrusage(RUSAGE_THREAD, &mut usage) };
+        (rc == 0).then_some(usage.ru_minflt.max(0) as u64)
     }
 
     #[cfg(not(all(not(miri), target_os = "linux")))]
