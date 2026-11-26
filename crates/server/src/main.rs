@@ -13,6 +13,8 @@ mod commands;
 mod config;
 mod digest;
 mod expiry;
+#[cfg(feature = "gate-negative-hooks")]
+mod gate_negative;
 mod hash_cmds;
 mod info;
 mod list_cmds;
@@ -229,6 +231,11 @@ struct Server {
     /// no deadlocking path is reachable. `snapshot-clone-attach no` is the
     /// operator rollback.
     clone_attach: bool,
+    /// ADR-0010 (c) step 4e-2h: the `gate-negative-hooks` DEBUG surface. Only
+    /// compiled under the non-default cargo feature; every field is zero/empty
+    /// in a production build, which never sees the feature.
+    #[cfg(feature = "gate-negative-hooks")]
+    gate_negative: gate_negative::Hooks,
     /// Test-only: override the thread-build writer's hard buffer cap so a test
     /// can reach the C5 over-cap shapes without a 512 MiB record. Never set in
     /// production builds.

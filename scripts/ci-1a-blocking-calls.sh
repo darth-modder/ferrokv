@@ -1,30 +1,34 @@
 #!/usr/bin/env bash
 # ADR-0010 (c) step 1a CI: blocking-call inventory (§2.5, Appendix B).
 #
-# The grep covers the call-shaped blocking primitives in keyspace/src and
-# server/src (the ADR pattern `sleep|yield_now|park|spin_loop|wait(|
-# wait_timeout(|join(`, operationalized to call shapes so doc prose does not
-# match; recorded deviation, see the step report) plus the ADR M3 carry
-# `.lock(`/`recv(`/`drain(` and (2b M2) a synchronous `.sync_data(`, plus (2b
-# fix2 M1) the over-cap wait primitives `.park_not_hard_blocked(` and
+# The grep covers the call-shaped blocking primitives in keyspace/src,
+# server/src and encodings/src (the ADR pattern `sleep|yield_now|park|
+# spin_loop|wait(|wait_timeout(|join(`, operationalized to call shapes so doc
+# prose does not match; recorded deviation, see the step report) plus the ADR
+# M3 carry `.lock(`/`recv(`/`drain(` and (2b M2) a synchronous
+# `.sync_data(`, plus (2b fix2 M1) the over-cap wait primitives `.park_not_hard_blocked(` and
 # `.wait_not_hard_blocked(` so a new non-pumping executor wait loop (the A3
 # deadlock shape) needs an explicit tag. Every hit
 # is keyed by file + enclosing fn + normalized line + occurrence count (M7:
 # `uniq -c`, like the free-sites/ptr-casts greps, so a second identical line in
 # the same function is its own key instead of inheriting the first line's tag)
 # and must carry exactly one tag: `executor-pumps`, `executor-fsync`,
-# `not-executor`, `after-open()==0` or `abort-no-pump`. An untagged hit, a
-# stale entry, or a bad tag fails CI. The 2b-era `step3-pump` tag was retired
-# in 3-iii: the thread-build waits now either pump (`executor-pumps`,
-# `wait_claim` / `wait_below_limit` / the executor over-cap loops) or are
+# `executor-test-sleep`, `not-executor`, `after-open()==0` or `abort-no-pump`.
+# An untagged hit, a stale entry, or a bad tag fails CI. The 2b-era
+# `step3-pump` tag was retired in 3-iii: the thread-build waits now either
+# pump (`executor-pumps`, `wait_claim` / `wait_below_limit` / the executor
+# over-cap loops) or are
 # reader-only (`not-executor`), and `abort_and_wait` runs after the caller
 # aborts its own clones first.
 #
 # Tags: `executor-pumps` is a §2.5(b) executor wait site that pumps open
 # clones; `executor-fsync` is a finite synchronous executor fsync that never
-# waits on a clone (so it needs no pump); `not-executor` covers the reader/
-# writer/bio/main/test threads, bounded spins and scoped locks/channels/iterator
-# drains; `after-open()==0` covers post-run/shutdown joins, the AOF shutdown
+# waits on a clone (so it needs no pump); `executor-test-sleep` is a test-only
+# artificial delay on the executor path (the BGSAVE-start and copy-step
+# negative-proof hooks; zero in every production build), listed so the wait is
+# explicit rather than silently outside the inventory; `not-executor` covers
+# the reader/writer/bio/main/test threads, bounded spins and scoped
+# locks/channels/iterator drains; `after-open()==0` covers post-run/shutdown joins, the AOF shutdown
 # sync (now after the snapshot abort, M2), and the public `abort_and_wait`
 # caller; `abort-no-pump` covers an abort wait that must never pump and is never
 # entered with a clone of its own run open: the public `abort_thread_snapshot`
@@ -43,7 +47,7 @@ TAB=$(printf '\t')
 PATTERN='sleep\(|yield_now|thread::park|\.park\(|spin_loop|wait_timeout\(|\.wait\(|\.join\(\)|\.lock\(|\.recv\(|\.drain\(|\.sync_data\(|(\.|::)[[:space:]]*(park|wait)_not_hard_blocked([^A-Za-z0-9_]|$)'
 
 current_keys() {
-    for f in $(cd "$root" && grep -rEl "$PATTERN" crates/keyspace/src crates/server/src | sort); do
+    for f in $(cd "$root" && grep -rEl "$PATTERN" crates/keyspace/src crates/server/src crates/encodings/src | sort); do
         awk -v file="$f" '
             /^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(unsafe[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+[A-Za-z0-9_]+/ {
                 line=$0; sub(/.*fn[[:space:]]+/, "", line); sub(/[^A-Za-z0-9_].*/, "", line); fn=line
@@ -102,7 +106,7 @@ if stale=$(comm -13 <(printf '%s\n' "$curkeys") <(printf '%s\n' "$invkeys")); [ 
     printf '%s\n' "$stale"
     fail=1
 fi
-if bad=$(tail -n +2 "$inv" | awk -F'\t' '$1 !~ /^(executor-pumps|executor-fsync|not-executor|after-open\(\)==0|abort-no-pump)$/'); [ -n "$bad" ]; then
+if bad=$(tail -n +2 "$inv" | awk -F'\t' '$1 !~ /^(executor-pumps|executor-fsync|executor-test-sleep|not-executor|after-open\(\)==0|abort-no-pump)$/'); [ -n "$bad" ]; then
     echo "ci-1a-blocking-calls: bad or UNTAGGED tags:"
     printf '%s\n' "$bad"
     fail=1

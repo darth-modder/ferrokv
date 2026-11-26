@@ -585,6 +585,11 @@ impl Server {
             // no new values mixed with the previous run's.
             let attach_us = attach_t0.elapsed().as_micros() as u64;
             let clones_attached = keyspace::attached_clone_count();
+            // ADR-0010 (c) step 4e-2h: the G1 negative proof sleeps after the
+            // attach burst (so the burst measurement stays honest) and before
+            // the BGSAVE reply.
+            #[cfg(feature = "gate-negative-hooks")]
+            self.gate_negative.sleep_attach_start();
             #[cfg(test)]
             record_spawn_order(SpawnOrderEvent::Spawn);
             let thread =
@@ -694,6 +699,11 @@ impl Server {
             // G4 (4e-2i): the attach totals are latched at the burst.
             self.snapshot_last_attached_bytes = keyspace::attached_bytes_total() as u64;
             self.snapshot_last_attached_buckets = keyspace::attached_buckets_total() as u64;
+            // ADR-0010 (c) step 4e-2h: the G1 negative proof sleeps after the
+            // attach burst (so the burst measurement stays honest) and before
+            // the BGSAVE reply.
+            #[cfg(feature = "gate-negative-hooks")]
+            self.gate_negative.sleep_attach_start();
             // A sink refusal aborted the shared sink (and the Db side aborted
             // the run's clones); the stored run lets `snapshot_tick` end it
             // with `lastbgsave_status=err`, so a refusal fails the save.

@@ -26,4 +26,21 @@ for check in free-sites ptr-casts blocking-calls seams kill-snapshot forge-red l
         echo "ci-1a: $check ok"
     fi
 done
+# ADR-0010 (c) 4e-2h: keep the server's non-default `gate-negative-hooks`
+# feature compiling where CI actually runs. CI invokes this script, not
+# `scripts/check.sh`, so the feature (and the `snapshot-thread` combination
+# that also compiles the BGSAVE-start sleep) must be compile-checked here.
+export PATH="$HOME/.cargo/bin:${PATH:-/usr/bin:/bin}"
+if ! cargo clippy -p server --all-targets --features gate-negative-hooks -- -D warnings; then
+    echo "ci-1a: clippy -p server --features gate-negative-hooks FAILED" >&2
+    fail=1
+else
+    echo "ci-1a: clippy gate-negative-hooks ok"
+fi
+if ! cargo clippy -p server --all-targets --features gate-negative-hooks,snapshot-thread -- -D warnings; then
+    echo "ci-1a: clippy -p server --features gate-negative-hooks,snapshot-thread FAILED" >&2
+    fail=1
+else
+    echo "ci-1a: clippy gate-negative-hooks+snapshot-thread ok"
+fi
 exit $fail

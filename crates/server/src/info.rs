@@ -420,6 +420,10 @@ impl Server {
                 aof.delayed_fsync(),
             );
         }
+        // ADR-0010 (c) step 4e-2h: the feature-gated disabled-counter proof
+        // omits the named field entirely (never writes it as 0).
+        #[cfg(feature = "gate-negative-hooks")]
+        let info = self.gate_negative.filter_info(info);
         info
     }
 
