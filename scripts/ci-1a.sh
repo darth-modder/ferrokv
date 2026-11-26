@@ -43,4 +43,24 @@ if ! cargo clippy -p server --all-targets --features gate-negative-hooks,snapsho
 else
     echo "ci-1a: clippy gate-negative-hooks+snapshot-thread ok"
 fi
+# ADR-0010 (c) 4e-2i fix1 F2: the non-default G9 writer-throttle feature must
+# compile clean on its own, in the thread build, and alongside 4e-2h's hooks.
+if ! cargo clippy -p server --all-targets --features gate-g9-throttle -- -D warnings; then
+    echo "ci-1a: clippy -p server --features gate-g9-throttle FAILED" >&2
+    fail=1
+else
+    echo "ci-1a: clippy gate-g9-throttle ok"
+fi
+if ! cargo clippy -p server --all-targets --features gate-g9-throttle,snapshot-thread -- -D warnings; then
+    echo "ci-1a: clippy -p server --features gate-g9-throttle,snapshot-thread FAILED" >&2
+    fail=1
+else
+    echo "ci-1a: clippy gate-g9-throttle+snapshot-thread ok"
+fi
+if ! cargo clippy -p server --all-targets --features gate-negative-hooks,gate-g9-throttle -- -D warnings; then
+    echo "ci-1a: clippy -p server --features gate-negative-hooks,gate-g9-throttle FAILED" >&2
+    fail=1
+else
+    echo "ci-1a: clippy gate-negative-hooks+gate-g9-throttle ok"
+fi
 exit $fail
