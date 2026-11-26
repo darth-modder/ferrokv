@@ -12140,6 +12140,12 @@ mod tests {
 
     // --- G2b: two-chain ladder ----------------------------------------------------------
 
+    /// Encoded hash item length: `varint(flen) | field | varint(vlen) | value`
+    /// (no expiry). Used so the two-chain assertion checks the real captured bytes.
+    fn bn_hash_item_bytes(field_len: usize, value_len: usize) -> usize {
+        super::varint_len(field_len) + field_len + super::varint_len(value_len) + value_len
+    }
+
     /// The spec workload (ruling 1): one two-field HSET in two distinct chains, each
     /// target field one entry of Sigma/2 bytes (the 8-byte field name is included in
     /// the entry size), and each chain also holds `OTHER_PER_CHAIN` small 8-byte
@@ -12169,17 +12175,14 @@ mod tests {
         let mut out = Vec::new();
         for &sigma in &sigmas {
             let sigma_bytes = (sigma * 1024 * 1024) as u64;
-            assert!(
-                sigma_bytes >= 2 * OTHER_ENTRY_BYTES * 2,
-                "two_chain: Sigma is large enough for the two entries"
-            );
-            let big_entry = sigma_bytes / 2;
-            assert!(
-                big_entry > 8,
-                "two_chain: each target entry includes its 8-byte field name"
-            );
-            let big_value = (big_entry - 8) as usize;
-            let expected_bytes = sigma_bytes + 2 * OTHER_PER_CHAIN as u64 * OTHER_ENTRY_BYTES;
+            // The spec workload: each of the two target field VALUES is Sigma/2
+            // bytes (over-the-wire HSTRLEN == Sigma/2). The captured pre-image item
+            // adds the field name and the two varint prefixes; the JSON lists them.
+            let big_value = (sigma_bytes / 2) as usize;
+            let small_value = vec![b'w'; OTHER_ENTRY_BYTES as usize];
+            let big_item = bn_hash_item_bytes(8, big_value);
+            let small_item = bn_hash_item_bytes(8, OTHER_ENTRY_BYTES as usize);
+            let expected_bytes = (2 * big_item + 2 * OTHER_PER_CHAIN * small_item) as u64;
             let mut points = Vec::new();
             let mut all_pass = true;
             for rep in 0..reps {
@@ -12220,7 +12223,7 @@ mod tests {
                         for b in 0..2 {
                             bn_insert(shape, &mut tm, &big_keys[b], &old_big);
                             for key in &small_keys[b] {
-                                bn_insert(shape, &mut tm, key, &[]);
+                                bn_insert(shape, &mut tm, key, &small_value);
                             }
                         }
                         assert_eq!(
@@ -12261,7 +12264,7 @@ mod tests {
                 ));
             }
             out.push(format!(
-                "{{\"sigma_mib\":{sigma},\"big_entry_bytes\":{big_entry},\"big_value_bytes\":{big_value},\"two_fields\":2,\"other_entries_per_chain\":{OTHER_PER_CHAIN},\"other_entry_bytes\":{OTHER_ENTRY_BYTES},\"captured_entry_count\":{captured_entry_count},\"expected_capture_bytes\":{expected_bytes},\"source_chain_bytes\":{sigma_bytes},\"other_entries\":{other_entries_json},\"bar_ms\":{bar:.6},\"all_pass_informational\":{all_pass},\"points\":[{}]}}",
+                "{{\"sigma_mib\":{sigma},\"big_field_bytes\":8,\"big_value_bytes\":{big_value},\"big_item_bytes\":{big_item},\"two_fields\":2,\"other_entries_per_chain\":{OTHER_PER_CHAIN},\"other_entry_value_bytes\":{OTHER_ENTRY_BYTES},\"other_entry_item_bytes\":{small_item},\"captured_entry_count\":{captured_entry_count},\"expected_capture_bytes\":{expected_bytes},\"source_chain_bytes\":{sigma_bytes},\"other_entries\":{other_entries_json},\"bar_ms\":{bar:.6},\"all_pass_informational\":{all_pass},\"points\":[{}]}}",
                 points.join(",")
             ));
         }
