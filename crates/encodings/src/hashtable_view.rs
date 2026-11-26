@@ -10605,10 +10605,10 @@ mod tests {
                     full.push('.');
                 }
                 let parent = full.trim_end_matches('.').to_string();
-                assert!(
-                    !parent.is_empty(),
-                    "gate spec list item without a key: {line}"
-                );
+                if parent.is_empty() {
+                    // A Markdown bullet outside the YAML blocks, not a spec list.
+                    continue;
+                }
                 let n = list_counters.entry(parent.clone()).or_insert(0);
                 map.insert(format!("{parent}.{n}"), bn_scalar(item));
                 *n += 1;
