@@ -3157,7 +3157,7 @@ def test_cellstate_repair_torn_tail_writes_a_new_file_with_the_repair_event():
     inode = store.events_path.stat().st_ino
     new_path = cellstate.repair_torn_tail(
         store.events_path, boot_id="boot-a", pid=1, clock=lambda: 5)
-    assert new_path.name == "events.repaired-2"
+    assert new_path.name == "events.repaired-2-1"
     assert store.events_path.read_bytes() == damaged
     assert store.events_path.stat().st_ino == inode
     parsed = [json.loads(line) for line in new_path.read_bytes().splitlines()]
@@ -3183,8 +3183,80 @@ def test_cellstate_dev_startup_repairs_a_torn_tail():
     interrupted, recovered = store.startup(gate_mode=False)
     assert interrupted is None
     assert recovered == []
-    assert (store.dir / "events.repaired-2").exists()
+    assert (store.dir / "events.repaired-2-1").exists()
     assert store.events_path.read_bytes() == damaged
+
+
+def test_cellstate_repeated_dev_startup_never_overwrites_a_repair():
+    loaded = real_spec()
+    root = scratch_dir("dev-repair-twice")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    damaged = store.events_path.read_bytes() + b'{"seq":2,"torn":'
+    store.events_path.write_bytes(damaged)
+    store.startup(gate_mode=False)
+    first = store.dir / "events.repaired-2-1"
+    assert first.exists()
+    first_bytes = first.read_bytes()
+    first_inode = first.stat().st_ino
+    second = store.startup(gate_mode=False)
+    assert second == (None, [])
+    assert (store.dir / "events.repaired-2-2").exists()
+    assert first.read_bytes() == first_bytes
+    assert first.stat().st_ino == first_inode
+    assert sorted(path.name for path in store.dir.glob("events.repaired-*")) \
+        == ["events.repaired-2-1", "events.repaired-2-2"]
+    assert store.events_path.read_bytes() == damaged
+
+
+def test_cellstate_gate_startup_torn_tail_returns_rig_broken_and_writes_nothing():
+    loaded = real_spec()
+    root = scratch_dir("gate-torn-startup")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    damaged = store.events_path.read_bytes() + b'{"seq":2,"torn":'
+    store.events_path.write_bytes(damaged)
+    before = _dir_snapshot(store.dir)
+    state = store.startup(gate_mode=True)
+    assert isinstance(state, dict)
+    assert state["torn_tail"] is True
+    assert state["stop_run"] is True
+    assert state["stop_reason"] == "torn_tail"
+    assert state["cells"]["c"]["state"] == "RIG_BROKEN"
+    assert _dir_snapshot(store.dir) == before
+    assert not list(store.dir.glob("events.repaired-*"))
+
+
+def _dir_snapshot(directory):
+    snapshot = {}
+    for path in sorted(directory.rglob("*")):
+        if path.is_file():
+            snapshot[str(path.relative_to(directory))] = (
+                path.stat().st_ino, path.read_bytes())
+    return snapshot
+
+
+def test_cellstate_load_events_is_read_only():
+    loaded = real_spec()
+    root = scratch_dir("load-read-only")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    events = store.load_events()
+    second = store._new_event(cellstate.HEARTBEAT, {"n": 2}, events)
+    with open(store.events_path, "ab") as handle:
+        handle.write(cellstate.canonical_json(second) + b"\n")
+    assert store._read_head()[0] == 1
+    before = _dir_snapshot(store.dir)
+    got = store.load_events()
+    assert [event["seq"] for event in got] == [1, 2]
+    assert _dir_snapshot(store.dir) == before
+    assert store._read_head()[0] == 1
+    store.advance_anchor()
+    assert store._read_head()[0] == 2
+    assert store.events_path.read_bytes() == before["events.jsonl"][1]
 
 
 def test_cellstate_torn_middle_line_is_an_integrity_error():
@@ -3341,6 +3413,35 @@ def test_cellstate_malformed_events_are_an_integrity_error():
     for name, events in cases.items():
         state = cellstate.fold(events, loaded)
         assert state["integrity"], name
+
+
+def test_cellstate_required_values_are_typed():
+    loaded = real_spec()
+
+    def completed(required):
+        attempt = ("attempt_start", {"attempt_no": 1, "reps": 1,
+                                     "engines": ["ferrokv-default"],
+                                     "cells": ["c"], "purpose": "gate",
+                                     "required": required})
+        return chained_events(attempt, cell_event_rep(1, "VALID"),
+                              ("attempt_complete", {"attempt_no": 1}))
+
+    cases = {
+        "string": {"c": {"ferrokv-default": "x"}},
+        "none": {"c": {"ferrokv-default": None}},
+        "list": {"c": {"ferrokv-default": [1]}},
+        "negative": {"c": {"ferrokv-default": -1}},
+        "non-string-engine": {"c": {7: 1}},
+        "non-dict-cell": {"c": 1},
+    }
+    for name, required in cases.items():
+        try:
+            state = cellstate.fold(completed(required), loaded)
+        except TypeError:
+            raise AssertionError(f"{name} required raised TypeError")
+        assert any("required" in reason for reason in state["integrity"]), \
+            (name, state["integrity"])
+        assert state["cells"]["c"]["state"] == "ERROR", name
 
 
 def test_cellstate_append_takes_an_exclusive_lock():
