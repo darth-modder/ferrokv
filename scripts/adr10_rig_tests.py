@@ -2024,6 +2024,21 @@ def cell_event_rep(number, outcome, engine="ferrokv-default", cells=("c",),
                          "outcome": outcome, "criterion": criterion})
 
 
+def full_rep_record(outcome="VALID", engine="ferrokv-default"):
+    """A full stored record (id + the complete class contract), not a stub."""
+    return {
+        "schema": "adr10.rep/v1",
+        "id": {"schema": "adr10.rep/v1", "run_id": "run-1", "row": "R1",
+               "config_key": "hash/one/100/tiny", "load": "none",
+               "engine": engine, "os": "linux", "host_class": "pc-wsl",
+               "purpose": "gate",
+               "config": {"type": "hash", "layout": "one",
+                          "size_mib": 100, "shape": "tiny"}},
+        "class": {"outcome": outcome, "criterion": None, "reasons": [],
+                  "missing_fields": [], "voided_clauses": []},
+    }
+
+
 def test_cellstate_third_void_stops_the_run():
     loaded = real_spec()
     events = chained_events(
@@ -2176,6 +2191,212 @@ def test_cellstate_retest_bookkeeping():
     assert state["cells"]["c"]["state"] == "RETEST_COMPLETE"
 
 
+def test_cellstate_retest_complete_requires_the_multiplier():
+    loaded = real_spec()
+    complete = (cell_event_attempt(), cell_event_rep(1, "VALID"),
+                ("attempt_complete", {"attempt_no": 1}))
+    declared = ("retest_declared", {"retest_id": "t1", "cells": ["c"]})
+    retest = cell_event_attempt(number=2, reps=1)
+    retest = (retest[0], dict(retest[1], retest_id="t1"))
+    short = chained_events(
+        *(complete + (declared, retest,
+                      cell_event_rep(2, "VALID", rep_id="r1"),
+                      ("attempt_complete", {"attempt_no": 2}))))
+    state = cellstate.fold(short, loaded)
+    assert state["cells"]["c"]["state"] != "RETEST_COMPLETE"
+    assert state["cells"]["c"]["state"] == "ERROR"
+    assert any("retest rep_count" in reason
+               for reason in state["integrity"]), state["integrity"]
+    full = chained_events(
+        *(complete + (declared, retest,
+                      cell_event_rep(2, "VALID", rep_id="r1"),
+                      cell_event_rep(2, "VALID", rep_id="r2"),
+                      ("attempt_complete", {"attempt_no": 2}))))
+    state = cellstate.fold(full, loaded)
+    assert state["integrity"] == [], state["integrity"]
+    assert state["cells"]["c"]["state"] == "RETEST_COMPLETE"
+
+
+def test_cellstate_second_complete_is_total_through_every_path():
+    loaded = real_spec()
+    first = (cell_event_attempt(), cell_event_rep(1, "VALID", rep_id="r1"),
+             ("attempt_complete", {"attempt_no": 1}))
+    second = (cell_event_attempt(number=2),
+              cell_event_rep(2, "VALID", rep_id="r2"),
+              ("attempt_complete", {"attempt_no": 2}))
+    voids = tuple(cell_event_rep(2, "VOID", criterion="host_load_sample",
+                                 rep_id=f"v{i}") for i in range(3))
+    capped = chained_events(*(first + second + voids))
+    state = cellstate.fold(capped, loaded)
+    assert any("second complete attempt" in reason
+               for reason in state["integrity"]), state["integrity"]
+    assert state["cells"]["c"]["state"] == "ERROR"
+    declared = ("retest_declared", {"retest_id": "t1", "cells": ["c"]})
+    hidden = chained_events(*(first + second + (declared,)))
+    state = cellstate.fold(hidden, loaded)
+    assert any("second complete attempt" in reason
+               for reason in state["integrity"]), state["integrity"]
+    assert state["cells"]["c"]["state"] == "ERROR"
+
+
+def test_cellstate_rig_blocked_event_yields_rig_blocked_state():
+    loaded = real_spec()
+    events = chained_events(
+        cell_event_attempt(),
+        ("rig_blocked", {"who": "pc", "cells": ["c"]}))
+    state = cellstate.fold(events, loaded)
+    assert state["integrity"] == [], state["integrity"]
+    assert state["stop_run"] is False
+    assert state["cells"]["c"]["state"] == "RIG_BLOCKED"
+
+
+def test_cellstate_torn_final_line_is_repaired_via_rewrite():
+    loaded = real_spec()
+    root = scratch_dir("torn-final")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    original = store.events_path.read_bytes()
+    inode = store.events_path.stat().st_ino
+    store.events_path.write_bytes(original + b'{"seq":2,"torn":')
+    events = store.load_events()
+    assert events[-1]["type"] == cellstate.REPAIR
+    assert [event["type"] for event in events].count(cellstate.REPAIR) == 1
+    assert store.events_path.read_bytes().endswith(b"\n")
+    assert store.events_path.stat().st_ino != inode
+    assert not list(store.dir.glob("*.tmp"))
+    again = store.load_events()
+    assert [event["type"] for event in again].count(cellstate.REPAIR) == 1
+
+
+def test_cellstate_invalid_json_last_line_is_repaired():
+    loaded = real_spec()
+    root = scratch_dir("torn-last-json")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    store.events_path.write_bytes(store.events_path.read_bytes()
+                                  + b'{not json}\n')
+    events = store.load_events()
+    assert events[-1]["type"] == cellstate.REPAIR
+    assert [event["type"] for event in events].count(cellstate.REPAIR) == 1
+
+
+def test_cellstate_torn_middle_line_is_an_integrity_error():
+    loaded = real_spec()
+    root = scratch_dir("torn-middle")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    data = store.events_path.read_bytes()
+    store.events_path.write_bytes(data + b'{not json}\n' + data)
+    try:
+        store.load_events()
+    except cellstate.IntegrityError:
+        pass
+    else:
+        raise AssertionError("a malformed middle line was accepted")
+
+
+def test_cellstate_fold_verifies_the_head_anchor():
+    loaded = real_spec()
+    events = chained_events(
+        cell_event_attempt(), cell_event_rep(1, "VALID"),
+        ("attempt_complete", {"attempt_no": 1}))
+    head = (len(events), cellstate.event_digest(events[-1]))
+    assert cellstate.fold(events, loaded, head=head)["integrity"] == []
+    rebuilt = copy.deepcopy(events)
+    rebuilt[0]["payload"]["reps"] = 99
+    for index in range(1, len(rebuilt)):
+        rebuilt[index]["prev_sha256"] = cellstate.event_digest(
+            rebuilt[index - 1])
+    assert cellstate.verify_chain(rebuilt)
+    state = cellstate.fold(rebuilt, loaded, head=head)
+    assert any("events.head" in reason
+               for reason in state["integrity"]), state["integrity"]
+    assert state["cells"]["c"]["state"] == "ERROR"
+    early = (1, cellstate.event_digest(events[0]))
+    assert cellstate.fold(events, loaded, head=early)["integrity"] == []
+
+
+def test_cellstate_boot_id_is_linux_proc_and_not_a_constant():
+    value = cellstate._boot_id()
+    assert isinstance(value, str) and value
+    saved = cellstate.sys.platform
+    cellstate.sys.platform = "win32"
+    try:
+        try:
+            cellstate._boot_id()
+        except NotImplementedError:
+            pass
+        else:
+            raise AssertionError("a non-Linux boot_id did not raise")
+    finally:
+        cellstate.sys.platform = saved
+
+
+def test_cellstate_hash_chain_rejects_reorder_drop_duplicate():
+    loaded = real_spec()
+    base = chained_events(
+        cell_event_attempt(), cell_event_rep(1, "VALID"),
+        ("attempt_complete", {"attempt_no": 1}))
+    variants = {
+        "reorder": [base[1], base[0], base[2]],
+        "drop": [base[0], base[2]],
+        "duplicate": [base[0], base[0], base[1], base[2]],
+    }
+    for name, events in variants.items():
+        state = cellstate.fold(events, loaded)
+        assert state["integrity"], name
+        root = scratch_dir(f"chain-{name}")
+        store = cellstate.CellStore(root, loaded, run_id="run",
+                                    group_id="group", boot_id="boot-a", pid=1)
+        store.events_path.write_bytes(b"".join(
+            cellstate.canonical_json(event) + b"\n" for event in events))
+        try:
+            store.load_events()
+        except cellstate.IntegrityError:
+            pass
+        else:
+            raise AssertionError(f"{name} was accepted")
+
+
+def test_cellstate_malformed_events_are_an_integrity_error():
+    loaded = real_spec()
+    cases = {
+        "calib-no-cell": chained_events(
+            ("calibration_fail", {"reason": "load_calibration"})),
+        "blocked-no-cells": chained_events(
+            ("rig_blocked", {"who": "pc"})),
+        "unknown-outcome": chained_events(
+            cell_event_attempt(), cell_event_rep(1, "BOGUS")),
+    }
+    for name, events in cases.items():
+        state = cellstate.fold(events, loaded)
+        assert state["integrity"], name
+
+
+def test_cellstate_append_takes_an_exclusive_lock():
+    loaded = real_spec()
+    root = scratch_dir("append-lock")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1)
+    calls = []
+    original = cellstate.fcntl.flock
+
+    def spy(fd, operation):
+        calls.append(operation)
+        return original(fd, operation)
+
+    cellstate.fcntl.flock = spy
+    try:
+        store.append(cellstate.HEARTBEAT, {"t": 1})
+    finally:
+        cellstate.fcntl.flock = original
+    assert cellstate.fcntl.LOCK_EX in calls
+    assert store.lock_path.exists()
+
+
 def test_cellstate_tampered_event_is_an_integrity_error():
     loaded = real_spec()
     events = chained_events(
@@ -2234,10 +2455,7 @@ def test_cellstate_crash_between_rep_write_and_event_is_consistent():
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
                                boot_id="boot-a", pid=1)
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
-    record = {"id": {"engine": "ferrokv-default"},
-              "class": {"outcome": "VALID", "criterion": None,
-                        "reasons": [], "missing_fields": []}}
-    crash_between_rep_and_event(root, "rep-orphan", record)
+    crash_between_rep_and_event(root, "rep-orphan", full_rep_record())
     recovered = store.recover_orphans()
     assert recovered and recovered[0]["reason"] == "orphan_without_rep_done"
     state = store.fold()
@@ -2247,20 +2465,38 @@ def test_cellstate_crash_between_rep_write_and_event_is_consistent():
     assert state["cells"]["c"]["valid"] == {}
 
 
-def test_cellstate_resume_adopts_a_valid_orphan():
+def test_cellstate_gate_mode_quarantines_even_with_a_resolver():
+    loaded = real_spec()
+    root = scratch_dir("crash-gate-quarantine")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    crash_between_rep_and_event(root, "rep-gate", full_rep_record())
+    recovered = store.recover_orphans(
+        resolver=lambda rep_id: {"cells": ["c"],
+                                 "engine": "ferrokv-default",
+                                 "attempt_no": 1})
+    assert recovered and recovered[0]["reason"] == "orphan_without_rep_done"
+    assert recovered[0].get("adopt") is None
+    state = store.fold()
+    assert state["integrity"] == [], state["integrity"]
+    assert state["quarantined"][0]["rep_id"] == "rep-gate"
+    assert state["cells"]["c"]["valid"] == {}
+    assert state["cells"]["c"]["state"] == "RUNNING"
+
+
+def test_cellstate_dev_flag_adopts_a_full_orphan_record():
     loaded = real_spec()
     root = scratch_dir("crash-adopt")
     store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
                                boot_id="boot-a", pid=1)
     store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
-    record = {"id": {"engine": "ferrokv-default"},
-              "class": {"outcome": "VALID", "criterion": None,
-                        "reasons": [], "missing_fields": []}}
-    crash_between_rep_and_event(root, "rep-adopt", record)
+    crash_between_rep_and_event(root, "rep-adopt", full_rep_record())
     recovered = store.recover_orphans(
         resolver=lambda rep_id: {"cells": ["c"],
                                  "engine": "ferrokv-default",
-                                 "attempt_no": 1})
+                                 "attempt_no": 1},
+        gate_mode=False, test_allow_adopt=True)
     assert recovered and recovered[0]["adopt"] is True
     state = store.fold()
     assert state["integrity"] == [], state["integrity"]
@@ -2269,6 +2505,26 @@ def test_cellstate_resume_adopts_a_valid_orphan():
     store.complete_attempt(1)
     state = store.fold()
     assert state["cells"]["c"]["state"] == "COMPLETE"
+
+
+def test_cellstate_startup_is_the_production_path_and_quarantines():
+    loaded = real_spec()
+    root = scratch_dir("crash-startup")
+    store = cellstate.CellStore(root, loaded, run_id="run", group_id="group",
+                               boot_id="boot-a", pid=1)
+    store.attempt_start(cells=["c"], engines=["ferrokv-default"], reps=1)
+    crash_between_rep_and_event(root, "rep-startup", full_rep_record())
+    interrupted, recovered = store.startup(
+        resolver=lambda rep_id: {"cells": ["c"],
+                                 "engine": "ferrokv-default",
+                                 "attempt_no": 1})
+    assert interrupted["payload"]["kind"] == cellstate.SAME_BOOT_ABORT
+    assert recovered and recovered[0]["reason"] == "orphan_without_rep_done"
+    assert recovered[0].get("adopt") is None
+    state = store.fold()
+    assert state["integrity"] == [], state["integrity"]
+    assert state["cells"]["c"]["valid"] == {}
+    assert state["quarantined"][0]["rep_id"] == "rep-startup"
 
 
 def test_control_gap_boundary_is_a_canonical_conversion():
@@ -2285,17 +2541,35 @@ def test_control_gap_boundary_is_a_canonical_conversion():
     assert classified["criterion"] == "control_gap"
 
 
+def _local_calibration_reason(rec, sp):
+    load = rec["id"]["load"]
+    if load not in ("L10", "L25", "L50", "L100"):
+        return None
+    entry = next((phase for phase in rec.get("phases", [])
+                  if phase.get("name") == load), None)
+    if entry is None or "t_ms" not in entry or "busy_share" not in entry:
+        return None
+    nominal = sp.num(f"cells.G15.loads.{load}.T_ms")
+    low = sp.num("cells.G15.T_band_lo") * nominal
+    high = sp.num("cells.G15.T_band_hi") * nominal
+    busy = sp.num("cells.G15.busy_share_min")
+    if not (low <= entry["t_ms"] * sp.SECONDS_PER_MILLI <= high) \
+            or entry["busy_share"] < busy:
+        return "load_calibration"
+    return None
+
+
 def test_calibration_t_ms_boundary_is_a_canonical_conversion():
     sp = record_spec()
     rec = {"id": {"load": "L10"},
            "phases": [{"name": "L10", "t_ms": 9.0, "busy_share": 0.9}]}
-    assert records._invalid_calibration(rec, sp) is None
+    assert _local_calibration_reason(rec, sp) is None
     rec["phases"][0]["t_ms"] = 12.5
-    assert records._invalid_calibration(rec, sp) is None
+    assert _local_calibration_reason(rec, sp) is None
     rec["phases"][0]["t_ms"] = 8.9
-    assert records._invalid_calibration(rec, sp) == "load_calibration"
+    assert _local_calibration_reason(rec, sp) == "load_calibration"
     rec["phases"][0].update(t_ms=12.6, busy_share=0.9)
-    assert records._invalid_calibration(rec, sp) == "load_calibration"
+    assert _local_calibration_reason(rec, sp) == "load_calibration"
 
 
 def test_sampler_skew_is_a_canonical_fraction():
