@@ -6776,6 +6776,16 @@ mod thread_clone_server_tests {
             server.snapshot_last_clones_attached, 1,
             "the big hash attached"
         );
+        // ADR-0010 (c) 4e-2i G4: the thread build latches the same attach totals
+        // from the keyspace counters as the default build.
+        assert!(
+            server.snapshot_last_attached_bytes > 0,
+            "the thread build latches the attached value bytes"
+        );
+        assert!(
+            server.snapshot_last_attached_buckets > 0,
+            "the thread build latches the attached bucket total"
+        );
         let end = Instant::now() + Duration::from_secs(120);
         while !keyspace::snapshot_stream::test_parked_before_rename() {
             assert!(
