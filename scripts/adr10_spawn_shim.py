@@ -1,21 +1,17 @@
 #!/usr/bin/env python3
 """ADR-0010 (c) step 4e-2a r5: the spawn shim (design §6).
 
-The driver starts every process as
-
-    python3 -I adr10_spawn_shim.py --expect-ppid P --status-fd N \
+    python3 -I adr10_spawn_shim.py --expect-ppid P --status-fd N --go-fd M \
         [--affinity 0,1] -- target argv...
 
-The shim runs pre-exec in this order (design §6.1-4):
-  1. prctl(PR_SET_PDEATHSIG, SIGKILL), ctypes `c_ulong` args, rc checked;
-  2. `getppid() == P`, else exit 97;
-  3. `sched_setaffinity` then `sched_getaffinity` read-back, else exit 98;
-  4. `execv` the target.
+Pre-exec order: prctl(PR_SET_PDEATHSIG, SIGKILL) with `c_ulong` args and rc
+checked; `getppid() == P`; `os.setsid()` (session provenance for descendants);
+`sched_setaffinity` plus read-back; one positive ready byte; one go byte from
+the parent (which has registered the identity); `execv`.
 
-The status fd is CLOEXEC.  On success nothing is written and the exec closes
-it, so the parent's read returns EOF immediately.  On a pre-exec refusal the
-shim writes one line and exits 96/97/98/99, so the parent can raise instead of
-mistaking a dead child for a running engine.
+Both fds are CLOEXEC, so a successful exec closes them and the parent reads
+EOF.  A pre-exec refusal writes one line and exits 94/95/96/97/98/99, so an
+empty handshake is never mistaken for success.
 
 Standalone by design: `python3 -I` does not put this directory on `sys.path`,
 so the shim imports nothing from `adr10_proc`.
@@ -27,6 +23,8 @@ import signal
 import sys
 
 PR_SET_PDEATHSIG = 1
+EXIT_GO = 94
+EXIT_SESSION = 95
 EXIT_PDEATHSIG = 96
 EXIT_PPID = 97
 EXIT_AFFINITY = 98
@@ -58,6 +56,7 @@ def main(argv):
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--expect-ppid", type=int, required=True)
     parser.add_argument("--status-fd", type=int, required=True)
+    parser.add_argument("--go-fd", type=int, required=True)
     parser.add_argument("--affinity")
     parser.add_argument("target", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -65,6 +64,7 @@ def main(argv):
     while target and target[0] == "--":
         target.pop(0)
     status_fd = args.status_fd
+    go_fd = args.go_fd
 
     def fail(code, message):
         try:
@@ -75,8 +75,9 @@ def main(argv):
 
     try:
         os.set_inheritable(status_fd, False)
+        os.set_inheritable(go_fd, False)
     except OSError as exc:
-        fail(EXIT_PDEATHSIG, f"status fd: {exc}")
+        fail(EXIT_PDEATHSIG, f"status fds: {exc}")
 
     err = _prctl_pdeathsig(signal.SIGKILL)
     if err:
@@ -86,6 +87,11 @@ def main(argv):
     if actual_ppid != args.expect_ppid:
         fail(EXIT_PPID,
              f"parent {actual_ppid} != expected {args.expect_ppid}")
+
+    try:
+        os.setsid()
+    except OSError as exc:
+        fail(EXIT_SESSION, f"setsid: {exc}")
 
     if args.affinity is not None:
         try:
@@ -100,6 +106,17 @@ def main(argv):
         if got != cpus:
             fail(EXIT_AFFINITY,
                  f"affinity read-back {sorted(got)} != {sorted(cpus)}")
+
+    try:
+        os.write(status_fd, b"R")
+    except OSError as exc:
+        fail(EXIT_GO, f"ready: {exc}")
+    try:
+        go = os.read(go_fd, 1)
+    except OSError as exc:
+        fail(EXIT_GO, f"go read: {exc}")
+    if go != b"G":
+        fail(EXIT_GO, "parent did not send go before exec")
 
     if not target:
         fail(EXIT_EXEC, "no target argv")

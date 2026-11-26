@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """ADR-0010 (c) step 4e-2a r5: process supervision (design §6).
 
-Every engine, loadgen, sampler and control process starts through
-`adr10_spawn_shim.py`: it sets `PR_SET_PDEATHSIG` to `SIGKILL`, checks its
-parent, applies and verifies CPU affinity, then `execv`s.  The driver is a
-`PR_SET_CHILD_SUBREAPER`, so a fork child of a dead engine becomes the
-driver's and is cleaned up rather than left to init.
+Every process starts through `adr10_spawn_shim.py`: it sets
+`PR_SET_PDEATHSIG`, checks its parent, calls `setsid` (the process is a session
+leader and its descendants share the session id), applies and verifies CPU
+affinity, waits for the parent's go byte after the parent registered the
+identity, then `execv`s.  The driver is a `PR_SET_CHILD_SUBREAPER`.
 
-Killing is by identity `(pid, starttime, boot_id)`; starttime is field 22 of
-`/proc/<pid>/stat`.  The identity is re-read before every kill, so a reused
-pid is reported and never signalled.  The registry (`registry.jsonl`) is
-replaced atomically (tmp -> fsync -> rename -> fsync dir).
+HARD RULE: never touch a process the rig did not spawn.  `kill_identity` only
+signals a registry identity (freeze with SIGSTOP, re-check `(pid, starttime,
+boot_id)`, then kill) and session-provenance members: a process whose session
+id equals a registered sid, on the same boot, whose starttime is not before
+the registered starttime.  `reap_orphans` only `waitpid`s zombies.  Recovery
+kills those same proven identities and reports the rest; there is no cwd or
+exe scan.
 
 Linux only.  Windows W1 is a later increment (r17); `WINDOWS_JOB` records the
-§6 mechanism it will use.  Recovery only touches registry identities and its
-own reparented children: the supplementary scan looks at `cwd` inside the run
-dir, or a registered engine `exe` with ppid 1.
+§6 mechanism it will use.
 """
 import atexit
 import contextlib
@@ -37,6 +38,8 @@ PR_SET_CHILD_SUBREAPER = 36
 SHIM_HANDSHAKE_TIMEOUT_S = 10.0
 KILL_WAIT_TIMEOUT_S = 5.0
 POLL_S = 0.01
+READY_BYTE = b"R"
+GO_BYTE = b"G"
 
 # §6 names the Windows mechanism; W1 (r17) implements it.  This increment is
 # Linux-only and raises rather than pretending otherwise.
@@ -50,7 +53,7 @@ class ProcError(RuntimeError):
 
 
 class SpawnError(ProcError):
-    """The shim refused before exec, or the handshake timed out."""
+    """The shim refused before exec, or the handshake timed out/was empty."""
 
 
 class BracketSpawnError(ProcError):
@@ -85,12 +88,7 @@ def _proc_stat(pid):
     if len(fields) < 20:
         return None
     return {"state": fields[0], "ppid": int(fields[1]),
-            "starttime": int(fields[19])}
-
-
-def state(pid):
-    stat = _proc_stat(pid)
-    return None if stat is None else stat["state"]
+            "sid": int(fields[3]), "starttime": int(fields[19])}
 
 
 def identity(pid):
@@ -99,11 +97,7 @@ def identity(pid):
     if stat is None:
         return None
     return {"pid": int(pid), "starttime": stat["starttime"],
-            "boot_id": boot_id()}
-
-
-def _key(entry):
-    return (entry.get("boot_id"), int(entry["pid"]), entry.get("starttime"))
+            "sid": stat["sid"], "boot_id": boot_id()}
 
 
 def _same_identity(entry, current):
@@ -113,59 +107,24 @@ def _same_identity(entry, current):
             and current["boot_id"] == entry.get("boot_id"))
 
 
-def _children_file(pid):
-    task = Path(f"/proc/{int(pid)}/task")
-    try:
-        tids = [p.name for p in task.iterdir() if p.name.isdigit()]
-    except OSError:
-        return None
-    found = None
-    for tid in tids:
-        path = task / tid / "children"
-        if path.is_file():
-            if found is None:
-                found = set()
-            try:
-                found.update(int(tok) for tok in path.read_text().split())
-            except OSError:
-                continue
-    return found
+def _sid_of(entry):
+    sid = entry.get("sid")
+    return int(entry["pid"]) if sid is None else int(sid)
 
 
-def children_of(pid):
-    """Direct children, via task children files with a /proc ppid fallback."""
-    kids = _children_file(pid)
-    if kids is not None:
-        return sorted(kids)
-    kids = set()
+def _all_procs():
+    """(pid, stat) for every live /proc entry, once per call."""
+    out = []
     try:
         names = os.listdir("/proc")
     except OSError:
-        return []
+        return out
     for name in names:
-        if not name.isdigit() or int(name) == int(pid):
+        if not name.isdigit():
             continue
         stat = _proc_stat(int(name))
-        if stat is not None and stat["ppid"] == int(pid):
-            kids.add(int(name))
-    return sorted(kids)
-
-
-def descendants(pid):
-    """Identities of every live descendant, breadth first, cycle safe."""
-    out = []
-    seen = {int(pid)}
-    queue = [int(pid)]
-    while queue:
-        current = queue.pop(0)
-        for kid in children_of(current):
-            if kid in seen:
-                continue
-            seen.add(kid)
-            kid_identity = identity(kid)
-            if kid_identity is not None:
-                out.append(kid_identity)
-                queue.append(kid)
+        if stat is not None:
+            out.append((int(name), stat))
     return out
 
 
@@ -231,9 +190,11 @@ class Registry:
         return entry
 
     def find(self, entry):
-        key = _key(entry)
+        key = (entry.get("boot_id"), int(entry["pid"]),
+               entry.get("starttime"))
         for candidate in self.entries:
-            if _key(candidate) == key:
+            if (candidate.get("boot_id"), int(candidate["pid"]),
+                    candidate.get("starttime")) == key:
                 return candidate
         return None
 
@@ -268,7 +229,15 @@ def _assert_main_thread():
         raise ProcError("processes may only be spawned from the main thread")
 
 
-def _read_handshake(fd, timeout):
+def _read_ready(fd, timeout):
+    ready, _, _ = select.select([fd], [], [], timeout)
+    if not ready:
+        raise SpawnError("spawn shim handshake timed out")
+    return os.read(fd, 1)
+
+
+def _read_message(fd, timeout):
+    """Read until EOF, which is what a successful exec does to the fd."""
     deadline = time.monotonic() + timeout
     chunks = []
     while True:
@@ -362,10 +331,12 @@ class ProcSupervisor:
             raise BracketSpawnError(
                 f"spawn of {role!r} refused: a measurement bracket is open")
         argv = [str(a) for a in argv]
-        read_fd, write_fd = os.pipe()
+        status_r, status_w = os.pipe()
+        go_r, go_w = os.pipe()
         cmd = [sys.executable, "-I", str(SHIM),
                "--expect-ppid", str(os.getpid()),
-               "--status-fd", str(write_fd)]
+               "--status-fd", str(status_w),
+               "--go-fd", str(go_r)]
         if affinity is not None:
             cmd += ["--affinity", ",".join(str(c) for c in sorted(affinity))]
         cmd += ["--"] + argv
@@ -378,99 +349,180 @@ class ProcSupervisor:
             popen = subprocess.Popen(
                 cmd, cwd=str(cwd) if cwd is not None else None,
                 stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                env=env, pass_fds=(write_fd,), start_new_session=True,
-                close_fds=True)
-        finally:
-            os.close(write_fd)
-        try:
-            message = _read_handshake(read_fd, SHIM_HANDSHAKE_TIMEOUT_S)
-        except SpawnError:
-            popen.kill()
-            popen.wait()
+                env=env, pass_fds=(status_w, go_r), close_fds=True)
+        except BaseException:
+            for fd in (status_r, status_w, go_r, go_w):
+                os.close(fd)
             if log is not None:
                 log.close()
             raise
-        finally:
-            os.close(read_fd)
-        if message:
-            popen.wait(timeout=KILL_WAIT_TIMEOUT_S)
+        os.close(status_w)
+        os.close(go_r)
+        entry = None
+        try:
+            ready = _read_ready(status_r, SHIM_HANDSHAKE_TIMEOUT_S)
+            message = ""
+            if ready != READY_BYTE:
+                tail = _read_message(status_r, SHIM_HANDSHAKE_TIMEOUT_S)
+                message = (ready + tail.encode(errors="replace")).decode(
+                    errors="replace").strip()
+                raise SpawnError(message or "empty or invalid handshake")
+            current = identity(popen.pid)
+            if current is None:
+                raise SpawnError("process vanished before registration")
+            entry = {"role": role, "pid": popen.pid,
+                     "starttime": current["starttime"], "sid": current["sid"],
+                     "boot_id": current["boot_id"], "argv": argv,
+                     "cell": cell, "rep_id": rep_id,
+                     "spawned_ns": time.monotonic_ns(), "status": "spawned"}
+            self.registry.add(entry)
+            os.write(go_w, GO_BYTE)
+            os.close(go_w)
+            go_w = None
+            message = _read_message(status_r, SHIM_HANDSHAKE_TIMEOUT_S)
+            if message:
+                raise SpawnError(f"refused by shim: {message.strip()}")
+        except (SpawnError, OSError) as exc:
+            if entry is not None:
+                self.registry.mark(entry, "exited")
+            try:
+                popen.kill()
+                popen.wait(timeout=KILL_WAIT_TIMEOUT_S)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                pass
             if log is not None:
                 log.close()
-            raise SpawnError(f"spawn of {role!r} refused by shim: "
-                             f"{message.strip()}")
-        current = identity(popen.pid)
-        entry = {"role": role, "pid": popen.pid,
-                 "starttime": current["starttime"] if current else None,
-                 "boot_id": current["boot_id"] if current else boot_id(),
-                 "argv": argv, "cell": cell, "rep_id": rep_id,
-                 "spawned_ns": time.monotonic_ns(), "status": "spawned"}
-        self.registry.add(entry)
+            raise SpawnError(f"spawn of {role!r}: {exc}") from exc
+        finally:
+            os.close(status_r)
+            if go_w is not None:
+                os.close(go_w)
         return Child(self, entry, popen, log)
 
     # ------------------------------------------------------------------
-    # Killing by identity only
+    # Killing by identity and session provenance only
     # ------------------------------------------------------------------
-    def _kill_one(self, entry):
-        current = identity(entry["pid"])
-        if current is None:
-            return "gone"
-        if not _same_identity(entry, current):
-            return "reused"
-        try:
-            os.kill(entry["pid"], signal.SIGKILL)
-        except ProcessLookupError:
-            return "gone"
-        except PermissionError:
-            return "denied"
-        self._wait_gone(entry["pid"])
-        try:
-            os.waitpid(entry["pid"], os.WNOHANG)
-        except (ChildProcessError, OSError):
-            pass
-        return "killed"
+    def _session_candidates(self, entry, boot):
+        """Live-or-zombie processes provably of a registered session."""
+        if entry.get("boot_id") != boot:
+            return []
+        registered = entry.get("starttime")
+        if registered is None:
+            return []
+        sid = _sid_of(entry)
+        found = []
+        for pid, stat in _all_procs():
+            if stat["sid"] != sid:
+                continue
+            if registered <= stat["starttime"]:
+                found.append({"pid": pid, "starttime": stat["starttime"],
+                              "sid": sid, "state": stat["state"]})
+        return found
 
     @staticmethod
     def _wait_gone(pid, timeout=KILL_WAIT_TIMEOUT_S):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            current = state(pid)
-            if current is None or current == "Z":
+            stat = _proc_stat(pid)
+            if stat is None or stat["state"] == "Z":
                 return True
             time.sleep(POLL_S)
         return False
 
-    def kill_identity(self, entry):
-        """Kill a recorded identity and its live descendants, by identity.
+    def _kill_target(self, target):
+        """Re-check a session candidate, then SIGKILL it."""
+        stat = _proc_stat(target["pid"])
+        if stat is None:
+            return "gone"
+        if stat["state"] == "Z":
+            try:
+                os.waitpid(target["pid"], os.WNOHANG)
+            except OSError:
+                pass
+            return "gone"
+        if (stat["starttime"] != target["starttime"]
+                or stat["sid"] != target["sid"]):
+            return "reused"
+        try:
+            os.kill(target["pid"], signal.SIGKILL)
+        except ProcessLookupError:
+            return "gone"
+        except PermissionError:
+            return "denied"
+        self._wait_gone(target["pid"])
+        try:
+            os.waitpid(target["pid"], os.WNOHANG)
+        except (ChildProcessError, OSError):
+            pass
+        return "killed"
 
-        The parent is checked first: a reused pid must never lead us into
-        enumerating (and then killing) the new process's children.
+    def kill_identity(self, entry):
+        """Kill a registry identity and its session-provenance descendants.
+
+        The target is frozen with SIGSTOP after the identity check; identity
+        is re-checked before anything is killed.  A failed re-check sends
+        SIGCONT and returns `reused` without signalling anything else.
         """
-        current = identity(entry["pid"])
-        if current is None:
-            return {"pid": entry["pid"], "result": "gone", "targets": []}
-        if not _same_identity(entry, current):
+        boot = boot_id()
+        stat = _proc_stat(entry["pid"])
+        if stat is None or stat["state"] == "Z":
+            parent_state = "gone"
+        elif not _same_identity(
+                entry, {"starttime": stat["starttime"], "boot_id": boot}):
+            parent_state = "reused"
+        else:
+            parent_state = "live"
+        if parent_state == "reused":
             return {"pid": entry["pid"], "result": "reused", "targets": []}
-        results = []
-        for target in reversed(descendants(entry["pid"])):
-            results.append(self._kill_one(target))
-        results.append(self._kill_one(entry))
-        result = "killed" if "killed" in results else results[-1]
+        if parent_state == "live":
+            try:
+                os.kill(entry["pid"], signal.SIGSTOP)
+            except ProcessLookupError:
+                parent_state = "gone"
+            except PermissionError:
+                return {"pid": entry["pid"], "result": "denied",
+                        "targets": []}
+        if parent_state == "live":
+            recheck = _proc_stat(entry["pid"])
+            if recheck is None or recheck["state"] == "Z":
+                parent_state = "gone"
+            elif recheck["starttime"] != entry.get("starttime"):
+                try:
+                    os.kill(entry["pid"], signal.SIGCONT)
+                except OSError:
+                    pass
+                return {"pid": entry["pid"], "result": "reused",
+                        "targets": []}
+        targets = self._session_candidates(entry, boot)
+        results = [{"pid": target["pid"], "result": self._kill_target(target)}
+                   for target in targets]
+        killed = [item["pid"] for item in results
+                  if item["result"] == "killed"]
+        if killed:
+            result = "killed"
+        elif any(item["result"] == "denied" for item in results):
+            result = "denied"
+        else:
+            result = "gone"
         _LOG.info("kill pid=%s result=%s targets=%s",
                   entry["pid"], result, results)
-        return {"pid": entry["pid"], "result": result, "targets": results}
+        return {"pid": entry["pid"], "result": result,
+                "killed_pids": killed, "targets": results}
 
     def reap_orphans(self):
-        """Kill adopted children that are not in the registry (subreaper)."""
+        """Reap adopted zombie children; this never signals anything."""
         known = {int(e["pid"]) for e in self.registry.entries}
+        mine = os.getpid()
         results = []
-        for pid in children_of(os.getpid()):
-            if pid in known:
+        for pid, stat in _all_procs():
+            if pid in known or stat["ppid"] != mine or stat["state"] != "Z":
                 continue
-            current = identity(pid)
-            if current is None:
+            try:
+                got, _status = os.waitpid(pid, os.WNOHANG)
+            except (ChildProcessError, OSError):
                 continue
-            result = self._kill_one(current)
-            results.append({"pid": pid, "result": result})
+            if got == pid:
+                results.append({"pid": pid, "result": "reaped"})
         return results
 
     def kill_all(self):
@@ -490,76 +542,54 @@ class ProcSupervisor:
     # ------------------------------------------------------------------
     # Startup recovery
     # ------------------------------------------------------------------
-    def _scan_run_dir(self):
-        registered = set()
-        for entry in self.registry.entries:
-            argv = entry.get("argv") or []
-            if entry.get("role") == "engine" and argv:
-                exe = os.path.realpath(argv[0])
-                if exe != os.path.realpath(sys.executable):
-                    registered.add(exe)
-        root = str(self.run_dir)
-        found = {}
-        try:
-            names = os.listdir("/proc")
-        except OSError:
-            return []
-        for name in names:
-            if not name.isdigit() or int(name) == os.getpid():
-                continue
-            pid = int(name)
-            stat = _proc_stat(pid)
-            if stat is None or stat["state"] == "Z":
-                continue
-            try:
-                cwd = os.path.realpath(os.readlink(f"/proc/{pid}/cwd"))
-            except OSError:
-                cwd = None
-            if cwd == root or (cwd and cwd.startswith(root + os.sep)):
-                found[pid] = "cwd_in_run_dir"
-                continue
-            if stat["ppid"] == 1:
-                try:
-                    exe = os.path.realpath(os.readlink(f"/proc/{pid}/exe"))
-                except OSError:
-                    exe = None
-                if exe in registered:
-                    found[pid] = "registered_exe_ppid1"
-        return [{"pid": pid, "why": why} for pid, why in sorted(found.items())]
-
     def _survivors(self):
-        survivors = []
+        boot = boot_id()
+        found = {}
         for entry in self.registry.entries:
-            current = identity(entry["pid"])
-            if _same_identity(entry, current):
-                survivors.append({"pid": entry["pid"], "why": "registry"})
-        survivors.extend(self._scan_run_dir())
-        return survivors
+            stat = _proc_stat(entry["pid"])
+            if stat is not None and stat["state"] != "Z":
+                current = {"pid": int(entry["pid"]),
+                           "starttime": stat["starttime"], "boot_id": boot}
+                if _same_identity(entry, current):
+                    found[entry["pid"]] = {"pid": entry["pid"],
+                                           "why": "registry"}
+            for target in self._session_candidates(entry, boot):
+                if target["state"] == "Z":
+                    continue
+                stat = _proc_stat(target["pid"])
+                if stat is not None and stat["state"] != "Z":
+                    found[target["pid"]] = {"pid": target["pid"],
+                                            "why": "session"}
+        return [found[pid] for pid in sorted(found)]
 
     def recover(self, gate_mode=None):
-        """Kill matching registry identities and run-dir orphans; report the rest."""
+        """Kill registry identities and session-provenance members.
+
+        Anything that cannot be proven is reported, never signalled.
+        """
         mode = self.gate_mode if gate_mode is None else gate_mode
-        killed, gone, reused = [], [], []
+        killed, gone, reused, scanned = [], [], [], []
         for entry in list(self.registry.entries):
             result = self.kill_identity(entry)
             item = {"pid": entry["pid"], "result": result["result"]}
-            {"killed": killed, "gone": gone}.get(
-                result["result"], reused).append(item)
+            if result["result"] == "killed":
+                killed.append(item)
+            elif result["result"] == "reused":
+                reused.append(item)
+            else:
+                gone.append(item)
+            for target in result["targets"]:
+                if target["pid"] != entry["pid"]:
+                    scanned.append({"pid": target["pid"],
+                                    "why": "session",
+                                    "result": target["result"]})
             self.registry.mark(entry, result["result"])
-        scanned = []
-        for item in self._scan_run_dir():
-            current = identity(item["pid"])
-            if current is None:
-                continue
-            result = self._kill_one(current)
-            scanned.append({"pid": item["pid"], "why": item["why"],
-                            "result": result})
         survivors = self._survivors()
         report = {"killed": killed, "gone": gone, "reused": reused,
                   "scanned": scanned, "survivors": survivors}
         for item in scanned:
-            _LOG.info("recover scan pid=%s why=%s result=%s",
-                      item["pid"], item["why"], item["result"])
+            _LOG.info("recover session pid=%s result=%s",
+                      item["pid"], item["result"])
         if survivors:
             _LOG.warning("recover survivors: %s", survivors)
             if mode:
