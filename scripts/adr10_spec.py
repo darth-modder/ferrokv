@@ -35,7 +35,7 @@ from pathlib import Path
 
 # The dev-only prose table below was rewritten against gate-spec v7.  It is a
 # cross-check of the prose, never a gate input: gate mode refuses to run it.
-PROSE_SHA256 = "01fb3caf9d708976b7aa53bc0df9a9c2015394cd96e8bc54c7db5cfef1c878c6"
+PROSE_SHA256 = "c01b2a715f5463c68100da5066f5a048feb96a859126227e8784609f4a01fcaf"
 
 YAML_BLOCK = re.compile(r"```yaml[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 FORMULA_FACTOR = re.compile(r"\s*([0-9]+(?:\.[0-9]+)?)\s*\*")
@@ -529,6 +529,16 @@ def check_consistency(doc):
     if _number(doc, "variables.min_duty_pct.value") != \
             _number(doc, "shipped_defaults.snapshot-min-duty-pct"):
         raise SpecError("min_duty_pct differs from shipped default")
+    criteria = _resolve(doc, "common.void.criteria")
+    memavailable = (criteria.get("memavailable")
+                    if isinstance(criteria, dict) else None)
+    if isinstance(memavailable, dict) and "min_gb" in memavailable \
+            and "min_bytes" in memavailable:
+        if _convert(doc, "common.void.criteria.memavailable.min_gb",
+                    _number(doc, "common.void.criteria.memavailable.min_gb")) \
+                != _convert(doc, "common.void.criteria.memavailable.min_bytes",
+                            _number(doc, "common.void.criteria.memavailable.min_bytes")):
+            raise SpecError("memavailable min_gb differs from min_bytes")
     if _number(doc, "cells.G2.void_gap_ms") != \
             _number(doc, "common.void.criteria.control_gap.gap_ms"):
         raise SpecError("G2 void_gap_ms differs from control_gap.gap_ms")
@@ -630,7 +640,8 @@ ENGINES = {
     "T": "ferrokv-thread",
 }
 BUILDS = {"D": "default", "T": "thread"}
-NON_LOAD_PHASES = {"A", "B", "R4ops", "closed_loop", "writefree"}
+NON_LOAD_PHASES = {"A", "B", "R4ops", "closed_loop", "writefree",
+                   "W16", "W8", "W4"}
 WINDOWS_GATES = {"G2_windows", "G14", "timer_probe"}
 LOADLESS_GATES = {"L8"}
 
