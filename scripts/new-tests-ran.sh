@@ -507,6 +507,8 @@ tests=(
   g10_step_bench
   g1b_attach_bench
   g1b_thread_attach_bench
+  # ADR-0010 (c) step 4e-2b fix2b: the addendum validity rules' deterministic test.
+  g2b_rate_validity_rules
 )
 rc=0
 : > "$out"
