@@ -16,6 +16,7 @@ import io
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,7 @@ mechanics = load("adr10_mechanics")
 records = load("adr10_records")
 cellstate = load("adr10_cellstate")
 sampler = load("adr10_sampler")
+proc = load("adr10_proc")
 
 
 def gate_spec_path():
@@ -2313,6 +2315,241 @@ def test_sampler_skew_is_a_canonical_fraction():
         sampler._SPEC_DOCS.clear()
         sampler._SPEC_DOCS.update(saved[2])
     assert config["skew_fail_fraction"] == 0.05
+
+
+PROC_FIXTURE = SCRIPTS / "adr10_proc_fake.py"
+SLEEPER = [sys.executable, "-I", "-c", "import time;time.sleep(300)"]
+
+
+def proc_scratch(name):
+    base = os.environ.get("ADR10_TEST_SCRATCH")
+    if base:
+        root = Path(base) / "proc"
+    else:
+        root = (ROOT.parent / "artifacts" / "adr-0010" / "c" / "step4"
+                / "rig" / "r5" / "scratch" / "rig-tests")
+    root.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=f"{name}-", dir=str(root)))
+
+
+def read_identity(path):
+    pid, starttime = Path(path).read_text().split()
+    return {"pid": int(pid), "starttime": int(starttime)}
+
+
+def stat_identity(pid):
+    try:
+        data = Path(f"/proc/{int(pid)}/stat").read_text()
+    except OSError:
+        return None
+    fields = data[data.rfind(")") + 2:].split()
+    return {"pid": int(pid), "starttime": int(fields[19]), "state": fields[0]}
+
+
+def identity_alive(ident):
+    current = stat_identity(ident["pid"])
+    return (current is not None
+            and current["starttime"] == ident["starttime"]
+            and current["state"] != "Z")
+
+
+def wait_identity_dead(ident, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not identity_alive(ident):
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def kill_owned(ident):
+    current = stat_identity(ident["pid"])
+    if current is not None and current["starttime"] == ident["starttime"]:
+        try:
+            os.kill(ident["pid"], signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def wait_path(path, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if Path(path).exists():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def launch_driver(root, engine_mode, hold):
+    ready = Path(root) / "ready"
+    driver = subprocess.Popen(
+        [sys.executable, "-I", str(PROC_FIXTURE), "driver",
+         "--run-dir", str(root), "--ready", str(ready),
+         "--engine-mode", engine_mode, "--hold", hold],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if not wait_path(ready, 15.0):
+        detail = driver.stderr.read() if driver.poll() is not None else ""
+        if driver.poll() is None:
+            driver.kill()
+            driver.wait()
+        raise AssertionError(f"driver did not become ready: {detail}")
+    ids = (read_identity(Path(root) / "engine.pid"),
+           read_identity(Path(root) / "grandchild.pid"))
+    return driver, ids
+
+
+def stop_driver(driver, ids):
+    if driver.poll() is None:
+        driver.kill()
+        try:
+            driver.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+    for ident in ids:
+        kill_owned(ident)
+
+
+def test_proc_sigkill_driver_leaves_zero_survivors():
+    root = proc_scratch("sigkill")
+    driver, ids = launch_driver(root, "chain", "sigkill")
+    try:
+        driver.send_signal(signal.SIGKILL)
+        driver.wait(timeout=10)
+        for ident in ids:
+            assert wait_identity_dead(ident), (
+                f"survivor after SIGKILLing the driver: {ident}")
+    finally:
+        stop_driver(driver, ids)
+
+
+def test_proc_cleanup_on_crash_mid_rep():
+    root = proc_scratch("crash")
+    driver, ids = launch_driver(root, "orphan-crash", "exit-after-engine")
+    try:
+        rc = driver.wait(timeout=20)
+        assert rc == 0, rc
+        for ident in ids:
+            assert wait_identity_dead(ident), (
+                f"orphan survived the engine crash: {ident}")
+    finally:
+        stop_driver(driver, ids)
+
+
+def test_proc_cleanup_on_sigint():
+    root = proc_scratch("sigint")
+    driver, ids = launch_driver(root, "orphan-hold", "sigint")
+    try:
+        driver.send_signal(signal.SIGINT)
+        rc = driver.wait(timeout=15)
+        assert rc != 0, rc
+        for ident in ids:
+            assert wait_identity_dead(ident), (
+                f"orphan survived SIGINT: {ident}")
+    finally:
+        stop_driver(driver, ids)
+
+
+def test_proc_recovery_kills_by_identity_and_spares_a_reused_pid():
+    root = proc_scratch("recovery")
+    supervisor = proc.ProcSupervisor(root).start()
+    engine = supervisor.spawn(
+        "engine", [sys.executable, "-I", str(PROC_FIXTURE), "engine",
+                   "--mode", "orphan-hold",
+                   "--engine-pid", str(root / "engine.pid"),
+                   "--grandchild-pid", str(root / "grandchild.pid")],
+        cwd=root)
+    unrelated = None
+    try:
+        assert wait_path(root / "grandchild.pid"), "grandchild never started"
+        engine_identity = proc.identity(engine.pid)
+        grandchild = read_identity(root / "grandchild.pid")
+        unrelated = subprocess.Popen(SLEEPER, start_new_session=True)
+        unrelated_identity = proc.identity(unrelated.pid)
+        registry = proc.Registry(root / "registry.jsonl")
+        registry.load()
+        registry.add({"role": "engine", "pid": unrelated.pid,
+                      "starttime": unrelated_identity["starttime"] + 100000,
+                      "boot_id": unrelated_identity["boot_id"],
+                      "argv": ["x"], "cell": None, "rep_id": None,
+                      "spawned_ns": 0, "status": "spawned"})
+        report = proc.ProcSupervisor(root).recover(gate_mode=True)
+        assert any(item["pid"] == engine.pid for item in report["killed"]), report
+        assert any(item["pid"] == unrelated.pid
+                   for item in report["reused"]), report
+        assert report["survivors"] == [], report
+        assert wait_identity_dead(engine_identity), "engine survived recovery"
+        assert wait_identity_dead(grandchild), "grandchild survived recovery"
+        assert unrelated.poll() is None, "a reused pid was killed"
+    finally:
+        if unrelated is not None:
+            unrelated.kill()
+            unrelated.wait()
+        engine.kill()
+
+
+def test_proc_spawn_inside_bracket_raises():
+    root = proc_scratch("bracket")
+    supervisor = proc.ProcSupervisor(root)
+    with supervisor.bracket():
+        try:
+            supervisor.spawn("engine", SLEEPER)
+        except proc.BracketSpawnError:
+            pass
+        else:
+            raise AssertionError("spawn inside an open bracket did not raise")
+    child = supervisor.spawn("engine", SLEEPER)
+    try:
+        assert child.alive()
+        assert child.kill()["result"] == "killed"
+    finally:
+        child.kill()
+
+
+def test_proc_affinity_failure_raises():
+    root = proc_scratch("affinity-bad")
+    supervisor = proc.ProcSupervisor(root)
+    try:
+        supervisor.spawn("engine", SLEEPER, affinity={9999})
+    except proc.SpawnError as exc:
+        assert "affinity" in str(exc) or "sched_setaffinity" in str(exc), exc
+    else:
+        raise AssertionError("an impossible affinity did not raise")
+    assert not (root / "registry.jsonl").exists() or (
+        proc.Registry(root / "registry.jsonl").load() == [])
+
+
+def test_proc_affinity_is_applied_and_verified():
+    root = proc_scratch("affinity-ok")
+    supervisor = proc.ProcSupervisor(root)
+    child = supervisor.spawn("engine", SLEEPER, affinity={0})
+    try:
+        assert os.sched_getaffinity(child.pid) == {0}
+    finally:
+        assert child.kill()["result"] == "killed"
+
+
+def test_proc_registry_is_atomic_and_keyed_by_identity():
+    root = proc_scratch("registry")
+    supervisor = proc.ProcSupervisor(root)
+    child = supervisor.spawn("engine", SLEEPER, cell="R1/G1", rep_id="rep-1")
+    try:
+        lines = [json.loads(line) for line in
+                 (root / "registry.jsonl").read_text().splitlines() if line]
+        assert len(lines) == 1, lines
+        entry = lines[0]
+        for key in ("role", "pid", "starttime", "boot_id", "argv", "cell",
+                    "rep_id", "spawned_ns"):
+            assert key in entry, key
+        assert entry["pid"] == child.pid
+        assert entry["starttime"] == proc.identity(child.pid)["starttime"]
+        assert not list(root.glob("*.tmp")), "an atomic-write temp was left"
+    finally:
+        child.kill()
+
+
+def test_proc_identity_of_a_vanished_pid_is_none():
+    assert proc.identity(os.getpid())["starttime"] > 0
+    assert proc.identity(99999999) is None
 
 
 def main():

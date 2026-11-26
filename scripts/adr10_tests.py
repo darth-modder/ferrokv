@@ -79,9 +79,11 @@ RETIRED_TESTS = {
     "test_win_absolute_bars":
         "exercises only superseded adr10_windows_runner",
     "test_procgroup_cleanup_on_crash_mid_rep":
-        "exercises only superseded adr10_gate (ProcGroup, subprocess import)",
+        "exercises only superseded adr10_gate (ProcGroup); re-covered by "
+        "adr10_rig_tests.test_proc_cleanup_on_crash_mid_rep",
     "test_procgroup_cleanup_on_sigint":
-        "exercises only superseded adr10_gate (ProcGroup, subprocess import)",
+        "exercises only superseded adr10_gate (ProcGroup); re-covered by "
+        "adr10_rig_tests.test_proc_cleanup_on_sigint",
 }
 
 
