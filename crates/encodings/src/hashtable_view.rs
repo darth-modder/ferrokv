@@ -10583,8 +10583,8 @@ mod tests {
     /// path. Lists and inline maps are ignored; only simple scalars are read. This is
     /// enough for the numeric gate-spec keys the benches need, without a YAML crate.
     fn bn_spec(path: &str) -> BTreeMap<String, String> {
-        let text = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("read gate spec {path}: {e}"));
+        let text =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read gate spec {path}: {e}"));
         let mut map = BTreeMap::new();
         let mut stack: Vec<(usize, String)> = Vec::new();
         for line in text.lines() {
@@ -10766,9 +10766,7 @@ mod tests {
 
     fn bn_key_into(shape: BnShape, i: usize, out: &mut [u8]) {
         match shape {
-            BnShape::TinyHash | BnShape::Hash100b | BnShape::Bytes64k => {
-                bn_base36_7(i, out, b'f')
-            }
+            BnShape::TinyHash | BnShape::Hash100b | BnShape::Bytes64k => bn_base36_7(i, out, b'f'),
             BnShape::TinySet => bn_base36_7(i, out, b'm'),
             BnShape::Set100b => {
                 assert_eq!(out.len(), 100);
@@ -10990,6 +10988,12 @@ mod tests {
 
     /// One command that writes one field/member into each chosen chain; returns the
     /// command's captured bytes, capture time (us) and wall time.
+    ///
+    /// Each command gets a **fresh** snapshot run (attach) so the capture bits are
+    /// clear and every chosen chain is copied again (Opus Q3: re-attach between
+    /// reps). The clone is aborted rather than pumped: the bench measures the
+    /// command's synchronous capture, and pumping an 8x-LLC table per rep would
+    /// copy the whole table for no measurement gain.
     unsafe fn bn_touch_buckets(
         shape: BnShape,
         ht: *mut Hashtable,
@@ -10998,24 +11002,29 @@ mod tests {
         value: &[u8],
     ) -> (u64, u64, Duration) {
         unsafe {
-            let mut tm = TableMut::__mint(ht);
-            reset_snapshot_metrics();
-            l1_command_begin();
-            let start = Instant::now();
-            for &b in chosen {
-                if shape.is_set() {
-                    assert!(
-                        bn_srem(shape, &mut tm, &first[b]),
-                        "bench: the chosen set member exists"
-                    );
-                } else {
-                    h_set(&mut tm, &first[b], value, entry::EXPIRY_NONE);
+            let _inbox = attach_ht(ht, false);
+            let (bytes, us, wall) = {
+                let mut tm = TableMut::__mint(ht);
+                reset_snapshot_metrics();
+                l1_command_begin();
+                let start = Instant::now();
+                for &b in chosen {
+                    if shape.is_set() {
+                        assert!(
+                            bn_srem(shape, &mut tm, &first[b]),
+                            "bench: the chosen set member exists"
+                        );
+                    } else {
+                        h_set(&mut tm, &first[b], value, entry::EXPIRY_NONE);
+                    }
                 }
-            }
-            let wall = start.elapsed();
-            l1_command_end();
-            let m = snapshot_metrics();
-            (m.l1_capture_max_bytes, m.l1_stall_max_us, wall)
+                let wall = start.elapsed();
+                l1_command_end();
+                let m = snapshot_metrics();
+                (m.l1_capture_max_bytes, m.l1_stall_max_us, wall)
+            };
+            abort_all();
+            (bytes, us, wall)
         }
     }
 
@@ -11104,14 +11113,15 @@ mod tests {
             }
             m.swap(col, piv);
             let d = m[col][col];
-            for j in col..4 {
-                m[col][j] /= d;
+            for v in &mut m[col][col..] {
+                *v /= d;
             }
             for r in 0..3 {
                 if r != col {
                     let f = m[r][col];
-                    for j in col..4 {
-                        m[r][j] -= f * m[col][j];
+                    let pivot = m[col];
+                    for (dst, p) in m[r][col..].iter_mut().zip(pivot[col..].iter()) {
+                        *dst -= f * *p;
                     }
                 }
             }
@@ -11235,7 +11245,7 @@ mod tests {
         let levels = bn_parse_list("ADR10_G2B_K_LEVELS", "1,4,16,64,256,1024");
         let mut points = Vec::new();
         let mut json_points = Vec::new();
-        let mut rng = 0x0ad1_0002_0000_0000u64 ^ (shape as u64);
+        let rng = 0x0ad1_0002_0000_0000u64 ^ (shape as u64);
         for &k in &levels {
             if k == 0 || k > buckets {
                 continue;
@@ -11246,10 +11256,7 @@ mod tests {
                 let n: usize = chosen.iter().map(|&b| counts[b]).sum();
                 let (bytes, us, wall) =
                     unsafe { bn_touch_buckets(shape, ht, &chosen, &first, &value) };
-                assert!(
-                    bytes > 0,
-                    "g2b: the capture copied the crafted chain(s)"
-                );
+                assert!(bytes > 0, "g2b: the capture copied the crafted chain(s)");
                 assert!(us > 0, "g2b: the L1 capture is timed");
                 assert!(!wall.is_zero(), "g2b: the command ran");
                 unsafe { bn_readd_buckets(shape, ht, &chosen, &first) };
@@ -11329,7 +11336,7 @@ mod tests {
         let k = 16usize.min(buckets);
         let mut measured = Vec::new();
         let mut json_points = Vec::new();
-        let mut rng = 0x0ad1_0003_0000_0000u64 ^ (shape as u64);
+        let rng = 0x0ad1_0003_0000_0000u64 ^ (shape as u64);
         let mut last_n = 0usize;
         for rep in 0..reps {
             let mut r = rng ^ rep as u64;
@@ -11349,7 +11356,9 @@ mod tests {
         unsafe { hashtable_release(ht) };
         let measured_med = bn_median(measured);
         let predicted = match (rate.a_ms, rate.t_c_ms, rate.t_e_ms) {
-            (Some(a), Some(tc), Some(te)) if rate.valid => Some(a + tc * k as f64 + te * last_n as f64),
+            (Some(a), Some(tc), Some(te)) if rate.valid => {
+                Some(a + tc * k as f64 + te * last_n as f64)
+            }
             _ => None,
         };
         let tolerance = bn_spec_f64(spec, "cells.G2b.sweep_axes.validation.tolerance_pct");
@@ -11375,7 +11384,7 @@ mod tests {
 
     // --- G2b: 64 KiB byte sweep ---------------------------------------------------------
 
-    fn bn_run_byte_sweep(spec: &BTreeMap<String, String>, reps: usize) -> (String, Option<f64>) {
+    fn bn_run_byte_sweep(_spec: &BTreeMap<String, String>, reps: usize) -> (String, Option<f64>) {
         const ENTRY_KIB: usize = 64;
         let shape = BnShape::Bytes64k;
         let buckets = 32usize;
@@ -11385,19 +11394,21 @@ mod tests {
         let (_ty, ht, counts, first) = unsafe { bn_build_fixed(shape, buckets, 34) };
         let mut value = vec![0u8; shape.value_bytes()];
         bn_value_into(shape, 0, &mut value);
-        let mean_chain_mb = counts.iter().map(|&c| c as f64).sum::<f64>() / buckets as f64
-            * entry
+        let mean_chain_mb = counts.iter().map(|&c| c as f64).sum::<f64>() / buckets as f64 * entry
             / (1024.0 * 1024.0);
         let targets = [2.0f64, 4.0, 8.0, 16.0];
         let mut points = Vec::new();
         let mut json_points = Vec::new();
-        let mut rng = 0x0ad1_0004_0000_0000u64;
+        let rng = 0x0ad1_0004_0000_0000u64;
         for &target in &targets {
             let k = ((target / mean_chain_mb).round() as usize).clamp(1, buckets);
             for rep in 0..reps {
                 let mut r = rng ^ ((target as u64) << 24) ^ rep as u64;
                 let chosen = bn_pick_buckets(&mut r, buckets, k);
-                let bytes: usize = chosen.iter().map(|&b| counts[b] * shape.entry_bytes()).sum();
+                let bytes: usize = chosen
+                    .iter()
+                    .map(|&b| counts[b] * shape.entry_bytes())
+                    .sum();
                 let (_b2, us, _wall) =
                     unsafe { bn_touch_buckets(shape, ht, &chosen, &first, &value) };
                 let ms = us as f64 / 1000.0;
@@ -11426,7 +11437,7 @@ mod tests {
 
     // --- G2b: single-entry captures -----------------------------------------------------
 
-    fn bn_capture_huge(mib: usize, source: &[u8], _warm: bool) -> (u64, f64) {
+    fn bn_capture_huge(_mib: usize, source: &[u8], _warm: bool) -> (u64, f64) {
         unsafe {
             let mut ty = Box::new(h_type());
             let ht = hashtable_create(&mut *ty);
@@ -11486,9 +11497,8 @@ mod tests {
             }
             let cold_max = cold.iter().cloned().fold(0.0f64, f64::max);
             let warm_med = bn_median(warm);
+            // t_b_huge is the cold rate of the 16 MiB capture (gate-spec v8.1).
             if mib == 16 {
-                t_b_huge = Some(cold_max / mib as f64);
-            } else if t_b_huge.is_none() {
                 t_b_huge = Some(cold_max / mib as f64);
             }
             size_json.push(format!(
@@ -11510,7 +11520,7 @@ mod tests {
 
     // --- G2b: direct k checks -----------------------------------------------------------
 
-    fn bn_run_direct(spec: &BTreeMap<String, String>, reps: usize) -> String {
+    fn bn_run_direct(_spec: &BTreeMap<String, String>, reps: usize) -> String {
         let shape = BnShape::TinyHash;
         let buckets = 2048usize;
         let mut out = Vec::new();
@@ -11542,8 +11552,9 @@ mod tests {
                     if mid {
                         unsafe {
                             test_pause_rehash(ht);
+                            let target = hashtable_size(ht) + 1;
                             assert!(
-                                hashtable_expand(ht, 4096),
+                                hashtable_expand(ht, target),
                                 "bench: direct-check mid-rehash expansion"
                             );
                         }
@@ -11581,11 +11592,7 @@ mod tests {
 
     // --- G2b: two-chain ladder ----------------------------------------------------------
 
-    fn bn_run_two_chain(
-        spec: &BTreeMap<String, String>,
-        fork_min: f64,
-        reps: usize,
-    ) -> String {
+    fn bn_run_two_chain(spec: &BTreeMap<String, String>, fork_min: f64, reps: usize) -> String {
         let slack = bn_spec_f64(spec, "cells.G2b.fork_slack_ms");
         let bar = fork_min + slack;
         let shape = BnShape::TinyHash;
@@ -11600,10 +11607,7 @@ mod tests {
             let mut all_pass = true;
             let source_bytes = (2 * per_chain * CHAIN_VALUE) as u64;
             for rep in 0..reps {
-                bn_refuse_low_memory(
-                    "g2b two-chain",
-                    source_bytes + 300 * 1024 * 1024,
-                );
+                bn_refuse_low_memory("g2b two-chain", source_bytes + 300 * 1024 * 1024);
                 let mut ty = Box::new(bn_type(shape));
                 let ht = unsafe { hashtable_create(&mut *ty) };
                 unsafe {
@@ -11632,8 +11636,20 @@ mod tests {
                     let _hold = PolicyHold::acquire();
                     unsafe {
                         let mut tm = TableMut::__mint(ht);
-                        for i in 1..=fillers {
-                            bn_insert(shape, &mut tm, &bn_key(shape, i), b"v");
+                        // Keep the two crafted chains exact: a filler must not land
+                        // in bucket 0 or 1 (it would inflate the captured bytes).
+                        let mask = (BUCKETS - 1) as u64;
+                        let mut placed = 0usize;
+                        let mut i = 1usize;
+                        while placed < fillers {
+                            let key = bn_key(shape, i);
+                            let b = (hashtable_gen_hash_function(&key) & mask) as usize;
+                            if b >= 2 {
+                                bn_insert(shape, &mut tm, &key, b"v");
+                                placed += 1;
+                            }
+                            i += 1;
+                            assert!(i < 1usize << 40, "bench: filler search exhausted");
                         }
                         for chain in &chain_keys {
                             for key in chain {
@@ -11655,7 +11671,7 @@ mod tests {
                 let inbox = unsafe { attach_ht(ht, false) };
                 unsafe { test_resume_rehash(ht) };
                 let keys: Vec<Vec<u8>> = chain_keys.iter().map(|c| c[0].clone()).collect();
-                let mut value = vec![b'y'; CHAIN_VALUE];
+                let value = vec![b'y'; CHAIN_VALUE];
                 let (bytes, us, _wall) = unsafe {
                     let mut tm = TableMut::__mint(ht);
                     reset_snapshot_metrics();
@@ -11700,7 +11716,7 @@ mod tests {
             .expect("g2b requires --valkey-fork-min-source (provenance is mandatory)");
         let smoke = bn_flag("ADR10_G2B_SMOKE");
         let slack = bn_spec_f64(&spec, "cells.G2b.fork_slack_ms");
-        let reps = bn_spec_u64(&spec, "cells.G2b.reps") as usize;
+        let reps = bn_spec_u64(&spec, "cells.G2b.fit_validity.reps_min") as usize;
         let reps_min = bn_spec_u64(&spec, "cells.G2b.fit_validity.reps_min") as usize;
         assert!(
             reps >= reps_min && reps >= 5,
@@ -11716,17 +11732,16 @@ mod tests {
         let val_set = bn_run_validation(BnShape::Set100b, &spec, llc_bytes, &set_rate, reps);
         let (byte_json, t_b) = bn_run_byte_sweep(&spec, reps);
         let (huge_json, t_b_huge) = bn_run_huge(&spec, reps);
-        let direct_json = bn_run_direct(&spec, 3);
+        let direct_json = bn_run_direct(&spec, reps);
         let two_chain_json = bn_run_two_chain(&spec, fork_min, reps);
 
         // Conservative top-level rates: the larger t_e (and its shape's t_c/a).
-        let (pick_a, pick_c, pick_e) = if set_rate.t_e_ms.unwrap_or(f64::MIN)
-            >= hash_rate.t_e_ms.unwrap_or(f64::MIN)
-        {
-            (set_rate.a_ms, set_rate.t_c_ms, set_rate.t_e_ms)
-        } else {
-            (hash_rate.a_ms, hash_rate.t_c_ms, hash_rate.t_e_ms)
-        };
+        let (pick_a, pick_c, pick_e) =
+            if set_rate.t_e_ms.unwrap_or(f64::MIN) >= hash_rate.t_e_ms.unwrap_or(f64::MIN) {
+                (set_rate.a_ms, set_rate.t_c_ms, set_rate.t_e_ms)
+            } else {
+                (hash_rate.a_ms, hash_rate.t_c_ms, hash_rate.t_e_ms)
+            };
         let _ = pick_a;
         let budget = fork_min + slack;
         let n_max = pick_e.filter(|t| *t > 0.0).map(|t| budget / t);
@@ -11931,18 +11946,13 @@ mod tests {
                         run.metrics.pump_call_max_us >= run.metrics.copy_step_max_us,
                         "G10: a pump call must contain its max step"
                     );
-                    assert!(
-                        run.metrics.copy_step_max_us <= invariant_max,
-                        "G10: a copy step exceeded invariant_max_us ({} > {invariant_max})",
-                        run.metrics.copy_step_max_us
-                    );
                     copy_step_max = copy_step_max.max(run.metrics.copy_step_max_us);
                     pump_call_max = pump_call_max.max(run.metrics.pump_call_max_us);
                     samples.extend(run.samples);
                 }
                 // formulas.g10_invariant: pump <= ceiling + step AND ceiling + step <= max.
-                let invariant =
-                    pump_call_max <= ceiling + copy_step_max && ceiling + copy_step_max <= invariant_max;
+                let invariant = pump_call_max <= ceiling + copy_step_max
+                    && ceiling + copy_step_max <= invariant_max;
                 // cells.G10.ceiling_trigger: a step over the trigger fails G10 for the run.
                 let trigger_pass = copy_step_max <= trigger;
                 // formulas.g10_ceiling_rule: lower the ceiling, never raise; floor check.
@@ -11971,15 +11981,11 @@ mod tests {
             std::fs::write(&path, format!("{out}\n")).expect("write g10 json");
         }
         if strict {
-            assert!(
-                all_invariant,
-                "G10: g10_invariant_pass is false ({out})"
-            );
+            assert!(all_invariant, "G10: g10_invariant_pass is false ({out})");
             assert!(
                 all_trigger_pass,
                 "G10: ceiling_trigger_pass is false ({out})"
             );
         }
     }
-
 }

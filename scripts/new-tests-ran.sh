@@ -506,6 +506,7 @@ tests=(
   g2b_capture_bench
   g10_step_bench
   g1b_attach_bench
+  g1b_thread_attach_bench
 )
 rc=0
 : > "$out"

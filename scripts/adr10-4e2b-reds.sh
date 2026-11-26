@@ -16,14 +16,14 @@ set -euo pipefail
 
 red=""
 scratch=""
+spec=""
 fork_min=""
-sweep=""
-one_100b=""
+fork_min_source=""
 g10_mib=""
 keys=""
 
 usage() {
-  sed -n '2,17p' "$0" >&2
+  sed -n '2,19p' "$0" >&2
   exit 2
 }
 
@@ -31,9 +31,9 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --red) red="${2:?--red needs a value}"; shift 2 ;;
     --scratch) scratch="${2:?--scratch needs a value}"; shift 2 ;;
+    --spec) spec="${2:?--spec needs a value}"; shift 2 ;;
     --valkey-fork-min-ms) fork_min="${2:?--valkey-fork-min-ms needs a value}"; shift 2 ;;
-    --sweep) sweep="${2:?--sweep needs a value}"; shift 2 ;;
-    --100b-mb) one_100b="${2:?--100b-mb needs a value}"; shift 2 ;;
+    --fork-min-source) fork_min_source="${2:?--fork-min-source needs a value}"; shift 2 ;;
     --g10-mib) g10_mib="${2:?--g10-mib needs a value}"; shift 2 ;;
     --keys) keys="${2:?--keys needs a value}"; shift 2 ;;
     -h|--help) usage ;;
@@ -96,6 +96,7 @@ run_bench() {
 
 case "$red" in
   g2b)
+    [ -n "$spec" ] || { echo "g2b RED requires --spec" >&2; exit 2; }
     [ -n "$fork_min" ] || { echo "g2b RED requires --valkey-fork-min-ms" >&2; exit 2; }
     file="crates/encodings/src/hashtable_view.rs"
     log="$scratch/g2b.log"
@@ -103,20 +104,22 @@ case "$red" in
       '            touch_slot(st, ht, blk_pos, root);' \
       '            let _ = (st, ht, blk_pos, root); // RED: capture skipped' \
       g2b
-    args=(--bench g2b --valkey-fork-min-ms "$fork_min" --sweep "${sweep:-1}" --100b-mb "${one_100b:-1}")
+    args=(--bench g2b --spec "$spec" --valkey-fork-min-ms "$fork_min" \
+      --fork-min-source "${fork_min_source:-red}" --k-levels 1)
     run_bench "$log" "${args[@]}"
     restore_and_check "the capture copied the crafted chain(s)" "$log"
     ;;
   g10)
+    [ -n "$spec" ] || { echo "g10 RED requires --spec" >&2; exit 2; }
     file="crates/encodings/src/hashtable_view.rs"
     log="$scratch/g10.log"
     mutate "$file" \
       'pub(crate) const PARTIAL_STEP_MAX: usize = if cfg!(miri) { 16 * 1024 } else { 256 * 1024 };' \
       'pub(crate) const PARTIAL_STEP_MAX: usize = if cfg!(miri) { 16 * 1024 } else { 256 * 1024 * 1024 };' \
       g10
-    args=(--bench g10 --g10-mib "${g10_mib:-64}")
+    args=(--bench g10 --spec "$spec" --g10-mib "${g10_mib:-64}" --reps 1 --strict)
     run_bench "$log" "${args[@]}"
-    restore_and_check "no copy step or pump call exceeds the 2 ms bound" "$log"
+    restore_and_check "G10: g10_invariant_pass is false" "$log"
     ;;
   g1b)
     file="crates/keyspace/src/lib.rs"
