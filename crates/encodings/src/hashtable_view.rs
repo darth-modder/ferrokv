@@ -11266,24 +11266,37 @@ mod tests {
         [e1, e2, e3]
     }
 
-    /// Scaled condition number of the `[1, K, N]` design matrix: each column is
-    /// normalised to unit L2 norm first, so the raw units (K up to 10^3, N up to 10^5)
-    /// do not by themselves dominate. A rank-deficient design (the pre-fix fixed-fill
-    /// sweep, where N = L*K) gives infinity.
+    /// Standardised condition number of the `[1, K, N]` design matrix (Fable batch
+    /// 2026-11-26 §4.1). The intercept column is kept and scaled to unit norm; each
+    /// other column is centred (its mean removed) and then scaled to unit L2 norm.
+    /// Centring matters: un-centred K and N are positive with large means, so they
+    /// are nearly parallel to the intercept and κ exceeds 1e3 from scale alone; a
+    /// rank-deficient design (the pre-fix fixed-fill sweep, where N = L*K) still
+    /// gives infinity.
     fn bn_condition_number(points: &[(f64, f64, f64)]) -> Option<f64> {
         if points.len() < 3 {
             return None;
         }
         let n = points.len() as f64;
-        let nk = points.iter().map(|p| p.0 * p.0).sum::<f64>().sqrt();
-        let nn = points.iter().map(|p| p.1 * p.1).sum::<f64>().sqrt();
+        let kbar = points.iter().map(|p| p.0).sum::<f64>() / n;
+        let nbar = points.iter().map(|p| p.1).sum::<f64>() / n;
+        let nk = points
+            .iter()
+            .map(|p| (p.0 - kbar).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let nn = points
+            .iter()
+            .map(|p| (p.1 - nbar).powi(2))
+            .sum::<f64>()
+            .sqrt();
         if nk <= 0.0 || nn <= 0.0 {
             return None;
         }
         let norm0 = n.sqrt();
         let mut g = [[0.0f64; 3]; 3];
         for &(k, nv, _) in points {
-            let x = [1.0 / norm0, k / nk, nv / nn];
+            let x = [1.0 / norm0, (k - kbar) / nk, (nv - nbar) / nn];
             for i in 0..3 {
                 for j in 0..3 {
                     g[i][j] += x[i] * x[j];
@@ -11305,6 +11318,107 @@ mod tests {
             return Some(f64::INFINITY);
         }
         Some((hi / lo).sqrt())
+    }
+
+    /// Fable batch 2026-11-26 §4.3: a built table's measured mean chain length
+    /// (its entries / its populated buckets) must lie within 10% of the target L,
+    /// otherwise the design's N = L*K premise has silently collapsed.
+    fn bn_chain_length_verified(measured: f64, target: usize) -> bool {
+        let lo = 0.9 * target as f64;
+        let hi = 1.1 * target as f64;
+        measured.is_finite() && measured >= lo && measured <= hi
+    }
+
+    /// The rate-fit validity decision for `time = a + t_c*K + t_e*N` (Fable batch
+    /// 2026-11-26 §4). Extracted so the three addendum rules have deterministic
+    /// unit-test REDs.
+    #[allow(clippy::too_many_arguments)]
+    fn bn_rate_reason(
+        a: Option<f64>,
+        t_c: Option<f64>,
+        t_e: Option<f64>,
+        r2: Option<f64>,
+        cond: Option<f64>,
+        chains_ok: bool,
+        per_l_ok: bool,
+        r2_min: f64,
+        intercept_min: f64,
+    ) -> &'static str {
+        if a.is_none() {
+            "rank_deficient"
+        } else if !chains_ok {
+            // §4.3: the real chain lengths collapsed, so N = L*K is not the design.
+            "chain_length_unverified"
+        } else if cond.is_none_or(|c| c > 1e3) {
+            "ill_conditioned"
+        } else if t_c.unwrap_or(0.0) < 0.0 || t_e.unwrap_or(0.0) < 0.0 {
+            // §4.2: a negative per-key/per-entry rate is not physical.
+            "negative_rate"
+        } else if r2.unwrap_or(0.0) < r2_min {
+            "low_r2"
+        } else if a.unwrap_or(f64::NEG_INFINITY) <= intercept_min {
+            "negative_intercept"
+        } else if !per_l_ok {
+            // The v8.1 half-slope check is applied per chain length L (the global
+            // K/N split is unstable once N = L*K by design).
+            "half_slope_per_L"
+        } else {
+            "ok"
+        }
+    }
+
+    #[test]
+    fn g2b_rate_validity_rules() {
+        // §4.1: the standardised (centred, unit-norm) design keeps κ below 1e3 even
+        // though K and N have different raw scales and nonzero means; an un-centred
+        // design would exceed the threshold from scale alone.
+        let mut design = Vec::new();
+        for &l in &[8.0f64, 17.0, 34.0] {
+            for &k in &[1.0f64, 64.0, 1024.0] {
+                design.push((k, l * k, 1.0 + 0.001 * k + 0.00001 * (l * k)));
+            }
+        }
+        let cond = bn_condition_number(&design).expect("condition number");
+        assert!(
+            cond < 1e3,
+            "standardised condition number must stay below 1e3, got {cond}"
+        );
+        // §4.3: the measured mean chain length must lie within 10% of the target L.
+        assert!(bn_chain_length_verified(8.0027, 8));
+        assert!(bn_chain_length_verified(17.0, 17));
+        assert!(bn_chain_length_verified(34.0, 34));
+        assert!(!bn_chain_length_verified(12.0, 8), "12 is outside 10% of 8");
+        // §4.2: a negative t_c or t_e invalidates the fit; §4.3: an unverified chain
+        // length invalidates it before any rate is published.
+        let reason = |t_c: f64, t_e: f64, chains_ok: bool| {
+            bn_rate_reason(
+                Some(1.0),
+                Some(t_c),
+                Some(t_e),
+                Some(0.99),
+                Some(4.0),
+                chains_ok,
+                true,
+                0.98,
+                -0.5,
+            )
+        };
+        assert_eq!(reason(0.5, 0.0001, true), "ok");
+        assert_eq!(
+            reason(-0.5, 0.0001, true),
+            "negative_rate",
+            "a negative t_c must invalidate the fit"
+        );
+        assert_eq!(
+            reason(0.5, -0.0001, true),
+            "negative_rate",
+            "a negative t_e must invalidate the fit"
+        );
+        assert_eq!(
+            reason(0.5, 0.0001, false),
+            "chain_length_unverified",
+            "an unverified chain length must invalidate the fit"
+        );
     }
 
     /// Half-slope ratio of a two-parameter `y = a + s*x` fit, split at the median of
@@ -11417,6 +11531,7 @@ mod tests {
         let mut tables_json = Vec::new();
         let mut cells: Vec<(f64, f64, f64, f64)> = Vec::new(); // (L, K, median N, median ms)
         let mut by_l: BTreeMap<usize, Vec<(f64, f64, f64)>> = BTreeMap::new();
+        let mut chains_ok = true;
         let mut n_lo = f64::INFINITY;
         let mut n_hi = 0.0f64;
 
@@ -11438,8 +11553,14 @@ mod tests {
             );
             let mut value = vec![0u8; shape.value_bytes()];
             bn_value_into(shape, 0, &mut value);
+            // §4.3: the measured mean chain length is the table's entries over its
+            // populated buckets; it must stay within 10% of the target L.
+            let measured_mean_chain = entries as f64 / populated.len() as f64;
+            let chain_ok = bn_chain_length_verified(measured_mean_chain, l);
+            chains_ok &= chain_ok;
             tables_json.push(format!(
-                "{{\"L\":{l},\"buckets\":{buckets},\"entries\":{},\"entry_bytes\":{entry_bytes},\"payload_bytes\":{payload}}}",
+                "{{\"L\":{l},\"buckets\":{buckets},\"populated_buckets\":{},\"entries\":{},\"entry_bytes\":{entry_bytes},\"payload_bytes\":{payload},\"measured_mean_chain_length\":{measured_mean_chain:.6},\"chain_length_target\":{l},\"chain_length_verified\":{chain_ok}}}",
+                populated.len(),
                 l * buckets
             ));
             let mut used_ks = Vec::new();
@@ -11513,22 +11634,17 @@ mod tests {
         let per_l_ok = per_l
             .iter()
             .all(|(_, r)| matches!(r, Some(x) if *x <= ratio_max));
-        let reason = if a.is_none() {
-            "rank_deficient"
-        } else if cond.is_none_or(|c| c > 1e3) {
-            "ill_conditioned"
-        } else if r2.unwrap_or(0.0) < r2_min {
-            "low_r2"
-        } else if a.unwrap_or(f64::NEG_INFINITY) <= intercept_min {
-            "negative_intercept"
-        } else if !per_l_ok {
-            // The v8.1 half-slope check is applied per chain length L (the global
-            // K/N split is unstable once N = L*K by design); its values are still
-            // reported for information.
-            "half_slope_per_L"
-        } else {
-            "ok"
-        };
+        let reason = bn_rate_reason(
+            a,
+            t_c,
+            t_e,
+            r2,
+            cond,
+            chains_ok,
+            per_l_ok,
+            r2_min,
+            intercept_min,
+        );
         let valid = reason == "ok";
         let per_l_json = per_l
             .iter()
@@ -11536,7 +11652,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         let json = format!(
-            "{{\"shape\":\"{}\",\"method\":\"2d_K_L\",\"table_llc_factor\":{factor:.3},\"tables\":[{}],\"points\":[{}],\"fit\":{{\"a_ms\":{},\"t_c_ms\":{},\"t_e_ms\":{},\"r2\":{},\"condition_number\":{},\"condition_number_def\":\"scaled_l2_columns_[1,K,N]\",\"half_slope_ratio_K\":{},\"half_slope_ratio_N\":{},\"half_slope_ratio_K_by_L\":[{}],\"valid\":{valid},\"reason\":\"{}\"}}}}",
+            "{{\"shape\":\"{}\",\"method\":\"2d_K_L\",\"table_llc_factor\":{factor:.3},\"tables\":[{}],\"points\":[{}],\"fit\":{{\"a_ms\":{},\"t_c_ms\":{},\"t_e_ms\":{},\"r2\":{},\"condition_number\":{},\"condition_number_def\":\"standardised_centred_unit_norm_[1,K,N]\",\"chain_length_verified\":{chains_ok},\"half_slope_ratio_K\":{},\"half_slope_ratio_N\":{},\"half_slope_ratio_K_by_L\":[{}],\"valid\":{valid},\"reason\":\"{}\"}}}}",
             shape.name(),
             tables_json.join(","),
             raw_points.join(","),
@@ -12468,7 +12584,7 @@ mod tests {
 
         let pvm = format!("[{val_hash},{val_set}]");
         let out = format!(
-            "{{\"schema\":\"ferrokv.adr0010.4e2b.g2b.v2\",\"method\":\"2d_K_L_rates\",\"method_change\":\"K is swept on each of three chain lengths L in {{8,17,34}} (N=L*K would be collinear at one fixed fill); the scaled condition number of [1,K,N] must be <= 1e3\",\"fork_min_ms\":{fork_min:.6},\"fork_min_source\":\"{}\",\"smoke\":{smoke},\"fork_slack_ms\":{slack:.6},\"reps\":{reps},\"llc_bytes\":{llc_bytes},\"llc_source\":\"{}\",\"t_c_ms\":{},\"t_e_ms\":{},\"t_b_ms_per_mb\":{},\"t_b_huge_ms_per_mib\":{},\"n_max\":{},\"sigma_max_mb\":{},\"e_max_mib\":{},\"n_range\":{{\"lo\":{n_lo:.3},\"hi\":{n_hi:.3}}},\"sigma_range_mib\":{{\"lo\":{sigma_lo:.3},\"hi\":{sigma_hi:.3}}},\"huge_range_mib\":{{\"lo\":{e_lo:.3},\"hi\":{e_hi:.3}}},\"bounds_informational\":true,\"rates\":[{},{}],\"validation_100b\":{},\"predicted_vs_measured\":{},\"byte_sweep\":{},\"huge\":{},\"direct_checks\":{},\"two_chain\":{}}}",
+            "{{\"schema\":\"ferrokv.adr0010.4e2b.g2b.v2\",\"method\":\"2d_K_L_rates\",\"method_change\":\"K is swept on each of three chain lengths L in {{8,17,34}} (N=L*K would be collinear at one fixed fill); the standardised condition number of [1,K,N] (intercept kept, other columns centred and unit-norm) must be <= 1e3; t_c<0 or t_e<0 is negative_rate; a table whose measured mean chain length is outside 10% of L is chain_length_unverified\",\"fork_min_ms\":{fork_min:.6},\"fork_min_source\":\"{}\",\"smoke\":{smoke},\"fork_slack_ms\":{slack:.6},\"reps\":{reps},\"llc_bytes\":{llc_bytes},\"llc_source\":\"{}\",\"t_c_ms\":{},\"t_e_ms\":{},\"t_b_ms_per_mb\":{},\"t_b_huge_ms_per_mib\":{},\"n_max\":{},\"sigma_max_mb\":{},\"e_max_mib\":{},\"n_range\":{{\"lo\":{n_lo:.3},\"hi\":{n_hi:.3}}},\"sigma_range_mib\":{{\"lo\":{sigma_lo:.3},\"hi\":{sigma_hi:.3}}},\"huge_range_mib\":{{\"lo\":{e_lo:.3},\"hi\":{e_hi:.3}}},\"bounds_informational\":true,\"rates\":[{},{}],\"validation_100b\":{},\"predicted_vs_measured\":{},\"byte_sweep\":{},\"huge\":{},\"direct_checks\":{},\"two_chain\":{}}}",
             bn_json_escape(&fork_min_source),
             bn_json_escape(&llc_source),
             t_c_obj,
