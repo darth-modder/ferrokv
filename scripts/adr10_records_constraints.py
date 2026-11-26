@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ADR-0010 r2b structural and post-derive constraints."""
 import fnmatch
+import math
 import ntpath
 import posixpath
 import sys
@@ -285,7 +286,6 @@ def _constraints(rec, b, ctx, mech):
             bad('C27: idle_other over host fit')
     rep_dir = prov['rep_dir']
     norm = ntpath.normpath if ident['os'] == 'windows' else posixpath.normpath
-    norm = ntpath.normpath if ident['os'] == 'windows' else posixpath.normpath
     if not (norm(rep_dir) == rep_dir and (posixpath.isabs(rep_dir) if ident['os'] == 'linux' else ntpath.isabs(rep_dir))):
         bad('C28: rep_dir is not a stable absolute path')
     if ident['purpose'] == 'writer_bound_tmpfs' and prov['rep_dir_fstype'] != 'tmpfs':
@@ -297,7 +297,7 @@ def _constraints(rec, b, ctx, mech):
     if exit.get('signal') is not None and exit['expected']:
         bad('C29: signal on an expected exit')
     if exit['oom_kill_delta'] > 0:
-        bad('oom_kill_during_rep')
+        bad('C29: oom_kill_during_rep')
     if ident['engine'] == 'valkey' and (not prov['mem_allocator'].startswith('jemalloc')):
         bad('C30: valkey mem_allocator is not jemalloc')
     for ph in rec['phases']:
@@ -397,8 +397,7 @@ def _c1(rec, ctx, b):
 def _c2(rec, ctx, b):
     rec, ctx = _copy(rec, ctx)
     ph = rec['phases'][0]
-    ph['bgsave']['reply_ns'] = ph['bgsave']['send_ns'] - 1
-    ph['bgsave']['rtt_ms'] = -1 / 1e6
+    ph['loadgen']['stop_ns'] = ph['drain_end_ns'] - 1
     return rec, ctx
 
 
@@ -424,7 +423,10 @@ def _c5(rec, ctx, b):
 
 def _c6(rec, ctx, b):
     rec, ctx = _copy(rec, ctx)
-    rec['phases'].pop(1)
+    dropped = rec['phases'].pop(1)['name']
+    memory = rec.get('memory')
+    if type(memory) is dict and type(memory.get('phases')) is dict:
+        memory['phases'].pop(dropped, None)
     return rec, ctx
 
 
@@ -438,8 +440,6 @@ def _c7(rec, ctx, b):
 def _c8(rec, ctx, b):
     rec, ctx = _copy(rec, ctx)
     ctx['taskset']['control'] = list(ctx['taskset']['engine'])
-    for e in rec['host']['affinity'].values():
-        e['requested'] = list(ctx['taskset'][[k for k in ctx['taskset'] if ctx['taskset'][k] is e['requested']][0]]) if False else e['requested']
     rec['host']['affinity']['control']['requested'] = list(ctx['taskset']['control'])
     return rec, ctx
 
@@ -498,7 +498,7 @@ def _c16(rec, ctx, b):
 
 def _c17(rec, ctx, b):
     rec, ctx = _copy(rec, ctx)
-    rec['id']['row'] = 'R7'
+    rec['id']['engine'] = 'ferrokv-thread'
     return rec, ctx
 
 
@@ -537,8 +537,9 @@ def _c21b(rec, ctx, b):
 def _c22(rec, ctx, b):
     rec, ctx = _copy(rec, ctx)
     br = rec['void']['bracket']
-    br['end_ns'] = br['start_ns'] + 1_000_000_000
-    br['bracket_s'] = 1.0
+    br['U'] = [{'pid': 1, 'starttime': 1, 'ppid': None,
+                'num_threads': 1, 'gap_s': 0.0}]
+    br['inconclusive'] = False
     return rec, ctx
 
 
@@ -577,6 +578,10 @@ def _c27(rec, ctx, b):
 def _c28(rec, ctx, b):
     rec, ctx = _copy(rec, ctx)
     rec['prov']['rep_dir'] = rec['prov']['rep_dir'] + '/./x'
+    argv = rec['prov']['engine_argv']
+    for i in range(len(argv) - 1):
+        if argv[i] == '--dir':
+            argv[i + 1] = rec['prov']['rep_dir']
     return rec, ctx
 
 
@@ -615,8 +620,9 @@ def _c32(rec, ctx, b):
 def _c33(rec, ctx, b):
     rec, ctx = _copy(rec, ctx)
     for ph in rec['phases']:
-        if 'cmdstats_at_clone_done' in ph and ph['cmdstats_at_clone_done']:
-            ph['cmdstats_at_clone_done'].pop(next(iter(ph['cmdstats_at_clone_done'])))
+        if PHASE_ATTR[ph['name']]['lcal']:
+            ph['cmdstats_pre_ns'] = ph['bgsave']['send_ns'] + 1
+            break
     return rec, ctx
 
 

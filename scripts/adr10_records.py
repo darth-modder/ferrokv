@@ -40,39 +40,123 @@ def _load_mechanics():
 
 
 MECHANICS = _load_mechanics()
-try:
-    from adr10_records_table import *
-except ImportError:
-    _tspec = importlib.util.spec_from_file_location('adr10_records_table', Path(__file__).with_name('adr10_records_table.py'))
-    _tmod = importlib.util.module_from_spec(_tspec)
-    _tspec.loader.exec_module(_tmod)
-    globals().update({k: v for k, v in vars(_tmod).items() if not k.startswith('__')})
-_MISSING = object()
-_FAIL = object()
 
-def _load_mechanics():
-    try:
-        return __import__('adr10_mechanics')
-    except Exception:
-        path = Path(__file__).with_name('adr10_mechanics.py')
-        spec = importlib.util.spec_from_file_location('adr10_mechanics', path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-MECHANICS = _load_mechanics()
-_MISSING = object()
-_FAIL = object()
 
-def _load_mechanics():
+def _num(t, v):
+    if type(v) not in t or isinstance(v, bool):
+        return False
     try:
-        return __import__('adr10_mechanics')
-    except Exception:
-        path = Path(__file__).with_name('adr10_mechanics.py')
-        spec = importlib.util.spec_from_file_location('adr10_mechanics', path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-MECHANICS = _load_mechanics()
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
+
+class _NS:
+
+    def __init__(self, d):
+        self.__dict__.update(d)
+
+
+def _bound(expr, ctx):
+    if expr is None:
+        return None
+    if isinstance(expr, (int, float)):
+        return expr
+    return eval(expr, {'__builtins__': {}}, {'ctx': _NS(ctx), 'U63': U63})
+
+
+def kind_error(kind, value, ctx):
+    if isinstance(kind, tuple):
+        tag = kind[0]
+        if tag == 'const':
+            return None if type(value) is type(kind[1]) and value == kind[1] else 'not the constant'
+        if tag == 'enum':
+            vals = ENUMS[kind[1]]
+            return None if isinstance(value, str) and value in vals else f'not one of {list(vals)}'
+        if tag == 'list':
+            _, item, lo, hi, unique = kind
+            if type(value) is not list:
+                return 'expected a list'
+            if not lo <= len(value) <= hi:
+                return f'list length {len(value)} outside [{lo}, {hi}]'
+            if unique:
+                canon = [json.dumps(x, sort_keys=True, separators=(',', ':')) for x in value]
+                if len(set(canon)) != len(canon):
+                    return 'duplicate list items'
+            if isinstance(item, list):
+                for x in value:
+                    if type(x) is not dict:
+                        return 'expected an object item'
+            else:
+                for x in value:
+                    err = kind_error(item, x, ctx)
+                    if err:
+                        return err
+            return None
+        if tag == 'map':
+            _, key_kind, val_kind, lo, hi = kind
+            if type(value) is not dict:
+                return 'expected an object'
+            if not lo <= len(value) <= hi:
+                return f'map length {len(value)} outside [{lo}, {hi}]'
+            for key, val in value.items():
+                err = kind_error(key_kind, key, ctx)
+                if err:
+                    return f'key {key!r}: {err}'
+                if isinstance(val_kind, list):
+                    if type(val) is not dict:
+                        return f'value {key!r}: expected an object'
+                else:
+                    err = kind_error(val_kind, val, ctx)
+                    if err:
+                        return f'value {key!r}: {err}'
+            return None
+        return 'unknown kind'
+    if kind == OBJ:
+        return None if type(value) is dict else 'expected an object'
+    if kind in KINDS:
+        spec = KINDS[kind]
+        t = spec['t']
+        if t == 'bool':
+            return None if type(value) is bool else 'expected a bool'
+        if t == 'int':
+            if type(value) is not int:
+                return 'expected an integer'
+            lo = _bound(spec['lo'], ctx)
+            hi = _bound(spec['hi'], ctx)
+            if lo is not None and value < lo:
+                return 'below the lower bound'
+            if hi is not None and value > hi:
+                return 'above the upper bound'
+            return None
+        if not _num((int, float), value):
+            return 'expected a finite number'
+        lo = _bound(spec['lo'], ctx)
+        hi = _bound(spec['hi'], ctx)
+        if lo is not None and value < lo:
+            return 'below the lower bound'
+        if hi is not None and value > hi:
+            return 'above the upper bound'
+        return None
+    if kind == 'json_scalar':
+        if value is None or type(value) is bool:
+            return None
+        if type(value) is int:
+            return None if -U63 < value < U63 else 'integer out of range'
+        if type(value) is float:
+            return None if math.isfinite(value) else 'non-finite float'
+        if type(value) is str:
+            return None if len(value) <= int('4096') else 'string too long'
+        return 'not a JSON scalar'
+    if kind in STR_KINDS:
+        if type(value) is not str:
+            return 'expected a string'
+        if re.fullmatch(STR_KINDS[kind], value) is None:
+            return f'does not match {kind}'
+        if kind == 'config_uint_str' and int(value) > U63 - 1:
+            return 'above the upper bound'
+        return None
+    return f'unknown kind {kind!r}'
 
 def _lg_params(spec):
     cl = lambda base: (spec.raw(base + '.clients'), spec.raw(base + '.pipeline'), spec.raw(base + '.read_pct'))
@@ -187,7 +271,7 @@ def _req_state(req):
             return 'O'
     return 'O'
 
-def _check(row, value, base, concrete, ph, p, k, out, b, ctx, mode, rec):
+def _check(row, value, base, concrete, ph, p, k, out, b, ctx, stored_mode, rec):
     path = _pstr(concrete)
     state = _req_state(row.req)
     present = value is not _MISSING
@@ -208,7 +292,7 @@ def _check(row, value, base, concrete, ph, p, k, out, b, ctx, mode, rec):
         if value is None:
             return
     elif state == 'STORED':
-        if mode == 'stored':
+        if stored_mode:
             if not present or value is None:
                 out['missing'].append(path)
                 return
@@ -236,6 +320,19 @@ def _sv_get(expr, b, e):
     if expr.startswith('shipped_str['):
         return b['sv']['shipped_str'][expr[len('shipped_str['):-1]]
     return b['sv'][expr]
+
+def _ctx_or_get(expr, fallback, ctx, e, b):
+    try:
+        return _ctx_get(expr, ctx, e)
+    except _EvalError as exc:
+        if not str(exc).startswith('ctx_key_missing:'):
+            raise
+    if fallback[0] == 'SPEC':
+        return _sv_get(fallback[1], b, e)
+    if fallback[0] == 'K':
+        return fallback[1]
+    raise _EvalError('bad_ctx_or_fallback')
+
 
 def _ctx_get(expr, ctx, e):
     rec = e['rec']
@@ -294,7 +391,7 @@ def _derive_row(row, value, base, concrete, ph, p, k, out, b, ctx, rec, write=No
     if _pstr(concrete).startswith('class'):
         return
     src = _active(row.src, rec, ph, p, b)
-    if src[0] not in ('D', 'SPEC', 'CTX'):
+    if src[0] not in ('D', 'SPEC', 'CTX', 'CTX_OR'):
         return
     path = _pstr(concrete)
     e = {'rec': rec, 'ph': ph, 'p': p, 'k': k, 'concrete': concrete, 'base': base, 'lengths': [WILDCARD_LEN if m else 1 for _, m in base], 'sv': b['sv'], 'inputs': (), 'ctx': ctx, 'b': b}
@@ -306,6 +403,8 @@ def _derive_row(row, value, base, concrete, ph, p, k, out, b, ctx, rec, write=No
             derived = DERIVE[src[1]](e)
         elif src[0] == 'SPEC':
             derived = _sv_get(src[1], b, e)
+        elif src[0] == 'CTX_OR':
+            derived = _ctx_or_get(src[1], src[-1], ctx, e, b)
         else:
             derived = _ctx_get(src[1], ctx, e)
     except _DeriveFail as exc:
@@ -325,12 +424,12 @@ def _derive_row(row, value, base, concrete, ph, p, k, out, b, ctx, rec, write=No
     container = _nav(rec, parent)
     container[key] = derived
 
-def _visit(node, value, concrete, ph, p, k, out, mode, pathname, b, ctx, rec):
+def _visit(node, value, concrete, ph, p, k, out, mode, stored_mode, pathname, b, ctx, rec):
     entry = node.get('row')
     if entry is not None and (not (pathname and pathname[0] == 'class')):
         row, base = entry
         if mode == 'S2':
-            _check(row, value, base, concrete, ph, p, k, out, b, ctx, mode, rec)
+            _check(row, value, base, concrete, ph, p, k, out, b, ctx, stored_mode, rec)
         elif value is not _MISSING and value is not None:
             _derive_row(row, value, base, concrete, ph, p, k, out, b, ctx, rec)
     if value is _MISSING or value is None:
@@ -340,16 +439,16 @@ def _visit(node, value, concrete, ph, p, k, out, mode, pathname, b, ctx, rec):
         if node.get('item') is not None:
             for i, item in enumerate(value):
                 nph = item if name == 'phases' and type(item) is dict else ph
-                _visit(node['item'], item, concrete + [i], nph, p, k, out, mode, pathname + ('*',), b, ctx, rec)
+                _visit(node['item'], item, concrete + [i], nph, p, k, out, mode, stored_mode, pathname + ('*',), b, ctx, rec)
         return
     if not isinstance(value, dict):
         return
     if node.get('value') is not None:
         mk = node.get('mapkind')
         for key, val in value.items():
-            _visit(node['value'], val, concrete + [key], ph, key if mk == 'p' else p, key if mk == 'k' else k, out, mode, pathname + ('{k}',), b, ctx, rec)
+            _visit(node['value'], val, concrete + [key], ph, key if mk == 'p' else p, key if mk == 'k' else k, out, mode, stored_mode, pathname + ('{k}',), b, ctx, rec)
         for cname, child in node['children'].items():
-            _visit(child, value.get(cname, _MISSING), concrete + [cname], ph, p, k, out, mode, pathname + (cname,), b, ctx, rec)
+            _visit(child, value.get(cname, _MISSING), concrete + [cname], ph, p, k, out, mode, stored_mode, pathname + (cname,), b, ctx, rec)
         return
     if node.get('closed') and node.get('value_row') is None:
         allowed = set(node['children'])
@@ -359,7 +458,7 @@ def _visit(node, value, concrete, ph, p, k, out, mode, pathname, b, ctx, rec):
     for cname, child in node['children'].items():
         if pathname == () and cname == 'class':
             continue
-        _visit(child, value.get(cname, _MISSING), concrete + [cname], ph, p, k, out, mode, pathname + (cname,), b, ctx, rec)
+        _visit(child, value.get(cname, _MISSING), concrete + [cname], ph, p, k, out, mode, stored_mode, pathname + (cname,), b, ctx, rec)
     vr = node.get('value_row')
     if vr is not None:
         row, base = vr
@@ -367,13 +466,13 @@ def _visit(node, value, concrete, ph, p, k, out, mode, pathname, b, ctx, rec):
             if key in node['children']:
                 continue
             if mode == 'S2':
-                _check(row, val, base, concrete + [key], ph, p, k, out, b, ctx, mode, rec)
+                _check(row, val, base, concrete + [key], ph, p, k, out, b, ctx, stored_mode, rec)
             elif val is not _MISSING and val is not None:
                 _derive_row(row, val, base, concrete + [key], ph, p, k, out, b, ctx, rec)
 
-def _walk(rec, b, ctx, mode, out=None):
+def _walk(rec, b, ctx, mode, out=None, stored_mode=False):
     out = out if out is not None else {'missing': [], 'invalid': []}
-    _visit(ROOT, rec, [], None, None, None, out, mode, (), b, ctx, rec)
+    _visit(ROOT, rec, [], None, None, None, out, mode, stored_mode, (), b, ctx, rec)
     return out
 
 def _pass1(rec, ctx):
@@ -428,17 +527,17 @@ def _pass1(rec, ctx):
 def _class(outcome, criterion, reasons, missing, voided=()):
     return {'outcome': outcome, 'criterion': criterion, 'reasons': list(reasons), 'missing_fields': list(missing), 'voided_clauses': list(voided)}
 
-def _evaluate(rec, b, ctx):
+def _evaluate(rec, b, ctx, stored_mode=False):
     p1 = _pass1(rec, ctx)
     if p1:
         return {'ok': False, 'missing': [], 'invalid': p1, 'p1': True}
-    s2 = _walk(rec, b, ctx, 'S2')
+    s2 = _walk(rec, b, ctx, 'S2', stored_mode=stored_mode)
     if s2['missing'] or s2['invalid']:
         return {'ok': False, 'missing': s2['missing'], 'invalid': s2['invalid'], 'p1': False}
     st = _structural(rec, b, ctx)
     if st:
         return {'ok': False, 'missing': [], 'invalid': st, 'p1': False}
-    s3 = _walk(rec, b, ctx, 'S3')
+    s3 = _walk(rec, b, ctx, 'S3', stored_mode=stored_mode)
     if s3['missing'] or s3['invalid']:
         return {'ok': False, 'missing': s3['missing'], 'invalid': s3['invalid'], 'p1': False}
     s4 = _constraints(rec, b, ctx, b['mech'])
@@ -719,11 +818,35 @@ def validate_gate(rec, gate, spec, ctx, mechanics=None):
 
 def validate(rec, spec, ctx, mechanics=None, mode='assembled'):
     try:
+        if mode not in ('assembled', 'stored'):
+            raise RecordError(f'unknown validate mode {mode!r}')
         b = bind(spec, mechanics)
-        ev = _evaluate(rec, b, ctx)
+        if mode == 'assembled' and 'class' in rec:
+            return (False, [], ['unexpected_conditional:class'])
+        if mode == 'stored' and not isinstance(rec.get('class'), dict):
+            return (False, ['class'], [])
+        ev = _evaluate(rec, b, ctx, stored_mode=(mode == 'stored'))
+        if mode == 'stored':
+            derived = _classify_impl(rec, b, ctx)
+            if rec['class'] != derived:
+                return (False, [], ['stored_class_mismatch'])
+        if mode == 'assembled' and ev['ok']:
+            derived = _classify_impl(rec, b, ctx)
+            if derived['outcome'] in ('VALID', 'VOID', 'INVALID', 'ENGINE_DIED'):
+                assembled = json.loads(json.dumps(rec))
+                assembled['class'] = derived
+                raw = json.dumps(assembled, separators=(',', ':'),
+                                 ensure_ascii=True).encode()
+                verdict = verify_stored(raw, spec, ctx, mechanics)
+                if not (verdict.consistent and verdict.usable):
+                    ev = {'ok': False, 'missing': [],
+                          'invalid': ['assembled_roundtrip_mismatch']}
         return (ev['ok'], ev['missing'], ev['invalid'])
+    except RecordError:
+        raise
     except Exception as exc:
         return (False, [], [f'internal_validator_fault:{type(exc).__name__}'])
+
 RESIDUAL_TRUST = ('t.engine_exit', 'host.boot_id_end', 'host.memavailable_bytes_start', 'phases[*].dump.check_rdb.rc', 'phases[*].dump.valkey_load.rc', 'phases[*].dump.valkey_load.dbsize', 'phases[*].digest_pre', 'phases[*].wire_op.l1_post_capture_bytes', 'phases[*].r4_op.l1_post_capture_bytes', 'id.attempt_no', 'id.retry_no', 'id.config.type', 'id.config.layout', 'id.config.size_mib', 'id.config.shape', 'phases[*].cmdstats_pre_ns', 'phases[*].wire_op.reply', 'phases[*].r4_op.reply', 'phases[*].wire_op.l1_pre_capture_bytes', 'phases[*].wire_op.l1_pre_capture_entries', 'phases[*].r4_op.l1_pre_capture_bytes', 'phases[*].r4_op.l1_pre_capture_entries', 'phases[*].drain_end_reason')
 
 
@@ -772,7 +895,10 @@ def _visit_write(node, value, concrete, ph, p, k, b, ctx, rec):
 
 
 def rederive(rec, spec, ctx, mechanics=None, passes=DEFAULT_PASSES):
-    b = bind(spec, mechanics)
-    for _ in range(passes):
-        _visit_write(ROOT, rec, [], None, None, None, b, ctx, rec)
-    return rec
+    try:
+        b = bind(spec, mechanics)
+        for _ in range(passes):
+            _visit_write(ROOT, rec, [], None, None, None, b, ctx, rec)
+        return rec
+    except Exception:
+        return rec

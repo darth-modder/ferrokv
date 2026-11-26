@@ -139,7 +139,10 @@ def _rep_id(run_id, row, ck, load, engine, gi, att, retry, purpose):
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]
 
 def rep_id_for(ident):
-    return _rep_id(ident['run_id'], ident['row'], ident['config_key'], ident['load'], ident['engine'], ident['group_index'], ident['attempt_no'], ident['retry_no'], ident['purpose'])
+    try:
+        return _rep_id(ident['run_id'], ident['row'], ident['config_key'], ident['load'], ident['engine'], ident['group_index'], ident['attempt_no'], ident['retry_no'], ident['purpose'])
+    except Exception as exc:
+        return f'internal_validator_fault:{type(exc).__name__}'
 
 def _row_engines(row, load, sv):
     engines = sv['run_plan_engines'][row]
