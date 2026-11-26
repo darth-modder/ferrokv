@@ -10,7 +10,7 @@ _here = str(Path(__file__).resolve().parent)
 if _here not in sys.path:
     sys.path.insert(0, _here)
 from adr10_records_table import *
-from adr10_records_derive import _pred, _row_engines, _phase
+from adr10_records_derive import _pred, _row_engines
 def _structural(rec, b, ctx):
     errs = []
     ident = rec['id']
@@ -325,7 +325,7 @@ def _constraints(rec, b, ctx, mech):
                 bad('C31: aux segments exceed requests')
     if type(rec.get('memory')) is dict:
         grid = rec['memory']['grid_ms']
-        for p, w in rec['memory']['phases'].items():
+        for w in rec['memory']['phases'].values():
             if w['skewed'] + w['missed'] > w['ticks']:
                 bad('C32: skewed+missed > ticks')
             steps = (w['window']['end_ns'] - w['window']['start_ns']) / (grid * 1000000.0)
@@ -433,7 +433,14 @@ def _c6(rec, ctx, b):
 def _c7(rec, ctx, b):
     rec, ctx = _copy(rec, ctx)
     if 'memory' in rec:
-        rec['memory']['phases'].pop(next(iter(rec['memory']['phases'])))
+        mp = rec['memory']['phases']
+        src = next(iter(mp))
+        loadgen = PHASE_ATTR[src]['loadgen']
+        spare = next((name for name in ENUMS['PHASES']
+                      if name not in mp
+                      and PHASE_ATTR[name]['loadgen'] == loadgen), None)
+        if spare is not None:
+            mp[spare] = _copy(mp[src], ctx)[0]
     return rec, ctx
 
 
@@ -478,7 +485,7 @@ def _c13(rec, ctx, b):
 def _c14(rec, ctx, b):
     rec, ctx = _copy(rec, ctx)
     br = rec['void']['bracket']
-    br['end_ns'] = rec['void']['rep_window']['end_ns'] - 1
+    br['start_ns'] = rec['t']['control_ready'] - 1
     br['bracket_s'] = (br['end_ns'] - br['start_ns']) / 1e9
     return rec, ctx
 
@@ -505,7 +512,9 @@ def _c17(rec, ctx, b):
 def _c18(rec, ctx, b):
     rec, ctx = _copy(rec, ctx)
     ph = rec['phases'][0]
-    ph['loadgen']['measure_start_ns'] = ph['segments']['nosave']['start_ns'] + 1
+    ph['loadgen']['measure_start_ns'] = (
+        ph['loadgen']['start_file_ns']
+        + int(b['sv']['warmup_s'] * 1000000000.0) - 1)
     return rec, ctx
 
 

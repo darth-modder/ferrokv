@@ -3,16 +3,13 @@
 
 The declarative FIELDS/CONSTRAINTS/PHASES_FOR/PHASE_ATTR/CTX_TABLE/GATE_REQ
 table lives in ``adr10_records_table`` and is re-exported here.  Every public
-entry has exactly one ``except Exception`` guard yielding
-``internal_validator_fault:<type>``.
+entry has exactly one ``except Exception`` guard: the classifier/validator
+entries yield ``internal_validator_fault:<type>``; ``rederive`` returns the
+record unchanged on an internal fault.
 """
-import fnmatch
-import hashlib
 import importlib.util
 import json
 import math
-import ntpath
-import posixpath
 import re
 import sys
 from pathlib import Path
@@ -25,7 +22,6 @@ from adr10_records_derive import (DERIVE, PRED, _DeriveFail, _EvalError,
 from adr10_records_constraints import _structural, _constraints, VIOLATE
 
 _MISSING = object()
-_FAIL = object()
 
 
 def _load_mechanics():
