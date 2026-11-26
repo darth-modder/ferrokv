@@ -11476,10 +11476,16 @@ mod tests {
                 }
                 let median_n = bn_median(ns);
                 let median_ms = bn_median(mss);
-                cells.push((l as f64, k as f64, median_n, median_ms));
+                // The design's N is the nominal sum of the K chain lengths, N = L*K
+                // (ruling 2); the measured N stays in the raw points. The nominal N
+                // makes a fixed-fill design exactly rank-deficient and the three-L
+                // design identifiable.
+                let nominal_n = (l * k) as f64;
+                cells.push((l as f64, k as f64, nominal_n, median_ms));
                 by_l.entry(l)
                     .or_default()
-                    .push((k as f64, median_n, median_ms));
+                    .push((k as f64, nominal_n, median_ms));
+                let _ = median_n;
             }
             assert!(
                 !used_ks.is_empty(),
@@ -11991,15 +11997,20 @@ mod tests {
                 (!sz.cold_faults.is_empty()).then(|| bn_median(sz.cold_faults.clone()));
             let warm_fault_med =
                 (!sz.warm_faults.is_empty()).then(|| bn_median(sz.warm_faults.clone()));
-            if let (Some(cm), Some(wm)) = (cold_fault_med, warm_fault_med) {
+            // Every cold rep must fault its pages; no warm rep may fault them.
+            let cold_min = sz.cold_faults.iter().cloned().fold(f64::INFINITY, f64::min);
+            let warm_max = sz.warm_faults.iter().cloned().fold(0.0f64, f64::max);
+            if !sz.cold_faults.is_empty() {
                 assert!(
-                    cm >= 0.95 * pages,
-                    "g2b huge {mib} MiB: the cold capture must fault its fresh pages (median minor faults {cm} < {})",
+                    cold_min >= 0.95 * pages,
+                    "g2b huge {mib} MiB: every cold capture must fault its fresh pages (min minor faults {cold_min} < {})",
                     0.95 * pages
                 );
+            }
+            if !sz.warm_faults.is_empty() {
                 assert!(
-                    wm <= (0.05 * pages).max(2.0),
-                    "g2b huge {mib} MiB: the warm capture must reuse the freed pages (median minor faults {wm} > {})",
+                    warm_max <= (0.05 * pages).max(2.0),
+                    "g2b huge {mib} MiB: the warm capture must reuse the freed pages (max minor faults {warm_max} > {})",
                     (0.05 * pages).max(2.0)
                 );
             }
@@ -12007,9 +12018,11 @@ mod tests {
                 t_b_huge = Some(cold_max / mib as f64);
             }
             size_json.push(format!(
-                "{{\"mib\":{mib},\"cold_max_ms\":{cold_max:.6},\"warm_median_ms\":{warm_med:.6},\"cold_minor_faults_median\":{},\"warm_minor_faults_median\":{},\"expected_pages\":{pages:.0},\"cold_points\":[{}],\"warm_points\":[{}]}}",
+                "{{\"mib\":{mib},\"cold_max_ms\":{cold_max:.6},\"warm_median_ms\":{warm_med:.6},\"cold_minor_faults_median\":{},\"warm_minor_faults_median\":{},\"cold_minor_faults_min\":{},\"warm_minor_faults_max\":{},\"expected_pages\":{pages:.0},\"cold_points\":[{}],\"warm_points\":[{}]}}",
                 bn_opt(cold_fault_med),
                 bn_opt(warm_fault_med),
+                if sz.cold_faults.is_empty() { "null".to_string() } else { format!("{cold_min:.6}") },
+                if sz.warm_faults.is_empty() { "null".to_string() } else { format!("{warm_max:.6}") },
                 sz.cold_json.join(","),
                 sz.warm_json.join(",")
             ));
