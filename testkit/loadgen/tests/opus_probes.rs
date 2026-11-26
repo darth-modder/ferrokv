@@ -111,6 +111,7 @@ fn config(addr: String, mode: Mode, duration_ms: u64, warmup_ms: u64) -> RunConf
         segments_file: None,
         exit_file: None,
         records_file: None,
+        out_file: None,
         late_threshold: Duration::from_millis(1),
         over_threshold: None,
         hscan_count: None,

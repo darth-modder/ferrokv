@@ -2,10 +2,10 @@
 //! the kernel boot id (rig-design §2.0, §2.1 item 1).
 //!
 //! Rust's `Instant` is CLOCK_MONOTONIC on Linux but exposes no raw value, so
-//! `take()` calls `clock_gettime(CLOCK_MONOTONIC)` back to back with
-//! `Instant::now()` and stores both. Every record offset is relative to the
-//! `Instant`; the driver re-derives the absolute instant as
-//! `anchor_mono_ns + offset`. Epoch time is never used for measurement.
+//! `take()` calls `Instant::now()` and `clock_gettime(CLOCK_MONOTONIC)` back to
+//! back and stores both. The inter-call gap is recorded as `delta_ns`, because
+//! every absolute instant derived as `anchor_mono_ns + offset` is late by that
+//! gap (review L2). A missing or failed clock is an error, never `0` (L1).
 //!
 //! On Windows the same role is played by `QueryPerformanceCounter`, per the
 //! design's Windows note; `boot_id` is then unavailable and `None`.
@@ -18,20 +18,28 @@ use std::time::Instant;
 pub struct Anchor {
     pub instant: Instant,
     pub mono_ns: u64,
+    /// The inter-call gap between `Instant::now()` and the clock read.
+    pub delta_ns: u64,
     pub boot_id: Option<String>,
 }
 
 impl Anchor {
     /// Take `(Instant::now(), CLOCK_MONOTONIC ns)` back to back.
-    pub fn take() -> Self {
+    ///
+    /// An unsupported or failing clock is an error; absolute instants are never
+    /// silently pinned to 0.
+    pub fn take() -> Result<Self, String> {
         let instant = Instant::now();
-        let mono_ns = now_mono_ns().unwrap_or(0);
+        let mono_ns = now_mono_ns()
+            .ok_or_else(|| "CLOCK_MONOTONIC is unavailable on this host".to_string())?;
+        let delta_ns = instant.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let boot_id = read_boot_id();
-        Self {
+        Ok(Self {
             instant,
             mono_ns,
+            delta_ns,
             boot_id,
-        }
+        })
     }
 
     /// The current offset from the anchor, in nanoseconds.
@@ -135,12 +143,14 @@ mod tests {
 
     #[test]
     fn anchor_offsets_are_monotonic_and_bounded() {
-        let anchor = Anchor::take();
+        let anchor = Anchor::take().expect("clock");
         let first = anchor.offset_ns();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let second = anchor.offset_ns();
         assert!(second >= first);
         assert!(anchor.instant.elapsed().as_nanos() >= second as u128);
+        // The inter-call gap is recorded, never assumed away (L2).
+        assert!(anchor.delta_ns < 10_000_000, "delta {}", anchor.delta_ns);
         #[cfg(target_os = "linux")]
         {
             assert!(anchor.mono_ns > 0, "CLOCK_MONOTONIC must be available");
@@ -150,7 +160,7 @@ mod tests {
 
     #[test]
     fn absolute_offset_is_anchor_plus_offset() {
-        let anchor = Anchor::take();
+        let anchor = Anchor::take().expect("clock");
         let offset = 123_456_789u64;
         assert_eq!(anchor.absolute_ns(offset), anchor.mono_ns + offset);
     }

@@ -16,23 +16,28 @@
 //! thread per window. Zero-count windows are emitted so the rig sees a
 //! contiguous window series.
 //!
-//! Every measured request also becomes a 16-byte record (see `records`). After
-//! the stop file, the driver-written segments file is read, expected-missing
-//! replies are resolved, and the same `records::classify` call produces the
-//! online segment statistics that `loadgen aggregate` reproduces offline.
+//! Every measured request also becomes a 16-byte record (see `records`).
+//! Records are streamed to per-thread shards through a bounded buffer, so the
+//! run's memory does not grow with its length. After the stop file, the
+//! driver-written segments file is read, expected-missing replies are resolved,
+//! the shards are merged by offset, and the same `records::Classifier` call
+//! produces the online segment statistics that `loadgen aggregate` reproduces
+//! offline.
 
 use crate::anchor::Anchor;
+use crate::fileio;
 use crate::hist::Histogram;
 use crate::hscan;
 use crate::json::{self, Json};
 use crate::records::{
     self, CODE_ERROR_REPLY, CODE_HSET_ADDED, CODE_NIL, CODE_OK, CODE_UNEXPECTED, CODE_WRONG,
-    FLAG_NEW_KEY, FLAG_REPLY_ERROR, FLAG_WRITE, FirstWriteReport, RequestRecord, SegmentStats,
-    SegmentsFile,
+    Classifier, ExpectedMissing, FLAG_NEW_KEY, FLAG_REPLY_ERROR, FLAG_WRITE, FirstWriteReport,
+    RawEntry, RecordWriter, RequestRecord, SegmentStats, SegmentsFile, ShardReader, ShardWriter,
+    latency_us_from_ns,
 };
 use crate::resp::{Conn, Reply};
-use crate::spec::{Cmd, Spec, hash_field, hash_write_value, set_member};
-use std::collections::BTreeMap;
+use crate::spec::{Cmd, Kind, Spec, hash_field, hash_write_value, set_member};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -127,6 +132,9 @@ pub struct RunConfig {
     pub exit_file: Option<PathBuf>,
     /// Per-request 16-byte record log (rig-design §2.1 item 5).
     pub records_file: Option<PathBuf>,
+    /// The summary output path; `<out>.measure_start.json` is written at the
+    /// end of warm-up (review H2).
+    pub out_file: Option<PathBuf>,
     /// Report a request as late when its send lag (`send - max(due, previous
     /// completion)`) exceeds this value (v6 G3 `late_threshold_us`).
     pub late_threshold: Duration,
@@ -197,6 +205,8 @@ pub struct Summary {
     pub start_unix_ms: u128,
     /// CLOCK_MONOTONIC nanoseconds at `start` (rig-design §2.0).
     pub anchor_mono_ns: u64,
+    /// The inter-call gap recorded by the anchor (review L2).
+    pub anchor_delta_ns: u64,
     /// CLOCK_MONOTONIC nanoseconds when the start file appeared (== anchor).
     pub start_file_ns: u64,
     /// CLOCK_MONOTONIC nanoseconds at the end of the warm-up.
@@ -249,6 +259,7 @@ impl Summary {
         out.push_str(&format!("\"window_ms\":{:.3},", self.window_ms));
         out.push_str(&format!("\"start_unix_ms\":{},", self.start_unix_ms));
         out.push_str(&format!("\"anchor_mono_ns\":{},", self.anchor_mono_ns));
+        out.push_str(&format!("\"anchor_delta_ns\":{},", self.anchor_delta_ns));
         out.push_str(&format!("\"start_file_ns\":{},", self.start_file_ns));
         out.push_str(&format!("\"measure_start_ns\":{},", self.measure_start_ns));
         out.push_str(&format!("\"stop_ns\":{},", self.stop_ns));
@@ -389,15 +400,7 @@ struct Ctx {
     hscan_key: Vec<u8>,
     new_keys: Option<NewKeys>,
     new_key_counter: AtomicU64,
-}
-
-struct RawRecord {
-    offset_ns: u64,
-    latency_ns: u64,
-    key_index: u32,
-    flags: u8,
-    code: u8,
-    detail: Option<String>,
+    shard_paths: Option<Vec<PathBuf>>,
 }
 
 struct ThreadOut {
@@ -407,9 +410,12 @@ struct ThreadOut {
     last_ns: u128,
     send_lag: Histogram,
     due_lag: Histogram,
-    records: Vec<RawRecord>,
     samples: Vec<String>,
     detail_count: u8,
+    /// The raw record shard, present when records or segments are requested.
+    shard: Option<ShardWriter>,
+    /// Reply errors when no shard is written (no segments/records file).
+    direct_reply_errors: u64,
 }
 
 impl ThreadOut {
@@ -421,10 +427,17 @@ impl ThreadOut {
             last_ns: 0,
             send_lag: Histogram::new(),
             due_lag: Histogram::new(),
-            records: Vec::new(),
             samples: Vec::new(),
             detail_count: 0,
+            shard: None,
+            direct_reply_errors: 0,
         }
+    }
+
+    fn with_shard(shard: ShardWriter) -> Self {
+        let mut out = Self::new();
+        out.shard = Some(shard);
+        out
     }
 
     fn failed(message: String) -> Self {
@@ -438,6 +451,15 @@ impl ThreadOut {
         self.transport_errors += 1;
         if self.samples.len() < 8 {
             self.samples.push(message);
+        }
+    }
+
+    fn note_error(&mut self, message: String) {
+        if self.detail_count < 8 {
+            self.detail_count += 1;
+            if self.samples.len() < 8 {
+                self.samples.push(message);
+            }
         }
     }
 }
@@ -481,7 +503,25 @@ struct Built {
     commands: Vec<(Cmd, Vec<Vec<u8>>)>,
 }
 
-fn build_request(spec: &Spec, rng: &mut Rng, new_keys: Option<&NewKeyGen<'_>>) -> Built {
+/// Members are partitioned by connection: client `c` only uses indices where
+/// `i % clients == c`, so a client's `SREM`/`SADD` pair can never interleave
+/// with another client's (review M3). `run()` requires `clients <= N` for sets.
+fn set_partition_index(spec: &Spec, rng: &mut Rng, client: usize, clients: usize) -> u64 {
+    let n = spec.entries_per_key;
+    let c = client as u64;
+    let m = clients as u64;
+    debug_assert!(c < n, "sets require clients <= entries_per_key");
+    let count = (n - 1 - c) / m + 1;
+    c + rng.below(count) * m
+}
+
+fn build_request(
+    spec: &Spec,
+    rng: &mut Rng,
+    new_keys: Option<&NewKeyGen<'_>>,
+    client: usize,
+    clients: usize,
+) -> Built {
     if let Some(new_keys) = new_keys
         && rng.below(1_000_000) < new_keys.pct_basis
     {
@@ -502,7 +542,10 @@ fn build_request(spec: &Spec, rng: &mut Rng, new_keys: Option<&NewKeyGen<'_>>) -
     let key = spec.keys[key_index as usize].clone();
     // The load generator addresses indices < N only. For a staggered layout
     // keys 0..k_hi-1 also hold entry N, which no command here ever touches.
-    let index = rng.below(spec.entries_per_key);
+    let index = match cmd.kind() {
+        Kind::Set => set_partition_index(spec, rng, client, clients),
+        Kind::Hash => rng.below(spec.entries_per_key),
+    };
     let flags = if cmd.is_write() { FLAG_WRITE } else { 0 };
     let commands = match cmd {
         Cmd::Hget => vec![(Cmd::Hget, vec![b"HGET".to_vec(), key, hash_field(index)])],
@@ -584,7 +627,7 @@ fn build_request(spec: &Spec, rng: &mut Rng, new_keys: Option<&NewKeyGen<'_>>) -
 
 #[cfg(test)]
 fn build_command(spec: &Spec, rng: &mut Rng) -> Vec<Vec<u8>> {
-    build_request(spec, rng, None).commands.remove(0).1
+    build_request(spec, rng, None, 0, 1).commands.remove(0).1
 }
 
 /// Validate the reply against the pre-registered workload semantics and return
@@ -709,29 +752,34 @@ fn describe_code(code: u8) -> String {
     }
 }
 
-fn push_raw(
-    out: &mut ThreadOut,
-    offset_ns: u128,
-    latency_ns: u128,
-    key_index: u32,
-    flags: u8,
-    code: u8,
-    detail: Option<String>,
-) {
-    let detail = if code != CODE_OK && out.detail_count < 8 {
-        out.detail_count += 1;
-        detail
-    } else {
-        None
-    };
-    out.records.push(RawRecord {
-        offset_ns: offset_ns.min(u64::MAX as u128) as u64,
-        latency_ns: latency_ns.min(u64::MAX as u128) as u64,
-        key_index: key_index & records::KEY_INDEX_MASK,
-        flags,
-        code,
-        detail,
-    });
+/// Fold the replies of one logical request into one outcome. A set write
+/// (SREM+SADD) is one request: any non-OK half makes the request an error
+/// (review M9).
+fn combine_codes(replies: &[(u8, Option<String>)]) -> (u8, Option<String>) {
+    for (code, detail) in replies {
+        if *code != CODE_OK {
+            return (*code, detail.clone());
+        }
+    }
+    (CODE_OK, None)
+}
+
+fn push_record(out: &mut ThreadOut, entry: RawEntry, detail: Option<String>) {
+    if entry.code != CODE_OK {
+        out.note_error(detail.unwrap_or_else(|| describe_code(entry.code)));
+    }
+    match out.shard.as_mut() {
+        Some(writer) => {
+            if let Err(error) = writer.push(&entry) {
+                out.transport_error(format!("record shard: {error}"));
+            }
+        }
+        None => {
+            if entry.code != CODE_OK {
+                out.direct_reply_errors += 1;
+            }
+        }
+    }
 }
 
 fn flush_window(
@@ -783,6 +831,171 @@ fn read_start_rate(path: &Path) -> Result<Option<f64>, String> {
     }
 }
 
+/// `<out>.measure_start.json` (review H2).
+fn measure_start_path(out: &Path) -> PathBuf {
+    let mut name = out.as_os_str().to_os_string();
+    name.push(".measure_start.json");
+    PathBuf::from(name)
+}
+
+struct MissingResolver {
+    after_ns: u64,
+    keys: BTreeSet<u32>,
+    recreated: BTreeSet<u32>,
+}
+
+impl MissingResolver {
+    fn new(expected: &ExpectedMissing) -> Self {
+        Self {
+            after_ns: expected.after_ns,
+            keys: expected.keys.iter().copied().collect(),
+            recreated: BTreeSet::new(),
+        }
+    }
+
+    /// Suppress a nil or recreate only for a listed key, only after the
+    /// threshold, and only until that key's first successful recreate
+    /// (review M2).
+    fn suppress(&mut self, entry: &RawEntry, absolute_ns: u64) -> bool {
+        if absolute_ns < self.after_ns {
+            return false;
+        }
+        let key = entry.key_index & records::KEY_INDEX_MASK;
+        if !self.keys.contains(&key) || self.recreated.contains(&key) {
+            return false;
+        }
+        match entry.code {
+            CODE_NIL => true,
+            CODE_HSET_ADDED => {
+                self.recreated.insert(key);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+struct Merged {
+    reply_errors: u64,
+    expected_missing: u64,
+    records_path: Option<String>,
+    records_sha256: Option<String>,
+    segments: Option<Vec<SegmentStats>>,
+    first_write: Option<FirstWriteReport>,
+    samples: Vec<String>,
+}
+
+struct ShardHead {
+    reader: ShardReader,
+    next: Option<RawEntry>,
+}
+
+/// Merge the per-thread shards in offset order, resolve expected-missing, write
+/// the final records file while hashing it, and classify online. All buffers
+/// are bounded (review M4).
+fn merge_shards(
+    shard_paths: &[PathBuf],
+    anchor: &Anchor,
+    segments_file: Option<&SegmentsFile>,
+    records_file: Option<&Path>,
+    closed_loop: bool,
+) -> Result<Merged, String> {
+    let mut heads = Vec::new();
+    for path in shard_paths {
+        if !path.exists() {
+            continue;
+        }
+        let mut reader = ShardReader::open(path)?;
+        let next = reader.next_entry()?;
+        heads.push(ShardHead { reader, next });
+    }
+
+    let mut record_writer = match records_file {
+        Some(path) => Some(RecordWriter::create(path)?),
+        None => None,
+    };
+    let mut classifier = segments_file.map(|s| Classifier::new(s, anchor.mono_ns, closed_loop));
+    let mut resolver = segments_file
+        .and_then(|s| s.expected_missing.as_ref())
+        .map(MissingResolver::new);
+    let mut reply_errors = 0u64;
+    let mut expected_missing = 0u64;
+    let mut samples = Vec::new();
+
+    loop {
+        let mut chosen: Option<usize> = None;
+        for (index, head) in heads.iter().enumerate() {
+            let Some(entry) = &head.next else { continue };
+            chosen = match chosen {
+                None => Some(index),
+                Some(current) => {
+                    let current_offset = heads[current]
+                        .next
+                        .as_ref()
+                        .map(|e| e.offset_ns)
+                        .unwrap_or(u64::MAX);
+                    if entry.offset_ns < current_offset {
+                        Some(index)
+                    } else {
+                        Some(current)
+                    }
+                }
+            };
+        }
+        let Some(index) = chosen else { break };
+        let entry = heads[index].next.take().expect("chosen head has an entry");
+        heads[index].next = heads[index].reader.next_entry()?;
+
+        let absolute_ns = anchor.absolute_ns(entry.offset_ns);
+        let suppress = resolver
+            .as_mut()
+            .is_some_and(|resolver| resolver.suppress(&entry, absolute_ns));
+        let mut flags = entry.flags;
+        if suppress {
+            flags |= records::FLAG_EXPECTED_MISSING;
+            expected_missing += 1;
+        } else if entry.code != CODE_OK {
+            flags |= FLAG_REPLY_ERROR;
+            reply_errors += 1;
+            if samples.len() < 8 {
+                samples.push(describe_code(entry.code));
+            }
+        }
+        let record = RequestRecord {
+            offset_ns: entry.offset_ns,
+            latency_us: latency_us_from_ns(entry.latency_ns),
+            key_index: entry.key_index & records::KEY_INDEX_MASK,
+            flags,
+        };
+        if let Some(writer) = record_writer.as_mut() {
+            writer.push(&record)?;
+        }
+        if let Some(classifier) = classifier.as_mut() {
+            classifier.push(&record, entry.latency_ns);
+        }
+    }
+
+    let records_sha256 = match record_writer {
+        Some(writer) => Some(writer.finish()?),
+        None => None,
+    };
+    let aggregate = classifier.map(Classifier::finish);
+    let (segments, first_write) = match aggregate {
+        Some(aggregate) => (Some(aggregate.segments), aggregate.first_write),
+        None => (None, None),
+    };
+
+    Ok(Merged {
+        reply_errors,
+        expected_missing,
+        records_path: records_file.map(|path| path.display().to_string()),
+        records_sha256,
+        segments,
+        first_write,
+        samples,
+    })
+}
+
 pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
     if config.clients == 0 {
         return Err("clients must be >= 1".to_string());
@@ -796,14 +1009,22 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
     if config.pipeline == 0 {
         return Err("pipeline must be >= 1".to_string());
     }
-    if config.mode == Mode::Open && !(config.rate.is_finite() && config.rate > 0.0) {
-        return Err("open loop needs a positive --rate".to_string());
-    }
-    if config.mode == Mode::Hscan && !config.hscan_count.is_some_and(|count| count > 0) {
-        return Err("HSCAN mode needs --hscan-count > 0".to_string());
+    if config.mode == Mode::Hscan {
+        if config.clients != 1 {
+            return Err("HSCAN mode requires --clients 1 (one connection)".to_string());
+        }
+        if !config.hscan_count.is_some_and(|count| count > 0) {
+            return Err("HSCAN mode needs --hscan-count > 0".to_string());
+        }
     }
     if spec.keys.is_empty() {
         return Err("spec has no keys".to_string());
+    }
+    if spec.kind == Kind::Set && (config.clients as u64) > spec.entries_per_key {
+        return Err(format!(
+            "sets need at least one member per client: clients {} > entries_per_key {}",
+            config.clients, spec.entries_per_key
+        ));
     }
     spec.verify_test_vectors()?;
 
@@ -813,14 +1034,19 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
             if !(pct.is_finite() && (0.0..=100.0).contains(&pct)) {
                 return Err("--new-keys-pct must be in [0, 100]".to_string());
             }
-            let prefix = config.new_key_prefix.clone().ok_or_else(|| {
-                "--new-key-prefix is required when --new-keys-pct > 0".to_string()
-            })?;
-            Some(NewKeys {
-                pct_basis: (pct / 100.0 * 1_000_000.0).round() as u64,
-                prefix,
-                rep: config.rep,
-            })
+            if pct == 0.0 {
+                // An explicit 0% control needs no prefix (review L5).
+                None
+            } else {
+                let prefix = config.new_key_prefix.clone().ok_or_else(|| {
+                    "--new-key-prefix is required when --new-keys-pct > 0".to_string()
+                })?;
+                Some(NewKeys {
+                    pct_basis: (pct / 100.0 * 1_000_000.0).round() as u64,
+                    prefix,
+                    rep: config.rep,
+                })
+            }
         }
     };
 
@@ -834,8 +1060,15 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
     {
         rate = override_rate;
     }
+    // Validate the open-loop rate only after the start file had its chance to
+    // supply it (review H1).
+    if config.mode == Mode::Open && !(rate.is_finite() && rate > 0.0) {
+        return Err(
+            "open loop needs a positive --rate or a positive rate in the start file".to_string(),
+        );
+    }
 
-    let anchor = Anchor::take();
+    let anchor = Anchor::take()?;
     let start = anchor.instant;
     let start_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -847,6 +1080,64 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
         .hscan_key
         .clone()
         .unwrap_or_else(|| spec.keys[0].clone());
+
+    let need_records = config.records_file.is_some() || config.segments_file.is_some();
+    let shard_paths = if need_records {
+        let base = config
+            .records_file
+            .as_ref()
+            .or(config.segments_file.as_ref())
+            .and_then(|path| path.parent())
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some(
+            (0..config.clients)
+                .map(|index| {
+                    base.join(format!(
+                        ".loadgen-shard-{}-{stamp}-{index}.bin",
+                        std::process::id()
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
+
+    let measure_handle = match &config.out_file {
+        Some(out) => {
+            let path = measure_start_path(out);
+            let warmup_ns = measure_start_ns;
+            let anchor_mono = anchor.mono_ns;
+            let anchor_delta = anchor.delta_ns;
+            let boot_id = anchor.boot_id.clone();
+            let start_for_thread = start;
+            Some(thread::spawn(move || -> Result<(), String> {
+                while start_for_thread.elapsed().as_nanos() < warmup_ns {
+                    let remaining = warmup_ns - start_for_thread.elapsed().as_nanos();
+                    let sleep_ns = remaining.min(1_000_000) as u64;
+                    thread::sleep(Duration::from_nanos(sleep_ns.max(1)));
+                }
+                let measure_start_ns =
+                    anchor_mono.saturating_add(warmup_ns.min(u64::MAX as u128) as u64);
+                let boot = match &boot_id {
+                    Some(boot) => json::escape(boot),
+                    None => "null".to_string(),
+                };
+                let body = format!(
+                    "{{\"measure_start_ns\":{measure_start_ns},\"anchor_mono_ns\":{anchor_mono},\"anchor_delta_ns\":{anchor_delta},\"start_file_ns\":{anchor_mono},\"boot_id\":{boot}}}"
+                );
+                fileio::write_atomic(&path, body.as_bytes())
+            }))
+        }
+        None => None,
+    };
+
     let ctx = Arc::new(Ctx {
         addr: config.addr.clone(),
         spec: spec.clone(),
@@ -863,6 +1154,7 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
         hscan_key,
         new_keys,
         new_key_counter: AtomicU64::new(0),
+        shard_paths: shard_paths.clone(),
     });
     let shared = Arc::new(Mutex::new(BTreeMap::new()));
 
@@ -888,13 +1180,22 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
     }
     let stop_offset_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
+    // Flush every shard before the merge.
+    for out in &mut outs {
+        if let Some(writer) = out.shard.take()
+            && let Err(error) = writer.finish()
+        {
+            out.transport_error(format!("flush record shard: {error}"));
+        }
+    }
+
     let requests: u64 = outs.iter().map(|o| o.requests).sum();
     let transport_errors: u64 = outs.iter().map(|o| o.transport_errors).sum();
     let late_requests: u64 = outs.iter().map(|o| o.late_requests).sum();
+    let direct_reply_errors: u64 = outs.iter().map(|o| o.direct_reply_errors).sum();
     let mut send_lag = Histogram::new();
     let mut due_lag = Histogram::new();
     let mut error_samples = Vec::new();
-    let mut raw_records = Vec::new();
     for out in &mut outs {
         send_lag.merge(&out.send_lag);
         due_lag.merge(&out.due_lag);
@@ -903,7 +1204,6 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
                 error_samples.push(sample.clone());
             }
         }
-        raw_records.append(&mut out.records);
     }
     let last_ns = outs.iter().map(|o| o.last_ns).max().unwrap_or(0);
     let elapsed_ns = last_ns.saturating_sub(measure_start_ns);
@@ -912,6 +1212,51 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
     } else {
         config.duration.as_secs_f64()
     };
+
+    let segments_file = match &config.segments_file {
+        Some(path) => Some(SegmentsFile::read(path)?),
+        None => None,
+    };
+    let mut segments_file = segments_file;
+    if let (Some(segments), Some(threshold)) = (&mut segments_file, config.over_threshold)
+        && segments.over_threshold_ns.is_none()
+    {
+        segments.over_threshold_ns = Some(threshold.as_nanos().min(u64::MAX as u128) as u64);
+    }
+
+    let merged = if need_records {
+        let paths = shard_paths.as_deref().unwrap_or(&[]);
+        Some(merge_shards(
+            paths,
+            &anchor,
+            segments_file.as_ref(),
+            config.records_file.as_deref(),
+            config.mode.is_closed_loop(),
+        )?)
+    } else {
+        None
+    };
+    // Shards are intermediate; remove them now that the final files exist.
+    if let Some(paths) = &shard_paths {
+        for path in paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    if let Some(merged) = &merged {
+        for sample in &merged.samples {
+            if error_samples.len() < 8 {
+                error_samples.push(sample.clone());
+            }
+        }
+    }
+
+    if let Some(handle) = measure_handle {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(format!("measure-start file: {error}")),
+            Err(_) => return Err("measure-start writer panicked".to_string()),
+        }
+    }
 
     let map = Arc::try_unwrap(shared)
         .map_err(|_| "histogram map still shared".to_string())?
@@ -934,81 +1279,24 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
         windows.push((w as f64 * config.window.as_secs_f64() * 1000.0, stats));
     }
 
-    let mut segments_file = match &config.segments_file {
-        Some(path) => Some(SegmentsFile::read(path)?),
-        None => None,
-    };
-    if let (Some(segments), Some(threshold)) = (&mut segments_file, config.over_threshold)
-        && segments.over_threshold_ns.is_none()
-    {
-        segments.over_threshold_ns = Some(threshold.as_nanos().min(u64::MAX as u128) as u64);
-    }
-    let expected_missing_abs = segments_file
-        .as_ref()
-        .and_then(|segments| segments.expected_missing_after_ns);
-
-    // Resolve the deferred reply codes into flags now that the segments file
-    // (and therefore expected_missing_after_ns) is known.
-    let mut records_out: Vec<RequestRecord> = Vec::with_capacity(raw_records.len());
-    let mut reply_errors = 0u64;
-    let mut expected_missing = 0u64;
-    let mut reply_samples = Vec::new();
-    for raw in raw_records {
-        let absolute_ns = anchor.absolute_ns(raw.offset_ns);
-        let expect_missing = expected_missing_abs.is_some_and(|after| absolute_ns >= after);
-        let suppress = expect_missing && matches!(raw.code, CODE_NIL | CODE_HSET_ADDED);
-        let is_error = match raw.code {
-            CODE_OK => false,
-            CODE_NIL | CODE_HSET_ADDED => !suppress,
-            _ => true,
+    let (reply_errors, expected_missing, records_path, records_sha256, segments, first_write) =
+        match merged {
+            Some(merged) => (
+                merged.reply_errors,
+                merged.expected_missing,
+                merged.records_path,
+                merged.records_sha256,
+                merged.segments,
+                merged.first_write,
+            ),
+            None => (direct_reply_errors, 0, None, None, None, None),
         };
-        let mut flags = raw.flags;
-        if suppress {
-            flags |= records::FLAG_EXPECTED_MISSING;
-            expected_missing += 1;
-        }
-        if is_error {
-            flags |= FLAG_REPLY_ERROR;
-            reply_errors += 1;
-            if reply_samples.len() < 8 {
-                reply_samples.push(raw.detail.unwrap_or_else(|| describe_code(raw.code)));
-            }
-        }
-        records_out.push(RequestRecord {
-            offset_ns: raw.offset_ns,
-            latency_us: (raw.latency_ns / 1_000).min(u32::MAX as u64) as u32,
-            key_index: raw.key_index & records::KEY_INDEX_MASK,
-            flags,
-        });
-    }
-    for sample in reply_samples {
-        if error_samples.len() < 8 {
-            error_samples.push(sample);
-        }
-    }
 
-    let (records_path, records_sha256) = match &config.records_file {
-        Some(path) => {
-            let sha = records::write_records(path, &records_out)?;
-            (Some(path.display().to_string()), Some(sha))
-        }
-        None => (None, None),
-    };
-
-    let aggregate = segments_file.as_ref().map(|segments| {
-        records::classify(
-            &records_out,
-            segments,
-            anchor.mono_ns,
-            config.mode.is_closed_loop(),
-        )
-    });
-    let (segments, first_write) = match aggregate {
-        Some(aggregate) => (Some(aggregate.segments), aggregate.first_write),
-        None => (None, None),
-    };
-
-    let stop_reason = if config.stop_file.as_ref().is_some_and(|path| path.exists()) {
+    // A client that died of an error always makes the stop reason `Error`,
+    // whatever the stop file says (review L7).
+    let stop_reason = if transport_errors > 0 {
+        StopReason::Error
+    } else if config.stop_file.as_ref().is_some_and(|path| path.exists()) {
         StopReason::StopFile
     } else if start.elapsed().as_nanos() >= end_ns {
         StopReason::Duration
@@ -1046,6 +1334,7 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
         window_ms: config.window.as_secs_f64() * 1000.0,
         start_unix_ms,
         anchor_mono_ns: anchor.mono_ns,
+        anchor_delta_ns: anchor.delta_ns,
         start_file_ns: anchor.mono_ns,
         measure_start_ns: anchor
             .mono_ns
@@ -1070,13 +1359,28 @@ pub fn run(config: &RunConfig, spec: &Spec) -> Result<Summary, String> {
     })
 }
 
+fn thread_out(ctx: &Ctx, index: usize) -> Result<ThreadOut, Box<ThreadOut>> {
+    match &ctx.shard_paths {
+        Some(paths) => match ShardWriter::create(&paths[index]) {
+            Ok(writer) => Ok(ThreadOut::with_shard(writer)),
+            Err(error) => Err(Box::new(ThreadOut::failed(format!(
+                "record shard: {error}"
+            )))),
+        },
+        None => Ok(ThreadOut::new()),
+    }
+}
+
 fn closed_thread(
     ctx: &Ctx,
     shared: &Mutex<BTreeMap<u64, Histogram>>,
     index: usize,
     pipeline: usize,
 ) -> ThreadOut {
-    let mut out = ThreadOut::new();
+    let mut out = match thread_out(ctx, index) {
+        Ok(out) => out,
+        Err(out) => return *out,
+    };
     let mut conn = match Conn::connect(&ctx.addr) {
         Ok(c) => c,
         Err(e) => return ThreadOut::failed(format!("connect {}: {e}", ctx.addr)),
@@ -1094,14 +1398,14 @@ fn closed_thread(
     let mut current = Histogram::new();
     let mut window: Option<u64> = None;
 
-    loop {
+    'run: loop {
         if ctx.start.elapsed().as_nanos() >= ctx.end_ns || ctx.stop.requested(ctx.start) {
             break;
         }
         let mut batch = Vec::with_capacity(pipeline);
         let mut bytes = Vec::new();
         for _ in 0..pipeline {
-            let built = build_request(&ctx.spec, &mut rng, new_keys.as_ref());
+            let built = build_request(&ctx.spec, &mut rng, new_keys.as_ref(), index, ctx.clients);
             for (_, args) in &built.commands {
                 bytes.extend_from_slice(&crate::resp::encode_command(
                     args.iter().map(|a| a.as_slice()),
@@ -1124,41 +1428,40 @@ fn closed_thread(
                 window = Some(w);
             }
         }
-        let mut batch_failed = false;
         for built in &batch {
+            let mut replies = Vec::with_capacity(built.commands.len());
+            let mut last_done_ns = sent_ns;
             for (cmd, _) in &built.commands {
                 let reply = match conn.read() {
                     Ok(r) => r,
                     Err(e) => {
                         out.transport_error(format!("read: {e}"));
-                        batch_failed = true;
-                        break;
+                        break 'run;
                     }
                 };
                 let done_ns = ctx.start.elapsed().as_nanos();
-                let latency_ns = done_ns.saturating_sub(sent_ns);
                 let (code, detail) = classify_reply(&ctx.spec, *cmd, &reply);
-                if measured {
-                    current.record(latency_ns as u64);
-                    push_raw(
-                        &mut out,
-                        sent_ns,
-                        latency_ns,
-                        built.key_index,
-                        built.flags,
+                replies.push((code, detail));
+                last_done_ns = done_ns;
+            }
+            let (code, detail) = combine_codes(&replies);
+            let latency_ns = last_done_ns.saturating_sub(sent_ns);
+            if measured {
+                current.record(latency_ns as u64);
+                push_record(
+                    &mut out,
+                    RawEntry {
+                        offset_ns: sent_ns.min(u64::MAX as u128) as u64,
+                        latency_ns: latency_ns.min(u64::MAX as u128) as u64,
+                        key_index: built.key_index,
+                        flags: built.flags,
                         code,
-                        detail,
-                    );
-                    out.requests += 1;
-                    out.last_ns = out.last_ns.max(done_ns);
-                }
+                    },
+                    detail,
+                );
+                out.requests += 1;
+                out.last_ns = out.last_ns.max(last_done_ns);
             }
-            if batch_failed {
-                break;
-            }
-        }
-        if batch_failed {
-            break;
         }
     }
     flush_window(shared, window, &mut current);
@@ -1166,7 +1469,10 @@ fn closed_thread(
 }
 
 fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize) -> ThreadOut {
-    let mut out = ThreadOut::new();
+    let mut out = match thread_out(ctx, index) {
+        Ok(out) => out,
+        Err(out) => return *out,
+    };
     lower_timer_slack();
     let mut conn = match Conn::connect(&ctx.addr) {
         Ok(c) => c,
@@ -1192,7 +1498,7 @@ fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize
     // last 20 us before a due time, sleep for the rest.
     const SPIN_WINDOW_NS: u128 = 20_000;
 
-    loop {
+    'run: loop {
         let due_ns = (sequence as f64 * period_ns) as u128;
         if due_ns >= ctx.end_ns {
             break;
@@ -1215,7 +1521,7 @@ fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize
                 std::hint::spin_loop();
             }
         }
-        let built = build_request(&ctx.spec, &mut rng, new_keys.as_ref());
+        let built = build_request(&ctx.spec, &mut rng, new_keys.as_ref(), index, ctx.clients);
         let mut bytes = Vec::new();
         for (_, args) in &built.commands {
             bytes.extend_from_slice(&crate::resp::encode_command(
@@ -1242,53 +1548,59 @@ fn open_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize
             out.transport_error(format!("write: {e}"));
             break;
         }
-        let mut failed = false;
+        let mut replies = Vec::with_capacity(built.commands.len());
+        let mut last_done_ns = sent_ns;
         for (cmd, _) in &built.commands {
             let reply = match conn.read() {
                 Ok(r) => r,
                 Err(e) => {
                     out.transport_error(format!("read: {e}"));
-                    failed = true;
-                    break;
+                    break 'run;
                 }
             };
             let done_ns = ctx.start.elapsed().as_nanos();
-            let latency_ns = done_ns.saturating_sub(due_ns);
             let (code, detail) = classify_reply(&ctx.spec, *cmd, &reply);
-            if measured {
-                let w = ((due_ns - ctx.measure_start_ns) / ctx.window_ns) as u64;
-                if window != Some(w) {
-                    flush_window(shared, window, &mut current);
-                    window = Some(w);
-                }
-                // Latency from the *scheduled* due time: a stalled server
-                // cannot hide queueing behind a completion-relative timer.
-                current.record(latency_ns as u64);
-                push_raw(
-                    &mut out,
-                    due_ns,
-                    latency_ns,
-                    built.key_index,
-                    built.flags,
-                    code,
-                    detail,
-                );
-                out.requests += 1;
-                out.last_ns = out.last_ns.max(done_ns);
+            replies.push((code, detail));
+            last_done_ns = done_ns;
+        }
+        let (code, detail) = combine_codes(&replies);
+        // Latency is from the *scheduled* due time to the last (SADD) reply: a
+        // stalled server cannot hide queueing behind a completion-relative
+        // timer, and the set write is counted once (review M9).
+        let latency_ns = last_done_ns.saturating_sub(due_ns);
+        if measured {
+            let w = ((due_ns - ctx.measure_start_ns) / ctx.window_ns) as u64;
+            if window != Some(w) {
+                flush_window(shared, window, &mut current);
+                window = Some(w);
             }
-            previous_done_ns = done_ns;
+            current.record(latency_ns as u64);
+            push_record(
+                &mut out,
+                RawEntry {
+                    offset_ns: due_ns.min(u64::MAX as u128) as u64,
+                    latency_ns: latency_ns.min(u64::MAX as u128) as u64,
+                    key_index: built.key_index,
+                    flags: built.flags,
+                    code,
+                },
+                detail,
+            );
+            out.requests += 1;
+            out.last_ns = out.last_ns.max(last_done_ns);
         }
-        if failed {
-            break;
-        }
+        previous_done_ns = last_done_ns;
         sequence += stride;
     }
     flush_window(shared, window, &mut current);
     out
 }
 
-fn hscan_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, _index: usize) -> ThreadOut {
-    let mut out = ThreadOut::new();
+fn hscan_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, index: usize) -> ThreadOut {
+    let mut out = match thread_out(ctx, index) {
+        Ok(out) => out,
+        Err(out) => return *out,
+    };
     let mut conn = match Conn::connect(&ctx.addr) {
         Ok(c) => c,
         Err(e) => return ThreadOut::failed(format!("connect {}: {e}", ctx.addr)),
@@ -1331,7 +1643,17 @@ fn hscan_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, _index: usi
         };
         if measured {
             current.record(latency_ns as u64);
-            push_raw(&mut out, sent_ns, latency_ns, 0, 0, code, detail);
+            push_record(
+                &mut out,
+                RawEntry {
+                    offset_ns: sent_ns.min(u64::MAX as u128) as u64,
+                    latency_ns: latency_ns.min(u64::MAX as u128) as u64,
+                    key_index: 0,
+                    flags: 0,
+                    code,
+                },
+                detail,
+            );
             out.requests += 1;
             out.last_ns = out.last_ns.max(done_ns);
         }
@@ -1346,6 +1668,33 @@ fn hscan_thread(ctx: &Ctx, shared: &Mutex<BTreeMap<u64, Histogram>>, _index: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn base_config() -> RunConfig {
+        RunConfig {
+            addr: "127.0.0.1:1".into(),
+            mode: Mode::Closed,
+            clients: 1,
+            pipeline: 1,
+            rate: 0.0,
+            duration: Duration::from_millis(10),
+            warmup: Duration::ZERO,
+            seed: 1,
+            window: Duration::from_millis(100),
+            start_file: None,
+            stop_file: None,
+            segments_file: None,
+            exit_file: None,
+            records_file: None,
+            out_file: None,
+            late_threshold: Duration::from_millis(1),
+            over_threshold: None,
+            hscan_count: None,
+            hscan_key: None,
+            new_keys_pct: None,
+            new_key_prefix: None,
+            rep: 0,
+        }
+    }
 
     #[test]
     fn rng_is_deterministic_and_non_zero() {
@@ -1391,7 +1740,7 @@ mod tests {
         )
         .unwrap();
         let mut rng = Rng::new(7);
-        let built = build_request(&spec, &mut rng, None);
+        let built = build_request(&spec, &mut rng, None, 0, 1);
         assert_eq!(built.flags, FLAG_WRITE);
         assert_eq!(built.commands.len(), 2);
         assert_eq!(built.commands[0].0, Cmd::Srem);
@@ -1400,6 +1749,30 @@ mod tests {
         assert_eq!(built.commands[1].1[0], b"SADD");
         // Same member for both halves.
         assert_eq!(built.commands[0].1[2], built.commands[1].1[2]);
+    }
+
+    #[test]
+    fn set_members_are_partitioned_per_connection() {
+        let spec = Spec::parse(
+            r#"{"type":"set","keys":["k"],"entries_per_key":64,"hget_value_bytes":8,
+                "ops":[{"cmd":"SETREWRITE","weight":1}]}"#,
+        )
+        .unwrap();
+        let mut rng = Rng::new(11);
+        let members: Vec<Vec<u8>> = (0..64)
+            .map(|index| set_member(spec.seed, spec.shape, index))
+            .collect();
+        for client in 0..8 {
+            for _ in 0..200 {
+                let built = build_request(&spec, &mut rng, None, client, 8);
+                let member = &built.commands[0].1[2];
+                let index = members
+                    .iter()
+                    .position(|candidate| candidate == member)
+                    .expect("member is from the dataset");
+                assert_eq!(index % 8, client, "client {client} used {index}");
+            }
+        }
     }
 
     #[test]
@@ -1418,7 +1791,7 @@ mod tests {
         let mut rng = Rng::new(1);
         let mut seen = Vec::new();
         for _ in 0..50 {
-            let built = build_request(&spec, &mut rng, Some(&new_keys));
+            let built = build_request(&spec, &mut rng, Some(&new_keys), 0, 1);
             assert_eq!(built.flags, FLAG_WRITE | FLAG_NEW_KEY);
             let key = String::from_utf8(built.commands[0].1[1].clone()).unwrap();
             let index: u64 = key.rsplit(':').next().unwrap().parse().unwrap();
@@ -1436,37 +1809,35 @@ mod tests {
         let spec =
             Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"hget_value_bytes":8,"read_pct":90}"#)
                 .unwrap();
-        let base = RunConfig {
-            addr: "127.0.0.1:1".into(),
-            mode: Mode::Closed,
-            clients: 1,
-            pipeline: 1,
-            rate: 0.0,
-            duration: Duration::from_millis(10),
-            warmup: Duration::ZERO,
-            seed: 1,
-            window: Duration::from_millis(100),
-            start_file: None,
-            stop_file: None,
-            segments_file: None,
-            exit_file: None,
-            records_file: None,
-            late_threshold: Duration::from_millis(1),
-            over_threshold: None,
-            hscan_count: None,
-            hscan_key: None,
-            new_keys_pct: None,
-            new_key_prefix: None,
-            rep: 0,
-        };
+        let base = base_config();
         let mut bad = base.clone();
         bad.clients = 0;
         assert!(run(&bad, &spec).is_err());
         let mut bad = base.clone();
         bad.mode = Mode::Open;
         assert!(run(&bad, &spec).is_err());
-        let mut bad = base;
+        let mut bad = base.clone();
         bad.mode = Mode::Hscan;
         assert!(run(&bad, &spec).is_err());
+        // HSCAN requires exactly one connection (review L6).
+        let mut bad = base;
+        bad.mode = Mode::Hscan;
+        bad.clients = 2;
+        bad.hscan_count = Some(1);
+        assert!(run(&bad, &spec).is_err());
+    }
+
+    #[test]
+    fn zero_new_keys_needs_no_prefix() {
+        let spec =
+            Spec::parse(r#"{"type":"hash","keys":["k"],"entries_per_key":10,"hget_value_bytes":8,"read_pct":90}"#)
+                .unwrap();
+        let mut config = base_config();
+        config.new_keys_pct = Some(0.0);
+        config.new_key_prefix = None;
+        // The unreachable address makes the run short; the point is that the
+        // missing prefix is not an error at 0% (review L5).
+        let summary = run(&config, &spec).expect("0% new keys needs no prefix");
+        assert_eq!(summary.reply_errors, 0);
     }
 }

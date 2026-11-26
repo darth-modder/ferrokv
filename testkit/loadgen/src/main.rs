@@ -1,6 +1,9 @@
 //! `loadgen` command line front end.
 
-use loadgen::{Mode, RunConfig, Spec, calibrate_hscan, check_attach, read_records, run, wire};
+use loadgen::{
+    CalibrationOutcome, Mode, RunConfig, Spec, calibrate_hscan, check_attach, classify_file, run,
+    wire,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -14,6 +17,8 @@ usage: loadgen --spec FILE [options]
        loadgen --addr HOST:PORT --hscan-calibrate-us TARGET
                --hscan-max-count N --hscan-calibrate-requests K --hscan-key KEY
                [--out FILE]
+       loadgen --addr HOST:PORT --mode r8w-bgsave-op --r8w-key KEY
+               --r8w-rep N --r8w-field-mib MIB [--seed N] [--out FILE]
        loadgen --addr HOST:PORT --r8w prep|op --r8w-key KEY --r8w-rep N
                --r8w-field-mib MIB [--seed N] [--out FILE]
 
@@ -21,46 +26,50 @@ usage: loadgen --spec FILE [options]
   --manifest FILE      dataset manifest; runs its loadgen_spec and verifies
                        the manifest test vectors before the first request
   --addr HOST:PORT     server address (default 127.0.0.1:6379)
-  --mode closed|open|hscan  closed loop (default), fixed-rate open loop, or the
-                       G15 L_T HSCAN loop
-  --clients N          connections (required; the gate's C is in the spec)
-  --pipeline N         commands per batch, closed loop only (default 1)
-  --rate R             aggregate requests/second, open loop only
-  --duration SEC       measurement seconds (default 10)
-  --warmup SEC         warmup seconds (default 1)
-  --seed N             RNG seed (default 1)
-  --window-ms MS       histogram window (required; the gate's window is in
-                       the spec)
+  --mode closed|open|hscan|r8w-bgsave-op
+                       closed loop, fixed-rate open loop, the G15 L_T HSCAN
+                       loop, or one BGSAVE followed immediately by the R8w op
+  --clients N          connections (required; HSCAN requires 1)
+  --pipeline N         commands per batch, closed loop only (required)
+  --rate R             aggregate requests/second, open loop; alternatively the
+                       start file's {\"rate\": R} supplies it
+  --duration SEC       safety cap in seconds (required; the stop file is the
+                       normal stop)
+  --warmup SEC         warmup seconds (required)
+  --seed N             RNG seed (required for a run)
+  --window-ms MS       histogram window (required)
   --late-threshold-us US  send-lag above which a request is late (required)
   --require-no-errors  exit 3 when any request errored
   --start-file FILE    wait for FILE, then connect and warm up; an optional
-                       JSON {\"rate\": R} overrides the open-loop rate
+                       JSON {\"rate\": R} supplies the open-loop rate
   --stop-file FILE     stop issuing requests when FILE appears
   --segments-file FILE driver-written {segments, first_write_after_ns,
-                       expected_missing_after_ns} file, read at the stop
+                       expected_missing} file, read at the stop
   --exit-file FILE     hold the process until FILE appears (after output)
-  --records FILE       per-request 16-byte record log
+  --records FILE       per-request 16-byte record log (streamed)
+  --out FILE           write the JSON output here instead of stdout; also
+                       writes FILE.measure_start.json when warm-up ends
   --over-threshold-us US  over-threshold count (if the segments file omits it)
   --hscan-count C      HSCAN COUNT for --mode hscan
   --hscan-key KEY      HSCAN key (default: the spec's first key)
   --hscan-calibrate-us TARGET  calibrate the HSCAN COUNT to TARGET mean us
   --hscan-max-count N  calibration search upper bound (required with target)
   --hscan-calibrate-requests K  requests per calibration trial (required)
-  --new-keys-pct PCT   L8: percent of ops on never-used keys
+  --new-keys-pct PCT   L8: percent of ops on never-used keys (0 needs no prefix)
   --new-key-prefix P   L8: new key prefix, e.g. adr10:l8:
   --rep N              L8 / R8w rep number
   --r8w prep|op        run the R8w 2x8 MiB HSET payload stage
   --r8w-key KEY        R8w key
   --r8w-rep N          R8w rep number
   --r8w-field-mib MIB  R8w field size in MiB (the gate uses 8)
-  --out FILE           write the JSON output here instead of stdout
   --check-attach       run one dry BGSAVE and report
                        snapshot_last_clones_attached vs the key count K
   --attach-timeout SEC attach poll timeout (default 60)
 
  Exit codes: 0 = ran, 2 = bad usage, 1 = no requests or request errors
  (or, with --check-attach, a confirmed attach count mismatch), 3 = request
- errors with --require-no-errors.
+ errors with --require-no-errors. An unreachable calibration target is an error
+ with a machine-readable \"unreachable\" JSON result.
 ";
 
 fn parse_f64(text: &str, name: &str) -> Result<f64, String> {
@@ -99,9 +108,7 @@ fn load_spec(spec_path: Option<&PathBuf>, manifest_path: Option<&PathBuf>) -> Re
 
 fn write_json(out_path: Option<&PathBuf>, json: &str) -> Result<(), String> {
     match out_path {
-        Some(path) => {
-            std::fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))
-        }
+        Some(path) => loadgen::write_atomic(path, json.as_bytes()),
         None => {
             println!("{json}");
             Ok(())
@@ -156,12 +163,11 @@ fn run_aggregate(args: &[String]) -> Result<u8, String> {
     let segments = segments.ok_or_else(|| "aggregate: --segments is required".to_string())?;
     let anchor = anchor.ok_or_else(|| "aggregate: --anchor-mono-ns is required".to_string())?;
     let mode = mode.ok_or_else(|| "aggregate: --mode is required".to_string())?;
-    let records = read_records(&records)?;
     let mut segments = loadgen::SegmentsFile::read(&segments)?;
     if let (Some(threshold), None) = (over_threshold, segments.over_threshold_ns) {
         segments.over_threshold_ns = Some(threshold.as_nanos().min(u64::MAX as u128) as u64);
     }
-    let aggregate = loadgen::classify(&records, &segments, anchor, mode.is_closed_loop());
+    let aggregate = classify_file(&records, &segments, anchor, mode.is_closed_loop())?;
     write_json(out_path.as_ref(), &aggregate.to_json())?;
     Ok(0)
 }
@@ -183,6 +189,7 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
         segments_file: None,
         exit_file: None,
         records_file: None,
+        out_file: None,
         late_threshold: Duration::ZERO,
         over_threshold: None,
         hscan_count: None,
@@ -192,8 +199,13 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
         rep: 0,
     };
     let mut clients: Option<usize> = None;
+    let mut pipeline: Option<usize> = None;
+    let mut warmup: Option<Duration> = None;
+    let mut duration: Option<Duration> = None;
+    let mut seed: Option<u64> = None;
     let mut window: Option<Duration> = None;
     let mut late_threshold: Option<Duration> = None;
+    let mut r8w_bgsave_op = false;
     let mut require_no_errors = false;
     let mut spec_path: Option<PathBuf> = None;
     let mut manifest_path: Option<PathBuf> = None;
@@ -232,23 +244,39 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
                     "closed" => Mode::Closed,
                     "open" => Mode::Open,
                     "hscan" => Mode::Hscan,
+                    "r8w-bgsave-op" => {
+                        r8w_bgsave_op = true;
+                        Mode::Closed
+                    }
                     other => {
                         return Err(format!(
-                            "--mode must be closed, open or hscan, got {other:?}"
+                            "--mode must be closed, open, hscan or r8w-bgsave-op, got {other:?}"
                         ));
                     }
                 }
             }
             "--clients" => clients = Some(parse_u64(&value(&mut i)?, "--clients")? as usize),
-            "--pipeline" => config.pipeline = parse_u64(&value(&mut i)?, "--pipeline")? as usize,
+            "--pipeline" => {
+                let n = parse_u64(&value(&mut i)?, "--pipeline")? as usize;
+                pipeline = Some(n);
+                config.pipeline = n;
+            }
             "--rate" => config.rate = parse_f64(&value(&mut i)?, "--rate")?,
             "--duration" => {
-                config.duration = Duration::from_secs_f64(parse_f64(&value(&mut i)?, "--duration")?)
+                let value = Duration::from_secs_f64(parse_f64(&value(&mut i)?, "--duration")?);
+                duration = Some(value);
+                config.duration = value;
             }
             "--warmup" => {
-                config.warmup = Duration::from_secs_f64(parse_f64(&value(&mut i)?, "--warmup")?)
+                let value = Duration::from_secs_f64(parse_f64(&value(&mut i)?, "--warmup")?);
+                warmup = Some(value);
+                config.warmup = value;
             }
-            "--seed" => config.seed = parse_u64(&value(&mut i)?, "--seed")?,
+            "--seed" => {
+                let value = parse_u64(&value(&mut i)?, "--seed")?;
+                seed = Some(value);
+                config.seed = value;
+            }
             "--window-ms" => {
                 let ms = parse_f64(&value(&mut i)?, "--window-ms")?;
                 if !ms.is_finite() || ms <= 0.0 {
@@ -323,6 +351,21 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
         i += 1;
     }
 
+    // The R8w over-the-wire op: one connection issues BGSAVE, reads the reply,
+    // then immediately issues the op and times it (review H3).
+    if r8w_bgsave_op {
+        let key =
+            r8w_key.ok_or_else(|| "--r8w-key is required with --mode r8w-bgsave-op".to_string())?;
+        let rep =
+            r8w_rep.ok_or_else(|| "--r8w-rep is required with --mode r8w-bgsave-op".to_string())?;
+        let field_mib = r8w_field_mib
+            .ok_or_else(|| "--r8w-field-mib is required with --mode r8w-bgsave-op".to_string())?;
+        let report =
+            wire::execute_bgsave_op(&config.addr, &key, config.seed, rep, field_mib * wire::MIB)?;
+        write_json(out_path.as_ref(), &report.to_json())?;
+        return Ok(Some(0));
+    }
+
     // The R8w prep/op stage does not need a workload spec.
     if let Some(phase) = r8w_phase {
         let overwrite = match phase.as_str() {
@@ -364,15 +407,22 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
         let requests = hscan_calibrate_requests
             .ok_or_else(|| "--hscan-calibrate-requests is required".to_string())?;
         let calibration = calibrate_hscan(&config.addr, &key, target_us, max_count, requests)?;
-        write_json(out_path.as_ref(), &calibration.to_json())?;
-        return Ok(Some(0));
+        match calibration {
+            CalibrationOutcome::Calibrated(calibration) => {
+                write_json(out_path.as_ref(), &calibration.to_json())?;
+                return Ok(Some(0));
+            }
+            CalibrationOutcome::Unreachable(result) => {
+                write_json(out_path.as_ref(), &result.to_json())?;
+                return Ok(Some(1));
+            }
+        }
     }
 
-    let spec = load_spec(spec_path.as_ref(), manifest_path.as_ref())?;
-    // Refuse to run on a test-vector mismatch before any request or BGSAVE.
-    spec.verify_test_vectors()?;
-
     if check_attach_mode {
+        let spec = load_spec(spec_path.as_ref(), manifest_path.as_ref())?;
+        // Refuse to run on a test-vector mismatch before any request or BGSAVE.
+        spec.verify_test_vectors()?;
         let report = check_attach(&config.addr, spec.keys.len(), attach_timeout)?;
         let json = report.to_json();
         write_json(out_path.as_ref(), &json)?;
@@ -384,19 +434,38 @@ fn parse_args(args: &[String]) -> Result<Option<u8>, String> {
         }
     }
 
-    match (clients, window, late_threshold) {
-        (Some(c), Some(w), Some(t)) => {
+    // Gate-facing runs have no code defaults: every parameter is required
+    // (review M6).
+    match (
+        clients,
+        pipeline,
+        warmup,
+        duration,
+        seed,
+        window,
+        late_threshold,
+    ) {
+        (Some(c), Some(p), Some(warm), Some(dur), Some(seed), Some(w), Some(t)) => {
             config.clients = c;
+            config.pipeline = p;
+            config.warmup = warm;
+            config.duration = dur;
+            config.seed = seed;
             config.window = w;
             config.late_threshold = t;
         }
         _ => {
             return Err(
-                "--clients, --window-ms and --late-threshold-us are required for a run".to_string(),
+                "--clients, --pipeline, --warmup, --duration, --seed, --window-ms and --late-threshold-us are required for a run"
+                    .to_string(),
             );
         }
     }
 
+    let spec = load_spec(spec_path.as_ref(), manifest_path.as_ref())?;
+    spec.verify_test_vectors()?;
+
+    config.out_file = out_path.clone();
     let summary = run(&config, &spec)?;
     let json = summary.to_json();
     write_json(out_path.as_ref(), &json)?;
@@ -428,6 +497,60 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("loadgen: {message}");
             ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv() -> Vec<String> {
+        [
+            "--spec",
+            "does-not-exist.json",
+            "--clients",
+            "1",
+            "--pipeline",
+            "1",
+            "--warmup",
+            "0",
+            "--duration",
+            "1",
+            "--seed",
+            "1",
+            "--window-ms",
+            "10",
+            "--late-threshold-us",
+            "1",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    }
+
+    #[test]
+    fn a_run_has_no_parameter_defaults() {
+        // Every gate-facing parameter is required (review M6): removing any
+        // one is a usage error, not a silent default.
+        for flag in [
+            "--clients",
+            "--pipeline",
+            "--warmup",
+            "--duration",
+            "--seed",
+            "--window-ms",
+            "--late-threshold-us",
+        ] {
+            let args = argv();
+            let position = args.iter().position(|arg| arg == flag).expect("flag");
+            let mut without = args.clone();
+            without.drain(position..=position + 1);
+            let error = parse_args(&without).expect_err("missing required parameter");
+            assert!(
+                error.contains("are required for a run"),
+                "removing {flag} did not report a required parameter: {error}"
+            );
         }
     }
 }

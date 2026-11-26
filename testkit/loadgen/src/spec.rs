@@ -136,9 +136,11 @@ impl Cmd {
     }
 
     pub fn is_write(self) -> bool {
+        // v7: a plain SADD of an existing member is a no-op, never a write
+        // (review L4). The set write is the SREM+SADD pair.
         matches!(
             self,
-            Cmd::Hset | Cmd::HsetNew | Cmd::Sadd | Cmd::SaddAdded | Cmd::Srem | Cmd::SetRewrite
+            Cmd::Hset | Cmd::HsetNew | Cmd::SaddAdded | Cmd::Srem | Cmd::SetRewrite
         )
     }
 }
@@ -783,6 +785,17 @@ mod tests {
         // Never an integer: every member starts with the 'm' prefix.
         assert_eq!(set_member(1, Shape::Tiny, 7)[0], b'm');
         assert_eq!(set_member(1, Shape::HundredB, 7)[0], b'm');
+    }
+
+    #[test]
+    fn plain_sadd_is_not_a_write_but_the_set_rewrite_is() {
+        // v7: SADD of an existing member is a no-op (review L4).
+        assert!(!Cmd::Sadd.is_write());
+        assert!(!Cmd::Sismember.is_write());
+        assert!(Cmd::SetRewrite.is_write());
+        assert!(Cmd::Srem.is_write());
+        assert!(Cmd::SaddAdded.is_write());
+        assert!(Cmd::Hset.is_write());
     }
 
     #[test]

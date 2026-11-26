@@ -104,6 +104,7 @@ fn config(addr: String, mode: Mode, duration_ms: u64, warmup_ms: u64) -> RunConf
         segments_file: None,
         exit_file: None,
         records_file: None,
+        out_file: None,
         late_threshold: Duration::from_millis(1),
         over_threshold: None,
         hscan_count: None,
@@ -231,18 +232,9 @@ fn open_loop_due_latency_grows_when_the_server_cannot_keep_up() {
 #[test]
 fn stop_file_ends_the_run_early() {
     let (addr, server) = spawn_server(1, Arc::new(|_, _| Duration::from_millis(1)));
-    let base = std::env::var_os("TMPDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join(format!(
-        "loadgen-stop-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    // Test scratch comes from the runtime TMPDIR or CARGO_TARGET_TMPDIR,
+    // never the system temp directory silently (review M7).
+    let dir = loadgen::scratch_dir("stop").expect("scratch");
     let stop = dir.join("stop");
     let mut cfg = config(addr, Mode::Closed, 10_000, 0);
     cfg.stop_file = Some(stop.clone());

@@ -108,6 +108,50 @@ impl Calibration {
     }
 }
 
+/// A target the COUNT search cannot reach. This is an error, never a clamp to
+/// the search bound (review M5).
+#[derive(Debug, Clone)]
+pub struct Unreachable {
+    /// `below_floor` (even COUNT=1 is slower than the target) or
+    /// `above_ceiling` (even `max_count` is faster than the target).
+    pub reason: &'static str,
+    pub count: usize,
+    pub mean_us: f64,
+    pub target_us: f64,
+    pub max_count: usize,
+    pub trials: Vec<CalibrationTrial>,
+}
+
+impl Unreachable {
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push('{');
+        out.push_str(&format!("\"unreachable\":\"{}\",", self.reason));
+        out.push_str(&format!("\"count\":{},", self.count));
+        out.push_str(&format!("\"mean_us\":{:.3},", self.mean_us));
+        out.push_str(&format!("\"target_us\":{:.3},", self.target_us));
+        out.push_str(&format!("\"max_count\":{},", self.max_count));
+        out.push_str("\"trials\":[");
+        for (index, trial) in self.trials.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"count\":{},\"mean_us\":{:.3}}}",
+                trial.count, trial.mean_us
+            ));
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum CalibrationOutcome {
+    Calibrated(Calibration),
+    Unreachable(Unreachable),
+}
+
 fn measure(conn: &mut Conn, key: &[u8], count: usize, requests: u64) -> Result<f64, String> {
     let mut cursor = b"0".to_vec();
     let mut total_ns = 0u128;
@@ -130,13 +174,16 @@ fn measure(conn: &mut Conn, key: &[u8], count: usize, requests: u64) -> Result<f
 
 /// Find the COUNT whose mean HSCAN latency is closest to `target_us` by
 /// bisection between 1 and `max_count`. `requests` are measured per trial.
+///
+/// A target outside the reachable range is reported as [`Unreachable`], never
+/// clamped to a bound (review M5).
 pub fn calibrate(
     addr: &str,
     key: &[u8],
     target_us: f64,
     max_count: usize,
     requests: u64,
-) -> Result<Calibration, String> {
+) -> Result<CalibrationOutcome, String> {
     if !(target_us.is_finite() && target_us > 0.0) {
         return Err("calibration target must be a positive number of microseconds".to_string());
     }
@@ -153,13 +200,15 @@ pub fn calibrate(
         count: 1,
         mean_us: low_mean,
     }];
-    if low_mean >= target_us || max_count == 1 {
-        return Ok(Calibration {
+    if low_mean >= target_us {
+        return Ok(CalibrationOutcome::Unreachable(Unreachable {
+            reason: "below_floor",
             count: 1,
             mean_us: low_mean,
             target_us,
+            max_count,
             trials,
-        });
+        }));
     }
     let high_mean = measure(&mut conn, key, max_count, requests)?;
     trials.push(CalibrationTrial {
@@ -167,12 +216,14 @@ pub fn calibrate(
         mean_us: high_mean,
     });
     if high_mean <= target_us {
-        return Ok(Calibration {
+        return Ok(CalibrationOutcome::Unreachable(Unreachable {
+            reason: "above_ceiling",
             count: max_count,
             mean_us: high_mean,
             target_us,
+            max_count,
             trials,
-        });
+        }));
     }
 
     let mut low = 1usize;
@@ -199,12 +250,12 @@ pub fn calibrate(
     } else {
         (high, high_mean)
     };
-    Ok(Calibration {
+    Ok(CalibrationOutcome::Calibrated(Calibration {
         count,
         mean_us,
         target_us,
         trials,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -318,6 +369,9 @@ mod tests {
         let (addr, server) = spawn_hscan_server(0, 100, 5);
         let calibration = calibrate(&addr, b"k", 10_000.0, 200, 2).unwrap();
         drop(server);
+        let CalibrationOutcome::Calibrated(calibration) = calibration else {
+            panic!("expected a calibrated COUNT, got {calibration:?}");
+        };
         assert!((90..=100).contains(&calibration.count), "{calibration:?}");
         assert!(
             (calibration.mean_us - 10_000.0).abs() <= 1_500.0,
@@ -326,16 +380,33 @@ mod tests {
     }
 
     #[test]
-    fn calibration_clamps_at_the_search_bounds() {
+    fn calibration_targets_outside_the_range_are_unreachable() {
         let _guard = CALIBRATION_LOCK.lock().unwrap();
         let (addr, server) = spawn_hscan_server(100, 10, 5);
         let below = calibrate(&addr, b"k", 1.0, 50, 1).unwrap();
-        assert_eq!(below.count, 1);
         drop(server);
+        match below {
+            CalibrationOutcome::Unreachable(result) => {
+                assert_eq!(result.reason, "below_floor");
+                assert_eq!(result.count, 1);
+            }
+            other => panic!("a below-floor target must be unreachable, got {other:?}"),
+        }
         let (addr, server) = spawn_hscan_server(100, 10, 5);
         let above = calibrate(&addr, b"k", 1_000_000.0, 50, 1).unwrap();
-        assert_eq!(above.count, 50);
         drop(server);
+        match above {
+            CalibrationOutcome::Unreachable(result) => {
+                assert_eq!(result.reason, "above_ceiling");
+                assert_eq!(result.count, 50);
+                assert!(
+                    result
+                        .to_json()
+                        .contains("\"unreachable\":\"above_ceiling\"")
+                );
+            }
+            other => panic!("an above-ceiling target must be unreachable, got {other:?}"),
+        }
     }
 
     #[test]

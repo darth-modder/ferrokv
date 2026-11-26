@@ -6,8 +6,9 @@
 //! JSON summary. Measurement instants are CLOCK_MONOTONIC nanoseconds anchored
 //! at start and paired with the kernel boot id; per-request records and the
 //! driver-written segments file let `loadgen aggregate` re-derive the same
-//! segment statistics offline. It has no crates.io dependencies; see
-//! `README.md` for the workload spec and the files.
+//! segment statistics offline. Records are streamed so memory does not grow
+//! with the run length. It has no crates.io dependencies; see `README.md` for
+//! the workload spec and the files.
 //!
 //! Field names, hash values and set members come from the same functions as
 //! `scripts/adr10_dataset.py` (gate-spec `common.dataset_shapes`), so an HSET
@@ -16,6 +17,7 @@
 
 pub mod anchor;
 pub mod attach;
+pub mod fileio;
 pub mod hist;
 pub mod hscan;
 pub mod json;
@@ -28,12 +30,14 @@ pub mod wire;
 
 pub use anchor::Anchor;
 pub use attach::{AttachReport, check_attach};
+pub use fileio::{scratch_base, scratch_dir, write_atomic};
 pub use hist::Histogram;
-pub use hscan::{Calibration, calibrate as calibrate_hscan};
+pub use hscan::{Calibration, CalibrationOutcome, Unreachable, calibrate as calibrate_hscan};
 pub use records::{
-    Aggregate, FirstWriteReport, RequestRecord, SegmentStats, SegmentsFile, classify, read_records,
-    write_records,
+    Aggregate, Classifier, FirstWriteReport, RawEntry, RecordWriter, RequestRecord, SegmentRule,
+    SegmentStats, SegmentsFile, ShardReader, ShardWriter, classify, classify_file, for_each_record,
+    read_records, write_records,
 };
 pub use run::{Mode, RunConfig, StopReason, Summary, WindowStats, run};
 pub use spec::{Cmd, Spec, hash_field, hash_value, hash_write_value, huge_payload, set_member};
-pub use wire::{WireReport, payload as wire_payload};
+pub use wire::{BgsaveOpReport, WireReport, payload as wire_payload};

@@ -130,32 +130,85 @@ fn compress(state: &mut [u32; 8], block: &[u8]) {
     state[7] = state[7].wrapping_add(h);
 }
 
+/// Incremental SHA-256 state, so a records file can be hashed while it is
+/// streamed to disk instead of being buffered whole.
+pub struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            state: H0,
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn process(&mut self, mut data: &[u8]) {
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            data = &data[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                compress(&mut self.state, &block);
+                self.buffer_len = 0;
+            } else {
+                // The input ended before the buffer filled; keep it.
+                return;
+            }
+        }
+        let (blocks, tail) = data.as_chunks::<64>();
+        for block in blocks {
+            compress(&mut self.state, block);
+        }
+        self.buffer[..tail.len()].copy_from_slice(tail);
+        self.buffer_len = tail.len();
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        self.process(data);
+    }
+
+    pub fn finish(mut self) -> [u8; 32] {
+        let total_bits = self.total_len.wrapping_mul(8);
+        let mut padding = [0u8; 72];
+        padding[0] = 0x80;
+        let pad_len = if self.buffer_len < 56 {
+            56 - self.buffer_len
+        } else {
+            120 - self.buffer_len
+        };
+        self.process(&padding[..pad_len]);
+        self.process(&total_bits.to_be_bytes());
+        debug_assert_eq!(self.buffer_len, 0, "padding filled the last block");
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
 /// SHA-256 digest of `data`.
 pub fn digest(data: &[u8]) -> [u8; 32] {
-    let mut state = H0;
-    let (blocks, tail) = data.as_chunks::<64>();
-    for block in blocks {
-        compress(&mut state, block);
-    }
-
-    let mut last = [0u8; 128];
-    let mut len = tail.len();
-    last[..len].copy_from_slice(tail);
-    last[len] = 0x80;
-    len += 1;
-    let total_bits = (data.len() as u64).wrapping_mul(8);
-    let pad_blocks = if len > 56 { 2 } else { 1 };
-    let end = pad_blocks * 64;
-    last[end - 8..end].copy_from_slice(&total_bits.to_be_bytes());
-    for block in last[..end].as_chunks::<64>().0 {
-        compress(&mut state, block);
-    }
-
-    let mut out = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finish()
 }
 
 /// Lower-case hexadecimal SHA-256, 64 characters.
@@ -200,6 +253,23 @@ mod tests {
             hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn streaming_matches_one_shot() {
+        for &len in &[0usize, 1, 55, 56, 63, 64, 65, 119, 120, 128, 1000] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut hasher = Sha256::new();
+            let mut offset = 0;
+            let mut chunk = 1;
+            while offset < data.len() {
+                let end = (offset + chunk).min(data.len());
+                hasher.update(&data[offset..end]);
+                offset = end;
+                chunk = (chunk * 7 + 3) % 37 + 1;
+            }
+            assert_eq!(hasher.finish(), digest(&data), "len {len}");
+        }
     }
 
     #[test]
