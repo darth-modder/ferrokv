@@ -18,6 +18,12 @@ heartbeat_s = 5
 engine_ready_timeout_s = 600
 loadgen_max_duration_s = 3600
 
+# FQ-10 / FQ-33: the frozen gate-CLI flags a gate record may not carry.
+FORBIDDEN_GATE_FLAGS = ("--short", "--reps", "--max-configs", "--g15-loads",
+                        "--dataset-keys", "--allow-host-unfit", "--interval-ms",
+                        "--force", "--timer-trigger-ms")
+FORBIDDEN_GATE_FLAG_PATTERNS = ("--*-size-mb", "--dev-*")
+
 
 def save_poll_s(spec):
     return spec.num("common.save_poll_ms")
