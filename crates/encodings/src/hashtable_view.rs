@@ -8698,6 +8698,12 @@ mod tests {
     /// attached table, the peak charged clone bytes lie within the
     /// `snapshot_last_attached_bytes ± l2_bytes` band (`cells.G4.counter_test`).
     /// The table stays under CLONE_AHEAD so the pump can complete the copy.
+    ///
+    /// fix1: the shape is the tiny one (8 B value) so the accounted bytes
+    /// (which include the bucket arrays and allocator rounding) exceed the
+    /// capacity-based copy charge; that makes `peak <= attached` a meaningful
+    /// bound instead of something a double copy could hide behind. The copy
+    /// charge can exceed the item sum because `pending` is charged by capacity.
     #[test]
     fn snapshot_clone_bytes_peak_matches_attached_bytes_within_l2() {
         unsafe {
@@ -8709,7 +8715,7 @@ mod tests {
                 h_set(
                     &mut tm,
                     format!("f{i:04}").as_bytes(),
-                    &[b'v'; 512],
+                    &[b'v'; 8],
                     EXPIRY_NONE,
                 );
             }
@@ -8717,6 +8723,24 @@ mod tests {
             let attached = attached_bytes_total();
             let buckets = attached_buckets_total();
             assert!(attached > 0, "the attach records the table's bytes");
+            // The exact copy charge: the serialized item lengths of every entry
+            // in the attached table. `clone_bytes_peak` is the run-wide cumulative
+            // charge, so with the writer stalled it must reach this sum.
+            let mut sum_item_len = 0usize;
+            {
+                let mut it = HashtableIterator::zeroed();
+                let it_p = &mut it as *mut HashtableIterator;
+                hashtable_init_iterator(it_p, ht, 0);
+                let mut e: *const c_void = std::ptr::null();
+                while hashtable_next(it_p, Some(&mut e)) {
+                    sum_item_len += super::hash_snapshot_item_len(e as *mut c_void, false);
+                }
+                hashtable_cleanup_iterator(it_p);
+            }
+            assert!(
+                sum_item_len > 0,
+                "precondition: the attached table has items to copy"
+            );
             // Writer stalled: never pop until the copy has been measured.
             for _ in 0..10_000 {
                 if open_count() == 0 {
@@ -8727,6 +8751,24 @@ mod tests {
             assert_eq!(open_count(), 0, "the idle copy completes under CLONE_AHEAD");
             let m = snapshot_metrics();
             let l2 = 2 * 1024 * 1024 + m.clones_touched as usize * 64 * 1024 + buckets.div_ceil(8);
+            // Cheap non-vacuity: the peak must be a real charge, cannot exceed
+            // the attached table's accounted bytes, and must cover every item's
+            // serialized length. Before this the band's lower bound was <= 0
+            // (CLONE_AHEAD < l2_fixed), so the test passed with a zero peak.
+            assert!(
+                m.clone_bytes_peak > 0,
+                "the stalled full copy must charge the clone bytes (peak 0)"
+            );
+            assert!(
+                m.clone_bytes_peak <= attached,
+                "peak {} exceeds the attached accounted bytes {attached}",
+                m.clone_bytes_peak
+            );
+            assert!(
+                m.clone_bytes_peak >= sum_item_len,
+                "peak {} is below the copied item sum {sum_item_len}",
+                m.clone_bytes_peak
+            );
             assert!(
                 m.clone_bytes_peak + l2 >= attached,
                 "peak {} too far below attached {attached} (l2 {l2})",
