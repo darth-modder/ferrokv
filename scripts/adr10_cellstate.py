@@ -18,9 +18,12 @@ Disk safety:
   JSON) raises `IntegrityError("torn_tail")` and writes nothing; damage on any
   other line is likewise an integrity error.  Only an explicit
   `repair_torn_tail(path)` (driver startup in dev mode, or an operator) writes
-  a **new** `events.repaired-<seq>` file with the valid prefix plus a `repair`
-  event; the original log is left byte-for-byte untouched.  In gate mode a
-  torn tail is surfaced by `CellStore.fold` as `RIG_BROKEN`;
+  a **new** `events.repaired-<seq>-<n>` file (never overwriting a prior
+  repair) with the valid prefix plus a `repair` event; the original log is
+  left byte-for-byte untouched.  In gate mode `CellStore.startup` returns the
+  folded state with the cell `RIG_BROKEN` and writes nothing;
+  `CellStore.load_events` is read-only and only `append` or the explicit
+  `advance_anchor()` advances `events.head`;
 - a crash between the rep write and the event append leaves an orphan rep.
   Until r3b wires `records.verify_stored`, `recover_orphans` quarantines every
   orphan in gate mode; adoption is reachable only through the explicit
@@ -142,6 +145,21 @@ def _is_str_list(value):
                                            for item in value)
 
 
+def _is_required_map(value):
+    """True for {cell: {engine: count}} with string keys and counts >= 0."""
+    if not isinstance(value, dict):
+        return False
+    for cell, engines in value.items():
+        if not _is_str(cell) or not isinstance(engines, dict):
+            return False
+        for engine, needed in engines.items():
+            if not _is_str(engine):
+                return False
+            if not _is_int(needed) or needed < 0:
+                return False
+    return True
+
+
 def _parse_events_bytes(data):
     """Parse event-log bytes without ever writing.
 
@@ -189,13 +207,14 @@ def _write_all(fd, data):
 
 
 def repair_torn_tail(events_path, *, boot_id=None, pid=None, clock=None):
-    """Write `events.repaired-<seq>` from the valid prefix plus a repair event.
+    """Write `events.repaired-<seq>-<n>` from the valid prefix plus a repair event.
 
     This is the only path that turns a torn tail into something loadable.  It
-    never modifies the original file: the valid prefix and the new `repair`
-    event are written to a fresh sibling via temp + fsync + rename + dir
-    fsync, so there is no window in which the repair record is missing.  Call
-    it only from the driver's startup in dev mode, or as an operator.
+    never modifies the original file, and it never overwrites an earlier
+    repair: the valid prefix and the new `repair` event are written to
+    ``events.repaired-<seq>-<n>``, created exclusively (``O_EXCL``) with the
+    next free ``n``.  Call it only from the driver's startup in dev mode, or
+    as an operator.
     """
     path = Path(events_path)
     if not path.exists():
@@ -226,16 +245,25 @@ def repair_torn_tail(events_path, *, boot_id=None, pid=None, clock=None):
         "payload": torn,
         "prev_sha256": previous,
     }
-    new_path = path.with_name(f"events.repaired-{seq}")
     payload = b"".join(canonical_json(event) + b"\n"
                        for event in events + [repair_event])
-    temp = new_path.with_name(
-        f".{new_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
-    with open(temp, "wb") as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temp, new_path)
+    # Never overwrite an earlier repair: pick the next free index and create
+    # it with O_EXCL so a concurrent operator cannot clobber it either.
+    index = 1
+    while True:
+        new_path = path.with_name(f"events.repaired-{seq}-{index}")
+        try:
+            fd = os.open(str(new_path),
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            index += 1
+            continue
+        break
+    try:
+        _write_all(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     _fsync_dir(new_path.parent)
     return new_path
 
@@ -381,10 +409,10 @@ def fold(events, spec, orphans=None, head=None):
                     f"list of strings")
                 continue
             required = payload.get("required")
-            if required is not None and not isinstance(required, dict):
+            if required is not None and not _is_required_map(required):
                 state["integrity"].append(
-                    f"event {index + 1}: attempt {number} required must be an "
-                    f"object")
+                    f"event {index + 1}: attempt {number} required must map "
+                    f"cells to engines with non-negative integer counts")
                 continue
             attempt = {
                 "attempt_no": number,
@@ -838,7 +866,7 @@ class CellStore:
             os.close(fd)
         self._write_head(event["seq"], event_digest(event))
 
-    def _load_checked(self, advance):
+    def _load_checked(self):
         events, torn = self._raw_events()
         head = self._read_head()
         # Verify the chain and the anchor before deciding anything about the
@@ -847,19 +875,27 @@ class CellStore:
         self._verify_anchor(events, head)
         if torn is not None:
             raise IntegrityError("torn_tail")
-        if advance and events:
-            current = self._read_head()
-            if current is None or current[0] < len(events):
-                self._write_head(len(events), event_digest(events[-1]))
         return events
 
     def load_events(self):
-        """Verify the log and advance the anchor; never repairs a torn tail."""
-        return self._load_checked(advance=True)
+        """Verify the log and anchor; read-only, never writes any file."""
+        return self._load_checked()
 
     def read_events(self):
         """Verify the log and anchor; never writes anything."""
-        return self._load_checked(advance=False)
+        return self._load_checked()
+
+    def advance_anchor(self):
+        """Advance `events.head` to the last verified event.
+
+        This is the only explicit writer besides `append`; `load_events` and
+        `read_events` leave every file byte-for-byte and inode-for-inode
+        unchanged.
+        """
+        events = self._load_checked()
+        if events:
+            self._write_head(len(events), event_digest(events[-1]))
+        return events
 
     def _lock(self):
         if fcntl is None:  # pragma: no cover - non-Linux
@@ -1042,15 +1078,19 @@ class CellStore:
 
         This is the only production recovery path.  In gate mode every orphan
         is quarantined; adoption waits for r3b's verify_stored wiring, so even
-        a supplied resolver cannot adopt here.  In dev mode (``gate_mode=False``)
-        a torn tail is first copied into a fresh ``events.repaired-<seq>`` file
-        by :func:`repair_torn_tail`; the original log is never touched.
+        a supplied resolver cannot adopt here.  A torn tail in gate mode does
+        not raise: it returns the folded state with the cell ``RIG_BROKEN``
+        and writes nothing.  In dev mode (``gate_mode=False``) a torn tail is
+        first copied into a fresh ``events.repaired-<seq>-<n>`` file by
+        :func:`repair_torn_tail` (never overwriting an earlier repair); the
+        original log is never touched, and the call returns ``(None, [])``.
         """
-        if not gate_mode:
-            _, torn = self._raw_events()
-            if torn is not None:
-                self.repair_torn_tail()
-                return None, []
+        _, torn = self._raw_events()
+        if torn is not None:
+            if gate_mode:
+                return self.fold()
+            self.repair_torn_tail()
+            return None, []
         interrupted = self.interrupt_open_attempt(current_boot_id)
         recovered = self.recover_orphans(resolver, gate_mode=gate_mode)
         return interrupted, recovered
@@ -1062,21 +1102,17 @@ class CellStore:
         # `recover_orphans` records the quarantine or (behind the r3b seam)
         # adopts it.  A torn tail is a rig fault, so the cell becomes
         # RIG_BROKEN in gate mode instead of a generic ERROR.
-        torn = False
-        try:
-            events = self.read_events()
-            head = self._read_head()
-        except IntegrityError as exc:
-            if str(exc) != "torn_tail":
-                raise
-            events, _ = self._raw_events()
-            head = self._read_head()
-            torn = True
+        events, torn = self._raw_events()
+        head = self._read_head()
+        if torn is None:
+            # No torn tail: verify exactly like read_events, and never write.
+            verify_chain(events)
+            self._verify_anchor(events, head)
         orphans = [{"rep_id": orphan["rep_id"],
                     "sha256": orphan["sha256"], "adopt": False, "cells": []}
                    for orphan in self._orphans(events)]
         state = fold(events, self.spec, orphans=orphans, head=head)
-        if torn:
+        if torn is not None:
             state["torn_tail"] = True
             state["stop_run"] = True
             state["stop_reason"] = "torn_tail"
