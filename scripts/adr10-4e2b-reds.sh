@@ -132,5 +132,16 @@ case "$red" in
     run_bench "$log" "${args[@]}"
     restore_and_check "every table must attach" "$log"
     ;;
-  *) echo "adr10-4e2b-reds.sh: unknown --red '$red' (g2b|g10|g1b)" >&2; exit 2 ;;
+  g1b-thread)
+    file="crates/keyspace/src/lib.rs"
+    log="$scratch/g1b-thread.log"
+    mutate "$file" \
+      '            if entry.allocation_bytes() <= 64 * 1024 {' \
+      '            if entry.allocation_bytes() <= usize::MAX / 2 { // RED: nothing attaches' \
+      g1b-thread
+    args=(--bench g1b-thread --keys "${keys:-200}")
+    run_bench "$log" "${args[@]}"
+    restore_and_check "G1b thread: every table must attach" "$log"
+    ;;
+  *) echo "adr10-4e2b-reds.sh: unknown --red '$red' (g2b|g10|g1b|g1b-thread)" >&2; exit 2 ;;
 esac
