@@ -11866,20 +11866,6 @@ mod tests {
             l1_command_end();
             let faults_after = bn_minor_faults();
             let m = snapshot_metrics();
-            eprintln!(
-                "DBG capture delta={:?} bytes={}",
-                faults_before
-                    .zip(faults_after)
-                    .map(|(b, a)| a.saturating_sub(b)),
-                m.l1_capture_max_bytes
-            );
-            {
-                let pf0 = bn_minor_faults();
-                let probe = vec![5u8; source.len()];
-                std::hint::black_box(&probe);
-                let pf1 = bn_minor_faults();
-                eprintln!("DBG probe {pf0:?} -> {pf1:?}");
-            }
             bn_drain_clone(&inbox);
             hashtable_release(ht);
             let delta = faults_before
