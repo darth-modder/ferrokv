@@ -10580,23 +10580,40 @@ mod tests {
 
     /// Minimal block-YAML reader: everything before the first `:` is a key, the
     /// indentation defines nesting, and a non-empty value is recorded at the dotted
-    /// path. Lists and inline maps are ignored; only simple scalars are read. This is
-    /// enough for the numeric gate-spec keys the benches need, without a YAML crate.
+    /// path. Block-list entries (`- value`) are recorded as `<path>.<index>` so the
+    /// benches can read every ladder from the spec. Inline maps are ignored; only
+    /// simple scalars are read. This is enough for the numeric gate-spec keys the
+    /// benches need, without a YAML crate.
     fn bn_spec(path: &str) -> BTreeMap<String, String> {
         let text =
             std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read gate spec {path}: {e}"));
         let mut map = BTreeMap::new();
         let mut stack: Vec<(usize, String)> = Vec::new();
+        let mut list_counters: BTreeMap<String, usize> = BTreeMap::new();
         for line in text.lines() {
             let trimmed = line.trim_start();
-            if trimmed.is_empty()
-                || trimmed.starts_with('#')
-                || trimmed.starts_with("- ")
-                || trimmed == "-"
-            {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
             let indent = line.len() - trimmed.len();
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                // A block-list item belongs to the most recent `key:` (empty rest)
+                // on the stack. It is not an indentation event, so do not pop.
+                let mut full = String::new();
+                for (_, k) in &stack {
+                    full.push_str(k);
+                    full.push('.');
+                }
+                let parent = full.trim_end_matches('.').to_string();
+                assert!(
+                    !parent.is_empty(),
+                    "gate spec list item without a key: {line}"
+                );
+                let n = list_counters.entry(parent.clone()).or_insert(0);
+                map.insert(format!("{parent}.{n}"), bn_scalar(item));
+                *n += 1;
+                continue;
+            }
             while let Some((i, _)) = stack.last() {
                 if *i >= indent {
                     stack.pop();
@@ -10646,6 +10663,37 @@ mod tests {
         let path = bn_env("ADR10_SPEC")
             .expect("--spec / ADR10_SPEC is required (the gate spec is never guessed)");
         bn_spec(&path)
+    }
+
+    /// Every ladder the benches measure is read from the gate spec (ruling 5), never
+    /// from a constant. A missing/empty list is a hard error.
+    fn bn_spec_usize_list(spec: &BTreeMap<String, String>, key: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while let Some(v) = spec.get(&format!("{key}.{i}")) {
+            out.push(
+                v.parse()
+                    .unwrap_or_else(|_| panic!("gate spec {key}.{i} is not an integer")),
+            );
+            i += 1;
+        }
+        assert!(!out.is_empty(), "gate spec {key} is an empty list");
+        out
+    }
+
+    fn bn_spec_bool_list(spec: &BTreeMap<String, String>, key: &str) -> Vec<bool> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while let Some(v) = spec.get(&format!("{key}.{i}")) {
+            out.push(match v.as_str() {
+                "true" => true,
+                "false" => false,
+                other => panic!("gate spec {key}.{i} is not a bool: {other}"),
+            });
+            i += 1;
+        }
+        assert!(!out.is_empty(), "gate spec {key} is an empty list");
+        out
     }
 
     /// The LLC size from `/sys` (Linux) or `ADR10_G2B_LLC_BYTES`.
@@ -10968,18 +11016,31 @@ mod tests {
         }
         let first = first
             .into_iter()
-            .map(|k| k.expect("bench: every bucket holds an entry"))
-            .collect();
+            .map(|k| k.unwrap_or_default())
+            .collect::<Vec<Vec<u8>>>();
         let _longest = unsafe { hashtable_longest_bucket_chain(ht) };
         (ty, ht, counts, first)
     }
 
-    /// `k` distinct buckets, freshly shuffled from a seeded RNG each call.
-    fn bn_pick_buckets(rng: &mut u64, buckets: usize, k: usize) -> Vec<usize> {
-        assert!(k <= buckets);
-        let mut idx: Vec<usize> = (0..buckets).collect();
+    /// The bucket indices that hold at least one entry. A low fill (L = 8) leaves a
+    /// few Poisson-empty buckets, so the sweeps pick only populated ones.
+    fn bn_populated(counts: &[usize]) -> Vec<usize> {
+        counts
+            .iter()
+            .enumerate()
+            .filter_map(|(b, &c)| (c > 0).then_some(b))
+            .collect()
+    }
+
+    /// `k` distinct candidates, freshly shuffled from a seeded RNG each call.
+    fn bn_pick_buckets(rng: &mut u64, candidates: &[usize], k: usize) -> Vec<usize> {
+        assert!(
+            k <= candidates.len(),
+            "bench: K exceeds the populated buckets"
+        );
+        let mut idx = candidates.to_vec();
         for i in 0..k {
-            let j = i + (bn_splitmix(rng) as usize % (buckets - i));
+            let j = i + (bn_splitmix(rng) as usize % (idx.len() - i));
             idx.swap(i, j);
         }
         idx.truncate(k);
@@ -11176,6 +11237,107 @@ mod tests {
         Some(mx / mn)
     }
 
+    /// Eigenvalues of a symmetric 3x3 matrix (trigonometric closed form). Used for the
+    /// scaled condition number of the `[1, K, N]` design matrix.
+    fn bn_eig3_sym(a: [[f64; 3]; 3]) -> [f64; 3] {
+        let p1 = a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2];
+        if p1 <= 1e-30 {
+            return [a[0][0], a[1][1], a[2][2]];
+        }
+        let q = (a[0][0] + a[1][1] + a[2][2]) / 3.0;
+        let p2 = (a[0][0] - q).powi(2) + (a[1][1] - q).powi(2) + (a[2][2] - q).powi(2) + 2.0 * p1;
+        let p = (p2 / 6.0).sqrt();
+        if p <= 0.0 || !p.is_finite() {
+            return [q, q, q];
+        }
+        let b = [
+            [(a[0][0] - q) / p, a[0][1] / p, a[0][2] / p],
+            [a[1][0] / p, (a[1][1] - q) / p, a[1][2] / p],
+            [a[2][0] / p, a[2][1] / p, (a[2][2] - q) / p],
+        ];
+        let det = b[0][0] * (b[1][1] * b[2][2] - b[1][2] * b[2][1])
+            - b[0][1] * (b[1][0] * b[2][2] - b[1][2] * b[2][0])
+            + b[0][2] * (b[1][0] * b[2][1] - b[1][1] * b[2][0]);
+        let r = (det / 2.0).clamp(-1.0, 1.0);
+        let phi = r.acos() / 3.0;
+        let e1 = q + 2.0 * p * phi.cos();
+        let e3 = q + 2.0 * p * (phi + 2.0 * std::f64::consts::PI / 3.0).cos();
+        let e2 = 3.0 * q - e1 - e3;
+        [e1, e2, e3]
+    }
+
+    /// Scaled condition number of the `[1, K, N]` design matrix: each column is
+    /// normalised to unit L2 norm first, so the raw units (K up to 10^3, N up to 10^5)
+    /// do not by themselves dominate. A rank-deficient design (the pre-fix fixed-fill
+    /// sweep, where N = L*K) gives infinity.
+    fn bn_condition_number(points: &[(f64, f64, f64)]) -> Option<f64> {
+        if points.len() < 3 {
+            return None;
+        }
+        let n = points.len() as f64;
+        let nk = points.iter().map(|p| p.0 * p.0).sum::<f64>().sqrt();
+        let nn = points.iter().map(|p| p.1 * p.1).sum::<f64>().sqrt();
+        if nk <= 0.0 || nn <= 0.0 {
+            return None;
+        }
+        let norm0 = n.sqrt();
+        let mut g = [[0.0f64; 3]; 3];
+        for &(k, nv, _) in points {
+            let x = [1.0 / norm0, k / nk, nv / nn];
+            for i in 0..3 {
+                for j in 0..3 {
+                    g[i][j] += x[i] * x[j];
+                }
+            }
+        }
+        let ev = bn_eig3_sym(g);
+        let mut lo = f64::INFINITY;
+        let mut hi = 0.0f64;
+        for v in ev {
+            if v > hi {
+                hi = v;
+            }
+            if v < lo {
+                lo = v;
+            }
+        }
+        if !lo.is_finite() || lo <= 0.0 || !hi.is_finite() {
+            return Some(f64::INFINITY);
+        }
+        Some((hi / lo).sqrt())
+    }
+
+    /// Half-slope ratio of a two-parameter `y = a + s*x` fit, split at the median of
+    /// `axis`. Used per chain-length table (within one L the model reduces to a line in
+    /// K, because N = L*K).
+    fn bn_half_slope_linear(points: &[(f64, f64, f64)], axis: usize) -> Option<f64> {
+        if points.len() < 4 {
+            return None;
+        }
+        let x = |p: &(f64, f64, f64)| if axis == 0 { p.0 } else { p.1 };
+        let mut vals: Vec<f64> = points.iter().map(x).collect();
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = vals[(vals.len() - 1) / 2];
+        let (mut lo, mut hi) = (Vec::new(), Vec::new());
+        for p in points {
+            let pair = (x(p), p.2);
+            if x(p) <= median {
+                lo.push(pair);
+            } else {
+                hi.push(pair);
+            }
+        }
+        if lo.len() < 2 || hi.len() < 2 {
+            return None;
+        }
+        let (slo, _, _) = bn_linear(&lo)?;
+        let (shi, _, _) = bn_linear(&hi)?;
+        if slo <= 0.0 || shi <= 0.0 || !slo.is_finite() || !shi.is_finite() {
+            return None;
+        }
+        Some(slo.max(shi) / slo.min(shi))
+    }
+
     fn bn_linear(points: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
         if points.len() < 2 {
             return None;
@@ -11213,6 +11375,9 @@ mod tests {
         t_c_ms: Option<f64>,
         t_e_ms: Option<f64>,
         valid: bool,
+        reason: String,
+        n_lo: f64,
+        n_hi: f64,
     }
 
     fn bn_parse_list(name: &str, default: &str) -> Vec<usize> {
@@ -11223,89 +11388,162 @@ mod tests {
             .collect()
     }
 
+    /// G2b rate table for one chain length `l`: a settled table of `l * buckets`
+    /// entries whose bucket count is chosen so the table payload is >= 8x LLC and
+    /// comparable across the three L values (ruling 2).
+    fn bn_rate_buckets(target_bytes: u64, entry_bytes: u64, l: usize) -> usize {
+        let need_entries = target_bytes.div_ceil(entry_bytes.max(1)).max(1);
+        let per = (need_entries as usize).div_ceil(l).max(1);
+        bn_next_pow2(per).max(64)
+    }
+
+    /// The 2-D (K, L) rate method: three chain lengths L in {8, 17, 34}, each table
+    /// at least 8x LLC with comparable bytes, K swept on every table. The fit of
+    /// time = a + t_c*K + t_e*N runs on the per-(K, L) medians over reps; the
+    /// scaled condition number of [1, K, N] must be at most 1e3 or the fit is invalid.
     fn bn_run_rate_shape(
         shape: BnShape,
         spec: &BTreeMap<String, String>,
         llc_bytes: u64,
         reps: usize,
     ) -> BnRateFit {
+        const L_VALUES: [usize; 3] = [8, 17, 34];
         let factor = bn_spec_f64(spec, "cells.G2b.fit_validity.table_llc_factor_min");
         let target_bytes = (factor as u64).saturating_mul(llc_bytes);
         let entry_bytes = shape.entry_bytes().max(1) as u64;
-        let need_entries = target_bytes.div_ceil(entry_bytes).max(1);
-        let buckets = bn_next_pow2(need_entries.div_ceil(34) as usize).max(64);
-        let approx = 34u64
-            .saturating_mul(buckets as u64)
-            .saturating_mul(entry_bytes + 64);
-        bn_refuse_low_memory("g2b rate table", approx);
-        let (_ty, ht, counts, first) = unsafe { bn_build_fixed(shape, buckets, 34) };
-        let mut value = vec![0u8; shape.value_bytes()];
-        bn_value_into(shape, 0, &mut value);
-
         let levels = bn_parse_list("ADR10_G2B_K_LEVELS", "1,4,16,64,256,1024");
-        let mut points = Vec::new();
-        let mut json_points = Vec::new();
-        let rng = 0x0ad1_0002_0000_0000u64 ^ (shape as u64);
-        for &k in &levels {
-            if k == 0 || k > buckets {
-                continue;
-            }
-            for rep in 0..reps {
-                let mut r = rng ^ ((k as u64) << 32) ^ rep as u64;
-                let chosen = bn_pick_buckets(&mut r, buckets, k);
-                let n: usize = chosen.iter().map(|&b| counts[b]).sum();
-                let (bytes, us, wall) =
-                    unsafe { bn_touch_buckets(shape, ht, &chosen, &first, &value) };
-                assert!(bytes > 0, "g2b: the capture copied the crafted chain(s)");
-                assert!(us > 0, "g2b: the L1 capture is timed");
-                assert!(!wall.is_zero(), "g2b: the command ran");
-                unsafe { bn_readd_buckets(shape, ht, &chosen, &first) };
-                let ms = us as f64 / 1000.0;
-                points.push((k as f64, n as f64, ms));
-                json_points.push(format!(
-                    "{{\"rep\":{rep},\"K\":{k},\"N\":{n},\"capture_mb\":{:.6},\"capture_ms\":{ms:.6},\"command_wall_ms\":{:.6}}}",
-                    bytes as f64 / (1024.0 * 1024.0),
-                    wall.as_secs_f64() * 1000.0
-                ));
-            }
-        }
-        unsafe { hashtable_release(ht) };
 
-        let fit = bn_ols3(&points);
+        let mut raw_points = Vec::new();
+        let mut tables_json = Vec::new();
+        let mut cells: Vec<(f64, f64, f64, f64)> = Vec::new(); // (L, K, median N, median ms)
+        let mut by_l: BTreeMap<usize, Vec<(f64, f64, f64)>> = BTreeMap::new();
+        let mut n_lo = f64::INFINITY;
+        let mut n_hi = 0.0f64;
+
+        for &l in &L_VALUES {
+            let buckets = bn_rate_buckets(target_bytes, entry_bytes, l);
+            let entries = (l as u64).saturating_mul(buckets as u64);
+            let payload = entries.saturating_mul(entry_bytes);
+            assert!(
+                payload >= target_bytes,
+                "g2b: the L={l} table payload {payload} B is below the {factor}x LLC floor {target_bytes} B"
+            );
+            let approx = entries.saturating_mul(entry_bytes + 64);
+            bn_refuse_low_memory("g2b rate table", approx);
+            let (_ty, ht, counts, first) = unsafe { bn_build_fixed(shape, buckets, l) };
+            let populated = bn_populated(&counts);
+            assert!(
+                !populated.is_empty(),
+                "g2b: the L={l} table has no populated bucket"
+            );
+            let mut value = vec![0u8; shape.value_bytes()];
+            bn_value_into(shape, 0, &mut value);
+            tables_json.push(format!(
+                "{{\"L\":{l},\"buckets\":{buckets},\"entries\":{},\"entry_bytes\":{entry_bytes},\"payload_bytes\":{payload}}}",
+                l * buckets
+            ));
+            let mut used_ks = Vec::new();
+            for &k in &levels {
+                if k == 0 || k > populated.len() {
+                    continue;
+                }
+                used_ks.push(k);
+                let mut ns = Vec::new();
+                let mut mss = Vec::new();
+                for rep in 0..reps {
+                    let mut r = 0x0ad1_0002_0000_0000u64
+                        ^ ((l as u64) << 40)
+                        ^ ((k as u64) << 20)
+                        ^ rep as u64;
+                    let chosen = bn_pick_buckets(&mut r, &populated, k);
+                    let n: usize = chosen.iter().map(|&b| counts[b]).sum();
+                    let (bytes, us, wall) =
+                        unsafe { bn_touch_buckets(shape, ht, &chosen, &first, &value) };
+                    assert!(bytes > 0, "g2b: the capture copied the crafted chain(s)");
+                    assert!(us > 0, "g2b: the L1 capture is timed");
+                    assert!(!wall.is_zero(), "g2b: the command ran");
+                    unsafe { bn_readd_buckets(shape, ht, &chosen, &first) };
+                    let ms = us as f64 / 1000.0;
+                    n_lo = n_lo.min(n as f64);
+                    n_hi = n_hi.max(n as f64);
+                    ns.push(n as f64);
+                    mss.push(ms);
+                    raw_points.push(format!(
+                        "{{\"rep\":{rep},\"L\":{l},\"K\":{k},\"N\":{n},\"capture_mb\":{:.6},\"capture_ms\":{ms:.6},\"command_wall_ms\":{:.6}}}",
+                        bytes as f64 / (1024.0 * 1024.0),
+                        wall.as_secs_f64() * 1000.0
+                    ));
+                }
+                let median_n = bn_median(ns);
+                let median_ms = bn_median(mss);
+                cells.push((l as f64, k as f64, median_n, median_ms));
+                by_l.entry(l)
+                    .or_default()
+                    .push((k as f64, median_n, median_ms));
+            }
+            assert!(
+                !used_ks.is_empty(),
+                "g2b: the L={l} table has no usable K level"
+            );
+            unsafe { hashtable_release(ht) };
+        }
+
+        let fit_points: Vec<(f64, f64, f64)> = cells.iter().map(|c| (c.1, c.2, c.3)).collect();
+        let fit = bn_ols3(&fit_points);
         let r2_min = bn_spec_f64(spec, "cells.G2b.fit_validity.r2_min");
         let intercept_min = bn_spec_f64(spec, "cells.G2b.fit_validity.intercept_min_ms");
         let ratio_max = bn_spec_f64(spec, "cells.G2b.fit_validity.half_slope_ratio_max");
-        let (a, t_c, t_e, r2, hs_k, hs_n) = match fit {
-            Some((coeff, r2)) => {
-                let hs_k = bn_half_slope_ratio(&points, 0, 1);
-                let hs_n = bn_half_slope_ratio(&points, 1, 2);
-                (
-                    Some(coeff[0]),
-                    Some(coeff[1]),
-                    Some(coeff[2]),
-                    Some(r2),
-                    hs_k,
-                    hs_n,
-                )
-            }
-            None => (None, None, None, None, None, None),
+        let (a, t_c, t_e, r2) = match fit {
+            Some((coeff, r2)) => (Some(coeff[0]), Some(coeff[1]), Some(coeff[2]), Some(r2)),
+            None => (None, None, None, None),
         };
-        let valid = match (a, r2, hs_k, hs_n) {
-            (Some(a), Some(r2), Some(hk), Some(hn)) => {
-                r2 >= r2_min && a > intercept_min && hk <= ratio_max && hn <= ratio_max
-            }
-            _ => false,
+        let cond = bn_condition_number(&fit_points);
+        let hs_k = bn_half_slope_ratio(&fit_points, 0, 1);
+        let hs_n = bn_half_slope_ratio(&fit_points, 1, 2);
+        let per_l: Vec<(usize, Option<f64>)> = by_l
+            .iter()
+            .map(|(&l, pts)| (l, bn_half_slope_linear(pts, 0)))
+            .collect();
+        let per_l_ok = per_l
+            .iter()
+            .all(|(_, r)| matches!(r, Some(x) if *x <= ratio_max));
+        let reason = if a.is_none() {
+            "rank_deficient"
+        } else if cond.is_none_or(|c| c > 1e3) {
+            "ill_conditioned"
+        } else if r2.unwrap_or(0.0) < r2_min {
+            "low_r2"
+        } else if a.unwrap_or(f64::NEG_INFINITY) <= intercept_min {
+            "negative_intercept"
+        } else if !matches!(hs_k, Some(x) if x <= ratio_max)
+            || !matches!(hs_n, Some(x) if x <= ratio_max)
+        {
+            "half_slope"
+        } else if !per_l_ok {
+            "half_slope_per_L"
+        } else {
+            "ok"
         };
+        let valid = reason == "ok";
+        let per_l_json = per_l
+            .iter()
+            .map(|(l, r)| format!("{{\"L\":{l},\"half_slope_ratio_K\":{}}}", bn_opt(*r)))
+            .collect::<Vec<_>>()
+            .join(",");
         let json = format!(
-            "{{\"shape\":\"{}\",\"buckets\":{buckets},\"table_llc_factor\":{factor:.3},\"points\":[{}],\"fit\":{{\"a_ms\":{},\"t_c_ms\":{},\"t_e_ms\":{},\"r2\":{},\"half_slope_ratio_K\":{},\"half_slope_ratio_N\":{},\"valid\":{valid}}}}}",
+            "{{\"shape\":\"{}\",\"method\":\"2d_K_L\",\"table_llc_factor\":{factor:.3},\"tables\":[{}],\"points\":[{}],\"fit\":{{\"a_ms\":{},\"t_c_ms\":{},\"t_e_ms\":{},\"r2\":{},\"condition_number\":{},\"condition_number_def\":\"scaled_l2_columns_[1,K,N]\",\"half_slope_ratio_K\":{},\"half_slope_ratio_N\":{},\"half_slope_ratio_K_by_L\":[{}],\"valid\":{valid},\"reason\":\"{}\"}}}}",
             shape.name(),
-            json_points.join(","),
+            tables_json.join(","),
+            raw_points.join(","),
             bn_opt(a),
             bn_opt(t_c),
             bn_opt(t_e),
             bn_opt(r2),
+            bn_opt(cond),
             bn_opt(hs_k),
             bn_opt(hs_n),
+            per_l_json,
+            bn_json_escape(reason),
         );
         BnRateFit {
             json,
@@ -11313,6 +11551,9 @@ mod tests {
             t_c_ms: t_c,
             t_e_ms: t_e,
             valid,
+            reason: reason.to_string(),
+            n_lo: if n_lo.is_finite() { n_lo } else { 0.0 },
+            n_hi,
         }
     }
 
@@ -11328,19 +11569,19 @@ mod tests {
         let factor = bn_spec_f64(spec, "cells.G2b.fit_validity.table_llc_factor_min");
         let target_bytes = (factor as u64).saturating_mul(llc_bytes);
         let entry_bytes = shape.entry_bytes().max(1) as u64;
-        let need_entries = target_bytes.div_ceil(entry_bytes).max(1);
-        let buckets = bn_next_pow2(need_entries.div_ceil(34) as usize).max(64);
+        let buckets = bn_rate_buckets(target_bytes, entry_bytes, 34);
         let (_ty, ht, counts, first) = unsafe { bn_build_fixed(shape, buckets, 34) };
+        let populated = bn_populated(&counts);
         let mut value = vec![0u8; shape.value_bytes()];
         bn_value_into(shape, 0, &mut value);
-        let k = 16usize.min(buckets);
+        let k = 16usize.min(populated.len());
         let mut measured = Vec::new();
         let mut json_points = Vec::new();
         let rng = 0x0ad1_0003_0000_0000u64 ^ (shape as u64);
         let mut last_n = 0usize;
         for rep in 0..reps {
             let mut r = rng ^ rep as u64;
-            let chosen = bn_pick_buckets(&mut r, buckets, k);
+            let chosen = bn_pick_buckets(&mut r, &populated, k);
             let n: usize = chosen.iter().map(|&b| counts[b]).sum();
             last_n = n;
             let (bytes, us, _wall) =
@@ -11355,10 +11596,11 @@ mod tests {
         }
         unsafe { hashtable_release(ht) };
         let measured_med = bn_median(measured);
+        // Ruling 2: the 100 B validation is always predicted, even when the parent
+        // rate fit is invalid; the fit coefficients still exist unless the design is
+        // rank-deficient (the 2-D design makes that not happen).
         let predicted = match (rate.a_ms, rate.t_c_ms, rate.t_e_ms) {
-            (Some(a), Some(tc), Some(te)) if rate.valid => {
-                Some(a + tc * k as f64 + te * last_n as f64)
-            }
+            (Some(a), Some(tc), Some(te)) => Some(a + tc * k as f64 + te * last_n as f64),
             _ => None,
         };
         let tolerance = bn_spec_f64(spec, "cells.G2b.sweep_axes.validation.tolerance_pct");
@@ -11369,11 +11611,16 @@ mod tests {
                 ((measured_med - p).abs() / p) * 100.0 <= tolerance
             }
         });
+        assert!(
+            predicted.is_some(),
+            "g2b: the 100 B validation must be predicted (predicted_ms is never null)"
+        );
         format!(
-            "{{\"shape\":\"{}\",\"K\":{k},\"N\":{last_n},\"points\":[{}],\"measured_median_ms\":{measured_med:.6},\"predicted_ms\":{},\"tolerance_pct\":{tolerance:.3},\"within_tolerance\":{}}}",
+            "{{\"shape\":\"{}\",\"K\":{k},\"N\":{last_n},\"points\":[{}],\"measured_median_ms\":{measured_med:.6},\"predicted_ms\":{},\"fit_valid\":{},\"tolerance_pct\":{tolerance:.3},\"within_tolerance\":{}}}",
             shape.name(),
             json_points.join(","),
             bn_opt(predicted),
+            rate.valid,
             match within {
                 Some(true) => "true".to_string(),
                 Some(false) => "false".to_string(),
@@ -11384,27 +11631,51 @@ mod tests {
 
     // --- G2b: 64 KiB byte sweep ---------------------------------------------------------
 
-    fn bn_run_byte_sweep(_spec: &BTreeMap<String, String>, reps: usize) -> (String, Option<f64>) {
-        const ENTRY_KIB: usize = 64;
+    struct BnByteFit {
+        json: String,
+        t_b: Option<f64>,
+        valid: bool,
+        reason: String,
+    }
+
+    fn bn_run_byte_sweep(
+        spec: &BTreeMap<String, String>,
+        reps: usize,
+        spec_targets: &[usize],
+    ) -> BnByteFit {
+        let entry_kib = bn_spec_u64(spec, "cells.G2b.sweep_axes.bytes.entry_kib") as usize;
+        assert_eq!(
+            entry_kib, 64,
+            "g2b: the byte sweep shape supports the spec's 64 KiB entry only"
+        );
+        let targets: Vec<f64> = spec_targets.iter().map(|&t| t as f64).collect();
+        assert_eq!(
+            spec_targets.len(),
+            targets.len(),
+            "g2b: byte targets follow the gate spec"
+        );
         let shape = BnShape::Bytes64k;
         let buckets = 32usize;
         let entry = shape.entry_bytes() as f64;
         let need = (34 * buckets) as u64 * (shape.entry_bytes() as u64);
         bn_refuse_low_memory("g2b byte table", need + 300 * 1024 * 1024);
         let (_ty, ht, counts, first) = unsafe { bn_build_fixed(shape, buckets, 34) };
+        let populated = bn_populated(&counts);
         let mut value = vec![0u8; shape.value_bytes()];
         bn_value_into(shape, 0, &mut value);
         let mean_chain_mb = counts.iter().map(|&c| c as f64).sum::<f64>() / buckets as f64 * entry
             / (1024.0 * 1024.0);
-        let targets = [2.0f64, 4.0, 8.0, 16.0];
-        let mut points = Vec::new();
+        let mut raw: Vec<(f64, f64)> = Vec::new();
+        let mut med_points: Vec<(f64, f64)> = Vec::new();
         let mut json_points = Vec::new();
         let rng = 0x0ad1_0004_0000_0000u64;
         for &target in &targets {
-            let k = ((target / mean_chain_mb).round() as usize).clamp(1, buckets);
+            let k = ((target / mean_chain_mb).round() as usize).clamp(1, populated.len());
+            let mut mbs = Vec::new();
+            let mut mss = Vec::new();
             for rep in 0..reps {
                 let mut r = rng ^ ((target as u64) << 24) ^ rep as u64;
-                let chosen = bn_pick_buckets(&mut r, buckets, k);
+                let chosen = bn_pick_buckets(&mut r, &populated, k);
                 let bytes: usize = chosen
                     .iter()
                     .map(|&b| counts[b] * shape.entry_bytes())
@@ -11413,31 +11684,111 @@ mod tests {
                     unsafe { bn_touch_buckets(shape, ht, &chosen, &first, &value) };
                 let ms = us as f64 / 1000.0;
                 let mb = bytes as f64 / (1024.0 * 1024.0);
-                points.push((mb, ms));
+                raw.push((mb, ms));
+                mbs.push(mb);
+                mss.push(ms);
                 json_points.push(format!(
                     "{{\"target_mb\":{target:.1},\"rep\":{rep},\"K\":{k},\"capture_mb\":{mb:.6},\"capture_ms\":{ms:.6}}}"
                 ));
             }
+            med_points.push((bn_median(mbs), bn_median(mss)));
         }
         unsafe { hashtable_release(ht) };
-        let fit = bn_linear(&points);
+        let fit = bn_linear(&med_points);
+        let r2_min = bn_spec_f64(spec, "cells.G2b.fit_validity.r2_min");
+        let intercept_min = bn_spec_f64(spec, "cells.G2b.fit_validity.intercept_min_ms");
+        let ratio_max = bn_spec_f64(spec, "cells.G2b.fit_validity.half_slope_ratio_max");
         let (slope, intercept, r2) = match fit {
             Some((s, i, r2)) => (Some(s), Some(i), Some(r2)),
             None => (None, None, None),
         };
+        let raw3: Vec<(f64, f64, f64)> = raw.iter().map(|&(b, y)| (b, 0.0, y)).collect();
+        let hs = bn_half_slope_linear(&raw3, 0);
+        let reason = if slope.is_none() {
+            "rank_deficient"
+        } else if r2.unwrap_or(0.0) < r2_min {
+            "low_r2"
+        } else if intercept.unwrap_or(f64::NEG_INFINITY) <= intercept_min {
+            "negative_intercept"
+        } else if !matches!(hs, Some(x) if x <= ratio_max) {
+            "half_slope"
+        } else {
+            "ok"
+        };
+        let valid = reason == "ok";
         let json = format!(
-            "{{\"entry_kib\":{ENTRY_KIB},\"targets_mb\":[2,4,8,16],\"points\":[{}],\"fit\":{{\"a_ms\":{},\"t_b_ms_per_mb\":{},\"r2\":{}}}}}",
+            "{{\"entry_kib\":{entry_kib},\"targets_mb\":[{}],\"points\":[{}],\"fit\":{{\"a_ms\":{},\"t_b_ms_per_mb\":{},\"r2\":{},\"half_slope_ratio_B\":{},\"valid\":{valid},\"reason\":\"{}\"}}}}",
+            spec_targets
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
             json_points.join(","),
             bn_opt(intercept),
             bn_opt(slope),
             bn_opt(r2),
+            bn_opt(hs),
+            bn_json_escape(reason),
         );
-        (json, slope)
+        BnByteFit {
+            json,
+            t_b: slope,
+            valid,
+            reason: reason.to_string(),
+        }
     }
 
     // --- G2b: single-entry captures -----------------------------------------------------
 
-    fn bn_capture_huge(_mib: usize, source: &[u8], _warm: bool) -> (u64, f64) {
+    /// glibc `mallopt`, used only by the bench to make the cold path allocate fresh
+    /// mmap-backed memory and the warm path reuse freed heap pages (ruling 3). On
+    /// other platforms it is a no-op and the fault assertion is skipped.
+    #[cfg(all(not(miri), target_os = "linux", target_env = "gnu"))]
+    fn bn_mallopt(param: i32, value: i32) {
+        // encodings has no `libc` dependency; declare the symbol directly.
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        let _ = unsafe { mallopt(param, value) };
+    }
+
+    #[cfg(not(all(not(miri), target_os = "linux", target_env = "gnu")))]
+    fn bn_mallopt(_param: i32, _value: i32) {}
+
+    // glibc constants: M_TRIM_THRESHOLD = -1, M_MMAP_THRESHOLD = -3.
+    fn bn_alloc_cold() {
+        // Every allocation >= 64 KiB is a fresh mmap; disabling the dynamic
+        // threshold keeps it that way across reps.
+        bn_mallopt(-3, 64 * 1024);
+    }
+
+    fn bn_alloc_warm() {
+        // Large blocks come from the heap and freed pages are retained, so the next
+        // same-size capture can reuse the pages the discarded one touched.
+        bn_mallopt(-3, 64 * 1024 * 1024);
+        bn_mallopt(-1, 256 * 1024 * 1024);
+    }
+
+    /// This process's cumulative minor-fault count on Linux (`/proc/self/stat`
+    /// field 10). `None` elsewhere (the warm/cold assertion is Linux-only).
+    #[cfg(all(not(miri), target_os = "linux"))]
+    fn bn_minor_faults() -> Option<u64> {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        // The comm field may contain spaces; fields after the last ')' start at
+        // field 3 (state). minflt is field 10, index 7 of the post-comm tokens.
+        let close = stat.rfind(')')?;
+        stat[close + 1..].split_whitespace().nth(7)?.parse().ok()
+    }
+
+    #[cfg(not(all(not(miri), target_os = "linux")))]
+    fn bn_minor_faults() -> Option<u64> {
+        None
+    }
+
+    /// One single-entry capture. Returns `(captured_bytes, capture_ms,
+    /// minor_fault_delta)`; the fault delta is measured around the command, where the
+    /// destination buffer is first touched.
+    fn bn_capture_huge(source: &[u8]) -> (u64, f64, Option<u64>) {
         unsafe {
             let mut ty = Box::new(h_type());
             let ht = hashtable_create(&mut *ty);
@@ -11456,21 +11807,55 @@ mod tests {
             }
             let inbox = attach_ht(ht, false);
             let mut tm = TableMut::__mint(ht);
+            let faults_before = bn_minor_faults();
             reset_snapshot_metrics();
             l1_command_begin();
             assert!(h_del(&mut tm, b"huge"), "g2b huge: the entry exists");
             l1_command_end();
+            let faults_after = bn_minor_faults();
             let m = snapshot_metrics();
             bn_drain_clone(&inbox);
             hashtable_release(ht);
-            (m.l1_capture_max_bytes, m.l1_stall_max_us as f64 / 1000.0)
+            let delta = faults_before
+                .zip(faults_after)
+                .map(|(b, a)| a.saturating_sub(b));
+            (
+                m.l1_capture_max_bytes,
+                m.l1_stall_max_us as f64 / 1000.0,
+                delta,
+            )
         }
     }
 
-    fn bn_run_huge(spec: &BTreeMap<String, String>, reps: usize) -> (String, Option<f64>) {
-        let sizes = [4usize, 8, 16];
+    struct BnHugeFit {
+        json: String,
+        t_b_huge: Option<f64>,
+        valid: bool,
+        reason: String,
+    }
+
+    /// Cold = a fresh mmap-backed destination per capture. Warm = the same process,
+    /// after one discarded capture of the same size whose buffer was dropped, so the
+    /// allocator holds the freed (already-touched) pages. The minor-fault delta must
+    /// show the difference: ~0 for warm and >= 0.95 * s/4KiB for cold.
+    fn bn_run_huge(
+        _spec: &BTreeMap<String, String>,
+        reps: usize,
+        spec_sizes: &[usize],
+    ) -> BnHugeFit {
+        let sizes = spec_sizes.to_vec();
+        assert_eq!(
+            sizes, spec_sizes,
+            "g2b: huge sizes follow the gate spec (never a hard-coded ladder)"
+        );
+        let max_mib = sizes
+            .iter()
+            .copied()
+            .max()
+            .expect("gate spec huge ladder is non-empty");
         let mut size_json = Vec::new();
         let mut t_b_huge = None;
+        let mut all_captured = true;
         for &mib in &sizes {
             let source = vec![b'h'; mib * 1024 * 1024];
             bn_refuse_low_memory(
@@ -11479,53 +11864,112 @@ mod tests {
             );
             let mut cold = Vec::new();
             let mut warm = Vec::new();
+            let mut cold_faults = Vec::new();
+            let mut warm_faults = Vec::new();
             let mut cold_json = Vec::new();
             let mut warm_json = Vec::new();
             for rep in 0..reps {
-                let (cb, cms) = bn_capture_huge(mib, &source, false);
+                bn_alloc_cold();
+                let (cb, cms, cf) = bn_capture_huge(&source);
+                all_captured &= cb > 0;
                 cold.push(cms);
+                if let Some(f) = cf {
+                    cold_faults.push(f as f64);
+                }
                 cold_json.push(format!(
-                    "{{\"rep\":{rep},\"capture_mb\":{:.6},\"capture_ms\":{cms:.6}}}",
-                    cb as f64 / (1024.0 * 1024.0)
+                    "{{\"rep\":{rep},\"capture_mb\":{:.6},\"capture_ms\":{cms:.6},\"minor_faults\":{}}}",
+                    cb as f64 / (1024.0 * 1024.0),
+                    bn_opt(cf.map(|f| f as f64))
                 ));
-                let (wb, wms) = bn_capture_huge(mib, &source, true);
+                // Warm: touch and drop one discarded capture of the same size first.
+                bn_alloc_warm();
+                let (db, _dms, _df) = bn_capture_huge(&source);
+                assert!(db > 0, "g2b huge: the discarded capture copied the entry");
+                let (wb, wms, wf) = bn_capture_huge(&source);
+                all_captured &= wb > 0;
                 warm.push(wms);
+                if let Some(f) = wf {
+                    warm_faults.push(f as f64);
+                }
                 warm_json.push(format!(
-                    "{{\"rep\":{rep},\"capture_mb\":{:.6},\"capture_ms\":{wms:.6}}}",
-                    wb as f64 / (1024.0 * 1024.0)
+                    "{{\"rep\":{rep},\"capture_mb\":{:.6},\"capture_ms\":{wms:.6},\"minor_faults\":{}}}",
+                    wb as f64 / (1024.0 * 1024.0),
+                    bn_opt(wf.map(|f| f as f64))
                 ));
             }
             let cold_max = cold.iter().cloned().fold(0.0f64, f64::max);
             let warm_med = bn_median(warm);
-            // t_b_huge is the cold rate of the 16 MiB capture (gate-spec v8.1).
-            if mib == 16 {
+            let pages = (mib * 1024 * 1024 / 4096) as f64;
+            let cold_fault_med = (!cold_faults.is_empty()).then(|| bn_median(cold_faults.clone()));
+            let warm_fault_med = (!warm_faults.is_empty()).then(|| bn_median(warm_faults.clone()));
+            if let (Some(cm), Some(wm)) = (cold_fault_med, warm_fault_med) {
+                assert!(
+                    cm >= 0.95 * pages,
+                    "g2b huge {mib} MiB: the cold capture must fault its fresh pages (median minor faults {cm} < {})",
+                    0.95 * pages
+                );
+                assert!(
+                    wm <= (0.05 * pages).max(2.0),
+                    "g2b huge {mib} MiB: the warm capture must reuse the freed pages (median minor faults {wm} > {})",
+                    (0.05 * pages).max(2.0)
+                );
+            }
+            if mib == max_mib {
                 t_b_huge = Some(cold_max / mib as f64);
             }
             size_json.push(format!(
-                "{{\"mib\":{mib},\"cold_max_ms\":{cold_max:.6},\"warm_median_ms\":{warm_med:.6},\"cold_points\":[{}],\"warm_points\":[{}]}}",
+                "{{\"mib\":{mib},\"cold_max_ms\":{cold_max:.6},\"warm_median_ms\":{warm_med:.6},\"cold_minor_faults_median\":{},\"warm_minor_faults_median\":{},\"expected_pages\":{pages:.0},\"cold_points\":[{}],\"warm_points\":[{}]}}",
+                bn_opt(cold_fault_med),
+                bn_opt(warm_fault_med),
                 cold_json.join(","),
                 warm_json.join(",")
             ));
         }
-        let slack = bn_spec_f64(spec, "cells.G2b.fork_slack_ms");
-        let e_max = t_b_huge.map(|tb| slack / tb);
+        let valid = all_captured && t_b_huge.is_some_and(|t| t > 0.0);
+        let reason = if valid { "ok" } else { "no_capture" };
         let json = format!(
-            "{{\"sizes\":[{}],\"t_b_huge_ms_per_mib\":{},\"e_max_mib_informational\":{}}}",
+            "{{\"sizes\":[{}],\"t_b_huge_ms_per_mib\":{},\"valid\":{valid},\"reason\":\"{}\"}}",
             size_json.join(","),
             bn_opt(t_b_huge),
-            bn_opt(e_max)
+            bn_json_escape(reason)
         );
-        (json, t_b_huge)
+        BnHugeFit {
+            json,
+            t_b_huge,
+            valid,
+            reason: reason.to_string(),
+        }
     }
 
     // --- G2b: direct k checks -----------------------------------------------------------
 
-    fn bn_run_direct(_spec: &BTreeMap<String, String>, reps: usize) -> String {
+    struct BnDirect {
+        json: String,
+        n_values: Vec<f64>,
+    }
+
+    fn bn_run_direct(
+        _spec: &BTreeMap<String, String>,
+        reps: usize,
+        spec_k: &[usize],
+        spec_mid: &[bool],
+    ) -> BnDirect {
         let shape = BnShape::TinyHash;
         let buckets = 2048usize;
+        let k_fields = spec_k.to_vec();
+        let mid_rehash = spec_mid.to_vec();
+        assert_eq!(
+            k_fields, spec_k,
+            "g2b: direct k levels follow the gate spec"
+        );
+        assert_eq!(
+            mid_rehash, spec_mid,
+            "g2b: direct mid-rehash levels follow the gate spec"
+        );
         let mut out = Vec::new();
-        for &k in &[1usize, 10, 100, 1000] {
-            for &mid in &[false, true] {
+        let mut n_values = Vec::new();
+        for &k in &k_fields {
+            for &mid in &mid_rehash {
                 for rep in 0..reps {
                     let (_ty, ht, counts, _first) = unsafe { bn_build_fixed(shape, buckets, 34) };
                     // Craft `k` new fields, one per bucket 0..k.
@@ -11579,6 +12023,7 @@ mod tests {
                     bn_drain_clone(&inbox);
                     unsafe { hashtable_release(ht) };
                     let n = bytes / shape.entry_bytes() as u64;
+                    n_values.push(n as f64);
                     out.push(format!(
                         "{{\"k\":{k},\"mid_rehash\":{mid},\"rep\":{rep},\"K\":{k},\"N\":{n},\"capture_mb\":{:.6},\"capture_ms\":{:.6}}}",
                         bytes as f64 / (1024.0 * 1024.0),
@@ -11587,126 +12032,188 @@ mod tests {
                 }
             }
         }
-        format!("[{}]", out.join(","))
+        BnDirect {
+            json: format!("[{}]", out.join(",")),
+            n_values,
+        }
     }
 
     // --- G2b: two-chain ladder ----------------------------------------------------------
 
-    fn bn_run_two_chain(spec: &BTreeMap<String, String>, fork_min: f64, reps: usize) -> String {
+    /// The spec workload (ruling 1): one two-field HSET in two distinct chains, each
+    /// target field one entry of Sigma/2 bytes (the 8-byte field name is included in
+    /// the entry size), and each chain also holds `OTHER_PER_CHAIN` small 8-byte
+    /// entries that the capture walks and that are listed in the JSON. No mid-rehash:
+    /// the captured entry count is exactly 2 + 2*OTHER_PER_CHAIN.
+    fn bn_run_two_chain(
+        spec: &BTreeMap<String, String>,
+        fork_min: f64,
+        reps: usize,
+        spec_sigmas: &[usize],
+    ) -> String {
+        const OTHER_PER_CHAIN: usize = 8;
+        const OTHER_ENTRY_BYTES: u64 = 8;
+        const BUCKETS: usize = 16;
         let slack = bn_spec_f64(spec, "cells.G2b.fork_slack_ms");
         let bar = fork_min + slack;
         let shape = BnShape::TinyHash;
-        const BUCKETS: usize = 16;
-        const CHAIN_VALUE: usize = 64 * 1024;
-        const TOTAL_ENTRIES: usize = 560;
+        let sigmas = spec_sigmas.to_vec();
+        assert_eq!(
+            sigmas, spec_sigmas,
+            "g2b: two_chain sigma ladder follows the gate spec (never a hard-coded ladder)"
+        );
+        let captured_entry_count = 2 + 2 * OTHER_PER_CHAIN;
+        let other_entries_json = format!(
+            "[{{\"chain\":0,\"count\":{OTHER_PER_CHAIN},\"entry_bytes\":{OTHER_ENTRY_BYTES}}},{{\"chain\":1,\"count\":{OTHER_PER_CHAIN},\"entry_bytes\":{OTHER_ENTRY_BYTES}}}]"
+        );
         let mut out = Vec::new();
-        for &sigma in &[16usize, 8, 4] {
-            let per_chain = (sigma * 1024 * 1024 / 2) / CHAIN_VALUE;
-            assert!(per_chain >= 1, "two-chain: at least one entry per chain");
+        for &sigma in &sigmas {
+            let sigma_bytes = (sigma * 1024 * 1024) as u64;
+            assert!(
+                sigma_bytes >= 2 * OTHER_ENTRY_BYTES * 2,
+                "two_chain: Sigma is large enough for the two entries"
+            );
+            let big_entry = sigma_bytes / 2;
+            assert!(
+                big_entry > 8,
+                "two_chain: each target entry includes its 8-byte field name"
+            );
+            let big_value = (big_entry - 8) as usize;
+            let expected_bytes = sigma_bytes + 2 * OTHER_PER_CHAIN as u64 * OTHER_ENTRY_BYTES;
             let mut points = Vec::new();
             let mut all_pass = true;
-            let source_bytes = (2 * per_chain * CHAIN_VALUE) as u64;
             for rep in 0..reps {
-                bn_refuse_low_memory("g2b two-chain", source_bytes + 300 * 1024 * 1024);
+                bn_refuse_low_memory("g2b two-chain", 2 * sigma_bytes + 300 * 1024 * 1024);
                 let mut ty = Box::new(bn_type(shape));
                 let ht = unsafe { hashtable_create(&mut *ty) };
-                unsafe {
-                    hashtable_set_resize_policy(ResizePolicy::Allow);
-                    let mut tm = TableMut::__mint(ht);
-                    bn_insert(shape, &mut tm, &bn_key(shape, 0), b"seed");
-                }
+                hashtable_set_resize_policy(ResizePolicy::Allow);
                 unsafe { bn_expand_to(ht, BUCKETS) };
-                let mut chain_keys: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+                // Find one big field and OTHER small fields in each of buckets 0 and 1.
+                let mut big_keys: [Option<Vec<u8>>; 2] = [None, None];
+                let mut small_keys: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
                 {
                     let mask = (BUCKETS - 1) as u64;
                     let mut i = 1usize << 32;
-                    while chain_keys[0].len() < per_chain || chain_keys[1].len() < per_chain {
+                    while big_keys.iter().any(|x| x.is_none())
+                        || small_keys[0].len() < OTHER_PER_CHAIN
+                        || small_keys[1].len() < OTHER_PER_CHAIN
+                    {
                         let key = bn_key(shape, i);
                         let b = (hashtable_gen_hash_function(&key) & mask) as usize;
-                        if b < 2 && chain_keys[b].len() < per_chain {
-                            chain_keys[b].push(key);
+                        if b < 2 {
+                            if big_keys[b].is_none() {
+                                big_keys[b] = Some(key);
+                            } else if small_keys[b].len() < OTHER_PER_CHAIN {
+                                small_keys[b].push(key);
+                            }
                         }
                         i += 1;
                         assert!(i < 1usize << 40, "bench: two-chain search exhausted");
                     }
                 }
-                let fillers = TOTAL_ENTRIES - (1 + 2 * per_chain);
-                let value = vec![b'x'; CHAIN_VALUE];
+                let big_keys: [Vec<u8>; 2] = big_keys.map(|k| k.expect("two-chain big key"));
+                let old_big = vec![b'x'; big_value];
                 {
                     let _hold = PolicyHold::acquire();
                     unsafe {
                         let mut tm = TableMut::__mint(ht);
-                        // Keep the two crafted chains exact: a filler must not land
-                        // in bucket 0 or 1 (it would inflate the captured bytes).
-                        let mask = (BUCKETS - 1) as u64;
-                        let mut placed = 0usize;
-                        let mut i = 1usize;
-                        while placed < fillers {
-                            let key = bn_key(shape, i);
-                            let b = (hashtable_gen_hash_function(&key) & mask) as usize;
-                            if b >= 2 {
-                                bn_insert(shape, &mut tm, &key, b"v");
-                                placed += 1;
-                            }
-                            i += 1;
-                            assert!(i < 1usize << 40, "bench: filler search exhausted");
-                        }
-                        for chain in &chain_keys {
-                            for key in chain {
-                                bn_insert(shape, &mut tm, key, &value);
+                        for b in 0..2 {
+                            bn_insert(shape, &mut tm, &big_keys[b], &old_big);
+                            for key in &small_keys[b] {
+                                bn_insert(shape, &mut tm, key, &[]);
                             }
                         }
-                        assert_eq!(hashtable_size(ht), TOTAL_ENTRIES);
+                        assert_eq!(
+                            hashtable_size(ht),
+                            2 + 2 * OTHER_PER_CHAIN,
+                            "two-chain: exactly two big entries plus the listed small entries"
+                        );
                         assert_eq!(hashtable_buckets(ht), BUCKETS);
                     }
                 }
-                unsafe {
-                    test_pause_rehash(ht);
-                    assert!(
-                        hashtable_expand(ht, TOTAL_ENTRIES + 1),
-                        "bench: forced mid-rehash expansion"
-                    );
-                    assert!(is_rehashing(ht));
-                }
                 let inbox = unsafe { attach_ht(ht, false) };
-                unsafe { test_resume_rehash(ht) };
-                let keys: Vec<Vec<u8>> = chain_keys.iter().map(|c| c[0].clone()).collect();
-                let value = vec![b'y'; CHAIN_VALUE];
+                let new_big = vec![b'y'; big_value];
                 let (bytes, us, _wall) = unsafe {
                     let mut tm = TableMut::__mint(ht);
                     reset_snapshot_metrics();
                     l1_command_begin();
-                    for key in &keys {
-                        h_set(&mut tm, key, &value, entry::EXPIRY_NONE);
-                    }
+                    // One command: a two-field HSET, Sigma/2 entry bytes each.
+                    h_set(&mut tm, &big_keys[0], &new_big, entry::EXPIRY_NONE);
+                    h_set(&mut tm, &big_keys[1], &new_big, entry::EXPIRY_NONE);
                     l1_command_end();
                     let m = snapshot_metrics();
                     (m.l1_capture_max_bytes, m.l1_stall_max_us, 0u64)
                 };
+                assert_eq!(
+                    bytes,
+                    expected_bytes,
+                    "two_chain: the capture must be the two Sigma/2 entries plus the {} listed 8-byte chain entries (got {bytes} B, expected {expected_bytes} B)",
+                    2 * OTHER_PER_CHAIN
+                );
                 bn_drain_clone(&inbox);
                 unsafe { hashtable_release(ht) };
                 let ms = us as f64 / 1000.0;
                 let pass = ms <= bar;
                 all_pass &= pass;
                 points.push(format!(
-                    "{{\"rep\":{rep},\"capture_mb\":{:.6},\"capture_ms\":{ms:.6},\"bar_ms\":{bar:.6},\"pass\":{pass}}}",
+                    "{{\"rep\":{rep},\"capture_mb\":{:.6},\"capture_ms\":{ms:.6},\"captured_entry_count\":{captured_entry_count},\"bar_ms\":{bar:.6},\"pass\":{pass}}}",
                     bytes as f64 / (1024.0 * 1024.0)
                 ));
             }
             out.push(format!(
-                "{{\"sigma_mib\":{sigma},\"source_chain_bytes\":{source_bytes},\"bar_ms\":{bar:.6},\"all_pass_informational\":{all_pass},\"points\":[{}]}}",
+                "{{\"sigma_mib\":{sigma},\"big_entry_bytes\":{big_entry},\"big_value_bytes\":{big_value},\"two_fields\":2,\"other_entries_per_chain\":{OTHER_PER_CHAIN},\"other_entry_bytes\":{OTHER_ENTRY_BYTES},\"captured_entry_count\":{captured_entry_count},\"expected_capture_bytes\":{expected_bytes},\"source_chain_bytes\":{sigma_bytes},\"other_entries\":{other_entries_json},\"bar_ms\":{bar:.6},\"all_pass_informational\":{all_pass},\"points\":[{}]}}",
                 points.join(",")
             ));
         }
         format!("[{}]", out.join(","))
     }
 
+    /// A published rate/bound (ruling 4): `{value, valid, reason}`. An invalid fit or
+    /// a missing value is `value: null` with a reason, never a number.
+    fn bn_published_obj(value: Option<f64>, valid: bool, reason: &str) -> String {
+        if valid
+            && let Some(v) = value
+            && v.is_finite()
+        {
+            return format!("{{\"value\":{v:.6},\"valid\":true,\"reason\":\"ok\"}}");
+        }
+        format!(
+            "{{\"value\":null,\"valid\":false,\"reason\":\"{}\"}}",
+            bn_json_escape(reason)
+        )
+    }
+
+    /// A published bound: it inherits its fit's validity and is nulled when outside the
+    /// measured range of its axis (`outside_measured_range`). Returns the JSON object
+    /// and the value actually published, so the bench can assert the range rule.
+    fn bn_bound(
+        value: Option<f64>,
+        fit_valid: bool,
+        fit_reason: &str,
+        lo: f64,
+        hi: f64,
+    ) -> (String, Option<f64>) {
+        if !fit_valid || value.is_none() {
+            let reason = if fit_valid { "unavailable" } else { fit_reason };
+            return (bn_published_obj(None, false, reason), None);
+        }
+        let v = value.expect("checked above");
+        if !v.is_finite() || v < lo || v > hi {
+            return (
+                bn_published_obj(None, false, "outside_measured_range"),
+                None,
+            );
+        }
+        (bn_published_obj(Some(v), true, "ok"), Some(v))
+    }
+
     /// G2b: rates, byte sweep, single-entry captures, direct checks and the two-chain
-    /// ladder. Required env: `ADR10_SPEC`, `ADR10_G2B_VALKEY_FORK_MIN_MS` and
+    /// ladder. Every size, ladder and k level is read from the gate spec (ruling 5).
+    /// Required env: `ADR10_SPEC`, `ADR10_G2B_VALKEY_FORK_MIN_MS` and
     /// `ADR10_G2B_FORK_MIN_SOURCE`. Optional: `ADR10_G2B_LLC_BYTES`,
-    /// `ADR10_G2B_K_LEVELS`, `ADR10_G2B_SMOKE`, `ADR10_OUT`.
+    /// `ADR10_G2B_K_LEVELS`, `ADR10_G2B_SMOKE`, `ADR10_G2B_STRICT`, `ADR10_OUT`.
     #[test]
-    #[ignore = "ADR-0010 (c) 4e-2b fix1 G2b bench; run explicitly in release"]
+    #[ignore = "ADR-0010 (c) 4e-2b fix2 G2b bench; run explicitly in release"]
     fn g2b_capture_bench() {
         let spec = bn_spec_required();
         let fork_min = bn_env_f64("ADR10_G2B_VALKEY_FORK_MIN_MS")
@@ -11715,6 +12222,7 @@ mod tests {
         let fork_min_source = bn_env("ADR10_G2B_FORK_MIN_SOURCE")
             .expect("g2b requires --valkey-fork-min-source (provenance is mandatory)");
         let smoke = bn_flag("ADR10_G2B_SMOKE");
+        let strict = bn_flag("ADR10_G2B_STRICT");
         let slack = bn_spec_f64(&spec, "cells.G2b.fork_slack_ms");
         let reps = bn_spec_u64(&spec, "cells.G2b.fit_validity.reps_min") as usize;
         let reps_min = bn_spec_u64(&spec, "cells.G2b.fit_validity.reps_min") as usize;
@@ -11726,47 +12234,146 @@ mod tests {
         hashtable_set_hash_function_seed(&ADR10_SEED);
         hashtable_set_resize_policy(ResizePolicy::Allow);
 
+        // Every ladder comes from the spec; the run functions assert they use it.
+        let huge_sizes = bn_spec_usize_list(&spec, "cells.G2b.sweep_axes.huge.mib");
+        let byte_targets = bn_spec_usize_list(&spec, "cells.G2b.sweep_axes.bytes.mb");
+        let two_chain_sigmas = bn_spec_usize_list(&spec, "cells.G2b.two_chain.sigma_mib");
+        let direct_k = bn_spec_usize_list(&spec, "cells.G2b.direct_checks.k_fields");
+        let direct_mid = bn_spec_bool_list(&spec, "cells.G2b.direct_checks.mid_rehash");
+
         let hash_rate = bn_run_rate_shape(BnShape::TinyHash, &spec, llc_bytes, reps);
         let set_rate = bn_run_rate_shape(BnShape::TinySet, &spec, llc_bytes, reps);
         let val_hash = bn_run_validation(BnShape::Hash100b, &spec, llc_bytes, &hash_rate, reps);
         let val_set = bn_run_validation(BnShape::Set100b, &spec, llc_bytes, &set_rate, reps);
-        let (byte_json, t_b) = bn_run_byte_sweep(&spec, reps);
-        let (huge_json, t_b_huge) = bn_run_huge(&spec, reps);
-        let direct_json = bn_run_direct(&spec, reps);
-        let two_chain_json = bn_run_two_chain(&spec, fork_min, reps);
+        let byte_fit = bn_run_byte_sweep(&spec, reps, &byte_targets);
+        let huge = bn_run_huge(&spec, reps, &huge_sizes);
+        let direct = bn_run_direct(&spec, reps, &direct_k, &direct_mid);
+        let two_chain_json = bn_run_two_chain(&spec, fork_min, reps, &two_chain_sigmas);
 
-        // Conservative top-level rates: the larger t_e (and its shape's t_c/a).
-        let (pick_a, pick_c, pick_e) =
-            if set_rate.t_e_ms.unwrap_or(f64::MIN) >= hash_rate.t_e_ms.unwrap_or(f64::MIN) {
-                (set_rate.a_ms, set_rate.t_c_ms, set_rate.t_e_ms)
+        if strict {
+            assert!(
+                hash_rate.valid,
+                "G2b: every rate fit meets fit_validity (tiny-field hash: {})",
+                hash_rate.reason
+            );
+            assert!(
+                set_rate.valid,
+                "G2b: every rate fit meets fit_validity (tiny-member set: {})",
+                set_rate.reason
+            );
+            assert!(
+                byte_fit.valid,
+                "G2b: the t_b fit meets fit_validity ({})",
+                byte_fit.reason
+            );
+            assert!(
+                huge.valid,
+                "G2b: the single-entry captures are valid ({})",
+                huge.reason
+            );
+        }
+
+        // Conservative top-level rate: the valid fit with the larger t_e. If neither
+        // fit is valid, report the larger t_e but publish null (ruling 4).
+        let mut chosen = &hash_rate;
+        let mut best = f64::MIN;
+        let mut any_valid = false;
+        for f in [&hash_rate, &set_rate] {
+            if f.valid && (!any_valid || f.t_e_ms.unwrap_or(f64::MIN) > best) {
+                chosen = f;
+                best = f.t_e_ms.unwrap_or(f64::MIN);
+                any_valid = true;
+            }
+        }
+        if !any_valid {
+            chosen = if set_rate.t_e_ms.unwrap_or(f64::MIN) > hash_rate.t_e_ms.unwrap_or(f64::MIN) {
+                &set_rate
             } else {
-                (hash_rate.a_ms, hash_rate.t_c_ms, hash_rate.t_e_ms)
+                &hash_rate
             };
-        let _ = pick_a;
+        }
+        let rate_valid = chosen.valid;
+        let rate_reason = chosen.reason.as_str();
         let budget = fork_min + slack;
-        let n_max = pick_e.filter(|t| *t > 0.0).map(|t| budget / t);
-        let sigma_max = t_b.filter(|t| *t > 0.0).map(|t| budget / t);
-        let e_max = t_b_huge.filter(|t| *t > 0.0).map(|t| slack / t);
-        let pvm = format!("[{val_hash},{val_set}]");
 
+        let t_c_obj = bn_published_obj(chosen.t_c_ms, rate_valid, rate_reason);
+        let t_e_obj = bn_published_obj(chosen.t_e_ms, rate_valid, rate_reason);
+        let t_b_obj = bn_published_obj(byte_fit.t_b, byte_fit.valid, &byte_fit.reason);
+        let t_b_huge_obj = bn_published_obj(huge.t_b_huge, huge.valid, &huge.reason);
+
+        // Measured N range: both rate shapes' sweeps plus the direct checks.
+        let mut n_lo = hash_rate.n_lo.min(set_rate.n_lo);
+        let mut n_hi = hash_rate.n_hi.max(set_rate.n_hi);
+        for &n in &direct.n_values {
+            n_lo = n_lo.min(n);
+            n_hi = n_hi.max(n);
+        }
+        let sigma_lo = *two_chain_sigmas.iter().min().expect("spec ladder") as f64;
+        let sigma_hi = *two_chain_sigmas.iter().max().expect("spec ladder") as f64;
+        let e_lo = *huge_sizes.iter().min().expect("spec ladder") as f64;
+        let e_hi = *huge_sizes.iter().max().expect("spec ladder") as f64;
+
+        let n_max_raw = rate_valid
+            .then(|| chosen.t_e_ms.filter(|t| *t > 0.0).map(|t| budget / t))
+            .flatten();
+        let sigma_max_raw = byte_fit
+            .valid
+            .then(|| byte_fit.t_b.filter(|t| *t > 0.0).map(|t| budget / t))
+            .flatten();
+        let e_max_raw = huge
+            .valid
+            .then(|| huge.t_b_huge.filter(|t| *t > 0.0).map(|t| slack / t))
+            .flatten();
+        let (n_max_obj, n_max_pub) = bn_bound(n_max_raw, rate_valid, rate_reason, n_lo, n_hi);
+        let (sigma_max_obj, sigma_max_pub) = bn_bound(
+            sigma_max_raw,
+            byte_fit.valid,
+            &byte_fit.reason,
+            sigma_lo,
+            sigma_hi,
+        );
+        let (e_max_obj, e_max_pub) = bn_bound(e_max_raw, huge.valid, &huge.reason, e_lo, e_hi);
+
+        // The range rule is a method invariant, not just formatting: a published bound
+        // that is outside its measured axis is a bug (finding 4).
+        if let Some(v) = n_max_pub {
+            assert!(
+                v >= n_lo && v <= n_hi,
+                "G2b: n_max {v} published outside the measured N range [{n_lo}, {n_hi}]"
+            );
+        }
+        if let Some(v) = sigma_max_pub {
+            assert!(
+                v >= sigma_lo && v <= sigma_hi,
+                "G2b: sigma_max_mb {v} published outside the measured sigma range [{sigma_lo}, {sigma_hi}]"
+            );
+        }
+        if let Some(v) = e_max_pub {
+            assert!(
+                v >= e_lo && v <= e_hi,
+                "G2b: e_max_mib {v} published outside the measured capture range [{e_lo}, {e_hi}]"
+            );
+        }
+
+        let pvm = format!("[{val_hash},{val_set}]");
         let out = format!(
-            "{{\"schema\":\"ferrokv.adr0010.4e2b.g2b.v2\",\"fork_min_ms\":{fork_min:.6},\"fork_min_source\":\"{}\",\"smoke\":{smoke},\"fork_slack_ms\":{slack:.6},\"reps\":{reps},\"llc_bytes\":{llc_bytes},\"llc_source\":\"{}\",\"t_c_ms\":{},\"t_e_ms\":{},\"t_b_ms_per_mb\":{},\"t_b_huge_ms_per_mib\":{},\"n_max\":{},\"sigma_max_mb\":{},\"e_max_mib\":{},\"bounds_informational\":true,\"rates\":[{},{}],\"validation_100b\":{},\"predicted_vs_measured\":{},\"byte_sweep\":{},\"huge\":{},\"direct_checks\":{},\"two_chain\":{}}}",
+            "{{\"schema\":\"ferrokv.adr0010.4e2b.g2b.v2\",\"method\":\"2d_K_L_rates\",\"method_change\":\"K is swept on each of three chain lengths L in {{8,17,34}} (N=L*K would be collinear at one fixed fill); the scaled condition number of [1,K,N] must be <= 1e3\",\"fork_min_ms\":{fork_min:.6},\"fork_min_source\":\"{}\",\"smoke\":{smoke},\"fork_slack_ms\":{slack:.6},\"reps\":{reps},\"llc_bytes\":{llc_bytes},\"llc_source\":\"{}\",\"t_c_ms\":{},\"t_e_ms\":{},\"t_b_ms_per_mb\":{},\"t_b_huge_ms_per_mib\":{},\"n_max\":{},\"sigma_max_mb\":{},\"e_max_mib\":{},\"n_range\":{{\"lo\":{n_lo:.3},\"hi\":{n_hi:.3}}},\"sigma_range_mib\":{{\"lo\":{sigma_lo:.3},\"hi\":{sigma_hi:.3}}},\"huge_range_mib\":{{\"lo\":{e_lo:.3},\"hi\":{e_hi:.3}}},\"bounds_informational\":true,\"rates\":[{},{}],\"validation_100b\":{},\"predicted_vs_measured\":{},\"byte_sweep\":{},\"huge\":{},\"direct_checks\":{},\"two_chain\":{}}}",
             bn_json_escape(&fork_min_source),
             bn_json_escape(&llc_source),
-            bn_opt(pick_c),
-            bn_opt(pick_e),
-            bn_opt(t_b),
-            bn_opt(t_b_huge),
-            bn_opt(n_max),
-            bn_opt(sigma_max),
-            bn_opt(e_max),
+            t_c_obj,
+            t_e_obj,
+            t_b_obj,
+            t_b_huge_obj,
+            n_max_obj,
+            sigma_max_obj,
+            e_max_obj,
             hash_rate.json,
             set_rate.json,
             pvm,
             pvm,
-            byte_json,
-            huge_json,
-            direct_json,
+            byte_fit.json,
+            huge.json,
+            direct.json,
             two_chain_json,
         );
         println!("ADR10_G2B {out}");
@@ -11921,7 +12528,11 @@ mod tests {
                 true,
             ),
         ];
-        let mib = bn_env_usize("ADR10_G10_MIB").unwrap_or(16);
+        // The wire-op ladder is the spec's; the step bench defaults to its largest
+        // size (a single huge entry) instead of a hard-coded constant.
+        let wire_sizes = bn_spec_usize_list(&spec, "cells.G10.wire_ops.sizes_mib");
+        let default_mib = *wire_sizes.iter().max().expect("wire ladder");
+        let mib = bn_env_usize("ADR10_G10_MIB").unwrap_or(default_mib);
         assert!((1..=64).contains(&mib), "G10 step entry is 1..64 MiB");
         let reps = bn_env_usize("ADR10_G10_REPS").unwrap_or(3).max(3);
         let strict = bn_flag("ADR10_G10_STRICT");
