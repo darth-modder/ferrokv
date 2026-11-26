@@ -29,13 +29,17 @@ A tampered line breaks the hash chain (or the head anchor) and the fold reports
 a run-level integrity error.  `fold` verifies the anchor itself, so a
 self-consistent rebuild of an anchored line is still an integrity error.
 """
-import fcntl
 import hashlib
 import json
 import os
 import sys
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-Linux platforms raise in _boot_id
+    fcntl = None
 
 GENESIS = "0" * 64
 
@@ -671,6 +675,8 @@ class CellStore:
         return self._load_checked(advance=False)
 
     def _lock(self):
+        if fcntl is None:  # pragma: no cover - non-Linux
+            raise NotImplementedError("append locking requires fcntl")
         fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
