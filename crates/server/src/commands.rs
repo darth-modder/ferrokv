@@ -218,6 +218,7 @@ impl Server {
             snapshot_last_clones_attached: 0,
             snapshot_last_attached_bytes: 0,
             snapshot_last_attached_buckets: 0,
+            snapshot_last_attached_entries: 0,
             snapshot_clone_done_us: 0,
             snapshot_pump_us_at_clone_done: 0,
             snapshot_traversal_done_us: 0,
@@ -349,7 +350,8 @@ impl Server {
     /// Start-of-BGSAVE reset for every per-run snapshot counter (ADR-0010 (c)
     /// 4b). The "last" fields (`snapshot_last_start_us`, `snapshot_last_attach_us`,
     /// `snapshot_last_clones_attached`, `snapshot_last_attached_bytes`,
-    /// `snapshot_last_attached_buckets`, `snapshot_last_run_elapsed_us`,
+    /// `snapshot_last_attached_buckets`, `snapshot_last_attached_entries`,
+    /// `snapshot_last_run_elapsed_us`,
     /// `snapshot_last_traversal_us`, the `rdb_*` fields and the event-loop
     /// totals) are intentionally untouched here: a failed start leaves the
     /// previous run's coherent last set, and a successful start overwrites

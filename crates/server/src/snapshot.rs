@@ -624,6 +624,7 @@ impl Server {
             // spawn leaves the previous run's coherent "last" set.
             self.snapshot_last_attached_bytes = keyspace::attached_bytes_total() as u64;
             self.snapshot_last_attached_buckets = keyspace::attached_buckets_total() as u64;
+            self.snapshot_last_attached_entries = keyspace::attached_entries_total() as u64;
             self.snapshot = Some(SnapshotRun {
                 sink: Rc::new(RefCell::new(Box::new(keyspace::VecSink(Vec::new())))),
                 cancelled: Rc::new(Cell::new(false)),
@@ -706,6 +707,7 @@ impl Server {
             // G4 (4e-2i): the attach totals are latched at the burst.
             self.snapshot_last_attached_bytes = keyspace::attached_bytes_total() as u64;
             self.snapshot_last_attached_buckets = keyspace::attached_buckets_total() as u64;
+            self.snapshot_last_attached_entries = keyspace::attached_entries_total() as u64;
             // ADR-0010 (c) step 4e-2h: the G1 negative proof sleeps after the
             // attach burst (so the burst measurement stays honest) and before
             // the BGSAVE reply.
@@ -6023,6 +6025,12 @@ mod clone_server_tests {
             server.snapshot_last_attached_buckets > 0,
             "the attached tables' bucket total is latched at the burst"
         );
+        // ADR-0010 (c) 4e-2i fix1b G4: the attach burst records the live entry
+        // count of every table; 30 hashes of 1200 fields each is 36000.
+        assert_eq!(
+            server.snapshot_last_attached_entries, 36_000,
+            "the attached tables' live entry count is latched at the burst"
+        );
         assert_eq!(
             info_field(&mut server, b"persistence", "snapshot_last_attached_bytes"),
             server.snapshot_last_attached_bytes.to_string()
@@ -6034,6 +6042,14 @@ mod clone_server_tests {
                 "snapshot_last_attached_buckets"
             ),
             server.snapshot_last_attached_buckets.to_string()
+        );
+        assert_eq!(
+            info_field(
+                &mut server,
+                b"persistence",
+                "snapshot_last_attached_entries"
+            ),
+            server.snapshot_last_attached_entries.to_string()
         );
         assert_eq!(
             info_field(&mut server, b"persistence", "snapshot_last_clones_attached"),
@@ -6109,6 +6125,18 @@ mod clone_server_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(server.rdb_last_bgsave_ok, "the save commits");
+        // ADR-0010 (c) 4e-2i fix1b G4: a write-free save copies every attached
+        // entry exactly once, and INFO reports that same value (the
+        // `entries_copied_pass` equality on a write-free rep).
+        let entries_copied = keyspace::snapshot_metrics().clone_entries_copied;
+        assert_eq!(
+            entries_copied, server.snapshot_last_attached_entries,
+            "a write-free save copies exactly the attached entries"
+        );
+        assert_eq!(
+            info_field(&mut server, b"persistence", "snapshot_clone_entries_copied"),
+            entries_copied.to_string()
+        );
         assert!(
             server.snapshot_last_run_elapsed_us > 0,
             "the last run's wall time is kept after it ends"
@@ -6868,6 +6896,18 @@ mod thread_clone_server_tests {
         assert!(
             server.snapshot_last_attached_buckets > 0,
             "the thread build latches the attached bucket total"
+        );
+        assert!(
+            server.snapshot_last_attached_entries > 0,
+            "the thread build latches the attached live entry count"
+        );
+        assert_eq!(
+            info_field(
+                &mut server,
+                b"persistence",
+                "snapshot_last_attached_entries"
+            ),
+            server.snapshot_last_attached_entries.to_string()
         );
         let end = Instant::now() + Duration::from_secs(120);
         while !keyspace::snapshot_stream::test_parked_before_rename() {
