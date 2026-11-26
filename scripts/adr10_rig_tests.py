@@ -2146,6 +2146,7 @@ def test_mt_4_predicate_inputs_are_safe():
                 continue
             row = row_by_path.get(item)
             assert row is not None, (name, item)
+            assert row.req is records.R, (name, item, row.req)
             kind = row.kind
             ok = kind == "bool" or (isinstance(kind, tuple)
                                     and kind[0] == "enum")
@@ -2168,42 +2169,108 @@ def test_mt_5_conditional_rows_are_exercised():
         assert _classify(rec, ctx)["outcome"] in records.ENUMS["OUTCOMES"]
 
 
+def _mt6_applies(cid, rec):
+    ident = rec["id"]
+    phases = rec["phases"]
+    engine = ident["engine"]
+    gate = rec["prov"]["gate_mode"]
+    bracket = rec.get("void", {}).get("bracket") is not None
+    memory = (type(rec.get("memory")) is dict
+              and bool(rec["memory"].get("phases")))
+    loadgen0 = bool(phases) and phases[0].get("loadgen") is not None
+    returns = {
+        "C1": True,
+        "C2": loadgen0,
+        "C3": phases[0]["save"].get("first1_ns") is not None,
+        "C4": engine in records.FERRO,
+        "C5": phases[0].get("first_write") is not None,
+        "C6": len(phases) >= 2,
+        "C7": memory,
+        "C8": ident["os"] == "linux"
+              and type(rec.get("host", {}).get("affinity")) is dict,
+        "C9": gate,
+        "C10": True,
+        "C11": gate,
+        "C12": True,
+        "C13": all("dump" in ph for ph in phases),
+        "C14": bracket,
+        "C15": True,
+        "C16": bracket,
+        "C17": ident["row"] == "R8w" and engine == "ferrokv-default",
+        "C18": loadgen0,
+        "C19": True,
+        "C20": len(phases) >= 2 and loadgen0
+               and phases[1].get("loadgen") is not None,
+        "C21": bracket,
+        "C21b": engine in records.FERRO,
+        "C22": bracket,
+        "C23": True,
+        "C24": engine in records.FERRO
+               and phases[0].get("drain_end_reason") == "drained",
+        "C25": True,
+        "C26": ident["row"] in ("R1", "R2", "R3", "R5", "R8w")
+               and ident["config"]["layout"] in ("one", "10k100k", "16k65k"),
+        "C27": gate and ident["os"] == "linux",
+        "C28": True,
+        "C29": True,
+        "C29a": rec["exit"].get("returncode") is not None,
+        "C30": engine == "valkey",
+        "C31": phases[0].get("segments") is not None,
+        "C32": memory,
+        "C33": any(records.PHASE_ATTR[ph["name"]]["lcal"] for ph in phases),
+        "C34": loadgen0,
+        "C35": True,
+        "C36": any(ph.get("wire_op") is not None
+                   or ph.get("r4_op") is not None for ph in phases),
+        "C37": records.PHASE_ATTR[phases[0]["name"]]["g15"] and loadgen0,
+        "C38": True,
+    }
+    return returns[cid]
+
+
 def test_mt_6_every_constraint_has_violate():
     ids = {c.id for c in records.CONSTRAINTS}
     assert set(records.VIOLATE) == ids
-    fixtures = {"C30": (f2_record(), golden_ctx()),
-                "C33": dg_r5l50(), "C36": dg_r8w_v(),
-                "C37": dg_r5s(), "C38": (f3_record(), golden_ctx()),
-                "C17": dg_r8w_d()}
     s3_detected = {"C10": "id.position", "C12": "copy_sha256",
                    "C17": "engine_not_in_order",
                    "C35": "engine_config"}
-    for cid in ids:
-        if cid == "C38":
-            rec, ctx = f3_record(), golden_ctx()
-            rec["class"] = {"outcome": "VALID", "criterion": None,
-                            "reasons": ["tampered"], "missing_fields": [],
-                            "voided_clauses": []}
-            verdict = records.verify_stored(
-                json.dumps(rec).encode(), real_spec(), ctx, mechanics)
-            assert verdict.consistent is False, cid
-            continue
-        rec, ctx = fixtures.get(cid, (f1_record(), golden_ctx()))
-        rec, ctx = records.VIOLATE[cid](rec, ctx, records.bind(real_spec()))
-        if cid not in s3_detected:
-            records.rederive(rec, real_spec(), ctx)
-        got = _classify(rec, ctx)
-        assert got["outcome"] == "ERROR", (cid, got)
-        assert not any("internal_validator_fault" in r for r in got["reasons"]), cid
-        mentioned = set()
-        for reason in got["reasons"]:
-            mentioned.update(re.findall(r"C\d+[ab]?", reason))
-        assert mentioned <= {cid}, (cid, mentioned, got["reasons"])
-        if cid in s3_detected:
-            assert any(s3_detected[cid] in r for r in got["reasons"]), \
-                (cid, got["reasons"])
-        else:
-            assert any(cid in r for r in got["reasons"]), (cid, got["reasons"])
+    goldens = _golden_cases()
+    hits = {}
+    for cid in sorted(ids):
+        for name, (rec, ctx) in goldens.items():
+            if not _mt6_applies(cid, rec):
+                continue
+            hits.setdefault(cid, []).append(name)
+            if cid == "C38":
+                rec = copy.deepcopy(rec)
+                ctx = copy.deepcopy(ctx)
+                rec["class"] = {"outcome": "VALID", "criterion": None,
+                                "reasons": ["tampered"], "missing_fields": [],
+                                "voided_clauses": []}
+                verdict = records.verify_stored(
+                    json.dumps(rec).encode(), real_spec(), ctx, mechanics)
+                assert verdict.consistent is False, (cid, name)
+                continue
+            rec, ctx = records.VIOLATE[cid](
+                rec, ctx, records.bind(real_spec()))
+            if cid not in s3_detected:
+                records.rederive(rec, real_spec(), ctx)
+            got = _classify(rec, ctx)
+            assert got["outcome"] == "ERROR", (cid, name, got)
+            assert not any("internal_validator_fault" in r
+                           for r in got["reasons"]), (cid, name)
+            mentioned = set()
+            for reason in got["reasons"]:
+                mentioned.update(re.findall(r"C\d+[ab]?", reason))
+            assert mentioned <= {cid}, (cid, name, mentioned, got["reasons"])
+            if cid in s3_detected:
+                assert any(s3_detected[cid] in r for r in got["reasons"]), \
+                    (cid, name, got["reasons"])
+            else:
+                assert any(cid in r for r in got["reasons"]), \
+                    (cid, name, got["reasons"])
+    assert set(hits) == ids, ids - set(hits)
+    assert len({name for names in hits.values() for name in names}) > 1
 
 
 def test_mt_7_out_of_kind_values():
@@ -2270,7 +2337,7 @@ def test_mt_9_ctx_table_keys():
         assert key in records.CTX_TABLE
 
 
-def test_mt_10_every_feed_is_a_token():
+def _feed_decision_names():
     decisions = set(records.ENUMS["OUTCOMES"])
     decisions |= set(records.ENUMS["VOID_CRITERIA"])
     decisions |= set(records.ENUMS["INVALID_REASONS"])
@@ -2281,13 +2348,41 @@ def test_mt_10_every_feed_is_a_token():
     decisions |= set(records.DERIVE)
     decisions |= set(records.CTX_TABLE)
     decisions |= {_pattern(comps).split(".")[-1] for comps, _r, _b in _rows()}
-    for _c, row, _b in _rows():
+    decisions |= {"VOID." + c for c in records.ENUMS["VOID_CRITERIA"]}
+    decisions |= {"INVALID." + r for r in records.ENUMS["INVALID_REASONS"]}
+    decisions |= {"ERROR.bracket_refused", "cellstate.file_key",
+                  "ctx.manifests key", "loadgen.rate[B]",
+                  "G1.vref", "G1b.vref", "G2.vref", "G2.l1_scope",
+                  "G3.assert", "G4.vref", "G4.drain", "G10.validity",
+                  "G10.wire", "G15.c", "G15.writer_bound"}
+    return decisions
+
+
+def _bad_feed_tokens(rows):
+    decisions = _feed_decision_names()
+    bad = []
+    for _comps, row, _base in rows:
         for token in row.feeds:
-            assert isinstance(token, str) and token, row.path
-            if token in decisions:
-                continue
-            parts = [p for p in re.split(r"[.\[\] ]+", token) if p]
-            assert any(p in decisions for p in parts), (row.path, token)
+            if not isinstance(token, str) or not token \
+                    or token not in decisions:
+                bad.append((row.path, token))
+    return bad
+
+
+def test_mt_10_every_feed_is_a_token():
+    assert not _bad_feed_tokens(_rows())
+
+
+def test_mt_10_typo_feed_is_rejected():
+    class Row:
+        path = "phases[*].wire_op.latency_ms"
+        feeds = ("G4",)
+
+    assert not _bad_feed_tokens([(None, Row(), None)])
+    for typo in ("G4.typo", "routing.foo", "VOID.nope",
+                 "INVALID.typo", "G15._c", "cellstate.typo"):
+        Row.feeds = (typo,)
+        assert _bad_feed_tokens([(None, Row(), None)]), typo
 
 
 def test_mt_11_every_row_has_a_ref():
