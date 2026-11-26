@@ -30,6 +30,7 @@ k_levels=""
 reps=""
 smoke=""
 strict=""
+llc_bytes=""
 
 usage() {
   sed -n '2,21p' "$0" >&2
@@ -46,6 +47,7 @@ while [ $# -gt 0 ]; do
     --g10-mib) g10_mib="${2:?--g10-mib needs a value}"; shift 2 ;;
     --keys) keys="${2:?--keys needs a value}"; shift 2 ;;
     --k-levels) k_levels="${2:?--k-levels needs a value}"; shift 2 ;;
+    --llc-bytes) llc_bytes="${2:?--llc-bytes needs a value}"; shift 2 ;;
     --reps) reps="${2:?--reps needs a value}"; shift 2 ;;
     --smoke) smoke=1; shift ;;
     --strict) strict=1; shift ;;
@@ -71,6 +73,7 @@ case "$bench" in
     export ADR10_G2B_VALKEY_FORK_MIN_MS="$fork_min"
     export ADR10_G2B_FORK_MIN_SOURCE="$fork_min_source"
     [ -z "$k_levels" ] || export ADR10_G2B_K_LEVELS="$k_levels"
+    [ -z "$llc_bytes" ] || export ADR10_G2B_LLC_BYTES="$llc_bytes"
     [ -z "$smoke" ] || export ADR10_G2B_SMOKE=1
     run encodings g2b_capture_bench
     ;;
