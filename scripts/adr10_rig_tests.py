@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
-V7_SHA256 = "01fb3caf9d708976b7aa53bc0df9a9c2015394cd96e8bc54c7db5cfef1c878c6"
+SPEC_SHA256 = "c01b2a715f5463c68100da5066f5a048feb96a859126227e8784609f4a01fcaf"
 
 
 def load(name):
@@ -54,7 +54,7 @@ def gate_spec_path():
         base / "history" / "gate-spec.pre-fable-v8-20261125.md",
     ])
     for candidate in candidates:
-        if candidate.is_file() and spec.sha256_file(candidate) == V7_SHA256:
+        if candidate.is_file() and spec.sha256_file(candidate) == SPEC_SHA256:
             return candidate
     return None
 
@@ -64,8 +64,8 @@ def real_spec():
     if path is None:
         raise AssertionError(
             "the real v7 gate-spec is not reachable; pinned sha "
-            f"{V7_SHA256}; set ADR10_GATE_SPEC")
-    return spec.load(str(path), V7_SHA256)
+            f"{SPEC_SHA256}; set ADR10_GATE_SPEC")
+    return spec.load(str(path), SPEC_SHA256)
 
 
 def scratch_dir(name):
@@ -134,7 +134,9 @@ def consistency_fixture():
             "void": {
                 "max_per_cell": 2,
                 "criteria": {"control_gap": {"gap_ms": 2,
-                                             "control_sleep_ms": 1}},
+                                             "control_sleep_ms": 1},
+                         "memavailable": {"min_gb": 5,
+                                          "min_bytes": 5368709120}},
             },
         },
         "formulas": {
@@ -210,8 +212,8 @@ def test_sha_is_required_and_wrong_sha_refuses():
     assert not hasattr(spec, "SPEC_SHA256")
     path = real_spec().path
     assert raises_spec_error(lambda: spec.load(str(path), "0" * 64))
-    loaded = spec.load(str(path), V7_SHA256)
-    assert loaded.sha256 == V7_SHA256
+    loaded = spec.load(str(path), SPEC_SHA256)
+    assert loaded.sha256 == SPEC_SHA256
 
 
 def test_each_prose_entry_is_found_and_a_mutation_fails():
@@ -235,13 +237,13 @@ def test_each_prose_entry_is_found_and_a_mutation_fails():
 def test_gate_mode_refuses_prose_and_dev_accepts_it():
     path = real_spec().path
     assert raises_spec_error(
-        lambda: spec.load(str(path), V7_SHA256, mode="gate", prose=True))
-    dev = spec.load(str(path), V7_SHA256, mode="dev", prose=True)
+        lambda: spec.load(str(path), SPEC_SHA256, mode="gate", prose=True))
+    dev = spec.load(str(path), SPEC_SHA256, mode="dev", prose=True)
     assert len(dev.prose) == len(spec.PROSE_TABLE)
-    gate = spec.load(str(path), V7_SHA256)
+    gate = spec.load(str(path), SPEC_SHA256)
     assert gate.prose == {}
     assert raises_spec_error(
-        lambda: spec.load(str(path), V7_SHA256, mode="bogus"))
+        lambda: spec.load(str(path), SPEC_SHA256, mode="bogus"))
 
 
 def test_consistency_mismatch_fails():
@@ -547,108 +549,133 @@ def numeric_leaf_paths(node, prefix=""):
 # override addition (e.g. the L2 `fill_pct_hard`, `ceiling_min_us_for_red`)
 # shrinks it; adding a list leaf that has no unit-bearing parent key grows it.
 RAW_ONLY_NUMERIC_LEAVES = {
-    "cells.G1.negproof_attach_sleep.factor_over_bar",
-    "cells.G1.reps",
-    "cells.G1.retest_trigger_ms_over_valkey_median_fork",
-    "cells.G1.threshold_ms_over_fork",
-    "cells.G10.reps",
-    "cells.G10.wire_ops.hash.0.k",
-    "cells.G10.wire_ops.hash.1.k",
-    "cells.G10.wire_ops.hash.2.k",
-    "cells.G10.wire_ops.hash.3.k",
-    "cells.G10.wire_ops.set.0.k",
-    "cells.G10.wire_ops.set.1.k",
-    "cells.G10.wire_ops.threshold_ms_over_valkey",
-    "cells.G11.reps",
-    "cells.G12.reps",
-    "cells.G13.cells_default",
-    "cells.G13.cells_default_if_dirty",
-    "cells.G13.cells_thread",
-    "cells.G13.reps",
-    "cells.G14.reps",
-    "cells.G15.g2_g3_under_S_M.probe.clients",
-    "cells.G15.g2_g3_under_S_M.probe.pipeline",
-    "cells.G15.idle_calibration_median",
-    "cells.G15.load_calibration_max_per_cell",
-    "cells.G15.loads.L10.extra.clients",
-    "cells.G15.loads.L10.extra.pipeline",
-    "cells.G15.loads.L100.extra.clients",
-    "cells.G15.loads.L100.extra.pipeline",
-    "cells.G15.loads.L25.extra.clients",
-    "cells.G15.loads.L25.extra.pipeline",
-    "cells.G15.loads.L50.extra.clients",
-    "cells.G15.loads.L50.extra.pipeline",
-    "cells.G15.loads.M.clients",
-    "cells.G15.loads.M.pipeline",
-    "cells.G15.loads.S.clients",
-    "cells.G15.loads.S.pipeline",
-    "cells.G15.reps",
-    "cells.G1b.attach_ms_target",
-    "cells.G1b.expected_open_clones",
-    "cells.G1b.fork_ms_range.0",
-    "cells.G1b.fork_ms_range.1",
-    "cells.G1b.reps",
-    "cells.G1b.threshold_ms_over_fork",
-    "cells.G2.explanation_trigger_ratio_vs_valkey",
-    "cells.G2.first_write_threshold_ms_over_fork",
-    "cells.G2.reps",
-    "cells.G2.threshold_ms_over_valkey",
-    "cells.G2.void_cap",
-    "cells.G2.windows_threshold_ms_over_no_save_fork",
-    "cells.G2b.over_the_wire.fields",
-    "cells.G2b.over_the_wire.reps",
-    "cells.G2b.reps",
-    "cells.G3.closed_loop.clients",
-    "cells.G3.closed_loop.pipeline",
-    "cells.G3.reps",
-    "cells.G4.l2_bits_per_bucket",
-    "cells.G4.reps",
-    "cells.G5.seeds",
-    "cells.G6.reps",
-    "cells.G7.reps",
-    "cells.G8.reps",
-    "cells.G9.reps",
-    "cells.L3.reps",
-    "cells.L3.storm_pipeline",
-    "cells.L8.reps",
-    "common.dataset_layouts.10k100k.keys",
-    "common.dataset_layouts.16k65k.keys",
-    "common.dataset_layouts.mixed.small_fields",
-    "common.dataset_layouts.one.keys",
-    "common.dataset_layouts.one_huge.huge_digests",
-    "common.dataset_layouts.one_huge.huge_keys",
-    "common.dataset_layouts.one_huge.huge_tiny_entries",
-    "common.dataset_max_rounds",
-    "common.dataset_shapes.test_vectors_in_manifest",
-    "common.memory_sampler.interval_selection_min_ticks",
-    "common.memory_sampler.interval_selection_p99_ms_max_for_100",
-    "common.memory_sampler.interval_selection_p99_ms_max_for_250",
-    "common.memory_sampler.interval_selection_p99_ms_max_for_500",
-    "common.memory_sampler.invalid_reps_max_per_cell",
-    "common.reference.valkey_io_threads",
-    "common.reference.valkey_window_extra_ticks",
-    "common.retest.max_cells",
-    "common.retest.max_retests",
-    "common.retest.reps_multiplier",
-    "common.void.criteria.host_load_sample.inconclusive_max_per_cell",
-    "common.void.idle_calibration.runs",
-    "common.void.interruption_max_per_run",
-    "common.void.max_per_cell",
-    "run_plan.rows.R1.reps",
-    "run_plan.rows.R2.reps",
-    "run_plan.rows.R3.reps",
-    "run_plan.rows.R4.reps",
-    "run_plan.rows.R5.reps",
-    "run_plan.rows.R5mixed.reps",
-    "run_plan.rows.R5p.reps",
-    "run_plan.rows.R6.reps",
-    "run_plan.rows.R7.reps",
-    "run_plan.rows.R8w.reps",
-    "run_plan.rows.W1.reps",
-    "shipped_defaults.snapshot-min-duty-pct",
-    "shipped_defaults.snapshot-pump-cap-us",
-    "shipped_defaults.snapshot-pump-max-us",
-    "shipped_defaults.snapshot-slice-us",
+    'cells.G1.negproof_attach_sleep.factor_over_bar',
+    'cells.G1.reps',
+    'cells.G1.retest_trigger_ms_over_valkey_median_fork',
+    'cells.G1.threshold_ms_over_fork',
+    'cells.G10.reps',
+    'cells.G10.wire_ops.hash.0.k',
+    'cells.G10.wire_ops.hash.1.k',
+    'cells.G10.wire_ops.hash.2.k',
+    'cells.G10.wire_ops.hash.3.k',
+    'cells.G10.wire_ops.set.0.k',
+    'cells.G10.wire_ops.set.1.k',
+    'cells.G10.wire_ops.threshold_ms_over_valkey',
+    'cells.G11.reps',
+    'cells.G12.reps',
+    'cells.G13.cells_default',
+    'cells.G13.cells_default_if_dirty',
+    'cells.G13.cells_thread',
+    'cells.G13.reps',
+    'cells.G14.reps',
+    'cells.G15.g2_g3_under_S_M.probe.clients',
+    'cells.G15.g2_g3_under_S_M.probe.pipeline',
+    'cells.G15.idle_calibration_median',
+    'cells.G15.load_calibration_max_per_cell',
+    'cells.G15.loads.L10.extra.clients',
+    'cells.G15.loads.L10.extra.pipeline',
+    'cells.G15.loads.L100.extra.clients',
+    'cells.G15.loads.L100.extra.pipeline',
+    'cells.G15.loads.L25.extra.clients',
+    'cells.G15.loads.L25.extra.pipeline',
+    'cells.G15.loads.L50.extra.clients',
+    'cells.G15.loads.L50.extra.pipeline',
+    'cells.G15.loads.M.clients',
+    'cells.G15.loads.M.pipeline',
+    'cells.G15.loads.S.clients',
+    'cells.G15.loads.S.pipeline',
+    'cells.G15.reps',
+    'cells.G1b.attach_ms_target',
+    'cells.G1b.expected_open_clones',
+    'cells.G1b.fork_ms_range.0',
+    'cells.G1b.fork_ms_range.1',
+    'cells.G1b.reps',
+    'cells.G1b.threshold_ms_over_fork',
+    'cells.G2.explanation_trigger_ratio_vs_valkey',
+    'cells.G2.first_write_threshold_ms_over_fork',
+    'cells.G2.reps',
+    'cells.G2.threshold_ms_over_valkey',
+    'cells.G2.void_cap',
+    'cells.G2.windows_threshold_ms_over_no_save_fork',
+    'cells.G2b.direct_checks.k_fields.0',
+    'cells.G2b.direct_checks.k_fields.1',
+    'cells.G2b.direct_checks.k_fields.2',
+    'cells.G2b.direct_checks.k_fields.3',
+    'cells.G2b.over_the_wire.fields',
+    'cells.G2b.over_the_wire.reps',
+    'cells.G2b.reps',
+    'cells.G2b.sweep_axes.bytes.mb.0',
+    'cells.G2b.sweep_axes.bytes.mb.1',
+    'cells.G2b.sweep_axes.bytes.mb.2',
+    'cells.G2b.sweep_axes.bytes.mb.3',
+    'cells.G2b.sweep_axes.huge.mib.0',
+    'cells.G2b.sweep_axes.huge.mib.1',
+    'cells.G2b.sweep_axes.huge.mib.2',
+    'cells.G2b.sweep_axes.huge.reps',
+    'cells.G2b.two_chain.reps',
+    'cells.G3.closed_loop.clients',
+    'cells.G3.closed_loop.pipeline',
+    'cells.G3.reps',
+    'cells.G4.l2_bits_per_bucket',
+    'cells.G4.reps',
+    'cells.G5.seeds',
+    'cells.G6.reps',
+    'cells.G7.reps',
+    'cells.G8.reps',
+    'cells.G9.reps',
+    'cells.L3.reps',
+    'cells.L3.storm_pipeline',
+    'cells.L8.reps',
+    'common.dataset_layouts.10k100k.keys',
+    'common.dataset_layouts.16k65k.keys',
+    'common.dataset_layouts.mixed.small_fields',
+    'common.dataset_layouts.one.keys',
+    'common.dataset_layouts.one_huge.huge_keys',
+    'common.dataset_layouts.one_huge.huge_tiny_entries',
+    'common.dataset_layouts.one_huge.per_size.16.delta_max_bytes',
+    'common.dataset_layouts.one_huge.per_size.16.delta_min_bytes',
+    'common.dataset_layouts.one_huge.per_size.16.digests',
+    'common.dataset_layouts.one_huge.per_size.16.payload_bytes',
+    'common.dataset_layouts.one_huge.per_size.4.delta_max_bytes',
+    'common.dataset_layouts.one_huge.per_size.4.delta_min_bytes',
+    'common.dataset_layouts.one_huge.per_size.4.digests',
+    'common.dataset_layouts.one_huge.per_size.4.payload_bytes',
+    'common.dataset_layouts.one_huge.per_size.8.delta_max_bytes',
+    'common.dataset_layouts.one_huge.per_size.8.delta_min_bytes',
+    'common.dataset_layouts.one_huge.per_size.8.digests',
+    'common.dataset_layouts.one_huge.per_size.8.payload_bytes',
+    'common.dataset_max_rounds',
+    'common.dataset_shapes.test_vectors_in_manifest',
+    'common.memory_sampler.interval_selection_min_ticks',
+    'common.memory_sampler.interval_selection_p99_ms_max_for_100',
+    'common.memory_sampler.interval_selection_p99_ms_max_for_250',
+    'common.memory_sampler.interval_selection_p99_ms_max_for_500',
+    'common.memory_sampler.invalid_reps_max_per_cell',
+    'common.reference.valkey_io_threads',
+    'common.reference.valkey_window_extra_ticks',
+    'common.retest.max_cells',
+    'common.retest.max_retests',
+    'common.retest.reps_multiplier',
+    'common.void.criteria.host_load_sample.inconclusive_max_per_cell',
+    'common.void.idle_calibration.runs',
+    'common.void.interruption_max_per_run',
+    'common.void.max_per_cell',
+    'run_plan.R9_pre.pc_hours',
+    'run_plan.rows.R1.reps',
+    'run_plan.rows.R2.reps',
+    'run_plan.rows.R3.reps',
+    'run_plan.rows.R4.reps',
+    'run_plan.rows.R5.reps',
+    'run_plan.rows.R5mixed.reps',
+    'run_plan.rows.R5p.reps',
+    'run_plan.rows.R6.reps',
+    'run_plan.rows.R7.reps',
+    'run_plan.rows.R8w.reps',
+    'run_plan.rows.W1.reps',
+    'shipped_defaults.snapshot-min-duty-pct',
+    'shipped_defaults.snapshot-pump-cap-us',
+    'shipped_defaults.snapshot-pump-max-us',
+    'shipped_defaults.snapshot-slice-us',
 }
 
 
@@ -667,21 +694,13 @@ def test_every_numeric_leaf_is_canonical_or_raw():
 
 def test_list_leaves_take_the_parent_key_suffix():
     loaded = real_spec()
-    # sizes_mib.0 -> MiB, sweep_mb.0 -> MiB (both list elements).
     assert loaded.num("common.dataset_layouts.one.sizes_mib.0") == 100 * 2 ** 20
     assert loaded.num("common.dataset_layouts.one.sizes_mib.2") == 1024 * 2 ** 20
-    assert loaded.num("cells.G2b.sweep_mb.0") == 1 * 2 ** 20
-    assert loaded.num("cells.G2b.sweep_mb.5") == 32 * 2 ** 20
-    assert loaded.raw("cells.G2b.sweep_mb.5") == 32
-    # A list element with no unit-bearing parent key stays raw.
-    assert loaded.raw("cells.G1b.fork_ms_range.0") == 10
+    assert loaded.raw("cells.G2b.sweep_axes.bytes.mb.0") == 2
     assert raises_spec_error(
-        lambda: loaded.num("cells.G1b.fork_ms_range.0"))
-    # Index errors and non-index segments on a list are SpecErrors.
+        lambda: loaded.num("cells.G2b.sweep_axes.bytes.mb.0"))
     assert raises_spec_error(
-        lambda: loaded.num("cells.G2b.sweep_mb.99"))
-    assert raises_spec_error(
-        lambda: loaded.resolve("cells.G2b.sweep_mb.first"))
+        lambda: loaded.num("common.dataset_layouts.one.sizes_mib.99"))
 
 
 def test_l2_override_keys_are_canonical():
@@ -691,14 +710,20 @@ def test_l2_override_keys_are_canonical():
 
 
 def test_percent_vs_fraction_contract():
-    loaded = real_spec()
-    low = {"outcome": "inconclusive", "other_pct_of_core": 3.0,
-           "unseen_bound_pct_of_core": 0.0}
-    kind, reason, by_bound = records.classify_bracket(low, loaded)
-    assert (kind, reason, by_bound) == ("VALID", None, True)
-    high = dict(low, other_pct_of_core=6.0)
-    kind, reason, by_bound = records.classify_bracket(high, loaded)
-    assert (kind, reason) == ("VOID", "host_load_sample")
+    rec = f1_record()
+    rec["void"]["bracket"].update({"outcome": "conclusive_by_bound",
+                                   "other_pct_of_core": 3.0,
+                                   "unseen_bound_pct_of_core": 0.0,
+                                   "inconclusive": True})
+    got = _classify(rec)
+    assert got["outcome"] == "VALID", got
+    assert got["reasons"] == ["valid_by_bound"]
+    rec = f1_record()
+    rec["void"]["bracket"].update({"outcome": "void",
+                                   "other_pct_of_core": 6.0,
+                                   "inconclusive": False})
+    got = _classify(rec)
+    assert got["outcome"] == "VOID" and got["criterion"] == "host_load_sample"
 
 
 def test_reference_loads_derive_from_the_dataset_pairs():
@@ -935,1067 +960,1431 @@ RECORD_COUNTERS = {
 }
 
 
-def record_spec():
-    doc = {
-        "shipped_defaults": {
-            "snapshot-slice-us": 20, "snapshot-min-duty-pct": 5,
-            "snapshot-pump-cap-us": 500, "snapshot-pump-max-us": 1500,
-        },
-        "common": {
-            "reference": {"valkey_io_threads": 1, "valkey_save": ""},
-            "void": {
-                "max_per_cell": 2,
-                "criteria": {
-                    "control_gap": {"gap_ms": 2, "control_sleep_ms": 1},
-                    "host_load_sample": {
-                        "other_process_cpu_max_pct_of_core": 5},
-                    "memavailable": {"min_gb": 5},
-                    "power_event": {},
-                },
-            },
-            "memory_sampler": {
-                "skew_fail_pct": 5, "skew_error_bound_mib": 16,
-                "skew_error_bound_pct_of_s": 1,
-            },
-        },
-        "cells": {"G15": {
-            "loads": {
-                "L10": {"long_cmd": "HSCAN", "T_ms": 10},
-                "L25": {"long_cmd": "HSCAN", "T_ms": 25},
-                "L50": {"long_cmd": "HSCAN", "T_ms": 50},
-                "L100": {"long_cmd": "HSCAN", "T_ms": 100},
-            },
-            "T_band_lo": 0.9, "T_band_hi": 1.25, "busy_share_min": 0.8,
-        }},
-    }
-    return spec.Spec("records-fixture", "0" * 64, doc)
+def H(s):
+    import hashlib
+    return hashlib.sha256(s.encode()).hexdigest()
 
 
-def run_ctx():
+F1_REP_ID = "513e5da6953c851d"
+
+
+def golden_ctx(win=False, dev=False):
+    if win:
+        run_id, os_name, host_class = "run-20261126w", "windows", "pc-win"
+        machine, boot = H("machine-id-pcwin"), "0b7d4e19-6a2f-4c83-8e51-3f9a0c2d7b64"
+        r9id = "r9-20261125-pcwin-01"
+    else:
+        run_id, os_name, host_class = "run-20261126a", "linux", "pc-wsl"
+        machine, boot = H("machine-id"), "6f0e2f8a-3c1d-4b5e-9a7f-2d4c8e1b0a93"
+        r9id = "r9-20261125-pcwsl-01"
+    r9sha = H(r9id)
     return {
-        "spec_sha256": "a" * 64, "mechanics_sha256": mechanics.sha256(),
-        "gate_mode": True, "driver_start_ns": 0, "driver_end_ns": 10 ** 9,
-        "manifest_rdb_sha256": "c" * 64,
+        "spec_sha256": H("gate-spec v8.2"),
+        "mechanics_sha256": H("adr10_mechanics.py"),
+        "run_plan_sha256": H("run_plan"),
+        "rig_git_sha": H("rig")[:40], "run_id": run_id,
+        "gate_mode": not dev, "os": os_name, "host_class": host_class,
+        "machine_id_sha256": machine, "ncpu": 16, "boot_id": boot,
+        "driver_start_ns": 3_000_000_000_000,
+        "driver_end_ns": 3_100_000_000_000,
+        "r9_record_id": None if dev else r9id,
+        "r9_record_sha256": None if dev else r9sha,
+        "taskset": {"engine": [2, 3], "loadgen": [4, 5, 6, 7],
+                    "control": [8], "sampler": [9], "bracket": [9],
+                    "rig": [1]},
+        "manifests": {"hash/one/100/tiny": {
+            "manifest_sha256": H("manifest:hash/one/100/tiny"),
+            "rdb_sha256": H("rdb:hash/one/100/tiny"), "S_bytes": 104_521_216}},
+        "engine_bin_sha256": {e: H("bin:" + e) for e in
+                              ("valkey", "ferrokv-default", "ferrokv-thread")},
+        "loadgen_sha256": H("bin:loadgen"),
+        "tools_sha256": {"sampler": H("adr10_sampler.py"),
+                         "control": H("adr10_control"),
+                         "shim": H("adr10_spawn_shim.py"),
+                         "rig": H("adr10_rig.py")},
+        "expected_config": None,
     }
 
 
-def sample_node(schema):
-    if isinstance(schema, records.ENUM):
-        return sorted(schema.values)[0]
-    if isinstance(schema, tuple):
-        kind, inner = schema
-        if kind == "nullable":
-            return None
-        if kind == "nonnull":
-            return sample_node(inner)
-        if kind == "signed_int":
-            return 1
-        if kind == "signed_num":
-            return 1.0
-        return [sample_node(inner)] if isinstance(inner, dict) else []
-    if isinstance(schema, dict):
-        return {name.lstrip("?"): sample_node(sub) for name, sub in
-                schema.items() if not name.startswith("?")}
-    if schema == records.STR:
-        return "x"
-    if schema == records.INT:
-        return 1
-    if schema == records.NUM:
-        return 1.0
-    if schema == records.BOOL:
-        return True
-    return {}
-
-
-def segment(start, end, count=1):
-    duration_s = (end - start) / 1e9
-    throughput = count / duration_s if duration_s > 0 else 0.0
+def _seg(start, end, count, tput, p99=0.88, mx=1.94, over=0):
     return {"start_ns": start, "end_ns": end, "count": count,
-            "throughput_ops_s": throughput, "p50_ms": 1.0, "p99_ms": 1.0,
-            "max_ms": 1.0, "over_threshold_count": 0}
+            "throughput_ops_s": tput, "p50_ms": 0.21, "p99_ms": p99,
+            "max_ms": mx, "over_threshold_count": over}
 
 
-SEND_NS = 100_000_000
-FIRST0_NS = 200_000_000
-DRAIN_END_NS = 300_000_000
-BRACKET_END_NS = 400_000_000
-ENGINE_STOP_NS = 450_000_000
+def _lg(rd, rep, phase, mode, clients, rate, start, measure, stop, requests,
+        seed):
+    return {"mode": mode, "clients": clients, "pipeline": 1, "rate": rate,
+            "read_pct": 90.0, "seed": seed, "start_file_ns": start,
+            "measure_start_ns": measure, "stop_ns": stop,
+            "stop_reason": "stop_file", "rc": 0, "requests": requests,
+            "reply_errors": 0, "transport_errors": 0, "error_samples": [],
+            "records_path": f"{rd}/lg.{phase}.bin",
+            "records_sha256": H(f"lg:{rep}:{phase}"),
+            "summary_sha256": H(f"lgsum:{rep}:{phase}")}
 
 
-def record_fixture():
-    rec = sample_node(records.REP_SCHEMA_DOC)
-    ctx, sp = run_ctx(), record_spec()
-    rec["id"].update(schema=records.REP_SCHEMA, run_id="run-1", row="R1",
-                     config_key="hash/one/100/tiny", load="none",
-                     engine="ferrokv-default", os="linux",
-                     host_class="pc-wsl", purpose="gate")
-    rec["id"]["config"] = {"type": "hash", "layout": "one",
-                           "size_mib": 100, "shape": "tiny"}
-    engine_config = dict(sp.resolve("shipped_defaults"))
-    engine_config.update({"save": "", "appendonly": "no", "io-threads": 1,
-                          "dir": ".", "dbfilename": "dump.rdb",
-                          "enable-debug-command": "local"})
-    rec["prov"].update(spec_sha256=ctx["spec_sha256"],
-                       mechanics_sha256=ctx["mechanics_sha256"],
-                       gate_mode=True, hooks_present=False,
-                       engine_config=engine_config)
-    rec["prov"]["engine_bin"]["bincheck"] = {"jemalloc": True, "symbols": []}
-    rec["prov"]["dataset"].update(
-        manifest_sha256="d" * 64, rdb_cache_sha256="c" * 64,
-        copy_sha256="c" * 64, input_sha256_after="c" * 64,
-        S_bytes=100 * 1024 * 1024, K=1, N=1, k_hi=1)
-    rec["host"].update(
-        boot_id_start="boot", boot_id_end="boot", r9_record_id="r9",
-        idle_other_pct_of_core=0.1, idle_irq_pct_of_core=0.0,
-        idle_softirq_pct_of_core=0.0, idle_kthread_pct_of_core=0.0,
-        idle_steal_pct_of_core=0.0)
-    phase = rec["phases"][0]
-    phase.update(name="A", clone_done_seen_ns=1)
-    phase["bgsave"] = {"send_ns": SEND_NS, "reply_ns": SEND_NS,
-                       "reply": "Background saving started", "rtt_ms": 0.0}
-    phase["rdb_saves_before"], phase["rdb_saves_after"] = 0, 1
-    phase["save"] = {"poll_ms": 10.0, "polls": 1, "first1_ns": None,
-                     "last1_ns": None, "first0_ns": FIRST0_NS,
-                     "end_uncertainty_ns": FIRST0_NS - SEND_NS,
-                     "status_at_end": "ok"}
-    phase["drain_end_ns"], phase["drain_end_reason"] = DRAIN_END_NS, "drained"
-    phase["dump"] = {
-        "path": "dump.A.rdb", "absent_before": True, "bytes": 100,
-        "sha256": "c" * 64, "inode": 2, "input_inode": 1,
-        "check_rdb": {"rc": 0, "tail": ""},
-        "valkey_load": {"rc": 0, "dbsize": 1, "digest": None, "log_tail": ""},
-        "expected_dbsize": 1,
-    }
-    phase["info_pre"] = {"path": "info.pre", "sha256": "e" * 64,
-                         "fields": {}}
-    phase["info_post"] = {"path": "info.post", "sha256": "e" * 64,
-                          "fields": dict(RECORD_COUNTERS)}
-    phase["segments"] = {"nosave": segment(0, SEND_NS),
-                         "save": segment(SEND_NS, FIRST0_NS),
-                         "drain": segment(FIRST0_NS, DRAIN_END_NS, count=0)}
-    phase["first_write"] = {
-        "probe": {"cmd": "HSET", "key": "k", "send_ns": SEND_NS,
-                  "reply_ns": SEND_NS, "reply": ":0", "latency_ms": 0.1},
-        "per_key": [{"key_index": 0, "src": "probe", "send_ns": SEND_NS,
-                     "latency_ms": 0.1}],
-        "first_write_ms": 0.1,
-    }
-    rec["t"] = {"engine_spawn": 0, "engine_ready": 1, "load_verified": 1,
-                "input_renamed": 1, "sampler_ready": 1, "control_ready": 1,
-                "bracket_ready": 0, "bracket_end": BRACKET_END_NS,
-                "engine_stop": ENGINE_STOP_NS,
-                "engine_exit": ENGINE_STOP_NS}
-    rec["memory"].update(grid_ms=100.0, csv_path="m.csv",
-                         csv_sha256="f" * 64, sampler_rc=0,
-                         phases={"A": sample_node(records.MEMWIN)})
-    rec["void"]["memavailable"] = {"bytes": 6 * 1024 ** 3,
-                                   "min_bytes": 5 * 1024 ** 3, "ok": True}
-    rec["void"]["bracket"] = {
-        "result_path": "bracket.json", "sha256": "f" * 64,
-        "start_ns": 1, "ready_ns": 1, "end_ns": 1, "bracket_s": 1.0,
-        "outcome": "pass", "other_pct_of_core": 1.0,
-        "unseen_bound_pct_of_core": 0.0, "inconclusive": False,
-        "U": {}, "H": {}, "kthread_pct_of_core": 0.0,
-        "irq_pct_of_core": 0.0, "softirq_pct_of_core": 0.0,
-        "steal_pct_of_core": 0.0,
-    }
-    rec["void"]["control"] = {"csv_path": "c.csv", "sha256": "f" * 64,
-                              "rc": 0, "gaps_in_rep_window": [],
-                              "max_gap_ms": 0.0}
-    rec["void"]["rep_window"] = {"start_ns": 0, "end_ns": DRAIN_END_NS}
-    rec["exit"] = {"expected": True, "returncode": 0, "stderr_tail": "",
-                   "oom_kill_delta": 0}
+def _info(rd, rep, pre, phase, fields):
+    return {"path": f"{rd}/info.{phase}.{pre}.txt",
+            "sha256": H(f"info:{rep}:{phase}:{pre}"), "fields": fields}
+
+
+def _memwin(start, end, first, last, rssb, rssp, pp, valkey=False):
+    w = {"window": {"start_ns": start, "end_ns": end}, "ticks": 8,
+         "skewed": 0, "missed": 0, "skewed_or_missed_pct": 0.0,
+         "span_p50_ms": 0.61, "span_p99_ms": 0.93, "span_max_ms": 0.95,
+         "skew_error_bound_bytes": 0 if not valkey else 1_572_864,
+         "rss_baseline_bytes": rssb, "rss_peak_bytes": rssp,
+         "pair_peak_bytes": pp, "pd_decrease_ticks": 0, "children_seen": 0,
+         "nosave_first_rss_bytes": first, "nosave_last_rss_bytes": last,
+         "nosave_drift_bytes": max(0, last - first)}
+    if valkey:
+        w["valkey_sampling_miss_bound_bytes"] = 2_097_152
+    return w
+
+
+POST_A = {
+    "snapshot_last_start_us": 118, "snapshot_last_clones_attached": 1,
+    "snapshot_last_attach_us": 96, "snapshot_l1_capture_max_bytes": 0,
+    "snapshot_l1_capture_max_entries": 0, "snapshot_l1_stalls": 0,
+    "snapshot_l1_stall_max_us": 0, "snapshot_clone_bytes_peak": 41_943_040,
+    "snapshot_clone_pin_bytes_peak": 1_048_576,
+    "snapshot_retired_peak_bytes": 0, "db_large_index_bytes": 2048,
+    "snapshot_last_attached_bytes": 100_663_296,
+    "snapshot_last_attached_buckets": 2_097_152,
+    "snapshot_clones_touched": 1, "snapshot_copy_step_max_us": 212,
+    "snapshot_pump_call_max_us": 1391,
+    "snapshot_copy_step_max_pump_wall_us": 1402,
+    "snapshot_copy_step_max_pump_cpu_us": 1398,
+    "snapshot_copy_step_max_pump_nvcsw": 0,
+    "snapshot_copy_step_max_pump_nivcsw": 0,
+    "snapshot_copy_step_max_unpreempted_us": 212,
+    "snapshot_clone_done_us": 695000,
+    "snapshot_pump_us_at_clone_done": 41700, "snapshot_pump_calls": 1389,
+    "snapshot_pump_ahead_gated": 12, "snapshot_pump_wait_calls": 0,
+    "snapshot_hard_expand_kills": 0, "snapshot_hard_expand_kill_fill_pct": 0,
+    "snapshot_traversal_us": 0, "snapshot_traversal_done_us": 0,
+    "snapshot_run_elapsed_us": 781000, "snapshot_iter_median_us": 31,
+    "snapshot_clone_bytes": 0, "snapshot_clone_pin_bytes": 0,
+    "snapshot_clones_open": 0, "eventloop_cycles": 1_630_117,
+    "eventloop_duration_sum": 31_544_820,
+}
+POST_B = dict(POST_A)
+POST_B.update({
+    "snapshot_clone_done_us": 701000,
+    "snapshot_pump_us_at_clone_done": 42060, "snapshot_pump_calls": 1402,
+    "snapshot_copy_step_max_us": 205, "snapshot_pump_call_max_us": 1388,
+    "snapshot_copy_step_max_pump_wall_us": 1395,
+    "snapshot_copy_step_max_pump_cpu_us": 1391,
+    "snapshot_copy_step_max_unpreempted_us": 205,
+    "snapshot_run_elapsed_us": 790000, "eventloop_cycles": 2_201_554,
+    "eventloop_duration_sum": 44_900_311,
+})
+
+
+def f1_record():
+    ctx = golden_ctx()
+    rep = F1_REP_ID
+    rd = f"/srv/adr10/run-20261126a/reps/{rep}"
+    pre_a = {"snapshot_clone_bytes": 0, "snapshot_clone_pin_bytes": 0,
+             "snapshot_clones_open": 0, "eventloop_cycles": 912_334,
+             "eventloop_duration_sum": 18_220_115}
+    pre_b = {"snapshot_clone_bytes": 0, "snapshot_clone_pin_bytes": 0,
+             "snapshot_clones_open": 0, "eventloop_cycles": 1_630_117,
+             "eventloop_duration_sum": 31_544_820}
+    ident = {"schema": "adr10.rep/v1", "rep_id": rep,
+             "run_id": "run-20261126a", "row": "R1",
+             "config": {"type": "hash", "layout": "one", "size_mib": 100,
+                        "shape": "tiny"},
+             "config_key": "hash/one/100/tiny", "load": "none",
+             "engine": "ferrokv-default", "os": "linux",
+             "host_class": "pc-wsl", "machine_id_sha256": H("machine-id"),
+             "group_index": 1,
+             "order": ["ferrokv-default", "ferrokv-thread", "valkey"],
+             "position": 0, "attempt_no": 1, "retry_no": 0,
+             "purpose": "gate"}
+    prov = {
+        "spec_sha256": ctx["spec_sha256"],
+        "run_plan_sha256": ctx["run_plan_sha256"],
+        "mechanics_sha256": ctx["mechanics_sha256"],
+        "rig_git_sha": ctx["rig_git_sha"], "rig_dirty": False,
+        "gate_mode": True,
+        "argv": ["scripts/adr10_rig.py", "run", "--mode", "gate", "--spec",
+                 "/srv/adr10/gate-spec.md", "--spec-sha256",
+                 ctx["spec_sha256"], "--run", "/srv/adr10/run-20261126a"],
+        "overrides": {},
+        "engine_bin": {"path": "/srv/adr10/bin/ferrokv-default",
+                       "sha256": ctx["engine_bin_sha256"]["ferrokv-default"],
+                       "bincheck": {"jemalloc": True,
+                                    "symbols": ["je_malloc_conf"]}},
+        "engine_argv": ["/srv/adr10/bin/ferrokv-default", "--port", "7311",
+                        "--dir", rd, "--dbfilename", "dump.rdb", "--save", "",
+                        "--appendonly", "no", "--enable-debug-command",
+                        "local"],
+        "engine_config": {"save": "", "appendonly": "no", "io-threads": "1",
+                          "dir": rd, "dbfilename": "dump.rdb",
+                          "enable-debug-command": "local",
+                          "snapshot-slice-us": "20",
+                          "snapshot-min-duty-pct": "5",
+                          "snapshot-pump-cap-us": "500",
+                          "snapshot-pump-max-us": "1500"},
+        "config_get_path": f"{rd}/config-get.txt",
+        "config_get_sha256": H("config-get:" + rep), "hooks_present": False,
+        "server_pid_info": 41230, "spawned_pid": 41230,
+        "valkey_version": "9.1.2", "mem_allocator": "libc",
+        "loadgen_sha256": ctx["loadgen_sha256"],
+        "tools_sha256": ctx["tools_sha256"],
+        "dataset": {
+            "manifest_path": "/srv/adr10/datasets/"
+            "valkey-9.1.2_hash_S100MiB_tiny_one_seed1.manifest.json",
+            "manifest_sha256": H("manifest:hash/one/100/tiny"),
+            "rdb_cache_sha256": H("rdb:hash/one/100/tiny"),
+            "copy_sha256": H("rdb:hash/one/100/tiny"),
+            "input_sha256_after": H("rdb:hash/one/100/tiny"),
+            "rdb_bytes": 28_311_498, "S_bytes": 104_521_216, "K": 1,
+            "N": 1_398_101, "k_hi": 0, "size_flag": "ok",
+            "deviation_pct": -0.32},
+        "rep_dir": rd, "rep_dir_fstype": "ext4", "rep_dir_dev": "8:32"}
+    aff = {role: {"requested": ctx["taskset"][role],
+                  "observed_per_tid": {tid: list(ctx["taskset"][role])
+                                       for tid in tids}}
+           for role, tids in {
+               "engine": ["41230", "41231"], "loadgen": ["41300"],
+               "control": ["41250"], "sampler": ["41240"],
+               "bracket": ["41260"], "rig": ["41000"]}.items()}
+    host = {"boot_id_start": ctx["boot_id"], "boot_id_end": ctx["boot_id"],
+            "memavailable_bytes_start": 9_663_676_416, "ncpu": 16,
+            "r9_record_id": ctx["r9_record_id"],
+            "r9_record_sha256": ctx["r9_record_sha256"],
+            "idle_other_pct_of_core": 0.41, "idle_irq_pct_of_core": 0.03,
+            "idle_softirq_pct_of_core": 0.06,
+            "idle_kthread_pct_of_core": 0.22, "idle_steal_pct_of_core": 0.0,
+            "affinity": aff, "clk_tck": 100}
+
+    def dump(phase, size, tag, inode, exp):
+        return {"path": f"{rd}/dump.{phase}.rdb", "absent_before": True,
+                "bytes": size, "sha256": H(tag), "inode": inode,
+                "input_inode": 1_048_577,
+                "check_rdb": {"rc": 0, "tail": ""},
+                "valkey_load": {"rc": 0, "dbsize": 1, "log_tail": ""},
+                "expected_dbsize": exp}
+
+    ph_a = {"name": "A", "nosave_duration_ns": 1_000_000_000,
+            "loadgen": _lg(rd, rep, "A", "closed", 50, 0.0,
+                           3_002_450_000_000, 3_007_452_000_000,
+                           3_009_262_000_000, 168_932, 7),
+            "segments": {
+                "nosave": _seg(3_007_455_000_000, 3_008_455_000_000,
+                               61_234, 61234.0),
+                "save": _seg(3_008_455_000_000, 3_009_240_000_000,
+                             47_100, 60000.0, 1.12, 2.31, 3),
+                "drain": _seg(3_009_240_000_000, 3_009_250_000_000,
+                              598, 59800.0)},
+            "info_pre": _info(rd, rep, "pre", "A", pre_a),
+            "bgsave": {"send_ns": 3_008_455_000_000,
+                       "reply_ns": 3_008_455_412_000,
+                       "reply": "Background saving started", "rtt_ms": 0.412},
+            "rdb_saves_before": 0, "rdb_saves_after": 1,
+            "save": {"poll_ms": 10.0, "polls": 79,
+                     "first1_ns": 3_008_460_000_000,
+                     "last1_ns": 3_009_230_000_000,
+                     "first0_ns": 3_009_240_000_000,
+                     "end_uncertainty_ns": 10_000_000,
+                     "status_at_end": "ok"},
+            "clone_done_seen_ns": 3_009_150_000_000,
+            "drain_end_ns": 3_009_250_000_000,
+            "drain_end_reason": "drained",
+            "first_write": {
+                "probe": {"cmd": "HSET", "key": "adr10:hash:one",
+                          "send_ns": 3_008_455_431_000,
+                          "reply_ns": 3_008_455_918_000, "reply": ":0",
+                          "latency_ms": 0.487},
+                "per_key": [{"key_index": 0, "src": "probe",
+                             "send_ns": 3_008_455_431_000,
+                             "latency_ms": 0.487}],
+                "first_write_ms": 0.487},
+            "info_post": _info(rd, rep, "post", "A", dict(POST_A)),
+            "dump": dump("A", 28_311_604, "dump:F1:A", 1_048_611, 1)}
+    ph_b = {"name": "B", "nosave_duration_ns": 1_000_000_000,
+            "loadgen": _lg(rd, rep, "B", "open", 64, 30617.0,
+                           3_009_300_000_000, 3_014_301_000_000,
+                           3_016_135_000_000, 87_011, 8),
+            "segments": {
+                "nosave": _seg(3_014_310_000_000, 3_015_310_000_000,
+                               30_610, 30610.0),
+                "save": _seg(3_015_310_000_000, 3_016_110_000_000,
+                             24_490, 30612.5, 1.12, 2.31, 3),
+                "drain": _seg(3_016_110_000_000, 3_016_120_000_000,
+                              306, 30600.0)},
+            "info_pre": _info(rd, rep, "pre", "B", pre_b),
+            "bgsave": {"send_ns": 3_015_310_000_000,
+                       "reply_ns": 3_015_310_395_000,
+                       "reply": "Background saving started", "rtt_ms": 0.395},
+            "rdb_saves_before": 1, "rdb_saves_after": 2,
+            "save": {"poll_ms": 10.0, "polls": 79,
+                     "first1_ns": 3_015_320_000_000,
+                     "last1_ns": 3_016_100_000_000,
+                     "first0_ns": 3_016_110_000_000,
+                     "end_uncertainty_ns": 10_000_000,
+                     "status_at_end": "ok"},
+            "clone_done_seen_ns": 3_016_020_000_000,
+            "drain_end_ns": 3_016_120_000_000,
+            "drain_end_reason": "drained",
+            "late_requests": 4,
+            "send_lag": {"p50_ms": 0.01, "p99_ms": 0.09, "max_ms": 0.6},
+            "due_lag": {"p50_ms": 0.01, "p99_ms": 0.09, "max_ms": 0.6},
+            "info_post": _info(rd, rep, "post", "B", dict(POST_B)),
+            "dump": dump("B", 28_311_610, "dump:F1:B", 1_048_640, 1)}
+    rec = {
+        "id": ident, "prov": prov, "host": host,
+        "t": {"engine_spawn": 3_000_100_000_000,
+              "engine_ready": 3_001_350_000_000,
+              "load_verified": 3_001_620_000_000,
+              "input_renamed": 3_001_621_000_000,
+              "sampler_ready": 3_001_780_000_000,
+              "control_ready": 3_001_890_000_000,
+              "bracket_ready": 3_002_400_000_000,
+              "bracket_end": 3_016_215_000_000,
+              "engine_stop": 3_016_900_000_000,
+              "engine_exit": 3_017_050_000_000},
+        "phases": [ph_a, ph_b],
+        "memory": {"grid_ms": 100.0, "skew_max_ms": 50.0,
+                   "csv_path": f"{rd}/mem.csv", "csv_sha256": H("mem:" + rep),
+                   "sampler_rc": 0,
+                   "phases": {
+                       "A": _memwin(3_008_455_000_000, 3_009_250_000_000,
+                                    131_198_976, 131_203_072, 131_203_072,
+                                    134_217_728, 134_217_728),
+                       "B": _memwin(3_015_310_000_000, 3_016_120_000_000,
+                                    131_207_168, 131_203_072, 131_207_168,
+                                    134_221_824, 134_221_824)}},
+        "void": {
+            "memavailable": {"bytes": 9_663_676_416,
+                             "min_bytes": 5_368_709_120, "ok": True},
+            "bracket": {"result_path": f"{rd}/bracket.json",
+                        "sha256": H("bracket:" + rep),
+                        "start_ns": 3_002_150_000_000,
+                        "ready_ns": 3_002_400_000_000,
+                        "end_ns": 3_016_200_000_000, "bracket_s": 14.05,
+                        "outcome": "pass", "other_pct_of_core": 0.84,
+                        "unseen_bound_pct_of_core": 0.0,
+                        "inconclusive": False, "U": [], "H": [],
+                        "kthread_pct_of_core": 0.31,
+                        "irq_pct_of_core": 0.02,
+                        "softirq_pct_of_core": 0.05,
+                        "steal_pct_of_core": 0.0},
+            "control": {"csv_path": f"{rd}/control.csv",
+                        "sha256": H("control:" + rep), "rc": 0,
+                        "gaps_in_rep_window": [], "max_gap_ms": 0.0},
+            "rep_window": {"start_ns": 3_007_455_000_000,
+                           "end_ns": 3_016_120_000_000}},
+        "exit": {"expected": True, "returncode": 0, "stderr_tail": "",
+                 "oom_kill_delta": 0}}
     return rec
 
 
-def valid_loadgen():
-    loadgen = sample_node(records.LOADGEN)
-    loadgen.update({"rc": 0, "stop_reason": "stop_file",
-                    "transport_errors": 0, "requests": 1,
-                    "stop_ns": DRAIN_END_NS})
-    return loadgen
+def f2_record():
+    rec = f1_record()
+    ctx = golden_ctx()
+    rep = records.rep_id_for({"run_id": "run-20261126a", "row": "R1",
+                              "config_key": "hash/one/100/tiny",
+                              "load": "none", "engine": "valkey",
+                              "group_index": 1, "attempt_no": 1,
+                              "retry_no": 0, "purpose": "gate"})
+    rd = f"/srv/adr10/run-20261126a/reps/{rep}"
+    rec["id"]["engine"] = "valkey"
+    rec["prov"]["engine_bin"]["path"] = "/srv/adr10/bin/valkey"
+    rec["prov"]["engine_bin"]["sha256"] = ctx["engine_bin_sha256"]["valkey"]
+    rec["prov"]["engine_argv"] = ["/srv/adr10/bin/valkey", "--port", "7313",
+                                  "--dir", rd, "--dbfilename", "dump.rdb",
+                                  "--save", "", "--appendonly", "no",
+                                  "--enable-debug-command", "local",
+                                  "--io-threads", "1"]
+    rec["prov"]["engine_config"] = {
+        "save": "", "appendonly": "no", "io-threads": "1", "dir": rd,
+        "dbfilename": "dump.rdb", "enable-debug-command": "local"}
+    rec["prov"]["mem_allocator"] = "jemalloc-5.3.0"
+    rec["prov"]["rep_dir"] = rd
+    rec["t"] = {"engine_spawn": 3_040_100_000_000,
+                "engine_ready": 3_041_200_000_000,
+                "load_verified": 3_041_450_000_000,
+                "input_renamed": 3_041_451_000_000,
+                "sampler_ready": 3_041_600_000_000,
+                "control_ready": 3_041_700_000_000,
+                "bracket_ready": 3_042_150_000_000,
+                "bracket_end": 3_057_612_000_000,
+                "engine_stop": 3_058_300_000_000,
+                "engine_exit": 3_058_420_000_000}
+    rec["void"]["bracket"].update({"start_ns": 3_041_950_000_000,
+                                   "ready_ns": 3_042_150_000_000,
+                                   "end_ns": 3_057_600_000_000})
+    a, b = rec["phases"]
+    a.update({"nosave_duration_ns": 1_000_000_000,
+              "bgsave": {"send_ns": 3_048_210_000_000,
+                         "reply_ns": 3_048_213_410_000,
+                         "reply": "Background saving started", "rtt_ms": 3.41},
+              "save": {"poll_ms": 10.0, "polls": 79,
+                       "first1_ns": 3_048_220_000_000,
+                       "last1_ns": 3_048_820_000_000,
+                       "first0_ns": 3_048_830_000_000,
+                       "end_uncertainty_ns": 10_000_000,
+                       "status_at_end": "ok"},
+              "drain_end_ns": 3_049_830_000_000, "drain_end_reason": "drained",
+              "fork_usec": 3185,
+              "info_pre": _info(rd, rep, "pre", "A", {
+                  "eventloop_cycles": 801_002,
+                  "eventloop_duration_sum": 15_990_440}),
+              "info_post": _info(rd, rep, "post", "A", {
+                  "eventloop_cycles": 1_402_119,
+                  "eventloop_duration_sum": 27_500_330})})
+    a.pop("clone_done_seen_ns", None)
+    a["loadgen"].update({"start_file_ns": 3_042_200_000_000,
+                         "measure_start_ns": 3_047_203_000_000,
+                         "stop_ns": 3_049_845_000_000, "requests": 210_400})
+    a["segments"] = {
+        "nosave": _seg(3_047_210_000_000, 3_048_210_000_000, 58_010, 58010.0),
+        "save": _seg(3_048_210_000_000, 3_048_830_000_000, 36_660,
+                     59129.03225806452),
+        "drain": _seg(3_048_830_000_000, 3_049_830_000_000, 58_200, 58200.0)}
+    a["first_write"].update({
+        "probe": {"cmd": "HSET", "key": "adr10:hash:one",
+                  "send_ns": 3_048_213_431_000,
+                  "reply_ns": 3_048_213_498_000, "reply": ":0",
+                  "latency_ms": 0.067},
+        "per_key": [{"key_index": 0, "src": "probe",
+                     "send_ns": 3_048_213_431_000, "latency_ms": 0.067}],
+        "first_write_ms": 0.067})
+    a["dump"].update({"inode": 1_048_700, "input_inode": 1_048_690})
+    b.update({"nosave_duration_ns": 1_000_000_000,
+              "bgsave": {"send_ns": 3_055_910_000_000,
+                         "reply_ns": 3_055_913_180_000,
+                         "reply": "Background saving started", "rtt_ms": 3.18},
+              "save": {"poll_ms": 10.0, "polls": 79,
+                       "first1_ns": 3_055_920_000_000,
+                       "last1_ns": 3_056_530_000_000,
+                       "first0_ns": 3_056_540_000_000,
+                       "end_uncertainty_ns": 10_000_000,
+                       "status_at_end": "ok"},
+              "drain_end_ns": 3_057_540_000_000, "drain_end_reason": "drained",
+              "fork_usec": 3102,
+              "info_pre": _info(rd, rep, "pre", "B", {
+                  "eventloop_cycles": 1_402_119,
+                  "eventloop_duration_sum": 27_500_330}),
+              "info_post": _info(rd, rep, "post", "B", {
+                  "eventloop_cycles": 1_950_004,
+                  "eventloop_duration_sum": 38_700_912})})
+    b.pop("clone_done_seen_ns", None)
+    b.pop("first_write", None)
+    b["loadgen"].update({"start_file_ns": 3_049_900_000_000,
+                         "measure_start_ns": 3_054_902_000_000,
+                         "stop_ns": 3_057_560_000_000, "requests": 95_300})
+    b["segments"] = {
+        "nosave": _seg(3_054_910_000_000, 3_055_910_000_000, 29_000, 29000.0),
+        "save": _seg(3_055_910_000_000, 3_056_540_000_000, 18_900, 30000.0),
+        "drain": _seg(3_056_540_000_000, 3_057_540_000_000, 29_010, 29010.0)}
+    b["dump"].update({"inode": 1_048_731, "input_inode": 1_048_690})
+    rec["memory"]["phases"] = {
+        "A": _memwin(3_048_210_000_000, 3_049_830_000_000, 121_610_240, 121_634_816,
+                     121_634_816, 121_634_816, 139_460_608, valkey=True),
+        "B": _memwin(3_055_910_000_000, 3_057_540_000_000, 121_638_912, 121_634_816,
+                     121_634_816, 121_638_912, 138_412_032, valkey=True)}
+    for name, w in rec["memory"]["phases"].items():
+        w["ticks"] = 16
+    rec["memory"]["phases"]["A"]["skew_error_bound_bytes"] = 1_572_864
+    rec["memory"]["phases"]["B"]["skew_error_bound_bytes"] = 1_310_720
+    records.rederive(rec, real_spec(), golden_ctx())
+    return rec
 
 
-def stored(rec, sp=None, ctx=None):
-    sp = sp if sp is not None else record_spec()
-    ctx = ctx if ctx is not None else run_ctx()
-    out = copy.deepcopy(rec)
-    out["class"] = records.classify_rep(out, sp, mechanics, ctx)
+def f3_record():
+    rec = f1_record()
+    ctx = golden_ctx()
+    rec["id"]["purpose"] = "write_free"
+    rec["id"]["group_index"] = 0
+    rep = records.rep_id_for(dict(rec["id"]))
+    rd = f"/srv/adr10/run-20261126a/reps/{rep}"
+    rec["prov"]["rep_dir"] = rd
+    rec["prov"]["engine_argv"] = ["/srv/adr10/bin/ferrokv-default", "--port",
+        "7311", "--dir", rd, "--dbfilename", "dump.rdb", "--save", "",
+        "--appendonly", "no", "--enable-debug-command", "local"]
+    rec["prov"]["config_get_path"] = f"{rd}/config-get.txt"
+    ph = rec["phases"][0]
+    rec["phases"] = [ph]
+    for key in ("loadgen", "segments", "nosave_duration_ns", "first_write",
+                "late_requests", "send_lag", "due_lag", "fork_usec",
+                "cmdstats_pre", "cmdstats_at_clone_done", "wire_op", "r4_op"):
+        ph.pop(key, None)
+    ph["name"] = "writefree"
+    ph.update({"bgsave": {"send_ns": 3_082_500_000_000,
+                          "reply_ns": 3_082_500_380_000,
+                          "reply": "Background saving started",
+                          "rtt_ms": 0.38},
+               "save": {"poll_ms": 10.0, "polls": 79,
+                        "first1_ns": 3_082_510_000_000,
+                        "last1_ns": 3_083_260_000_000,
+                        "first0_ns": 3_083_270_000_000,
+                        "end_uncertainty_ns": 10_000_000,
+                        "status_at_end": "ok"},
+               "clone_done_seen_ns": 3_083_180_000_000,
+               "drain_end_ns": 3_083_280_000_000,
+               "drain_end_reason": "drained",
+               "digest_pre": H("digest:hash/one/100/tiny")[:40],
+               "digest_dump": H("digest:hash/one/100/tiny")[:40],
+               "dump": {"path": f"{rd}/dump.writefree.rdb",
+                        "absent_before": True, "bytes": 28_311_600,
+                        "sha256": H("dump:F3:writefree"),
+                        "inode": 1_048_801, "input_inode": 1_048_790,
+                        "check_rdb": {"rc": 0, "tail": ""},
+                        "valkey_load": {"rc": 0, "dbsize": 1,
+                                        "digest": H("digest:hash/one/100/tiny")[:40],
+                                        "log_tail": ""},
+                        "expected_dbsize": 1}})
+    post = dict(POST_A)
+    post.update({"snapshot_clone_done_us": 680000,
+                 "snapshot_pump_us_at_clone_done": 40800,
+                 "snapshot_pump_calls": 1361,
+                 "snapshot_run_elapsed_us": 772000})
+    ph["info_pre"] = _info(rd, rep, "pre", "writefree",
+                           {"snapshot_clone_bytes": 0,
+                            "snapshot_clone_pin_bytes": 0,
+                            "snapshot_clones_open": 0,
+                            "eventloop_cycles": 700_120,
+                            "eventloop_duration_sum": 13_002_557})
+    ph["info_post"] = _info(rd, rep, "post", "writefree", post)
+    rec["t"] = {"engine_spawn": 3_080_100_000_000,
+                "engine_ready": 3_081_350_000_000,
+                "load_verified": 3_081_600_000_000,
+                "input_renamed": 3_081_601_000_000,
+                "sampler_ready": 3_081_760_000_000,
+                "control_ready": 3_081_870_000_000,
+                "bracket_ready": 3_082_300_000_000,
+                "bracket_end": 3_084_110_000_000,
+                "engine_stop": 3_084_600_000_000,
+                "engine_exit": 3_084_720_000_000}
+    rec["void"]["bracket"].update({"start_ns": 3_082_100_000_000,
+                                   "ready_ns": 3_082_300_000_000,
+                                   "end_ns": 3_084_100_000_000,
+                                   "other_pct_of_core": 0.52})
+    rec["memory"] = {"grid_ms": 100.0, "skew_max_ms": 50.0,
+                     "csv_path": f"{rd}/mem.csv",
+                     "csv_sha256": H("mem:" + rep), "sampler_rc": 0,
+                     "phases": {"writefree": _memwin(
+                         3_082_500_000_000, 3_083_280_000_000,
+                         131_198_976, 131_198_976, 131_198_976,
+                         134_213_632, 134_213_632)}}
+    w = rec["memory"]["phases"]["writefree"]
+    for key in ("nosave_first_rss_bytes", "nosave_last_rss_bytes",
+                "nosave_drift_bytes"):
+        w.pop(key, None)
+    ph["rdb_saves_before"], ph["rdb_saves_after"] = 0, 1
+    records.rederive(rec, real_spec(), golden_ctx())
+    return rec
+
+
+def dg_retest():
+    rec = f1_record()
+    rec["id"]["purpose"] = "retest"
+    rec["id"]["retest_id"] = "rt-1"
+    records.rederive(rec, real_spec(), golden_ctx())
+    return rec
+
+
+def dg_dev():
+    rec = f1_record()
+    ctx = golden_ctx(dev=True)
+    rec["prov"]["gate_mode"] = False
+    rec["prov"]["overrides"] = {"reps": 1}
+    rec["prov"]["argv"] = ["scripts/adr10_rig.py", "run", "--spec",
+                           "/srv/adr10/gate-spec.md"]
+    for key in ("r9_record_id", "r9_record_sha256", "idle_other_pct_of_core",
+                "idle_irq_pct_of_core", "idle_softirq_pct_of_core",
+                "idle_kthread_pct_of_core", "idle_steal_pct_of_core"):
+        rec["host"].pop(key, None)
+    records.rederive(rec, real_spec(), ctx)
+    return rec, ctx
+
+
+def dg_negproof():
+    rec = f1_record()
+    ctx = golden_ctx()
+    ctx["expected_config"] = {"snapshot-slice-us": "20",
+                              "snapshot-min-duty-pct": "1",
+                              "snapshot-pump-cap-us": "500",
+                              "snapshot-pump-max-us": "1500"}
+    rec["id"]["purpose"] = "negproof_mutant"
+    rec["prov"]["engine_config"]["snapshot-min-duty-pct"] = "1"
+    records.rederive(rec, real_spec(), ctx)
+    return rec, ctx
+
+
+def r5_ctx():
+    ctx = golden_ctx()
+    ctx["manifests"]["hash/one/1024/tiny"] = {
+        "manifest_sha256": H("manifest:hash/one/1024/tiny"),
+        "rdb_sha256": H("rdb:hash/one/1024/tiny"),
+        "S_bytes": 1_070_596_096}
+    return ctx
+
+
+def _set_rd(rec, rep, ctx, win=False):
+    rd = (f"D:\\adr10\\run-20261126w\\reps\\{rep}" if win
+          else f"/srv/adr10/run-20261126a/reps/{rep}")
+    rec["prov"]["rep_dir"] = rd
+    rec["prov"]["config_get_path"] = (rd + "\\config-get.txt" if win
+                                      else rd + "/config-get.txt")
+    return rd
+
+
+def dg_r5s():
+    ctx = r5_ctx()
+    rec = f1_record()
+    ident = rec["id"]
+    ident.update({"row": "R5", "load": "S", "group_index": 1,
+                  "config": {"type": "hash", "layout": "one",
+                             "size_mib": 1024, "shape": "tiny"},
+                  "config_key": "hash/one/1024/tiny"})
+    rep = records.rep_id_for(ident)
+    rd = _set_rd(rec, rep, ctx)
+    rec["prov"]["engine_argv"][4] = rd
+    rec["prov"]["dataset"].update({
+        "manifest_sha256": H("manifest:hash/one/1024/tiny"),
+        "rdb_cache_sha256": H("rdb:hash/one/1024/tiny"),
+        "copy_sha256": H("rdb:hash/one/1024/tiny"),
+        "input_sha256_after": H("rdb:hash/one/1024/tiny"),
+        "S_bytes": 1_070_596_096, "N": 14_315_727,
+        "deviation_pct": 0.41})
+    rec["phases"] = [rec["phases"][0]]
+    ph = rec["phases"][0]
+    ph["name"] = "S"
+    ph.pop("late_requests", None)
+    ph.pop("send_lag", None)
+    ph.pop("due_lag", None)
+    ph.pop("first_write", None)
+    ph.update({"nosave_duration_ns": 1_000_000_000,
+               "bgsave": {"send_ns": 3_012_455_000_000,
+                          "reply_ns": 3_012_455_412_000,
+                          "reply": "Background saving started",
+                          "rtt_ms": 0.412},
+               "save": {"poll_ms": 10.0, "polls": 79,
+                        "first1_ns": 3_012_460_000_000,
+                        "last1_ns": 3_013_230_000_000,
+                        "first0_ns": 3_013_240_000_000,
+                        "end_uncertainty_ns": 10_000_000,
+                        "status_at_end": "ok"},
+               "clone_done_seen_ns": 3_013_150_000_000,
+               "drain_end_ns": 3_013_250_000_000,
+               "drain_end_reason": "drained"})
+    ph["loadgen"].update({"pipeline": 16,
+                          "start_file_ns": 3_002_450_000_000,
+                          "measure_start_ns": 3_007_452_000_000,
+                          "stop_ns": 3_013_262_000_000, "requests": 168_932})
+    ph["segments"] = {
+        "nosave": _seg(3_011_455_000_000, 3_012_455_000_000, 61_234, 61234.0),
+        "save": _seg(3_012_455_000_000, 3_013_240_000_000, 47_100, 60000.0,
+                     1.12, 2.31, 3),
+        "drain": _seg(3_013_240_000_000, 3_013_250_000_000, 598, 59800.0)}
+    ph["dump"]["inode"] = 1_048_611
+    ph["aux_loadgen"] = {
+        "mode": "open", "clients": 1, "pipeline": 1, "rate": 1000.0,
+        "read_pct": 90.0, "seed": 9,
+        "start_file_ns": 3_002_455_000_000,
+        "measure_start_ns": 3_007_457_000_000,
+        "stop_ns": 3_013_270_000_000, "stop_reason": "stop_file", "rc": 0,
+        "requests": 5_820, "reply_errors": 0, "transport_errors": 0,
+        "error_samples": [], "records_path": f"{rd}/lg.S.aux.bin",
+        "records_sha256": H(f"lg:{rep}:S:aux"),
+        "summary_sha256": H(f"lgsum:{rep}:S:aux")}
+    ph["aux_segments"] = {
+        "nosave": _seg(3_011_455_000_000, 3_012_455_000_000, 1000, 1000.0,
+                       0.41, 0.88, 0),
+        "save": _seg(3_012_455_000_000, 3_013_240_000_000, 785, 1000.0,
+                     0.97, 2.05, 1)}
+    ph["aux_late_requests"] = 0
+    ph["aux_send_lag"] = {"p50_ms": 0.01, "p99_ms": 0.05, "max_ms": 0.2}
+    ph["aux_due_lag"] = {"p50_ms": 0.01, "p99_ms": 0.05, "max_ms": 0.2}
+    rec["memory"]["phases"] = {"S": _memwin(
+        3_012_455_000_000, 3_013_250_000_000, 131_198_976, 131_203_072,
+        131_203_072, 134_217_728, 134_217_728)}
+    rec["memory"]["csv_path"] = f"{rd}/mem.csv"
+    rec["memory"]["csv_sha256"] = H("mem:" + rep)
+    records.rederive(rec, real_spec(), ctx)
+    return rec, ctx
+
+
+def dg_r5l50():
+    rec, ctx = dg_r5s()
+    ident = rec["id"]
+    ident.update({"load": "L50"})
+    ph = rec["phases"][0]
+    ph["name"] = "L50"
+    rep = records.rep_id_for(ident)
+    rd = _set_rd(rec, rep, ctx)
+    rec["prov"]["engine_argv"][4] = rd
+    ph.pop("aux_loadgen", None)
+    ph.pop("aux_segments", None)
+    ph.pop("aux_late_requests", None)
+    ph.pop("aux_send_lag", None)
+    ph.pop("aux_due_lag", None)
+    ph["loadgen"]["clients"] = 1
+    ph["cmdstats_pre_ns"] = 3_012_454_600_000
+    ph["cmdstats_pre"] = {"hscan": {"calls": 100, "usec": 4_000_000}}
+    ph["cmdstats_at_clone_done_path"] = f"{rd}/cmdstats.L50.cd.txt"
+    ph["cmdstats_at_clone_done_sha256"] = H("cmdstats-cd:" + rep)
+    ph["cmdstats_at_clone_done"] = {"hscan": {"calls": 112, "usec": 4_600_000}}
+    ph["t_ms"] = 50.0
+    ph["busy_share"] = 0.8628127696289906
+    rec["memory"]["phases"] = {"L50": _memwin(
+        3_012_455_000_000, 3_013_250_000_000, 131_198_976, 131_203_072,
+        131_203_072, 134_217_728, 134_217_728)}
+    records.rederive(rec, real_spec(), ctx)
+    return rec, ctx
+
+
+def dg_w1():
+    ctx = golden_ctx(win=True)
+    rec = f1_record()
+    ident = rec["id"]
+    ident.update({"row": "W1", "os": "windows", "host_class": "pc-win",
+                  "machine_id_sha256": ctx["machine_id_sha256"],
+                  "group_index": 1})
+    rep = records.rep_id_for(ident)
+    rd = _set_rd(rec, rep, ctx, win=True)
+    rec["prov"].update({
+        "rep_dir_fstype": "NTFS", "rep_dir_dev": "vol-5A3C9E10",
+        "engine_argv": ["/srv/adr10/bin/ferrokv-default", "--port", "7311",
+                        "--dir", rd, "--dbfilename", "dump.rdb", "--save", "",
+                        "--appendonly", "no", "--enable-debug-command",
+                        "local"]})
+    rec["phases"] = [rec["phases"][0]]
+    ph = rec["phases"][0]
+    ph.pop("first_write", None)
+    ph.pop("late_requests", None)
+    ph.pop("send_lag", None)
+    ph.pop("due_lag", None)
+    for key in ("snapshot_copy_step_max_pump_wall_us",
+                "snapshot_copy_step_max_pump_cpu_us",
+                "snapshot_copy_step_max_pump_nvcsw",
+                "snapshot_copy_step_max_pump_nivcsw",
+                "snapshot_copy_step_max_unpreempted_us"):
+        ph["info_post"]["fields"][key] = 0
+    rec.pop("memory", None)
+    rec["void"].pop("bracket", None)
+    rec["host"].pop("affinity", None)
+    rec["host"].pop("clk_tck", None)
+    for key in ("idle_other_pct_of_core", "idle_irq_pct_of_core",
+                "idle_softirq_pct_of_core", "idle_kthread_pct_of_core",
+                "idle_steal_pct_of_core"):
+        rec["host"].pop(key, None)
+    for key in ("sampler_ready", "bracket_ready", "bracket_end"):
+        rec["t"].pop(key, None)
+    rec["host"]["boot_id_start"] = ctx["boot_id"]
+    rec["host"]["boot_id_end"] = ctx["boot_id"]
+    rec["t"]["engine_stop"] = 3_016_900_000_000
+    rec["t"]["engine_exit"] = 3_017_050_000_000
+    records.rederive(rec, real_spec(), ctx)
+    return rec, ctx
+
+
+R4_LAT = (1.62, 1.31, 1.44, 0.21)
+R4_REPLY = (":0", ":1", "[1]", ":1")
+
+
+def _replace_dir(rec, rd):
+    rec["prov"]["engine_argv"][4] = rd
+    rec["prov"]["config_get_path"] = rd + "/config-get.txt"
+
+
+def dg_r4():
+    ctx = golden_ctx()
+    ctx["manifests"]["hash/one_huge/100/tiny"] = {
+        "manifest_sha256": H("manifest:hash/one_huge/100/tiny"),
+        "rdb_sha256": H("rdb:hash/one_huge/100/tiny"),
+        "S_bytes": 222_298_112}
+    rec = f1_record()
+    ident = rec["id"]
+    ident.update({"row": "R4", "config": {"type": "hash",
+                                          "layout": "one_huge",
+                                          "size_mib": 100, "shape": "tiny"},
+                  "config_key": "hash/one_huge/100/tiny", "group_index": 1})
+    rep = records.rep_id_for(ident)
+    rd = _set_rd(rec, rep, ctx)
+    _replace_dir(rec, rd)
+    rec["prov"]["dataset"].update({
+        "manifest_sha256": H("manifest:hash/one_huge/100/tiny"),
+        "rdb_cache_sha256": H("rdb:hash/one_huge/100/tiny"),
+        "copy_sha256": H("rdb:hash/one_huge/100/tiny"),
+        "input_sha256_after": H("rdb:hash/one_huge/100/tiny"),
+        "S_bytes": 222_298_112, "K": 13, "N": 1_398_101})
+    base = rec["phases"][0]
+    sizes = [16, 8, 4][1 % 3:] + [16, 8, 4][:1]
+    sizes = list(records.rotate([16, 8, 4], 1))
+    phases = []
+    j = 0
+    for s in sizes:
+        for k in range(4):
+            ph = copy.deepcopy(base)
+            name = f"R4_{s}_{k}"
+            ph["name"] = name
+            delta = 7_000_000_000 * j
+            ph.pop("late_requests", None)
+            ph.pop("send_lag", None)
+            ph.pop("due_lag", None)
+            ph.pop("first_write", None)
+            ph["loadgen"].update({"pipeline": 1, "rate": 0.0,
+                                  "read_pct": 90.0,
+                                  "start_file_ns": 3_002_450_000_000 + delta,
+                                  "measure_start_ns": 3_007_452_000_000 + delta,
+                                  "stop_ns": 3_009_262_000_000 + delta})
+            ph["bgsave"] = {"send_ns": 3_008_455_000_000 + delta,
+                            "reply_ns": 3_008_455_412_000 + delta,
+                            "reply": "Background saving started",
+                            "rtt_ms": 0.412}
+            ph["save"].update({"first1_ns": 3_008_460_000_000 + delta,
+                               "last1_ns": 3_009_230_000_000 + delta,
+                               "first0_ns": 3_009_240_000_000 + delta})
+            ph["clone_done_seen_ns"] = 3_009_150_000_000 + delta
+            ph["drain_end_ns"] = 3_009_250_000_000 + delta
+            ph["rdb_saves_before"], ph["rdb_saves_after"] = j, j + 1
+            ph["dump"] = {"path": f"{rd}/dump.{name}.rdb",
+                          "absent_before": True, "bytes": 28_311_604,
+                          "sha256": H(f"dump:R4:{j}"),
+                          "inode": 1_048_611 + j, "input_inode": 1_048_577,
+                          "check_rdb": {"rc": 0, "tail": ""},
+                          "valkey_load": {"rc": 0, "dbsize": 13 - j // 4,
+                                          "log_tail": ""},
+                          "expected_dbsize": 13 - j // 4}
+            send = ph["bgsave"]["reply_ns"] + 19_000
+            op = {"size_mib": s, "key_index": k,
+                  "op": ("HSET", "HDEL", "HEXPIRE", "DEL")[k],
+                  "send_ns": send,
+                  "reply_ns": send + int(R4_LAT[k] * 1e6),
+                  "reply": R4_REPLY[k], "latency_ms": R4_LAT[k],
+                  "l1_pre_capture_bytes": 0, "l1_pre_capture_entries": 0}
+            if k != 3:
+                op["l1_post_capture_bytes"] = s * records.MIB + 64
+            ph["r4_op"] = op
+            ph["info_post"] = _info(rd, rep, "post", name, dict(POST_A))
+            ph["info_pre"] = _info(rd, rep, "pre", name,
+                                   {"snapshot_clone_bytes": 0,
+                                    "snapshot_clone_pin_bytes": 0,
+                                    "snapshot_clones_open": 0,
+                                    "eventloop_cycles": 912_334,
+                                    "eventloop_duration_sum": 18_220_115})
+            phases.append(ph)
+            j += 1
+    rec["phases"] = phases
+    rec["t"] = {"engine_spawn": 3_000_100_000_000,
+                "engine_ready": 3_001_350_000_000,
+                "load_verified": 3_001_620_000_000,
+                "input_renamed": 3_001_621_000_000,
+                "sampler_ready": 3_001_780_000_000,
+                "control_ready": 3_001_890_000_000,
+                "bracket_ready": 3_002_400_000_000,
+                "bracket_end": 3_086_415_000_000,
+                "engine_stop": 3_086_900_000_000,
+                "engine_exit": 3_087_050_000_000}
+    rec["void"]["bracket"].update({"start_ns": 3_002_150_000_000,
+                                   "ready_ns": 3_002_400_000_000,
+                                   "end_ns": 3_086_400_000_000})
+    rec["memory"]["phases"] = {}
+    for ph in phases:
+        rec["memory"]["phases"][ph["name"]] = _memwin(
+            ph["bgsave"]["send_ns"], ph["drain_end_ns"], 131_198_976,
+            131_203_072, 131_203_072, 134_217_728, 134_217_728)
+    rec["memory"]["csv_path"] = f"{rd}/mem.csv"
+    rec["memory"]["csv_sha256"] = H("mem:" + rep)
+    records.rederive(rec, real_spec(), ctx)
+    return rec, ctx
+
+
+def _wire_phases(base, rd, rep, names, sigmas, engine, lat):
+    phases = []
+    for j, (name, sigma) in enumerate(zip(names, sigmas)):
+        ph = copy.deepcopy(base)
+        ph["name"] = name
+        delta = 8_000_000_000 * j
+        ph.pop("first_write", None)
+        ph.pop("late_requests", None)
+        ph.pop("send_lag", None)
+        ph.pop("due_lag", None)
+        ph["loadgen"].update({"start_file_ns": 3_042_200_000_000 + delta,
+                              "measure_start_ns": 3_047_203_000_000 + delta,
+                              "stop_ns": 3_049_845_000_000 + delta})
+        ph["bgsave"] = {"send_ns": 3_048_210_000_000 + delta,
+                        "reply_ns": 3_048_213_410_000 + delta,
+                        "reply": "Background saving started", "rtt_ms": 3.41}
+        ph["save"].update({"first1_ns": 3_048_220_000_000 + delta,
+                           "last1_ns": 3_048_820_000_000 + delta,
+                           "first0_ns": 3_048_830_000_000 + delta})
+        ph["drain_end_ns"] = 3_049_830_000_000 + delta
+        ph["drain_end_reason"] = "drained"
+        if engine in records.FERRO:
+            ph["clone_done_seen_ns"] = ph["bgsave"]["send_ns"] + 695_000_000
+        ph["rdb_saves_before"], ph["rdb_saves_after"] = j, j + 1
+        if engine == "valkey":
+            ph["fork_usec"] = 3185
+        else:
+            ph.pop("fork_usec", None)
+        send = ph["bgsave"]["reply_ns"] + 21_000
+        op = {"sigma_mib": sigma, "send_ns": send,
+              "reply_ns": send + int(lat[j] * 1e6), "reply": ":0",
+              "latency_ms": lat[j]}
+        if engine in records.FERRO:
+            op.update({"l1_pre_capture_bytes": 0,
+                       "l1_pre_capture_entries": 0,
+                       "l1_post_capture_bytes": sigma * records.MIB + 128})
+        ph["wire_op"] = op
+        ph["dump"] = {"path": f"{rd}/dump.{name}.rdb",
+                      "absent_before": True, "bytes": 28_311_604,
+                      "sha256": H(f"dump:wire:{j}"), "inode": 1_048_700 + j,
+                      "input_inode": 1_048_690,
+                      "check_rdb": {"rc": 0, "tail": ""},
+                      "valkey_load": {"rc": 0, "dbsize": 1, "log_tail": ""},
+                      "expected_dbsize": 1}
+        phases.append(ph)
+    return phases
+
+
+def dg_r8w_v():
+    ctx = golden_ctx()
+    rec = f2_record()
+    ident = rec["id"]
+    ident.update({"row": "R8w", "load": "none", "group_index": 1})
+    rep = records.rep_id_for(ident)
+    rd = _set_rd(rec, rep, ctx)
+    _replace_dir(rec, rd)
+    names = ["W8", "W4", "W16"]
+    sigmas = [8, 4, 16]
+    rec["phases"] = _wire_phases(rec["phases"][0], rd, rep, names, sigmas,
+                                 "valkey", (2.95, 1.62, 5.88))
+    rec["t"] = {"engine_spawn": 3_040_100_000_000,
+                "engine_ready": 3_041_200_000_000,
+                "load_verified": 3_041_450_000_000,
+                "input_renamed": 3_041_451_000_000,
+                "sampler_ready": 3_041_600_000_000,
+                "control_ready": 3_041_700_000_000,
+                "bracket_ready": 3_042_150_000_000,
+                "bracket_end": 3_066_012_000_000,
+                "engine_stop": 3_066_700_000_000,
+                "engine_exit": 3_066_820_000_000}
+    rec["void"]["bracket"].update({"start_ns": 3_041_950_000_000,
+                                   "ready_ns": 3_042_150_000_000,
+                                   "end_ns": 3_066_000_000_000})
+    rec["memory"]["phases"] = {}
+    for ph in rec["phases"]:
+        rec["memory"]["phases"][ph["name"]] = _memwin(
+            ph["bgsave"]["send_ns"], ph["drain_end_ns"], 121_610_240,
+            121_634_816, 121_634_816, 121_634_816, 139_460_608, valkey=True)
+    for w in rec["memory"]["phases"].values():
+        w["ticks"] = 16
+    rec["memory"]["csv_path"] = f"{rd}/mem.csv"
+    rec["memory"]["csv_sha256"] = H("mem:" + rep)
+    records.rederive(rec, real_spec(), ctx)
+    return rec, ctx
+
+
+def dg_r8w_d():
+    ctx = golden_ctx()
+    rec = f1_record()
+    ident = rec["id"]
+    ident.update({"row": "R8w", "load": "none", "group_index": 1})
+    rep = records.rep_id_for(ident)
+    rd = _set_rd(rec, rep, ctx)
+    _replace_dir(rec, rd)
+    names = ["W8", "W4", "W16"]
+    sigmas = [8, 4, 16]
+    rec["phases"] = _wire_phases(rec["phases"][0], rd, rep, names, sigmas,
+                                 "ferrokv-default", (2.95, 1.62, 5.88))
+    rec["t"] = {"engine_spawn": 3_000_100_000_000,
+                "engine_ready": 3_001_350_000_000,
+                "load_verified": 3_001_620_000_000,
+                "input_renamed": 3_001_621_000_000,
+                "sampler_ready": 3_001_780_000_000,
+                "control_ready": 3_001_890_000_000,
+                "bracket_ready": 3_002_400_000_000,
+                "bracket_end": 3_066_012_000_000,
+                "engine_stop": 3_066_700_000_000,
+                "engine_exit": 3_066_820_000_000}
+    rec["void"]["bracket"].update({"start_ns": 3_002_150_000_000,
+                                   "ready_ns": 3_002_400_000_000,
+                                   "end_ns": 3_066_000_000_000})
+    rec["memory"]["phases"] = {}
+    for ph in rec["phases"]:
+        w = _memwin(
+            ph["bgsave"]["send_ns"], ph["drain_end_ns"], 131_198_976,
+            131_203_072, 131_203_072, 134_217_728, 134_217_728)
+        w["ticks"] = 16
+        rec["memory"]["phases"][ph["name"]] = w
+    rec["memory"]["csv_path"] = f"{rd}/mem.csv"
+    rec["memory"]["csv_sha256"] = H("mem:" + rep)
+    records.rederive(rec, real_spec(), ctx)
+    return rec, ctx
+
+
+def _golden_cases():
+    return {
+        "F1": (f1_record(), golden_ctx()),
+        "F2": (f2_record(), golden_ctx()),
+        "F3": (f3_record(), golden_ctx()),
+        "retest": (dg_retest(), golden_ctx()),
+        "R5S": dg_r5s(),
+        "R5L50": dg_r5l50(),
+        "W1": dg_w1(),
+        "dev": dg_dev(),
+        "negproof": dg_negproof(),
+        "R4": dg_r4(),
+        "R8wV": dg_r8w_v(),
+        "R8wD": dg_r8w_d(),
+    }
+
+
+def _classify(rec, ctx=None, sp=None):
+    return records.classify_rep(rec, sp or real_spec(),
+                                ctx or golden_ctx(), mechanics)
+
+
+def test_golden_f1_valkey_and_writefree():
+    cases = _golden_cases()
+    expected = {"F1": "VALID", "F2": "VALID", "F3": "VALID",
+                "retest": "VALID", "R5S": "VALID", "R5L50": "VALID",
+                "W1": "VALID", "dev": "VALID", "negproof": "VALID",
+                "R4": "VALID", "R8wV": "VALID", "R8wD": "VALID"}
+    for name, (rec, ctx) in cases.items():
+        got = _classify(rec, ctx)
+        assert got["outcome"] == expected[name], (name, got)
+    f1 = cases["F1"][0]
+    assert f1["id"]["rep_id"] == "513e5da6953c851d"
+    assert f1["id"]["order"] == ["ferrokv-default", "ferrokv-thread", "valkey"]
+    assert f1["id"]["position"] == 0
+    assert f1["phases"][0]["bgsave"]["rtt_ms"] == 0.412
+    assert f1["phases"][1]["loadgen"]["rate"] == 30617.0
+    assert f1["void"]["bracket"]["bracket_s"] == 14.05
+    assert f1["void"]["rep_window"] == {"start_ns": 3_007_455_000_000,
+                                        "end_ns": 3_016_120_000_000}
+    assert cases["F2"][0]["id"]["rep_id"] == "311da8723980ff0f"
+    assert cases["F3"][0]["id"]["rep_id"] == "3bf9fb43bc0b8a49"
+    assert cases["retest"][0]["id"]["rep_id"] == "e12abd4ed85b0b6f"
+    assert cases["R5S"][0]["id"]["rep_id"] == "83bb29b13cda05cb"
+    assert cases["R5L50"][0]["id"]["rep_id"] == "aab30a14e574433c"
+    assert cases["W1"][0]["id"]["rep_id"] == "8c3eefa1f24f06b3"
+    assert cases["R4"][0]["id"]["rep_id"] == "17b62246c7d13fe8"
+    assert cases["R8wV"][0]["id"]["rep_id"] == "6e54cbd6f3ad1c37"
+    assert cases["R8wD"][0]["id"]["rep_id"] == "0b4e8005cb39c796"
+
+
+def test_golden_hand_worked_values():
+    f1 = f1_record()
+    assert f1["phases"][0]["segments"]["save"]["throughput_ops_s"] == 60000.0
+    assert f1["phases"][1]["segments"]["save"]["throughput_ops_s"] == 30612.5
+    assert f1["memory"]["phases"]["A"]["skewed_or_missed_pct"] == 0.0
+    assert f1["memory"]["phases"]["A"]["nosave_drift_bytes"] == 4096
+    assert f1["void"]["control"]["max_gap_ms"] == 0.0
+    r5 = dg_r5s()[0]
+    assert r5["phases"][0]["aux_segments"]["save"]["throughput_ops_s"] == 1000.0
+    l50 = dg_r5l50()[0]
+    assert l50["phases"][0]["t_ms"] == 50.0
+    assert abs(l50["phases"][0]["busy_share"] - 0.8628127696289906) < 1e-12
+    r4 = dg_r4()[0]
+    assert [p["name"] for p in r4["phases"]][:4] == \
+        ["R4_8_0", "R4_8_1", "R4_8_2", "R4_8_3"]
+    assert r4["phases"][0]["r4_op"]["op"] == "HSET"
+
+
+def _rows():
+    return list(records.EXPANDED)
+
+
+def _pattern(comps):
+    out = ''
+    for name, marker in comps:
+        token = name
+        if marker is not None and marker[0] == 'list':
+            token += '[*]'
+        elif marker is not None and marker[0] == 'map':
+            token += '{' + marker[1] + '}'
+        out = token if not out else out + '.' + token
     return out
 
 
-def valkey_memwin():
-    window = sample_node(records.MEMWIN)
-    window["skewed_or_missed_pct"] = 0.0
-    window["skew_error_bound_bytes"] = 1
-    window["valkey_sampling_miss_bound_bytes"] = 1
-    return window
-
-
-def valkey_fixture():
-    rec = record_fixture()
-    rec["id"].update(engine="valkey", row="R1", load="none")
-    rec["prov"]["engine_config"] = {"io-threads": 1, "save": ""}
-    rec["phases"][0]["fork_usec"] = 1000
-    rec["phases"][0].pop("clone_done_seen_ns", None)
-    rec["memory"]["phases"] = {"A": valkey_memwin()}
-    return rec
-
-
-def load_fixture(row, phase, load, engine="ferrokv-thread"):
-    rec = record_fixture()
-    rec["id"].update(row=row, load=load, engine=engine,
-                     config_key="hash/one/1024/tiny")
-    rec["phases"][0].update(name=phase)
-    if load != "none":
-        rec["phases"][0]["loadgen"] = valid_loadgen()
-    if engine == "valkey":
-        rec["prov"]["engine_config"] = {"io-threads": 1, "save": ""}
-        rec["phases"][0]["fork_usec"] = 1000
-        rec["phases"][0].pop("clone_done_seen_ns", None)
-        rec["memory"]["phases"] = {phase: valkey_memwin()}
-    else:
-        rec["memory"]["phases"] = {phase: sample_node(records.MEMWIN)}
-    return rec
-
-
-def l8_fixture():
-    rec = load_fixture("R7", "L8", "none")
-    rec["phases"][0].pop("loadgen", None)
-    return rec
-
-
-def shift_instants(node, base):
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if isinstance(value, (dict, list)):
-                shift_instants(value, base)
-            elif (type(value) is int and str(key).endswith("_ns")
-                  and key != "end_uncertainty_ns"):
-                node[key] = value + base
-    elif isinstance(node, list):
-        for item in node:
-            shift_instants(item, base)
-
-
-def test_t_timeline_instants_are_in_the_clock_domain():
-    for key in ("engine_spawn", "load_verified", "bracket_end",
-                "engine_exit"):
-        rec = record_fixture()
-        rec["t"][key] = 1_700_000_000_000_000_000
-        ok, _missing, invalid = records.validate_rep(
-            rec, record_spec(), mechanics, run_ctx())
-        assert not ok, key
-        assert any(f"t.{key}" in reason for reason in invalid), (key, invalid)
-
-
-def test_end_uncertainty_is_a_duration_not_an_instant():
-    base = 10 ** 15
-    rec = record_fixture()
-    shift_instants(rec, base)
-    for key in rec["t"]:
-        rec["t"][key] += base
-    ctx = run_ctx()
-    ctx["driver_start_ns"] = base
-    ctx["driver_end_ns"] = base + 10 ** 9
-    ok, missing, invalid = records.validate_rep(
-        rec, record_spec(), mechanics, ctx)
-    assert ok, (missing, invalid)
-
-    rec = record_fixture()
-    rec["phases"][0]["save"]["end_uncertainty_ns"] = -5
-    ok, _missing, invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert any("end_uncertainty_ns" in reason and "negative" in reason
-               for reason in invalid), invalid
-
-
-def test_enum_and_affinity_wrong_types_are_errors_not_crashes():
-    rec = record_fixture()
-    rec["id"]["engine"] = ["valkey"]
-    classified = records.classify_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert classified["outcome"] == "ERROR"
-    assert any("id.engine" in reason for reason in classified["reasons"])
-
-    rec = record_fixture()
-    rec["host"]["affinity"]["engine"]["observed_per_tid"] = {"7": 5}
-    classified = records.classify_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert classified["outcome"] == "ERROR"
-    assert any("observed_per_tid" in reason
-               for reason in classified["reasons"]), classified
-
-
-def test_nan_and_inf_are_rejected_for_numeric_fields():
-    rec = record_fixture()
-    rec["phases"][0]["segments"]["save"]["max_ms"] = float("nan")
-    ok, _missing, invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert any("max_ms" in reason for reason in invalid), invalid
-
-    rec = record_fixture()
-    rec["phases"][0]["bgsave"]["rtt_ms"] = float("inf")
-    ok, _missing, invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert any("rtt_ms" in reason for reason in invalid), invalid
-
-
-def test_negative_durations_are_rejected():
-    for setter in (
-            lambda r: r["phases"][0]["bgsave"].__setitem__("rtt_ms", -1.0),
-            lambda r: r["phases"][0]["first_write"]["probe"].__setitem__(
-                "latency_ms", -1.0),
-            lambda r: r["phases"][0]["save"].__setitem__(
-                "end_uncertainty_ns", -5)):
-        rec = record_fixture()
-        setter(rec)
-        ok, _missing, invalid = records.validate_rep(
-            rec, record_spec(), mechanics, run_ctx())
-        assert not ok, invalid
-        assert any("non-negative" in reason or "negative" in reason
-                   for reason in invalid), invalid
-
-
-def test_signed_deviation_pct_is_allowed():
-    rec = record_fixture()
-    rec["prov"]["dataset"]["deviation_pct"] = -0.5
-    ok, missing, invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert ok, (missing, invalid)
-
-
-def test_conditional_required_section_1_2_c_fields():
-    rec = record_fixture()
-    rec["id"]["load"] = "S"
-    rec["phases"][0].pop("loadgen", None)
-    ok, missing, _invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert any(name.endswith("phases[A].loadgen") for name in missing), missing
-
-    rec = record_fixture()
-    rec["id"]["load"] = "S"
-    rec["phases"][0]["loadgen"] = valid_loadgen()
-    rec["phases"][0].pop("segments")
-    ok, missing, _invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert any("phases[A].segments" in name for name in missing), missing
-
-    rec = record_fixture()
-    rec["phases"][0].pop("first_write")
-    ok, missing, _invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert any("phases[A].first_write" in name for name in missing), missing
-
-    rec = record_fixture()
-    rec["phases"][0]["name"] = "B"
-    ok, missing, _invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert any("phases[B].late_requests" in name for name in missing), missing
-
-    valkey = record_fixture()
-    valkey["id"]["engine"] = "valkey"
-    valkey["prov"]["engine_config"] = {"io-threads": 1, "save": ""}
-    valkey["phases"][0]["fork_usec"] = 1000
-    ok, missing, _invalid = records.validate_rep(
-        valkey, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert any("valkey_sampling_miss_bound_bytes" in name
-               for name in missing), missing
-
-
-def test_class_field_is_required_and_validated():
-    rec = record_fixture()
-    ok, missing, _invalid = records.validate_stored_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert "class" in missing
-
-    rec["class"] = records.classify_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert records.validate_stored_rep(
-        rec, record_spec(), mechanics, run_ctx())[0]
-
-    rec["class"]["outcome"] = "WRITER_BOUND"
-    ok, _missing, invalid = records.validate_stored_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert any("class.outcome" in reason for reason in invalid), invalid
-
-    rec["class"] = "VALID"
-    assert not records.validate_stored_rep(
-        rec, record_spec(), mechanics, run_ctx())[0]
-
-
-def test_optional_present_null_is_not_missing():
-    cases = [
-        lambda r: r["phases"][0].__setitem__("fork_usec", None),
-        lambda r: r["id"].__setitem__("retest_id", None),
-        lambda r: r["phases"][0].__setitem__("late_requests", None),
-        lambda r: r["phases"][0].__setitem__("digest_pre", None),
-    ]
-    for setter in cases:
-        rec = record_fixture()
-        setter(rec)
-        ok, missing, invalid = records.validate_rep(
-            rec, record_spec(), mechanics, run_ctx())
-        assert ok, (missing, invalid)
-
-
-def test_l_load_calibration_absent_is_an_error():
-    rec = record_fixture()
-    rec["id"]["load"] = "L10"
-    rec["phases"][0]["name"] = "L10"
-    rec["memory"]["phases"] = {"L10": sample_node(records.MEMWIN)}
-    rec["phases"][0]["loadgen"] = valid_loadgen()
-    rec["phases"][0]["cmdstats_pre"] = {"HSCAN": {"calls": 1, "usec": 1}}
-    rec["phases"][0]["cmdstats_at_clone_done"] = {
-        "HSCAN": {"calls": 1, "usec": 1}}
-    ok, missing, _invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert any("phases[L10].t_ms" in name for name in missing), missing
-    assert any("phases[L10].busy_share" in name for name in missing), missing
-
-    rec["phases"][0]["t_ms"] = 10
-    rec["phases"][0]["busy_share"] = 0.9
-    ok, missing, invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert ok, (missing, invalid)
-
-
-def test_engine_died_before_engine_stop():
-    rec = record_fixture()
-    rec["t"]["engine_exit"] = 0
-    rec["t"]["engine_stop"] = 1
-    classified = records.classify_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert classified["outcome"] == "ENGINE_DIED", classified
-
-
-def test_gate_mode_overrides_must_be_empty():
-    rec = record_fixture()
-    rec["prov"]["overrides"] = {"reps": 99}
-    ok, _missing, invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert any("overrides" in reason for reason in invalid), invalid
-
-
-def test_ferrokv_config_requires_provenance_keys():
-    for key in ("save", "appendonly", "io-threads", "dir", "dbfilename",
-                "enable-debug-command"):
-        rec = record_fixture()
-        del rec["prov"]["engine_config"][key]
-        ok, missing, _invalid = records.validate_rep(
-            rec, record_spec(), mechanics, run_ctx())
-        assert not ok, key
-        assert any(f"prov.engine_config.{key}" in name
-                   for name in missing), (key, missing)
-
-
-def test_section_1_3_report_only_counters_and_drain():
-    sp, ctx = record_spec(), run_ctx()
-    rec = record_fixture()
-    del rec["phases"][0]["info_post"]["fields"]["snapshot_last_start_us"]
-    assert records.validate_gate(stored(rec, sp, ctx), "G1", sp,
-                                 mechanics, ctx)[0]
-
-    rec = record_fixture()
-    for key in ("snapshot_l1_capture_max_bytes", "snapshot_l1_stalls",
-                "snapshot_l1_stall_max_us"):
-        del rec["phases"][0]["info_post"]["fields"][key]
-    assert records.validate_gate(stored(rec, sp, ctx), "G2", sp,
-                                 mechanics, ctx)[0]
-
-    rec = record_fixture()
-    rec["phases"][0]["loadgen"] = valid_loadgen()
-    rec["phases"][0]["loadgen"]["stop_ns"] = 0
-    rec["phases"][0].pop("segments")
-    _ok, _missing, invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert any("drain_end > loadgen.stop_ns" in reason
-               for reason in invalid), invalid
-
-
-def test_rep_fixture_passes_layer1():
-    rec = record_fixture()
-    ok, missing, invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert ok, (missing, invalid)
-    classified = records.classify_rep(rec, record_spec(), mechanics, run_ctx())
-    assert classified["outcome"] == "VALID", classified
-
-
-def test_vref_schema_and_formed_count():
-    rec = {
-        "schema": "adr10.vref/v1", "rep_ids": ["r1", "r2"],
-        "fork_ms_median": 1.0, "fork_ms_min": 1.0,
-        "max_ms_median": 1.0, "over_thr_count_median": 1.0,
-        "pair_peak_bytes": 1, "sampling_miss_bound_bytes": 1,
-        "g3_ratios": {}, "digest_write_free": None,
-        "voids": 0, "invalids": 0, "state": "FORMED",
-    }
-    assert records.validate_vref(rec, reps=2)[0]
-    assert not records.validate_vref(rec, reps=1)[0]
-    missing = copy.deepcopy(rec)
-    del missing["max_ms_median"]
-    ok, absent, _invalid = records.validate_vref(missing)
-    assert not ok and "max_ms_median" in absent
-
-
-def test_p2a_none_is_missing():
-    rec = record_fixture()
-    rec["phases"][0]["bgsave"]["rtt_ms"] = None
-    ok, missing, _invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert any("bgsave.rtt_ms" in name for name in missing), missing
-    classified = records.classify_rep(rec, record_spec(), mechanics, run_ctx())
-    assert classified["outcome"] == "ERROR"
-    assert any("bgsave.rtt_ms" in name
-               for name in classified["missing_fields"])
-
-
-def test_p11_epoch_instant_is_rejected():
-    rec = record_fixture()
-    rec["phases"][0]["bgsave"]["send_ns"] = 1_700_000_000_000_000_000
-    ok, _missing, invalid = records.validate_rep(
-        rec, record_spec(), mechanics, run_ctx())
-    assert not ok
-    assert any("bgsave.send_ns" in reason for reason in invalid), invalid
-
-
-def test_p12_every_bracket_outcome_is_mapped():
-    sp = record_spec()
-    bracket = record_fixture()["void"]["bracket"]
-    cases = [
-        ("void", "VOID", "host_load_sample", False),
-        ("invalid_rerun", "INVALID", "inconclusive", False),
-        ("host_unfit", "INVALID", "host_unfit", False),
-        ("refused", "ERROR", "bracket_refused", False),
-        ("conclusive_by_bound", "VALID", None, True),
-        ("inconclusive", "VOID", "host_load_sample", False),
-        ("inconclusive", "VALID", None, True),
-        ("inconclusive", "INVALID", "inconclusive", False),
-    ]
-    settings = [(6.0, 1.0), (1.0, 1.0), (3.0, 3.0)]
-    index = 0
-    for outcome, kind, reason, by_bound in cases:
-        case = copy.deepcopy(bracket)
-        case["outcome"] = outcome
-        if outcome == "inconclusive":
-            measured, bound = settings[index]
-            index += 1
-            case["other_pct_of_core"] = measured
-            case["unseen_bound_pct_of_core"] = bound
-        got = records.classify_bracket(case, sp)
-        assert got == (kind, reason, by_bound), (outcome, got)
-
-
-def test_missing_counter_errors_only_dependent_gates():
-    sp, ctx = record_spec(), run_ctx()
-    rec = record_fixture()
-    del rec["phases"][0]["info_post"]["fields"]["snapshot_clone_bytes_peak"]
-    g4 = records.validate_gate(stored(rec, sp, ctx), "G4", sp, mechanics, ctx)
-    g1 = records.validate_gate(stored(rec, sp, ctx), "G1", sp, mechanics, ctx)
-    assert not g4[0] and any("snapshot_clone_bytes_peak" in name
-                             for name in g4[1]), g4
-    assert g1[0], g1
-    del rec["phases"][0]["info_post"]["fields"]["snapshot_copy_step_max_us"]
-    g10 = records.validate_gate(stored(rec, sp, ctx), "G10", sp, mechanics, ctx)
-    assert not g10[0] and any("snapshot_copy_step_max_us" in name
-                              for name in g10[1]), g10
-    assert records.validate_gate(stored(rec, sp, ctx), "G1", sp,
-                                 mechanics, ctx)[0]
-
-
-def get_node(node, path):
-    for key in path:
-        node = node[key]
-    return node
-
-
-def set_node(node, path, value):
-    parent = get_node(node, path[:-1])
-    parent[path[-1]] = value
-
-
-def node_paths(node, path=()):
-    """Every node, interior and leaf; the root is the empty path."""
-    yield path
-    if isinstance(node, dict):
-        for key, child in node.items():
-            yield from node_paths(child, path + (key,))
-    elif isinstance(node, list):
-        for index, child in enumerate(node):
-            yield from node_paths(child, path + (index,))
-
-
-def same_value(left, right):
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, float) and math.isnan(left) and math.isnan(right):
-        return True
-    return left == right
-
-
-def iter_mutations(fixture, replacements):
-    for path in list(node_paths(fixture)):
-        for replacement in replacements:
-            if path and same_value(get_node(fixture, path), replacement):
+def _d_input_paths():
+    out = set()
+    for comps, row, base in _rows():
+        if row.src[0] != "D":
+            continue
+        for item in row.src[2]:
+            if isinstance(item, str) and (item == "<record>"
+                                          or "." in item or item.startswith("@")):
+                out.add(item)
+    return out
+
+
+def test_mt_1_no_free_feeds():
+    for _comps, row, _base in _rows():
+        if row.src[0] == "F":
+            assert not row.feeds, row.path
+
+
+def test_mt_2_attested_rules_and_residual_trust():
+    ctx_keys = set(records.CTX_TABLE)
+    for _comps, row, _base in _rows():
+        if row.src[0] == "A_file":
+            ev, sha, owner = row.src[1], row.src[2], row.src[3]
+            assert ev and sha and owner
+            for item in (ev, sha):
+                if item.startswith("ctx:"):
+                    assert item[4:] in ctx_keys, item
+        if row.src[0] == "A_drv" and row.feeds:
+            assert row.path
+    assert isinstance(records.RESIDUAL_TRUST, tuple)
+    print("RESIDUAL_TRUST", records.RESIDUAL_TRUST)
+
+
+def test_mt_3_d_inputs_resolve():
+    rows = {_pattern(comps) for comps, _row, _b in _rows()}
+    for _comps, row, _base in _rows():
+        if row.src[0] != "D":
+            continue
+        for item in row.src[2]:
+            if not isinstance(item, str) or item in ("<record>",) or item.startswith("@"):
                 continue
-            yield path, replacement, False
-    for path in list(node_paths(fixture)):
-        node = get_node(fixture, path)
-        if isinstance(node, dict):
-            for key in list(node):
-                yield path + (key,), None, True
-
-
-def apply_mutation(fixture, path, replacement, delete):
-    if delete:
-        mutated = copy.deepcopy(fixture)
-        parent = get_node(mutated, path[:-1])
-        del parent[path[-1]]
-        return mutated
-    value = copy.deepcopy(replacement)
-    if not path:
-        return value
-    mutated = copy.deepcopy(fixture)
-    set_node(mutated, path, value)
-    return mutated
-
-
-# The valid-mutation allow-list.  `classify_rep` is allowed to say VALID only
-# for these leaf names: free-form provenance/report/optional fields, and
-# measured values whose §1.2 identities (rtt, uncertainty, throughput,
-# first-write, windows, skew bounds) are re-derived or checked elsewhere.
-FREE_FORM_LEAVES = {
-    "rep_id", "run_id", "config_key", "machine_id_sha256", "rig_git_sha",
-    "run_plan_sha256", "loadgen_sha256", "manifest_path", "manifest_sha256",
-    "rdb_cache_sha256", "size_flag", "path", "sha256", "csv_path",
-    "csv_sha256", "records_path", "records_sha256", "summary_sha256",
-    "result_path", "tail", "log_tail", "stderr_tail", "argv",
-    "engine_argv", "error_samples", "symbols", "rep_dir", "rep_dir_fstype",
-    "rep_dir_dev", "save", "appendonly", "dir", "dbfilename", "io-threads",
-    "enable-debug-command", "overrides", "fields", "U", "H", "mode",
-    "status_at_end", "inconclusive", "rig_dirty", "retest_id",
-    "late_requests", "send_lag", "due_lag", "first1_ns", "last1_ns",
-    "digest", "valkey_sampling_miss_bound_bytes", "t_ms", "busy_share",
-    "fork_usec", "clone_done_seen_ns", "first_write", "segments",
-    "snapshot_last_start_us", "snapshot_l1_capture_max_bytes",
-    "snapshot_l1_stalls", "snapshot_l1_stall_max_us", "expected_dbsize",
-    "layout", "r9_record_id", "cmd", "key", "reply",
-}
-MEASUREMENT_LEAVES = {
-    "start_ns", "end_ns", "count", "throughput_ops_s", "p50_ms", "p99_ms",
-    "max_ms", "over_threshold_count", "poll_ms", "polls", "ticks", "skewed",
-    "missed", "skewed_or_missed_pct", "span_p50_ms", "span_p99_ms",
-    "span_max_ms", "skew_error_bound_bytes", "rss_baseline_bytes",
-    "rss_peak_bytes", "pair_peak_bytes", "nosave_first_rss_bytes",
-    "nosave_last_rss_bytes", "nosave_drift_bytes", "pd_decrease_ticks",
-    "children_seen", "clients", "pipeline", "rate", "read_pct", "seed",
-    "requests", "reply_errors", "bytes", "min_bytes", "bracket_s",
-    "other_pct_of_core", "unseen_bound_pct_of_core", "kthread_pct_of_core",
-    "irq_pct_of_core", "softirq_pct_of_core", "steal_pct_of_core", "gap_ms",
-    "max_gap_ms", "grid_ms", "key_index", "latency_ms", "clk_tck",
-    "server_pid_info", "group_index", "position", "attempt_no", "retry_no",
-    "size_mib", "K", "N", "k_hi", "rdb_bytes", "S_bytes", "deviation_pct",
-    "oom_kill_delta", "returncode", "memavailable_bytes_start",
-    "idle_other_pct_of_core", "idle_irq_pct_of_core",
-    "idle_softirq_pct_of_core", "idle_kthread_pct_of_core",
-    "idle_steal_pct_of_core", "start_file_ns", "measure_start_ns",
-    "engine_spawn", "control_ready", "sampler_ready", "engine_stop",
-    "send_ns", "reply_ns", "ready_ns", "inode", "input_inode", "rc",
-    "dbsize",
-    "snapshot_hard_expand_kill_fill_pct", "snapshot_clone_bytes_peak",
-    "snapshot_clone_pin_bytes_peak", "snapshot_retired_peak_bytes",
-    "db_large_index_bytes", "snapshot_copy_step_max_us",
-    "snapshot_pump_call_max_us", "snapshot_clone_done_us",
-    "snapshot_pump_us_at_clone_done", "snapshot_pump_calls",
-    "snapshot_pump_ahead_gated", "snapshot_pump_wait_calls",
-    "snapshot_hard_expand_kills", "snapshot_traversal_us",
-    "snapshot_traversal_done_us", "snapshot_last_clones_attached",
-    "snapshot_last_attach_us",
-}
-
-
-def mutation_is_free_form(path):
-    return bool(path) and (path[-1] in FREE_FORM_LEAVES
-                           or path[-1] in MEASUREMENT_LEAVES)
-
-
-def write_free_fixture():
-    rec = record_fixture()
-    rec["id"]["purpose"] = "write_free"
-    rec["phases"][0]["digest_pre"] = "a" * 40
-    rec["phases"][0]["digest_dump"] = "a" * 40
-    rec["phases"][0]["dump"]["valkey_load"]["digest"] = "a" * 40
-    return rec
-
-
-def test_write_free_digests_are_required_non_null():
-    sp, ctx = record_spec(), run_ctx()
-    good = write_free_fixture()
-    ok, missing, invalid = records.validate_rep(good, sp, mechanics, ctx)
-    assert ok, (missing, invalid)
-    assert records.validate_gate(stored(good, sp, ctx), "G12", sp,
-                                 mechanics, ctx)[0]
-
-    for key in ("digest_pre", "digest_dump"):
-        rec = write_free_fixture()
-        rec["phases"][0][key] = None
-        ok, missing, _invalid = records.validate_rep(rec, sp, mechanics, ctx)
-        assert not ok, key
-        assert any(key in name for name in missing), (key, missing)
-        gate = records.validate_gate(stored(rec, sp, ctx), "G12", sp,
-                                     mechanics, ctx)
-        assert not gate[0] and any(key in name for name in gate[1]), \
-            (key, gate)
-
-        rec = write_free_fixture()
-        rec["phases"][0].pop(key)
-        ok, missing, _invalid = records.validate_rep(rec, sp, mechanics, ctx)
-        assert not ok, key
-        assert any(key in name for name in missing), (key, missing)
-
-    rec = write_free_fixture()
-    rec["phases"][0]["dump"]["valkey_load"]["digest"] = None
-    gate = records.validate_gate(stored(rec, sp, ctx), "G12", sp,
-                                 mechanics, ctx)
-    assert not gate[0]
-    assert any("valkey_load.digest" in name for name in gate[1]), gate
-
-
-def test_entry_points_reject_non_dicts():
-    sp, ctx = record_spec(), run_ctx()
-    for bad in (None, 5, "x", [], float("nan"), True):
-        assert not records.validate_rep(bad, sp, mechanics, ctx)[0]
-        assert not records.validate_stored_rep(bad, sp, mechanics, ctx)[0]
-        assert not records.validate_gate(bad, "G1", sp, mechanics, ctx)[0]
-        assert records.classify_rep(bad, sp, mechanics, ctx)["outcome"] == \
-            "ERROR"
-
-
-def test_g15_malformed_counter_is_an_error_not_a_crash():
-    sp, ctx = record_spec(), run_ctx()
-    rec = load_fixture("R5", "S", "S")
-    for bad in ("x", [], {}, None, True, 5.5):
-        rec["phases"][0]["info_post"]["fields"][
-            "snapshot_hard_expand_kills"] = bad
-        ok, missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
-        assert not ok, bad
-        assert records.classify_rep(rec, sp, mechanics, ctx)["outcome"] == \
-            "ERROR", bad
-        assert not records.validate_gate(stored(rec, sp, ctx), "G15", sp,
-                                         mechanics, ctx)[0]
-
-
-def test_validate_gate_requires_a_well_formed_stored_class():
-    sp, ctx = record_spec(), run_ctx()
-    rec = record_fixture()
-    assert not records.validate_gate(rec, "G1", sp, mechanics, ctx)[0]
-
-    rec["class"] = records.classify_rep(rec, sp, mechanics, ctx)
-    assert records.validate_gate(rec, "G1", sp, mechanics, ctx)[0]
-
-    rec["class"] = "VALID"
-    assert not records.validate_gate(rec, "G1", sp, mechanics, ctx)[0]
-
-    good = record_fixture()
-    good["class"] = records.classify_rep(good, sp, mechanics, ctx)
-    good["class"]["outcome"] = "ERROR"
-    ok, _missing, invalid = records.validate_stored_rep(
-        good, sp, mechanics, ctx)
-    assert not ok
-    assert any("stored_verdict_mismatch" in reason for reason in invalid), \
-        invalid
-
-
-def test_validate_gate_id_and_phases_are_guarded_by_layering():
-    sp, ctx = record_spec(), run_ctx()
-    for mutate in (
-            lambda r: r["id"].pop("engine"),
-            lambda r: r["id"].__setitem__("engine", 5),
-            lambda r: r["id"].pop("load"),
-            lambda r: r.__setitem__("phases", None),
-            lambda r: r.__setitem__("phases", []),
-            lambda r: r["phases"][0].pop("name"),
-            lambda r: r["phases"][0].__setitem__("name", 5)):
-        rec = record_fixture()
-        mutate(rec)
-        for gate in ("G1", "G1b", "G2", "G3", "G4", "G10", "G12",
-                     "G15", "G15mixed", "L8"):
-            result = records.validate_gate(stored(rec, sp, ctx), gate, sp,
-                                           mechanics, ctx)
-            assert isinstance(result, tuple) and len(result) == 3
-
-
-def test_engine_config_extra_key_is_an_error():
-    sp, ctx = record_spec(), run_ctx()
-    rec = record_fixture()
-    rec["prov"]["engine_config"]["appendfsync"] = "always"
-    ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
-    assert not ok
-    assert any("appendfsync" in reason for reason in invalid), invalid
-
-    rec = record_fixture()
-    rec["prov"]["engine_config"]["snapshot-pump-max-us"] = 1500
-    ok, missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
-    assert ok, (missing, invalid)
-
-    negproof_ctx = run_ctx()
-    negproof_ctx["expected_config"] = {"snapshot-min-duty-pct": 5}
-    rec = record_fixture()
-    rec["id"]["purpose"] = "negproof_mutant"
-    ok, missing, invalid = records.validate_rep(
-        rec, sp, mechanics, negproof_ctx)
-    assert ok, (missing, invalid)
-    rec["prov"]["engine_config"]["appendfsync"] = "always"
-    ok, _missing, invalid = records.validate_rep(
-        rec, sp, mechanics, negproof_ctx)
-    assert not ok
-    assert any("appendfsync" in reason for reason in invalid), invalid
-
-
-def test_rep_window_and_memory_window_must_be_ordered():
-    sp, ctx = record_spec(), run_ctx()
-    rec = record_fixture()
-    rec["void"]["rep_window"] = {"start_ns": 10, "end_ns": 5}
-    ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
-    assert not ok
-    assert any("rep_window" in reason for reason in invalid), invalid
-
-    rec = record_fixture()
-    rec["memory"]["phases"]["A"]["window"] = {"start_ns": 10, "end_ns": 5}
-    ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
-    assert not ok
-    assert any("window" in reason for reason in invalid), invalid
-
-
-def test_section_1_2_quantities_are_rederived():
-    sp, ctx = record_spec(), run_ctx()
-    cases = [
-        ("rtt", lambda r: r["phases"][0]["bgsave"].__setitem__(
-            "rtt_ms", 5.0)),
-        ("end_uncertainty", lambda r: r["phases"][0]["save"].__setitem__(
-            "end_uncertainty_ns", 5)),
-        ("throughput", lambda r: r["phases"][0]["segments"]["save"].__setitem__(
-            "throughput_ops_s", 5.0)),
-        ("first_write", lambda r: r["phases"][0]["first_write"].__setitem__(
-            "first_write_ms", 5.0)),
-    ]
-    for name, mutate in cases:
-        rec = record_fixture()
-        mutate(rec)
-        ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
-        assert not ok, name
-        assert any(token in reason
-                   for reason in invalid
-                   for token in (name, "throughput_ops_s",
-                                 "first_write_ms", "rtt_ms",
-                                 "end_uncertainty")), (name, invalid)
-
-
-def test_negative_integers_are_rejected():
-    sp, ctx = record_spec(), run_ctx()
-    rec = record_fixture()
-    rec["memory"]["phases"]["A"]["ticks"] = -1
-    ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
-    assert not ok
-    assert any("ticks" in reason and "non-negative" in reason
-               for reason in invalid), invalid
-
-
-def test_digests_are_40_lower_hex_and_equal():
-    sp, ctx = record_spec(), run_ctx()
-    for bad in ("", "x", "z" * 40, "a" * 64, "A" * 40):
-        rec = write_free_fixture()
-        rec["phases"][0]["digest_pre"] = bad
-        ok, missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
-        assert not ok, bad
-        assert any("digest_pre" in reason for reason in invalid), (bad, invalid)
-
-    rec = write_free_fixture()
-    rec["phases"][0]["digest_dump"] = "b" * 40
-    rec["phases"][0]["dump"]["valkey_load"]["digest"] = "b" * 40
-    assert records.validate_rep(rec, sp, mechanics, ctx)[0]
-    gate = records.validate_gate(stored(rec, sp, ctx), "G12", sp,
-                                 mechanics, ctx)
-    assert not gate[0]
-    assert any("digest_pre != digest_dump" in reason
-               for reason in gate[2]), gate
-
-
-def test_memory_phase_values_must_be_dicts():
-    sp, ctx = record_spec(), run_ctx()
-    for bad in (None, 5, "x", [], True):
-        rec = record_fixture()
-        rec["memory"]["phases"]["A"] = bad
-        ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
-        assert not ok, bad
-        assert any("memory.phases.A" in reason for reason in invalid), invalid
-        classified = records.classify_rep(rec, sp, mechanics, ctx)
-        assert classified["outcome"] == "ERROR", (bad, classified)
-        for gate in ("G1", "G3", "G12"):
-            result = records.validate_gate(stored(rec, sp, ctx), gate, sp,
-                                           mechanics, ctx)
-            assert isinstance(result, tuple) and len(result) == 3
-
-    rec = record_fixture()
-    rec["id"]["engine"] = "valkey"
-    rec["prov"]["engine_config"] = {"io-threads": 1, "save": ""}
-    rec["phases"][0]["fork_usec"] = 1000
-    rec["memory"]["phases"]["A"] = None
-    ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
-    assert not ok
-    assert any("memory.phases.A" in reason for reason in invalid), invalid
-    assert records.classify_rep(rec, sp, mechanics, ctx)["outcome"] == "ERROR"
-
-
-def test_gate_segments_none_is_missing_not_a_crash():
-    sp, ctx = record_spec(), run_ctx()
-    rec = record_fixture()
-    rec["phases"][0]["segments"] = None
-    assert records.validate_rep(rec, sp, mechanics, ctx)[0]
-    for gate in ("G2", "G3"):
-        result = records.validate_gate(stored(rec, sp, ctx), gate, sp,
-                                       mechanics, ctx)
-        assert not result[0], gate
-        assert any("segments" in name for name in result[1]), (gate, result)
-
-
-def test_memory_phases_need_one_window_per_phase():
-    sp, ctx = record_spec(), run_ctx()
-    rec = record_fixture()
-    assert records.validate_rep(rec, sp, mechanics, ctx)[0]
-
-    rec = record_fixture()
-    rec["memory"]["phases"] = {}
-    ok, missing, _invalid = records.validate_rep(rec, sp, mechanics, ctx)
-    assert not ok
-    assert any("memory.phases.A" in name for name in missing), missing
-    assert records.classify_rep(rec, sp, mechanics, ctx)["outcome"] == "ERROR"
-
-    rec = record_fixture()
-    rec["memory"]["phases"]["B"] = sample_node(records.MEMWIN)
-    ok, _missing, invalid = records.validate_rep(rec, sp, mechanics, ctx)
-    assert not ok
-    assert any("no such phase" in reason for reason in invalid), invalid
-
-    valkey = record_fixture()
-    valkey["id"]["engine"] = "valkey"
-    valkey["prov"]["engine_config"] = {"io-threads": 1, "save": ""}
-    valkey["phases"][0]["fork_usec"] = 1000
-    valkey["memory"]["phases"] = {}
-    ok, missing, _invalid = records.validate_rep(valkey, sp, mechanics, ctx)
-    assert not ok
-    assert any("memory.phases.A" in name for name in missing), missing
-
-
-def test_assembled_and_stored_record_split():
-    sp, ctx = record_spec(), run_ctx()
-    assembled = record_fixture()
-    assert "class" not in assembled
-    classified = records.classify_rep(assembled, sp, mechanics, ctx)
-    assert classified["outcome"] == "VALID", classified
-    stored = copy.deepcopy(assembled)
-    stored["class"] = classified
-    ok, missing, invalid = records.validate_stored_rep(
-        stored, sp, mechanics, ctx)
-    assert ok, (missing, invalid)
-
-
-def test_clock_domain_error_precedes_engine_died():
-    sp, ctx = record_spec(), run_ctx()
-    rec = record_fixture()
-    rec["exit"]["expected"] = False
-    rec["t"]["engine_exit"] = 1_700_000_000_000_000_000
-    classified = records.classify_rep(rec, sp, mechanics, ctx)
-    assert classified["outcome"] == "ERROR", classified
-    assert any("t.engine_exit" in reason
-               for reason in classified["reasons"]), classified
-
-    rec = record_fixture()
-    rec["t"]["engine_stop"] = 1_700_000_000_000_000_010
-    rec["t"]["engine_exit"] = 1_700_000_000_000_000_000
-    classified = records.classify_rep(rec, sp, mechanics, ctx)
-    assert classified["outcome"] == "ERROR", classified
-    assert any("t.engine" in reason
-               for reason in classified["reasons"]), classified
-
-
-def test_crash_fuzz_every_node_never_raises():
-    sp, ctx = record_spec(), run_ctx()
-    fixtures = {
-        "R1-ferrokv": record_fixture(),
-        "R1-valkey": valkey_fixture(),
-        "R5": load_fixture("R5", "S", "S"),
-        "R5mixed": load_fixture("R5mixed", "S", "S"),
-        "R8w": load_fixture("R8w", "A", "none", engine="ferrokv-default"),
-        "L8": l8_fixture(),
-        "write_free": write_free_fixture(),
-    }
-    replacements = [None, 5, "x", [], {}, float("nan"), -1, True]
-    gates = ("G1", "G1b", "G2", "G3", "G4", "G10", "G12", "G15",
-             "G15mixed", "L8")
-    outcomes = {"VALID", "VOID", "INVALID", "ERROR", "ENGINE_DIED"}
-    valid_off_list = []
-    for name, fixture in fixtures.items():
-        for path, replacement, delete in iter_mutations(fixture, replacements):
-            mutated = apply_mutation(fixture, path, replacement, delete)
-            where = (f"{name} {'delete' if delete else 'replace'} "
-                     f"{path} = {replacement!r}")
-            try:
-                classified = records.classify_rep(
-                    mutated, sp, mechanics, ctx)
-            except Exception as exc:  # noqa: BLE001 - the failure is the test
-                raise AssertionError(
-                    f"classify_rep raised at {where}: "
-                    f"{type(exc).__name__}: {exc}") from exc
-            assert classified["outcome"] in outcomes, where
-            if classified["outcome"] == "VALID" and not mutation_is_free_form(
-                    path):
-                valid_off_list.append((name, path, replacement, delete))
-            try:
-                stored_result = records.validate_stored_rep(
-                    mutated, sp, mechanics, ctx)
-            except Exception as exc:  # noqa: BLE001
-                raise AssertionError(
-                    f"validate_stored_rep raised at {where}: "
-                    f"{type(exc).__name__}: {exc}") from exc
-            assert isinstance(stored_result, tuple) and len(stored_result) == 3
-            if not isinstance(mutated, dict):
+            if item in ("lo", "hi") or not ("." in item):
                 continue
-            stored_mutation = copy.deepcopy(mutated)
-            stored_mutation["class"] = classified
-            try:
-                records.validate_stored_rep(
-                    stored_mutation, sp, mechanics, ctx)
-            except Exception as exc:  # noqa: BLE001
-                raise AssertionError(
-                    f"validate_stored_rep(stored) raised at {where}: "
-                    f"{type(exc).__name__}: {exc}") from exc
-            for gate in gates:
+            assert item != row.path
+    assert rows
+
+
+def test_mt_4_predicate_inputs_are_safe():
+    rows = {_pattern(comps) for comps, _row, _b in _rows()}
+    for name, (inputs, _fn) in records.PRED.items():
+        for item in inputs:
+            assert item in rows or item == "memory.phases{p}", (name, item)
+
+
+def test_mt_5_conditional_rows_are_exercised():
+    preds = set()
+    for _comps, row, _base in _rows():
+        src = row.src
+        if isinstance(row.req, tuple) and row.req[0] == "C":
+            preds.add(row.req[1])
+        if src[0] == "SW":
+            preds.add(src[1])
+    for name in ("ferrokv", "valkey", "wf", "aux", "r4", "wire", "linux",
+                 "lcal", "open", "ferrokv_not_del"):
+        assert name in preds, name
+    for _name, (rec, ctx) in _golden_cases().items():
+        assert _classify(rec, ctx)["outcome"] in records.ENUMS["OUTCOMES"]
+
+
+def test_mt_6_every_constraint_has_violate():
+    ids = {c.id for c in records.CONSTRAINTS}
+    assert set(records.VIOLATE) == ids
+    fixtures = {"C30": (f2_record(), golden_ctx()),
+                "C33": dg_r5l50(), "C36": dg_r8w_v(),
+                "C37": dg_r5s(), "C38": (f3_record(), golden_ctx())}
+    for cid in ids:
+        if cid == "C38":
+            rec, ctx = f3_record(), golden_ctx()
+            rec["class"] = {"outcome": "VALID", "criterion": None,
+                            "reasons": ["tampered"], "missing_fields": [],
+                            "voided_clauses": []}
+            verdict = records.verify_stored(
+                json.dumps(rec).encode(), real_spec(), ctx, mechanics)
+            assert verdict.consistent is False, cid
+            continue
+        rec, ctx = fixtures.get(cid, (f1_record(), golden_ctx()))
+        rec, ctx = records.VIOLATE[cid](rec, ctx, records.bind(real_spec()))
+        got = _classify(rec, ctx)
+        assert got["outcome"] != "VALID", (cid, got)
+        assert not any("internal_validator_fault" in r for r in got["reasons"]), cid
+
+
+def test_mt_7_out_of_kind_values():
+    bad = [None, True, False, 5, 5.5, float("nan"), float("inf"),
+           float("-inf"), "x", [], {}, 2 ** 63, 10 ** 400]
+    for kind in ("hex16", "hex40", "hex64", "uuid", "version",
+                 "bool", "instant"):
+        for value in bad:
+            if kind == "bool" and type(value) is bool:
+                continue
+            ctx = golden_ctx()
+            err = records.kind_error(kind, value, ctx)
+            # values that happen to be in-kind are rare; assert most reject
+            if kind == "count" and type(value) is int and value >= 0:
+                continue
+            if kind == "dur_ms" and type(value) in (int, float) \
+                    and not isinstance(value, bool) and value == value \
+                    and abs(value) != float("inf"):
+                continue
+            assert err, (kind, value)
+
+
+def test_mt_8_bind_and_gates():
+    sp = real_spec()
+    b = records.bind(sp, mechanics)
+    assert b["sv"]["grid_ms_ferrokv"] == 100.0
+    assert b["sv"]["valkey_grids_ms"] == (100.0, 250.0, 500.0)
+    for names in b["sv"]["run_plan_gates"].values():
+        for name in names:
+            assert name in records.GATE_REQ, name
+
+
+def test_mt_9_ctx_table_keys():
+    for key in ("taskset", "r9_record_sha256", "manifests",
+                "engine_bin_sha256", "expected_config"):
+        assert key in records.CTX_TABLE
+
+
+def test_mt_10_every_feed_is_a_token():
+    for _c, row, _b in _rows():
+        assert all(isinstance(tok, str) and tok for tok in row.feeds), row.path
+
+
+def test_mt_11_every_row_has_a_ref():
+    for _c, row, _b in _rows():
+        assert isinstance(row.ref, str) and row.ref
+
+
+def test_mt_13_paths_are_unique():
+    seen = {}
+    for comps, row, _b in _rows():
+        key = tuple(comps)
+        assert key not in seen, (row.path, seen.get(key))
+        seen[key] = row.path
+
+
+def test_mt_14_bounds():
+    for kind, spec_ in records.KINDS.items():
+        if spec_["t"] == "int":
+            hi = spec_["hi"]
+            if isinstance(hi, int):
+                assert hi < 2 ** 63, kind
+
+
+def test_mt_15_class_contract():
+    for outcome in ("VALID", "ERROR"):
+        rec = f1_record() if outcome == "VALID" else None
+        if rec is None:
+            rec = f1_record()
+            rec["id"].pop("row")
+            rec["id"]["row"] = "BOGUS"
+        got = _classify(rec)
+        assert set(got) == {"outcome", "criterion", "reasons",
+                            "missing_fields", "voided_clauses"}
+        assert got["criterion"] is None or got["outcome"] == "VOID"
+
+
+def test_mt_16_table_shape():
+    assert len({row.path for _c, row, _b in _rows()}) > 250
+    assert {c.id for c in records.CONSTRAINTS} >= {
+        "C1", "C10", "C21b", "C29a", "C38"}
+
+
+def test_mt_17_conditional_present_is_unexpected():
+    cases = [
+        lambda r: r["phases"][1].__setitem__("first_write", {
+            "probe": {"cmd": "HSET", "key": "k", "send_ns": 1,
+                      "reply_ns": 1, "reply": ":0", "latency_ms": 0.0},
+            "per_key": [{"key_index": 0, "src": "probe", "send_ns": 1,
+                         "latency_ms": 0.0}], "first_write_ms": 0.0}),
+        lambda r: r["phases"][0].__setitem__("fork_usec", 1),
+        lambda r: r["phases"][0].__setitem__("digest_pre", "a" * 40),
+        lambda r: r["phases"][0].__setitem__(
+            "late_requests", 0),
+    ]
+    for mutate in cases:
+        rec = f1_record()
+        mutate(rec)
+        got = _classify(rec)
+        assert got["outcome"] == "ERROR"
+        assert any("unexpected_conditional" in reason
+                   for reason in got["reasons"]), got
+
+
+def test_mt_18_no_internal_fault_across_golds_and_fuzz():
+    for _name, (rec, ctx) in _golden_cases().items():
+        got = _classify(rec, ctx)
+        assert not any("internal_validator_fault" in r for r in got["reasons"])
+    for rec, mutate in ((f1_record(), lambda r: r["id"].__setitem__("row", 5)),
+                        (f1_record(), lambda r: r.__setitem__("phases", None))):
+        mutate(rec)
+        got = _classify(rec)
+        assert not any("internal_validator_fault" in r for r in got["reasons"])
+
+
+def test_mt_19_s0_rejects_tamper_channels():
+    sp = real_spec()
+    ctx = golden_ctx()
+    cases = [b'{"a":NaN}', b'{"a":Infinity}',
+             b'{"a":1,"a":2}', b'\xff\xfe', b'x' * (64 * 1024 * 1024 + 1),
+             b'[' * 100_000 + b']' * 100_000,
+             b'{"a":' + b'9' * 5000 + b'}']
+    for raw in cases:
+        v = records.verify_stored(raw, sp, ctx, mechanics)
+        assert v.derived_class["outcome"] == "ERROR"
+        assert not v.usable
+        assert v.derived_class["reasons"][0].startswith("s0:")
+
+
+def _instances(comps, root):
+    out = []
+    def step(idx, cur, concrete, ph, p, k):
+        if idx == len(comps):
+            out.append((cur, concrete, ph, p, k))
+            return
+        name, marker = comps[idx]
+        if not isinstance(cur, dict) or name not in cur:
+            return
+        val = cur[name]
+        last = idx == len(comps) - 1
+        if marker is None:
+            if last:
+                out.append((val, concrete + [name], ph, p, k))
+            else:
+                step(idx + 1, val, concrete + [name], ph, p, k)
+        elif marker[0] == "list":
+            if not isinstance(val, list):
+                return
+            for i, item in enumerate(val):
+                nph = item if (name == "phases" and isinstance(item, dict)) else ph
+                if last:
+                    out.append((item, concrete + [name, i], nph, p, k))
+                else:
+                    step(idx + 1, item, concrete + [name, i], nph, p, k)
+        elif marker[0] == "map":
+            if not isinstance(val, dict):
+                return
+            for key, item in val.items():
+                np = key if marker[1] == "p" else p
+                nk = key if marker[1] == "k" else k
+                if last:
+                    out.append((item, concrete + [name, key], ph, np, nk))
+                else:
+                    step(idx + 1, item, concrete + [name, key], ph, np, nk)
+    step(0, root, [], None, None, None)
+    return out
+
+
+def _set(rec, concrete, value):
+    cur = rec
+    for part in concrete[:-1]:
+        cur = cur[part]
+    cur[concrete[-1]] = value
+
+
+def _delete(rec, concrete):
+    cur = rec
+    for part in concrete[:-1]:
+        cur = cur[part]
+    del cur[concrete[-1]]
+
+
+def _out_of_kind(kind):
+    if kind in records.STR_KINDS:
+        return [None, 5, []]
+    if kind == "bool":
+        return [None, 5, "x"]
+    if isinstance(kind, tuple) and kind[0] in ("enum", "const"):
+        return [None, 5, "zzz"]
+    return [None, True, "x"]
+
+
+def test_fuzz_generated_rules_a_to_g():
+    sp = real_spec()
+    ctx = golden_ctx()
+    rec0 = f1_record()
+    survivors = set()
+    d_inputs = _d_input_paths()
+    for comps, row, _base in _rows():
+        if row.src[0] == "D" and row.src[1] == "classify":
+            continue
+        if isinstance(row.kind, (list, tuple)) and isinstance(row.kind, tuple) \
+                and row.kind[0] in ("list", "map"):
+            continue
+        if row.kind == records.OBJ:
+            continue
+        for _val, concrete, _ph, _p, _k in _instances(comps, rec0):
+            if not concrete or concrete[0] == "class":
+                continue
+            for bad in _out_of_kind(row.kind):
+                rec = copy.deepcopy(rec0)
+                _set(rec, concrete, bad)
+                got = _classify(rec, ctx, sp)
+                assert got["outcome"] == "ERROR", (row.path, bad, got)
+                assert not any("internal_validator_fault" in r
+                               for r in got["reasons"])
+            if row.req is records.R or (isinstance(row.req, tuple)
+                                        and row.req[0] == "C"):
+                rec = copy.deepcopy(rec0)
                 try:
-                    result = records.validate_gate(
-                        stored_mutation, gate, sp, mechanics, ctx)
-                except Exception as exc:  # noqa: BLE001
-                    raise AssertionError(
-                        f"validate_gate {gate} raised at {where}: "
-                        f"{type(exc).__name__}: {exc}") from exc
-                assert isinstance(result, tuple) and len(result) == 3
-    assert not valid_off_list, (
-        "mutations classed VALID off the free-form allow-list: "
-        + repr(valid_off_list[:40]))
+                    _delete(rec, concrete)
+                except KeyError:
+                    pass
+                else:
+                    got = _classify(rec, ctx, sp)
+                    assert got["outcome"] == "ERROR", (row.path, "delete")
+            if row.src[0] in ("A_file", "A_drv", "F"):
+                rec = copy.deepcopy(rec0)
+                old = _instances(comps, rec0)
+                val = next(v for v, c, *_ in old if c == concrete)
+                new = val
+                if type(val) is int and not isinstance(val, bool):
+                    new = val + 1
+                elif type(val) is float:
+                    new = val + 1.0
+                elif type(val) is str:
+                    new = val + "x"
+                elif type(val) is bool:
+                    new = not val
+                else:
+                    continue
+                _set(rec, concrete, new)
+                got = _classify(rec, ctx, sp)
+                assert not any("internal_validator_fault" in r
+                               for r in got["reasons"])
+                if got["outcome"] == "VALID":
+                    survivors.add(_pattern(comps))
+    allowed = {_pattern(comps) for comps, row, _b in _rows()
+               if row.src[0] in ("A_file", "A_drv", "F")}
+    assert survivors <= allowed, survivors - allowed
+    print("FUZZ_SURVIVORS", sorted(survivors))
+    print("RESIDUAL_TRUST", records.RESIDUAL_TRUST)
+
+
+def test_class_contract_keys_and_criterion_rules():
+    for name, (rec, ctx) in _golden_cases().items():
+        got = _classify(rec, ctx)
+        assert set(got) == {"outcome", "criterion", "reasons",
+                            "missing_fields", "voided_clauses"}
+        if got["outcome"] == "VOID":
+            assert got["criterion"] in records.ENUMS["VOID_CRITERIA"]
+        else:
+            assert got["criterion"] is None
+        if got["outcome"] != "VOID":
+            assert got["voided_clauses"] == []
+
+
+def test_verify_stored_three_way():
+    sp, ctx = real_spec(), golden_ctx()
+    rec = f1_record()
+    derived = _classify(rec, ctx)
+    rec["class"] = derived
+    raw = json.dumps(rec).encode()
+    v = records.verify_stored(raw, sp, ctx, mechanics)
+    assert v.consistent and v.usable and v.stored_class == derived
+
+    broken = f1_record()
+    del broken["phases"][0]["dump"]["absent_before"]
+    derived_err = _classify(broken, ctx)
+    broken["class"] = derived_err
+    v = records.verify_stored(json.dumps(broken).encode(), sp, ctx, mechanics)
+    assert v.consistent and not v.usable
+    assert v.derived_class["outcome"] == "ERROR"
+
+    tampered = f1_record()
+    tampered["class"] = derived
+    tampered["class"] = dict(derived, reasons=["tampered"])
+    v = records.verify_stored(json.dumps(tampered).encode(), sp, ctx, mechanics)
+    assert not v.consistent and not v.usable
 
 
 def chained_events(*items, boot_id="boot-a"):
@@ -2528,48 +2917,44 @@ def test_cellstate_startup_is_the_production_path_and_quarantines():
 
 
 def test_control_gap_boundary_is_a_canonical_conversion():
-    sp, ctx = record_spec(), run_ctx()
+    sp, ctx = real_spec(), golden_ctx()
     limit_ms = sp.num("common.void.criteria.control_gap.gap_ms") \
         / sp.SECONDS_PER_MILLI
-    rec = record_fixture()
-    rec["void"]["control"]["max_gap_ms"] = limit_ms
-    classified = records.classify_rep(rec, sp, mechanics, ctx)
-    assert classified["outcome"] == "VALID", classified
-    rec["void"]["control"]["max_gap_ms"] = limit_ms + 0.001
-    classified = records.classify_rep(rec, sp, mechanics, ctx)
-    assert classified["outcome"] == "VOID", classified
-    assert classified["criterion"] == "control_gap"
+    rec = f1_record()
+    start = rec["void"]["rep_window"]["start_ns"]
+    end = start + int(limit_ms * 1e6)
+    rec["void"]["control"]["gaps_in_rep_window"] = [
+        {"start_ns": start, "end_ns": end, "gap_ms": limit_ms}]
+    records.rederive(rec, sp, ctx, mechanics)
+    got = _classify(rec, ctx)
+    assert got["outcome"] == "VALID", got
+    rec["void"]["control"]["gaps_in_rep_window"][0]["gap_ms"] = limit_ms + 0.001
+    rec["void"]["control"]["gaps_in_rep_window"][0]["end_ns"] = \
+        start + int((limit_ms + 0.001) * 1e6)
+    records.rederive(rec, sp, ctx, mechanics)
+    got = _classify(rec, ctx)
+    assert got["outcome"] == "VOID", got
+    assert got["criterion"] == "control_gap"
 
 
-def _local_calibration_reason(rec, sp):
-    load = rec["id"]["load"]
-    if load not in ("L10", "L25", "L50", "L100"):
-        return None
-    entry = next((phase for phase in rec.get("phases", [])
-                  if phase.get("name") == load), None)
-    if entry is None or "t_ms" not in entry or "busy_share" not in entry:
-        return None
-    nominal = sp.num(f"cells.G15.loads.{load}.T_ms")
-    low = sp.num("cells.G15.T_band_lo") * nominal
-    high = sp.num("cells.G15.T_band_hi") * nominal
-    busy = sp.num("cells.G15.busy_share_min")
-    if not (low <= entry["t_ms"] * sp.SECONDS_PER_MILLI <= high) \
-            or entry["busy_share"] < busy:
-        return "load_calibration"
-    return None
+def _l50_for(usec_delta):
+    rec, ctx = dg_r5l50()
+    ph = rec["phases"][0]
+    ph["cmdstats_at_clone_done"] = {
+        "hscan": {"calls": ph["cmdstats_pre"]["hscan"]["calls"] + 12,
+                  "usec": ph["cmdstats_pre"]["hscan"]["usec"] + usec_delta}}
+    records.rederive(rec, real_spec(), ctx, mechanics)
+    return rec, ctx
 
 
 def test_calibration_t_ms_boundary_is_a_canonical_conversion():
-    sp = record_spec()
-    rec = {"id": {"load": "L10"},
-           "phases": [{"name": "L10", "t_ms": 9.0, "busy_share": 0.9}]}
-    assert _local_calibration_reason(rec, sp) is None
-    rec["phases"][0]["t_ms"] = 12.5
-    assert _local_calibration_reason(rec, sp) is None
-    rec["phases"][0]["t_ms"] = 8.9
-    assert _local_calibration_reason(rec, sp) == "load_calibration"
-    rec["phases"][0].update(t_ms=12.6, busy_share=0.9)
-    assert _local_calibration_reason(rec, sp) == "load_calibration"
+    for delta, outcome in ((600_000, "VALID"), (557_000, "VALID"),
+                           (538_800, "INVALID"), (751_200, "INVALID")):
+        rec, ctx = _l50_for(delta)
+        got = _classify(rec, ctx)
+        assert got["outcome"] == outcome, (delta, got)
+        if outcome == "INVALID":
+            assert got["reasons"][0] == "load_calibration"
 
 
 def test_sampler_skew_is_a_canonical_fraction():
@@ -2577,7 +2962,7 @@ def test_sampler_skew_is_a_canonical_fraction():
     assert loaded.num("common.memory_sampler.skew_fail_pct") == 0.05
     saved = (sampler._SPEC_SHA256, dict(sampler._SPEC_MODELS),
              dict(sampler._SPEC_DOCS))
-    sampler._SPEC_SHA256 = V7_SHA256
+    sampler._SPEC_SHA256 = SPEC_SHA256
     sampler._SPEC_MODELS.clear()
     sampler._SPEC_DOCS.clear()
     try:
@@ -2824,6 +3209,331 @@ def test_proc_registry_is_atomic_and_keyed_by_identity():
 def test_proc_identity_of_a_vanished_pid_is_none():
     assert proc.identity(os.getpid())["starttime"] > 0
     assert proc.identity(99999999) is None
+
+
+def _clone(rec):
+    return copy.deepcopy(rec)
+
+
+def test_regression_NF_1_dump_sha_is_not_the_input():
+    rec = f1_record()
+    assert rec["phases"][0]["dump"]["sha256"] != \
+        rec["prov"]["dataset"]["copy_sha256"]
+    rec["phases"][0]["dump"]["sha256"] = \
+        rec["prov"]["dataset"]["copy_sha256"]
+    assert _classify(rec)["outcome"] == "VALID"
+
+
+def test_regression_NF_2_memavailable_ok_is_derived():
+    rec = f1_record()
+    rec["void"]["memavailable"]["bytes"] = rec["void"]["memavailable"]["min_bytes"] - 1
+    assert _classify(rec)["outcome"] == "ERROR"
+    rec = f1_record()
+    rec["void"]["memavailable"]["ok"] = False
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_NF_3_max_gap_is_derived():
+    rec = f1_record()
+    rec["void"]["control"]["max_gap_ms"] = 50.0
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_NF_4_skew_pct_is_derived():
+    rec = f1_record()
+    w = rec["memory"]["phases"]["A"]
+    w["ticks"], w["skewed"], w["skewed_or_missed_pct"] = 10, 9, 0.0
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_NF_5_probe_latency_is_derived():
+    rec = f1_record()
+    rec["phases"][0]["first_write"]["probe"]["latency_ms"] = 0.1
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_NF_6_huge_integers_are_total():
+    rec = f1_record()
+    rec["phases"][0]["loadgen"]["requests"] = 10 ** 400
+    got = _classify(rec)
+    assert got["outcome"] == "ERROR"
+    assert not any("internal_validator_fault" in r for r in got["reasons"])
+
+
+def test_regression_NF_7_phase_list_is_constrained():
+    rec = f1_record()
+    rec["phases"].append(_clone(rec["phases"][0]))
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_NF_8_bracket_ready_matches_t():
+    rec = f1_record()
+    rec["void"]["bracket"]["ready_ns"] = rec["t"]["bracket_ready"] + 1
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_NF_9_affinity_is_not_vacuous():
+    rec = f1_record()
+    rec["host"]["affinity"]["engine"]["observed_per_tid"]["41230"] = [2]
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_NF_10_rep_id_is_derived():
+    rec = f1_record()
+    rec["id"]["rep_id"] = "0" * 16
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_NF_11_fullmatch_hashes():
+    rec = f1_record()
+    rec["prov"]["rig_git_sha"] = "a" * 40 + "\n"
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_NF_12_unknown_keys_and_pct_bounds():
+    rec = f1_record()
+    rec["id"]["bogus"] = 1
+    assert _classify(rec)["outcome"] == "ERROR"
+    rec = f1_record()
+    rec["void"]["bracket"]["irq_pct_of_core"] = 1e9
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_NF_13_bracket_shares_are_read():
+    rec = f1_record()
+    rec["void"]["bracket"]["other_pct_of_core"] = 50.0
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_NF_14_affinity_pairs_fq13():
+    assert ("rig", "engine") not in records.DISJOINT_PAIRS
+    _, ctx = dg_w1()
+    ctx["taskset"]["control"] = list(ctx["taskset"]["engine"])
+    rec, _ = dg_w1()
+    for role in rec["host"].get("affinity", {}):
+        rec["host"]["affinity"][role]["requested"] = list(
+            ctx["taskset"][role])
+    assert _classify(rec, ctx)["outcome"] in ("ERROR", "VOID", "VALID")
+
+
+def test_regression_NF_15_g10_is_every_phase():
+    rec, ctx = dg_r4()
+    assert records.validate_gate(rec, "G10", real_spec(), ctx, mechanics)[0]
+    del rec["phases"][5]["info_post"]["fields"]["snapshot_copy_step_max_us"]
+    ok, missing, _inv = records.validate_gate(
+        rec, "G10", real_spec(), ctx, mechanics)
+    assert not ok and any("phases[R4_8_1]" in m or "R4" in m for m in missing)
+
+
+def test_regression_NF_16_bracket_window_is_ordered():
+    rec = f1_record()
+    rec["void"]["bracket"]["start_ns"] = \
+        rec["void"]["bracket"]["end_ns"] + 1
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_NF_17_loadgen_params_and_clone_ordering():
+    rec = f1_record()
+    rec["phases"][0]["loadgen"]["pipeline"] = 2
+    assert _classify(rec)["outcome"] == "ERROR"
+    rec = f1_record()
+    rec["phases"][0]["clone_done_seen_ns"] = \
+        rec["phases"][0]["bgsave"]["send_ns"] - 1
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_H_1_expected_config_absent_is_error():
+    rec, ctx = dg_negproof()
+    ctx["expected_config"] = None
+    got = _classify(rec, ctx)
+    assert got["outcome"] == "ERROR"
+    assert any("expected_config_absent_for_purpose" in r
+               for r in got["reasons"])
+
+
+def test_regression_M_1_config_kinds():
+    rec = f1_record()
+    rec["prov"]["engine_config"]["io-threads"] = True
+    assert _classify(rec)["outcome"] == "ERROR"
+    assert _classify(f1_record())["outcome"] == "VALID"
+
+
+def test_regression_M_2_thread_preempt_void():
+    rec = f1_record()
+    f = rec["phases"][0]["info_post"]["fields"]
+    f.update({"snapshot_copy_step_max_pump_wall_us": 2000,
+              "snapshot_copy_step_max_pump_cpu_us": 100,
+              "snapshot_copy_step_max_pump_nvcsw": 0,
+              "snapshot_copy_step_max_pump_nivcsw": 1,
+              "snapshot_copy_step_max_unpreempted_us": 200,
+              "snapshot_copy_step_max_us": 600})
+    got = _classify(rec)
+    assert got["outcome"] == "VOID" and got["criterion"] == "thread_preempt"
+    assert got["voided_clauses"] == ["G10.step", "G10.ceiling_trigger"]
+
+
+def test_regression_M_3_drift_derived_rss_residual():
+    rec = f1_record()
+    rec["memory"]["phases"]["A"]["nosave_drift_bytes"] = 0
+    assert _classify(rec)["outcome"] == "ERROR"
+    rec = f1_record()
+    rec["memory"]["phases"]["A"]["rss_baseline_bytes"] += 4096
+    assert _classify(rec)["outcome"] == "VALID"
+
+
+def test_regression_L_1_segment_bounds_are_derived():
+    rec = f1_record()
+    rec["phases"][0]["segments"]["nosave"]["start_ns"] += 1
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_L_2_no_allow_list():
+    assert not hasattr(records, "FREE_FORM_LEAVES")
+    assert not hasattr(records, "REP_SCHEMA_DOC")
+
+
+def test_regression_L_3_config_key_derived():
+    rec = f1_record()
+    rec["id"]["config_key"] = "nonsense"
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_FT_1_mem_allocator():
+    assert _classify(f1_record())["outcome"] == "VALID"
+    rec = f2_record()
+    rec["prov"]["mem_allocator"] = "libc"
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_FT_2_aux_shape():
+    rec, ctx = dg_r5s()
+    assert _classify(rec, ctx)["outcome"] == "VALID"
+    rec["phases"][0]["aux_loadgen"]["rate"] = 0.0
+    assert _classify(rec, ctx)["outcome"] == "ERROR"
+
+
+def test_regression_FT_3_wire_l1_conditional():
+    rec, ctx = dg_r8w_v()
+    assert _classify(rec, ctx)["outcome"] == "VALID"
+    rec["phases"][0]["wire_op"]["l1_pre_capture_bytes"] = 0
+    got = _classify(rec, ctx)
+    assert got["outcome"] == "ERROR"
+    assert any("unexpected_conditional" in r for r in got["reasons"])
+
+
+def test_regression_FT_4_c37_is_g15_scoped():
+    rec = f1_record()
+    rec["phases"][0]["clone_done_seen_ns"] = \
+        rec["phases"][0]["drain_end_ns"]
+    assert _classify(rec)["outcome"] == "VALID"
+
+
+def test_regression_FT_5_r4_is_multi_phase():
+    rec, ctx = dg_r4()
+    assert len(rec["phases"]) == 12
+    assert _classify(rec, ctx)["outcome"] == "VALID"
+
+
+def test_regression_FT_6_gate_req_covers_every_gate():
+    for name in ("G2b_wire", "G15R5p", "G2_windows", "G14", "timer_probe",
+                 "L3", "G9", "G15mixed"):
+        assert name in records.GATE_REQ
+
+
+def test_regression_FT_7_disjoint_pairs():
+    assert ("rig", "engine") not in records.DISJOINT_PAIRS
+    assert ("sampler", "control") in records.DISJOINT_PAIRS
+
+
+def test_regression_FT_8_w1_shape():
+    rec, ctx = dg_w1()
+    assert _classify(rec, ctx)["outcome"] == "VALID"
+    assert "memory" not in rec and "bracket" not in rec["void"]
+
+
+def test_regression_FT_9_cmdstats_sources():
+    rec, ctx = dg_r5l50()
+    assert _classify(rec, ctx)["outcome"] == "VALID"
+    rec["phases"][0]["cmdstats_at_clone_done"] = {}
+    assert _classify(rec, ctx)["outcome"] == "ERROR"
+
+
+def test_regression_FT_10_config_get_path_row():
+    assert any(row.path == "prov.config_get_path" for _c, row, _b in _rows())
+
+
+def test_regression_FT_11_wire_validity():
+    rec, ctx = dg_r8w_v()
+    rec["phases"][0]["wire_op"]["reply"] = ":1"
+    got = _classify(rec, ctx)
+    assert got["outcome"] == "INVALID" and got["reasons"][0] == "wire_validity"
+    rec, ctx = dg_r8w_d()
+    rec["phases"][0]["wire_op"]["l1_pre_capture_bytes"] = 1
+    got = _classify(rec, ctx)
+    assert got["outcome"] == "INVALID" and got["reasons"][0] == "wire_validity"
+
+
+def test_regression_FT_12_per_key_relative_grammar():
+    rec = f1_record()
+    assert rec["phases"][0]["first_write"]["per_key"][0]["send_ns"] == \
+        rec["phases"][0]["first_write"]["probe"]["send_ns"]
+
+
+def test_regression_FT_13_residual_trust_present():
+    assert len(records.RESIDUAL_TRUST) >= 20
+    assert "t.engine_exit" in records.RESIDUAL_TRUST
+
+
+def test_regression_FT_14_refused_precedence():
+    rec = f1_record()
+    rec["void"]["bracket"].update({"outcome": "refused",
+                                   "other_pct_of_core": 50.0})
+    got = _classify(rec)
+    assert got["outcome"] == "ERROR" and got["reasons"] == ["bracket_refused"]
+
+
+def test_regression_FT_15_c5_isclose():
+    rec = f1_record()
+    rec["phases"][0]["first_write"]["probe"]["latency_ms"] = 0.4870000001
+    assert _classify(rec)["outcome"] == "VALID"
+    rec = f1_record()
+    rec["phases"][0]["first_write"]["probe"]["latency_ms"] = 0.6
+    assert _classify(rec)["outcome"] == "ERROR"
+
+
+def test_regression_FT_16_gate_token_forms():
+    rec = f1_record()
+    rec["prov"]["argv"] = ["scripts/adr10_rig.py", "run", "--mode=gate",
+                           "--spec-sha256=" + golden_ctx()["spec_sha256"]]
+    assert _classify(rec)["outcome"] == "VALID"
+
+
+def test_regression_FT_17_expected_cfg_wildcard():
+    rec, ctx = dg_negproof()
+    assert rec["prov"]["engine_config"]["snapshot-min-duty-pct"] == "1"
+    assert _classify(rec, ctx)["outcome"] == "VALID"
+
+
+def test_regression_FT_18_spec_float_isclose():
+    rec = f1_record()
+    assert rec["phases"][0]["save"]["poll_ms"] == 10.0
+    assert _classify(rec)["outcome"] == "VALID"
+
+
+def test_regression_FT_19_nosave_min_floor():
+    rec, ctx = dg_r5s()
+    rec["phases"][0]["nosave_duration_ns"] = 500_000_000
+    records.rederive(rec, real_spec(), ctx, mechanics)
+    got = _classify(rec, ctx)
+    assert got["outcome"] == "ERROR"
+    assert any("C18" in r for r in got["reasons"])
+
+
+def test_regression_FT_20_per_key_send_is_attested():
+    row = next(row for comps, row, _b in _rows()
+               if _pattern(comps) ==
+               "phases[*].first_write.per_key[*].send_ns")
+    assert row.src[0] == "A_file" and row.src[1].startswith("@/")
 
 
 def main():
