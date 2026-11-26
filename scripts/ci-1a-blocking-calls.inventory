@@ -717,6 +717,7 @@ not-executor	1	crates/server/src/commands.rs	async_flush_counts_lazyfreed_object
 executor-pumps	1	crates/server/src/commands.rs	debug	std::thread::sleep((deadline - now).min(Duration::from_millis(1)));	DEBUG SLEEP §2.5(b): sleeps in <=1 ms steps and pumps (2b)
 not-executor	1	crates/server/src/commands.rs	run_bgsave_to_end	std::thread::yield_now();	test helper
 not-executor	1	crates/server/src/commands.rs	serial	.lock()	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
+not-executor	1	crates/server/src/config.rs	serial	.lock()	G9 test serialisation lock (not a pump site)
 not-executor	1	crates/server/src/gate_negative.rs	serial	SERIAL.lock().unwrap_or_else(|e| e.into_inner())	2b inventory extension: scoped lock/channel/iterator call on a non-executor or a short critical section (not a pump wait site)
 executor-test-sleep	1	crates/server/src/gate_negative.rs	sleep_attach_start	std::thread::sleep(Duration::from_micros(self.attach_sleep_us));	ADR-0010 (c) 4e-2h: bounded test-only delay in the BGSAVE command path, i.e. on the executor; compiled only under the non-default gate-negative-hooks feature (G1 negative proof; not a clone wait)
 not-executor	1	crates/server/src/gate_negative.rs	tick_to_end	std::thread::sleep(Duration::from_millis(1));	test-harness thread (1a: no pumps anywhere)
@@ -749,6 +750,9 @@ not-executor	1	crates/server/src/snapshot.rs	db_sink_streams_large_lists_as_view
 not-executor	1	crates/server/src/snapshot.rs	deficit_budget_reaches_min_duty_for_a_busy_executor	std::thread::sleep(Duration::from_millis(8));	2b test-harness busy-executor driver sleep (not an executor pump wait)
 not-executor	2	crates/server/src/snapshot.rs	drop	let _ = child.wait();	external reference process: reap valkey-server (test-only oracle, not the executor)
 not-executor	1	crates/server/src/snapshot.rs	drop	let _ = handle.join();	M4 watchdog thread join on test teardown
+not-executor	4	crates/server/src/snapshot.rs	drop	let _g9 = G9_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());	G9 test serialisation lock (not a pump site)
+not-executor	2	crates/server/src/snapshot.rs	drop	std::thread::sleep(Duration::from_millis(100));	G9 mid-save unthrottle test driver sleep on a verification thread (not an executor pump site)
+not-executor	2	crates/server/src/snapshot.rs	drop	unthrottle.join().expect("unthrottle thread");	G9 test-harness thread join (not a pump site)
 not-executor	1	crates/server/src/snapshot.rs	drop_closes_clones_on_unwind	let _ = writer.wait();	test-harness: reap the aborted writer after the simulated unwind (cfg(test))
 executor-pumps	1	crates/server/src/snapshot.rs	end_block_window	std::thread::yield_now();	test-only M3 end-block window: waits for the writer on the executor and pumps while waiting (never production)
 not-executor	1	crates/server/src/snapshot.rs	finish	std::thread::yield_now();	3-iv test harness join/wait/bounded spin (not a pump site)
