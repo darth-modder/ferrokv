@@ -11769,11 +11769,13 @@ mod tests {
         bn_mallopt(-1, 256 * 1024 * 1024);
     }
 
-    /// This process's cumulative minor-fault count on Linux (`/proc/self/stat`
-    /// field 10). `None` elsewhere (the warm/cold assertion is Linux-only).
+    /// This thread's cumulative minor-fault count on Linux
+    /// (`/proc/thread-self/stat` field 10; `/proc/self/stat` is the main thread and
+    /// would miss the bench thread's faults). `None` elsewhere (the warm/cold
+    /// assertion is Linux-only).
     #[cfg(all(not(miri), target_os = "linux"))]
     fn bn_minor_faults() -> Option<u64> {
-        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let stat = std::fs::read_to_string("/proc/thread-self/stat").ok()?;
         // The comm field may contain spaces; fields after the last ')' start at
         // field 3 (state). minflt is field 10, index 7 of the post-comm tokens.
         let close = stat.rfind(')')?;
