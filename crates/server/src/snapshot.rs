@@ -45,6 +45,13 @@ fn record_spawn_order(event: SpawnOrderEvent) {
 #[cfg(all(test, feature = "snapshot-thread"))]
 pub(super) static SERVER_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// ADR-0010 (c) 4e-2i fix1: `WRITER_TEST_BYTES_PER_SEC` is process-global, set
+/// by the G9 CONFIG test (`config.rs`) and by the snapshot throttle tests. They
+/// share this one lock so a single-process `cargo test` cannot interleave a
+/// rate write with another test's timed save.
+#[cfg(all(test, feature = "gate-g9-throttle"))]
+pub(crate) static G9_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// ADR-0010 (c) 2b / 3-iv: production clone attach is ON, in both builds. The
 /// wait-loop pumps (`wait_not_hard_blocked`, `DEBUG SLEEP`, the tick) and the
 /// synchronous SAVE keep an attached clone live, so no deadlocking path is
@@ -6141,6 +6148,7 @@ mod clone_server_tests {
             }
         }
         let _serial = serial();
+        let _g9 = G9_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _reset = RateReset;
         let mut server = Server::new();
         let dir = fresh_dir("g9-throttle");
@@ -6168,6 +6176,71 @@ mod clone_server_tests {
         assert!(
             pump_ns < elapsed.as_nanos() as u64 / 2,
             "the pump did not sleep: {pump_ns} ns in {elapsed:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-0010 (c) 4e-2i fix1 F1: the throttle rate is live, not latched. The
+    /// v8.2 L3 protocol does `CONFIG SET snapshot-test-writer-bytes-per-sec 0`
+    /// mid-save so the drain is the engine's; with a latched rate the save
+    /// would stay at 64 KiB/s. Set that low rate, start the save, unthrottle
+    /// from another thread (a real CONFIG SET), and require it to finish far
+    /// sooner than the throttled ~9.5 s.
+    #[cfg(feature = "gate-g9-throttle")]
+    #[test]
+    fn g9_mid_save_unthrottle_takes_effect_immediately() {
+        struct RateReset;
+        impl Drop for RateReset {
+            fn drop(&mut self) {
+                keyspace::snapshot_stream::WRITER_TEST_BYTES_PER_SEC
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _serial = serial();
+        let _g9 = G9_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = RateReset;
+        let mut server = Server::new();
+        let dir = fresh_dir("g9-unthrottle");
+        server.snapshot_dir = dir.clone();
+        server
+            .config
+            .insert(b"rdbcompression".to_vec(), b"no".to_vec());
+        big_hash(&mut server, 0, b"h");
+        let reply = server.config_set(&[
+            b"CONFIG".to_vec(),
+            b"SET".to_vec(),
+            b"snapshot-test-writer-bytes-per-sec".to_vec(),
+            b"65536".to_vec(),
+        ]);
+        assert_eq!(reply, b"+OK\r\n", "the feature accepts the CONFIG name");
+        // A second, independent server issues the real CONFIG SET 0 mid-save;
+        // it writes the same process-global rate the writer re-reads. 64 KiB/s
+        // would need ~9.5 s for this dump, so any few-second finish proves the
+        // unthrottle took effect (the non-throttled save is ~0.5 s).
+        let unthrottle = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut other = Server::new();
+            // Keep the helper's config_set from re-syncing unrelated globals:
+            // an empty `rdbcompression` would reset the encoder to ON mid-save
+            // and shrink the dump, confounding the timing measurement.
+            other
+                .config
+                .insert(b"rdbcompression".to_vec(), b"no".to_vec());
+            let reply = other.config_set(&[
+                b"CONFIG".to_vec(),
+                b"SET".to_vec(),
+                b"snapshot-test-writer-bytes-per-sec".to_vec(),
+                b"0".to_vec(),
+            ]);
+            assert_eq!(reply, b"+OK\r\n", "the mid-save CONFIG SET is accepted");
+        });
+        let t0 = Instant::now();
+        server.save_rdb().expect("save after mid-save unthrottle");
+        let elapsed = t0.elapsed();
+        unthrottle.join().expect("unthrottle thread");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the unthrottled tail must finish well under the ~9.5 s throttled time, took {elapsed:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -8664,6 +8737,113 @@ mod thread_clone_server_tests {
         assert!(
             oracle_ran || !(oracle_required() || valkey_reference_dir().is_some()),
             "the G12 Valkey oracle must run when a reference tree is configured or required"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-0010 (c) 4e-2i fix1 F2: thread-build twin of the G9 throttle test.
+    /// The reader feeds the same `snapshot-writer` thread, so a low rate must
+    /// slow the save while the executor's pump stays a small fraction of it.
+    #[cfg(feature = "gate-g9-throttle")]
+    #[test]
+    fn g9_writer_throttle_slows_the_writer_thread_not_the_pump() {
+        struct RateReset;
+        impl Drop for RateReset {
+            fn drop(&mut self) {
+                keyspace::snapshot_stream::WRITER_TEST_BYTES_PER_SEC
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _serial = serial();
+        let _g9 = G9_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = RateReset;
+        let mut server = Server::new();
+        let dir = fresh_dir("g9-throttle-thread");
+        server.snapshot_dir = dir.clone();
+        server
+            .config
+            .insert(b"rdbcompression".to_vec(), b"no".to_vec());
+        big_hash(&mut server, 0, b"h");
+        let reply = server.config_set(&[
+            b"CONFIG".to_vec(),
+            b"SET".to_vec(),
+            b"snapshot-test-writer-bytes-per-sec".to_vec(),
+            b"1048576".to_vec(),
+        ]);
+        assert_eq!(reply, b"+OK\r\n", "the feature accepts the CONFIG name");
+        let t0 = Instant::now();
+        start_attached(&mut server, &dir);
+        tick_to_end(&mut server);
+        let elapsed = t0.elapsed();
+        assert!(server.rdb_last_bgsave_ok, "the throttled save commits");
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "~600 KiB at 1 MiB/s must take at least 0.3 s, took {elapsed:?}"
+        );
+        let pump_ns = keyspace::snapshot_metrics().pump_total_ns;
+        assert!(
+            pump_ns < elapsed.as_nanos() as u64 / 2,
+            "the pump did not sleep: {pump_ns} ns in {elapsed:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-0010 (c) 4e-2i fix1 F1 (thread build): a mid-save `CONFIG SET ... 0`
+    /// takes effect on the next paced write, so the drain finishes far sooner
+    /// than the latched 64 KiB/s would allow.
+    #[cfg(feature = "gate-g9-throttle")]
+    #[test]
+    fn g9_mid_save_unthrottle_takes_effect_immediately() {
+        struct RateReset;
+        impl Drop for RateReset {
+            fn drop(&mut self) {
+                keyspace::snapshot_stream::WRITER_TEST_BYTES_PER_SEC
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _serial = serial();
+        let _g9 = G9_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = RateReset;
+        let mut server = Server::new();
+        let dir = fresh_dir("g9-unthrottle-thread");
+        server.snapshot_dir = dir.clone();
+        server
+            .config
+            .insert(b"rdbcompression".to_vec(), b"no".to_vec());
+        big_hash(&mut server, 0, b"h");
+        let reply = server.config_set(&[
+            b"CONFIG".to_vec(),
+            b"SET".to_vec(),
+            b"snapshot-test-writer-bytes-per-sec".to_vec(),
+            b"65536".to_vec(),
+        ]);
+        assert_eq!(reply, b"+OK\r\n", "the feature accepts the CONFIG name");
+        let unthrottle = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut other = Server::new();
+            // Keep the helper's config_set from re-syncing unrelated globals:
+            // an empty `rdbcompression` would reset the encoder to ON mid-save
+            // and shrink the dump, confounding the timing measurement.
+            other
+                .config
+                .insert(b"rdbcompression".to_vec(), b"no".to_vec());
+            let reply = other.config_set(&[
+                b"CONFIG".to_vec(),
+                b"SET".to_vec(),
+                b"snapshot-test-writer-bytes-per-sec".to_vec(),
+                b"0".to_vec(),
+            ]);
+            assert_eq!(reply, b"+OK\r\n", "the mid-save CONFIG SET is accepted");
+        });
+        let t0 = Instant::now();
+        start_attached(&mut server, &dir);
+        tick_to_end(&mut server);
+        let elapsed = t0.elapsed();
+        unthrottle.join().expect("unthrottle thread");
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the unthrottled tail must finish well under the ~9.5 s throttled time, took {elapsed:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

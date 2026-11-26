@@ -976,6 +976,15 @@ mod g9_throttle_config_tests {
         ])
     }
 
+    /// ADR-0010 (c) 4e-2i fix1: the throttle rate is process-global; share the
+    /// snapshot tests' G9 lock so a single-process `cargo test` cannot race.
+    #[cfg(feature = "gate-g9-throttle")]
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        crate::snapshot::G9_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Without the feature the name is unknown: CONFIG SET rejects it and the
     /// keyspace writer has no throttle code compiled at all.
     #[cfg(not(feature = "gate-g9-throttle"))]
@@ -999,6 +1008,7 @@ mod g9_throttle_config_tests {
     #[cfg(feature = "gate-g9-throttle")]
     #[test]
     fn with_feature_the_throttle_name_is_accepted_and_applied() {
+        let _serial = serial();
         let mut server = Server::new();
         let reply = set(
             &mut server,
