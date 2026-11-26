@@ -11866,6 +11866,20 @@ mod tests {
             l1_command_end();
             let faults_after = bn_minor_faults();
             let m = snapshot_metrics();
+            eprintln!(
+                "DBG capture delta={:?} bytes={}",
+                faults_before
+                    .zip(faults_after)
+                    .map(|(b, a)| a.saturating_sub(b)),
+                m.l1_capture_max_bytes
+            );
+            {
+                let pf0 = bn_minor_faults();
+                let probe = vec![5u8; source.len()];
+                std::hint::black_box(&probe);
+                let pf1 = bn_minor_faults();
+                eprintln!("DBG probe {pf0:?} -> {pf1:?}");
+            }
             bn_drain_clone(&inbox);
             hashtable_release(ht);
             let delta = faults_before
@@ -11905,55 +11919,89 @@ mod tests {
             .copied()
             .max()
             .expect("gate spec huge ladder is non-empty");
-        let mut size_json = Vec::new();
-        let mut t_b_huge = None;
+        let mut order = sizes.clone();
+        order.sort_unstable();
+
+        struct Sz {
+            mib: usize,
+            cold: Vec<f64>,
+            warm: Vec<f64>,
+            cold_faults: Vec<f64>,
+            warm_faults: Vec<f64>,
+            cold_json: Vec<String>,
+            warm_json: Vec<String>,
+        }
+        let mut szs: Vec<Sz> = order
+            .iter()
+            .map(|&mib| Sz {
+                mib,
+                cold: Vec::new(),
+                warm: Vec::new(),
+                cold_faults: Vec::new(),
+                warm_faults: Vec::new(),
+                cold_json: Vec::new(),
+                warm_json: Vec::new(),
+            })
+            .collect();
         let mut all_captured = true;
-        for &mib in &sizes {
+
+        // Phase 1: every cold capture, before any warm capture leaves a large free
+        // chunk in the heap. Cold mode makes each destination a fresh mmap.
+        for (idx, &mib) in order.iter().enumerate() {
             let source = vec![b'h'; mib * 1024 * 1024];
             bn_refuse_low_memory(
                 "g2b huge entry",
                 (2 * source.len()) as u64 + 300 * 1024 * 1024,
             );
-            let mut cold = Vec::new();
-            let mut warm = Vec::new();
-            let mut cold_faults = Vec::new();
-            let mut warm_faults = Vec::new();
-            let mut cold_json = Vec::new();
-            let mut warm_json = Vec::new();
             for rep in 0..reps {
                 bn_alloc_cold();
                 let (cb, cms, cf) = bn_capture_huge(&source);
-                all_captured &= cb > 0;
-                cold.push(cms);
+                all_captured = all_captured && cb > 0;
+                szs[idx].cold.push(cms);
                 if let Some(f) = cf {
-                    cold_faults.push(f as f64);
+                    szs[idx].cold_faults.push(f as f64);
                 }
-                cold_json.push(format!(
+                szs[idx].cold_json.push(format!(
                     "{{\"rep\":{rep},\"capture_mb\":{:.6},\"capture_ms\":{cms:.6},\"minor_faults\":{}}}",
                     cb as f64 / (1024.0 * 1024.0),
                     bn_opt(cf.map(|f| f as f64))
                 ));
-                // Warm: touch and drop one discarded capture of the same size first.
-                bn_alloc_warm();
+            }
+        }
+
+        // Phase 2: warm. One discarded capture of the same size touches the pages and
+        // drops its buffer; the measured capture then reuses them.
+        for (idx, &mib) in order.iter().enumerate() {
+            bn_alloc_warm();
+            let source = vec![b'h'; mib * 1024 * 1024];
+            for rep in 0..reps {
                 let (db, _dms, _df) = bn_capture_huge(&source);
                 assert!(db > 0, "g2b huge: the discarded capture copied the entry");
                 let (wb, wms, wf) = bn_capture_huge(&source);
-                all_captured &= wb > 0;
-                warm.push(wms);
+                all_captured = all_captured && wb > 0;
+                szs[idx].warm.push(wms);
                 if let Some(f) = wf {
-                    warm_faults.push(f as f64);
+                    szs[idx].warm_faults.push(f as f64);
                 }
-                warm_json.push(format!(
+                szs[idx].warm_json.push(format!(
                     "{{\"rep\":{rep},\"capture_mb\":{:.6},\"capture_ms\":{wms:.6},\"minor_faults\":{}}}",
                     wb as f64 / (1024.0 * 1024.0),
                     bn_opt(wf.map(|f| f as f64))
                 ));
             }
-            let cold_max = cold.iter().cloned().fold(0.0f64, f64::max);
-            let warm_med = bn_median(warm);
+        }
+
+        let mut size_json = Vec::new();
+        let mut t_b_huge = None;
+        for sz in &szs {
+            let mib = sz.mib;
+            let cold_max = sz.cold.iter().cloned().fold(0.0f64, f64::max);
+            let warm_med = bn_median(sz.warm.clone());
             let pages = (mib * 1024 * 1024 / 4096) as f64;
-            let cold_fault_med = (!cold_faults.is_empty()).then(|| bn_median(cold_faults.clone()));
-            let warm_fault_med = (!warm_faults.is_empty()).then(|| bn_median(warm_faults.clone()));
+            let cold_fault_med =
+                (!sz.cold_faults.is_empty()).then(|| bn_median(sz.cold_faults.clone()));
+            let warm_fault_med =
+                (!sz.warm_faults.is_empty()).then(|| bn_median(sz.warm_faults.clone()));
             if let (Some(cm), Some(wm)) = (cold_fault_med, warm_fault_med) {
                 assert!(
                     cm >= 0.95 * pages,
@@ -11973,8 +12021,8 @@ mod tests {
                 "{{\"mib\":{mib},\"cold_max_ms\":{cold_max:.6},\"warm_median_ms\":{warm_med:.6},\"cold_minor_faults_median\":{},\"warm_minor_faults_median\":{},\"expected_pages\":{pages:.0},\"cold_points\":[{}],\"warm_points\":[{}]}}",
                 bn_opt(cold_fault_med),
                 bn_opt(warm_fault_med),
-                cold_json.join(","),
-                warm_json.join(",")
+                sz.cold_json.join(","),
+                sz.warm_json.join(",")
             ));
         }
         let valid = all_captured && t_b_huge.is_some_and(|t| t > 0.0);
@@ -12285,7 +12333,6 @@ mod tests {
         let (llc_bytes, llc_source) = bn_llc_bytes();
         hashtable_set_hash_function_seed(&ADR10_SEED);
         hashtable_set_resize_policy(ResizePolicy::Allow);
-
         // Every ladder comes from the spec; the run functions assert they use it.
         let huge_sizes = bn_spec_usize_list(&spec, "cells.G2b.sweep_axes.huge.mib");
         let byte_targets = bn_spec_usize_list(&spec, "cells.G2b.sweep_axes.bytes.mb");
@@ -12293,12 +12340,14 @@ mod tests {
         let direct_k = bn_spec_usize_list(&spec, "cells.G2b.direct_checks.k_fields");
         let direct_mid = bn_spec_bool_list(&spec, "cells.G2b.direct_checks.mid_rehash");
 
+        // Single-entry captures first: the heap is still free of the large chunks the
+        // rate/byte tables would leave behind, so the cold path really is cold.
+        let huge = bn_run_huge(&spec, reps, &huge_sizes);
         let hash_rate = bn_run_rate_shape(BnShape::TinyHash, &spec, llc_bytes, reps);
         let set_rate = bn_run_rate_shape(BnShape::TinySet, &spec, llc_bytes, reps);
         let val_hash = bn_run_validation(BnShape::Hash100b, &spec, llc_bytes, &hash_rate, reps);
         let val_set = bn_run_validation(BnShape::Set100b, &spec, llc_bytes, &set_rate, reps);
         let byte_fit = bn_run_byte_sweep(&spec, reps, &byte_targets);
-        let huge = bn_run_huge(&spec, reps, &huge_sizes);
         let direct = bn_run_direct(&spec, reps, &direct_k, &direct_mid);
         let two_chain_json = bn_run_two_chain(&spec, fork_min, reps, &two_chain_sigmas);
 
