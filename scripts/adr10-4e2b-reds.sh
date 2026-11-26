@@ -11,6 +11,7 @@
 #   scripts/adr10-4e2b-reds.sh --red g10 --scratch DIR [--g10-mib 64]
 #   scripts/adr10-4e2b-reds.sh --red g1b --scratch DIR [--keys 200]
 #   scripts/adr10-4e2b-reds.sh --red g2b-two-chain|g2b-2d|g2b-warm|g2b-publication|g2b-ladders --scratch DIR --spec SPEC --valkey-fork-min-ms N
+#   scripts/adr10-4e2b-reds.sh --red g2b-standardised|g2b-negative-rate|g2b-chain-length --scratch DIR
 #   scripts/adr10-4e2b-reds.sh --red wording --scratch DIR --report OLD_REPORT.md
 #
 # Run it under the memory scope like the benches themselves.
@@ -92,6 +93,18 @@ run_bench() {
   local log="$1"; shift
   if "$here/adr10-4e2b.sh" "$@" >"$log" 2>&1; then
     echo "RED NOT SHOWN: the mutated bench passed" >&2
+    cat "$log" >&2
+    return 1
+  fi
+  return 0
+}
+
+# A deterministic addendum RED: the focused unit test drives the extracted decision
+# function, so noise cannot mask the mutation (unlike the timing benches).
+run_named_test() {
+  local log="$1" pkg="$2" test_name="$3"
+  if cargo test --release -p "$pkg" --lib "$test_name" -- --nocapture >"$log" 2>&1; then
+    echo "RED NOT SHOWN: the mutated test passed" >&2
     cat "$log" >&2
     return 1
   fi
@@ -182,6 +195,41 @@ case "$red" in
       --fork-min-source "${fork_min_source:-red}" --llc-bytes 524288 --k-levels 1,4,16)
     run_bench "$log" "${args[@]}"
     restore_and_check "g2b: huge sizes follow the gate spec" "$log"
+    ;;
+  g2b-standardised)
+    # Addendum §4.1: κ on the standardised (centred, unit-norm) design, not the
+    # raw columns; raw K/N scales alone push κ over 1e3.
+    file="crates/encodings/src/hashtable_view.rs"
+    log="$scratch/g2b-standardised.log"
+    mutate "$file" \
+      '            let x = [1.0 / norm0, (k - kbar) / nk, (nv - nbar) / nn];' \
+      '            let x = [1.0, k, nv]; // RED: raw columns, no standardisation' \
+      g2b-standardised
+    run_named_test "$log" encodings g2b_rate_validity_rules
+    restore_and_check "standardised condition number must stay below 1e3" "$log"
+    ;;
+  g2b-negative-rate)
+    # Addendum §4.2: a negative t_c or t_e must invalidate the fit.
+    file="crates/encodings/src/hashtable_view.rs"
+    log="$scratch/g2b-negative-rate.log"
+    mutate "$file" \
+      '        } else if t_c.unwrap_or(0.0) < 0.0 || t_e.unwrap_or(0.0) < 0.0 {' \
+      '        } else if false { // RED: no sign check' \
+      g2b-negative-rate
+    run_named_test "$log" encodings g2b_rate_validity_rules
+    restore_and_check "a negative t_c must invalidate the fit" "$log"
+    ;;
+  g2b-chain-length)
+    # Addendum §4.3: a built table whose measured mean chain length is outside 10%
+    # of the target L must invalidate the fit.
+    file="crates/encodings/src/hashtable_view.rs"
+    log="$scratch/g2b-chain-length.log"
+    mutate "$file" \
+      '        } else if !chains_ok {' \
+      '        } else if false { // RED: no chain-length check' \
+      g2b-chain-length
+    run_named_test "$log" encodings g2b_rate_validity_rules
+    restore_and_check "an unverified chain length must invalidate the fit" "$log"
     ;;
   wording)
     [ -n "$report" ] || { echo "wording RED requires --report (the old report)" >&2; exit 2; }
