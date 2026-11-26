@@ -16,6 +16,7 @@ import io
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -1507,10 +1508,7 @@ def dg_dev():
 def dg_negproof():
     rec = f1_record()
     ctx = golden_ctx()
-    ctx["expected_config"] = {"snapshot-slice-us": "20",
-                              "snapshot-min-duty-pct": "1",
-                              "snapshot-pump-cap-us": "500",
-                              "snapshot-pump-max-us": "1500"}
+    ctx["expected_config"] = {"snapshot-min-duty-pct": "1"}
     rec["id"]["purpose"] = "negproof_mutant"
     rec["prov"]["engine_config"]["snapshot-min-duty-pct"] = "1"
     records.rederive(rec, real_spec(), ctx)
@@ -2006,15 +2004,48 @@ def _pattern(comps):
     return out
 
 
+def _resolve_input(comps, base, item):
+    if item == "<record>":
+        return None
+    if not item.startswith("@/"):
+        return item.replace("[name=A]", "[*]")
+    rest = item[2:]
+    up = 0
+    while rest.startswith("../"):
+        up += 1
+        rest = rest[3:]
+    if rest == "..":
+        up += 1
+        rest = ""
+    keep = len(base) - up
+    cont = _pattern(base[:keep]) if keep > 0 else ""
+    rest = rest.replace("[name=A]", "[*]")
+    if not rest:
+        return cont
+    return (cont + "." if cont else "") + rest
+
+
+def _norm_d_path(path):
+    path = path.replace("[{p}]", "[*]").replace("[name=A]", "[*]")
+    return path.replace("[0]", "[*]")
+
+
 def _d_input_paths():
     out = set()
     for comps, row, base in _rows():
         if row.src[0] != "D":
             continue
         for item in row.src[2]:
-            if isinstance(item, str) and (item == "<record>"
-                                          or "." in item or item.startswith("@")):
-                out.add(item)
+            if not isinstance(item, str):
+                continue
+            if item in ("<record>", "lo", "hi",
+                        "nosave_start", "send", "first0", "drain_end"):
+                continue
+            if "." not in item and not item.startswith("@"):
+                continue
+            path = _resolve_input(comps, base, item)
+            if path:
+                out.add(_norm_d_path(path))
     return out
 
 
@@ -2025,39 +2056,101 @@ def test_mt_1_no_free_feeds():
 
 
 def test_mt_2_attested_rules_and_residual_trust():
+    rows = {_pattern(comps) for comps, _row, _b in _rows()}
     ctx_keys = set(records.CTX_TABLE)
-    for _comps, row, _base in _rows():
+    d_inputs = _d_input_paths()
+    residual = set(records.RESIDUAL_TRUST)
+    constraint_ids = {c.id for c in records.CONSTRAINTS}
+    for comps, row, base in _rows():
         if row.src[0] == "A_file":
             ev, sha, owner = row.src[1], row.src[2], row.src[3]
             assert ev and sha and owner
             for item in (ev, sha):
                 if item.startswith("ctx:"):
                     assert item[4:] in ctx_keys, item
+                else:
+                    path = _resolve_input(comps, base, item)
+                    if path is None:
+                        continue
+                    norm = _norm_d_path(path)
+                    if norm.endswith("[*]") and norm not in rows:
+                        norm = norm[:-3]
+                    assert norm in rows, (row.path, item, norm)
         if row.src[0] == "A_drv" and row.feeds:
-            assert row.path
+            path = _pattern(comps)
+            named = any(tok in constraint_ids for tok in row.feeds)
+            if row.kind == "instant":
+                assert named or path in residual, (row.path, row.feeds)
+            else:
+                assert (path in d_inputs or path in residual or named), \
+                    (row.path, row.feeds)
     assert isinstance(records.RESIDUAL_TRUST, tuple)
     print("RESIDUAL_TRUST", records.RESIDUAL_TRUST)
 
 
 def test_mt_3_d_inputs_resolve():
     rows = {_pattern(comps) for comps, _row, _b in _rows()}
-    for _comps, row, _base in _rows():
+    d_rows = {_pattern(comps) for comps, row, _b in _rows()
+              if row.src[0] == "D"}
+    graph = {}
+    for comps, row, _base in _rows():
         if row.src[0] != "D":
             continue
+        here = _pattern(comps)
+        edges = graph.setdefault(here, set())
         for item in row.src[2]:
-            if not isinstance(item, str) or item in ("<record>",) or item.startswith("@"):
+            if not isinstance(item, str):
                 continue
-            if item in ("lo", "hi") or not ("." in item):
+            if item in ("<record>", "lo", "hi",
+                        "nosave_start", "send", "first0", "drain_end"):
                 continue
-            assert item != row.path
+            path = _resolve_input(comps, _base, item)
+            if path is None:
+                continue
+            path = _norm_d_path(path)
+            if path.endswith("[*]") and path not in rows:
+                path = path[:-3]
+            assert path in rows, (row.path, item, path)
+            assert path != here, (row.path, item)
+            if path in d_rows:
+                edges.add(path)
+
+    visiting, done = set(), set()
+
+    def walk(node):
+        if node in visiting:
+            raise AssertionError("D self-reference at " + node)
+        if node in done:
+            return
+        visiting.add(node)
+        for nxt in graph.get(node, ()):
+            walk(nxt)
+        visiting.discard(node)
+        done.add(node)
+
+    for node in graph:
+        walk(node)
     assert rows
 
 
 def test_mt_4_predicate_inputs_are_safe():
-    rows = {_pattern(comps) for comps, _row, _b in _rows()}
+    row_by_path = {_pattern(comps): row for comps, row, _b in _rows()}
+    pass1 = {"id.row", "id.load", "id.engine", "id.purpose", "id.os",
+             "id.config.type", "prov.gate_mode", "phases[*].name",
+             "memory.phases{p}"}
+    union = set()
     for name, (inputs, _fn) in records.PRED.items():
         for item in inputs:
-            assert item in rows or item == "memory.phases{p}", (name, item)
+            union.add(item)
+            if item == "memory.phases{p}":
+                continue
+            row = row_by_path.get(item)
+            assert row is not None, (name, item)
+            kind = row.kind
+            ok = kind == "bool" or (isinstance(kind, tuple)
+                                    and kind[0] == "enum")
+            assert ok, (name, item, kind)
+    assert union <= pass1, union - pass1
 
 
 def test_mt_5_conditional_rows_are_exercised():
@@ -2080,7 +2173,11 @@ def test_mt_6_every_constraint_has_violate():
     assert set(records.VIOLATE) == ids
     fixtures = {"C30": (f2_record(), golden_ctx()),
                 "C33": dg_r5l50(), "C36": dg_r8w_v(),
-                "C37": dg_r5s(), "C38": (f3_record(), golden_ctx())}
+                "C37": dg_r5s(), "C38": (f3_record(), golden_ctx()),
+                "C17": dg_r8w_d()}
+    s3_detected = {"C10": "id.position", "C12": "copy_sha256",
+                   "C17": "engine_not_in_order",
+                   "C35": "engine_config"}
     for cid in ids:
         if cid == "C38":
             rec, ctx = f3_record(), golden_ctx()
@@ -2093,9 +2190,20 @@ def test_mt_6_every_constraint_has_violate():
             continue
         rec, ctx = fixtures.get(cid, (f1_record(), golden_ctx()))
         rec, ctx = records.VIOLATE[cid](rec, ctx, records.bind(real_spec()))
+        if cid not in s3_detected:
+            records.rederive(rec, real_spec(), ctx)
         got = _classify(rec, ctx)
-        assert got["outcome"] != "VALID", (cid, got)
+        assert got["outcome"] == "ERROR", (cid, got)
         assert not any("internal_validator_fault" in r for r in got["reasons"]), cid
+        mentioned = set()
+        for reason in got["reasons"]:
+            mentioned.update(re.findall(r"C\d+[ab]?", reason))
+        assert mentioned <= {cid}, (cid, mentioned, got["reasons"])
+        if cid in s3_detected:
+            assert any(s3_detected[cid] in r for r in got["reasons"]), \
+                (cid, got["reasons"])
+        else:
+            assert any(cid in r for r in got["reasons"]), (cid, got["reasons"])
 
 
 def test_mt_7_out_of_kind_values():
@@ -2129,14 +2237,57 @@ def test_mt_8_bind_and_gates():
 
 
 def test_mt_9_ctx_table_keys():
-    for key in ("taskset", "r9_record_sha256", "manifests",
-                "engine_bin_sha256", "expected_config"):
+    used = set()
+
+    def scan_src(src):
+        if not isinstance(src, tuple) or not src:
+            return
+        if src[0] in ("CTX", "CTX_OR"):
+            used.add(re.split(r"[\[{.]", src[1])[0])
+            if src[0] == "CTX_OR":
+                scan_src(src[2])
+        elif src[0] == "SW":
+            for item in src[1:]:
+                scan_src(item)
+
+    for _comps, row, _base in _rows():
+        scan_src(row.src)
+    for constraint in records.CONSTRAINTS:
+        for item in constraint.paths:
+            for name in re.findall(r"ctx\.([A-Za-z_][A-Za-z0-9_]*)",
+                                   str(item)):
+                used.add(name)
+    for spec_ in records.KINDS.values():
+        for key in ("lo", "hi"):
+            expr = spec_.get(key)
+            if isinstance(expr, str):
+                for name in re.findall(r"ctx\.([A-Za-z_][A-Za-z0-9_]*)",
+                                       expr):
+                    used.add(name)
+    assert used == set(records.CTX_TABLE), (
+        used - set(records.CTX_TABLE), set(records.CTX_TABLE) - used)
+    for key in ("taskset", "r9_record_sha256"):
         assert key in records.CTX_TABLE
 
 
 def test_mt_10_every_feed_is_a_token():
+    decisions = set(records.ENUMS["OUTCOMES"])
+    decisions |= set(records.ENUMS["VOID_CRITERIA"])
+    decisions |= set(records.ENUMS["INVALID_REASONS"])
+    decisions |= set(records.GATE_REQ)
+    decisions |= {"routing", "binding", "cellstate", "r4", "r11",
+                  "loadgen", "aux_loadgen"}
+    decisions |= {c.id for c in records.CONSTRAINTS}
+    decisions |= set(records.DERIVE)
+    decisions |= set(records.CTX_TABLE)
+    decisions |= {_pattern(comps).split(".")[-1] for comps, _r, _b in _rows()}
     for _c, row, _b in _rows():
-        assert all(isinstance(tok, str) and tok for tok in row.feeds), row.path
+        for token in row.feeds:
+            assert isinstance(token, str) and token, row.path
+            if token in decisions:
+                continue
+            parts = [p for p in re.split(r"[.\[\] ]+", token) if p]
+            assert any(p in decisions for p in parts), (row.path, token)
 
 
 def test_mt_11_every_row_has_a_ref():
@@ -2153,11 +2304,31 @@ def test_mt_13_paths_are_unique():
 
 
 def test_mt_14_bounds():
+    ctx = golden_ctx()
     for kind, spec_ in records.KINDS.items():
         if spec_["t"] == "int":
-            hi = spec_["hi"]
-            if isinstance(hi, int):
-                assert hi < 2 ** 63, kind
+            hi = records._bound(spec_["hi"], ctx)
+            assert hi is not None and hi < 2 ** 63, kind
+        elif spec_["t"] == "num" and kind != "pct_core":
+            hi = records._bound(spec_["hi"], ctx)
+            assert hi is not None and math.isfinite(hi), kind
+        elif spec_["t"] == "num":
+            assert records._bound(spec_["hi"], ctx) is None
+
+    def walk(kind):
+        if isinstance(kind, tuple):
+            if kind[0] == "list":
+                assert kind[3] is not None, kind
+                walk(kind[1])
+            elif kind[0] == "map":
+                assert kind[4] is not None, kind
+                walk(kind[1])
+                walk(kind[2])
+
+    for _comps, row, _b in _rows():
+        walk(row.kind)
+    for kind in records.CTX_TABLE.values():
+        walk(kind)
 
 
 def test_mt_15_class_contract():
@@ -2174,9 +2345,164 @@ def test_mt_15_class_contract():
 
 
 def test_mt_16_table_shape():
-    assert len({row.path for _c, row, _b in _rows()}) > 250
-    assert {c.id for c in records.CONSTRAINTS} >= {
-        "C1", "C10", "C21b", "C29a", "C38"}
+    value = os.environ.get("ADR10_FIELD_TABLE")
+    assert value, "ADR10_FIELD_TABLE is unset"
+    path = Path(value)
+    assert path.is_file(), f"ADR10_FIELD_TABLE is missing: {path}"
+    import ast
+    import hashlib
+    import ntpath
+    import posixpath
+    import re
+    import adr10_records_table as table
+
+    class _Stub:
+        def __getattr__(self, name):
+            def call(*_a, **_k):
+                raise RuntimeError("spec stub")
+            return call
+
+    ns = {name: getattr(table, name) for name in dir(table)
+          if not name.startswith("_")}
+    ns.update(math=math, re=re, json=json, hashlib=hashlib,
+              ntpath=ntpath, posixpath=posixpath, NULLABLE=True,
+              ANY="ANY", VALKEY="VALKEY", FERRO=records.FERRO,
+              R4_PHASES=records.R4_PHASES, spec=_Stub(),
+              SV=records.bind(real_spec(), mechanics)["sv"])
+    blocks = re.findall(r"```python\n(.*?)```", path.read_text(), re.S)
+    for index, block in enumerate(blocks):
+        try:
+            tree = ast.parse(block)
+        except SyntaxError:
+            continue
+        for node in tree.body:
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.FunctionDef,
+                                 ast.ClassDef, ast.Import, ast.ImportFrom)):
+                module = ast.Module(body=[node], type_ignores=[])
+                try:
+                    exec(compile(module, f"<field-table:{index}>", "exec"), ns)
+                except Exception:
+                    pass
+    for name in ("FIELDS", "CONSTRAINTS", "PHASES_FOR", "PHASE_ATTR",
+                 "CTX_TABLE", "GATE_REQ"):
+        assert name in ns, f"field table did not define {name}"
+
+    def render(comps):
+        out = ""
+        for name, marker in comps:
+            token = name
+            if marker is not None and marker[0] == "list":
+                token += "[*]"
+            elif marker is not None and marker[0] == "map":
+                token += "{" + marker[1] + "}"
+            elif marker is not None and marker[0] == "idx":
+                token += "[0]"
+            elif marker is not None and marker[0] == "name":
+                token += "[name=" + marker[1] + "]"
+            out = token if not out else out + "." + token
+        return out
+
+    def norm(value):
+        if isinstance(value, table.Mount):
+            return ("Mount", render(records._parse(value.prefix)))
+        if isinstance(value, table.Constraint):
+            return ("Constraint", value.id, value.ref, value.form,
+                    tuple(value.paths), value.stage)
+        if isinstance(value, table.Field):
+            return ("Field", value.path)
+        if isinstance(value, tuple):
+            if value and value[0] == "list":
+                return ("list", norm(value[1]), value[2], value[3], value[4])
+            if value and value[0] == "map":
+                return ("map", norm(value[1]), norm(value[2]), value[3],
+                        value[4])
+            if value and value[0] == "const":
+                return ("const", value[1])
+            if value and value[0] == "enum":
+                return ("enum", value[1])
+            return tuple(norm(item) for item in value)
+        if isinstance(value, list):
+            return tuple(norm(item) for item in value)
+        if isinstance(value, dict):
+            return tuple(sorted((str(k), norm(v)) for k, v in value.items()))
+        return value
+
+    def expand(table_rows, prefix=None, base=None):
+        prefix = [] if prefix is None else prefix
+        base = prefix if base is None else base
+        out = []
+        for entry in table_rows:
+            if isinstance(entry, table.Field):
+                out.append((prefix + records._parse(entry.path), entry, base))
+            elif isinstance(entry, table.Mount):
+                sub = prefix + records._parse(entry.prefix)
+                out.extend(expand(entry.table, sub, sub))
+        return out
+
+    def signature(row):
+        return (norm(row.kind), norm(row.req), norm(row.src),
+                tuple(row.feeds))
+
+    code_rows = {render(comps): signature(row)
+                 for comps, row, _b in _rows()}
+    md_rows = {render(comps): signature(row)
+               for comps, row, _b in expand(ns["FIELDS"])}
+    assert set(code_rows) == set(md_rows), (
+        "table/code path sets differ",
+        sorted(set(md_rows) - set(code_rows)),
+        sorted(set(code_rows) - set(md_rows)))
+    for path in code_rows:
+        assert code_rows[path] == md_rows[path], (
+            path, code_rows[path], md_rows[path])
+
+    code_constraints = [(c.id, c.ref, c.form, tuple(c.paths), c.stage)
+                        for c in records.CONSTRAINTS]
+    md_constraints = [(c.id, c.ref, c.form, tuple(c.paths), c.stage)
+                      for c in ns["CONSTRAINTS"]]
+    assert code_constraints == md_constraints
+
+    assert records.PHASE_ATTR == ns["PHASE_ATTR"]
+
+    def norm_ctx(value):
+        if isinstance(value, tuple):
+            if len(value) == 3 and value[0] == "int":
+                return ("int", str(value[1]), str(value[2]))
+            return tuple(norm_ctx(item) for item in value)
+        if isinstance(value, str):
+            match = re.fullmatch(r"int (\S+) <= v < U63", value)
+            if match:
+                return ("int", match.group(1), "U63")
+            return value
+        if isinstance(value, dict):
+            return tuple(sorted((str(k), norm_ctx(v)) for k, v in value.items()))
+        return value
+
+    code_ctx = {k: norm_ctx(v) for k, v in records.CTX_TABLE.items()}
+    md_ctx = {k: norm_ctx(v) for k, v in ns["CTX_TABLE"].items()}
+    assert code_ctx == md_ctx
+
+    def norm_gate(gates):
+        return {key: [(("FERRO" if item[0] == records.FERRO else item[0]),
+                       item[1], item[2], item[3])
+                      for item in value]
+                for key, value in gates.items()}
+
+    assert norm_gate(records.GATE_REQ) == norm_gate(ns["GATE_REQ"])
+
+    sv = records.bind(real_spec(), mechanics)["sv"]
+    for row in records.ENUMS["ROWS"]:
+        for purpose in records.ENUMS["PURPOSES"]:
+            for load in records.ENUMS["LOADS"]:
+                for gi in range(6):
+                    for ctype in records.ENUMS["TYPES"]:
+                        got = records.PHASES_FOR(row, purpose, load, gi,
+                                                 ctype, sv)
+                        want = ns["PHASES_FOR"](row, purpose, load, gi,
+                                                ctype)
+                        assert got == want, (row, purpose, load, gi, ctype,
+                                             got, want)
+    if "RESIDUAL_TRUST" in ns:
+        assert tuple(records.RESIDUAL_TRUST) == tuple(ns["RESIDUAL_TRUST"])
 
 
 def test_mt_17_conditional_present_is_unexpected():
@@ -2223,6 +2549,48 @@ def test_mt_19_s0_rejects_tamper_channels():
         assert v.derived_class["outcome"] == "ERROR"
         assert not v.usable
         assert v.derived_class["reasons"][0].startswith("s0:")
+
+
+def test_expected_config_per_key_fallback():
+    rec, ctx = dg_negproof()
+    assert ctx["expected_config"] == {"snapshot-min-duty-pct": "1"}
+    assert _classify(rec, ctx)["outcome"] == "VALID"
+    rec, ctx = dg_negproof()
+    rec["prov"]["engine_config"]["snapshot-slice-us"] = "40"
+    got = _classify(rec, ctx)
+    assert got["outcome"] == "ERROR"
+    assert any("snapshot-slice-us" in r for r in got["reasons"])
+    rec, ctx = dg_negproof()
+    ctx["expected_config"] = {}
+    got = _classify(rec, ctx)
+    assert got["outcome"] == "ERROR"
+    assert any("snapshot-min-duty-pct" in r for r in got["reasons"])
+
+
+def test_public_entry_guards_and_validate_mode():
+    sp, ctx = real_spec(), golden_ctx()
+    bad = {"id": {}}
+    assert records.rederive(bad, None, ctx) is bad
+    fault = records.rep_id_for({})
+    assert fault.startswith("internal_validator_fault:")
+    assert records.validate(f1_record(), sp, ctx, mechanics,
+                            "assembled")[0] is True
+    stored = f1_record()
+    stored["class"] = _classify(stored, ctx)
+    assert records.validate(stored, sp, ctx, mechanics, "stored")[0] is True
+    assert records.validate(f1_record(), sp, ctx, mechanics,
+                            "stored")[0] is False
+    assembled_with_class = f1_record()
+    assembled_with_class["class"] = _classify(assembled_with_class, ctx)
+    ok, _missing, invalid = records.validate(
+        assembled_with_class, sp, ctx, mechanics, "assembled")
+    assert not ok and any("class" in r for r in invalid)
+    try:
+        records.validate(f1_record(), sp, ctx, mechanics, "bogus")
+    except records.RecordError:
+        pass
+    else:
+        raise AssertionError("unknown mode must raise RecordError")
 
 
 def _instances(comps, root):
@@ -2323,28 +2691,34 @@ def test_fuzz_generated_rules_a_to_g():
                     got = _classify(rec, ctx, sp)
                     assert got["outcome"] == "ERROR", (row.path, "delete")
             if row.src[0] in ("A_file", "A_drv", "F"):
-                rec = copy.deepcopy(rec0)
                 old = _instances(comps, rec0)
                 val = next(v for v, c, *_ in old if c == concrete)
-                new = val
                 if type(val) is int and not isinstance(val, bool):
-                    new = val + 1
+                    candidates = (val * 2, 0, val + 1)
                 elif type(val) is float:
-                    new = val + 1.0
+                    candidates = (val * 2.0, 0.0, val + 1.0)
                 elif type(val) is str:
-                    new = val + "x"
+                    candidates = (val + "x",)
                 elif type(val) is bool:
-                    new = not val
+                    candidates = (not val,)
                 else:
                     continue
-                _set(rec, concrete, new)
-                got = _classify(rec, ctx, sp)
-                assert not any("internal_validator_fault" in r
-                               for r in got["reasons"])
-                if got["outcome"] == "VALID":
+                every_valid = True
+                for new in candidates:
+                    if new == val:
+                        continue
+                    rec = copy.deepcopy(rec0)
+                    _set(rec, concrete, new)
+                    got = _classify(rec, ctx, sp)
+                    assert not any("internal_validator_fault" in r
+                                   for r in got["reasons"])
+                    if got["outcome"] != "VALID":
+                        every_valid = False
+                if every_valid:
                     survivors.add(_pattern(comps))
-    allowed = {_pattern(comps) for comps, row, _b in _rows()
-               if row.src[0] in ("A_file", "A_drv", "F")}
+    loose = {_pattern(comps) for comps, row, _b in _rows()
+             if row.src[0] in ("A_file", "A_drv", "F")}
+    allowed = loose - d_inputs
     assert survivors <= allowed, survivors - allowed
     print("FUZZ_SURVIVORS", sorted(survivors))
     print("RESIDUAL_TRUST", records.RESIDUAL_TRUST)
