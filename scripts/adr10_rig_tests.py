@@ -3274,26 +3274,45 @@ def stop_driver(driver, ids):
 
 def test_proc_sigkill_driver_leaves_zero_survivors():
     root = proc_scratch("sigkill")
-    driver, ids = launch_driver(root, "chain", "sigkill")
+    unrelated = subprocess.Popen(SLEEPER, cwd=str(root),
+                                 start_new_session=True)
+    driver = None
+    ids = ()
     try:
+        driver, ids = launch_driver(root, "orphan-hold", "sigkill")
         driver.send_signal(signal.SIGKILL)
         driver.wait(timeout=10)
+        report = proc.ProcSupervisor(root).recover(gate_mode=True)
+        assert report["survivors"] == [], report
         for ident in ids:
             assert wait_identity_dead(ident), (
-                f"survivor after SIGKILLing the driver: {ident}")
+                f"survivor after driver SIGKILL + recovery: {ident}")
+        assert unrelated.poll() is None, (
+            "an unrelated same-cwd process was killed by recovery")
     finally:
-        stop_driver(driver, ids)
+        if driver is not None:
+            stop_driver(driver, ids)
+        if unrelated.poll() is None:
+            unrelated.kill()
+            unrelated.wait()
 
 
 def test_proc_cleanup_on_crash_mid_rep():
     root = proc_scratch("crash")
-    driver, ids = launch_driver(root, "orphan-crash", "exit-after-engine")
+    driver, ids = launch_driver(root, "orphan-hold", "sigkill")
+    engine_identity, grandchild_identity = ids
     try:
-        rc = driver.wait(timeout=20)
-        assert rc == 0, rc
+        driver.send_signal(signal.SIGKILL)
+        driver.wait(timeout=10)
+        assert wait_identity_dead(engine_identity), (
+            "PDEATHSIG did not kill the engine when the driver was SIGKILLed")
+        report = proc.ProcSupervisor(root).recover(gate_mode=True)
+        assert report["survivors"] == [], report
+        assert all(item["why"] == "session" for item in report["scanned"]), (
+            f"recovery used a non-session selector: {report['scanned']}")
         for ident in ids:
             assert wait_identity_dead(ident), (
-                f"orphan survived the engine crash: {ident}")
+                f"survivor after driver SIGKILL + recovery: {ident}")
     finally:
         stop_driver(driver, ids)
 
@@ -3400,10 +3419,11 @@ def test_proc_registry_is_atomic_and_keyed_by_identity():
                  (root / "registry.jsonl").read_text().splitlines() if line]
         assert len(lines) == 1, lines
         entry = lines[0]
-        for key in ("role", "pid", "starttime", "boot_id", "argv", "cell",
-                    "rep_id", "spawned_ns"):
+        for key in ("role", "pid", "starttime", "boot_id", "sid", "argv",
+                    "cell", "rep_id", "spawned_ns"):
             assert key in entry, key
         assert entry["pid"] == child.pid
+        assert entry["sid"] == child.pid
         assert entry["starttime"] == proc.identity(child.pid)["starttime"]
         assert not list(root.glob("*.tmp")), "an atomic-write temp was left"
     finally:
@@ -3413,6 +3433,131 @@ def test_proc_registry_is_atomic_and_keyed_by_identity():
 def test_proc_identity_of_a_vanished_pid_is_none():
     assert proc.identity(os.getpid())["starttime"] > 0
     assert proc.identity(99999999) is None
+
+
+def test_proc_empty_handshake_is_a_failure():
+    root = proc_scratch("empty-handshake")
+    supervisor = proc.ProcSupervisor(root)
+    saved = proc.SHIM
+    proc.SHIM = Path(root) / "no-such-shim.py"
+    try:
+        try:
+            supervisor.spawn("engine", SLEEPER)
+        except proc.SpawnError:
+            pass
+        else:
+            raise AssertionError("an empty handshake was accepted")
+    finally:
+        proc.SHIM = saved
+
+
+def test_proc_reap_orphans_only_reaps():
+    root = proc_scratch("reap")
+    supervisor = proc.ProcSupervisor(root)
+    live = subprocess.Popen(SLEEPER)
+    zombie = None
+    try:
+        supervisor.reap_orphans()
+        assert live.poll() is None, "reap_orphans killed a live child"
+        zombie = os.fork()
+        if zombie == 0:
+            os._exit(0)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            stat = stat_identity(zombie)
+            if stat is None or stat["state"] == "Z":
+                break
+            time.sleep(0.01)
+        results = supervisor.reap_orphans()
+        assert any(item["pid"] == zombie and item["result"] == "reaped"
+                   for item in results), results
+    finally:
+        if live.poll() is None:
+            live.kill()
+            live.wait()
+        if zombie is not None:
+            try:
+                os.waitpid(zombie, 0)
+            except OSError:
+                pass
+
+
+def test_proc_kill_identity_freezes_and_rechecks():
+    root = proc_scratch("freeze")
+    supervisor = proc.ProcSupervisor(root)
+    child = supervisor.spawn("engine", SLEEPER)
+    signals = []
+    real_kill = os.kill
+    real_stat = proc._proc_stat
+
+    def spy_kill(pid, sig):
+        if pid == child.pid:
+            signals.append(sig)
+        return real_kill(pid, sig)
+
+    def fake_stat(pid):
+        stat = real_stat(pid)
+        if (pid == child.pid and stat is not None
+                and signal.SIGSTOP in signals):
+            stat = dict(stat)
+            stat["starttime"] += 1
+        return stat
+
+    os.kill = spy_kill
+    proc._proc_stat = fake_stat
+    try:
+        result = supervisor.kill_identity(child.entry)
+    finally:
+        os.kill = real_kill
+        proc._proc_stat = real_stat
+    try:
+        assert result["result"] == "reused", result
+        assert signal.SIGSTOP in signals, signals
+        assert signal.SIGCONT in signals, signals
+        assert signal.SIGKILL not in signals, signals
+        assert child.alive(), "a failed re-check killed the process"
+    finally:
+        child.kill()
+
+
+def test_proc_zombie_is_not_a_survivor():
+    root = proc_scratch("zombie")
+    spawner = None
+    try:
+        holder = subprocess.Popen(
+            [sys.executable, "-I", "-c",
+             "import os,sys,time\n"
+             "pid=os.fork()\n"
+             "if pid==0: os._exit(0)\n"
+             "open(sys.argv[1],'w').write(str(pid)+'\\n')\n"
+             "time.sleep(300)\n",
+             str(root / "zombie.pid")],
+            start_new_session=True)
+        spawner = holder
+        assert wait_path(root / "zombie.pid"), "no zombie was created"
+        dead_pid = int((root / "zombie.pid").read_text().strip())
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            stat = stat_identity(dead_pid)
+            if stat is not None and stat["state"] == "Z":
+                break
+            time.sleep(0.01)
+        assert stat_identity(dead_pid)["state"] == "Z", "not a zombie"
+        data = Path(f"/proc/{dead_pid}/stat").read_text()
+        dead_sid = int(data[data.rfind(")") + 2:].split()[3])
+        registry = proc.Registry(root / "registry.jsonl")
+        registry.load()
+        registry.add({"role": "engine", "pid": dead_pid,
+                      "starttime": stat_identity(dead_pid)["starttime"],
+                      "sid": dead_sid, "boot_id": proc.boot_id(),
+                      "argv": ["zombie"], "cell": None, "rep_id": None,
+                      "spawned_ns": 0, "status": "spawned"})
+        report = proc.ProcSupervisor(root).recover(gate_mode=True)
+        assert report["survivors"] == [], report
+    finally:
+        if spawner is not None and spawner.poll() is None:
+            spawner.kill()
+            spawner.wait()
 
 
 def _clone(rec):
