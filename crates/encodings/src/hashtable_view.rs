@@ -12355,12 +12355,6 @@ mod tests {
         let huge = bn_run_huge(&spec, reps, &huge_sizes);
         let hash_rate = bn_run_rate_shape(BnShape::TinyHash, &spec, llc_bytes, reps);
         let set_rate = bn_run_rate_shape(BnShape::TinySet, &spec, llc_bytes, reps);
-        let val_hash = bn_run_validation(BnShape::Hash100b, &spec, llc_bytes, &hash_rate, reps);
-        let val_set = bn_run_validation(BnShape::Set100b, &spec, llc_bytes, &set_rate, reps);
-        let byte_fit = bn_run_byte_sweep(&spec, reps, &byte_targets);
-        let direct = bn_run_direct(&spec, reps, &direct_k, &direct_mid);
-        let two_chain_json = bn_run_two_chain(&spec, fork_min, reps, &two_chain_sigmas);
-
         if strict {
             // The method must be identifiable even when laptop noise fails the
             // fit-validity thresholds: the 2-D design is rank-deficient exactly when
@@ -12371,6 +12365,14 @@ mod tests {
                     "G2b: the rate design is not identifiable (rank / condition number)"
                 );
             }
+        }
+        let val_hash = bn_run_validation(BnShape::Hash100b, &spec, llc_bytes, &hash_rate, reps);
+        let val_set = bn_run_validation(BnShape::Set100b, &spec, llc_bytes, &set_rate, reps);
+        let byte_fit = bn_run_byte_sweep(&spec, reps, &byte_targets);
+        let direct = bn_run_direct(&spec, reps, &direct_k, &direct_mid);
+        let two_chain_json = bn_run_two_chain(&spec, fork_min, reps, &two_chain_sigmas);
+
+        if strict {
             assert_ne!(
                 byte_fit.reason, "rank_deficient",
                 "G2b: the t_b design is rank-deficient"
