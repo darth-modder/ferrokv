@@ -7837,8 +7837,10 @@ mod tests {
             assert!(start0 + 100 < n0 - 1, "margin for the sibling steps");
             // Step until the huge high-index slot is reached: the walk is in
             // slot order, and each `Instant::now()` pump takes one copy step
-            // (deterministic, no wall-clock loop).
-            pump_until_partial(ht);
+            // (deterministic, no wall-clock loop). Under Miri a small entry
+            // may precede the huge on the same chain, so the check-before opens
+            // the partial at off 0; `_mid` advances it one window.
+            pump_until_partial_mid(ht);
             let hpos = test_entry_pos(ht, &huge).unwrap();
             assert_eq!(hpos.2, 0, "single-bucket chain");
             let before = test_partial(ht).expect("pump must open the partial on huge");
