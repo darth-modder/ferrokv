@@ -266,6 +266,11 @@ struct Server {
     /// ADR §2.5(a) (M9): the per-tick pump budget cap. The pump runs
     /// `max(snapshot-slice-us, duty deficit)` µs, never more than this.
     snapshot_pump_cap_us: u64,
+    /// ADR §2.5(a) Q1(b) (4c-A O3): the hard ceiling on the head-remainder
+    /// budget, `max(slice, min(deficit, max(cap, min(ceiling, k*T_last))))`
+    /// with `k = pct/(100-pct)`. A ceiling below the cap is inert (`max(cap,
+    /// ·)` wins); `pct = 100` makes `k*T` saturate so the ceiling binds.
+    snapshot_pump_max_us: u64,
     snapshot_backpressure_skipped_ticks: u64,
     snapshot_hardcap_blocked_ticks: u64,
     /// Test-only (2b deficit-budget test): the µs pump budget the last tick

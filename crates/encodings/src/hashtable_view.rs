@@ -13,7 +13,7 @@
 //! only when a marked table is released on a thread that does not own it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::num::NonZeroU64;
 use std::sync::{
@@ -1353,10 +1353,26 @@ fn unset_slots(blk: &AttachBlock) -> usize {
 }
 
 /// One open clone (executor-owned, `!Send` by the raw table pointer).
+///
+/// 4c-A dirty-set invariants (see [`mark_dirty`], [`Registry::dirty`]):
+/// - **D1:** `dirty` implies the clone's key is in `Registry::dirty`. The
+///   converse is not required: stale and duplicate keys are tolerated and
+///   skipped by the pump's dirty pass.
+/// - **D2:** `pending_n > 0` implies `dirty` (a flushable clone is always
+///   visited).
+/// - **D3:** a complete clone still in `by_table` is `dirty`, so its owner's
+///   next pump seals it.
+///
+/// P1 (on the registry, not here): for every state in `by_table`,
+/// `pinned <=> (seq, key) in Registry::pinned`.
 pub(crate) struct CloneState {
     run: RunId,
     /// The store this clone belongs to (MED-1): every pump pass filters on it.
     owner: Owner,
+    /// Attach order (4c-A): monotonically assigned per registry at attach.
+    /// `Registry::pinned` is keyed `(seq, key)` so the reclaim pass walks
+    /// pinned clones in attach order (M-a liveness preserved).
+    seq: u64,
     table: *mut Hashtable,
     blocks: [Option<AttachBlock>; 2],
     /// Next copy slot: (block position, root index).
@@ -1368,6 +1384,9 @@ pub(crate) struct CloneState {
     pending: Vec<u8>,
     pending_n: u32,
     pending_c: Option<Charge>,
+    /// 4c-A D1: this clone is currently listed in `Registry::dirty` (cleared
+    /// when this owner's pump visits it). Set only through [`mark_dirty`].
+    dirty: bool,
     inbox: Arc<CloneInbox>,
     clone_bytes: Arc<AtomicUsize>,
     /// Seal budget (M5, §2.3): attach slots neither captured nor retired.
@@ -1524,6 +1543,23 @@ impl CloneState {
     }
 }
 
+/// Mark a clone dirty (4c-A): add its key to the pump's O(dirty) work set, at
+/// most once until the owner's next pump clears it. A free function over split
+/// borrows, so it can be called while `st` is borrowed out of `by_table`.
+///
+/// Call sites are exhaustive:
+/// 1. [`touch_cold`], after [`touch_slot`] returns;
+/// 2. [`pump`]'s head passes, before a head copy step;
+/// 3. [`pump`]'s pinned pass, before each reclaim step;
+/// 4. [`retire`]'s Fold arm, after `remaining` is folded;
+/// 5. tests that poke clone state directly (through a helper that also marks).
+fn mark_dirty(dirty: &mut Vec<usize>, st: &mut CloneState, key: usize) {
+    if !st.dirty {
+        st.dirty = true;
+        dirty.push(key);
+    }
+}
+
 /// Drop (N9): an unsealed clone aborts its inbox. A pinned table (step 1d) is
 /// unmarked and its remainder handed to bio with the remaining pin `Charge`
 /// (§2.4, §5.1). Never touches a keyed table: on a TLS teardown that table may
@@ -1555,6 +1591,15 @@ impl Drop for CloneState {
     }
 }
 
+/// The thread-local registry of open clones.
+///
+/// 4c-A invariants:
+/// - **O1:** `open.len() == by_table.len()` after every registry operation, and
+///   `open` stays in attach order. `open_count()` reads `open.len()` on the
+///   release bump-guard path, so it must stay exact. `remove_from_open` keeps
+///   it exact without an O(open) hash pass.
+/// - **P1:** for every `st` in `by_table`, `st.pinned <=> (st.seq,key) in
+///   pinned` (maintained at adopt, seal and abort).
 struct Registry {
     by_table: HashMap<usize, CloneState>,
     /// Attach order; the head (`open[0]`) is the writer-blocked clone.
@@ -1564,6 +1609,15 @@ struct Registry {
     open_by_owner: HashMap<Owner, usize>,
     open_by_run: HashMap<RunId, usize>,
     open_by_owner_run: HashMap<(Owner, RunId), usize>,
+    /// Next attach sequence number (4c-A).
+    next_seq: u64,
+    /// Clones touched, stepped, retired or adopted since this owner's last
+    /// pump (4c-A). Insertion order; stale/duplicate keys are tolerated and
+    /// skipped by the pump's dirty pass. Never edited on removal.
+    dirty: Vec<usize>,
+    /// Pinned (adopted) clones, keyed `(seq, key)` so iteration is attach order
+    /// (4c-A). The reclaim pass walks only these, O(pinned).
+    pinned: BTreeSet<(u64, usize)>,
 }
 
 impl Registry {
@@ -1574,6 +1628,9 @@ impl Registry {
             open_by_owner: HashMap::new(),
             open_by_run: HashMap::new(),
             open_by_owner_run: HashMap::new(),
+            next_seq: 0,
+            dirty: Vec::new(),
+            pinned: BTreeSet::new(),
         }
     }
 
@@ -1612,6 +1669,25 @@ impl Registry {
     /// stays `open[0]`).
     fn sync_open(&mut self) {
         self.open.retain(|k| self.by_table.contains_key(k));
+    }
+
+    /// Drop the just-sealed `keys` from `open` (4c-A), keeping O1. Sorts in
+    /// place: the common case (the head sealed) is a prefix drain, one memmove
+    /// of ≤ 128 KB at 16k clones; the retain fallback (a non-head clone
+    /// completed by a touch or a retire) is O(open · log sealed) integer
+    /// compares, no hash lookups. `sync_open` stays for `abort_impl` only.
+    fn remove_from_open(&mut self, keys: &mut Vec<usize>) {
+        keys.sort_unstable();
+        let n = self
+            .open
+            .iter()
+            .take_while(|k| keys.binary_search(k).is_ok())
+            .count();
+        self.open.drain(..n);
+        if n < keys.len() {
+            self.open.retain(|k| keys.binary_search(k).is_err());
+        }
+        debug_assert_eq!(self.open.len(), self.by_table.len()); // O1
     }
 }
 
@@ -2287,6 +2363,11 @@ unsafe fn attach_impl(
         // burst. `hashtable_size` sums both live tables (rehashing or not), so
         // every entry is counted once and each table is counted once.
         let attached_entries = super::hashtable_size(ht as *const Hashtable);
+        // 4c-A: a fresh clone is usually neither complete (`remaining > 0`)
+        // nor flushable (`pending` empty), so it is not dirty at attach. An
+        // empty table (no live buckets, `remaining == 0`) is already complete,
+        // so D3 requires it to be dirty at attach; the pump then seals it.
+        let empty_attach = remaining == 0;
         let inbox = Arc::new(CloneInbox::new(
             head,
             &run_bytes,
@@ -2298,11 +2379,14 @@ unsafe fn attach_impl(
             if reg.by_table.is_empty() {
                 policy_hold();
             }
+            let seq = reg.next_seq;
+            reg.next_seq = reg.next_seq.wrapping_add(1);
             let prev = reg.by_table.insert(
                 key,
                 CloneState {
                     run,
                     owner,
+                    seq,
                     table: ht,
                     blocks,
                     cursor: (0, 0),
@@ -2310,6 +2394,7 @@ unsafe fn attach_impl(
                     pending: Vec::new(),
                     pending_n: 0,
                     pending_c: None,
+                    dirty: empty_attach,
                     inbox: Arc::clone(&inbox),
                     clone_bytes,
                     remaining,
@@ -2325,6 +2410,9 @@ unsafe fn attach_impl(
             debug_assert!(prev.is_none());
             reg.open.push(key);
             reg.add_open_counts(owner, run);
+            if empty_attach {
+                reg.dirty.push(key);
+            }
         });
         // M4: the O(1) attach count the server records after its burst.
         SN_CLONES_ATTACHED.fetch_add(1, Ordering::Relaxed);
@@ -2380,7 +2468,10 @@ pub(crate) unsafe fn adopt(ht: *mut Hashtable) -> bool {
         VIEWS
             .try_with(|r| {
                 let reg = &mut r.borrow_mut();
-                let Some(st) = reg.by_table.get_mut(&key) else {
+                let Registry {
+                    by_table, pinned, ..
+                } = &mut **reg;
+                let Some(st) = by_table.get_mut(&key) else {
                     return false;
                 };
                 // L-4: a second release of an already-adopted clone would
@@ -2399,6 +2490,9 @@ pub(crate) unsafe fn adopt(ht: *mut Hashtable) -> bool {
                 ));
                 st.pinned = true;
                 st.reclaim = Some((0, 0));
+                // P1: register the pin in attach order for the O(pinned)
+                // reclaim pass.
+                pinned.insert((st.seq, key));
                 // L3 proptest coverage: this release really adopted (rather
                 // than freeing an already-sealed/aborted clone).
                 #[cfg(test)]
@@ -2469,9 +2563,13 @@ unsafe fn touch_cold(ht: *mut Hashtable, table: usize, root: usize) {
         // L5: `try_with`, never `with`, so a mint racing thread-local
         // teardown returns instead of panicking (the registry is gone then;
         // its `Drop` already aborted every inbox).
+        let key = ht as usize;
         let _ = VIEWS.try_with(|r| {
             let reg = &mut r.borrow_mut();
-            let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
+            let Registry {
+                by_table, dirty, ..
+            } = &mut **reg;
+            let Some(st) = by_table.get_mut(&key) else {
                 return;
             };
             // M4: no command can reach a pinned table, so this is impossible.
@@ -2499,6 +2597,9 @@ unsafe fn touch_cold(ht: *mut Hashtable, table: usize, root: usize) {
                 return;
             }
             touch_slot(st, ht, blk_pos, root);
+            // D1/D2/D3 site 1: the touched clone may now be flushable and/or
+            // complete; its owner's next pump must visit it.
+            mark_dirty(dirty, st, key);
         });
     }
 }
@@ -2738,10 +2839,84 @@ pub enum PumpSource {
     Wait,
 }
 
-/// Run copy steps until `deadline`: move every open clone's `pending` into
-/// its own inbox once at pump end, give the head clone the first half of the
-/// budget, and seal clones whose O(1) predicate holds. Returns the elapsed
-/// time (N12).
+/// How one head pass ended (4c-A O1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HeadEnd {
+    /// The CLONE_AHEAD gate closed.
+    Gated,
+    /// The clone has no open slot and no open partial.
+    Drained,
+    /// The scan hit the pass deadline: cursor parked, retry with a fresh budget.
+    Yielded,
+    /// The copy step(s) ran until the pass deadline.
+    Deadline,
+    /// The head is pinned; the reclaim pass owns it.
+    Pinned,
+    /// The head left the registry.
+    Gone,
+}
+
+/// Run the head clone's copy loop until `until` (4c-A O1, 4c-A §1.4).
+///
+/// The body is the pre-4c head loop: the CLONE_AHEAD check before every step
+/// and the deadline check after every step. `dirty` is marked before each copy
+/// step (idempotent), so the head's `pending` and completion are seen by the
+/// same call's dirty pass.
+unsafe fn run_head(
+    by_table: &mut HashMap<usize, CloneState>,
+    dirty: &mut Vec<usize>,
+    head_key: usize,
+    until: Instant,
+    sleep_once: &mut Option<u64>,
+    remainder: bool,
+) -> HeadEnd {
+    // `remainder` only drives a `cfg(test)` probe.
+    #[cfg(not(test))]
+    let _ = remainder;
+    loop {
+        let out = match by_table.get_mut(&head_key) {
+            None => return HeadEnd::Gone,
+            // Step 3: a pinned head is reclaimed below, not copied by the
+            // command-path cursor.
+            Some(st) if st.pinned => return HeadEnd::Pinned,
+            Some(st) => {
+                // Backpressure counts bytes about to be flushed too:
+                // `copy_step` batches below (M6), so queued alone would
+                // understate the head clone.
+                if st.inbox.queued_bytes() + st.pending.len() >= CLONE_AHEAD {
+                    return HeadEnd::Gated;
+                }
+                // Site 2: mark before the step so the dirty pass flushes and
+                // seals this clone in the same call.
+                mark_dirty(dirty, st, head_key);
+                #[cfg(test)]
+                if remainder {
+                    tests::test_head_remainder_step();
+                }
+                // SAFETY: the head clone's table is live (owned by the
+                // keyspace entry while the clone is open).
+                unsafe { copy_step(st, until, sleep_once) }
+            }
+        };
+        match out {
+            // §6.3: a step that only advanced a partial does not end the pump
+            // (M4): keep stepping until the pass deadline or CLONE_AHEAD gate.
+            // A scan yield or drain ends the pass.
+            CopyOut::Drained => return HeadEnd::Drained,
+            CopyOut::Yielded => return HeadEnd::Yielded,
+            CopyOut::Advanced | CopyOut::SlotCopied => {}
+        }
+        if Instant::now() >= until {
+            return HeadEnd::Deadline;
+        }
+    }
+}
+
+/// Run copy steps until `deadline`: the head clone gets the first half of the
+/// budget, the remainder returns to it under the CLONE_AHEAD gate, the pinned
+/// reclaim pass walks pinned clones only in attach order, and the O(dirty) pass
+/// flushes and seals clones touched, stepped, retired or adopted since this
+/// owner's last pump (4c-A). Returns the elapsed time (N12).
 ///
 /// # Safety
 ///
@@ -2771,111 +2946,127 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
         (us != 0).then_some(us)
     };
     let mut jobs: Vec<BioJob> = Vec::new();
+    // 4c-A test probe: by_table lookups in the tail (steps 2 and 4) and the
+    // wall time from the end of step 3 (head pass 2) to `elapsed`.
+    let mut tail_lookups = 0usize;
+    #[cfg(test)]
+    let mut tail_start = t0;
     with_registry(|reg| {
         let budget = deadline.saturating_duration_since(t0);
         let head_budget = budget / 2;
         let head_deadline = t0 + head_budget;
+        let Registry {
+            by_table,
+            open,
+            dirty,
+            pinned,
+            ..
+        } = reg;
         // MED-1 head pass: the head is the first open clone of THIS owner, not
         // the thread-wide oldest clone.
-        let head_key = reg
-            .open
+        let head_key = open
             .iter()
             .copied()
-            .find(|key| reg.by_table.get(key).is_some_and(|st| st.owner == owner));
-        if let Some(head_key) = head_key {
-            loop {
-                let out = match reg.by_table.get_mut(&head_key) {
-                    None => break,
-                    // Step 3: a pinned head is reclaimed below, not copied
-                    // by the command-path cursor.
-                    Some(st) if st.pinned => break,
-                    Some(st) => {
-                        // Backpressure counts bytes about to be flushed too:
-                        // `copy_step` batches below (M6), so queued alone
-                        // would understate the head clone.
-                        if st.inbox.queued_bytes() + st.pending.len() >= CLONE_AHEAD {
-                            // ADR-0010 (c) 4b: a head pass ended by the gate
-                            // (the duty-fail triage field). Only tick calls
-                            // with a clone open at entry count, so numerator
-                            // and denominator are the same set.
-                            if count_tick {
-                                SN_PUMP_AHEAD_GATED.fetch_add(1, Ordering::Relaxed);
-                            }
-                            break;
-                        }
-                        // SAFETY: head clone's table is live (owned by the
-                        // keyspace entry while the clone is open).
-                        unsafe { copy_step(st, head_deadline, &mut sleep_once) }
-                    }
-                };
-                match out {
-                    // §6.3: the per-copy-step bound is 256 KiB of one entry.
-                    // A step that only advanced a partial does not end the
-                    // pump (M4): keep stepping until the head deadline or
-                    // the CLONE_AHEAD gate, so a pump's overshoot is at most
-                    // one copy step. A scan yield or drain ends the walk.
-                    CopyOut::Drained | CopyOut::Yielded => break,
-                    CopyOut::Advanced | CopyOut::SlotCopied => {}
-                }
-                if Instant::now() >= head_deadline {
-                    break;
-                }
-            }
-        }
-        // §2.4 pump step 3: pinned reclaim walks use the rest of the budget.
-        // M-a liveness: the FIRST pinned clone in open order always takes one
-        // reclaim step, whatever the deadline — it is the oldest unsealed
-        // clone and the writer blocked on it must not stall. Every FURTHER
-        // pinned clone checks the deadline first, so a pump with many pinned
-        // clones does not take one root step per clone after the deadline
-        // (the G10 "no pump step exceeds 2 ms" bound). Open order is
-        // preserved, so the head keeps priority.
+            .find(|key| by_table.get(key).is_some_and(|st| st.owner == owner));
+        // FQ-5: `ahead_gated` counts at most once per call.
+        let mut ahead_gated = false;
+        // Pass 1: the head gets the first half of the budget.
+        let end1 = head_key.map(|head_key| {
+            // SAFETY: head clone's table is live (owned by the keyspace entry
+            // while the clone is open).
+            let end = unsafe {
+                run_head(
+                    by_table,
+                    dirty,
+                    head_key,
+                    head_deadline,
+                    &mut sleep_once,
+                    false,
+                )
+            };
+            ahead_gated |= end == HeadEnd::Gated;
+            end
+        });
+        // Step 2 (§2.4 pump step 3): pinned reclaim walks use the rest of the
+        // budget. O(pinned), in attach order. M-a liveness: the FIRST pinned
+        // clone always takes one reclaim step, whatever the deadline; every
+        // FURTHER pinned clone checks the deadline first, so a pump with many
+        // pinned clones does not take one root step per clone after the
+        // deadline (G10 "no pump step exceeds 2 ms").
         let mut pinned_seen = false;
-        for i in 0..reg.open.len() {
-            let key = reg.open[i];
-            if let Some(st) = reg.by_table.get_mut(&key)
-                && st.owner == owner
-                && st.pinned
-            {
-                if pinned_seen && Instant::now() >= deadline {
-                    break;
-                }
-                // SAFETY: the pinned clone's table is exclusively owned by
-                // the clone (keyspace unlinked it at adopt).
-                unsafe { reclaim_step(st, deadline, &mut jobs, &mut sleep_once) };
-                pinned_seen = true;
+        for &(_, key) in pinned.iter() {
+            tail_lookups += 1;
+            let Some(st) = by_table.get_mut(&key) else {
+                debug_assert!(false, "P1: pinned key not in by_table");
+                continue;
+            };
+            if st.owner != owner {
+                continue;
             }
-        }
-        // M6: every pump moves every open clone's `pending` into its own
-        // inbox, once, at pump end. `touch`/`copy_step` batch to
-        // PENDING_ITEM_MAX between pumps (§2.4, §7/L2). Index loops, not
-        // `open.clone()`: one pass each, no allocation (N6).
-        for i in 0..reg.open.len() {
-            let key = reg.open[i];
-            if let Some(st) = reg.by_table.get_mut(&key)
-                && st.owner == owner
-            {
-                st.flush_pending();
+            if pinned_seen && Instant::now() >= deadline {
+                break;
             }
+            // Site 3: the reclaimed clone may be flushable and/or complete.
+            mark_dirty(dirty, st, key);
+            // SAFETY: the pinned clone's table is exclusively owned by the
+            // clone (keyspace unlinked it at adopt).
+            unsafe { reclaim_step(st, deadline, &mut jobs, &mut sleep_once) };
+            pinned_seen = true;
         }
+        // Pass 2 (O1): the remainder returns to the head, under CLONE_AHEAD,
+        // iff the deadline has not passed and pass 1 ended Deadline or Yielded.
+        if let (Some(head_key), Some(end1)) = (head_key, end1)
+            && Instant::now() < deadline
+            && matches!(end1, HeadEnd::Deadline | HeadEnd::Yielded)
+        {
+            let end2 =
+                unsafe { run_head(by_table, dirty, head_key, deadline, &mut sleep_once, true) };
+            ahead_gated |= end2 == HeadEnd::Gated;
+        }
+        if ahead_gated && count_tick {
+            SN_PUMP_AHEAD_GATED.fetch_add(1, Ordering::Relaxed);
+        }
+        // End of step 3 (head pass 2): the tail starts here.
+        #[cfg(test)]
+        {
+            tail_start = Instant::now();
+        }
+        // Step 4: O(dirty) flush + seal predicate, in insertion order, in
+        // place, no allocation. Semantically identical to M6 "every pump moves
+        // every open clone's pending into its own inbox": `flush_pending` is a
+        // no-op unless `pending_n > 0`, and D2 puts every such clone here.
         let mut sealed = Vec::new();
-        for i in 0..reg.open.len() {
-            let key = reg.open[i];
-            if let Some(st) = reg.by_table.get(&key)
-                && st.owner == owner
-                && st.is_complete()
-            {
-                #[cfg(debug_assertions)]
-                debug_assert_eq!(st.remaining, st.debug_scan_remaining());
-                sealed.push(key);
+        let mut w = 0;
+        for r in 0..dirty.len() {
+            let key = dirty[r];
+            tail_lookups += 1;
+            match by_table.get_mut(&key) {
+                None => {} // sealed or aborted since marked
+                Some(st) if st.owner != owner => {
+                    // Another owner's pump flushes it; keep it queued.
+                    dirty[w] = key;
+                    w += 1;
+                }
+                Some(st) if !st.dirty => {} // duplicate visit
+                Some(st) => {
+                    st.dirty = false;
+                    st.flush_pending();
+                    if st.is_complete() {
+                        #[cfg(debug_assertions)]
+                        debug_assert_eq!(st.remaining, st.debug_scan_remaining());
+                        sealed.push(key);
+                    }
+                }
             }
         }
-        // N6: one `sync_open` for the whole batch (and one map-entry release
-        // per distinct sealed run), so a bulk completion is O(open), not
-        // O(open²), with a single pass and no per-seal allocation.
+        dirty.truncate(w);
+        // Step 5: one map-entry release per distinct sealed run and one
+        // `remove_from_open` for the whole batch (O1), so a bulk completion is
+        // O(open · log sealed) at worst, with no per-seal allocation.
         if !sealed.is_empty() {
             let mut runs: Vec<RunId> = Vec::new();
-            for key in sealed {
+            for i in 0..sealed.len() {
+                let key = sealed[i];
                 if let Some((run, job)) = seal_one_locked(reg, key) {
                     if let Some(job) = job {
                         jobs.push(job);
@@ -2888,7 +3079,7 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
             for run in runs {
                 run_release_if_drained(reg, run);
             }
-            reg.sync_open();
+            reg.remove_from_open(&mut sealed);
         }
     });
     // Borrow rule (L6): the collected frees/bio handoffs run after the
@@ -2897,6 +3088,8 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
         submit_job(job);
     }
     let elapsed = t0.elapsed();
+    #[cfg(test)]
+    tests::test_pump_tail(tail_lookups, tail_start.elapsed());
     // ADR-0010 (c) 4b: total pump time and the per-call maximum. Only reached
     // with an open clone, so the no-save cost is zero.
     record_pump_call(elapsed, source, count_tick);
@@ -3475,6 +3668,11 @@ unsafe fn reclaim_step_inner(
 /// `sync_open` (N6).
 fn seal_one_locked(reg: &mut Registry, key: usize) -> Option<(RunId, Option<BioJob>)> {
     let mut st = reg.by_table.remove(&key)?;
+    // P1: a sealed pinned clone leaves the reclaim set. `dirty` is never edited
+    // on removal; a stale key is skipped when `by_table.get_mut` returns None.
+    if st.pinned {
+        reg.pinned.remove(&(st.seq, key));
+    }
     reg.remove_open_counts(st.owner, st.run);
     // L4: the seal predicate is the O(1) `remaining` budget (§2.3). A
     // premature seal would silently truncate the record (only the 2a
@@ -3604,6 +3802,10 @@ fn abort_impl(filter: Option<RunId>, reason: Option<&'static str>) {
         let mut runs: Vec<RunId> = Vec::new();
         for key in victims {
             if let Some(st) = reg.by_table.remove(&key) {
+                // P1: an aborted pinned clone leaves the reclaim set.
+                if st.pinned {
+                    reg.pinned.remove(&(st.seq, key));
+                }
                 reg.remove_open_counts(st.owner, st.run);
                 // ADR §2.5 I14 / L2: abort has no steal resolution; a live
                 // steal handle would outlive the clone's record.
@@ -3727,9 +3929,13 @@ pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
                 return;
             }
             RetireOp::Fold { blk_pos, unset } => {
+                let key = ht as usize;
                 let _ = VIEWS.try_with(|r| {
                     let reg = &mut r.borrow_mut();
-                    let Some(st) = reg.by_table.get_mut(&(ht as usize)) else {
+                    let Registry {
+                        by_table, dirty, ..
+                    } = &mut **reg;
+                    let Some(st) = by_table.get_mut(&key) else {
                         return;
                     };
                     let Some(blk) = st.blocks[blk_pos].as_mut() else {
@@ -3742,6 +3948,9 @@ pub(crate) unsafe fn retire(ht: *mut Hashtable, t: usize) {
                     blk.bits = None;
                     blk.bits_c = None;
                     blk.retired = true;
+                    // Site 4: a retire can complete a clone; the owner's next
+                    // pump must seal it (D3).
+                    mark_dirty(dirty, st, key);
                 });
             }
         }
@@ -5921,6 +6130,46 @@ mod tests {
     #[cfg(test)]
     pub(crate) fn test_reclaim_steps() -> usize {
         RECLAIM_STEPS.with(|c| c.get())
+    }
+
+    // 4c-A pump-tail probe: `(by_table lookups in steps 2 and 4, tail wall
+    // time)` for the last pump call. `take` clears it so a test sees exactly
+    // the call it drove.
+    #[cfg(test)]
+    thread_local! {
+        static PUMP_TAIL: std::cell::Cell<Option<(usize, Duration)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_pump_tail(lookups: usize, tail: Duration) {
+        PUMP_TAIL.with(|c| c.set(Some((lookups, tail))));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pump_tail_take() -> Option<(usize, Duration)> {
+        PUMP_TAIL.with(|c| c.take())
+    }
+
+    // 4c-A O1 probe: copy steps taken by pass 2 (the head remainder).
+    #[cfg(test)]
+    thread_local! {
+        static HEAD_REMAINDER_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_head_remainder_step() {
+        HEAD_REMAINDER_STEPS.with(|c| c.set(c.get() + 1));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_head_remainder_steps_reset() {
+        HEAD_REMAINDER_STEPS.with(|c| c.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_head_remainder_steps() -> usize {
+        HEAD_REMAINDER_STEPS.with(|c| c.get())
     }
 
     #[cfg(test)]
@@ -8358,6 +8607,9 @@ mod tests {
                     st.blocks = [None, None];
                     st.cursor = (2, 0);
                     st.remaining = 0;
+                    // 4c-A: a test that pokes state directly marks via the
+                    // helper so D3 (complete => dirty) still holds.
+                    super::mark_dirty(&mut reg.dirty, st, ht_b as usize);
                     assert!(st.is_complete(), "precondition: B is complete");
                 });
                 view_pump(
@@ -8379,6 +8631,312 @@ mod tests {
                 hashtable_release(ht_a);
                 hashtable_release(ht_b);
             }
+        }
+    }
+
+    /// 4c-A: a single-root hash table (one bucket, no rehash) with two tiny
+    /// entries, built under `ResizePolicy::Forbid` so the inserts cannot grow
+    /// it. One `touch` on root 0 therefore captures the whole clone.
+    unsafe fn single_root_h_table(ty: *mut HashtableType) -> *mut Hashtable {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                hashtable_set_resize_policy(ResizePolicy::Allow);
+            }
+        }
+        unsafe {
+            hashtable_set_resize_policy(ResizePolicy::Forbid);
+            let _g = Guard;
+            let ht = hashtable_create(ty);
+            assert!(hashtable_expand(ht, 1), "one bucket");
+            let mut tm = TableMut::__mint(ht);
+            h_set(&mut tm, b"a", b"1", EXPIRY_NONE);
+            h_set(&mut tm, b"b", b"2", EXPIRY_NONE);
+            assert_eq!(table_n(ht), 1, "single root");
+            assert!(!is_rehashing(ht), "no rehash");
+            ht
+        }
+    }
+
+    /// 4c-A RED `pump_tail_visits_only_dirty_clones` (FQ-1). The pump's tail
+    /// (pinned lookups + dirty pass) visits only clones stepped, touched,
+    /// retired or adopted since the owner's last pump, never all open clones.
+    ///
+    /// Native N = 16 000; Miri N = 64. Mutations that must FAIL it:
+    /// (i) restore the O(open) flush/seal loops (`tail_lookups == N`);
+    /// (ii) drop the `touch_cold` mark (the three touched clones stay open);
+    /// (iii) drop the `retire` Fold mark (covered by the retire tests);
+    /// (iv) walk `open` in the pinned pass (`tail_lookups == N`).
+    #[test]
+    fn pump_tail_visits_only_dirty_clones() {
+        unsafe {
+            let owner = new_owner();
+            let n: usize = if cfg!(miri) { 64 } else { 16_000 };
+            // Static type: two clones are adopted below, and a stack type that
+            // dies before the TLS Registry would make a panic unwind free a
+            // pinned table through a dangling `rtype`.
+            let ty = shared_h_type();
+            let mut tables: Vec<*mut Hashtable> = Vec::with_capacity(n);
+            for _ in 0..n {
+                let ht = single_root_h_table(ty);
+                let _ib = attach_ht_owner(ht, false, owner);
+                tables.push(ht);
+            }
+            assert_eq!(open_count_for(owner), n);
+            let window = || Instant::now() + Duration::from_micros(200);
+            // First pump: only the head is stepped, so the dirty pass visits 1.
+            let _ = test_pump_tail_take();
+            let _ = view_pump(owner, window(), PumpSource::Tick);
+            let (lookups, _tail) = test_pump_tail_take().expect("tail hook");
+            assert_eq!(lookups, 1, "only the head is visited (never O(open))");
+            assert_eq!(
+                open_count_for(owner),
+                n - 1,
+                "the single-root head drained and sealed"
+            );
+            // Touch three non-head clones (one write each). Each is complete
+            // after its touch, so this pump must seal all three plus the head.
+            for ht in &tables[2..5] {
+                super::touch(*ht, 0, 0);
+            }
+            let _ = test_pump_tail_take();
+            let _ = view_pump(owner, window(), PumpSource::Tick);
+            let (lookups, _tail) = test_pump_tail_take().expect("tail hook");
+            assert_eq!(lookups, 1 + 3, "head + three touched clones");
+            assert_eq!(
+                open_count_for(owner),
+                n - 1 - 4,
+                "head + three touched clones sealed (D1/D2/D3)"
+            );
+            // Adopt two clones; the pinned set must iterate in attach order.
+            assert!(super::adopt(tables[5]), "adopt 5");
+            assert!(super::adopt(tables[6]), "adopt 6");
+            let order: Vec<usize> =
+                super::with_registry(|reg| reg.pinned.iter().map(|&(_, k)| k).collect());
+            assert_eq!(
+                order,
+                vec![tables[5] as usize, tables[6] as usize],
+                "pinned order is attach order"
+            );
+            // Expired deadline: exactly one reclaim step (M-a). The two
+            // adopted clones are the oldest open, so the head is itself pinned
+            // and pass 1 takes no step; the tail then makes 2 pinned lookups
+            // (the second is skipped after the deadline) plus 1 dirty lookup
+            // (the first pinned clone, marked before its reclaim step).
+            let steps0 = test_reclaim_steps();
+            let _ = test_pump_tail_take();
+            let _ = view_pump(owner, Instant::now(), PumpSource::Tick);
+            let (lookups, _tail) = test_pump_tail_take().expect("tail hook");
+            assert_eq!(
+                test_reclaim_steps() - steps0,
+                1,
+                "exactly one reclaim step for the first pinned clone"
+            );
+            assert_eq!(lookups, 2 + 1, "2 pinned lookups + 1 dirty (first pin)");
+            // Ample budget: both pinned clones are stepped to completion.
+            let steps0 = test_reclaim_steps();
+            let _ = view_pump(
+                owner,
+                Instant::now() + Duration::from_millis(50),
+                PumpSource::Tick,
+            );
+            assert!(
+                test_reclaim_steps() - steps0 >= 2,
+                "both pinned clones stepped with ample budget"
+            );
+            abort_all();
+            // Tables 5 and 6 were adopted: the clone owns them, so `abort_all`
+            // hands their remainder to bio. Releasing them here would double
+            // free.
+            for (i, ht) in tables.into_iter().enumerate() {
+                if i != 5 && i != 6 {
+                    hashtable_release(ht);
+                }
+            }
+        }
+    }
+
+    /// 4c-A release acceptance (reported, not a RED): the tail stays in the
+    /// tens of µs with 16 000 open clones. Laptop timing, so `#[ignore]`.
+    #[test]
+    #[cfg(not(miri))]
+    #[cfg_attr(debug_assertions, ignore = "release acceptance, reported")]
+    fn pump_tail_release_acceptance() {
+        unsafe {
+            let owner = new_owner();
+            let n = 16_000usize;
+            // Static type: two clones are adopted below, and a stack type that
+            // dies before the TLS Registry would make a panic unwind free a
+            // pinned table through a dangling `rtype`.
+            let ty = shared_h_type();
+            let mut tables: Vec<*mut Hashtable> = Vec::with_capacity(n);
+            for _ in 0..n {
+                let ht = single_root_h_table(ty);
+                let _ib = attach_ht_owner(ht, false, owner);
+                tables.push(ht);
+            }
+            let mut tails: Vec<Duration> = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let _ = test_pump_tail_take();
+                let _ = view_pump(
+                    owner,
+                    Instant::now() + Duration::from_micros(500),
+                    PumpSource::Tick,
+                );
+                if let Some((_, tail)) = test_pump_tail_take() {
+                    tails.push(tail);
+                }
+            }
+            tails.sort();
+            let med = tails[tails.len() / 2];
+            let p90 = tails[tails.len() * 9 / 10];
+            let max = *tails.last().expect("samples");
+            eprintln!(
+                "pump_tail release acceptance: median {:?}, p90 {:?}, max {:?} over {} pumps",
+                med,
+                p90,
+                max,
+                tails.len()
+            );
+            abort_all();
+            for ht in tables {
+                hashtable_release(ht);
+            }
+        }
+    }
+
+    /// 4c-A O1 RED `cap_bound_pump_uses_full_budget`: a clone with far more
+    /// work than the half budget means pass 1 ends `Deadline` and pass 2 runs
+    /// the head again to the full deadline. Mutation (i) delete pass 2 makes
+    /// `test_head_remainder_steps() == 0`. The 100k u64 entries are 800 KB, so
+    /// CLONE_AHEAD cannot bind in one 500 µs pump.
+    #[test]
+    fn cap_bound_pump_uses_full_budget() {
+        unsafe {
+            let mut ty = u64_type();
+            let ht = hashtable_create(&raw mut ty);
+            for v in 0..100_000u64 {
+                assert!(super::super::hashtable_add(ht, mk(v)));
+            }
+            let _ib = attach_ht(ht, false);
+            test_head_remainder_steps_reset();
+            let t0 = Instant::now();
+            let elapsed = pump(t0 + Duration::from_micros(500));
+            assert_eq!(open_count(), 1, "the clone cannot drain in one 500 µs pump");
+            assert!(
+                test_head_remainder_steps() >= 1,
+                "pass 2 (the head remainder) copies at least once"
+            );
+            assert!(
+                elapsed >= Duration::from_micros(400),
+                "the pump uses ~the full 500 µs budget, got {elapsed:?}"
+            );
+            abort_all();
+            hashtable_release(ht);
+        }
+    }
+
+    /// 4c-A O1 RED `head_remainder_respects_clone_ahead`: once the inbox is at
+    /// CLONE_AHEAD, the head is gated and pass 2 never runs. The gate is
+    /// counted once per call (FQ-5).
+    #[test]
+    fn head_remainder_respects_clone_ahead() {
+        unsafe {
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            // FORBID keeps the table at 4 buckets so every field placed below
+            // stays in root 0; the guard restores Allow before the attach.
+            {
+                struct Guard;
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        hashtable_set_resize_policy(ResizePolicy::Allow);
+                    }
+                }
+                hashtable_set_resize_policy(ResizePolicy::Forbid);
+                let _pg = Guard;
+                assert!(hashtable_expand(ht, 16), "presize");
+                settle_rehash_h(ht);
+                let n = table_n(ht);
+                assert!(n >= 2, "more than one root, so the clone stays open");
+                // Build a > 1 MiB chain in root 0 so one copy step fills the
+                // inbox.
+                let value = vec![b'v'; 512];
+                let mut i = 0u32;
+                let mut placed = 0usize;
+                while placed < 2400 {
+                    let f = format!("g-{i:06}");
+                    let k = tmp_key(f.as_bytes());
+                    if (h_hash(k.0 as *mut c_void) as usize) & (n - 1) == 0 {
+                        raw_h_set(ht, f.as_bytes(), &value);
+                        placed += 1;
+                    }
+                    i += 1;
+                }
+            }
+            let inbox = attach_ht(ht, false);
+            // Phase 1: one expired-deadline step copies root 0 and leaves the
+            // clone open (the other buckets are still uncaptured).
+            let _ = pump(Instant::now());
+            assert!(
+                inbox.queued_bytes() >= super::CLONE_AHEAD,
+                "the inbox fills"
+            );
+            assert_eq!(open_count(), 1, "the clone stays open");
+            // Phase 2: an ample budget must not copy: the head is gated.
+            let before = test_head_remainder_steps();
+            let gated0 = snapshot_metrics().pump_ahead_gated;
+            let _ = pump(Instant::now() + Duration::from_millis(50));
+            assert_eq!(
+                test_head_remainder_steps() - before,
+                0,
+                "no copy step runs while the gate is closed"
+            );
+            assert_eq!(
+                snapshot_metrics().pump_ahead_gated - gated0,
+                1,
+                "the gate is counted exactly once per call (FQ-5)"
+            );
+            abort_all();
+            hashtable_release(ht);
+        }
+    }
+
+    /// 4c-A O1 RED `reclaim_keeps_first_step_with_pinned`: the pinned pass runs
+    /// before the head remainder, so two pinned clones both get a reclaim step
+    /// even when the head still has work. Mutation: put pass 2 before the
+    /// pinned pass; pass 2 then runs to the deadline and only the first pinned
+    /// clone's unconditional step happens.
+    #[test]
+    fn reclaim_keeps_first_step_with_pinned() {
+        unsafe {
+            let owner = new_owner();
+            let mut ty = u64_type();
+            let head_ht = hashtable_create(&raw mut ty);
+            for v in 0..100_000u64 {
+                assert!(super::super::hashtable_add(head_ht, mk(v)));
+            }
+            let _ih = attach_ht_owner(head_ht, false, owner);
+            let mut hty = h_type();
+            let pin_a = small_h_table(&raw mut hty, 6);
+            let pin_b = small_h_table(&raw mut hty, 6);
+            let _ia = attach_ht_owner(pin_a, false, owner);
+            hashtable_release(pin_a);
+            let _ib = attach_ht_owner(pin_b, false, owner);
+            hashtable_release(pin_b);
+            test_reclaim_steps_reset();
+            let _ = view_pump(
+                owner,
+                Instant::now() + Duration::from_millis(2),
+                PumpSource::Tick,
+            );
+            assert!(
+                test_reclaim_steps() >= 2,
+                "both pinned clones are stepped before the head remainder, got {}",
+                test_reclaim_steps()
+            );
+            abort_all();
+            hashtable_release(head_ht);
         }
     }
 

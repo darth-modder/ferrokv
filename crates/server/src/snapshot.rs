@@ -301,6 +301,35 @@ pub(super) fn floor_due(traversal_ns: u64, elapsed_ns: u64, pct: u64) -> bool {
     u128::from(traversal_ns) * 100 < u128::from(elapsed_ns) * u128::from(pct)
 }
 
+/// ADR §2.5(a) Q1(b) (4c-A O3): the busy-tick pump budget.
+///
+/// `budget = max(slice, min(deficit, max(cap, min(ceiling, k*T_last))))`,
+/// `k = pct/(100-pct)`. `pct >= 100` makes `k*T_last` saturate, so the ceiling
+/// binds; `pct == 0` gives `k*T_last = 0`.
+///
+/// Proof obligation (also covered by `short_iteration_budget_unchanged`): when
+/// `k*T_last <= cap`, `max(cap, min(ceiling, k*T_last)) == cap`, so the result
+/// is `max(slice, min(deficit, cap))`, identical to the pre-4c
+/// `max(slice, deficit).min(max(cap, slice))` for every `slice` and `cap`
+/// (including `cap < slice`).
+pub(super) fn pump_budget_us(
+    slice_us: u64,
+    cap_us: u64,
+    ceiling_us: u64,
+    pct: u64,
+    deficit_us: u64,
+    t_last_us: u64,
+) -> u64 {
+    let k_t = if pct >= 100 {
+        u64::MAX
+    } else {
+        let numerator = u128::from(t_last_us) * u128::from(pct);
+        let denominator = u128::from(100 - pct);
+        u64::try_from(numerator / denominator).unwrap_or(u64::MAX)
+    };
+    slice_us.max(deficit_us.min(cap_us.max(ceiling_us.min(k_t))))
+}
+
 /// The single sanctioned server attach call. The `disallowed_methods` allow is
 /// scoped to this three-line helper, not to all of `start_bgsave` (L5).
 #[cfg(not(feature = "snapshot-thread"))]
@@ -838,7 +867,17 @@ impl Server {
                     / 100) as u64;
                 let deficit_ns = target_ns.saturating_sub(run.traversal_ns);
                 let deficit_us = deficit_ns / 1_000;
-                self.snapshot_slice_us.max(deficit_us).min(effective_cap)
+                // 4c-A O3: the head-remainder budget, with the pump-exclusive
+                // `T_last` (`snapshot_t_last_work_us`, never
+                // `eventloop_last_iter_us`).
+                pump_budget_us(
+                    self.snapshot_slice_us,
+                    self.snapshot_pump_cap_us,
+                    self.snapshot_pump_max_us,
+                    self.snapshot_min_duty_pct,
+                    deficit_us,
+                    self.snapshot_t_last_work_us,
+                )
             };
             #[cfg(test)]
             {
@@ -5366,6 +5405,195 @@ mod clone_server_tests {
         assert_eq!(
             server.snapshot_last_pump_budget_us, 200,
             "the idle budget is 200 µs (min(200, max(1, 300)))"
+        );
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 4c-A O3 RED `short_iteration_budget_unchanged`: when `k*T_last <= cap`,
+    /// `pump_budget_us` equals the pre-4c `max(slice, deficit).min(max(cap,
+    /// slice))` for every grid point, including `cap < slice`.
+    ///
+    /// Mutations that must FAIL: (i) drop `max(cap, ·)`; (ii) feed the budget
+    /// `eventloop_last_iter_us` instead of `snapshot_t_last_work_us` (a `t_last`
+    /// of 1 ms with an event-loop value of 20 ms would raise the budget).
+    #[test]
+    fn short_iteration_budget_unchanged() {
+        let t_lasts_us = [0u64, 1, 5, 9, 9_500];
+        let deficits_us = [0u64, 10, 100, 400, 10_000];
+        let slices_caps = [(20u64, 500u64), (300, 1), (20, 100)];
+        for t_last in t_lasts_us {
+            for deficit in deficits_us {
+                for (slice, cap) in slices_caps {
+                    let ceiling = 1_500u64;
+                    let pct = 5u64;
+                    // Only grid points where k*T_last <= cap assert equality.
+                    let k_t = t_last * pct / (100 - pct);
+                    if k_t > cap {
+                        continue;
+                    }
+                    let got = pump_budget_us(slice, cap, ceiling, pct, deficit, t_last);
+                    let old = slice.max(deficit).min(cap.max(slice));
+                    assert_eq!(
+                        got, old,
+                        "budget changed for slice={slice} cap={cap} deficit={deficit} t_last={t_last}"
+                    );
+                }
+            }
+        }
+        // A pump-exclusive T_last of 1 ms must not read a 20 ms event loop
+        // value: at the cap the budget stays at the cap.
+        let with_pump_t_last = pump_budget_us(20, 500, 1500, 5, u64::MAX, 1_000);
+        assert_eq!(
+            with_pump_t_last, 500,
+            "the budget reads the pump-exclusive T_last (k*1ms = 52 us <= cap)"
+        );
+        let with_eventloop_t_last = pump_budget_us(20, 500, 1500, 5, u64::MAX, 20_000);
+        assert!(
+            with_eventloop_t_last > 500,
+            "a 20 ms event-loop T_last would raise the budget (the mutation)"
+        );
+    }
+
+    /// 4c-A O3 RED `ceiling_budget_follows_k_t_last`: exact points with
+    /// `deficit = infinity`, and `pct = 100` binds the ceiling.
+    ///
+    /// Mutations that must FAIL: k wrong; ceiling dropped.
+    #[test]
+    fn ceiling_budget_follows_k_t_last() {
+        let pts = [
+            (10_000u64, 526u64),
+            (20_000, 1052),
+            (28_500, 1500),
+            (50_000, 1500),
+            (100_000, 1500),
+        ];
+        for (t_last, want) in pts {
+            let got = pump_budget_us(20, 500, 1500, 5, u64::MAX, t_last);
+            assert_eq!(got, want, "t_last={t_last}");
+        }
+        assert_eq!(
+            pump_budget_us(20, 500, 1500, 100, u64::MAX, 1),
+            1500,
+            "pct = 100 makes the ceiling bind"
+        );
+        assert_eq!(
+            pump_budget_us(20, 500, 1500, 0, u64::MAX, 100_000),
+            500,
+            "pct = 0 gives k*T_last = 0, so the cap binds"
+        );
+    }
+
+    /// 4c-A O3 RED `long_iteration_tick_reaches_floor`: at T = 25/50/100 ms the
+    /// granted budget reaches the duty floor (4.0/2.8/1.3 %), measured on the
+    /// deterministic granted-budget mechanism (the realised wall-clock variant
+    /// is the ignored `realised_duty_*` test).
+    ///
+    /// Mutations that must FAIL: (i) the old budget without O3 (at T = 100 ms
+    /// the cap is 500 µs → 0.5 %); (ii) `k = pct/100` (at T = 25 ms, 1250 µs →
+    /// duty 4.76 % still passes, so the `ceiling_budget_follows_k_t_last` test
+    /// is the one that catches k; here the ceiling-dropped mutation fails);
+    /// (iii) the ceiling dropped (T = 100 ms would grant 5263 µs, which raises
+    /// the duty above the exact floor and is caught by the exact points).
+    #[test]
+    fn long_iteration_tick_reaches_floor() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("long-iter-floor");
+        server.snapshot_dir = dir.clone();
+        server.snapshot_slice_us = 20;
+        server.snapshot_min_duty_pct = 5;
+        server.snapshot_pump_cap_us = 500;
+        server.snapshot_pump_max_us = 1500;
+        {
+            let db = server.store.db(0).expect("db0");
+            let mut h = db.hash_create(b"h");
+            for i in 0..200 {
+                h.set(
+                    format!("f{i:04}").as_bytes(),
+                    &vec![b'v'; 512 * 1024],
+                    -1,
+                    false,
+                );
+            }
+        }
+        start_attached(&mut server, &dir);
+        for (t_ms, floor) in [(25u64, 4.0f64), (50, 2.8), (100, 1.3)] {
+            let mut budgets = Vec::new();
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_millis(t_ms));
+                server.snapshot_t_last_work_us = t_ms * 1_000;
+                server.snapshot_tick(false);
+                budgets.push(server.snapshot_last_pump_budget_us);
+            }
+            let mut tail = budgets[2..].to_vec();
+            tail.sort_unstable();
+            let med = tail[tail.len() / 2];
+            assert!(
+                med <= server.snapshot_pump_max_us,
+                "the budget respects the ceiling at T = {t_ms} ms"
+            );
+            let duty = med as f64 / (t_ms as f64 * 1_000.0 + med as f64) * 100.0;
+            assert!(
+                duty >= floor,
+                "T = {t_ms} ms: budget {med} us gives duty {duty:.2} % < {floor} %"
+            );
+        }
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the long-iteration save commits");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 4c-A RED `pump_call_never_exceeds_ceiling_plus_step` (counter level,
+    /// both builds). The budget respects the ceiling and a call stays within
+    /// `ceiling + one copy step`.
+    ///
+    /// Mutations that must FAIL: (i) `min(ceiling, ·)` removed (T = 100 ms
+    /// makes the budget 5263 µs); (ii) pass 2 without its deadline check (one
+    /// pump copies the whole clone, `pump_call_max_us` ≫ ceiling + step).
+    #[test]
+    fn pump_call_never_exceeds_ceiling_plus_step() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("ceiling-plus-step");
+        server.snapshot_dir = dir.clone();
+        server.snapshot_slice_us = 20;
+        server.snapshot_min_duty_pct = 5;
+        server.snapshot_pump_cap_us = 500;
+        server.snapshot_pump_max_us = 1500;
+        {
+            let db = server.store.db(0).expect("db0");
+            let mut h = db.hash_create(b"h");
+            for i in 0..200 {
+                h.set(
+                    format!("f{i:04}").as_bytes(),
+                    &vec![b'v'; 512 * 1024],
+                    -1,
+                    false,
+                );
+            }
+        }
+        start_attached(&mut server, &dir);
+        keyspace::reset_snapshot_metrics();
+        // T_last = 100 ms: k*T = 5263 µs; the ceiling must bind.
+        for _ in 0..8 {
+            server.snapshot_t_last_work_us = 100_000;
+            server.snapshot_tick(false);
+            assert!(
+                server.snapshot_last_pump_budget_us <= server.snapshot_pump_max_us,
+                "budget {} > ceiling {}",
+                server.snapshot_last_pump_budget_us,
+                server.snapshot_pump_max_us
+            );
+        }
+        let m = keyspace::snapshot_metrics();
+        assert!(
+            m.pump_call_max_us <= server.snapshot_pump_max_us + m.copy_step_max_us,
+            "pump_call_max {} > ceiling {} + copy_step_max {}",
+            m.pump_call_max_us,
+            server.snapshot_pump_max_us,
+            m.copy_step_max_us
         );
         tick_to_end(&mut server);
         assert!(server.rdb_last_bgsave_ok, "the save commits");

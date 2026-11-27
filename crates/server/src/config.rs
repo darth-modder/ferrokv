@@ -161,6 +161,17 @@ const DEFS: &[Def] = &[
         kind: Kind::Int(1, 1_000_000),
         immutable: false,
     },
+    // ADR §2.5(a) Q1(b) (4c-A O3): the hard ceiling on the head-remainder
+    // budget, `max(slice, min(deficit, max(cap, min(ceiling, k*T_last))))`.
+    // FerroKV-specific. Stored as set; a ceiling below `snapshot-pump-cap-us`
+    // is inert (`max(cap, ·)` wins). The gate runs shipped defaults, so no
+    // upper clamp ties it to the G10 invariant.
+    Def {
+        name: "snapshot-pump-max-us",
+        alias: None,
+        kind: Kind::Int(1, 1_000_000),
+        immutable: false,
+    },
     Def {
         name: "databases",
         alias: None,
@@ -690,6 +701,15 @@ impl Server {
             // `snapshot_tick`. CONFIG GET therefore reports the operator's
             // value, and a later slice change does not rewrite it.
             self.snapshot_pump_cap_us = cap as u64;
+        }
+        if let Some(max_us) = self
+            .config
+            .get(b"snapshot-pump-max-us".as_slice())
+            .and_then(|v| i64v(v))
+        {
+            // Stored as set (CONFIG GET reports the operator's value). The
+            // ceiling is enforced at use by `pump_budget_us`.
+            self.snapshot_pump_max_us = max_us as u64;
         }
         // M8: the clone-attach rollback. `start_bgsave` also re-reads it so the
         // next save honours an operator SET.

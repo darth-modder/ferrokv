@@ -170,6 +170,7 @@ impl Server {
                 (b"snapshot-clone-attach".to_vec(), b"yes".to_vec()),
                 (b"snapshot-min-duty-pct".to_vec(), b"5".to_vec()),
                 (b"snapshot-pump-cap-us".to_vec(), b"500".to_vec()),
+                (b"snapshot-pump-max-us".to_vec(), b"1500".to_vec()),
                 (b"rdb-key-save-delay".to_vec(), b"0".to_vec()),
                 #[cfg(feature = "gate-g9-throttle")]
                 (
@@ -207,6 +208,7 @@ impl Server {
             snapshot_slice_us: 20,
             snapshot_min_duty_pct: 5,
             snapshot_pump_cap_us: 500,
+            snapshot_pump_max_us: 1500,
             snapshot_backpressure_skipped_ticks: 0,
             snapshot_hardcap_blocked_ticks: 0,
             #[cfg(test)]

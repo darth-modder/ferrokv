@@ -147,3 +147,11 @@ operator surface is not a hidden footgun.
   set). An idle tick stays at 200 µs (also capped). A tick longer than
   `effective cap / snapshot-min-duty-pct` cannot reach the duty floor: with the
   defaults (500 µs, 5 %) that limit is 10 ms.
+- **`snapshot-pump-max-us`** (integer, default `1500`; no CLI flag). ADR §2.5(a)
+  Q1(b) (4c-A O3) hard ceiling on the head-remainder budget:
+  `budget = max(slice, min(deficit, max(cap, min(ceiling, k*T_last))))` µs with
+  `k = snapshot-min-duty-pct/(100 - pct)` and `T_last` the pump-exclusive
+  previous iteration (`snapshot_t_last_work_us`). Stored as set and reported
+  verbatim by CONFIG GET. A ceiling below `snapshot-pump-cap-us` is inert
+  (`max(cap, ·)` wins); `snapshot-min-duty-pct = 100` makes the ceiling bind.
+  FerroKV-specific; Valkey has no such option.
