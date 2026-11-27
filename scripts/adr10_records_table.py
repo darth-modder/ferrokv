@@ -79,11 +79,9 @@ def SW(pred, src_true, src_false):
 ROLES = ('engine', 'loadgen', 'control', 'sampler', 'bracket', 'rig')
 R4_PHASES = tuple((f'R4_{s}_{k}' for s in (16, 8, 4) for k in range(4)))
 ENUMS = {'ROWS': ('R1', 'R2', 'R3', 'R4', 'R5', 'R5mixed', 'R5p', 'R6', 'R7', 'R8w', 'W1'), 'TYPES': ('hash', 'set'), 'LAYOUTS': ('one', '10k100k', '16k65k', 'mixed', 'one_huge'), 'SHAPES': ('tiny', '100b'), 'LOADS': ('none', 'S', 'M', 'L10', 'L25', 'L50', 'L100', 'idle'), 'ENGINES': ('valkey', 'ferrokv-default', 'ferrokv-thread'), 'OSES': ('linux', 'windows'), 'HOST_CLASSES': ('pc-wsl', 'pc-win', 'laptop'), 'PURPOSES': ('gate', 'retest', 'writer_bound_tmpfs', 'write_free', 'calib_C', 'pilot', 'negproof_control', 'negproof_mutant', 'smoke'), 'PHASES': ('A', 'B', 'S', 'M', 'L10', 'L25', 'L50', 'L100', 'idle', 'L8', 'writefree', 'W16', 'W8', 'W4') + R4_PHASES, 'LOADGEN_MODES': ('closed', 'open'), 'BGSAVE_STATUS': ('ok', 'err'), 'DRAIN_REASONS': ('drained', 'timeout'), 'FW_SRC': ('probe', 'loadgen'), 'SIZE_FLAGS': ('ok', 'off_band', 'attach_bound'), 'BRACKET_OUTCOMES': ('pass', 'void', 'conclusive_by_bound', 'invalid_rerun', 'host_unfit', 'refused'), 'R4_OPS': ('HSET', 'HDEL', 'HEXPIRE', 'DEL', 'SREM'), 'OUTCOMES': ('VALID', 'VOID', 'INVALID', 'ERROR', 'ENGINE_DIED'), 'VOID_CRITERIA': ('host_load_sample', 'memavailable', 'power_event', 'control_gap', 'thread_preempt'), 'INVALID_REASONS': ('inconclusive', 'host_unfit', 'sampler_skew', 'skew_bound', 'g15_window', 'load_calibration', 'wire_validity'), 'VOIDED_CLAUSES': ('G10.step', 'G10.ceiling_trigger'), 'ROLES': ROLES}
-NO_LOADGEN = ('idle', 'writefree')
 FERRO = ('ferrokv-default', 'ferrokv-thread')
 TIMED = {'gate', 'retest', 'pilot', 'negproof_control', 'negproof_mutant', 'smoke', 'writer_bound_tmpfs'}
 WRITE_FREE = {'write_free'}
-CALIB = {'calib_C'}
 EXPECTED_CONFIG_PURPOSES = ('negproof_mutant', 'smoke')
 COMMON_CONFIG = ('save', 'appendonly', 'io-threads', 'dir', 'dbfilename', 'enable-debug-command')
 FIRST_WRITE_PROBE = {'hash': ('HSET', ':0'), 'set': ('SREM', ':1')}

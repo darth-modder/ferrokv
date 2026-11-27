@@ -10,6 +10,7 @@ gate-spec is used when it is reachable (ADR10_GATE_SPEC, else the sibling
 artifacts tree).  The r3 cell-state tests write only under
 `ADR10_TEST_SCRATCH` (or the r3 scratch tree), never /tmp.
 """
+import ast
 import copy
 import importlib.util
 import io
@@ -525,6 +526,60 @@ def test_superseded_modules_raise_on_import():
             assert "superseded by adr10_rig.py" in str(exc), (name, exc)
         else:
             raise AssertionError(f"{name} was importable; it is superseded")
+
+
+RECORD_MODULES = ("adr10_records", "adr10_records_table",
+                  "adr10_records_derive", "adr10_records_constraints")
+RECORD_REEXPORTS = frozenset({"PRED", "rep_id_for", "VIOLATE"})
+
+
+def _target_names(target):
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for item in target.elts:
+            yield from _target_names(item)
+
+
+def _module_level_bindings(tree):
+    names = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                names.update(_target_names(target))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target,
+                                                            ast.Name):
+            names.add(node.target.id)
+        elif isinstance(node, ast.Import):
+            names.update(alias.asname or alias.name.split(".")[0]
+                         for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            names.update(alias.asname or alias.name
+                         for alias in node.names if alias.name != "*")
+    return names
+
+
+def test_records_modules_have_no_dead_module_names():
+    trees = {path: ast.parse(path.read_text())
+             for path in sorted(SCRIPTS.glob("*.py"))}
+    loaded = set()
+    for tree in trees.values():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                loaded.add(node.id)
+            elif (isinstance(node, ast.Attribute)
+                  and isinstance(node.ctx, ast.Load)):
+                loaded.add(node.attr)
+    dead = {}
+    for module in RECORD_MODULES:
+        names = _module_level_bindings(trees[SCRIPTS / f"{module}.py"])
+        unused = sorted(names - loaded - RECORD_REEXPORTS)
+        if unused:
+            dead[module] = unused
+    assert not dead, dead
 
 
 def numeric_leaf_paths(node, prefix=""):
