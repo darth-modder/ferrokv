@@ -10,8 +10,9 @@
 #       [--sweep 1,2] [--100b-mb 1]
 #   scripts/adr10-4e2b-reds.sh --red g10 --scratch DIR [--g10-mib 64]
 #   scripts/adr10-4e2b-reds.sh --red g1b --scratch DIR [--keys 200]
-#   scripts/adr10-4e2b-reds.sh --red g2b-two-chain|g2b-2d|g2b-warm|g2b-publication|g2b-ladders --scratch DIR --spec SPEC --valkey-fork-min-ms N
-#   scripts/adr10-4e2b-reds.sh --red g2b-standardised|g2b-negative-rate|g2b-chain-length --scratch DIR
+#   scripts/adr10-4e2b-reds.sh --red g2b-two-chain|g2b-2d|g2b-warm|g2b-publication|g2b-ladders|g2b-mallopt --scratch DIR --spec SPEC --valkey-fork-min-ms N
+#   scripts/adr10-4e2b-reds.sh --red g2b-standardised|g2b-negative-rate|g2b-chain-length|g2b-thp|g2b-point-chain|g2b-se|g2b-warm-unverified --scratch DIR
+#   scripts/adr10-4e2b-reds.sh --red g2b-ladders --scratch DIR --spec SPEC
 #   scripts/adr10-4e2b-reds.sh --red wording --scratch DIR --report OLD_REPORT.md
 #
 # Run it under the memory scope like the benches themselves.
@@ -184,17 +185,76 @@ case "$red" in
     ;;
   g2b-ladders)
     [ -n "$spec" ] || { echo "g2b-ladders RED requires --spec" >&2; exit 2; }
-    [ -n "$fork_min" ] || { echo "g2b-ladders RED requires --valkey-fork-min-ms" >&2; exit 2; }
     file="crates/encodings/src/hashtable_view.rs"
     log="$scratch/g2b-ladders.log"
     mutate "$file" \
-      '        let sizes = spec_sizes.to_vec();' \
-      '        let sizes = vec![4usize]; // RED: hard-coded ladder' \
+      '    const G2B_HUGE_MIB: &[usize] = &[4, 8, 16];' \
+      '    const G2B_HUGE_MIB: &[usize] = &[4]; // RED: hard-coded ladder' \
       g2b-ladders
+    ADR10_SPEC="$spec" run_named_test "$log" encodings g2b_ladders_match_the_gate_spec
+    restore_and_check "the gate spec's huge ladder is the bench's huge ladder" "$log"
+    ;;
+  g2b-thp)
+    # Fix 1: THP=always means 2 MiB pages, so the cold threshold is 0.95*s/2MiB.
+    file="crates/encodings/src/hashtable_view.rs"
+    log="$scratch/g2b-thp.log"
+    mutate "$file" \
+      '        if selected == "always" {' \
+      '        if false { // RED: THP=always treated as 4 KiB' \
+      g2b-thp
+    run_named_test "$log" encodings g2b_page_size_follows_thp
+    restore_and_check "THP=always must use 2 MiB pages" "$log"
+    ;;
+  g2b-point-chain)
+    # Fix 4: a K>=16 point whose mean N is 11% off K*L is unverified.
+    file="crates/encodings/src/hashtable_view.rs"
+    log="$scratch/g2b-point-chain.log"
+    mutate "$file" \
+      '        mean_n.is_finite() && target > 0.0 && ((mean_n - target).abs() / target) <= 0.10' \
+      '        mean_n.is_finite() && target > 0.0 && ((mean_n - target).abs() / target) <= 1.0 // RED: no per-point guard' \
+      g2b-point-chain
+    run_named_test "$log" encodings g2b_point_chain_verified
+    restore_and_check "a mean N 11% off K*L must be unverified" "$log"
+    ;;
+  g2b-se)
+    # Fix 4: the coefficient standard errors must be real, not zeroed.
+    file="crates/encodings/src/hashtable_view.rs"
+    log="$scratch/g2b-se.log"
+    mutate "$file" \
+      '        let var = if dof > 0.0 { ss_res / dof } else { f64::NAN };' \
+      '        let var = 0.0; // RED: standard errors forced to zero' \
+      g2b-se
+    run_named_test "$log" encodings g2b_coefficient_standard_errors
+    restore_and_check "t_c SE is positive and finite" "$log"
+    ;;
+  g2b-warm-unverified)
+    # Fix 2: an unverified warm capture is never published as valid.
+    file="crates/encodings/src/hashtable_view.rs"
+    log="$scratch/g2b-warm-unverified.log"
+    mutate "$file" \
+      '            None => (false, "freshness_unverified"),' \
+      '            None => (true, "ok"), // RED: unverified warm published as valid' \
+      g2b-warm-unverified
+    run_named_test "$log" encodings g2b_warm_freshness_publication
+    restore_and_check "an unverified warm capture must not be published as valid" "$log"
+    ;;
+  g2b-mallopt)
+    # Fix 3: every section sets its allocator mode; a warm byte sweep is not cold.
+    [ -n "$spec" ] || { echo "g2b-mallopt RED requires --spec" >&2; exit 2; }
+    [ -n "$fork_min" ] || { echo "g2b-mallopt RED requires --valkey-fork-min-ms" >&2; exit 2; }
+    file="crates/encodings/src/hashtable_view.rs"
+    log="$scratch/g2b-mallopt.log"
+    mutate "$file" \
+      '        let allocator_mode = bn_section_cold();
+        let shape = BnShape::Bytes64k;' \
+      '        bn_alloc_warm();
+        let allocator_mode = "warm"; // RED: byte sweep leaks warm pages
+        let shape = BnShape::Bytes64k;' \
+      g2b-mallopt
     args=(--bench g2b --spec "$spec" --valkey-fork-min-ms "$fork_min" \
       --fork-min-source "${fork_min_source:-red}" --llc-bytes 524288 --k-levels 1,4,16)
     run_bench "$log" "${args[@]}"
-    restore_and_check "g2b: huge sizes follow the gate spec" "$log"
+    restore_and_check "g2b byte sweep: every rep must fault its fresh pages" "$log"
     ;;
   g2b-standardised)
     # Addendum §4.1: κ on the standardised (centred, unit-norm) design, not the

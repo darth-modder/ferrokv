@@ -509,6 +509,12 @@ tests=(
   g1b_thread_attach_bench
   # ADR-0010 (c) step 4e-2b fix2b: the addendum validity rules' deterministic test.
   g2b_rate_validity_rules
+  # ADR-0010 (c) step 4e-2b fix3: portability/freshness deterministic tests.
+  g2b_page_size_follows_thp
+  g2b_point_chain_verified
+  g2b_coefficient_standard_errors
+  g2b_warm_freshness_publication
+  g2b_ladders_match_the_gate_spec
 )
 rc=0
 : > "$out"
