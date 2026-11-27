@@ -366,6 +366,12 @@ const GATE_NEGATIVE_DEFS: &[Def] = &[
         kind: Kind::Int(0, i64::MAX),
         immutable: false,
     },
+    Def {
+        name: "snapshot-test-copy-step-spin-us",
+        alias: None,
+        kind: Kind::Int(0, i64::MAX),
+        immutable: false,
+    },
 ];
 #[cfg(not(feature = "gate-negative-hooks"))]
 const GATE_NEGATIVE_DEFS: &[Def] = &[];
@@ -795,9 +801,16 @@ impl Server {
                 .get(b"rdbcompression".as_slice())
                 .is_none_or(|v| eq(v, b"yes")),
         );
-        // ADR-0010 (c) step 4e-2h: the feature-gated DEBUG surface.
+        // ADR-0010 (c) step 4e-2h / 4c-B B6: the feature-gated DEBUG surface.
+        // A refused spin/sleep combination reverts the stored config and keeps
+        // the first mode active.
         #[cfg(feature = "gate-negative-hooks")]
-        self.apply_gate_negative_config();
+        if let Err((name, message)) = self.apply_gate_negative_config() {
+            for (name, value) in backup {
+                self.config.insert(name, value);
+            }
+            return Self::config_set_failed(name, Some(message));
+        }
         simple(b"OK")
     }
 
@@ -922,6 +935,7 @@ mod protected_tests {
             b"snapshot-test-disable-counter".as_slice(),
             b"snapshot-test-attach-sleep-us",
             b"snapshot-test-copy-step-sleep-us",
+            b"snapshot-test-copy-step-spin-us",
         ] {
             let reply = set(&mut server, name, b"0");
             let text = String::from_utf8_lossy(&reply);

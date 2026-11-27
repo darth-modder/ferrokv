@@ -523,9 +523,9 @@ step_39_nextest_gate_negative_hooks() {
   # without the feature the CONFIG names are rejected. Both profiles, because
   # the copy-step and attach-sleep assertions are timing assertions.
   timeout 2400 cargo nextest run -p server --features gate-negative-hooks \
-    -E 'test(disabled_counter_is_omitted_from_info) | test(attach_sleep_raises_bgsave_start_cost) | test(copy_step_sleep_raises_copy_and_pump_maxima)'
+    -E 'test(disabled_counter_is_omitted_from_info) | test(attach_sleep_raises_bgsave_start_cost) | test(copy_step_sleep_raises_copy_and_pump_maxima) | test(copy_step_spin_raises_copy_step_max_on_cpu) | test(copy_step_sleep_is_never_voidable) | test(copy_step_spin_and_sleep_are_exclusive)'
   timeout 2400 cargo nextest run -p server --release --features gate-negative-hooks \
-    -E 'test(disabled_counter_is_omitted_from_info) | test(attach_sleep_raises_bgsave_start_cost) | test(copy_step_sleep_raises_copy_and_pump_maxima)'
+    -E 'test(disabled_counter_is_omitted_from_info) | test(attach_sleep_raises_bgsave_start_cost) | test(copy_step_sleep_raises_copy_and_pump_maxima) | test(copy_step_spin_raises_copy_step_max_on_cpu) | test(copy_step_sleep_is_never_voidable) | test(copy_step_spin_and_sleep_are_exclusive)'
   timeout 2400 cargo nextest run -p server \
     -E 'test(gate_negative_config_names_are_rejected_without_the_feature)'
 }
