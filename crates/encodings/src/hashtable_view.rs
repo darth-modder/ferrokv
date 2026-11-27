@@ -1017,6 +1017,19 @@ pub(crate) const PARTIAL_STEP_MAX: usize = if cfg!(miri) { 16 * 1024 } else { 64
 /// steps. This assertion pins the native guarantee.
 const _: () = assert!(cfg!(miri) || PARTIAL_STEP_MAX + 1 >= PARTIAL_MIN_LEN);
 
+/// 4c-B B2 / FQ-6: the per-step byte bound asserted by the tests. Natively
+/// every copy step copies at most `PARTIAL_STEP_MAX` (64 KiB). Under Miri the
+/// step is 16 KiB but a first entry of 16-64 KiB is copied whole when
+/// `copied == 0`, so the bound is `max(PARTIAL_STEP_MAX, PARTIAL_MIN_LEN - 1)`
+/// = 65 535 bytes; both are ≤ 64 KiB, so the ADR sentence "every copy step
+/// copies ≤ 64 KiB" holds in both builds.
+#[cfg(test)]
+pub(crate) const STEP_BYTES_BOUND: usize = if PARTIAL_STEP_MAX > PARTIAL_MIN_LEN - 1 {
+    PARTIAL_STEP_MAX
+} else {
+    PARTIAL_MIN_LEN - 1
+};
+
 /// The frozen record head, captured at attach.
 #[derive(Clone, Copy, Debug)]
 pub struct CloneHead {
@@ -3242,7 +3255,11 @@ enum CopyOut {
 /// Advance the open partial by at most `PARTIAL_STEP_MAX` bytes (§2.4, §6.3).
 /// When it completes, push it as one item (never merged into `pending`) and
 /// continue the walk from its position.
-unsafe fn advance_partial(st: &mut CloneState) -> CopyOut {
+///
+/// 4c-B B2: `copied` is the step's byte counter. Every byte this writes is
+/// added to it before `continue_after` runs, so the walk's check-before sees
+/// the partial bytes already copied in this step.
+unsafe fn advance_partial(st: &mut CloneState, copied: &mut usize) -> CopyOut {
     unsafe {
         let ht = st.table;
         let (blk_pos, root, depth, pos, off) = {
@@ -3282,17 +3299,18 @@ unsafe fn advance_partial(st: &mut CloneState) -> CopyOut {
         tests::test_partial_step(wrote);
         debug_assert_eq!(wrote, step, "snapshot_copy_range must fill the window");
         part.off += wrote;
+        *copied += wrote;
         if part.off < total {
             return CopyOut::Advanced;
         }
         debug_assert_eq!(part.buf.len(), total);
         // Complete: push the partial as one item, then continue the walk
-        // from its position (§2.4).
+        // from its position (§2.4). `copied` already holds `wrote` (4c-B B2).
         #[cfg(test)]
         tests::test_cover_partial_complete();
         let part = st.partial.take().unwrap();
         st.inbox.push(Item::bytes(part.buf, 1, part._c));
-        continue_after(st, ht, blk_pos, root, table, depth, pos);
+        continue_after(st, ht, blk_pos, root, table, depth, pos, copied);
         CopyOut::Advanced
     }
 }
@@ -3301,6 +3319,7 @@ unsafe fn advance_partial(st: &mut CloneState) -> CopyOut {
 /// entries land in `pending`; a huge entry opens a fresh partial and the
 /// step yields. When the walk ends, the slot is captured and the cursor
 /// advances past it.
+#[allow(clippy::too_many_arguments)]
 unsafe fn continue_after(
     st: &mut CloneState,
     ht: *mut Hashtable,
@@ -3309,6 +3328,7 @@ unsafe fn continue_after(
     table: usize,
     depth: usize,
     pos: usize,
+    copied: &mut usize,
 ) {
     unsafe {
         let (item_len, copy_range) = (*ht).view_snapshot_fns();
@@ -3326,6 +3346,14 @@ unsafe fn continue_after(
                 continue;
             }
             let len = item_len(e, wx);
+            // 4c-B B2 (F1(b)): check-before. If this step already copied
+            // bytes, an entry that would push it past the step bound opens a
+            // fresh partial at `off = 0` and the step ends. This branch must
+            // come BEFORE the `PARTIAL_MIN_LEN` branch below.
+            if *copied > 0 && *copied + len > PARTIAL_STEP_MAX {
+                st.open_partial((blk_pos, root), d, p, len);
+                return;
+            }
             if len >= PARTIAL_MIN_LEN {
                 st.open_partial((blk_pos, root), d, p, len);
                 return;
@@ -3335,6 +3363,7 @@ unsafe fn continue_after(
             copy_range(e, wx, 0, usize::MAX, &mut st.pending);
             debug_assert_eq!(st.pending.len() - before, len);
             st.pending_n += 1;
+            *copied += len;
             #[cfg(test)]
             tests::test_pending_high_water(st.pending.len());
             // FQ-2(a): keep `pending` bounded at PENDING_ITEM_MAX inside
@@ -3374,19 +3403,28 @@ unsafe fn copy_step(
         // `snapshot_copy_step_max_us` and the enclosing pump call.
         let _step_timer = CopyStepTimer(Instant::now());
         maybe_sleep_copy_step(sleep_once);
-        if st.partial.is_some() {
-            return advance_partial(st);
-        }
-        let Some((blk_pos, idx)) = find_next_slot(st, deadline) else {
-            // Drained (cursor past the last block) or deadline yield
-            // (cursor parked mid-scan): only the former is done.
-            return if st.cursor.0 < 2 {
-                CopyOut::Yielded
-            } else {
-                CopyOut::Drained
-            };
+        // 4c-B B2: the step's copied-byte budget, reset per step. Every work
+        // return path records it through the test hook.
+        let mut copied = 0usize;
+        let out = if st.partial.is_some() {
+            advance_partial(st, &mut copied)
+        } else {
+            match find_next_slot(st, deadline) {
+                // Drained (cursor past the last block) or deadline yield
+                // (cursor parked mid-scan): only the former is done.
+                None => {
+                    if st.cursor.0 < 2 {
+                        CopyOut::Yielded
+                    } else {
+                        CopyOut::Drained
+                    }
+                }
+                Some((blk_pos, idx)) => copy_slot_at(st, blk_pos, idx, &mut copied),
+            }
         };
-        copy_slot_at(st, blk_pos, idx)
+        #[cfg(test)]
+        tests::test_step_bytes(copied);
+        out
     }
 }
 
@@ -3394,7 +3432,12 @@ unsafe fn copy_step(
 /// land in `pending`; an entry ≥ 64 KiB opens a partial and the step returns
 /// after its first ≤ 64 KiB` step; when the walk ends the slot is captured.
 /// Shared by the head copy cursor and the step-1d reclaim walk.
-unsafe fn copy_slot_at(st: &mut CloneState, blk_pos: usize, idx: usize) -> CopyOut {
+unsafe fn copy_slot_at(
+    st: &mut CloneState,
+    blk_pos: usize,
+    idx: usize,
+    copied: &mut usize,
+) -> CopyOut {
     unsafe {
         let ht = st.table;
         {
@@ -3424,15 +3467,24 @@ unsafe fn copy_slot_at(st: &mut CloneState, blk_pos: usize, idx: usize) -> CopyO
             // Single length call (H1): reserve, stream the borrowed slices
             // straight into `pending`, assert byte-exactness.
             let len = item_len(e, wx);
+            // 4c-B B2 (F1(b)): check-before. If this step already copied
+            // bytes, an entry that would push it past the step bound opens a
+            // fresh partial at `off = 0` and the step ends. This branch must
+            // come BEFORE the `PARTIAL_MIN_LEN` branch below.
+            if *copied > 0 && *copied + len > PARTIAL_STEP_MAX {
+                st.open_partial((blk_pos, idx), d, p, len);
+                return CopyOut::Advanced;
+            }
             if len >= PARTIAL_MIN_LEN {
                 st.open_partial((blk_pos, idx), d, p, len);
-                return advance_partial(st);
+                return advance_partial(st, copied);
             }
             st.reserve_pending(len);
             let before = st.pending.len();
             copy_range(e, wx, 0, usize::MAX, &mut st.pending);
             debug_assert_eq!(st.pending.len() - before, len);
             st.pending_n += 1;
+            *copied += len;
             #[cfg(test)]
             tests::test_pending_high_water(st.pending.len());
             // FQ-2(a): keep `pending` bounded at PENDING_ITEM_MAX inside
@@ -3660,6 +3712,9 @@ unsafe fn reclaim_step_inner(
             });
             if copy_now {
                 let bp = blk_pos.unwrap();
+                // 4c-B B2: one step's copied-byte budget per loop iteration
+                // that copies, with the same test hook as the head path.
+                let mut copied = 0usize;
                 if st.partial.is_some() {
                     // M1: the partial is NOT necessarily on the slot the
                     // walk is visiting. Reclaim visits table order (0 then
@@ -3675,10 +3730,12 @@ unsafe fn reclaim_step_inner(
                     // emitted.
                     #[cfg(test)]
                     tests::test_cover_reclaim_partial();
-                    advance_partial(st);
+                    advance_partial(st, &mut copied);
                 } else {
-                    copy_slot_at(st, bp, root);
+                    copy_slot_at(st, bp, root, &mut copied);
                 }
+                #[cfg(test)]
+                tests::test_step_bytes(copied);
                 #[cfg(test)]
                 tests::test_cover_reclaim_step();
                 if Instant::now() >= deadline {
@@ -4388,16 +4445,34 @@ mod tests {
         panic!("pump never opened a partial");
     }
 
-    /// Like `pump_until_partial`, but stop when a freshly opened partial
-    /// (`off == 0`, opened by `continue_after`) is reached.
-    fn pump_until_partial_off0(ht: *mut Hashtable) {
+    /// Like `pump_until_partial`, but ensure the partial has advanced past
+    /// `off = 0` (4c-B B2 check-before opens a partial at `off = 0` when the
+    /// step already copied small entries, so one extra one-step pump fills
+    /// the first `PARTIAL_STEP_MAX` window). Asserts the exact bound.
+    fn pump_until_partial_mid(ht: *mut Hashtable) {
+        pump_until_partial(ht);
+        if test_partial(ht).is_some_and(|p| p.3 == 0) {
+            pump(Instant::now());
+        }
+        let part = test_partial(ht).expect("pump must open the partial");
+        assert_eq!(
+            part.3,
+            super::PARTIAL_STEP_MAX,
+            "one advance must fill the per-step window"
+        );
+    }
+
+    /// Pump one step at a time until a fresh (`off == 0`) partial sits on
+    /// chain position `(depth, pos)` (4c-B B2: a partial opened by
+    /// `continue_after` after a previous huge completes).
+    fn pump_until_partial_at_off0(ht: *mut Hashtable, depth: usize, pos: usize) {
         for _ in 0..100_000 {
-            if test_partial(ht).is_some_and(|p| p.3 == 0) {
+            if test_partial(ht).is_some_and(|p| (p.1, p.2) == (depth, pos) && p.3 == 0) {
                 return;
             }
             pump(Instant::now());
         }
-        panic!("pump never opened a fresh partial");
+        panic!("pump never opened an off-0 partial at ({depth}, {pos})");
     }
 
     /// Pump until no clone is open, playing the writer: drain each inbox
@@ -6219,6 +6294,38 @@ mod tests {
         PENDING_HIGH_WATER.with(|c| c.get())
     }
 
+    // 4c-B B2 probe: bytes copied by each copy step since the last reset
+    // (one entry per step, in order). `test_step_bytes` is called from
+    // `copy_step` and from each reclaim loop iteration that copies.
+    #[cfg(test)]
+    thread_local! {
+        static STEP_BYTES: std::cell::RefCell<Vec<usize>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_step_bytes(copied: usize) {
+        STEP_BYTES.with(|v| v.borrow_mut().push(copied));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_step_bytes_reset() {
+        STEP_BYTES.with(|v| v.borrow_mut().clear());
+    }
+
+    /// `(steps, total copied bytes, largest step)` since the last reset.
+    #[cfg(test)]
+    pub(crate) fn test_step_bytes_stats() -> (usize, usize, usize) {
+        STEP_BYTES.with(|v| {
+            let v = v.borrow();
+            (
+                v.len(),
+                v.iter().sum(),
+                v.iter().copied().max().unwrap_or(0),
+            )
+        })
+    }
+
     // 4c-A O1 probe: copy steps taken by pass 2 (the head remainder).
     #[cfg(test)]
     thread_local! {
@@ -6639,8 +6746,9 @@ mod tests {
             let (ht, a, b, c, frozen) = same_slot_table(&raw mut ty, 0xB0);
             let inbox = attach_ht(ht, false);
             // One copy step: copies `probe` + `a`, opens the partial on
-            // `b`, advances one 64 KiB step.
-            pump_until_partial(ht);
+            // `b`; the check-before (4c-B B2) opens it at `off = 0`, then one
+            // more step advances it by the 64 KiB window.
+            pump_until_partial_mid(ht);
             let bpos = test_entry_pos(ht, &b).unwrap();
             assert_eq!(bpos.2, 0, "single-bucket chain");
             let part = test_partial(ht).expect("one pump must open the partial");
@@ -6699,8 +6807,9 @@ mod tests {
                 (b.clone(), big.clone()),
             ];
             let inbox = attach_ht(ht, false);
-            // One copy step opens the partial on `b` and advances it.
-            pump_until_partial(ht);
+            // The check-before opens the partial on `b` at off 0 (after the
+            // small `a`); one more step fills the 64 KiB window.
+            pump_until_partial_mid(ht);
             let part = test_partial(ht).expect("one pump must open the partial");
             assert_eq!(part.0, (0, pb.1));
             assert_eq!((part.1, part.2), (pb.2, pb.3));
@@ -6937,7 +7046,7 @@ mod tests {
             raw_h_set(ht, b"h", &bigval(0xD0, 300 * 1024));
             let run = next_run_id();
             let inbox = attach(ht, run, head(2, false));
-            pump_until_partial(ht);
+            pump_until_partial_mid(ht);
             let part = test_partial(ht).expect("one pump must open the partial");
             assert_eq!(part.3, super::PARTIAL_STEP_MAX);
             if cfg!(debug_assertions) {
@@ -7061,13 +7170,16 @@ mod tests {
                     let inbox = attach_ht(ht, false);
                     pump_until_partial(ht);
                     if two_huges {
-                        // Step until the first huge completes and the walk
-                        // continues onto the second, which opens at `off` 0.
-                        pump_until_partial_off0(ht);
+                        // The check-before opens the first huge at off 0;
+                        // step until it completes and `continue_after` opens
+                        // the second huge at off 0.
+                        let pd = test_entry_pos(ht, d.as_ref().unwrap()).unwrap();
+                        pump_until_partial_at_off0(ht, pd.2, pd.3);
                         let part = test_partial(ht).expect("second huge must be open");
                         assert_eq!(part.3, 0, "freshly opened partial");
                         assert_eq!(part.0, (0, slot));
                     } else {
+                        pump_until_partial_mid(ht);
                         let part = test_partial(ht).expect("huge must be open");
                         assert_eq!(part.0, (0, slot));
                         assert_eq!(part.3, super::PARTIAL_STEP_MAX);
@@ -7189,11 +7301,15 @@ mod tests {
                     frozen.push((c.clone(), bigval(0xF2, 300 * 1024)));
                     frozen.push((d.clone(), b"vd".to_vec()));
                     let inbox = attach_ht(ht, false);
-                    pump_until_partial(ht);
-                    if matches!(off, Off::Fresh) {
-                        // Completes `b` and lets `continue_after` open `c`
-                        // at off 0.
-                        pump_until_partial_off0(ht);
+                    match off {
+                        Off::Mid => pump_until_partial_mid(ht),
+                        Off::Fresh => {
+                            // The smalls precede `b`, so the check-before
+                            // opens `b` at off 0; advance through it until
+                            // `continue_after` opens `c` at off 0.
+                            pump_until_partial(ht);
+                            pump_until_partial_at_off0(ht, pc.2, pc.3);
+                        }
                     }
                     let part = test_partial(ht).expect("a partial must be open");
                     assert_eq!(part.0, (0, 0), "single attach block, root 0");
@@ -7299,7 +7415,10 @@ mod tests {
             let inbox = attach_ht(ht, false);
             let (start0, _) = test_block_span(ht, 0).unwrap();
             assert!(start0 + 100 < n0 - 1, "margin for the sibling steps");
-            pump_until_partial(ht);
+            // The six colliding smalls precede the huge on the same chain, so
+            // the check-before opens the partial at off 0; one more step fills
+            // the 64 KiB window.
+            pump_until_partial_mid(ht);
             let hpos = test_entry_pos(ht, &huge).unwrap();
             let before = test_partial(ht).expect("pump must open the child partial");
             assert!(before.1 >= 1, "partial must be at depth >= 1");
@@ -7465,7 +7584,9 @@ mod tests {
             raw_h_set(ht, &b1, &bigval(0xC3, 300 * 1024));
             // Attach with expiry in the items (HEXPIRE coverage needs it).
             let inbox = attach_ht(ht, true);
-            pump_until_partial(ht);
+            // `a0` precedes the first huge on its chain, so the check-before
+            // opens the partial at off 0; one more step fills the window.
+            pump_until_partial_mid(ht);
             let before = test_partial(ht).expect("one pump must open the partial");
             assert_eq!(before.3, super::PARTIAL_STEP_MAX);
             // Sibling HEXPIRE: expiry-only mint on slot 1.
@@ -7676,6 +7797,166 @@ mod tests {
             drain_and_check(&inbox, &frozen, || {
                 assert_eq!(hashtable_size(ht), 100 + fresh as usize);
             });
+            hashtable_release(ht);
+        }
+    }
+
+    /// 4c-B B2 RED `chain_step_bytes_bounded`: a single root chain of entries
+    /// just below the step bound. The check-before in `copy_slot_at` keeps
+    /// every copy step ≤ `STEP_BYTES_BOUND`, so the ~4.2 MB chain takes ≥ 35
+    /// one-step pumps. Mutations that must fail: no check-before in
+    /// `copy_slot_at` (one step copies the whole chain).
+    #[test]
+    fn chain_step_bytes_bounded() {
+        unsafe {
+            let (n, vlen) = if cfg!(miri) {
+                (6usize, 10 * 1024)
+            } else {
+                (70usize, 60 * 1024)
+            };
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            raw_h_set(ht, b"probe", b"p");
+            for i in 0..n {
+                let f = field_for_root(ht, 0, &format!("chain-{i:03}"));
+                raw_h_set(ht, &f, &bigval((i % 251) as u8, vlen));
+            }
+            let inbox = attach_ht(ht, false);
+            test_step_bytes_reset();
+            let mut pumps = 0usize;
+            while open_count() > 0 {
+                pump(Instant::now());
+                // Play the writer so CLONE_AHEAD never binds: this test is
+                // about the per-step byte bound, not back-pressure.
+                while inbox.pop().is_some() {}
+                pumps += 1;
+                assert!(pumps < 100_000, "chain never drained");
+            }
+            let (steps, _total, max) = test_step_bytes_stats();
+            assert!(
+                max <= super::STEP_BYTES_BOUND,
+                "every copy step must copy ≤ STEP_BYTES_BOUND bytes (got {max})"
+            );
+            let want_steps = if cfg!(miri) { 3 } else { 35 };
+            assert!(
+                steps >= want_steps,
+                "the chain must span ≥ {want_steps} copy steps (got {steps})"
+            );
+            assert!(inbox.is_sealed());
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// 4c-B B2 RED `chain_after_partial_step_bytes_bounded`: a huge entry
+    /// first, then entries below the partial threshold. When the huge partial
+    /// completes, `continue_after`'s check-before (against the bytes already
+    /// copied in this step) must open a fresh partial instead of copying the
+    /// smalls. Mutations that must fail: no check-before in `continue_after`;
+    /// `advance_partial` adding `wrote` after (not before) `continue_after`.
+    #[test]
+    fn chain_after_partial_step_bytes_bounded() {
+        unsafe {
+            let (huge, small, m) = if cfg!(miri) {
+                (80 * 1024usize, 10 * 1024usize, 3usize)
+            } else {
+                (300 * 1024usize, 60 * 1024usize, 4usize)
+            };
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            // Allocate the root block with no probe so the huge entry is the
+            // chain head.
+            assert!(hashtable_expand(ht, 16), "explicit expand must start");
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            assert!(!is_rehashing(ht));
+            let h = field_for_root(ht, 0, "cap-huge");
+            raw_h_set(ht, &h, &bigval(0x61, huge));
+            for i in 0..m {
+                let f = field_for_root(ht, 0, &format!("cap-small-{i:02}"));
+                raw_h_set(ht, &f, &bigval((0x70 + i) as u8, small));
+            }
+            let inbox = attach_ht(ht, false);
+            test_step_bytes_reset();
+            let mut pumps = 0usize;
+            while open_count() > 0 {
+                pump(Instant::now());
+                while inbox.pop().is_some() {}
+                pumps += 1;
+                assert!(pumps < 100_000, "chain never drained");
+            }
+            let (steps, _total, max) = test_step_bytes_stats();
+            assert!(
+                max <= super::STEP_BYTES_BOUND,
+                "every copy step must copy ≤ STEP_BYTES_BOUND bytes (got {max})"
+            );
+            let want_steps = if cfg!(miri) { 3 } else { 4 };
+            assert!(
+                steps >= want_steps,
+                "the partial chain must span ≥ {want_steps} copy steps (got {steps})"
+            );
+            assert!(inbox.is_sealed());
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
+    /// 4c-B B2 RED `partial_on_small_entry_resumes_from_touch`: the
+    /// check-before opens a partial on a sub-64 KiB entry (`off = 0`); a
+    /// same-slot touch must resume that off-0 partial and complete it as one
+    /// item, byte-exact. Mutation: the touch path does not resume an off-0
+    /// partial.
+    #[test]
+    fn partial_on_small_entry_resumes_from_touch() {
+        unsafe {
+            let len = if cfg!(miri) { 10 * 1024 } else { 40 * 1024 };
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            raw_h_set(ht, b"probe", b"p");
+            let a = field_for_root(ht, 0, "small-a");
+            let b = field_for_root(ht, 0, "small-b");
+            let va = bigval(0x51, len);
+            let vb = bigval(0x52, len);
+            raw_h_set(ht, &a, &va);
+            raw_h_set(ht, &b, &vb);
+            let pb = test_entry_pos(ht, &b).unwrap();
+            let frozen = vec![
+                (b"probe".to_vec(), b"p".to_vec()),
+                (a.clone(), va.clone()),
+                (b.clone(), vb.clone()),
+            ];
+            let inbox = attach_ht(ht, false);
+            pump(Instant::now());
+            let part = test_partial(ht).expect("check-before must open a small partial");
+            assert_eq!(
+                (part.1, part.2),
+                (pb.2, pb.3),
+                "partial on the second entry"
+            );
+            assert_eq!(part.3, 0, "the check-before opens the partial at off 0");
+            // Same-slot touch completes the off-0 partial from its buffer.
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &b, &bigval(0x53, len), EXPIRY_NONE);
+            }
+            assert_eq!(
+                test_partial(ht),
+                None,
+                "touch must resume and complete the off-0 partial"
+            );
+            drain_and_check(&inbox, &frozen, || {
+                let k = tmp_key(&b);
+                let mut found: *const c_void = std::ptr::null();
+                assert!(hashtable_find(ht, k.0 as *const c_void, Some(&mut found)));
+                assert_eq!(
+                    entry::entry_get_value_bytes(found as *const Entry).to_vec(),
+                    bigval(0x53, len)
+                );
+            });
+            hashtable_set_resize_policy(ResizePolicy::Allow);
             hashtable_release(ht);
         }
     }
@@ -9079,9 +9360,16 @@ mod tests {
                 }
             }
             let inbox = attach_ht(ht, false);
-            // Phase 1: one expired-deadline step copies root 0 and leaves the
-            // clone open (the other buckets are still uncaptured).
-            let _ = pump(Instant::now());
+            // Phase 1: expired-deadline steps copy root 0 and leave the clone
+            // open (the other buckets are still uncaptured). The check-before
+            // caps each step at PARTIAL_STEP_MAX, so it takes several steps to
+            // fill a > 1 MiB inbox.
+            for _ in 0..10_000 {
+                if inbox.queued_bytes() >= super::CLONE_AHEAD {
+                    break;
+                }
+                let _ = pump(Instant::now());
+            }
             assert!(
                 inbox.queued_bytes() >= super::CLONE_AHEAD,
                 "the inbox fills"
@@ -10504,7 +10792,10 @@ mod tests {
             let huge = field_for_root(ht, 0, "adh");
             raw_h_set(ht, &huge, &bigval(0x33, 512 * 1024));
             let inbox = attach_ht(ht, false);
+            // The check-before opens the partial on `huge` at off 0 (the
+            // probe was copied in the same step); advance one step.
             pump_until_partial(ht);
+            pump(Instant::now());
             let part = test_partial(ht).expect("partial open before adopt");
             assert!(part.3 > 0, "the partial has already advanced");
             hashtable_release(ht);
