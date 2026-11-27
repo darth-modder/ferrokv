@@ -278,10 +278,10 @@ pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
 /// Server-side 4c-B B9 uses this to compare the dumped record with the
 /// snapshot-start pre-image (field, value and absolute TTL ms; FQ-13).
 #[cfg(feature = "test-hooks")]
-pub fn hash_fields(
-    dump: &[u8],
-    key: &[u8],
-) -> Result<Vec<(Vec<u8>, Vec<u8>, Option<i64>)>, String> {
+pub type HashFields = Vec<(Vec<u8>, Vec<u8>, Option<i64>)>;
+
+#[cfg(feature = "test-hooks")]
+pub fn hash_fields(dump: &[u8], key: &[u8]) -> Result<HashFields, String> {
     for record in dump_records(dump)? {
         if record.key == key {
             return match record.value {
