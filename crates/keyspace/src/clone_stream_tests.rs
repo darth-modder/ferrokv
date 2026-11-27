@@ -2295,3 +2295,101 @@ fn scheme_c_same_run_cross_db_move_refused_at_start() {
     let _ = std::fs::remove_file(&path2);
     assert_eq!(view::open_count(), 0, "every clone is closed");
 }
+
+/// 4c-B FQ-14 (release only): the per-call budget assertion uses the thread's
+/// own `CLOCK_THREAD_CPUTIME_ID` bracket, so a descheduled call is excluded
+/// (wall − cpu > 100 µs) instead of failing on host jitter. Over ≥ 200 calls,
+/// at least 90 % must remain and every remaining call must stay within
+/// `budget + copy_step_max + 100 µs` of CPU; one violation fails, with no
+/// retries. With FQ-1's O(dirty) tail the honest tail is ≤ 25 µs.
+fn thread_cpu_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable timespec; CLOCK_THREAD_CPUTIME_ID is a
+    // valid clock id on Linux.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as u64)
+}
+
+#[cfg_attr(debug_assertions, ignore)]
+#[cfg(not(miri))]
+#[test]
+fn pump_call_cpu_bracket_within_budget() {
+    let _serial = lazyfree::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _bio = lazyfree::BioGuard::new();
+    lazyfree::ensure_started();
+    let path = artifact("fq14-cpu-bracket");
+    let mut store = KvStore::new();
+    {
+        let db = store.db(0).expect("db");
+        let mut h = db.hash_create(b"h");
+        // 200 × 512 KiB ≈ 100 MiB: the head cannot drain in 200 × 200 µs.
+        for i in 0..200 {
+            h.set(
+                format!("f{i:04}").as_bytes(),
+                &vec![b'v'; 512 * 1024],
+                -1,
+                false,
+            );
+        }
+    }
+    let (sink, handle) =
+        snapshot_stream::writer_rdb_with_cap(&path, 1 << 20, 512 << 20, counts_for(1), None)
+            .expect("rdb writer");
+    let run = view::new_run();
+    store
+        .db(0)
+        .expect("db")
+        .start_snapshot_run(sink, DEFAULT_CLONE_MAX_BYTES, &run);
+    reset_snapshot_metrics();
+    const BUDGET_US: u64 = 200;
+    let mut kept = 0usize;
+    let mut violations = 0usize;
+    for _ in 0..200 {
+        if view::run_open(run.id()) == 0 {
+            break;
+        }
+        let w0 = Instant::now();
+        let c0 = thread_cpu_ns();
+        store.snapshot_pump(w0 + Duration::from_micros(BUDGET_US));
+        let wall_us = u64::try_from(w0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let cpu_us = thread_cpu_ns().saturating_sub(c0) / 1_000;
+        // Exclude a call the host descheduled for more than the slack.
+        if wall_us.saturating_sub(cpu_us) > 100 {
+            continue;
+        }
+        kept += 1;
+        let step_us = snapshot_metrics().copy_step_max_us;
+        if cpu_us > BUDGET_US + step_us + 100 {
+            violations += 1;
+        }
+    }
+    assert!(
+        kept >= 180,
+        "only {kept} of 200 pump calls were not descheduled (need >= 90 %)"
+    );
+    assert_eq!(
+        violations, 0,
+        "{violations} calls exceeded budget {BUDGET_US} + copy_step_max + 100 µs of CPU"
+    );
+    // Finish the run normally so the writer commits and the charges drain.
+    let end = deadline();
+    loop {
+        if store.db(0).expect("db").snapshot_scan_finished() && view::run_open(run.id()) == 0 {
+            break;
+        }
+        assert!(Instant::now() < end, "the save never finished");
+        store.snapshot_pump(Instant::now() + Duration::from_millis(50));
+        if !store.db(0).expect("db").snapshot_scan_finished() {
+            store.db(0).expect("db").snapshot_step();
+        }
+    }
+    finish_with_writer(store.db(0).expect("db"));
+    handle.wait().expect("the dump commits");
+    std::fs::remove_file(&path).ok();
+}
