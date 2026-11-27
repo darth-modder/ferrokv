@@ -109,7 +109,7 @@
 1	crates/encodings/src/hashtable_view.rs	assert!(super::super::hashtable_add(head_ht, mk(v)));
 1	crates/encodings/src/hashtable_view.rs	assert!(super::super::hashtable_add(ht, mk(v)));
 1	crates/encodings/src/hashtable_view.rs	let _c = ChainMut::raw(ht, table, head, root, 0);
-65	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
+66	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht1);
 2	crates/encodings/src/hashtable_view.rs	let mut tm = TableMut::__mint(ht2);
 1	crates/encodings/src/hashtable_view.rs	let mut tm2 = TableMut::__mint(ht2);
