@@ -515,6 +515,13 @@ tests=(
   g2b_coefficient_standard_errors
   g2b_warm_freshness_publication
   g2b_ladders_match_the_gate_spec
+  # ADR-0010 (c) step 4e-2b fix3b: the v8.4 binding rules' deterministic tests.
+  g2b_method_constants_from_spec
+  g2b_fit_uses_measured_n
+  g2b_t_e_rel_se_rule
+  g2b_top_level_rates_gate
+  g2b_warm_median_null
+  g2b_byte_sweep_faults_serialized
 )
 rc=0
 : > "$out"
