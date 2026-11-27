@@ -10203,6 +10203,86 @@ mod tests {
         }
     }
 
+    /// ADR-0010 (c) 4c-B B10: the G4 entry counter stays exact under the new
+    /// item shapes (`cells.G4.entries_copied_pass`). A write-free save plus
+    /// touches over a table mixing a touched huge entry (its own item), a
+    /// ``pump small-entry partial'' chain (check-before opens a partial on a
+    /// sub-64 KiB entry), a plain touched chain and a pump huge partial.
+    /// `snapshot_clone_entries_copied == snapshot_last_attached_entries == N`.
+    /// Mutation: the own item pushed with `n = 0`.
+    #[test]
+    fn clone_entries_copied_counts_own_items_and_small_partials() {
+        unsafe {
+            reset_snapshot_metrics();
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            assert!(hashtable_expand(ht, 16), "explicit expand must start");
+            hashtable_set_resize_policy(ResizePolicy::Avoid);
+            settle_rehash_h(ht);
+            assert!(!is_rehashing(ht));
+            let n_roots = table_n(ht);
+            assert!(n_roots >= 4);
+            // Root 0: 40 × 4 KiB entries (< PARTIAL_MIN_LEN) → small-entry
+            // partials under the check-before.
+            for i in 0..40 {
+                let f = field_for_root(ht, 0, &format!("small-part-{i:02}"));
+                raw_h_set(ht, &f, &bigval((0x30 + i) as u8, 4 * 1024));
+            }
+            // Root 1: small, huge (touch-captured own item), small.
+            let touch_a = field_for_root(ht, 1, "touch-a");
+            let touch_h = field_for_root(ht, 1, "touch-h");
+            let touch_b = field_for_root(ht, 1, "touch-b");
+            raw_h_set(ht, &touch_a, b"ta");
+            raw_h_set(ht, &touch_h, &bigval(0x41, 200 * 1024));
+            raw_h_set(ht, &touch_b, b"tb");
+            // Root 2: a plain touched chain of small entries.
+            let plain: Vec<Vec<u8>> = (0..5)
+                .map(|i| field_for_root(ht, 2, &format!("plain-{i:02}")))
+                .collect();
+            for f in &plain {
+                raw_h_set(ht, f, b"p");
+            }
+            // Root 3: one huge entry copied by the pump as a partial.
+            let pump_h = field_for_root(ht, 3, "pump-h");
+            raw_h_set(ht, &pump_h, &bigval(0x43, 200 * 1024));
+            const N: usize = 40 + 3 + 5 + 1;
+            let inbox = attach_ht(ht, false);
+            assert_eq!(
+                attached_entries_total(),
+                N,
+                "the attach records every live entry"
+            );
+            // Touch root 1 (small before the huge) and root 2: both captures
+            // happen synchronously; the pump never revisits the captured slots.
+            {
+                let mut tm = TableMut::__mint(ht);
+                h_set(&mut tm, &touch_a, b"ta-new", EXPIRY_NONE);
+                h_set(&mut tm, &plain[0], b"p-new", EXPIRY_NONE);
+            }
+            pump_until_drained();
+            assert_eq!(open_count(), 0, "the clone drains");
+            let m = snapshot_metrics();
+            assert_eq!(
+                m.clone_entries_copied, N as u64,
+                "every entry is copied exactly once across own items, small partials and plain chains"
+            );
+            assert_eq!(
+                m.clone_entries_copied,
+                attached_entries_total() as u64,
+                "G4 entries_copied_pass: the copied count equals the attached count"
+            );
+            // Every popped item's entry count also sums to N.
+            let mut sum_items = 0u64;
+            while let Some(item) = inbox.pop() {
+                sum_items += u64::from(item.count());
+            }
+            assert_eq!(sum_items, N as u64, "the popped items carry N entries");
+            hashtable_set_resize_policy(ResizePolicy::Allow);
+            hashtable_release(ht);
+        }
+    }
+
     /// ADR-0010 (c) 4b: a synchronous (L1) capture records its payload bytes,
     /// its duration, and a > 2 ms stall. Guard-removed, `l1_stalls`,
     /// `l1_stall_max_us` and `l1_capture_max_bytes` stay 0.
