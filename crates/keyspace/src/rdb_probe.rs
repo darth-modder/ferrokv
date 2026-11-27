@@ -274,6 +274,28 @@ pub(crate) fn dump_records(dump: &[u8]) -> Result<Vec<DumpRecord>, String> {
     Ok(out)
 }
 
+/// The first hash record for `key`: its `(field, value, field-expiry)` rows.
+/// Server-side 4c-B B9 uses this to compare the dumped record with the
+/// snapshot-start pre-image (field, value and absolute TTL ms; FQ-13).
+#[cfg(feature = "test-hooks")]
+pub fn hash_fields(
+    dump: &[u8],
+    key: &[u8],
+) -> Result<Vec<(Vec<u8>, Vec<u8>, Option<i64>)>, String> {
+    for record in dump_records(dump)? {
+        if record.key == key {
+            return match record.value {
+                DumpValue::Hash(map) => Ok(map
+                    .into_iter()
+                    .map(|(field, (value, expiry))| (field, value, expiry))
+                    .collect()),
+                _ => Err("record is not a hash".into()),
+            };
+        }
+    }
+    Err("key not found in dump".into())
+}
+
 /// The server-side G12 summary: every SELECTDB value in dump order (duplicates
 /// included) and every value record's `(db, key, type_byte, expire)` in order.
 /// `expire` is the absolute millisecond TTL prefix (`0xFC`), so a test can

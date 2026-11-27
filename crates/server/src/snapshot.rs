@@ -6790,6 +6790,78 @@ mod clone_server_tests {
         assert!(server.rdb_last_bgsave_ok, "the save commits");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// ADR-0010 (c) 4c-B B9 (FQ-13): active expiry of an attached, not-yet
+    /// captured 1 MiB field records a depth-0 L1 capture (the field TTL was set
+    /// before BGSAVE; an HEXPIRE after attach would capture at the `EntryMut`
+    /// mint and make the test vacuous). The dumped clone record still equals
+    /// the snapshot-start pre-image: the field, its value and its absolute
+    /// field TTL.
+    #[test]
+    fn active_expiry_of_attached_uncaptured_huge_field_records_capture_bytes() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let dir = fresh_dir("active-expiry-capture");
+        server.now_ms = 1_000_000;
+        let exp = server.now_ms + 50;
+        let value = vec![b'v'; 1024 * 1024];
+        let mut c = client();
+        // Field TTL set before BGSAVE (an HEXPIRE after attach would capture at
+        // the mint and make the test vacuous). HSETEX also registers the key in
+        // the Db FIELDS index that the active cycle samples.
+        run(&mut server, &mut c, &[b"HSET", b"h", b"small", b"s"]);
+        run(
+            &mut server,
+            &mut c,
+            &[
+                b"HSETEX",
+                b"h",
+                b"PX",
+                b"50",
+                b"FIELDS",
+                b"1",
+                b"big",
+                value.as_slice(),
+            ],
+        );
+        assert_eq!(
+            server.store.db(0).expect("db0").encoding(b"h"),
+            Some(keyspace::Encoding::Hashtable),
+            "the 1 MiB field must be hashtable-encoded"
+        );
+        // Hold the clone pump so the field is still uncaptured when it expires.
+        server.snapshot_test_hold_clone_pump = true;
+        start_attached(&mut server, &dir);
+        server.now_ms += 100;
+        server.expire_cycle(true);
+        let metrics = keyspace::snapshot_metrics();
+        assert!(
+            metrics.l1_capture_max_bytes >= 1024 * 1024,
+            "the active-expiry capture records ≥ 1 MiB (got {})",
+            metrics.l1_capture_max_bytes
+        );
+        assert!(
+            metrics.l1_capture_max_entries >= 1,
+            "the active-expiry capture is a depth-0 capture of at least one entry"
+        );
+        // Release the pump and finish the save.
+        server.snapshot_test_hold_clone_pump = false;
+        tick_to_end(&mut server);
+        assert!(server.rdb_last_bgsave_ok, "the save commits");
+        let bytes = std::fs::read(dir.join("dump.rdb")).expect("dump");
+        let fields = keyspace::hash_fields(&bytes, b"h").expect("decode the clone hash record");
+        let big = fields
+            .iter()
+            .find(|(field, _, _)| field == b"big")
+            .unwrap_or_else(|| panic!("the clone record must carry `big`: {}", fields.len()));
+        assert_eq!(big.1, value, "the frozen field value is the pre-image");
+        assert_eq!(
+            big.2,
+            Some(exp),
+            "the frozen field TTL is the snapshot-start pre-image"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// ADR-0010 (c) 3-iv: thread-build server wiring tests. The thread build now

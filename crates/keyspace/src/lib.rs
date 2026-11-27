@@ -78,7 +78,7 @@ mod rdb_probe;
 #[cfg(test)]
 mod step4d_tests;
 #[cfg(feature = "test-hooks")]
-pub use rdb_probe::{RecordLayout, record_layout};
+pub use rdb_probe::{RecordLayout, hash_fields, record_layout};
 pub mod set;
 pub mod snapshot_stream;
 #[cfg(feature = "snapshot-thread")]
