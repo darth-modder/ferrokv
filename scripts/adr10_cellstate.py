@@ -25,10 +25,13 @@ Disk safety:
   `CellStore.load_events` is read-only and only `append` or the explicit
   `advance_anchor()` advances `events.head`;
 - a crash between the rep write and the event append leaves an orphan rep.
-  Until r3b wires `records.verify_stored`, `recover_orphans` quarantines every
-  orphan in gate mode; adoption is reachable only through the explicit
-  non-gate `test_allow_adopt` flag (a test seam, never a production path).
-  `startup` is the only production recovery path and therefore quarantines.
+  `recover_orphans` adopts it only when the public
+  `records.verify_stored(raw, spec, ctx).usable` is true, and then records the
+  **derived** class; a faithful ERROR is quarantined with its reason and an
+  inconsistent file as `tampered`.  Gate and dev modes behave the same.
+  `startup` is the only production recovery path.  A `rep_done` whose outcome
+  disagrees with the derived class of the rep file it names is an integrity
+  error (`rep_done_outcome_mismatch`).
 
 The log assumes one driver per group: `append` still takes an exclusive
 `fcntl.flock` on `events.lock` so a second writer cannot silently lose an event.
@@ -43,6 +46,10 @@ import os
 import sys
 import time
 from pathlib import Path
+
+_here = str(Path(__file__).resolve().parent)
+if _here not in sys.path:
+    sys.path.insert(0, _here)
 
 try:
     import fcntl
@@ -91,6 +98,40 @@ def event_digest(event):
 
 def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _records():
+    """The public r2b rep-record API (`verify_stored` and friends)."""
+    import adr10_records
+    return adr10_records
+
+
+def _verify_raw(raw, spec, ctx):
+    """Return `records.verify_stored(raw, spec, ctx)` or None when unverifiable.
+
+    A missing ctx means the caller cannot validate (the r3 tests' stubs); that
+    is not "tampered", it is simply not adopted.  The verifier itself never
+    raises, but a missing/broken records module degrades to None rather than
+    taking the cell-state fold down.
+    """
+    if ctx is None:
+        return None
+    try:
+        return _records().verify_stored(raw, spec, ctx)
+    except Exception:  # pragma: no cover - verify_stored is total
+        return None
+
+
+def _orphan_reason(verdict):
+    """The quarantine reason for an orphan that is not adopted."""
+    if verdict is None:
+        return "orphan_without_rep_done"
+    if not verdict.consistent:
+        return "tampered"
+    if not verdict.usable:
+        reasons = verdict.derived_class.get("reasons") or []
+        return reasons[0] if reasons else "unusable_record"
+    return "orphan_without_rep_done"
 
 
 def verify_chain(events):
@@ -321,7 +362,8 @@ def _attempt_satisfied(attempt, cell, spec):
                for engine, needed in required.items())
 
 
-def fold(events, spec, orphans=None, head=None):
+def fold(events, spec, orphans=None, head=None, ctx=None,
+         rep_blobs=None):
     """Fold `events` (already parsed) into the derived state.
 
     Pure: it never touches the filesystem.  `orphans` is an optional list of
@@ -329,7 +371,9 @@ def fold(events, spec, orphans=None, head=None):
     applied as `rep_done`, the rest are reported under `quarantined`.  `head`
     is the `(seq, sha256)` anchor from `events.head`; when supplied the fold
     verifies it, so a self-consistent rebuild of an anchored line is still an
-    integrity error.
+    integrity error.  `rep_blobs` maps a rep_id to the raw bytes of its stored
+    record; when a `rep_done` names one of them, its outcome is cross-checked
+    against the derived class from the public `records.verify_stored`.
     """
     state = {
         "integrity": [],
@@ -453,6 +497,14 @@ def fold(events, spec, orphans=None, head=None):
                 state["integrity"].append(
                     f"event {index + 1}: rep_done engine is not a string")
                 continue
+            rep_id = payload.get("rep_id")
+            if ctx is not None and rep_blobs is not None \
+                    and rep_id in rep_blobs:
+                verdict = _verify_raw(rep_blobs[rep_id], spec, ctx)
+                if verdict is None or not verdict.consistent \
+                        or verdict.derived_class.get("outcome") != outcome:
+                    state["integrity"].append(
+                        f"rep_done_outcome_mismatch:{rep_id}")
             attempt = attempts.get(number)
             if attempt is None:
                 open_attempts = [a for a in attempts.values()
@@ -781,9 +833,10 @@ class CellStore:
     """
 
     def __init__(self, root, spec, run_id="run", group_id="group",
-                 boot_id=None, pid=None, clock=None):
+                 boot_id=None, pid=None, clock=None, ctx=None):
         self.root = Path(root)
         self.spec = spec
+        self.ctx = ctx
         self.dir = self.root / "run" / run_id / "groups" / group_id
         self.reps_dir = self.dir / "reps"
         self.events_path = self.dir / "events.jsonl"
@@ -1023,52 +1076,75 @@ class CellStore:
                             "sha256": sha256_bytes(data), "data": data})
         return orphans
 
-    def recover_orphans(self, resolver=None, *, gate_mode=True,
-                        test_allow_adopt=False):
+    def _rep_blobs(self, events):
+        """Raw bytes of the rep files named by `rep_done`, keyed by rep_id."""
+        rep_ids = set()
+        for event in events:
+            payload = event.get("payload") or {}
+            if event.get("type") == REP_DONE and payload.get("rep_id"):
+                rep_ids.add(payload["rep_id"])
+        blobs = {}
+        for rep_id in rep_ids:
+            if Path(rep_id).name != rep_id:
+                continue
+            path = self.reps_dir / f"{rep_id}.json"
+            try:
+                if path.is_file():
+                    blobs[rep_id] = path.read_bytes()
+            except OSError:
+                continue
+        return blobs
+
+    def recover_orphans(self, resolver=None, *, gate_mode=True):
         """Reconcile rep files with no `rep_done` event.
 
-        Gate mode quarantines every orphan; adoption is impossible until r3b
-        wires `records.verify_stored`.  `test_allow_adopt` is an explicit
-        non-gate test seam, never a production path.
+        A rep is adopted only when the public
+        `records.verify_stored(raw, spec, ctx).usable` is true; the resulting
+        `rep_done` carries the **derived** class, never the stored one.  A
+        consistent-but-unusable record (a faithful ERROR) is quarantined with
+        its own reason, an inconsistent one as ``tampered``.  Gate and dev
+        modes behave the same; `gate_mode` is accepted for the startup call
+        site and does not change adoption.
         """
         events = self.load_events()
         recovered = []
         for orphan in self._orphans(events):
             meta = resolver(orphan["rep_id"]) if resolver else None
+            cells_meta = meta.get("cells") if isinstance(meta, dict) else None
+            if not isinstance(cells_meta, list):
+                cells_meta = []
+            verdict = _verify_raw(orphan["data"], self.spec, self.ctx)
             adopted = None
-            if meta and not gate_mode and test_allow_adopt:
-                # r3b: adopt only records.verify_stored(...).usable, using derived_class
-                try:
-                    record = json.loads(orphan["data"])
-                except (ValueError, RecursionError):
-                    record = None
-                record_class = record.get("class") \
-                    if isinstance(record, dict) else None
-                if isinstance(record_class, dict) \
-                        and record_class.get("outcome") in OUTCOMES \
-                        and meta.get("cells"):
-                    engine = meta.get("engine")
-                    if not engine and isinstance(record.get("id"), dict):
+            if verdict is not None and verdict.usable and cells_meta:
+                derived = verdict.derived_class
+                engine = meta.get("engine")
+                if not engine:
+                    try:
+                        record = json.loads(orphan["data"])
+                    except (ValueError, RecursionError):
+                        record = None
+                    if isinstance(record, dict) \
+                            and isinstance(record.get("id"), dict):
                         engine = record["id"].get("engine")
-                    adopted = {
-                        "rep_id": orphan["rep_id"],
-                        "sha256": orphan["sha256"],
-                        "outcome": record_class["outcome"],
-                        "criterion": record_class.get("criterion"),
-                        "reasons": record_class.get("reasons"),
-                        "engine": engine,
-                        "cells": list(meta["cells"]),
-                        "attempt_no": meta.get("attempt_no"),
-                        "adopt": True,
-                    }
+                adopted = {
+                    "rep_id": orphan["rep_id"],
+                    "sha256": orphan["sha256"],
+                    "outcome": derived["outcome"],
+                    "criterion": derived.get("criterion"),
+                    "reasons": derived.get("reasons"),
+                    "engine": engine,
+                    "cells": list(cells_meta),
+                    "attempt_no": meta.get("attempt_no"),
+                    "adopt": True,
+                }
             if adopted is not None:
                 self.append(REP_DONE, adopted)
                 recovered.append(adopted)
             else:
                 quarantined = {"rep_id": orphan["rep_id"],
                                "sha256": orphan["sha256"],
-                               "reason": "orphan_without_rep_done",
-                               "cells": list((meta or {}).get("cells") or [])}
+                               "reason": _orphan_reason(verdict),
+                               "cells": list(cells_meta)}
                 self.append(REP_QUARANTINED, quarantined)
                 recovered.append(quarantined)
         return recovered
@@ -1076,9 +1152,10 @@ class CellStore:
     def startup(self, current_boot_id=None, resolver=None, *, gate_mode=True):
         """Driver start: interrupt an open attempt, then recover orphans.
 
-        This is the only production recovery path.  In gate mode every orphan
-        is quarantined; adoption waits for r3b's verify_stored wiring, so even
-        a supplied resolver cannot adopt here.  A torn tail in gate mode does
+        This is the only production recovery path.  Orphans are adopted only
+        when `records.verify_stored` calls them consistent and usable (see
+        :meth:`recover_orphans`), in gate and dev mode alike.  A torn tail in
+        gate mode does
         not raise: it returns the folded state with the cell ``RIG_BROKEN``
         and writes nothing.  In dev mode (``gate_mode=False``) a torn tail is
         first copied into a fresh ``events.repaired-<seq>-<n>`` file by
@@ -1099,9 +1176,9 @@ class CellStore:
         # Read (and verify the anchor) without advancing it: a plain fold must
         # not bless a tampered tail.  A rep written just before a crash has no
         # event yet, so the pure fold reports it as quarantined;
-        # `recover_orphans` records the quarantine or (behind the r3b seam)
-        # adopts it.  A torn tail is a rig fault, so the cell becomes
-        # RIG_BROKEN in gate mode instead of a generic ERROR.
+        # `recover_orphans` records the quarantine or adopts it after the
+        # public verify_stored check.  A torn tail is a rig fault, so the cell
+        # becomes RIG_BROKEN in gate mode instead of a generic ERROR.
         events, torn = self._raw_events()
         head = self._read_head()
         if torn is None:
@@ -1111,7 +1188,8 @@ class CellStore:
         orphans = [{"rep_id": orphan["rep_id"],
                     "sha256": orphan["sha256"], "adopt": False, "cells": []}
                    for orphan in self._orphans(events)]
-        state = fold(events, self.spec, orphans=orphans, head=head)
+        state = fold(events, self.spec, orphans=orphans, head=head,
+                     ctx=self.ctx, rep_blobs=self._rep_blobs(events))
         if torn is not None:
             state["torn_tail"] = True
             state["stop_run"] = True
