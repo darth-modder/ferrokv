@@ -5326,6 +5326,7 @@ def test_r4_g12_unknown_purpose_is_error():
     reps.append(r4_rep(purpose="gat"))
     result = evaluation.eval_g12(r4_cell("G12"), reps, ref, {}, spec)
     assert result["verdict"] == "ERROR"
+    assert "unknown_purpose:gat" in result["reasons"]
     clause = next(c for c in result["clauses"] if c["name"] == "G12.purpose")
     assert clause["pass"] == "ERROR"
 
@@ -5485,13 +5486,35 @@ def test_r4_every_clause_records_a_spec_key_path():
                 spec.resolve(path)
 
 
+class _R4ClauseScope:
+    def __init__(self, recorder, name):
+        self._recorder = recorder
+        self.name = name
+
+    def __enter__(self):
+        self._recorder._stack.append(self.name)
+        self._recorder.clause_reads.setdefault(self.name, set())
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self._recorder._stack.pop()
+        return False
+
+
 class _R4Recorder:
     def __init__(self, spec):
         self._spec = spec
         self.reads = []
+        self.clause_reads = {}
+        self._stack = []
 
     def _record(self, path):
         self.reads.append(path)
+        if self._stack:
+            self.clause_reads.setdefault(self._stack[-1], set()).add(path)
+
+    def clause(self, name):
+        return _R4ClauseScope(self, name)
 
     def raw(self, path):
         self._record(path)
@@ -5517,20 +5540,34 @@ class _R4Recorder:
         return getattr(self._spec, name)
 
 
-def _assert_clause_reads(result, reads):
+class _StaticClauseReads:
+    def __init__(self, mapping):
+        self.clause_reads = mapping
+
+
+def _assert_clause_reads(result, recorder):
     for clause in result["clauses"]:
-        for path in clause["key_paths"]:
-            assert path in reads, (clause["name"], path)
+        expected = set(clause["key_paths"])
+        actual = recorder.clause_reads.get(clause["name"], set())
+        assert expected == actual, (
+            clause["name"], sorted(expected), sorted(actual))
 
 
 def test_r4_clause_key_paths_are_the_keys_actually_read():
     base = real_spec()
+    g1_spec = _R4Recorder(base)
+    g1 = evaluation.eval_g1(
+        r4_cell("G1"),
+        [r4_rep() for _ in range(base.raw("cells.G1.reps"))],
+        _r4_ref("G1", base), {}, g1_spec)
+    _assert_clause_reads(g1, g1_spec)
+
     g1b_spec = _R4Recorder(base)
     g1b = evaluation.eval_g1b(
         r4_cell("G1b"),
         [r4_rep() for _ in range(base.raw("cells.G1b.reps"))],
         _r4_ref("G1b", base), {}, g1b_spec)
-    _assert_clause_reads(g1b, set(g1b_spec.reads))
+    _assert_clause_reads(g1b, g1b_spec)
     rtt = next(c for c in g1b["clauses"] if c["name"] == "G1b.rtt")
     assert rtt["key_paths"] == ["cells.G1.threshold_ms_over_fork"]
 
@@ -5539,7 +5576,7 @@ def test_r4_clause_key_paths_are_the_keys_actually_read():
         r4_cell("G4"),
         [r4_rep() for _ in range(base.raw("cells.G4.reps"))],
         None, {}, g4_spec)
-    _assert_clause_reads(g4, set(g4_spec.reads))
+    _assert_clause_reads(g4, g4_spec)
     assert "cells.G4.drain_ratio" not in g4_spec.reads
     assert "cells.G4.entries_copied_pass" not in g4_spec.reads
     clone = next(c for c in g4["clauses"] if c["name"] == "G4.clone_bytes")
@@ -5562,14 +5599,21 @@ def test_r4_clause_key_paths_are_the_keys_actually_read():
         r4_cell("G2"),
         [r4_rep() for _ in range(base.raw("cells.G2.reps"))],
         _r4_ref("G2", base), {}, g2_spec)
-    _assert_clause_reads(g2, set(g2_spec.reads))
+    _assert_clause_reads(g2, g2_spec)
+
+    g3_spec = _R4Recorder(base)
+    g3 = evaluation.eval_g3(
+        r4_cell("G3"),
+        [r4_rep() for _ in range(base.raw("cells.G3.reps"))],
+        None, {}, g3_spec)
+    _assert_clause_reads(g3, g3_spec)
 
     g10_spec = _R4Recorder(base)
     g10 = evaluation.eval_g10(
         r4_cell("G10"),
         [r4_rep() for _ in range(base.raw("cells.G10.reps"))],
         None, {}, g10_spec)
-    _assert_clause_reads(g10, set(g10_spec.reads))
+    _assert_clause_reads(g10, g10_spec)
 
     g12_spec = _R4Recorder(base)
     g12 = evaluation.eval_g12(
@@ -5577,7 +5621,7 @@ def test_r4_clause_key_paths_are_the_keys_actually_read():
         [r4_rep() for _ in range(base.raw("cells.G12.reps"))]
         + [_r4_write_free()],
         {"digest_write_free": "a" * 40}, {}, g12_spec)
-    _assert_clause_reads(g12, set(g12_spec.reads))
+    _assert_clause_reads(g12, g12_spec)
     assert "cells.G12.pass" not in g12_spec.reads
     assert "cells.G12.key_count" not in g12_spec.reads
 
@@ -5593,17 +5637,125 @@ def test_r4_clause_key_paths_are_the_keys_actually_read():
         [r4_rep(save_max=50.0, first_write=50.0, fields=confirmed)
          for _ in range(exempt_spec.raw("cells.G2.reps"))],
         _r4_ref("G2", exempt_spec), _r4_g2_calib(), exempt_rec)
-    _assert_clause_reads(exempt, set(exempt_rec.reads))
+    _assert_clause_reads(exempt, exempt_rec)
     assert any(c["name"] == "G2.l1_scope" for c in exempt["clauses"])
 
     fake = {"clauses": [{"name": "bad",
                          "key_paths": ["cells.G4.entries_copied_pass"]}]}
+    unread = _StaticClauseReads({"bad": {"cells.G4.reps"}})
     try:
-        _assert_clause_reads(fake, {"cells.G4.reps"})
+        _assert_clause_reads(fake, unread)
     except AssertionError:
         pass
     else:
-        raise AssertionError("a wrong-but-resolving key path was accepted")
+        raise AssertionError("plant2: an unread key path was accepted")
+
+
+def test_r4_clause_key_paths_reject_a_wrong_but_resolving_path():
+    """plant1: `cells.G4.reps` added to G4.clone_bytes must be rejected.
+
+    It resolves and is read elsewhere by eval_g4, so only per-clause equality
+    can reject it.
+    """
+    spec = real_spec()
+    recorder = _R4Recorder(spec)
+    reps = [r4_rep() for _ in range(spec.raw("cells.G4.reps"))]
+    result = evaluation.eval_g4(r4_cell("G4"), reps, None, {}, recorder)
+    clone = next(c for c in result["clauses"] if c["name"] == "G4.clone_bytes")
+    expected = {"cells.G4.no_adopt_clone_bytes_ratio", *evaluation._L2_PATHS}
+    assert recorder.clause_reads["G4.clone_bytes"] == expected
+    clone["key_paths"].append("cells.G4.reps")
+    try:
+        _assert_clause_reads(result, recorder)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(
+            "plant1: a wrong-but-resolving path was accepted")
+
+
+def test_r4_g1_unknown_purpose_is_error():
+    spec = real_spec()
+    ref = _r4_ref("G1", spec)
+    reps = [r4_rep(rtt=1.0) for _ in range(spec.raw("cells.G1.reps"))]
+    reps.append(r4_rep(purpose="gat", rtt=999.0))
+    result = evaluation.eval_g1(r4_cell("G1"), reps, ref, {}, spec)
+    assert result["verdict"] == "ERROR"
+    assert "unknown_purpose:gat" in result["reasons"]
+    assert any(c["name"] == "G1.purpose" for c in result["clauses"])
+
+
+def test_r4_g1b_unknown_purpose_is_error():
+    spec = real_spec()
+    ref = _r4_ref("G1b", spec)
+    reps = [r4_rep() for _ in range(spec.raw("cells.G1b.reps"))]
+    reps.append(r4_rep(purpose="gat"))
+    result = evaluation.eval_g1b(r4_cell("G1b"), reps, ref, {}, spec)
+    assert result["verdict"] == "ERROR"
+    assert "unknown_purpose:gat" in result["reasons"]
+    assert any(c["name"] == "G1b.purpose" for c in result["clauses"])
+
+
+def test_r4_g2_unknown_purpose_is_error():
+    spec = real_spec()
+    ref = _r4_ref("G2", spec)
+    reps = [r4_rep() for _ in range(spec.raw("cells.G2.reps"))]
+    reps.append(r4_rep(purpose="gat", first_write=999.0, save_max=999.0))
+    result = evaluation.eval_g2(r4_cell("G2"), reps, ref, {}, spec)
+    assert result["verdict"] == "ERROR"
+    assert "unknown_purpose:gat" in result["reasons"]
+    assert any(c["name"] == "G2.purpose" for c in result["clauses"])
+
+
+def test_r4_g3_unknown_purpose_is_error():
+    spec = real_spec()
+    reps = [r4_rep() for _ in range(spec.raw("cells.G3.reps"))]
+    reps.append(r4_rep(purpose="gat", tput_s=0.0))
+    result = evaluation.eval_g3(r4_cell("G3"), reps, None, {}, spec)
+    assert result["verdict"] == "ERROR"
+    assert "unknown_purpose:gat" in result["reasons"]
+    assert any(c["name"] == "G3.purpose" for c in result["clauses"])
+
+
+def test_r4_g4_unknown_purpose_is_error():
+    spec = real_spec()
+    reps = [r4_rep() for _ in range(spec.raw("cells.G4.reps"))]
+    reps.append(r4_rep(
+        purpose="gat",
+        fields={"snapshot_clone_bytes_peak": 10 ** 15}))
+    result = evaluation.eval_g4(r4_cell("G4"), reps, None, {}, spec)
+    assert result["verdict"] == "ERROR"
+    assert "unknown_purpose:gat" in result["reasons"]
+    assert any(c["name"] == "G4.purpose" for c in result["clauses"])
+
+
+def test_r4_g10_unknown_purpose_is_error():
+    spec = real_spec()
+    reps = [r4_rep() for _ in range(spec.raw("cells.G10.reps"))]
+    reps.append(r4_rep(purpose="gat"))
+    result = evaluation.eval_g10(r4_cell("G10"), reps, None, {}, spec)
+    assert result["verdict"] == "ERROR"
+    assert "unknown_purpose:gat" in result["reasons"]
+    assert any(c["name"] == "G10.purpose" for c in result["clauses"])
+
+
+def test_r4_g10_all_reps_unknown_purpose_is_error():
+    spec = real_spec()
+    reps = [r4_rep(), r4_rep(purpose="gat")]
+    result = evaluation.g10_invariant_all_reps(reps, spec)
+    assert result["verdict"] == "ERROR"
+    assert "unknown_purpose:gat" in result["reasons"]
+    assert any(c["name"] == "G10.purpose" for c in result["clauses"])
+
+
+def test_r4_build_vref_unknown_purpose_is_error():
+    spec = real_spec()
+    reps = [r4_rep(engine="valkey")
+            for _ in range(spec.raw("cells.G1.reps"))]
+    reps.append(r4_rep(engine="valkey", purpose="gat"))
+    ref = evaluation.build_vref(reps, spec, "G1")
+    assert ref["state"] == "ERROR"
+    assert "unknown_purpose:gat" in ref["reasons"]
 
 
 def test_r4_recoverage_g1_pass_and_fail():
