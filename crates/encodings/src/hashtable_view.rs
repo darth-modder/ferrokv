@@ -170,6 +170,9 @@ static SN_COPY_STEP_MAX_UNPREEMPTED_US: AtomicU64 = AtomicU64::new(0);
 /// Fold a pump call's largest step into the unpreempted maximum. Pure so it
 /// can be unit-tested; a call that was involuntarily switched out
 /// (`nivcsw_delta != 0`) contributes nothing (ADR-0010 (c) 4c-B B5).
+/// The only non-test caller is the Linux preemption bracket, so keep it out of
+/// other targets' library builds (otherwise `-D dead_code` fails on Windows).
+#[cfg(any(test, all(target_os = "linux", not(miri))))]
 fn fold_unpreempted(prev: u64, call_max_us: u64, nivcsw_delta: u64) -> u64 {
     if nivcsw_delta == 0 {
         prev.max(call_max_us)
