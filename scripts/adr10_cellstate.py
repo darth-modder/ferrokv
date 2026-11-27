@@ -26,12 +26,16 @@ Disk safety:
   `advance_anchor()` advances `events.head`;
 - a crash between the rep write and the event append leaves an orphan rep.
   `recover_orphans` adopts it only when the public
-  `records.verify_stored(raw, spec, ctx).usable` is true, and then records the
-  **derived** class; a faithful ERROR is quarantined with its reason and an
-  inconsistent file as `tampered`.  Gate and dev modes behave the same.
-  `startup` is the only production recovery path.  A `rep_done` whose outcome
-  disagrees with the derived class of the rep file it names is an integrity
-  error (`rep_done_outcome_mismatch`).
+  `records.verify_stored(raw, spec, ctx).usable` is true, and then appends an
+  `orphan_adopted` event carrying the rep_id, its sha256 and the **derived**
+  class; a faithful ERROR is quarantined with its reason and an inconsistent
+  file as `tampered`.  Gate and dev modes behave the same.  `fold` never
+  adopts from a caller-supplied descriptor: it re-verifies the rep file of an
+  `orphan_adopted` event (existence and sha256) and reports an integrity error
+  otherwise.  `startup` is the only production recovery path.  A `rep_done`
+  whose outcome disagrees with the derived class of the rep file it names, or
+  which names a rep file that does not exist, is an integrity error
+  (`rep_done_outcome_mismatch` / `rep_done_missing_rep`).
 
 The log assumes one driver per group: `append` still takes an exclusive
 `fcntl.flock` on `events.lock` so a second writer cannot silently lose an event.
@@ -71,11 +75,12 @@ RIG_BLOCKED = "rig_blocked"
 RETEST_DECLARED = "retest_declared"
 SUPERSEDED = "superseded"
 REPAIR = "repair"
+ORPHAN_ADOPTED = "orphan_adopted"
 
 EVENT_TYPES = frozenset({
-    ATTEMPT_START, HEARTBEAT, REP_DONE, REP_QUARANTINED, ATTEMPT_COMPLETE,
-    ATTEMPT_INTERRUPTED, CALIBRATION_FAIL, RIG_BROKEN, HOST_UNFIT,
-    RIG_BLOCKED, RETEST_DECLARED, SUPERSEDED, REPAIR,
+    ATTEMPT_START, HEARTBEAT, REP_DONE, REP_QUARANTINED, ORPHAN_ADOPTED,
+    ATTEMPT_COMPLETE, ATTEMPT_INTERRUPTED, CALIBRATION_FAIL, RIG_BROKEN,
+    HOST_UNFIT, RIG_BLOCKED, RETEST_DECLARED, SUPERSEDED, REPAIR,
 })
 
 OUTCOMES = frozenset({"VALID", "VOID", "INVALID", "ERROR", "ENGINE_DIED"})
@@ -367,13 +372,16 @@ def fold(events, spec, orphans=None, head=None, ctx=None,
     """Fold `events` (already parsed) into the derived state.
 
     Pure: it never touches the filesystem.  `orphans` is an optional list of
-    recovered rep descriptors; those marked `adopt` with a cell mapping are
-    applied as `rep_done`, the rest are reported under `quarantined`.  `head`
-    is the `(seq, sha256)` anchor from `events.head`; when supplied the fold
-    verifies it, so a self-consistent rebuild of an anchored line is still an
-    integrity error.  `rep_blobs` maps a rep_id to the raw bytes of its stored
-    record; when a `rep_done` names one of them, its outcome is cross-checked
-    against the derived class from the public `records.verify_stored`.
+    rep descriptors reported under `quarantined`; a descriptor is never
+    adopted (adoption lives in an `orphan_adopted` event).  `head` is the
+    `(seq, sha256)` anchor from `events.head`; when supplied the fold verifies
+    it, so a self-consistent rebuild of an anchored line is still an integrity
+    error.  `rep_blobs` maps a rep_id to the raw bytes of its stored record;
+    a `rep_done` must name an existing blob (`rep_done_missing_rep`) and its
+    outcome is cross-checked against the derived class from the public
+    `records.verify_stored`.  An `orphan_adopted` event is re-verified against
+    the same blob map (existence and sha256).  Malformed event fields are
+    reported as integrity errors, never raised.
     """
     state = {
         "integrity": [],
@@ -416,7 +424,7 @@ def fold(events, spec, orphans=None, head=None, ctx=None,
             continue
         kind = event.get("type")
         payload = event.get("payload")
-        if kind not in EVENT_TYPES:
+        if not isinstance(kind, str) or kind not in EVENT_TYPES:
             state["integrity"].append(f"event {index + 1}: unknown type {kind!r}")
             continue
         if not isinstance(payload, dict):
@@ -476,7 +484,7 @@ def fold(events, spec, orphans=None, head=None, ctx=None,
             note_cells(attempt["cells"])
         elif kind == REP_DONE:
             outcome = payload.get("outcome")
-            if outcome not in OUTCOMES:
+            if not isinstance(outcome, str) or outcome not in OUTCOMES:
                 state["integrity"].append(
                     f"event {index + 1}: unknown outcome {outcome!r}")
                 continue
@@ -498,13 +506,21 @@ def fold(events, spec, orphans=None, head=None, ctx=None,
                     f"event {index + 1}: rep_done engine is not a string")
                 continue
             rep_id = payload.get("rep_id")
-            if ctx is not None and rep_blobs is not None \
-                    and rep_id in rep_blobs:
-                verdict = _verify_raw(rep_blobs[rep_id], spec, ctx)
-                if verdict is None or not verdict.consistent \
-                        or verdict.derived_class.get("outcome") != outcome:
+            if rep_id is not None and not isinstance(rep_id, str):
+                state["integrity"].append(
+                    f"event {index + 1}: rep_done rep_id is not a string")
+                continue
+            if rep_id is not None and rep_blobs is not None:
+                blob = rep_blobs.get(rep_id)
+                if blob is None:
                     state["integrity"].append(
-                        f"rep_done_outcome_mismatch:{rep_id}")
+                        f"rep_done_missing_rep:{rep_id}")
+                elif ctx is not None:
+                    verdict = _verify_raw(blob, spec, ctx)
+                    if verdict is None or not verdict.consistent \
+                            or verdict.derived_class.get("outcome") != outcome:
+                        state["integrity"].append(
+                            f"rep_done_outcome_mismatch:{rep_id}")
             attempt = attempts.get(number)
             if attempt is None:
                 open_attempts = [a for a in attempts.values()
@@ -519,6 +535,72 @@ def fold(events, spec, orphans=None, head=None, ctx=None,
                 "attempt_no": attempt["attempt_no"] if attempt else None,
                 "index": index,
                 "rep_id": payload.get("rep_id"),
+            }
+            for key in keys:
+                cell_record(key)
+                if attempt is not None and key not in attempt["cells"]:
+                    attempt["cells"].append(key)
+                item = dict(contribution, cell=key)
+                if attempt is not None:
+                    attempt["contribs"].append(item)
+                else:
+                    loose.append(item)
+        elif kind == ORPHAN_ADOPTED:
+            rep_id = payload.get("rep_id")
+            recorded_sha = payload.get("sha256")
+            derived = payload.get("class")
+            if not _is_str(rep_id) or not _is_str(recorded_sha) \
+                    or not isinstance(derived, dict):
+                state["integrity"].append(
+                    f"event {index + 1}: malformed orphan_adopted")
+                continue
+            adopted_outcome = derived.get("outcome")
+            if not isinstance(adopted_outcome, str) \
+                    or adopted_outcome not in OUTCOMES:
+                state["integrity"].append(
+                    f"event {index + 1}: orphan_adopted unknown outcome "
+                    f"{adopted_outcome!r}")
+                continue
+            engine = payload.get("engine")
+            if engine is not None and not isinstance(engine, str):
+                state["integrity"].append(
+                    f"event {index + 1}: orphan_adopted engine is not a "
+                    f"string")
+                continue
+            keys = payload.get("cells")
+            if not _is_str_list(keys) or not keys:
+                state["integrity"].append(
+                    f"event {index + 1}: orphan_adopted cells must be a "
+                    f"non-empty list of strings")
+                continue
+            number = payload.get("attempt_no")
+            if number is not None and not _is_int(number):
+                state["integrity"].append(
+                    f"event {index + 1}: orphan_adopted attempt_no is not an "
+                    f"integer")
+                continue
+            blob = None if rep_blobs is None else rep_blobs.get(rep_id)
+            if blob is None:
+                state["integrity"].append(
+                    f"orphan_adopted_missing_rep:{rep_id}")
+                continue
+            if not isinstance(blob, (bytes, bytearray)) \
+                    or sha256_bytes(bytes(blob)) != recorded_sha:
+                state["integrity"].append(
+                    f"orphan_adopted_sha256_mismatch:{rep_id}")
+                continue
+            attempt = attempts.get(number)
+            if attempt is None:
+                open_attempts = [a for a in attempts.values()
+                                 if a["status"] == "open"]
+                attempt = open_attempts[-1] if open_attempts else None
+            contribution = {
+                "engine": engine,
+                "outcome": adopted_outcome,
+                "reason": _reason(derived),
+                "attempt_no": attempt["attempt_no"] if attempt else None,
+                "index": index,
+                "rep_id": rep_id,
             }
             for key in keys:
                 cell_record(key)
@@ -636,25 +718,14 @@ def fold(events, spec, orphans=None, head=None, ctx=None,
 
     if orphans:
         for offset, orphan in enumerate(orphans):
-            adopt = (orphan.get("adopt") and orphan.get("cells")
-                     and orphan.get("outcome") in OUTCOMES)
-            if adopt:
-                for key in orphan["cells"]:
-                    cell_record(key)
-                    loose.append({
-                        "cell": key, "engine": orphan.get("engine"),
-                        "outcome": orphan.get("outcome"),
-                        "reason": orphan.get("criterion") or "",
-                        "attempt_no": orphan.get("attempt_no"),
-                        "index": len(events) + offset,
-                        "rep_id": orphan.get("rep_id")})
-            else:
-                if orphan.get("adopt") and orphan.get("cells"):
-                    state["integrity"].append(
-                        f"orphan {orphan.get('rep_id')}: unknown outcome "
-                        f"{orphan.get('outcome')!r}")
-                state["quarantined"].append(dict(orphan))
-                for key in orphan.get("cells") or []:
+            if not isinstance(orphan, dict):
+                state["integrity"].append(
+                    f"orphan {offset + 1}: descriptor is not an object")
+                continue
+            state["quarantined"].append(dict(orphan))
+            orphan_cells = orphan.get("cells")
+            if _is_str_list(orphan_cells):
+                for key in orphan_cells:
                     cell_record(key)
 
     effects = list(loose)
@@ -833,7 +904,11 @@ class CellStore:
     """
 
     def __init__(self, root, spec, run_id="run", group_id="group",
-                 boot_id=None, pid=None, clock=None, ctx=None):
+                 boot_id=None, pid=None, clock=None, *, ctx):
+        if ctx is None:
+            raise TypeError(
+                "CellStore requires ctx (the run context); the rep_done "
+                "cross-check is never optional")
         self.root = Path(root)
         self.spec = spec
         self.ctx = ctx
@@ -1062,10 +1137,16 @@ class CellStore:
     def _orphans(self, events):
         accounted = set()
         for event in events:
-            payload = event.get("payload") or {}
-            if event["type"] in (REP_DONE, REP_QUARANTINED):
-                if payload.get("rep_id"):
-                    accounted.add(payload["rep_id"])
+            if not isinstance(event, dict):
+                continue
+            payload = event.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if event.get("type") in (REP_DONE, REP_QUARANTINED,
+                                     ORPHAN_ADOPTED):
+                rep_id = payload.get("rep_id")
+                if isinstance(rep_id, str) and rep_id:
+                    accounted.add(rep_id)
         orphans = []
         for path in sorted(self.reps_dir.glob("*.json")):
             rep_id = path.stem
@@ -1077,21 +1158,33 @@ class CellStore:
         return orphans
 
     def _rep_blobs(self, events):
-        """Raw bytes of the rep files named by `rep_done`, keyed by rep_id."""
+        """Raw bytes of every rep named by an event, keyed by rep_id.
+
+        Total: a non-object event or payload, a non-string/unhashable rep_id,
+        and a path that cannot be read are skipped, never raised.  `fold`
+        reports a `rep_done` whose id is absent from this map as
+        `rep_done_missing_rep`.
+        """
         rep_ids = set()
         for event in events:
-            payload = event.get("payload") or {}
-            if event.get("type") == REP_DONE and payload.get("rep_id"):
-                rep_ids.add(payload["rep_id"])
+            if not isinstance(event, dict):
+                continue
+            payload = event.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if event.get("type") in (REP_DONE, ORPHAN_ADOPTED):
+                rep_id = payload.get("rep_id")
+                if isinstance(rep_id, str) and rep_id:
+                    rep_ids.add(rep_id)
         blobs = {}
         for rep_id in rep_ids:
-            if Path(rep_id).name != rep_id:
-                continue
-            path = self.reps_dir / f"{rep_id}.json"
             try:
+                if Path(rep_id).name != rep_id:
+                    continue
+                path = self.reps_dir / f"{rep_id}.json"
                 if path.is_file():
                     blobs[rep_id] = path.read_bytes()
-            except OSError:
+            except (OSError, TypeError, ValueError):
                 continue
         return blobs
 
@@ -1100,7 +1193,9 @@ class CellStore:
 
         A rep is adopted only when the public
         `records.verify_stored(raw, spec, ctx).usable` is true; the resulting
-        `rep_done` carries the **derived** class, never the stored one.  A
+        `orphan_adopted` event carries the rep_id, its sha256 and the
+        **derived** class, never the stored one.  `fold` re-verifies that the
+        file still exists and matches that sha256.  A
         consistent-but-unusable record (a faithful ERROR) is quarantined with
         its own reason, an inconsistent one as ``tampered``.  Gate and dev
         modes behave the same; `gate_mode` is accepted for the startup call
@@ -1129,17 +1224,17 @@ class CellStore:
                 adopted = {
                     "rep_id": orphan["rep_id"],
                     "sha256": orphan["sha256"],
-                    "outcome": derived["outcome"],
-                    "criterion": derived.get("criterion"),
-                    "reasons": derived.get("reasons"),
+                    "class": derived,
                     "engine": engine,
                     "cells": list(cells_meta),
                     "attempt_no": meta.get("attempt_no"),
-                    "adopt": True,
                 }
             if adopted is not None:
-                self.append(REP_DONE, adopted)
-                recovered.append(adopted)
+                self.append(ORPHAN_ADOPTED, adopted)
+                recovered.append(dict(
+                    adopted, outcome=derived["outcome"],
+                    criterion=derived.get("criterion"),
+                    reasons=derived.get("reasons"), adopt=True))
             else:
                 quarantined = {"rep_id": orphan["rep_id"],
                                "sha256": orphan["sha256"],
