@@ -522,6 +522,19 @@ tests=(
   g2b_top_level_rates_gate
   g2b_warm_median_null
   g2b_byte_sweep_faults_serialized
+  # ADR-0010 (c) step 4e-2i: G4 attached counters and the G9 writer throttle.
+  snapshot_attach_totals_record_bytes_and_buckets
+  snapshot_clones_touched_counts_each_clone_once
+  snapshot_entry_counters_are_exact
+  without_feature_the_throttle_name_is_rejected
+  with_feature_the_throttle_name_is_accepted_and_applied
+  g9_writer_throttle_slows_the_writer_thread_not_the_pump
+  g9_mid_save_unthrottle_takes_effect_immediately
+  # ADR-0010 (c) step 4e-2h: the gate negative-proof hooks.
+  disabled_counter_is_omitted_from_info
+  attach_sleep_raises_bgsave_start_cost
+  copy_step_sleep_raises_copy_and_pump_maxima
+  gate_negative_config_names_are_rejected_without_the_feature
 )
 rc=0
 : > "$out"

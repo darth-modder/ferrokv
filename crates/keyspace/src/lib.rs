@@ -96,8 +96,9 @@ use encodings::hashtable::view;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use encodings::hashtable::view::debug_policy_holds;
 pub use encodings::hashtable::view::{
-    PolicyHold, Run, RunCounters, SnapshotMetrics, abort_all, abort_run, attached_clone_count,
-    l1_command_begin, l1_command_end, new_run, note_hard_expand_kill, open_count, open_count_for,
+    PolicyHold, Run, RunCounters, SnapshotMetrics, abort_all, abort_run, attached_buckets_total,
+    attached_bytes_total, attached_clone_count, attached_entries_total, l1_command_begin,
+    l1_command_end, new_run, note_hard_expand_kill, open_count, open_count_for,
     reset_snapshot_metrics, run_open, snapshot_metrics, take_iter_snapshot_activity,
     take_iter_snapshot_activity_ns,
 };

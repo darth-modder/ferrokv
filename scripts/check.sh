@@ -511,6 +511,36 @@ step_37_miri_keyspace_rclone() {
   done
 }
 
+step_38_clippy_gate_negative_hooks() {
+  # ADR-0010 (c) step 4e-2h: the non-default test-only hook feature must keep
+  # compiling clean under the full lint set. The feature is a server-only
+  # debug surface; the release binary is exercised by step 39's nextest run.
+  timeout 1200 cargo clippy -p server --all-targets --features gate-negative-hooks -- -D warnings
+}
+
+step_39_nextest_gate_negative_hooks() {
+  # ADR-0010 (c) step 4e-2h: the gate negative-proof hooks and the proofs that
+  # without the feature the CONFIG names are rejected. Both profiles, because
+  # the copy-step and attach-sleep assertions are timing assertions.
+  timeout 2400 cargo nextest run -p server --features gate-negative-hooks \
+    -E 'test(disabled_counter_is_omitted_from_info) | test(attach_sleep_raises_bgsave_start_cost) | test(copy_step_sleep_raises_copy_and_pump_maxima)'
+  timeout 2400 cargo nextest run -p server --release --features gate-negative-hooks \
+    -E 'test(disabled_counter_is_omitted_from_info) | test(attach_sleep_raises_bgsave_start_cost) | test(copy_step_sleep_raises_copy_and_pump_maxima)'
+  timeout 2400 cargo nextest run -p server \
+    -E 'test(gate_negative_config_names_are_rejected_without_the_feature)'
+}
+
+step_40_nextest_gate_g9_throttle() {
+  # ADR-0010 (c) step 4e-2i fix1 F2: the G9 writer-throttle feature must run in
+  # both profiles (the timing assertions differ under optimisation) and in the
+  # thread build, where the same writer thread is fed by the reader. The
+  # no-feature rejection test runs in the default server set (step 18/20).
+  local filter='test(g9_) | test(with_feature_the_throttle_name_is_accepted_and_applied)'
+  timeout 2400 cargo nextest run -p server --features gate-g9-throttle -E "$filter"
+  timeout 2400 cargo nextest run -p server --release --features gate-g9-throttle -E "$filter"
+  timeout 2400 cargo nextest run -p server --release --features gate-g9-throttle,snapshot-thread -E "$filter"
+}
+
 run_step quicklist-sites "quicklist unshare/release sites (ADR-0008 CI grep)" step_01_quicklist
 run_step adr-0010-1a-guards "ADR-0010 (c) step 1a guards (funnel seams, forge REDs, free/ptr/blocking)" step_02_adr0010_1a
 run_step workflows-yaml "workflows are valid YAML" step_03_workflows_yaml
@@ -548,6 +578,9 @@ run_step miri-encodings-shards "miri (encodings unit tests, sharded; encodings-o
 run_step nextest-g14-100mb "nextest (release, ignored 100 MiB G14 Q8 acceptance, serial, at the very end)" step_35_nextest_g14_100mb
 run_step nextest-snapshot-thread-allocators "nextest (release, snapshot-thread + jemalloc/mimalloc; ADR-0010 (c) 3-ii)" step_36_nextest_snapshot_thread_allocators
 run_step miri-keyspace-rclone "miri (keyspace, snapshot-thread three-thread rclone tests, SB 64 seeds and TB 16 seeds in two windows each; ADR-0010 (c) 3-ii)" step_37_miri_keyspace_rclone
+run_step clippy-gate-negative-hooks "clippy (server, gate-negative-hooks; ADR-0010 (c) 4e-2h)" step_38_clippy_gate_negative_hooks
+run_step nextest-gate-negative-hooks "nextest (server, gate-negative-hooks proofs and the no-feature rejection; ADR-0010 (c) 4e-2h)" step_39_nextest_gate_negative_hooks
+run_step nextest-gate-g9-throttle "nextest (server, gate-g9-throttle debug/release plus the thread build; ADR-0010 (c) 4e-2i fix1)" step_40_nextest_gate_g9_throttle
 # M8: a CHECK_ONLY run tested only the selected steps; never claim the full gate.
 # M6: a CHECK_ONLY filter that matches nothing (including an invalid regex) is
 # a failed run, not a vacuous success.

@@ -13,6 +13,8 @@ mod commands;
 mod config;
 mod digest;
 mod expiry;
+#[cfg(feature = "gate-negative-hooks")]
+mod gate_negative;
 mod hash_cmds;
 mod info;
 mod list_cmds;
@@ -229,6 +231,11 @@ struct Server {
     /// no deadlocking path is reachable. `snapshot-clone-attach no` is the
     /// operator rollback.
     clone_attach: bool,
+    /// ADR-0010 (c) step 4e-2h: the `gate-negative-hooks` DEBUG surface. Only
+    /// compiled under the non-default cargo feature; every field is zero/empty
+    /// in a production build, which never sees the feature.
+    #[cfg(feature = "gate-negative-hooks")]
+    gate_negative: gate_negative::Hooks,
     /// Test-only: override the thread-build writer's hard buffer cap so a test
     /// can reach the C5 over-cap shapes without a 512 MiB record. Never set in
     /// production builds.
@@ -281,6 +288,24 @@ struct Server {
     /// Clones attached by the last start (0 with `snapshot-clone-attach no`).
     /// A "last" field: overwritten on a successful start only.
     snapshot_last_clones_attached: u64,
+    /// Accounted bytes of every table attached by the last start (G4
+    /// `snapshot_last_attached_bytes`, ADR-0010 (c) 4e-2i). The sum of each
+    /// attached table's `snapshot_alloc_bytes` at the attach burst; the same
+    /// `hashtable_mem_usage + entries_bytes` accounting the adopt pin charges
+    /// to `snapshot_clone_bytes`. A "last" field: overwritten on a successful
+    /// start only (0 when nothing attached).
+    snapshot_last_attached_bytes: u64,
+    /// Bucket total (both tables of a rehashing table) of every table attached
+    /// by the last start (G4 `snapshot_last_attached_buckets`). A "last" field:
+    /// overwritten on a successful start only.
+    snapshot_last_attached_buckets: u64,
+    /// Live entry count of every table attached by the last start (G4
+    /// `snapshot_last_attached_entries`, ADR-0010 (c) 4e-2i fix1b). Each table
+    /// contributes its O(1) used-count at the attach burst (both live tables of
+    /// a rehashing table, each entry once). A "last" field: overwritten on a
+    /// successful start only, so a failed start keeps the previous value and
+    /// CONFIG RESETSTAT leaves it alone.
+    snapshot_last_attached_entries: u64,
     /// Elapsed microseconds from `run.started` to the first tick that saw the
     /// run's open-clone count reach 0, after at least one clone attached (0
     /// when none attached). Per-run; latched once.
@@ -1127,7 +1152,15 @@ mod tests {
     /// missing.
     #[test]
     fn info_reports_new_snapshot_observability_fields() {
-        let info = Server::new().info_persistence();
+        // The INFO format string is positional: set distinct sentinels on the
+        // adjacent "last" fields so a shifted argument fails the value
+        // assertions below, not just the presence scan.
+        let mut server = Server::new();
+        server.snapshot_last_clones_attached = 0x1111;
+        server.snapshot_last_attached_bytes = 0x2222;
+        server.snapshot_last_attached_buckets = 0x3333;
+        server.snapshot_last_attached_entries = 0x4444;
+        let info = server.info_persistence();
         for field in [
             "snapshot_clone_bytes_peak",
             "snapshot_clone_pin_bytes_peak",
@@ -1152,6 +1185,11 @@ mod tests {
             "snapshot_last_start_us",
             "snapshot_last_attach_us",
             "snapshot_last_clones_attached",
+            "snapshot_last_attached_bytes",
+            "snapshot_last_attached_buckets",
+            "snapshot_last_attached_entries",
+            "snapshot_clones_touched",
+            "snapshot_clone_entries_copied",
             "snapshot_hard_expand_kills",
             "snapshot_hard_expand_kill_fill_pct",
             "snapshot_eventloop_iter_max_us",
@@ -1164,6 +1202,48 @@ mod tests {
                 info.matches(&needle).count(),
                 1,
                 "{field} must appear exactly once in INFO persistence"
+            );
+        }
+        // Positional value checks around the new key: each neighbouring "last"
+        // field must carry its own sentinel.
+        for (key, value) in [
+            (
+                "snapshot_last_clones_attached",
+                server.snapshot_last_clones_attached,
+            ),
+            (
+                "snapshot_last_attached_bytes",
+                server.snapshot_last_attached_bytes,
+            ),
+            (
+                "snapshot_last_attached_buckets",
+                server.snapshot_last_attached_buckets,
+            ),
+            (
+                "snapshot_last_attached_entries",
+                server.snapshot_last_attached_entries,
+            ),
+        ] {
+            let needle = format!("{key}:{value}\r\n");
+            assert!(
+                info.contains(&needle),
+                "{key} does not carry its own value ({needle}) in {info}"
+            );
+        }
+        // The two per-run counters come from the view; assert each reports its
+        // own metric, not the other's.
+        let metrics = keyspace::snapshot_metrics();
+        for (key, value) in [
+            ("snapshot_clones_touched", metrics.clones_touched),
+            (
+                "snapshot_clone_entries_copied",
+                metrics.clone_entries_copied,
+            ),
+        ] {
+            let needle = format!("{key}:{value}\r\n");
+            assert!(
+                info.contains(&needle),
+                "{key} does not carry its own value ({needle}) in {info}"
             );
         }
         let memory = Server::new().info(false, &args(&[b"INFO", b"memory"]));

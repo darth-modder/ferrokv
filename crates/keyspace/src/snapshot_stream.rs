@@ -2357,6 +2357,74 @@ pub(crate) fn pin_writer(_cpu: usize) -> io::Result<()> {
 pub static WRITER_CHUNK_DELAY_US: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// G9 only (ADR-0010 (c) step 4e-2i): the writer-thread byte-rate throttle. The
+/// writer reads this on every paced write and paces its file writes to at most
+/// this many RDB bytes per second; 0 (the default) is unthrottled. Set by
+/// `CONFIG SET snapshot-test-writer-bytes-per-sec` through the server's
+/// `gate-g9-throttle` feature, which forwards to this crate's feature, so the
+/// throttle code is not compiled in a production build at all.
+#[cfg(feature = "gate-g9-throttle")]
+pub static WRITER_TEST_BYTES_PER_SEC: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Paces RDB file writes on the writer thread to the live
+/// [`WRITER_TEST_BYTES_PER_SEC`] rate.
+///
+/// It lives in `Out`, whose `put` is reached only from the writer thread (every
+/// queued chunk, every streamed record piece and every clone item), so the
+/// sleep can never land in the executor's pump. The rate is re-read on every
+/// call (relaxed): a `CONFIG SET` mid-save takes effect on the next paced write,
+/// and a change resets the baseline (`start = now`, `bytes = 0`) so the new rate
+/// is measured from the change, not from the save start. With `rate == 0`
+/// `pace` returns before touching the clock. The prefix and the trailer are
+/// written with direct `write_all` calls and are not paced.
+#[cfg(feature = "gate-g9-throttle")]
+struct WriterThrottle {
+    rate: u64,
+    start: std::time::Instant,
+    bytes: u64,
+}
+
+#[cfg(feature = "gate-g9-throttle")]
+impl WriterThrottle {
+    fn new(rate: u64) -> WriterThrottle {
+        WriterThrottle {
+            rate,
+            start: std::time::Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    /// Account `n` written bytes and sleep until the average rate permits them.
+    fn pace(&mut self, n: usize) {
+        // Read the live rate so the v8.2 L3 protocol can unthrottle mid-save
+        // (`CONFIG SET ... 0`) and let the drain be the engine's. A change
+        // restarts the baseline at the change, so the new rate is an average
+        // from here; this is a feature-only relaxed load, not production code.
+        let rate = WRITER_TEST_BYTES_PER_SEC.load(Ordering::Relaxed);
+        if rate != self.rate {
+            self.rate = rate;
+            self.start = std::time::Instant::now();
+            self.bytes = 0;
+        }
+        if self.rate == 0 {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(n as u64);
+        // target = bytes / rate seconds, computed in ns with u128 so a long
+        // save cannot overflow. `rate_high` is therefore an average cap from
+        // the last rate change, not an instantaneous rate: after a period of
+        // starvation the writer may burst.
+        let target_ns = (u128::from(self.bytes) * 1_000_000_000u128) / u128::from(self.rate);
+        let target = std::time::Duration::from_nanos(target_ns.min(u128::from(u64::MAX)) as u64);
+        if let Some(behind) = target.checked_sub(self.start.elapsed())
+            && !behind.is_zero()
+        {
+            std::thread::sleep(behind);
+        }
+    }
+}
+
 /// Test-only park between the writer's final abort check and the rename (the
 /// W′ window): set before a save starts, the writer records that it reached
 /// the park and waits until the flag clears. A test can then deliver a kill
@@ -2447,6 +2515,10 @@ fn write_loop_inner(
         reclaimed: 0,
         rdb,
         output,
+        // G9 only: seed the throttle with the current rate; `pace` re-reads it
+        // on every write so a mid-save CONFIG SET takes effect.
+        #[cfg(feature = "gate-g9-throttle")]
+        throttle: WriterThrottle::new(WRITER_TEST_BYTES_PER_SEC.load(Ordering::Relaxed)),
     };
     out.output.write_all(&prefix)?;
     shared.written.store(prefix.len(), Ordering::Relaxed);
@@ -2590,6 +2662,9 @@ struct Out {
     written: usize,
     reclaimed: usize,
     rdb: bool,
+    /// G9 only: paces the file writes to a byte rate, on this writer thread.
+    #[cfg(feature = "gate-g9-throttle")]
+    throttle: WriterThrottle,
 }
 impl Out {
     /// Writes `bytes`, then updates the CRC and the shared byte count.
@@ -2598,6 +2673,9 @@ impl Out {
         self.crc = crc64(self.crc, bytes);
         self.written += bytes.len();
         shared.written.store(self.written, Ordering::Relaxed);
+        // G9 only: this is the writer thread, never the executor's pump.
+        #[cfg(feature = "gate-g9-throttle")]
+        self.throttle.pace(bytes.len());
         Ok(())
     }
     /// RDB output only: every 4 MiB written, flush, fdatasync and drop the written pages from
@@ -3303,6 +3381,8 @@ mod streamed_head_tests {
             written: 0,
             reclaimed: 0,
             rdb: true,
+            #[cfg(feature = "gate-g9-throttle")]
+            throttle: WriterThrottle::new(0),
         };
         let result = write_streamed(&mut out, &shared, &Tiny, 100);
         assert!(result.is_err(), "an aborted view must fail");

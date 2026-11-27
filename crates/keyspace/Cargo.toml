@@ -17,6 +17,10 @@ mimalloc = ["alloc-acct/mimalloc", "encodings/mimalloc"]
 # the self dev-dependency below, never in a normal build.
 test-hooks = []
 snapshot-thread = []
+# G9 only (ADR-0010 (c) step 4e-2i): the writer-thread byte-rate throttle.
+# Enabled transitively by the server crate's `gate-g9-throttle` feature; off in
+# every production build, so the throttle code below is not compiled at all.
+gate-g9-throttle = []
 
 [dependencies]
 alloc-acct = { path = "../alloc-acct" }

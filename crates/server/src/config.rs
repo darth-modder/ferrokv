@@ -134,6 +134,17 @@ const DEFS: &[Def] = &[
         kind: Kind::Int(0, i64::MAX),
         immutable: false,
     },
+    // G9 only (ADR-0010 (c) step 4e-2i): the writer-thread RDB byte-rate throttle.
+    // 0 = unthrottled. Present only with the `gate-g9-throttle` feature, so
+    // without it `lookup` rejects the name with Valkey's "Unknown option"
+    // error and no other code path is compiled in.
+    #[cfg(feature = "gate-g9-throttle")]
+    Def {
+        name: "snapshot-test-writer-bytes-per-sec",
+        alias: None,
+        kind: Kind::Int(0, i64::MAX),
+        immutable: false,
+    },
     Def {
         name: "snapshot-min-duty-pct",
         alias: None,
@@ -321,6 +332,38 @@ const DEFS: &[Def] = &[
     },
 ];
 
+/// ADR-0010 (c) step 4e-2h: the DEBUG CONFIG surface of the gate negative
+/// proofs. Compiled only under the non-default `gate-negative-hooks` feature;
+/// an empty slice otherwise, so the names are rejected as unknown options.
+#[cfg(feature = "gate-negative-hooks")]
+const GATE_NEGATIVE_DEFS: &[Def] = &[
+    Def {
+        name: "snapshot-test-disable-counter",
+        alias: None,
+        kind: Kind::String,
+        immutable: false,
+    },
+    Def {
+        name: "snapshot-test-attach-sleep-us",
+        alias: None,
+        kind: Kind::Int(0, i64::MAX),
+        immutable: false,
+    },
+    Def {
+        name: "snapshot-test-copy-step-sleep-us",
+        alias: None,
+        kind: Kind::Int(0, i64::MAX),
+        immutable: false,
+    },
+];
+#[cfg(not(feature = "gate-negative-hooks"))]
+const GATE_NEGATIVE_DEFS: &[Def] = &[];
+
+/// Every registered parameter, including the feature-gated DEBUG surface.
+fn all_defs() -> impl Iterator<Item = &'static Def> {
+    DEFS.iter().chain(GATE_NEGATIVE_DEFS.iter())
+}
+
 // port of valkey-9.1.2 config.c:lookupConfig
 /// PROTECTED_CONFIG flag of config.c's table: only `dbfilename` and `dir` carry it here.
 fn is_protected(def: &Def) -> bool {
@@ -339,7 +382,7 @@ pub(super) fn is_valid_dbfilename(value: &[u8]) -> Result<(), &'static str> {
 }
 
 fn lookup(name: &[u8]) -> Option<&'static Def> {
-    DEFS.iter().find(|def| {
+    all_defs().find(|def| {
         eq(name, def.name.as_bytes()) || def.alias.is_some_and(|alias| eq(name, alias.as_bytes()))
     })
 }
@@ -478,7 +521,7 @@ impl Server {
                 }
                 continue;
             }
-            for def in DEFS {
+            for def in all_defs() {
                 for key in std::iter::once(def.name).chain(def.alias) {
                     if matches.iter().any(|(name, _)| eq(name, key.as_bytes())) {
                         continue;
@@ -617,6 +660,18 @@ impl Server {
             keyspace::snapshot_stream::WRITER_CHUNK_DELAY_US
                 .store(delay as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        // G9 only: latch the writer-thread RDB byte rate. The writer reads it
+        // when it starts, so the value applies to the next BGSAVE (like
+        // `snapshot-clone-attach`). 0 restores unthrottled.
+        #[cfg(feature = "gate-g9-throttle")]
+        if let Some(rate) = self
+            .config
+            .get(b"snapshot-test-writer-bytes-per-sec".as_slice())
+            .and_then(|v| i64v(v))
+        {
+            keyspace::snapshot_stream::WRITER_TEST_BYTES_PER_SEC
+                .store(rate as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(pct) = self
             .config
             .get(b"snapshot-min-duty-pct".as_slice())
@@ -720,6 +775,9 @@ impl Server {
                 .get(b"rdbcompression".as_slice())
                 .is_none_or(|v| eq(v, b"yes")),
         );
+        // ADR-0010 (c) step 4e-2h: the feature-gated DEBUG surface.
+        #[cfg(feature = "gate-negative-hooks")]
+        self.apply_gate_negative_config();
         simple(b"OK")
     }
 
@@ -834,6 +892,32 @@ mod protected_tests {
         assert_eq!(is_valid_dbfilename(b"x.rdb"), Ok(()));
     }
 
+    /// ADR-0010 (c) step 4e-2h: without `gate-negative-hooks` the names do not
+    /// exist, so CONFIG SET rejects them and the counter is still reported.
+    #[cfg(not(feature = "gate-negative-hooks"))]
+    #[test]
+    fn gate_negative_config_names_are_rejected_without_the_feature() {
+        let mut server = Server::new();
+        for name in [
+            b"snapshot-test-disable-counter".as_slice(),
+            b"snapshot-test-attach-sleep-us",
+            b"snapshot-test-copy-step-sleep-us",
+        ] {
+            let reply = set(&mut server, name, b"0");
+            let text = String::from_utf8_lossy(&reply);
+            assert!(
+                text.contains("Unknown option"),
+                "{} must be unknown without the feature: {text}",
+                String::from_utf8_lossy(name)
+            );
+        }
+        assert!(
+            server
+                .info_persistence()
+                .contains("snapshot_clone_bytes_peak:")
+        );
+    }
+
     #[test]
     fn protected_configs_need_enable_protected_configs() {
         let mut server = Server::new();
@@ -873,6 +957,76 @@ mod protected_tests {
         assert!(
             String::from_utf8_lossy(&set(&mut server, b"enable-debug-command", b"yes"))
                 .contains("immutable")
+        );
+    }
+}
+
+/// ADR-0010 (c) step 4e-2i G9: the writer-throttle config surface is present
+/// only with the `gate-g9-throttle` feature.
+#[cfg(test)]
+mod g9_throttle_config_tests {
+    use super::*;
+
+    fn set(server: &mut Server, name: &[u8], value: &[u8]) -> Vec<u8> {
+        server.config_set(&[
+            b"CONFIG".to_vec(),
+            b"SET".to_vec(),
+            name.to_vec(),
+            value.to_vec(),
+        ])
+    }
+
+    /// ADR-0010 (c) 4e-2i fix1: the throttle rate is process-global; share the
+    /// snapshot tests' G9 lock so a single-process `cargo test` cannot race.
+    #[cfg(feature = "gate-g9-throttle")]
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        crate::snapshot::G9_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Without the feature the name is unknown: CONFIG SET rejects it and the
+    /// keyspace writer has no throttle code compiled at all.
+    #[cfg(not(feature = "gate-g9-throttle"))]
+    #[test]
+    fn without_feature_the_throttle_name_is_rejected() {
+        let mut server = Server::new();
+        let reply = set(
+            &mut server,
+            b"snapshot-test-writer-bytes-per-sec",
+            b"1048576",
+        );
+        let text = String::from_utf8_lossy(&reply);
+        assert!(
+            text.contains("Unknown option or number of arguments for CONFIG SET"),
+            "{text}"
+        );
+    }
+
+    /// With the feature the name is accepted and applied to the writer's
+    /// process-global rate; 0 restores unthrottled.
+    #[cfg(feature = "gate-g9-throttle")]
+    #[test]
+    fn with_feature_the_throttle_name_is_accepted_and_applied() {
+        let _serial = serial();
+        let mut server = Server::new();
+        let reply = set(
+            &mut server,
+            b"snapshot-test-writer-bytes-per-sec",
+            b"1048576",
+        );
+        assert_eq!(reply, b"+OK\r\n");
+        assert_eq!(
+            keyspace::snapshot_stream::WRITER_TEST_BYTES_PER_SEC
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1_048_576
+        );
+        let reply = set(&mut server, b"snapshot-test-writer-bytes-per-sec", b"0");
+        assert_eq!(reply, b"+OK\r\n");
+        assert_eq!(
+            keyspace::snapshot_stream::WRITER_TEST_BYTES_PER_SEC
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
         );
     }
 }

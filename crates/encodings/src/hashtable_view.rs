@@ -121,6 +121,15 @@ pub struct SnapshotMetrics {
     /// Fill percentage of the table at the last hard-expand kill (0 when no
     /// kill happened). L8 reports this with the kill.
     pub hard_expand_kill_fill_pct: u64,
+    /// Clones of the run that received at least one capture (ADR-0010 (c)
+    /// step 4e-2i, G4 `snapshot_clones_touched`). Per-run reset.
+    pub clones_touched: u64,
+    /// Whole entries copied into clone items during the run (ADR-0010 (c)
+    /// step 4e-2i fix1b, G4 `snapshot_clone_entries_copied`). Incremented by
+    /// every flushed item's entry count on each capture path; a multi-step
+    /// partial entry counts once, when it completes; the adopt pin adds 0.
+    /// Per-run reset; never decremented.
+    pub clone_entries_copied: u64,
 }
 
 /// L1 captures longer than this are stall samples (ADR-0010 (c) §8 G2).
@@ -139,6 +148,31 @@ static SN_CLONE_BYTES_PEAK: AtomicUsize = AtomicUsize::new(0);
 static SN_CLONE_PIN_BYTES_PEAK: AtomicUsize = AtomicUsize::new(0);
 static SN_HARD_EXPAND_KILLS: AtomicU64 = AtomicU64::new(0);
 static SN_HARD_EXPAND_KILL_FILL_PCT: AtomicU64 = AtomicU64::new(0);
+/// Clones of the run that received at least one capture (ADR-0010 (c) 4e-2i).
+static SN_CLONES_TOUCHED: AtomicU64 = AtomicU64::new(0);
+/// Whole entries copied into clone items during the run (ADR-0010 (c) 4e-2i
+/// fix1b, G4 `snapshot_clone_entries_copied`). Every item pushed to an inbox
+/// adds its `Item::count()`; per-run reset, never decremented.
+static SN_CLONE_ENTRIES_COPIED: AtomicU64 = AtomicU64::new(0);
+/// The accounted bytes of every table attached since the last
+/// [`reset_snapshot_metrics`] (ADR-0010 (c) 4e-2i, G4
+/// `snapshot_last_attached_bytes`). Published as a "last run" value by the
+/// server after its attach burst, like [`attached_clone_count`].
+static SN_ATTACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// The bucket total (both tables of a rehashing table) of every table attached
+/// since the last [`reset_snapshot_metrics`] (G4
+/// `snapshot_last_attached_buckets`).
+static SN_ATTACHED_BUCKETS: AtomicUsize = AtomicUsize::new(0);
+/// The live entry count (both tables of a rehashing table) of every table
+/// attached since the last [`reset_snapshot_metrics`] (G4
+/// `snapshot_last_attached_entries`, ADR-0010 (c) 4e-2i fix1b). O(1) at attach.
+static SN_ATTACHED_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+/// ADR-0010 (c) step 4e-2h: test-only artificial delay for the G10 negative
+/// proof. Zero in every production build; the server's non-default
+/// `gate-negative-hooks` cargo feature can set it through the hidden
+/// [`set_copy_step_sleep_us`] setter. `pump` reads it once per call and at most
+/// one copy step (head or pinned reclaim) pays it.
+static SN_COPY_STEP_SLEEP_US: AtomicU64 = AtomicU64::new(0);
 /// Clones attached since the last [`reset_snapshot_metrics`]. This is the
 /// O(1) count the server records after its attach burst (M4); it is not a
 /// live open-clone count (an aborted attach still counts).
@@ -182,14 +216,29 @@ pub fn reset_snapshot_metrics() {
         &SN_PUMP_AHEAD_GATED,
         &SN_HARD_EXPAND_KILLS,
         &SN_HARD_EXPAND_KILL_FILL_PCT,
+        &SN_CLONES_TOUCHED,
+        &SN_CLONE_ENTRIES_COPIED,
         &SN_CLONES_ATTACHED,
     ] {
         counter.store(0, Ordering::Relaxed);
     }
     SN_CLONE_BYTES_PEAK.store(0, Ordering::Relaxed);
     SN_CLONE_PIN_BYTES_PEAK.store(0, Ordering::Relaxed);
+    SN_ATTACHED_BYTES.store(0, Ordering::Relaxed);
+    SN_ATTACHED_BUCKETS.store(0, Ordering::Relaxed);
+    SN_ATTACHED_ENTRIES.store(0, Ordering::Relaxed);
     let _ = ITER_L1_NS.try_with(|n| n.set(0));
     let _ = ITER_PUMP_NS.try_with(|n| n.set(0));
+}
+
+/// ADR-0010 (c) step 4e-2h: install a test-only delay in one copy step per
+/// `pump` call. `0` disables it (the production default). Always compiled so
+/// the server can reach it from its non-default `gate-negative-hooks` feature
+/// without adding an encodings cargo-feature seam; read-only for every other
+/// caller.
+#[doc(hidden)]
+pub fn set_copy_step_sleep_us(us: u64) {
+    SN_COPY_STEP_SLEEP_US.store(us, Ordering::Relaxed);
 }
 
 /// Read the per-run observability counters (INFO).
@@ -208,6 +257,8 @@ pub fn snapshot_metrics() -> SnapshotMetrics {
         clone_pin_bytes_peak: SN_CLONE_PIN_BYTES_PEAK.load(Ordering::Relaxed),
         hard_expand_kills: SN_HARD_EXPAND_KILLS.load(Ordering::Relaxed),
         hard_expand_kill_fill_pct: SN_HARD_EXPAND_KILL_FILL_PCT.load(Ordering::Relaxed),
+        clones_touched: SN_CLONES_TOUCHED.load(Ordering::Relaxed),
+        clone_entries_copied: SN_CLONE_ENTRIES_COPIED.load(Ordering::Relaxed),
     }
 }
 
@@ -283,6 +334,35 @@ pub fn note_hard_expand_kill(fill_pct: u64) {
 /// server reads it after its attach burst instead of scanning the registry.
 pub fn attached_clone_count() -> u64 {
     SN_CLONES_ATTACHED.load(Ordering::Relaxed)
+}
+
+/// Accounted bytes of every table attached since the last
+/// [`reset_snapshot_metrics`] (ADR-0010 (c) 4e-2i, G4). Each table contributes
+/// its [`Hashtable::view_snapshot_alloc_bytes`] value at the attach burst: the
+/// same `hashtable_mem_usage + entries_bytes` accounting the adopt pin seeds in
+/// `snapshot_clone_bytes` (vset excluded). The server copies it into
+/// `snapshot_last_attached_bytes` after a successful burst, so a "last run"
+/// field is never left half-written by a failed start.
+pub fn attached_bytes_total() -> usize {
+    SN_ATTACHED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Bucket total of every table attached since the last
+/// [`reset_snapshot_metrics`] (G4 `snapshot_last_attached_buckets`). Both live
+/// tables of a rehashing table are counted in full. The server copies it into
+/// `snapshot_last_attached_buckets` after a successful burst.
+pub fn attached_buckets_total() -> usize {
+    SN_ATTACHED_BUCKETS.load(Ordering::Relaxed)
+}
+
+/// Live entry count of every table attached since the last
+/// [`reset_snapshot_metrics`] (G4 `snapshot_last_attached_entries`, ADR-0010 (c)
+/// 4e-2i fix1b). Each table contributes its O(1) used-count at the attach burst
+/// (both live tables of a rehashing table, each entry once). The server copies
+/// it into `snapshot_last_attached_entries` after a successful burst, so a
+/// failed start leaves the previous value.
+pub fn attached_entries_total() -> usize {
+    SN_ATTACHED_ENTRIES.load(Ordering::Relaxed)
 }
 
 /// Fold one synchronous capture into the L1 counters. Runs only inside
@@ -1041,6 +1121,12 @@ impl CloneInbox {
     }
 
     fn push(&self, item: Item) {
+        // ADR-0010 (c) 4e-2i fix1b, G4 `snapshot_clone_entries_copied`: every
+        // item entering an inbox is whole entries copied from the attached
+        // table. This one funnel covers the touch, pump-copy and reclaim-copy
+        // paths; a completed partial arrives as one item with `n == 1`; the
+        // adopt pin pushes nothing and so adds 0.
+        SN_CLONE_ENTRIES_COPIED.fetch_add(u64::from(item.count()), Ordering::Relaxed);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.bytes += item.len();
         st.items.push_back(item);
@@ -1302,6 +1388,10 @@ pub(crate) struct CloneState {
     pin_bytes: Option<Arc<AtomicUsize>>,
     /// Step 1e carry: no steal exists yet, so adopt asserts it stays 0.
     steals_out: u32,
+    /// Whether this clone received at least one capture (ADR-0010 (c) 4e-2i,
+    /// G4 `snapshot_clones_touched`). Latched true on the first
+    /// [`capture_done`]; never cleared, so the per-run count is one per clone.
+    touched: bool,
     /// Structural `!Send` pin (ADR §3.1(5), L4): the raw table pointer above
     /// is already `!Send`, but this marker keeps the state non-`Send` even if
     /// the fields are ever reorganised. The executor thread owns every clone.
@@ -2158,6 +2248,9 @@ unsafe fn attach_impl(
         let rehashing = super::is_rehashing(ht);
         let mut blocks: [Option<AttachBlock>; 2] = [None, None];
         let mut remaining = 0;
+        // G4 attached buckets: both live tables in full (a rehashing table
+        // contributes table 0's whole `n` and table 1's `n`).
+        let mut attached_buckets = 0usize;
         for (t, slot) in blocks.iter_mut().enumerate() {
             if (*ht).view_table_base(t).is_null() || (*ht).view_table_exp(t) < 0 {
                 continue;
@@ -2171,6 +2264,7 @@ unsafe fn attach_impl(
                 num_buckets((*ht).view_table_exp(t)),
             );
             remaining += n - start;
+            attached_buckets += n;
             *slot = Some(AttachBlock {
                 base: (*ht).view_table_base(t),
                 n,
@@ -2180,6 +2274,19 @@ unsafe fn attach_impl(
                 bits_c: None,
             });
         }
+        // G4 attached value bytes: the attached table's accounted bytes, the
+        // same quantity the adopt pin charges to `snapshot_clone_bytes`
+        // (`hashtable_mem_usage + entries_bytes`, vset excluded). O(1): it
+        // reads the table metadata and counters, never the entries, so the
+        // attach burst and G1 stay O(tables).
+        let attached_bytes = (*ht)
+            .view_snapshot_alloc_bytes()
+            .map(|f| f(ht as *const Hashtable))
+            .unwrap_or_else(|| super::hashtable_mem_usage(ht));
+        // G4 attached entries: the table's live used-count, read O(1) at the
+        // burst. `hashtable_size` sums both live tables (rehashing or not), so
+        // every entry is counted once and each table is counted once.
+        let attached_entries = super::hashtable_size(ht as *const Hashtable);
         let inbox = Arc::new(CloneInbox::new(
             head,
             &run_bytes,
@@ -2211,6 +2318,7 @@ unsafe fn attach_impl(
                     pin: None,
                     pin_bytes,
                     steals_out: 0,
+                    touched: false,
                     _no_send: std::marker::PhantomData,
                 },
             );
@@ -2220,6 +2328,10 @@ unsafe fn attach_impl(
         });
         // M4: the O(1) attach count the server records after its burst.
         SN_CLONES_ATTACHED.fetch_add(1, Ordering::Relaxed);
+        // ADR-0010 (c) 4e-2i: the G4 attach totals, latched at the burst.
+        SN_ATTACHED_BYTES.fetch_add(attached_bytes, Ordering::Relaxed);
+        SN_ATTACHED_BUCKETS.fetch_add(attached_buckets, Ordering::Relaxed);
+        SN_ATTACHED_ENTRIES.fetch_add(attached_entries, Ordering::Relaxed);
         // L3: publish the cold-path owner before setting the marker bit, so
         // any thread that observes `view != 0` always finds the MARKED entry
         // (the reverse order leaves a window with mark-but-no-owner).
@@ -2476,6 +2588,11 @@ impl CloneState {
 /// `remaining` seal budget, and batch `pending` at `PENDING_ITEM_MAX` (M3).
 /// The cursor is the copy path's business and is advanced by the caller.
 fn capture_done(st: &mut CloneState, blk_pos: usize, root: usize) {
+    // ADR-0010 (c) 4e-2i: count each clone once, on its first capture.
+    if !st.touched {
+        st.touched = true;
+        SN_CLONES_TOUCHED.fetch_add(1, Ordering::Relaxed);
+    }
     let run = st.clone_bytes.clone();
     let newly = st.blocks[blk_pos]
         .as_mut()
@@ -2646,6 +2763,13 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
     // does not. The tick path also guards on `open_count() > 0`; this keeps
     // the field honest for direct callers (tests).
     let count_tick = source == PumpSource::Tick && open_count_for(owner) > 0;
+    // ADR-0010 (c) step 4e-2h: at most one copy step per pump pays the
+    // test-only delay. Zero (production) leaves `sleep_once` as `None`, so the
+    // step loop only takes a branch.
+    let mut sleep_once = {
+        let us = SN_COPY_STEP_SLEEP_US.load(Ordering::Relaxed);
+        (us != 0).then_some(us)
+    };
     let mut jobs: Vec<BioJob> = Vec::new();
     with_registry(|reg| {
         let budget = deadline.saturating_duration_since(t0);
@@ -2681,7 +2805,7 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
                         }
                         // SAFETY: head clone's table is live (owned by the
                         // keyspace entry while the clone is open).
-                        unsafe { copy_step(st, head_deadline) }
+                        unsafe { copy_step(st, head_deadline, &mut sleep_once) }
                     }
                 };
                 match out {
@@ -2718,7 +2842,7 @@ pub unsafe fn pump(owner: Owner, deadline: Instant, source: PumpSource) -> Durat
                 }
                 // SAFETY: the pinned clone's table is exclusively owned by
                 // the clone (keyspace unlinked it at adopt).
-                unsafe { reclaim_step(st, deadline, &mut jobs) };
+                unsafe { reclaim_step(st, deadline, &mut jobs, &mut sleep_once) };
                 pinned_seen = true;
             }
         }
@@ -3025,17 +3149,32 @@ unsafe fn continue_after(
     }
 }
 
+/// ADR-0010 (c) step 4e-2h: pay the test-only copy-step delay at most once per
+/// pump call (the `Option` is consumed by the first step, head or reclaim).
+fn maybe_sleep_copy_step(sleep_once: &mut Option<u64>) {
+    if let Some(us) = sleep_once.take() {
+        std::thread::sleep(Duration::from_micros(us));
+    }
+}
+
 /// One head-clone copy step (§2.4): advance the partial first (N1), else copy
 /// the next 0-bit slot in walk order. An entry ≥ 64 KiB opens a partial and
 /// the step returns after its first ≤ 256 KiB; a completed partial is pushed
 /// as one item with the walk continued from its position. The pump keeps
 /// taking steps until its deadline (M4), so this bound is per step, not per
 /// pump.
-unsafe fn copy_step(st: &mut CloneState, deadline: Instant) -> CopyOut {
+unsafe fn copy_step(
+    st: &mut CloneState,
+    deadline: Instant,
+    sleep_once: &mut Option<u64>,
+) -> CopyOut {
     unsafe {
         // ADR-0010 (c) 4b: the per-step bound observed by G10. The guard covers
-        // every return path; it is constructed only by the pump.
+        // every return path; it is constructed only by the pump. The
+        // step-4e-2h test delay is paid inside the guarded window, so it feeds
+        // `snapshot_copy_step_max_us` and the enclosing pump call.
         let _step_timer = CopyStepTimer::start();
+        maybe_sleep_copy_step(sleep_once);
         if st.partial.is_some() {
             return advance_partial(st);
         }
@@ -3252,9 +3391,14 @@ unsafe fn reclaim_drain_root(
 ///
 /// Small entries are batched across every root visited by this call, then
 /// flushed once before returning, so no unlinked pointer outlives the pump.
-unsafe fn reclaim_step(st: &mut CloneState, deadline: Instant, jobs: &mut Vec<BioJob>) -> CopyOut {
+unsafe fn reclaim_step(
+    st: &mut CloneState,
+    deadline: Instant,
+    jobs: &mut Vec<BioJob>,
+    sleep_once: &mut Option<u64>,
+) -> CopyOut {
     let mut small = SmallBatch::new(&st.clone_bytes);
-    let out = unsafe { reclaim_step_inner(st, deadline, jobs, &mut small) };
+    let out = unsafe { reclaim_step_inner(st, deadline, jobs, &mut small, sleep_once) };
     // SAFETY: the walk owns every pointer in the batch.
     unsafe { flush_small(st, &mut small, jobs) };
     out
@@ -3265,6 +3409,7 @@ unsafe fn reclaim_step_inner(
     deadline: Instant,
     jobs: &mut Vec<BioJob>,
     small: &mut SmallBatch,
+    sleep_once: &mut Option<u64>,
 ) -> CopyOut {
     unsafe {
         let ht = st.table;
@@ -3273,8 +3418,10 @@ unsafe fn reclaim_step_inner(
             // `copy_slot_at`, an `advance_partial` or a `reclaim_drain_root`)
             // feeds `snapshot_copy_step_max_us`, so the max covers reclaim
             // work as well as the command-path copy steps. The timer drops on
-            // every `continue`/return below.
+            // every `continue`/return below. The step-4e-2h test delay is paid
+            // inside the timer when this is the pump's first step.
             let _step_timer = CopyStepTimer::start();
+            maybe_sleep_copy_step(sleep_once);
             // M-a: no top-of-loop deadline check. The pump calls the first
             // pinned clone unconditionally so it always makes one step; the
             // post-step checks below then bound this call to that one step
@@ -3773,9 +3920,10 @@ mod tests {
     };
     use super::{
         CloneHead, LEGACY_OWNER, PumpSource, SetItem, U64Item, abort_all, abort_run, attach,
-        attach_in, l1_command_begin, l1_command_end, new_owner, new_run, next_run_id, open_count,
-        open_count_for, pump as view_pump, reset_snapshot_metrics, seal, snapshot_metrics,
-        take_iter_snapshot_activity, take_iter_snapshot_activity_ns,
+        attach_in, attached_buckets_total, attached_bytes_total, attached_clone_count,
+        attached_entries_total, l1_command_begin, l1_command_end, new_owner, new_run, next_run_id,
+        open_count, open_count_for, pump as view_pump, reset_snapshot_metrics, seal,
+        snapshot_metrics, take_iter_snapshot_activity, take_iter_snapshot_activity_ns,
     };
 
     /// Test wrapper: the production `pump` is `unsafe` (I14); the encodings
@@ -7751,6 +7899,7 @@ mod tests {
                         super::copy_step(
                             st,
                             std::time::Instant::now() + std::time::Duration::from_secs(60),
+                            &mut None,
                         ),
                         super::CopyOut::Drained
                     );
@@ -8244,7 +8393,7 @@ mod tests {
                 for ht in [ht_a, ht_b] {
                     super::with_registry(|reg| {
                         let st = reg.by_table.get_mut(&(ht as usize)).expect("clone open");
-                        super::copy_step(st, Instant::now());
+                        super::copy_step(st, Instant::now(), &mut None);
                     });
                 }
                 test_reclaim_steps_reset();
@@ -8290,7 +8439,7 @@ mod tests {
                 // without running a pump (which would flush it).
                 super::with_registry(|reg| {
                     let st = reg.by_table.get_mut(&(ht_b as usize)).expect("B open");
-                    super::copy_step(st, Instant::now());
+                    super::copy_step(st, Instant::now(), &mut None);
                 });
                 assert_eq!(ib.queued(), 0, "copy_step leaves items pending");
                 view_pump(owner_a, Instant::now(), PumpSource::Tick);
@@ -8389,7 +8538,7 @@ mod tests {
             // copy and leaves the cursor at (0, 0).
             super::with_registry(|reg| {
                 let st = reg.by_table.get_mut(&(ht_a as usize)).expect("A open");
-                super::copy_step(st, Instant::now());
+                super::copy_step(st, Instant::now(), &mut None);
             });
             test_reclaim_steps_reset();
             view_pump(owner_a, Instant::now(), PumpSource::Tick);
@@ -8609,6 +8758,181 @@ mod tests {
             while inbox.pop().is_some() {}
             run_jobs(jobs);
             assert_eq!(inbox.run_bytes(), 0, "the pin charge is discharged");
+        }
+    }
+
+    /// ADR-0010 (c) 4e-2i G4: the attach burst records the attached value bytes
+    /// and the bucket total (both live tables of a rehashing table). Guard-
+    /// removed, both stay 0.
+    #[test]
+    fn snapshot_attach_totals_record_bytes_and_buckets() {
+        unsafe {
+            reset_snapshot_metrics();
+            let mut ty = h_type();
+            let ht = hashtable_create(&raw mut ty);
+            let mut tm = TableMut::__mint(ht);
+            for i in 0..64u32 {
+                h_set(
+                    &mut tm,
+                    format!("f{i:03}").as_bytes(),
+                    &[b'v'; 96],
+                    EXPIRY_NONE,
+                );
+            }
+            // Force a live rehash so the attach counts both tables in full.
+            test_pause_rehash(ht);
+            hashtable_expand(ht, 1024);
+            assert!(is_rehashing(ht), "the table must be rehashing at attach");
+            let expected_bytes = h_alloc_bytes(ht);
+            let expected_buckets = (hashtable_mem_usage(ht) - std::mem::size_of::<Hashtable>())
+                / super::super::HASHTABLE_BUCKET_SIZE;
+            let inbox = attach_ht(ht, false);
+            assert_eq!(
+                attached_bytes_total(),
+                expected_bytes,
+                "the attach accounts the table's alloc bytes"
+            );
+            assert_eq!(
+                attached_buckets_total(),
+                expected_buckets,
+                "both tables of a rehashing table count"
+            );
+            assert_eq!(
+                attached_entries_total(),
+                64,
+                "the attach records the table's live entry count once"
+            );
+            assert_eq!(attached_clone_count(), 1);
+            pump_until_drained();
+            while inbox.pop().is_some() {}
+            test_resume_rehash(ht);
+            hashtable_release(ht);
+        }
+    }
+
+    /// ADR-0010 (c) 4e-2i G4: `snapshot_clones_touched` counts each clone once,
+    /// on its first capture. Guard-removed, it stays 0.
+    #[test]
+    fn snapshot_clones_touched_counts_each_clone_once() {
+        unsafe {
+            reset_snapshot_metrics();
+            let mut ty_a = h_type();
+            let ht_a = hashtable_create(&raw mut ty_a);
+            let mut tm_a = TableMut::__mint(ht_a);
+            for i in 0..8u32 {
+                h_set(&mut tm_a, format!("a{i}").as_bytes(), b"value", EXPIRY_NONE);
+            }
+            let mut ty_b = h_type();
+            let ht_b = hashtable_create(&raw mut ty_b);
+            let mut tm_b = TableMut::__mint(ht_b);
+            for i in 0..8u32 {
+                h_set(&mut tm_b, format!("b{i}").as_bytes(), b"value", EXPIRY_NONE);
+            }
+            let inbox_a = attach_ht(ht_a, false);
+            let inbox_b = attach_ht(ht_b, false);
+            assert_eq!(
+                snapshot_metrics().clones_touched,
+                0,
+                "attaching captures nothing"
+            );
+            pump_until_drained();
+            assert_eq!(
+                snapshot_metrics().clones_touched,
+                2,
+                "both captured clones are counted"
+            );
+            // A further pump must not count them again.
+            pump(Instant::now() + Duration::from_millis(5));
+            assert_eq!(snapshot_metrics().clones_touched, 2);
+            while inbox_a.pop().is_some() {}
+            while inbox_b.pop().is_some() {}
+            hashtable_release(ht_a);
+            hashtable_release(ht_b);
+        }
+    }
+
+    /// ADR-0010 (c) 4e-2i fix1b: the required G4 counter test (gate-spec
+    /// v8.3 `cells.G4.counter_test`). The writer is stalled (the inbox is never
+    /// drained) and one attached table of N entries is copied idly under
+    /// CLONE_AHEAD, so the copy completes:
+    ///
+    /// - `snapshot_clone_entries_copied == N == snapshot_last_attached_entries`;
+    /// - the sum of `Item::count()` over the popped items == N;
+    /// - `snapshot_clone_bytes_peak > 0` and `<= snapshot_last_attached_bytes + l2`;
+    /// - the test prints `sum(item.data().len()) / N`, the CI-measured copy
+    ///   charge per entry, for the 8 B + 8 B and 8 B + 100 B shapes.
+    ///
+    /// REDs (fix1b): each counter mutated two ways, plus a mutant that captures
+    /// every slot twice, each fails this test.
+    #[test]
+    fn snapshot_entry_counters_are_exact() {
+        unsafe {
+            const N: usize = 4096;
+            for value_len in [8usize, 100] {
+                reset_snapshot_metrics();
+                let mut ty = h_type();
+                let ht = hashtable_create(&raw mut ty);
+                let mut tm = TableMut::__mint(ht);
+                let value = vec![b'v'; value_len];
+                for i in 0..N {
+                    h_set(&mut tm, format!("{i:08}").as_bytes(), &value, EXPIRY_NONE);
+                }
+                // The head freezes the live size, so the attach reads exactly N.
+                let inbox = attach_ht(ht, false);
+                let attached = attached_bytes_total();
+                let attached_entries = attached_entries_total();
+                let buckets = attached_buckets_total();
+                assert_eq!(
+                    attached_entries, N,
+                    "the attach records N live entries (8 B + {value_len} B)"
+                );
+                assert!(attached > 0, "the attach records the table's bytes");
+                // Writer stalled: never pop until the idle copy has completed.
+                for _ in 0..100_000 {
+                    if open_count() == 0 {
+                        break;
+                    }
+                    pump(Instant::now() + Duration::from_millis(10));
+                }
+                assert_eq!(
+                    open_count(),
+                    0,
+                    "the idle copy completes under CLONE_AHEAD (8 B + {value_len} B)"
+                );
+                let m = snapshot_metrics();
+                // The exact entries copied and the item-count invariant.
+                let mut sum_items = 0u64;
+                let mut sum_item_len = 0usize;
+                while let Some(item) = inbox.pop() {
+                    sum_items += u64::from(item.count());
+                    sum_item_len += item.data().len();
+                }
+                let l2 =
+                    2 * 1024 * 1024 + m.clones_touched as usize * 64 * 1024 + buckets.div_ceil(8);
+                assert_eq!(
+                    m.clone_entries_copied, N as u64,
+                    "every attached entry is copied exactly once (8 B + {value_len} B)"
+                );
+                assert_eq!(
+                    sum_items, N as u64,
+                    "the popped items carry N entries (8 B + {value_len} B)"
+                );
+                assert!(
+                    m.clone_bytes_peak > 0,
+                    "the stalled full copy must charge the clone bytes (peak 0)"
+                );
+                assert!(
+                    m.clone_bytes_peak <= attached + l2,
+                    "peak {} exceeds attached {attached} + l2 {l2} (8 B + {value_len} B)",
+                    m.clone_bytes_peak
+                );
+                println!(
+                    "G4 counter_test: 8 B + {value_len} B, N={N}, attached={attached} bytes, \
+                     copy charge per entry = {} bytes",
+                    sum_item_len / N
+                );
+                hashtable_release(ht);
+            }
         }
     }
 
